@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import re
 import sys
 from typing import Any
@@ -125,6 +126,11 @@ _VALID_HEAL_STRATEGIES: frozenset[str] = frozenset({"reanchor", "retry", "skip"}
 
 def _facade_attr(name: str, default: Any) -> Any:
     mod = sys.modules.get("fractalpus.smartscripts.cerebellum_compiler")
+    if mod is None:
+        try:
+            mod = importlib.import_module("fractalpus.smartscripts.cerebellum_compiler")
+        except ImportError:
+            mod = None
     if mod is not None and hasattr(mod, name):
         return getattr(mod, name)
     return default

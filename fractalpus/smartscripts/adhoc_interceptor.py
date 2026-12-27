@@ -21,12 +21,34 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
+
+try:
+    from fractalpus.smartscripts.auto_composer_packs import (
+        CURATED_PORTAL_PACK_IDS,
+        get_curated_portal_pack,
+        match_curated_portal_for_command,
+        validate_curated_portal_packs,
+    )
+except ImportError:  # pragma: no cover - sibling module may land concurrently
+    CURATED_PORTAL_PACK_IDS: tuple[str, ...] = ()
+
+    def get_curated_portal_pack(_pack_id: str) -> Any:
+        return None
+
+    def match_curated_portal_for_command(_command: str) -> Any:
+        return None
+
+    def validate_curated_portal_packs(
+        repo_root: Path | str | None = None,
+    ) -> dict[str, Any]:
+        return {"valid": False, "reason": "auto_composer_packs_unavailable", "packs": {}}
 
 __all__ = [
     "VALID_MODES",
@@ -37,9 +59,15 @@ __all__ = [
     "clear_health_cache",
     "get_smartscript_health",
     "strip_quoted_message_args",
+    "build_interception_decision_receipt",
     "evaluate_shell_command",
     "suggest_smartscript_for_command",
+    "distill_intercepted_trajectories",
     "INTERCEPTION_RULES",
+    "CURATED_PORTAL_PACK_IDS",
+    "get_curated_portal_pack",
+    "match_curated_portal_for_command",
+    "validate_curated_portal_packs",
 ]
 
 VALID_MODES: frozenset[str] = frozenset({"enforce", "advisory", "off"})
@@ -47,7 +75,7 @@ _HEALTHY_STATES: frozenset[str] = frozenset({"healthy", "ok"})
 _TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "REDACTED"),
+    (re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}"), "REDACTED"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{16,}"), "REDACTED"),
     (re.compile(r"\bghp_[A-Za-z0-9]{16,}"), "REDACTED"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}"), "REDACTED"),
@@ -161,21 +189,173 @@ def _emit_self_heal_ticket(
     )
 
 
-def _emit_ledger_event(ops_dir: Path, detail: dict[str, Any]) -> None:
-    """Only the guard ran. Its suggested target has no execution receipt."""
+def _emit_ledger_event(
+    ops_dir: Path,
+    detail: dict[str, Any],
+    *,
+    event_id: str | None = None,
+    timestamp_utc: str | None = None,
+    provenance: str | None = None,
+    pre_redacted: bool = False,
+) -> None:
+    """Persist an interception ledger row aligned with its decision receipt."""
+    if isinstance(provenance, str) and provenance.strip():
+        eff_provenance = provenance.strip()
+    else:
+        de = detail.get("decision_effect")
+        de_prov = de.get("provenance") if isinstance(de, Mapping) else None
+        eff_provenance = de_prov.strip() if isinstance(de_prov, str) and de_prov.strip() else "dry_run"
     record: dict[str, Any] = {
         "schema_version": "1.0",
-        "timestamp_utc": _utc_now_iso(),
-        "event_id": uuid.uuid4().hex,
+        "timestamp_utc": timestamp_utc or _utc_now_iso(),
+        "event_id": event_id or uuid.uuid4().hex,
         "execution_id": "",
         "parent_event_id": None,
         "capability_id": "smartscript_adhoc_interceptor",
         "kind": "guard",
         "state": "invoked",
-        "provenance": "dry_run",
-        "detail": _redact_obj(detail),
+        "provenance": eff_provenance,
+        "detail": detail if pre_redacted else _redact_obj(detail),
     }
     _atomic_append_jsonl(ops_dir / "capability_ledger.jsonl", record)
+
+
+_NON_LIVE_RECEIPT_FLAGS: tuple[str, ...] = (
+    "dry_run",
+    "fixture",
+    "synthetic_test",
+    "estimated",
+    "self_certified",
+    "certified_by_producer",
+    "producer_self_certified",
+    "producer_only",
+)
+_PLACEHOLDER_CERTIFIERS: frozenset[str] = frozenset(
+    {"none", "n/a", "na", "null", "unknown", "self", "producer", "tbd"}
+)
+
+
+def build_interception_decision_receipt(
+    *,
+    action: str,
+    rule_id: str | None = None,
+    target_id: str | None = None,
+    replacement_command: str | None = None,
+    bypass_reason: str | None = None,
+    latency_ms: float = 0.0,
+    event_id: str | None = None,
+    mode: str = "enforce",
+    estimated_usd_saved: float = 0.0,
+    estimated_tokens_saved: int = 0,
+    estimated_ms_saved: int = 0,
+    measured_saved_ms: float | None = None,
+    producer_id: str = "smartscript_adhoc_interceptor",
+    identified_consumer: str = "hooks.guards.smartscript_adhoc_guard",
+    activation_mechanism: str = "hooks/guards/smartscript_adhoc_guard.py",
+    consumer_receipt: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build honest ``DecisionContractV1`` + ``DecisionEffectV1`` receipts for an interception."""
+    eid = event_id or uuid.uuid4().hex
+    valid_consumer_receipt = False
+    certifier = ""
+    if isinstance(consumer_receipt, Mapping):
+        certifier = str(
+            consumer_receipt.get("certified_by")
+            or consumer_receipt.get("consumer_id")
+            or ""
+        ).strip()
+        valid_consumer_receipt = (
+            consumer_receipt.get("changed") is True
+            and str(consumer_receipt.get("provenance") or "").strip() == "live_execution"
+            and not any(consumer_receipt.get(flag) for flag in _NON_LIVE_RECEIPT_FLAGS)
+            and bool(certifier)
+            and certifier.lower() not in _PLACEHOLDER_CERTIFIERS
+            and certifier != producer_id
+        )
+
+    confirmed = (
+        action in ("deny", "advisory")
+        and bypass_reason is None
+        and valid_consumer_receipt
+    )
+    if confirmed and isinstance(consumer_receipt, Mapping):
+        provenance = "live_execution"
+        claimed_state = "EFFECTIVE" if action == "deny" else "CONSUMED"
+        behavioral_delta: dict[str, Any] = {
+            "changed": True,
+            "before": _redact_text(str(consumer_receipt.get("before") or "ad_hoc_shell")),
+            "after": _redact_text(
+                str(consumer_receipt.get("after") or replacement_command or target_id or "redirected")
+            ),
+            "rule_id": rule_id,
+            "receipt_id": str(consumer_receipt.get("receipt_id") or eid),
+            "certified_by": certifier,
+            "provenance": "live_execution",
+        }
+    else:
+        provenance = "dry_run"
+        claimed_state = "INVOKED"
+        if action in ("deny", "advisory") and bypass_reason is None:
+            behavioral_delta = {
+                "changed": False,
+                "before": "ad_hoc_shell",
+                "proposed_after": _redact_text(replacement_command or target_id or "redirected"),
+                "awaiting_consumer_confirmation": True,
+                "rule_id": rule_id,
+                "receipt_id": eid,
+            }
+        else:
+            behavioral_delta = {
+                "changed": False,
+                "before": "ad_hoc_shell",
+                "after": "ad_hoc_shell",
+                "rule_id": rule_id,
+                "receipt_id": eid,
+            }
+
+    measured_benefit: dict[str, float] = {"latency_ms": float(latency_ms)}
+    if measured_saved_ms is not None:
+        measured_benefit["saved_ms"] = float(measured_saved_ms)
+
+    estimated_savings: dict[str, Any] = {
+        "estimated": True,
+        "estimated_usd_saved": float(estimated_usd_saved),
+        "estimated_tokens_saved": int(estimated_tokens_saved),
+        "estimated_ms_saved": int(estimated_ms_saved),
+    }
+
+    decision_contract: dict[str, Any] = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": producer_id,
+        "identified_consumer": identified_consumer,
+        "activation_mechanism": activation_mechanism,
+        "activation_mode": "default_on",
+        "default_on": True,
+        "provenance": provenance,
+        "mode": mode,
+        "rule_id": rule_id,
+        "target_id": target_id,
+    }
+    decision_effect: dict[str, Any] = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": producer_id,
+        "identified_consumer": identified_consumer,
+        "activation_mechanism": activation_mechanism,
+        "activation_mode": "default_on",
+        "default_on": True,
+        "provenance": provenance,
+        "invoked": True,
+        "claimed_state": claimed_state,
+        "behavioral_delta": behavioral_delta,
+        "measured_benefit": measured_benefit,
+        "estimated_savings": estimated_savings,
+        "timestamp_utc": _utc_now_iso(),
+        "event_id": eid,
+    }
+    return {
+        "decision_contract": decision_contract,
+        "decision_effect": decision_effect,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -498,6 +678,31 @@ _RAW_ADHOC_REASON_RE = re.compile(
 )
 _MERGE_PR_NUM_RE = re.compile(r"(?i)\bgh\s+pr\s+merge\s+(\d+)\b")
 _WORKTREE_REMOVE_PATH_RE = re.compile(r"""(?i)\bgit\s+worktree\s+remove\s+(?:"([^"]+)"|'([^']+)'|([^\s;|&]+))""")
+_INPUT_KV_PRESENT_RE = re.compile(r"--input\s+([A-Za-z_][A-Za-z0-9_]*)\s*=")
+_INPUT_PR_RE = re.compile(
+    r"(?:(?:^|[\s;|&])--pr(?:[-_]number)?(?:\s*=\s*|\s+)(\d+)\b|\bgh\s+pr\s+(?:merge|view|edit|diff|close|ready)\s+(\d+)\b)",
+    re.IGNORECASE,
+)
+_INPUT_ISSUE_RE = re.compile(
+    r"(?:(?:^|[\s;|&])--issue(?:[-_]number)?(?:\s*=\s*|\s+)(\d+)\b|\bgh\s+issue\s+(?:close|view|edit|comment)\s+(\d+)\b)",
+    re.IGNORECASE,
+)
+_INPUT_WORKTREE_RE = re.compile(
+    r"""(?:^|[\s;|&])--worktree(?:[-_]path)?(?:\s*=\s*|\s+)(?:"([^"]+)"|'([^']+)'|([^\s;|&]+))""",
+    re.IGNORECASE,
+)
+_INPUT_REPO_ROOT_RE = re.compile(
+    r"""(?:(?:^|[\s;|&])--repo(?:[-_]root)?(?:\s*=\s*|\s+)(?:"([^"]+)"|'([^']+)'|([^\s;|&]+))|\bgit\s+-C\s+(?:"([^"]+)"|'([^']+)'|([^\s;|&]+)))""",
+    re.IGNORECASE,
+)
+_INPUT_DIFF_BASE_RE = re.compile(
+    r"(?:(?:^|[\s;|&])--(?:diff[-_])?base(?:\s*=\s*|\s+)([A-Za-z0-9._:/-]+)|\bgit\s+diff\s+([A-Za-z0-9._:/-]+)\.\.\.)",
+    re.IGNORECASE,
+)
+_INPUT_TARGET_PATH_RE = re.compile(
+    r"""(?:^|[\s;|&])--target(?:[-_]path)?(?:\s*=\s*|\s+)(?:"([^"]+)"|'([^']+)'|([^\s;|&]+))""",
+    re.IGNORECASE,
+)
 
 # Already-canonical Fractalpus invocations.
 _CANONICAL_FRACTALPUS_RE = re.compile(
@@ -762,13 +967,14 @@ def _match_fractalpus_memory_query(stripped: str, _raw: str) -> bool:
 class InterceptionRule:
     rule_id: str
     target_id: str
-    kind: str  # "smartscript" | "cli_organ"
+    kind: str  # "smartscript" | "cli_organ" | "curated_portal"
     replacement_command: str
     matcher: Callable[[str, str], bool]
     mcp_tool: str | None = None
     estimated_usd_saved: float = 0.0
     estimated_tokens_saved: int = 0
     estimated_ms_saved: int = 0
+    advisory_only: bool = False
 
 
 INTERCEPTION_RULES: tuple[InterceptionRule, ...] = (
@@ -882,6 +1088,66 @@ class InterceptionDecision:
     mode: str
     bypass_reason: str | None
     latency_ms: float
+    decision_effect: dict[str, Any] | None = None
+    decision_contract: dict[str, Any] | None = None
+
+
+def _coerce_curated_portal_rule(match: Any) -> InterceptionRule | None:
+    """Coerce a curated portal pack match mapping/object into an ``InterceptionRule``."""
+    if match is None:
+        return None
+    if isinstance(match, Mapping):
+        getter = match.get
+    else:
+        def getter(key: str, default: Any = None) -> Any:
+            return getattr(match, key, default)
+
+    raw_target = getter("target_id") or getter("pack_id") or getter("skill_id")
+    raw_rule = getter("rule_id") or raw_target
+    target_id = str(raw_target).strip() if isinstance(raw_target, str) else ""
+    rule_id = str(raw_rule).strip() if isinstance(raw_rule, str) else ""
+    if not target_id or not rule_id:
+        return None
+
+    raw_repl = getter("replacement_command")
+    replacement_command = (
+        raw_repl.strip()
+        if isinstance(raw_repl, str) and raw_repl.strip()
+        else f"fractalpus smartscripts run {target_id} --input repo_root=."
+    )
+    raw_mcp = getter("mcp_tool")
+    mcp_tool = raw_mcp.strip() if isinstance(raw_mcp, str) and raw_mcp.strip() else None
+
+    def _safe_float(val: Any) -> float:
+        try:
+            return float(val) if val is not None and not isinstance(val, bool) else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _safe_int(val: Any) -> int:
+        try:
+            return int(val) if val is not None and not isinstance(val, bool) else 0
+        except (TypeError, ValueError):
+            return 0
+
+    raw_advisory_only = getter("advisory_only", None)
+    if raw_advisory_only is None:
+        advisory_only = replacement_command.lstrip().startswith("fractalpus compose verify")
+    else:
+        advisory_only = bool(raw_advisory_only)
+
+    return InterceptionRule(
+        rule_id=rule_id,
+        target_id=target_id,
+        kind="curated_portal",
+        replacement_command=replacement_command,
+        matcher=lambda _s, _r: True,
+        mcp_tool=mcp_tool,
+        estimated_usd_saved=_safe_float(getter("estimated_usd_saved")),
+        estimated_tokens_saved=_safe_int(getter("estimated_tokens_saved")),
+        estimated_ms_saved=_safe_int(getter("estimated_ms_saved")),
+        advisory_only=advisory_only,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -987,21 +1253,86 @@ def _is_fast_allowed(command: str) -> bool:
     return False
 
 
+def _first_match_value(pattern: re.Pattern[str], text: str) -> str:
+    m = pattern.search(text)
+    if not m:
+        return ""
+    val = next((g for g in m.groups() if g is not None), "").strip()
+    if not val or val.startswith("-"):
+        return ""
+    return val
+
+
+def _format_input_arg(key: str, val: str) -> str:
+    if any(ch.isspace() for ch in val):
+        escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+        return f'--input {key}="{escaped}"'
+    return f"--input {key}={val}"
+
+
 def _build_replacement_command(rule: InterceptionRule, command: str) -> str:
-    """Render rule replacement command, forwarding extracted inputs for merge-closeout."""
+    """Render rule replacement command, forwarding extracted ``--input K=V`` args."""
     cmd = rule.replacement_command
-    if rule.rule_id == "merge-closeout":
-        extras: list[str] = []
-        pr_m = _MERGE_PR_NUM_RE.search(command)
-        if pr_m:
-            extras.append(f"--input pr_number={pr_m.group(1)}")
-        wt_m = _WORKTREE_REMOVE_PATH_RE.search(command)
-        if wt_m:
-            wt_val = next((g for g in wt_m.groups() if g), "").strip()
-            if wt_val and not wt_val.startswith("-"):
-                extras.append(f"--input worktree_path={wt_val}")
-        if extras:
-            return f"{cmd} {' '.join(extras)}"
+    if rule.kind != "smartscript" or "smartscripts run" not in cmd:
+        return cmd
+
+    existing_keys: set[str] = {m.group(1) for m in _INPUT_KV_PRESENT_RE.finditer(cmd)}
+    extras: list[str] = []
+    cmd_low = command.lower()
+
+    def _add(key: str, value: str) -> None:
+        if key in existing_keys or not value or value.startswith("-"):
+            return
+        existing_keys.add(key)
+        extras.append(_format_input_arg(key, value))
+
+    # pr_number
+    if "--pr" in cmd_low or "gh " in cmd_low:
+        if rule.rule_id == "merge-closeout":
+            pr_val = _first_match_value(_MERGE_PR_NUM_RE, command) or _first_match_value(_INPUT_PR_RE, command)
+        else:
+            pr_val = _first_match_value(_INPUT_PR_RE, command)
+        _add("pr_number", pr_val)
+
+    # issue_number
+    if "--issue" in cmd_low or "gh " in cmd_low:
+        _add("issue_number", _first_match_value(_INPUT_ISSUE_RE, command))
+
+    # worktree_path
+    if rule.rule_id == "merge-closeout" and "worktree" in cmd_low:
+        wt_val = _first_match_value(_WORKTREE_REMOVE_PATH_RE, command) or (
+            _first_match_value(_INPUT_WORKTREE_RE, command) if "--worktree" in cmd_low else ""
+        )
+        _add("worktree_path", wt_val)
+    elif "--worktree" in cmd_low:
+        _add("worktree_path", _first_match_value(_INPUT_WORKTREE_RE, command))
+
+    # repo_root
+    if "--repo" in cmd_low or "-c " in cmd_low:
+        repo_val = _first_match_value(_INPUT_REPO_ROOT_RE, command)
+        if repo_val:
+            formatted_repo = _format_input_arg("repo_root", repo_val)
+            if re.search(r"--input\s+repo_root=\.(?=\s|$)", cmd):
+                cmd = re.sub(
+                    r"--input\s+repo_root=\.(?=\s|$)",
+                    lambda _m: formatted_repo,
+                    cmd,
+                    count=1,
+                )
+                existing_keys.add("repo_root")
+            else:
+                _add("repo_root", repo_val)
+
+    # diff_base
+    if "base" in cmd_low or "..." in cmd_low:
+        _add("diff_base", _first_match_value(_INPUT_DIFF_BASE_RE, command))
+
+    # target_path
+    if "--target" in cmd_low:
+        _add("target_path", _first_match_value(_INPUT_TARGET_PATH_RE, command))
+
+    if extras:
+        return f"{cmd} {' '.join(extras)}"
     return cmd
 
 
@@ -1089,6 +1420,14 @@ def evaluate_shell_command(
                 matched_rule = rule
                 break
 
+        if matched_rule is None and CURATED_PORTAL_PACK_IDS:
+            try:
+                portal_match = match_curated_portal_for_command(stripped)
+            except Exception:
+                portal_match = None
+            if portal_match is not None:
+                matched_rule = _coerce_curated_portal_rule(portal_match)
+
         if matched_rule is None:
             return InterceptionDecision(
                 action="allow",
@@ -1130,43 +1469,96 @@ def evaluate_shell_command(
             elif matched_rule.kind == "cli_organ":
                 if not _has_fractalpus_workspace(root_path, ops_path):
                     bypass_reason = "workspace_not_fractalpus"
+            elif matched_rule.kind == "curated_portal":
+                try:
+                    pack = get_curated_portal_pack(matched_rule.target_id)
+                except Exception:
+                    pack = None
+                if pack is None:
+                    bypass_reason = f"curated_portal_unavailable: {matched_rule.target_id}"
 
-        if bypass_reason is not None:
+        safe_bypass_reason = _redact_text(bypass_reason) if bypass_reason is not None else None
+        safe_rule_id = _redact_text(matched_rule.rule_id)
+        safe_target_id = _redact_text(matched_rule.target_id)
+        safe_mcp_tool = _redact_text(matched_rule.mcp_tool) if matched_rule.mcp_tool is not None else None
+        safe_replacement_cmd = _redact_text(replacement_cmd)
+
+        if safe_bypass_reason is not None:
             action = "allow"
-            reason = f"fail-open bypass ({bypass_reason})"
+            reason = f"fail-open bypass ({safe_bypass_reason})"
         else:
-            action = "deny" if eff_mode == "enforce" else "advisory"
-            reason = _format_redirect_reason(matched_rule, replacement_cmd)
+            if matched_rule.advisory_only:
+                action = "advisory"
+            else:
+                action = "deny" if eff_mode == "enforce" else "advisory"
+            verb = "blocked" if action == "deny" else "matched (advisory)"
+            mcp_part = f" (MCP: {safe_mcp_tool})" if safe_mcp_tool else ""
+            reason = (
+                f"Ad-hoc '{safe_rule_id}' {verb}; run `{safe_replacement_cmd}`{mcp_part}. "
+                f'Escape hatch (shell-safe comment, logs self-heal ticket): append `# --raw-adhoc-reason "<reason>"` '
+                f"(or `# allow-adhoc` / `FRACTALPUS_ALLOW_ADHOC=1`)."
+            )
+
+        event_id = uuid.uuid4().hex
+        receipt = build_interception_decision_receipt(
+            action=action,
+            rule_id=safe_rule_id,
+            target_id=safe_target_id,
+            replacement_command=safe_replacement_cmd,
+            bypass_reason=safe_bypass_reason,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            event_id=event_id,
+            mode=eff_mode,
+            estimated_usd_saved=matched_rule.estimated_usd_saved,
+            estimated_tokens_saved=matched_rule.estimated_tokens_saved,
+            estimated_ms_saved=matched_rule.estimated_ms_saved,
+        )
+        decision_contract = receipt["decision_contract"]
+        decision_effect = receipt["decision_effect"]
 
         if write_ledger and ops_path is not None:
             ledger_detail: dict[str, Any] = {
-                "action": "bypassed_fail_open" if bypass_reason else "intercepted_redirect",
+                "action": "bypassed_fail_open" if safe_bypass_reason else "intercepted_redirect",
                 "decision": action,
-                "bypass_reason": bypass_reason,
-                "rule_id": matched_rule.rule_id,
+                "bypass_reason": safe_bypass_reason,
+                "rule_id": safe_rule_id,
                 "mode": eff_mode,
-                "target_id": matched_rule.target_id,
+                "target_id": safe_target_id,
                 "target_kind": matched_rule.kind,
-                "replacement_command": replacement_cmd,
-                "mcp_tool": matched_rule.mcp_tool,
+                "replacement_command": safe_replacement_cmd,
+                "mcp_tool": safe_mcp_tool,
                 "command_sha256": _sha256_text(command),
+                "decision_contract": decision_contract,
+                "decision_effect": decision_effect,
             }
             if raw_adhoc_reason is not None:
                 ledger_detail["raw_adhoc_reason"] = _redact_text(raw_adhoc_reason)[:500]
                 ledger_detail["self_heal_ticket_logged"] = self_heal_ticket_logged
-            _emit_ledger_event(ops_path, detail=ledger_detail)
+            _emit_ledger_event(
+                ops_path,
+                detail=ledger_detail,
+                event_id=event_id,
+                timestamp_utc=decision_effect["timestamp_utc"],
+                provenance=decision_effect["provenance"],
+                pre_redacted=True,
+            )
+
+        total_latency_ms = (time.perf_counter() - t0) * 1000.0
+        decision_effect["measured_benefit"]["latency_ms"] = total_latency_ms
 
         return InterceptionDecision(
             action=action,
             matched=True,
-            rule_id=matched_rule.rule_id,
-            target_id=matched_rule.target_id,
-            replacement_command=replacement_cmd,
-            mcp_tool=matched_rule.mcp_tool,
+            rule_id=safe_rule_id,
+            target_id=safe_target_id,
+            replacement_command=safe_replacement_cmd,
+            mcp_tool=safe_mcp_tool,
             reason=reason,
             mode=eff_mode,
-            bypass_reason=bypass_reason,
-            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            bypass_reason=safe_bypass_reason,
+            latency_ms=total_latency_ms,
+            decision_effect=decision_effect,
+            decision_contract=decision_contract,
         )
     except Exception as exc:  # pragma: no cover - strict fail-open guard
         return InterceptionDecision(
@@ -1264,4 +1656,395 @@ def suggest_smartscript_for_command(
         "target_id": None,
         "replacement_command": None,
         "latency_ms": (time.perf_counter() - t0) * 1000.0,
+    }
+
+
+_STEP_ARG_PARAM_RE = re.compile(r"^step(\d+)_arg(\d+)(?:_\d+)?$")
+_STEP_ARGV_PARAM_RE = re.compile(r"^step(\d+)_argv(?:_\d+)?$")
+_STEP_NAMED_PARAM_RE = re.compile(r"^step(\d+)_([a-z0-9_]+)$")
+
+
+def _zero_value_for_param_type(param_type: str) -> Any:
+    norm = (param_type or "").strip().lower()
+    if norm == "int":
+        return 0
+    if norm == "float":
+        return 0.0
+    if norm == "bool":
+        return False
+    if norm == "list":
+        return []
+    if norm == "dict":
+        return {}
+    return ""
+
+
+def _build_replay_inputs(primary_dag: Any, sample_traj: Any | None) -> dict[str, Any]:
+    """Populate safe replay inputs for every required param in ``primary_dag.input_schema``."""
+    replay_inputs: dict[str, Any] = {}
+    steps = list(getattr(sample_traj, "steps", ()) or ()) if sample_traj is not None else []
+    traj_inputs = getattr(sample_traj, "inputs", {}) if sample_traj is not None else {}
+
+    for spec in getattr(primary_dag, "input_schema", ()) or ():
+        name = str(spec.name)
+        if name in traj_inputs:
+            replay_inputs[name] = traj_inputs[name]
+            continue
+
+        m_arg = _STEP_ARG_PARAM_RE.match(name)
+        if m_arg:
+            step_idx, arg_idx = int(m_arg.group(1)), int(m_arg.group(2))
+            if step_idx < len(steps) and steps[step_idx].cli_anchor is not None:
+                argv = steps[step_idx].cli_anchor.argv
+                if arg_idx < len(argv):
+                    replay_inputs[name] = argv[arg_idx]
+                    continue
+
+        m_argv = _STEP_ARGV_PARAM_RE.match(name)
+        if m_argv:
+            step_idx = int(m_argv.group(1))
+            if step_idx < len(steps):
+                step_obj = steps[step_idx]
+                if "argv" in step_obj.params:
+                    replay_inputs[name] = list(step_obj.params["argv"])
+                    continue
+                if step_obj.cli_anchor is not None:
+                    replay_inputs[name] = list(step_obj.cli_anchor.argv)
+                    continue
+
+        m_named = _STEP_NAMED_PARAM_RE.match(name)
+        if m_named:
+            step_idx, field_key = int(m_named.group(1)), m_named.group(2)
+            if step_idx < len(steps) and field_key in steps[step_idx].params:
+                replay_inputs[name] = steps[step_idx].params[field_key]
+                continue
+
+        if spec.default is not None:
+            replay_inputs[name] = spec.default
+        elif spec.required:
+            replay_inputs[name] = _zero_value_for_param_type(getattr(spec, "param_type", "str"))
+    return replay_inputs
+
+
+def _split_compound_command_segments(
+    command: str,
+    *,
+    posix_mode: bool,
+) -> tuple[list[str] | None, str | None]:
+    """Split ``command`` on unquoted ``&&`` / ``;`` and reject unsafe shell operators."""
+    segments: list[str] = []
+    in_single = False
+    in_double = False
+    start = 0
+    i = 0
+    n = len(command)
+
+    while i < n:
+        ch = command[i]
+        if posix_mode and not in_single and ch == "\\":
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+
+        if not in_single:
+            if ch == "$" and i + 1 < n and command[i + 1] == "(":
+                return None, "unsupported_shell_operator:$()"
+            if ch == "`":
+                return None, "unsupported_shell_operator:backtick"
+
+        if not in_single and not in_double:
+            if ch == "|":
+                if i + 1 < n and command[i + 1] == "|":
+                    return None, "unsupported_shell_operator:||"
+                return None, "unsupported_shell_operator:|"
+            if ch == ">":
+                return None, "unsupported_shell_operator:>"
+            if ch == "<":
+                return None, "unsupported_shell_operator:<"
+            if ch == "&":
+                if i + 1 < n and command[i + 1] == "&":
+                    seg = command[start:i].strip()
+                    if not seg:
+                        return None, "empty_compound_segment"
+                    segments.append(seg)
+                    i += 2
+                    start = i
+                    continue
+                return None, "unsupported_shell_operator:&"
+            if ch == ";":
+                seg = command[start:i].strip()
+                if not seg:
+                    return None, "empty_compound_segment"
+                segments.append(seg)
+                i += 1
+                start = i
+                continue
+
+        i += 1
+
+    tail = command[start:].strip()
+    if tail:
+        segments.append(tail)
+    if not segments:
+        return [], None
+    return segments, None
+
+
+def distill_intercepted_trajectories(
+    commands: Sequence[str],
+    *,
+    workflow_name: str = "intercepted_cli_workflow",
+    store_dir: Path | str | None = None,
+    min_support: int = 2,
+    step_executor: Callable[..., Mapping[str, Any]] | None = None,
+    observed_outcomes: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Distill repeated intercepted CLI commands into a verified ``CompiledCerebellumDag``."""
+    t0 = time.perf_counter()
+    from fractalpus.smartscripts.cerebellum_cells.trajectory import (
+        ActionTrajectory,
+        CliAnchor,
+        TrajectoryStep,
+        cluster_trajectories,
+        normalize_trajectory,
+    )
+    from fractalpus.smartscripts.cerebellum_cells.compiler import (
+        CerebellumAutoCompiler,
+        replay_compiled_cerebellum,
+    )
+
+    posix_mode = os.name != "nt"
+    outcomes_aligned = (
+        observed_outcomes is not None
+        and len(observed_outcomes) == len(commands)
+    )
+    norm_trajs: list[ActionTrajectory] = []
+    rejected_unsupported_shell: list[dict[str, Any]] = []
+    cmd_count = 0
+    for idx, raw_cmd in enumerate(commands):
+        if not isinstance(raw_cmd, str):
+            continue
+        cmd_str = raw_cmd.strip()
+        if not cmd_str:
+            continue
+        cmd_count += 1
+        redacted_cmd = _redact_text(cmd_str)
+        segments, reject_reason = _split_compound_command_segments(
+            redacted_cmd, posix_mode=posix_mode
+        )
+        if reject_reason is not None:
+            rejected_unsupported_shell.append(
+                {
+                    "command_index": idx,
+                    "reason": reject_reason,
+                    "command_sha256": _sha256_text(cmd_str),
+                }
+            )
+            continue
+        if not segments:
+            continue
+
+        outcome: Mapping[str, Any] | None = None
+        if outcomes_aligned and observed_outcomes is not None:
+            candidate = observed_outcomes[idx]
+            if isinstance(candidate, Mapping):
+                outcome = candidate
+
+        if outcome is not None:
+            ec = outcome.get("exit_code")
+            raw_prov = str(outcome.get("provenance") or "").strip()
+            out_ok = (
+                isinstance(ec, int)
+                and not isinstance(ec, bool)
+                and ec == 0
+                and outcome.get("ok") is not False
+                and outcome.get("succeeded") is not False
+                and raw_prov == "live_execution"
+            )
+            if out_ok:
+                traj_verified = True
+                traj_provenance = "live_execution"
+            else:
+                traj_verified = False
+                traj_provenance = (
+                    raw_prov if raw_prov in {"dry_run", "synthetic_test"} else "dry_run"
+                )
+            step_outcomes_raw = outcome.get("step_outcomes")
+            if not isinstance(step_outcomes_raw, Sequence) or isinstance(step_outcomes_raw, (str, bytes)):
+                step_outcomes_raw = outcome.get("steps")
+            step_outcomes = (
+                step_outcomes_raw
+                if isinstance(step_outcomes_raw, Sequence) and not isinstance(step_outcomes_raw, (str, bytes))
+                else None
+            )
+        else:
+            out_ok = False
+            traj_verified = False
+            traj_provenance = "dry_run"
+            step_outcomes = None
+
+        steps: list[TrajectoryStep] = []
+        for seg in segments:
+            try:
+                raw_tokens = shlex.split(seg, posix=posix_mode)
+            except ValueError:
+                raw_tokens = seg.split()
+            argv: list[str] = []
+            for tok in raw_tokens:
+                cleaned = tok
+                if not posix_mode and len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+                    cleaned = cleaned[1:-1]
+                argv.append(cleaned)
+            if not argv:
+                continue
+            step_idx = len(steps)
+            step_succeeded = out_ok
+            if step_outcomes is not None and step_idx < len(step_outcomes):
+                s_entry = step_outcomes[step_idx]
+                if isinstance(s_entry, Mapping):
+                    if s_entry.get("succeeded") is False or s_entry.get("ok") is False:
+                        step_succeeded = False
+                    elif "exit_code" in s_entry:
+                        s_ec = s_entry.get("exit_code")
+                        step_succeeded = (
+                            isinstance(s_ec, int)
+                            and not isinstance(s_ec, bool)
+                            and s_ec == 0
+                        )
+            steps.append(
+                TrajectoryStep(
+                    step_index=step_idx,
+                    modality="cli",
+                    action="exec",
+                    params={"argv": list(argv)},
+                    cli_anchor=CliAnchor(argv=list(argv), expected_exit_code=0),
+                    succeeded=step_succeeded,
+                )
+            )
+        if not steps:
+            continue
+        traj = ActionTrajectory(
+            trajectory_id=f"intercepted-{idx}-{_sha256_text(cmd_str)[:10]}",
+            workflow_name=workflow_name,
+            steps=steps,
+            verified=traj_verified,
+            provenance=traj_provenance,
+            source_tier="cli_interceptor",
+        )
+        norm_trajs.append(normalize_trajectory(traj))
+
+    has_live_evidence = (
+        bool(norm_trajs)
+        and observed_outcomes is not None
+        and all(t.verified and t.provenance == "live_execution" for t in norm_trajs)
+    )
+    can_certify = has_live_evidence and step_executor is not None
+
+    clusters = cluster_trajectories(
+        norm_trajs,
+        min_support=min_support,
+        require_verified=True,
+        require_live_provenance=True,
+    )
+    cluster_by_fp = {cluster.fingerprint: cluster for cluster in clusters}
+
+    compiler_kwargs: dict[str, Any] = {
+        "min_support": min_support,
+        "require_verified": True,
+        "require_live_provenance": True,
+    }
+    if store_dir is not None:
+        compiler_kwargs["store_dir"] = Path(store_dir)
+    compiler = CerebellumAutoCompiler(**compiler_kwargs)
+    report = compiler.compile(
+        trajectories=norm_trajs,
+        persist=(store_dir is not None and can_certify),
+    )
+
+    primary_dag = report.compiled_dags[0] if report.compiled_dags else None
+    replay_receipt = None
+    replay_verified = False
+    if primary_dag is not None and can_certify:
+        matched_cluster = cluster_by_fp.get(primary_dag.fingerprint)
+        sample_traj = (
+            matched_cluster.trajectories[0]
+            if matched_cluster is not None and matched_cluster.trajectories
+            else (norm_trajs[0] if norm_trajs else None)
+        )
+        replay_inputs = _build_replay_inputs(primary_dag, sample_traj)
+        replay_receipt = replay_compiled_cerebellum(
+            primary_dag,
+            step_executor=step_executor,
+            inputs=replay_inputs,
+        )
+        replay_verified = (
+            replay_receipt.status in {"ok", "healed"}
+            and replay_receipt.steps_passed == replay_receipt.steps_total
+        )
+
+    consumer_receipt: dict[str, Any] | None = None
+    if primary_dag is not None and can_certify and replay_verified:
+        receipt_action = "deny"
+        receipt_bypass: str | None = None
+        consumer_receipt = {
+            "changed": True,
+            "provenance": "live_execution",
+            "certified_by": "fractalpus.smartscripts.cerebellum_cells.compiler",
+            "before": "ad_hoc_shell",
+            "after": f"fractalpus smartscripts run {primary_dag.dag_id} --input repo_root=.",
+            "receipt_id": primary_dag.dag_sha256,
+        }
+    elif primary_dag is None:
+        receipt_action = "allow"
+        receipt_bypass = "no_dag_compiled"
+    elif not has_live_evidence:
+        receipt_action = "allow"
+        receipt_bypass = "unverified_observations"
+    elif step_executor is None:
+        receipt_action = "allow"
+        receipt_bypass = "missing_step_executor"
+    else:
+        receipt_action = "allow"
+        receipt_bypass = "replay_not_verified"
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    receipt = build_interception_decision_receipt(
+        action=receipt_action,
+        rule_id=workflow_name,
+        target_id=primary_dag.dag_id if primary_dag is not None else workflow_name,
+        replacement_command=(
+            f"fractalpus smartscripts run {primary_dag.dag_id} --input repo_root=."
+            if primary_dag is not None
+            else None
+        ),
+        bypass_reason=receipt_bypass,
+        latency_ms=elapsed_ms,
+        identified_consumer="fractalpus.smartscripts.cerebellum_cells.compiler",
+        activation_mechanism="fractalpus/smartscripts/adhoc_interceptor.py",
+        consumer_receipt=consumer_receipt,
+    )
+
+    return {
+        "workflow_name": workflow_name,
+        "commands_count": cmd_count,
+        "trajectories_count": len(norm_trajs),
+        "clusters_count": len(clusters),
+        "compiled_dags": list(report.compiled_dags),
+        "compiled_dag": primary_dag,
+        "dag_sha256": primary_dag.dag_sha256 if primary_dag is not None else None,
+        "replay_verified": replay_verified,
+        "replay_receipt": replay_receipt,
+        "persisted_paths": list(report.persisted_paths),
+        "rejected_unverified": list(report.rejected_unverified),
+        "rejected_unsupported_shell": rejected_unsupported_shell,
+        "blocked_tier_b": list(report.blocked_tier_b),
+        "decision_contract": receipt["decision_contract"],
+        "decision_effect": receipt["decision_effect"],
     }

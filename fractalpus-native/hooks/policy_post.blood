@@ -3,11 +3,6 @@ namespace fractalpus_hooks
 // Pure PostToolUse, inbox triage, secret redaction, and CID sanitization logic.
 // Zero effects (needs {}): deterministic string, JSON, and SecureMap operations only.
 
-pub struct InboxSplitResult {
-    pub urgent_entries: Vec<str>,
-    pub remaining_lines: Vec<str>,
-}
-
 priv fn post_is_edit_tool(tool_lower: str) -> bool {
     tool_lower == "write_file"
         || tool_lower == "edit_file"
@@ -184,83 +179,107 @@ priv fn post_pick_first(obj: std.json.Value, keys: [str], fallback: str) -> str 
     fallback.clone()
 }
 
-priv fn dedup_and_filter_urgent(
-    raw_text: str,
-    mut seen: std.SecureMap<str, bool>,
-) -> InboxSplitResult {
-    let urgent_entries: Vec<str> = []
-    let remaining_lines: Vec<str> = []
-    let lines = raw_text.lines()
+// Match CommsEnvelopeV1.redact_payload before truncation. A secret key
+// suppresses the entire value, including any nested arrays and objects.
+priv fn post_secret_payload_key(key: str, value: std.json.Value) -> bool {
+    let k = ascii_lower(key).replace("-", "_")
+    if k.contains("secret") || k.contains("password") || k.contains("passwd")
+        || k.contains("pwd") || k.contains("apikey") || k.contains("api_key")
+        || k.contains("privatekey") || k.contains("private_key")
+        || k.contains("access_token") || k.contains("auth_token") {
+        return true
+    }
+    if !k.contains("token") { return false }
+    let telemetry = k.ends_with("_tokens_used") || k.ends_with("_token_count") || k.ends_with("_tokens")
+    !(telemetry && (value.as_f64() is .Some(_) || value.as_i64() is .Some(_)))
+}
 
-    for line in lines {
-        let trimmed = line.trim()
-        if trimmed.is_empty() {
-            continue
+// Sort keys at every level, preserve array order and redact decoded strings
+// before escaping. At most 4 bytes per scalar can affect the 400-char preview.
+priv fn post_push_payload(mut out: std.bytes.Bytes, value: std.json.Value) {
+    if value.is_array() {
+        out.push_byte(91)
+        for i in 0u64..value.len() {
+            if out.len() > 1600 { return }
+            if i > 0 { out.push_byte(44) }
+            if value.at_view(i) is .Some(item) {
+                post_push_payload(mut out, item)
+            }
         }
-        let parsed_opt: Option<std.json.Value> = try {
-            .Some(std.json.Value.parse(trimmed)?)
-        } catch {
-            std.json.Bad { .. } => .None
+        out.push_byte(93)
+    } else if value.is_object() {
+        let sorted: Vec<str> = []
+        match value {
+            .Object { keys, .. } => {
+                for i in 0u64..keys.len() { sorted.push(keys.get(i).clone()) }
+            },
+            _ => {},
         }
-        let .Some(obj) = parsed_opt else {
-            remaining_lines.push(move trimmed)
-            continue
-        }
-        if !obj.is_object() {
-            remaining_lines.push(move trimmed)
-            continue
-        }
-
-        let prio = post_get_str_nested_or_top(obj, "priority")
-        let kind = post_get_str_nested_or_top(obj, "kind")
-        if is_urgent_record(prio, kind) {
-            let idem = post_get_str_top_or_nested(obj, "idempotency_key")
-            if !idem.is_empty() {
-                if seen.contains_str(idem) {
-                    continue
+        sorted.sort()
+        out.push_byte(123)
+        for i in 0u64..sorted.len() {
+            if out.len() > 1600 { return }
+            let k = sorted[i]
+            if i > 0 { out.push_byte(44) }
+            std.json.push_str(mut out, k)
+            out.push_byte(58)
+            if value.get_view(k) is .Some(item) {
+                if post_secret_payload_key(k, item) {
+                    std.json.push_str(mut out, "[REDACTED]")
+                } else {
+                    post_push_payload(mut out, item)
                 }
-                seen.insert(move idem, true)
             }
-            let prio_up = if prio.trim().is_empty() {
-                "URGENT"
-            } else {
-                ascii_upper(prio.trim())
-            }
-            let kind_up = if kind.trim().is_empty() {
-                "MSG"
-            } else {
-                ascii_upper(kind.trim())
-            }
-            let sender = post_pick_first(
-                obj,
-                ["sender_slot", "sender_cid", "sender", "from"],
-                "unknown",
-            )
-            let msg = post_pick_first(
-                obj,
-                ["message", "summary", "body", "text"],
-                "",
-            )
-            let entry = std.bytes.Bytes.with_capacity(64 + sender.len() + msg.len())
-            entry.push_str("[COMMS:")
-            entry.push_str(prio_up)
-            entry.push_byte(58)
-            entry.push_str(kind_up)
-            entry.push_str("] from=")
-            entry.push_str(sender)
-            entry.push_str(" | ")
-            entry.push_str(msg)
-            let entry_s = entry.to_str() ?? ""
-            urgent_entries.push(move entry_s)
-        } else {
-            remaining_lines.push(move trimmed)
         }
+        out.push_byte(125)
+    } else if value.as_str_view() is .Some(s) {
+        std.json.push_str(mut out, redact_secrets(s, 0))
+    } else {
+        out.push_str(std.json.encode(value))
     }
+}
 
-    InboxSplitResult {
-        urgent_entries: urgent_entries,
-        remaining_lines: remaining_lines,
+priv fn post_payload_preview(obj: std.json.Value) -> str {
+    let .Some(payload) = obj.get_view("payload") else { return "" }
+    if !payload.is_object() || payload.len() == 0 { return "" }
+    let buf = std.bytes.Bytes.new()
+    post_push_payload(mut buf, payload)
+    let compact = buf.to_str() ?? ""
+    let count: u64 = 0
+    let cut: u64 = 0
+    for i in 0u64..compact.len() {
+        let b = compact.byte(i)
+        if b >= 128 && b < 192 { continue }
+        if count == 397 { cut = i }
+        if count == 400 {
+            let head: view str = compact[0..cut]
+            return "$head..."
+        }
+        count += 1
     }
+    compact
+}
+
+priv fn post_render_inbox_entry(obj: std.json.Value, session_start: bool) -> str {
+    let prio = post_get_str_nested_or_top(obj, "priority")
+    let kind = post_get_str_nested_or_top(obj, "kind")
+    let prio_up = if prio.trim().is_empty() { "URGENT" } else { ascii_upper(prio.trim()) }
+    if !is_urgent_record(prio, kind) && !(session_start && (prio_up == "NORMAL" || prio_up == "DIGEST")) {
+        return ""
+    }
+    let kind_up = if kind.trim().is_empty() { "MSG" } else { ascii_upper(kind.trim()) }
+    let sender = post_pick_first(obj, ["sender_slot", "sender_cid", "sender", "from"], "unknown")
+    let msg = post_pick_first(obj, ["message", "summary", "body", "text"], "")
+    let payload = match obj.get_view("envelope") {
+        .Some(env) => if env.is_object() { post_payload_preview(env) } else { post_payload_preview(obj) },
+        _ => post_payload_preview(obj),
+    }
+    if msg.is_empty() && payload.is_empty() && kind.is_empty() { return "" }
+    let entry = std.bytes.Bytes.new()
+    entry.push_str("[COMMS:$prio_up:$kind_up] from=$sender")
+    if !msg.is_empty() { entry.push_str(" | $msg") }
+    if !payload.is_empty() { entry.push_str(" | payload=$payload") }
+    entry.to_str() ?? ""
 }
 
 priv fn post_match_at(s: str, pos: u64, needle: str) -> bool {

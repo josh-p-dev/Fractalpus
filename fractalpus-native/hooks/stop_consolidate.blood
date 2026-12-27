@@ -309,78 +309,6 @@ priv fn sc_normalize_command(raw: str) -> str {
     sub.to_owned()
 }
 
-priv fn sc_has_shell_metachar(cmd: str) -> bool {
-    jit_has_compound_shell_syntax(cmd)
-}
-
-priv fn sc_contains_word_ci(hay_lower: str, word_lower: str) -> bool {
-    let hlen = hay_lower.len()
-    let wlen = word_lower.len()
-    if wlen == 0 || wlen > hlen {
-        return false
-    }
-    loop (i: u64 = 0) {
-        if i + wlen > hlen {
-            break false
-        }
-        let before_ok = i == 0 || !is_word_byte(hay_lower.byte(i - 1))
-        let after_pos = i + wlen
-        let after_ok = after_pos >= hlen || !is_word_byte(hay_lower.byte(after_pos))
-        if before_ok && after_ok && post_match_at(hay_lower, i, word_lower) {
-            break true
-        }
-        continue(i + 1)
-    }
-}
-
-priv fn sc_has_secret_adjacent(cmd_lower: str) -> bool {
-    let patterns = [
-        ".env", "secret", "token", "password", "passwd",
-        "api_key", "api-key", "private_key", "private-key",
-        "credentials", "id_rsa", "id_ed25519",
-    ]
-    for pat in patterns {
-        if cmd_lower.contains(pat) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn sc_has_forbidden_action(cmd_lower: str) -> bool {
-    let phrases = [
-        "reset --hard", "clean -f", "branch -d", "invoke-expression",
-        "docker push", "npm publish", "drop ", "delete ", "truncate ",
-    ]
-    for ph in phrases {
-        if cmd_lower.contains(ph) {
-            return true
-        }
-    }
-    let words = [
-        "rm", "del", "rmdir", "erase", "rd", "shred", "push",
-        "rebase", "delete", "curl", "wget", "ssh", "scp", "sftp",
-        "rsync", "sudo", "chmod", "chown", "iex", "eval",
-    ]
-    for w in words {
-        if sc_contains_word_ci(cmd_lower, w) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn sc_starts_with_cmd_prefix(cmd_lower: str, prefix: str) -> bool {
-    let plen = prefix.len()
-    if cmd_lower.len() < plen {
-        return false
-    }
-    if !cmd_lower.starts_with(prefix) {
-        return false
-    }
-    cmd_lower.len() == plen || cmd_lower.byte(plen) == 32
-}
-
 // A missing item selects the secure top-level map (root or WAL row).
 // An array event or a tool result uses only its own fields, never its parent's.
 priv fn sc_direct_failure(
@@ -496,23 +424,6 @@ priv fn sc_entry_ineligible(
     false
 }
 
-priv fn sc_is_tier_a_command(cmd: str) -> bool {
-    if cmd.is_empty()
-        || jit_has_compound_shell_syntax(cmd)
-        || jit_is_truncated_command(cmd)
-        || jit_is_redacted_or_secret_marker(cmd)
-        || redact_secrets_report(cmd, 0).had_secret {
-        return false
-    }
-    let lo = ascii_lower(cmd)
-    if sc_has_secret_adjacent(lo) || sc_has_forbidden_action(lo) {
-        return false
-    }
-    // Share the exact strict read-only option policy with JIT WAL (rejects
-    // `ruff check --fix`, `git diff --output=...`, compound syntax, clipped length, etc.).
-    jw_matches_allowlist_prefix(cmd)
-}
-
 priv fn sc_extract_cmd_from_map(m: std.SecureMap<str, std.json.Value>) -> str {
     let direct_keys = ["command", "command_line", "CommandLine", "cmd"]
     for dk in direct_keys {
@@ -583,8 +494,55 @@ priv fn sc_extract_cmd_from_val(v: std.json.Value) -> str {
     ""
 }
 
+// Native JIT WAL emits ts_ns and tool. Other harnesses can supply a call
+// identifier or a string timestamp instead. The caller adds the normalized command.
+priv fn sc_observation_ids(
+    root: std.SecureMap<str, std.json.Value>,
+    item: Option<view std.json.Value>,
+) -> Vec<str> {
+    // A root event can add a call ID to a WAL row identified only by time.
+    // Keep both identities so the extra field cannot turn an echo into a hit.
+    let ids: Vec<str> = []
+    let keys = ["tool_call_id", "tool_use_id", "call_id", "event_id", "request_id", "ts_ns", "ts", "timestamp"]
+    for key in keys {
+        let field: Option<view std.json.Value> = match item {
+            .Some(obj) => obj.get_view(key),
+            .None => root.get_view_str(key),
+        }
+        let .Some(v) = field else { continue }
+        let identity = if v.as_str_view() is .Some(s) {
+            s.to_owned()
+        } else if v.as_u64() is .Some(n) {
+            "$n"
+        } else {
+            ""
+        }
+        if identity.is_empty() { continue }
+        if key != "ts_ns" && key != "ts" && key != "timestamp" {
+            ids.push("id:$identity")
+            continue
+        }
+        let tool = match item {
+            .Some(obj) => val_get_str(obj, "tool"),
+            .None => map_get_str(root, "tool"),
+        }
+        if tool.is_empty() {
+            tool = match item {
+                .Some(obj) => val_get_str(obj, "tool_name"),
+                .None => map_get_str(root, "tool_name"),
+            }
+        }
+        let name = ascii_lower(tool.trim())
+        ids.push("time:$name:$identity")
+    }
+    ids
+}
+
 priv fn sc_record_command(
     raw_cmd: str,
+    identities: Vec<str>,
+    from_wal: bool,
+    mut observations: std.SecureMap<str, u64>,
     mut counts: std.SecureMap<str, u64>,
     mut order: Vec<str>,
     mut tier_a_blocked: std.SecureMap<str, bool>,
@@ -602,6 +560,31 @@ priv fn sc_record_command(
     if jit_has_compound_shell_syntax(raw_cmd) {
         tier_a_blocked.insert(norm.clone(), true)
     }
+    if !identities.is_empty() {
+        let duplicate = for identity in identities {
+            let size = identity.len()
+            if observations.contains_str("$size:$identity:$norm") { break true }
+        } else { false }
+        for identity in identities {
+            let size = identity.len()
+            observations.insert("$size:$identity:$norm", 1)
+        }
+        if duplicate { return }
+    } else {
+        // Pair anonymous WAL and root occurrences one for one, retaining
+        // legitimate repeated commands within either legacy source.
+        let key = "legacy:$norm"
+        let available: u64 = match observations.get_view_str(key) {
+            .Some(n) => n + 0,
+            .None => 0,
+        }
+        if from_wal {
+            observations.insert(key, available + 1)
+        } else if available > 0 {
+            observations.insert(key, available - 1)
+            return
+        }
+    }
     if counts.get_view_str(norm) is .Some(cur) {
         counts.insert(norm, cur + 1)
     } else {
@@ -613,6 +596,7 @@ priv fn sc_record_command(
 
 priv fn sc_collect_root_commands(
     root: std.SecureMap<str, std.json.Value>,
+    mut observations: std.SecureMap<str, u64>,
     mut counts: std.SecureMap<str, u64>,
     mut order: Vec<str>,
     mut tier_a_blocked: std.SecureMap<str, bool>,
@@ -636,7 +620,8 @@ priv fn sc_collect_root_commands(
                     if av.at_view(i) is .Some(item) {
                         let cmd = sc_extract_cmd_from_val(item)
                         if !cmd.is_empty() && !sc_entry_ineligible(root, .Some(item), cmd) {
-                            sc_record_command(cmd, mut counts, mut order, mut tier_a_blocked)
+                            let identity = sc_observation_ids(root, .Some(item))
+                            sc_record_command(cmd, identity, false, mut observations, mut counts, mut order, mut tier_a_blocked)
                         }
                     }
                     continue(i + 1)
@@ -646,7 +631,8 @@ priv fn sc_collect_root_commands(
     }
     let single = sc_extract_cmd_from_map(root)
     if !single.is_empty() && !sc_entry_ineligible(root, .None, single) {
-        sc_record_command(single, mut counts, mut order, mut tier_a_blocked)
+        let identity = sc_observation_ids(root, .None)
+        sc_record_command(single, identity, false, mut observations, mut counts, mut order, mut tier_a_blocked)
     }
     false
 }
@@ -731,6 +717,9 @@ priv fn sc_record_scar(
     let out = std.bytes.Bytes.with_capacity(96 + redacted_summary.len())
     out.push_byte(123)
     push_json_str_field(mut out, true, "organ", "stop_consolidate")
+    push_json_str_field(mut out, false, "event", "scar")
+    push_json_str_field(mut out, false, "scar_id", "scar-$sig")
+    push_json_str_field(mut out, false, "id", "scar-$sig")
     push_json_str_field(mut out, false, "signature", sig)
     push_json_str_field(mut out, false, "summary", redacted_summary)
     out.push_byte(125)
@@ -848,6 +837,12 @@ pub fn evaluate_stop_consolidate(
     let tier_b_seen_opt = sc_new_secure_str_bool()
     let scars_seen_opt = sc_new_secure_str_bool()
 
+    let .Some(observations) = sc_new_secure_str_u64() else {
+        let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
+        let summary = sc_build_summary_json(counts, consent, false)
+        let _ok = append_line_to_file(ledger_path, summary)
+        return summary
+    }
     let .Some(cmd_counts) = cmd_counts_opt else {
         let ledger_path = join_path(ops_dir, "capability_ledger.jsonl")
         let summary = sc_build_summary_json(counts, consent, false)
@@ -896,13 +891,14 @@ pub fn evaluate_stop_consolidate(
             if parse_json_opt(wal_lines[i]) is .Some(obj) {
                 let cmd = sc_extract_cmd_from_map(obj)
                 if !cmd.is_empty() && !sc_entry_ineligible(obj, .None, cmd) {
-                    sc_record_command(cmd, mut cmd_counts, mut cmd_order, mut tier_a_blocked)
+                    let identity = sc_observation_ids(obj, .None)
+                    sc_record_command(cmd, identity, true, mut observations, mut cmd_counts, mut cmd_order, mut tier_a_blocked)
                 }
             }
             continue(i + 1)
         }
         if !counts.budget_exceeded {
-            if sc_collect_root_commands(root, mut cmd_counts, mut cmd_order, mut tier_a_blocked, start_ns) {
+            if sc_collect_root_commands(root, mut observations, mut cmd_counts, mut cmd_order, mut tier_a_blocked, start_ns) {
                 counts.budget_exceeded = true
             }
         }
@@ -930,7 +926,9 @@ pub fn evaluate_stop_consolidate(
                 if freq >= 2 {
                     let safe_cmd = redact_secrets(norm_cmd, SC_MAX_CMD_LEN)
                     let slug = sc_slugify(safe_cmd)
-                    if !tier_a_blocked.contains_str(norm_cmd) && sc_is_tier_a_command(norm_cmd) {
+                    // sc_entry_ineligible has already filtered non-shell, failed and secret rows.
+                    if !tier_a_blocked.contains_str(norm_cmd)
+                        && jit_is_eligible_for_tier_a(true, norm_cmd, false, redact_secrets_report(norm_cmd, 0).had_secret) {
                         let script_path = join_path(smart_dir, "$slug.json")
                         let script_valid = jw_is_valid_smartscript_artifact(script_path, slug)
                         if !promos_seen.contains_str(slug) || !script_valid {

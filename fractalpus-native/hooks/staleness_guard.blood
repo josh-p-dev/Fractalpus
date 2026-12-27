@@ -1012,7 +1012,13 @@ priv fn sg_eval_with_state(
 ) -> SgEvalResult needs { std.sys.Fs, std.sys.Random } {
     let norm_level = topo_normalize_level(level)
     let eff_level = if norm_level.is_empty() { "L0" } else { norm_level }
-    let th = sg_load_thresholds(event.cwd, eff_level)
+    // A directory change must not split one conversation's budgets or
+    // persisted state. Respect SessionStart's workspace and worktree bounds.
+    let repo = match ss_resolve_trusted_root(event) {
+        .Some(trusted) => trusted.trusted_root.clone(),
+        .None => "",
+    }
+    let th = sg_load_thresholds(repo, eff_level)
     let steps = sg_extract_step_count(root)
     let tr_path = sg_find_transcript_path(root, event.artifact_dir)
 
@@ -1021,14 +1027,14 @@ priv fn sg_eval_with_state(
     let cid = sg_resolve_cid_key(event)
     let safe = sg_sanitize_cid(cid)
     let cid_key = if event.artifact_dir.is_empty() { safe.clone() } else { cid }
-    let fallback_dir = join_path(event.cwd, ".ops/shifts")
+    let fallback_dir = ss_safe_join_under_root(repo, ".ops/shifts") ?? ""
     let fallback_stem = "${safe}.staleness"
-    if event.artifact_dir.is_empty() && event.cwd.is_empty() {
+    if event.artifact_dir.is_empty() && fallback_dir.is_empty() {
         // Fail closed when a tool invocation provides no durable state storage.
         if event.has_tool {
             return SgEvalResult {
                 zone: "red",
-                reasons: ["shift state storage unavailable (no artifact_dir or cwd)"],
+                reasons: ["shift state storage unavailable (no artifact_dir or trusted root)"],
                 level: eff_level.clone(),
             }
         }
@@ -1044,7 +1050,7 @@ priv fn sg_eval_with_state(
 
     let state_dir = if event.artifact_dir.is_empty() { fallback_dir.clone() } else { join_path(event.artifact_dir, "scratch") }
     let stem = if event.artifact_dir.is_empty() { fallback_stem.clone() } else { ".fractalpus_shift_state" }
-    let has_mirror = !event.artifact_dir.is_empty() && !event.cwd.is_empty()
+    let has_mirror = !event.artifact_dir.is_empty() && !fallback_dir.is_empty()
     let mirror_seed = sg_empty_persisted_state()
     if has_mirror {
         let fb_path = join_path(fallback_dir, "$fallback_stem.json")

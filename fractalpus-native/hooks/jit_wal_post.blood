@@ -1091,34 +1091,6 @@ priv fn jw_count_motif_in_wal_and_shards(
     }
 }
 
-priv fn jw_candidates_contains(path: str, slug: str, motif_key: str) -> bool needs { std.sys.Fs } {
-    if !fs_exists(path) {
-        return false
-    }
-    let raw_opt = fs_read_text(path)
-    let .Some(raw) = raw_opt else { return false }
-    let lines = raw.lines()
-    for line in lines {
-        let trimmed = line.trim()
-        if trimmed.is_empty() {
-            continue
-        }
-        let parsed: Option<std.json.Value> = try {
-            .Some(std.json.Value.parse(trimmed)?)
-        } catch {
-            std.json.Bad { .. } => .None
-        }
-        if parsed is .Some(obj) {
-            if obj.is_object() {
-                if val_get_str(obj, "slug") == slug || val_get_str(obj, "motif_key") == motif_key {
-                    return true
-                }
-            }
-        }
-    }
-    false
-}
-
 priv fn jw_append_line_raw(existing: str, line: str) -> str {
     let out = std.bytes.Bytes.with_capacity(existing.len() + line.len() + 2)
     if !existing.is_empty() {
@@ -1171,8 +1143,14 @@ priv fn jw_build_smartscript_json(
     occurrences: u64,
     created_ts_ns: u64,
 ) -> str {
-    let out = std.bytes.Bytes.with_capacity(320 + command_template.len() * 2 + motif_key.len())
-    out.push_str("{\"schema_version\":1")
+    // Both promotion paths have already checked the Tier A command allowlist.
+    // Keep cmd for existing hook readers and emit the shell step read by
+    // SmartScriptStep.from_dict (argv includes the executable).
+    let tk = tokenize_shell_segment(command_template)
+    let out = std.bytes.Bytes.with_capacity(512 + command_template.len() * 4 + motif_key.len())
+    out.push_str("{\"schema_version\":\"2.0\",\"version\":1")
+    push_json_str_field(mut out, false, "skill_id", "jit-$slug")
+    push_json_str_field(mut out, false, "workflow_name", "Autonomic JIT $slug")
     push_json_str_field(mut out, false, "slug", slug)
     push_json_str_field(mut out, false, "motif_key", motif_key)
     push_json_str_field(mut out, false, "command", command_template)
@@ -1184,9 +1162,17 @@ priv fn jw_build_smartscript_json(
     out.push_u64(occurrences)
     push_json_str_field(mut out, false, "status", "active")
     push_json_str_field(mut out, false, "source", "jit_wal_post")
-    out.push_str(",\"steps\":[{\"cmd\":")
-    std.json.push_str(mut out, command_template)
-    out.push_str("}]")
+    out.push_str(",\"steps\":[{\"step_index\":0,\"step_kind\":\"shell\",\"modality\":\"cli\"")
+    push_json_str_field(mut out, false, "cmd", command_template)
+    push_json_str_field(mut out, false, "action", tk.tokens[0])
+    out.push_str(",\"params\":{\"argv\":[")
+    loop (i: u64 = 0) {
+        if i >= tk.tokens.len() { break }
+        if i > 0 { out.push_byte(44) }
+        std.json.push_str(mut out, strip_shell_quotes(tk.tokens[i]))
+        continue(i + 1)
+    }
+    out.push_str("]}}]")
     out.push_str(",\"created_ts_ns\":")
     out.push_u64(created_ts_ns)
     out.push_byte(125)
@@ -1200,20 +1186,31 @@ priv fn jw_is_valid_smartscript_artifact(path: str, expected_slug: str) -> bool 
     let .Some(raw) = fs_read_text(path) else { return false }
     let .Some(obj) = parse_json_opt(raw) else { return false }
     if map_get_str(obj, "slug") != expected_slug { return false }
+    if map_get_str(obj, "skill_id") != "jit-$expected_slug"
+        || map_get_str(obj, "workflow_name").trim().is_empty()
+        || map_get_u64(obj, "version") == 0 { return false }
     let tier = ascii_lower(map_get_str(obj, "tier").trim())
     if tier != "a" && tier != "tier_a" { return false }
     let cmd = first_non_empty(map_get_str(obj, "command").trim(), map_get_str(obj, "command_template").trim())
     if cmd.is_empty() { return false }
-    if obj.get_view_str("steps") is .Some(sv) {
-        if sv.is_array() && sv.len() > 0 {
-            if sv.at_view(0) is .Some(st0) {
-                if st0.is_object() && !val_get_str(st0, "cmd").trim().is_empty() {
-                    return true
-                }
-            }
-        }
+    let .Some(steps) = obj.get_view_str("steps") else { return false }
+    if !steps.is_array() || steps.len() != 1 { return false }
+    let .Some(step) = steps.at_view(0) else { return false }
+    let .Some(index) = step.get_view("step_index") else { return false }
+    let .Some(params) = step.get_view("params") else { return false }
+    let .Some(argv) = params.get_view("argv") else { return false }
+    let tk = tokenize_shell_segment(cmd)
+    if !tk.ok || tk.tokens.is_empty() || !argv.is_array() || argv.len() != tk.tokens.len()
+        || (index.as_u64() ?? 1) != 0 || val_get_str(step, "step_kind") != "shell"
+        || val_get_str(step, "modality") != "cli" || val_get_str(step, "action") != tk.tokens[0]
+        || val_get_str(step, "cmd").trim() != cmd { return false }
+    loop (i: u64 = 0) {
+        if i >= argv.len() { break true }
+        let .Some(arg) = argv.at_view(i) else { break false }
+        let .Some(value) = arg.as_str_view() else { break false }
+        if value != strip_shell_quotes(tk.tokens[i]) { break false }
+        continue(i + 1)
     }
-    false
 }
 
 priv fn jw_build_candidate_jsonl(
@@ -1551,12 +1548,9 @@ pub fn run_post_tool_jit_wal(
         return ""
     }
 
-    // Queue to Tier-B candidates ONLY when this event is ineligible for Tier A
-    // and not already validly promoted or already queued.
+    // The slug is deterministic for each motif. Both a new candidate and a
+    // locked duplicate need a receipt in case a prior ledger write failed.
     if !orig_tier_a_safe && !jw_is_valid_smartscript_artifact(smartscript_path, slug) {
-        if jw_candidates_contains(candidates_path, slug, motif_key) {
-            return ""
-        }
         let cand_line = jw_build_candidate_jsonl(
             slug,
             motif_key,
@@ -1566,10 +1560,11 @@ pub fn run_post_tool_jit_wal(
             err_info.is_error,
             ts_ns,
         )
-        if dedup_append_jsonl_locked(candidates_path, "slug", slug, cand_line) is .Some(true) {
-            let ledger_line = jw_build_ledger_queued(slug, motif_key, motif_counts.total, ts_ns)
-            let _ledger_ok = append_line_to_file(ledger_path, ledger_line)
+        if dedup_append_jsonl_locked(candidates_path, "slug", slug, cand_line) is .None {
+            return ""
         }
+        let ledger_line = jw_build_ledger_queued(slug, motif_key, motif_counts.total, ts_ns)
+        let _receipt = dedup_append_jsonl_event_locked(ledger_path, "slug", slug, "jit_candidate_queued", ledger_line)
     }
     ""
 }

@@ -189,6 +189,46 @@ test "jit_wal_post: safe tier-a motif distills on 2x and is idempotent on 3x" {
     }
 }
 
+test "jit_wal_post: promotion repairs a cmd-only artifact for native and Python manifest readers" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops/smartscripts")?
+        let root = jw_test_root("{\"exit_code\":0}")?
+        let cmd = "git status --short"
+        let slug = jw_slug_from_motif(jw_normalize_motif_key(cmd))
+        let path = "/repo/.ops/smartscripts/$slug.json"
+        std.sys.write_text(path, "{\"slug\":\"$slug\",\"tier\":\"A\",\"command\":\"$cmd\",\"steps\":[{\"cmd\":\"$cmd\"}]}")?
+        assert !jw_is_valid_smartscript_artifact(path, slug)
+        assert run_post_tool_jit_wal(root, jw_test_cmd_event("/repo", "run_command", cmd, "cid-manifest")).is_empty()
+        assert run_post_tool_jit_wal(root, jw_test_cmd_event("/repo", "run_command", cmd, "cid-manifest")).starts_with("[JIT-SMARTSCRIPT]")
+        assert jw_is_valid_smartscript_artifact(path, slug)
+        let manifest = jw_test_root(std.sys.Fs.read_text(path)?)?
+        assert map_get_str(manifest, "skill_id") == "jit-$slug"
+        assert map_get_str(manifest, "workflow_name") == "Autonomic JIT $slug"
+        assert map_get_u64(manifest, "version") == 1
+        let .Some(steps) = manifest.get_view_str("steps") else { assert false; return }
+        assert steps.is_array() && steps.len() == 1
+        let .Some(step) = steps.at_view(0) else { assert false; return }
+        assert step.is_object()
+        let .Some(index) = step.get_view("step_index") else { assert false; return }
+        assert (index.as_u64() ?? 1) == 0
+        assert val_get_str(step, "step_kind") == "shell"
+        assert val_get_str(step, "modality") == "cli"
+        assert val_get_str(step, "action") == "git"
+        assert val_get_str(step, "cmd") == cmd
+        let .Some(params) = step.get_view("params") else { assert false; return }
+        let .Some(argv) = params.get_view("argv") else { assert false; return }
+        assert argv.is_array() && argv.len() == 3
+        let expected = ["git", "status", "--short"]
+        loop (i: u64 = 0) {
+            if i >= expected.len() { break }
+            let .Some(arg) = argv.at_view(i) else { assert false; return }
+            let .Some(value) = arg.as_str_view() else { assert false; return }
+            assert value == expected[i]
+            continue(i + 1)
+        }
+    }
+}
+
 // 5. >=2x mutating / Tier-B / errored commands queue to jit_candidates.jsonl
 test "jit_wal_post: tier-b and errored commands queue to candidates without smartscript" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
@@ -470,6 +510,35 @@ test "jit_wal_post: 1 failed + 1 succeeded does not promote; 2 succeeded promote
 }
 
 // 13. P1 #15: Mutating git branch rejected; read-only git branch --show-current & -a qualify
+test "jit_wal_post: retry repairs a missing queue receipt exactly once" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let candidates = "/repo/.ops/jit_candidates.jsonl"
+        let ledger = "/repo/.ops/capability_ledger.jsonl"
+        let ok = jw_test_root("{\"exit_code\":0}")?
+        let ev = jw_test_cmd_event("/repo", "run_command", "git push origin feat/x", "cid-repair")
+        assert run_post_tool_jit_wal(ok, ev).is_empty()
+        assert run_post_tool_jit_wal(ok, ev).is_empty()
+        let original = std.sys.Fs.read_text(candidates)?
+        assert jw_test_count_lines(original) == 1
+        let candidate = jw_test_root(original.trim())?
+        let slug = map_get_str(candidate, "slug")
+        assert !slug.is_empty()
+
+        // Reproduce interruption after the candidate was persisted, before the receipt.
+        assert jw_write_atomic_text(ledger, "")
+        assert run_post_tool_jit_wal(ok, ev).is_empty()
+        let repaired = std.sys.Fs.read_text(ledger)?
+        let receipt = jw_test_root(repaired.trim())?
+        assert map_get_str(receipt, "slug") == slug
+        assert map_get_str(receipt, "event") == "jit_candidate_queued"
+        assert jw_test_count_lines(repaired) == 1
+        assert run_post_tool_jit_wal(ok, ev).is_empty()
+        assert std.sys.Fs.read_text(ledger)? == repaired
+        assert std.sys.Fs.read_text(candidates)? == original
+    }
+}
+
 test "jit_wal_post: queued slug receives exactly one distilled receipt across retries" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops")?

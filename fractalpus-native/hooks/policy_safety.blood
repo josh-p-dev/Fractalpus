@@ -1335,7 +1335,7 @@ priv fn ps_check_git_segment_rules(seg: str, tokens: Vec<str>, cfg: SafetyConfig
     }
 
     if subcmd == "push" {
-        let push = ge_parse_git_push(tokens, sub_idx)
+        let push = ge_parse_git_push(tokens, sub_idx, cfg)
         if cfg.block_no_verify {
             loop (k: u64 = sub_idx) {
                 if k >= n { break }

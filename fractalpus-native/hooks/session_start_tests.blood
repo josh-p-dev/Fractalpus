@@ -845,7 +845,7 @@ test "session_start: oversized files >64KiB handle utf8 boundaries and tail read
             gy_buf.push_str("{\"status\":\"retired\",\"summary\":\"OLD_PAD_🚀_中_é_01234567890123456789012345678901234567890123456789\"}\n")
             continue(i + 1)
         }
-        gy_buf.push_str("{\"status\":\"active\",\"glob\":\"hooks/*.blood\",\"summary\":\"TAIL_ACTIVE_SCAR_FOUND\"}\n")
+        gy_buf.push_str("{\"id\":\"tail\",\"status\":\"active\",\"glob\":\"hooks/*.blood\",\"summary\":\"TAIL_ACTIVE_SCAR_FOUND\"}\n")
         let big_gy = gy_buf.to_str() ?? ""
         assert big_gy.len() > SS_MAX_FILE_BYTES
         std.sys.write_text("/big/.ops/graveyard.jsonl", big_gy)?
@@ -899,6 +899,34 @@ test "session_start: count actual SmartScripts once without Stop summaries or qu
     }
 }
 
+test "session_start: graveyard folds scar definitions and terminal events by target id" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        sst_seed_valid_repo("/repo", "/repo", "owner/repo", "BOARD_SCARS\n")?
+        let path = "/repo/.ops/graveyard.jsonl"
+        let first = "{\"event\":\"scar\",\"scar_id\":\"a\",\"summary\":\"old definition\"}"
+        let update = "{\"event\":\"create\",\"id\":\"a\",\"summary\":\"latest definition\"}"
+        let stats = "{\"event\":\"hit\",\"scar_id\":\"a\"}\n{\"event\":\"harden\",\"target_id\":\"a\"}"
+        let records = "$first\n$update\n$stats\n"
+        std.sys.write_text(path, records)?
+        let active = sst_eval("{\"cwd\":\"/repo\"}")?
+        assert active.contains("owned_glob_active_scars: active=1")
+        assert active.contains("latest definition")
+        assert !active.contains("old definition")
+
+        for terminal in ["expire", "retire", "supersede", "quarantine"] {
+            let event = "{\"event\":\"$terminal\",\"target_id\":\"a\",\"scar_id\":\"other\"}"
+            std.sys.write_text(path, "$records$event\n")?
+            let out = sst_eval("{\"cwd\":\"/repo\"}")?
+            assert out.contains("owned_glob_active_scars: 0 active")
+            assert !out.contains("latest definition")
+        }
+        let replacement = "{\"event\":\"scar\",\"scar_id\":\"b\",\"supersedes\":\"a\",\"summary\":\"replacement\"}"
+        let expired = "{\"event\":\"expire\",\"scar_id\":\"b\"}"
+        std.sys.write_text(path, "$records$expired\n$replacement\n")?
+        assert sst_eval("{\"cwd\":\"/repo\"}")?.contains("owned_glob_active_scars: 0 active")
+    }
+}
+
 test "session_start: all four c5 arrival tablets graveyard filtering and smartscript vitals" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let p_ghp = "ghp_"
@@ -911,7 +939,7 @@ test "session_start: all four c5 arrival tablets graveyard filtering and smartsc
         std.sys.write_text("/repo/.ops/smartscripts/lint.json", "{\"status\":\"active\"}\n")?
         std.sys.write_text("/repo/.ops/smartscripts/old.json", "{\"status\":\"degraded\"}\n")?
 
-        let graveyard = "{\"status\":\"active\",\"glob\":\"hooks/*.blood\",\"summary\":\"ACTIVE_SCAR_ONE token=$scar_secret\"}\n{\"status\":\"retired\",\"glob\":\"hooks/*.blood\",\"summary\":\"RETIRED_SCAR_HIDDEN\"}\n{\"status\":\"active\",\"superseded_by\":\"scar-2\",\"glob\":\"hooks/*.blood\",\"summary\":\"SUPERSEDED_SCAR_HIDDEN\"}\n"
+        let graveyard = "{\"id\":\"s1\",\"status\":\"active\",\"glob\":\"hooks/*.blood\",\"summary\":\"ACTIVE_SCAR_ONE token=$scar_secret\"}\n{\"id\":\"s2\",\"status\":\"retired\",\"glob\":\"hooks/*.blood\",\"summary\":\"RETIRED_SCAR_HIDDEN\"}\n{\"id\":\"s3\",\"status\":\"active\",\"superseded_by\":\"scar-2\",\"glob\":\"hooks/*.blood\",\"summary\":\"SUPERSEDED_SCAR_HIDDEN\"}\n"
         std.sys.write_text("/repo/.ops/graveyard.jsonl", graveyard)?
 
         let ledger = "{\"kind\":\"smartscript\",\"name\":\"deploy\",\"status\":\"active\"}\n{\"kind\":\"smartscript\",\"name\":\"lint\",\"status\":\"active\"}\n{\"kind\":\"smartscript\",\"name\":\"old\",\"status\":\"degraded\"}\n"
@@ -939,26 +967,95 @@ test "session_start: all four c5 arrival tablets graveyard filtering and smartsc
 }
 
 // =========================================================================
-// 8. Urgent Inbox Drain + Federation Consent Banner
+// 8. Session inbox drain + Federation Consent Banner
 // =========================================================================
 
-test "session_start: drains urgent inbox and renders federation consent states" {
+test "inbox: Python make_envelope BLOCKED payload is delivered before acknowledgment" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        sst_seed_valid_repo("/repo", "/repo", "owner/repo", "BOARD\n")?
+        std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
+        let path = "/repo/.ops/bus_inbox/cid-fed.jsonl"
+        let cursor = "/repo/.ops/bus_inbox/cid-fed.cursor.json"
+        // make_envelope("cid-fed", "BLOCKED", sender_slot="l2", payload={"reason":"waiting for review","issue":2524}, ...).to_dict()
+        let key = "dfff10b363bcc53b207fe69f5c01fe6d81bb46b277c3a0f47fae8d1df63b0335"
+        let env = "{\"schema_version\":\"1.0\",\"envelope_id\":\"aa55aa55aa55aa55aa55aa55aa55aa55\",\"timestamp_utc\":\"2026-12-26T16:00:00Z\",\"idempotency_key\":\"$key\",\"correlation_id\":\"\",\"to\":\"cid-fed\",\"kind\":\"BLOCKED\",\"priority\":\"URGENT\",\"message\":\"\",\"payload\":{\"reason\":\"waiting for review\",\"issue\":2524},\"sender_cid\":\"\",\"sender_role\":\"\",\"sender_slot\":\"l2\",\"ttl_s\":null}"
+        let row = "{\"seq\":1,\"idempotency_key\":\"$key\",\"envelope\":$env}\n"
+        std.sys.write_text(path, row)?
+        let pending = prepare_pre_tool_payload("{\"cwd\":\"/repo\",\"session_id\":\"cid-fed\",\"tool_name\":\"read\",\"input\":{\"path\":\"README.md\"}}")
+        let context = sst_str_field(std.json.Value.parse(pending.output) ?? std.json.Value.Null, "additionalContext")
+        assert context.contains("[COMMS:URGENT:BLOCKED]")
+        assert context.contains("payload={\"issue\":2524,\"reason\":\"waiting for review\"}")
+        assert (fs_read_text(path) ?? "") == row
+        assert !fs_exists(cursor)
+        let _output = finish_delivery(move pending, true)
+        assert !std.sys.Fs.exists(path)?
+        assert std.sys.Fs.read_text(cursor)?.contains(key)
+    }
+}
+
+test "inbox: nested payload secrets are redacted before the 400 character preview" {
+    let long = std.text.repeat("x", 420)
+    let obj = sst_parse_json("{\"payload\":{\"nested\":[{\"auth_token\":\"sensitive-value\"}],\"tail\":\"$long\"}}")?
+    let compact = post_payload_preview(obj)
+    assert compact.len() == 400 && compact.ends_with("...")
+    assert compact.contains("\"auth_token\":\"[REDACTED]\"")
+    assert !compact.contains("sensitive-value")
+}
+
+test "inbox: only SessionStart drains and acknowledges NORMAL and DIGEST alongside URGENT" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        sst_seed_valid_repo("/repo", "/repo", "owner/repo", "BOARD\n")?
+        std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
+        let path = "/repo/.ops/bus_inbox/cid-fed.jsonl"
+        let cursor = "/repo/.ops/bus_inbox/cid-fed.cursor.json"
+        let normal = "{\"seq\":1,\"envelope\":{\"idempotency_key\":\"key-n\",\"priority\":\"NORMAL\",\"kind\":\"DONE\",\"message\":\"normal-notice\"}}\n"
+        let digest = "{\"seq\":2,\"envelope\":{\"idempotency_key\":\"key-d\",\"priority\":\"DIGEST\",\"kind\":\"PROGRESS\",\"message\":\"digest-notice\"}}\n"
+        let urgent = "{\"seq\":3,\"envelope\":{\"idempotency_key\":\"key-u\",\"priority\":\"URGENT\",\"kind\":\"BLOCKED\",\"message\":\"urgent-notice\"}}\n"
+        let legacy = "/repo/.ops/bus_inbox/cid-fed_notice.json"
+        let notice = "{\"priority\":\"NORMAL\",\"subject\":\"previously blocked\",\"body\":\"legacy-notice\"}"
+        std.sys.write_text(legacy, notice)?
+        let payload = "{\"cwd\":\"/repo\",\"session_id\":\"cid-fed\",\"tool_name\":\"read\",\"input\":{\"path\":\"README.md\"}}"
+        std.sys.write_text(path, "$normal$digest")?
+        let pre = evaluate_pre_tool_payload(payload)
+        assert !pre.contains("normal-notice") && !pre.contains("digest-notice")
+        assert std.sys.Fs.read_text(path)? == "$normal$digest"
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(payload)
+            assert run_post_tool_use() == 0
+            let post = std.sys.Stdio.Capture.stdout_text()?
+            assert !post.contains("normal-notice") && !post.contains("digest-notice")
+        }
+        assert std.sys.Fs.read_text(path)? == "$normal$digest"
+        assert !std.sys.Fs.exists(cursor)?
+        assert std.sys.Fs.read_text(legacy)? == notice
+        std.sys.write_text(path, "$normal$digest$urgent")?
+        let session = evaluate_session_start_payload(payload)
+        assert session.contains("normal-notice") && session.contains("digest-notice") && session.contains("urgent-notice")
+        assert session.contains("legacy-notice")
+        assert sst_str_field(sst_parse_json(std.sys.Fs.read_text(legacy)?)?, "status") == "delivered"
+        assert !std.sys.Fs.exists(path)?
+        let saved = std.sys.Fs.read_text(cursor)?
+        assert saved.contains("key-n") && saved.contains("key-d") && saved.contains("key-u")
+        assert saved.contains("\"last_acked_seq\":3")
+    }
+}
+
+test "session_start: drains all inbox priorities and renders federation consent states" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // Default unasked when federation section absent
         sst_seed_valid_repo("/repo", "/repo", "owner/repo", "BOARD_FED\n")?
         std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
         std.sys.write_text(
             "/repo/.ops/bus_inbox/cid-fed.jsonl",
-            "{\"priority\":\"HIGH\",\"kind\":\"ALERT\",\"summary\":\"URGENT_INBOX_WAKE_SIGNAL\"}\n{\"priority\":\"NORMAL\",\"kind\":\"INFO\",\"summary\":\"NORMAL_INBOX_KEPT\"}\n",
+            "{\"priority\":\"HIGH\",\"kind\":\"ALERT\",\"summary\":\"URGENT_INBOX_WAKE_SIGNAL\"}\n{\"priority\":\"NORMAL\",\"kind\":\"INFO\",\"summary\":\"NORMAL_INBOX_SIGNAL\"}\n",
         )?
         let out_unasked_raw = sst_eval("{\"conversationId\":\"cid-fed\",\"cwd\":\"/repo\"}")?
         let out_unasked = sst_extract_ag_message(sst_parse_json(out_unasked_raw)?)
         assert out_unasked.contains("URGENT_INBOX_WAKE_SIGNAL")
         assert out_unasked.contains("unasked")
 
-        let remaining = std.sys.Fs.read_text("/repo/.ops/bus_inbox/cid-fed.jsonl")?
-        assert remaining.contains("NORMAL_INBOX_KEPT")
-        assert !remaining.contains("URGENT_INBOX_WAKE_SIGNAL")
+        assert out_unasked.contains("NORMAL_INBOX_SIGNAL")
+        assert !std.sys.Fs.exists("/repo/.ops/bus_inbox/cid-fed.jsonl")?
 
         // granted
         std.sys.write_text(

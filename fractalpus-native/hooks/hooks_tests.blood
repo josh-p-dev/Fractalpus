@@ -1436,7 +1436,7 @@ test "p1_05: expired L1 unlock blocked with omitted or malformed now_utc" {
     }
 }
 
-test "p1_06: empty pr_verify_receipt rejected on both gh pr merge and create" {
+test "p1_06: empty legacy merge receipt cannot authorize a merge or replace ci_local on create" {
     provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/p1_06/.ops")?
         std.sys.write_text("/p1_06/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"enabled\":true,\"require_receipt\":true}}")?
@@ -1986,10 +1986,17 @@ test "p1_shiftleft_dispatcher_regressions" {
         std.sys.write_text("/wt_common/worktrees/wt1/commondir", "../..\n")?
         std.sys.write_text("/wt_common/worktrees/wt1/HEAD", "ref: refs/heads/feat/wt\n")?
         std.sys.write_text("/wt_common/packed-refs", "0123456789abcdef0123456789abcdef01234567 refs/heads/feat/wt\n")?
-        // Missing PR identity fails closed even when HEAD matches
+        // ci_local alone authorizes merge from the linked worktree's packed HEAD.
+        std.sys.Fs.make_dir_all("/wt_repo/.ops/pre_pr_receipts")?
+        let ci_path = "/wt_repo/.ops/pre_pr_receipts/0123456789abcdef0123456789abcdef01234567.json"
+        std.sys.write_text(ci_path, "{\"schema_version\":\"1.0\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"timestamp_utc\":\"2026-12-26T01:02:03Z\",\"all_passed\":true,\"base_ref\":\"origin/main\",\"source\":\"ci-local\",\"selected_tests\":[],\"checks\":[]}")?
+        let wt_ci = evaluate_pre_tool_payload("{\"cwd\":\"/wt_repo\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr merge 42\"}}")
+        assert bb1_parse_decision(wt_ci) is .Some("allow")
+        // Explicit legacy receipt missing PR identity fails closed even with passing CI.
         std.sys.write_text("/wt_repo/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":true,\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\"}")?
         let wt_miss_pr = evaluate_pre_tool_payload("{\"cwd\":\"/wt_repo\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr merge 42\"}}")
         assert bb1_parse_decision(wt_miss_pr) is .Some("deny")
+        std.sys.Fs.remove(ci_path)?
         // Exact PR + repo + linked-worktree packed-ref HEAD passes
         std.sys.write_text("/wt_repo/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":true,\"pr_number\":42,\"repo\":\"josh-p-dev/fractalpus\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\"}")?
         let wt_ok = evaluate_pre_tool_payload("{\"cwd\":\"/wt_repo\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr merge 42 -R josh-p-dev/Fractalpus\"}}")

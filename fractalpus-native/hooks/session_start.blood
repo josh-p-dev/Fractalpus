@@ -1177,10 +1177,41 @@ priv fn ss_build_native_blood_health(
     "- native_blood_health: state=$state workspace_blood=$has_ws status_file=$status_label config_enabled=$cfg_enabled"
 }
 
+priv fn ss_scar_inactive(obj: std.json.Value, now_ns: i64) -> bool {
+    if !val_get_bool_or(obj, "active", true) || val_get_bool_or(obj, "quarantined", false) {
+        return true
+    }
+    for key in ["state", "status", "antibody_state"] {
+        let st = ascii_lower(val_get_str(obj, key).trim())
+        if st == "expired" || st == "superseded" || st == "retired" || st == "inactive"
+            || st == "archived" || st == "quarantined" || st == "closed" {
+            return true
+        }
+    }
+    if obj.get_view("superseded_by") is .Some(sup) {
+        if ss_is_superseded_value(sup) { return true }
+    }
+    if !val_get_str(obj, "invalid_at").trim().is_empty() { return true }
+    if obj.get_view("ttl_waves") is .Some(ttl) {
+        if ttl.as_i64() is .Some(waves) {
+            if waves <= 0 { return true }
+        }
+    }
+    let expiry = first_non_empty(val_get_str(obj, "expires_utc"), val_get_str(obj, "valid_to"))
+    if expiry.trim().is_empty() { return false }
+    try {
+        let ts = std.time.parse_rfc3339(expiry.trim())?
+        ts.ns <= now_ns
+    } catch {
+        std.Malformed { .. } => false
+    }
+}
+
 priv fn ss_build_owned_glob_active_scars(
     trusted_root: str,
     owned_globs: Vec<str>,
-) -> str needs { std.sys.Fs } {
+    now_ns: i64,
+) -> str needs { std.sys.Fs, std.sys.Random } {
     let .Some(gy_path) = ss_safe_join_under_root(trusted_root, ".ops/graveyard.jsonl") else {
         return "- owned_glob_active_scars: 0 active (no graveyard.jsonl)"
     }
@@ -1191,6 +1222,15 @@ priv fn ss_build_owned_glob_active_scars(
         return "- owned_glob_active_scars: unreadable graveyard.jsonl"
     }
     let lines = ss_last_non_empty_lines(raw, 200)
+    // Like reflex_harvester, keep the last definition in first-seen order
+    // and apply terminal events even when they precede the definition.
+    let scars = try {
+        std.SecureMap.new<str, std.json.Value>()?
+    } catch {
+        std.sys.IoError { .. } => { return "- owned_glob_active_scars: unavailable" }
+    }
+    let .Some(removed) = sc_new_secure_str_bool() else { return "- owned_glob_active_scars: unavailable" }
+    let order: Vec<str> = []
     let active_total: u64 = 0
     let matched_bullets: Vec<str> = []
     let fallback_bullets: Vec<str> = []
@@ -1205,18 +1245,26 @@ priv fn ss_build_owned_glob_active_scars(
         if !obj.is_object() {
             continue
         }
-        let st = ascii_lower(val_get_str(obj, "status").trim())
-        if st == "retired" || st == "superseded" || st == "closed" {
+        let event = ascii_lower(val_get_str(obj, "event").trim())
+        let id = first_non_empty(val_get_str(obj, "scar_id"), val_get_str(obj, "id")).trim()
+        if event == "expire" || event == "retire" || event == "supersede" || event == "quarantine" {
+            let target = first_non_empty(val_get_str(obj, "target_id"), id).trim()
+            if !target.is_empty() { removed.insert(target, true) }
             continue
         }
-        if obj.get_view("superseded_by") is .Some(sup_v) {
-            if ss_is_superseded_value(sup_v) {
-                continue
-            }
-        }
+        if id.is_empty() || !(event.is_empty() || event == "scar" || event == "create") { continue }
+        let prior = val_get_str(obj, "supersedes").trim()
+        if !prior.is_empty() { removed.insert(prior, true) }
+        if !scars.contains_str(id) { order.push(id.clone()) }
+        scars.insert(id, obj)
+    }
+
+    for id in order {
+        if removed.contains_str(id) { continue }
+        let .Some(obj) = scars.get_view_str(id) else { continue }
+        if ss_scar_inactive(obj, now_ns) { continue }
         active_total += 1
 
-        let id = val_get_str(obj, "id").trim()
         let title = val_get_str(obj, "title").trim()
         let summary = val_get_str(obj, "summary").trim()
         let reason = val_get_str(obj, "reason").trim()
@@ -1232,10 +1280,8 @@ priv fn ss_build_owned_glob_active_scars(
             summary.clone()
         } else if !reason.is_empty() {
             reason.clone()
-        } else if !id.is_empty() {
-            id.clone()
         } else {
-            "active-scar"
+            id.clone()
         }
         let safe_id = ss_redact_and_clamp(id, 64, "...")
         let safe_label = ss_redact_and_clamp(label_raw, 140, "...")
@@ -1476,7 +1522,7 @@ pub fn evaluate_session_start(
 
     sections.push(ss_build_workspace_root_binding(trusted_event, true))
     sections.push(ss_build_native_blood_health(trusted_root, cfg_opt))
-    sections.push(ss_build_owned_glob_active_scars(trusted_root, owned_globs))
+    sections.push(ss_build_owned_glob_active_scars(trusted_root, owned_globs, wall_ns))
     sections.push(ss_build_smartscript_vitals(trusted_root))
 
     if has_board && mission_ok {
@@ -1538,9 +1584,11 @@ pub fn evaluate_session_start(
     }
 
     if inbox_safe {
-        let inbox_ctx = drain_urgent_inbox(trusted_event)
-        if !inbox_ctx.is_empty() {
-            sections.push(inbox_ctx)
+        let pending = prepare_inbox(trusted_event, true)
+        let fits = join_lines(sections, false).len() + 1 + pending.output.len() <= SS_MAX_MESSAGE_BYTES
+        let inbox_ctx = finish_delivery(move pending, fits)
+        if fits && !inbox_ctx.is_empty() {
+            sections.push(move inbox_ctx)
         }
     }
 

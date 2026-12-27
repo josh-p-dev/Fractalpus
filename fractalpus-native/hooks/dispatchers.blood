@@ -450,7 +450,7 @@ priv fn write_delivery(move pending: HookDelivery) -> u8 needs { std.sys.Stdio, 
     if delivered { 0 } else { 1 }
 }
 
-priv fn include_urgent(mut out: std.bytes.Bytes, entry: str) -> bool {
+priv fn include_inbox_entry(mut out: std.bytes.Bytes, entry: str) -> bool {
     let redacted = redact_secrets(entry, 0)
     let header = if out.len() == 0 { "[COMMS-V2-INBOX]\n" } else { "\n" }
     if redacted.is_empty() || out.len() + header.len() + redacted.len() > 2400 {
@@ -461,8 +461,8 @@ priv fn include_urgent(mut out: std.bytes.Bytes, entry: str) -> bool {
     true
 }
 
-priv fn select_jsonl_urgent(
-    path: str, cursor_path: str, recipient_key: str,
+priv fn select_jsonl_inbox(
+    path: str, cursor_path: str, recipient_key: str, session_start: bool,
     mut seen: std.SecureMap<str, bool>,
     mut out: std.bytes.Bytes, mut updates: Vec<InboxUpdate>,
 ) needs { std.sys.Fs, std.sys.Random } {
@@ -511,25 +511,25 @@ priv fn select_jsonl_urgent(
             selected = true
             continue(end)
         }
-        let split = dedup_and_filter_urgent(line, mut seen)
-        if split.urgent_entries.is_empty() {
+        let entry = post_render_inbox_entry(obj, session_start)
+        if entry.is_empty() {
             kept.push_str(row)
             continue(end)
         }
         // Preserve a supplied message ID in the delivered context so the
         // recipient can distinguish identical bodies. Budget it with the text.
         let id = first_non_empty(post_get_str_top_or_nested(obj, "id"), post_get_str_top_or_nested(obj, "message_id"))
-        let entry = split.urgent_entries[0]
         let rendered = if id.is_empty() {
             entry.clone()
         } else {
             let quoted = std.json.encode(id)
             "$entry [message_id=$quoted]"
         }
-        if include_urgent(mut out, rendered) {
+        if include_inbox_entry(mut out, rendered) {
             selected = true
             if !idem.is_empty() {
                 acked_map.insert(idem.clone(), true)
+                seen.insert(idem.clone(), true)
                 newly_acked.push(idem)
             }
             if row_seq > max_acked_seq { max_acked_seq = row_seq }
@@ -562,8 +562,8 @@ priv fn disp_is_symlink(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn select_legacy_urgent(
-    path: str, fname: str, cid: str, mut seen: std.SecureMap<str, bool>,
+priv fn select_legacy_inbox(
+    path: str, fname: str, cid: str, session_start: bool, mut seen: std.SecureMap<str, bool>,
     mut out: std.bytes.Bytes, mut updates: Vec<InboxUpdate>,
 ) needs { std.sys.Fs, std.sys.Random } {
     if disp_is_symlink(path) { return }
@@ -574,8 +574,10 @@ priv fn select_legacy_urgent(
     let status = ascii_lower(map_get_str(rec, "status"))
     if status == "delivered" || status == "acknowledged" { return }
     let subj = map_get_str(rec, "subject")
-    if !is_urgent_record(map_get_str(rec, "priority"), map_get_str(rec, "kind"))
-        && !is_urgent_legacy_subject(subj) {
+    let priority = ascii_lower(map_get_str(rec, "priority").trim())
+    if priority == "normal" || priority == "digest" {
+        if !session_start { return }
+    } else if !is_urgent_record(priority, map_get_str(rec, "kind")) && !is_urgent_legacy_subject(subj) {
         return
     }
     let id = first_non_empty(map_get_str(rec, "id"), map_get_str(rec, "message_id"))
@@ -586,7 +588,7 @@ priv fn select_legacy_urgent(
     let subject = first_non_empty(subj, fname)
     let body = first_non_empty(map_get_str(rec, "body"), map_get_str(rec, "message"))
     let line = if body.is_empty() { "- [$label] $subject" } else { "- [$label] $subject: $body" }
-    if include_urgent(mut out, line) {
+    if include_inbox_entry(mut out, line) {
         seen.insert(move key, true)
         rec.insert("status", std.json.Value.Str { value: "delivered" })
         let updated = std.json.encode_secure_map(rec)
@@ -603,7 +605,7 @@ priv fn select_legacy_urgent(
     }
 }
 
-priv fn prepare_urgent_inbox(event: HookEvent) -> HookDelivery needs { std.sys.Fs, std.sys.Random } {
+priv fn prepare_inbox(event: HookEvent, session_start: bool) -> HookDelivery needs { std.sys.Fs, std.sys.Random } {
     let cid = first_non_empty(event.conversation_id, event.session_id)
     if cid.is_empty() { return immediate_response("") }
     let .Some(trusted) = ss_resolve_trusted_root(event) else { return immediate_response("") }
@@ -625,7 +627,7 @@ priv fn prepare_urgent_inbox(event: HookEvent) -> HookDelivery needs { std.sys.F
     let .Some(held) = move attempt else { return immediate_response("") }
     let out = std.bytes.Bytes.new()
     let updates: Vec<InboxUpdate> = []
-    select_jsonl_urgent(jsonl, cursor_path, cid, mut seen, mut out, mut updates)
+    select_jsonl_inbox(jsonl, cursor_path, cid, session_start, mut seen, mut out, mut updates)
     let prefix = "${safe}_"
     let listed = try {
         std.sys.Fs.list(dir)?
@@ -635,15 +637,14 @@ priv fn prepare_urgent_inbox(event: HookEvent) -> HookDelivery needs { std.sys.F
     for entry in listed {
         let name = entry.name.clone()
         if name.starts_with(prefix) && name.ends_with(".json") {
-            select_legacy_urgent(join_path(dir, name), name, cid, mut seen, mut out, mut updates)
+            select_legacy_inbox(join_path(dir, name), name, cid, session_start, mut seen, mut out, mut updates)
         }
     }
     HookDelivery { lock: move held, updates: updates, output: out.to_str() ?? "" }
 }
 
-priv fn drain_urgent_inbox(event: HookEvent) -> str needs { std.sys.Fs, std.sys.Random } {
-    let pending = prepare_urgent_inbox(event)
-    finish_delivery(move pending, true)
+priv fn prepare_urgent_inbox(event: HookEvent) -> HookDelivery needs { std.sys.Fs, std.sys.Random } {
+    prepare_inbox(event, false)
 }
 
 priv fn run_safety() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
@@ -691,7 +692,7 @@ priv fn prepare_session_start_payload(trimmed: str) -> HookDelivery needs { std.
     let .Some(parsed) = parse_json_opt(board) else { return immediate_response("{}") }
     let context = map_get_str(parsed, "additionalContext")
     if context.is_empty() { return immediate_response("{}") }
-    let pending = prepare_urgent_inbox(event)
+    let pending = prepare_inbox(event, true)
     let inbox = pending.output.clone()
     if !inbox.is_empty() && context.len() + 1 + inbox.len() > SS_MAX_MESSAGE_BYTES {
         let _unsent = finish_delivery(move pending, false)
@@ -751,20 +752,13 @@ priv fn prepare_pre_tool_payload(trimmed: str) -> HookDelivery needs { std.sys.F
             return immediate_response(format_pre_tool_deny(safety_dec.reason, event.harness))
         }
         let level = resolve_caller_level(event, "")
-        let role = resolve_caller_role(root, event)
         let stale_res = evaluate_staleness_pre_tool_with_banner(root, event, level)
         if !stale_res.decision.allow {
             return immediate_response(format_pre_tool_deny(stale_res.decision.reason, event.harness))
         }
-        let ext_dec = evaluate_extended_pre_tool(root, event, level)
+        let ext_dec = evaluate_extended_with_safety(root, event, level, cfg)
         if !ext_dec.allow {
             return immediate_response(format_pre_tool_deny(ext_dec.reason, event.harness))
-        }
-        if !level.is_empty() && !is_cos_exempt_op(event, level, role) {
-            let topo_dec = evaluate_topology_pre_tool(event, level, default_topo_config())
-            if !topo_dec.allow {
-                return immediate_response(format_pre_tool_deny(topo_dec.reason, event.harness))
-            }
         }
         let pending = prepare_urgent_inbox(event)
         let inbox_ctx = pending.output.clone()
@@ -1216,6 +1210,10 @@ priv fn run_pre_invocation() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Ra
         let event = extract_hook_event(root)
         let level = resolve_caller_level(event, "L0")
         let msg = evaluate_topology_pre_invocation(level, event.invocation_num, event.post_compact, 20)
+        let nudge = ge_take_l2_nudge(event, level)
+        if !nudge.is_empty() {
+            msg = if msg.is_empty() { nudge } else { "$msg\n$nudge" }
+        }
         let stale_banner = evaluate_staleness_banner_for_level(root, event, level)
         let combined_msg: str = if !msg.is_empty() && !stale_banner.is_empty() {
             "$msg\n$stale_banner"
@@ -1355,7 +1353,7 @@ test "inbox: oversized source, redaction before budgeting and changed snapshots"
         assert fs_write_text(path, "$oversize$secret$new_msg")
         let _ctx = finish_delivery(move pending, true)
         assert std.sys.Fs.read_text(path)? == "$oversize$secret$new_msg"
-        let ctx = drain_urgent_inbox(ev)
+        let ctx = finish_delivery(prepare_urgent_inbox(ev), true)
         assert ctx.contains("fits token=[REDACTED]") && ctx.contains("new record")
         assert !ctx.contains("oversize")
         assert std.sys.Fs.read_text(path)? == oversize

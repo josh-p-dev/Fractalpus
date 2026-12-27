@@ -659,6 +659,26 @@ test "staleness: Host transcript reads are capped and resume at complete records
     }
 }
 
+test "staleness: fallback RED follows the repo across cwd changes but stops at a worktree" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"move\",\"cwd\":\"/repo\",\"level\":\"L1\",\"initialNumSteps\":400}")?
+        assert evaluate_staleness_banner(r1, e1).contains("steps=400")
+        assert fs_exists("/repo/.ops/shifts/move.staleness.json")
+
+        let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"move\",\"cwd\":\"/repo/src\",\"level\":\"L1\",\"initialNumSteps\":1,\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"foo.blood\"}}")?
+        let res = evaluate_staleness_pre_tool_with_banner(r2, e2, "L1")
+        assert !res.decision.allow
+        assert res.banner.contains("steps=400")
+        assert !fs_exists("/repo/src/.ops")
+
+        std.sys.write_text("/repo/src/.git", "gitdir: /repo/.git/worktrees/src\n")?
+        assert evaluate_staleness_pre_tool(r2, e2, "L1").allow
+        assert fs_exists("/repo/src/.ops/shifts/move.staleness.json")
+    }
+}
+
 test "staleness: missing artifact directory cannot hide a previous RED" {
     provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
         let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"switch\",\"cwd\":\"/workspace\",\"artifactDirectoryPath\":\"/art\",\"initialNumSteps\":400}")?

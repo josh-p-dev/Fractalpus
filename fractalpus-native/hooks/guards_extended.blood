@@ -1060,7 +1060,7 @@ priv struct GeGitPush {
     violation: Option<str>,
 }
 
-priv fn ge_parse_git_push(args: Vec<str>, start_idx: u64) -> GeGitPush {
+priv fn ge_parse_git_push(args: Vec<str>, start_idx: u64, cfg: SafetyConfig) -> GeGitPush {
     let positional: Vec<str> = []
     let repo = ""
     let has_delete = false
@@ -1097,9 +1097,10 @@ priv fn ge_parse_git_push(args: Vec<str>, start_idx: u64) -> GeGitPush {
                 || low.starts_with("--force-with-lease=") || low.starts_with("--force-if-includes=")
                 || low == "-f" || ge_is_short_flag_with_f(low)
             {
-                break .Some("force push flag is forbidden ($raw)")
+                // A disabled rail must not hide later flags or refspecs.
+                if cfg.block_force_push { break .Some("force push flag is forbidden ($raw)") }
             }
-            if low == "--no-verify" { break .Some("--no-verify is forbidden") }
+            if cfg.block_no_verify && low == "--no-verify" { break .Some("--no-verify is forbidden") }
             if low == "--delete" || raw == "-d" { has_delete = true }
             if low == "--mirror" || low == "--prune" || low == "--all" || low == "--tags" {
                 has_mirror_or_prune = true
@@ -1130,7 +1131,7 @@ priv fn ge_parse_git_push(args: Vec<str>, start_idx: u64) -> GeGitPush {
     }
 }
 
-priv fn ge_check_git_push_safe(push: GeGitPush) -> Option<str> {
+priv fn ge_check_git_push_safe(push: GeGitPush, cfg: SafetyConfig) -> Option<str> {
     if push.violation is .Some(why) { return .Some(why.clone()) }
     // With explicit refs, slot zero is the repository (including --repo).
     // Retain the conservative check for a lone positional argument.
@@ -1138,11 +1139,11 @@ priv fn ge_check_git_push_safe(push: GeGitPush) -> Option<str> {
     loop (idx: u64 = first) {
         if idx >= push.pos_args.len() { break .None }
         let refspec = push.pos_args[idx]
-        if refspec.starts_with("+") {
+        if cfg.block_force_push && refspec.starts_with("+") {
             break .Some("force refspec (+ref) is forbidden ($refspec)")
         }
         // Check the destination even when the source before ':' is empty.
-        if ge_is_protected_branch_ref(refspec) {
+        if cfg.block_direct_main_push && ge_is_protected_branch_ref(refspec) {
             break .Some("direct push to protected branch is forbidden ($refspec)")
         }
         continue(idx + 1)
@@ -1160,9 +1161,11 @@ priv fn ge_is_tag_ref(refspec: str) -> bool {
 }
 
 priv fn ge_is_allowed_cos_git_push(args: Vec<str>, start_idx: u64) -> bool {
-    let push = ge_parse_git_push(args, start_idx)
+    // The CoS exemption itself stays narrow regardless of the repository rails.
+    let cfg = default_safety_config()
+    let push = ge_parse_git_push(args, start_idx, cfg)
     if push.has_mirror_or_prune { return false }
-    if ge_check_git_push_safe(push) is .Some(_) { return false }
+    if ge_check_git_push_safe(push, cfg) is .Some(_) { return false }
     let pos_args = push.pos_args
     if pos_args.len() < 2 || pos_args[0] != "origin" { return false }
     loop (idx: u64 = 1) {
@@ -2149,13 +2152,15 @@ priv fn ge_extract_pr_merge_target(tokens: Vec<str>, merge_idx: u64) -> GeMergeT
     GeMergeTarget { pr_number: pr_num, repo: cmd_repo }
 }
 
-// ci_local.write_pre_pr_receipt binds a create check to an exact Git SHA.
-// It has no PR number and cannot authorize a later merge.
-priv fn ge_check_create_receipt(cwd: str, repo: str, required: bool) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+// ci_local.write_pre_pr_receipt binds verification to the exact local HEAD.
+priv fn ge_check_ci_receipt(cwd: str, repo: str, required: bool, merge: bool) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
     let sha = ascii_lower(ge_resolve_git_head_sha(cwd) ?? "")
     let path = join_path(cwd, ".ops/pre_pr_receipts/$sha.json")
     if sha.len() != 40 || !fs_exists(path) {
         if !required { return allow_decision() }
+        if merge {
+            return deny_decision("pr_verify_gate_merge_missing", "[PR-VERIFY-GATE] Missing SHA-bound .ops/pre_pr_receipts/<HEAD>.json for `gh pr merge`.")
+        }
         return deny_decision("pr_verify_gate_create_missing", "[PR-VERIFY-GATE] Missing SHA-bound .ops/pre_pr_receipts/<HEAD>.json for `gh pr create`.")
     }
     let .Some(rec) = ge_read_json_file_map(path) else {
@@ -2317,19 +2322,18 @@ priv fn ge_check_pr_verify_gate(
                 "[PR-VERIFY-GATE] P0 violation token detected in `gh pr create` command/body.",
             )
         }
-        let result = ge_check_create_receipt(event.cwd, create_repo, require_create_receipt)
+        let result = ge_check_ci_receipt(event.cwd, create_repo, require_create_receipt, false)
         if !result.allow || !is_pr_merge { return result }
     }
     let receipt_path = join_path(event.cwd, ".ops/pr_verify_receipt.json")
     if !fs_exists(receipt_path) {
-        if require_merge_receipt {
-            return deny_decision(
-                "pr_verify_gate_merge_missing",
-                "[PR-VERIFY-GATE] Missing .ops/pr_verify_receipt.json required for `gh pr merge`.",
-            )
+        for target in merge_targets {
+            let result = ge_check_ci_receipt(event.cwd, target.repo, require_merge_receipt, true)
+            if !result.allow { return result }
         }
         return allow_decision()
     }
+    // An explicit legacy receipt must still bind every target, even if CI passed.
     let .Some(rec) = ge_read_json_file_map(receipt_path) else {
         return deny_decision("pr_verify_gate_merge", "[PR-VERIFY-GATE] Corrupt .ops/pr_verify_receipt.json.")
     }
@@ -2338,7 +2342,8 @@ priv fn ge_check_pr_verify_gate(
             return deny_decision("pr_verify_gate_merge", "[PR-VERIFY-GATE] PR merge denied because $why.")
         }
     }
-    allow_decision()
+    // A valid legacy receipt can stand alone, but cannot override failed CI.
+    ge_check_ci_receipt(event.cwd, "", false, true)
 }
 
 // ============================================================================
@@ -2683,7 +2688,7 @@ priv fn ge_load_topo_cfg(cwd: str) -> GeTopoCfg needs { std.sys.Fs, std.sys.Rand
                     let cap = v.as_u64() ?? 0
                     if cap > 0 { cfg.sniper_max_files = cap }
                 }
-                if mode == "soft" || mode == "advisory" || mode == "off" {
+                if mode == "nudge" || mode == "soft" || mode == "advisory" || mode == "off" {
                     cfg.l2_strict = false
                 } else if mode == "strict" {
                     cfg.l2_strict = true
@@ -2854,7 +2859,7 @@ priv fn ge_sniper_matches(pattern: str, path: str) -> bool {
     mini_regex_search(rx.to_str() ?? "", path)
 }
 
-priv fn ge_sniper_bucket(path: str) -> str {
+priv fn ge_concern_bucket(path: str) -> str {
     let name = topo_path_basename_from_norm(path)
     if path.starts_with("tests/") || path.starts_with("test/") || path.contains("/tests/") || path.contains("/test/")
         || (name.starts_with("test_") && name.ends_with(".py")) || name.ends_with("_test.py") { return "tests" }
@@ -2869,10 +2874,31 @@ priv fn ge_sniper_bucket(path: str) -> str {
     ""
 }
 
-priv fn ge_track_sniper_locked(path: str, targets: Vec<str>, cap: u64) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
-    let state_error = deny_decision("topology_sniper_state", "Unable to persist the L2 sniper file count.")
+@derive(Copy, Eq)
+priv enum GeL2Update {
+    Edit,
+    Sniper(u64),
+    Delegate,
+    ConsumeNudge,
+}
+
+priv fn ge_l2_state_error(update: GeL2Update, cfg: GeTopoCfg) -> PolicyDecision {
+    if update is .Sniper(_) {
+        return deny_decision("topology_sniper_state", "Unable to persist the L2 sniper file count.")
+    }
+    if update == .Edit && cfg.l2_strict {
+        return deny_decision("topology_l2_state", "Unable to persist the strict L2 edit count.")
+    }
+    allow_decision()
+}
+
+priv fn ge_update_l2_locked(path: str, targets: Vec<str>, update: GeL2Update, cfg: GeTopoCfg) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+    let state_error = ge_l2_state_error(update, cfg)
     let raw = if fs_presence(path) == .Absent { "{}" } else { fs_read_text(path) ?? "" }
     let .Some(state) = parse_json_opt(raw) else { return state_error }
+    let pending = map_get_bool(state, "pending_nudge")
+    if update == .ConsumeNudge && !pending { return allow_decision() }
+    let delegations = map_get_u64(state, "l3_delegations")
     let files: Vec<str> = []
     let buckets: Vec<str> = []
     if state.get_view_str("edited_files") is .Some(v) {
@@ -2882,22 +2908,46 @@ priv fn ge_track_sniper_locked(path: str, targets: Vec<str>, cap: u64) -> Policy
             if !sn_vec_contains_str(files, normalized) { files.push(move normalized) }
         }
     }
-    if state.get_view_str("concern_buckets") is .Some(v) { buckets = extract_str_list_from_val(v) }
+    if state.get_view_str("concern_buckets") is .Some(v) {
+        if !v.is_array() { return state_error }
+        for bucket in extract_str_list_from_val(v) {
+            if !bucket.is_empty() && !sn_vec_contains_str(buckets, bucket) { buckets.push(bucket.clone()) }
+        }
+    }
     for target in targets {
         if !sn_vec_contains_str(files, target) { files.push(target.clone()) }
-        let bucket = ge_sniper_bucket(target)
+        let bucket = ge_concern_bucket(target)
         if !bucket.is_empty() && !sn_vec_contains_str(buckets, bucket) { buckets.push(move bucket) }
     }
-    if files.len() > cap {
-        return deny_decision("topology_sniper_cap", "Sniper L2 edit cap exceeded ($cap files). Delegate via fractalpus bus launch-one --level L3.")
+    // A refused sniper edit is never counted. Ordinary threshold crossings
+    // persist even when strict mode denies, matching Python's _track_edit.
+    let result = allow_decision()
+    if update is .Sniper(cap) {
+        if files.len() > cap {
+            return deny_decision("topology_sniper_cap", "Sniper L2 edit cap exceeded ($cap files). Delegate via fractalpus bus launch-one --level L3.")
+        }
+    } else if update == .Delegate {
+        delegations = sg_sat_add_u64(delegations, 1)
+        pending = false
+    } else if update == .ConsumeNudge {
+        pending = false
+        result.reason = "[FRACTAL-TOPOLOGY L2->L3 NUDGE] Direct L2 edits crossed threshold. Delegate via fractalpus bus launch-one --level L3."
+    } else if (files.len() >= cfg.l2_direct_edit_soft_limit || buckets.len() >= 2) && delegations == 0 {
+        if cfg.l2_strict {
+            result = deny_decision("topology_l2_edit_limit", "[FRACTAL-TOPOLOGY GUARD] STRICT L2->L3 BLOCK: Direct L2 edits crossed threshold. Delegate via fractalpus bus launch-one --level L3.")
+        } else {
+            pending = true
+        }
     }
     let out = std.bytes.Bytes.new()
     out.push_str("{\"edited_files\":")
     sg_push_strings(mut out, files)
     out.push_str(",\"concern_buckets\":")
     sg_push_strings(mut out, buckets)
+    out.push_str(",\"l3_delegations\":$delegations,\"pending_nudge\":")
+    out.push_str(if pending { "true" } else { "false" })
     for key in state.keys_view() {
-        if key == "edited_files" || key == "concern_buckets" { continue }
+        if key == "edited_files" || key == "concern_buckets" || key == "l3_delegations" || key == "pending_nudge" { continue }
         if state.get_view_str(key) is .Some(value) {
             out.push_byte(44)
             std.json.push_str(mut out, key)
@@ -2908,10 +2958,10 @@ priv fn ge_track_sniper_locked(path: str, targets: Vec<str>, cap: u64) -> Policy
     out.push_str("}\n")
     let encoded = out.to_str() ?? ""
     if encoded.is_empty() || !jw_write_atomic_text(path, encoded) { return state_error }
-    allow_decision()
+    result
 }
 
-priv fn ge_check_sniper_edits(event: HookEvent, targets: Vec<str>, scope: Vec<str>, max_files: u64) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+priv fn ge_check_sniper_edits(event: HookEvent, targets: Vec<str>, scope: Vec<str>, cfg: GeTopoCfg) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
     for target in targets {
         if scope.is_empty() {
             if target.starts_with("hooks/") || target == "fractalpus.config.json" || target == ".ops/fractalpus.json"
@@ -2925,20 +2975,33 @@ priv fn ge_check_sniper_edits(event: HookEvent, targets: Vec<str>, scope: Vec<st
             if !matched { return deny_decision("topology_sniper_scope", "Sniper L2 edit '$target' is not in declared sniper_files.") }
         }
     }
-    let cap: u64 = if scope.is_empty() && max_files > 3 { 3 } else { max_files }
+    let cap: u64 = if scope.is_empty() && cfg.sniper_max_files > 3 { 3 } else { cfg.sniper_max_files }
+    ge_update_l2(event, targets, .Sniper(cap), cfg)
+}
+
+priv fn ge_update_l2(event: HookEvent, targets: Vec<str>, update: GeL2Update, cfg: GeTopoCfg) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
     let cid = safe_cid(first_non_empty(event.conversation_id, event.session_id))
     let path = if !event.artifact_dir.is_empty() {
         join_path(event.artifact_dir, "scratch/.topology_l2_state.json")
     } else if !event.cwd.is_empty() {
         join_path(event.cwd, ".ops/shifts/.topology_l2_state_$cid.json")
     } else {
-        return deny_decision("topology_sniper_state", "Missing workspace or artifact directory for L2 sniper tracking.")
+        return ge_l2_state_error(update, cfg)
     }
-    if !fs_make_dir_all(parent_dir(path)) { return deny_decision("topology_sniper_state", "Cannot create L2 sniper state directory.") }
-    let .Some(held) = try_inbox_lock("$path.lock") else { return deny_decision("topology_sniper_state", "L2 sniper state lock unavailable.") }
-    let result = ge_track_sniper_locked(path, targets, cap)
+    if update == .ConsumeNudge && fs_presence(path) == .Absent { return allow_decision() }
+    if !fs_make_dir_all(parent_dir(path)) { return ge_l2_state_error(update, cfg) }
+    let .Some(held) = try_inbox_lock("$path.lock") else { return ge_l2_state_error(update, cfg) }
+    let result = ge_update_l2_locked(path, targets, update, cfg)
     release_inbox_lock(move held)
     result
+}
+
+priv fn ge_take_l2_nudge(event: HookEvent, level: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    if topo_normalize_level(level) != "L2" { return "" }
+    let cfg = ge_load_topo_cfg(event.cwd)
+    if !cfg.enforce_topology_hook || cfg.l2_off { return "" }
+    let result = ge_update_l2(event, [], .ConsumeNudge, cfg)
+    result.reason
 }
 
 priv fn ge_check_l2_delegation_and_topology(
@@ -2994,11 +3057,12 @@ priv fn ge_check_l2_delegation_and_topology(
             if !targets.is_empty() {
                 if lvl == "L2" {
                     if ge_sniper_scope(root, event) is .Some(scope) {
-                        return ge_check_sniper_edits(event, targets, scope, cfg.sniper_max_files)
+                        return ge_check_sniper_edits(event, targets, scope, cfg)
                     }
                     if block_edits {
                         return deny_decision("topology_coordinator_direct_edit", "[FRACTAL-TOPOLOGY GUARD] L2 direct source edit blocked (l2_direct_edit_soft_limit=0). Delegate via fractalpus bus launch-one --level L3.")
                     }
+                    return ge_update_l2(event, targets, .Edit, cfg)
                 } else {
                     return deny_decision("topology_coordinator_direct_edit", "[FRACTAL-TOPOLOGY GUARD] Direct source edit on '${targets[0]}' is blocked at $lvl; delegate via fractalpus bus.")
                 }
@@ -3033,6 +3097,7 @@ priv fn ge_check_l2_delegation_and_topology(
     }
 
     // 5. Shell tool tier-skipping on `fractalpus bus launch*` / `org_bus.py launch*`
+    let delegated = !cfg.l2_strict && (tool == "invoke_subagent" || (tool == "swarm" && ascii_lower(ge_trim(event.swarm_action)) == "add"))
     if topo_is_shell_tool(tool) && !event.command_line.is_empty() {
         let segs = ge_split_cmd_segments(event.command_line)
         loop (si: u64 = 0) {
@@ -3070,6 +3135,9 @@ priv fn ge_check_l2_delegation_and_topology(
                         }
                     }
                     if lvl == "L2" {
+                        if target_lvl == "L3" && !is_rotate && !sn_vec_contains_str(tk.tokens, "--help") && !sn_vec_contains_str(tk.tokens, "-h") {
+                            delegated = true
+                        }
                         if target_lvl == "L0" || target_lvl == "L1" {
                             return deny_decision(
                                 "topology_tier_skip",
@@ -3089,6 +3157,9 @@ priv fn ge_check_l2_delegation_and_topology(
         }
     }
 
+    if lvl == "L2" && !cfg.l2_off && delegated {
+        return ge_update_l2(event, [], .Delegate, cfg)
+    }
     // 6. Honor CoS and read-only role exemptions on remaining checks (never bypasses above)
     if is_cos_exempt_op(event, level, role) {
         return allow_decision()
@@ -3214,7 +3285,7 @@ priv fn ge_bucket_a_supplement_contains_secret(text: str) -> bool {
     }
 }
 
-priv fn ge_bucket_a_supplement_check_cmd(cmd: str) -> Option<PolicyDecision> {
+priv fn ge_bucket_a_supplement_check_cmd(cmd: str, cfg: SafetyConfig) -> Option<PolicyDecision> {
     if ge_bucket_a_supplement_contains_secret(cmd) {
         return .Some(deny_decision(
             "safety_inline_secret_supplement",
@@ -3250,7 +3321,7 @@ priv fn ge_bucket_a_supplement_check_cmd(cmd: str) -> Option<PolicyDecision> {
         if cmd_basename(tk.tokens[start]) == "git" {
             let gi = ge_git_subcommand_index(tk.tokens, start)
             if gi < tk.tokens.len() && ascii_lower(strip_shell_quotes(tk.tokens[gi])) == "push" {
-                if ge_check_git_push_safe(ge_parse_git_push(tk.tokens, gi + 1)) is .Some(why) {
+                if ge_check_git_push_safe(ge_parse_git_push(tk.tokens, gi + 1, cfg), cfg) is .Some(why) {
                     return .Some(deny_decision(
                         "safety_git_push_supplement",
                         "[SAFETY-SUPPLEMENT] Unsafe git push blocked: $why.",
@@ -3262,7 +3333,7 @@ priv fn ge_bucket_a_supplement_check_cmd(cmd: str) -> Option<PolicyDecision> {
     .None
 }
 
-priv fn ge_bucket_a_supplement_check(event: HookEvent) -> PolicyDecision {
+priv fn ge_bucket_a_supplement_check(event: HookEvent, cfg: SafetyConfig) -> PolicyDecision {
     let tool = ascii_lower(ge_trim(event.tool_name))
     for fp in event.file_paths {
         if ge_bucket_a_supplement_check_path(fp, event.cwd) is .Some(dec) {
@@ -3278,7 +3349,7 @@ priv fn ge_bucket_a_supplement_check(event: HookEvent) -> PolicyDecision {
         }
     }
     if topo_is_shell_tool(tool) && !event.command_line.is_empty() {
-        if ge_bucket_a_supplement_check_cmd(event.command_line) is .Some(dec) {
+        if ge_bucket_a_supplement_check_cmd(event.command_line, cfg) is .Some(dec) {
             return dec
         }
     }
@@ -3294,8 +3365,17 @@ pub fn evaluate_extended_pre_tool(
     event: HookEvent,
     level: str,
 ) -> PolicyDecision needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    evaluate_extended_with_safety(root, event, level, load_safety_config(event.cwd, event.command_line))
+}
+
+priv fn evaluate_extended_with_safety(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+    level: str,
+    cfg: SafetyConfig,
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     // 1. Bucket-A supplement (NEVER bypassed by CoS or readonly exemptions!)
-    let sup = ge_bucket_a_supplement_check(event)
+    let sup = ge_bucket_a_supplement_check(event, cfg)
     if !sup.allow {
         return sup
     }

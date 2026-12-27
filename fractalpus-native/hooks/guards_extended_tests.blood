@@ -369,7 +369,7 @@ test "guards_extended: pr_verify_gate branch and receipt enforcement" {
         std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"decision\":\"block\"}")?
         assert !gxt_eval("{}", ev_merge, "L3").allow
 
-        // The PR-specific merge receipt and ci_local create receipt are independent.
+        // A legacy merge receipt alone cannot authorize create.
         std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":true,\"decision\":\"allow\",\"head_sha\":\"abcdef0123456789abcdef0123456789abcdef01\",\"pr_number\":42}")?
         assert !gxt_eval("{}", ev_create, "L3").allow
         std.sys.Fs.make_dir_all("/repo_pr/.ops/pre_pr_receipts")?
@@ -379,6 +379,8 @@ test "guards_extended: pr_verify_gate branch and receipt enforcement" {
         assert gxt_eval("{}", ev_merge, "L3").allow
         assert gxt_eval("{}", ev_merge_dbl, "L3").allow
         assert gxt_eval("{}", ev_merge_tab, "L3").allow
+        std.sys.write_text(ci_path, "{\"head_sha\":\"abcdef0123456789abcdef0123456789abcdef01\",\"timestamp_utc\":\"2026-12-26T01:02:03Z\",\"all_passed\":false}")?
+        assert !gxt_eval("{}", ev_merge, "L3").allow
 
         // Blocks gh pr merge when require_merge_receipt: true and receipt is missing.
         std.sys.Fs.remove("/repo_pr/.ops/pr_verify_receipt.json")?
@@ -402,7 +404,7 @@ test "guards_extended: pr_verify_gate branch and receipt enforcement" {
     }
 }
 
-test "guards_extended: ci_local requires exact current HEAD, boolean all_passed and a timestamp" {
+test "guards_extended: ci_local requires exact current HEAD, boolean all_passed and a timestamp for create and merge" {
     provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/ci/.git")?
         std.sys.Fs.make_dir_all("/ci/.ops/pre_pr_receipts")?
@@ -410,8 +412,10 @@ test "guards_extended: ci_local requires exact current HEAD, boolean all_passed 
         let stale = "abcdef0123456789abcdef0123456789abcdef02"
         let path = "/ci/.ops/pre_pr_receipts/$sha.json"
         let create = gxt_make_cwd_cmd("/ci", "run_command", "gh pr create")
+        let merge = gxt_make_cwd_cmd("/ci", "run_command", "gh pr merge 42")
         std.sys.write_text("/ci/.git/HEAD", sha)?
         assert gxt_eval("{}", create, "L3").rule == "pr_verify_gate_create_missing"
+        assert gxt_eval("{}", merge, "L3").rule == "pr_verify_gate_merge_missing"
         let invalid = [
             "{",
             "{\"head_sha\":\"$stale\",\"all_passed\":true,\"timestamp_utc\":\"2026-12-26T00:00:00Z\"}",
@@ -419,16 +423,21 @@ test "guards_extended: ci_local requires exact current HEAD, boolean all_passed 
             "{\"head_sha\":\"$sha\",\"all_passed\":false,\"timestamp_utc\":\"2026-12-26T00:00:00Z\"}",
             "{\"head_sha\":\"$sha\",\"all_passed\":\"true\",\"timestamp_utc\":\"2026-12-26T00:00:00Z\"}",
             "{\"head_sha\":\"$sha\",\"all_passed\":true}",
+            "{\"head_sha\":\"$sha\",\"all_passed\":true,\"timestamp_utc\":\"  \"}",
         ]
         for rec in invalid {
             std.sys.write_text(path, rec)?
             assert gxt_eval("{}", create, "L3").rule == "pr_verify_gate_receipt"
+            assert gxt_eval("{}", merge, "L3").rule == "pr_verify_gate_receipt"
         }
-        std.sys.write_text(path, "{\"head_sha\":\"$sha\",\"all_passed\":true,\"timestamp_utc\":\"2026-12-26T00:00:00Z\"}")?
+        std.sys.write_text(path, "{\"schema_version\":\"1.0\",\"head_sha\":\"$sha\",\"timestamp_utc\":\"2026-12-26T00:00:00Z\",\"all_passed\":true,\"base_ref\":\"origin/main\",\"source\":\"ci-local\",\"selected_tests\":[],\"checks\":[]}")?
         assert gxt_eval("{}", create, "L3").allow
-        assert !gxt_eval("{}", gxt_make_cwd_cmd("/ci", "run_command", "gh pr create && gh pr merge 42"), "L3").allow
+        assert gxt_eval("{}", merge, "L3").allow
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/ci", "run_command", "gh pr create && gh pr merge 42"), "L3").allow
+        assert !gxt_eval("{}", gxt_make_cwd_cmd("/ci", "run_command", "gh pr merge 42 && gh pr merge 43 -R evil/other"), "L3").allow
         std.sys.write_text("/ci/.git/HEAD", stale)?
         assert !gxt_eval("{}", create, "L3").allow
+        assert !gxt_eval("{}", merge, "L3").allow
     }
 }
 
@@ -650,6 +659,66 @@ test "guards_extended: smartscript_adhoc_guard capability_index healthy vs degra
 // 6. guards_extended: l2_delegation_and_topology
 // =========================================================================
 
+test "guards_extended: L2 nudge zero stages one advisory for PreInvocation while off skips tracking" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo")?
+        let ev = gxt_make_cwd_path("/repo", "c2", "edit_file", "/repo/src/a.py")
+        ev.artifact_dir = "/art"
+        let path = "/art/scratch/.topology_l2_state.json"
+        let modes = ["off", "soft", "advisory", "nudge"]
+        for mode in modes {
+            std.sys.write_text("/repo/fractalpus.config.json", "{\"topology\":{\"l2_enforce_mode\":\"$mode\",\"l2_direct_edit_soft_limit\":0}}")?
+            assert gxt_eval("{}", ev, "L2").allow
+            if mode == "off" {
+                assert fs_presence(path) == .Absent
+            } else {
+                let state = parse_json_object_secure(std.sys.Fs.read_text(path)?)?
+                assert map_get_bool(state, "pending_nudge")
+                if mode != "nudge" { assert ge_take_l2_nudge(ev, "L2").contains("L2->L3 NUDGE") }
+            }
+        }
+        std.sys.Stdio.Capture.feed_text("{\"conversationId\":\"c2\",\"cwd\":\"/repo\",\"artifactDirectoryPath\":\"/art\",\"level\":\"L2\",\"invocationNum\":2}")
+        assert run_pre_invocation() == 0
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("L2->L3 NUDGE")
+        assert ge_take_l2_nudge(ev, "L2").is_empty()
+    }
+}
+
+test "guards_extended: L2 strict counts distinct files through denial and permits edits after L3 delegation" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/fractalpus.config.json", "{\"topology\":{\"l2_enforce_mode\":\"strict\",\"l2_direct_edit_soft_limit\":2}}")?
+        let ev = gxt_make_cwd_path("/repo", "c2", "edit_file", "/repo/src/a.py")
+        ev.artifact_dir = "/art"
+        assert gxt_eval("{}", ev, "L2").allow
+        ev.file_paths = ["src/./a.py"]
+        assert gxt_eval("{}", ev, "L2").allow
+        ev.file_paths = ["src/b.py"]
+        assert gxt_eval("{}", ev, "L2").rule == "topology_l2_edit_limit"
+        let state = std.sys.Fs.read_text("/art/scratch/.topology_l2_state.json")?
+        assert state.contains("\"edited_files\":[\"src/a.py\",\"src/b.py\"]")
+        assert state.contains("\"concern_buckets\":[\"code\"]")
+        let launch = gxt_make_cwd_cmd("/repo", "run_command", "fractalpus bus launch-one --level L3")
+        launch.artifact_dir = "/art"
+        assert gxt_eval("{}", launch, "L2").allow
+        assert gxt_eval("{}", ev, "L2").allow
+    }
+}
+
+test "guards_extended: L2 strict blocks the second concern below the file threshold" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/fractalpus.config.json", "{\"topology\":{\"l2_enforce_mode\":\"strict\",\"l2_direct_edit_soft_limit\":5}}")?
+        let ev = gxt_make_cwd_path("/repo", "c2", "edit_file", "src/a.py")
+        assert gxt_eval("{}", ev, "L2").allow
+        ev.file_paths = ["tests/test_a.py"]
+        assert gxt_eval("{}", ev, "L2").rule == "topology_l2_edit_limit"
+        let state = std.sys.Fs.read_text("/repo/.ops/shifts/.topology_l2_state_c2.json")?
+        assert state.contains("\"concern_buckets\":[\"code\",\"tests\"]")
+    }
+}
+
 test "guards_extended: L2 strict zero allows a sniper and blocks the next non-sniper edit" {
     provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops")?
@@ -856,6 +925,36 @@ test "guards_extended: all tools check every supplied credential path" {
             assert gxt_eval("{}", ev, "L3").rule == "safety_forbidden_path_supplement"
             ev.file_paths = [".environment"]
             assert gxt_eval("{}", ev, "L3").allow
+        }
+    }
+}
+
+test "configured topology off survives the complete PreToolUse dispatcher" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/configured/.ops")?
+        let edit = "{\"cwd\":\"/configured\",\"level\":\"L1\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/app.py\"}}"
+        assert bb1_parse_decision(evaluate_pre_tool_payload(edit)) is .Some("deny")
+        std.sys.write_text("/configured/.ops/fractalpus.json", "{\"topology\":{\"enforce_topology_hook\":false}}")?
+        assert bb1_parse_decision(evaluate_pre_tool_payload(edit)) is .Some("allow")
+    }
+}
+
+test "configured push rails apply independently in the primary guard and supplement" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/rails/.ops")?
+        for (switch_name, allowed, denied) in [
+            ("block_force_push", "--force origin feature", "--force origin main"),
+            ("block_force_push", "origin +feature", "origin +feature:main"),
+            ("block_no_verify", "--no-verify origin feature", "--no-verify --force origin feature"),
+            ("block_direct_main_push", "origin HEAD:main", "--force origin HEAD:main"),
+        ] {
+            std.sys.write_text("/rails/.ops/fractalpus.json", "{\"safety_rails\":{\"$switch_name\":false}}")?
+            for prefix in ["git push", "env git push"] {
+                let ok = evaluate_pre_tool_payload("{\"cwd\":\"/rails\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"$prefix $allowed\"}}")
+                assert bb1_parse_decision(ok) is .Some("allow")
+                let blocked = evaluate_pre_tool_payload("{\"cwd\":\"/rails\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"$prefix $denied\"}}")
+                assert bb1_parse_decision(blocked) is .Some("deny")
+            }
         }
     }
 }

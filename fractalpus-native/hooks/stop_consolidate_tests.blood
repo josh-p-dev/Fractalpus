@@ -79,6 +79,49 @@ test "stop_consolidate: repeated tier_a commands promote idempotently" {
     }
 }
 
+test "stop_consolidate: JIT excluded phrase in a git log argument stays Tier B" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let cmd = "git log --grep=\"git commit\""
+        assert !jit_is_eligible_for_tier_a(true, cmd, false, false)
+        let motif = jw_normalize_motif_key(cmd)
+        let slug = jw_slug_from_motif(motif)
+        let first = jw_build_wal_line(101, "Bash", cmd, motif, slug, false, 0, false, false, "session")
+        let second = jw_build_wal_line(102, "Bash", cmd, motif, slug, false, 0, false, false, "session")
+        std.sys.write_text("/repo/.ops/trajectory_wal.jsonl", "$first\n$second\n")?
+        let root = std.SecureMap.new<str, std.json.Value>()?
+        let out = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out.contains("\"promoted_count\":0")
+        assert out.contains("\"tier_b_queued_count\":1")
+        assert !std.sys.Fs.exists("/repo/.ops/smartscripts")?
+    }
+}
+
+test "stop_consolidate: WAL echoes in events count once until a distinct observation arrives" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let cmd = "git status"
+        let motif = jw_normalize_motif_key(cmd)
+        let slug = jw_slug_from_motif(motif)
+        let row = jw_build_wal_line(101, "Bash", cmd, motif, slug, false, 0, false, false, "session")
+        let by_id = "{\"command\":\"git diff\",\"request_id\":\"call-1\"}"
+        let legacy = "{\"command\":\"blood check\"}"
+        std.sys.write_text("/repo/.ops/trajectory_wal.jsonl", "$row\n$by_id\n$legacy\n")?
+        let echo = "{\"request_id\":\"extra-id\",\"ts_ns\":101,\"tool_name\":\"bash\",\"command\":\" git   status \"}"
+        let root = parse_json_object_secure("{\"events\":[$echo,$by_id,$legacy]}")?
+        let out = evaluate_stop_consolidate(root, sc_test_event("/repo"))
+        assert out.contains("\"promoted_count\":0")
+        assert out.contains("\"tier_b_queued_count\":0")
+        assert !std.sys.Fs.exists("/repo/.ops/smartscripts")?
+        let next = parse_json_object_secure("{\"events\":[$echo,{\"ts_ns\":102,\"tool\":\"Bash\",\"command\":\"git status\"}]}")?
+        let result = evaluate_stop_consolidate(next, sc_test_event("/repo"))
+        assert result.contains("\"promoted_count\":1")
+        assert std.sys.Fs.exists("/repo/.ops/smartscripts/$slug.json")?
+    }
+}
+
 test "stop_consolidate: unsafe repeated commands queue to tier_b deduplicated" {
     provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Clock.Test.reset()
@@ -136,6 +179,19 @@ test "stop_consolidate: redacted scars written to graveyard and deduplicated" {
         assert !graveyard.contains(fake_sk)
         assert !graveyard.contains("supersecret99")
         assert graveyard.contains("[REDACTED")
+        let ids = std.SecureMap.new<str, bool>()?
+        for line in graveyard.lines() {
+            if line.trim().is_empty() { continue }
+            let scar = parse_json_object_secure(line)?
+            let id = map_get_str(scar, "scar_id")
+            let sig = sc_fnv1a_32_hex(map_get_str(scar, "summary"))
+            assert map_get_str(scar, "event") == "scar"
+            assert id == "scar-$sig"
+            assert map_get_str(scar, "id") == id
+            assert !ids.contains_str(id)
+            ids.insert(id, true)
+        }
+        assert ids.len() == 3
 
         let out2 = evaluate_stop_consolidate(root, sc_test_event("/repo"))
         assert out2.contains("\"effective\":false")

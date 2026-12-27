@@ -71,6 +71,87 @@ test "verify_audio_manifest is fail-closed on short duration, missing segments, 
     assert(bad_m.reason == "invalid_json")
 }
 
+test "compile_cuesheet populates chapters, skips H1 and horizontal rules, and parses all speaker formats" {
+    let md = "# Episode Title Should Be Skipped\n---\n## Chapter 1: Formats\n- Maya: Bullet plain line.\n***\n[Leo]: Bracket line.\n___\n**Maya**: Bold outside colon.\n# Mid-Script H1 Skipped\n**Leo:** Bold inside colon.\nMaya: Plain colon line.\n- **[Leo]:** Bullet bracket bold line.\n- **Maya**: Bullet bold outside colon.\n- [Leo]: Bullet bracket line.\n- **Maya:** Bullet bold inside colon.\n## Chapter 2: Wrap\nLeo: Final wrap.\n"
+    let cues = compile_cuesheet(md, 1u64, 148u64, "af_heart,am_michael", 420u64)
+    assert(cues.ok)
+    assert(cues.chapter_count == 2u64)
+    assert(cues.chapters.len() == 2u64)
+    assert(cues.chapters[0u64].id == "ch_01")
+    assert(cues.chapters[0u64].title == "Chapter 1: Formats")
+    assert(cues.chapters[0u64].segments.len() == 9u64)
+    assert(cues.chapters[1u64].id == "ch_02")
+    assert(cues.chapters[1u64].title == "Chapter 2: Wrap")
+    assert(cues.chapters[1u64].segments.len() == 1u64)
+    assert(cues.segment_count == 10u64)
+    assert(cues.segments[0u64].speaker == "Maya")
+    assert(cues.segments[0u64].text == "Bullet plain line.")
+    assert(cues.segments[1u64].speaker == "Leo")
+    assert(cues.segments[1u64].text == "Bracket line.")
+    assert(cues.segments[2u64].speaker == "Maya")
+    assert(cues.segments[2u64].text == "Bold outside colon.")
+    assert(cues.segments[3u64].speaker == "Leo")
+    assert(cues.segments[3u64].text == "Bold inside colon.")
+    assert(cues.segments[4u64].speaker == "Maya")
+    assert(cues.segments[4u64].text == "Plain colon line.")
+    assert(cues.segments[5u64].speaker == "Leo")
+    assert(cues.segments[5u64].text == "Bullet bracket bold line.")
+    assert(cues.segments[6u64].speaker == "Maya")
+    assert(cues.segments[6u64].text == "Bullet bold outside colon.")
+    assert(cues.segments[7u64].speaker == "Leo")
+    assert(cues.segments[7u64].text == "Bullet bracket line.")
+    assert(cues.segments[8u64].speaker == "Maya")
+    assert(cues.segments[8u64].text == "Bullet bold inside colon.")
+    // Mid-script H1 must not mark the previous turn as a chapter end
+    assert(cues.segments[2u64].pause_ms_after == 520u64)
+    for i in 0u64..cues.segments.len() {
+        assert(!std.text.contains(cues.segments[i].text, "Episode Title"))
+        assert(!std.text.contains(cues.segments[i].text, "Mid-Script H1"))
+        assert(!std.text.contains(cues.segments[i].text, "Maya:"))
+        assert(!std.text.contains(cues.segments[i].text, "Leo:"))
+        assert(!std.text.contains(cues.segments[i].text, "["))
+        assert(!std.text.contains(cues.segments[i].text, "]"))
+    }
+}
+
+test "verify_audio_manifest fails closed on leaked_speaker_prefixes and insufficient_distinct_voices" {
+    let leaked_m = verify_audio_manifest("{\"actual_duration_seconds\":2850,\"min_required_seconds\":2700,\"segment_count\":42,\"missing_segments\":0,\"leaked_speaker_prefixes\":2}", 45u64)
+    assert(!leaked_m.ok)
+    assert(leaked_m.reason == "leaked_speaker_prefixes")
+
+    let one_voice = verify_audio_manifest("{\"actual_duration_seconds\":2850,\"min_required_seconds\":2700,\"segment_count\":42,\"missing_segments\":0,\"expected_voices\":2,\"voice_counts\":{\"af_heart\":42,\"am_michael\":0}}", 45u64)
+    assert(!one_voice.ok)
+    assert(one_voice.reason == "insufficient_distinct_voices")
+
+    let no_counts = verify_audio_manifest("{\"actual_duration_seconds\":2850,\"min_required_seconds\":2700,\"segment_count\":42,\"missing_segments\":0,\"expected_voices\":2}", 45u64)
+    assert(!no_counts.ok)
+    assert(no_counts.reason == "insufficient_distinct_voices")
+
+    let two_voices_ok = verify_audio_manifest("{\"actual_duration_seconds\":2850,\"min_required_seconds\":2700,\"segment_count\":42,\"missing_segments\":0,\"expected_voices\":2,\"leaked_speaker_prefixes\":0,\"voice_counts\":{\"af_heart\":21,\"am_michael\":21}}", 45u64)
+    assert(two_voices_ok.ok)
+    assert(two_voices_ok.reason == "ok")
+
+    let silent_m = verify_audio_manifest("{\"actual_duration_seconds\":2850,\"min_required_seconds\":2700,\"segment_count\":42,\"missing_segments\":0,\"silent_chapters\":1}", 45u64)
+    assert(!silent_m.ok)
+    assert(silent_m.reason == "silent_chapters")
+}
+
+test "compile_cuesheet preserves repeated chapter order, strips inline URLs, and supports 3+ voices" {
+    let md = "## Intro\nMaya: Visit https://example.com/docs and http://foo.bar/baz today.\n## Deep Dive\nLeo: Second chapter.\n## Intro\nAlex: Returning to intro without merging.\n"
+    let cues = compile_cuesheet(md, 1u64, 148u64, "af_heart,am_michael,bf_emma", 420u64)
+    assert(cues.ok)
+    assert(cues.voices.len() == 3u64)
+    assert(cues.voices[2u64] == "bf_emma")
+    assert(cues.chapter_count == 3u64)
+    assert(cues.chapters.len() == 3u64)
+    assert(cues.chapters[0u64].title == "Intro")
+    assert(cues.chapters[1u64].title == "Deep Dive")
+    assert(cues.chapters[2u64].title == "Intro")
+    assert(cues.segments[2u64].voice == "bf_emma")
+    assert(!std.text.contains(cues.segments[0u64].text, "https://example.com"))
+    assert(!std.text.contains(cues.segments[0u64].text, "http://foo.bar"))
+}
+
 priv fn test_podcast_entrypoint() needs { std.sys.Stdio, std.sys.Fs } {
     assert(run_cli_args(["--version", "--json"]) == 0u8)
     assert(run_cli_args(["health"]) == 0u8)

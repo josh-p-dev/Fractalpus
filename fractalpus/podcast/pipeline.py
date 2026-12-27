@@ -2,26 +2,165 @@
 
 from __future__ import annotations
 
+from array import array
 from collections.abc import Mapping, Sequence
 import json
+import math
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from typing import Any
 import wave
 
-from fractalpus.humanizer.bridge import discover_native_binary
-from fractalpus.podcast.kokoro_driver import run_kokoro_batch
+from fractalpus.podcast.kokoro_driver import discover_kokoro_runtime, run_kokoro_batch
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _NATIVE_TIMEOUT_S = 15.0
 _CHAPTER_RE = re.compile(r"^##\s+(.+)$")
-_SPEAKER_RE = re.compile(r"^\*\*([A-Za-z0-9 _-]+):\*\*\s*(.+)$")
+_H1_RE = re.compile(r"^#(?!#)\s+")
+_HR_RE = re.compile(r"^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$")
+_FENCE_RE = re.compile(r"^(?:```|~~~)")
+_BULLET_PREFIX_RE = re.compile(r"^(?:-\s+|•\s+|\*\s+)")
+_SPEAKER_BOLD_BRACKET_RE = re.compile(
+    r"^\*\*\[([A-Za-z][A-Za-z0-9 _-]{0,31})\]\s*(?::\*\*|\*\*:)\s*(.+)$"
+)
+_SPEAKER_BOLD_RE = re.compile(
+    r"^\*\*([A-Za-z][A-Za-z0-9 _-]{0,31})\s*(?::\*\*|\*\*:)\s*(.+)$"
+)
+_SPEAKER_BRACKET_RE = re.compile(r"^\[([A-Za-z][A-Za-z0-9 _-]{0,31})\]:\s*(.+)$")
+_SPEAKER_BARE_RE = re.compile(
+    r"^([A-Za-z][A-Za-z0-9_-]*(?:\s+[A-Za-z0-9][A-Za-z0-9_-]*)?):\s*(.+)$"
+)
+_CHAPTER_LABEL_RE = re.compile(r"^chapter\s+\d+\b", re.IGNORECASE)
+_NON_SPEAKER_LABELS = frozenset(
+    {
+        "http",
+        "https",
+        "ftp",
+        "ftps",
+        "file",
+        "mailto",
+        "ssh",
+        "git",
+        "urn",
+        "data",
+        "note",
+        "notes",
+        "warning",
+        "tip",
+        "important",
+        "caution",
+        "example",
+        "summary",
+        "chapter",
+        "section",
+        "source",
+        "sources",
+        "link",
+        "links",
+        "ref",
+        "refs",
+        "url",
+        "output",
+        "input",
+        "error",
+        "status",
+        "todo",
+        "fixme",
+        "title",
+        "subtitle",
+        "topic",
+        "duration",
+        "date",
+        "episode",
+        "tl",
+        "tldr",
+    }
+)
+_LEAKED_SPEAKER_RE = re.compile(
+    r"^\s*(?:Maya|Leo|Narrator|Host|Speaker|Guest|Interviewer|Co-Host|Cohost)\s*:",
+    re.IGNORECASE,
+)
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 _URL_RE = re.compile(r"https?://\S+")
-_SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
+_SHA_RE = re.compile(
+    r"(?=\b[0-9a-f]{7,40}\b)(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}",
+    re.IGNORECASE,
+)
+_VERSION_RE = re.compile(r"\bv(\d+)\.(\d+)(?:\.(\d+))?\b", re.IGNORECASE)
+_ISSUE_REF_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_-]*)\s+#(\d+)\b")
+_SUBCENT_DOLLAR_RE = re.compile(r"\$(0\.00\d+)\b")
+_ARROW_RE = re.compile(r"(?:[-=]{2,}>|->|=>|→|⇒)")
+_LONG_SYMBOL_RUN_RE = re.compile(r"[-_=]{3,}")
+_DOUBLE_DASH_RE = re.compile(r"\s--\s")
+_PIPE_RE = re.compile(r"\|+")
 _MD_SYNTAX_RE = re.compile(r"[`*_~#]+")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,.;:!?])")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+TARGET_RMS = 0.085
+PEAK_CEILING_DBTP = -1.5
+PEAK_CEILING = 10.0 ** (PEAK_CEILING_DBTP / 20.0)
+
+_PYTHON_MASTER_SCRIPT = r"""
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+import soundfile as sf
+
+TARGET_RMS = 0.085
+PEAK_CEILING = 10.0 ** (-1.5 / 20.0)
+
+
+def main() -> int:
+    wav_paths = [Path(p) for p in json.loads(sys.argv[1])]
+    out_wav = Path(sys.argv[2])
+    arrays = []
+    target_sr = None
+    for path in wav_paths:
+        data, sr = sf.read(str(path), dtype="float32", always_2d=False)
+        arr = np.asarray(data, dtype=np.float32)
+        if arr.ndim == 2:
+            arr = arr.mean(axis=1)
+        if arr.size == 0:
+            continue
+        if target_sr is None:
+            target_sr = int(sr)
+        elif int(sr) != target_sr and arr.size > 1:
+            new_len = max(1, int(round(arr.size * (float(target_sr) / float(sr)))))
+            arr = np.interp(
+                np.linspace(0, arr.size - 1, new_len, dtype=np.float32),
+                np.arange(arr.size, dtype=np.float32),
+                arr,
+            ).astype(np.float32)
+        arrays.append(arr)
+    if not arrays or target_sr is None:
+        return 2
+    audio = np.concatenate(arrays)
+    rms = float(np.sqrt(np.mean(np.square(audio)))) if audio.size else 0.0
+    if rms > 1e-6:
+        audio = audio * (TARGET_RMS / rms)
+    knee = 0.70 * PEAK_CEILING
+    abs_x = np.abs(audio)
+    over = abs_x > knee
+    if np.any(over):
+        headroom = PEAK_CEILING - knee
+        audio = audio.copy()
+        audio[over] = np.sign(audio[over]) * (
+            knee + headroom * np.tanh((abs_x[over] - knee) / headroom)
+        )
+    audio = np.clip(audio, -PEAK_CEILING, PEAK_CEILING)
+    sf.write(str(out_wav), audio, target_sr, subtype="PCM_16")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
 
 
 def _try_native_podcast(
@@ -31,7 +170,12 @@ def _try_native_podcast(
     stdin_text: str | None = None,
     native_bin: str | None = None,
 ) -> dict[str, Any] | None:
-    binary = native_bin if native_bin is not None else discover_native_binary()
+    if native_bin is not None:
+        binary = native_bin
+    else:
+        from fractalpus.humanizer.bridge import discover_native_binary
+
+        binary = discover_native_binary()
     if not binary:
         return None
     argv = [binary, "podcast", subcommand, *args, "--json"]
@@ -66,12 +210,200 @@ def _try_native_podcast(
     return None
 
 
-def _sanitize_spoken_text(text: str) -> str:
-    cleaned = _URL_RE.sub("", text or "")
+def _replace_version(match: re.Match[str]) -> str:
+    major, minor, patch = match.group(1), match.group(2), match.group(3)
+    if major == "5" and minor == "0" and patch == "0":
+        return "version 5"
+    if patch is None or patch == "0":
+        return f"version {major}.{minor}"
+    return f"version {major}.{minor}.{patch}"
+
+
+def _replace_subcent_dollar(match: re.Match[str]) -> str:
+    val = float(match.group(1))
+    cents = val * 100.0
+    if cents < 0.01:
+        cents_str = f"{cents:.10f}".rstrip("0").rstrip(".")
+    else:
+        cents_str = f"{cents:.2f}".rstrip("0").rstrip(".")
+    return f"{cents_str} cents"
+
+
+def normalize_spoken_text(text: str) -> str:
+    """Normalize script text into natural spoken English for TTS synthesis."""
+    cleaned = _MD_LINK_RE.sub(r"\1", text or "")
+    cleaned = _URL_RE.sub("", cleaned)
     cleaned = _SHA_RE.sub("", cleaned)
+    cleaned = _VERSION_RE.sub(_replace_version, cleaned)
+    cleaned = _ISSUE_REF_RE.sub(r"\1 \2", cleaned)
+    cleaned = _SUBCENT_DOLLAR_RE.sub(_replace_subcent_dollar, cleaned)
+    cleaned = _ARROW_RE.sub(" ", cleaned)
+    cleaned = _LONG_SYMBOL_RUN_RE.sub(" ", cleaned)
+    cleaned = _DOUBLE_DASH_RE.sub(" ", cleaned)
+    cleaned = _PIPE_RE.sub(" ", cleaned)
     cleaned = _MD_SYNTAX_RE.sub("", cleaned)
+    cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
+
+
+def _sanitize_spoken_text(text: str) -> str:
+    return normalize_spoken_text(text)
+
+
+def _parse_speaker_line(line: str) -> tuple[str, str] | None:
+    """Parse common markdown/plain dialogue speaker prefixes and return ``(speaker, text)``."""
+    stripped = _BULLET_PREFIX_RE.sub("", line).strip()
+    if not stripped:
+        return None
+
+    for pattern in (_SPEAKER_BOLD_BRACKET_RE, _SPEAKER_BOLD_RE, _SPEAKER_BRACKET_RE):
+        match = pattern.match(stripped)
+        if match:
+            speaker = match.group(1).strip()
+            spoken = match.group(2).strip()
+            if _CHAPTER_LABEL_RE.match(speaker):
+                return None
+            return (speaker, spoken)
+
+    bare_match = _SPEAKER_BARE_RE.match(stripped)
+    if bare_match:
+        speaker = bare_match.group(1).strip()
+        spoken = bare_match.group(2).strip()
+        if (
+            len(speaker) <= 24
+            and speaker.lower() not in _NON_SPEAKER_LABELS
+            and not _CHAPTER_LABEL_RE.match(speaker)
+            and not spoken.startswith("//")
+        ):
+            return (speaker, spoken)
+
+    return None
+
+
+def _count_leaked_in_container(container: Mapping[str, Any] | None) -> int:
+    if not isinstance(container, Mapping):
+        return 0
+    leaked = 0
+    chapters = container.get("chapters")
+    if isinstance(chapters, list) and chapters:
+        for ch in chapters:
+            if not isinstance(ch, Mapping):
+                continue
+            for seg in ch.get("segments") or []:
+                if isinstance(seg, Mapping) and _LEAKED_SPEAKER_RE.search(str(seg.get("text") or "")):
+                    leaked += 1
+        return leaked
+    for seg in container.get("segments") or []:
+        if isinstance(seg, Mapping) and _LEAKED_SPEAKER_RE.search(str(seg.get("text") or "")):
+            leaked += 1
+    return leaked
+
+
+def _aggregate_voice_counts(
+    manifest: Mapping[str, Any],
+    cue_sheet: Mapping[str, Any] | None = None,
+) -> dict[str, int]:
+    raw_vc = manifest.get("voice_counts")
+    if isinstance(raw_vc, Mapping) and raw_vc:
+        return {str(k): int(v) for k, v in raw_vc.items()}
+
+    counts: dict[str, int] = {}
+    chapters = manifest.get("chapters")
+    if isinstance(chapters, list) and chapters:
+        for ch in chapters:
+            if not isinstance(ch, Mapping):
+                continue
+            ch_vc = ch.get("voice_counts")
+            if isinstance(ch_vc, Mapping) and ch_vc:
+                for k, v in ch_vc.items():
+                    counts[str(k)] = counts.get(str(k), 0) + int(v)
+            else:
+                for seg in ch.get("segments") or []:
+                    if isinstance(seg, Mapping) and seg.get("voice"):
+                        v = str(seg["voice"])
+                        counts[v] = counts.get(v, 0) + 1
+        if counts:
+            return counts
+
+    if isinstance(cue_sheet, Mapping):
+        cue_vc = cue_sheet.get("voice_counts")
+        if isinstance(cue_vc, Mapping) and cue_vc:
+            return {str(k): int(v) for k, v in cue_vc.items()}
+        cue_chapters = cue_sheet.get("chapters")
+        if isinstance(cue_chapters, list) and cue_chapters:
+            for ch in cue_chapters:
+                if not isinstance(ch, Mapping):
+                    continue
+                for seg in ch.get("segments") or []:
+                    if isinstance(seg, Mapping) and seg.get("voice"):
+                        v = str(seg["voice"])
+                        counts[v] = counts.get(v, 0) + 1
+        else:
+            for seg in cue_sheet.get("segments") or []:
+                if isinstance(seg, Mapping) and seg.get("voice"):
+                    v = str(seg["voice"])
+                    counts[v] = counts.get(v, 0) + 1
+    return counts
+
+
+def _normalize_cue_sheet(raw: Mapping[str, Any], *, voice_list: list[str]) -> dict[str, Any]:
+    out = dict(raw)
+    raw_chapters = out.get("chapters")
+    raw_segments = out.get("segments")
+    if (not isinstance(raw_chapters, list) or not raw_chapters) and isinstance(raw_segments, list) and raw_segments:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for seg in raw_segments:
+            if not isinstance(seg, Mapping):
+                continue
+            ch_title = str(seg.get("chapter") or "Chapter 1").strip() or "Chapter 1"
+            grouped.setdefault(ch_title, []).append(dict(seg))
+        chapters = [
+            {"id": f"ch_{idx:02d}", "title": title, "segments": segs}
+            for idx, (title, segs) in enumerate(grouped.items(), start=1)
+        ]
+        out["chapters"] = chapters
+    else:
+        chapters = [dict(ch) for ch in raw_chapters] if isinstance(raw_chapters, list) else []
+        out["chapters"] = chapters
+
+    speaker_voice_map: dict[str, str] = {}
+    existing_svm = out.get("speaker_voice_map")
+    if isinstance(existing_svm, Mapping):
+        speaker_voice_map = {str(k): str(v) for k, v in existing_svm.items()}
+
+    voice_counts: dict[str, int] = {}
+    leaked = 0
+    total_segments = 0
+    total_words = 0
+
+    for ch in chapters:
+        for seg in ch.get("segments") or []:
+            if not isinstance(seg, Mapping):
+                continue
+            total_segments += 1
+            text = str(seg.get("text") or "")
+            total_words += len(text.split())
+            if _LEAKED_SPEAKER_RE.search(text):
+                leaked += 1
+            speaker = str(seg.get("speaker") or "").strip()
+            voice = str(seg.get("voice") or "").strip()
+            if speaker and not voice:
+                if speaker not in speaker_voice_map:
+                    speaker_voice_map[speaker] = voice_list[len(speaker_voice_map) % len(voice_list)]
+                voice = speaker_voice_map[speaker]
+            elif speaker and voice and speaker not in speaker_voice_map:
+                speaker_voice_map[speaker] = voice
+            if voice:
+                voice_counts[voice] = voice_counts.get(voice, 0) + 1
+
+    out["speaker_voice_map"] = speaker_voice_map
+    out["voice_counts"] = voice_counts
+    out["leaked_speaker_prefixes"] = leaked
+    out.setdefault("chapter_count", len(chapters))
+    out.setdefault("segment_count", total_segments)
+    out.setdefault("total_words", total_words)
+    return out
 
 
 def _chunk_text(text: str, max_chunk_chars: int = 420) -> list[str]:
@@ -189,13 +521,16 @@ def compile_cues(
             stdin_text=markdown_text,
         )
         if native is not None:
-            return native
+            return _normalize_cue_sheet(native, voice_list=voice_list)
 
     chapters: list[dict[str, Any]] = []
     speaker_to_voice: dict[str, str] = {}
+    voice_counts: dict[str, int] = {}
     current_chapter: dict[str, Any] | None = None
     total_words = 0
     total_segments = 0
+    leaked_speaker_prefixes = 0
+    in_code_block = False
 
     def _ensure_chapter(title: str = "Chapter 1") -> dict[str, Any]:
         nonlocal current_chapter
@@ -209,6 +544,13 @@ def compile_cues(
         line = raw_line.strip()
         if not line:
             continue
+        if _FENCE_RE.match(line):
+            in_code_block = not in_code_block
+            continue
+        if in_code_block:
+            continue
+        if _H1_RE.match(line) or _HR_RE.match(line):
+            continue
         ch_match = _CHAPTER_RE.match(line)
         if ch_match:
             ch_id = f"ch_{len(chapters) + 1:02d}"
@@ -216,10 +558,9 @@ def compile_cues(
             chapters.append(current_chapter)
             continue
 
-        sp_match = _SPEAKER_RE.match(line)
-        if sp_match:
-            speaker = sp_match.group(1).strip()
-            spoken = sp_match.group(2).strip()
+        parsed = _parse_speaker_line(line)
+        if parsed is not None:
+            speaker, spoken = parsed
         else:
             speaker = "Narrator"
             spoken = line
@@ -232,6 +573,9 @@ def compile_cues(
         for chunk in _chunk_text(spoken, max_chunk_chars=max(80, int(max_chunk_chars))):
             total_segments += 1
             total_words += len(chunk.split())
+            voice_counts[voice] = voice_counts.get(voice, 0) + 1
+            if _LEAKED_SPEAKER_RE.search(chunk):
+                leaked_speaker_prefixes += 1
             ch["segments"].append(
                 {
                     "id": f"{ch['id']}_seg_{len(ch['segments']) + 1:04d}",
@@ -250,6 +594,8 @@ def compile_cues(
         "max_chunk_chars": int(max_chunk_chars),
         "voices": voice_list,
         "speaker_voice_map": speaker_to_voice,
+        "voice_counts": voice_counts,
+        "leaked_speaker_prefixes": leaked_speaker_prefixes,
         "chapter_count": len(chapters),
         "segment_count": total_segments,
         "total_words": total_words,
@@ -262,23 +608,132 @@ def verify_manifest(
     manifest: Mapping[str, Any],
     *,
     min_minutes: int = 45,
+    expected_voices: int | None = None,
+    cue_sheet: Mapping[str, Any] | None = None,
     prefer_native: bool = True,
 ) -> dict[str, Any]:
     """Fail-closed verification of a synthesis or episode manifest."""
+    raw_expected = (
+        expected_voices if expected_voices is not None else manifest.get("expected_voices")
+    )
+    effective_expected: int | None = None
+    policy_reasons: list[str] = []
+    if raw_expected is not None:
+        if isinstance(raw_expected, bool):
+            policy_reasons.append(f"invalid_expected_voices: {raw_expected!r}")
+        else:
+            try:
+                parsed_expected = int(raw_expected)
+                if isinstance(raw_expected, float) and not raw_expected.is_integer():
+                    policy_reasons.append(f"invalid_expected_voices: {raw_expected!r}")
+                elif parsed_expected < 1:
+                    policy_reasons.append(f"invalid_expected_voices: {raw_expected!r}")
+                else:
+                    effective_expected = parsed_expected
+            except (TypeError, ValueError):
+                policy_reasons.append(f"invalid_expected_voices: {raw_expected!r}")
+
+    chapters = manifest.get("chapters")
+    chapter_voice_counts: dict[str, int] = {}
+    ch_missing_sum = 0
+    ch_leaked_sum = 0
+    if isinstance(chapters, list):
+        for ch in chapters:
+            if not isinstance(ch, Mapping):
+                continue
+            ch_missing_sum += int(ch.get("missing_segments") or 0)
+            ch_leaked_sum += int(ch.get("leaked_speaker_prefixes") or 0)
+            ch_vc = ch.get("voice_counts")
+            if isinstance(ch_vc, Mapping) and ch_vc:
+                for k, v in ch_vc.items():
+                    chapter_voice_counts[str(k)] = chapter_voice_counts.get(str(k), 0) + int(v)
+            else:
+                for seg in ch.get("segments") or []:
+                    if isinstance(seg, Mapping) and seg.get("voice"):
+                        v = str(seg["voice"])
+                        chapter_voice_counts[v] = chapter_voice_counts.get(v, 0) + 1
+
+    raw_vc = manifest.get("voice_counts")
+    if chapter_voice_counts:
+        if isinstance(raw_vc, Mapping) and raw_vc:
+            agg_nonzero = {str(k): int(v) for k, v in raw_vc.items() if int(v) > 0}
+            ch_nonzero = {k: v for k, v in chapter_voice_counts.items() if v > 0}
+            if agg_nonzero != ch_nonzero:
+                policy_reasons.append("voice_counts_mismatch")
+        voice_counts = chapter_voice_counts
+    else:
+        voice_counts = _aggregate_voice_counts(manifest, cue_sheet=cue_sheet)
+
+    active_voices = {v: c for v, c in voice_counts.items() if c > 0}
+    distinct_active_voices = len(active_voices)
+    total_voice_segments = sum(active_voices.values())
+
+    if (
+        ("chapters" in manifest or "voice_counts" in manifest)
+        and total_voice_segments == 0
+        and (
+            (isinstance(chapters, list) and len(chapters) == 0)
+            or (isinstance(raw_vc, Mapping) and len(raw_vc) == 0)
+            or (isinstance(raw_vc, Mapping) and sum(int(v) for v in raw_vc.values()) == 0)
+        )
+    ):
+        policy_reasons.append("zero_segments")
+
+    cue_leaked_count = (
+        int(cue_sheet.get("leaked_speaker_prefixes") or 0)
+        if isinstance(cue_sheet, Mapping)
+        else 0
+    )
+    leaked_speaker_prefixes = max(
+        int(manifest.get("leaked_speaker_prefixes") or 0),
+        ch_leaked_sum,
+        cue_leaked_count,
+        _count_leaked_in_container(cue_sheet),
+        _count_leaked_in_container(manifest),
+    )
+
+    missing_segments = max(int(manifest.get("missing_segments") or 0), ch_missing_sum)
+    if effective_expected is not None and effective_expected >= 2:
+        if distinct_active_voices < effective_expected:
+            policy_reasons.append(
+                f"insufficient_distinct_voices: {distinct_active_voices} < {effective_expected}"
+            )
+        if total_voice_segments > 0:
+            for voice, count in sorted(active_voices.items()):
+                share = float(count) / float(total_voice_segments)
+                if share < 0.20:
+                    policy_reasons.append(
+                        f"voice_imbalance: {voice}={count}/{total_voice_segments} "
+                        f"({share * 100.0:.1f}% < 20.0%)"
+                    )
+    if leaked_speaker_prefixes > 0:
+        policy_reasons.append(f"leaked_speaker_prefixes: {leaked_speaker_prefixes}")
+
     if prefer_native:
+        native_payload = dict(manifest)
+        native_payload["missing_segments"] = missing_segments
         native = _try_native_podcast(
             "verify",
             ["--input", "-", "--min-minutes", str(min_minutes)],
-            stdin_text=json.dumps(dict(manifest)),
+            stdin_text=json.dumps(native_payload),
         )
         if native is not None:
+            native_reasons = [str(r) for r in (native.get("reasons") or [])]
+            for reason in policy_reasons:
+                if reason not in native_reasons:
+                    native_reasons.append(reason)
+            native["reasons"] = native_reasons
+            native["ok"] = bool(native.get("ok", True)) and len(native_reasons) == 0
+            native["missing_segments"] = missing_segments
+            native["voice_counts"] = voice_counts
+            native["distinct_active_voices"] = distinct_active_voices
+            native["expected_voices"] = effective_expected
+            native["leaked_speaker_prefixes"] = leaked_speaker_prefixes
             return native
 
     min_seconds = float(min_minutes) * 60.0
     actual_seconds = float(manifest.get("actual_duration_seconds") or 0.0)
-    missing_segments = int(manifest.get("missing_segments") or 0)
     silent_chapters = int(manifest.get("silent_chapters") or 0)
-    chapters = manifest.get("chapters") or []
     if isinstance(chapters, list):
         silent_chapters = max(
             silent_chapters,
@@ -294,6 +749,7 @@ def verify_manifest(
         reasons.append(f"missing_segments: {missing_segments}")
     if silent_chapters > 0:
         reasons.append(f"silent_chapters: {silent_chapters}")
+    reasons.extend(policy_reasons)
 
     return {
         "backend": "python_fallback",
@@ -303,8 +759,191 @@ def verify_manifest(
         "actual_duration_seconds": round(actual_seconds, 3),
         "missing_segments": missing_segments,
         "silent_chapters": silent_chapters,
+        "voice_counts": voice_counts,
+        "distinct_active_voices": distinct_active_voices,
+        "expected_voices": effective_expected,
+        "leaked_speaker_prefixes": leaked_speaker_prefixes,
         "reasons": reasons,
     }
+
+
+def _master_chapters_stdlib(chapter_wavs: Sequence[Path], out_wav: Path) -> bool:
+    """Pure-stdlib PCM_16 WAV stitching, RMS normalization, and soft-knee limiting."""
+    samples: list[float] = []
+    target_sr: int | None = None
+
+    try:
+        for path in chapter_wavs:
+            with wave.open(str(path), "rb") as wf:
+                nchannels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+                sr = wf.getframerate()
+                nframes = wf.getnframes()
+                if sampwidth != 2 or nchannels < 1 or sr <= 0:
+                    return False
+                raw = wf.readframes(nframes)
+
+            pcm = array("h")
+            pcm.frombytes(raw)
+            if sys.byteorder != "little":
+                pcm.byteswap()
+            if not pcm:
+                continue
+
+            if nchannels == 1:
+                ch_samples = [s / 32768.0 for s in pcm]
+            else:
+                inv_scale = 1.0 / (32768.0 * float(nchannels))
+                ch_samples = [
+                    sum(pcm[i : i + nchannels]) * inv_scale
+                    for i in range(0, len(pcm) - (len(pcm) % nchannels), nchannels)
+                ]
+            if not ch_samples:
+                continue
+
+            if target_sr is None:
+                target_sr = int(sr)
+            elif int(sr) != target_sr and len(ch_samples) > 1:
+                src_len = len(ch_samples)
+                new_len = max(1, int(round(src_len * (float(target_sr) / float(sr)))))
+                if new_len == 1:
+                    ch_samples = [ch_samples[0]]
+                else:
+                    scale = float(src_len - 1) / float(new_len - 1)
+                    resampled: list[float] = []
+                    for idx in range(new_len):
+                        pos = idx * scale
+                        lo = int(pos)
+                        hi = min(lo + 1, src_len - 1)
+                        frac = pos - lo
+                        resampled.append(ch_samples[lo] * (1.0 - frac) + ch_samples[hi] * frac)
+                    ch_samples = resampled
+
+            samples.extend(ch_samples)
+
+        if not samples or target_sr is None:
+            return False
+
+        rms = math.sqrt(sum(x * x for x in samples) / float(len(samples)))
+        gain = (TARGET_RMS / rms) if rms > 1e-6 else 1.0
+        knee = 0.70 * PEAK_CEILING
+        headroom = PEAK_CEILING - knee
+
+        out_pcm = array("h")
+        for x in samples:
+            v = x * gain
+            av = abs(v)
+            if av > knee:
+                v = math.copysign(knee + headroom * math.tanh((av - knee) / headroom), v)
+            if v > PEAK_CEILING:
+                v = PEAK_CEILING
+            elif v < -PEAK_CEILING:
+                v = -PEAK_CEILING
+            out_pcm.append(max(-32768, min(32767, int(round(v * 32767.0)))))
+
+        if sys.byteorder != "little":
+            out_pcm.byteswap()
+
+        with wave.open(str(out_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(target_sr)
+            wf.writeframes(out_pcm.tobytes())
+        return out_wav.is_file()
+    except (OSError, wave.Error, ValueError):
+        return False
+
+
+def _master_chapters_python(
+    chapter_wavs: Sequence[Path],
+    out_wav: Path,
+    *,
+    python_exe: str | None = None,
+) -> bool:
+    """Stitch and loudness-master chapter WAVs in pure Python (PCM_16, -16 LUFS eq, -1.5 dBTP)."""
+    existing = [p for p in chapter_wavs if p.is_file()]
+    if not existing or len(existing) != len(chapter_wavs):
+        return False
+
+    try:
+        import numpy as np
+        import soundfile as sf
+
+        arrays: list[Any] = []
+        target_sr: int | None = None
+        for path in existing:
+            data, sr = sf.read(str(path), dtype="float32", always_2d=False)
+            arr = np.asarray(data, dtype=np.float32)
+            if arr.ndim == 2:
+                arr = arr.mean(axis=1)
+            if arr.size == 0:
+                continue
+            if target_sr is None:
+                target_sr = int(sr)
+            elif int(sr) != target_sr and arr.size > 1:
+                new_len = max(1, int(round(arr.size * (float(target_sr) / float(sr)))))
+                arr = np.interp(
+                    np.linspace(0, arr.size - 1, new_len, dtype=np.float32),
+                    np.arange(arr.size, dtype=np.float32),
+                    arr,
+                ).astype(np.float32)
+            arrays.append(arr)
+        if not arrays or target_sr is None:
+            return False
+        audio = np.concatenate(arrays)
+        rms = float(np.sqrt(np.mean(np.square(audio)))) if audio.size else 0.0
+        if rms > 1e-6:
+            audio = audio * (TARGET_RMS / rms)
+        knee = 0.70 * PEAK_CEILING
+        abs_x = np.abs(audio)
+        over = abs_x > knee
+        if np.any(over):
+            headroom = PEAK_CEILING - knee
+            audio = audio.copy()
+            audio[over] = np.sign(audio[over]) * (
+                knee + headroom * np.tanh((abs_x[over] - knee) / headroom)
+            )
+        audio = np.clip(audio, -PEAK_CEILING, PEAK_CEILING)
+        sf.write(str(out_wav), audio, target_sr, subtype="PCM_16")
+        return True
+    except ImportError:
+        pass
+    except Exception:
+        return False
+
+    py = python_exe
+    if not py:
+        try:
+            runtime = discover_kokoro_runtime(deep_import=False)
+            if runtime.get("python"):
+                py = str(runtime["python"])
+        except Exception:
+            py = None
+    if py:
+        try:
+            proc = subprocess.run(
+                [
+                    py,
+                    "-c",
+                    _PYTHON_MASTER_SCRIPT,
+                    json.dumps([str(p) for p in existing]),
+                    str(out_wav),
+                ],
+                shell=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=600.0,
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+            if proc.returncode == 0 and out_wav.is_file():
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return _master_chapters_stdlib(existing, out_wav)
 
 
 def _measure_audio_duration(audio_path: Path) -> float:
@@ -354,23 +993,27 @@ def render_episode(
     speed: float = 1.0,
     output_format: str = "mp3",
     python_exe: str | None = None,
+    workers: int = 3,
 ) -> dict[str, Any]:
     """Compile cues, synthesize via Kokoro GPU driver, loudness-master, and fail-closed verify."""
     src = Path(script_path)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    voice_list = [v.strip() for v in voices if v and v.strip()] or ["af_heart", "am_michael"]
 
     markdown_text = src.read_text(encoding="utf-8")
     cue_sheet = compile_cues(
         markdown_text,
         min_minutes=min_minutes,
-        voices=voices,
+        voices=voice_list,
         wpm=wpm,
     )
     cue_path = out / "cue_sheet.json"
     cue_path.write_text(json.dumps(cue_sheet, indent=2, sort_keys=True), encoding="utf-8")
 
-    manifest = run_kokoro_batch(cue_path, out, python_exe=python_exe, speed=speed)
+    manifest = run_kokoro_batch(
+        cue_path, out, python_exe=python_exe, speed=speed, workers=workers
+    )
 
     chapter_wavs = [
         Path(ch["wav_path"])
@@ -384,39 +1027,25 @@ def render_episode(
     podcast_wav = out / "podcast.wav"
     podcast_mp3 = out / "podcast.mp3"
     ffmpeg = shutil.which("ffmpeg")
+    if output_format != "mp3" or not ffmpeg:
+        podcast_mp3.unlink(missing_ok=True)
+
+    mastering_ok = False
     if ffmpeg and chapter_wavs:
-        subprocess.run(
-            [
-                ffmpeg,
-                "-y",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(concat_list),
-                "-af",
-                "loudnorm=I=-16:TP=-1.5:LRA=11",
-                str(podcast_wav),
-            ],
-            shell=False,
-            capture_output=True,
-            text=True,
-            check=True,
-            **windows_silent_subprocess_kwargs(),
-        )
-        if output_format == "mp3":
+        try:
             subprocess.run(
                 [
                     ffmpeg,
                     "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
                     "-i",
+                    str(concat_list),
+                    "-af",
+                    "loudnorm=I=-16:TP=-1.5:LRA=11",
                     str(podcast_wav),
-                    "-codec:a",
-                    "libmp3lame",
-                    "-b:a",
-                    "192k",
-                    str(podcast_mp3),
                 ],
                 shell=False,
                 capture_output=True,
@@ -424,16 +1053,48 @@ def render_episode(
                 check=True,
                 **windows_silent_subprocess_kwargs(),
             )
+            if output_format == "mp3":
+                subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-i",
+                        str(podcast_wav),
+                        "-codec:a",
+                        "libmp3lame",
+                        "-b:a",
+                        "192k",
+                        str(podcast_mp3),
+                    ],
+                    shell=False,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    **windows_silent_subprocess_kwargs(),
+                )
+            mastering_ok = True
+        except (OSError, subprocess.SubprocessError):
+            mastering_ok = False
+    elif chapter_wavs:
+        mastering_ok = _master_chapters_python(chapter_wavs, podcast_wav, python_exe=python_exe)
 
     final_audio = podcast_mp3 if (output_format == "mp3" and podcast_mp3.is_file()) else podcast_wav
-    measured_duration = (
-        _measure_audio_duration(final_audio)
-        if final_audio.is_file()
-        else float(manifest.get("actual_duration_seconds") or 0.0)
-    )
+    audio_exists = final_audio.is_file() and final_audio.stat().st_size > 0
+    measured_duration = _measure_audio_duration(final_audio) if audio_exists else 0.0
     manifest["actual_duration_seconds"] = round(measured_duration, 3)
 
-    verification = verify_manifest(manifest, min_minutes=min_minutes)
+    verification = verify_manifest(
+        manifest,
+        min_minutes=min_minutes,
+        expected_voices=len(set(voice_list)),
+        cue_sheet=cue_sheet,
+    )
+    if not mastering_ok or not audio_exists:
+        reasons = list(verification.get("reasons") or [])
+        if "missing_audio_artifact" not in reasons:
+            reasons.append("missing_audio_artifact")
+        verification["reasons"] = reasons
+        verification["ok"] = False
     receipt = {
         "ok": verification["ok"],
         "script_path": str(src),

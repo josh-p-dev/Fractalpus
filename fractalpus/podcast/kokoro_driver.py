@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
@@ -78,6 +81,7 @@ _BATCH_SYNTH_SCRIPT = r"""
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 
 import numpy as np
@@ -87,6 +91,7 @@ from kokoro import KPipeline
 
 SAMPLE_RATE = 24000
 SILENCE_RMS_THRESHOLD = 1e-4
+LEAKED_SPEAKER_RE = re.compile(r"^\s*(?:Maya|Leo|Narrator|Host|Speaker)\s*:", re.IGNORECASE)
 
 
 def trim_tail(audio: np.ndarray, threshold: float = 0.003, keep_samples: int = 2400) -> np.ndarray:
@@ -119,6 +124,7 @@ def main() -> int:
     total_samples = 0
     missing_segments = 0
     silent_chapters = 0
+    leaked_speaker_prefixes = 0
 
     for ch in cue_sheet.get("chapters", []):
         ch_id = str(ch.get("id") or f"ch_{len(chapter_records) + 1:02d}")
@@ -134,10 +140,17 @@ def main() -> int:
         if wav_path.is_file() and meta_path.is_file():
             try:
                 cached = json.loads(meta_path.read_text(encoding="utf-8"))
-                if cached.get("checksum") == checksum and not cached.get("is_silent", True):
+                cached_missing = int(cached.get("missing_segments", 0))
+                if (
+                    cached.get("checksum") == checksum
+                    and not cached.get("is_silent", True)
+                    and cached_missing == 0
+                ):
                     resumed = True
                     chapter_records.append(cached)
                     total_samples += int(cached.get("samples", 0))
+                    missing_segments += cached_missing
+                    leaked_speaker_prefixes += int(cached.get("leaked_speaker_prefixes", 0))
                     for v, cnt in (cached.get("voice_counts") or {}).items():
                         voice_counts[v] = voice_counts.get(v, 0) + int(cnt)
             except Exception:
@@ -149,6 +162,7 @@ def main() -> int:
         chunks: list[np.ndarray] = []
         ch_voices: dict[str, int] = {}
         ch_missing = 0
+        ch_leaked = 0
 
         for seg in segments:
             text = str(seg.get("text") or "").strip()
@@ -156,6 +170,8 @@ def main() -> int:
             pause_ms = int(seg.get("pause_ms_after", 250))
             if not text:
                 continue
+            if LEAKED_SPEAKER_RE.search(text):
+                ch_leaked += 1
             seg_audio_parts: list[np.ndarray] = []
             try:
                 for _, _, audio in pipeline(text, voice=voice, speed=speed):
@@ -192,6 +208,7 @@ def main() -> int:
         duration_s = float(chapter_audio.size) / float(SAMPLE_RATE)
         total_samples += int(chapter_audio.size)
         missing_segments += ch_missing
+        leaked_speaker_prefixes += ch_leaked
         for v, cnt in ch_voices.items():
             voice_counts[v] = voice_counts.get(v, 0) + cnt
 
@@ -205,6 +222,7 @@ def main() -> int:
             "rms": round(rms, 6),
             "is_silent": is_silent,
             "missing_segments": ch_missing,
+            "leaked_speaker_prefixes": ch_leaked,
             "voice_counts": ch_voices,
             "resumed": False,
         }
@@ -220,6 +238,7 @@ def main() -> int:
         "actual_duration_seconds": round(float(total_samples) / float(SAMPLE_RATE), 3),
         "missing_segments": missing_segments,
         "silent_chapters": silent_chapters,
+        "leaked_speaker_prefixes": leaked_speaker_prefixes,
         "voice_counts": voice_counts,
         "chapters": chapter_records,
     }
@@ -407,9 +426,10 @@ def run_kokoro_batch(
     python_exe: str | None = None,
     candidates: Sequence[Path | str] | None = None,
     speed: float = 1.0,
+    workers: int = 1,
     timeout_s: float = 3600.0,
 ) -> dict[str, Any]:
-    """Run persistent single-process Kokoro GPU synthesis for a ``CueSheetV1`` file."""
+    """Run single-process or chapter-sharded multi-process Kokoro synthesis for a ``CueSheetV1`` file."""
     cue_path = Path(cue_sheet_path)
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -427,23 +447,172 @@ def run_kokoro_batch(
     runner_script = out_path / "_kokoro_batch_runner.py"
     runner_script.write_text(_BATCH_SYNTH_SCRIPT, encoding="utf-8")
 
-    proc = subprocess.run(
-        [py, str(runner_script), str(cue_path), str(out_path), str(speed)],
-        shell=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout_s,
-        check=False,
-        **windows_silent_subprocess_kwargs(),
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"Kokoro batch synthesis failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-        )
+    worker_count = max(1, int(workers))
+    cue_sheet: dict[str, Any] = {}
+    try:
+        loaded = json.loads(cue_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            cue_sheet = loaded
+    except (OSError, json.JSONDecodeError):
+        cue_sheet = {}
+    chapters = cue_sheet.get("chapters") if isinstance(cue_sheet.get("chapters"), list) else []
 
+    if worker_count <= 1 or len(chapters) <= 1:
+        proc = subprocess.run(
+            [py, str(runner_script), str(cue_path), str(out_path), str(speed)],
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Kokoro batch synthesis failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
+            )
+
+        manifest_path = out_path / "synth_manifest.json"
+        if manifest_path.is_file():
+            return json.loads(manifest_path.read_text(encoding="utf-8"))
+        return json.loads((proc.stdout or "{}").strip())
+
+    seen_ids: set[str] = set()
+    normalized_chapters: list[dict[str, Any]] = []
+    for idx, ch in enumerate(chapters):
+        ch_copy = dict(ch) if isinstance(ch, dict) else {}
+        raw_id = str(ch_copy.get("id") or "").strip()
+        if not raw_id or raw_id in seen_ids:
+            ch_id = f"ch_{idx + 1:02d}"
+            while ch_id in seen_ids:
+                ch_id = f"{ch_id}_{idx + 1:02d}"
+            ch_copy["id"] = ch_id
+        else:
+            ch_copy["id"] = raw_id
+        seen_ids.add(ch_copy["id"])
+        normalized_chapters.append(ch_copy)
+    chapters = normalized_chapters
+
+    shard_count = min(worker_count, len(chapters))
+    shards: list[list[tuple[int, dict[str, Any]]]] = [[] for _ in range(shard_count)]
+    for idx, ch in enumerate(chapters):
+        shards[idx % shard_count].append((idx, ch))
+
+    def _run_shard(spec: tuple[int, Path, Path, list[int]]) -> tuple[int, dict[str, Any], list[int], Path]:
+        s_idx, shard_dir, shard_cue_path, orig_indices = spec
+        proc = subprocess.run(
+            [py, str(runner_script), str(shard_cue_path), str(shard_dir), str(speed)],
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Kokoro shard {s_idx} synthesis failed (rc={proc.returncode}): "
+                f"{(proc.stderr or proc.stdout).strip()}"
+            )
+        shard_manifest_path = shard_dir / "synth_manifest.json"
+        if shard_manifest_path.is_file():
+            shard_manifest = json.loads(shard_manifest_path.read_text(encoding="utf-8"))
+        else:
+            shard_manifest = json.loads((proc.stdout or "{}").strip())
+        return s_idx, shard_manifest, orig_indices, shard_dir
+
+    merged_chapters_dir = out_path / "chapters"
+    merged_chapters_dir.mkdir(parents=True, exist_ok=True)
+
+    ordered_records: list[tuple[int, dict[str, Any]]] = []
+    voice_counts: dict[str, int] = {}
+    total_samples = 0
+    missing_segments = 0
+    silent_chapters = 0
+    leaked_speaker_prefixes = 0
+    sample_rate = KOKORO_SAMPLE_RATE
+    device = "cpu"
+    gpu_name = "cpu"
+
+    with ExitStack() as stack:
+        shard_specs: list[tuple[int, Path, Path, list[int]]] = []
+        for s_idx, shard_items in enumerate(shards):
+            shard_dir = Path(
+                stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix="kokoro_shard_", dir=out_path)
+                )
+            )
+            shard_cue = dict(cue_sheet)
+            shard_cue["chapters"] = [ch for _, ch in shard_items]
+            shard_cue_path = shard_dir / "cue_sheet.json"
+            shard_cue_path.write_text(
+                json.dumps(shard_cue, indent=2, sort_keys=True), encoding="utf-8"
+            )
+            shard_specs.append(
+                (s_idx, shard_dir, shard_cue_path, [orig_idx for orig_idx, _ in shard_items])
+            )
+
+        with ThreadPoolExecutor(max_workers=shard_count) as pool:
+            shard_results = list(pool.map(_run_shard, shard_specs))
+
+        for pos, (_s_idx, shard_manifest, orig_indices, _shard_dir) in enumerate(shard_results):
+            if pos == 0:
+                sample_rate = int(shard_manifest.get("sample_rate") or KOKORO_SAMPLE_RATE)
+                device = str(shard_manifest.get("device") or "cpu")
+                gpu_name = str(shard_manifest.get("gpu_name") or "cpu")
+
+            total_samples += int(shard_manifest.get("total_samples") or 0)
+            missing_segments += int(shard_manifest.get("missing_segments") or 0)
+            silent_chapters += int(shard_manifest.get("silent_chapters") or 0)
+            leaked_speaker_prefixes += int(shard_manifest.get("leaked_speaker_prefixes") or 0)
+            for v, cnt in (shard_manifest.get("voice_counts") or {}).items():
+                voice_counts[str(v)] = voice_counts.get(str(v), 0) + int(cnt)
+
+            shard_chapters = shard_manifest.get("chapters") or []
+            for local_idx, rec in enumerate(shard_chapters):
+                orig_idx = (
+                    orig_indices[local_idx]
+                    if local_idx < len(orig_indices)
+                    else len(ordered_records) + local_idx
+                )
+                rec_copy = dict(rec)
+                raw_wav = rec_copy.get("wav_path")
+                if raw_wav:
+                    src_wav = Path(str(raw_wav))
+                    if src_wav.is_file():
+                        dest_wav = merged_chapters_dir / src_wav.name
+                        if src_wav.resolve() != dest_wav.resolve():
+                            shutil.move(str(src_wav), str(dest_wav))
+                        rec_copy["wav_path"] = str(dest_wav)
+                        src_meta = src_wav.with_suffix(".meta.json")
+                        if src_meta.is_file():
+                            dest_meta = merged_chapters_dir / src_meta.name
+                            if src_meta.resolve() != dest_meta.resolve():
+                                shutil.move(str(src_meta), str(dest_meta))
+                ordered_records.append((orig_idx, rec_copy))
+
+    ordered_records.sort(key=lambda item: item[0])
+    chapter_records = [rec for _, rec in ordered_records]
+
+    manifest = {
+        "schema": "SynthManifestV1",
+        "sample_rate": sample_rate,
+        "device": device,
+        "gpu_name": gpu_name,
+        "total_samples": total_samples,
+        "actual_duration_seconds": round(float(total_samples) / float(sample_rate), 3)
+        if sample_rate
+        else 0.0,
+        "missing_segments": missing_segments,
+        "silent_chapters": silent_chapters,
+        "leaked_speaker_prefixes": leaked_speaker_prefixes,
+        "voice_counts": voice_counts,
+        "chapters": chapter_records,
+    }
     manifest_path = out_path / "synth_manifest.json"
-    if manifest_path.is_file():
-        return json.loads(manifest_path.read_text(encoding="utf-8"))
-    return json.loads((proc.stdout or "{}").strip())
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    return manifest

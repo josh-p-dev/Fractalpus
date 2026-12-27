@@ -13,6 +13,7 @@ chaining five explicit stages outside the Antigravity harness:
 from __future__ import annotations
 
 from collections.abc import Mapping
+import copy
 from pathlib import Path
 from typing import Any
 
@@ -24,8 +25,12 @@ from fractalpus.humanizer.investigative_engine import (
 __all__ = [
     "INVESTIGATIVE_HUMANIZER_PORTAL_ID",
     "INVESTIGATIVE_HUMANIZER_PORTAL_SPEC",
+    "PODCAST_LONGFORM_PORTAL_ID",
+    "PODCAST_LONGFORM_PORTAL_SPEC",
     "get_investigative_humanizer_portal_spec",
+    "get_podcast_longform_portal_spec",
     "run_investigative_humanizer_portal",
+    "run_podcast_longform_portal",
 ]
 
 INVESTIGATIVE_HUMANIZER_PORTAL_ID = "investigative-humanizer-portal"
@@ -123,5 +128,87 @@ def run_investigative_humanizer_portal(
         deterministic=deterministic,
     )
     receipt["portal_id"] = INVESTIGATIVE_HUMANIZER_PORTAL_ID
+    receipt["portal_schema"] = "smartscript.v2"
+    return receipt
+
+
+PODCAST_LONGFORM_PORTAL_ID = "podcast-longform-portal"
+
+PODCAST_LONGFORM_PORTAL_SPEC: dict[str, Any] = {
+    "schema": "smartscript.v2",
+    "id": PODCAST_LONGFORM_PORTAL_ID,
+    "name": "Longform Anti-Slop Podcast Portal",
+    "standalone_outside_harness": True,
+    "runtime": {
+        "provider": "openrouter",
+        "model": OPENROUTER_MODEL,
+        "offline_fallback": "blood_s0_deterministic",
+    },
+    "stages": [
+        {
+            "id": "stage_1_repo_investigation",
+            "tier": "S0+S2_embedded",
+            "kind": "readonly_repo_investigation",
+            "entrypoint": "fractalpus.humanizer.longform_podcast_portal:produce_longform_podcast",
+            "depends_on": [],
+            "description": "Collect grounded repository evidence and anchored claims via S0 + S2_embedded tools.",
+        },
+        {
+            "id": "stage_2_showrunner_outline",
+            "tier": "S0",
+            "kind": "deterministic_blood",
+            "entrypoint": "fractalpus.podcast.pipeline:plan_episode",
+            "depends_on": ["stage_1_repo_investigation"],
+            "description": "Build structured episode outline and chapter word budgets via plan_episode.",
+        },
+        {
+            "id": "stage_3_chapter_dialogue",
+            "tier": "S2_embedded",
+            "kind": "openrouter_chapter_writer",
+            "entrypoint": "fractalpus.humanizer.longform_podcast_portal:produce_longform_podcast",
+            "depends_on": ["stage_2_showrunner_outline"],
+            "description": "Generate chapter dialogue honoring word budget and retired metaphors.",
+        },
+        {
+            "id": "stage_4_anti_slop_gate",
+            "tier": "S0",
+            "kind": "deterministic_blood",
+            "entrypoint": "fractalpus.humanizer.anti_slop_prose_gate:ProseSlopAuditor",
+            "depends_on": ["stage_3_chapter_dialogue"],
+            "description": "Audit prose with ProseSlopAuditor and run targeted line-rewrite repair loop.",
+        },
+        {
+            "id": "stage_5_jev_listenability",
+            "tier": "S1",
+            "kind": "jev_s1_fail_open",
+            "entrypoint": "fractalpus.humanizer.longform_podcast_portal:produce_longform_podcast",
+            "depends_on": ["stage_4_anti_slop_gate"],
+            "description": "Run fail-open Jev 1.16.0 listenability check on repaired dialogue.",
+        },
+        {
+            "id": "stage_6_render_and_verify",
+            "tier": "S0",
+            "kind": "deterministic_blood",
+            "entrypoint": "fractalpus.podcast.pipeline:render_episode",
+            "depends_on": ["stage_5_jev_listenability"],
+            "description": "Render episode via render_episode and emit fail-closed verification receipt.",
+        },
+    ],
+}
+
+
+def get_podcast_longform_portal_spec() -> dict[str, Any]:
+    """Return a deep copy of the declarative ``smartscript.v2`` podcast portal spec."""
+    return copy.deepcopy(PODCAST_LONGFORM_PORTAL_SPEC)
+
+
+def run_podcast_longform_portal(**kwargs: Any) -> dict[str, Any]:
+    """Execute the composed ``podcast-longform-portal`` SmartScript."""
+    from fractalpus.humanizer.longform_podcast_portal import (
+        produce_longform_podcast,
+    )
+
+    receipt = produce_longform_podcast(**kwargs)
+    receipt["portal_id"] = PODCAST_LONGFORM_PORTAL_ID
     receipt["portal_schema"] = "smartscript.v2"
     return receipt

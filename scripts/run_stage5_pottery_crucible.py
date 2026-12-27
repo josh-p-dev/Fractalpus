@@ -11,14 +11,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
 
-# Ensure repo root is importable when invoked directly
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
+from benchmarks.stage5_pottery_crucible.agent_loop import DEFAULT_MAX_TURNS
 from benchmarks.stage5_pottery_crucible.crucible import (
     DEFAULT_BUDGET_USD,
     render_markdown_receipt,
@@ -56,8 +51,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-turns",
         type=int,
-        default=25,
-        help="Max LLM turns per arm per wave (default: 25).",
+        default=DEFAULT_MAX_TURNS,
+        help=f"Max LLM turns per arm per wave (default: {DEFAULT_MAX_TURNS}).",
     )
     parser.add_argument(
         "--report-out",

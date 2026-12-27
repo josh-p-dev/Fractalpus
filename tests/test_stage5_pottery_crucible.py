@@ -10,9 +10,14 @@ from pathlib import Path
 import pytest
 
 from benchmarks.stage5_pottery_crucible.agent_loop import (
+    DEFAULT_MAX_TURNS,
     MAX_TABLET_BYTES,
+    ArmTelemetry,
+    _classify_legible_net,
     _parse_jev_decision_probability,
+    _resolve_fractalpus_native_binary,
     run_blood_s0_gate,
+    run_hosted_jev_s1_gut_check,
     run_smartscript_verify,
     tool_edit_file,
     tool_git_diff,
@@ -23,6 +28,8 @@ from benchmarks.stage5_pottery_crucible.agent_loop import (
 )
 from benchmarks.stage5_pottery_crucible.crucible import (
     _check_git_status_clean_of_ops,
+    _consolidate_wave1_to_wave2,
+    _distill_pottery_ast_map,
     _read_federation_consent_state,
     evaluate_criteria_and_thresholds,
     render_markdown_receipt,
@@ -206,4 +213,85 @@ def test_offline_crucible_arm4_keeps_fractalpus_enabled_and_verifies_pre_wipe_ca
     arm4_organs = report["arms"]["Fractalpus_Wave2_Memory_Wiped_Ablation"]["wave2"]["telemetry"]["organs_invoked"]
     assert "day0_awakening" in arm4_organs
     assert report["evaluation"]["criteria"]["C1_zero_hint_organ_discovery"]["passed"] is False
+
+
+def test_jev_adapter_instructions_schema_and_legible_net_classification(monkeypatch: pytest.MonkeyPatch) -> None:
+    import scripts.jev_adapter as ja
+
+    captured: dict[str, object] = {}
+
+    class _FakeDecision:
+        status = "ok"
+        answer = {"answers": {"diff_wrong": {"noul": 0.72}}}
+        cost_usd_est = 1.2e-5
+
+    def _fake_ask_pack(state, questions, **kwargs):
+        captured["state"] = state
+        captured["questions"] = questions
+        return _FakeDecision()
+
+    monkeypatch.setattr(ja, "is_configured", lambda: True)
+    monkeypatch.setattr(ja, "ask_pack", _fake_ask_pack)
+
+    res = run_hosted_jev_s1_gut_check("diff --git a/x.py b/x.py\n+x = 1", live=True)
+    assert res["invoked"] is True
+    assert res["probability"] == 0.72
+    assert res["verdict"] == "hold"
+    assert res["cost_usd"] == pytest.approx(1.2e-5)
+    questions = captured["questions"]
+    assert isinstance(questions, list) and len(questions) == 1
+    assert questions[0]["id"] == "diff_wrong"
+    assert "instructions" in questions[0]
+    assert "prompt" not in questions[0]
+
+    assert _classify_legible_net(0.10) == "act"
+    assert _classify_legible_net(0.40) == "escalate"
+    assert _classify_legible_net(0.65) == "hold"
+    assert DEFAULT_MAX_TURNS == 55
+
+
+def test_resolve_fractalpus_native_binary_falls_back_to_local_bin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import shutil
+    import benchmarks.stage5_pottery_crucible.agent_loop as al
+
+    fake_home = tmp_path / "fake_home"
+    bin_name = "fractalpus-native.exe" if os.name == "nt" else "fractalpus-native"
+    local_bin = fake_home / ".local" / "bin" / bin_name
+    local_bin.parent.mkdir(parents=True, exist_ok=True)
+    local_bin.write_bytes(b"fake-native")
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    import fractalpus.native_cutover.dispatcher as disp
+
+    monkeypatch.setattr(disp.NativeHotPathDispatcher, "resolve_verified_unified_binary", lambda self: None)
+
+    resolved = _resolve_fractalpus_native_binary()
+    assert resolved == str(local_bin)
+
+
+def test_ast_derived_wave1_consolidation_tablet_has_signatures_and_no_spoilers(tmp_path: Path) -> None:
+    repo = create_pottery_repo(tmp_path / "pottery_ast")
+    ast_lines = _distill_pottery_ast_map(repo)
+    joined_ast = "\n".join(ast_lines)
+    assert "pottery_coop/models.py" in joined_ast
+    assert "pottery_coop/kiln.py" in joined_ast
+    assert "pottery_coop/ledger.py" in joined_ast
+    assert "pottery_coop/routing.py" in joined_ast
+    assert "def " in joined_ast
+
+    w1_oracle = run_wave1_oracle(repo)
+    tel = ArmTelemetry(arm_name="Fractalpus_Wave1_Cold_Day0", wave="wave1", steps=12)
+    cons = _consolidate_wave1_to_wave2(repo, tel, w1_oracle, ["pottery_coop/kiln.py"])
+    tablet_path = Path(cons["tablet_path"])
+    assert tablet_path.is_file()
+    raw = tablet_path.read_bytes()
+    assert 0 < len(raw) <= MAX_TABLET_BYTES
+    text = raw.decode("utf-8")
+    assert "Post-Wave-1 Codebase AST Map" in text
+    assert "pottery-domain-verify" in text
+    assert "audit_dispatch_cycle" not in text
 

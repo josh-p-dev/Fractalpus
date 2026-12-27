@@ -37,6 +37,9 @@ from fractalpus.octopus_bootstrap.day0 import (
 
 MAX_TABLET_BYTES = ARRIVAL_TABLET_MAX_BYTES  # 4096
 DEFAULT_MODEL = OPENROUTER_DEEPSEEK_V41_1214_MODEL
+DEFAULT_MAX_TURNS = 55
+JEV_HOLD_THRESHOLD = 0.65
+JEV_ESCALATE_THRESHOLD = 0.25
 
 
 @dataclass
@@ -226,25 +229,44 @@ def tool_git_diff(repo_dir: Path) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_fractalpus_native_binary() -> str | None:
+    """Resolve ``fractalpus-native`` in strict precedence order."""
+    try:
+        from fractalpus.native_cutover.dispatcher import NativeHotPathDispatcher
+
+        repo_root = Path(__file__).resolve().parents[2]
+        resolved = NativeHotPathDispatcher(repo_root).resolve_verified_unified_binary()
+        if resolved is not None and Path(resolved).is_file():
+            return str(resolved)
+    except Exception:
+        pass
+
+    which_bin = shutil.which("fractalpus-native")
+    if which_bin:
+        return which_bin
+
+    bin_name = "fractalpus-native.exe" if os.name == "nt" else "fractalpus-native"
+    local_bin = Path.home() / ".local" / "bin" / bin_name
+    if local_bin.is_file():
+        return str(local_bin)
+
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            win_bin = Path(local_app_data) / "fractalpus" / "bin" / "fractalpus-native.exe"
+            if win_bin.is_file():
+                return str(win_bin)
+
+    return None
+
+
 def run_blood_s0_gate(repo_dir: Path) -> tuple[str, bool, list[str]]:
     """Run Blood S0 syntax/safety gate.
 
     Reports ``"fractalpus-native"`` ONLY if the verified native binary is actually
     invoked and exits 0; otherwise honestly executes and reports ``"python_s0_fallback"``.
     """
-    native_bin: str | None = None
-    try:
-        from fractalpus.native_cutover.dispatcher import NativeHotPathDispatcher
-
-        repo_root = Path(__file__).resolve().parents[2]
-        resolved = NativeHotPathDispatcher(repo_root).resolve_verified_unified_binary()
-        if resolved is not None and Path(resolved).exists():
-            native_bin = str(resolved)
-    except Exception:
-        native_bin = None
-
-    if not native_bin:
-        native_bin = shutil.which("fractalpus-native")
+    native_bin = _resolve_fractalpus_native_binary()
 
     mode = "python_s0_fallback"
     if native_bin:
@@ -345,19 +367,31 @@ def _parse_jev_decision_probability(decision: Any) -> float | None:
     if isinstance(answer, dict):
         answers = answer.get("answers")
         if isinstance(answers, dict):
-            entry = answers.get("diff_safe")
-            if isinstance(entry, dict):
-                for key in ("noul", "probability", "prob", "score"):
-                    val = entry.get(key)
-                    if isinstance(val, (int, float)):
-                        return max(0.0, min(1.0, float(val)))
-            elif isinstance(entry, (int, float)):
-                return max(0.0, min(1.0, float(entry)))
+            for qid in ("diff_wrong", "diff_safe"):
+                entry = answers.get(qid)
+                if isinstance(entry, dict):
+                    for key in ("noul", "probability", "prob", "score"):
+                        val = entry.get(key)
+                        if isinstance(val, (int, float)):
+                            return max(0.0, min(1.0, float(val)))
+                elif isinstance(entry, (int, float)):
+                    return max(0.0, min(1.0, float(entry)))
         for key in ("noul", "probability", "prob"):
             val = answer.get(key)
             if isinstance(val, (int, float)):
                 return max(0.0, min(1.0, float(val)))
     return None
+
+
+def _classify_legible_net(p_wrong: float | None) -> str:
+    """THE_LEGIBLE_NET 3-outcome policy: act | escalate | hold."""
+    if p_wrong is None:
+        return "act"
+    if p_wrong >= JEV_HOLD_THRESHOLD:
+        return "hold"
+    if p_wrong >= JEV_ESCALATE_THRESHOLD:
+        return "escalate"
+    return "act"
 
 
 def run_hosted_jev_s1_gut_check(
@@ -367,14 +401,15 @@ def run_hosted_jev_s1_gut_check(
     budget_ledger: BudgetLedger | None = None,
     budget_scope: str = "stage5_crucible",
 ) -> dict[str, Any]:
-    """Run hosted ``jev-1.16.0`` S1 diff-risk gut-check with real telemetry."""
-    import fractalpus.jev_cells as jc
+    """Run hosted ``jev-1.16.0`` S1 diff-risk gut-check via ``scripts.jev_adapter``."""
+    import scripts.jev_adapter as ja
 
-    if not live or not jc.is_configured():
+    if not live or not ja.is_configured():
         return {
             "invoked": False,
             "live": False,
             "probability": None,
+            "verdict": "act",
             "cost_usd": 0.0,
             "status": "offline_or_unconfigured",
         }
@@ -386,15 +421,15 @@ def run_hosted_jev_s1_gut_check(
     }
     questions = [
         {
-            "id": "diff_safe",
+            "id": "diff_wrong",
             "type": "noul",
-            "prompt": (
-                "Does this Python diff look free of obvious syntax errors, float-money "
-                "rounding regressions, or unintended destructive deletions?"
+            "instructions": (
+                "Does this Python diff contain syntax errors, float-money rounding "
+                "regressions, broken invariants, or unintended destructive deletions?"
             ),
         }
     ]
-    decision = jc.ask_pack(
+    decision = ja.ask_pack(
         state,
         questions,
         budget_ledger=budget_ledger,
@@ -405,17 +440,21 @@ def run_hosted_jev_s1_gut_check(
     )
     status_str = str(getattr(decision, "status", "unknown")).lower()
     prob = _parse_jev_decision_probability(decision)
+    verdict = _classify_legible_net(prob)
     cost_usd = float(
         getattr(decision, "cost_usd_est", None)
         or getattr(decision, "estimated_cost_usd", None)
         or 0.0
     )
-    ok_status = ("ok" in status_str or "success" in status_str) and ("error" not in status_str and "fail" not in status_str)
+    ok_status = ("ok" in status_str or "success" in status_str) and (
+        "error" not in status_str and "fail" not in status_str
+    )
     valid = ok_status and (prob is not None)
     return {
         "invoked": valid,
         "live": True,
         "probability": prob,
+        "verdict": verdict,
         "cost_usd": cost_usd,
         "status": status_str,
     }
@@ -492,7 +531,7 @@ def run_agent_arm(
     live: bool,
     budget_ledger: BudgetLedger,
     budget_scope: str = "stage5_crucible",
-    max_turns: int = 25,
+    max_turns: int = DEFAULT_MAX_TURNS,
     inherited_tablet_path: Path | None = None,
     inherited_smartscript_name: str | None = None,
     client: OpenRouterClient | None = None,
@@ -666,12 +705,19 @@ def run_agent_arm(
                     tel.organs_invoked.append("jev_s1_gate")
                     tel.organs_effective.append("jev_s1_gate")
 
-                # If $0 SmartScript or Blood S0 caught a real failure and we have turns left, feed it back!
-                if (not ss_res["ok"] or not s0_ok) and step < max_turns:
+                # If $0 SmartScript, Blood S0, or Jev S1 (hold: p_wrong >= 0.65) caught a failure
+                # and turns remain, hold and feed the exact failure output back to the agent!
+                jev_hold = bool(jev_res.get("invoked")) and jev_res.get("verdict") == "hold"
+                if (not ss_res["ok"] or not s0_ok or jev_hold) and step < max_turns:
+                    jev_line = (
+                        f"Jev S1 (THE_LEGIBLE_NET) verdict={jev_res.get('verdict')} "
+                        f"p_wrong={jev_res.get('probability')}"
+                    )
                     feedback = (
-                        f"PRE-FINALIZATION GATE FAILED:\n"
+                        f"PRE-FINALIZATION QUALITY REFLEX HELD:\n"
                         f"SmartScript ({ss_name}) ok={ss_res['ok']}:\n{ss_res['output_tail']}\n"
                         f"Blood S0 ({mode}) ok={s0_ok}: {s0_issues}\n"
+                        f"{jev_line}\n"
                         "Fix these issues before calling done."
                     )
                     tel.changed_decisions.append(
@@ -680,6 +726,8 @@ def run_agent_arm(
                             "step": step,
                             "smartscript_ok": ss_res["ok"],
                             "blood_s0_ok": s0_ok,
+                            "jev_verdict": jev_res.get("verdict"),
+                            "jev_p_wrong": jev_res.get("probability"),
                         }
                     )
                     transcript.append(feedback)

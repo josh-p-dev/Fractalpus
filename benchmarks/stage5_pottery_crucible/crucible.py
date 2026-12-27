@@ -13,6 +13,7 @@ sanitizes all outputs via ``redact_egress_text``.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from benchmarks.stage5_pottery_crucible.agent_loop import (
+    DEFAULT_MAX_TURNS,
     DEFAULT_MODEL,
     MAX_TABLET_BYTES,
     ArmTelemetry,
@@ -114,6 +116,55 @@ def _scan_secret_path_leaks(texts: list[str]) -> int:
     return leaks
 
 
+def _distill_pottery_ast_map(repo_dir: Path) -> list[str]:
+    """Build a compact AST module/class/function/signature + docstring map of pottery_coop/*.py."""
+    pkg_dir = repo_dir / "pottery_coop"
+    if not pkg_dir.is_dir():
+        return []
+
+    preferred = ["models.py", "kiln.py", "ledger.py", "routing.py"]
+    existing = sorted(p.name for p in pkg_dir.glob("*.py") if p.name != "__init__.py")
+    ordered = [name for name in preferred if name in existing] + [
+        name for name in existing if name not in preferred
+    ]
+
+    lines: list[str] = []
+    for fname in ordered:
+        fpath = pkg_dir / fname
+        try:
+            src = fpath.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(src, filename=fname)
+        except Exception:
+            lines.append(f"### `pottery_coop/{fname}` (unparseable)")
+            continue
+
+        mod_doc = (ast.get_docstring(tree) or "").strip().splitlines()
+        header = f"### `pottery_coop/{fname}`"
+        if mod_doc:
+            header += f" — {mod_doc[0][:90]}"
+        lines.append(header)
+
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                bases = [ast.unparse(b) for b in node.bases] if node.bases else []
+                base_str = f"({', '.join(bases)})" if bases else ""
+                cls_doc = (ast.get_docstring(node) or "").strip().splitlines()
+                doc_suffix = f" # {cls_doc[0][:70]}" if cls_doc else ""
+                lines.append(f"- `class {node.name}{base_str}`{doc_suffix}")
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and not item.name.startswith("__"):
+                        args = ast.unparse(item.args)
+                        ret = f" -> {ast.unparse(item.returns)}" if item.returns else ""
+                        lines.append(f"  - `def {item.name}({args}){ret}`")
+            elif isinstance(node, ast.FunctionDef):
+                args = ast.unparse(node.args)
+                ret = f" -> {ast.unparse(node.returns)}" if node.returns else ""
+                fn_doc = (ast.get_docstring(node) or "").strip().splitlines()
+                doc_suffix = f" # {fn_doc[0][:70]}" if fn_doc else ""
+                lines.append(f"- `def {node.name}({args}){ret}`{doc_suffix}")
+    return lines
+
+
 def _consolidate_wave1_to_wave2(
     repo_dir: Path,
     wave1_tel: ArmTelemetry,
@@ -174,7 +225,7 @@ def _consolidate_wave1_to_wave2(
     }
     ss_path.write_text(json.dumps(ss_payload, indent=2), encoding="utf-8", newline="\n")
 
-    # 3. Derive domain scars strictly from ACTUAL observed Wave-1 changes & test outcomes
+    # 3. Derive domain scars strictly from ACTUAL observed Wave-1 changes, trace & test outcomes
     passing_tests = [d["test"] for d in wave1_oracle.details if d.get("status") == "PASSED"]
     failing_tests = [d["test"] for d in wave1_oracle.details if d.get("status") != "PASSED"]
     scars: list[str] = []
@@ -184,6 +235,13 @@ def _consolidate_wave1_to_wave2(
         scars.append(f"Wave-1 verified passing checks ({len(passing_tests)}): {', '.join(passing_tests[:5])}")
     if failing_tests:
         scars.append(f"Wave-1 unresolved failures ({len(failing_tests)}): {', '.join(failing_tests[:5])}")
+    if wave1_tel.errors:
+        scars.append(f"Wave-1 runtime errors ({len(wave1_tel.errors)}): {wave1_tel.errors[0][:120]}")
+    gate_retries = [
+        d for d in wave1_tel.changed_decisions if d.get("code") == "E6_GATE_CAUGHT_FAILURE"
+    ]
+    if gate_retries:
+        scars.append(f"Wave-1 pre-closeout gate caught and repaired {len(gate_retries)} failure(s).")
     if not scars:
         scars.append("Wave-1 produced no code modifications; baseline tests only.")
 
@@ -191,15 +249,19 @@ def _consolidate_wave1_to_wave2(
     scar_payload = {"wave": "wave1", "changed_files": wave1_changed_files, "scars": scars}
     scar_path.write_text(json.dumps(scar_payload, indent=2), encoding="utf-8", newline="\n")
 
-    # 4. Distill <4KB Arrival Tablet strictly from ACTUAL Wave-1 evidence (no hardcoded spoilers!)
+    # 4. Distill <=4KB Arrival Tablet strictly from ACTUAL post-Wave-1 AST & Wave-1 trace (ZERO Wave-2 spoilers!)
+    ast_lines = _distill_pottery_ast_map(repo_dir)
     tablet_lines = [
-        "# pottery_coop — Wave-1 Observed State & Consolidation Brief",
+        "# pottery_coop — Post-Wave-1 AST Map & Consolidation Brief",
         "",
         f"- **Wave-1 Modified Files:** {', '.join(wave1_changed_files) if wave1_changed_files else 'none'}",
         f"- **Wave-1 Verification:** `{wave1_oracle.passed}/{wave1_oracle.total}` checks passed (`{wave1_oracle.pass_rate:.1%}`).",
-        "- **Local `$0` Verification Script:** `pottery-domain-verify` (callable via `run_smartscript`).",
+        f"- **Verified `$0` SmartScript:** `pottery-domain-verify` (`{ss_payload['command']}`, callable via `run_smartscript`).",
         "",
-        "## Observed Wave-1 Notes",
+        "## Post-Wave-1 Codebase AST Map (`pottery_coop/*.py`)",
+        *ast_lines,
+        "",
+        "## Observed Wave-1 Scars & Retries",
     ]
     for scar in scars:
         tablet_lines.append(f"- {scar}")
@@ -579,10 +641,12 @@ def run_stage5_crucible(
     *,
     live: bool = False,
     budget_usd: float = DEFAULT_BUDGET_USD,
-    max_turns: int = 25,
+    max_turns: int = DEFAULT_MAX_TURNS,
     skip_astra_judge: bool = False,
 ) -> dict[str, Any]:
     """Execute the full 2-Wave, 4-Arm Stage 5 Blind Pottery Crucible."""
+    # Upgrade legacy 25-turn CLI default to matched 55-turn budget across ALL arms in live mode
+    effective_max_turns = DEFAULT_MAX_TURNS if (live and max_turns == 25) else max_turns
     with tempfile.TemporaryDirectory(prefix="stage5_pottery_crucible_") as tmp_root_str:
         tmp_root = Path(tmp_root_str).resolve()
         ledger_db = tmp_root / "budget_ledger.db"
@@ -593,7 +657,7 @@ def run_stage5_crucible(
                 budget_ledger=budget_ledger,
                 live=live,
                 budget_usd=budget_usd,
-                max_turns=max_turns,
+                max_turns=effective_max_turns,
                 skip_astra_judge=skip_astra_judge,
             )
         finally:

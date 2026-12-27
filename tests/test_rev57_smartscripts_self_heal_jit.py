@@ -995,14 +995,15 @@ def test_p1_4_5_6_canary_integrity_schema_recovery_proof_and_concurrent_retire(
         health_state="degraded",
         last_failure_reason="unrecognized arguments",
     )
-    orig_propose = canary._propose_manifest_repair
+    orig_load = canary.store.load_manifest
 
-    def _propose_with_concurrent_retire(manifest: SmartScriptManifest, health: Any):
-        res = orig_propose(manifest, health)
-        retire_skill("race-retire-skill", store_dir=store_dir, reason="concurrent_operator_retire")
-        return res
+    def _load_with_concurrent_retire(sid: str, version: int | None = None):
+        loaded = orig_load(sid, version)
+        if sid == "race-retire-skill":
+            retire_skill("race-retire-skill", store_dir=store_dir, reason="concurrent_operator_retire")
+        return loaded
 
-    monkeypatch.setattr(canary, "_propose_manifest_repair", _propose_with_concurrent_retire)
+    monkeypatch.setattr(canary.store, "load_manifest", _load_with_concurrent_retire)
     rep_race = canary.probe_and_heal_skill("race-retire-skill", heal=True)
     assert rep_race.recovered is False
     assert rep_race.repaired is False

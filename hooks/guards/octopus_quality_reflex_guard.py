@@ -9,13 +9,62 @@ Pure-stdlib, zero-side-effect-on-import guard cell that:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ntpath
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, Iterator
+
+_ZERO_FILE_LEDGER_LOCK = threading.Lock()
+
+
+@contextmanager
+def _suppress_zero_file_ledger_writes(fast_reflex_mod: Any, *, enabled: bool) -> Iterator[None]:
+    """Prevent files_checked==0 probes with zero violations from inflating capability_ledger.jsonl."""
+    if not enabled:
+        yield
+        return
+    with _ZERO_FILE_LEDGER_LOCK:
+        orig_emit = getattr(fast_reflex_mod, "emit_organ_receipt", None)
+        if not callable(orig_emit):
+            yield
+            return
+
+        def _filtered_emit(
+            target_ledger: Any,
+            *,
+            organ: str,
+            execution_id: str,
+            elapsed_ms: float,
+            effective: bool,
+            detail: dict[str, Any] | None = None,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            det = detail if isinstance(detail, dict) else {}
+            files_checked = det.get("files_checked")
+            violations_caught = det.get("violations_caught") or 0
+            is_blocked = bool(det.get("blocked"))
+            if files_checked == 0 and violations_caught == 0 and not is_blocked:
+                return {"ok": True, "events": [], "suppressed_zero_files": True}
+            return orig_emit(
+                target_ledger,
+                organ=organ,
+                execution_id=execution_id,
+                elapsed_ms=elapsed_ms,
+                effective=effective,
+                detail=detail,
+                **kwargs,
+            )
+
+        fast_reflex_mod.emit_organ_receipt = _filtered_emit
+        try:
+            yield
+        finally:
+            fast_reflex_mod.emit_organ_receipt = orig_emit
 
 from . import GuardContext, register_guard
 from ._context import (
@@ -476,7 +525,8 @@ def _evaluate(payload: dict[str, Any], t0: float) -> dict[str, Any]:
 
     violation = _scan_bucket_a(changed_files, file_contents, diff_text, command)
     try:
-        from fractalpus.octopus_reflexes.fast_reflex import run_fast_edit_reflex
+        from fractalpus.octopus_reflexes import fast_reflex as _fast_reflex_mod
+        run_fast_edit_reflex = _fast_reflex_mod.run_fast_edit_reflex
     except ImportError as exc:
         # Missing third-party dependencies inside an installed package are
         # genuine failures. Only the optional package itself may be absent.
@@ -496,17 +546,21 @@ def _evaluate(payload: dict[str, Any], t0: float) -> dict[str, Any]:
             changed_files,
             file_contents,
         )
+        suppress_zero_file_ledger = not norm_contents and not diff_text and not violation
         try:
-            result = run_fast_edit_reflex(
-                repo_root=effective_root,
-                changed_files=norm_files,
-                diff_text=diff_text or None,
-                file_contents=norm_contents,
-                command=command or None,
-                ledger_path=_extract_ledger_path(payload, tool_args),
-                execution_id=_extract_execution_id(payload, tool_args),
-                pre_tool_use=True,
-            )
+            with _suppress_zero_file_ledger_writes(
+                _fast_reflex_mod, enabled=suppress_zero_file_ledger
+            ):
+                result = run_fast_edit_reflex(
+                    repo_root=effective_root,
+                    changed_files=norm_files,
+                    diff_text=diff_text or None,
+                    file_contents=norm_contents,
+                    command=command or None,
+                    ledger_path=_extract_ledger_path(payload, tool_args),
+                    execution_id=_extract_execution_id(payload, tool_args),
+                    pre_tool_use=True,
+                )
         except ValueError as exc:
             if not str(exc).startswith("Path escapes repository root: "):
                 raise

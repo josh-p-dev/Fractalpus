@@ -1,0 +1,1469 @@
+priv fn str_with_nul() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("bad")
+    b.push_byte(0)
+    b.push_str("path")
+    b.to_str() ?? ""
+}
+
+priv fn wait_for_published_file(path: str, max_attempts: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    for _ in 0..max_attempts {
+        if std.sys.Fs.exists(path) ?? false {
+            return std.sys.Fs.read_text(path)?
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    std.sys.Fs.read_text(path)?
+}
+
+test "vm_stub_handlers_and_validation" {
+    provide {
+        DetachedProcess.Stub(4242),
+        DiskSpace.Fixed(9876543210),
+        AuditedCrypto.Stub("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+    } {
+        assert free_bytes(".")? == 9876543210
+        assert spawn_breakaway("echo", ["hello", "world"], "")? == 4242
+        assert sha256_bytes(std.bytes.of_str(""))? == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert sha256_file("dummy.txt")? == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+        // NUL byte rejection in path, program, arg, and cwd
+        let nul_s = str_with_nul()
+        let r1 = try free_bytes(nul_s)
+        assert r1 is .Err(SysFfiError.NullByte)
+        let r2 = try sha256_file(nul_s)
+        assert r2 is .Err(SysFfiError.NullByte)
+        let r3 = try spawn_breakaway(nul_s, [], "")
+        assert r3 is .Err(SysFfiError.NullByte)
+        let r4 = try spawn_breakaway("echo", [nul_s.clone()], "")
+        assert r4 is .Err(SysFfiError.NullByte)
+        let r5 = try spawn_breakaway("echo", [], nul_s)
+        assert r5 is .Err(SysFfiError.NullByte)
+
+        // Empty input rejection
+        let r6 = try free_bytes("")
+        assert r6 is .Err(SysFfiError.InvalidInput(_))
+        let r7 = try sha256_file("")
+        assert r7 is .Err(SysFfiError.InvalidInput(_))
+        let r8 = try spawn_breakaway("", [], "")
+        assert r8 is .Err(SysFfiError.InvalidInput(_))
+    }
+}
+
+priv fn assert_raw_ffi_malformed_inputs(einval: i64) needs { RawSys } {
+    let prog = std.bytes.of_str("echo")
+    let empty: Vec<u8> = []
+    let out_pid: Vec<u32> = Vec.filled(1, 0)
+    let out_err: Vec<i64> = Vec.filled(1, 0)
+
+    // P1 #1: argc == UINT32_MAX must fail before allocation (never wrap/double-free)
+    let rc_max = RawSys.spawn_breakaway(prog, empty, std.u32.MAX, empty, mut out_pid, mut out_err)
+    assert rc_max != 0
+    assert out_pid[0] == 0
+    assert out_err[0] == einval
+
+    // P1 #1 / P2 #5: argc > args_len rejected
+    out_pid[0] = 99
+    out_err[0] = 0
+    let rc_short = RawSys.spawn_breakaway(prog, empty, 1, empty, mut out_pid, mut out_err)
+    assert rc_short != 0
+    assert out_pid[0] == 0
+    assert out_err[0] == einval
+
+    // P2 #5: trailing packed bytes after argc items rejected
+    let trailing = std.bytes.Bytes.new()
+    trailing.push_str("a")
+    trailing.push_byte(0)
+    trailing.push_str("extra")
+    trailing.push_byte(0)
+    let trailing_vec = std.bytes.Bytes.into_vec(move trailing)
+    out_pid[0] = 99
+    out_err[0] = 0
+    let rc_trail = RawSys.spawn_breakaway(prog, trailing_vec, 1, empty, mut out_pid, mut out_err)
+    assert rc_trail != 0
+    assert out_pid[0] == 0
+    assert out_err[0] == einval
+
+    // P2 #5: argc == 0 with non-empty packed args rejected
+    out_pid[0] = 99
+    out_err[0] = 0
+    let rc_zero_trail = RawSys.spawn_breakaway(prog, trailing_vec, 0, empty, mut out_pid, mut out_err)
+    assert rc_zero_trail != 0
+    assert out_pid[0] == 0
+    assert out_err[0] == einval
+}
+
+@target(os: "windows")
+test "live_raw_ffi_malformed_inputs_rejected_windows" {
+    provide { RawSys } {
+        assert_raw_ffi_malformed_inputs(87)
+    }
+}
+
+@target(os: "linux")
+test "live_raw_ffi_malformed_inputs_rejected_linux" {
+    provide { RawSys } {
+        assert_raw_ffi_malformed_inputs(22)
+    }
+}
+
+@target(os: "macos")
+test "live_raw_ffi_malformed_inputs_rejected_macos" {
+    provide { RawSys } {
+        assert_raw_ffi_malformed_inputs(22)
+    }
+}
+
+test "live_sha256_nist_vectors" {
+    provide { RawSys, AuditedCrypto.Live, std.sys.Host } {
+        if std.sys.Env.var("FP_SYS_FFI_PROBE_MODE") is .Some(_) {
+            return
+        }
+        // NIST FIPS 180-4 empty string ""
+        let empty_digest = sha256_bytes([])?
+        assert empty_digest == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+        // NIST FIPS 180-4 "abc"
+        let abc_digest = sha256_bytes(std.bytes.of_str("abc"))?
+        assert abc_digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        // NIST FIPS 180-4 two-block message (56 bytes / 448 bits)
+        let two_block = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        let tb_digest = sha256_bytes(std.bytes.of_str(two_block))?
+        assert tb_digest == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+        // Two-block file (56 bytes)
+        let td = std.r#test.TempDir.with_prefix("sys_ffi_sha")?
+        defer std.r#test.TempDir.close(move td)?
+        let fpath = td.join("nist_two_block.bin")?
+        std.sys.Fs.write(fpath, std.bytes.of_str(two_block))?
+        let file_digest = sha256_file(fpath)?
+        assert file_digest == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+        // Large streaming file (100,000 'a' bytes, > 64 KiB) verified against independent SHA-256 vector
+        let expected_100k_a = "6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee"
+        let large_bytes = Vec.filled<u8>(100000, 97)
+        let large_path = td.join("large_stream.bin")?
+        std.sys.Fs.write(large_path, large_bytes)?
+        let mem_large = sha256_bytes(large_bytes)?
+        let file_large = sha256_file(large_path)?
+        assert mem_large == expected_100k_a
+        assert file_large == expected_100k_a
+
+        // Non-existent file fails with OsError (and preserves Win32/POSIX error code)
+        let missing = try sha256_file(td.join("does_not_exist.bin")?)
+        assert missing is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
+    }
+}
+
+test "live_disk_free_bytes" {
+    provide { RawSys, DiskSpace.Live, std.sys.Host } {
+        if std.sys.Env.var("FP_SYS_FFI_PROBE_MODE") is .Some(_) {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("sys_ffi_disk")?
+        defer std.r#test.TempDir.close(move td)?
+        // Confirm the test volume accepts writes, then require positive free bytes.
+        std.sys.Fs.write(td.join("space_probe.bin")?, std.bytes.of_str("ok"))?
+        let free = free_bytes(td.join(".")?)?
+        assert free > 0
+        let missing = try free_bytes(td.join("nonexistent_volume_probe")?)
+        assert missing is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
+    }
+}
+
+@target(os: "windows")
+test "live_spawn_breakaway_windows" {
+    provide { RawSys, DetachedProcess.Live, std.sys.Host } {
+        // Controlled child probe modes launched by the Windows Job/Handle driver below.
+        if std.sys.Env.var("FP_SYS_FFI_PROBE_MODE") is .Some(mode) {
+            let probe_cwd = std.sys.Env.var("FP_SYS_FFI_PROBE_CWD") ?? "."
+            let probe_out = std.sys.Env.var("FP_SYS_FFI_PROBE_OUT") ?? ""
+            assert !probe_out.is_empty()
+            if mode == "deny_job" {
+                // Controlled denying Job Object (LimitFlags == 0, no BREAKAWAY_OK):
+                // MUST fail loudly with ERROR_ACCESS_DENIED (5), never silently retry.
+                let denied = try spawn_breakaway("ping.exe", ["-n", "1", "127.0.0.1"], probe_cwd)
+                assert denied is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 5 })
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("DENIED:5"))?
+                return
+            }
+            if mode == "allow_job_sentinel" {
+                // Controlled permissive Job Object (JOB_OBJECT_LIMIT_BREAKAWAY_OK) while
+                // holding a proven-inheritable (bInheritHandle == TRUE) exclusive file handle.
+                let pid = spawn_breakaway("ping.exe", ["-n", "30", "127.0.0.1"], probe_cwd)?
+                assert pid > 0
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("$pid"))?
+                return
+            }
+            fail SysFfiError.InvalidInput("unknown FP_SYS_FFI_PROBE_MODE: $mode")
+        }
+
+        let td = std.r#test.TempDir.with_prefix("sys_ffi_win")?
+        defer std.r#test.TempDir.close(move td)?
+        let sub_dir = td.join("work_cwd")?
+        std.sys.Fs.create_dir(sub_dir)?
+
+        // 1. Probe direct spawn_breakaway FIRST from the Blood process itself (never infer
+        //    outer breakaway policy through std.sys.Process.run, which assigns its own
+        //    0x2000-only job in Blood v0.0.23). When direct breakaway succeeds, also launch
+        //    win_job_driver.ps1 via spawn_breakaway so it runs outside Blood's child job and
+        //    exercises RunDenyProbe, RunNestedPartialBreakawayProbe, AND RunAllowAndSentinelProbe.
+        let report_path = td.join("report.txt")?
+        let script_path = td.join("report.ps1")?
+        let script_src = "param([string]$$out, [string]$$a1, [string]$$a2)\n$$cwd = (Get-Location).Path\n$$tmp = \"$$out.tmp\"\n[System.IO.File]::WriteAllText($$tmp, \"$$cwd`n$$a1`n$$a2\")\n[System.IO.File]::Move($$tmp, $$out)\n"
+        std.sys.write_text(script_path, script_src)?
+
+        let direct_res = try spawn_breakaway(
+            "powershell.exe",
+            ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path, report_path.clone(), "hello world", "quote\"arg"],
+            sub_dir,
+        )
+        let can_breakaway = false
+        match direct_res {
+            .Ok(pid_rep) => {
+                assert pid_rep > 0
+                let report = wait_for_published_file(report_path, 200)?
+                let lines = report.lines()
+                assert lines.len() == 3
+                assert lines[0].ends_with("work_cwd")
+                assert lines[1] == "hello world"
+                assert lines[2] == "quote\"arg"
+                can_breakaway = true
+            }
+            .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 5 }) => {
+                // Outer harness Job (e.g. Blood v0.0.23 test runner 0x2000 job) denies breakaway.
+                can_breakaway = false
+            }
+            .Err(other) => {
+                fail other
+            }
+        }
+
+        let deny_out = td.join("deny_probe.txt")?
+        let nested_out = td.join("nested_probe.txt")?
+        let allow_out = td.join("allow_probe.txt")?
+        let done_out = td.join("driver_done.txt")?
+        let sentinel_path = td.join("inheritable_sentinel.lock")?
+        let self_exe = std.sys.Process.self_path()?
+        assert !self_exe.is_empty()
+        let driver_path = td.join("win_job_driver.ps1")?
+        let driver_src = """
+param(
+    [string]$$ExePath,
+    [string]$$WorkDir,
+    [string]$$DenyOut,
+    [string]$$NestedOut,
+    [string]$$AllowOut,
+    [string]$$DoneOut,
+    [string]$$SentinelPath,
+    [int]$$RunAllow,
+    [string[]]$$OrigArgs
+)
+$$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public static class FpWinJobDriver {
+    public const uint JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800;
+    public const uint CREATE_SUSPENDED = 0x00000004;
+    public const uint CREATE_BREAKAWAY_FROM_JOB = 0x01000000;
+    public const uint CREATE_NO_WINDOW = 0x08000000;
+    public const uint HANDLE_FLAG_INHERIT = 0x00000001;
+    public const uint GENERIC_READ = 0x80000000;
+    public const uint GENERIC_WRITE = 0x40000000;
+    public const uint CREATE_ALWAYS = 2;
+    public const uint OPEN_EXISTING = 3;
+    public const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+    public const uint PROCESS_TERMINATE = 0x0001;
+    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    public const uint STILL_ACTIVE = 259;
+    public const uint ERROR_SHARING_VIOLATION = 32;
+    public static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SECURITY_ATTRIBUTES {
+        public uint nLength;
+        public IntPtr lpSecurityDescriptor;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool bInheritHandle;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFOW {
+        public uint cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public uint dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public ushort wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public uint dwProcessId;
+        public uint dwThreadId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_COUNTERS {
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+        public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetInformationJobObject(IntPtr hJob, int JobObjectInfoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsProcessInJob(IntPtr ProcessHandle, IntPtr JobHandle, [MarshalAs(UnmanagedType.Bool)] out bool Result);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CreateProcessW(
+        string lpApplicationName,
+        System.Text.StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFOW lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint ResumeThread(IntPtr hThread);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        ref SECURITY_ATTRIBUTES lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetHandleInformation(IntPtr hObject, out uint lpdwFlags);
+
+    private static IntPtr CreateConfiguredJob(uint limitFlags) {
+        IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) throw new InvalidOperationException("CreateJobObjectW failed: " + Marshal.GetLastWin32Error());
+        var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        info.BasicLimitInformation.LimitFlags = limitFlags;
+        if (!SetInformationJobObject(job, 9, ref info, (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)))) {
+            int err = Marshal.GetLastWin32Error();
+            CloseHandle(job);
+            throw new InvalidOperationException("SetInformationJobObject failed: " + err);
+        }
+        return job;
+    }
+
+    public static void RunDenyProbe(string exePath, string cmdLine, string workDir, string denyOut) {
+        IntPtr hJob = CreateConfiguredJob(0);
+        var si = new STARTUPINFOW();
+        si.cb = (uint)Marshal.SizeOf(typeof(STARTUPINFOW));
+        PROCESS_INFORMATION pi;
+        try {
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_MODE", "deny_job");
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_CWD", workDir);
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_OUT", denyOut);
+            var cmdBuf = new System.Text.StringBuilder(cmdLine);
+            if (!CreateProcessW(exePath, cmdBuf, IntPtr.Zero, IntPtr.Zero, false, CREATE_SUSPENDED | CREATE_NO_WINDOW, IntPtr.Zero, workDir, ref si, out pi)) {
+                throw new InvalidOperationException("CreateProcessW(deny) failed: " + Marshal.GetLastWin32Error());
+            }
+            try {
+                if (!AssignProcessToJobObject(hJob, pi.hProcess)) {
+                    int err = Marshal.GetLastWin32Error();
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("AssignProcessToJobObject(deny) failed: " + err);
+                }
+                if (ResumeThread(pi.hThread) == 0xFFFFFFFF) {
+                    int err = Marshal.GetLastWin32Error();
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("ResumeThread(deny) failed: " + err);
+                }
+                if (WaitForSingleObject(pi.hProcess, 30000) != 0) {
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("deny_job child timed out");
+                }
+                uint ec;
+                if (!GetExitCodeProcess(pi.hProcess, out ec) || ec != 0) {
+                    throw new InvalidOperationException("deny_job child exited with " + ec);
+                }
+            } finally {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        } finally {
+            CloseHandle(hJob);
+        }
+    }
+
+    public static void RunNestedPartialBreakawayProbe(string exePath, string cmdLine, string workDir, string nestedOut) {
+        // Outer restrictive job (LimitFlags == 0) + inner permissive job (BREAKAWAY_OK):
+        // CreateProcessW(..., CREATE_BREAKAWAY_FROM_JOB) succeeds out of inner job only while
+        // leaving grandchild in outer job; fp_sys_spawn_breakaway MUST detect IsProcessInJob(NULL),
+        // terminate the partially detached child, and return ERROR_ACCESS_DENIED (5).
+        IntPtr hOuter = CreateConfiguredJob(0);
+        IntPtr hInner = CreateConfiguredJob(JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+        var si = new STARTUPINFOW();
+        si.cb = (uint)Marshal.SizeOf(typeof(STARTUPINFOW));
+        PROCESS_INFORMATION pi;
+        try {
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_MODE", "deny_job");
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_CWD", workDir);
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_OUT", nestedOut);
+            var cmdBuf = new System.Text.StringBuilder(cmdLine);
+            if (!CreateProcessW(exePath, cmdBuf, IntPtr.Zero, IntPtr.Zero, false, CREATE_SUSPENDED | CREATE_NO_WINDOW, IntPtr.Zero, workDir, ref si, out pi)) {
+                throw new InvalidOperationException("CreateProcessW(nested) failed: " + Marshal.GetLastWin32Error());
+            }
+            try {
+                if (!AssignProcessToJobObject(hOuter, pi.hProcess)) {
+                    int err = Marshal.GetLastWin32Error();
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("AssignProcessToJobObject(outer) failed: " + err);
+                }
+                if (!AssignProcessToJobObject(hInner, pi.hProcess)) {
+                    int err = Marshal.GetLastWin32Error();
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("AssignProcessToJobObject(inner) failed: " + err);
+                }
+                if (ResumeThread(pi.hThread) == 0xFFFFFFFF) {
+                    int err = Marshal.GetLastWin32Error();
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("ResumeThread(nested) failed: " + err);
+                }
+                if (WaitForSingleObject(pi.hProcess, 30000) != 0) {
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("nested_job child timed out");
+                }
+                uint ec;
+                if (!GetExitCodeProcess(pi.hProcess, out ec) || ec != 0) {
+                    throw new InvalidOperationException("nested_job child exited with " + ec);
+                }
+            } finally {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        } finally {
+            CloseHandle(hInner);
+            CloseHandle(hOuter);
+        }
+    }
+
+    public static void RunAllowAndSentinelProbe(string exePath, string cmdLine, string workDir, string allowOut, string sentinelPath) {
+        IntPtr hJob = CreateConfiguredJob(JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+        var sa = new SECURITY_ATTRIBUTES();
+        sa.nLength = (uint)Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+        sa.lpSecurityDescriptor = IntPtr.Zero;
+        sa.bInheritHandle = true;
+        IntPtr hSentinel = CreateFileW(sentinelPath, GENERIC_READ | GENERIC_WRITE, 0, ref sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        if (hSentinel == INVALID_HANDLE_VALUE) {
+            CloseHandle(hJob);
+            throw new InvalidOperationException("CreateFileW(sentinel) failed: " + Marshal.GetLastWin32Error());
+        }
+        IntPtr hGrand = IntPtr.Zero;
+        try {
+            uint hflags;
+            if (!GetHandleInformation(hSentinel, out hflags) || (hflags & HANDLE_FLAG_INHERIT) == 0) {
+                throw new InvalidOperationException("sentinel handle is not marked HANDLE_FLAG_INHERIT");
+            }
+            IntPtr hConflict = CreateFileW(sentinelPath, GENERIC_READ, 0, ref sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+            if (hConflict != INVALID_HANDLE_VALUE) {
+                CloseHandle(hConflict);
+                throw new InvalidOperationException("sentinel lock was not exclusive before spawn");
+            }
+            int conflictErr = Marshal.GetLastWin32Error();
+            if (conflictErr != ERROR_SHARING_VIOLATION) {
+                throw new InvalidOperationException("unexpected sentinel conflict error: " + conflictErr);
+            }
+
+            var si = new STARTUPINFOW();
+            si.cb = (uint)Marshal.SizeOf(typeof(STARTUPINFOW));
+            PROCESS_INFORMATION pi;
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_MODE", "allow_job_sentinel");
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_CWD", workDir);
+            Environment.SetEnvironmentVariable("FP_SYS_FFI_PROBE_OUT", allowOut);
+            var cmdBuf = new System.Text.StringBuilder(cmdLine);
+            if (!CreateProcessW(exePath, cmdBuf, IntPtr.Zero, IntPtr.Zero, true, CREATE_SUSPENDED | CREATE_NO_WINDOW, IntPtr.Zero, workDir, ref si, out pi)) {
+                throw new InvalidOperationException("CreateProcessW(allow) failed: " + Marshal.GetLastWin32Error());
+            }
+            try {
+                if (!AssignProcessToJobObject(hJob, pi.hProcess)) {
+                    int err = Marshal.GetLastWin32Error();
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("AssignProcessToJobObject(allow) failed: " + err);
+                }
+                if (ResumeThread(pi.hThread) == 0xFFFFFFFF) {
+                    int err = Marshal.GetLastWin32Error();
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("ResumeThread(allow) failed: " + err);
+                }
+                CloseHandle(hSentinel);
+                hSentinel = INVALID_HANDLE_VALUE;
+                if (WaitForSingleObject(pi.hProcess, 30000) != 0) {
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new InvalidOperationException("allow_job_sentinel child timed out");
+                }
+                uint ec;
+                if (!GetExitCodeProcess(pi.hProcess, out ec) || ec != 0) {
+                    throw new InvalidOperationException("allow_job_sentinel child exited with " + ec);
+                }
+            } finally {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+
+            uint gpid = uint.Parse(File.ReadAllText(allowOut).Trim());
+            hGrand = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, gpid);
+            if (hGrand == IntPtr.Zero) {
+                throw new InvalidOperationException("OpenProcess(grandchild) failed: " + Marshal.GetLastWin32Error());
+            }
+            uint grandEc;
+            if (!GetExitCodeProcess(hGrand, out grandEc) || grandEc != STILL_ACTIVE) {
+                throw new InvalidOperationException("detached grandchild not alive (exit=" + grandEc + ")");
+            }
+            bool inAnyJob;
+            if (!IsProcessInJob(hGrand, IntPtr.Zero, out inAnyJob)) {
+                throw new InvalidOperationException("IsProcessInJob(grandchild, NULL) failed: " + Marshal.GetLastWin32Error());
+            }
+            if (inAnyJob) {
+                throw new InvalidOperationException("detached grandchild still belongs to a Windows Job Object");
+            }
+            var saNoInherit = new SECURITY_ATTRIBUTES();
+            saNoInherit.nLength = (uint)Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+            saNoInherit.lpSecurityDescriptor = IntPtr.Zero;
+            saNoInherit.bInheritHandle = false;
+            IntPtr hRelock = CreateFileW(sentinelPath, GENERIC_READ | GENERIC_WRITE, 0, ref saNoInherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+            if (hRelock == INVALID_HANDLE_VALUE) {
+                throw new InvalidOperationException("sentinel handle leaked to detached grandchild (err=" + Marshal.GetLastWin32Error() + ")");
+            }
+            CloseHandle(hRelock);
+        } finally {
+            if (hGrand != IntPtr.Zero) {
+                TerminateProcess(hGrand, 0);
+                CloseHandle(hGrand);
+            }
+            if (hSentinel != INVALID_HANDLE_VALUE) {
+                CloseHandle(hSentinel);
+            }
+            CloseHandle(hJob);
+        }
+    }
+}
+'@
+function Quote-WinArg([string]$$a) {
+    if ([string]::IsNullOrEmpty($$a)) { return '""' }
+    if ($$a -notmatch '[\\s"]') { return $$a }
+    return '"' + ($$a -replace '(\\\\*)"', '$$1$$1\\"' -replace '(\\\\+)$$', '$$1$$1') + '"'
+}
+$$cmdParts = @((Quote-WinArg $$ExePath))
+if ($$OrigArgs) {
+    foreach ($$oa in $$OrigArgs) { $$cmdParts += (Quote-WinArg $$oa) }
+}
+$$cmdLine = [string]::Join(' ', $$cmdParts)
+[FpWinJobDriver]::RunDenyProbe($$ExePath, $$cmdLine, $$WorkDir, $$DenyOut)
+[FpWinJobDriver]::RunNestedPartialBreakawayProbe($$ExePath, $$cmdLine, $$WorkDir, $$NestedOut)
+if ($$RunAllow -ne 0) {
+    [FpWinJobDriver]::RunAllowAndSentinelProbe($$ExePath, $$cmdLine, $$WorkDir, $$AllowOut, $$SentinelPath)
+    [System.IO.File]::WriteAllText("$$DoneOut.tmp", "ALLOWED")
+} else {
+    [System.IO.File]::WriteAllText("$$DoneOut.tmp", "OUTER_DENIED")
+}
+[System.IO.File]::Move("$$DoneOut.tmp", $$DoneOut)
+"""
+        std.sys.write_text(driver_path, driver_src)?
+        let driver_args: Vec<str> = [
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            driver_path,
+            "-ExePath",
+            self_exe,
+            "-WorkDir",
+            sub_dir.clone(),
+            "-DenyOut",
+            deny_out.clone(),
+            "-NestedOut",
+            nested_out.clone(),
+            "-AllowOut",
+            allow_out.clone(),
+            "-DoneOut",
+            done_out.clone(),
+            "-SentinelPath",
+            sentinel_path,
+            "-RunAllow",
+            if can_breakaway { "1" } else { "0" },
+        ]
+        let orig_args = std.os.args()
+        if orig_args.len() > 0 {
+            driver_args.push("-OrigArgs")
+            for i in 0..orig_args.len() {
+                driver_args.push(orig_args[i].clone())
+            }
+        }
+        if can_breakaway {
+            let drv_pid = spawn_breakaway("powershell.exe", driver_args, sub_dir)?
+            assert drv_pid > 0
+            let done_mode = (wait_for_published_file(done_out, 600)?).trim()
+            assert done_mode == "ALLOWED"
+            let allow_pid_txt = (std.sys.Fs.read_text(allow_out)?).trim()
+            assert std.num.parse_u64(allow_pid_txt)? > 0
+        } else {
+            let cmd = std.sys.command("powershell.exe")
+            for i in 0..driver_args.len() {
+                cmd.args.push(driver_args[i].clone())
+            }
+            let _ = std.sys.Process.run(cmd)?
+            assert (std.sys.Fs.read_text(done_out)?).trim() == "OUTER_DENIED"
+        }
+        assert (std.sys.Fs.read_text(deny_out)?).trim() == "DENIED:5"
+        assert (std.sys.Fs.read_text(nested_out)?).trim() == "DENIED:5"
+
+        // Embedded quote in program name rejected before CreateProcessW (ERROR_INVALID_PARAMETER = 87)
+        let bad_quote = try spawn_breakaway("ping\"exe", [], sub_dir)
+        assert bad_quote is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 87 })
+
+        // Adjacent whitespace-split executable regression: CreateProcessW(NULL, cmd, ...) MUST NOT
+        // search across spaces into argv[1] when argv[0] is missing (must fail ERROR_FILE_NOT_FOUND = 2).
+        let decoy_exe = td.join("work_cwd\\fp_split_probe arg.exe")?
+        let comspec = std.sys.Env.var("COMSPEC") ?? "C:\\Windows\\System32\\cmd.exe"
+        let cmd_bytes = std.sys.Fs.read(comspec)?
+        std.sys.Fs.write(decoy_exe, cmd_bytes)?
+        let split_marker = td.join("work_cwd\\split_should_not_run.txt")?
+        let split_res = try spawn_breakaway(
+            td.join("work_cwd\\fp_split_probe")?,
+            ["arg.exe", "/c", "echo BAD > \"$split_marker\""],
+            sub_dir,
+        )
+        assert split_res is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 2 })
+        assert !(std.sys.Fs.exists(split_marker) ?? true)
+
+        // Oversized command line (> 32,766 UTF-16 units) rejected cleanly before CreateProcessW
+        let huge_bytes = Vec.filled<u8>(33000, 97)
+        let huge_arg = std.text.from_utf8(huge_bytes)?
+        let oversized = try spawn_breakaway("ping.exe", [huge_arg], sub_dir)
+        assert oversized is .Err(SysFfiError.OsError { code: 87, .. })
+
+        // Missing executable fails cleanly with OsError
+        let bad_prog = try spawn_breakaway("__fractalpus_nonexistent_binary_bb0__.exe", [], sub_dir)
+        assert bad_prog is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
+
+        // Invalid cwd fails cleanly with OsError
+        let bad_cwd = try spawn_breakaway("ping.exe", ["-n", "1", "127.0.0.1"], td.join("no_such_cwd")?)
+        assert bad_cwd is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
+    }
+}
+
+@target(os: "linux")
+test "live_spawn_breakaway_linux" {
+    provide { RawSys, DetachedProcess.Live, AuditedCrypto.Live, std.sys.Host } {
+        if std.sys.Env.var("FP_SYS_FFI_PROBE_MODE") is .Some(mode) {
+            let probe_cwd = std.sys.Env.var("FP_SYS_FFI_PROBE_CWD") ?? "."
+            let report_path = std.sys.Env.var("FP_SYS_FFI_PROBE_REPORT") ?? ""
+            let probe_out = std.sys.Env.var("FP_SYS_FFI_PROBE_OUT") ?? ""
+            let high_fd = std.sys.Env.var("FP_SYS_FFI_PROBE_HIGH_FD") ?? ""
+            assert !report_path.is_empty() && !probe_out.is_empty()
+            if mode == "af_alg_ok" {
+                let r_abc = try sha256_bytes(std.bytes.of_str("abc"))
+                match r_abc {
+                    .Ok(d) => {
+                        assert d == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                        let file_d = sha256_file(report_path)?
+                        assert file_d == "6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee"
+                        std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("AF_ALG_OK"))?
+                    }
+                    .Err(SysFfiError.OsError { op: "sha256_bytes", code: c }) => {
+                        assert c == 97 || c == 93 || c == 2 || c == 38 || c == 1
+                        std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("AF_ALG_UNAVAILABLE"))?
+                    }
+                    .Err(other) => {
+                        fail other
+                    }
+                }
+                return
+            }
+            if mode == "af_alg_short_send" {
+                // Forced AF_ALG fallback + short positive send(): MUST fail with EIO (5)
+                // for both bytes and file hashing, never silently returning a suffix digest.
+                let r_bytes = try sha256_bytes(std.bytes.of_str("abc"))
+                assert r_bytes is .Err(SysFfiError.OsError { op: "sha256_bytes", code: 5 })
+                let r_file = try sha256_file(report_path)
+                assert r_file is .Err(SysFfiError.OsError { op: "sha256_file", code: 5 })
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("SHORT_SEND_EIO"))?
+                return
+            }
+            if mode == "af_alg_neg_send" {
+                // Forced AF_ALG fallback + negative send() (EPIPE = 32): MUST abort immediately
+                // and propagate errno without producing a digest.
+                let r_bytes = try sha256_bytes(std.bytes.of_str("abc"))
+                assert r_bytes is .Err(SysFfiError.OsError { op: "sha256_bytes", code: 32 })
+                let r_file = try sha256_file(report_path)
+                assert r_file is .Err(SysFfiError.OsError { op: "sha256_file", code: 32 })
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("NEG_SEND_EPIPE"))?
+                return
+            }
+            if mode == "kill_mid" {
+                // Interrupted PID handoff: mid completes ALL writes (including PID) and
+                // its intended _exit(0) is intercepted to _exit(99). Parent rejects mid's
+                // non-zero exit and closes go_sock[1] without 'G'; grand closes foreign
+                // O_CLOEXEC fds before waiting on go_fd and exits without execve.
+                let res = try spawn_breakaway(
+                    "/bin/sh",
+                    ["-c", "printf 'ORPHAN' > \"$$1\"", "_", report_path.clone()],
+                    probe_cwd,
+                )
+                assert res is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 10 })
+                assert !(std.sys.Fs.exists(report_path) ?? true)
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("KILL_MID_OK"))?
+                return
+            }
+            if mode == "grand_dies_early" {
+                // Premature grandchild death under SIGPIPE=SIG_DFL: grand dies before parent
+                // sends 'G' on go_sock[1]; parent MUST survive (no SIGPIPE) and return EPIPE (32).
+                let res = try spawn_breakaway(
+                    "/bin/sh",
+                    ["-c", "printf 'ORPHAN' > \"$$1\"", "_", report_path.clone()],
+                    probe_cwd,
+                )
+                assert res is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 32 })
+                assert !(std.sys.Fs.exists(report_path) ?? true)
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("GRAND_EARLY_EPIPE"))?
+                return
+            }
+            if mode == "grand_dies_inherited_reader" {
+                // Concurrent inherited reader held open across parent's send('G') while grand
+                // dies early: parent MUST require grandchild-only 'A' ACK, clear pre-seeded
+                // out_pid[0] to 0, and return EPIPE (32) (normalizing Linux ACK-side ECONNRESET).
+                let prog = std.bytes.of_str("/bin/sh")
+                let packed = pack_args(["-c", "printf 'ORPHAN' > \"$$1\"", "_", report_path.clone()])?
+                let cwd_bytes = std.bytes.of_str(probe_cwd)
+                let out_pid: Vec<u32> = Vec.filled(1, 99999)
+                let out_err: Vec<i64> = Vec.filled(1, 0)
+                let rc = RawSys.spawn_breakaway(prog, packed, 4, cwd_bytes, mut out_pid, mut out_err)
+                assert rc != 0
+                assert out_pid[0] == 0
+                assert out_err[0] == 32
+                assert !(std.sys.Fs.exists(report_path) ?? true)
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("GRAND_INH_EPIPE"))?
+                return
+            }
+            if mode == "sigchld_ign" {
+                let reap_cmd = "printf 'REAP_OK\\n' > \"$$1.tmp\"; mv \"$$1.tmp\" \"$$1\""
+                let pid_reap = spawn_breakaway("/bin/sh", ["-c", reap_cmd, "_", report_path.clone()], probe_cwd)?
+                assert pid_reap > 0
+                assert (wait_for_published_file(report_path, 200)?).trim() == "REAP_OK"
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("REAP_OK"))?
+                return
+            }
+            assert mode == "posix_fd_sentinel"
+            let sh_cmd = "extra=\"\"; for p in /proc/$$$$/fd/*; do [ -e \"$$p\" ] || continue; n=$${p##*/}; case \"$$n\" in 0|1|2) ;; *) extra=\"$${extra}$${n},\" ;; esac; done; fd9=CLOSED; if (true >&9) 2>/dev/null; then fd9=OPEN; fi; fdhi=CLOSED; if [ -n \"$$4\" ] && [ -e \"/proc/$$$$/fd/$$4\" ]; then fdhi=OPEN; fi; printf '%s\\n%s\\n%s\\nfd9=%s\\nfdhi=%s\\nextra=%s\\n' \"$$(pwd)\" \"$$2\" \"$$3\" \"$$fd9\" \"$$fdhi\" \"$$extra\" > \"$$1.tmp\"; mv \"$$1.tmp\" \"$$1\""
+            let pid_rep = spawn_breakaway(
+                "/bin/sh",
+                ["-c", sh_cmd, "_", report_path.clone(), "hello world", "quote\"arg", high_fd],
+                probe_cwd,
+            )?
+            assert pid_rep > 0
+            let report = wait_for_published_file(report_path, 200)?
+            let lines = report.lines()
+            assert lines.len() == 6
+            assert lines[0].ends_with("work_cwd")
+            assert lines[1] == "hello world"
+            assert lines[2] == "quote\"arg"
+            assert lines[3] == "fd9=CLOSED"
+            assert lines[4] == "fdhi=CLOSED"
+            assert lines[5] == "extra="
+            std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("OK"))?
+            return
+        }
+
+        let td = std.r#test.TempDir.with_prefix("sys_ffi_linux")?
+        defer std.r#test.TempDir.close(move td)?
+        let sub_dir = td.join("work_cwd")?
+        std.sys.Fs.create_dir(sub_dir)?
+        let report_path = td.join("report.txt")?
+        let probe_out = td.join("probe_ok.txt")?
+        let sentinel_path = td.join("inheritable_fd.sentinel")?
+        let self_exe = std.sys.Process.self_path()?
+        assert !self_exe.is_empty()
+
+        // Launch child test binary with proven-inheritable FD 9 (and FD 66000 > 65535 & > soft
+        // RLIMIT_NOFILE when hard RLIMIT_NOFILE allows) and verify grandchild closes all fds > 2.
+        let driver_path = td.join("linux_fd_driver.sh")?
+        let driver_src = """
+#!/bin/sh
+set -eu
+exe="$$1"
+workdir="$$2"
+report="$$3"
+out="$$4"
+sentinel="$$5"
+shift 5
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 - "$$exe" "$$workdir" "$$report" "$$out" "$$sentinel" $${1+"$$@"} <<'PY'
+import os, resource, subprocess, sys
+
+exe, workdir, report, out, sentinel = sys.argv[1:6]
+argv = [exe] + sys.argv[6:]
+
+raw_fd = os.open(sentinel, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+os.dup2(raw_fd, 9)
+if raw_fd != 9:
+    os.close(raw_fd)
+os.set_inheritable(9, True)
+
+# Control check: normal child MUST inherit FD 9 before spawn_breakaway runs.
+subprocess.run(["/bin/sh", "-c", "(true >&9) 2>/dev/null"], check=True, close_fds=False)
+
+high_fd = ""
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+if hard == resource.RLIM_INFINITY or hard >= 66010:
+    if soft < 66010:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (66010, hard))
+    os.dup2(9, 66000)
+    os.set_inheritable(66000, True)
+    # Lower soft limit below 66000 so sentinel sits above both 65535 and rlim_cur.
+    low_soft = min(soft, 1024)
+    if low_soft >= 64:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (low_soft, hard))
+    subprocess.run(["/bin/sh", "-c", "[ -e /proc/$$$$/fd/66000 ]"], check=True, close_fds=False)
+    high_fd = "66000"
+
+env = os.environ.copy()
+env["FP_SYS_FFI_PROBE_MODE"] = "posix_fd_sentinel"
+env["FP_SYS_FFI_PROBE_CWD"] = workdir
+env["FP_SYS_FFI_PROBE_REPORT"] = report
+env["FP_SYS_FFI_PROBE_OUT"] = out
+env["FP_SYS_FFI_PROBE_HIGH_FD"] = high_fd
+os.execve(exe, argv, env)
+PY
+fi
+exec 9>"$$sentinel"
+/bin/sh -c '(true >&9) 2>/dev/null'
+export FP_SYS_FFI_PROBE_MODE=posix_fd_sentinel
+export FP_SYS_FFI_PROBE_CWD="$$workdir"
+export FP_SYS_FFI_PROBE_REPORT="$$report"
+export FP_SYS_FFI_PROBE_OUT="$$out"
+export FP_SYS_FFI_PROBE_HIGH_FD=""
+exec "$$exe" $${1+"$$@"}
+"""
+        std.sys.write_text(driver_path, driver_src)?
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args.push(driver_path)
+        cmd.args.push(self_exe.clone())
+        cmd.args.push(sub_dir.clone())
+        cmd.args.push(report_path)
+        cmd.args.push(probe_out.clone())
+        cmd.args.push(sentinel_path)
+        let orig_args = std.os.args()
+        for i in 0..orig_args.len() {
+            cmd.args.push(orig_args[i].clone())
+        }
+        let _ = std.sys.Process.run(cmd)?
+        assert (std.sys.Fs.read_text(probe_out)?).trim() == "OK"
+
+        // Competing / automatic child reaper (SIGCHLD=SIG_IGN -> waitpid ECHILD): MUST NOT
+        // report failure after valid grandchild PID + clean error-pipe EOF.
+        let reap_report = td.join("reap_report.txt")?
+        let reap_out = td.join("reap_ok.txt")?
+        let reap_driver = td.join("linux_reap_driver.sh")?
+        let reap_src = """
+#!/bin/sh
+set -eu
+exe="$$1"
+workdir="$$2"
+report="$$3"
+out="$$4"
+shift 4
+trap '' CHLD
+export FP_SYS_FFI_PROBE_MODE=sigchld_ign
+export FP_SYS_FFI_PROBE_CWD="$$workdir"
+export FP_SYS_FFI_PROBE_REPORT="$$report"
+export FP_SYS_FFI_PROBE_OUT="$$out"
+exec "$$exe" $${1+"$$@"}
+"""
+        std.sys.write_text(reap_driver, reap_src)?
+        let reap_cmd = std.sys.command("/bin/sh")
+        reap_cmd.args.push(reap_driver)
+        reap_cmd.args.push(self_exe.clone())
+        reap_cmd.args.push(sub_dir.clone())
+        reap_cmd.args.push(reap_report)
+        reap_cmd.args.push(reap_out.clone())
+        for i in 0..orig_args.len() {
+            reap_cmd.args.push(orig_args[i].clone())
+        }
+        let _ = std.sys.Process.run(reap_cmd)?
+        assert (std.sys.Fs.read_text(reap_out)?).trim() == "REAP_OK"
+
+        // Forced AF_ALG fallback (dlopen libcrypto -> NULL), short-send EIO rejection,
+        // and interrupted mid-process PID handoff (go_pipe prevents unreported orphan exec).
+        let preload_c = td.join("fp_linux_fault_preload.c")?
+        let preload_so = td.join("fp_linux_fault_preload.so")?
+        let preload_src = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/if_alg.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void *(*real_dlopen)(const char *, int) = NULL;
+static int (*real_socket)(int, int, int) = NULL;
+static int (*real_socketpair)(int, int, int, int[2]) = NULL;
+static int (*real_bind)(int, const struct sockaddr *, socklen_t) = NULL;
+static int (*real_accept4)(int, struct sockaddr *, socklen_t *, int) = NULL;
+static ssize_t (*real_send)(int, const void *, size_t, int) = NULL;
+static ssize_t (*real_read)(int, void *, size_t) = NULL;
+static int (*real_close)(int) = NULL;
+static pid_t (*real_setsid)(void) = NULL;
+static pid_t (*real_fork)(void) = NULL;
+static void (*real_exit)(int) = NULL;
+
+static int g_block_libcrypto = 0;
+static int g_short_send = 0;
+static int g_neg_send = 0;
+static int g_kill_mid = 0;
+static int g_grand_dies_early = 0;
+static int g_grand_dies_inherited_reader = 0;
+static int g_in_mid = 0;
+static int g_in_grand = 0;
+static int g_after_grand_fork = 0;
+static int g_foreign_cloexec_fd = -1;
+static int g_held_reader_once = 0;
+static int g_held_reader_fd = -1;
+static int g_go_writer_fd = -1;
+static int g_fake_tfm = -1;
+static int g_fake_op = -1;
+static int g_fake_peer = -1;
+static char g_obs_path[512];
+
+static void load_sym(const char *name, void *dst) {
+    void *sym = dlsym(RTLD_NEXT, name);
+    memcpy(dst, &sym, sizeof(sym));
+}
+
+__attribute__((constructor))
+static void fp_preload_init(void) {
+    load_sym("dlopen", &real_dlopen);
+    load_sym("socket", &real_socket);
+    load_sym("socketpair", &real_socketpair);
+    load_sym("bind", &real_bind);
+    load_sym("accept4", &real_accept4);
+    load_sym("send", &real_send);
+    load_sym("read", &real_read);
+    load_sym("close", &real_close);
+    load_sym("setsid", &real_setsid);
+    load_sym("fork", &real_fork);
+    load_sym("_exit", &real_exit);
+    const char *m = getenv("FP_SYS_FFI_PROBE_MODE");
+    if (m) {
+        g_kill_mid = (strcmp(m, "kill_mid") == 0);
+        g_grand_dies_early = (strcmp(m, "grand_dies_early") == 0);
+        g_grand_dies_inherited_reader = (strcmp(m, "grand_dies_inherited_reader") == 0);
+        g_short_send = (strcmp(m, "af_alg_short_send") == 0);
+        g_neg_send = (strcmp(m, "af_alg_neg_send") == 0);
+        g_block_libcrypto = (g_short_send || g_neg_send || strcmp(m, "af_alg_ok") == 0);
+    }
+    const char *obs = getenv("FP_SYS_FFI_OBS_OUT");
+    if (obs && strlen(obs) < sizeof(g_obs_path)) {
+        strcpy(g_obs_path, obs);
+    }
+    if (g_grand_dies_early || g_grand_dies_inherited_reader) {
+        signal(SIGPIPE, SIG_DFL);
+    }
+    if (g_kill_mid) {
+        /* Open an O_CLOEXEC socket simulating another concurrent launch's go_sock[1];
+           fail loudly if sentinel creation fails, and prove grand closed it before
+           blocking on read(go_fd, ..., 1). */
+        int sp[2];
+        if (real_socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) != 0) {
+            real_exit(91);
+        }
+        real_close(sp[0]);
+        g_foreign_cloexec_fd = sp[1];
+    }
+}
+
+int socketpair(int domain, int type, int protocol, int sv[2]) {
+    if (!real_socketpair) load_sym("socketpair", &real_socketpair);
+    int rc = real_socketpair(domain, type, protocol, sv);
+    if (rc == 0 && g_grand_dies_inherited_reader && !g_in_mid && !g_in_grand &&
+        !g_held_reader_once && domain == AF_UNIX) {
+        /* Hold a duplicate of go_sock[0] open across parent's send('G') so send('G')
+           deterministically succeeds even after grand died early, then close it inside
+           the send() hook without writing 'A'. */
+        g_held_reader_once = 1;
+        int dup_r = fcntl(sv[0], F_DUPFD_CLOEXEC, 3);
+        if (dup_r < 0) real_exit(92);
+        g_held_reader_fd = dup_r;
+        g_go_writer_fd = sv[1];
+    }
+    return rc;
+}
+
+void *dlopen(const char *filename, int flags) {
+    if (!real_dlopen) load_sym("dlopen", &real_dlopen);
+    if (g_block_libcrypto && filename && strstr(filename, "libcrypto") != NULL) {
+        return NULL;
+    }
+    return real_dlopen ? real_dlopen(filename, flags) : NULL;
+}
+
+int socket(int domain, int type, int protocol) {
+    if (!real_socket) load_sym("socket", &real_socket);
+    int fd = real_socket(domain, type, protocol);
+    if (fd < 0 && domain == AF_ALG && (g_short_send || g_neg_send)) {
+        int sp[2];
+        if (real_socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp) == 0) {
+            real_close(sp[1]);
+            g_fake_tfm = sp[0];
+            return sp[0];
+        }
+    }
+    return fd;
+}
+
+int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    if (!real_bind) load_sym("bind", &real_bind);
+    if ((g_short_send || g_neg_send) && sockfd >= 0 && sockfd == g_fake_tfm) return 0;
+    int rc = real_bind(sockfd, addr, addrlen);
+    if (rc < 0 && (g_short_send || g_neg_send) && addr && addr->sa_family == AF_ALG) {
+        g_fake_tfm = sockfd;
+        return 0;
+    }
+    return rc;
+}
+
+int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags) {
+    if (!real_accept4) load_sym("accept4", &real_accept4);
+    if ((g_short_send || g_neg_send) && sockfd >= 0 && sockfd == g_fake_tfm) {
+        int sp[2];
+        if (real_socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp) == 0) {
+            g_fake_op = sp[0];
+            g_fake_peer = sp[1];
+            return sp[0];
+        }
+        return -1;
+    }
+    return real_accept4(sockfd, addr, addrlen, flags);
+}
+
+ssize_t send(int sockfd, const void *buf, size_t len, int flags) {
+    if (!real_send) load_sym("send", &real_send);
+    if (g_short_send && (flags & MSG_MORE) != 0 && len > 1) {
+        return 1;
+    }
+    if (g_neg_send && (flags & MSG_MORE) != 0) {
+        errno = EPIPE;
+        return -1;
+    }
+    ssize_t rc = real_send(sockfd, buf, len, flags);
+    if (g_grand_dies_inherited_reader && !g_in_mid && !g_in_grand &&
+        g_held_reader_fd >= 0 && sockfd == g_go_writer_fd &&
+        rc == 1 && len == 1 && buf && *(const uint8_t *)buf == 'G') {
+        int saved_errno = errno;
+        if (!real_close) load_sym("close", &real_close);
+        int fd = g_held_reader_fd;
+        g_held_reader_fd = -1;
+        real_close(fd);
+        if (g_obs_path[0] != '\0') {
+            int ofd = open(g_obs_path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+            if (ofd >= 0) {
+                static const char obs_msg[] = "CLOSED_AFTER_G_SEND";
+                (void)write(ofd, obs_msg, sizeof(obs_msg) - 1);
+                real_close(ofd);
+            }
+        }
+        errno = saved_errno;
+    }
+    return rc;
+}
+
+ssize_t read(int fd, void *buf, size_t count) {
+    if (!real_read) load_sym("read", &real_read);
+    if (g_kill_mid && g_in_grand && count == 1) {
+        if (g_foreign_cloexec_fd < 0 || fcntl(g_foreign_cloexec_fd, F_GETFD) != -1 || errno != EBADF) {
+            errno = EBUSY;
+            return -1;
+        }
+        if (g_obs_path[0] != '\0') {
+            int ofd = open(g_obs_path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+            if (ofd >= 0) {
+                (void)write(ofd, "CLOSED_BEFORE_WAIT", 18);
+                real_close(ofd);
+            }
+        }
+    }
+    return real_read(fd, buf, count);
+}
+
+int close(int fd) {
+    if (!real_close) load_sym("close", &real_close);
+    if (fd >= 0 && fd == g_go_writer_fd) g_go_writer_fd = -1;
+    if (fd >= 0 && fd == g_fake_tfm) g_fake_tfm = -1;
+    if (fd >= 0 && fd == g_fake_op) {
+        g_fake_op = -1;
+        if (g_fake_peer >= 0) {
+            int p = g_fake_peer;
+            g_fake_peer = -1;
+            real_close(p);
+        }
+    }
+    return real_close(fd);
+}
+
+pid_t setsid(void) {
+    if (!real_setsid) load_sym("setsid", &real_setsid);
+    pid_t r = real_setsid();
+    if (r >= 0) g_in_mid = 1;
+    return r;
+}
+
+pid_t fork(void) {
+    if (!real_fork) load_sym("fork", &real_fork);
+    int was_mid = g_in_mid;
+    pid_t r = real_fork();
+    if (r == 0) {
+        g_in_mid = 0;
+        g_after_grand_fork = 0;
+        if (was_mid) {
+            g_in_grand = 1;
+            if (g_grand_dies_early || g_grand_dies_inherited_reader) {
+                real_exit(88);
+            }
+        }
+    } else if (was_mid && r > 0) {
+        g_after_grand_fork = 1;
+        if (g_grand_dies_early || g_grand_dies_inherited_reader) {
+            while (waitpid(r, NULL, 0) < 0 && errno == EINTR) {}
+        }
+    }
+    return r;
+}
+
+void _exit(int status) {
+    if (!real_exit) load_sym("_exit", &real_exit);
+    if (g_kill_mid && g_in_mid && g_after_grand_fork && status == 0) {
+        /* Intercept mid's final _exit(0) AFTER all writes (including PID publication). */
+        real_exit(99);
+    }
+    real_exit(status);
+}
+"""
+        std.sys.write_text(preload_c, preload_src)?
+        let af_file = td.join("af_alg_100k.bin")?
+        std.sys.Fs.write(af_file, Vec.filled<u8>(100000, 97))?
+        let af_ok_out = td.join("af_alg_ok.txt")?
+        let af_short_out = td.join("af_alg_short.txt")?
+        let af_neg_out = td.join("af_alg_neg.txt")?
+        let kill_mid_marker = td.join("kill_mid_orphan.marker")?
+        let kill_mid_out = td.join("kill_mid_ok.txt")?
+        let kill_mid_obs = td.join("kill_mid_obs.txt")?
+        let grand_early_marker = td.join("grand_early_orphan.marker")?
+        let grand_early_out = td.join("grand_early_ok.txt")?
+        let grand_inh_marker = td.join("grand_inh_orphan.marker")?
+        let grand_inh_out = td.join("grand_inh_ok.txt")?
+        let grand_inh_obs = td.join("grand_inh_obs.txt")?
+        let fault_driver = td.join("linux_fault_driver.sh")?
+        let fault_src = """
+#!/bin/sh
+set -eu
+src="$$1"
+so="$$2"
+exe="$$3"
+workdir="$$4"
+af_file="$$5"
+af_ok_out="$$6"
+af_short_out="$$7"
+af_neg_out="$$8"
+km_marker="$$9"
+shift 9
+km_out="$$1"
+km_obs="$$2"
+ge_marker="$$3"
+ge_out="$$4"
+gi_marker="$$5"
+gi_out="$$6"
+gi_obs="$$7"
+shift 7
+cc_bin=""
+for cand in "$${CC:-}" cc gcc clang; do
+  if [ -n "$$cand" ] && command -v "$$cand" >/dev/null 2>&1; then
+    cc_bin="$$cand"
+    break
+  fi
+done
+[ -n "$$cc_bin" ]
+"$$cc_bin" -shared -fPIC -O2 -o "$$so" "$$src" -ldl
+LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=af_alg_ok FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$af_file" FP_SYS_FFI_PROBE_OUT="$$af_ok_out" "$$exe" $${1+"$$@"}
+LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=af_alg_short_send FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$af_file" FP_SYS_FFI_PROBE_OUT="$$af_short_out" "$$exe" $${1+"$$@"}
+LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=af_alg_neg_send FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$af_file" FP_SYS_FFI_PROBE_OUT="$$af_neg_out" "$$exe" $${1+"$$@"}
+timeout 15 env LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=kill_mid FP_SYS_FFI_OBS_OUT="$$km_obs" FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$km_marker" FP_SYS_FFI_PROBE_OUT="$$km_out" "$$exe" $${1+"$$@"}
+sleep 0.2
+[ ! -e "$$km_marker" ]
+timeout 15 env LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=grand_dies_early FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$ge_marker" FP_SYS_FFI_PROBE_OUT="$$ge_out" "$$exe" $${1+"$$@"}
+[ ! -e "$$ge_marker" ]
+timeout 15 env LD_PRELOAD="$$so" FP_SYS_FFI_PROBE_MODE=grand_dies_inherited_reader FP_SYS_FFI_OBS_OUT="$$gi_obs" FP_SYS_FFI_PROBE_CWD="$$workdir" FP_SYS_FFI_PROBE_REPORT="$$gi_marker" FP_SYS_FFI_PROBE_OUT="$$gi_out" "$$exe" $${1+"$$@"}
+[ ! -e "$$gi_marker" ]
+"""
+        std.sys.write_text(fault_driver, fault_src)?
+        let fault_cmd = std.sys.command("/bin/sh")
+        fault_cmd.args.push(fault_driver)
+        fault_cmd.args.push(preload_c)
+        fault_cmd.args.push(preload_so)
+        fault_cmd.args.push(self_exe)
+        fault_cmd.args.push(sub_dir.clone())
+        fault_cmd.args.push(af_file)
+        fault_cmd.args.push(af_ok_out.clone())
+        fault_cmd.args.push(af_short_out.clone())
+        fault_cmd.args.push(af_neg_out.clone())
+        fault_cmd.args.push(kill_mid_marker)
+        fault_cmd.args.push(kill_mid_out.clone())
+        fault_cmd.args.push(kill_mid_obs.clone())
+        fault_cmd.args.push(grand_early_marker)
+        fault_cmd.args.push(grand_early_out.clone())
+        fault_cmd.args.push(grand_inh_marker)
+        fault_cmd.args.push(grand_inh_out.clone())
+        fault_cmd.args.push(grand_inh_obs.clone())
+        for i in 0..orig_args.len() {
+            fault_cmd.args.push(orig_args[i].clone())
+        }
+        let _ = std.sys.Process.run(fault_cmd)?
+        let af_ok_txt = (std.sys.Fs.read_text(af_ok_out)?).trim()
+        assert af_ok_txt == "AF_ALG_OK" || af_ok_txt == "AF_ALG_UNAVAILABLE"
+        assert (std.sys.Fs.read_text(af_short_out)?).trim() == "SHORT_SEND_EIO"
+        assert (std.sys.Fs.read_text(af_neg_out)?).trim() == "NEG_SEND_EPIPE"
+        assert (std.sys.Fs.read_text(kill_mid_out)?).trim() == "KILL_MID_OK"
+        assert (std.sys.Fs.read_text(kill_mid_obs)?).trim() == "CLOSED_BEFORE_WAIT"
+        assert (std.sys.Fs.read_text(grand_early_out)?).trim() == "GRAND_EARLY_EPIPE"
+        assert (std.sys.Fs.read_text(grand_inh_out)?).trim() == "GRAND_INH_EPIPE"
+        assert (std.sys.Fs.read_text(grand_inh_obs)?).trim() == "CLOSED_AFTER_G_SEND"
+
+        // Direct execve without implicit /bin/sh fallback: executable text lacking #! fails ENOEXEC (8).
+        let no_shebang = td.join("no_shebang_script")?
+        std.sys.write_text(no_shebang, "echo should_not_run\n")?
+        let chmod_cmd = std.sys.command("/bin/chmod")
+        chmod_cmd.args.push("+x")
+        chmod_cmd.args.push(no_shebang.clone())
+        let _ = std.sys.Process.run(chmod_cmd)?
+        let enoexec_res = try spawn_breakaway(no_shebang, [], sub_dir)
+        assert enoexec_res is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 8 })
+
+        // Long-lived detached child + liveness + cleanup
+        let pid = spawn_breakaway("sleep", ["30"], sub_dir)?
+        assert pid > 0
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        std.sys.Process.kill(pid.to_u64(), 9)?
+
+        // Missing executable fails cleanly with OsError
+        let bad_prog = try spawn_breakaway("__fractalpus_nonexistent_binary_bb0__", [], sub_dir)
+        assert bad_prog is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
+
+        // Invalid cwd fails cleanly with OsError
+        let bad_cwd = try spawn_breakaway("sleep", ["1"], td.join("no_such_cwd")?)
+        assert bad_cwd is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
+    }
+}
+
+@target(os: "macos")
+test "live_spawn_breakaway_macos" {
+    provide { RawSys, DetachedProcess.Live, std.sys.Host } {
+        if std.sys.Env.var("FP_SYS_FFI_PROBE_MODE") is .Some(mode) {
+            let probe_cwd = std.sys.Env.var("FP_SYS_FFI_PROBE_CWD") ?? "."
+            let report_path = std.sys.Env.var("FP_SYS_FFI_PROBE_REPORT") ?? ""
+            let probe_out = std.sys.Env.var("FP_SYS_FFI_PROBE_OUT") ?? ""
+            assert !report_path.is_empty() && !probe_out.is_empty()
+            if mode == "sigchld_ign" {
+                let reap_cmd = "printf 'REAP_OK\\n' > \"$$1.tmp\"; mv \"$$1.tmp\" \"$$1\""
+                let pid_reap = spawn_breakaway("/bin/sh", ["-c", reap_cmd, "_", report_path.clone()], probe_cwd)?
+                assert pid_reap > 0
+                assert (wait_for_published_file(report_path, 200)?).trim() == "REAP_OK"
+                std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("REAP_OK"))?
+                return
+            }
+            assert mode == "posix_fd_sentinel"
+            let sh_cmd = "extra=\"\"; for p in /dev/fd/*; do n=$${p##*/}; case \"$$n\" in 0|1|2) ;; *[!0-9]*|'') ;; *) if (true >&\"$$n\") 2>/dev/null; then extra=\"$${extra}$${n},\"; fi ;; esac; done; fd9=CLOSED; if (true >&9) 2>/dev/null; then fd9=OPEN; fi; printf '%s\\n%s\\n%s\\nfd9=%s\\nextra=%s\\n' \"$$(pwd)\" \"$$2\" \"$$3\" \"$$fd9\" \"$$extra\" > \"$$1.tmp\"; mv \"$$1.tmp\" \"$$1\""
+            let pid_rep = spawn_breakaway(
+                "/bin/sh",
+                ["-c", sh_cmd, "_", report_path.clone(), "hello world", "quote\"arg"],
+                probe_cwd,
+            )?
+            assert pid_rep > 0
+            let report = wait_for_published_file(report_path, 200)?
+            let lines = report.lines()
+            assert lines.len() == 5
+            assert lines[0].ends_with("work_cwd")
+            assert lines[1] == "hello world"
+            assert lines[2] == "quote\"arg"
+            assert lines[3] == "fd9=CLOSED"
+            assert lines[4] == "extra="
+            std.sys.Fs.write_atomic(probe_out, std.bytes.of_str("OK"))?
+            return
+        }
+
+        let td = std.r#test.TempDir.with_prefix("sys_ffi_macos")?
+        defer std.r#test.TempDir.close(move td)?
+        let sub_dir = td.join("work_cwd")?
+        std.sys.Fs.create_dir(sub_dir)?
+        let report_path = td.join("report.txt")?
+        let probe_out = td.join("probe_ok.txt")?
+        let sentinel_path = td.join("inheritable_fd.sentinel")?
+        let self_exe = std.sys.Process.self_path()?
+        assert !self_exe.is_empty()
+
+        let driver_path = td.join("macos_fd_driver.sh")?
+        let driver_src = """
+#!/bin/sh
+set -eu
+exe="$$1"
+workdir="$$2"
+report="$$3"
+out="$$4"
+sentinel="$$5"
+shift 5
+exec 9>"$$sentinel"
+/bin/sh -c '(true >&9) 2>/dev/null'
+export FP_SYS_FFI_PROBE_MODE=posix_fd_sentinel
+export FP_SYS_FFI_PROBE_CWD="$$workdir"
+export FP_SYS_FFI_PROBE_REPORT="$$report"
+export FP_SYS_FFI_PROBE_OUT="$$out"
+exec "$$exe" $${1+"$$@"}
+"""
+        std.sys.write_text(driver_path, driver_src)?
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args.push(driver_path)
+        cmd.args.push(self_exe.clone())
+        cmd.args.push(sub_dir.clone())
+        cmd.args.push(report_path)
+        cmd.args.push(probe_out.clone())
+        cmd.args.push(sentinel_path)
+        let orig_args = std.os.args()
+        for i in 0..orig_args.len() {
+            cmd.args.push(orig_args[i].clone())
+        }
+        let _ = std.sys.Process.run(cmd)?
+        assert (std.sys.Fs.read_text(probe_out)?).trim() == "OK"
+
+        // Competing / automatic child reaper (SIGCHLD=SIG_IGN -> waitpid ECHILD): MUST NOT
+        // report failure after valid grandchild PID + clean error-pipe EOF.
+        let reap_report = td.join("reap_report.txt")?
+        let reap_out = td.join("reap_ok.txt")?
+        let reap_driver = td.join("macos_reap_driver.sh")?
+        let reap_src = """
+#!/bin/sh
+set -eu
+exe="$$1"
+workdir="$$2"
+report="$$3"
+out="$$4"
+shift 4
+trap '' CHLD
+export FP_SYS_FFI_PROBE_MODE=sigchld_ign
+export FP_SYS_FFI_PROBE_CWD="$$workdir"
+export FP_SYS_FFI_PROBE_REPORT="$$report"
+export FP_SYS_FFI_PROBE_OUT="$$out"
+exec "$$exe" $${1+"$$@"}
+"""
+        std.sys.write_text(reap_driver, reap_src)?
+        let reap_cmd = std.sys.command("/bin/sh")
+        reap_cmd.args.push(reap_driver)
+        reap_cmd.args.push(self_exe)
+        reap_cmd.args.push(sub_dir.clone())
+        reap_cmd.args.push(reap_report)
+        reap_cmd.args.push(reap_out.clone())
+        for i in 0..orig_args.len() {
+            reap_cmd.args.push(orig_args[i].clone())
+        }
+        let _ = std.sys.Process.run(reap_cmd)?
+        assert (std.sys.Fs.read_text(reap_out)?).trim() == "REAP_OK"
+
+        // Direct execve without implicit /bin/sh fallback: executable text lacking #! fails ENOEXEC (8).
+        let no_shebang = td.join("no_shebang_script")?
+        std.sys.write_text(no_shebang, "echo should_not_run\n")?
+        let chmod_cmd = std.sys.command("/bin/chmod")
+        chmod_cmd.args.push("+x")
+        chmod_cmd.args.push(no_shebang.clone())
+        let _ = std.sys.Process.run(chmod_cmd)?
+        let enoexec_res = try spawn_breakaway(no_shebang, [], sub_dir)
+        assert enoexec_res is .Err(SysFfiError.OsError { op: "spawn_breakaway", code: 8 })
+
+        let pid = spawn_breakaway("sleep", ["30"], sub_dir)?
+        assert pid > 0
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        std.sys.Process.kill(pid.to_u64(), 9)?
+
+        let bad_prog = try spawn_breakaway("__fractalpus_nonexistent_binary_bb0__", [], sub_dir)
+        assert bad_prog is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
+
+        let bad_cwd = try spawn_breakaway("sleep", ["1"], td.join("no_such_cwd")?)
+        assert bad_cwd is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
+    }
+}

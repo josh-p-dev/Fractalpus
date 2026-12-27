@@ -83,6 +83,16 @@ DOCS_ASSET_TESTS = (
 )
 DOCS_ASSET_FILES = frozenset({"README.md", "CHANGELOG.md", "llms.txt"})
 DOCS_ASSET_PREFIXES = ("docs/", "assets/")
+NATIVE_BLOOD_DIR = "fractalpus-native"
+NATIVE_BLOOD_PREFIX = f"{NATIVE_BLOOD_DIR}/"
+NATIVE_BLOOD_EXTENSIONS = frozenset({".blood"})
+NATIVE_BLOOD_FFI_EXTENSIONS = frozenset({".c", ".h"})
+NATIVE_BLOOD_FILENAMES = frozenset({
+    "package.blood",
+    "workspace.blood",
+    "blood-lint.json",
+    "package.lock",
+})
 
 CORE_FANOUT_THRESHOLD = 15
 BLAST_RADIUS_MAX_TESTS = 20
@@ -197,11 +207,26 @@ def _is_conftest(rel_path: str) -> bool:
     return rel_path == "conftest.py" or rel_path.endswith("/conftest.py")
 
 
+def _classify_native_blood_asset(rel_path: str) -> str | None:
+    """Classify known native Blood and C-FFI assets under ``fractalpus-native/``."""
+    if not rel_path.startswith(NATIVE_BLOOD_PREFIX):
+        return None
+    name = rel_path.rsplit("/", 1)[-1]
+    ext = os.path.splitext(name)[1].lower()
+    if ext in NATIVE_BLOOD_FFI_EXTENSIONS:
+        return "native_blood_ffi"
+    if ext in NATIVE_BLOOD_EXTENSIONS or name in NATIVE_BLOOD_FILENAMES:
+        return "native_blood"
+    return None
+
+
 def _is_fail_closed_file(rel_path: str) -> bool:
     if rel_path in FAIL_CLOSED_FILES:
         return True
     if any(rel_path.startswith(p) for p in FAIL_CLOSED_PREFIXES):
         return True
+    if _classify_native_blood_asset(rel_path) is not None:
+        return False
     name = rel_path.rsplit("/", 1)[-1]
     if name.endswith(".lock") or fnmatch.fnmatch(name, "requirements*.txt"):
         return True
@@ -1029,6 +1054,25 @@ def select_affected_tests(
             for t in _tests_referencing_substring(repo_root, all_tests, (asset, fixture_name)):
                 selected_tests.add(t)
                 _add_reason(t, f"asset_rule:fixture:{asset}")
+        elif (native_kind := _classify_native_blood_asset(asset)) is not None:
+            native_tests = _tests_referencing_substring(repo_root, all_tests, (NATIVE_BLOOD_DIR,))
+            if not native_tests:
+                return _full_suite_receipt(
+                    norm_changed=norm_changed,
+                    all_tests=all_tests,
+                    reason_tag=f"native_unmatched:{asset}",
+                    rationale=(
+                        f"Fail-closed fallback: no tests reference '{NATIVE_BLOOD_DIR}' "
+                        f"for native asset {asset}."
+                    ),
+                    graph_hash=graph_hash,
+                    cache_key=cache_key,
+                    cache_hit=cache_hit,
+                    deleted_tests=deleted_tests,
+                )
+            for t in native_tests:
+                selected_tests.add(t)
+                _add_reason(t, f"asset_rule:{native_kind}:{asset}")
         else:
             return _full_suite_receipt(
                 norm_changed=norm_changed,

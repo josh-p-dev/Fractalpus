@@ -403,29 +403,8 @@ def test_sk11_impulse_gate_has_no_keyword_whispering_or_legacy_state() -> None:
 
 
 def test_sk11_wire_lexicon_guard_unwired_and_safe() -> None:
-    from hooks import wire_lexicon_guard as wlg
-
     assert "wire_lexicon_guard.py" not in HOOKS_JSON_PATH.read_text(encoding="utf-8")
-
-    # Default / audit mode -> allow immediately
-    res_audit = wlg.evaluate_hook_payload(
-        {"toolCall": {"name": "send_message", "args": {"Message": "plain text"}}},
-        mode="audit",
-    )
-    assert res_audit["decision"] == "allow"
-
-    # Strict mode -> denies non-FWP, allows FWP
-    res_strict_deny = wlg.evaluate_hook_payload(
-        {"toolCall": {"name": "send_message", "args": {"Message": "plain text"}}},
-        mode="strict",
-    )
-    assert res_strict_deny["decision"] == "deny"
-
-    res_strict_allow = wlg.evaluate_hook_payload(
-        {"toolCall": {"name": "send_message", "args": {"Message": "!FWP1@test hello"}}},
-        mode="strict",
-    )
-    assert res_strict_allow["decision"] == "allow"
+    assert not (REPO_ROOT / "hooks" / "wire_lexicon_guard.py").exists()
 
 
 # ---------------------------------------------------------------------------

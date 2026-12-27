@@ -46,7 +46,7 @@ def test_real_isolated_hook_contract():
     with patch.object(subprocess, "run", wraps=subprocess.run) as launch:
         result = run_hook_isolation_canary(REPO_ROOT, isolated=True)
     expected = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    assert [call.kwargs["creationflags"] for call in launch.call_args_list] == [expected] * 5
+    assert [call.kwargs.get("creationflags", 0) for call in launch.call_args_list] == [expected] * 5
     assert result["ok"], result
     assert {p["name"]: (p["exit_code"], p["blocked"]) for p in result["probes"]} == {
         "benign_command": (0, False), "benign_edit": (0, False),
@@ -63,7 +63,7 @@ def test_background_worktree_probes_do_not_open_consoles(tmp_path):
         assert daemon.governor._worktree_probe() == 1
         assert _count_active_worktrees(tmp_path) == 1
     expected = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    assert [call.kwargs["creationflags"] for call in launch.call_args_list] == [expected, expected]
+    assert [call.kwargs.get("creationflags", 0) for call in launch.call_args_list] == [expected, expected]
 
 
 @pytest.mark.parametrize(("name", "content", "rule"), [

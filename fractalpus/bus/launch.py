@@ -10,6 +10,7 @@ import os
 import pathlib
 import shlex
 import sys
+import threading
 import uuid
 from typing import Any
 
@@ -40,7 +41,25 @@ _WORKTREE_POOL_META_KEYS = (
     "blood_cache_dir",
     "blood_db_path",
     "env_vars",
+    "reused_pool",
+    "saved_ms",
 )
+_ROUTE_LOCK = threading.Lock()
+
+
+def _route_launch_model(
+    ob: Any, level: str, role: str, *, explicit: str, **kwargs: Any,
+) -> tuple[str, dict[str, Any] | None]:
+    """Capture only the policy produced by this launch, including on role overrides."""
+    from fractalpus.bus_cells import role_routing_cell
+
+    with _ROUTE_LOCK:
+        # The router merges into a module-wide policy. Its full reset would
+        # also erase the persistent CoDel detectors needed across launches.
+        role_routing_cell._LAST_DISPATCH_POLICY.clear()
+        model = ob.route_model_for_role(level, role, explicit=explicit, **kwargs)
+        pinned = bool(explicit) and explicit.lower() != "auto"
+        return model, None if pinned else ob.get_last_dispatch_policy()
 
 
 def _append_push_closeout_mandate(brief_text: str, *, parent_cid: str = "") -> str:
@@ -263,7 +282,64 @@ def _run_preflight_architect_cones(
         "direct_glob_overlaps": list(report.get("direct_glob_overlaps") or []),
         "cross_lane_symbol_edges_count": len(report.get("cross_lane_symbol_edges") or []),
         "summary": str(report.get("summary") or ""),
+        **{
+            key: report[key]
+            for key in ("lanes_reordered", "lanes_shattered", "collisions_mitigated", "dispatch_blocked")
+            if key in report
+        },
     }
+
+
+def _resolve_launch_wave_id(
+    repo_root: pathlib.Path | None,
+    ops_dir: pathlib.Path | None = None,
+    explicit_wave_id: str | None = None,
+) -> str:
+    """Resolve active wave_id from explicit arg, env, active MISSION.json, or release fallback."""
+    if explicit_wave_id and str(explicit_wave_id).strip():
+        return str(explicit_wave_id).strip()
+    env_wave = os.environ.get("FRACTALPUS_WAVE_ID", "").strip()
+    if env_wave:
+        return env_wave
+    candidates: list[pathlib.Path] = []
+    if ops_dir is not None:
+        candidates.append(pathlib.Path(ops_dir) / "MISSION.json")
+    if repo_root is not None:
+        candidates.append(pathlib.Path(repo_root) / ".ops" / "MISSION.json")
+    for mission_path in candidates:
+        if not mission_path.is_file():
+            continue
+        try:
+            data = json.loads(mission_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(data, dict)
+            and str(data.get("status") or "").strip().lower() == "active"
+            and data.get("superseded_by") is None
+        ):
+            active_wave = data.get("active_wave")
+            if isinstance(active_wave, dict):
+                for key in ("wave", "wave_id", "id"):
+                    val = str(active_wave.get(key) or "").strip()
+                    if val:
+                        return val
+            for key in ("wave_id", "active_wave_id"):
+                val = str(data.get(key) or "").strip()
+                if val:
+                    return val
+            rev = data.get("revision")
+            if isinstance(rev, int) and not isinstance(rev, bool) and rev > 0:
+                return f"rev{rev}"
+    try:
+        import fractalpus
+
+        ver = str(getattr(fractalpus, "__version__", "") or "").strip()
+        if ver:
+            return f"release-v{ver.lstrip('v')}"
+    except Exception:
+        pass
+    return "release-untagged"
 
 
 def _record_launch_capability_events(
@@ -273,35 +349,47 @@ def _record_launch_capability_events(
     execution_id: str,
     provenance: dict[str, Any] | None = None,
     ops_dir: str | pathlib.Path | None = None,
+    effective: bool = False,
+    wave_id: str | None = None,
+    measured_benefit: dict[str, Any] | None = None,
 ) -> bool:
-    """Record invoked + effective capability ledger events (fail-open)."""
+    """Record invoked (and conditionally effective) capability ledger events (fail-open)."""
     if not repo_root:
         return False
     root_path = pathlib.Path(repo_root)
     if not root_path.exists():
         return False
-    has_ops = (root_path / ".ops").is_dir() or (ops_dir is not None and pathlib.Path(ops_dir).is_dir())
+    ops_path = pathlib.Path(ops_dir) if ops_dir is not None else (root_path / ".ops")
+    has_ops = (root_path / ".ops").is_dir() or ops_path.is_dir()
     if not has_ops:
         return False
     try:
         from fractalpus.capability_discovery import record_capability_event
 
+        resolved_wave_id = _resolve_launch_wave_id(root_path, ops_path, wave_id)
+        inv_prov = dict(provenance or {})
+        inv_prov.setdefault("wave_id", resolved_wave_id)
+        inv_prov.setdefault("source", "live_execution")
         inv_rec = record_capability_event(
             root_path,
             stage="invoked",
             capability_id=capability_id,
             execution_id=execution_id,
-            provenance=provenance,
+            provenance=inv_prov,
         )
-        parent_id = inv_rec.get("event_id") if isinstance(inv_rec, dict) else None
-        record_capability_event(
-            root_path,
-            stage="effective",
-            capability_id=capability_id,
-            execution_id=execution_id,
-            parent_event_id=parent_id,
-            provenance=provenance,
-        )
+        if effective:
+            parent_id = inv_rec.get("event_id") if isinstance(inv_rec, dict) else None
+            eff_prov = dict(inv_prov)
+            if isinstance(measured_benefit, dict) and measured_benefit:
+                eff_prov["measured_benefit"] = dict(measured_benefit)
+            record_capability_event(
+                root_path,
+                stage="effective",
+                capability_id=capability_id,
+                execution_id=execution_id,
+                parent_event_id=parent_id,
+                provenance=eff_prov,
+            )
         return True
     except Exception:
         return False
@@ -680,10 +768,14 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     entry["worktree_pool"] = pool_meta
             brief_text = _append_push_closeout_mandate(brief_text, parent_cid=_lane_parent_cid)
 
-            resolved_model = ob.route_model_for_role(
+            _explicit_lane_model = str(entry.get("model") or "").strip()
+            entry.pop("dispatch_policy", None)
+            entry.pop("effective_concurrency_cap", None)
+            resolved_model, dispatch_policy = _route_launch_model(
+                ob,
                 pcp_level,
                 pcp_role,
-                explicit=str(entry.get("model") or ""),
+                explicit=_explicit_lane_model,
                 tags=tags,
                 cwd=resolved_cwd,
                 title=str(entry.get("title") or ""),
@@ -693,7 +785,6 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 epic=epic_val,
             )
             entry["model"] = resolved_model
-            dispatch_policy = ob.get_last_dispatch_policy()
             if dispatch_policy:
                 entry["dispatch_policy"] = dispatch_policy
                 at_info = dispatch_policy.get("auto_transmission")
@@ -779,6 +870,8 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 # Build fresh entry from latest live_entry merged with validated preflight fields.
                 entry = copy.deepcopy(live_entry)
                 entry.pop("worktree_pool", None)
+                entry.pop("dispatch_policy", None)
+                entry.pop("effective_concurrency_cap", None)
                 pf_entry = pf["entry"]
                 for k in (
                     "done_sentinel",
@@ -925,22 +1018,70 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
 
     budget_ops_dir = (resolved_cwd / ".ops") if resolved_cwd is not None else None
     architect_cones_summary = _run_preflight_architect_cones(resolved_cwd, prepared_lanes)
-    _launch_exec_id = f"launch:{spec_path.stem}"
+    _launch_attempt_id = uuid.uuid4().hex[:12]
+    _launch_exec_id = f"launch:{spec_path.stem}:{_launch_attempt_id}"
+    _launch_wave_id = str(manifest.get("wave_id") or getattr(args, "wave_id", "") or "").strip() or None
     if architect_cones_summary is not None:
+        direct_overlaps = list(architect_cones_summary.get("direct_glob_overlaps") or [])
+        safe_parallel = bool(architect_cones_summary.get("safe_for_parallel_dispatch", True))
+        reordered = int(architect_cones_summary.get("lanes_reordered", 0) or 0)
+        shattered = int(architect_cones_summary.get("lanes_shattered", 0) or 0)
+        mitigated = int(architect_cones_summary.get("collisions_mitigated", 0) or 0)
+        blocked_dispatch = bool(architect_cones_summary.get("dispatch_blocked", False))
+        cones_effective = reordered > 0 or shattered > 0 or mitigated > 0 or blocked_dispatch
+        cones_benefit: dict[str, Any] | None = None
+        if cones_effective:
+            cones_benefit = {
+                "collisions_prevented": max(
+                    mitigated,
+                    reordered + shattered,
+                    1 if blocked_dispatch else 0,
+                ),
+                "lanes_reordered": reordered,
+                "lanes_shattered": shattered,
+            }
         _record_launch_capability_events(
             resolved_cwd,
             capability_id="architect_cones",
             execution_id=f"{_launch_exec_id}:architect_cones",
-            provenance={"lanes_analyzed": architect_cones_summary.get("lanes_analyzed")},
+            provenance={
+                "lanes_analyzed": architect_cones_summary.get("lanes_analyzed"),
+                "direct_glob_overlaps": direct_overlaps,
+                "cross_lane_symbol_edges_count": architect_cones_summary.get("cross_lane_symbol_edges_count", 0),
+                "safe_for_parallel_dispatch": safe_parallel,
+            },
             ops_dir=budget_ops_dir,
+            effective=cones_effective,
+            wave_id=_launch_wave_id,
+            measured_benefit=cones_benefit,
         )
-    if any(isinstance(lane.get("entry", {}).get("worktree_pool"), dict) for lane in prepared_lanes):
+    pool_entries = [
+        lane.get("entry", {}).get("worktree_pool")
+        for lane in prepared_lanes
+        if isinstance(lane.get("entry", {}).get("worktree_pool"), dict)
+    ]
+    if pool_entries:
+        reused_count = sum(1 for p in pool_entries if bool(p.get("reused_pool", False)))
+        total_saved_ms = sum(
+            float(p.get("saved_ms") or 0.0)
+            for p in pool_entries
+            if bool(p.get("reused_pool", False)) and float(p.get("saved_ms") or 0.0) > 0.0
+        )
+        pool_effective = reused_count > 0 and total_saved_ms > 0.0
         _record_launch_capability_events(
             resolved_cwd,
             capability_id="worktree_pool",
             execution_id=f"{_launch_exec_id}:worktree_pool",
-            provenance={"lanes_with_pool": sum(1 for lane in prepared_lanes if isinstance(lane.get("entry", {}).get("worktree_pool"), dict))},
+            provenance={
+                "lanes_with_pool": len(pool_entries),
+                "reused_pool": reused_count > 0,
+                "reused_lanes": reused_count,
+                "saved_ms": round(total_saved_ms, 3),
+            },
             ops_dir=budget_ops_dir,
+            effective=pool_effective,
+            wave_id=_launch_wave_id,
+            measured_benefit={"saved_ms": round(total_saved_ms, 3)} if pool_effective else None,
         )
     prepared_lanes, auction_warnings = ob._plan_manifest_launch_order_with_auction(
         prepared_lanes,
@@ -1256,8 +1397,27 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 tags=lane["tags"],
                 dispatch_policy=entry.get("dispatch_policy"),
             )
-            if isinstance(rdr, dict) and rdr.get("receipt_id"):
-                card_extra["routing_receipt_id"] = str(rdr["receipt_id"])
+            if isinstance(rdr, dict):
+                if rdr.get("receipt_id"):
+                    card_extra["routing_receipt_id"] = str(rdr["receipt_id"])
+                rdr_gear = str(rdr.get("active_gear") or "").strip().lower()
+                if rdr_gear and rdr_gear != "unknown":
+                    card_extra["active_gear"] = rdr_gear
+            dp_lane = entry.get("dispatch_policy")
+            if isinstance(dp_lane, dict):
+                tb_info = dp_lane.get("thompson_bandit")
+                if isinstance(tb_info, dict):
+                    ctx_key = str(tb_info.get("context_key") or "").strip()
+                    parts = ctx_key.split("|") if ctx_key else []
+                    if len(parts) == 4:
+                        if parts[2]:
+                            card_extra.setdefault("complexity_bucket", parts[2])
+                        if parts[3]:
+                            card_extra.setdefault("repo_stack", parts[3])
+                    if tb_info.get("complexity_bucket"):
+                        card_extra["complexity_bucket"] = str(tb_info["complexity_bucket"])
+                    if tb_info.get("repo_stack"):
+                        card_extra["repo_stack"] = str(tb_info["repo_stack"])
             if entry.get("sniper"):
                 card_extra["sniper"] = True
                 if entry.get("sniper_files"):
@@ -1502,10 +1662,12 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     is_l3 = norm_bus_lvl == "l3"
     is_no_gh = bool(args.no_gh_issue or ((not is_l3) and parent_issue_val and not raw_issue))
 
-    resolved_model = ob.route_model_for_role(
+    _explicit_one_model = str(args.model or "").strip()
+    resolved_model, launch_dispatch_policy = _route_launch_model(
+        ob,
         pcp_level,
         pcp_role,
-        explicit=args.model,
+        explicit=_explicit_one_model,
         tags=tags,
         cwd=resolved_cwd,
         title=str(getattr(args, "title", "") or ""),
@@ -1514,7 +1676,6 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         slot=args.slot,
         epic=epic_val,
     )
-    launch_dispatch_policy = ob.get_last_dispatch_policy()
     at_info = (launch_dispatch_policy or {}).get("auto_transmission")
     if isinstance(at_info, dict):
         print(
@@ -1591,12 +1752,23 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
 
     budget_ops_dir = (resolved_cwd / ".ops") if resolved_cwd is not None else None
     if isinstance(lane_pool_plan, dict) and lane_pool_plan:
+        reused_pool = bool(lane_pool_plan.get("reused_pool", False))
+        saved_ms = float(lane_pool_plan.get("saved_ms") or 0.0)
+        pool_effective = reused_pool and saved_ms > 0.0
+        _launch_one_wave = str(getattr(args, "wave_id", "") or "").strip() or None
         _record_launch_capability_events(
             resolved_cwd,
             capability_id="worktree_pool",
-            execution_id=f"launch-one:{args.slot}",
-            provenance={"selected_volume": lane_pool_plan.get("selected_volume", "")},
+            execution_id=f"launch-one:{args.slot}:{uuid.uuid4().hex[:12]}",
+            provenance={
+                "selected_volume": lane_pool_plan.get("selected_volume", ""),
+                "reused_pool": reused_pool,
+                "saved_ms": round(saved_ms, 3),
+            },
             ops_dir=budget_ops_dir,
+            effective=pool_effective,
+            wave_id=_launch_one_wave,
+            measured_benefit={"saved_ms": round(saved_ms, 3)} if pool_effective else None,
         )
     budget_ledger = ob.get_budget_ledger(budget_ops_dir)
     budget_handle: Any | None = None
@@ -1848,8 +2020,26 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         tags=tags,
         dispatch_policy=launch_dispatch_policy,
     )
-    if isinstance(rdr, dict) and rdr.get("receipt_id"):
-        card_extra["routing_receipt_id"] = str(rdr["receipt_id"])
+    if isinstance(rdr, dict):
+        if rdr.get("receipt_id"):
+            card_extra["routing_receipt_id"] = str(rdr["receipt_id"])
+        rdr_gear = str(rdr.get("active_gear") or "").strip().lower()
+        if rdr_gear and rdr_gear != "unknown":
+            card_extra["active_gear"] = rdr_gear
+    if isinstance(launch_dispatch_policy, dict):
+        tb_info = launch_dispatch_policy.get("thompson_bandit")
+        if isinstance(tb_info, dict):
+            ctx_key = str(tb_info.get("context_key") or "").strip()
+            parts = ctx_key.split("|") if ctx_key else []
+            if len(parts) == 4:
+                if parts[2]:
+                    card_extra.setdefault("complexity_bucket", parts[2])
+                if parts[3]:
+                    card_extra.setdefault("repo_stack", parts[3])
+            if tb_info.get("complexity_bucket"):
+                card_extra["complexity_bucket"] = str(tb_info["complexity_bucket"])
+            if tb_info.get("repo_stack"):
+                card_extra["repo_stack"] = str(tb_info["repo_stack"])
     if is_sniper:
         card_extra["sniper"] = True
         if sniper_files:

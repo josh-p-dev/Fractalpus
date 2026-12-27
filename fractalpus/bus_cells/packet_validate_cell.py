@@ -331,6 +331,7 @@ def _best_effort_gh_lifecycle_transition(
         return None
     try:
         import subprocess
+        from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
         root = ws_root if ws_root is not None else pathlib.Path.cwd()
         cfg = config_loader.load_config(root)
         gh_repo = str((cfg.get("github") or {}).get("repo") or "").strip()
@@ -341,7 +342,7 @@ def _best_effort_gh_lifecycle_transition(
             "--repo", gh_repo,
             "--add-label", target_label,
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10, **windows_silent_subprocess_kwargs())
         if res.returncode != 0:
             err_msg = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
             return f"WARNING: gh lifecycle transition ({target_label}) failed for #{issue}: {err_msg}"

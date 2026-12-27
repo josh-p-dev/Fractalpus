@@ -164,6 +164,45 @@ test "stdio capture run_cli version" {
     }
 }
 
+test "run_cli hooks session-start uses the caller's clock" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.advance(std.time.nanos(37_000_000_000u64))
+            let epoch = std.sys.Clock.wall().ns / 1_000_000_000
+            std.sys.Fs.make_dir_all("/clock-test/.ops")?
+            std.sys.write_text("/clock-test/.ops/fractalpus.json", "{}")?
+            std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/clock-test\",\"hook_event_name\":\"SessionStart\"}")
+            let code = run_cli(["hooks", "session-start"])?
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(code == 0)
+            assert(std.text.contains(out, "[SESSION-START epoch=$epoch]"))
+        }
+    }
+}
+
+test "run_cli hooks isolation-canary reports all five dispatcher results" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test } {
+            let code = run_cli(["hooks", "isolation-canary", "--strict", "--json"])?
+            let report = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert code == 0
+            assert report.get("isolated")?.as_bool() ?? false
+            let probes = report.get("probes")?
+            let names = ["benign_command", "benign_edit", "secret_command", "forbidden_write", "session_start"]
+            assert probes.len() == names.len()
+            for i in 0u64..names.len() {
+                let probe = probes.at(i)?
+                assert (probe.get("name")?.as_str() ?? "") == names[i]
+                assert probe.get("ok")?.as_bool() ?? false
+                assert (probe.get("exit_code")?.as_u64() ?? 255) == 0
+                let blocked = i == 2 || i == 3
+                assert (probe.get("blocked")?.as_bool() ?? !blocked) == blocked
+            }
+        }
+    }
+}
+
 test "stdio capture run_cli health json" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {

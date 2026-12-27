@@ -354,6 +354,8 @@ test "stdio capture run_cli humanizer and podcast dispatch" {
                 assert(c3 == 0)
                 let c4 = run_cli(["podcast", "plan", "--json"])?
                 assert(c4 == 0)
+                assert(fractalpus_humanizer.run_cli_args(["--version"]) == 0u8)
+                assert(fractalpus_podcast.run_cli_args(["--version"]) == 0u8)
                 let out = std.sys.Stdio.Capture.stdout_text()?
                 assert(std.text.contains(out, "\"crate\":\"humanizer\""))
                 assert(std.text.contains(out, "\"crate\":\"podcast\""))

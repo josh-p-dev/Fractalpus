@@ -59,6 +59,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "wire_mesh",
         "humanizer",
         "podcast",
+        "intel",
         "sys_ffi",
         "cli",
     ]
@@ -125,6 +126,7 @@ priv fn capabilities_json() -> str needs {} {
             "wire-mesh",
             "humanizer",
             "podcast",
+            "intel",
             "sys-ffi",
         ],
         linked_crates: canonical_crates(),

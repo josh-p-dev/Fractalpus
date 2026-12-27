@@ -20,6 +20,14 @@ import subprocess
 import tempfile
 from typing import Any, Callable, Mapping, Sequence
 
+from fractalpus.eval.blind_witness_grader import (
+    BlindWitnessVerdict,
+    ExpectationGround,
+    ObservedArtifactEvidence,
+    grade_blind_witness,
+    ground_expectations,
+    strip_builder_self_praise,
+)
 from fractalpus.eval.consequential_perturbation import (
     DEFAULT_PERTURBATION_SCENARIOS,
     PerturbationReport,
@@ -28,6 +36,20 @@ from fractalpus.eval.consequential_perturbation import (
     run_perturbation_suite,
     score_intervention_outcome,
     should_trigger_intelligence,
+)
+from fractalpus.eval.faculty_formation import (
+    DefectEpisode,
+    FacultyCalibrationReceipt,
+    NoulSpec,
+    SevenNoulFaculty,
+    calibrate_faculty,
+    cluster_defect_families,
+    evaluate_faculty_subject,
+    form_seven_noul_faculty,
+)
+from fractalpus.sovereign.specialist_liaison import (
+    EvidenceCapsule,
+    ManagerLiaison,
 )
 
 DEFAULT_ALPHA = 0.05
@@ -2121,3 +2143,40 @@ def credit_intervention_outcome(
 ) -> dict[str, Any]:
     """Score intervention-aware learning credit (SS-31) via eval_firewall."""
     return score_intervention_outcome(predicted_risk, intervention_taken, final_outcome)
+
+
+# ---------------------------------------------------------------------------
+# Independent Blind Witness Grader (#2702) & 7-Noul Faculty Formation (#2699)
+# ---------------------------------------------------------------------------
+
+
+def run_blind_witness_grade(
+    payload: Mapping[str, Any],
+    judge_fn: Callable[[Any], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Grade observed artifact evidence against grounded expectations via eval_firewall."""
+    return grade_blind_witness(payload, judge_fn)
+
+
+def form_and_calibrate_faculty(
+    family: str,
+    episodes: Sequence[DefectEpisode | Mapping[str, Any]],
+    *,
+    subject_fn: Callable[[Any, Callable[[Any], dict[str, Any]] | None], Mapping[str, Any]] | None = None,
+    base_input: Mapping[str, Any] | None = None,
+) -> tuple[SevenNoulFaculty, FacultyCalibrationReceipt]:
+    """Form a 7-Noul faculty from defect episodes and run Forge-Improves-Forge calibration."""
+    faculty = form_seven_noul_faculty(family, episodes)
+    receipt = calibrate_faculty(faculty, subject_fn=subject_fn, base_input=base_input)
+    return faculty, receipt
+
+
+def gather_sandboxed_specialist_evidence(
+    repo_root: str | os.PathLike[str],
+    question: str,
+    *,
+    hints: Mapping[str, Any] | None = None,
+) -> EvidenceCapsule:
+    """Gather read-only sandboxed repo evidence via ManagerLiaison for blind witness grading."""
+    liaison = ManagerLiaison(repo_root)
+    return liaison.investigate(question, hints=hints)

@@ -232,6 +232,11 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
                 parsed = None
         if isinstance(parsed, dict):
             parsed["post_wave_consolidation"] = sleep_receipt
+            if isinstance(sleep_receipt, dict):
+                if "legible_scoreboard_line" in sleep_receipt:
+                    parsed["legible_scoreboard_line"] = sleep_receipt["legible_scoreboard_line"]
+                if "semantic_state_digest" in sleep_receipt:
+                    parsed["semantic_state_digest"] = sleep_receipt["semantic_state_digest"]
             if scorecard_receipt is not None:
                 parsed["wave_scorecard"] = scorecard_receipt
             print(json.dumps(parsed, indent=2), flush=True)

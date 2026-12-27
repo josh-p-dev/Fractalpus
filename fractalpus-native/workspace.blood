@@ -27,6 +27,7 @@ Workspace {
     "wire_mesh",
     "humanizer",
     "podcast",
+    "intel",
   ],
   toolchain: "0.0.23",
 }

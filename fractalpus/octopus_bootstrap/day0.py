@@ -174,6 +174,8 @@ class Day0AwakeningResult:
     federation: dict[str, Any] = field(default_factory=dict)
     ledger_events_written: int = 0
     awakening_report_path: str = ".ops/day0_awakening.json"
+    git_exclude: dict[str, Any] = field(default_factory=dict)
+    arrival_tablet: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dict representation."""
@@ -192,11 +194,179 @@ class Day0AwakeningResult:
             "federation": dict(self.federation),
             "ledger_events_written": int(self.ledger_events_written),
             "awakening_report_path": self.awakening_report_path,
+            "git_exclude": dict(self.git_exclude),
+            "arrival_tablet": dict(self.arrival_tablet),
         }
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+_EXCLUDE_COMMENT = "# Fractalpus local runtime state (zero-touch)"
+_EXCLUDE_ENTRY = ".ops/"
+ARRIVAL_TABLET_MAX_BYTES = 4096
+
+
+def resolve_git_common_dir(repo_root: Path) -> Path | None:
+    """Resolve the git common directory for both standard repos and linked worktrees."""
+    try:
+        root = Path(repo_root).expanduser().resolve()
+    except OSError:
+        return None
+    dot_git = root / ".git"
+    if dot_git.is_dir():
+        return dot_git.resolve()
+    if not dot_git.is_file():
+        return None
+
+    try:
+        raw = dot_git.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return None
+
+    gitdir_str = ""
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("gitdir:"):
+            gitdir_str = stripped.split(":", 1)[1].strip()
+            break
+    if not gitdir_str:
+        return None
+
+    gitdir_path = Path(gitdir_str)
+    if not gitdir_path.is_absolute():
+        gitdir_path = (root / gitdir_path).resolve()
+    else:
+        gitdir_path = gitdir_path.resolve()
+
+    if not gitdir_path.is_dir():
+        return None
+
+    commondir_file = gitdir_path / "commondir"
+    if commondir_file.is_file():
+        try:
+            common_raw = commondir_file.read_text(encoding="utf-8-sig", errors="replace").strip()
+        except OSError:
+            common_raw = ""
+        if common_raw:
+            common_path = Path(common_raw)
+            if not common_path.is_absolute():
+                common_path = (gitdir_path / common_path).resolve()
+            else:
+                common_path = common_path.resolve()
+            if common_path.is_dir():
+                return common_path
+
+    return gitdir_path
+
+
+def ensure_ops_git_excluded(repo_root: Path) -> dict[str, Any]:
+    """Idempotently append ``.ops/`` to ``<git_common_dir>/info/exclude`` before writing ``.ops/*``."""
+    common_dir = resolve_git_common_dir(repo_root)
+    if common_dir is None:
+        return {
+            "ok": False,
+            "excluded": False,
+            "already_present": False,
+            "added": False,
+            "exclude_path": None,
+            "reason": "not_a_git_repo",
+        }
+
+    exclude_path = common_dir / "info" / "exclude"
+    try:
+        exclude_path.parent.mkdir(parents=True, exist_ok=True)
+        existing_text = (
+            exclude_path.read_text(encoding="utf-8-sig", errors="replace")
+            if exclude_path.is_file()
+            else ""
+        )
+        for line in existing_text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped in (".ops/", ".ops", "/.ops/", "/.ops"):
+                return {
+                    "ok": True,
+                    "excluded": True,
+                    "already_present": True,
+                    "added": False,
+                    "exclude_path": str(exclude_path),
+                    "reason": "already_excluded",
+                }
+
+        prefix = ""
+        if existing_text and not existing_text.endswith("\n"):
+            prefix = "\n"
+        addition = f"{prefix}{_EXCLUDE_COMMENT}\n{_EXCLUDE_ENTRY}\n"
+        with exclude_path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(addition)
+            fh.flush()
+        return {
+            "ok": True,
+            "excluded": True,
+            "already_present": False,
+            "added": True,
+            "exclude_path": str(exclude_path),
+            "reason": "added",
+        }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "excluded": False,
+            "already_present": False,
+            "added": False,
+            "exclude_path": str(exclude_path),
+            "reason": f"os_error:{exc}",
+        }
+
+
+def _write_c5_arrival_tablet(
+    root: Path,
+    *,
+    detected_stacks: list[dict[str, Any]],
+    smartscripts_seeded: list[str],
+    federation: dict[str, Any],
+    git_exclude: dict[str, Any],
+) -> dict[str, Any]:
+    """Write a bounded ``<4KB`` C5 Arrival Tablet to ``.ops/arrival_tablet.md``."""
+    stacks_str = ", ".join(str(s.get("stack_id", "")) for s in detected_stacks) or "generic"
+    scripts_str = ", ".join(smartscripts_seeded) or "none"
+    consent_state = str(federation.get("consent_state", "unasked"))
+    excluded = bool(git_exclude.get("excluded"))
+    lines = [
+        "# C5 Arrival Tablet (Zero-Touch Day-0)",
+        f"- **Repo:** `{_sanitize_repo_label(root)}`",
+        f"- **Stacks:** {stacks_str}",
+        f"- **$0 SmartScripts:** {scripts_str}",
+        f"- **Federation:** `consent_state={consent_state}`, `enabled={bool(federation.get('enabled'))}`",
+        f"- **Git Hygiene:** `.ops/` excluded via `<git_common_dir>/info/exclude` (`excluded={excluded}`)",
+    ]
+    text = "\n".join(lines) + "\n"
+    raw = text.encode("utf-8")
+    if len(raw) >= ARRIVAL_TABLET_MAX_BYTES:
+        text = raw[: ARRIVAL_TABLET_MAX_BYTES - 16].decode("utf-8", errors="ignore").rstrip() + "\n"
+        raw = text.encode("utf-8")
+    tablet_path = root / ".ops" / "arrival_tablet.md"
+    tablet_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{tablet_path.name}.", suffix=".tmp", dir=str(tablet_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_name, tablet_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return {
+        "path": ".ops/arrival_tablet.md",
+        "bytes": len(raw),
+        "within_4kb": len(raw) < ARRIVAL_TABLET_MAX_BYTES,
+    }
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -792,6 +962,9 @@ def awaken_repo_day0(
     )
     execution_id = f"day0_{uuid.uuid4().hex[:12]}"
 
+    # 0. Zero-touch git exclude BEFORE any .ops/* file is written
+    git_exclude = ensure_ops_git_excluded(root)
+
     # 1. Stack profiling (stack_profiler + Godot/Blood supplemental)
     t0 = time.perf_counter()
     detected_stacks, total_files, rel_files = _detect_stacks(root)
@@ -818,6 +991,15 @@ def awaken_repo_day0(
 
     # 6. Strict consent-gated federation config
     federation = _ensure_federation_config(root)
+
+    # 6b. Bounded <4KB C5 Arrival Tablet
+    arrival_tablet = _write_c5_arrival_tablet(
+        root,
+        detected_stacks=detected_stacks,
+        smartscripts_seeded=seeded or preserved,
+        federation=federation,
+        git_exclude=git_exclude,
+    )
 
     # 7. Capability ledger receipts
     total_ms = (time.perf_counter() - t_start) * 1000.0
@@ -876,6 +1058,8 @@ def awaken_repo_day0(
         federation=federation,
         ledger_events_written=ledger_events_written,
         awakening_report_path=report_relpath,
+        git_exclude=git_exclude,
+        arrival_tablet=arrival_tablet,
     )
 
     _atomic_write_json(root / report_relpath, result.to_dict())

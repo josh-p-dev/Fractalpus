@@ -26,6 +26,7 @@ Pure Python 3.10+ standard library only. Cross-OS (Windows/Linux/macOS).
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -1805,16 +1806,268 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def run_part_a_split_brain_rescue(source_dir: Path) -> dict[str, Any]:
+    """Part A: Dirty v3.9.4-style split-brain rescue + python -I -S -B 5/5 canary."""
+    t0 = time.perf_counter()
+    sandbox_root = Path(tempfile.mkdtemp(prefix="axis_c_v2_part_a_"))
+    try:
+        plugins_dir = sandbox_root / "home" / ".gemini" / "config" / "plugins"
+        staging_shadow = plugins_dir / ".fractalpus.staging-stale"
+        prev_shadow = plugins_dir / ".fractalpus.prev_known_good"
+        live_plugin = plugins_dir / "fractalpus"
+        staging_shadow.mkdir(parents=True, exist_ok=True)
+        prev_shadow.mkdir(parents=True, exist_ok=True)
+        live_plugin.mkdir(parents=True, exist_ok=True)
+        (staging_shadow / "plugin.json").write_text('{"version":"3.9.4"}\n', encoding="utf-8")
+        (prev_shadow / "plugin.json").write_text('{"version":"3.9.4"}\n', encoding="utf-8")
+        (live_plugin / "ORG_CONFIG.json").write_text('{"legacy":true}\n', encoding="utf-8")
+
+        recovery_path = source_dir / "fractalpus" / "plugin_recovery.py"
+        if recovery_path.is_file():
+            mod_name = "fractalpus_plugin_recovery_crucible"
+            existing = sys.modules.get(mod_name)
+            if existing is not None:
+                evict_shadow_plugin_dirs = existing.evict_shadow_plugin_dirs
+            else:
+                spec = importlib.util.spec_from_file_location(mod_name, recovery_path)
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"Cannot load plugin_recovery from {recovery_path}")
+                recovery_mod = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = recovery_mod
+                try:
+                    spec.loader.exec_module(recovery_mod)
+                except Exception:
+                    sys.modules.pop(spec.name, None)
+                    raise
+                evict_shadow_plugin_dirs = recovery_mod.evict_shadow_plugin_dirs
+        else:
+            from fractalpus.plugin_recovery import evict_shadow_plugin_dirs
+
+        evicted = evict_shadow_plugin_dirs(plugins_dir)
+        remaining_shadows = sorted(
+            p.name
+            for p in plugins_dir.iterdir()
+            if p.name.startswith(".fractalpus.") or ".staging" in p.name or ".prev_known_good" in p.name
+        )
+
+        canary_script = source_dir / "fractalpus" / "hook_isolation_canary.py"
+        rc, out, err = _run_subprocess(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                str(canary_script),
+                "--plugin-root",
+                str(source_dir),
+                "--strict",
+                "--json",
+            ],
+            cwd=source_dir,
+            timeout_s=60.0,
+        )
+        canary_payload: dict[str, Any] = {}
+        try:
+            canary_payload = json.loads(out) if out.strip() else {}
+        except json.JSONDecodeError:
+            canary_payload = {}
+
+        probes = canary_payload.get("probes") if isinstance(canary_payload.get("probes"), list) else []
+        violations = canary_payload.get("violations") if isinstance(canary_payload.get("violations"), list) else ["parse_error"]
+        canary_ok = rc == 0 and bool(canary_payload.get("ok")) and len(probes) == 5 and len(violations) == 0
+
+        passed = len(evicted) >= 2 and len(remaining_shadows) == 0 and canary_ok
+        return {
+            "passed": passed,
+            "elapsed_sec": round(time.perf_counter() - t0, 4),
+            "evicted_count": len(evicted),
+            "remaining_shadow_dirs": remaining_shadows,
+            "canary_ok": canary_ok,
+            "canary_probes_count": len(probes),
+            "canary_violations": violations,
+            "canary_stderr": _excerpt(err) if not canary_ok else "",
+        }
+    finally:
+        _remove_tree(sandbox_root)
+
+
+def run_part_b_two_session_habitation(source_dir: Path) -> dict[str, Any]:
+    """Part B: 2-session non-Fractalpus polyglot consumer habitation (zero-touch, clean git, E5/E6 delta)."""
+    t0 = time.perf_counter()
+    sandbox_root = Path(tempfile.mkdtemp(prefix="axis_c_v2_part_b_"))
+    try:
+        run_env = build_scrubbed_env(sandbox_root)
+        consumer_repo = sandbox_root / "consumer_polyglot_repo"
+        consumer_repo.mkdir(parents=True, exist_ok=True)
+
+        # Polyglot Python + TypeScript repo WITHOUT `.ops/` in `.gitignore`
+        files = {
+            "README.md": "# Consumer Polyglot App\n",
+            ".gitignore": "__pycache__/\nnode_modules/\n",
+            "pyproject.toml": '[project]\nname = "consumer-polyglot"\nversion = "0.1.0"\n',
+            "src/calc.py": "def add(a: int, b: int) -> int:\n    return a + b\n",
+            "package.json": '{"name": "consumer-web", "version": "0.1.0", "private": true}\n',
+            "tsconfig.json": '{"compilerOptions": {"strict": true, "noEmit": true}}\n',
+            "web/index.ts": "export const greet = (name: string): string => `hi ${name}`;\n",
+        }
+        for rel, content in files.items():
+            p = consumer_repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8", newline="\n")
+
+        for git_args in (
+            ["git", "init"],
+            ["git", "config", "user.name", "Axis-C V2"],
+            ["git", "config", "user.email", "axis-c-v2@example.invalid"],
+            ["git", "add", "."],
+            ["git", "commit", "-m", "initial clean baseline"],
+        ):
+            rc_g, _, err_g = _run_subprocess(git_args, cwd=consumer_repo, env=run_env, timeout_s=30.0)
+            if rc_g != 0:
+                return {"passed": False, "error": f"{' '.join(git_args)} failed: {_excerpt(err_g)}"}
+
+        session_start_hook = source_dir / "hooks" / "session_start.py"
+        session_end_hook = source_dir / "hooks" / "session_end_octopus_hook.py"
+
+        # Session 1: SessionStart (Turn-0 zero-touch Day-0 auto-awakening)
+        s1_payload = json.dumps({"cwd": str(consumer_repo), "session_id": "sess-1", "hook_event_name": "SessionStart"})
+        rc_s1, out_s1, err_s1 = _run_subprocess(
+            [sys.executable, "-I", "-S", "-B", str(session_start_hook)],
+            cwd=consumer_repo,
+            env=run_env,
+            stdin_text=s1_payload,
+            timeout_s=30.0,
+        )
+        s1_awakened = (consumer_repo / ".ops" / "day0_awakening.json").is_file()
+        s1_tablet_ok = (
+            (consumer_repo / ".ops" / "arrival_tablet.md").is_file()
+            and (consumer_repo / ".ops" / "arrival_tablet.md").stat().st_size < 4096
+        )
+        s1_has_turn1_arrival = "[Turn-1 Day-0 Arrival]" in out_s1
+        s1_has_inherited = "[Inherited Repo Memory]" in out_s1
+
+        # Session 1: SessionEnd consolidation (repeated safe command + failure scar)
+        s1_end_payload = json.dumps(
+            {
+                "cwd": str(consumer_repo),
+                "session_id": "sess-1",
+                "hook_event_name": "SessionEnd",
+                "commands": ["pytest -q", "pytest -q", "pytest -q"],
+                "errors": ["ModuleNotFoundError: No module named 'legacy_adapter'"],
+            }
+        )
+        rc_end, out_end, err_end = _run_subprocess(
+            [sys.executable, "-I", "-S", "-B", str(session_end_hook)],
+            cwd=consumer_repo,
+            env={**run_env, "FRACTALPUS_STOP_HOOK_BUDGET_MS": "2500"},
+            stdin_text=s1_end_payload,
+            timeout_s=30.0,
+        )
+        end_doc = json.loads(out_end) if out_end.strip() else {}
+
+        # Verify git status --porcelain == "" even though .gitignore does NOT list .ops/
+        rc_st, out_st, _ = _run_subprocess(["git", "status", "--porcelain"], cwd=consumer_repo, env=run_env, timeout_s=15.0)
+        git_status_clean = rc_st == 0 and out_st.strip() == ""
+
+        # Session 2: SessionStart surfaces minted SmartScript & compiled scar
+        s2_payload = json.dumps({"cwd": str(consumer_repo), "session_id": "sess-2", "hook_event_name": "SessionStart"})
+        rc_s2, out_s2, err_s2 = _run_subprocess(
+            [sys.executable, "-I", "-S", "-B", str(session_start_hook)],
+            cwd=consumer_repo,
+            env=run_env,
+            stdin_text=s2_payload,
+            timeout_s=30.0,
+        )
+        s2_has_inherited = "[Inherited Repo Memory]" in out_s2
+        s2_surfaces_script = "pytest-q" in out_s2
+        s2_surfaces_scar = "legacy_adapter" in out_s2
+        ss_dir = consumer_repo / ".ops" / "smartscripts"
+        canonical_promoted_dirs = [
+            p for p in ss_dir.iterdir()
+            if p.is_dir() and p.name.startswith("pytest-q")
+            and (p / "active.json").is_file() and (p / "v1.manifest.json").is_file()
+        ] if ss_dir.is_dir() else []
+        session2_decision_changed = (
+            (not s1_has_inherited)
+            and s2_has_inherited
+            and s2_surfaces_script
+            and s2_surfaces_scar
+            and len(canonical_promoted_dirs) >= 1
+        )
+
+        # Verify federation consent_state == "unasked" and zero cross-project leaks
+        cfg_path = consumer_repo / ".ops" / "fractalpus.json"
+        cfg_doc = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+        fed = cfg_doc.get("federation") if isinstance(cfg_doc, dict) else {}
+        consent_state = str((fed or {}).get("consent_state") or "missing")
+        fed_enabled = bool((fed or {}).get("enabled"))
+        leaks = 0 if (not fed_enabled and not bool(end_doc.get("federation_emitted"))) else 1
+
+        passed = (
+            rc_s1 == 0
+            and rc_end == 0
+            and rc_s2 == 0
+            and s1_awakened
+            and s1_tablet_ok
+            and s1_has_turn1_arrival
+            and git_status_clean
+            and session2_decision_changed
+            and consent_state == "unasked"
+            and leaks == 0
+        )
+        return {
+            "passed": passed,
+            "elapsed_sec": round(time.perf_counter() - t0, 4),
+            "git_status_clean": git_status_clean,
+            "session2_decision_changed": session2_decision_changed,
+            "consent_state": consent_state,
+            "leaks": leaks,
+            "cross_project_leaks": leaks,
+            "session1_awakened": s1_awakened,
+            "session1_tablet_under_4kb": s1_tablet_ok,
+            "session1_turn1_arrival": s1_has_turn1_arrival,
+            "session1_end_tier_a_promoted": int(end_doc.get("tier_a_promoted", 0)),
+            "session1_end_scars_harvested": int(end_doc.get("scars_harvested", 0)),
+            "session2_surfaces_script": s2_surfaces_script,
+            "session2_surfaces_scar": s2_surfaces_scar,
+            "errors": [e for e in (_excerpt(err_s1), _excerpt(err_end), _excerpt(err_s2)) if e],
+        }
+    finally:
+        _remove_tree(sandbox_root)
+
+
+def run_axis_c_v2_crucible(source_dir: Path) -> dict[str, Any]:
+    """Run Axis-C Consumer Crucible v2 (Part A split-brain rescue + Part B 2-session habitation)."""
+    t0 = time.perf_counter()
+    part_a = run_part_a_split_brain_rescue(source_dir)
+    part_b = run_part_b_two_session_habitation(source_dir)
+    ok = bool(part_a.get("passed")) and bool(part_b.get("passed"))
+    leaks = int(part_b.get("leaks", 0))
+    return {
+        "schema_version": "2.0",
+        "ok": ok,
+        "passed": ok,
+        "total_elapsed_sec": round(time.perf_counter() - t0, 4),
+        "git_status_clean": bool(part_b.get("git_status_clean")),
+        "session2_decision_changed": bool(part_b.get("session2_decision_changed")),
+        "consent_state": str(part_b.get("consent_state") or "unknown"),
+        "leaks": leaks,
+        "cross_project_leaks": leaks,
+        "part_a_split_brain_rescue": part_a,
+        "part_b_two_session_habitation": part_b,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.self_test_negative_controls:
         receipt = run_negative_control_self_test()
-    else:
+    elif args.wheel:
         default_source = Path(__file__).resolve().parent.parent
         source_dir = Path(args.source_dir).resolve() if args.source_dir else default_source
-        wheel_path = Path(args.wheel).resolve() if args.wheel else None
+        wheel_path = Path(args.wheel).resolve()
         receipt = run_axis_c_crucible(
             source_dir=source_dir,
             wheel_path=wheel_path,
@@ -1822,6 +2075,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             keep_temp=bool(args.keep_temp),
             allow_ssh_advisory=args.allow_ssh_advisory,
         )
+    else:
+        default_source = Path(__file__).resolve().parent.parent
+        source_dir = Path(args.source_dir).resolve() if args.source_dir else default_source
+        receipt = run_axis_c_v2_crucible(source_dir=source_dir)
 
     rendered = json.dumps(receipt, indent=2, sort_keys=True)
     if args.output:

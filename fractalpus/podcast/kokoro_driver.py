@@ -1,0 +1,352 @@
+"""Dynamic Kokoro-82M GPU interpreter discovery and single-process batch synthesis."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+KOKORO_SAMPLE_RATE = 24000
+_PROBE_TIMEOUT_S = 12.0
+
+_PROBE_SCRIPT = r"""
+import json, sys
+out = {
+    "python": sys.executable,
+    "kokoro": False,
+    "soundfile": False,
+    "torch": False,
+    "cuda_available": False,
+    "gpu_name": None,
+}
+try:
+    import kokoro  # noqa: F401
+    out["kokoro"] = True
+except Exception:
+    pass
+try:
+    import soundfile  # noqa: F401
+    out["soundfile"] = True
+except Exception:
+    pass
+try:
+    import torch
+    out["torch"] = True
+    out["cuda_available"] = bool(torch.cuda.is_available())
+    if out["cuda_available"]:
+        out["gpu_name"] = str(torch.cuda.get_device_name(0))
+except Exception:
+    pass
+print(json.dumps(out))
+"""
+
+_BATCH_SYNTH_SCRIPT = r"""
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+import soundfile as sf
+import torch
+from kokoro import KPipeline
+
+SAMPLE_RATE = 24000
+SILENCE_RMS_THRESHOLD = 1e-4
+
+
+def trim_tail(audio: np.ndarray, threshold: float = 0.003, keep_samples: int = 2400) -> np.ndarray:
+    if audio.size == 0:
+        return audio
+    above = np.flatnonzero(np.abs(audio) > threshold)
+    if above.size == 0:
+        return audio[: min(audio.size, keep_samples)]
+    end = min(audio.size, int(above[-1]) + keep_samples)
+    return audio[:end]
+
+
+def main() -> int:
+    cue_path = Path(sys.argv[1])
+    out_dir = Path(sys.argv[2])
+    speed = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0
+
+    cue_sheet = json.loads(cue_path.read_text(encoding="utf-8"))
+    chapters_dir = out_dir / "chapters"
+    chapters_dir.mkdir(parents=True, exist_ok=True)
+
+    cuda_available = bool(torch.cuda.is_available())
+    device = "cuda" if cuda_available else "cpu"
+    gpu_name = str(torch.cuda.get_device_name(0)) if cuda_available else "cpu"
+
+    pipeline = KPipeline(lang_code="a", repo_id="hexgrad/Kokoro-82M", device=device)
+
+    chapter_records = []
+    voice_counts: dict[str, int] = {}
+    total_samples = 0
+    missing_segments = 0
+    silent_chapters = 0
+
+    for ch in cue_sheet.get("chapters", []):
+        ch_id = str(ch.get("id") or f"ch_{len(chapter_records) + 1:02d}")
+        segments = ch.get("segments", [])
+        checksum = hashlib.sha256(
+            json.dumps({"segments": segments, "speed": speed}, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:16]
+
+        wav_path = chapters_dir / f"{ch_id}.wav"
+        meta_path = chapters_dir / f"{ch_id}.meta.json"
+
+        resumed = False
+        if wav_path.is_file() and meta_path.is_file():
+            try:
+                cached = json.loads(meta_path.read_text(encoding="utf-8"))
+                if cached.get("checksum") == checksum and not cached.get("is_silent", True):
+                    resumed = True
+                    chapter_records.append(cached)
+                    total_samples += int(cached.get("samples", 0))
+                    for v, cnt in (cached.get("voice_counts") or {}).items():
+                        voice_counts[v] = voice_counts.get(v, 0) + int(cnt)
+            except Exception:
+                resumed = False
+
+        if resumed:
+            continue
+
+        chunks: list[np.ndarray] = []
+        ch_voices: dict[str, int] = {}
+        ch_missing = 0
+
+        for seg in segments:
+            text = str(seg.get("text") or "").strip()
+            voice = str(seg.get("voice") or "af_heart")
+            pause_ms = int(seg.get("pause_ms_after", 250))
+            if not text:
+                continue
+            seg_audio_parts: list[np.ndarray] = []
+            try:
+                for _, _, audio in pipeline(text, voice=voice, speed=speed):
+                    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+                    if arr.size > 0:
+                        seg_audio_parts.append(arr)
+            except Exception:
+                ch_missing += 1
+                continue
+
+            if not seg_audio_parts:
+                ch_missing += 1
+                continue
+
+            seg_audio = trim_tail(np.concatenate(seg_audio_parts))
+            chunks.append(seg_audio)
+            if pause_ms > 0:
+                pad_samples = int(SAMPLE_RATE * (pause_ms / 1000.0))
+                if pad_samples > 0:
+                    chunks.append(np.zeros(pad_samples, dtype=np.float32))
+            ch_voices[voice] = ch_voices.get(voice, 0) + 1
+
+        if chunks:
+            chapter_audio = np.concatenate(chunks)
+        else:
+            chapter_audio = np.zeros(SAMPLE_RATE, dtype=np.float32)
+
+        rms = float(np.sqrt(np.mean(np.square(chapter_audio)))) if chapter_audio.size else 0.0
+        is_silent = rms < SILENCE_RMS_THRESHOLD
+        if is_silent:
+            silent_chapters += 1
+
+        sf.write(str(wav_path), chapter_audio, SAMPLE_RATE, subtype="FLOAT")
+        duration_s = float(chapter_audio.size) / float(SAMPLE_RATE)
+        total_samples += int(chapter_audio.size)
+        missing_segments += ch_missing
+        for v, cnt in ch_voices.items():
+            voice_counts[v] = voice_counts.get(v, 0) + cnt
+
+        rec = {
+            "id": ch_id,
+            "title": str(ch.get("title") or ch_id),
+            "wav_path": str(wav_path),
+            "checksum": checksum,
+            "samples": int(chapter_audio.size),
+            "duration_seconds": round(duration_s, 3),
+            "rms": round(rms, 6),
+            "is_silent": is_silent,
+            "missing_segments": ch_missing,
+            "voice_counts": ch_voices,
+            "resumed": False,
+        }
+        meta_path.write_text(json.dumps(rec, indent=2, sort_keys=True), encoding="utf-8")
+        chapter_records.append(rec)
+
+    manifest = {
+        "schema": "SynthManifestV1",
+        "sample_rate": SAMPLE_RATE,
+        "device": device,
+        "gpu_name": gpu_name,
+        "total_samples": total_samples,
+        "actual_duration_seconds": round(float(total_samples) / float(SAMPLE_RATE), 3),
+        "missing_segments": missing_segments,
+        "silent_chapters": silent_chapters,
+        "voice_counts": voice_counts,
+        "chapters": chapter_records,
+    }
+    manifest_path = out_dir / "synth_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    print(json.dumps(manifest))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+
+def _candidate_interpreters() -> list[Path]:
+    """Build a deduplicated list of candidate Python interpreters without hardcoded user paths."""
+    candidates: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        key = str(p).lower()
+        if key not in seen and p.is_file():
+            seen.add(key)
+            candidates.append(p)
+
+    env_override = os.environ.get("FRACTALPUS_KOKORO_PYTHON", "").strip()
+    if env_override:
+        _add(Path(env_override))
+
+    if sys.executable:
+        _add(Path(sys.executable))
+
+    py_rel = Path("python.exe") if os.name == "nt" else Path("bin") / "python"
+
+    conda_prefix = os.environ.get("CONDA_PREFIX", "").strip()
+    if conda_prefix:
+        _add(Path(conda_prefix) / py_rel)
+
+    home = Path.home()
+    for base_name in ("miniconda3", "anaconda3", "miniforge3"):
+        envs_dir = home / base_name / "envs"
+        if envs_dir.is_dir():
+            try:
+                for env_dir in sorted(envs_dir.iterdir()):
+                    if env_dir.is_dir():
+                        _add(env_dir / py_rel)
+            except OSError:
+                continue
+
+    return candidates
+
+
+def _probe_python(python_path: Path, *, timeout_s: float = _PROBE_TIMEOUT_S) -> dict[str, Any] | None:
+    try:
+        proc = subprocess.run(
+            [str(python_path), "-c", _PROBE_SCRIPT],
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        return dict(parsed) if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def discover_kokoro_runtime(*, timeout_s: float = _PROBE_TIMEOUT_S) -> dict[str, Any]:
+    """Dynamically discover a Kokoro-capable Python interpreter and ffmpeg/ffprobe."""
+    ffmpeg_path = shutil.which("ffmpeg")
+    ffprobe_path = shutil.which("ffprobe")
+
+    probed: list[dict[str, Any]] = []
+    best: dict[str, Any] | None = None
+
+    for candidate in _candidate_interpreters():
+        info = _probe_python(candidate, timeout_s=timeout_s)
+        if info is None:
+            continue
+        probed.append(info)
+        ready = bool(info.get("kokoro") and info.get("soundfile"))
+        if ready:
+            if best is None:
+                best = info
+            elif info.get("cuda_available") and not best.get("cuda_available"):
+                best = info
+            if best.get("cuda_available"):
+                break
+
+    return {
+        "available": best is not None,
+        "python": best.get("python") if best else None,
+        "cuda_available": bool(best.get("cuda_available")) if best else False,
+        "gpu_name": best.get("gpu_name") if best else None,
+        "ffmpeg": ffmpeg_path,
+        "ffprobe": ffprobe_path,
+        "candidates_probed": len(probed),
+    }
+
+
+def run_kokoro_batch(
+    cue_sheet_path: Path | str,
+    out_dir: Path | str,
+    *,
+    python_exe: str | None = None,
+    speed: float = 1.0,
+    timeout_s: float = 3600.0,
+) -> dict[str, Any]:
+    """Run persistent single-process Kokoro GPU synthesis for a ``CueSheetV1`` file."""
+    cue_path = Path(cue_sheet_path)
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    py = python_exe
+    if not py:
+        runtime = discover_kokoro_runtime()
+        if not runtime["available"] or not runtime["python"]:
+            raise RuntimeError(
+                "No Kokoro-capable Python interpreter found. "
+                "Set FRACTALPUS_KOKORO_PYTHON or install kokoro + soundfile."
+            )
+        py = str(runtime["python"])
+
+    runner_script = out_path / "_kokoro_batch_runner.py"
+    runner_script.write_text(_BATCH_SYNTH_SCRIPT, encoding="utf-8")
+
+    proc = subprocess.run(
+        [py, str(runner_script), str(cue_path), str(out_path), str(speed)],
+        shell=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_s,
+        check=False,
+        **windows_silent_subprocess_kwargs(),
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Kokoro batch synthesis failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
+        )
+
+    manifest_path = out_path / "synth_manifest.json"
+    if manifest_path.is_file():
+        return json.loads(manifest_path.read_text(encoding="utf-8"))
+    return json.loads((proc.stdout or "{}").strip())

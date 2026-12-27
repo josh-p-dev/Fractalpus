@@ -316,6 +316,164 @@ def test_hydrate_tablets_admits_signed_curated_and_rejects_tampered(
     assert res["overlay_id"] == f"tablets:{pack_name}"
 
 
+def test_build_selection_receipt_without_overlay_succeeds() -> None:
+    receipt = specialist_capsule_cell.build_selection_receipt(
+        card={"level": "l3", "role": "builder", "model": "test-model"},
+        overlay={"federated_tablets_overlay": {"packs": ["video_ffmpeg_webgpu"]}},
+    )
+    assert receipt["overlay_id"] == "tablets:video_ffmpeg_webgpu"
+
+    bare = specialist_capsule_cell.build_selection_receipt(
+        card={"level": "l3", "role": "builder", "model": "test-model"},
+        overlay={},
+    )
+    assert bare["overlay_id"] == ""
+
+
+def test_specialist_capsule_cell_hydrates_signed_tablet_via_env_keyring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ops_dir = tmp_path / ".ops"
+    fed_dir = ops_dir / "federation"
+    global_consent = tmp_path / "global_consent.json"
+    _grant_consent(tmp_path, global_consent)
+
+    pack_name = list_curated_packs()[0]
+    tablet = get_curated_tablet(pack_name)
+    secret_env = "FRACTALPUS_TEST_MG13_HMAC_KEY"
+    secret_val = "runtime-env-signing-key-32-bytes"
+    monkeypatch.setenv(secret_env, secret_val)
+
+    keyring = TabletKeyring(hmac_keys={"k-runtime": secret_val.encode("utf-8")})
+    policy = TabletTrustPolicy(trusted_key_ids=("k-runtime",), require_signature=True)
+    capsule = sign_tablet_capsule(tablet, keyring, "k-runtime")
+
+    exp = export_signed_tablet(
+        tmp_path,
+        capsule,
+        trust_policy=policy,
+        keyring=keyring,
+        federation_dir=fed_dir,
+        global_consent_path=global_consent,
+        provenance="synthetic_test",
+        record_ledger=False,
+    )
+    assert exp.status == "EXPORTED"
+
+    # Configure runtime trust_policy.json referencing env var name (zero inline secret).
+    (fed_dir / "trust_policy.json").write_text(
+        json.dumps(
+            {
+                "trusted_key_ids": ["k-runtime"],
+                "require_signature": True,
+                "hmac_key_envs": {"k-runtime": secret_env},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cs_res = specialist_capsule_cell._resolve_cartridge_and_squad_overlays(
+        ops_dir=ops_dir,
+        repo_root=tmp_path,
+        role="builder",
+    )
+
+    assert f"[FederatedTablet:{pack_name}]" in cs_res["instructions"]
+    assert cs_res["overlay_id"] == f"tablets:{pack_name}"
+    assert cs_res["federated_tablets_overlay"]["status"] == "hydrated"
+    assert cs_res["federated_tablets_overlay"]["admitted_count"] == 1
+    assert cs_res["federated_tablets_overlay"]["rejected_count"] == 0
+
+
+@pytest.mark.parametrize(
+    "bad_extra",
+    [
+        {"multimodal_qa": {"artifacts": {"path": "a.html"}}},
+        {"qa_artifacts": [{}]},
+        {"visual_path": "docs/nonexistent.html", "capture_provenance": ""},
+        {"multimodal_qa": {"visual_path": "docs/nonexistent.html", "provenance": ""}},
+    ],
+)
+def test_done_honesty_cell_fails_closed_on_malformed_and_empty_provenance(
+    tmp_path: Path,
+    bad_extra: dict[str, Any],
+) -> None:
+    (tmp_path / ".ops").mkdir(parents=True, exist_ok=True)
+    done_path, _ = _make_done_payload(tmp_path, extra=bad_extra)
+
+    report = org_bus.validate_done_sentinel(done_path, strict=False)
+    mmqa = report["honesty_score"]["multimodal_qa"]
+
+    assert report["valid"] is False
+    assert mmqa["status"] == "HOLD"
+    assert mmqa["passed"] is False
+    assert mmqa["errors"]
+    assert report["errors"]
+
+
+def test_ledger_suppression_honored_and_rejections_have_zero_crash_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fractalpus.bus_cells.federated_tablet_and_qa_cell as cell_mod
+
+    emitted: list[dict[str, Any]] = []
+
+    def _spy(**kwargs: Any) -> dict[str, Any]:
+        emitted.append(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(cell_mod, "_emit_cell_decision_effect", _spy)
+
+    # 1. emit_ledger=False suppresses outer emitter even on validation failure.
+    done_path, bad_payload = _make_done_payload(
+        tmp_path,
+        extra={"qa_artifacts": [{}]},
+    )
+    res_suppressed = validate_done_multimodal_qa_artifacts(
+        done_path,
+        bad_payload,
+        repo_root=tmp_path,
+        emit_ledger=False,
+    )
+    assert res_suppressed["status"] == "HOLD"
+    assert emitted == []
+
+    # 2. emit_ledger=True emits with crash_count=0 and caller provenance on validation rejection.
+    res_emitted = validate_done_multimodal_qa_artifacts(
+        done_path,
+        bad_payload,
+        repo_root=tmp_path,
+        emit_ledger=True,
+        ledger_provenance="synthetic_test",
+    )
+    assert res_emitted["status"] == "HOLD"
+    assert len(emitted) == 1
+    assert emitted[0]["crash_count"] == 0
+    assert emitted[0]["effective"] is False
+    assert emitted[0]["provenance"] == "synthetic_test"
+
+    # 3. record_ledger=False suppresses outer emitter on tablet hydration.
+    emitted.clear()
+    ops_dir = tmp_path / ".ops"
+    fed_dir = ops_dir / "federation"
+    tablets_dir = fed_dir / DEFAULT_TABLETS_SUBDIR
+    tablets_dir.mkdir(parents=True, exist_ok=True)
+    global_consent = tmp_path / "global_consent.json"
+    _grant_consent(tmp_path, global_consent)
+    (tablets_dir / "bad.json").write_text("{}", encoding="utf-8")
+
+    tab_res = hydrate_federated_tablet_packs(
+        ops_dir=ops_dir,
+        repo_root=tmp_path,
+        global_consent_path=global_consent,
+        record_ledger=False,
+    )
+    assert tab_res["status"] == "rejected"
+    assert emitted == []
+
+
 def test_live_repo_subpackage_wiring_has_zero_unwired() -> None:
     report = audit_subpackage_wiring(REPO_ROOT)
 

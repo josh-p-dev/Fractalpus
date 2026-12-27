@@ -467,23 +467,14 @@ def _extract_overlay_id(overlay: Any, card: Mapping[str, Any] | None = None) -> 
         sq = overlay.get("squad_overlay")
         if isinstance(sq, Mapping) and str(sq.get("squad_id") or "").strip():
             parts.append(f"squad:{str(sq['squad_id']).strip()}")
-        # 3. Signed federated C5 arrival tablet packs (consent-gated, fail-closed on invalid/unsigned).
-    tablet_res = hydrate_federated_tablet_packs(
-        ops_dir=ops_path,
-        repo_root=eff_root,
-        tags=tags,
-        max_chars=max(200, max_chars // 2),
-    )
-    tablet_inst = str(tablet_res.get("instructions") or "").strip()
-    if tablet_inst:
-        parts.append(tablet_inst)
-        tablet_oid = str(tablet_res.get("overlay_id") or "").strip()
-        if tablet_oid:
-            oid_parts.append(tablet_oid)
-    if tablet_res.get("federated_tablets_overlay") is not None:
-        result["federated_tablets_overlay"] = tablet_res["federated_tablets_overlay"]
-
-    if parts:
+        tab = overlay.get("federated_tablets_overlay")
+        if isinstance(tab, Mapping):
+            raw_packs = tab.get("packs")
+            if isinstance(raw_packs, (list, tuple)):
+                clean_packs = [str(p).strip() for p in raw_packs if str(p).strip()]
+                if clean_packs:
+                    parts.append(f"tablets:{','.join(sorted(set(clean_packs)))}")
+        if parts:
             return "+".join(parts)
     if isinstance(card, Mapping):
         return str(card.get("auto_overlay_id") or "").strip()

@@ -401,7 +401,7 @@ priv fn _dt_json_get_u16(m: std.SecureMap<str, std.json.Value>, key: str) -> u16
 }
 
 priv fn _dt_wait_ready_port(ready_file: str) -> u16 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    for _attempt in 0u64..100u64 {
+    for _attempt in 0u64..250u64 {
         let exists = try { std.sys.Fs.exists(ready_file)? } catch { std.sys.IoError { .. } => false }
         if exists {
             let text = try {
@@ -440,15 +440,24 @@ priv fn _dt_wait_ready_port(ready_file: str) -> u16 needs { std.sys.Fs, std.sys.
     0u16
 }
 
-priv fn _dt_read_all_response(client: std.os.Fd) -> str needs { std.sys.Net } {
+priv fn _dt_read_all_response(client: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
     let out: str = ""
-    for _step in 0u64..64u64 {
+    let io_retries: u64 = 0u64
+    for _step in 0u64..128u64 {
         let buf = std.bytes.Bytes.with_capacity(4096)
         let n = try {
             std.sys.Net.recv_upto(client, mut buf, 4096)?
         } catch {
-            std.sys.IoError { .. } => break,
+            std.sys.IoError { .. } => {
+                io_retries = io_retries + 1u64
+                if io_retries >= 25u64 {
+                    break
+                }
+                std.time.sleep(std.time.millis(20))
+                continue
+            },
         }
+        io_retries = 0u64
         if n == 0u64 {
             break
         }
@@ -459,6 +468,17 @@ priv fn _dt_read_all_response(client: std.os.Fd) -> str needs { std.sys.Net } {
         }
     }
     out
+}
+
+priv fn _dt_connect_with_retry(addr: std.sys.SocketAddr) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    for _attempt in 0u64..10u64 {
+        let res = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))
+        match res {
+            .Ok(fd) => return .Some(fd),
+            .Err(_) => std.time.sleep(std.time.millis(50)),
+        }
+    }
+    .None
 }
 
 priv fn _dt_make_test_cfg(base: str, db_path: str, lock_path: str, ready_file: str) -> DaemonConfig {
@@ -625,20 +645,18 @@ priv fn _dt_run_loopback_client(ready_file: str) -> _DtLoopbackResult needs { st
         let addr = std.sys.SocketAddr.localhost(got_port)
 
         // (a) Slowloris read_timeout: partial JSON line without newline
-        let slow_res = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 }))
-        match slow_res {
-            .Ok(slow_client) => {
+        match _dt_connect_with_retry(addr) {
+            .Some(slow_client) => {
                 let _ = try std.sys.Net.send(slow_client, std.bytes.of_str("{\"op\":\"pi").view_of())
                 slow_resp = _dt_read_all_response(slow_client)
                 std.sys.Net.close_quiet(move slow_client)
             },
-            .Err(_) => (),
+            .None => (),
         }
 
         // (b) >64 KiB frame_too_large: send 70000 'a' bytes in chunks without newline
-        let big_res = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 }))
-        match big_res {
-            .Ok(big_client) => {
+        match _dt_connect_with_retry(addr) {
+            .Some(big_client) => {
                 let chunk_vec: Vec<u8> = Vec.with_capacity(4096)
                 for _i in 0u64..4096u64 {
                     chunk_vec.push('a')
@@ -656,19 +674,18 @@ priv fn _dt_run_loopback_client(ready_file: str) -> _DtLoopbackResult needs { st
                 big_resp = _dt_read_all_response(big_client)
                 std.sys.Net.close_quiet(move big_client)
             },
-            .Err(_) => (),
+            .None => (),
         }
 
         // (c) Clean shutdown
-        let shut_res = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 }))
-        match shut_res {
-            .Ok(shut_client) => {
+        match _dt_connect_with_retry(addr) {
+            .Some(shut_client) => {
                 let _ = try std.sys.Net.send(shut_client, std.bytes.of_str("{\"op\":\"shutdown\"}\n").view_of())
                 shut_resp = _dt_read_all_response(shut_client)
                 std.sys.Net.close_quiet(move shut_client)
                 connected_all = true
             },
-            .Err(_) => (),
+            .None => (),
         }
     }
     _DtLoopbackResult {

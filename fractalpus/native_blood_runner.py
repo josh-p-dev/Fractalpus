@@ -412,6 +412,7 @@ def _exercise_package(
     verify: bool,
     compile: bool,
     prune_cache: bool,
+    workspace_test_step: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     db.mkdir(parents=True, exist_ok=True)
     if db.resolve() != db:
@@ -458,8 +459,13 @@ def _exercise_package(
                 return steps
         if not run("check", "check"):
             return steps
-        if verify and not run("test", "test"):
-            return steps
+        if verify:
+            if workspace_test_step is not None:
+                steps["test"] = dict(workspace_test_step)
+                if steps["test"]["returncode"] != 0:
+                    return steps
+            elif not run("test", "test"):
+                return steps
         main = pkg_dir / "main.blood"
         if compile and main.is_file():
             output.mkdir(parents=True, exist_ok=True)
@@ -509,9 +515,17 @@ def _exercise(
     verify: bool,
     compile: bool,
     prune_cache: bool,
+    workspace_test_step: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return _exercise_package(
-        crate, blood, db, output, verify=verify, compile=compile, prune_cache=prune_cache
+        crate,
+        blood,
+        db,
+        output,
+        verify=verify,
+        compile=compile,
+        prune_cache=prune_cache,
+        workspace_test_step=workspace_test_step,
     )
 
 
@@ -564,6 +578,22 @@ def _record(path: Path, report: dict[str, Any]) -> None:
         parent = event["event_id"]
 
 
+def _workspace_member_dirs(native_root: Path) -> set[Path]:
+    """Return resolved directories declared in fractalpus-native/workspace.blood."""
+    ws_file = native_root / "workspace.blood"
+    if not ws_file.is_file():
+        return set()
+    text = _COMMENTS.sub("", ws_file.read_text(encoding="utf-8"))
+    match = re.search(r"members\s*:\s*\[(.*?)\]", text, re.DOTALL)
+    if not match:
+        return set()
+    return {
+        (native_root / member).resolve()
+        for member in re.findall(r'"([^"]+)"', match.group(1))
+        if member != "."
+    }
+
+
 def run_blood_bench(
     repo_root: Path | str = ".",
     *,
@@ -588,6 +618,35 @@ def run_blood_bench(
     except ValueError as exc:
         blood = None
         errors.append(str(exc))
+    native_root = root / "fractalpus-native"
+    workspace_members = _workspace_member_dirs(native_root)
+    has_workspace = (native_root / "workspace.blood").is_file() and bool(workspace_members)
+    workspace_test_step: dict[str, Any] | None = None
+
+    def _get_workspace_test_step(pkg_dir: Path) -> dict[str, Any] | None:
+        nonlocal workspace_test_step
+        if not (verify and blood is not None and has_workspace):
+            return None
+        if pkg_dir.resolve() not in workspace_members:
+            return None
+        if workspace_test_step is None:
+            ws_db = cache / "_workspace"
+            ws_db.mkdir(parents=True, exist_ok=True)
+            if ws_db.resolve() != ws_db:
+                raise ValueError(f"Aliased Blood database: {ws_db}")
+            try:
+                if _find_fetch_targets(native_root):
+                    fetch_res = _measure([str(blood), "pkg", "fetch"], native_root)
+                    if fetch_res["returncode"] != 0:
+                        workspace_test_step = {**fetch_res, "workspace_shared": True}
+                        return dict(workspace_test_step)
+                ws_step = _measure([str(blood), "--db", str(ws_db), "test"], native_root)
+                workspace_test_step = {**ws_step, "workspace_shared": True}
+            finally:
+                if prune_cache:
+                    _measure([str(blood), "--db", str(ws_db), "cache", "prune"], native_root)
+        return dict(workspace_test_step)
+
     for crate in crates:
         db = cache / crate.name
         row: dict[str, Any] = {"name": crate.name, "db": str(db), "steps": {}}
@@ -612,6 +671,7 @@ def run_blood_bench(
                             verify=verify,
                             compile=compile,
                             prune_cache=prune_cache,
+                            workspace_test_step=_get_workspace_test_step(child),
                         )
                         child_ok = all(s["returncode"] == 0 for s in child_steps.values())
                         subpackages[child.name] = {
@@ -636,6 +696,7 @@ def run_blood_bench(
                         verify=verify,
                         compile=compile,
                         prune_cache=prune_cache,
+                        workspace_test_step=_get_workspace_test_step(crate),
                     )
                     row["status"] = (
                         "ok" if all(s["returncode"] == 0 for s in steps.values()) else "failed"

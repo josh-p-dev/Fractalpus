@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -177,6 +178,77 @@ def test_wrong_toolchain_cannot_pass_as_static_verification(offline, monkeypatch
     assert report["crates"][0]["steps"] == {}
 
 
+def _canonical_workspace_crates(workspace_blood: Path) -> set[str]:
+    """Derive canonical crate names dynamically from fractalpus-native/workspace.blood."""
+    text = workspace_blood.read_text(encoding="utf-8")
+    match = re.search(r"members\s*:\s*\[(.*?)\]", text, re.DOTALL)
+    assert match is not None, f"members block not found in {workspace_blood}"
+    raw_members = set(re.findall(r'"([^"]+)"', match.group(1)))
+    canonical: set[str] = set()
+    for member in raw_members:
+        if member == ".":
+            continue
+        if "/" in member and member.split("/", 1)[0] in raw_members:
+            continue
+        canonical.add(member.replace("/", "_"))
+    return canonical
+
+
+def test_workspace_blood_test_deduplication(tmp_path, monkeypatch):
+    """When workspace.blood exists, blood test runs once at workspace root and is shared."""
+    import fractalpus.native_blood_runner as runner
+
+    for name in ("alpha", "beta", "gamma", "standalone"):
+        _source(tmp_path, f"{name}/package.blood", f'Package {{ name: "{name}" }}')
+        _source(tmp_path, f"{name}/lib.blood", f"namespace {name}")
+    ws_file = _source(
+        tmp_path,
+        "workspace.blood",
+        'Workspace { members: [".", "alpha", "beta", "gamma"], toolchain: "0.0.23" }',
+    )
+
+    fake_blood = tmp_path / "fake_blood"
+    calls: list[tuple[list[str], Path]] = []
+
+    def fake_measure(argv: list[str], cwd: Path, *, timeout: float | None = None) -> dict:
+        calls.append((list(argv), Path(cwd)))
+        return {"argv": list(argv), "returncode": 0, "latency_ms": 12.5, "stdout": "ok", "stderr": ""}
+
+    monkeypatch.setattr(runner, "resolve_blood_binary", lambda _root: fake_blood)
+    monkeypatch.setattr(runner, "_measure", fake_measure)
+
+    db = tmp_path / "db"
+    report = run_blood_bench(tmp_path, verify=True, db_root=db, prune_cache=True)
+    assert report["status"] == "ok"
+    test_calls = [(argv, cwd) for argv, cwd in calls if argv and argv[-1] == "test"]
+    # 1 shared workspace test (for alpha/beta/gamma) + 1 independent test (for non-member standalone)
+    assert len(test_calls) == 2
+    assert test_calls[0][0] == [str(fake_blood), "--db", str(db / "_workspace"), "test"]
+    assert test_calls[0][1] == (tmp_path / "fractalpus-native").resolve()
+    assert test_calls[1][0] == [str(fake_blood), "--db", str(db / "standalone"), "test"]
+    assert test_calls[1][1] == (tmp_path / "fractalpus-native" / "standalone").resolve()
+    for row in report["crates"]:
+        test_step = row["steps"]["test"]
+        if row["name"] == "standalone":
+            assert "workspace_shared" not in test_step
+            assert test_step["argv"] == [str(fake_blood), "--db", str(db / "standalone"), "test"]
+        else:
+            assert test_step["workspace_shared"] is True
+            assert test_step["argv"] == [str(fake_blood), "--db", str(db / "_workspace"), "test"]
+        assert row["steps"]["check"]["argv"] == [str(fake_blood), "--db", str(db / row["name"]), "check"]
+
+    # Without workspace.blood, blood test runs per crate without workspace_shared.
+    ws_file.unlink()
+    calls.clear()
+    report_no_ws = run_blood_bench(tmp_path, verify=True, db_root=db)
+    assert report_no_ws["status"] == "ok"
+    test_calls_no_ws = [(argv, cwd) for argv, cwd in calls if argv and argv[-1] == "test"]
+    assert len(test_calls_no_ws) == 4
+    for row in report_no_ws["crates"]:
+        assert "workspace_shared" not in row["steps"]["test"]
+        assert row["steps"]["test"]["argv"] == [str(fake_blood), "--db", str(db / row["name"]), "test"]
+
+
 def test_live_check_build_and_startup(tmp_path, monkeypatch):
     blood = resolve_blood_binary(ROOT)
     if blood is None:
@@ -222,7 +294,16 @@ def test_live_check_build_and_startup(tmp_path, monkeypatch):
                 assert sub_cache.is_dir()
                 for step, command in step_commands:
                     sub_receipt = sub_row["steps"][step]
-                    assert sub_receipt["argv"] == [str(blood), "--db", str(sub_cache), *command]
+                    if step == "test" and sub_receipt.get("workspace_shared"):
+                        assert sub_receipt["argv"] == [
+                            str(blood),
+                            "--db",
+                            str(db / "_workspace"),
+                            "test",
+                        ]
+                        assert sub_receipt["workspace_shared"] is True
+                    else:
+                        assert sub_receipt["argv"] == [str(blood), "--db", str(sub_cache), *command]
                     assert sub_receipt["returncode"] == 0 and sub_receipt["latency_ms"] > 0, (
                         row["name"],
                         sub_name,
@@ -232,7 +313,16 @@ def test_live_check_build_and_startup(tmp_path, monkeypatch):
         else:
             for step, command in step_commands:
                 receipt = row["steps"][step]
-                assert receipt["argv"] == [str(blood), "--db", str(cache), *command]
+                if step == "test" and receipt.get("workspace_shared"):
+                    assert receipt["argv"] == [
+                        str(blood),
+                        "--db",
+                        str(db / "_workspace"),
+                        "test",
+                    ]
+                    assert receipt["workspace_shared"] is True
+                else:
+                    assert receipt["argv"] == [str(blood), "--db", str(cache), *command]
     cli_row = next(r for r in report["crates"] if r["name"] == "cli")
     artifact = tmp_path / ".ops" / "native_bin" / ("cli.exe" if os.name == "nt" else "cli")
     assert Path(cli_row["steps"]["build"]["artifact"]) == artifact
@@ -244,29 +334,12 @@ def test_live_check_build_and_startup(tmp_path, monkeypatch):
     assert self_test["returncode"] == 0 and self_test["ok"] is True
     parsed = json.loads(self_test["stdout"])
     assert parsed["ok"] is True
-    expected_canonical_crates = {
-        "kernel",
-        "hooks",
-        "bus_comms",
-        "autopilot",
-        "smartscripts",
-        "architect",
-        "memory",
-        "mcp",
-        "oracle_rsi",
-        "board_ship_lease",
-        "board_ship_disjoint",
-        "board_ship_browser_mcp",
-        "octopus_brain",
-        "quality_gates",
-        "wire_mesh",
-        "humanizer",
-        "podcast",
-        "sys_ffi",
-        "cli",
-    }
-    assert parsed["passed"] == parsed["total"] == 19
-    assert isinstance(parsed["crates"], list) and len(parsed["crates"]) == 19
+    expected_canonical_crates = _canonical_workspace_crates(NATIVE / "workspace.blood")
+    assert len(expected_canonical_crates) >= 19
+    assert parsed["passed"] == parsed["total"] == len(expected_canonical_crates)
+    assert isinstance(parsed["crates"], list) and len(parsed["crates"]) == len(
+        expected_canonical_crates
+    )
     assert set(parsed["crates"]) == expected_canonical_crates
     event = _ledger(tmp_path)[-1]
     assert event["state"] == "effective"

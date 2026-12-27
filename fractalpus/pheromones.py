@@ -30,13 +30,24 @@ __all__ = [
     "PheromoneEntry",
     "PheromoneSignal",
     "PheromoneBlackboard",
+    "resolve_default_repo_id",
     "sanitize_public_text",
     "run_self_test",
     "main",
 ]
 
 _SAFE_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_REPO_ID_CLEAN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _VALID_PHEROMONE_KINDS = frozenset({"attract", "repel", "claim"})
+
+
+def resolve_default_repo_id(repo_root: str | Path) -> str:
+    """Derive a safe, deterministic pheromone ``repo_id`` from ``repo_root``."""
+    name = Path(repo_root).resolve().name
+    cleaned = _REPO_ID_CLEAN_RE.sub("_", name).strip("._-")[:128]
+    if cleaned and _SAFE_REPO_ID_RE.fullmatch(cleaned):
+        return cleaned
+    return "fractalpus"
 
 
 # ---------------------------------------------------------------------------
@@ -284,6 +295,90 @@ class PheromoneBlackboard:
             reason=reason,
             now=now,
         )
+
+    def reinforce(
+        self,
+        key: str,
+        delta: float = 0.5,
+        *,
+        kind: str = "attract",
+        agent_id: str = "system",
+        reason: str = "",
+        ttl_s: float | None = None,
+        now: float | None = None,
+    ) -> PheromoneEntry:
+        """Reinforce a key with an exponentially decaying attract or repel delta."""
+        if kind not in ("attract", "repel"):
+            raise ValueError(f"Invalid reinforcement kind: {kind!r}")
+        if not math.isfinite(delta) or delta <= 0.0:
+            raise ValueError(f"Invalid reinforcement delta: {delta!r}")
+        return self.deposit(
+            key,
+            float(delta),
+            kind=kind,
+            agent_id=agent_id,
+            reason=reason,
+            ttl_s=ttl_s,
+            now=now,
+        )
+
+    def decay_and_prune(self, *, now: float | None = None) -> int:
+        """Apply exponential decay and prune expired/sub-threshold entries atomically."""
+        ts = time.time() if now is None else float(now)
+        if not self.store_path.exists():
+            return 0
+        lock_fd = self._acquire_lock()
+        try:
+            entries = self._read_entries()
+            kept_count = sum(
+                1
+                for e in entries
+                if e.decayed_strength(ts, self.decay_rate) >= self.prune_threshold
+            )
+            pruned = len(entries) - kept_count
+            if pruned > 0:
+                self._write_entries_atomic(entries, ts)
+            return pruned
+        finally:
+            self._release_lock(lock_fd)
+
+    def summarize_signals(
+        self,
+        keys: Sequence[str] | None = None,
+        *,
+        now: float | None = None,
+        limit: int = 8,
+    ) -> dict[str, PheromoneSignal]:
+        """Read once under lock and return top non-zero decayed pheromone signals."""
+        if limit <= 0 or not self.store_path.exists():
+            return {}
+        ts = time.time() if now is None else float(now)
+        safe_filter = (
+            {sanitize_public_text(k, strict=True) for k in keys if str(k).strip()}
+            if keys is not None
+            else None
+        )
+        lock_fd = self._acquire_lock()
+        try:
+            entries = self._read_entries()
+        finally:
+            self._release_lock(lock_fd)
+        candidate_keys = sorted(
+            {
+                e.key
+                for e in entries
+                if safe_filter is None or e.key in safe_filter
+            }
+        )
+        scored: list[PheromoneSignal] = []
+        for k in candidate_keys:
+            sig = self._sense_from_entries(entries, k, ts)
+            if sig.attract > 0.0 or sig.repel > 0.0 or sig.claim > 0.0:
+                scored.append(sig)
+        scored.sort(
+            key=lambda s: (-abs(s.net_score), -s.repel, -s.claim, s.key)
+        )
+        return {s.key: s for s in scored[:limit]}
 
     def _sense_from_entries(
         self,

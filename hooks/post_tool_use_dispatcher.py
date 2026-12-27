@@ -240,6 +240,59 @@ _JIT_DISTILLER_TOOLS: frozenset[str] = frozenset({
 _OPT_OUT_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
 
+def _load_hook_accelerators() -> Any | None:
+    """Lazy-load ``fractalpus.intel.hook_accelerators`` (pure-stdlib, fail-open)."""
+    cache_key = "hook_accelerators"
+    cached = _MODULE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    mod_name = "fractalpus.intel.hook_accelerators"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        _MODULE_CACHE[cache_key] = existing
+        return existing
+    sibling_path = _HOOKS_DIR.parent / "fractalpus" / "intel" / "hook_accelerators.py"
+    if sibling_path.is_file():
+        try:
+            spec = importlib.util.spec_from_file_location(mod_name, str(sibling_path))
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = module
+                spec.loader.exec_module(module)
+                _MODULE_CACHE[cache_key] = module
+                return module
+        except Exception:
+            sys.modules.pop(mod_name, None)
+    try:
+        imported = importlib.import_module(mod_name)
+        _MODULE_CACHE[cache_key] = imported
+        return imported
+    except Exception:
+        return None
+
+
+def _extract_oversized_tool_text(payload: dict[str, Any], threshold_bytes: int = 8192) -> str:
+    """Fast-path extraction of raw tool output text ONLY when > ``threshold_bytes``."""
+    for key in ("toolResult", "tool_result", "tool_output", "tool_response", "output", "result"):
+        val = payload.get(key)
+        if isinstance(val, str):
+            if len(val.encode("utf-8", errors="replace")) > threshold_bytes:
+                return val
+            return ""
+        if isinstance(val, dict):
+            parts = [
+                str(val.get(k) or "")
+                for k in ("stdout", "stderr", "output", "text", "content")
+                if isinstance(val.get(k), str) and val.get(k)
+            ]
+            if parts:
+                joined = "\n".join(parts)
+                if len(joined.encode("utf-8", errors="replace")) > threshold_bytes:
+                    return joined
+                return ""
+    return ""
+
+
 def _load_stigmergic_bridge_module() -> Any | None:
     """Lazy-load ``fractalpus.stigmergic_bus_bridge`` (pure-stdlib safe, fail-open)."""
     cache_key = "stigmergic_bus_bridge"
@@ -747,6 +800,31 @@ def dispatch_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                     )
         except Exception as exc:
             _log_stderr("post_tool_use degraded", f"{type(exc).__name__}: {exc}")
+
+    # 1b. Rev-65 Semantic Log Spooler (>8KB outputs only; <0.5ms no-op otherwise, fail-open)
+    if (
+        tool_lower in _POST_TOOL_USE_TOOLS
+        and os.environ.get("FRACTALPUS_DISABLE_EMBEDDED_LLM", "").strip().lower() not in _OPT_OUT_TRUTHY
+    ):
+        try:
+            oversized_text = _extract_oversized_tool_text(payload, threshold_bytes=8192)
+            if oversized_text:
+                acc = _load_hook_accelerators()
+                sum_fn = getattr(acc, "summarize_spooled_output", None) if acc is not None else None
+                if callable(sum_fn):
+                    sem_res = sum_fn(oversized_text, threshold_bytes=8192)
+                    if isinstance(sem_res, dict) and sem_res.get("digest"):
+                        extras["semanticSpool"] = {
+                            "engine": sem_res.get("engine"),
+                            "sha256": sem_res.get("sha256"),
+                            "cache_hit": bool(sem_res.get("cache_hit")),
+                        }
+                        if sem_res.get("engine") == "embedded_s2_deepseek_v4_1_1214":
+                            advisory = f"[SEMANTIC-SPOOL] {sem_res['digest']}"
+                            if advisory not in additional_contexts:
+                                additional_contexts.append(advisory)
+        except Exception as exc:
+            _warn_degraded("hook_accelerators", exc)
 
     # 2. symbol_guard_hook (mode "post")
     if tool_lower in _SYMBOL_GUARD_TOOLS:

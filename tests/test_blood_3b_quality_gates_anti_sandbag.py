@@ -30,7 +30,7 @@ _EXPECTED_PACKAGE_BLOOD = (
     '    name: "fractalpus_quality_gates"\n'
     '    version: "0.1.0"\n'
     '    entry: "fractalpus_quality_gates.main"\n'
-    "    caps: [.Clock, .Env, .Random, .Stdio]\n"
+    "    caps: [.Clock, .Env, .Fs, .Random, .Stdio]\n"
     "    test_caps: [.Clock, .Fs, .Env]\n"
     "}"
 )

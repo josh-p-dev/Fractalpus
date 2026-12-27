@@ -559,6 +559,23 @@ class ContextualThompsonBandit:
             and _safe_float(a.latency_s) == _safe_float(b.latency_s)
         )
 
+    def _set_conversation_outcome(
+        self, conv_id: str, source: str, obs: BanditObservation | None
+    ) -> None:
+        if self._ingested_conv_source.get(conv_id) == "routing_ledger" and conv_id in self._ingested_conv_obs:
+            self.routing_ledger_samples -= 1
+        # Authority survives both retractions and promotions of identical
+        # observations. Lower-priority ledgers must respect it on replay.
+        self._ingested_conv_source[conv_id] = source
+        if obs is None:
+            self._ingested_conv_obs.pop(conv_id, None)
+            self.ingested_conversation_ids.discard(conv_id)
+            return
+        self._ingested_conv_obs[conv_id] = obs
+        self.ingested_conversation_ids.add(conv_id)
+        if source == "routing_ledger":
+            self.routing_ledger_samples += 1
+
     def _apply_ledger_observations(
         self,
         latest_obs_or_none_by_conv: dict[str, BanditObservation | None],
@@ -566,7 +583,6 @@ class ContextualThompsonBandit:
         *,
         ledger_source: str,
         higher_priority_sources: frozenset[str] = frozenset(),
-        count_routing_ledger: bool = False,
     ) -> int:
         ingested = 0
         needs_rebuild = False
@@ -575,35 +591,23 @@ class ContextualThompsonBandit:
             if existing_src and existing_src in higher_priority_sources:
                 continue
             prev_obs = self._ingested_conv_obs.get(conv_id)
+            self._set_conversation_outcome(conv_id, ledger_source, maybe_obs)
             if maybe_obs is None:
                 if prev_obs is not None:
-                    self._ingested_conv_obs.pop(conv_id, None)
-                    self._ingested_conv_source.pop(conv_id, None)
-                    self.ingested_conversation_ids.discard(conv_id)
                     needs_rebuild = True
                 continue
             if prev_obs is not None:
                 if self._obs_equal(prev_obs, maybe_obs):
                     continue
-                self._ingested_conv_obs[conv_id] = maybe_obs
-                self._ingested_conv_source[conv_id] = ledger_source
-                self.ingested_conversation_ids.add(conv_id)
                 needs_rebuild = True
-                ingested += 1
-            else:
-                self._ingested_conv_obs[conv_id] = maybe_obs
-                self._ingested_conv_source[conv_id] = ledger_source
-                self.ingested_conversation_ids.add(conv_id)
-                if not needs_rebuild:
-                    self._apply_observation_to_posteriors(maybe_obs)
-                if count_routing_ledger:
-                    self.routing_ledger_samples += 1
-                ingested += 1
+            elif not needs_rebuild:
+                self._apply_observation_to_posteriors(maybe_obs)
+            ingested += 1
         if needs_rebuild:
             self._rebuild_posteriors()
         for obs in unkeyed_obs:
             self.observe(obs)
-            if count_routing_ledger:
+            if ledger_source == "routing_ledger":
                 self.routing_ledger_samples += 1
             ingested += 1
         return ingested
@@ -617,9 +621,7 @@ class ContextualThompsonBandit:
         cid_norm = str(obs.conversation_id).strip() if obs.conversation_id else ""
         if cid_norm:
             prev = self._ingested_conv_obs.get(cid_norm)
-            self._ingested_conv_obs[cid_norm] = obs
-            self._ingested_conv_source[cid_norm] = str(obs.source or "manual")
-            self.ingested_conversation_ids.add(cid_norm)
+            self._set_conversation_outcome(cid_norm, str(obs.source or "manual"), obs)
             if prev is not None:
                 self._rebuild_posteriors()
             else:
@@ -765,7 +767,6 @@ class ContextualThompsonBandit:
             higher_priority_sources=frozenset(
                 {"tier_outcomes", "specialization_role_outcomes", "role_outcomes"}
             ),
-            count_routing_ledger=True,
         )
 
     def ingest_ops_dir(

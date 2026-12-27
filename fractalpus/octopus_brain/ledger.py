@@ -98,18 +98,9 @@ def _resolve_active_wave_id(repo_root: Path | str, explicit_wave_id: str | None 
     env_wave = os.environ.get("FRACTALPUS_WAVE_ID", "").strip()
     if env_wave:
         return env_wave
-    mission_path = Path(repo_root) / ".ops" / "MISSION.json"
-    if mission_path.is_file():
-        try:
-            mission = json.loads(mission_path.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(mission, dict) and str(mission.get("status") or "").strip().lower() == "active":
-                for k in ("wave_id", "release_tag", "release", "mission_id"):
-                    v = str(mission.get(k) or "").strip()
-                    if v:
-                        return v
-        except (OSError, ValueError):
-            pass
-    return ""
+    from fractalpus.octopus_reflexes.fast_reflex import _mission_wave_id
+
+    return _mission_wave_id(Path(repo_root))
 
 
 def emit_organ_event(
@@ -136,9 +127,9 @@ def emit_organ_event(
     ms_val = float(ms_saved) if state == "effective" else 0.0
     tok_val = int(tokens_saved_est) if state == "effective" else 0
     merged_detail["tokens_saved_est"] = tok_val
+    # Organ reports include projected ms_saved. Only the caller can supply a
+    # measured benefit, separately from these raw summary statistics.
     merged_detail["ms_saved"] = ms_val
-    if state == "effective" and ms_val > 0.0:
-        merged_detail["saved_ms"] = ms_val
 
     resolved_wave = _resolve_active_wave_id(repo_root, wave_id, merged_detail)
     if resolved_wave:
@@ -181,6 +172,39 @@ def emit_organ_event(
     return record
 
 
+def _persisted_organ_benefit(
+    repo_root: Path | str, capability_id: str, execution_id: str,
+) -> dict[str, int]:
+    """Confirm a successful archive update or strategy decision independently of savings."""
+    ops = Path(repo_root) / ".ops"
+    try:
+        if capability_id == "map_elites":
+            # update_archive_from_outcomes reports effective only after inserting
+            # and saving. Count the update once, never the cumulative archive size.
+            from fractalpus.map_elites.archive import MapElitesArchive
+
+            archive = MapElitesArchive.load(ops / "map_elites_archive.json")
+            changes = archive.displacements
+            latest = changes[-1] if changes else None
+            if latest and archive.get_entry(latest.new_candidate_id) is not None:
+                return {"archive_updates": 1}
+        elif capability_id == "evolution":
+            receipt = json.loads((ops / "evolution_strategies.json").read_text(encoding="utf-8"))
+            if (
+                isinstance(receipt, dict)
+                and receipt.get("execution_id") == execution_id
+                and receipt.get("effective") is True
+                and any(
+                    isinstance(receipt.get(key), list) and receipt[key]
+                    for key in ("promoted_strategies", "reverted_strategies")
+                )
+            ):
+                return {"strategy_updates": 1}
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return {}
+
+
 def record_organ_result(
     repo_root: Path | str,
     *,
@@ -207,6 +231,10 @@ def record_organ_result(
     )
     if effective is not True:
         return 1
+    if not detail or "measured_benefit" not in detail:
+        benefit = _persisted_organ_benefit(repo_root, capability_id, exec_id)
+        if benefit:
+            detail = {**(detail or {}), **benefit}
     emit_organ_event(
         repo_root,
         capability_id=capability_id,

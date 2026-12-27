@@ -1120,8 +1120,9 @@ def test_corrected_rollback_supersedes_earlier_success_and_preserves_context(
     assert post["beta"] == bandit.prior_beta + 1.0
 
 
+@pytest.mark.parametrize("extra", [{}, {"kind": "organ"}, {"kind": "organ", "provenance": {}}])
 def test_autophagy_rejects_missing_provenance_and_invalid_savings_identically(
-    tmp_path: Path,
+    tmp_path: Path, extra: dict[str, Any],
 ) -> None:
     # Missing provenance -> BOTH runtime and consolidation reject effective credit
     ops_dir = tmp_path / ".ops"
@@ -1132,6 +1133,7 @@ def test_autophagy_rejects_missing_provenance_and_invalid_savings_identically(
                 "execution_id": f"e-{w}",
                 "capability_id": "no_prov_organ",
                 "state": "invoked",
+                **extra,
                 "detail": {"wave_id": w},
             }
         )
@@ -1140,6 +1142,7 @@ def test_autophagy_rejects_missing_provenance_and_invalid_savings_identically(
                 "execution_id": f"e-{w}",
                 "capability_id": "no_prov_organ",
                 "state": "effective",
+                **extra,
                 "detail": {"wave_id": w, "measured_benefit": {"saved_ms": 100.0}},
             }
         )
@@ -1147,6 +1150,7 @@ def test_autophagy_rejects_missing_provenance_and_invalid_savings_identically(
     rt = score_organ_roi_from_ledger(tmp_path, min_observation_waves=2, emit_ledger=False)
     cons = detect_borax_shelfware_organs(ops_dir, min_zero_effective_waves=2, organ_ids=["no_prov_organ"])
     assert rt["organ_scores"]["no_prov_organ"]["effective"] == 0
+    assert rt["organ_scores"]["no_prov_organ"]["ms_saved"] == 0.0
     assert rt["organ_scores"]["no_prov_organ"]["compost_candidate"] is True
     assert "no_prov_organ" in cons["compost_ids"]
 
@@ -1501,6 +1505,7 @@ def test_real_record_organ_result_parity_across_both_autophagy_engines_without_a
         effective=True,
         tokens_saved_est=100,
         ms_saved=45.0,
+        detail={"measured_benefit": {"saved_ms": 45.0}},
     )
     record_organ_result(
         tmp_path,
@@ -1509,6 +1514,7 @@ def test_real_record_organ_result_parity_across_both_autophagy_engines_without_a
         effective=True,
         tokens_saved_est=120,
         ms_saved=55.0,
+        detail={"measured_benefit": {"saved_ms": 55.0}},
         wave_id="rev57-wave-2",
     )
     # Append a smartscript and a fixture-only organ across 2 waves (0 effective)
@@ -1723,6 +1729,341 @@ def test_thompson_incremental_correction_matches_fresh_replay_and_all_ledgers(
     card = cards[("builder", "", "general")]
     assert card.n_attempts == 1
     assert card.n_verified == 0
+
+
+@pytest.mark.parametrize("field", ["outcome_evidence", "verified_outcome"])
+@pytest.mark.parametrize("child", [{"pr_number": 1}, {"candidate_sha": "other"}, {"commit_sha": "other"}])
+def test_nested_evidence_cannot_inherit_across_artifacts(field: str, child: dict[str, Any]) -> None:
+    parent = {"pr_number": 2, "candidate_sha": "head"}
+    ev = bus_retire._extract_verified_outcome_evidence({}, {**parent, field: {**child, "merged": True}}, False)
+    assert (ev["pr_number"], ev["candidate_sha"]) == (2, "head")
+    assert ev["outcome_verified"] is False
+    assert ev["reward_scalar"] == 0.0
+    valid = bus_retire._extract_verified_outcome_evidence({}, {**parent, field: {"merged": True}}, False)
+    assert valid["reward_scalar"] == 1.0
+
+
+def _done_packet(tmp_path: Path) -> dict[str, Any]:
+    deliverable = tmp_path / "deliverable.md"
+    deliverable.write_text("Verified output", encoding="utf-8")
+    return {
+        "conversation_id": "conv", "slot": "lane", "status": "done",
+        "deliverable_path": str(deliverable), "completed_utc": "2026-01-01T00:00:00Z",
+        "pr_number": 1, "merged": True,
+    }
+
+
+@pytest.mark.parametrize("invalid", [
+    {}, {"slot": None}, {"slot": "wrong"}, {"status": "bogus"}, {"completed_utc": "invalid"},
+    {"conversation_id": "stale"}, {"deliverable_path": ""}, {"activated_live": 1},
+])
+def test_only_canonical_done_packet_can_earn_reward(tmp_path: Path, invalid: dict[str, Any]) -> None:
+    packet = {**_done_packet(tmp_path), **invalid}
+    if packet["slot"] is None:
+        del packet["slot"]
+    path = _write_json(tmp_path / "DONE.json", packet)
+    ev = bus_retire._extract_verified_outcome_evidence(
+        {}, {"done_sentinel": str(path)}, False, conversation_id="conv", slot="lane"
+    )
+    assert ev["outcome_verified"] is (not invalid)
+    assert ev["reward_scalar"] == (0.0 if invalid else 1.0)
+
+
+@pytest.mark.parametrize("inaccessible", ["DONE.json", "deliverable.md"])
+def test_sentinel_stat_failure_does_not_interrupt_retirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inaccessible: str,
+) -> None:
+    done = _write_json(tmp_path / "DONE.json", _done_packet(tmp_path))
+    original = Path.is_file
+
+    def denied(path: Path) -> bool:
+        if path == tmp_path / inaccessible:
+            raise PermissionError(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "is_file", denied)
+    ev = bus_retire._extract_verified_outcome_evidence(
+        {}, {"done_sentinel": done}, False, conversation_id="conv", slot="lane"
+    )
+    assert ev["outcome_verified"] is False
+    assert ev["reward_scalar"] == 0.0
+
+
+@pytest.mark.parametrize("artifact", [{"pr_number": 1}, {"candidate_sha": "head"}])
+def test_engineering_rollback_is_sufficient_without_repeating_merge(artifact: dict[str, Any]) -> None:
+    ev = bus_retire._extract_verified_outcome_evidence(
+        {}, {**artifact, "outcome_verified": True, "rolled_back": True}, False
+    )
+    assert ev["outcome_verified"] and ev["rolled_back"] and not ev["retirement_only"]
+    assert ev["reward_scalar"] == 0.0
+    assert not bus_retire._extract_verified_outcome_evidence({}, artifact, True)["outcome_verified"]
+    assert not bus_retire._extract_verified_outcome_evidence({}, {"rolled_back": True}, False)["outcome_verified"]
+
+
+def _verified_win() -> dict[str, Any]:
+    return {
+        "conversation_id": "corrected", "outcome_verified": True, "pr_number": 1,
+        "gear": "high", "level": "L2", "role": "builder", "verified_pass": True,
+        "merged": True, "passed": True, "schema": "routing_outcome_v1",
+    }
+
+
+@pytest.mark.parametrize("ledger", ["routing_ledger.jsonl", "role_outcomes.jsonl", "specialization/role_outcomes.jsonl"])
+def test_tier_retraction_blocks_lower_priority_resurrection(tmp_path: Path, ledger: str) -> None:
+    win = _verified_win()
+    _write_jsonl(tmp_path / ledger, [win])
+    incremental = ContextualThompsonBandit.from_ops_dir(tmp_path)
+    assert incremental._total_observations == 1
+    rollback = {**win, "gear": "unknown", "rolled_back": True}
+    _write_jsonl(tmp_path / "tier_outcomes.jsonl", [rollback])
+    incremental.ingest_ops_dir(tmp_path)
+    for bandit in (incremental, ContextualThompsonBandit.from_ops_dir(tmp_path)):
+        bandit.ingest_ops_dir(tmp_path)
+        assert bandit._total_observations == 0
+        assert bandit.routing_ledger_samples == 0
+        assert bandit._ingested_conv_source["corrected"] == "tier_outcomes"
+
+
+def test_equal_tier_observation_promotes_source_before_routing_rollback(tmp_path: Path) -> None:
+    win = _verified_win()
+    routing = _write_jsonl(tmp_path / "routing_ledger.jsonl", [win])
+    incremental = ContextualThompsonBandit.from_ops_dir(tmp_path)
+    assert incremental.routing_ledger_samples == 1
+    _write_jsonl(tmp_path / "tier_outcomes.jsonl", [win])
+    _write_jsonl(routing, [win, {**win, "rolled_back": True, "passed": False}])
+    incremental.ingest_ops_dir(tmp_path)
+    fresh = ContextualThompsonBandit.from_ops_dir(tmp_path)
+    assert incremental._posteriors == fresh._posteriors
+    assert incremental.routing_ledger_samples == fresh.routing_ledger_samples == 0
+    assert incremental._ingested_conv_obs["corrected"].pass_at_1 is True
+
+
+@pytest.mark.parametrize("retain_previous_gear", [False, True])
+def test_unknown_gear_rollback_persists_replayed_state(tmp_path: Path, retain_previous_gear: bool) -> None:
+    win = _verified_win()
+    path = _write_jsonl(tmp_path / "tier_outcomes.jsonl", [win])
+    state = tmp_path / "routing" / "thompson_state.json"
+
+    def persist(gear: str) -> dict[str, Any]:
+        bus_retire._update_thompson_bandit_on_retire(
+            target_ops=tmp_path, repo_root=tmp_path, shift_records=[{**win, "active_gear": gear}]
+        )
+        return json.loads(state.read_text(encoding="utf-8"))
+
+    before = persist("high")
+    assert before["observation_count"] == 1
+    rollback = {**win, "gear": "unknown", "rolled_back": True}
+    _write_jsonl(path, [win, rollback] if retain_previous_gear else [rollback])
+    after = persist("unknown")
+    assert after["observation_count"] == int(retain_previous_gear)
+    assert before["posteriors"] != after["posteriors"]
+    fresh = ContextualThompsonBandit.from_ops_dir(tmp_path)
+    assert after["posteriors"] == {
+        key.as_str(): {gear: post.to_dict() for gear, post in bucket.items()}
+        for key, bucket in fresh._posteriors.items()
+    }
+
+
+def _record_role(ops: Path, cid: str, family: str = "w1", passed: bool = True) -> bool:
+    return routing_telemetry_cell._record_role_outcome_event(
+        ops_dir=ops, conversation_id=cid, role_id="builder", task_family=family,
+        outcome_verified=True, pr_number=1, verified_pass=passed, active_gear="high",
+    )
+
+
+def test_role_correction_excludes_concurrent_append_until_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from fractalpus import storage_io
+
+    assert _record_role(tmp_path, "corrected")
+    path = tmp_path / "specialization" / "role_outcomes.jsonl"
+    other = {**_read_jsonl(path)[0], "conversation_id": "unrelated", "event_id": "unrelated"}
+    blocked = Event()
+    original_read = Path.read_bytes
+
+    def append() -> None:
+        try:
+            storage_io.locked_append_jsonl(path, other, timeout_s=0)
+        except TimeoutError:
+            blocked.set()
+            storage_io.locked_append_jsonl(path, other)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def read_during_append(target: Path) -> bytes:
+            data = original_read(target)
+            if target == path:
+                pool.submit(append)
+                assert blocked.wait(timeout=5)
+            return data
+
+        monkeypatch.setattr(Path, "read_bytes", read_during_append)
+        assert _record_role(tmp_path, "corrected", passed=False)
+
+    rows = _read_jsonl(path)
+    assert [(r["conversation_id"], r["verified_pass"]) for r in rows] == [
+        ("corrected", False), ("unrelated", True)
+    ]
+
+
+@pytest.mark.parametrize("failed_write", ["role_outcomes.jsonl", "role_scorecards.jsonl"])
+def test_failed_role_replacement_keeps_original_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_write: str,
+) -> None:
+    from fractalpus import storage_io
+
+    assert _record_role(tmp_path, "original")
+    spec = tmp_path / "specialization"
+    snapshots = {path: path.read_bytes() for path in spec.glob("role_*.jsonl")}
+    write = storage_io.atomic_write_text
+
+    def fail(path: Path, text: str, encoding: str = "utf-8") -> None:
+        if path.name == failed_write:
+            raise OSError("simulated write failure")
+        write(path, text, encoding)
+
+    monkeypatch.setattr(storage_io, "atomic_write_text", fail)
+    assert not _record_role(tmp_path, "original", "w2", False)
+    assert len(snapshots) == 2
+    for path, original in snapshots.items():
+        assert path.read_bytes() == original
+
+
+def test_role_correction_recomputes_and_prunes_old_keys(tmp_path: Path) -> None:
+    from fractalpus.specialization.store import SpecializationStore
+
+    store = SpecializationStore(tmp_path / "specialization", resolve_worktree=False, auto_evolve=False)
+    assert _record_role(tmp_path, "move")
+    assert _record_role(tmp_path, "stay")
+    assert _record_role(tmp_path, "move", "w2", False)
+    cards = store.load_scorecards()
+    old = cards["builder", "", "w1"]
+    new = cards["builder", "", "w2"]
+    assert (old.n_attempts, old.n_verified) == (1, 1)
+    assert (new.n_attempts, new.n_verified) == (1, 0)
+    assert _record_role(tmp_path, "stay", "w2")
+    cards = store.load_scorecards()
+    assert set(cards) == {("builder", "", "w2")}
+    remaining = cards["builder", "", "w2"]
+    assert (remaining.n_attempts, remaining.n_verified) == (2, 1)
+
+
+def test_role_event_round_trips_verified_binding_without_tier_ledger(tmp_path: Path) -> None:
+    ops = tmp_path / ".ops"
+    ops.mkdir()
+    cid = "aaaaaaaa-4444-4444-8444-444444444444"
+    evidence = {
+        "outcome_verified": True, "pr_number": 1, "candidate_sha": "head",
+        "wave_id": "w2", "verifier_verdict": "FAIL", "rolled_back": True, "active_gear": "high",
+    }
+    result = bus_retire._run_post_retire_hooks(
+        repo_root=tmp_path, ops_dir=ops, retired_cids=[cid], context=evidence,
+    )
+    assert result["role_outcomes_emitted"] == 1
+    rows = _read_jsonl(ops / "specialization" / "role_outcomes.jsonl")
+    assert len(rows) == 1
+    assert evidence.items() <= rows[0].items()
+    role_only = tmp_path / "role-only"
+    _write_jsonl(role_only / "specialization" / "role_outcomes.jsonl", rows)
+    replay = ContextualThompsonBandit.from_ops_dir(role_only)
+    assert replay.quarantined_unverified_rows == 0
+    assert replay._total_observations == 1
+    assert replay._ingested_conv_obs[cid].pass_at_1 is False
+
+
+@pytest.mark.parametrize("organ", ["invention_synthesizer", "cognitive_profiler"])
+def test_formula_milliseconds_never_become_measured_savings(tmp_path: Path, organ: str) -> None:
+    from fractalpus.effective_work import observed_savings
+    from fractalpus.octopus_brain.ledger import emit_organ_event
+
+    event = emit_organ_event(
+        tmp_path, capability_id=organ, state="effective", ms_saved=456.0, wave_id="w1",
+    )
+    assert "saved_ms" not in event["detail"]
+    assert observed_savings(event) == {}
+    assert not has_observed_benefit(event)
+    # Existing ledgers may already contain the old copy of a formula estimate.
+    event["detail"]["saved_ms"] = 456.0
+    assert observed_savings(event) == {}
+    event["detail"]["measured_benefit"] = {"saved_ms": 12.0}
+    assert observed_savings(event) == {"saved_ms": 12.0}
+    for flag in ("estimated", "projected", "is_projected"):
+        assert observed_savings({**event, flag: True}) == {}
+        assert observed_savings({"measured_benefit": {flag: True, "saved_ms": 12.0}}) == {}
+
+
+@pytest.mark.parametrize("key", ["wave", "wave_id"])
+def test_brain_and_reflex_use_only_active_mission_wave(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str,
+) -> None:
+    from fractalpus.octopus_brain.ledger import _resolve_active_wave_id
+    from fractalpus.octopus_reflexes.fast_reflex import _resolve_wave_id
+
+    monkeypatch.delenv("FRACTALPUS_WAVE_ID", raising=False)
+    path = tmp_path / ".ops" / "MISSION.json"
+    mission = {"status": "active", "wave_id": "old", "active_wave": {key: "current"}}
+    _write_json(path, mission)
+    assert _resolve_active_wave_id(tmp_path) == _resolve_wave_id(tmp_path) == "current"
+    for change in ({"status": "inactive"}, {"superseded_by": "new"}):
+        _write_json(path, {**mission, **change})
+        assert _resolve_active_wave_id(tmp_path) == ""
+        assert _resolve_wave_id(tmp_path) not in ("current", "old")
+
+
+def test_pinned_manifest_relaunch_clears_stale_policy(tmp_path: Path) -> None:
+    from test_awakening_a1_dispatch_spine import _make_fake_org_bus_for_launch
+
+    model = "gemini-helium-high"
+    stub = _make_fake_org_bus_for_launch(captured_prompts=[], allowed_model=model)
+    policies: list[Any] = []
+    patches: list[dict[str, Any]] = []
+    stub._emit_launch_routing_receipt = lambda **kw: policies.append(kw["dispatch_policy"])
+    stub._patch_written_shift_cards = lambda written, extra: patches.append(extra)
+    brief = tmp_path / "brief.md"
+    brief.write_text("Relaunch pinned model", encoding="utf-8")
+    lane = {
+        "slot": "pinned", "title": "Pinned relaunch", "model": model, "brief_file": str(brief),
+        "output_dir": str(tmp_path / "out"), "owned_globs": ["fractalpus/bus/launch.py"],
+        "dispatch_policy": {"thompson_bandit": {"selected_gear": "high", "context_key": "l2|builder|low|python"}},
+    }
+    manifest = _write_json(tmp_path / "manifest.json", {
+        "parent_conversation_id": "0e76a2b6-6f27-4df9-a7d3-54aeae7bb1f8", "conversations": [lane],
+    })
+    args = argparse.Namespace(
+        manifest=str(manifest), registry_out="", slot="", project_id="test", repo_root=str(tmp_path),
+        shifts_dir=str(tmp_path / "shifts"), no_central_index=True, parent_cid="", allow_unverified_parent=True,
+        force_relaunch=True, no_gh_issue=True, allow_peer_takeover=False, allow_glob_overlap=False,
+        strict_topology=False, no_jev=True, no_auto_overlay=True, disk_warn_gb=None, disk_block_gb=None,
+        ignore_disk_guard=True, no_worktree_pool=True,
+    )
+    assert bus_launch.cmd_launch(args, org_bus_mod=stub) == 0
+    assert policies == [None]
+    assert patches and not {"active_gear", "complexity_bucket", "repo_stack"}.intersection(patches[-1])
+
+
+def test_organ_updates_need_persisted_results_and_never_credit_raw_time(tmp_path: Path) -> None:
+    from fractalpus.effective_work import observed_savings
+    from fractalpus.octopus_brain.ledger import record_organ_result
+
+    ops = tmp_path / ".ops"
+    _write_json(ops / "map_elites_archive.json", {"cells": {}})
+    receipt = {
+        "execution_id": "previous", "effective": True,
+        "promoted_strategies": [{"candidate_id": "one"}],
+    }
+    _write_json(ops / "evolution_strategies.json", receipt)
+    for organ in ("map_elites", "evolution"):
+        record_organ_result(tmp_path, capability_id=organ, execution_id="current", effective=True, ms_saved=456)
+        event = _read_jsonl(ops / "capability_ledger.jsonl")[-1]
+        assert not has_observed_benefit(event)
+    _write_json(ops / "evolution_strategies.json", {**receipt, "execution_id": "current"})
+    record_organ_result(tmp_path, capability_id="evolution", execution_id="current", effective=True, ms_saved=456)
+    event = _read_jsonl(ops / "capability_ledger.jsonl")[-1]
+    assert has_observed_benefit(event)
+    assert observed_savings(event) == {}
 
 
 def test_pareto_rebuild_preserves_state_on_oserror_and_quarantines_overflow_row(

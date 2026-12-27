@@ -761,6 +761,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 epic=epic_val,
             )
             entry["model"] = resolved_model
+            entry.pop("dispatch_policy", None)
             dispatch_policy = None if _has_pinned_lane_model else ob.get_last_dispatch_policy()
             if dispatch_policy:
                 entry["dispatch_policy"] = dispatch_policy
@@ -847,6 +848,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 # Build fresh entry from latest live_entry merged with validated preflight fields.
                 entry = copy.deepcopy(live_entry)
                 entry.pop("worktree_pool", None)
+                entry.pop("dispatch_policy", None)
                 pf_entry = pf["entry"]
                 for k in (
                     "done_sentinel",

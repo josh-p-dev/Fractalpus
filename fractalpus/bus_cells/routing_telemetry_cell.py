@@ -1,7 +1,7 @@
 """RSI enrichment, routing telemetry, and specialization recording cell."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 import json
 import pathlib
@@ -583,6 +583,68 @@ def _record_launch_specialization(
         return {}
 
 
+def _replace_role_outcome(store: Any, event: Any, metadata: Mapping[str, Any]) -> None:
+    """Supersede a conversation and refresh every affected specialization key."""
+    from fractalpus.specialization.models import RoleOutcomeEventV1, RoleScorecardV1
+    from fractalpus.specialization.store import _recompute_scorecard
+    from fractalpus.storage_io import atomic_write_bytes, atomic_write_text, file_lock
+
+    def read_snapshot(path: pathlib.Path) -> bytes:
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return b""
+
+    def rows(snapshot: bytes) -> Iterable[dict[str, Any]]:
+        # Abort on corruption rather than silently dropping unrelated records.
+        for line in snapshot.splitlines():
+            if line.strip():
+                yield json.loads(line)
+
+    def encode(records: Iterable[dict[str, Any]]) -> str:
+        return "".join(json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n" for row in records)
+
+    def key(item: RoleOutcomeEventV1 | RoleScorecardV1) -> tuple[str, str, str]:
+        return item.role_id, item.prompt_sha256, item.task_family
+
+    # Store.load_* and ingest_outcome_event take these same non-reentrant locks.
+    # Hold the append lock from the initial snapshot through the complete replacement.
+    with file_lock(store.outcomes_path), file_lock(store.scorecards_path):
+        original = read_snapshot(store.outcomes_path)
+        retained = []
+        affected = {key(event)}
+        grouped: dict[tuple[str, str, str], list[RoleOutcomeEventV1]] = {}
+        for row in rows(original):
+            prior = RoleOutcomeEventV1.from_dict(row)
+            if event.conversation_id and prior.conversation_id.strip() == event.conversation_id:
+                affected.add(key(prior))
+                continue
+            retained.append(row)  # Keep extended verification fields on unrelated rows.
+            grouped.setdefault(key(prior), []).append(prior)
+        retained.append({**event.to_dict(), **metadata})
+        grouped.setdefault(key(event), []).append(event)
+
+        cards = {
+            key(RoleScorecardV1.from_dict(row)): row
+            for row in rows(read_snapshot(store.scorecards_path))
+        }
+        for target in affected:
+            if target in grouped:
+                cards[target] = _recompute_scorecard(target, grouped[target]).to_dict()
+            else:
+                cards.pop(target, None)
+
+        updated_cards = encode(cards[k] for k in sorted(cards))
+        atomic_write_text(store.outcomes_path, encode(retained))
+        try:
+            atomic_write_text(store.scorecards_path, updated_cards)
+        except Exception:
+            # Restore the old snapshot before allowing another append or correction.
+            atomic_write_bytes(store.outcomes_path, original)
+            raise
+    store._trigger_auto_evolve_fail_open()
+
+
 def _record_role_outcome_event(
     *,
     ops_dir: pathlib.Path | None,
@@ -600,10 +662,15 @@ def _record_role_outcome_event(
     latency_sec: float = 0.0,
     outcome_verified: bool = False,
     wave_id: str = "",
+    pr_number: int | None = None,
+    candidate_sha: str = "",
+    verifier_verdict: str = "",
+    rolled_back: bool = False,
+    verified_non_pr_outcome: bool = False,
+    active_gear: str = "",
 ) -> bool:
     """Fail-open RoleOutcomeEventV1 ingestion into SpecializationStore."""
-    _ = wave_id
-    if not outcome_verified:
+    if outcome_verified is not True:
         return False
     event_cls = _ob_attr("RoleOutcomeEventV1", _FALLBACK_ROLE_OUTCOME_EVENT_V1)
     store_cls = _ob_attr("SpecializationStore", _FALLBACK_SPECIALIZATION_STORE)
@@ -614,22 +681,6 @@ def _record_role_outcome_event(
     try:
         store = store_cls(ops_dir / "specialization")
         conv_norm = str(conversation_id or "").strip()
-        if conv_norm and hasattr(store, "outcomes_path") and store.outcomes_path.is_file():
-            # Supersede any prior outcome event for the same conversation_id so a rollback/correction
-            # replaces the earlier attempt instead of double-counting n_attempts on RoleScorecardV1.
-            try:
-                from fractalpus.storage_io import locked_read_jsonl, locked_rewrite_jsonl
-
-                existing_rows = locked_read_jsonl(store.outcomes_path)
-                filtered_rows = [
-                    r
-                    for r in existing_rows
-                    if str(r.get("conversation_id") or "").strip() != conv_norm
-                ]
-                if len(filtered_rows) != len(existing_rows):
-                    locked_rewrite_jsonl(store.outcomes_path, filtered_rows)
-            except Exception:
-                pass
         event = event_cls(
             schema_version="1.0",
             event_id=f"roe-{uuid.uuid4().hex[:16]}",
@@ -639,15 +690,24 @@ def _record_role_outcome_event(
             role_id=_norm_role(role_id or "coordinator"),
             prompt_sha256=str(prompt_sha256 or ""),
             task_family=str(task_family or "general"),
-            verified_pass=bool(verified_pass),
-            first_pass_merge=bool(first_pass_merge),
+            verified_pass=bool(verified_pass) and not rolled_back,
+            first_pass_merge=bool(first_pass_merge) and not rolled_back,
             ci_passed=bool(ci_passed),
             independent_verifier_passed=bool(independent_verifier_passed),
             token_cost_usd=float(token_cost_usd or 0.0),
             latency_sec=float(latency_sec or 0.0),
             recorded_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         )
-        store.ingest_outcome_event(event)
+        _replace_role_outcome(store, event, {
+            "outcome_verified": True,
+            "pr_number": pr_number,
+            "candidate_sha": str(candidate_sha or "").strip(),
+            "wave_id": str(wave_id or ""),
+            "verifier_verdict": str(verifier_verdict or "").strip().upper(),
+            "rolled_back": bool(rolled_back),
+            "verified_non_pr_outcome": verified_non_pr_outcome is True,
+            "active_gear": str(active_gear or "").strip().lower(),
+        })
         return True
     except Exception as exc:
         record_degraded_organ("specialization_store", exc, context=f"_record_role_outcome_event:{conversation_id}", ops_dir=ops_dir)

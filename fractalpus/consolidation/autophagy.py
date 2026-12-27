@@ -28,7 +28,7 @@ import time
 from typing import Any
 from urllib.parse import urlparse
 
-from fractalpus.effective_work import is_live_event, observed_savings
+from fractalpus.effective_work import is_estimated_benefit, is_live_event, observed_savings
 from fractalpus.rsi.immutable_rails import (
     ImmutableRailViolation,
     assert_mutation_allowed,
@@ -76,6 +76,8 @@ PREVENTION_GUARD_ORGAN_IDS: frozenset[str] = frozenset(
 )
 
 _OBSERVED_BENEFIT_NUMERIC_KEYS: tuple[str, ...] = (
+    "archive_updates",
+    "strategy_updates",
     "violations_caught",
     "findings_count",
     "collisions_prevented",
@@ -1674,8 +1676,7 @@ def has_observed_benefit(rec: Mapping[str, Any]) -> bool:
         if isinstance(container, Mapping)
     ]
     if any(
-        src.get("estimated")
-        or src.get("is_estimate")
+        is_estimated_benefit(src)
         or src.get("effective") == 0
         or src.get("effective_count") == 0
         for src in sources
@@ -1691,7 +1692,7 @@ def has_observed_benefit(rec: Mapping[str, Any]) -> bool:
     ]
     if has_explicit_measured_key:
         for measured in measured_dicts:
-            if measured.get("estimated") or measured.get("is_estimate"):
+            if is_estimated_benefit(measured):
                 continue
             if measured.get("blocked") is True:
                 return True
@@ -1980,8 +1981,7 @@ def _scan_capability_ledger_rows(
             invoked_delta = 1
 
         effective_delta = 0
-        legacy_organ_live = provenance is None and kind_norm == "organ"
-        if (live or legacy_organ_live) and state == "effective" and _has_observed_benefit(rec):
+        if live and state == "effective" and _has_observed_benefit(rec):
             effective_delta = min(counts, default=1)
 
         _record_wave(wave_times, wave_id, rec)

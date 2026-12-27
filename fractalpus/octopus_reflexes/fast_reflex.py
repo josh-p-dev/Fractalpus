@@ -406,6 +406,35 @@ def _run_anti_sandbag_organ(
     return summary, advisories
 
 
+def _mission_wave_id(repo_root: Path) -> str:
+    """Read the active, unsuperseded mission wave for both ledger writers."""
+    mission_path = repo_root / ".ops" / "MISSION.json"
+    try:
+        data = json.loads(mission_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return ""
+    if (
+        not isinstance(data, dict)
+        or str(data.get("status") or "").strip().lower() != "active"
+        or data.get("superseded_by") is not None
+    ):
+        return ""
+    active_wave = data.get("active_wave")
+    if isinstance(active_wave, dict):
+        for key in ("wave", "wave_id", "id"):
+            val = str(active_wave.get(key) or "").strip()
+            if val:
+                return val
+    for key in ("wave_id", "active_wave_id"):
+        val = str(data.get(key) or "").strip()
+        if val:
+            return val
+    rev = data.get("revision")
+    if isinstance(rev, int) and not isinstance(rev, bool) and rev > 0:
+        return f"rev{rev}"
+    return ""
+
+
 def _resolve_wave_id(repo_root: Path, explicit_wave_id: str | None = None) -> str:
     """Resolve active wave_id from explicit arg, env, active MISSION.json, or release fallback."""
     if explicit_wave_id and str(explicit_wave_id).strip():
@@ -413,30 +442,9 @@ def _resolve_wave_id(repo_root: Path, explicit_wave_id: str | None = None) -> st
     env_wave = os.environ.get("FRACTALPUS_WAVE_ID", "").strip()
     if env_wave:
         return env_wave
-    mission_path = repo_root / ".ops" / "MISSION.json"
-    if mission_path.is_file():
-        try:
-            data = json.loads(mission_path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            data = None
-        if (
-            isinstance(data, dict)
-            and str(data.get("status") or "").strip().lower() == "active"
-            and data.get("superseded_by") is None
-        ):
-            active_wave = data.get("active_wave")
-            if isinstance(active_wave, dict):
-                for key in ("wave", "wave_id", "id"):
-                    val = str(active_wave.get(key) or "").strip()
-                    if val:
-                        return val
-            for key in ("wave_id", "active_wave_id"):
-                val = str(data.get(key) or "").strip()
-                if val:
-                    return val
-            rev = data.get("revision")
-            if isinstance(rev, int) and not isinstance(rev, bool) and rev > 0:
-                return f"rev{rev}"
+    mission_wave = _mission_wave_id(repo_root)
+    if mission_wave:
+        return mission_wave
     try:
         import fractalpus
 

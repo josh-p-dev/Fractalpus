@@ -68,9 +68,9 @@ def _atomic_write_json_local(path: pathlib.Path, payload: Any) -> None:
 
 
 def _read_json_dict_safe(path: pathlib.Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
     try:
+        if not path.is_file():
+            return {}
         parsed = json.loads(path.read_text(encoding="utf-8-sig"))
         return parsed if isinstance(parsed, dict) else {}
     except Exception:
@@ -244,14 +244,27 @@ def _extract_verified_outcome_evidence(
     expected_slot = str(slot or ctx.get("slot") or card.get("slot") or "").strip()
     raw_done_path = ctx.get("done_sentinel") or card.get("done_sentinel")
     if isinstance(raw_done_path, (str, pathlib.Path)) and str(raw_done_path).strip():
-        parsed_done = _read_json_dict_safe(pathlib.Path(raw_done_path))
-        if parsed_done:
-            done_cid = str(parsed_done.get("conversation_id") or "").strip()
-            done_slot = str(parsed_done.get("slot") or "").strip()
-            cid_ok = bool(done_cid and expected_cid and done_cid == expected_cid) if expected_cid else bool(done_cid)
-            slot_ok = (not expected_slot) or (not done_slot) or (done_slot == expected_slot)
-            if cid_ok and slot_ok:
-                done_sentinel_data = parsed_done
+        from fractalpus.bus_cells.packet_validate_cell import validate_json_packet
+
+        done_path = pathlib.Path(raw_done_path)
+        try:
+            # Validation reads by path. Discard packets replaced during the two reads.
+            before = done_path.stat()
+            parsed_done = _read_json_dict_safe(done_path)
+            if parsed_done and not validate_json_packet(
+                done_path, "done", expected_cid=expected_cid, expected_slot=expected_slot
+            ):
+                after = done_path.stat()
+                if (
+                    os.path.samestat(before, after)
+                    and before.st_size == after.st_size
+                    and before.st_mtime_ns == after.st_mtime_ns
+                ):
+                    done_sentinel_data = parsed_done
+        except (OSError, ValueError):
+            # The validator also stats sibling cards and referenced deliverables.
+            pass
+
     def _src_pr(src: dict[str, Any]) -> int | None:
         raw_pr = src.get("pr_number")
         if isinstance(raw_pr, int) and not isinstance(raw_pr, bool) and raw_pr > 0:
@@ -276,7 +289,11 @@ def _extract_verified_outcome_evidence(
             if isinstance(nested, dict):
                 n_pr = _src_pr(nested)
                 n_sha = _src_sha(nested)
-                # Inherit parent container artifact identity when nested dict omits its own.
+                # A conflicting child must never establish the primary artifact.
+                if c_pr is not None and nested.get("pr_number") is not None and n_pr != c_pr:
+                    continue
+                if c_sha and (n_sha or nested.get("candidate_sha") is not None) and n_sha != c_sha:
+                    continue
                 eff_pr = n_pr if n_pr is not None else c_pr
                 eff_sha = n_sha or c_sha
                 source_entries.append((nested, eff_pr, eff_sha))
@@ -399,6 +416,7 @@ def _extract_verified_outcome_evidence(
         or merged is not None
         or independent_verifier_passed is not None
         or verifier_verdict in {"PASS", "FAIL"}
+        or (engineering_rolled_back and (pr_number is not None or bool(candidate_sha)))
     )
     has_artifact_binding = (
         pr_number is not None
@@ -490,7 +508,6 @@ def _update_thompson_bandit_on_retire(
 
     bandit = ContextualThompsonBandit.from_ops_dir(target_ops)
     updates = 0
-    persisted_from_ledger = 0
     for rec in shift_records:
         if not bool(rec.get("outcome_verified", False)):
             continue
@@ -499,9 +516,8 @@ def _update_thompson_bandit_on_retire(
             continue
         gear = raw_gear
         cid_str = str(rec.get("conversation_id") or "").strip()
-        if cid_str and cid_str in bandit.ingested_conversation_ids:
-            # Already ingested once from tier_outcomes.jsonl during from_ops_dir; do not double-count.
-            persisted_from_ledger += 1
+        if cid_str and cid_str in bandit._ingested_conv_source:
+            # Replay already applied an observation or an authoritative retraction.
             continue
         owned_globs = rec.get("owned_globs")
         repo_stack = infer_repo_stack(owned_globs=owned_globs, cwd=repo_root)
@@ -528,9 +544,6 @@ def _update_thompson_bandit_on_retire(
             bandit.ingested_conversation_ids.add(cid_str)
         updates += 1
 
-    if updates == 0 and persisted_from_ledger == 0:
-        return 0
-
     serialized_posteriors: dict[str, dict[str, Any]] = {}
     for ctx_key, bucket in bandit._posteriors.items():
         serialized_posteriors[ctx_key.as_str()] = {
@@ -538,6 +551,13 @@ def _update_thompson_bandit_on_retire(
         }
 
     total_obs = int(bandit._total_observations)
+    # Replay can reverse a win without adding a pull, or retract the last pull.
+    if (
+        updates == 0
+        and total_obs == prev_obs_count
+        and serialized_posteriors == prev_state.get("posteriors", {})
+    ):
+        return 0
     effective_updates = updates if updates > 0 else max(0, total_obs - prev_obs_count)
     payload = {
         "schema_version": "1.0",
@@ -1145,6 +1165,12 @@ def _run_post_retire_hooks(
                 latency_sec=wall_s,
                 outcome_verified=True,
                 wave_id=resolved_wave_id,
+                pr_number=evidence["pr_number"],
+                candidate_sha=evidence["candidate_sha"],
+                verifier_verdict=evidence["verifier_verdict"],
+                rolled_back=evidence["rolled_back"],
+                verified_non_pr_outcome=evidence["verified_non_pr_outcome"],
+                active_gear=gear_val,
             ):
                 result["role_outcomes_emitted"] += 1
             shift_records.append(

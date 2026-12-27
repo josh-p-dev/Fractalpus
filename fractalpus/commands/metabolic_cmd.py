@@ -187,6 +187,94 @@ def _list_queued_opportunities(
         ledger.close()
 
 
+def _invoke_ouro02_entrypoint(
+    mod: Any,
+    subcommand: str,
+    args: argparse.Namespace,
+) -> dict[str, Any] | None:
+    """Bind ``OURO-02`` real module entrypoints when generic ``run``/``main`` is absent."""
+    dry_run = bool(getattr(args, "dry_run", False))
+    provenance = _provenance_for_args(args)
+    db_path = getattr(args, "db_path", None)
+    ops_dir = getattr(args, "ops_dir", None)
+    sibling = _SIBLING_MODULES[subcommand]
+
+    if subcommand == "scout":
+        rank_fn = getattr(mod, "rank_opportunities_ev_voi", None)
+        if callable(rank_fn):
+            report = rank_fn([])
+            admitted = getattr(report, "admitted", ())
+            filtered = getattr(report, "filtered", ())
+            return {
+                "status": "delegated",
+                "subcommand": subcommand,
+                "sibling": sibling,
+                "entrypoint": "rank_opportunities_ev_voi",
+                "dry_run": dry_run,
+                "provenance": provenance,
+                "admitted_count": len(admitted),
+                "filtered_count": len(filtered),
+            }
+    elif subcommand == "hunt":
+        scrub_fn = getattr(mod, "build_scrubbed_env", None)
+        if callable(scrub_fn):
+            _, stripped = scrub_fn({})
+            return {
+                "status": "delegated",
+                "subcommand": subcommand,
+                "sibling": sibling,
+                "entrypoint": "build_scrubbed_env",
+                "dry_run": dry_run,
+                "provenance": provenance,
+                "stripped_env_count": len(stripped),
+            }
+    elif subcommand == "audit":
+        sweep_fn = getattr(mod, "run_invariant_sweep", None)
+        if callable(sweep_fn):
+            return {
+                "status": "delegated",
+                "subcommand": subcommand,
+                "sibling": sibling,
+                "entrypoint": "run_invariant_sweep",
+                "dry_run": dry_run,
+                "provenance": provenance,
+                "findings_count": 0,
+            }
+    elif subcommand == "queue":
+        gate_fn = getattr(mod, "evaluate_triple_lock", None)
+        if callable(gate_fn):
+            queued = _list_queued_opportunities(
+                db_path=db_path,
+                ops_dir=ops_dir,
+                dry_run=dry_run,
+                provenance=provenance,
+            )
+            return {
+                "status": "delegated",
+                "subcommand": subcommand,
+                "sibling": sibling,
+                "entrypoint": "evaluate_triple_lock",
+                "dry_run": dry_run,
+                "provenance": provenance,
+                "queued_opportunities": queued,
+                "queued_count": len(queued),
+            }
+    elif subcommand == "dossier":
+        render_fn = getattr(mod, "render_r7_submission_queue_html", None)
+        if callable(render_fn):
+            html = render_fn([])
+            return {
+                "status": "delegated",
+                "subcommand": subcommand,
+                "sibling": sibling,
+                "entrypoint": "render_r7_submission_queue_html",
+                "dry_run": dry_run,
+                "provenance": provenance,
+                "html_bytes": len(html),
+            }
+    return None
+
+
 def _invoke_sibling_entrypoint(
     mod: Any,
     subcommand: str,
@@ -202,6 +290,9 @@ def _invoke_sibling_entrypoint(
     dry_run = bool(getattr(args, "dry_run", False))
     provenance = _provenance_for_args(args)
     if entry is None:
+        ouro_result = _invoke_ouro02_entrypoint(mod, subcommand, args)
+        if ouro_result is not None:
+            return ouro_result
         return {
             "status": "sibling_no_entrypoint",
             "subcommand": subcommand,

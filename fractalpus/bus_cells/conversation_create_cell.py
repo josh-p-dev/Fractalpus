@@ -34,11 +34,14 @@ _LEADING_SLASH_CMD_RE = re.compile(r"^/(?:swarm|goal)(?:[ \t]*$|[ \t]+)", re.IGN
 _LEADING_SWARM_RE = re.compile(r"^/swarm(?:[ \t]*$|[ \t]+)", re.IGNORECASE)
 _LEADING_GOAL_RE = re.compile(r"^/goal(?:[ \t]*$|[ \t]+)", re.IGNORECASE)
 _ACTIVE_GOAL_DIRECTIVE_MARKER = "## Active Mission Goal Directive"
-_GOAL_DIRECTIVE_START_MARKER = "<!-- FRACTALPUS:L0_GOAL_DIRECTIVE:START -->"
+_GOAL_DIRECTIVE_START_RE = re.compile(
+    r"<!-- FRACTALPUS:L0_GOAL_DIRECTIVE:START(?:\s+source=([a-z0-9_]+))?\s*-->",
+    re.IGNORECASE,
+)
 _GOAL_DIRECTIVE_END_MARKER = "<!-- FRACTALPUS:L0_GOAL_DIRECTIVE:END -->"
 _GOAL_DIRECTIVE_BLOCK_RE = re.compile(
-    r"<!-- FRACTALPUS:L0_GOAL_DIRECTIVE:START -->.*?<!-- FRACTALPUS:L0_GOAL_DIRECTIVE:END -->[ \t]*\r?\n*",
-    re.DOTALL,
+    r"<!-- FRACTALPUS:L0_GOAL_DIRECTIVE:START(?:\s+source=[a-z0-9_]+)?\s*-->.*?<!-- FRACTALPUS:L0_GOAL_DIRECTIVE:END -->[ \t]*\r?\n*",
+    re.DOTALL | re.IGNORECASE,
 )
 _LEGACY_GOAL_DIRECTIVE_BLOCK_RE = re.compile(
     r"(?:^|\n)## Active Mission Goal Directive\r?\n(?:- \*\*[^\n]*\r?\n)*\r?\n*",
@@ -66,16 +69,22 @@ def _l0_models_equivalent(requested: str, returned: str) -> bool:
     return any(req in grp and ret in grp for grp in _L0_MODEL_EQUIVALENCE_GROUPS)
 
 
-def _strip_auto_goal_directive_block(body: str) -> tuple[str, bool]:
-    """Remove any previously auto-generated L0 goal directive block, returning ``(cleaned, found)``."""
+def _strip_auto_goal_directive_block(body: str) -> tuple[str, bool, str]:
+    """Remove any previously auto-generated L0 goal directive block.
+
+    Returns ``(cleaned_body, found, block_source)`` where ``block_source`` is
+    ``"mission_json"``, ``"explicit_flag"``, or ``""``.
+    """
     text = str(body or "")
-    if _GOAL_DIRECTIVE_START_MARKER in text and _GOAL_DIRECTIVE_END_MARKER in text:
+    start_m = _GOAL_DIRECTIVE_START_RE.search(text)
+    if start_m is not None and _GOAL_DIRECTIVE_END_MARKER in text:
+        block_src = (start_m.group(1) or "mission_json").strip().lower()
         cleaned, count = _GOAL_DIRECTIVE_BLOCK_RE.subn("", text, count=1)
-        return cleaned.lstrip("\r\n"), count > 0
+        return cleaned.lstrip("\r\n"), count > 0, block_src
     if _ACTIVE_GOAL_DIRECTIVE_MARKER in text:
         cleaned, count = _LEGACY_GOAL_DIRECTIVE_BLOCK_RE.subn("\n", text, count=1)
-        return cleaned.lstrip("\r\n"), count > 0
-    return text, False
+        return cleaned.lstrip("\r\n"), count > 0, "mission_json"
+    return text, False, ""
 
 
 def _split_leading_slash_line(text: str) -> tuple[str, str]:
@@ -257,8 +266,10 @@ def _format_goal_directive_section(
     *,
     explicit_summary: str = "",
     configured_l0_model: str = "",
+    source: str = "mission_json",
 ) -> str:
-    lines: list[str] = [_GOAL_DIRECTIVE_START_MARKER, _ACTIVE_GOAL_DIRECTIVE_MARKER]
+    start_tag = f"<!-- FRACTALPUS:L0_GOAL_DIRECTIVE:START source={source} -->"
+    lines: list[str] = [start_tag, _ACTIVE_GOAL_DIRECTIVE_MARKER]
     if contract:
         if contract.get("revision") is not None:
             lines.append(f"- **Mission Revision:** `{contract['revision']}`")
@@ -313,12 +324,13 @@ def apply_l0_goal_prompt(
     nl_idx = stripped.find("\n")
     first_line = stripped if nl_idx == -1 else stripped[:nl_idx].rstrip("\r")
     rest = "" if nl_idx == -1 else stripped[nl_idx + 1 :].lstrip("\r\n")
-    cleaned_rest, had_generated_block = _strip_auto_goal_directive_block(rest)
+    cleaned_rest, had_generated_block, block_source = _strip_auto_goal_directive_block(rest)
 
     if contract is None and not explicit_enabled:
-        # If this prompt came from an auto-generated goal handoff whose mission was later
+        # If this prompt came from an auto-generated mission handoff whose mission was later
         # deactivated/superseded, strip the stale generated `/goal` line and directive block.
-        if had_generated_block and _LEADING_GOAL_RE.match(first_line):
+        # Never strip an explicit `--goal` block (`source=explicit_flag`) already prepared for launch.
+        if had_generated_block and block_source != "explicit_flag" and _LEADING_GOAL_RE.match(first_line):
             cleaned_out = cleaned_rest
             if cleaned_out and not cleaned_out.endswith("\n"):
                 cleaned_out += "\n"
@@ -356,12 +368,14 @@ def apply_l0_goal_prompt(
         body = cleaned_rest
     else:
         line_1 = f"/goal {default_summary}"
-        body, _ = _strip_auto_goal_directive_block(text.lstrip("\r\n"))
+        body, _, _ = _strip_auto_goal_directive_block(text.lstrip("\r\n"))
 
+    eff_source = "explicit_flag" if (explicit_str or contract is None) else "mission_json"
     directive_section = _format_goal_directive_section(
         contract,
         explicit_summary=explicit_str,
         configured_l0_model=eff_l0_model,
+        source=eff_source,
     )
 
     parts = [line_1]
@@ -379,7 +393,7 @@ def apply_l0_goal_prompt(
         "l0_model": eff_l0_model,
         "stop_condition": explicit_str or (contract or {}).get("stop_condition") or "",
         "revision": (contract or {}).get("revision"),
-        "source": "explicit_flag" if explicit_str else ("mission_json" if contract is not None else "explicit_flag"),
+        "source": eff_source,
     }
     return final_prompt, meta
 

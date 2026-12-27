@@ -659,19 +659,29 @@ priv fn doc_is_dir(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn doc_resolve_path_physical(raw_path: str) -> str needs { std.sys.Fs } {
+priv enum DocResolveResult {
+    Resolved { path: str },
+    Failed { msg: str },
+}
+
+priv fn doc_resolve_path_physical_strict(raw_path: str) -> DocResolveResult needs { std.sys.Fs } {
     let resolved = std.sys.Fs.resolve(raw_path) catch {
-        std.sys.IoError { .. } => raw_path.clone(),
+        std.sys.IoError { kind, path: ep } => {
+            return .Failed { msg: "unresolvable path '${raw_path}' (${ep}: $kind)" }
+        }
     }
-    doc_normalize_path_lexical(resolved)
+    .Resolved { path: doc_normalize_path_lexical(resolved) }
 }
 
 /// Resolves the primary repository root for a linked git worktree, matching
 /// `scripts/config_loader.py:resolve_primary_repo_root` and `fractalpus/doctor.py:1984-2043`.
-/// Resolves symlinks physically BEFORE collapsing `..` segments.
+/// Resolves symlinks physically BEFORE collapsing `..` segments; fails closed on unresolved paths.
 /// Returns `.None` for normal repos, submodules, bare repos, self-loops, or non-git dirs.
 priv fn doc_resolve_primary_repo_root(repo_root: str) -> Option<str> needs { std.sys.Fs } {
-    let norm_repo = doc_resolve_path_physical(repo_root)
+    let norm_repo = match doc_resolve_path_physical_strict(repo_root) {
+        .Resolved { path } => path,
+        .Failed { .. } => return .None,
+    }
     let dot_git = doc_normalize_path_lexical(std.path.join(norm_repo, ".git"))
     if !doc_is_file(dot_git) {
         return .None
@@ -701,7 +711,10 @@ priv fn doc_resolve_primary_repo_root(repo_root: str) -> Option<str> needs { std
     } else {
         std.path.join(norm_repo, doc_normalize_slashes(raw_gitdir))
     }
-    let gitdir_path = doc_resolve_path_physical(gitdir_joined)
+    let gitdir_path = match doc_resolve_path_physical_strict(gitdir_joined) {
+        .Resolved { path } => path,
+        .Failed { .. } => return .None,
+    }
 
     let commondir_file = doc_normalize_path_lexical(std.path.join(gitdir_path, "commondir"))
     if !doc_is_file(commondir_file) {
@@ -717,7 +730,10 @@ priv fn doc_resolve_primary_repo_root(repo_root: str) -> Option<str> needs { std
     } else {
         std.path.join(gitdir_path, doc_normalize_slashes(cd_text))
     }
-    let common_git_dir = doc_resolve_path_physical(common_joined)
+    let common_git_dir = match doc_resolve_path_physical_strict(common_joined) {
+        .Resolved { path } => path,
+        .Failed { .. } => return .None,
+    }
 
     if common_git_dir.is_empty() {
         return .None
@@ -746,7 +762,10 @@ priv struct DocPolicyLayer {
 }
 
 priv fn doc_check_config_banned_models(repo_root: str) -> DoctorCheck needs { std.sys.Fs, std.sys.Random } {
-    let norm_repo = doc_resolve_path_physical(repo_root)
+    let norm_repo = match doc_resolve_path_physical_strict(repo_root) {
+        .Resolved { path } => path,
+        .Failed { msg } => return doc_make_check("config_banned_models", "fail", msg, false),
+    }
     let primary_root = doc_resolve_primary_repo_root(norm_repo)
 
     let cand_paths: Vec<str> = []
@@ -1523,8 +1542,30 @@ pub fn parse_doctor_args(args: [str]) -> DoctorOptions fails { LifecycleError } 
 }
 
 pub fn run_doctor(opts: DoctorOptions) -> DoctorReport needs { std.sys.Fs, std.sys.Process, std.sys.Random, DiskSpace } {
-    // Resolve symlinks physically in repo_root BEFORE any lexical '..' collapse across all checks.
-    let phys_repo = doc_resolve_path_physical(opts.repo_root)
+    // Fail closed if repo_root cannot be physically resolved (e.g., symlink loop or missing
+    // intermediate before '..') so diagnostics and --fix repairs are NEVER redirected.
+    let phys_repo = match doc_resolve_path_physical_strict(opts.repo_root) {
+        .Resolved { path } => path,
+        .Failed { msg } => {
+            let checks: Vec<DoctorCheck> = [
+                doc_make_check(
+                    "repo_root_resolution",
+                    "fail",
+                    "$msg; refusing diagnostics and destructive --fix repairs",
+                    false,
+                ),
+            ]
+            return DoctorReport {
+                ok: false,
+                strict: opts.strict,
+                pass_count: 0u64,
+                warn_count: 0u64,
+                fail_count: 1u64,
+                fixed_count: 0u64,
+                checks,
+            }
+        }
+    }
     let eff_opts = DoctorOptions {
         repo_root: phys_repo.clone(),
         fix: opts.fix,

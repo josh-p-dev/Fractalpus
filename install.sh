@@ -1542,6 +1542,71 @@ alias_target_depends_on_native() {
     return 1
 }
 
+restore_regular_file_verified() {
+    local snap_file="$1"
+    local dest_file="$2"
+    local expected_sha="$3"
+    local label="$4"
+    local snap_sha="" target_sha="" stage_file="" stage_sha="" dest_sha=""
+
+    if [ ! -f "$snap_file" ]; then
+        printf 'Rollback error: snapshot %s missing at %s.\n' "$label" "$snap_file" >&2
+        return 1
+    fi
+    snap_sha="$(compute_sha256_value "$snap_file" 2>/dev/null || true)"
+    if [ -z "$snap_sha" ]; then
+        printf 'Rollback error: failed to compute SHA-256 for snapshot %s at %s.\n' "$label" "$snap_file" >&2
+        return 1
+    fi
+    if [ -n "$expected_sha" ] && [ "$snap_sha" != "$expected_sha" ]; then
+        printf 'Rollback error: snapshot %s %s SHA-256 changed since snapshot capture.\n' "$label" "$snap_file" >&2
+        return 1
+    fi
+    target_sha="${expected_sha:-$snap_sha}"
+    stage_file="${dest_file}.rollback.$$"
+    rm -f "$stage_file" 2>/dev/null || true
+
+    # Stage into sibling file and verify BOTH cmp and SHA-256 BEFORE publication.
+    if ! mkdir -p "$(dirname "$dest_file")" \
+        || ! cp -p "$snap_file" "$stage_file" \
+        || ! cmp -s "$snap_file" "$stage_file"; then
+        rm -f "$stage_file" 2>/dev/null || true
+        printf 'Rollback error: staged %s failed pre-publication verification at %s.\n' "$label" "$stage_file" >&2
+        return 1
+    fi
+    stage_sha="$(compute_sha256_value "$stage_file" 2>/dev/null || true)"
+    if [ "$stage_sha" != "$target_sha" ]; then
+        rm -f "$stage_file" 2>/dev/null || true
+        printf 'Rollback error: staged %s SHA-256 mismatch before publication (%s != %s).\n' "$label" "$stage_sha" "$target_sha" >&2
+        return 1
+    fi
+
+    # Publish atomically into destination.
+    if ! mv -f "$stage_file" "$dest_file"; then
+        rm -f "$stage_file" 2>/dev/null || true
+        printf 'Rollback error: failed to publish restored %s to %s.\n' "$label" "$dest_file" >&2
+        return 1
+    fi
+
+    # Post-publication verification: quarantine/remove destination on ANY failure and check cleanup.
+    if [ ! -f "$dest_file" ] || [ -L "$dest_file" ] || ! cmp -s "$snap_file" "$dest_file"; then
+        if ! rm -f "$dest_file" || [ -e "$dest_file" ] || [ -L "$dest_file" ]; then
+            printf 'Rollback error: failed to quarantine/remove unverified %s at %s.\n' "$label" "$dest_file" >&2
+        fi
+        printf 'Rollback error: published %s failed post-publication comparison at %s; quarantined.\n' "$label" "$dest_file" >&2
+        return 1
+    fi
+    dest_sha="$(compute_sha256_value "$dest_file" 2>/dev/null || true)"
+    if [ "$dest_sha" != "$target_sha" ]; then
+        if ! rm -f "$dest_file" || [ -e "$dest_file" ] || [ -L "$dest_file" ]; then
+            printf 'Rollback error: failed to quarantine/remove SHA-mismatched %s at %s.\n' "$label" "$dest_file" >&2
+        fi
+        printf 'Rollback error: published %s failed post-publication SHA-256 verification at %s; quarantined.\n' "$label" "$dest_file" >&2
+        return 1
+    fi
+    return 0
+}
+
 restore_from_prev() {
     set +e
     printf 'Rolling back to previous known-good state...\n' >&2
@@ -1549,7 +1614,9 @@ restore_from_prev() {
     local alias_bin="${INSTALL_DIR}/fractalpus"
     local rb_errors=0
     local native_restored_ok=0
-    local sym_target="" actual_target="" actual_sha=""
+    local native_link_created=0
+    local alias_link_created=0
+    local native_sym_target="" alias_sym_target="" actual_target="" actual_sha=""
 
     # Remove potentially failed alias first so it never points at a failed binary during rollback.
     if [ -e "$alias_bin" ] || [ -L "$alias_bin" ]; then
@@ -1580,77 +1647,26 @@ restore_from_prev() {
         fi
     fi
 
+    # Phase A1: Restore regular-file entries and removals FIRST so symlink referents
+    # (including reverse native -> regular-alias dependencies) exist with verified bytes
+    # before any symlink creation or dereference.
     case "$HAD_PREV_BIN_TYPE" in
-        symlink)
-            mkdir -p "$INSTALL_DIR"
-            sym_target="$HAD_PREV_BIN_TARGET"
-            if [ -z "$sym_target" ] && [ -f "${PREV_DIR}/fractalpus-native.symlink_target" ]; then
-                sym_target="$(cat "${PREV_DIR}/fractalpus-native.symlink_target")"
-            fi
-            if [ -z "$sym_target" ]; then
-                printf 'Rollback error: missing recorded symlink target for %s.\n' "$native_bin" >&2
-                rb_errors=$((rb_errors + 1))
-            elif ! replace_symlink_atomic "$sym_target" "$native_bin"; then
-                printf 'Rollback error: failed to restore native symlink %s -> %s.\n' "$native_bin" "$sym_target" >&2
-                rb_errors=$((rb_errors + 1))
+        file)
+            if restore_regular_file_verified "${PREV_DIR}/fractalpus-native" "$native_bin" "${HAD_PREV_BIN_SHA:-}" "native binary"; then
+                native_restored_ok=1
             else
-                actual_target="$(readlink "$native_bin" 2>/dev/null || true)"
-                if [ "$actual_target" != "$sym_target" ]; then
-                    rm -f "$native_bin" 2>/dev/null || true
-                    printf 'Rollback error: restored native symlink target mismatch (%s != %s).\n' "$actual_target" "$sym_target" >&2
-                    rb_errors=$((rb_errors + 1))
-                elif [ -n "${HAD_PREV_BIN_REFERENT_SHA:-}" ]; then
-                    actual_sha="$(compute_sha256_value "$native_bin" 2>/dev/null || true)"
-                    if [ "$actual_sha" != "$HAD_PREV_BIN_REFERENT_SHA" ]; then
-                        rm -f "$native_bin" 2>/dev/null || true
-                        printf 'Rollback error: restored native symlink referent SHA-256 mismatch.\n' >&2
-                        rb_errors=$((rb_errors + 1))
-                    else
-                        native_restored_ok=1
-                    fi
-                else
-                    native_restored_ok=1
-                fi
+                rb_errors=$((rb_errors + 1))
             fi
             ;;
-        file)
-            if [ ! -f "${PREV_DIR}/fractalpus-native" ]; then
-                printf 'Rollback error: snapshot binary missing at %s/fractalpus-native.\n' "$PREV_DIR" >&2
-                rb_errors=$((rb_errors + 1))
-            elif [ -n "${HAD_PREV_BIN_SHA:-}" ] && [ "$(compute_sha256_value "${PREV_DIR}/fractalpus-native" 2>/dev/null || true)" != "$HAD_PREV_BIN_SHA" ]; then
-                printf 'Rollback error: snapshot binary %s/fractalpus-native SHA-256 changed since snapshot capture.\n' "$PREV_DIR" >&2
-                rb_errors=$((rb_errors + 1))
-            elif ! mkdir -p "$INSTALL_DIR" \
-                || ! cp -p "${PREV_DIR}/fractalpus-native" "${native_bin}.rollback.$$" \
-                || ! mv -f "${native_bin}.rollback.$$" "$native_bin" \
-                || ! cmp -s "${PREV_DIR}/fractalpus-native" "$native_bin"; then
-                rm -f "${native_bin}.rollback.$$" 2>/dev/null || true
-                printf 'Rollback error: failed to restore and verify native binary %s.\n' "$native_bin" >&2
-                rb_errors=$((rb_errors + 1))
-            elif [ -n "${HAD_PREV_BIN_SHA:-}" ] && [ "$(compute_sha256_value "$native_bin" 2>/dev/null || true)" != "$HAD_PREV_BIN_SHA" ]; then
-                printf 'Rollback error: restored native binary %s failed SHA-256 verification.\n' "$native_bin" >&2
-                rb_errors=$((rb_errors + 1))
-            else
-                native_restored_ok=1
-            fi
+        symlink)
+            # Deferred to Phase A2.
             ;;
         none|*)
             if [ "$HAD_PREV_BIN" -eq 1 ]; then
-                if [ ! -f "${PREV_DIR}/fractalpus-native" ]; then
-                    printf 'Rollback error: snapshot binary missing at %s/fractalpus-native.\n' "$PREV_DIR" >&2
-                    rb_errors=$((rb_errors + 1))
-                elif [ -n "${HAD_PREV_BIN_SHA:-}" ] && [ "$(compute_sha256_value "${PREV_DIR}/fractalpus-native" 2>/dev/null || true)" != "$HAD_PREV_BIN_SHA" ]; then
-                    printf 'Rollback error: snapshot binary %s/fractalpus-native SHA-256 changed since snapshot capture.\n' "$PREV_DIR" >&2
-                    rb_errors=$((rb_errors + 1))
-                elif ! mkdir -p "$INSTALL_DIR" \
-                    || ! cp -p "${PREV_DIR}/fractalpus-native" "${native_bin}.rollback.$$" \
-                    || ! mv -f "${native_bin}.rollback.$$" "$native_bin" \
-                    || ! cmp -s "${PREV_DIR}/fractalpus-native" "$native_bin"; then
-                    rm -f "${native_bin}.rollback.$$" 2>/dev/null || true
-                    printf 'Rollback error: failed to restore and verify native binary %s.\n' "$native_bin" >&2
-                    rb_errors=$((rb_errors + 1))
-                else
+                if restore_regular_file_verified "${PREV_DIR}/fractalpus-native" "$native_bin" "${HAD_PREV_BIN_SHA:-}" "native binary"; then
                     native_restored_ok=1
+                else
+                    rb_errors=$((rb_errors + 1))
                 fi
             else
                 if ! rm -f "$native_bin" || [ -e "$native_bin" ] || [ -L "$native_bin" ]; then
@@ -1664,61 +1680,13 @@ restore_from_prev() {
     esac
 
     case "$HAD_PREV_ALIAS_TYPE" in
-        symlink)
-            mkdir -p "$INSTALL_DIR"
-            sym_target="$HAD_PREV_ALIAS_TARGET"
-            if [ -z "$sym_target" ] && [ -f "${PREV_DIR}/fractalpus.symlink_target" ]; then
-                sym_target="$(cat "${PREV_DIR}/fractalpus.symlink_target")"
-            fi
-            if [ -z "$sym_target" ]; then
-                printf 'Rollback error: missing recorded symlink target for alias %s.\n' "$alias_bin" >&2
+        file)
+            if ! restore_regular_file_verified "${PREV_DIR}/fractalpus" "$alias_bin" "${HAD_PREV_ALIAS_SHA:-}" "alias binary"; then
                 rb_errors=$((rb_errors + 1))
-            elif alias_target_depends_on_native "$sym_target" "$native_bin" && [ "$native_restored_ok" -ne 1 ]; then
-                printf 'Rollback error: refusing to restore alias symlink %s -> %s because native binary restoration was not verified.\n' "$alias_bin" "$sym_target" >&2
-                rb_errors=$((rb_errors + 1))
-            elif alias_target_depends_on_native "$sym_target" "$native_bin" \
-                && [ -n "${HAD_PREV_ALIAS_REFERENT_SHA:-}" ] \
-                && [ "$(compute_sha256_value "$native_bin" 2>/dev/null || true)" != "$HAD_PREV_ALIAS_REFERENT_SHA" ]; then
-                printf 'Rollback error: refusing to publish alias symlink %s -> %s because native referent SHA-256 does not match original.\n' "$alias_bin" "$sym_target" >&2
-                rb_errors=$((rb_errors + 1))
-            elif ! replace_symlink_atomic "$sym_target" "$alias_bin"; then
-                printf 'Rollback error: failed to restore alias symlink %s -> %s.\n' "$alias_bin" "$sym_target" >&2
-                rb_errors=$((rb_errors + 1))
-            else
-                actual_target="$(readlink "$alias_bin" 2>/dev/null || true)"
-                if [ "$actual_target" != "$sym_target" ]; then
-                    rm -f "$alias_bin" 2>/dev/null || true
-                    printf 'Rollback error: restored alias symlink target mismatch (%s != %s).\n' "$actual_target" "$sym_target" >&2
-                    rb_errors=$((rb_errors + 1))
-                elif [ -n "${HAD_PREV_ALIAS_REFERENT_SHA:-}" ]; then
-                    actual_sha="$(compute_sha256_value "$alias_bin" 2>/dev/null || true)"
-                    if [ "$actual_sha" != "$HAD_PREV_ALIAS_REFERENT_SHA" ]; then
-                        rm -f "$alias_bin" 2>/dev/null || true
-                        printf 'Rollback error: restored alias symlink referent SHA-256 mismatch; removed failed alias %s.\n' "$alias_bin" >&2
-                        rb_errors=$((rb_errors + 1))
-                    fi
-                fi
             fi
             ;;
-        file)
-            if [ ! -f "${PREV_DIR}/fractalpus" ]; then
-                printf 'Rollback error: snapshot alias missing at %s/fractalpus.\n' "$PREV_DIR" >&2
-                rb_errors=$((rb_errors + 1))
-            elif [ -n "${HAD_PREV_ALIAS_SHA:-}" ] && [ "$(compute_sha256_value "${PREV_DIR}/fractalpus" 2>/dev/null || true)" != "$HAD_PREV_ALIAS_SHA" ]; then
-                printf 'Rollback error: snapshot alias %s/fractalpus SHA-256 changed since snapshot capture.\n' "$PREV_DIR" >&2
-                rb_errors=$((rb_errors + 1))
-            elif ! mkdir -p "$INSTALL_DIR" \
-                || ! cp -p "${PREV_DIR}/fractalpus" "${alias_bin}.rollback.$$" \
-                || ! mv -f "${alias_bin}.rollback.$$" "$alias_bin" \
-                || ! cmp -s "${PREV_DIR}/fractalpus" "$alias_bin"; then
-                rm -f "${alias_bin}.rollback.$$" 2>/dev/null || true
-                printf 'Rollback error: failed to restore and verify alias file %s.\n' "$alias_bin" >&2
-                rb_errors=$((rb_errors + 1))
-            elif [ -n "${HAD_PREV_ALIAS_SHA:-}" ] && [ "$(compute_sha256_value "$alias_bin" 2>/dev/null || true)" != "$HAD_PREV_ALIAS_SHA" ]; then
-                rm -f "$alias_bin" 2>/dev/null || true
-                printf 'Rollback error: restored alias file %s failed SHA-256 verification; removed.\n' "$alias_bin" >&2
-                rb_errors=$((rb_errors + 1))
-            fi
+        symlink)
+            # Deferred to Phase A2.
             ;;
         none|*)
             if [ -e "$alias_bin" ] || [ -L "$alias_bin" ]; then
@@ -1729,6 +1697,111 @@ restore_from_prev() {
             fi
             ;;
     esac
+
+    # Phase A2: Restore symlink entries and verify recorded symlink targets.
+    if [ "$HAD_PREV_BIN_TYPE" = "symlink" ]; then
+        mkdir -p "$INSTALL_DIR"
+        native_sym_target="$HAD_PREV_BIN_TARGET"
+        if [ -z "$native_sym_target" ] && [ -f "${PREV_DIR}/fractalpus-native.symlink_target" ]; then
+            native_sym_target="$(cat "${PREV_DIR}/fractalpus-native.symlink_target")"
+        fi
+        if [ -z "$native_sym_target" ]; then
+            printf 'Rollback error: missing recorded symlink target for %s.\n' "$native_bin" >&2
+            rb_errors=$((rb_errors + 1))
+        elif ! replace_symlink_atomic "$native_sym_target" "$native_bin"; then
+            printf 'Rollback error: failed to restore native symlink %s -> %s.\n' "$native_bin" "$native_sym_target" >&2
+            rb_errors=$((rb_errors + 1))
+        else
+            actual_target="$(readlink "$native_bin" 2>/dev/null || true)"
+            if [ "$actual_target" != "$native_sym_target" ]; then
+                if ! rm -f "$native_bin" || [ -e "$native_bin" ] || [ -L "$native_bin" ]; then
+                    printf 'Rollback error: failed to remove target-mismatched native symlink %s.\n' "$native_bin" >&2
+                fi
+                printf 'Rollback error: restored native symlink target mismatch (%s != %s).\n' "$actual_target" "$native_sym_target" >&2
+                rb_errors=$((rb_errors + 1))
+            else
+                native_link_created=1
+            fi
+        fi
+    fi
+
+    if [ "$HAD_PREV_ALIAS_TYPE" = "symlink" ]; then
+        mkdir -p "$INSTALL_DIR"
+        alias_sym_target="$HAD_PREV_ALIAS_TARGET"
+        if [ -z "$alias_sym_target" ] && [ -f "${PREV_DIR}/fractalpus.symlink_target" ]; then
+            alias_sym_target="$(cat "${PREV_DIR}/fractalpus.symlink_target")"
+        fi
+        if [ -z "$alias_sym_target" ]; then
+            printf 'Rollback error: missing recorded symlink target for alias %s.\n' "$alias_bin" >&2
+            rb_errors=$((rb_errors + 1))
+        elif alias_target_depends_on_native "$alias_sym_target" "$native_bin" \
+            && [ "$HAD_PREV_BIN_TYPE" != "symlink" ] && [ "$native_restored_ok" -ne 1 ]; then
+            printf 'Rollback error: refusing to restore alias symlink %s -> %s because native binary restoration was not verified.\n' "$alias_bin" "$alias_sym_target" >&2
+            rb_errors=$((rb_errors + 1))
+        elif alias_target_depends_on_native "$alias_sym_target" "$native_bin" \
+            && [ "$HAD_PREV_BIN_TYPE" = "symlink" ] && [ "$native_link_created" -ne 1 ]; then
+            printf 'Rollback error: refusing to restore alias symlink %s -> %s because native symlink restoration failed.\n' "$alias_bin" "$alias_sym_target" >&2
+            rb_errors=$((rb_errors + 1))
+        elif alias_target_depends_on_native "$alias_sym_target" "$native_bin" \
+            && [ "$HAD_PREV_BIN_TYPE" != "symlink" ] \
+            && [ -n "${HAD_PREV_ALIAS_REFERENT_SHA:-}" ] \
+            && [ "$(compute_sha256_value "$native_bin" 2>/dev/null || true)" != "$HAD_PREV_ALIAS_REFERENT_SHA" ]; then
+            printf 'Rollback error: refusing to publish alias symlink %s -> %s because native referent SHA-256 does not match original.\n' "$alias_bin" "$alias_sym_target" >&2
+            rb_errors=$((rb_errors + 1))
+        elif ! replace_symlink_atomic "$alias_sym_target" "$alias_bin"; then
+            printf 'Rollback error: failed to restore alias symlink %s -> %s.\n' "$alias_bin" "$alias_sym_target" >&2
+            rb_errors=$((rb_errors + 1))
+        else
+            actual_target="$(readlink "$alias_bin" 2>/dev/null || true)"
+            if [ "$actual_target" != "$alias_sym_target" ]; then
+                if ! rm -f "$alias_bin" || [ -e "$alias_bin" ] || [ -L "$alias_bin" ]; then
+                    printf 'Rollback error: failed to remove target-mismatched alias symlink %s.\n' "$alias_bin" >&2
+                fi
+                printf 'Rollback error: restored alias symlink target mismatch (%s != %s).\n' "$actual_target" "$alias_sym_target" >&2
+                rb_errors=$((rb_errors + 1))
+            else
+                alias_link_created=1
+            fi
+        fi
+    fi
+
+    # Phase B: Verify restored symlink referent SHA-256 AFTER all regular-file and symlink
+    # dependencies are in place; quarantine/remove any failing symlink and verify cleanup.
+    if [ "$HAD_PREV_BIN_TYPE" = "symlink" ] && [ "$native_link_created" -eq 1 ]; then
+        if [ -n "${HAD_PREV_BIN_REFERENT_SHA:-}" ]; then
+            actual_sha="$(compute_sha256_value "$native_bin" 2>/dev/null || true)"
+            if [ "$actual_sha" != "$HAD_PREV_BIN_REFERENT_SHA" ]; then
+                if ! rm -f "$native_bin" || [ -e "$native_bin" ] || [ -L "$native_bin" ]; then
+                    printf 'Rollback error: failed to quarantine/remove unverified native symlink %s.\n' "$native_bin" >&2
+                fi
+                if [ "$alias_link_created" -eq 1 ] && alias_target_depends_on_native "$alias_sym_target" "$native_bin"; then
+                    if ! rm -f "$alias_bin" || [ -e "$alias_bin" ] || [ -L "$alias_bin" ]; then
+                        printf 'Rollback error: failed to remove dependent alias symlink %s after native referent mismatch.\n' "$alias_bin" >&2
+                    fi
+                    alias_link_created=0
+                fi
+                printf 'Rollback error: restored native symlink referent SHA-256 mismatch; quarantined %s.\n' "$native_bin" >&2
+                rb_errors=$((rb_errors + 1))
+            else
+                native_restored_ok=1
+            fi
+        else
+            native_restored_ok=1
+        fi
+    fi
+
+    if [ "$HAD_PREV_ALIAS_TYPE" = "symlink" ] && [ "$alias_link_created" -eq 1 ]; then
+        if [ -n "${HAD_PREV_ALIAS_REFERENT_SHA:-}" ]; then
+            actual_sha="$(compute_sha256_value "$alias_bin" 2>/dev/null || true)"
+            if [ "$actual_sha" != "$HAD_PREV_ALIAS_REFERENT_SHA" ]; then
+                if ! rm -f "$alias_bin" || [ -e "$alias_bin" ] || [ -L "$alias_bin" ]; then
+                    printf 'Rollback error: failed to quarantine/remove unverified alias symlink %s.\n' "$alias_bin" >&2
+                fi
+                printf 'Rollback error: restored alias symlink referent SHA-256 mismatch; removed failed alias %s.\n' "$alias_bin" >&2
+                rb_errors=$((rb_errors + 1))
+            fi
+        fi
+    fi
 
     [ "$rb_errors" -eq 0 ]
 }
@@ -1864,6 +1937,18 @@ rc_has_path_entry() {
     local target="${2%/}"
     [ -n "$target" ] || target="/"
     awk -v dir="$target" '
+        BEGIN {
+            found = 0
+            in_sq = 0
+            in_dq = 0
+            esc = 0
+            in_word = 0
+            tok_val = ""
+            tok_was_quoted = 0
+            eq_pos = 0
+            at_cmd_start = 1
+            in_export = 0
+        }
         function check_path_val(val,    cnt, entries, k, e) {
             cnt = split(val, entries, ":")
             for (k = 1; k <= cnt; k++) {
@@ -1875,88 +1960,130 @@ rc_has_path_entry() {
             }
             return 0
         }
-        {
-            raw = $0
-            n = length(raw)
-            i = 1
-            at_cmd_start = 1
-            in_export = 0
-            while (i <= n) {
-                while (i <= n && substr(raw, i, 1) ~ /[ \t]/) i++
-                if (i > n) break
-                ch = substr(raw, i, 1)
-                if (ch == "#") break
-                if (ch == ";" || ch == "&" || ch == "|") {
-                    i++
-                    if (i <= n && substr(raw, i, 1) == ch) i++
-                    at_cmd_start = 1
-                    in_export = 0
-                    continue
-                }
-                # Parse one quote-aware shell word, tracking whether prefix before first unquoted = was unquoted.
-                tok_val = ""
-                tok_was_quoted = 0
-                eq_pos = 0
-                in_sq = 0; in_dq = 0; esc = 0
-                while (i <= n) {
-                    ch = substr(raw, i, 1)
-                    if (esc) {
-                        tok_val = tok_val ch
-                        esc = 0
-                        i++
-                        continue
+        function finish_word(    lhs, rhs) {
+            if (!in_word) return
+            in_word = 0
+            if (at_cmd_start && !tok_was_quoted && tok_val == "export") {
+                in_export = 1
+                at_cmd_start = 0
+            } else if ((at_cmd_start || in_export) && !tok_was_quoted && eq_pos > 1) {
+                lhs = substr(tok_val, 1, eq_pos - 1)
+                rhs = substr(tok_val, eq_pos + 1)
+                if (lhs ~ /^[A-Za-z_][A-Za-z0-9_]*\+?$/ ) {
+                    if ((lhs == "PATH" || lhs == "PATH+") && check_path_val(rhs)) {
+                        found = 1
+                        exit 0
                     }
-                    if (ch == "\\" && !in_sq) {
-                        esc = 1
-                        if (eq_pos == 0) tok_was_quoted = 1
-                        i++
-                        continue
-                    }
-                    if (ch == "'"'"'" && !in_dq) {
-                        in_sq = !in_sq
-                        if (eq_pos == 0) tok_was_quoted = 1
-                        i++
-                        continue
-                    }
-                    if (ch == "\"" && !in_sq) {
-                        in_dq = !in_dq
-                        if (eq_pos == 0) tok_was_quoted = 1
-                        i++
-                        continue
-                    }
-                    if (!in_sq && !in_dq) {
-                        if (ch ~ /[ \t;&|]/) break
-                        if (ch == "=" && eq_pos == 0) {
-                            eq_pos = length(tok_val) + 1
-                        }
-                    }
-                    tok_val = tok_val ch
-                    i++
-                }
-                if (at_cmd_start && !tok_was_quoted && tok_val == "export") {
-                    in_export = 1
+                } else {
                     at_cmd_start = 0
-                    continue
+                    in_export = 0
                 }
-                if ((at_cmd_start || in_export) && !tok_was_quoted && eq_pos > 1) {
-                    lhs = substr(tok_val, 1, eq_pos - 1)
-                    rhs = substr(tok_val, eq_pos + 1)
-                    if (lhs ~ /^[A-Za-z_][A-Za-z0-9_]*\+?$/ ) {
-                        if ((lhs == "PATH" || lhs == "PATH+") && check_path_val(rhs)) {
-                            found = 1
-                            exit 0
-                        }
-                        continue
-                    }
-                }
-                if (in_export && !tok_was_quoted && tok_val ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
-                    continue
-                }
+            } else if (in_export && !tok_was_quoted && tok_val ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+                # Bare exported identifier keeps export assignment context.
+            } else {
                 at_cmd_start = 0
                 in_export = 0
             }
+            tok_val = ""
+            tok_was_quoted = 0
+            eq_pos = 0
         }
-        END { exit(found ? 0 : 1) }
+        {
+            raw = $0
+            sub(/\r$/, "", raw)
+            n = length(raw)
+            i = 1
+            while (i <= n) {
+                ch = substr(raw, i, 1)
+                if (esc) {
+                    if (!in_word) { in_word = 1; tok_val = ""; tok_was_quoted = 0; eq_pos = 0 }
+                    tok_val = tok_val ch
+                    esc = 0
+                    i++
+                    continue
+                }
+                if (ch == "\\" && !in_sq) {
+                    if (i == n) {
+                        # Trailing backslash continues logical line across newline.
+                        esc = 1
+                        i++
+                        continue
+                    }
+                    if (!in_word) { in_word = 1; tok_val = ""; tok_was_quoted = 0; eq_pos = 0 }
+                    if (in_dq) {
+                        next_ch = substr(raw, i + 1, 1)
+                        if (next_ch == "\"" || next_ch == "\\" || next_ch == "$" || next_ch == "`") {
+                            esc = 1
+                            if (eq_pos == 0) tok_was_quoted = 1
+                            i++
+                            continue
+                        }
+                        tok_val = tok_val ch
+                        i++
+                        continue
+                    }
+                    esc = 1
+                    if (eq_pos == 0) tok_was_quoted = 1
+                    i++
+                    continue
+                }
+                if (ch == "'"'"'" && !in_dq) {
+                    if (!in_word) { in_word = 1; tok_val = ""; tok_was_quoted = 0; eq_pos = 0 }
+                    in_sq = !in_sq
+                    if (eq_pos == 0) tok_was_quoted = 1
+                    i++
+                    continue
+                }
+                if (ch == "\"" && !in_sq) {
+                    if (!in_word) { in_word = 1; tok_val = ""; tok_was_quoted = 0; eq_pos = 0 }
+                    in_dq = !in_dq
+                    if (eq_pos == 0) tok_was_quoted = 1
+                    i++
+                    continue
+                }
+                if (!in_sq && !in_dq) {
+                    if (ch == "#" && !in_word) {
+                        break
+                    }
+                    if (ch ~ /[ \t]/) {
+                        finish_word()
+                        i++
+                        continue
+                    }
+                    if (ch == ";" || ch == "&" || ch == "|") {
+                        finish_word()
+                        i++
+                        if (i <= n && substr(raw, i, 1) == ch) i++
+                        at_cmd_start = 1
+                        in_export = 0
+                        continue
+                    }
+                    if (!in_word) { in_word = 1; tok_val = ""; tok_was_quoted = 0; eq_pos = 0 }
+                    if (ch == "=" && eq_pos == 0) {
+                        eq_pos = length(tok_val) + 1
+                    }
+                    tok_val = tok_val ch
+                    i++
+                    continue
+                }
+                if (!in_word) { in_word = 1; tok_val = ""; tok_was_quoted = 0; eq_pos = 0 }
+                tok_val = tok_val ch
+                i++
+            }
+            if (esc && !in_sq) {
+                esc = 0
+            } else if (in_sq || in_dq) {
+                tok_val = tok_val "\n"
+            } else {
+                finish_word()
+                at_cmd_start = 1
+                in_export = 0
+            }
+        }
+        END {
+            finish_word()
+            exit(found ? 0 : 1)
+        }
     ' "$rc_file"
 }
 

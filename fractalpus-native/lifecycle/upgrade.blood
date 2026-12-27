@@ -221,6 +221,14 @@ priv fn path_exists_strict(path: str) -> bool needs { std.sys.Fs } fails { Lifec
     }
 }
 
+priv fn write_atomic_bytes(data: [u8], dst: str) needs { std.sys.Fs } fails { LifecycleError } {
+    try {
+        std.sys.Fs.write_atomic(dst, data)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed atomic write ($kind)" },
+    }
+}
+
 priv fn write_atomic_from_file(src: str, dst: str) needs { std.sys.Fs } fails { LifecycleError } {
     let data: std.Vec<u8> = try {
         std.sys.Fs.read(src)?
@@ -277,6 +285,164 @@ priv fn random_hex_nonce() -> str needs { std.sys.Random } fails { LifecycleErro
     out.to_str() ?? "0000000000000000"
 }
 
+priv fn upg_is_fs_root_path(norm: str) -> bool {
+    let trimmed = trim_trailing_slashes(norm)
+    if norm == "/" || trimmed.is_empty() {
+        return true
+    }
+    if trimmed.len() == 2u64 && trimmed.byte(1) == ':' {
+        return true
+    }
+    // Reject UNC server root (//server) and UNC share root (//server/share).
+    if trimmed.starts_with("//") {
+        let rest = trimmed[2..].clone()
+        let parts = rest.split("/")
+        let non_empty: u64 = 0u64
+        let pn = parts.len()
+        loop (i: u64 = 0u64) {
+            if i >= pn {
+                break
+            }
+            if !parts[i].is_empty() {
+                non_empty = non_empty + 1u64
+            }
+            continue(i + 1u64)
+        }
+        if non_empty <= 2u64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn upg_resolve_path_physical_strict(raw_path: str) -> str needs { std.sys.Fs } fails { LifecycleError } {
+    let s = normalize_slashes(trim_ascii_ws(raw_path))
+    if s.is_empty() {
+        fail .InvalidArgs { msg: "refusing whitespace-only --install-root" }
+    }
+    // Fast path ONLY when no '..' segment and no UNC prefix is present (so non-existent
+    // intermediates before '..' and leading '//' UNC roots cannot be collapsed by MemFs).
+    if !s.contains("..") && !s.starts_with("//") {
+        let direct: Option<str> = try {
+            .Some(std.sys.Fs.resolve(s)?)
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if kind == std.sys.IoKind.NotFound {
+                    .None
+                } else {
+                    fail .InvalidArgs { msg: "failed to physically resolve --install-root '${raw_path}' (${ep}: $kind)" }
+                }
+            },
+        }
+        if direct is .Some(resolved) {
+            return upg_normalize_lexical(resolved)
+        }
+    }
+
+    // Walk left-to-right resolving existing physical components BEFORE collapsing any '..' segment.
+    // Refuse '..' crossing any non-existent or unresolvable component so lexical collapse cannot
+    // silently redirect lock/swap targets to the wrong parent directory.
+    let prefix = ""
+    let rest = s.clone()
+    if s.starts_with("//") {
+        prefix = "//"
+        rest = s[2..].clone()
+    } else if s.starts_with("/") {
+        prefix = "/"
+        rest = s[1..].clone()
+    } else if s.len() >= 3u64 && s.byte(1) == ':' && s.byte(2) == '/' {
+        prefix = s[0..3].clone()
+        rest = s[3..].clone()
+    }
+
+    let parts = rest.split("/")
+    let cur = if prefix.is_empty() { "." } else { prefix.clone() }
+    let unresolved: Vec<str> = []
+    let plen = parts.len()
+    loop (i: u64 = 0u64) {
+        if i >= plen {
+            break
+        }
+        let seg = parts[i].clone()
+        if seg.is_empty() || seg == "." {
+            continue(i + 1u64)
+        }
+        if unresolved.is_empty() {
+            if seg == ".." {
+                let res_cur = try {
+                    std.sys.Fs.resolve(cur)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => fail .InvalidArgs {
+                        msg: "failed to physically resolve parent of '..' in --install-root '${raw_path}' (${ep}: $kind)",
+                    },
+                }
+                let parent_cand = upg_normalize_lexical(upg_join_step(res_cur, ".."))
+                let parent_res = try {
+                    std.sys.Fs.resolve(parent_cand)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => {
+                        if kind == std.sys.IoKind.NotFound {
+                            parent_cand.clone()
+                        } else {
+                            fail .InvalidArgs {
+                                msg: "failed to physically resolve '..' in --install-root '${raw_path}' (${ep}: $kind)",
+                            }
+                        }
+                    },
+                }
+                cur = upg_normalize_lexical(parent_res)
+            } else {
+                let cand = upg_join_step(cur, seg)
+                let cand_exists = try {
+                    let _st = std.sys.Fs.lstat(cand)?
+                    true
+                } catch {
+                    std.sys.IoError { kind, path: ep } => {
+                        if kind == std.sys.IoKind.NotFound {
+                            false
+                        } else {
+                            fail .InvalidArgs {
+                                msg: "failed to stat component '${cand}' in --install-root '${raw_path}' (${ep}: $kind)",
+                            }
+                        }
+                    },
+                }
+                if !cand_exists {
+                    unresolved.push(move seg)
+                } else {
+                    let resolved_step = try {
+                        std.sys.Fs.resolve(cand)?
+                    } catch {
+                        std.sys.IoError { kind, path: ep } => fail .InvalidArgs {
+                            msg: "failed to physically resolve component '${cand}' in --install-root '${raw_path}' (${ep}: $kind)",
+                        },
+                    }
+                    cur = upg_normalize_lexical(resolved_step)
+                }
+            }
+        } else {
+            if seg == ".." {
+                fail .InvalidArgs {
+                    msg: "refusing '..' traversing non-existent component in --install-root '${raw_path}'",
+                }
+            }
+            unresolved.push(move seg)
+        }
+        continue(i + 1u64)
+    }
+
+    let out = cur
+    let ulen = unresolved.len()
+    loop (j: u64 = 0u64) {
+        if j >= ulen {
+            break
+        }
+        out = upg_join_step(out, unresolved[j])
+        continue(j + 1u64)
+    }
+    upg_normalize_lexical(out)
+}
+
 /// Resolves the canonical installation directory without ever defaulting to a CWD-relative path.
 /// Order: explicit `--install-root` -> resolved parent of `self_path()` -> platform standard bin dir.
 pub fn resolve_install_root(explicit_root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { LifecycleError } {
@@ -285,12 +451,15 @@ pub fn resolve_install_root(explicit_root: str) -> str needs { std.sys.Env, std.
         if raw_trimmed.is_empty() {
             fail .InvalidArgs { msg: "refusing whitespace-only --install-root" }
         }
-        let norm = upg_normalize_lexical(raw_trimmed)
-        let trimmed = trim_trailing_slashes(norm)
-        if norm == "/" || trimmed.is_empty() || (trimmed.len() == 2u64 && trimmed.byte(1) == ':') {
+        let lex_pre = upg_normalize_lexical(raw_trimmed)
+        if upg_is_fs_root_path(lex_pre) {
             fail .InvalidArgs { msg: "refusing filesystem-root --install-root '${raw_trimmed}'" }
         }
-        return trimmed
+        let norm = upg_resolve_path_physical_strict(raw_trimmed)?
+        if upg_is_fs_root_path(norm) {
+            fail .InvalidArgs { msg: "refusing filesystem-root --install-root '${raw_trimmed}'" }
+        }
+        return trim_trailing_slashes(norm)
     }
     let self_dir: Option<str> = try {
         let sp = std.sys.Process.self_path()?
@@ -590,7 +759,10 @@ priv fn upg_normalize_lexical(raw: str) -> str {
     }
     let prefix = ""
     let rest = s.clone()
-    if s.starts_with("/") {
+    if s.starts_with("//") {
+        prefix = "//"
+        rest = s[2..].clone()
+    } else if s.starts_with("/") {
         prefix = "/"
         rest = s[1..].clone()
     } else if s.len() >= 3u64 && s.byte(1) == ':' && s.byte(2) == '/' {
@@ -904,9 +1076,11 @@ priv fn run_upgrade_activation_locked(
     upg_validate_symlink_not_in_prev(plan.live_bin, prev_dir)?
     upg_validate_symlink_not_in_prev(plan.alias_bin, prev_dir)?
 
-    // Step 10: Snapshot previous known-good binary + alias + symlink identity + POSIX mode + referent bytes.
+    // Step 10a: Complete ALL preflight metadata, symlink referent, and regular-file byte captures
+    // in memory BEFORE creating or overwriting any files in .prev_known_good.
     let had_prev = path_exists_strict(plan.live_bin)?
     let prev_bin_symlink_target = ""
+    let prev_bin_orig_bytes: Option<Vec<u8>> = .None
     let prev_bin_referent_bytes: Option<Vec<u8>> = .None
     let prev_mode: u16 = 493u16
     if had_prev {
@@ -915,7 +1089,6 @@ priv fn run_upgrade_activation_locked(
         } catch {
             std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to lstat existing live binary ($kind)" },
         }
-        ensure_prev_dir_safe(prev_dir)?
         if lst.kind == std.sys.FileKind.Symlink {
             prev_bin_symlink_target = try {
                 std.sys.Fs.read_link(plan.live_bin)?
@@ -937,16 +1110,20 @@ priv fn run_upgrade_activation_locked(
             if lst.mode != 0u16 {
                 prev_mode = lst.mode
             }
-            copy_snapshot(plan.live_bin, prev_bin)?
+            prev_bin_orig_bytes = try {
+                .Some(std.sys.Fs.read(plan.live_bin)?)
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read existing live binary bytes ($kind)" },
+            }
         }
     }
 
     let had_prev_alias = path_exists_strict(plan.alias_bin)?
     let prev_alias_symlink_target = ""
+    let prev_alias_orig_bytes: Option<Vec<u8>> = .None
     let prev_alias_referent_bytes: Option<Vec<u8>> = .None
     let prev_alias_mode: u16 = 493u16
     if had_prev_alias {
-        ensure_prev_dir_safe(prev_dir)?
         let ast = try {
             std.sys.Fs.lstat(plan.alias_bin)?
         } catch {
@@ -973,8 +1150,23 @@ priv fn run_upgrade_activation_locked(
             if ast.mode != 0u16 {
                 prev_alias_mode = ast.mode
             }
-            copy_snapshot(plan.alias_bin, prev_alias_bin)?
+            prev_alias_orig_bytes = try {
+                .Some(std.sys.Fs.read(plan.alias_bin)?)
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read existing alias bytes ($kind)" },
+            }
         }
+    }
+
+    // Step 10b: Persist snapshots ONLY after all preflight reads succeeded cleanly.
+    if had_prev || had_prev_alias {
+        ensure_prev_dir_safe(prev_dir)?
+    }
+    if prev_bin_orig_bytes is .Some(orig_b) {
+        write_atomic_bytes(orig_b.view_of(), prev_bin)?
+    }
+    if prev_alias_orig_bytes is .Some(orig_a) {
+        write_atomic_bytes(orig_a.view_of(), prev_alias_bin)?
     }
 
     // Step 11: Atomic A/B replacement without unnecessary missing-binary window.
@@ -1082,59 +1274,96 @@ priv fn run_upgrade_activation_locked(
 
         // Phase A1: Restore regular-file entries FIRST so symlink referents (including reverse
         // native -> regular-alias dependencies) exist with verified bytes before any symlink dereference.
+        // Verify mutable snapshot files against immutable pre-mutation captured bytes BEFORE publication,
+        // and verify restored live files against those same immutable bytes AFTER publication.
         if had_prev && prev_bin_symlink_target.is_empty() {
+            let .Some(orig_bin_bytes) = prev_bin_orig_bytes else {
+                fail .RollbackFailed {
+                    msg: "missing immutable pre-mutation bytes for ${plan.live_bin}",
+                }
+            }
+            let snap_bytes = try {
+                std.sys.Fs.read(prev_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
+                    msg: "failed to read snapshot ${ep} before rollback publication ($kind)",
+                },
+            }
+            if !bytes_equal_exact(orig_bin_bytes, snap_bytes) {
+                let _rm_a = best_effort_remove(plan.alias_bin)
+                fail .RollbackFailed {
+                    msg: "snapshot ${prev_bin} bytes changed since pre-mutation capture; refusing rollback publication",
+                }
+            }
             write_atomic_from_file(prev_bin, plan.live_bin) catch {
                 e => fail .RollbackFailed {
                     msg: "post-swap verification failed and restore from ${prev_bin} to ${plan.live_bin} failed: ${format_upgrade_error(e)}",
                 },
             }
             apply_posix_mode(plan.live_bin, prev_mode) catch {
-                e => fail .RollbackFailed {
-                    msg: "restored ${plan.live_bin} but failed to restore POSIX permissions: ${format_upgrade_error(e)}",
-                },
-            }
-            let expected_bytes = try {
-                std.sys.Fs.read(prev_bin)?
-            } catch {
-                std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
-                    msg: "failed to read snapshot ${ep} for rollback verification ($kind)",
+                e => {
+                    let _rm_b = best_effort_remove(plan.live_bin)
+                    fail .RollbackFailed {
+                        msg: "restored ${plan.live_bin} but failed to restore POSIX permissions: ${format_upgrade_error(e)}",
+                    }
                 },
             }
             let actual_bytes = try {
                 std.sys.Fs.read(plan.live_bin)?
             } catch {
-                std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
-                    msg: "failed to read restored ${ep} for rollback verification ($kind)",
+                std.sys.IoError { kind, path: ep } => {
+                    let _rm_b = best_effort_remove(plan.live_bin)
+                    fail .RollbackFailed {
+                        msg: "failed to read restored ${ep} for rollback verification ($kind)",
+                    }
                 },
             }
-            if !bytes_equal_exact(expected_bytes, actual_bytes) {
+            if !bytes_equal_exact(orig_bin_bytes, actual_bytes) {
+                let _rm_b = best_effort_remove(plan.live_bin)
                 fail .RollbackFailed {
-                    msg: "restored binary ${plan.live_bin} failed byte-for-byte verification against ${prev_bin}",
+                    msg: "restored binary ${plan.live_bin} failed byte-for-byte verification against original pre-mutation bytes",
                 }
             }
         }
         if !had_prev_alias || prev_alias_symlink_target.is_empty() {
-            restore_alias_snapshot(plan.alias_bin, prev_alias_bin, had_prev_alias, "", prev_alias_mode, plan.nonce)?
             if had_prev_alias {
-                let expected_alias = try {
+                let .Some(orig_alias_bytes) = prev_alias_orig_bytes else {
+                    fail .RollbackFailed {
+                        msg: "missing immutable pre-mutation bytes for alias ${plan.alias_bin}",
+                    }
+                }
+                let snap_alias_bytes = try {
                     std.sys.Fs.read(prev_alias_bin)?
                 } catch {
                     std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
-                        msg: "failed to read alias snapshot ${ep} for rollback verification ($kind)",
+                        msg: "failed to read alias snapshot ${ep} before rollback publication ($kind)",
                     },
                 }
+                if !bytes_equal_exact(orig_alias_bytes, snap_alias_bytes) {
+                    let _rm_a = best_effort_remove(plan.alias_bin)
+                    fail .RollbackFailed {
+                        msg: "alias snapshot ${prev_alias_bin} bytes changed since pre-mutation capture; refusing rollback publication",
+                    }
+                }
+                restore_alias_snapshot(plan.alias_bin, prev_alias_bin, had_prev_alias, "", prev_alias_mode, plan.nonce)?
                 let actual_alias = try {
                     std.sys.Fs.read(plan.alias_bin)?
                 } catch {
-                    std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
-                        msg: "failed to read restored alias ${ep} for rollback verification ($kind)",
+                    std.sys.IoError { kind, path: ep } => {
+                        let _rm_a = best_effort_remove(plan.alias_bin)
+                        fail .RollbackFailed {
+                            msg: "failed to read restored alias ${ep} for rollback verification ($kind)",
+                        }
                     },
                 }
-                if !bytes_equal_exact(expected_alias, actual_alias) {
+                if !bytes_equal_exact(orig_alias_bytes, actual_alias) {
+                    let _rm_a = best_effort_remove(plan.alias_bin)
                     fail .RollbackFailed {
-                        msg: "restored alias ${plan.alias_bin} failed byte-for-byte verification against ${prev_alias_bin}",
+                        msg: "restored alias ${plan.alias_bin} failed byte-for-byte verification against original pre-mutation bytes",
                     }
                 }
+            } else {
+                restore_alias_snapshot(plan.alias_bin, prev_alias_bin, false, "", prev_alias_mode, plan.nonce)?
             }
         }
 
@@ -1158,17 +1387,22 @@ priv fn run_upgrade_activation_locked(
             restore_alias_snapshot(plan.alias_bin, prev_alias_bin, had_prev_alias, prev_alias_symlink_target, prev_alias_mode, plan.nonce)?
         }
 
-        // Phase B: Verify restored symlink referent bytes after all dependencies are restored.
+        // Phase B: Verify restored symlink referent bytes after all dependencies are restored;
+        // remove unverified symlinks on any failure.
         if had_prev && !prev_bin_symlink_target.is_empty() {
             if prev_bin_referent_bytes is .Some(exp_ref) {
                 let act_ref = try {
                     std.sys.Fs.read(plan.live_bin)?
                 } catch {
-                    std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
-                        msg: "failed to read restored symlink referent ${ep} for rollback verification ($kind)",
+                    std.sys.IoError { kind, path: ep } => {
+                        let _rm_b = best_effort_remove(plan.live_bin)
+                        fail .RollbackFailed {
+                            msg: "failed to read restored symlink referent ${ep} for rollback verification ($kind)",
+                        }
                     },
                 }
                 if !bytes_equal_exact(exp_ref, act_ref) {
+                    let _rm_b = best_effort_remove(plan.live_bin)
                     fail .RollbackFailed {
                         msg: "restored symlink binary ${plan.live_bin} failed referent byte verification",
                     }
@@ -1180,11 +1414,15 @@ priv fn run_upgrade_activation_locked(
                 let act_alias_ref = try {
                     std.sys.Fs.read(plan.alias_bin)?
                 } catch {
-                    std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
-                        msg: "failed to read restored alias symlink referent ${ep} for rollback verification ($kind)",
+                    std.sys.IoError { kind, path: ep } => {
+                        let _rm_a = best_effort_remove(plan.alias_bin)
+                        fail .RollbackFailed {
+                            msg: "failed to read restored alias symlink referent ${ep} for rollback verification ($kind)",
+                        }
                     },
                 }
                 if !bytes_equal_exact(exp_alias_ref, act_alias_ref) {
+                    let _rm_a = best_effort_remove(plan.alias_bin)
                     fail .RollbackFailed {
                         msg: "restored alias symlink ${plan.alias_bin} failed referent byte verification",
                     }

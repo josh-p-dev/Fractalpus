@@ -1495,6 +1495,29 @@ test "doctor_linked_worktree_inherits_primary_repo_policy_layers" {
         }
         assert chk_phys.status == "fail"
         assert chk_phys.detail.contains("l1=claude-forbidden")
+
+        // Unresolvable symlink loop in --repo MUST fail closed BEFORE --fix can redirect repairs!
+        if std.sys.Fs.exists("phys_a/hooks.json")? {
+            std.sys.Fs.remove("phys_a/hooks.json")?
+        }
+        std.sys.Fs.symlink("loop", "phys_a/loop")?
+        let rep_loop = run_doctor(DoctorOptions {
+            repo_root: "phys_a/loop/..",
+            fix: true,
+            strict: false,
+            json_out: false,
+            plugin_dir: "",
+            hooks_path: "",
+            run_cli_probes: false,
+        })
+        assert !rep_loop.ok
+        assert rep_loop.fixed_count == 0u64
+        let .Some(chk_loop) = t_find_check(rep_loop.checks, "repo_root_resolution") else {
+            assert false
+            return
+        }
+        assert chk_loop.status == "fail"
+        assert !std.sys.Fs.exists("phys_a/hooks.json")?
     }
 }
 
@@ -1682,5 +1705,208 @@ test "upgrade_posix_refuses_symlink_prev_and_restores_alias_on_rollback" {
         assert std.sys.Fs.lstat("install_dir/fractalpus-native")?.kind == std.sys.FileKind.Symlink
         assert std.sys.Fs.read_link("install_dir/fractalpus-native")? == "fractalpus"
         assert t_read_text("install_dir/fractalpus-native")? == "REGULAR_ALIAS_ORIGINAL_V1"
+    }
+}
+
+// ============================================================================
+// 21. Pass-8 regressions: immutable snapshot tamper detection, preflight
+//     read-before-backup ordering, and physical --install-root resolution
+// ============================================================================
+
+priv layer SnapshotTamperingCanary(tamper_path: str, tamper_payload: str): CanaryRunner needs { std.sys.Fs } {
+    fn run_self_test(_bin_path: str) -> bool fails { LifecycleError } {
+        true
+    }
+    fn run_hook_canaries(_bin_path: str) -> Vec<str> fails { LifecycleError } {
+        []
+    }
+    fn run_doctor(_bin_path: str) -> bool fails { LifecycleError } {
+        let _w = try {
+            std.sys.Fs.write_atomic(tamper_path, std.bytes.of_str(tamper_payload).view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        false
+    }
+    fn read_version(_bin_path: str) -> Option<str> fails { LifecycleError } {
+        .Some("v0.1.0")
+    }
+}
+
+test "upgrade_immutable_snapshot_tamper_preflight_order_and_physical_install_root" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let linux_target = PlatformTarget {
+            os: "linux",
+            arch: "x86_64",
+            asset_name: CANONICAL_LINUX_ASSET,
+            bin_name: "fractalpus-native",
+            alias_name: "fractalpus",
+        }
+        let sums = "${TEST_SHA_GOOD}  ${CANONICAL_LINUX_ASSET}\n"
+        let https_map = t_make_https_map_for_asset(CANONICAL_LINUX_ASSET, sums, "NEW_LINUX_V2")?
+        let empty_fails: Vec<str> = []
+
+        // 1. Physical --install-root resolution BEFORE '..' collapse + fail-closed guards.
+        std.sys.Fs.make_dir_all("upg_a")?
+        std.sys.Fs.make_dir_all("upg_b/sub")?
+        std.sys.Fs.symlink("../upg_b/sub", "upg_a/link")?
+        std.sys.Fs.symlink("loop", "upg_a/loop")?
+
+        let resolved_phys = resolve_install_root("upg_a/link/..")?
+        assert resolved_phys.ends_with("upg_b")
+        assert !resolved_phys.ends_with("upg_a")
+        let resolved_new_sub = resolve_install_root("upg_a/link/../new_bin")?
+        assert resolved_new_sub.ends_with("upg_b/new_bin")
+
+        // Symlink loop, missing intermediate before '..', and UNC share root MUST fail closed.
+        let loop_err = try {
+            let _p = resolve_install_root("upg_a/loop/..")?
+            false
+        } catch {
+            LifecycleError.InvalidArgs { .. } => true,
+            LifecycleError.IoError { .. }
+            | LifecycleError.CryptoError { .. }
+            | LifecycleError.NetworkError { .. }
+            | LifecycleError.IntegrityMismatch { .. }
+            | LifecycleError.CanaryFailed { .. }
+            | LifecycleError.RollbackFailed { .. }
+            | LifecycleError.ConfigError { .. } => false,
+        }
+        assert loop_err
+
+        let missing_dotdot_err = try {
+            let _p = resolve_install_root("upg_a/missing/..")?
+            false
+        } catch {
+            LifecycleError.InvalidArgs { .. } => true,
+            LifecycleError.IoError { .. }
+            | LifecycleError.CryptoError { .. }
+            | LifecycleError.NetworkError { .. }
+            | LifecycleError.IntegrityMismatch { .. }
+            | LifecycleError.CanaryFailed { .. }
+            | LifecycleError.RollbackFailed { .. }
+            | LifecycleError.ConfigError { .. } => false,
+        }
+        assert missing_dotdot_err
+
+        let unc_root_err = try {
+            let _p = resolve_install_root("//server/share")?
+            false
+        } catch {
+            LifecycleError.InvalidArgs { .. } => true,
+            LifecycleError.IoError { .. }
+            | LifecycleError.CryptoError { .. }
+            | LifecycleError.NetworkError { .. }
+            | LifecycleError.IntegrityMismatch { .. }
+            | LifecycleError.CanaryFailed { .. }
+            | LifecycleError.RollbackFailed { .. }
+            | LifecycleError.ConfigError { .. } => false,
+        }
+        assert unc_root_err
+
+        // Live upgrade targeting upg_a/link/.. MUST install into upg_b and NOT upg_a!
+        let mut_opts_phys = UpgradeOptions {
+            repo: TEST_REPO,
+            tag: TEST_TAG,
+            current_version: "v0.1.0",
+            install_root: "upg_a/link/..",
+            bin_name: "",
+            check_only: false,
+            dry_run: false,
+            json_out: false,
+        }
+        provide {
+            PlatformProvider.Fixed(linux_target.clone()),
+            ExternalHttps.Mock(https_map.clone()),
+            TestContentCrypto("NEW_LINUX_V2", TEST_SHA_GOOD, TEST_SHA_POISON),
+            CanaryRunner.Fixed(true, empty_fails.clone(), true, "v0.1.0"),
+        } {
+            let rep_phys = run_upgrade(mut_opts_phys)?
+            assert rep_phys.ok
+            assert rep_phys.swapped
+        }
+        assert std.sys.Fs.exists("upg_b/fractalpus-native")?
+        assert t_read_text("upg_b/fractalpus-native")? == "NEW_LINUX_V2"
+        assert !std.sys.Fs.exists("upg_a/fractalpus-native")?
+
+        // 2. Preflight ordering: if alias symlink referent read fails (loop), .prev_known_good
+        //    MUST NOT have been overwritten with the new native snapshot!
+        std.sys.Fs.make_dir_all("preflight_dir/.prev_known_good")?
+        t_write_text("preflight_dir/.prev_known_good/fractalpus-native", "PRIOR_KNOWN_GOOD_SNAP")?
+        t_write_text("preflight_dir/fractalpus-native", "CURRENT_LIVE_BIN")?
+        std.sys.Fs.symlink("fractalpus", "preflight_dir/fractalpus")?
+        let opts_pre = UpgradeOptions {
+            repo: TEST_REPO,
+            tag: TEST_TAG,
+            current_version: "v0.1.0",
+            install_root: "preflight_dir",
+            bin_name: "",
+            check_only: false,
+            dry_run: false,
+            json_out: false,
+        }
+        provide {
+            PlatformProvider.Fixed(linux_target.clone()),
+            ExternalHttps.Mock(https_map.clone()),
+            TestContentCrypto("NEW_LINUX_V2", TEST_SHA_GOOD, TEST_SHA_POISON),
+            CanaryRunner.Fixed(true, empty_fails, true, "v0.1.0"),
+        } {
+            let pre_failed = try {
+                let _r = run_upgrade(opts_pre)?
+                false
+            } catch {
+                LifecycleError.IoError { .. } => true,
+                LifecycleError.CryptoError { .. }
+                | LifecycleError.NetworkError { .. }
+                | LifecycleError.IntegrityMismatch { .. }
+                | LifecycleError.CanaryFailed { .. }
+                | LifecycleError.RollbackFailed { .. }
+                | LifecycleError.InvalidArgs { .. }
+                | LifecycleError.ConfigError { .. } => false,
+            }
+            assert pre_failed
+        }
+        assert t_read_text("preflight_dir/.prev_known_good/fractalpus-native")? == "PRIOR_KNOWN_GOOD_SNAP"
+
+        // 3. Immutable pre-mutation byte verification: if .prev_known_good/fractalpus-native
+        //    is tampered with BEFORE rollback runs, rollback MUST fail RollbackFailed and MUST NOT
+        //    publish the corrupted snapshot bytes into live_bin or alias_bin!
+        std.sys.Fs.make_dir_all("tamper_dir")?
+        t_write_text("tamper_dir/fractalpus-native", "ORIGINAL_IMMUTABLE_V1")?
+        std.sys.Fs.symlink("fractalpus-native", "tamper_dir/fractalpus")?
+        let opts_tamper = UpgradeOptions {
+            repo: TEST_REPO,
+            tag: TEST_TAG,
+            current_version: "v0.1.0",
+            install_root: "tamper_dir",
+            bin_name: "",
+            check_only: false,
+            dry_run: false,
+            json_out: false,
+        }
+        provide {
+            PlatformProvider.Fixed(linux_target),
+            ExternalHttps.Mock(https_map),
+            TestContentCrypto("NEW_LINUX_V2", TEST_SHA_GOOD, TEST_SHA_POISON),
+            SnapshotTamperingCanary("tamper_dir/.prev_known_good/fractalpus-native", "CORRUPTED_SNAPSHOT_BYTES"),
+        } {
+            let rb_failed = try {
+                let _r = run_upgrade(opts_tamper)?
+                false
+            } catch {
+                LifecycleError.RollbackFailed { msg } => msg.contains("changed since pre-mutation capture"),
+                LifecycleError.IoError { .. }
+                | LifecycleError.CryptoError { .. }
+                | LifecycleError.NetworkError { .. }
+                | LifecycleError.IntegrityMismatch { .. }
+                | LifecycleError.CanaryFailed { .. }
+                | LifecycleError.InvalidArgs { .. }
+                | LifecycleError.ConfigError { .. } => false,
+            }
+            assert rb_failed
+        }
+        assert !std.sys.Fs.exists("tamper_dir/fractalpus-native")?
+        assert !std.sys.Fs.exists("tamper_dir/fractalpus")?
     }
 }

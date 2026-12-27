@@ -442,6 +442,7 @@ def test_scrub_opportunity_payload_redacts_tokens() -> None:
 def test_cli_discovery_ledger_actions_and_sibling_delegation(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registry = discover_commands()
     assert "metabolic" in registry
@@ -566,6 +567,7 @@ def test_cli_discovery_ledger_actions_and_sibling_delegation(
         assert rc == 0
         assert trans["opportunity"]["state"] == target_state
 
+    # Installed OURO-02 sibling delegation (real entrypoints)
     rc, queue_resp = _run_cli(
         [
             "metabolic",
@@ -579,7 +581,7 @@ def test_cli_discovery_ledger_actions_and_sibling_delegation(
         capsys,
     )
     assert rc == 0
-    assert queue_resp["status"] == "sibling_not_installed"
+    assert queue_resp["status"] == "delegated"
     assert queue_resp["sibling"] == "triple_lock_gate"
     assert [item["opportunity_id"] for item in queue_resp["queued_opportunities"]] == ["opp-cli-1"]
 
@@ -602,8 +604,36 @@ def test_cli_discovery_ledger_actions_and_sibling_delegation(
             capsys,
         )
         assert rc == 0
-        assert sib_resp["status"] == "sibling_not_installed"
+        assert sib_resp["status"] == "delegated"
         assert sib_resp["sibling"] == expected_sibling
+
+    # Absent sibling fallback isolated via sys.modules=None
+    for subcmd, expected_sibling in (
+        ("queue", "triple_lock_gate"),
+        ("scout", "bounty_scout"),
+        ("hunt", "sandbox_solver"),
+        ("audit", "poc_security_sniper"),
+        ("dossier", "r7_submission_dossier"),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, f"fractalpus.metabolic.{expected_sibling}", None)
+            rc, absent_resp = _run_cli(
+                [
+                    "metabolic",
+                    subcmd,
+                    "--json",
+                    "--db-path",
+                    str(db_path),
+                    "--ops-dir",
+                    str(ops_dir),
+                ],
+                capsys,
+            )
+        assert rc == 0
+        assert absent_resp["status"] == "sibling_not_installed"
+        assert absent_resp["sibling"] == expected_sibling
+        if subcmd == "queue":
+            assert [item["opportunity_id"] for item in absent_resp["queued_opportunities"]] == ["opp-cli-1"]
 
     for action in ("summary", "ratio", "consolidate"):
         rc, resp = _run_cli(
@@ -788,10 +818,12 @@ def test_installed_and_absent_sibling_delegation_and_telemetry(
     db_path = tmp_path / "sib.db"
 
     # 1. Absent sibling emits effective=False in capability ledger
-    rc, absent_resp = _run_cli(
-        ["metabolic", "scout", "--json", "--db-path", str(db_path), "--ops-dir", str(ops_dir)],
-        capsys,
-    )
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "fractalpus.metabolic.bounty_scout", None)
+        rc, absent_resp = _run_cli(
+            ["metabolic", "scout", "--json", "--db-path", str(db_path), "--ops-dir", str(ops_dir)],
+            capsys,
+        )
     assert rc == 0
     assert absent_resp["status"] == "sibling_not_installed"
     cap_file = ops_dir / "capability_ledger.jsonl"

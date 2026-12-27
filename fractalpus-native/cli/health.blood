@@ -51,7 +51,9 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "memory",
         "mcp",
         "oracle_rsi",
-        "board_ship",
+        "board_ship_lease",
+        "board_ship_disjoint",
+        "board_ship_browser_mcp",
         "octopus_brain",
         "quality_gates",
         "wire_mesh",
@@ -65,7 +67,7 @@ priv fn version_json() -> str needs {} {
         binary: "fractalpus-native",
         version: "0.1.0",
         blood_toolchain: "0.0.23",
-        crates: 14u64,
+        crates: canonical_crates().len(),
         unified: true,
     }
     std.json.encode(receipt)

@@ -905,6 +905,33 @@ _IMMUTABLE_RAIL_PREFIXES = (
     ".github/workflows/",
     "fractalpus/rsi/",
 )
+_NATIVE_BRIDGE_TRIGGER_PREFIXES = (
+    "fractalpus-native/",
+    "fractalpus/native_cutover/",
+    "skills/blood/",
+)
+_NATIVE_BRIDGE_TRIGGER_EXACT = frozenset(
+    {
+        "fractalpus/native_blood_runner.py",
+        "hooks/native_hook_shim.py",
+        "scripts/dual_mode_dispatch.py",
+        ".github/workflows/blood-ci.yml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        "pcp/roles/blood_worker.md",
+        "pcp/roles/registry.json",
+        "scripts/pcp_engine.py",
+        "fractalpus/bus_cells/_shared.py",
+        "tests/test_r50_native_blood_runner.py",
+        "tests/test_r53_2_unified_native_blood_binary.py",
+        "tests/test_bb6_native_security_concurrency_interop.py",
+    }
+)
+_NATIVE_BRIDGE_TEST_TARGETS = (
+    "tests/test_r50_native_blood_runner.py",
+    "tests/test_r53_2_unified_native_blood_binary.py",
+    "tests/test_bb6_native_security_concurrency_interop.py",
+)
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 SCOPED_SINGLE_SHARD_MAX_TESTS = 25
 
@@ -1969,6 +1996,64 @@ def _is_additive_only_cli_diff(
     return True
 
 
+def _needs_native_bridge_tests(normalized: list[str]) -> bool:
+    """Return True if any normalized changed path touches native Blood bridge/security surfaces."""
+    for path_str in normalized:
+        if path_str in _NATIVE_BRIDGE_TRIGGER_EXACT:
+            return True
+        if any(path_str.startswith(prefix) for prefix in _NATIVE_BRIDGE_TRIGGER_PREFIXES):
+            return True
+    return False
+
+
+def _native_bridge_test_targets(repo_root: Path) -> list[str]:
+    """Return mandatory native Blood bridge/security test targets (retained even if missing)."""
+    return list(_NATIVE_BRIDGE_TEST_TARGETS)
+
+
+def _missing_native_bridge_test_targets(repo_root: Path) -> list[str]:
+    """Return mandatory native Blood bridge/security test targets missing under ``repo_root``."""
+    return [rel for rel in _NATIVE_BRIDGE_TEST_TARGETS if not (repo_root / rel).is_file()]
+
+
+def _apply_native_bridge_targets(repo_root: Path, result: dict[str, Any]) -> dict[str, Any]:
+    """Ensure native Blood bridge/security requirement and targets are always emitted and fail closed."""
+    changed_files = list(result.get("changed_files") or [])
+    pytest_targets = list(result.get("pytest_targets") or [])
+    native_needed = _needs_native_bridge_tests(changed_files)
+    full_matrix = bool(result.get("full_matrix_required"))
+    native_interop_required = (
+        native_needed
+        or full_matrix
+        or ("tests/test_bb6_native_security_concurrency_interop.py" in pytest_targets)
+    )
+    missing_targets = _missing_native_bridge_test_targets(repo_root) if native_interop_required else []
+
+    updated: dict[str, Any] = dict(result)
+    updated["native_interop_required"] = native_interop_required
+    updated["missing_native_bridge_targets"] = missing_targets
+
+    if not native_needed:
+        return updated
+    if result.get("kill_switch_active"):
+        return updated
+    if pytest_targets == ["tests"]:
+        return updated
+
+    # Retain mandatory targets even when missing on disk so pytest/CI fails loudly.
+    bridge_targets = _native_bridge_test_targets(repo_root)
+    merged_targets = sorted(set(pytest_targets) | set(bridge_targets))
+    updated["pytest_targets"] = merged_targets
+    updated["selected_test_count"] = len(merged_targets)
+    shard_count, shard_matrix = _shard_policy(str(result.get("ci_path") or ""), len(merged_targets))
+    updated["shard_count"] = shard_count
+    updated["shard_matrix"] = shard_matrix
+    existing_selected = result.get("selected_tests")
+    if isinstance(existing_selected, list):
+        updated["selected_tests"] = sorted(set(existing_selected) | set(bridge_targets))
+    return updated
+
+
 def select_impacted_tests(
     repo_root: Path | str,
     changed_files: list[str],
@@ -1979,6 +2064,25 @@ def select_impacted_tests(
 ) -> dict[str, Any]:
     """Select minimal impacted pytest targets for a set of changed repo-relative paths."""
     root = Path(repo_root)
+    result = _select_impacted_tests_impl(
+        root,
+        changed_files,
+        base_ref=base_ref,
+        head_ref=head_ref,
+        runner=runner,
+    )
+    return _apply_native_bridge_targets(root, result)
+
+
+def _select_impacted_tests_impl(
+    root: Path,
+    changed_files: list[str],
+    *,
+    base_ref: str | None = None,
+    head_ref: str | None = None,
+    runner: RunnerFn = default_runner,
+) -> dict[str, Any]:
+    """Core diff-impact test selector implementation."""
 
     normalized: list[str] = []
     seen_files: set[str] = set()
@@ -2607,6 +2711,7 @@ def format_triage_log_summary(triage: dict[str, Any]) -> str:
 def format_select_tests_summary(result: dict[str, Any]) -> str:
     """Format a compact single-line summary for --select-tests."""
     full_matrix = "true" if bool(result.get("full_matrix_required")) else "false"
+    native_interop = "true" if bool(result.get("native_interop_required")) else "false"
     ci_path = str(result.get("ci_path") or "")
     shards = result.get("shard_count")
     targets = list(result.get("pytest_targets") or [])
@@ -2614,6 +2719,7 @@ def format_select_tests_summary(result: dict[str, Any]) -> str:
     high_risk = list(result.get("high_risk_matches") or [])
     parts = [
         f"[ci_router:select-tests] full_matrix_required={full_matrix}",
+        f"native_interop_required={native_interop}",
         f"changed={len(changed)}",
         f"targets={len(targets)}",
         f"high_risk={len(high_risk)}",
@@ -2639,6 +2745,7 @@ def format_select_tests_github_summary(result: dict[str, Any]) -> str:
             "| --- | --- |",
             f"| `ci_path` | `{result.get('ci_path', '')}` |",
             f"| `full_matrix_required` | `{'true' if result.get('full_matrix_required') else 'false'}` |",
+            f"| `native_interop_required` | `{'true' if result.get('native_interop_required') else 'false'}` |",
             f"| `shard_count` | `{result.get('shard_count', '')}` |",
             f"| `selected_test_count` | `{result.get('selected_test_count', len(result.get('pytest_targets') or []))}` |",
             f"| `changed_files` | `{len(changed)}` |",
@@ -2686,7 +2793,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--github-output",
         type=Path,
-        help="Optional GitHub Actions output file to append ci_path, full_matrix_required, pytest_targets, shard_count, shard_matrix, and selected_test_count.",
+        help="Optional GitHub Actions output file to append ci_path, full_matrix_required, native_interop_required, pytest_targets, shard_count, shard_matrix, and selected_test_count.",
     )
     parser.add_argument(
         "--github-summary",
@@ -2787,6 +2894,7 @@ def main(argv: list[str] | None = None) -> int:
             with args.github_output.open("a", encoding="utf-8") as fh:
                 fh.write(f"ci_path={result['ci_path']}\n")
                 fh.write(f"full_matrix_required={'true' if result['full_matrix_required'] else 'false'}\n")
+                fh.write(f"native_interop_required={'true' if result.get('native_interop_required') else 'false'}\n")
                 fh.write(f"pytest_targets={' '.join(result['pytest_targets'])}\n")
                 fh.write(f"shard_count={result['shard_count']}\n")
                 fh.write(f"shard_matrix={result['shard_matrix']}\n")

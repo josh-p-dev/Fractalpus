@@ -523,23 +523,31 @@ jobs:
               return data
 
           def extract_decision_tokens(payload: dict) -> list[str]:
+              if payload.get("ok", True) is not True or payload.get("error"):
+                  raise SystemExit(f"hooks safety returned an error: {payload}")
               tokens: list[str] = []
-              for key in ("decision", "permissionDecision"):
-                  val = payload.get(key)
-                  if isinstance(val, str):
-                      tokens.append(val.strip().lower())
-              hso = payload.get("hookSpecificOutput")
-              if isinstance(hso, dict):
+              for source in (payload, payload.get("hookSpecificOutput", {})):
+                  if not isinstance(source, dict):
+                      raise SystemExit(f"Malformed hook output: {payload}")
                   for key in ("decision", "permissionDecision"):
-                      val = hso.get(key)
-                      if isinstance(val, str):
+                      if key in source:
+                          val = source[key]
+                          if not isinstance(val, str):
+                              raise SystemExit(f"Malformed hook decision: {payload}")
                           tokens.append(val.strip().lower())
               return tokens
 
           version_json = run_checked([str(out_path), "version", "--json"])
-          if version_json.get("ok") is not True or version_json.get("unified") is not True:
+          version_crates = version_json.get("crates")
+          if (
+              version_json.get("ok") is not True
+              or version_json.get("unified") is not True
+              or not isinstance(version_crates, int)
+              or isinstance(version_crates, bool)
+              or version_crates != 16
+          ):
               raise SystemExit(
-                  f"version --json must report ok=true and unified=true: {version_json}"
+                  f"version --json must report ok=true, unified=true, and crates=16: {version_json}"
               )
           print(f"version --json OK: {version_json}")
 
@@ -549,15 +557,15 @@ jobs:
           crates = self_test_json.get("crates")
           if (
               self_test_json.get("ok") is not True
-              or isinstance(passed, bool)
-              or passed != 14
-              or isinstance(total, bool)
-              or total != 14
+              or type(passed) is not int
+              or passed != 16
+              or type(total) is not int
+              or total != 16
               or not isinstance(crates, list)
-              or len(crates) != 14
+              or len(crates) != 16
           ):
               raise SystemExit(
-                  f"self-test --json must report ok=true, passed=14, total=14, and 14 crates: {self_test_json}"
+                  f"self-test --json must report ok=true, passed=16, total=16, and 16 crates: {self_test_json}"
               )
           seen_crates: set[str] = set()
           for entry in crates:
@@ -584,9 +592,9 @@ jobs:
               if crate_id in seen_crates:
                   raise SystemExit(f"Duplicate self-test crate identity: {crate_id!r}")
               seen_crates.add(crate_id)
-          if len(seen_crates) != 14:
+          if len(seen_crates) != 16:
               raise SystemExit(
-                  f"self-test --json expected 14 unique passing crates, got {len(seen_crates)}: {self_test_json}"
+                  f"self-test --json expected 16 unique passing crates, got {len(seen_crates)}: {self_test_json}"
               )
           EXPECTED_CRATES = frozenset(
               {
@@ -599,7 +607,9 @@ jobs:
                   "memory",
                   "mcp",
                   "oracle_rsi",
-                  "board_ship",
+                  "board_ship_lease",
+                  "board_ship_disjoint",
+                  "board_ship_browser_mcp",
                   "octopus_brain",
                   "quality_gates",
                   "wire_mesh",
@@ -616,11 +626,9 @@ jobs:
 
           benign_input = json.dumps({"tool_name": "run_command", "tool_input": {"command": "git status"}})
           benign_json = run_checked([str(out_path), "hooks", "safety"], stdin_data=benign_input)
-          if benign_json.get("ok") is False or bool(benign_json.get("error")):
-              raise SystemExit(f"hooks safety returned error for benign command: {benign_json}")
           benign_tokens = extract_decision_tokens(benign_json)
-          if any(t in ("deny", "block") for t in benign_tokens):
-              raise SystemExit(f"hooks safety unexpectedly denied benign command: {benign_json}")
+          if set(benign_tokens) != {"allow"}:
+              raise SystemExit(f"hooks safety must explicitly allow benign command: {benign_json}")
           print(f"hooks safety (benign) OK: {benign_json}")
 
           unsafe_input = json.dumps(
@@ -628,8 +636,8 @@ jobs:
           )
           unsafe_json = run_checked([str(out_path), "hooks", "safety"], stdin_data=unsafe_input)
           unsafe_tokens = extract_decision_tokens(unsafe_json)
-          if not any(t in ("deny", "block") for t in unsafe_tokens):
-              raise SystemExit(f"hooks safety failed to deny unsafe command: {unsafe_json}")
+          if not unsafe_tokens or not set(unsafe_tokens) <= {"deny", "block"}:
+              raise SystemExit(f"hooks safety must explicitly deny unsafe command: {unsafe_json}")
           print(f"hooks safety (unsafe) OK: {unsafe_json}")
           PY
 

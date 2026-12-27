@@ -25,8 +25,39 @@ import uuid
 LEDGER_FILENAME = "capability_ledger.jsonl"
 SCHEMA_VERSION = "1.0"
 VALID_EVENT_TYPES = ("available", "enabled", "invoked", "effective")
+PROVENANCE_LIVE = "live_execution"
+PROVENANCE_DRY_RUN = "dry_run"
+PROVENANCE_SYNTHETIC = "synthetic_test"
+VALID_PROVENANCES = (PROVENANCE_LIVE, PROVENANCE_DRY_RUN, PROVENANCE_SYNTHETIC)
 
 _VALID_EVENT_TYPE_SET = frozenset(VALID_EVENT_TYPES)
+_VALID_PROVENANCE_SET = frozenset(VALID_PROVENANCES)
+_DECISION_GATE_DETAIL_KEYS = frozenset(
+    {
+        "decision_contract",
+        "decision_effect",
+        "claimed_state",
+        "decision_state",
+        "operational_state",
+        "decision_effect_state",
+        "self_certified",
+        "certified_by_producer",
+        "producer_self_certified",
+        "producer_only",
+        "certified_by",
+        "identified_consumer",
+        "consumer_id",
+        "consumer",
+        "consumed_by",
+        "behavioral_delta",
+        "behavioral_delta_receipt",
+        "downstream_receipt",
+        "error_type",
+        "crashed",
+        "crash_count",
+        "crashes",
+    }
+)
 _APPEND_FLAGS = os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_BINARY", 0)
 _WRITE_LOCK = threading.Lock()
 _IS_WINDOWS = os.name == "nt"
@@ -284,6 +315,49 @@ def scrub_event(event: dict[str, Any]) -> dict[str, Any]:
     return clean
 
 
+def normalize_provenance(provenance: Any, *, strict: bool = False) -> str:
+    """Enforce canonical string provenance: live_execution | dry_run | synthetic_test."""
+    if isinstance(provenance, str):
+        cand = provenance.strip()
+        if cand in _VALID_PROVENANCE_SET:
+            return cand
+        if strict:
+            raise ValueError(
+                f"Invalid provenance {provenance!r}; expected one of {VALID_PROVENANCES}"
+            )
+        return PROVENANCE_SYNTHETIC
+    if strict:
+        raise ValueError(
+            f"Invalid provenance {provenance!r}; canonical string required from {VALID_PROVENANCES}"
+        )
+    if isinstance(provenance, dict):
+        if provenance.get("synthetic_test") or provenance.get("fixture"):
+            return PROVENANCE_SYNTHETIC
+        if provenance.get("dry_run"):
+            return PROVENANCE_DRY_RUN
+        src = provenance.get("source")
+        if isinstance(src, str) and src.strip() in _VALID_PROVENANCE_SET:
+            return src.strip()
+    return PROVENANCE_SYNTHETIC
+
+
+def _should_apply_decision_gate(
+    *,
+    event_type: str,
+    provenance: str,
+    detail: dict[str, Any],
+    decision_contract: dict[str, Any] | None,
+    decision_effect: dict[str, Any] | None,
+) -> bool:
+    if decision_contract is not None or decision_effect is not None:
+        return True
+    if event_type == "effective" and provenance != PROVENANCE_LIVE:
+        return True
+    if any(k in _DECISION_GATE_DETAIL_KEYS for k in detail):
+        return True
+    return any(detail.get(flag) for flag in ("dry_run", "fixture", "synthetic_test"))
+
+
 def _build_record(
     *,
     organ_id: str,
@@ -296,11 +370,68 @@ def _build_record(
     execution_id: str,
     kind: str,
     ts_utc: str,
+    provenance: str = PROVENANCE_LIVE,
+    decision_contract: dict[str, Any] | None = None,
+    decision_effect: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    canonical_prov = normalize_provenance(provenance, strict=True)
     if detail is None:
-        detail = {}
+        clean_detail: dict[str, Any] = {}
     elif not isinstance(detail, dict):
-        detail = {"value": detail}
+        clean_detail = {"value": detail}
+    else:
+        clean_detail = dict(detail)
+
+    effective_event_type = event_type
+    effective_tokens = int(tokens_saved_est)
+    effective_cost = float(cost_usd_saved)
+    if decision_contract is not None:
+        clean_detail["decision_contract"] = dict(decision_contract)
+    if decision_effect is not None:
+        clean_detail["decision_effect"] = dict(decision_effect)
+
+    if _should_apply_decision_gate(
+        event_type=event_type,
+        provenance=canonical_prov,
+        detail=clean_detail,
+        decision_contract=decision_contract,
+        decision_effect=decision_effect,
+    ):
+        from fractalpus.effective_work import evaluate_decision_effect_gates
+
+        probe_record: dict[str, Any] = {
+            "organ_id": organ_id,
+            "capability_id": organ_id,
+            "event_type": event_type,
+            "state": event_type,
+            "provenance": canonical_prov,
+            "invoked": event_type in ("invoked", "effective"),
+            "enabled": event_type == "enabled",
+            "detail": clean_detail,
+        }
+        gate_res = evaluate_decision_effect_gates(
+            probe_record,
+            contract=decision_contract,
+            effect=decision_effect,
+        )
+        clean_detail["decision_effect_state"] = gate_res["effective_state"]
+        clean_detail["operational_credit"] = gate_res["operational_credit"]
+        if gate_res["gate_failures"]:
+            clean_detail["gate_failures"] = gate_res["gate_failures"]
+        if event_type == "effective" and gate_res["effective_state"] != "EFFECTIVE":
+            effective_event_type = "invoked"
+            effective_tokens = 0
+            effective_cost = 0.0
+            clean_detail["downgraded_from"] = "effective"
+            clean_detail["operational_credit"] = 0.0
+        elif gate_res["downgraded"]:
+            clean_detail["downgraded_from"] = gate_res["claimed_state"]
+    elif event_type == "effective":
+        # Bare effective emissions without 4-gate contract/effect never earn operational credit.
+        clean_detail["decision_effect_state"] = "INVOKED"
+        clean_detail["operational_credit"] = 0.0
+        clean_detail["unverified_effective"] = True
+
     organ_id = _redact_value(organ_id)
     return {
         "schema_version": SCHEMA_VERSION,
@@ -309,16 +440,16 @@ def _build_record(
         "capability_id": organ_id,
         "organ_id": organ_id,
         "kind": _redact_value(kind),
-        "event_type": event_type,
-        "state": event_type,
+        "event_type": effective_event_type,
+        "state": effective_event_type,
         "phase": _redact_value(phase),
         "ts_utc": ts_utc,
         "timestamp_utc": ts_utc,
-        "provenance": "live_execution",
+        "provenance": canonical_prov,
         "latency_ms": float(latency_ms),
-        "tokens_saved_est": int(tokens_saved_est),
-        "cost_usd_saved": float(cost_usd_saved),
-        "detail": scrub_event(detail),
+        "tokens_saved_est": effective_tokens,
+        "cost_usd_saved": effective_cost,
+        "detail": scrub_event(clean_detail),
     }
 
 
@@ -381,13 +512,18 @@ def emit_organ_event(
     ops_dir: str | Path | None = None,
     execution_id: str | None = None,
     kind: str = "organ",
+    provenance: str = PROVENANCE_LIVE,
+    decision_contract: dict[str, Any] | None = None,
+    decision_effect: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Emit a single capability ledger event for an organ.
 
-    Raises ValueError if event_type is not in VALID_EVENT_TYPES.
+    Raises ValueError if event_type is not in VALID_EVENT_TYPES or provenance is
+    not a canonical string in VALID_PROVENANCES.
     Fail-open on IO/permission/OS errors: returns None without raising.
     """
     _validate_event_type(event_type)
+    normalize_provenance(provenance, strict=True)
     return record_organ_activation(
         organ_id,
         event_type=event_type,
@@ -399,6 +535,9 @@ def emit_organ_event(
         ops_dir=ops_dir,
         execution_id=execution_id,
         kind=kind,
+        provenance=provenance,
+        decision_contract=decision_contract,
+        decision_effect=decision_effect,
     )
 
 
@@ -416,14 +555,18 @@ def record_organ_activation(
     ops_dir: str | Path | None = None,
     execution_id: str | None = None,
     kind: str = "organ",
+    provenance: str = PROVENANCE_LIVE,
+    decision_contract: dict[str, Any] | None = None,
+    decision_effect: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Record organ activation state(s) atomically.
 
     If event_type is given, validates and emits that single event.
     Otherwise, when invoked=True and effective=True, emits both an ``invoked``
     and an ``effective`` record sharing the same execution_id in a single atomic
-    write and returns the ``effective`` record.
+    write and returns the ``effective`` record (unless downgraded by 4-gate check).
     """
+    normalize_provenance(provenance, strict=True)
     paired = event_type is None and invoked and effective
     if event_type is None:
         event_type = "effective" if effective else "invoked" if invoked else "available"
@@ -443,9 +586,17 @@ def record_organ_activation(
             execution_id=execution_id if execution_id is not None else uuid.uuid4().hex,
             kind=kind,
             ts_utc=_utc_now_iso(),
+            provenance=provenance,
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
         )
         records = [record]
-        if paired:
+        if paired and record["event_type"] == "effective":
+            inv_detail = dict(record.get("detail") or {})
+            inv_detail["decision_effect_state"] = "INVOKED"
+            inv_detail["operational_credit"] = 0.0
+            inv_detail.pop("downgraded_from", None)
+            inv_detail.pop("unverified_effective", None)
             invoked_record = dict(
                 record,
                 event_id=uuid.uuid4().hex,
@@ -454,6 +605,7 @@ def record_organ_activation(
                 latency_ms=0.0,
                 tokens_saved_est=0,
                 cost_usd_saved=0.0,
+                detail=inv_detail,
             )
             records.insert(0, invoked_record)
         return record if _atomic_append_records(path, records) else None
@@ -474,6 +626,7 @@ class OrganInstrumentationSpan:
         tokens_saved_est: int = 0,
         cost_usd_saved: float = 0.0,
         detail: dict[str, Any] | None = None,
+        provenance: str = PROVENANCE_LIVE,
     ) -> None:
         self.organ_id = organ_id
         self.phase = phase
@@ -481,6 +634,7 @@ class OrganInstrumentationSpan:
         self.effective_predicate = effective_predicate
         self.tokens_saved_est = tokens_saved_est
         self.cost_usd_saved = cost_usd_saved
+        self.provenance = normalize_provenance(provenance, strict=True)
         self.detail: dict[str, Any] = dict(detail) if detail else {}
         self.effective = False
         self.execution_id = uuid.uuid4().hex
@@ -522,6 +676,7 @@ class OrganInstrumentationSpan:
                 detail=detail,
                 ops_dir=self.ops_dir,
                 execution_id=execution_id or self.execution_id,
+                provenance=self.provenance,
             )
         except Exception:
             # Fail-open: never break runtime callers during instrumentation teardown.
@@ -636,6 +791,7 @@ def instrument_organ(
     tokens_saved_est: int = 0,
     cost_usd_saved: float = 0.0,
     detail: dict[str, Any] | None = None,
+    provenance: str = PROVENANCE_LIVE,
 ) -> OrganInstrumentationSpan:
     """Create an OrganInstrumentationSpan usable as a decorator or (async) context manager."""
     return OrganInstrumentationSpan(
@@ -646,6 +802,7 @@ def instrument_organ(
         tokens_saved_est=tokens_saved_est,
         cost_usd_saved=cost_usd_saved,
         detail=detail,
+        provenance=provenance,
     )
 
 
@@ -663,6 +820,7 @@ def _normalize_event(raw: dict[str, Any]) -> dict[str, Any]:
         event["organ_id"] = organ_id
     if capability_id is not None:
         event["capability_id"] = capability_id
+    event["provenance"] = normalize_provenance(event.get("provenance"), strict=False)
     return event
 
 
@@ -796,11 +954,16 @@ def summarize_ledger(
 
 __all__ = [
     "LEDGER_FILENAME",
+    "PROVENANCE_DRY_RUN",
+    "PROVENANCE_LIVE",
+    "PROVENANCE_SYNTHETIC",
     "SCHEMA_VERSION",
     "VALID_EVENT_TYPES",
+    "VALID_PROVENANCES",
     "OrganInstrumentationSpan",
     "emit_organ_event",
     "instrument_organ",
+    "normalize_provenance",
     "read_ledger_events",
     "record_organ_activation",
     "resolve_ledger_path",

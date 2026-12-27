@@ -3848,3 +3848,79 @@ test "pass4 P1#9: validate cross-checks sibling pcp_card.json expected_deliverab
         assert bus_comms.lifecycle.cmd_bus_lifecycle(["validate", "--kind", "done", "--file", done_with_sha]) == 0u8
     }
 }
+
+priv layer FreshVmMonotonicClock(wall_ns: i64, step_mono_ns: i64): std.sys.Clock needs { std.sys.Clock.TestControl } {
+    fn now() -> u64 {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: step_mono_ns })
+        std.sys.Clock.Test.reading()
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: wall_ns }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0
+    }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "ci clock cure: launch-one commits reservation cleanly on fresh VM monotonic clock (< 1e12 ns)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("lc-ci-clock-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let ops_dir = std.path.join(root, ".ops")
+        let shifts_dir = std.path.join(ops_dir, "shifts")
+        std.sys.Fs.make_dir_all(shifts_dir)?
+        let reg_path = std.path.join(ops_dir, "fresh_vm_clock_reg.json")
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = "127.0.0.1:$port"
+
+        let replies: Vec<str> = [
+            http_json_reply("200 OK", "{\"conversation\":{\"id\":\"cid-fresh-vm-clock\",\"model\":\"gemini-helium-medium\"}}"),
+            http_json_reply("200 OK", "{\"ok\":true}"),
+        ]
+
+        // Simulate a newly booted CI VM: monotonic uptime starts at 1.0 s (< 1e12 ns)
+        // and advances by 0.5 ms (500_000 ns) per read (> RESERVATION_TTL_SECS=300 if
+        // mistakenly treated as seconds), while wall() reports a real Unix epoch time.
+        let rc: u8 = 255u8
+        let mono_sample: u64 = 0u64
+        let wall_sample_ns: i64 = 0
+        scope {
+            let srv = fork {
+                serve_sequence(listener, replies)?
+            }
+            provide { std.sys.Clock.Test } {
+                std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+                provide {
+                    MockRpcEnv(addr, "csrf-fresh-vm-clock"),
+                    FreshVmMonotonicClock(1_770_000_000_000_000_000, 500_000),
+                } {
+                    mono_sample = std.sys.Clock.now()
+                    wall_sample_ns = std.sys.Clock.wall().ns
+                    rc = bus_comms.lifecycle.cmd_bus_lifecycle([
+                        "launch-one",
+                        "--slot", "slot-fresh-vm-clock",
+                        "--title", "Fresh VM Clock Cure",
+                        "--model", "gemini-helium-medium",
+                        "--owned-glob", "src/fresh_vm_clock.blood",
+                        "--registry-json", reg_path.clone(),
+                        "--ops-dir", ops_dir.clone(),
+                        "--shifts-dir", shifts_dir.clone(),
+                        "--repo-root", root.clone(),
+                    ])
+                }
+            }
+            let _ = std.tasks.Task.join(move srv)?
+        }
+
+        assert mono_sample < 1_000_000_000_000u64
+        assert wall_sample_ns == 1_770_000_000_000_000_000
+        assert rc == 0u8
+        assert registry_row_status(reg_path, "cid-fresh-vm-clock")? == "active"
+        assert path_exists_quiet(std.path.join(shifts_dir, "cid-fresh-vm-clock.json"))
+    }
+}

@@ -414,14 +414,11 @@ priv fn normalize_drive_key(p: str) -> str {
 }
 
 priv fn now_epoch_secs() -> i64 needs { std.sys.Clock } {
-    let raw: i64 = std.sys.Clock.now().to_i64()
-    if raw <= 0 {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 {
         return 0
     }
-    if raw >= 1000000000000 {
-        return raw / 1000000000
-    }
-    raw
+    ns / 1_000_000_000
 }
 
 priv fn split_csv(raw: str) -> Vec<str> {

@@ -21,11 +21,16 @@ from typing import Any
 
 CARD_HINTS_PATH_ENV = "FRACTALPUS_CARD_HINTS_PATH"
 CARD_HINTS_MAX_BYTES_ENV = "FRACTALPUS_CARD_HINTS_MAX_BYTES"
+CARD_HINTS_MAX_ENTRIES_ENV = "FRACTALPUS_CARD_HINTS_MAX_ENTRIES"
+DEFAULT_CARD_HINTS_FIFO_WINDOW = 2000
+_UNSET = object()
 _ORGAN_ID = "fractalpus.infra.card_hints"
 
 __all__ = [
     "CARD_HINTS_MAX_BYTES_ENV",
+    "CARD_HINTS_MAX_ENTRIES_ENV",
     "CARD_HINTS_PATH_ENV",
+    "DEFAULT_CARD_HINTS_FIFO_WINDOW",
     "resolve_card_hints_path",
     "register_card_hint",
     "lookup_card_hint",
@@ -83,6 +88,28 @@ def _emit_card_hints_decision_effect(
         )
     except Exception:
         return None
+
+
+def _resolve_entry_window(
+    max_entries: int | None | object = _UNSET,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> int | None:
+    if max_entries is not _UNSET:
+        if max_entries is None or isinstance(max_entries, bool):
+            return None
+        return int(max_entries) if int(max_entries) > 0 else None
+    environ = os.environ if env is None else env
+    raw = environ.get(CARD_HINTS_MAX_ENTRIES_ENV, "").strip()
+    if not raw:
+        return DEFAULT_CARD_HINTS_FIFO_WINDOW
+    if raw.lower() in {"0", "none", "unlimited", "off", "false"}:
+        return None
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return DEFAULT_CARD_HINTS_FIFO_WINDOW
+    return parsed if parsed > 0 else None
 
 
 def _resolve_max_bytes(
@@ -250,6 +277,7 @@ def register_card_hint(
     no_central_index: bool = False,
     hints_path: str | Path | None = None,
     env: Mapping[str, str] | None = None,
+    max_entries: int | None | object = _UNSET,
     max_bytes: int | None = None,
 ) -> Path:
     """Register or update a card hint entry atomically and return the hints file path."""
@@ -268,8 +296,14 @@ def register_card_hint(
         "no_central_index": bool(no_central_index),
         "updated_utc": datetime.now(timezone.utc).isoformat(),
     }
+    effective_max_entries = _resolve_entry_window(max_entries, env=env)
     effective_max_bytes = _resolve_max_bytes(max_bytes, env=env)
-    bounded = _evict_oldest(entries, max_bytes=effective_max_bytes, preserve_key=key)
+    bounded = _evict_oldest(
+        entries,
+        max_entries=effective_max_entries,
+        max_bytes=effective_max_bytes,
+        preserve_key=key,
+    )
     evicted_count = len(entries) - len(bounded)
     _atomic_write_json(target, bounded)
     _emit_card_hints_decision_effect(

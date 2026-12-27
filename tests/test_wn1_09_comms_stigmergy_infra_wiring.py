@@ -52,6 +52,7 @@ from fractalpus.comms.router import (
 )
 from fractalpus.infra.card_hints import (
     CARD_HINTS_MAX_BYTES_ENV,
+    CARD_HINTS_MAX_ENTRIES_ENV,
     CARD_HINTS_PATH_ENV,
     lookup_card_hint,
     prune_card_hints,
@@ -987,8 +988,31 @@ def test_infra_card_hints_zero_invented_cap_and_byte_budget_eviction(
     hints_file.parent.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv(CARD_HINTS_PATH_ENV, str(hints_file))
     monkeypatch.delenv(CARD_HINTS_MAX_BYTES_ENV, raising=False)
+    monkeypatch.delenv(CARD_HINTS_MAX_ENTRIES_ENV, raising=False)
 
-    # Seed 2045 entries directly, then register 5 via register_card_hint to cross 2050
+    # 1. Default FIFO eviction preserves backward-compatible 2000-entry window
+    fifo_file = tmp_path / "cache" / "card_hints_fifo.json"
+    fifo_seed: dict[str, dict[str, Any]] = {}
+    for idx in range(2000):
+        cid = f"fifo-{idx:04d}"
+        fifo_seed[cid] = {
+            "conversation_id": cid,
+            "card_path": str(tmp_path / f"{cid}.json"),
+            "updated_utc": f"2026-01-01T00:{idx // 60:02d}:{idx % 60:02d}+00:00",
+        }
+    fifo_file.write_text(json.dumps(fifo_seed, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+    register_card_hint(
+        conversation_id="fifo-newest",
+        card_path=tmp_path / "fifo-newest.json",
+        hints_path=fifo_file,
+    )
+    fifo_loaded = json.loads(fifo_file.read_text(encoding="utf-8"))
+    assert len(fifo_loaded) == len(fifo_seed)
+    assert "fifo-newest" in fifo_loaded
+    assert "fifo-0000" not in fifo_loaded
+
+    # 2. Unbounded override via FRACTALPUS_CARD_HINTS_MAX_ENTRIES=0 disables entry eviction
+    monkeypatch.setenv(CARD_HINTS_MAX_ENTRIES_ENV, "0")
     seed_count = 2045
     extra_count = 5
     total_entries = seed_count + extra_count

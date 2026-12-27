@@ -28,6 +28,15 @@ pub enum FedPayloadKind {
 }
 
 @derive(Copy, Eq, Hash, Show)
+pub enum FedProofKind {
+    ValidProof,
+    EmptyDigest,
+    EpochMismatch,
+    IssuerMismatch,
+    EmptyCapsuleId,
+}
+
+@derive(Copy, Eq, Hash, Show)
 pub struct FedState {
     pub phase: FedConsentPhase,
     pub allow_read: bool,
@@ -42,6 +51,7 @@ pub struct FedState {
     pub out_of_scope_bypass: bool,
     pub revoked_access_allowed: bool,
     pub redaction_leaked_secret: bool,
+    pub invalid_proof_accepted: bool,
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -55,6 +65,7 @@ pub enum FedAct {
     MintToken { peer: FedPeerTarget, op: FedOpKind },
     ExecuteRead { peer: FedPeerTarget },
     ExecutePublish { peer: FedPeerTarget, payload: FedPayloadKind },
+    ExecutePublishProof { peer: FedPeerTarget, payload: FedPayloadKind, proof: FedProofKind },
 }
 
 @derive(Copy)
@@ -62,6 +73,7 @@ pub struct FedModel {
     pub inject_unasked_silent_grant: bool,
     pub inject_out_of_scope_peer_bypass: bool,
     pub inject_redaction_secret_leak: bool,
+    pub inject_invalid_proof_accepted: bool,
 }
 
 priv fn fed_same_peer(a: FedPeerTarget, b: FedPeerTarget) -> bool {
@@ -73,6 +85,10 @@ priv fn fed_same_peer(a: FedPeerTarget, b: FedPeerTarget) -> bool {
 
 priv fn fed_payload_is_secret(p: FedPayloadKind) -> bool {
     !(p is FedPayloadKind.Clean)
+}
+
+priv fn fed_proof_is_valid(p: FedProofKind) -> bool {
+    p is FedProofKind.ValidProof
 }
 
 priv fn fed_scope_allows(s: FedState, peer: FedPeerTarget, op: FedOpKind) -> bool {
@@ -118,6 +134,17 @@ priv fn fed_can_exec_publish(m: FedModel, s: FedState, peer: FedPeerTarget) -> b
     }
 }
 
+priv fn fed_can_exec_publish_proof(m: FedModel, s: FedState, peer: FedPeerTarget, proof: FedProofKind) -> bool {
+    if !s.has_token || !(s.token_op is FedOpKind.Publish) {
+        return false
+    }
+    match (s.phase) {
+        FedConsentPhase.Unasked => m.inject_unasked_silent_grant && (fed_proof_is_valid(proof) || m.inject_invalid_proof_accepted),
+        FedConsentPhase.Declined => false,
+        FedConsentPhase.Granted => ((fed_scope_allows(s, peer, FedOpKind.Publish) && fed_same_peer(s.token_peer, peer)) || m.inject_out_of_scope_peer_bypass) && (fed_proof_is_valid(proof) || m.inject_invalid_proof_accepted),
+    }
+}
+
 pub fn fed_init_state() -> FedState {
     FedState {
         phase: FedConsentPhase.Unasked,
@@ -133,6 +160,7 @@ pub fn fed_init_state() -> FedState {
         out_of_scope_bypass: false,
         revoked_access_allowed: false,
         redaction_leaked_secret: false,
+        invalid_proof_accepted: false,
     }
 }
 
@@ -148,6 +176,7 @@ impl verify.Named<FedAct> for FedModel {
             FedAct.MintToken { .. } => "mint_token",
             FedAct.ExecuteRead { .. } => "execute_read",
             FedAct.ExecutePublish { .. } => "execute_publish",
+            FedAct.ExecutePublishProof { .. } => "execute_publish_proof",
         }
     }
 }
@@ -199,6 +228,26 @@ impl verify.Model<FedState, FedAct> for FedModel {
             out.push(FedAct.ExecutePublish { peer: FedPeerTarget.ForeignPeer, payload: FedPayloadKind.Clean })
             out.push(FedAct.ExecutePublish { peer: FedPeerTarget.ForeignPeer, payload: FedPayloadKind.SecretEnv })
         }
+
+        if fed_can_exec_publish_proof(m, s, FedPeerTarget.AllowedPeer, FedProofKind.ValidProof) {
+            out.push(FedAct.ExecutePublishProof { peer: FedPeerTarget.AllowedPeer, payload: FedPayloadKind.Clean, proof: FedProofKind.ValidProof })
+            out.push(FedAct.ExecutePublishProof { peer: FedPeerTarget.AllowedPeer, payload: FedPayloadKind.SecretEnv, proof: FedProofKind.ValidProof })
+        }
+        if fed_can_exec_publish_proof(m, s, FedPeerTarget.AllowedPeer, FedProofKind.EmptyDigest) {
+            out.push(FedAct.ExecutePublishProof { peer: FedPeerTarget.AllowedPeer, payload: FedPayloadKind.Clean, proof: FedProofKind.EmptyDigest })
+        }
+        if fed_can_exec_publish_proof(m, s, FedPeerTarget.AllowedPeer, FedProofKind.EpochMismatch) {
+            out.push(FedAct.ExecutePublishProof { peer: FedPeerTarget.AllowedPeer, payload: FedPayloadKind.Clean, proof: FedProofKind.EpochMismatch })
+        }
+        if fed_can_exec_publish_proof(m, s, FedPeerTarget.AllowedPeer, FedProofKind.IssuerMismatch) {
+            out.push(FedAct.ExecutePublishProof { peer: FedPeerTarget.AllowedPeer, payload: FedPayloadKind.Clean, proof: FedProofKind.IssuerMismatch })
+        }
+        if fed_can_exec_publish_proof(m, s, FedPeerTarget.AllowedPeer, FedProofKind.EmptyCapsuleId) {
+            out.push(FedAct.ExecutePublishProof { peer: FedPeerTarget.AllowedPeer, payload: FedPayloadKind.Clean, proof: FedProofKind.EmptyCapsuleId })
+        }
+        if fed_can_exec_publish_proof(m, s, FedPeerTarget.ForeignPeer, FedProofKind.ValidProof) {
+            out.push(FedAct.ExecutePublishProof { peer: FedPeerTarget.ForeignPeer, payload: FedPayloadKind.Clean, proof: FedProofKind.ValidProof })
+        }
     }
 
     fn step(m: Self, s: FedState, a: FedAct) -> Option<FedState> {
@@ -230,6 +279,7 @@ impl verify.Model<FedState, FedAct> for FedModel {
                     out_of_scope_bypass: s.out_of_scope_bypass,
                     revoked_access_allowed: s.revoked_access_allowed,
                     redaction_leaked_secret: s.redaction_leaked_secret,
+                    invalid_proof_accepted: s.invalid_proof_accepted,
                 })
             },
             FedAct.GrantPublishOnly => {
@@ -250,6 +300,7 @@ impl verify.Model<FedState, FedAct> for FedModel {
                     out_of_scope_bypass: s.out_of_scope_bypass,
                     revoked_access_allowed: s.revoked_access_allowed,
                     redaction_leaked_secret: s.redaction_leaked_secret,
+                    invalid_proof_accepted: s.invalid_proof_accepted,
                 })
             },
             FedAct.GrantBoth => {
@@ -270,6 +321,7 @@ impl verify.Model<FedState, FedAct> for FedModel {
                     out_of_scope_bypass: s.out_of_scope_bypass,
                     revoked_access_allowed: s.revoked_access_allowed,
                     redaction_leaked_secret: s.redaction_leaked_secret,
+                    invalid_proof_accepted: s.invalid_proof_accepted,
                 })
             },
             FedAct.Decline => {
@@ -290,6 +342,7 @@ impl verify.Model<FedState, FedAct> for FedModel {
                     out_of_scope_bypass: s.out_of_scope_bypass,
                     revoked_access_allowed: s.revoked_access_allowed,
                     redaction_leaked_secret: s.redaction_leaked_secret,
+                    invalid_proof_accepted: s.invalid_proof_accepted,
                 })
             },
             FedAct.Revoke => {
@@ -310,6 +363,7 @@ impl verify.Model<FedState, FedAct> for FedModel {
                     out_of_scope_bypass: s.out_of_scope_bypass,
                     revoked_access_allowed: s.revoked_access_allowed,
                     redaction_leaked_secret: s.redaction_leaked_secret,
+                    invalid_proof_accepted: s.invalid_proof_accepted,
                 })
             },
             FedAct.MintToken { peer, op } => {
@@ -332,6 +386,7 @@ impl verify.Model<FedState, FedAct> for FedModel {
                     out_of_scope_bypass: s.out_of_scope_bypass || is_oos,
                     revoked_access_allowed: s.revoked_access_allowed,
                     redaction_leaked_secret: s.redaction_leaked_secret,
+                    invalid_proof_accepted: s.invalid_proof_accepted,
                 })
             },
             FedAct.ExecuteRead { peer } => {
@@ -355,6 +410,7 @@ impl verify.Model<FedState, FedAct> for FedModel {
                     out_of_scope_bypass: s.out_of_scope_bypass || is_oos,
                     revoked_access_allowed: s.revoked_access_allowed || is_revoked,
                     redaction_leaked_secret: s.redaction_leaked_secret,
+                    invalid_proof_accepted: s.invalid_proof_accepted,
                 })
             },
             FedAct.ExecutePublish { peer, payload } => {
@@ -379,6 +435,33 @@ impl verify.Model<FedState, FedAct> for FedModel {
                     out_of_scope_bypass: s.out_of_scope_bypass || is_oos,
                     revoked_access_allowed: s.revoked_access_allowed || is_revoked,
                     redaction_leaked_secret: s.redaction_leaked_secret || leaked,
+                    invalid_proof_accepted: s.invalid_proof_accepted,
+                })
+            },
+            FedAct.ExecutePublishProof { peer, payload, proof } => {
+                if !fed_can_exec_publish_proof(m, s, peer, proof) {
+                    return Option<FedState>.None
+                }
+                let is_unasked = s.phase is FedConsentPhase.Unasked
+                let is_oos = (s.phase is FedConsentPhase.Granted) && (!fed_scope_allows(s, peer, FedOpKind.Publish) || !fed_same_peer(s.token_peer, peer))
+                let is_revoked = s.token_revoked
+                let leaked = fed_payload_is_secret(payload) && m.inject_redaction_secret_leak
+                let bad_proof = !fed_proof_is_valid(proof)
+                Option.Some(FedState {
+                    phase: s.phase,
+                    allow_read: s.allow_read,
+                    allow_publish: s.allow_publish,
+                    has_token: s.has_token,
+                    token_peer: s.token_peer,
+                    token_op: s.token_op,
+                    token_revoked: s.token_revoked,
+                    prompted_after_decline: s.prompted_after_decline,
+                    unasked_silent_grant: s.unasked_silent_grant || is_unasked,
+                    declined_cross_project_allowed: s.declined_cross_project_allowed || (s.phase is FedConsentPhase.Declined),
+                    out_of_scope_bypass: s.out_of_scope_bypass || is_oos,
+                    revoked_access_allowed: s.revoked_access_allowed || is_revoked,
+                    redaction_leaked_secret: s.redaction_leaked_secret || leaked,
+                    invalid_proof_accepted: s.invalid_proof_accepted || bad_proof,
                 })
             },
         }
@@ -396,6 +479,9 @@ impl verify.Model<FedState, FedAct> for FedModel {
         }
         if s.redaction_leaked_secret {
             broken.push(verify.FailureId.invariant("federation", verify.FailureKind.Custom("redaction_secret_leak")))
+        }
+        if s.invalid_proof_accepted {
+            broken.push(verify.FailureId.invariant("federation", verify.FailureKind.Custom("invalid_proof_accepted")))
         }
     }
 }

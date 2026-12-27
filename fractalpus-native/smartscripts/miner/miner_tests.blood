@@ -327,3 +327,103 @@ test "ledger record_smartscript_run_with_mode enforces null-work and dry_run hon
         assert sum_live.skipped_lines == 0
     }
 }
+
+// ============================================================================
+// 7. Multi-Step Trajectory Sequence Mining (Bigrams, Trigrams, Resilience)
+// ============================================================================
+
+test "mine_trajectory_sequences mines bigrams and trigrams with deterministic ordering and min_support filtering" {
+    provide { std.sys.Random.Fixed } {
+        let lines = ""
+        // Trajectory 1: git status -> git diff -> cargo test
+        lines.push("{\"steps\":[")
+        lines.push("{\"action\":\"shell\",\"command\":\"git status\"},")
+        lines.push("{\"action\":\"assert\",\"step_kind\":\"assertion\"},")
+        lines.push("{\"action\":\"shell\",\"command\":\"git diff\"},")
+        lines.push("{\"action\":\"shell\",\"command\":\"cargo test\"}")
+        lines.push("]}\n")
+        // Trajectory 2: git status -> git diff -> cargo test
+        lines.push("{\"steps\":[")
+        lines.push("{\"action\":\"shell\",\"params\":{\"argv\":[\"git\",\"status\"]}},")
+        lines.push("{\"action\":\"shell\",\"params\":{\"argv\":[\"git\",\"diff\"]}},")
+        lines.push("{\"action\":\"shell\",\"params\":{\"argv\":[\"cargo\",\"test\"]}}")
+        lines.push("]}\n")
+        // Trajectory 3: alpha -> beta -> git status -> git diff
+        lines.push("{\"steps\":[")
+        lines.push("{\"action\":\"shell\",\"command\":\"alpha\"},")
+        lines.push("{\"action\":\"shell\",\"command\":\"beta\"},")
+        lines.push("{\"action\":\"shell\",\"command\":\"git status\"},")
+        lines.push("{\"action\":\"shell\",\"command\":\"git diff\"}")
+        lines.push("]}\n")
+        // Trajectory 4: alpha -> beta (tie with git diff -> cargo test at count 2; alpha -> beta sorts first asc)
+        lines.push("{\"steps\":[")
+        lines.push("{\"action\":\"shell\",\"command\":\"alpha\"},")
+        lines.push("{\"action\":\"shell\",\"command\":\"beta\"}")
+        lines.push("]}\n")
+
+        // Bigrams (window=2, min_support=2):
+        //   "git status -> git diff" : 3
+        //   "alpha -> beta"          : 2 (lexicographically before "git diff -> cargo test")
+        //   "git diff -> cargo test" : 2
+        //   "beta -> git status"     : 1 (filtered out)
+        let bigrams = mine_trajectory_sequences(lines, 2, 2)?
+        assert bigrams.len() == 3
+        assert bigrams[0].sequence == "git status -> git diff"
+        assert bigrams[0].count == 3
+        assert bigrams[0].window == 2
+        assert bigrams[1].sequence == "alpha -> beta"
+        assert bigrams[1].count == 2
+        assert bigrams[1].window == 2
+        assert bigrams[2].sequence == "git diff -> cargo test"
+        assert bigrams[2].count == 2
+        assert bigrams[2].window == 2
+
+        // Trigrams (window=3, min_support=2):
+        //   "git status -> git diff -> cargo test" : 2
+        let trigrams = mine_trajectory_sequences(lines, 3, 2)?
+        assert trigrams.len() == 1
+        assert trigrams[0].sequence == "git status -> git diff -> cargo test"
+        assert trigrams[0].count == 2
+        assert trigrams[0].window == 3
+
+        // Guard window == 0 -> empty result
+        let invalid = mine_trajectory_sequences(lines, 0, 1)?
+        assert invalid.len() == 0
+    }
+}
+
+test "mine_trajectory_sequences handles malformed JSONL, missing or non-array steps, and empty input" {
+    provide { std.sys.Random.Fixed } {
+        let empty = mine_trajectory_sequences("", 2, 2)?
+        assert empty.len() == 0
+
+        let lines = ""
+        lines.push("not-json-at-all\n")
+        lines.push("{\"steps\": \"not-an-array\"}\n")
+        lines.push("{\"command\":\"flat-no-steps\"}\n")
+        lines.push("{\"steps\":[{\"command\":\"only-one\"}]}\n")
+        lines.push("{\"steps\":[{\"command\":\"a\"}, TRUNCATED\n")
+        lines.push("{\"steps\":[{\"command\":\"ls\"},{\"command\":\"pwd\"}]}\n")
+        lines.push("{\"steps\":[{\"command\":\"ls\"},{\"command\":\"pwd\"}]}\n")
+
+        let seqs = mine_trajectory_sequences(lines, 2, 2)?
+        assert seqs.len() == 1
+        assert seqs[0].sequence == "ls -> pwd"
+        assert seqs[0].count == 2
+        assert seqs[0].window == 2
+    }
+}
+
+test "mine_trajectory_sequences normalizes Windows and Unix temp paths across sequences" {
+    provide { std.sys.Random.Fixed } {
+        let lines = ""
+        lines.push("{\"steps\":[{\"command\":\"cat /tmp/run_1/out.log\"},{\"command\":\"grep err /tmp/run_1/out.log\"}]}\n")
+        lines.push("{\"steps\":[{\"command\":\"cat C:\\\\Temp\\\\job_42\\\\out.log\"},{\"command\":\"grep err C:/Temp/job_99/out.log\"}]}\n")
+
+        let seqs = mine_trajectory_sequences(lines, 2, 2)?
+        assert seqs.len() == 1
+        assert seqs[0].sequence == "cat <TMP_PATH> -> grep err <TMP_PATH>"
+        assert seqs[0].count == 2
+        assert seqs[0].window == 2
+    }
+}

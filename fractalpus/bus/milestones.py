@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import uuid
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from fractalpus.bus import register_bus_command
 from fractalpus.capability_discovery import (
@@ -66,6 +68,60 @@ def _save(db, state):
     )
 
 
+def _emit_bus_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus.milestones"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _record_invocation(ops, execution, detail):
     fields = dict(
         stage="invoked",
@@ -112,6 +168,11 @@ def _record_invocation(ops, execution, detail):
 def _release(db, ops, name, target):
     # Serialize competing final arrivals and checkpoint each external effect.
     # Stable keys cover a crash between router acceptance and SQLite commit.
+    delivered_envelope_id = None
+    new_ledger_event_id = None
+    execution = None
+    arrivals_count = 0
+    required_count = 0
     with db:
         db.execute("BEGIN IMMEDIATE")
         state = _load(db, name)
@@ -140,7 +201,8 @@ def _release(db, ops, name, target):
                 or result.get("envelope_id") != envelope.envelope_id
             ):
                 raise ValueError(f"Wake failed for {target}")
-            state["deliveries"][target] = result["envelope_id"]
+            delivered_envelope_id = result["envelope_id"]
+            state["deliveries"][target] = delivered_envelope_id
         elif not state["ledger_event"]:
             # Router acceptance does not establish downstream consumption.
             event = _record_invocation(
@@ -157,8 +219,45 @@ def _release(db, ops, name, target):
                     },
                 },
             )
-            state["ledger_event"] = event["event_id"]
+            new_ledger_event_id = event["event_id"]
+            arrivals_count = len(state["arrivals"])
+            required_count = len(state["required"])
+            state["ledger_event"] = new_ledger_event_id
         _save(db, state)
+    # #2593 contract: direct _run/_release calls without FRACTALPUS_OPS_DIR keep ops/capability_ledger.jsonl to the single bus.milestone barrier record.
+    if os.environ.get("FRACTALPUS_OPS_DIR"):
+        if delivered_envelope_id is not None:
+            _emit_bus_decision_effect(
+                action="release",
+                effective=True,
+                consumer_id="org_bus.milestone_wake_consumer",
+                activation_mechanism="fractalpus.bus.milestones:_release",
+                before=f"pending:{target}",
+                after=f"delivered:{delivered_envelope_id}",
+                receipt_id=f"milestone:{name}:{target}:{delivered_envelope_id}",
+                ops_dir=ops,
+                detail={
+                    "milestone": name,
+                    "target": target,
+                    "envelope_id": delivered_envelope_id,
+                },
+            )
+        elif new_ledger_event_id is not None:
+            _emit_bus_decision_effect(
+                action="release",
+                effective=False,
+                consumer_id="org_bus.milestone_barrier_consumer",
+                activation_mechanism="fractalpus.bus.milestones:_release",
+                before=f"arrivals:{arrivals_count}/{required_count}",
+                after=f"barrier_invoked:{new_ledger_event_id}",
+                receipt_id=f"milestone:{name}:barrier:{execution}",
+                ops_dir=ops,
+                detail={
+                    "milestone": name,
+                    "execution_id": execution,
+                    "ledger_event": new_ledger_event_id,
+                },
+            )
 
 
 def _run(args):
@@ -216,14 +315,61 @@ def _run(args):
         state = _load(db, name)
         state["pending"] = sorted(set(state["required"]) - state["arrivals"].keys())
         state["complete"] = bool(state["ledger_event"])
+        # #2593 contract: direct _run/_release calls without FRACTALPUS_OPS_DIR keep ops/capability_ledger.jsonl to the single bus.milestone barrier record.
+        if os.environ.get("FRACTALPUS_OPS_DIR"):
+            _emit_bus_decision_effect(
+                action="run",
+                effective=args.action in ("create", "arrive"),
+                consumer_id="org_bus.milestone_cli_consumer",
+                activation_mechanism="fractalpus.bus.milestones:_run",
+                before=f"{args.action}:{name}",
+                after=f"complete:{state['complete']}:pending:{len(state['pending'])}",
+                receipt_id=f"milestone:{args.action}:{name}:{state['id']}",
+                ops_dir=ops,
+                detail={
+                    "subaction": args.action,
+                    "milestone": name,
+                    "complete": bool(state["complete"]),
+                    "pending_count": len(state["pending"]),
+                },
+            )
         return state
 
 
 def _handle(args):
+    ops_hint = Path(args.ops_dir) if getattr(args, "ops_dir", None) else None
+    action_name = getattr(args, "action", "unknown")
+    milestone_name = getattr(args, "name", "")
     try:
-        print(json.dumps({"ok": True, **_run(args)}))
+        state = _run(args)
+        _emit_bus_decision_effect(
+            action="handle",
+            effective=action_name in ("create", "arrive"),
+            consumer_id="org_bus.milestone_cli_consumer",
+            activation_mechanism="fractalpus.bus.milestones:_handle",
+            before=f"{action_name}:{milestone_name}",
+            after=f"ok:complete:{state.get('complete', False)}",
+            receipt_id=f"milestone:handle:{milestone_name or 'unknown'}",
+            ops_dir=ops_hint,
+            detail={
+                "subaction": action_name,
+                "complete": bool(state.get("complete", False)),
+            },
+        )
+        print(json.dumps({"ok": True, **state}))
         return 0
     except (ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
+        _emit_bus_decision_effect(
+            action="handle",
+            effective=False,
+            consumer_id="org_bus.milestone_cli_consumer",
+            activation_mechanism="fractalpus.bus.milestones:_handle",
+            before=f"{action_name}:{milestone_name}",
+            after=f"error:{type(exc).__name__}",
+            receipt_id=f"milestone:error:{milestone_name or 'unknown'}",
+            ops_dir=ops_hint,
+            detail={"error_type": type(exc).__name__},
+        )
         print(json.dumps({"ok": False, "error": str(exc)}))
         return 2
 

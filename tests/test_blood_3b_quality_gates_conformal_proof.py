@@ -37,7 +37,7 @@ EXPECTED_MANIFEST_LINES: list[str] = [
     '    name: "fractalpus_quality_gates"',
     '    version: "0.1.0"',
     '    entry: "fractalpus_quality_gates.main"',
-    "    caps: [.Clock, .Env, .Random, .Stdio]",
+    "    caps: [.Clock, .Env, .Fs, .Random, .Stdio]",
     "    test_caps: [.Clock, .Fs, .Env]",
     "}",
 ]

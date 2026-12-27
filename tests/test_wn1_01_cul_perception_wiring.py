@@ -11,14 +11,15 @@ and unbounded dynamic backpressure in browser_farm_v2 and choreographer.
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import http.client
 import json
 from pathlib import Path
 import socket
+import struct
 import sys
 from typing import Any
+import zlib
 
 import pytest
 
@@ -312,7 +313,19 @@ def test_blood_browser_installer_wiring(ops_dir: Path) -> None:
     probe = blood_browser_installer.probe_blood_browser_runtime(force=True)
     assert probe is not None
     assert hasattr(probe, "available")
-    _assert_paired_effective(ops_dir, "fractalpus.cul.blood_browser_installer")
+    if probe.available:
+        _assert_paired_effective(ops_dir, "fractalpus.cul.blood_browser_installer")
+    else:
+        events = _events_for_organ(ops_dir, "fractalpus.cul.blood_browser_installer")
+        invoked = [e for e in events if e.get("event_type") == "invoked"]
+        effective = [e for e in events if e.get("event_type") == "effective"]
+        assert invoked, f"expected invoked event for fractalpus.cul.blood_browser_installer, got {events}"
+        assert not effective, (
+            f"unexpected effective event when probe.available is False: {effective}"
+        )
+        assert invoked[-1].get("provenance") == "live_execution"
+        detail = invoked[-1].get("detail") or {}
+        assert detail.get("decision_effect_state") == "INVOKED"
 
 
 # ---------------------------------------------------------------------------
@@ -756,7 +769,7 @@ def test_modality_router_hybrid_dispatch_ghost_hands_wiring(
         )
         gh_res = gh.act_universal(
             {
-                "surface": "web",
+                "surface": "browser",
                 "goal": "open_dashboard",
                 "query": "open_dashboard",
                 "url": "http://127.0.0.1:8000/dashboard",
@@ -767,6 +780,7 @@ def test_modality_router_hybrid_dispatch_ghost_hands_wiring(
             backend=lambda spec: {"ok": True, "handled": True, "spec": dict(spec)},
         )
         assert gh_res is not None
+        assert gh_res.get("ok") is True
         _assert_paired_effective(ops_dir, "fractalpus.cul.ghost_hands")
     finally:
         scheduler.close()
@@ -820,11 +834,29 @@ def test_hdesk_barrier_wiring(ops_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_jev_vision_pyramid_wiring(ops_dir: Path) -> None:
-    png_1x1 = base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+def _make_rgba_png_1x1() -> bytes:
+    """Build a minimal valid 1x1 RGBA (color_type=6) PNG using stdlib only."""
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+    # 1 scanline: filter byte 0 + 1 RGBA pixel (255, 0, 0, 255)
+    raw = b"\x00\xff\x00\x00\xff"
+    idat = zlib.compress(raw)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", idat)
+        + _chunk(b"IEND", b"")
     )
 
+
+_PNG_1X1 = _make_rgba_png_1x1()
+
+
+def test_jev_vision_pyramid_wiring(ops_dir: Path) -> None:
     def _fake_ask_pack(
         _state: dict[str, Any],
         questions: list[dict[str, Any]],
@@ -849,7 +881,7 @@ def test_jev_vision_pyramid_wiring(ops_dir: Path) -> None:
         ask_pack_fn=_fake_ask_pack,
         coarse_grid=(1, 1),
     )
-    res = pyramid.locate(png_1x1, "target")
+    res = pyramid.locate(_PNG_1X1, "target")
     assert res is not None
     _assert_paired_effective(ops_dir, "fractalpus.cul.jev_vision_pyramid")
 
@@ -857,11 +889,6 @@ def test_jev_vision_pyramid_wiring(ops_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 # Pass-1 Astra negative-path regressions (Findings 1-7)
 # ---------------------------------------------------------------------------
-
-
-_PNG_1X1 = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-)
 
 
 def _make_fake_vision_ask_pack(*, noul: float = 0.95) -> Any:

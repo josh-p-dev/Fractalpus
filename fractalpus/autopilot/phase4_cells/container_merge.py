@@ -49,17 +49,10 @@ def _merge_member_segments_3way(
     b_map, b_ord = bm_t
     o_map, o_ord = om_t
     t_map, t_ord = tm_t
-
-    ordered_keys: list[str] = []
-    for k in (*b_ord, *o_ord, *t_ord):
-        if k not in ordered_keys:
-            ordered_keys.append(k)
-
+    ordered_keys = list(dict.fromkeys((*b_ord, *o_ord, *t_ord)))
     merged: list[_SemanticSegment] = []
     for k in ordered_keys:
-        bs = b_map.get(k)
-        os_ = o_map.get(k)
-        ts = t_map.get(k)
+        bs, os_, ts = b_map.get(k), o_map.get(k), t_map.get(k)
         bv = _norm_body(bs.text) if bs else None
         ov = _norm_body(os_.text) if os_ else None
         tv = _norm_body(ts.text) if ts else None
@@ -188,23 +181,15 @@ def _try_recursive_container_merge(
 # ---------------------------------------------------------------------------
 
 
-def _set_merge_ordered(
-    b_items: list[str], o_items: list[str], t_items: list[str]
-) -> list[str]:
-    b_set = set(b_items)
-    o_set = set(o_items)
-    t_set = set(t_items)
-    rem_o = b_set - o_set
-    rem_t = b_set - t_set
+def _set_merge_ordered(b_items: list[str], o_items: list[str], t_items: list[str]) -> list[str]:
+    b_set, o_set, t_set = set(b_items), set(o_items), set(t_items)
+    rem = (b_set - o_set) | (b_set - t_set)
     out: list[str] = []
     seen: set[str] = set()
     for item in (*o_items, *t_items):
-        if item in seen:
-            continue
-        if item in rem_o or item in rem_t:
-            continue
-        seen.add(item)
-        out.append(item)
+        if item not in seen and item not in rem:
+            seen.add(item)
+            out.append(item)
     return out
 
 
@@ -410,7 +395,102 @@ def _merge_imports_3way(
     )
 
 
+def _find_import_binding_conflict(lang: str | None, merged_imports: list[str]) -> str | None:
+    """Return the first local binding bound to two distinct import targets, or None."""
+    bindings: dict[Any, str] = {}
+
+    def _bind(key: Any, local: str, target: str) -> str | None:
+        prev = bindings.get(key)
+        if prev is not None and prev != target:
+            return local
+        bindings[key] = target
+        return None
+
+    for stmt in merged_imports:
+        if lang == "python":
+            try:
+                tree = ast.parse(stmt)
+            except SyntaxError:
+                continue
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    for a in node.names:
+                        top = a.name.split(".")[0]
+                        hit = _bind(a.asname or top, a.asname or top, f"module:{a.name}" if a.asname else f"pkg:{top}")
+                        if hit:
+                            return hit
+                elif isinstance(node, ast.ImportFrom):
+                    pfx = "." * (node.level or 0) + (node.module or "")
+                    for a in node.names:
+                        if a.name != "*":
+                            local = a.asname or a.name
+                            hit = _bind(local, local, f"from:{pfx}.{a.name}")
+                            if hit:
+                                return hit
+        elif lang == "typescript":
+            m = re.match(r"""^\s*import\s+(type\s+)?([\s\S]+?)\s+from\s+(['"])([^'"]+)\3\s*;?\s*$""", stmt.strip())
+            if not m:
+                continue
+            is_type, clause, spec = bool(m.group(1)), m.group(2).strip(), m.group(4)
+            def_part, brace_part = clause, ""
+            if "{" in clause and clause.endswith("}"):
+                before, brace_part = clause.split("{", 1)
+                def_part, brace_part = before.rstrip(" ,").strip(), brace_part[:-1]
+            if def_part:
+                ns_m = re.match(r"^\*\s+as\s+([A-Za-z_$][\w$]*)$", def_part)
+                name, tgt = (ns_m.group(1), f"{spec}:*") if ns_m else (def_part, f"{spec}:default")
+                if ns_m or re.match(r"^[A-Za-z_$][\w$]*$", def_part):
+                    hit = _bind((is_type, name), name, tgt)
+                    if hit:
+                        return hit
+            for raw in brace_part.split(","):
+                it = re.sub(r"\s+", " ", raw.strip())
+                if not it:
+                    continue
+                it_type = is_type or it.startswith("type ")
+                it = it[5:].strip() if it.startswith("type ") else it
+                parts = re.split(r"\s+as\s+", it, maxsplit=1)
+                orig, local = parts[0].strip(), parts[-1].strip()
+                hit = _bind((it_type, local), local, f"{spec}:named:{orig}")
+                if hit:
+                    return hit
+        elif lang == "go":
+            for alias, path in _extract_go_imports_from_source(stmt):
+                if alias not in ("_", "."):
+                    local = alias or re.sub(r"/v\d+$", "", path).rsplit("/", 1)[-1]
+                    hit = _bind(local, local, path)
+                    if hit:
+                        return hit
+        elif lang == "rust":
+            m = re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([\s\S]+?);\s*$", stmt.strip())
+            if not m:
+                continue
+            expr = re.sub(r"\s+", " ", m.group(1).strip())
+            if "{" in expr and expr.endswith("}") and expr.count("{") == 1:
+                pfx_p, inner_p = expr.split("{", 1)
+                pfx = pfx_p.rstrip(": ").strip()
+                for raw in inner_p[:-1].split(","):
+                    it = raw.strip()
+                    if not it or it in ("*", "self"):
+                        continue
+                    parts = re.split(r"\s+as\s+", it, maxsplit=1)
+                    src, local = parts[0].strip(), parts[-1].strip()
+                    if src != "*" and not (len(parts) == 1 and src == "self"):
+                        hit = _bind(local, local, pfx if src == "self" else f"{pfx}::{src}")
+                        if hit:
+                            return hit
+            elif expr != "self" and not expr.endswith("::*"):
+                parts = re.split(r"\s+as\s+", expr, maxsplit=1)
+                src = parts[0].strip()
+                local = parts[1].strip() if len(parts) == 2 else src.rsplit("::", 1)[-1]
+                hit = _bind(local, local, src)
+                if hit:
+                    return hit
+    return None
+
+
 __all__ = [
+    "_find_import_binding_conflict",
     "_merge_imports_3way",
     "_merge_member_segments_3way",
     "_set_merge_ordered",

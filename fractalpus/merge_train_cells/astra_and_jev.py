@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -377,3 +378,106 @@ def _parse_astra_output(raw_text: str, rc: int) -> dict[str, Any]:
         return {"ok": True, "reason": "parsed_text", "severity_counts": counts, "session_id": None, "stubbed": False}
 
     return {"ok": False, "reason": "unparseable_output", "severity_counts": zero_counts}
+
+
+_JEV_DRIFT_BLOCK_WORDS = frozenset(
+    {"fail", "failed", "block", "blocked", "reject", "rejected", "error", "timeout"}
+)
+_JEV_DRIFT_POLICIES = frozenset({"off", "advisory", "gate"})
+
+
+def _is_finite_score(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def evaluate_jev_semantic_drift_gate(
+    *,
+    repo_root: Path,
+    base: str,
+    branches: Sequence[str],
+    touched_files: Sequence[str],
+    ast_findings: Sequence[dict[str, Any]],
+    diff_text: str = "",
+    policy: str = "advisory",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Hosted Jev 1.16.0 semantic drift gate (never claims local-only/zero-cost execution)."""
+    norm_policy = str(policy or "advisory").strip().lower()
+    if norm_policy not in _JEV_DRIFT_POLICIES:
+        norm_policy = "gate"
+    if dry_run:
+        return {"enabled": False, "policy": norm_policy, "verdict": "skipped", "blocked": False, "reason": "dry_run"}
+    if norm_policy == "off":
+        return {"enabled": False, "policy": "off", "verdict": "skipped", "blocked": False, "reason": "disabled"}
+    if norm_policy == "advisory":
+        try:
+            raw_flags = _get_resolve_jev_hook_flags()(repo_root, ("pr_risk", "merge_train_pr_gate", "semantic_drift"))
+            flags = raw_flags if isinstance(raw_flags, dict) else {}
+        except Exception:
+            flags = {}
+        if not any(flags.get(k, False) for k in ("pr_risk", "merge_train_pr_gate", "semantic_drift")):
+            return {"enabled": False, "policy": "advisory", "verdict": "skipped", "blocked": False, "reason": "operator_disabled"}
+
+    load_sibling = _facade_attr("_load_sibling_module", _default_load_sibling_module)
+    scripts_dir = _resolve_scripts_dir()
+    try:
+        jev_adapter = load_sibling("jev_adapter", base_dir=scripts_dir)
+        configured = bool(callable(getattr(jev_adapter, "is_configured", None)) and jev_adapter.is_configured())
+    except Exception:
+        configured = False
+    if not configured:
+        reason = "jev_unconfigured_fail_closed" if norm_policy == "gate" else "jev_unconfigured"
+        return {"enabled": True, "policy": norm_policy, "verdict": "unconfigured", "blocked": norm_policy == "gate", "reason": reason}
+
+    try:
+        jev_gates = load_sibling("jev_gates", base_dir=scripts_dir)
+        contract = f"merge_train_semantic_drift base={base} branches={','.join(str(b) for b in branches)} ast_findings={len(ast_findings)}"
+        if ast_findings and isinstance(ast_findings[0], dict):
+            contract += f" first_finding={ast_findings[0].get('file', '')}:{ast_findings[0].get('symbol', '')}"
+        raw = jev_gates.evaluate_pr_gate(files=list(touched_files), diff_text=(diff_text or "")[:8000], issue_contract=contract, live=True)
+    except Exception as exc:
+        return {
+            "enabled": True, "policy": norm_policy,
+            "verdict": "fail" if norm_policy == "gate" else "error",
+            "blocked": norm_policy == "gate", "reason": f"jev_error:{type(exc).__name__}",
+            "hosted": True, "jev_invoked": False,
+        }
+
+    raw_dict = raw if isinstance(raw, dict) else {}
+    jev_status = str(raw_dict.get("jev_status") or "").strip().lower()
+    raw_verdict = str(raw_dict.get("verdict") or raw_dict.get("decision") or raw_dict.get("status") or "").strip().lower()
+    is_error_status = (jev_status != "ok") if jev_status else (raw_verdict not in _CLEAN_VERDICTS)
+    verdicts = raw_dict.get("verdicts") if isinstance(raw_dict.get("verdicts"), dict) else {}
+    secret_score, contract_score = verdicts.get("has_secret_or_leak"), verdicts.get("matches_issue_contract")
+    drift_reason = (
+        "jev_secret_or_leak" if raw_dict.get("has_secret_or_leak") is True or (_is_finite_score(secret_score) and secret_score >= 0.70)
+        else (f"jev_contract_drift:{contract_score:.2f}" if _is_finite_score(contract_score) and contract_score < 0.35 else "")
+    )
+    explicit_block = bool(drift_reason) or raw_dict.get("blocked") is True or raw_dict.get("would_block") is True or raw_verdict in _JEV_DRIFT_BLOCK_WORDS
+    explicit_decision = str(raw_dict.get("verdict") or raw_dict.get("decision") or "").strip().lower()
+    jev_invoked_ok = raw_dict.get("jev_invoked") is True
+    has_valid_evidence = jev_invoked_ok and (
+        (bool(verdicts) and any(_is_finite_score(v) for v in verdicts.values()))
+        or explicit_decision in _CLEAN_VERDICTS
+        or explicit_decision in _JEV_DRIFT_BLOCK_WORDS
+    )
+    if explicit_block:
+        verdict = "fail" if norm_policy == "gate" else (raw_verdict or "warn")
+        blocked = norm_policy == "gate"
+        reason = str(drift_reason or raw_dict.get("reason") or raw_dict.get("fallback_reason") or f"jev_drift:{verdict}")
+    elif is_error_status:
+        verdict = "fail" if norm_policy == "gate" else (raw_verdict or jev_status or "warn")
+        blocked = norm_policy == "gate"
+        reason = str(raw_dict.get("reason") or raw_dict.get("fallback_reason") or f"jev_status:{jev_status or 'missing'}")
+    elif not has_valid_evidence:
+        verdict = "fail" if norm_policy == "gate" else "inconclusive"
+        blocked, reason = norm_policy == "gate", "malformed_jev_evidence"
+    else:
+        verdict, blocked, reason = raw_verdict or "pass", False, str(raw_dict.get("reason") or "clean")
+
+    return {
+        "enabled": True, "policy": norm_policy, "verdict": verdict, "blocked": blocked,
+        "reason": reason, "hosted": True, "jev_invoked": jev_invoked_ok,
+        "jev_status": raw_dict.get("jev_status"), "requested_model": raw_dict.get("requested_model"),
+        "answered_model": raw_dict.get("answered_model"), "raw": raw_dict,
+    }

@@ -44,7 +44,7 @@ DEFAULT_JEV_MODEL = "jev-1.16.0"
 DEFAULT_BEST_OF_N = 2
 DEFAULT_DISCOVERY_TOKENS = 2400
 DEFAULT_DISCOVERY_USD = 0.0003
-DEFAULT_BUDGET_TOKENS_PER_CLUSTER = 8192
+DEFAULT_BUDGET_TOKENS_PER_CLUSTER = 24576
 PILLARS: tuple[str, ...] = (
     "unfamiliar_oss",
     "hidden_mechanism_world",
@@ -1374,7 +1374,7 @@ def _run_arm_trial(
                 user_prompt=user_prompt,
                 system_prompt=system_prompt,
                 model=model,
-                max_tokens=attempt_cap,
+                max_tokens=min(attempt_cap, 8192),
                 tag=f"{cluster_id}:{arm}:attempt{idx}",
             )
             llm_calls += 1
@@ -1450,7 +1450,7 @@ def _run_arm_trial(
                         user_prompt=repair_user,
                         system_prompt=repair_sys,
                         model=model,
-                        max_tokens=remaining,
+                        max_tokens=min(remaining, 8192),
                         tag=repair_tag,
                     )
                     llm_calls += 1

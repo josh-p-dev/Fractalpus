@@ -767,6 +767,7 @@ def make_jev_caller(
     max_usd: float = DEFAULT_MAX_USD,
     spend_guard: SpendGuard | None = None,
     ledger: Any | None = None,
+    jev_adapter: Any | None = None,
 ) -> Callable[..., JevCheckResult]:
     """Construct a hosted Jev System-1 gut-check caller on ``jev-1.16.0``.
 
@@ -778,6 +779,7 @@ def make_jev_caller(
     ``verdict="unavailable"``.
     """
     eff_guard = spend_guard if spend_guard is not None else SpendGuard(max_usd=max_usd)
+    adapter = _jev_adapter if jev_adapter is None else jev_adapter
     run_agent_id = f"foom368_jev_{uuid.uuid4().hex[:12]}"
 
     def _unavailable(latency_ms: float = 0.0) -> JevCheckResult:
@@ -799,10 +801,10 @@ def make_jev_caller(
         tag: str = "",
     ) -> JevCheckResult:
         del raw_text  # compact state omits raw full text to stay < 8KB
-        if _jev_adapter is None:
+        if adapter is None:
             return _unavailable()
         try:
-            configured = bool(_jev_adapter.is_configured())
+            configured = bool(adapter.is_configured())
         except Exception:
             configured = False
         if not configured:
@@ -882,7 +884,7 @@ def make_jev_caller(
 
         t0 = time.perf_counter()
         try:
-            decision = _jev_adapter.ask_pack(
+            decision = adapter.ask_pack(
                 state,
                 questions,
                 model=model,

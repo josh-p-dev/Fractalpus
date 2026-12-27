@@ -22,6 +22,7 @@ import ipaddress
 import itertools
 import json
 import logging
+import os
 import random
 import re
 import time
@@ -82,6 +83,62 @@ except ImportError:
     detect_human_handoff = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
+
+
+def _emit_cul_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.web_swarm"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -283,6 +340,16 @@ class DomainRateLimiter:
                     waited = wait_s
                     now = float(self._clock_fn())
             self._last_dispatch[bucket] = now
+            _emit_cul_decision_effect(
+                action="domain_rate_limit_wait",
+                consumer_id="fractalpus.cul.web_swarm.WebSwarmOrchestrator._navigate_with_policy",
+                activation_mechanism="DomainRateLimiter.wait_turn",
+                before=f"queued:{bucket}",
+                after=f"granted:{bucket}:waited={waited:.4f}s",
+                receipt_id=f"rate-limit:{bucket}:{now:.4f}",
+                effective=True,
+                detail={"host": bucket, "waited_s": waited, "interval_s": interval},
+            )
             return waited
 
 
@@ -1179,10 +1246,31 @@ class WebSwarmOrchestrator:
         if requested_max_tabs is not None:
             parsed = int(requested_max_tabs)
             if parsed < MIN_SWARM_TABS:
+                _emit_cul_decision_effect(
+                    action="resolve_effective_max_tabs",
+                    consumer_id="fractalpus.cul.web_swarm.WebSwarmOrchestrator._run_tasks_with_max_tabs",
+                    activation_mechanism="WebSwarmOrchestrator._resolve_effective_max_tabs",
+                    before=f"requested={requested_max_tabs},tasks={task_count}",
+                    after=f"invalid_max_tabs:{requested_max_tabs}",
+                    receipt_id=f"max-tabs:invalid:{requested_max_tabs}:{task_count}",
+                    effective=False,
+                    detail={"requested": requested_max_tabs, "task_count": task_count},
+                )
                 raise ValueError(
                     f"max_tabs must be >= {MIN_SWARM_TABS} or None, got {requested_max_tabs!r}"
                 )
-            return parsed
+            resolved = parsed
+            _emit_cul_decision_effect(
+                action="resolve_effective_max_tabs",
+                consumer_id="fractalpus.cul.web_swarm.WebSwarmOrchestrator._run_tasks_with_max_tabs",
+                activation_mechanism="WebSwarmOrchestrator._resolve_effective_max_tabs",
+                before=f"requested={requested_max_tabs},tasks={task_count}",
+                after=f"resolved={resolved}",
+                receipt_id=f"max-tabs:{requested_max_tabs}:{resolved}:{task_count}",
+                effective=True,
+                detail={"requested": requested_max_tabs, "resolved": resolved, "task_count": task_count},
+            )
+            return resolved
 
         free_mb: int | None = None
         try:
@@ -1193,13 +1281,24 @@ class WebSwarmOrchestrator:
             free_mb = None
 
         if free_mb is None:
-            return max(1, task_count)
-        if free_mb <= self.min_free_ram_mb:
-            return 1
-        ram_budget_tabs = max(1, (free_mb - self.min_free_ram_mb) // self.est_ram_per_tab_mb)
-        if task_count <= 0:
-            return ram_budget_tabs
-        return max(1, min(task_count, ram_budget_tabs))
+            resolved = max(1, task_count)
+        elif free_mb <= self.min_free_ram_mb:
+            resolved = 1
+        else:
+            ram_budget_tabs = max(1, (free_mb - self.min_free_ram_mb) // self.est_ram_per_tab_mb)
+            resolved = ram_budget_tabs if task_count <= 0 else max(1, min(task_count, ram_budget_tabs))
+
+        _emit_cul_decision_effect(
+            action="resolve_effective_max_tabs",
+            consumer_id="fractalpus.cul.web_swarm.WebSwarmOrchestrator._run_tasks_with_max_tabs",
+            activation_mechanism="WebSwarmOrchestrator._resolve_effective_max_tabs",
+            before=f"requested={requested_max_tabs},tasks={task_count}",
+            after=f"resolved={resolved}",
+            receipt_id=f"max-tabs:auto:{resolved}:{task_count}",
+            effective=True,
+            detail={"requested": requested_max_tabs, "resolved": resolved, "task_count": task_count},
+        )
+        return resolved
 
     def _handle_cdp_event(self, event: Mapping[str, Any]) -> None:
         if not isinstance(event, Mapping):
@@ -1325,20 +1424,45 @@ class WebSwarmOrchestrator:
 
     def _check_url_allowed(self, url: str) -> str:
         """Validate URL SSRF rules and allowlist; return normalized origin."""
-        if self._using_internal_allowlist or not self._allowlist_supports_ssrf:
-            origin = _validate_url_ssrf(
-                url,
-                allow_public_https=self.allow_public_https,
-                allow_public_http=self.allow_public_http,
-                allow_loopback=self.allow_loopback,
-                explicit_allowed_origins=self._explicit_allowed_origins,
+        host = _normalized_hostname(url)
+        try:
+            if self._using_internal_allowlist or not self._allowlist_supports_ssrf:
+                origin = _validate_url_ssrf(
+                    url,
+                    allow_public_https=self.allow_public_https,
+                    allow_public_http=self.allow_public_http,
+                    allow_loopback=self.allow_loopback,
+                    explicit_allowed_origins=self._explicit_allowed_origins,
+                )
+            else:
+                origin = _normalize_origin(url)
+                if not origin:
+                    raise BlockedOriginError(f"Invalid URL origin: {url!r}")
+            if self._allowlist.allowed_target_ids is None:
+                self._allowlist.check_target("pending_tab", origin)
+        except (BlockedOriginError, PermissionDeniedError) as exc:
+            _emit_cul_decision_effect(
+                action="check_url_allowed",
+                consumer_id="fractalpus.cul.web_swarm.WebSwarmOrchestrator._execute_tab_task",
+                activation_mechanism="WebSwarmOrchestrator._check_url_allowed",
+                before=f"unchecked:{host or 'invalid'}",
+                after=f"blocked:{type(exc).__name__}",
+                receipt_id=f"url-check:blocked:{host or 'invalid'}:{type(exc).__name__}",
+                effective=False,
+                crash_count=1,
+                detail={"host": host, "error_type": type(exc).__name__},
             )
-        else:
-            origin = _normalize_origin(url)
-            if not origin:
-                raise BlockedOriginError(f"Invalid URL origin: {url!r}")
-        if self._allowlist.allowed_target_ids is None:
-            self._allowlist.check_target("pending_tab", origin)
+            raise
+        _emit_cul_decision_effect(
+            action="check_url_allowed",
+            consumer_id="fractalpus.cul.web_swarm.WebSwarmOrchestrator._execute_tab_task",
+            activation_mechanism="WebSwarmOrchestrator._check_url_allowed",
+            before=f"unchecked:{host or 'invalid'}",
+            after=f"allowed:{origin}",
+            receipt_id=f"url-check:allowed:{origin}",
+            effective=True,
+            detail={"origin": origin, "host": host},
+        )
         return origin
 
     def validate_redirect_chain(
@@ -1351,21 +1475,47 @@ class WebSwarmOrchestrator:
     ) -> list[tuple[str, str]]:
         """Validate a sequence of redirect hop URLs against SSRF, downgrade, and DNS-pinning."""
         results: list[tuple[str, str]] = []
-        for idx, hop_url in enumerate(urls):
-            prev_url = urls[idx - 1] if idx > 0 else ""
-            results.append(
-                _validate_redirect_hop_ssrf(
-                    hop_url,
-                    previous_url=prev_url,
-                    allow_public_https=self.allow_public_https,
-                    allow_public_http=self.allow_public_http,
-                    allow_loopback=self.allow_loopback,
-                    explicit_allowed_origins=self._explicit_allowed_origins,
-                    block_https_downgrade=block_https_downgrade,
-                    dns_resolver=dns_resolver,
-                    loopback_grant=loopback_grant,
+        failed_idx = -1
+        try:
+            for idx, hop_url in enumerate(urls):
+                failed_idx = idx
+                prev_url = urls[idx - 1] if idx > 0 else ""
+                results.append(
+                    _validate_redirect_hop_ssrf(
+                        hop_url,
+                        previous_url=prev_url,
+                        allow_public_https=self.allow_public_https,
+                        allow_public_http=self.allow_public_http,
+                        allow_loopback=self.allow_loopback,
+                        explicit_allowed_origins=self._explicit_allowed_origins,
+                        block_https_downgrade=block_https_downgrade,
+                        dns_resolver=dns_resolver,
+                        loopback_grant=loopback_grant,
+                    )
                 )
+        except (BlockedOriginError, SsrfBlockedError) as exc:
+            _emit_cul_decision_effect(
+                action="validate_redirect_chain",
+                consumer_id="fractalpus.cul.web_swarm.WebSwarmOrchestrator.validate_redirect_chain",
+                activation_mechanism="WebSwarmOrchestrator.validate_redirect_chain",
+                before=f"hops={len(urls)}:unvalidated",
+                after=f"blocked:hop={failed_idx}:{type(exc).__name__}",
+                receipt_id=f"redirect-chain:blocked:{len(urls)}:{failed_idx}",
+                effective=False,
+                crash_count=1,
+                detail={"hops": len(urls), "failed_hop": failed_idx, "error_type": type(exc).__name__},
             )
+            raise
+        _emit_cul_decision_effect(
+            action="validate_redirect_chain",
+            consumer_id="fractalpus.cul.web_swarm.WebSwarmOrchestrator.validate_redirect_chain",
+            activation_mechanism="WebSwarmOrchestrator.validate_redirect_chain",
+            before=f"hops={len(urls)}:unvalidated",
+            after=f"validated={len(results)}",
+            receipt_id=f"redirect-chain:ok:{len(results)}",
+            effective=True,
+            detail={"hops": len(urls), "validated": len(results)},
+        )
         return results
 
     def _distill_with_jev(
@@ -2343,22 +2493,43 @@ class WebSwarmOrchestrator:
         deadline = max(0.05, float(task.deadline_s or self.default_deadline_s))
         deadline_at = float(self._clock_fn()) + deadline
 
+        def _emit_tab_result(res: TabTaskResult) -> TabTaskResult:
+            _emit_cul_decision_effect(
+                action="execute_tab_task",
+                consumer_id="fractalpus.cul.web_swarm.WebSwarmOrchestrator._run_batch",
+                activation_mechanism="WebSwarmOrchestrator._execute_tab_task",
+                before=f"tab:{task.tab_id}:pending",
+                after=f"tab:{task.tab_id}:{res.status}",
+                receipt_id=f"tab-exec:{task.tab_id}:{res.status}:{res.target_id or 'none'}",
+                effective=(res.status == STATUS_OK),
+                detail={
+                    "tab_id": task.tab_id,
+                    "status": res.status,
+                    "steps_completed": res.steps_completed,
+                    "elapsed_s": res.elapsed_s,
+                    "host": host,
+                },
+            )
+            return res
+
         # Fail fast on SSRF / origin violations before waiting on semaphores.
         try:
             self._check_url_allowed(task.url)
         except (BlockedOriginError, PermissionDeniedError) as exc:
             elapsed_s = (time.perf_counter_ns() - start_ns) / 1e9
-            return TabTaskResult(
-                tab_id=task.tab_id,
-                url=task.url,
-                final_url=task.url,
-                title="",
-                status=STATUS_BLOCKED,
-                elapsed_s=round(elapsed_s, 4),
-                steps_completed=0,
-                extracted_text="",
-                fenced_content=fence_untrusted_web_content("", url=task.url),
-                error=str(exc),
+            return _emit_tab_result(
+                TabTaskResult(
+                    tab_id=task.tab_id,
+                    url=task.url,
+                    final_url=task.url,
+                    title="",
+                    status=STATUS_BLOCKED,
+                    elapsed_s=round(elapsed_s, 4),
+                    steps_completed=0,
+                    extracted_text="",
+                    fenced_content=fence_untrusted_web_content("", url=task.url),
+                    error=str(exc),
+                )
             )
 
         # Acquire per-domain semaphore BEFORE global semaphore so one slow host
@@ -2367,76 +2538,86 @@ class WebSwarmOrchestrator:
             async with global_sem:
                 if not await self._wait_for_memory_headroom(deadline_at):
                     elapsed_s = (time.perf_counter_ns() - start_ns) / 1e9
-                    return TabTaskResult(
-                        tab_id=task.tab_id,
-                        url=task.url,
-                        final_url=task.url,
-                        title="",
-                        status=STATUS_TIMEOUT,
-                        elapsed_s=round(elapsed_s, 4),
-                        steps_completed=0,
-                        extracted_text="",
-                        fenced_content=fence_untrusted_web_content("", url=task.url),
-                        error=(
-                            f"Memory backpressure deferred tab past deadline of {deadline:.2f}s "
-                            f"(min_free_ram_mb={self.min_free_ram_mb})"
-                        ),
+                    return _emit_tab_result(
+                        TabTaskResult(
+                            tab_id=task.tab_id,
+                            url=task.url,
+                            final_url=task.url,
+                            title="",
+                            status=STATUS_TIMEOUT,
+                            elapsed_s=round(elapsed_s, 4),
+                            steps_completed=0,
+                            extracted_text="",
+                            fenced_content=fence_untrusted_web_content("", url=task.url),
+                            error=(
+                                f"Memory backpressure deferred tab past deadline of {deadline:.2f}s "
+                                f"(min_free_ram_mb={self.min_free_ram_mb})"
+                            ),
+                        )
                     )
                 try:
-                    return await asyncio.wait_for(
-                        self._run_single_tab_inner(
-                            task,
-                            transport=transport,
-                            manager=manager,
-                            jev_distill=jev_distill,
-                            jev_live=jev_live,
-                            start_ns=start_ns,
-                            swarm_target_ids=swarm_target_ids,
-                            preserved_handoff_target_ids=preserved_handoff_target_ids,
-                        ),
-                        timeout=deadline,
+                    return _emit_tab_result(
+                        await asyncio.wait_for(
+                            self._run_single_tab_inner(
+                                task,
+                                transport=transport,
+                                manager=manager,
+                                jev_distill=jev_distill,
+                                jev_live=jev_live,
+                                start_ns=start_ns,
+                                swarm_target_ids=swarm_target_ids,
+                                preserved_handoff_target_ids=preserved_handoff_target_ids,
+                            ),
+                            timeout=deadline,
+                        )
                     )
                 except asyncio.TimeoutError:
                     elapsed_s = (time.perf_counter_ns() - start_ns) / 1e9
-                    return TabTaskResult(
-                        tab_id=task.tab_id,
-                        url=task.url,
-                        final_url=task.url,
-                        title="",
-                        status=STATUS_TIMEOUT,
-                        elapsed_s=round(elapsed_s, 4),
-                        steps_completed=0,
-                        extracted_text="",
-                        fenced_content=fence_untrusted_web_content("", url=task.url),
-                        error=f"Tab exceeded deadline of {deadline:.2f}s",
+                    return _emit_tab_result(
+                        TabTaskResult(
+                            tab_id=task.tab_id,
+                            url=task.url,
+                            final_url=task.url,
+                            title="",
+                            status=STATUS_TIMEOUT,
+                            elapsed_s=round(elapsed_s, 4),
+                            steps_completed=0,
+                            extracted_text="",
+                            fenced_content=fence_untrusted_web_content("", url=task.url),
+                            error=f"Tab exceeded deadline of {deadline:.2f}s",
+                        )
                     )
                 except (BlockedOriginError, PermissionDeniedError) as exc:
                     elapsed_s = (time.perf_counter_ns() - start_ns) / 1e9
-                    return TabTaskResult(
-                        tab_id=task.tab_id,
-                        url=task.url,
-                        final_url=task.url,
-                        title="",
-                        status=STATUS_BLOCKED,
-                        elapsed_s=round(elapsed_s, 4),
-                        steps_completed=0,
-                        extracted_text="",
-                        fenced_content=fence_untrusted_web_content("", url=task.url),
-                        error=str(exc),
+                    return _emit_tab_result(
+                        TabTaskResult(
+                            tab_id=task.tab_id,
+                            url=task.url,
+                            final_url=task.url,
+                            title="",
+                            status=STATUS_BLOCKED,
+                            elapsed_s=round(elapsed_s, 4),
+                            steps_completed=0,
+                            extracted_text="",
+                            fenced_content=fence_untrusted_web_content("", url=task.url),
+                            error=str(exc),
+                        )
                     )
                 except (KillSwitchError, BridgeError, Exception) as exc:
                     elapsed_s = (time.perf_counter_ns() - start_ns) / 1e9
-                    return TabTaskResult(
-                        tab_id=task.tab_id,
-                        url=task.url,
-                        final_url=task.url,
-                        title="",
-                        status=STATUS_ERROR,
-                        elapsed_s=round(elapsed_s, 4),
-                        steps_completed=0,
-                        extracted_text="",
-                        fenced_content=fence_untrusted_web_content("", url=task.url),
-                        error=str(exc),
+                    return _emit_tab_result(
+                        TabTaskResult(
+                            tab_id=task.tab_id,
+                            url=task.url,
+                            final_url=task.url,
+                            title="",
+                            status=STATUS_ERROR,
+                            elapsed_s=round(elapsed_s, 4),
+                            steps_completed=0,
+                            extracted_text="",
+                            fenced_content=fence_untrusted_web_content("", url=task.url),
+                            error=str(exc),
+                        )
                     )
 
     async def _run_batch(
@@ -2624,6 +2805,23 @@ class WebSwarmOrchestrator:
                 if (before_hwnd is not None and after_hwnd is not None and before_hwnd != after_hwnd)
                 else 0
             )
+            _emit_cul_decision_effect(
+                action="run_tasks_with_max_tabs",
+                consumer_id="fractalpus.cul.web_swarm.WebSwarmOrchestrator.run_tasks_async",
+                activation_mechanism="WebSwarmOrchestrator._run_tasks_with_max_tabs",
+                before=f"tasks=0,max_tabs={resolved_max_tabs}",
+                after="ok=0,handoff=0,failed=0",
+                receipt_id=f"swarm-run:empty:{self.browser_mode}:{resolved_max_tabs}",
+                effective=False,
+                detail={
+                    "mode": self.browser_mode,
+                    "tabs_requested": 0,
+                    "tabs_succeeded": 0,
+                    "tabs_handoff_required": 0,
+                    "tabs_failed": 0,
+                    "max_tabs": resolved_max_tabs,
+                },
+            )
             return WebSwarmReport(
                 mode=self.browser_mode,
                 honesty_label="NO_TASKS",
@@ -2708,6 +2906,23 @@ class WebSwarmOrchestrator:
         serial_rounded = round(serial_elapsed_s, 4)
         speedup_x = round(serial_elapsed_s / parallel_elapsed_s, 3) if parallel_elapsed_s > 0 else 0.0
 
+        _emit_cul_decision_effect(
+            action="run_tasks_with_max_tabs",
+            consumer_id="fractalpus.cul.web_swarm.WebSwarmOrchestrator.run_tasks_async",
+            activation_mechanism="WebSwarmOrchestrator._run_tasks_with_max_tabs",
+            before=f"tasks={len(task_list)},max_tabs={resolved_max_tabs}",
+            after=f"ok={tabs_succeeded},handoff={tabs_handoff},failed={tabs_failed}",
+            receipt_id=f"swarm-run:{mode}:{len(task_list)}:{tabs_succeeded}:{tabs_handoff}:{tabs_failed}",
+            effective=(tabs_failed == 0 and tabs_handoff == 0 and tabs_succeeded > 0),
+            detail={
+                "mode": mode,
+                "tabs_requested": len(task_list),
+                "tabs_succeeded": tabs_succeeded,
+                "tabs_handoff_required": tabs_handoff,
+                "tabs_failed": tabs_failed,
+                "max_tabs": resolved_max_tabs,
+            },
+        )
         return WebSwarmReport(
             mode=mode,
             honesty_label=honesty_label,
@@ -2877,4 +3092,15 @@ def render_web_swarm_markdown(report: WebSwarmReport) -> str:
         lines.append(
             f"| `{r.tab_id}` | `{r.status}` | {r.elapsed_s:.3f} | {r.steps_completed} | {label} | {note} |"
         )
-    return "\n".join(lines)
+    rendered = "\n".join(lines)
+    _emit_cul_decision_effect(
+        action="render_web_swarm_markdown",
+        consumer_id="fractalpus.cul.web_swarm.render_web_swarm_markdown",
+        activation_mechanism="render_web_swarm_markdown",
+        before=f"report:{report.mode}:{report.tabs_requested}",
+        after=f"markdown:{len(rendered)}_chars",
+        receipt_id=f"render-md:{report.mode}:{report.tabs_requested}:{report.tabs_succeeded}",
+        effective=True,
+        detail={"tabs_requested": report.tabs_requested, "mode": report.mode},
+    )
+    return rendered

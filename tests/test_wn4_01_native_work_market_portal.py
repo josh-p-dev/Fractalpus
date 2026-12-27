@@ -50,7 +50,9 @@ def _make_native_shim(tmp_path: Path, name: str, script_body: str) -> Path:
         )
         return wrapper
     wrapper = tmp_path / name
-    wrapper.write_text(f"#!/bin/sh\nexec \"{sys.executable}\" \"{py_script}\" \"$@\"\n", encoding="utf-8")
+    wrapper.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{py_script}" "$@"\n', encoding="utf-8"
+    )
     wrapper.chmod(wrapper.stat().st_mode | stat.S_IEXEC)
     return wrapper
 
@@ -65,7 +67,9 @@ def _run_cli(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, 
     return rc, json.loads(out)
 
 
-def test_full_seven_event_lifecycle_and_hash_chain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_full_seven_event_lifecycle_and_hash_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("FRACTALPUS_NATIVE_BIN", raising=False)
     log_path = tmp_path / "events.jsonl"
     engine = WorkMarketEngine(log_path)
@@ -87,7 +91,9 @@ def test_full_seven_event_lifecycle_and_hash_chain(tmp_path: Path, monkeypatch: 
     tok1 = e3["fencing_token"]
     assert tok1 == 1
 
-    e4 = engine.heartbeat_lease("t1", fencing_token=tok1, ttl_seconds=60, now="2026-12-27T10:00:30Z")
+    e4 = engine.heartbeat_lease(
+        "t1", fencing_token=tok1, ttl_seconds=60, now="2026-12-27T10:00:30Z"
+    )
     assert e4["event_type"] == EVENT_LEASE_HEARTBEAT
 
     reaped = engine.reap_expired_leases(now="2026-12-27T10:05:00Z")
@@ -153,7 +159,9 @@ def test_hash_chain_tamper_detection_payload_timestamp_hash(tmp_path: Path) -> N
     assert "BROKEN_PREV_HASH" in reasons
 
 
-def test_hash_chain_sequence_gap_duplicate_genesis_and_malformed_jsonl(tmp_path: Path) -> None:
+def test_hash_chain_sequence_gap_duplicate_genesis_and_malformed_jsonl(
+    tmp_path: Path,
+) -> None:
     log_path = tmp_path / "events.jsonl"
     engine = WorkMarketEngine(log_path)
     engine.post_task("t1", "First", ["src/a.py"], now="2026-12-27T10:00:00Z")
@@ -198,7 +206,9 @@ def test_hash_chain_sequence_gap_duplicate_genesis_and_malformed_jsonl(tmp_path:
 
 
 def test_owned_globs_normalization_and_rejections() -> None:
-    normalized = normalize_glob_list([r".\src\\pkg\file.py", "src/pkg/file.py", "docs//**/*.md"])
+    normalized = normalize_glob_list(
+        [r".\src\\pkg\file.py", "src/pkg/file.py", "docs//**/*.md"]
+    )
     assert normalized == ["src/pkg/file.py", "docs/**/*.md"]
 
     with pytest.raises(WorkMarketError) as abs_posix:
@@ -219,25 +229,44 @@ def test_glob_collision_poach_rejected_exact_globstar_prefix(
 ) -> None:
     monkeypatch.delenv("FRACTALPUS_NATIVE_BIN", raising=False)
     engine = WorkMarketEngine(tmp_path / "events.jsonl")
-    engine.post_task("t-exact", "Exact", ["fractalpus/board_cells/a.py"], now="2026-12-27T10:00:00Z")
-    engine.post_task("t-dup", "Exact dup", ["fractalpus/board_cells/a.py"], now="2026-12-27T10:00:00Z")
-    engine.post_task("t-star", "Globstar", ["fractalpus/**/*.py"], now="2026-12-27T10:00:00Z")
-    engine.post_task("t-prefix", "Prefix dir", ["fractalpus/board_cells"], now="2026-12-27T10:00:00Z")
+    engine.post_task(
+        "t-exact", "Exact", ["fractalpus/board_cells/a.py"], now="2026-12-27T10:00:00Z"
+    )
+    engine.post_task(
+        "t-dup",
+        "Exact dup",
+        ["fractalpus/board_cells/a.py"],
+        now="2026-12-27T10:00:00Z",
+    )
+    engine.post_task(
+        "t-star", "Globstar", ["fractalpus/**/*.py"], now="2026-12-27T10:00:00Z"
+    )
+    engine.post_task(
+        "t-prefix", "Prefix dir", ["fractalpus/board_cells"], now="2026-12-27T10:00:00Z"
+    )
 
     engine.claim_task("t-exact", "w1", ttl_seconds=300, now="2026-12-27T10:00:01Z")
 
     for colliding_id in ("t-dup", "t-star", "t-prefix"):
         with pytest.raises(WorkMarketError) as exc_info:
-            engine.claim_task(colliding_id, "w2", ttl_seconds=300, now="2026-12-27T10:00:02Z")
+            engine.claim_task(
+                colliding_id, "w2", ttl_seconds=300, now="2026-12-27T10:00:02Z"
+            )
         assert exc_info.value.reason_code == "GLOB_COLLISION"
         assert "POACH_REJECTED" in str(exc_info.value)
 
 
-def test_disjoint_tasks_hold_concurrent_leases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_disjoint_tasks_hold_concurrent_leases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("FRACTALPUS_NATIVE_BIN", raising=False)
     engine = WorkMarketEngine(tmp_path / "events.jsonl")
-    engine.post_task("t1", "Mod A", ["fractalpus/mod_a/*.py"], now="2026-12-27T10:00:00Z")
-    engine.post_task("t2", "Mod B", ["fractalpus/mod_b/*.py"], now="2026-12-27T10:00:00Z")
+    engine.post_task(
+        "t1", "Mod A", ["fractalpus/mod_a/*.py"], now="2026-12-27T10:00:00Z"
+    )
+    engine.post_task(
+        "t2", "Mod B", ["fractalpus/mod_b/*.py"], now="2026-12-27T10:00:00Z"
+    )
 
     l1 = engine.claim_task("t1", "w1", ttl_seconds=300, now="2026-12-27T10:00:01Z")
     l2 = engine.claim_task("t2", "w2", ttl_seconds=300, now="2026-12-27T10:00:02Z")
@@ -287,7 +316,13 @@ def test_heartbeat_renews_and_rejects_stale_token_and_expired_lease(
     claim = engine.claim_task("t1", "w1", ttl_seconds=60, now="2026-12-27T10:00:00Z")
     tok = claim["fencing_token"]
 
-    hb = engine.heartbeat_lease("t1", fencing_token=tok, worker_id="w1", ttl_seconds=120, now="2026-12-27T10:00:30Z")
+    hb = engine.heartbeat_lease(
+        "t1",
+        fencing_token=tok,
+        worker_id="w1",
+        ttl_seconds=120,
+        now="2026-12-27T10:00:30Z",
+    )
     assert hb["event_type"] == EVENT_LEASE_HEARTBEAT
     assert hb["payload"]["expires_at"] == "2026-12-27T10:02:30Z"
 
@@ -306,11 +341,15 @@ def test_verify_head_sha_gate_rejects_invalid_shas(
     monkeypatch.delenv("FRACTALPUS_NATIVE_BIN", raising=False)
     engine = WorkMarketEngine(tmp_path / "events.jsonl")
     engine.post_task("t1", "Work", ["src/sha.py"], now="2026-12-27T10:00:00Z")
-    tok = engine.claim_task("t1", "w1", ttl_seconds=300, now="2026-12-27T10:00:00Z")["fencing_token"]
+    tok = engine.claim_task("t1", "w1", ttl_seconds=300, now="2026-12-27T10:00:00Z")[
+        "fencing_token"
+    ]
 
     for bad_sha in ("", "   ", "abc", "not-hex-sha", "g" * 12, "a" * 65):
         with pytest.raises(WorkMarketError) as exc_info:
-            engine.verify_head_sha_gate("t1", bad_sha, "deadbeef1234", fencing_token=tok)
+            engine.verify_head_sha_gate(
+                "t1", bad_sha, "deadbeef1234", fencing_token=tok
+            )
         assert exc_info.value.reason_code == "INVALID_HEAD_SHA"
 
 
@@ -320,7 +359,9 @@ def test_verify_head_sha_gate_rejects_mismatch_and_blocks_merge(
     monkeypatch.delenv("FRACTALPUS_NATIVE_BIN", raising=False)
     engine = WorkMarketEngine(tmp_path / "events.jsonl")
     engine.post_task("t1", "Work", ["src/gate.py"], now="2026-12-27T10:00:00Z")
-    tok = engine.claim_task("t1", "w1", ttl_seconds=300, now="2026-12-27T10:00:00Z")["fencing_token"]
+    tok = engine.claim_task("t1", "w1", ttl_seconds=300, now="2026-12-27T10:00:00Z")[
+        "fencing_token"
+    ]
 
     with pytest.raises(WorkMarketError) as exc_info:
         engine.verify_head_sha_gate(
@@ -336,7 +377,9 @@ def test_verify_head_sha_gate_rejects_mismatch_and_blocks_merge(
     assert "t1" not in state["verified_head_shas"]
 
     with pytest.raises(WorkMarketError) as merge_err:
-        engine.merge_task("t1", "bbbbbbb2222222", fencing_token=tok, now="2026-12-27T10:00:11Z")
+        engine.merge_task(
+            "t1", "bbbbbbb2222222", fencing_token=tok, now="2026-12-27T10:00:11Z"
+        )
     assert merge_err.value.reason_code == "HEAD_SHA_NOT_VERIFIED"
 
 
@@ -346,9 +389,13 @@ def test_verify_head_sha_gate_enforces_fencing_token(
     monkeypatch.delenv("FRACTALPUS_NATIVE_BIN", raising=False)
     engine = WorkMarketEngine(tmp_path / "events.jsonl")
     engine.post_task("t1", "Work", ["src/fence.py"], now="2026-12-27T10:00:00Z")
-    tok1 = engine.claim_task("t1", "w1", ttl_seconds=60, now="2026-12-27T10:00:00Z")["fencing_token"]
+    tok1 = engine.claim_task("t1", "w1", ttl_seconds=60, now="2026-12-27T10:00:00Z")[
+        "fencing_token"
+    ]
     engine.reap_expired_leases(now="2026-12-27T10:01:05Z")
-    tok2 = engine.claim_task("t1", "w2", ttl_seconds=60, now="2026-12-27T10:01:10Z")["fencing_token"]
+    tok2 = engine.claim_task("t1", "w2", ttl_seconds=60, now="2026-12-27T10:01:10Z")[
+        "fencing_token"
+    ]
     assert tok2 > tok1
 
     with pytest.raises(WorkMarketError) as stale:
@@ -370,16 +417,24 @@ def test_merge_task_gates_and_releases_owned_globs(
     engine.post_task("t1", "First", ["src/shared.py"], now="2026-12-27T10:00:00Z")
     engine.post_task("t2", "Followup", ["src/shared.py"], now="2026-12-27T10:00:00Z")
 
-    tok1 = engine.claim_task("t1", "w1", ttl_seconds=300, now="2026-12-27T10:00:01Z")["fencing_token"]
+    tok1 = engine.claim_task("t1", "w1", ttl_seconds=300, now="2026-12-27T10:00:01Z")[
+        "fencing_token"
+    ]
     sha = "abcdef1234567890"
-    engine.verify_head_sha_gate("t1", sha, sha, fencing_token=tok1, now="2026-12-27T10:00:05Z")
+    engine.verify_head_sha_gate(
+        "t1", sha, sha, fencing_token=tok1, now="2026-12-27T10:00:05Z"
+    )
 
     # Trying to merge with a different SHA after verification must fail closed
     with pytest.raises(WorkMarketError) as drift:
-        engine.merge_task("t1", "0987654321fedcba", fencing_token=tok1, now="2026-12-27T10:00:06Z")
+        engine.merge_task(
+            "t1", "0987654321fedcba", fencing_token=tok1, now="2026-12-27T10:00:06Z"
+        )
     assert drift.value.reason_code == "STALE_HEAD_SHA"
 
-    merged = engine.merge_task("t1", sha, fencing_token=tok1, now="2026-12-27T10:00:07Z")
+    merged = engine.merge_task(
+        "t1", sha, fencing_token=tok1, now="2026-12-27T10:00:07Z"
+    )
     assert merged["event_type"] == EVENT_MERGED
 
     # Now t2 on the exact same glob can claim cleanly
@@ -397,17 +452,23 @@ def test_deterministic_replay_parity_byte_identical(
     log_path = tmp_path / "events.jsonl"
     engine_a = WorkMarketEngine(log_path)
     engine_a.post_task("t1", "One", ["a/b.py"], now="2026-12-27T10:00:00Z")
-    tok = engine_a.claim_task("t1", "w1", ttl_seconds=300, bid_score=4.2, now="2026-12-27T10:00:05Z")["fencing_token"]
+    tok = engine_a.claim_task(
+        "t1", "w1", ttl_seconds=300, bid_score=4.2, now="2026-12-27T10:00:05Z"
+    )["fencing_token"]
     engine_a.heartbeat_lease("t1", fencing_token=tok, now="2026-12-27T10:00:15Z")
     sha = "1234567abcdef0"
-    engine_a.verify_head_sha_gate("t1", sha, sha, fencing_token=tok, now="2026-12-27T10:00:20Z")
+    engine_a.verify_head_sha_gate(
+        "t1", sha, sha, fencing_token=tok, now="2026-12-27T10:00:20Z"
+    )
     engine_a.merge_task("t1", sha, fencing_token=tok, now="2026-12-27T10:00:25Z")
 
     snap_1 = engine_a.canonical_state_json()
     engine_b = WorkMarketEngine(log_path)
     snap_2 = engine_b.canonical_state_json()
     events = read_events(log_path)
-    snap_3 = json.dumps(replay_events(events), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    snap_3 = json.dumps(
+        replay_events(events), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
 
     assert snap_1 == snap_2 == snap_3
 
@@ -426,7 +487,9 @@ def test_replay_rejects_tampered_log_fail_closed(tmp_path: Path) -> None:
     assert exc_info.value.reason_code == "CHAIN_INTEGRITY_ERROR"
 
 
-def test_native_portal_fallback_when_binary_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_native_portal_fallback_when_binary_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("FRACTALPUS_NATIVE_BIN", raising=False)
     monkeypatch.setenv("PATH", "")
 
@@ -435,7 +498,9 @@ def test_native_portal_fallback_when_binary_absent(monkeypatch: pytest.MonkeyPat
     assert res["backend"] == "python_parity_fallback"
     assert res["reason"] == "NATIVE_BINARY_ABSENT"
 
-    overlap = check_glob_overlap_portal("fractalpus/**/*.py", "fractalpus/board_cells/x.py")
+    overlap = check_glob_overlap_portal(
+        "fractalpus/**/*.py", "fractalpus/board_cells/x.py"
+    )
     assert overlap["ok"] is True
     assert overlap["backend"] == "python_parity_fallback"
     assert overlap["overlaps"] is True
@@ -607,7 +672,9 @@ def test_cli_end_to_end_and_telemetry_receipts(
     assert merge_out["merged"] is True
 
     # Replay with chain verification
-    rc, replay_out = _run_cli(["work-market", "replay", "--verify-chain", "--json"], capsys)
+    rc, replay_out = _run_cli(
+        ["work-market", "replay", "--verify-chain", "--json"], capsys
+    )
     assert rc == 0
     assert replay_out["chain"]["ok"] is True
     assert replay_out["state"]["tasks"]["cli-1"]["status"] == "MERGED"
@@ -621,7 +688,9 @@ def test_cli_end_to_end_and_telemetry_receipts(
     # Capability/organ ledger emitted under FRACTALPUS_OPS_DIR
     ops_files = list(ops_dir.glob("*.jsonl"))
     assert any(p.name == "work_market_events.jsonl" for p in ops_files)
-    assert any(p.stat().st_size > 0 and p.name != "work_market_events.jsonl" for p in ops_files)
+    assert any(
+        p.stat().st_size > 0 and p.name != "work_market_events.jsonl" for p in ops_files
+    )
 
 
 def test_command_spec_discovery() -> None:
@@ -644,7 +713,9 @@ def test_concurrent_claims_preserve_chain_and_disjointness(
     engine = WorkMarketEngine(log_path)
     engine.post_task("d1", "Disjoint 1", ["src/d1/*.py"], now="2026-12-27T10:00:00Z")
     engine.post_task("d2", "Disjoint 2", ["src/d2/*.py"], now="2026-12-27T10:00:00Z")
-    engine.post_task("o1", "Overlap 1", ["src/shared/mod.py"], now="2026-12-27T10:00:00Z")
+    engine.post_task(
+        "o1", "Overlap 1", ["src/shared/mod.py"], now="2026-12-27T10:00:00Z"
+    )
     engine.post_task("o2", "Overlap 2", ["src/shared/*.py"], now="2026-12-27T10:00:00Z")
 
     def _try_claim(tid: str, wid: str) -> str:
@@ -657,12 +728,16 @@ def test_concurrent_claims_preserve_chain_and_disjointness(
             return exc.reason_code
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        disjoint_results = list(pool.map(lambda p: _try_claim(*p), [("d1", "w1"), ("d2", "w2")]))
+        disjoint_results = list(
+            pool.map(lambda p: _try_claim(*p), [("d1", "w1"), ("d2", "w2")])
+        )
     assert disjoint_results == ["OK", "OK"]
     assert verify_log_chain(log_path)["ok"] is True
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        overlap_results = list(pool.map(lambda p: _try_claim(*p), [("o1", "w3"), ("o2", "w4")]))
+        overlap_results = list(
+            pool.map(lambda p: _try_claim(*p), [("o1", "w3"), ("o2", "w4")])
+        )
     assert overlap_results.count("OK") == 1
     assert overlap_results.count("GLOB_COLLISION") == 1
     assert verify_log_chain(log_path)["ok"] is True
@@ -682,7 +757,9 @@ def test_claim_task_reap_expired_true_and_false(
 
     # reap_expired=False must reject expired-unreaped overlapping claim fail-closed
     with pytest.raises(WorkMarketError) as exc_info:
-        engine.claim_task("t2", "w2", ttl_seconds=60, now="2026-12-27T10:02:00Z", reap_expired=False)
+        engine.claim_task(
+            "t2", "w2", ttl_seconds=60, now="2026-12-27T10:02:00Z", reap_expired=False
+        )
     assert exc_info.value.reason_code == "GLOB_COLLISION"
     assert exc_info.value.detail.get("expired_unreaped") is True
 
@@ -713,7 +790,9 @@ def test_non_finite_floats_and_invalid_timestamp_fail_closed(
 
     for bad_ttl in (float("nan"), float("inf"), 0, -5):
         with pytest.raises(WorkMarketError) as ttl_err:
-            engine.claim_task("t1", "w1", ttl_seconds=bad_ttl, now="2026-12-27T10:00:01Z")
+            engine.claim_task(
+                "t1", "w1", ttl_seconds=bad_ttl, now="2026-12-27T10:00:01Z"
+            )
         assert ttl_err.value.reason_code == "INVALID_TTL"
 
     for bad_bid in (float("nan"), float("inf")):
@@ -730,9 +809,13 @@ def test_submit_bid_on_merged_task_rejected_and_replay_edge_cases(
     log_path = tmp_path / "merged.jsonl"
     engine = WorkMarketEngine(log_path)
     engine.post_task("m1", "Merge Me", ["src/m.py"], now="2026-12-27T10:00:00Z")
-    tok = engine.claim_task("m1", "w1", ttl_seconds=300, now="2026-12-27T10:00:01Z")["fencing_token"]
+    tok = engine.claim_task("m1", "w1", ttl_seconds=300, now="2026-12-27T10:00:01Z")[
+        "fencing_token"
+    ]
     sha = "abcdef1234567890"
-    engine.verify_head_sha_gate("m1", sha, sha, fencing_token=tok, now="2026-12-27T10:00:02Z")
+    engine.verify_head_sha_gate(
+        "m1", sha, sha, fencing_token=tok, now="2026-12-27T10:00:02Z"
+    )
     engine.merge_task("m1", sha, fencing_token=tok, now="2026-12-27T10:00:03Z")
 
     with pytest.raises(WorkMarketError) as bid_err:
@@ -745,8 +828,13 @@ def test_submit_bid_on_merged_task_rejected_and_replay_edge_cases(
 
     # Tamper log and verify CLI `work-market replay` without --verify-chain reports ok=False
     bad_log = tmp_path / "tampered.jsonl"
-    bad_log.write_text(log_path.read_text(encoding="utf-8").replace("Merge Me", "Tampered"), encoding="utf-8")
-    rc, replay_out = _run_cli(["work-market", "replay", "--log", str(bad_log), "--json"], capsys)
+    bad_log.write_text(
+        log_path.read_text(encoding="utf-8").replace("Merge Me", "Tampered"),
+        encoding="utf-8",
+    )
+    rc, replay_out = _run_cli(
+        ["work-market", "replay", "--log", str(bad_log), "--json"], capsys
+    )
     assert rc == 0
     assert replay_out["ok"] is False
     assert replay_out["chain"]["ok"] is False
@@ -756,3 +844,51 @@ def test_submit_bid_on_merged_task_rejected_and_replay_edge_cases(
     assert rc == 0
     assert status_out["ok"] is True
     assert status_out["command"] == "status"
+
+
+def test_work_market_modular_cells_size_lf_and_commands_live_invocation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    facade = repo_root / "fractalpus" / "board_cells" / "native_work_market_portal.py"
+    subpkg_dir = repo_root / "fractalpus" / "board_cells" / "work_market"
+    assert subpkg_dir.is_dir()
+
+    facade_raw = facade.read_bytes()
+    assert b"\r\n" not in facade_raw, (
+        "native_work_market_portal.py must use LF line endings only"
+    )
+    facade_lines = len(facade_raw.decode("utf-8").splitlines())
+    assert facade_lines < 150, (
+        f"native_work_market_portal.py has {facade_lines} lines (expected < 150)"
+    )
+
+    subpkg_files = sorted(subpkg_dir.glob("*.py"))
+    assert len(subpkg_files) >= 3
+    for py_file in subpkg_files:
+        raw = py_file.read_bytes()
+        assert b"\r\n" not in raw, f"{py_file.name} must use LF line endings only"
+        line_count = len(raw.decode("utf-8").splitlines())
+        assert line_count < 550, (
+            f"{py_file.name} has {line_count} lines (ceiling < 550)"
+        )
+
+    # Live invocation via fractalpus.commands registry entrypoint
+    monkeypatch.delenv("FRACTALPUS_NATIVE_BIN", raising=False)
+    monkeypatch.setenv("PATH", "")
+    spec = get_command_spec("work-market")
+    assert spec is not None
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    sub = parser.add_subparsers(dest="command")
+    spec.register_parser(sub)
+    log_path = tmp_path / "live_cmd.jsonl"
+    args = parser.parse_args(
+        ["work-market", "status", "--log", str(log_path), "--json"]
+    )
+    assert int(spec.handler(args)) == 0
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["ok"] is True
+    assert payload["chain_verified"] is True
+    assert payload["backend"] == "python_parity_fallback"

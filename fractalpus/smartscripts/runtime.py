@@ -18,6 +18,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -27,9 +28,10 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from fractalpus.smartscripts._primitives import (
     PIC_K_MAX,
@@ -64,6 +66,17 @@ if TYPE_CHECKING:
     from fractalpus.smartscripts.healer import SelfHealingEngine
 
 __all__ = [
+    "DEFAULT_DEGRADE_AFTER",
+    "STRUCTURAL_DEGRADE_THRESHOLD",
+    "TRANSIENT_DEGRADE_THRESHOLD",
+    "COOLING_DURATION_SECONDS",
+    "HALF_OPEN_PROBE_AFTER_SECONDS",
+    "FAILURE_CLASS_TRANSIENT",
+    "FAILURE_CLASS_POST_COMMIT_NONFATAL",
+    "FAILURE_CLASS_STRUCTURAL_DRIFT",
+    "FAILURE_CLASS_EXECUTION",
+    "classify_execution_failure",
+    "is_half_open_probe_due",
     "SmartScriptStore",
     "SmartScriptExecutionReceipt",
     "SmartScriptRuntime",
@@ -76,6 +89,64 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 QUARANTINE_FAILURE_THRESHOLD = 3
+DEFAULT_DEGRADE_AFTER = 3
+STRUCTURAL_DEGRADE_THRESHOLD = 3
+TRANSIENT_DEGRADE_THRESHOLD = 5
+COOLING_DURATION_SECONDS = 300.0
+HALF_OPEN_PROBE_AFTER_SECONDS = 1800.0
+
+FAILURE_CLASS_TRANSIENT = "TRANSIENT"
+FAILURE_CLASS_POST_COMMIT_NONFATAL = "POST_COMMIT_NONFATAL"
+FAILURE_CLASS_STRUCTURAL_DRIFT = "STRUCTURAL_DRIFT"
+FAILURE_CLASS_EXECUTION = "EXECUTION_FAILURE"
+
+_RUNNABLE_HEALTH_STATES: frozenset[str] = frozenset({"healthy", "degraded", "cooling"})
+_TRANSIENT_EXIT_CODES: frozenset[int] = frozenset({124, 137})
+_TRANSIENT_MARKERS: tuple[str, ...] = (
+    "timeoutexpired",
+    "timed out",
+    "command timed out",
+    "http 429",
+    "http 502",
+    "http 503",
+    "status 429",
+    "status 502",
+    "status 503",
+    "status code 429",
+    "status code 502",
+    "status code 503",
+    "429 too many requests",
+    "502 bad gateway",
+    "503 service unavailable",
+    "winerror 32",
+    "being used by another process",
+    "temporarily unavailable",
+    "econnreset",
+    "connection reset",
+    "rate limit",
+)
+_POST_COMMIT_NONFATAL_MARKERS: tuple[str, ...] = (
+    "cannot delete branch",
+    "used by worktree",
+    "checked out at",
+    "already merged",
+    "was already merged",
+)
+_STRUCTURAL_DRIFT_MARKERS: tuple[str, ...] = (
+    "unrecognized arguments",
+    "usage:",
+    "no such option",
+    "unknown flag",
+    "unknown option",
+    "ambiguous option",
+    "the following arguments are required",
+    "invalid choice",
+    "command not found",
+    "not found in registry",
+    "is not recognized as an internal or external command",
+    "unsupported step_kind",
+    "assertion failed",
+)
 _TRIVIAL_NOOP_COMMANDS = frozenset({"echo", "true", "pass", ":", "nop", "noop"})
 
 _VERSION_MANIFEST_RE = re.compile(r"^v(\d+)\.manifest\.json$")
@@ -238,6 +309,140 @@ def _is_trivial_noop_step(step: SmartScriptStep, params: dict[str, Any]) -> bool
 def _has_live_work(step_outputs: Sequence[dict[str, Any]]) -> bool:
     # A zero baseline is valid. Only successful nontrivial work gets this key.
     return any("baseline_tokens" in entry for entry in step_outputs)
+
+
+def _parse_utc_iso(ts: Any) -> datetime | None:
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    raw = ts.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def is_half_open_probe_due(
+    health: Mapping[str, Any],
+    *,
+    now_utc: datetime | None = None,
+    probe_after_seconds: float = HALF_OPEN_PROBE_AFTER_SECONDS,
+) -> bool:
+    """Return True when a degraded skill has waited >= 30 min for half-open auto-recovery."""
+    state = str(health.get("health_state") or "").strip().lower()
+    if state != "degraded" and not health.get("degraded"):
+        return False
+    if state in ("retired", "quarantined") or health.get("retired") or health.get("quarantined"):
+        return False
+    anchor = _parse_utc_iso(health.get("last_probe_utc")) or _parse_utc_iso(
+        health.get("last_failure_utc")
+    )
+    if anchor is None:
+        return False
+    current = now_utc.astimezone(timezone.utc) if now_utc is not None else datetime.now(timezone.utc)
+    return (current - anchor).total_seconds() >= max(0.0, float(probe_after_seconds))
+
+
+def classify_execution_failure(
+    *,
+    exit_code: int | None = None,
+    error_message: str = "",
+    stderr: str = "",
+    stdout: str = "",
+    outputs: Mapping[str, Any] | None = None,
+    step_kind: str = "",
+    skill_id: str = "",
+    failed_step_index: int | None = None,
+    commit_point_index: int | None = None,
+) -> str:
+    """Classify a step failure BEFORE mutating ``health.json``.
+
+    Returns one of ``POST_COMMIT_NONFATAL``, ``TRANSIENT``, ``STRUCTURAL_DRIFT``,
+    or ``EXECUTION_FAILURE``.
+    """
+    out_map = outputs if isinstance(outputs, Mapping) else {}
+    out_err = str(out_map.get("error") or "")
+    out_stderr = str(out_map.get("stderr") or "")
+    combined_err = f"{error_message}\n{stderr}\n{out_err}\n{out_stderr}".lower()
+    combined_all = f"{combined_err}\n{stdout}".lower()
+
+    is_post_commit_ctx = (
+        skill_id == "merge-closeout"
+        or (
+            failed_step_index is not None
+            and commit_point_index is not None
+            and failed_step_index >= commit_point_index
+        )
+    )
+    if out_map.get("post_commit_nonfatal") is True or (
+        out_map.get("partial_cleanup_warning") and (exit_code in (None, 0))
+    ):
+        return FAILURE_CLASS_POST_COMMIT_NONFATAL
+    if is_post_commit_ctx and any(m in combined_all for m in _POST_COMMIT_NONFATAL_MARKERS):
+        return FAILURE_CLASS_POST_COMMIT_NONFATAL
+
+    if exit_code in _TRANSIENT_EXIT_CODES or any(m in combined_all for m in _TRANSIENT_MARKERS):
+        return FAILURE_CLASS_TRANSIENT
+
+    if (
+        exit_code in {2, 127}
+        or step_kind == "assertion"
+        or any(m in combined_err for m in _STRUCTURAL_DRIFT_MARKERS)
+    ):
+        return FAILURE_CLASS_STRUCTURAL_DRIFT
+
+    return FAILURE_CLASS_EXECUTION
+
+
+def _enqueue_canary_skill(
+    store_dir: Path,
+    skill_id: str,
+    *,
+    reason: str,
+    failure_class: str,
+) -> None:
+    """Record a skill in ``<store_dir>/canary_queue.json`` for SmartScriptCanary."""
+    queue_path = store_dir / "canary_queue.json"
+    existing: dict[str, Any] = {}
+    if queue_path.is_file():
+        try:
+            loaded = json.loads(queue_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, json.JSONDecodeError):
+            existing = {}
+    items = existing.get("skills")
+    if not isinstance(items, dict):
+        items = {}
+    items[skill_id] = {
+        "skill_id": skill_id,
+        "failure_class": failure_class,
+        "reason": str(reason)[:512],
+        "enqueued_utc": _utc_now_iso(),
+    }
+    _atomic_write_json(
+        queue_path,
+        {
+            "schema_version": "1.0",
+            "updated_utc": _utc_now_iso(),
+            "skills": items,
+        },
+    )
+
+
+def _is_valid_measured_benefit(raw: Any) -> bool:
+    if not isinstance(raw, Mapping) or not raw:
+        return False
+    for val in raw.values():
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return False
+        if not math.isfinite(float(val)) or float(val) <= 0.0:
+            return False
+    return True
 
 
 def _dispatch_state(skill_dir: Path, version: int | None) -> tuple[str, dict[str, Any]]:
@@ -794,7 +999,7 @@ class SmartScriptRuntime:
             # skill. Never hold the lifecycle lock while running user code.
             if health_target is not None:
                 state, _ = _dispatch_state(*health_target)
-                if state not in ("healthy", "degraded"):
+                if state not in _RUNNABLE_HEALTH_STATES:
                     return {
                         "step_index": step.step_index, "succeeded": False, "attempts": attempts,
                         "health_veto": f"health_{state}", "exit_code": 1,
@@ -1076,6 +1281,13 @@ class SmartScriptRuntime:
                 "tokens_saved_est": receipt.tokens_saved_est,
                 "baseline_measured": baseline > 0,
             }
+            measured_benefit = (
+                receipt.outputs.get("measured_benefit")
+                if isinstance(receipt.outputs, Mapping)
+                else None
+            )
+            if _is_valid_measured_benefit(measured_benefit):
+                detail["measured_benefit"] = copy.deepcopy(dict(measured_benefit))
             kwargs: dict[str, Any] = {
                 "capability_id": receipt.skill_id,
                 "state": "effective",
@@ -1100,29 +1312,96 @@ class SmartScriptRuntime:
         *,
         manifest: SmartScriptManifest | None = None,
         manifest_path: Path | None = None,
+        failure_class: str | None = None,
+        exit_code: int | None = None,
+        stderr: str = "",
+        stdout: str = "",
+        outputs: Mapping[str, Any] | None = None,
+        step_kind: str = "",
+        step_timeout_s: float | None = None,
     ) -> tuple[str, int, bool]:
         """Update `health.json`, `active.json`, and `manifest` on unhealed failure.
 
+        Classifies failures into ``POST_COMMIT_NONFATAL``, ``TRANSIENT``,
+        ``STRUCTURAL_DRIFT``, or ``EXECUTION_FAILURE`` before mutating state so
+        transient glitches enter ``cooling`` instead of permanently poisoning
+        skills on ``fails=1``.
+
         Returns ``(health_transition, consecutive_failures, auto_rolled_back)``.
         """
+        resolved_class = failure_class or classify_execution_failure(
+            exit_code=exit_code,
+            error_message=reason,
+            stderr=stderr,
+            stdout=stdout,
+            outputs=outputs,
+            step_kind=step_kind,
+            skill_id=skill_id,
+        )
         sdir = self.store.skill_dir(skill_id)
         if not sdir.is_dir():
-            return "healthy->degraded", 1, False
+            return "healthy->cooling" if resolved_class == FAILURE_CLASS_TRANSIENT else "healthy->degraded", 1, False
 
         with _health_lock(sdir):
             prev_state, health, active_data = _health_snapshot(sdir, version)
-            if prev_state not in ("healthy", "degraded"):
+            if prev_state not in _RUNNABLE_HEALTH_STATES:
+                return f"{prev_state}->{prev_state}", int(health.get("consecutive_failures", 0)), False
+
+            if resolved_class == FAILURE_CLASS_POST_COMMIT_NONFATAL:
                 return f"{prev_state}->{prev_state}", int(health.get("consecutive_failures", 0)), False
 
             active_path = sdir / "active.json"
             health_path = sdir / "health.json"
-            consecutive = int(health.get("consecutive_failures", 0)) + 1
-            if prev_state == "healthy":
-                new_state = "degraded"
-            elif consecutive >= QUARANTINE_FAILURE_THRESHOLD:
-                new_state = "quarantined"
+            now_dt = datetime.now(timezone.utc)
+            now_iso = _utc_now_iso()
+            consecutive = int(health.get("consecutive_failures", 0))
+            transient_failures = int(health.get("transient_failures", 0))
+            structural_failures = int(health.get("structural_failures", 0))
+            cooling_until_utc = str(health.get("cooling_until_utc", ""))
+            recommended_timeout_s = health.get("recommended_timeout_s")
+
+            if resolved_class == FAILURE_CLASS_TRANSIENT:
+                transient_failures += 1
+                cooling_until_utc = (
+                    now_dt + timedelta(seconds=COOLING_DURATION_SECONDS)
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                base_t = float(step_timeout_s or recommended_timeout_s or 120.0)
+                recommended_timeout_s = min(600.0, max(180.0, round(base_t * 1.5, 1)))
+                if transient_failures >= TRANSIENT_DEGRADE_THRESHOLD:
+                    new_state = "degraded"
+                else:
+                    new_state = "cooling" if prev_state in ("healthy", "cooling") else prev_state
+            elif resolved_class == FAILURE_CLASS_STRUCTURAL_DRIFT:
+                structural_failures += 1
+                consecutive += 1
+                if prev_state == "degraded" and consecutive >= QUARANTINE_FAILURE_THRESHOLD:
+                    new_state = "quarantined"
+                elif structural_failures >= STRUCTURAL_DEGRADE_THRESHOLD:
+                    new_state = "degraded"
+                else:
+                    new_state = prev_state
+                try:
+                    _enqueue_canary_skill(
+                        self.store.store_dir,
+                        skill_id,
+                        reason=reason,
+                        failure_class=resolved_class,
+                    )
+                except OSError:
+                    pass
             else:
-                new_state = prev_state
+                consecutive += 1
+                degrade_after = DEFAULT_DEGRADE_AFTER
+                if manifest is not None and isinstance(manifest.deopt_policy, dict):
+                    raw_da = manifest.deopt_policy.get("degrade_after")
+                    if type(raw_da) is int and raw_da >= 1:
+                        degrade_after = raw_da
+                if prev_state in ("healthy", "cooling"):
+                    new_state = "degraded" if consecutive >= degrade_after else prev_state
+                elif consecutive >= QUARANTINE_FAILURE_THRESHOLD:
+                    new_state = "quarantined"
+                else:
+                    new_state = prev_state
 
             health_transition = f"{prev_state}->{new_state}"
             auto_rolled_back = False
@@ -1134,9 +1413,18 @@ class SmartScriptRuntime:
                 "health_state": new_state,
                 "degraded": new_state in ("degraded", "quarantined"),
                 "consecutive_failures": consecutive,
+                "transient_failures": transient_failures,
+                "structural_failures": structural_failures,
+                "last_failure_class": resolved_class,
                 "last_failure_reason": reason,
-                "last_failure_utc": _utc_now_iso(),
+                "last_failure_utc": now_iso,
             }
+            if cooling_until_utc:
+                health_payload["cooling_until_utc"] = cooling_until_utc
+            if recommended_timeout_s is not None:
+                health_payload["recommended_timeout_s"] = recommended_timeout_s
+            if prev_state == "degraded":
+                health_payload["last_probe_utc"] = now_iso
             _atomic_write_json(health_path, health_payload)
 
             if manifest is not None and manifest_path is not None and manifest_path.is_file():
@@ -1188,7 +1476,7 @@ class SmartScriptRuntime:
         manifest: SmartScriptManifest | None = None,
         manifest_path: Path | None = None,
     ) -> bool:
-        """Clear sticky ``degraded`` state on a verified non-null live success.
+        """Clear sticky ``degraded`` or ``cooling`` state on a verified non-null live success.
 
         Never clears ``quarantined`` or ``retired`` states. Returns ``True`` if
         recovery state was written.
@@ -1199,7 +1487,7 @@ class SmartScriptRuntime:
 
         with _health_lock(sdir):
             health_state, health, active_data = _health_snapshot(sdir, version)
-            if health_state not in ("healthy", "degraded"):
+            if health_state not in _RUNNABLE_HEALTH_STATES:
                 return False
 
             active_path = sdir / "active.json"
@@ -1207,14 +1495,18 @@ class SmartScriptRuntime:
             consecutive = int(
                 health.get("consecutive_failures", active_data.get("consecutive_failures", 0)) or 0
             )
+            transient_failures = int(health.get("transient_failures", 0) or 0)
+            structural_failures = int(health.get("structural_failures", 0) or 0)
             manifest_degraded = bool(getattr(manifest, "degraded", False)) if manifest is not None else False
             manifest_failures = (
                 int(getattr(manifest, "consecutive_failures", 0) or 0) if manifest is not None else 0
             )
             needs_recovery = (
-                health_state == "degraded"
+                health_state in ("degraded", "cooling")
                 or bool(health.get("degraded"))
                 or consecutive > 0
+                or transient_failures > 0
+                or structural_failures > 0
                 or manifest_degraded
                 or manifest_failures > 0
             )
@@ -1228,6 +1520,10 @@ class SmartScriptRuntime:
                 "health_state": "healthy",
                 "degraded": False,
                 "consecutive_failures": 0,
+                "transient_failures": 0,
+                "structural_failures": 0,
+                "cooling_until_utc": "",
+                "half_open_probe": False,
                 "last_recovery_utc": _utc_now_iso(),
             }
             _atomic_write_json(health_path, health_payload)
@@ -1502,7 +1798,7 @@ class SmartScriptRuntime:
 
         health_target = (sdir, manifest.version if version is None else None)
         state, health = _dispatch_state(*health_target)
-        if state not in ("healthy", "degraded"):
+        if state not in _RUNNABLE_HEALTH_STATES:
             return preflight_failure(
                 skill_id=skill_id,
                 version=manifest.version,
@@ -1514,6 +1810,20 @@ class SmartScriptRuntime:
                     "last_failure_reason": health.get("last_failure_reason", ""),
                 },
             )
+        half_open_probe = (
+            not is_dry_run
+            and state == "degraded"
+            and is_half_open_probe_due(health)
+        )
+        if half_open_probe:
+            try:
+                with _health_lock(sdir):
+                    cur_health = _read_state_file(sdir / "health.json")
+                    cur_health["half_open_probe"] = True
+                    cur_health["last_probe_utc"] = _utc_now_iso()
+                    _atomic_write_json(sdir / "health.json", cur_health)
+            except OSError:
+                pass
 
         # 1c. Enforce NC-RSI-2: reject PROVENANCE_SYNTHETIC for live execution
         effective_provenance = provenance or manifest.provenance
@@ -1781,7 +2091,61 @@ class SmartScriptRuntime:
                         provenance=effective_provenance,
                         ledger_path=target_ledger,
                     )
-                if auto_heal and self.healer is not None and (not is_jit or context.get("shell_started")):
+
+                failure_class = classify_execution_failure(
+                    exit_code=(
+                        int(result["exit_code"])
+                        if result.get("exit_code") is not None
+                        else None
+                    ),
+                    error_message=str(result.get("error_message", "")),
+                    stderr=str(result.get("stderr", "")),
+                    stdout=str(result.get("stdout", "")),
+                    outputs=result.get("outputs") if isinstance(result.get("outputs"), Mapping) else None,
+                    step_kind=step.step_kind,
+                    skill_id=manifest.skill_id,
+                    failed_step_index=step.step_index,
+                    commit_point_index=commit_point_index,
+                )
+
+                if failure_class == FAILURE_CLASS_POST_COMMIT_NONFATAL:
+                    warning_msg = str(
+                        (result.get("outputs") or {}).get("partial_cleanup_warning")
+                        or (result.get("outputs") or {}).get("error")
+                        or result.get("stderr")
+                        or result.get("error_message")
+                        or "post_commit_nonfatal_cleanup_warning"
+                    )
+                    logger.warning(
+                        "SmartScript %s step %s encountered POST_COMMIT_NONFATAL warning: %s",
+                        manifest.skill_id,
+                        step.step_index,
+                        warning_msg,
+                    )
+                    result["exit_code"] = 0
+                    result["succeeded"] = True
+                    result["error_message"] = ""
+                    if not isinstance(result.get("outputs"), dict):
+                        result["outputs"] = {}
+                    result["outputs"]["exit_code"] = 0
+                    result["outputs"]["partial_cleanup_warning"] = warning_msg
+                    result["outputs"]["post_commit_nonfatal"] = True
+                    if not _is_trivial_noop_step(step, resolved_params):
+                        result["baseline_tokens"] = max(0, int(step.avg_tokens_used))
+                    aggregate_outputs.update(result["outputs"])
+                    continue
+
+                active_healer = self.healer
+                should_invoke_healer = (
+                    (auto_heal or half_open_probe or failure_class == FAILURE_CLASS_STRUCTURAL_DRIFT)
+                    and (not is_jit or context.get("shell_started"))
+                )
+                if active_healer is None and failure_class == FAILURE_CLASS_STRUCTURAL_DRIFT and should_invoke_healer:
+                    from fractalpus.smartscripts.healer import SelfHealingEngine
+
+                    active_healer = SelfHealingEngine()
+
+                if should_invoke_healer and active_healer is not None:
                     from fractalpus.smartscripts.healer import StepFailureContext
 
                     failure_ctx = StepFailureContext(
@@ -1799,7 +2163,7 @@ class SmartScriptRuntime:
                         postcondition_violations=[],
                         jit_root=jit_root,
                     )
-                    heal_result = self.healer.heal_and_resume(
+                    heal_result = active_healer.heal_and_resume(
                         self, manifest, failure_ctx, effective_inputs
                     )
                     total_tokens += int(getattr(heal_result, "tokens_used", 0) or 0)
@@ -1840,30 +2204,50 @@ class SmartScriptRuntime:
                             provenance=effective_provenance,
                             ledger_path=target_ledger,
                         )
-                    heal_reason = (
-                        getattr(heal_result, "error_message", "")
-                        or getattr(heal_result, "repair_reason", "")
-                        or "heal_failed"
-                    )
-                    return self._make_failure_receipt(
-                        skill_id=manifest.skill_id,
-                        version=manifest.version,
-                        workflow_name=manifest.workflow_name,
-                        fallback_reason=str(heal_reason),
-                        t_start=t_start,
-                        failed_step_index=step.step_index,
-                        error_details={
-                            "error_message": result.get("error_message", ""),
-                            "heal_reason": str(heal_reason),
-                        },
-                        step_outputs=step_outputs,
-                        outputs=aggregate_outputs,
-                        tokens_used=total_tokens,
-                        execution_id=exec_id,
-                        parent_event_id=invoked_event_id,
-                        provenance=effective_provenance,
-                        ledger_path=target_ledger,
-                    )
+                    if auto_heal and self.healer is not None:
+                        heal_reason = (
+                            getattr(heal_result, "error_message", "")
+                            or getattr(heal_result, "repair_reason", "")
+                            or "heal_failed"
+                        )
+                        self._update_health_on_failure(
+                            manifest.skill_id,
+                            manifest.version,
+                            str(heal_reason),
+                            manifest=manifest,
+                            manifest_path=manifest_path,
+                            failure_class=failure_class,
+                            exit_code=(
+                                int(result["exit_code"])
+                                if result.get("exit_code") is not None
+                                else None
+                            ),
+                            stderr=str(result.get("stderr", "")),
+                            stdout=str(result.get("stdout", "")),
+                            outputs=result.get("outputs") if isinstance(result.get("outputs"), Mapping) else None,
+                            step_kind=step.step_kind,
+                            step_timeout_s=step.timeout_s,
+                        )
+                        return self._make_failure_receipt(
+                            skill_id=manifest.skill_id,
+                            version=manifest.version,
+                            workflow_name=manifest.workflow_name,
+                            fallback_reason=str(heal_reason),
+                            t_start=t_start,
+                            failed_step_index=step.step_index,
+                            error_details={
+                                "error_message": result.get("error_message", ""),
+                                "heal_reason": str(heal_reason),
+                                "failure_class": failure_class,
+                            },
+                            step_outputs=step_outputs,
+                            outputs=aggregate_outputs,
+                            tokens_used=total_tokens,
+                            execution_id=exec_id,
+                            parent_event_id=invoked_event_id,
+                            provenance=effective_provenance,
+                            ledger_path=target_ledger,
+                        )
 
                 health_transition, consecutive_failures, _ = self._update_health_on_failure(
                     manifest.skill_id,
@@ -1871,6 +2255,17 @@ class SmartScriptRuntime:
                     str(result.get("error_message", "step_failed")),
                     manifest=manifest,
                     manifest_path=manifest_path,
+                    failure_class=failure_class,
+                    exit_code=(
+                        int(result["exit_code"])
+                        if result.get("exit_code") is not None
+                        else None
+                    ),
+                    stderr=str(result.get("stderr", "")),
+                    stdout=str(result.get("stdout", "")),
+                    outputs=result.get("outputs") if isinstance(result.get("outputs"), Mapping) else None,
+                    step_kind=step.step_kind,
+                    step_timeout_s=step.timeout_s,
                 )
 
                 return self._make_failure_receipt(
@@ -1884,6 +2279,7 @@ class SmartScriptRuntime:
                         "exit_code": result.get("exit_code"),
                         "error_message": result.get("error_message", ""),
                         "stderr": result.get("stderr", ""),
+                        "failure_class": failure_class,
                         "step_effect": (
                             step_effects[step.step_index]
                             if step.step_index < len(step_effects)

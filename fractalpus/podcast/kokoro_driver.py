@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
@@ -14,19 +15,42 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 KOKORO_SAMPLE_RATE = 24000
 _PROBE_TIMEOUT_S = 12.0
+_DEEP_PROBE_TIMEOUT_S = 45.0
 
-_PROBE_SCRIPT = r"""
+_FAST_PROBE_SCRIPT = r"""
+import importlib.util, json, sys
+def _has(name):
+    try:
+        return importlib.util.find_spec(name) is not None
+    except Exception:
+        return False
+out = {
+    "python": sys.executable,
+    "kokoro": _has("kokoro"),
+    "soundfile": _has("soundfile"),
+    "torch": _has("torch"),
+    "cuda_available": None,
+    "cuda_verified": False,
+    "gpu_name": None,
+    "probe_mode": "find_spec",
+}
+print(json.dumps(out))
+"""
+
+_DEEP_PROBE_SCRIPT = r"""
 import json, sys
 out = {
     "python": sys.executable,
     "kokoro": False,
     "soundfile": False,
     "torch": False,
-    "cuda_available": False,
+    "cuda_available": None,
+    "cuda_verified": False,
     "gpu_name": None,
+    "probe_mode": "deep_import",
 }
 try:
-    import kokoro  # noqa: F401
+    from kokoro import KPipeline  # noqa: F401
     out["kokoro"] = True
 except Exception:
     pass
@@ -37,14 +61,18 @@ except Exception:
     pass
 try:
     import torch
+    cuda_ok = bool(torch.cuda.is_available())
+    gpu_name = str(torch.cuda.get_device_name(0)) if cuda_ok else None
     out["torch"] = True
-    out["cuda_available"] = bool(torch.cuda.is_available())
-    if out["cuda_available"]:
-        out["gpu_name"] = str(torch.cuda.get_device_name(0))
+    out["cuda_available"] = cuda_ok
+    out["cuda_verified"] = True
+    out["gpu_name"] = gpu_name
 except Exception:
     pass
 print(json.dumps(out))
 """
+
+_PROBE_SCRIPT = _DEEP_PROBE_SCRIPT
 
 _BATCH_SYNTH_SCRIPT = r"""
 import hashlib
@@ -244,16 +272,27 @@ def _candidate_interpreters() -> list[Path]:
     return candidates
 
 
-def _probe_python(python_path: Path, *, timeout_s: float = _PROBE_TIMEOUT_S) -> dict[str, Any] | None:
+def _probe_python(
+    python_path: Path,
+    *,
+    timeout_s: float | None = None,
+    deep_import: bool = False,
+) -> dict[str, Any] | None:
+    effective_timeout = (
+        (_DEEP_PROBE_TIMEOUT_S if deep_import else _PROBE_TIMEOUT_S)
+        if timeout_s is None
+        else timeout_s
+    )
+    probe_script = _DEEP_PROBE_SCRIPT if deep_import else _FAST_PROBE_SCRIPT
     try:
         proc = subprocess.run(
-            [str(python_path), "-c", _PROBE_SCRIPT],
+            [str(python_path), "-c", probe_script],
             shell=False,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout_s,
+            timeout=effective_timeout,
             check=False,
             **windows_silent_subprocess_kwargs(),
         )
@@ -271,33 +310,90 @@ def _probe_python(python_path: Path, *, timeout_s: float = _PROBE_TIMEOUT_S) -> 
         return None
 
 
-def discover_kokoro_runtime(*, timeout_s: float = _PROBE_TIMEOUT_S) -> dict[str, Any]:
-    """Dynamically discover a Kokoro-capable Python interpreter and ffmpeg/ffprobe."""
+def discover_kokoro_runtime(
+    *,
+    timeout_s: float | None = None,
+    deep_import: bool = True,
+    candidates: Sequence[Path | str] | None = None,
+) -> dict[str, Any]:
+    """Dynamically discover a Kokoro-capable Python interpreter and ffmpeg/ffprobe.
+
+    Uses a fast ``importlib.util.find_spec`` prefilter to reject non-Kokoro
+    interpreters without importing ``torch`` or ``kokoro``. When ``deep_import``
+    is True (the default), prefilter-matched candidates are validated via full
+    imports and CUDA probing so broken installations cannot shadow working
+    interpreters and CUDA-capable interpreters are preferred over CPU-only ones.
+    When ``deep_import`` is False, only spec presence is checked and
+    ``cuda_available`` is reported as ``None`` (``cuda_verified=False``).
+    Pass ``candidates`` to probe an explicit ordered sequence of interpreter
+    paths instead of auto-discovering candidates from the host environment.
+    """
     ffmpeg_path = shutil.which("ffmpeg")
     ffprobe_path = shutil.which("ffprobe")
+    fast_timeout = _PROBE_TIMEOUT_S if timeout_s is None else timeout_s
+    deep_timeout = _DEEP_PROBE_TIMEOUT_S if timeout_s is None else timeout_s
 
     probed: list[dict[str, Any]] = []
     best: dict[str, Any] | None = None
 
-    for candidate in _candidate_interpreters():
-        info = _probe_python(candidate, timeout_s=timeout_s)
-        if info is None:
+    candidate_paths = (
+        _candidate_interpreters()
+        if candidates is None
+        else [Path(candidate) for candidate in candidates]
+    )
+
+    for candidate in candidate_paths:
+        fast_info = _probe_python(candidate, timeout_s=fast_timeout, deep_import=False)
+        if fast_info is None:
             continue
-        probed.append(info)
-        ready = bool(info.get("kokoro") and info.get("soundfile"))
+        spec_ready = bool(
+            fast_info.get("kokoro") and fast_info.get("soundfile") and fast_info.get("torch")
+        )
+        if not spec_ready:
+            probed.append(fast_info)
+            continue
+
+        if not deep_import:
+            probed.append(fast_info)
+            best = fast_info
+            break
+
+        deep_info = _probe_python(candidate, timeout_s=deep_timeout, deep_import=True)
+        if deep_info is None:
+            probed.append(fast_info)
+            continue
+        probed.append(deep_info)
+        ready = bool(
+            deep_info.get("kokoro") and deep_info.get("soundfile") and deep_info.get("torch")
+        )
         if ready:
             if best is None:
-                best = info
-            elif info.get("cuda_available") and not best.get("cuda_available"):
-                best = info
+                best = deep_info
+            elif deep_info.get("cuda_available") and not best.get("cuda_available"):
+                best = deep_info
             if best.get("cuda_available"):
                 break
+
+    if not deep_import:
+        cuda_available: bool | None = None
+        cuda_verified = False
+    elif best is None:
+        cuda_available = False
+        cuda_verified = False
+    else:
+        raw_cuda = best.get("cuda_available")
+        cuda_verified = bool(best.get("cuda_verified", raw_cuda is not None))
+        cuda_available = bool(raw_cuda) if raw_cuda is not None else None
 
     return {
         "available": best is not None,
         "python": best.get("python") if best else None,
-        "cuda_available": bool(best.get("cuda_available")) if best else False,
+        "cuda_available": cuda_available,
+        "cuda_verified": cuda_verified,
         "gpu_name": best.get("gpu_name") if best else None,
+        "probe_mode": str(best.get("probe_mode")) if best and best.get("probe_mode") else (
+            "deep_import" if deep_import else "find_spec"
+        ),
         "ffmpeg": ffmpeg_path,
         "ffprobe": ffprobe_path,
         "candidates_probed": len(probed),
@@ -309,6 +405,7 @@ def run_kokoro_batch(
     out_dir: Path | str,
     *,
     python_exe: str | None = None,
+    candidates: Sequence[Path | str] | None = None,
     speed: float = 1.0,
     timeout_s: float = 3600.0,
 ) -> dict[str, Any]:
@@ -319,7 +416,7 @@ def run_kokoro_batch(
 
     py = python_exe
     if not py:
-        runtime = discover_kokoro_runtime()
+        runtime = discover_kokoro_runtime(deep_import=True, candidates=candidates)
         if not runtime["available"] or not runtime["python"]:
             raise RuntimeError(
                 "No Kokoro-capable Python interpreter found. "

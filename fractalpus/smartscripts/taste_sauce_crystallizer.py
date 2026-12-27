@@ -299,27 +299,30 @@ def _extract_io_vectors(row: Mapping[str, Any], steps: Sequence[Mapping[str, Any
     if isinstance(raw_vecs, Sequence) and not isinstance(raw_vecs, (str, bytes)):
         for item in raw_vecs:
             if isinstance(item, Mapping) and "input" in item and "output" in item:
-                vectors.append(
-                    {
-                        "input": redact_payload(item["input"]),
-                        "output": redact_payload(item["output"]),
-                    }
-                )
+                entry: dict[str, Any] = {
+                    "input": redact_payload(item["input"]),
+                    "output": redact_payload(item["output"]),
+                }
+                if "candidate_output" in item:
+                    entry["candidate_output"] = redact_payload(item["candidate_output"])
+                vectors.append(entry)
     if "input" in row and "output" in row:
-        vectors.append(
-            {
-                "input": redact_payload(row["input"]),
-                "output": redact_payload(row["output"]),
-            }
-        )
+        row_entry: dict[str, Any] = {
+            "input": redact_payload(row["input"]),
+            "output": redact_payload(row["output"]),
+        }
+        if "candidate_output" in row:
+            row_entry["candidate_output"] = redact_payload(row["candidate_output"])
+        vectors.append(row_entry)
     for step in steps:
         if "input" in step and "output" in step:
-            vectors.append(
-                {
-                    "input": redact_payload(step["input"]),
-                    "output": redact_payload(step["output"]),
-                }
-            )
+            step_entry: dict[str, Any] = {
+                "input": redact_payload(step["input"]),
+                "output": redact_payload(step["output"]),
+            }
+            if "candidate_output" in step:
+                step_entry["candidate_output"] = redact_payload(step["candidate_output"])
+            vectors.append(step_entry)
     return vectors
 
 
@@ -747,73 +750,85 @@ def partition_step_to_rung(
     )
 
     use_hosted = (not offline) and (ask_pack_fn is not None or _is_hosted_jev_configured())
+    hosted_jev_error: str | None = None
+    hosted_jev_status: str | None = None
 
     if use_hosted:
         questions = _build_jev_partition_questions(cmd_text or step_id)
         t0 = time.perf_counter()
-        decision = ask_s1_pack(
-            state={"step": redacted},
-            questions=questions,
-            model=HOSTED_JEV_MODEL_ID,
-            ask_pack_fn=ask_pack_fn,
-            conformal_gate=gate,
-            act_threshold=gate.act_threshold,
-            hold_threshold=gate.hold_threshold,
-        )
-        elapsed_ms = decision.latency_ms if decision.latency_ms is not None else round((time.perf_counter() - t0) * 1000.0, 3)
-        rung_hint, raw_conf, jev_veto, uncertain = _extract_jev_fields(decision.answer)
-
-        if explicit_veto or jev_veto:
-            gate_decision: TriState = "hold"
-            assigned_rung: RungId = RUNG_3_FRONTIER_AGENTIC_S2
-            reason = "safety_veto_hold"
-        elif uncertain or raw_conf is None:
-            gate_decision = "escalate"
-            assigned_rung = RUNG_3_FRONTIER_AGENTIC_S2 if rung_hint in (None, RUNG_0_BLOOD_DETERMINISTIC) else rung_hint  # type: ignore[assignment]
-            reason = "jev_uncertain_fail_closed_escalate"
-        else:
-            gate_decision = gate.decide(raw_conf)
-            if gate_decision == "hold":
-                assigned_rung = RUNG_3_FRONTIER_AGENTIC_S2
-                reason = f"conformal_hold_score_{raw_conf:.3f}"
-            elif gate_decision == "escalate":
-                # Fail closed upward: never calcify to Rung 0 on escalate.
-                if rung_hint in (RUNG_1_JEV_CALIBRATED_GATE, RUNG_2_EMBEDDED_DEEPSEEK_S2, RUNG_3_FRONTIER_AGENTIC_S2):
-                    assigned_rung = rung_hint  # type: ignore[assignment]
-                else:
-                    assigned_rung = RUNG_2_EMBEDDED_DEEPSEEK_S2
-                reason = f"conformal_escalate_score_{raw_conf:.3f}"
-            else:
-                assigned_rung = (rung_hint if rung_hint in ALL_RUNGS else RUNG_0_BLOOD_DETERMINISTIC)  # type: ignore[assignment]
-                reason = f"conformal_act_score_{raw_conf:.3f}"
-
-        est_cost = decision.estimated_cost_usd
-        if est_cost is None:
-            est_cost = estimate_hosted_jev_cost_usd(
-                decision.input_tokens or 120,
-                decision.output_tokens or 32,
+        decision = None
+        try:
+            decision = ask_s1_pack(
+                state={"step": redacted},
+                questions=questions,
+                model=HOSTED_JEV_MODEL_ID,
+                ask_pack_fn=ask_pack_fn,
+                conformal_gate=gate,
+                act_threshold=gate.act_threshold,
+                hold_threshold=gate.hold_threshold,
             )
-        receipt = {
-            "receipt_source": "hosted_jev",
-            "model": decision.answered_model or HOSTED_JEV_MODEL_ID,
-            "endpoint": HOSTED_JEV_ENDPOINT,
-            "estimated_cost_usd": float(est_cost),
-            "latency_ms": float(elapsed_ms),
-            "wire_types": [q["type"] for q in questions],
-            "raw_confidence": raw_conf,
-            "status": decision.status,
-        }
-        return RungAssignment(
-            step_index=step_index,
-            step_id=step_id,
-            rung=assigned_rung,
-            gate_decision=gate_decision,
-            confidence=raw_conf,
-            receipt_source="hosted_jev",
-            receipt=receipt,
-            reason=reason,
-            redacted_step=redacted,
-        )
+        except Exception as exc:
+            hosted_jev_error = f"{type(exc).__name__}: {exc}"
+
+        if decision is not None and (decision.status != "ok" and decision.answer is None):
+            hosted_jev_status = str(decision.status)
+            decision = None
+
+        if decision is not None:
+            elapsed_ms = decision.latency_ms if decision.latency_ms is not None else round((time.perf_counter() - t0) * 1000.0, 3)
+            rung_hint, raw_conf, jev_veto, uncertain = _extract_jev_fields(decision.answer)
+
+            if explicit_veto or jev_veto:
+                gate_decision: TriState = "hold"
+                assigned_rung: RungId = RUNG_3_FRONTIER_AGENTIC_S2
+                reason = "safety_veto_hold"
+            elif uncertain or raw_conf is None:
+                gate_decision = "escalate"
+                assigned_rung = RUNG_3_FRONTIER_AGENTIC_S2 if rung_hint in (None, RUNG_0_BLOOD_DETERMINISTIC) else rung_hint  # type: ignore[assignment]
+                reason = "jev_uncertain_fail_closed_escalate"
+            else:
+                gate_decision = gate.decide(raw_conf)
+                if gate_decision == "hold":
+                    assigned_rung = RUNG_3_FRONTIER_AGENTIC_S2
+                    reason = f"conformal_hold_score_{raw_conf:.3f}"
+                elif gate_decision == "escalate":
+                    # Fail closed upward: never calcify to Rung 0 on escalate.
+                    if rung_hint in (RUNG_1_JEV_CALIBRATED_GATE, RUNG_2_EMBEDDED_DEEPSEEK_S2, RUNG_3_FRONTIER_AGENTIC_S2):
+                        assigned_rung = rung_hint  # type: ignore[assignment]
+                    else:
+                        assigned_rung = RUNG_2_EMBEDDED_DEEPSEEK_S2
+                    reason = f"conformal_escalate_score_{raw_conf:.3f}"
+                else:
+                    assigned_rung = (rung_hint if rung_hint in ALL_RUNGS else RUNG_0_BLOOD_DETERMINISTIC)  # type: ignore[assignment]
+                    reason = f"conformal_act_score_{raw_conf:.3f}"
+
+            est_cost = decision.estimated_cost_usd
+            if est_cost is None:
+                est_cost = estimate_hosted_jev_cost_usd(
+                    decision.input_tokens or 120,
+                    decision.output_tokens or 32,
+                )
+            receipt = {
+                "receipt_source": "hosted_jev",
+                "model": decision.answered_model or HOSTED_JEV_MODEL_ID,
+                "endpoint": HOSTED_JEV_ENDPOINT,
+                "estimated_cost_usd": float(est_cost),
+                "latency_ms": float(elapsed_ms),
+                "wire_types": [q["type"] for q in questions],
+                "raw_confidence": raw_conf,
+                "status": decision.status,
+            }
+            return RungAssignment(
+                step_index=step_index,
+                step_id=step_id,
+                rung=assigned_rung,
+                gate_decision=gate_decision,
+                confidence=raw_conf,
+                receipt_source="hosted_jev",
+                receipt=receipt,
+                reason=reason,
+                redacted_step=redacted,
+            )
 
     # Offline / unconfigured structural AST + schema determinism fallback.
     ast_signals: dict[str, Any] | None = None
@@ -868,9 +883,14 @@ def partition_step_to_rung(
             assigned_rung = RUNG_3_FRONTIER_AGENTIC_S2
             reason = "offline_low_determinism_hold"
 
+    fallback_reason = (
+        "hosted_jev_failed_fallback"
+        if (hosted_jev_error is not None or hosted_jev_status is not None)
+        else ("offline_mode_requested" if offline else "hosted_jev_unconfigured")
+    )
     receipt = {
         "receipt_source": "deterministic_fallback",
-        "reason": "offline_mode_requested" if offline else "hosted_jev_unconfigured",
+        "reason": fallback_reason,
         "ast_determinism_signals": ast_signals or {"ast_parsed": False, "is_pure": None, "impure_signals": []},
         "schema_signals": {
             "has_input_schema": isinstance(redacted.get("input_schema"), Mapping),
@@ -880,6 +900,10 @@ def partition_step_to_rung(
         },
         "determinism_score": det_score,
     }
+    if hosted_jev_error is not None:
+        receipt["hosted_jev_error"] = hosted_jev_error
+    if hosted_jev_status is not None:
+        receipt["hosted_jev_status"] = hosted_jev_status
     return RungAssignment(
         step_index=step_index,
         step_id=step_id,
@@ -1166,21 +1190,52 @@ def verify_portal_equivalence(
     exact_matches = 0
     mismatches = 0
 
-    for idx, vec in enumerate(recorded_io_vectors):
-        expected = vec.get("output")
-        if candidate_outputs is not None and idx < len(candidate_outputs):
+    if candidate_outputs is not None:
+        extra_or_missing = abs(len(candidate_outputs) - total)
+        for idx, vec in enumerate(recorded_io_vectors):
+            expected = vec.get("output")
+            if idx >= len(candidate_outputs):
+                mismatches += 1
+                e_proc.update(losses=1)
+                continue
             actual = candidate_outputs[idx]
-        elif candidate_fn is not None and "input" in vec:
-            actual = candidate_fn(vec["input"])
-        else:
-            actual = vec.get("candidate_output", expected)
+            if canonical_json_bytes(expected) == canonical_json_bytes(actual):
+                exact_matches += 1
+                e_proc.update(wins=1)
+            else:
+                mismatches += 1
+                e_proc.update(losses=1)
+        if len(candidate_outputs) > total:
+            mismatches += extra_or_missing
+            for _ in range(extra_or_missing):
+                e_proc.update(losses=1)
+    else:
+        for vec in recorded_io_vectors:
+            expected = vec.get("output")
+            if candidate_fn is not None and "input" in vec:
+                actual = candidate_fn(vec["input"])
+            elif "candidate_output" in vec:
+                actual = vec["candidate_output"]
+            else:
+                return EquivalenceVerification(
+                    total_vectors=total,
+                    exact_matches=exact_matches,
+                    mismatch_count=mismatches,
+                    canonical_equivalence=False,
+                    e_value=1.0,
+                    e_value_threshold=threshold,
+                    e_value_passed=False,
+                    auto_promoted=False,
+                    promotion_status="candidate_unverified",
+                    reason="missing_candidate_output_for_differential_verification",
+                )
 
-        if canonical_json_bytes(expected) == canonical_json_bytes(actual):
-            exact_matches += 1
-            e_proc.update(wins=1)
-        else:
-            mismatches += 1
-            e_proc.update(losses=1)
+            if canonical_json_bytes(expected) == canonical_json_bytes(actual):
+                exact_matches += 1
+                e_proc.update(wins=1)
+            else:
+                mismatches += 1
+                e_proc.update(losses=1)
 
     e_val = float(e_proc.promotion_e_value)
     canon_eq = total > 0 and mismatches == 0
@@ -1251,6 +1306,8 @@ def crystallize_traces(
     e_value_threshold: float = DEFAULT_E_VALUE_THRESHOLD,
     offline: bool = False,
     ask_pack_fn: Callable[..., Any] | None = None,
+    legacy_fn: Callable[[Any], Any] | None = None,
+    candidate_fn: Callable[[Any], Any] | None = None,
     out_dir: Path | str | None = None,
     promote: bool = False,
 ) -> CrystallizationReport:
@@ -1285,6 +1342,8 @@ def crystallize_traces(
         )
         verification = verify_portal_equivalence(
             recorded_io_vectors=cluster.all_io_vectors,
+            legacy_fn=legacy_fn,
+            candidate_fn=candidate_fn,
             e_value_threshold=threshold,
             has_blocking_hold=manifest.has_blocking_hold,
         )

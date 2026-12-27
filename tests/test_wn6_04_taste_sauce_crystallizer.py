@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -204,6 +205,18 @@ def test_hosted_jev_vs_offline_ast_fallback_receipts() -> None:
     assert impure_res.confidence < pure_res.confidence
     assert impure_res.rung != RUNG_0_BLOOD_DETERMINISTIC
 
+    # Failing ask_pack_fn falls back cleanly with receipt_source == "deterministic_fallback"
+    def failing_ask_pack(state: Any, questions: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("hosted jev unreachable")
+
+    failed_jev = partition_step_to_rung(
+        {"id": "h_fail", "code": "def f(x): return x + 1"},
+        offline=False,
+        ask_pack_fn=failing_ask_pack,
+    )
+    assert failed_jev.receipt_source == "deterministic_fallback"
+    assert "hosted_jev_error" in failed_jev.receipt or "hosted_jev_status" in failed_jev.receipt
+
 
 def test_compile_portal_manifest_valid_smartscript_v2_dag() -> None:
     """Compiled portal manifest validates cleanly via DagPlan.from_dict with deterministic sha256."""
@@ -262,11 +275,34 @@ def test_differential_equivalence_and_sequential_e_value_promotion() -> None:
     assert low.e_value < 20.0
     assert low.auto_promoted is False
 
+    # Missing candidate_output / candidate_fn / candidate_outputs MUST fail closed (no tautology!)
+    missing_cand = verify_portal_equivalence(
+        recorded_io_vectors=matching_vecs,
+        e_value_threshold=20.0,
+    )
+    assert missing_cand.canonical_equivalence is False
+    assert missing_cand.auto_promoted is False
+    assert missing_cand.promotion_status == "candidate_unverified"
+    assert missing_cand.reason == "missing_candidate_output_for_differential_verification"
+
 
 def test_cli_discovery_and_end_to_end_execution(tmp_path: Path) -> None:
     """Drop-in CLI cell is auto-discovered and executes end-to-end with fail-closed validation."""
     commands = discover_commands()
     assert "crystallize" in commands
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    cli_env = {**os.environ, "PYTHONPATH": repo_root}
+
+    # Verify --help exits 0 cleanly (catches argparse % formatting bugs)
+    help_proc = subprocess.run(
+        [sys.executable, "-m", "fractalpus", "crystallize", "--help"],
+        capture_output=True,
+        text=True,
+        env=cli_env,
+        check=False,
+    )
+    assert help_proc.returncode == 0, help_proc.stderr
 
     traces_file = _write_jsonl(
         tmp_path / "traces.jsonl",
@@ -276,7 +312,10 @@ def test_cli_discovery_and_end_to_end_execution(tmp_path: Path) -> None:
                 "status": "succeeded",
                 "retries": 2,
                 "steps": [{"id": "s0", "code": "def f(x): return x + 1"}],
-                "io_vectors": [{"input": {"x": j}, "output": {"y": j + 1}} for j in range(6)],
+                "io_vectors": [
+                    {"input": {"x": j}, "output": {"y": j + 1}, "candidate_output": {"y": j + 1}}
+                    for j in range(6)
+                ],
             }
             for i in range(3)
         ],
@@ -298,6 +337,7 @@ def test_cli_discovery_and_end_to_end_execution(tmp_path: Path) -> None:
         ],
         capture_output=True,
         text=True,
+        env=cli_env,
         check=False,
     )
     assert proc.returncode == 0, proc.stderr

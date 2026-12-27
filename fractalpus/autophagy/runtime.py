@@ -16,12 +16,15 @@ from fractalpus.consolidation.autophagy import (
     is_prevention_guard,
 )
 from fractalpus.effective_work import (
+    DECISION_CONTRACT_SCHEMA,
+    DECISION_EFFECT_SCHEMA,
     DEFAULT_MIN_FAIR_EVAL_INVOCATIONS,
     STATUS_ACTIVE_EFFECTIVE,
     STATUS_ACTIVE_LOW_EFFECT,
     STATUS_INTEGRATION_GAP,
     STATUS_UNREALIZED_POTENTIAL,
     classify_organ_utilization,
+    evaluate_decision_effect_gates,
     extract_comparative_evaluation_evidence,
     is_eligible_for_comparative_retirement,
     merge_comparative_evaluation_evidence,
@@ -29,7 +32,7 @@ from fractalpus.effective_work import (
 )
 from fractalpus.octopus_brain.ledger import reported_organ_savings
 
-__all__ = ["score_organ_roi_from_ledger"]
+__all__ = ["record_consumer_decision", "score_organ_roi_from_ledger"]
 
 _ORGAN_ID = "autophagy"
 _LEDGER_REL_PATH = Path(".ops") / "capability_ledger.jsonl"
@@ -43,6 +46,60 @@ _NUMERIC_KEY_ALIASES: dict[str, tuple[str, ...]] = {
     "tokens_saved_est": ("tokens_saved_est", "tokens_saved", "saved_tokens"),
     "tokens_saved": ("tokens_saved", "saved_tokens", "tokens_saved_est"),
 }
+
+
+def record_consumer_decision(
+    ops_dir: Path,
+    *,
+    producer: str,
+    consumer: str,
+    phase: str,
+    event: str,
+    before: Any,
+    after: Any,
+    execution_id: str = "",
+    provenance: str = "live_execution",
+) -> None:
+    """Record the consumed change, letting the ledger gate and atomically pair receipts."""
+    from fractalpus.octopus_ledger.emitter import record_organ_activation
+    from fractalpus.octopus_reflexes.fast_reflex import _resolve_wave_id
+
+    try:
+        ops_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return  # Telemetry must not break read-only consumers.
+
+    contract = {
+        "schema_version": DECISION_CONTRACT_SCHEMA,
+        "producer_id": producer,
+        "identified_consumer": consumer,
+        "consumer_id": consumer,
+        "activation_mechanism": event,
+        "default_on": True,
+        "provenance": provenance,
+    }
+    changed = before != after and provenance == "live_execution"
+    effect = None
+    if changed:
+        effect = {
+            **contract,
+            "schema_version": DECISION_EFFECT_SCHEMA,
+            "behavioral_delta": {"before": before, "after": after},
+            "crashed": False,
+        }
+    wave = extract_wave_id({"execution_id": execution_id})
+    record_organ_activation(
+        producer,
+        phase=phase,
+        invoked=True,
+        effective=changed,
+        execution_id=execution_id.strip() or None,
+        ops_dir=ops_dir,
+        provenance=provenance,
+        detail={"surface": phase, "event": event, "wave_id": _resolve_wave_id(ops_dir.parent, wave)},
+        decision_contract=contract,
+        decision_effect=effect,
+    )
 
 
 def _extract_numeric(record: dict[str, Any], key: str) -> float | None:
@@ -97,6 +154,7 @@ def score_organ_roi_from_ledger(
     min_fair_eval_invocations: int = DEFAULT_MIN_FAIR_EVAL_INVOCATIONS,
     execution_id: str = "",
     emit_ledger: bool = True,
+    ops_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Compute read-only per-organ ROI scores from ``.ops/capability_ledger.jsonl``.
 
@@ -116,7 +174,7 @@ def score_organ_roi_from_ledger(
     - Bucket-A prevention guards are strictly exempt from compost recommendations.
     """
     root = Path(repo_root)
-    ledger_path = root / _LEDGER_REL_PATH
+    ledger_path = Path(ops_dir) / _LEDGER_REL_PATH.name if ops_dir is not None else root / _LEDGER_REL_PATH
     min_waves = max(1, int(min_observation_waves))
     inv_floor = max(1, int(min_fair_eval_invocations))
 
@@ -202,8 +260,17 @@ def score_organ_roi_from_ledger(
             state = str(record.get("state") or record.get("stage") or "").strip().lower()
             if state == "invoked":
                 entry["invoked"] += 1
-            elif state == "effective" and live and has_observed_benefit(record):
+            elif state == "effective" and live:
+                detail = record.get("detail")
+                measured = has_observed_benefit(record)
+                if isinstance(detail, Mapping) and "decision_effect" in detail:
+                    if evaluate_decision_effect_gates(record)["effective_state"] != "EFFECTIVE":
+                        continue
+                elif not measured:
+                    continue
                 entry["effective"] += 1
+                if not measured:
+                    continue  # A verified decision is not a savings measurement.
                 savings = observed_savings(record)
                 has_mb = any(
                     isinstance(c, Mapping) and "measured_benefit" in c
@@ -231,12 +298,12 @@ def score_organ_roi_from_ledger(
     for cap_id in sorted(raw_stats):
         stats = raw_stats[cap_id]
         invoked = int(stats["invoked"])
-        effective_count = int(stats["effective"])
+        effective_count = int(stats["effective"]) if invoked else 0
         effective_rate = round(effective_count / invoked, 4) if invoked > 0 else 0.0
         wave_ids = sorted(stats["waves"])
         obs_waves = len(wave_ids)
-        tokens_val = int(stats["tokens_saved_est"])
-        ms_val = float(stats["ms_saved"])
+        tokens_val = int(stats["tokens_saved_est"]) if invoked else 0
+        ms_val = float(stats["ms_saved"]) if invoked else 0.0
         is_guard = bool(stats["is_prevention_guard"]) or is_prevention_guard(cap_id)
         util = classify_organ_utilization(invoked=invoked, effective=effective_count)
         comp_ev = stats["comparative_evidence"]
@@ -274,7 +341,7 @@ def score_organ_roi_from_ledger(
         recommended_action = util["recommended_action"]
         diagnostic_checks = list(util["diagnostic_checks"])
 
-        if invoked == 0 and effective_count == 0:
+        if invoked == 0:
             status = "integration_gap"
             recommended_action = "diagnose_and_integrate"
             diagnostic_checks = ["check_trigger", "check_discovery", "check_consumer"]
@@ -395,16 +462,23 @@ def score_organ_roi_from_ledger(
 
     tokens_saved_est = legacy_tokens + sum(s["tokens_saved_est"] for s in organ_scores.values())
     ms_saved = legacy_ms + sum(s["ms_saved"] for s in organ_scores.values())
-    effective = any(cap_id != _ORGAN_ID for cap_id in organ_scores)
+    decisions = {
+        cap_id: score["recommended_action"]
+        for cap_id, score in organ_scores.items()
+        if cap_id != _ORGAN_ID
+    }
+    effective = bool(decisions)
 
     if emit_ledger:
-        from fractalpus.octopus_brain.ledger import record_organ_result
-
-        record_organ_result(
-            root,
-            capability_id=_ORGAN_ID,
+        record_consumer_decision(
+            ledger_path.parent,
+            producer=_ORGAN_ID,
+            consumer="fractalpus.autophagy.runtime.score_organ_roi_from_ledger",
+            phase="runtime",
+            event="organ_roi_actions_selected",
+            before={},
+            after=decisions,
             execution_id=execution_id,
-            effective=effective,
         )
 
     return {

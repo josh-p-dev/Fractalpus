@@ -119,7 +119,7 @@ Files stamped by `fractalpus init`:
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus `topology.sniper_max_files: 20` — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Rev 40 QualityMaxx Defaults:** L0 `gemini-4-carbon-high` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `93` top-level `fractalpus` CLI commands · `5` PCP levels × `10` core PCP roles · `23` bundled skills · `72` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
+> - **Verified Surface Parity:** `94` top-level `fractalpus` CLI commands · `5` PCP levels × `10` core PCP roles · `24` bundled skills · `72` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Latest Highlights (`v4.0.0` from `CHANGELOG.md`):**
 >   - **Clean `<3s` Day-0 Install & Workspace-Targeted Living MCP:** Zero-config `fractalpus init --auto` stack profiling, Day-0 polyglot AST cartography (`<=4KB` C5 Arrival Tablets in Blood), and a zero-dependency…
 >   - **Zero Windows Miniconda Console Pop-ups (Epic `#2564`):** Enforced `CREATE_NO_WINDOW` (plus `STARTF_USESHOWWINDOW` / `SW_HIDE`) across all 22 hook `subprocess.run` calls (`PR #2577`) and across autopilot…
@@ -132,9 +132,9 @@ Files stamped by `fractalpus init`:
 
 ---
 
-## 4. Native CLI Reference (All 93 Top-Level Commands — v4.0.0)
+## 4. Native CLI Reference (All 94 Top-Level Commands — v4.0.0)
 
-Fractalpus `v4.0.0` exposes **93 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v4.0.0` exposes **94 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 
@@ -220,6 +220,7 @@ Key nested v3 surfaces:
 | `fractalpus eval` | `[args...]` | Continuous frontier eval arena |
 | `fractalpus graveyard` | `[args...]` | Bi-temporal causal graveyard & scar recall |
 | `fractalpus jev` | `[receipts\|calibrate]` | Jev System-1 receipts and calibration |
+| `fractalpus keys` | `status\|set\|verify\|clear\|whitelist\|route` | Echo-free downstream API key setup (OpenRouter & Jev), model whitelisting, and 59-provider OpenRouter auto-routing preview |
 | `fractalpus live-probes` | `[--json]` | Run live diagnostic probes |
 | `fractalpus pheromones` | `[args...]` | Stigmergic pheromone ledger and decay |
 | `fractalpus proof-verify` | `[args...]` | Forwards commands to `fractalpus.proof_verifier` |
@@ -344,7 +345,7 @@ fractalpus board close --repo owner/name --issue <M> --comment "Merged in #<PR> 
 
 ---
 
-## 5. Strict 4-Tier Topology, 5×10 PCP Matrix & 23 Bundled Skills
+## 5. Strict 4-Tier Topology, 5×10 PCP Matrix & 24 Bundled Skills
 
 Fractalpus `v4.0.0` enforces the **strict 4-tier architecture** (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
 
@@ -362,10 +363,10 @@ L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> 
 - **5 PCP Levels:** `l0`, `l1`, `l2`, `l3`, `worker`
 - **10 PCP Roles:** `architect`, `blood_worker`, `builder`, `chief_of_staff`, `coordinator`, `integrator`, `mutation_verifier`, `researcher`, `skeptic`, `verifier`
 
-### 23 Bundled Skills (`skills/*/SKILL.md`)
+### 24 Bundled Skills (`skills/*/SKILL.md`)
 
-- **Core Orchestration & Tiers:** `init-org`, `upgrade`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `ops-delegate`
-- **Planning, Board & Recovery:** `research-plan`, `gh-board`, `gh-portal`, `pcp`, `shift-handoff`, `rsi-loop`
+- **Core Orchestration & Tiers:** `init-org`, `setup-keys`, `upgrade`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `ops-delegate`
+- **Planning, Board & Recovery:** `research-plan`, `gh-board`, `gh-portal`, `jev`, `pcp`, `shift-handoff`, `rsi-loop`
 - **Computer Use, Native & Adversarial QA:** `cul`, `blood`, `astra-sniper`, `borax-party`, `exorcise`, `peer-reviewer`
 - **Composable Media & Humanization:** `humanizer`, `podcast`
 

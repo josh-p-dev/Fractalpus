@@ -13,6 +13,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import importlib
 import importlib.util
 import json
 import os
@@ -933,6 +934,54 @@ def try_native_pre_tool_use_handoff(
     return native_resp
 
 
+def _load_guard_cell(name: str) -> Any:
+    """Lazy-load a single cell from `hooks/guards/` without importing all guards or mutating `sys.path`."""
+    cache_key = f"guards.{name}"
+    cached = _MODULE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    _ensure_hooks_package()
+    guards_dir = _HOOKS_DIR / "guards"
+    pkg_init = guards_dir / "__init__.py"
+    guards_pkg_key = "hooks.guards"
+    existing_pkg = sys.modules.get(guards_pkg_key)
+    pkg_matches = False
+    if existing_pkg is not None and getattr(existing_pkg, "__file__", None):
+        try:
+            pkg_matches = Path(existing_pkg.__file__).resolve() == pkg_init.resolve()
+        except OSError:
+            pkg_matches = False
+    if not pkg_matches:
+        pkg_spec = importlib.util.spec_from_file_location(
+            guards_pkg_key,
+            str(pkg_init),
+            submodule_search_locations=[str(guards_dir)],
+        )
+        if pkg_spec is None or pkg_spec.loader is None:
+            raise ImportError(f"Cannot load hooks.guards package from {pkg_init}")
+        guards_pkg = importlib.util.module_from_spec(pkg_spec)
+        sys.modules[guards_pkg_key] = guards_pkg
+        setattr(sys.modules["hooks"], "guards", guards_pkg)
+        try:
+            pkg_spec.loader.exec_module(guards_pkg)
+        except Exception:
+            sys.modules.pop(guards_pkg_key, None)
+            raise
+    full_name = f"{guards_pkg_key}.{name}"
+    cell_path = guards_dir / f"{name}.py"
+    existing = sys.modules.get(full_name)
+    if existing is not None and getattr(existing, "__file__", None):
+        try:
+            if Path(existing.__file__).resolve() == cell_path.resolve():
+                _MODULE_CACHE[cache_key] = existing
+                return existing
+        except OSError:
+            pass
+    module = importlib.import_module(full_name)
+    _MODULE_CACHE[cache_key] = module
+    return module
+
+
 def _run_bucket_a_secret_scan(
     event: Any,
     env: Any,
@@ -940,10 +989,7 @@ def _run_bucket_a_secret_scan(
 ) -> dict[str, Any] | None:
     """Run pure-stdlib Bucket-A secret/path scan from `octopus_quality_reflex_guard` (fail-closed)."""
     try:
-        _load_sibling_module("fractal_topology_guard")
-        import importlib
-
-        qmod = importlib.import_module("hooks.guards.octopus_quality_reflex_guard")
+        qmod = _load_guard_cell("octopus_quality_reflex_guard")
         tool_args = event.tool_input if isinstance(getattr(event, "tool_input", None), dict) else {}
         changed_files, file_contents, diff_text = qmod._extract_targets_and_contents(
             payload if isinstance(payload, dict) else {},

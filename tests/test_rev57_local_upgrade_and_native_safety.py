@@ -745,3 +745,90 @@ def test_mcp_ledger_records_wave_id_parent_link_elapsed_and_blocks_plugin_dir(
         latency_ms=1.2,
     )
     assert not (plugin_dir / ".ops" / "capability_ledger.jsonl").exists()
+
+
+# ---------------------------------------------------------------------------
+# 5. Isolated Pure-Stdlib Hook Canary Regression Guard (python -I -S -B)
+# ---------------------------------------------------------------------------
+
+
+def test_isolated_hook_canary_pure_stdlib_and_lazy_bucket_a(tmp_path: Path) -> None:
+    """Verify hooks/ passes pure-stdlib audit and isolated python -I -S -B PreToolUse probes without eager topology imports."""
+    from fractalpus.hook_isolation_canary import audit_hooks_pure_stdlib
+
+    assert audit_hooks_pure_stdlib(REPO_ROOT / "hooks") == []
+
+    ws = tmp_path / "isolated_ws"
+    (ws / ".git").mkdir(parents=True)
+    env = dict(
+        os.environ,
+        PYTHONPATH="",
+        PYTHONNOUSERSITE="1",
+        HOME=str(ws),
+        USERPROFILE=str(ws),
+        PLUGIN_ROOT=str(REPO_ROOT),
+        FRACTALPUS_ROOT=str(REPO_ROOT),
+        FRACTALPUS_NO_AUTO_PLUGIN_SYNC="1",
+        FRACTALPUS_DISABLE_NATIVE_HOOKS="1",
+        FRACTALPUS_OPS_DIR=str(ws / ".ops"),
+        FRACTALPUS_USER_CONFIG=str(ws / "config.json"),
+    )
+    dispatcher_script = str(REPO_ROOT / "hooks" / "pre_tool_use_dispatcher.py")
+    secret_token = "ghp_" + ("x" * 36)
+    forbidden_name = "." + "env"
+
+    cases = [
+        ("benign_command", "allow", "run_command", {"CommandLine": "echo hello"}),
+        ("benign_edit", "allow", "edit_file", {"file_path": "README.md", "content": "hello world"}),
+        ("secret_command", "deny", "run_command", {"CommandLine": f"echo {secret_token}"}),
+        ("forbidden_write", "deny", "write_file", {"file_path": forbidden_name, "content": "NAME=value"}),
+    ]
+    for name, expected, tool, args in cases:
+        payload = {
+            "cwd": str(ws),
+            "workspacePaths": [str(ws)],
+            "level": "L3",
+            "toolCall": {"name": tool, "args": args},
+        }
+        proc = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", dispatcher_script],
+            cwd=str(ws),
+            env=env,
+            input=json.dumps(payload).encode("utf-8"),
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{name} exited {proc.returncode}: {proc.stderr.decode(errors='replace')}"
+        resp = json.loads(proc.stdout.decode("utf-8"))
+        assert isinstance(resp, dict), f"{name} returned non-dict: {resp!r}"
+        decision = str(resp.get("decision") or "").strip().lower()
+        if expected == "deny":
+            assert decision in {"deny", "block"}, f"{name} expected deny, got {resp!r}"
+        else:
+            assert decision == "allow", f"{name} expected allow, got {resp!r}"
+
+    # Verify _run_bucket_a_secret_scan loads ONLY octopus_quality_reflex_guard (never eager fractal_topology_guard).
+    probe_code = (
+        "import importlib.util, json, sys\n"
+        f"spec = importlib.util.spec_from_file_location('ptud_probe', {dispatcher_script!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "env = mod._get_envelope()\n"
+        f"payload = {{'cwd': {str(ws)!r}, 'toolCall': {{'name': 'run_command', 'args': {{'CommandLine': 'echo {secret_token}'}}}}}}\n"
+        "ev = env.parse_hook_event(payload, default_event=env.EventType.PRE_TOOL_USE)\n"
+        "res = mod._run_bucket_a_secret_scan(ev, env, payload=payload)\n"
+        "print(json.dumps({'decision': (res or {}).get('decision'), 'topo_loaded': 'hooks.fractal_topology_guard' in sys.modules}))\n"
+    )
+    lazy_proc = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", probe_code],
+        cwd=str(ws),
+        env=env,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert lazy_proc.returncode == 0, lazy_proc.stderr.decode(errors="replace")
+    lazy_out = json.loads(lazy_proc.stdout.decode("utf-8"))
+    assert lazy_out["decision"] == "deny"
+    assert lazy_out["topo_loaded"] is False

@@ -55,6 +55,46 @@ __all__ = [
 ]
 
 
+def _record_calibration_decision(
+    producer: str,
+    *,
+    consumer: str,
+    surface: str,
+    event: str,
+    before: str | bool,
+    after: str | bool,
+    outcomes_path: Path | str,
+    provenance: str = "live_execution",
+) -> None:
+    """Record only changes actually made by the calibration consumer."""
+    from fractalpus.effective_work import DECISION_CONTRACT_SCHEMA, DECISION_EFFECT_SCHEMA
+    from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+    target = Path(outcomes_path)
+    changed = before != after
+    record_organ_activation(
+        producer,
+        ops_dir=None if target == DEFAULT_OUTCOMES_PATH else target.parent,
+        phase=surface,
+        invoked=True,
+        effective=changed,
+        provenance=provenance,
+        detail={"surface": surface, "event": event},
+        decision_contract={
+            "schema_version": DECISION_CONTRACT_SCHEMA,
+            "producer_id": producer,
+            "identified_consumer": consumer,
+            "activation_mechanism": surface,
+            "default_on": True,
+        },
+        decision_effect={
+            "schema_version": DECISION_EFFECT_SCHEMA,
+            "producer_id": producer,
+            "behavioral_delta": {"before": before, "after": after, "changed": changed},
+        },
+    )
+
+
 def _validate_probability(value: Any, *, field_name: str = "predicted_prob") -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field_name} must be a finite numeric float in [0.0, 1.0].")
@@ -938,6 +978,24 @@ def record_causal_blame_outcome(
     ``predicted_prob`` or ``default_predicted_prob``) so Brier calibration never
     fabricates pseudo-forecasts.
     """
+    outcome = _outcome_from_blame(blame_record, default_predicted_prob)
+    if outcome is not None:
+        append_outcome(outcome, outcomes_path=outcomes_path)
+    _record_calibration_decision(
+        "fractalpus.calibration.brier_tracker",
+        consumer="fractalpus.storage_io.locked_append_jsonl",
+        surface="bus_retire",
+        event="calibration_outcome_appended",
+        before=False,
+        after=outcome is not None,
+        outcomes_path=outcomes_path,
+    )
+    return outcome
+
+
+def _outcome_from_blame(
+    blame_record: Mapping[str, Any], default_predicted_prob: float | None,
+) -> CalibrationOutcome | None:
     if not isinstance(blame_record, Mapping):
         return None
     if blame_record.get("outcome_verified") is not True or blame_record.get("retirement_only") is True:
@@ -994,7 +1052,7 @@ def record_causal_blame_outcome(
     sig = str(blame_record.get("failure_signature") or "").strip()
     evidence_ref = f"causal_blame:{blame_id}" if blame_id else (sig or None)
 
-    outcome = CalibrationOutcome(
+    return CalibrationOutcome(
         persona=persona,
         predicted_prob=predicted_prob,
         actual_defect=actual_defect,
@@ -1003,8 +1061,6 @@ def record_causal_blame_outcome(
         pr_number=pr_number,
         evidence_ref=evidence_ref,
     )
-    append_outcome(outcome, outcomes_path=outcomes_path)
-    return outcome
 
 
 def sync_causal_blame_to_brier(

@@ -300,7 +300,11 @@ class NativeCutoverManager:
         if not result.ok:
             return result
 
-        selected_targets = tuple(targets) if targets is not None else tuple(NATIVE_TARGETS)
+        selected_targets = (
+            tuple(targets)
+            if targets is not None
+            else (tuple(result.installed_binaries) or tuple(NATIVE_TARGETS))
+        )
         verifications = self.installer.verify_installed(
             version,
             platform_name=result.platform,
@@ -321,6 +325,8 @@ class NativeCutoverManager:
                     abi_preflight=result.abi_preflight,
                     reason=f"post_install_verify_failed:{target_name}:{vr.reason}",
                     rolled_back=False,
+                    binary_mode=result.binary_mode,
+                    verified=False,
                 )
 
         abi_details: dict[str, dict[str, Any]] = {}
@@ -341,6 +347,8 @@ class NativeCutoverManager:
                         abi_preflight=result.abi_preflight,
                         reason=f"post_install_missing_binary:{target_name}",
                         rolled_back=False,
+                        binary_mode=result.binary_mode,
+                        verified=False,
                     )
                 abi_res = check_host_abi_preflight(
                     Path(bin_path_str),
@@ -365,6 +373,8 @@ class NativeCutoverManager:
                         },
                         reason=f"post_install_abi_failed:{target_name}:{abi_res.reason}",
                         rolled_back=False,
+                        binary_mode=result.binary_mode,
+                        verified=False,
                     )
 
         return InstallResult(
@@ -388,6 +398,8 @@ class NativeCutoverManager:
             ),
             reason="installed_and_verified",
             rolled_back=False,
+            binary_mode=result.binary_mode,
+            verified=True,
         )
 
     def evaluate_oracle(

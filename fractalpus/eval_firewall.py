@@ -1781,3 +1781,284 @@ def scan_holdout_leakage(
         privacy_findings=privacy_findings,
         digest_sha256=digest,
     )
+
+
+# ---------------------------------------------------------------------------
+# 7. Experiential Anti-TDD_THEATER Oracle (Hard Privacy Rail enforced)
+# ---------------------------------------------------------------------------
+
+_SYNTHETIC_PRIVACY_MODE = "synthetic_local_only"
+_FORBIDDEN_CAPTURE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\.cul-capture\.(?:png|mp4)", re.IGNORECASE),
+    re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s\"']+", re.IGNORECASE),
+    re.compile(r"/(?:Users|home)/[^/\s\"']+"),
+)
+
+
+def check_synthetic_privacy_rail(value: Any) -> tuple[bool, tuple[str, ...]]:
+    """Fail-closed allowlist check ensuring experiential payloads contain no real captures or local paths."""
+    violations: list[str] = []
+
+    def _scan(obj: Any, path: str) -> None:
+        if obj is None or isinstance(obj, (bool, int, float)):
+            return
+        if isinstance(obj, Path):
+            _scan(str(obj), path)
+            return
+        if isinstance(obj, str):
+            for pat in _FORBIDDEN_CAPTURE_PATTERNS:
+                if pat.search(obj):
+                    violations.append(f"forbidden_capture_or_local_path:{path}")
+                    break
+            return
+        if isinstance(obj, Mapping):
+            for k, v in sorted(obj.items(), key=lambda kv: str(kv[0])):
+                child = f"{path}.{k}" if path else str(k)
+                if not isinstance(k, str):
+                    violations.append(f"unsupported_payload_key_type:{child}:{type(k).__name__}")
+                else:
+                    _scan(k, f"{child}<key>")
+                _scan(v, child)
+            return
+        if isinstance(obj, (list, tuple, set, frozenset)):
+            for idx, item in enumerate(obj):
+                _scan(item, f"{path}[{idx}]")
+            return
+        # Fail closed on binary buffers (bytes/bytearray/memoryview) and arbitrary opaque objects.
+        violations.append(f"unsupported_payload_type:{path}:{type(obj).__name__}")
+
+    _scan(value, "payload")
+    return len(violations) == 0, tuple(sorted(set(violations)))
+
+
+@dataclass(frozen=True)
+class ExperientialCheckResult:
+    """Single runtime/UI experiential check result (zero raw screenshots or local paths)."""
+
+    check_id: str
+    surface: str
+    passed: bool
+    simulated: bool
+    privacy_mode: str = _SYNTHETIC_PRIVACY_MODE
+    evidence_digest: str = ""
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "check_id": self.check_id,
+            "surface": self.surface,
+            "passed": self.passed,
+            "simulated": self.simulated,
+            "privacy_mode": self.privacy_mode,
+            "evidence_digest": self.evidence_digest,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class TddTheaterOracleReceipt:
+    """Receipt emitted by the experiential anti-TDD_THEATER oracle."""
+
+    schema_version: str
+    verdict: str
+    tdd_theater_detected: bool
+    theater_reasons: tuple[str, ...]
+    calibration: CalibrationReceipt | None
+    manifest_ok: bool
+    simulated_count: int
+    executed_count: int
+    passed_count: int
+    failed_count: int
+    privacy_rail_ok: bool
+    checks: tuple[ExperientialCheckResult, ...]
+    receipt_digest: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "verdict": self.verdict,
+            "tdd_theater_detected": self.tdd_theater_detected,
+            "theater_reasons": list(self.theater_reasons),
+            "calibration": self.calibration.to_dict() if self.calibration is not None else None,
+            "manifest_ok": self.manifest_ok,
+            "simulated_count": self.simulated_count,
+            "executed_count": self.executed_count,
+            "passed_count": self.passed_count,
+            "failed_count": self.failed_count,
+            "privacy_rail_ok": self.privacy_rail_ok,
+            "checks": [c.to_dict() for c in self.checks],
+            "receipt_digest": self.receipt_digest,
+        }
+
+
+def _redact_check_for_privacy(chk: ExperientialCheckResult) -> ExperientialCheckResult:
+    """Strip potentially sensitive capture filenames/paths before hashing or serializing receipts."""
+    cid_ok, _ = check_synthetic_privacy_rail(chk.check_id)
+    surf_ok, _ = check_synthetic_privacy_rail(chk.surface)
+    mode_ok, _ = check_synthetic_privacy_rail(chk.privacy_mode)
+    return ExperientialCheckResult(
+        check_id=chk.check_id if cid_ok else "<redacted>",
+        surface=chk.surface if surf_ok else "<redacted>",
+        passed=False,
+        simulated=chk.simulated,
+        privacy_mode=chk.privacy_mode if mode_ok else "<redacted>",
+        evidence_digest=sha256_canonical({"redacted": True, "privacy_violation": True}),
+        reason="redacted_privacy_violation",
+    )
+
+
+def _coerce_experiential_check(item: ExperientialCheckResult | Mapping[str, Any]) -> ExperientialCheckResult:
+    if isinstance(item, ExperientialCheckResult):
+        raw_passed: Any = item.passed
+        raw_simulated: Any = item.simulated
+        check_id = item.check_id
+        surface = item.surface
+        privacy_mode = item.privacy_mode
+        evidence_raw = item.evidence_digest
+        reason = item.reason
+    else:
+        raw_passed = item.get("passed", None)
+        raw_simulated = item.get("simulated", None)
+        check_id = str(item.get("check_id") or "check")
+        surface = str(item.get("surface") or "ui_runtime")
+        privacy_mode = str(item.get("privacy_mode") or _SYNTHETIC_PRIVACY_MODE)
+        evidence_raw = item.get("evidence_digest") or ""
+        reason = str(item.get("reason") or "")
+
+    # Require explicit bools so strings like "false" or missing simulation flags never earn live PASS.
+    malformed_notes: list[str] = []
+    if type(raw_passed) is not bool:
+        passed = False
+        malformed_notes.append("malformed_passed_flag")
+    else:
+        passed = raw_passed
+    if type(raw_simulated) is not bool:
+        simulated = True
+        passed = False
+        malformed_notes.append("malformed_simulated_flag")
+    else:
+        simulated = raw_simulated
+    if malformed_notes:
+        note = ",".join(malformed_notes)
+        reason = f"{note}:{reason}" if reason else note
+    if not evidence_raw:
+        evidence_raw = sha256_canonical(
+            {
+                "check_id": check_id,
+                "surface": surface,
+                "passed": passed,
+                "simulated": simulated,
+            }
+        )
+    return ExperientialCheckResult(
+        check_id=check_id,
+        surface=surface,
+        passed=passed,
+        simulated=simulated,
+        privacy_mode=privacy_mode,
+        evidence_digest=str(evidence_raw),
+        reason=reason,
+    )
+
+
+def evaluate_experiential_tdd_theater_oracle(
+    checks: Sequence[ExperientialCheckResult | Mapping[str, Any]],
+    *,
+    witness_fn: Callable[[Any], bool] | None = None,
+    defect_mutant: Any = None,
+    clean_impl: Any = None,
+    manifest: EvaluatorManifest | None = None,
+    require_live_execution: bool = True,
+    declared_all_pass: bool = False,
+) -> TddTheaterOracleReceipt:
+    """Catch TDD_THEATER empirically using runtime/UI checks, witness calibration & Hard Privacy Rail."""
+    raw_normalized = tuple(_coerce_experiential_check(c) for c in checks)
+    theater_reasons: list[str] = []
+    privacy_violations: list[str] = []
+    sanitized_checks: list[ExperientialCheckResult] = []
+
+    for chk in raw_normalized:
+        mode_invalid = chk.privacy_mode != _SYNTHETIC_PRIVACY_MODE
+        ok_rail, rail_reasons = check_synthetic_privacy_rail(chk.to_dict())
+        if mode_invalid or not ok_rail:
+            redacted = _redact_check_for_privacy(chk)
+            safe_id = redacted.check_id
+            if mode_invalid:
+                privacy_violations.append(f"non_synthetic_privacy_mode:{safe_id}")
+            if not ok_rail:
+                privacy_violations.extend(f"{r}:{safe_id}" for r in rail_reasons)
+            sanitized_checks.append(redacted)
+        else:
+            sanitized_checks.append(chk)
+    normalized = tuple(sanitized_checks)
+
+    manifest_ok = True
+    if manifest is not None:
+        m_res = verify_evaluator_manifest(manifest)
+        manifest_ok = m_res.ok
+        if not manifest_ok:
+            theater_reasons.append("evaluator_manifest_tampered")
+
+    calibration: CalibrationReceipt | None = None
+    if witness_fn is not None:
+        calibration = calibrate_witness("experiential_oracle_witness", witness_fn, defect_mutant, clean_impl)
+        if not calibration.calibrated:
+            theater_reasons.append(f"uncalibrated_witness:{calibration.reason}")
+
+    simulated_count = sum(1 for c in normalized if c.simulated)
+    executed_count = sum(1 for c in normalized if not c.simulated)
+    passed_count = sum(1 for c in normalized if c.passed)
+    failed_count = sum(1 for c in normalized if not c.passed)
+
+    if not normalized and (require_live_execution or declared_all_pass):
+        theater_reasons.append("no_experiential_checks_executed")
+    elif normalized and executed_count == 0 and require_live_execution:
+        theater_reasons.append("all_checks_simulated_no_real_execution")
+
+    for chk in normalized:
+        if not chk.passed:
+            tag = "declared_pass_contradicted_by_runtime_check" if declared_all_pass else "experiential_check_failed"
+            theater_reasons.append(f"{tag}:{chk.check_id}")
+
+    privacy_rail_ok = len(privacy_violations) == 0
+    if not privacy_rail_ok:
+        verdict = "PRIVACY_VIOLATION"
+        tdd_theater_detected = False
+        all_reasons = tuple(sorted(set(privacy_violations + theater_reasons)))
+    elif theater_reasons:
+        verdict = "TDD_THEATER"
+        tdd_theater_detected = True
+        all_reasons = tuple(sorted(set(theater_reasons)))
+    else:
+        verdict = "PASS"
+        tdd_theater_detected = False
+        all_reasons = ()
+
+    digest_payload = {
+        "schema_version": "fractalpus.tdd_theater_oracle.v1",
+        "verdict": verdict,
+        "tdd_theater_detected": tdd_theater_detected,
+        "theater_reasons": list(all_reasons),
+        "manifest_ok": manifest_ok,
+        "privacy_rail_ok": privacy_rail_ok,
+        "simulated_count": simulated_count,
+        "executed_count": executed_count,
+        "passed_count": passed_count,
+        "failed_count": failed_count,
+        "checks": [c.to_dict() for c in normalized],
+    }
+    return TddTheaterOracleReceipt(
+        schema_version="fractalpus.tdd_theater_oracle.v1",
+        verdict=verdict,
+        tdd_theater_detected=tdd_theater_detected,
+        theater_reasons=all_reasons,
+        calibration=calibration,
+        manifest_ok=manifest_ok,
+        simulated_count=simulated_count,
+        executed_count=executed_count,
+        passed_count=passed_count,
+        failed_count=failed_count,
+        privacy_rail_ok=privacy_rail_ok,
+        checks=normalized,
+        receipt_digest=sha256_canonical(digest_payload),
+    )

@@ -3188,6 +3188,82 @@ def _apply_reflex_evaluator(
     return tuple(updated_skills), updated_squad
 
 
+def _apply_triage_signals_to_portal(
+    signals: Mapping[str, Any],
+    skills: tuple[SkillReflexEntry, ...],
+    combos: list[PortalCombo],
+    *,
+    max_skills: int,
+    max_combos: int,
+) -> tuple[tuple[SkillReflexEntry, ...], list[PortalCombo], str]:
+    """Boost skills & portal combos from Jev System-1 triage signals."""
+    recommended = {str(cid) for cid in (signals.get("recommended_portal_combos") or ())}
+    finding_codes = [str(c) for c in (signals.get("finding_codes") or ())]
+    risk_tier = str(signals.get("risk_tier") or "low")
+    requires_ui = bool(signals.get("requires_experiential_ui_check", False))
+    requires_audit = bool(signals.get("requires_tdd_theater_audit", False))
+
+    updated_combos: list[PortalCombo] = []
+    for c in combos:
+        if c.combo_id in recommended:
+            boost = 0.14 if risk_tier in {"high", "critical"} else 0.08
+            updated_combos.append(
+                PortalCombo(
+                    combo_id=c.combo_id,
+                    title=c.title,
+                    organs=c.organs,
+                    live_organs=c.live_organs,
+                    actuated_organs=c.actuated_organs,
+                    missing_organs=c.missing_organs,
+                    readiness=c.readiness,
+                    synergy_score=round(min(0.99, c.synergy_score + boost), 4),
+                    trajectory=c.trajectory,
+                    domain_fit=c.domain_fit,
+                    why_impossible_alone=c.why_impossible_alone,
+                    first_action_command=c.first_action_command,
+                    activation_steps=c.activation_steps,
+                    source="jev_triage_reflex",
+                    rationale=f"{c.rationale}; boosted by jev_triage_reflex (risk={risk_tier})",
+                )
+            )
+        else:
+            updated_combos.append(c)
+    updated_combos.sort(key=lambda c: (-c.synergy_score, c.combo_id))
+    updated_combos = updated_combos[: max(1, int(max_combos))]
+
+    extra_skills: list[SkillReflexEntry] = []
+    if finding_codes or risk_tier in {"high", "critical"}:
+        codes_label = ",".join(finding_codes[:3]) if finding_codes else risk_tier
+        extra_skills.append(
+            SkillReflexEntry(
+                skill_id="jev-triage-reflex",
+                trigger_reason=f"System-1 triage flagged {codes_label} (risk={risk_tier}).",
+                priority=98 if risk_tier == "critical" else 93,
+                micro_instruction="Address triage findings and run targeted verification before shipping.",
+                backing_organs=("hosted_jev", "patch_tournament"),
+                source="jev_triage_reflex",
+            )
+        )
+    if requires_ui or requires_audit:
+        extra_skills.append(
+            SkillReflexEntry(
+                skill_id="experiential-ui-oracle",
+                trigger_reason="Changed surface requires synthetic/local-only CUL + eval_firewall TDD_THEATER check.",
+                priority=96 if requires_ui else 90,
+                micro_instruction="Route UI/runtime checks through CulSessionPool.run_experiential_tdd_theater_check (Hard Privacy Rail).",
+                backing_organs=("ghost_hands_browser", "patch_tournament"),
+                source="jev_triage_reflex",
+            )
+        )
+
+    dedup: dict[str, SkillReflexEntry] = {}
+    for entry in sorted([*extra_skills, *skills], key=lambda e: (-e.priority, e.skill_id)):
+        if entry.skill_id not in dedup:
+            dedup[entry.skill_id] = entry
+    merged_skills = tuple(list(dedup.values())[: max(1, int(max_skills))])
+    return merged_skills, updated_combos, "jev_triage_reflex"
+
+
 def select_autonomic_skill_reflexes(
     repo_root: str | Path = ".",
     task_context: str | Mapping[str, Any] = "",
@@ -3198,6 +3274,9 @@ def select_autonomic_skill_reflexes(
     max_skills: int = DEFAULT_MAX_REFLEX_SKILLS,
     max_combos: int = 3,
     max_chars: int = DEFAULT_REFLEX_CAPSULE_MAX_CHARS,
+    triage_report: Mapping[str, Any] | Any | None = None,
+    use_jev_triage: bool = False,
+    experiential_check_fn: Callable[[Mapping[str, Any]], Any] | None = None,
 ) -> AutonomicReflexCapsule:
     """Assemble a compact, leak-free AutonomicReflexCapsule (< 15ms warm path)."""
     t0 = time.perf_counter()
@@ -3240,7 +3319,9 @@ def select_autonomic_skill_reflexes(
         gd,
         task_text,
         evaluator=None,
-        max_combos=max(1, int(max_combos)),
+        max_combos=max(int(max_combos), DEFAULT_MAX_COMBOS)
+        if (triage_report is not None or use_jev_triage)
+        else max(1, int(max_combos)),
     )
     alerts = tuple(f for f in all_findings if f.severity in {"P0", "P1"})
     skills = _select_structural_skills(gd, all_findings, task_lower, max_skills)
@@ -3252,6 +3333,52 @@ def select_autonomic_skill_reflexes(
     )
 
     evaluator_used = "structural_fast_path"
+    mandatory_blocker: SkillReflexEntry | None = None
+    if triage_report is not None or use_jev_triage:
+        try:
+            from fractalpus.jev_triage_reflex import (  # noqa: PLC0415
+                build_portal_triage_signals,
+                run_jev_triage_reflex,
+            )
+
+            eff_report = (
+                triage_report
+                if triage_report is not None
+                else run_jev_triage_reflex(repo_root=root, offline=True)
+            )
+            signals = build_portal_triage_signals(eff_report)
+            skills, combos, evaluator_used = _apply_triage_signals_to_portal(
+                signals,
+                skills,
+                combos,
+                max_skills=max_skills,
+                max_combos=max_combos,
+            )
+            if experiential_check_fn is not None and (
+                signals["requires_experiential_ui_check"]
+                or signals["requires_tdd_theater_audit"]
+            ):
+                try:
+                    oracle_res = experiential_check_fn(signals)
+                    oracle_dict = oracle_res.to_dict() if hasattr(oracle_res, "to_dict") else (
+                        dict(oracle_res) if isinstance(oracle_res, Mapping) else {}
+                    )
+                    verdict = str(oracle_dict.get("verdict") or "ORACLE_MISSING_VERDICT")
+                except Exception as exc:
+                    verdict = f"ORACLE_ERROR:{exc.__class__.__name__}"
+                if verdict != "PASS":
+                    mandatory_blocker = SkillReflexEntry(
+                        skill_id="anti-tdd-theater-blocker",
+                        trigger_reason=f"Experiential oracle returned {verdict}.",
+                        priority=100,
+                        micro_instruction="Resolve TDD_THEATER or Hard Privacy Rail violations before claiming green.",
+                        backing_organs=("ghost_hands_browser",),
+                        source="experiential_oracle",
+                    )
+                    skills = tuple([mandatory_blocker, *[s for s in skills if s.skill_id != mandatory_blocker.skill_id]][: max(1, int(max_skills))])
+        except Exception:
+            pass
+
     if evaluator is not None and callable(evaluator):
         payload = {
             "task_context": task_context,
@@ -3284,6 +3411,14 @@ def select_autonomic_skill_reflexes(
         except Exception:
             evaluator_used = "structural_fast_path"
 
+    # Reapply mandatory oracle blocker after semantic evaluation so evaluators cannot erase it.
+    if mandatory_blocker is not None:
+        skills = tuple(
+            [mandatory_blocker, *[s for s in skills if s.skill_id != mandatory_blocker.skill_id]][
+                : max(1, int(max_skills))
+            ]
+        )
+
     hook_text = _render_hook_injection_text(
         repo_name=repo_name,
         skills=skills,
@@ -3310,6 +3445,110 @@ def select_autonomic_skill_reflexes(
         active_overlays_count=active_overlays_count,
         hook_injection_text=hook_text,
     )
+
+
+def compose_portal_with_triage_and_oracle(
+    repo_root: str | Path = ".",
+    task_context: str | Mapping[str, Any] = "",
+    *,
+    triage_report: Mapping[str, Any] | Any | None = None,
+    files: Sequence[str | Path] | None = None,
+    offline: bool = True,
+    pool: Any | None = None,
+    backend: str = "headless_browser_cdp",
+    agent_id: str = "portal-oracle",
+    probe_fn: Callable[..., dict[str, Any]] | None = None,
+    probe_payload: dict[str, Any] | None = None,
+    witness_fn: Callable[[Any], bool] | None = None,
+    defect_mutant: Any = None,
+    clean_impl: Any = None,
+    manifest: Any = None,
+    require_live_execution: bool = True,
+    declared_all_pass: bool = False,
+    force_experiential: bool = False,
+    ops_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Compose portal reflexes from Jev System-1 triage and run CUL + eval_firewall oracle when triggered."""
+    from fractalpus.jev_triage_reflex import (  # noqa: PLC0415
+        build_portal_triage_signals,
+        run_jev_triage_reflex,
+    )
+
+    root = Path(repo_root).resolve()
+    eff_report = (
+        triage_report
+        if triage_report is not None
+        else run_jev_triage_reflex(repo_root=root, files=files, offline=offline)
+    )
+    signals = build_portal_triage_signals(eff_report)
+    oracle_receipt_dict: dict[str, Any] | None = None
+
+    def _run_oracle(sig: Mapping[str, Any]) -> dict[str, Any]:
+        nonlocal oracle_receipt_dict
+        from fractalpus.cul_pool import CulSessionPool  # noqa: PLC0415
+
+        owns_pool = pool is None
+        active_pool = pool if pool is not None else CulSessionPool(
+            kill_switch_path=root / ".ops" / "cul_kill_switch",
+            telemetry_path=None,
+            allow_simulated=False,
+        )
+        try:
+            receipt = active_pool.run_experiential_tdd_theater_check(
+                backend,
+                agent_id,
+                probe_fn,
+                check_id="portal_experiential_check",
+                surface="ui_runtime" if sig.get("requires_experiential_ui_check") else "runtime_contract",
+                payload=probe_payload,
+                witness_fn=witness_fn,
+                defect_mutant=defect_mutant,
+                clean_impl=clean_impl,
+                manifest=manifest,
+                require_live_execution=require_live_execution,
+                declared_all_pass=declared_all_pass,
+            )
+            oracle_receipt_dict = receipt.to_dict()
+            return oracle_receipt_dict
+        except Exception as exc:
+            is_privacy = isinstance(exc, ValueError) and "hard_privacy_rail_violation" in str(exc)
+            oracle_receipt_dict = {
+                "schema_version": "fractalpus.tdd_theater_oracle.v1",
+                "verdict": "PRIVACY_VIOLATION" if is_privacy else "ORACLE_ERROR",
+                "tdd_theater_detected": not is_privacy,
+                "privacy_rail_ok": not is_privacy,
+                "error_type": exc.__class__.__name__,
+            }
+            return oracle_receipt_dict
+        finally:
+            if owns_pool:
+                active_pool.close()
+
+    should_run_oracle = bool(
+        force_experiential
+        or signals["requires_experiential_ui_check"]
+        or signals["requires_tdd_theater_audit"]
+    )
+    if should_run_oracle:
+        _run_oracle(signals)
+    reflex = select_autonomic_skill_reflexes(
+        root,
+        task_context,
+        ops_dir=ops_dir,
+        triage_report=eff_report,
+        experiential_check_fn=(lambda _sig: oracle_receipt_dict) if should_run_oracle else None,
+    )
+    gate_passed = (not should_run_oracle) or (
+        isinstance(oracle_receipt_dict, Mapping)
+        and oracle_receipt_dict.get("verdict") == "PASS"
+    )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "reflex_capsule": reflex.to_dict(),
+        "triage_signals": signals,
+        "oracle_receipt": oracle_receipt_dict,
+        "gate_passed": gate_passed,
+    }
 
 
 # ---------------------------------------------------------------------------

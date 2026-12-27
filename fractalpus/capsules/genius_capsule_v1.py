@@ -156,8 +156,8 @@ def compute_merkle_root(section_hashes: Mapping[str, str]) -> str:
 
 
 def _validate_arrival_tablet(arrival_tablet: Any) -> int:
-    if not isinstance(arrival_tablet, Mapping):
-        raise CapsuleValidationError("arrival_tablet must be a JSON object")
+    if not isinstance(arrival_tablet, Mapping) or not arrival_tablet:
+        raise CapsuleValidationError("arrival_tablet must be a non-empty JSON object")
     raw_bytes = canonical_json_bytes(dict(arrival_tablet))
     byte_len = len(raw_bytes)
     if byte_len > MAX_ARRIVAL_TABLET_BYTES:
@@ -265,7 +265,12 @@ def check_federation_consent(
         effective = consent_state if consent_state in CONSENT_STATES else "intra_repo_local"
         return True, effective, "intra_repo scope is always allowed"
 
-    # cross_project scope: fail closed unless explicitly granted.
+    # cross_project scope: fail closed unless explicitly granted; airgap_override always wins.
+    root = Path(repo_root) if repo_root is not None else Path.cwd()
+    record: ConsentRecord = load_consent_record(root, global_consent_path=global_consent_path)
+    if record.source == "airgap_override":
+        return False, record.consent_state, "cross_project export blocked: airgap_override active"
+
     if consent_state is not None:
         if consent_state not in CONSENT_STATES:
             return False, str(consent_state), f"invalid federation consent_state {consent_state!r}"
@@ -273,10 +278,6 @@ def check_federation_consent(
             return True, "granted", "cross_project export allowed by explicit granted consent"
         return False, consent_state, f"cross_project export blocked: federation.consent_state={consent_state!r}"
 
-    root = Path(repo_root) if repo_root is not None else Path.cwd()
-    record: ConsentRecord = load_consent_record(root, global_consent_path=global_consent_path)
-    if record.source == "airgap_override":
-        return False, record.consent_state, "cross_project export blocked: airgap_override active"
     if not record.enabled or record.consent_state != "granted":
         return (
             False,
@@ -789,6 +790,10 @@ def verify_capsule(
     if not hygiene_clean:
         violations.extend(v.to_dict() for v in hygiene_report.violations)
         reasons.append(f"Hygiene scan failed with {len(hygiene_report.violations)} violation(s)")
+    if cap.hygiene_attestation.get("clean") is not True:
+        reasons.append("hygiene_attestation.clean must be True")
+    if cap.hygiene_attestation.get("attestation_sha256") != hygiene_report.digest_sha256:
+        reasons.append("hygiene_attestation.attestation_sha256 mismatch")
 
     # 6. Section hashes & Merkle root
     if set(cap.section_hashes.keys()) != set(SECTION_NAMES):

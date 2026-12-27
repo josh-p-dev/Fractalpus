@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 import json
 from pathlib import Path
@@ -26,6 +27,7 @@ from fractalpus.capsules.genius_capsule_v1 import (
     verify_capsule,
 )
 from fractalpus.cli import main as cli_main
+from fractalpus.commands import discover_commands
 
 
 def _sample_tablet() -> dict[str, object]:
@@ -530,3 +532,111 @@ def test_cli_pack_verify_inspect_and_isolated_subprocess(tmp_path: Path, capsys:
     assert proc.returncode == 0, proc.stderr
     sub_data = json.loads(proc.stdout)
     assert sub_data["schema_version"] == GENIUS_CAPSULE_SCHEMA_VERSION
+
+
+def test_registered_command_spec_live_entrypoint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    commands = discover_commands()
+    spec = (
+        commands["genius-capsule"]
+        if isinstance(commands, dict)
+        else next(c for c in commands if c.name == "genius-capsule")
+    )
+    assert spec is not None
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command")
+    spec.register_parser(subparsers)
+
+    spec_path = tmp_path / "entry_spec.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "title": "Entrypoint Capsule",
+                "domain_pack": "general",
+                "publisher_id": "entrypoint-test",
+                "arrival_tablet": _sample_tablet(),
+                "portal": _sample_portal(),
+                "squad_cartridge": _sample_squad(),
+                "verifier_spec": _sample_verifier(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_path = tmp_path / "entry_capsule.json"
+    key = "entrypoint-signing-key"
+
+    pack_args = parser.parse_args(
+        [
+            "genius-capsule",
+            "pack",
+            "--spec",
+            str(spec_path),
+            "--signing-key",
+            key,
+            "--out",
+            str(out_path),
+            "--json",
+        ]
+    )
+    assert spec.handler(pack_args) == 0
+    pack_json = json.loads(capsys.readouterr().out)
+    assert pack_json["ok"] is True
+
+    verify_args = parser.parse_args(
+        ["genius-capsule", "verify", str(out_path), "--signing-key", key, "--json"]
+    )
+    assert spec.handler(verify_args) == 0
+    verify_json = json.loads(capsys.readouterr().out)
+    assert verify_json["valid"] is True
+
+    inspect_args = parser.parse_args(["genius-capsule", "inspect", str(out_path), "--json"])
+    assert spec.handler(inspect_args) == 0
+    inspect_json = json.loads(capsys.readouterr().out)
+    assert inspect_json["title"] == "Entrypoint Capsule"
+
+
+def test_security_hardening_empty_tablet_forged_hygiene_and_airgap(tmp_path: Path) -> None:
+    # 1. Empty arrival_tablet rejected fail-closed
+    with pytest.raises(CapsuleValidationError):
+        pack_genius_capsule(
+            arrival_tablet={},
+            portal=_sample_portal(),
+            squad_cartridge=_sample_squad(),
+            verifier_spec=_sample_verifier(),
+        )
+
+    # 2. Forged hygiene_attestation rejected by verify_capsule
+    key = "hardening-key"
+    capsule = pack_genius_capsule(
+        arrival_tablet=_sample_tablet(),
+        portal=_sample_portal(),
+        squad_cartridge=_sample_squad(),
+        verifier_spec=_sample_verifier(),
+        signing_key=key,
+    )
+    forged = capsule.to_dict()
+    forged["hygiene_attestation"]["attestation_sha256"] = "0" * 64
+    res = verify_capsule(forged, signing_key=key)
+    assert res.valid is False
+    assert any("attestation_sha256" in r for r in res.reasons)
+
+    # 3. Airgap mode blocks cross_project even when explicit consent_state="granted" is passed
+    repo_airgap = tmp_path / "repo_airgap"
+    ops_dir = repo_airgap / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps({"privacy": {"airgap_mode": True}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(FederationConsentBlockedError):
+        pack_genius_capsule(
+            arrival_tablet=_sample_tablet(),
+            portal=_sample_portal(),
+            squad_cartridge=_sample_squad(),
+            verifier_spec=_sample_verifier(),
+            scope="cross_project",
+            repo_root=repo_airgap,
+            consent_state="granted",
+        )

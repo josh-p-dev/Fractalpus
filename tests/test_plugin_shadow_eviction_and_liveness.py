@@ -26,7 +26,10 @@ from fractalpus.plugin_recovery import (
     quarantine_and_restore,
     staging_path,
 )
-from scripts.migrations import detect_legacy_plugins
+from fractalpus.commands.cli_cells._shared import _load_script_module
+
+_migrations_mod = _load_script_module("migrations")
+detect_legacy_plugins = _migrations_mod.detect_legacy_plugins
 
 
 def _make_plugin(path: Path, name: str = "fractalpus", version: str = "1.0.0") -> Path:

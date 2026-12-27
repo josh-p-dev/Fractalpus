@@ -127,6 +127,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "send_message",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/pre_tool_use_dispatcher.py",
+            "timeout": 5
+          }
+        ]
       }
     ]
   },

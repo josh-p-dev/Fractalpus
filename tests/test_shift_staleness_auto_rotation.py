@@ -438,7 +438,7 @@ def test_dispatcher_hard_blocks_non_handoff_at_red_with_omitted_steps(tmp_path: 
     # Allowlisted drain, continuity, and rotation operations MUST pass at RED.
     for allowed_call in (
         {"name": "read_file", "args": {"Path": str(tmp_path / "README.md")}},
-        {"name": "send_message", "args": {"Recipient": "parent-cid", "Message": "rotating now"}},
+        {"name": "send_message", "args": {"Recipient": "parent-cid", "Message": "[SHIFT_HANDOFF] rotating now"}},
         {"name": "manage_task", "args": {"Action": "list"}},
         {"name": "manage_task", "args": {"Action": "status", "TaskId": "t1"}},
         {"name": "manage_subagents", "args": {"Action": "list"}},

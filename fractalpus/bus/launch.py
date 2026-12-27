@@ -10,6 +10,7 @@ import os
 import pathlib
 import shlex
 import sys
+import threading
 import uuid
 from typing import Any
 
@@ -43,6 +44,22 @@ _WORKTREE_POOL_META_KEYS = (
     "reused_pool",
     "saved_ms",
 )
+_ROUTE_LOCK = threading.Lock()
+
+
+def _route_launch_model(
+    ob: Any, level: str, role: str, *, explicit: str, **kwargs: Any,
+) -> tuple[str, dict[str, Any] | None]:
+    """Capture only the policy produced by this launch, including on role overrides."""
+    from fractalpus.bus_cells import role_routing_cell
+
+    with _ROUTE_LOCK:
+        # The router merges into a module-wide policy. Its full reset would
+        # also erase the persistent CoDel detectors needed across launches.
+        role_routing_cell._LAST_DISPATCH_POLICY.clear()
+        model = ob.route_model_for_role(level, role, explicit=explicit, **kwargs)
+        pinned = bool(explicit) and explicit.lower() != "auto"
+        return model, None if pinned else ob.get_last_dispatch_policy()
 
 
 def _append_push_closeout_mandate(brief_text: str, *, parent_cid: str = "") -> str:
@@ -265,6 +282,11 @@ def _run_preflight_architect_cones(
         "direct_glob_overlaps": list(report.get("direct_glob_overlaps") or []),
         "cross_lane_symbol_edges_count": len(report.get("cross_lane_symbol_edges") or []),
         "summary": str(report.get("summary") or ""),
+        **{
+            key: report[key]
+            for key in ("lanes_reordered", "lanes_shattered", "collisions_mitigated", "dispatch_blocked")
+            if key in report
+        },
     }
 
 
@@ -747,8 +769,10 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             brief_text = _append_push_closeout_mandate(brief_text, parent_cid=_lane_parent_cid)
 
             _explicit_lane_model = str(entry.get("model") or "").strip()
-            _has_pinned_lane_model = bool(_explicit_lane_model) and _explicit_lane_model.lower() != "auto"
-            resolved_model = ob.route_model_for_role(
+            entry.pop("dispatch_policy", None)
+            entry.pop("effective_concurrency_cap", None)
+            resolved_model, dispatch_policy = _route_launch_model(
+                ob,
                 pcp_level,
                 pcp_role,
                 explicit=_explicit_lane_model,
@@ -761,8 +785,6 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 epic=epic_val,
             )
             entry["model"] = resolved_model
-            entry.pop("dispatch_policy", None)
-            dispatch_policy = None if _has_pinned_lane_model else ob.get_last_dispatch_policy()
             if dispatch_policy:
                 entry["dispatch_policy"] = dispatch_policy
                 at_info = dispatch_policy.get("auto_transmission")
@@ -849,6 +871,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 entry = copy.deepcopy(live_entry)
                 entry.pop("worktree_pool", None)
                 entry.pop("dispatch_policy", None)
+                entry.pop("effective_concurrency_cap", None)
                 pf_entry = pf["entry"]
                 for k in (
                     "done_sentinel",
@@ -1640,8 +1663,8 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     is_no_gh = bool(args.no_gh_issue or ((not is_l3) and parent_issue_val and not raw_issue))
 
     _explicit_one_model = str(args.model or "").strip()
-    _has_pinned_one_model = bool(_explicit_one_model) and _explicit_one_model.lower() != "auto"
-    resolved_model = ob.route_model_for_role(
+    resolved_model, launch_dispatch_policy = _route_launch_model(
+        ob,
         pcp_level,
         pcp_role,
         explicit=_explicit_one_model,
@@ -1653,7 +1676,6 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         slot=args.slot,
         epic=epic_val,
     )
-    launch_dispatch_policy = None if _has_pinned_one_model else ob.get_last_dispatch_policy()
     at_info = (launch_dispatch_policy or {}).get("auto_transmission")
     if isinstance(at_info, dict):
         print(

@@ -445,15 +445,15 @@ def _resolve_wave_id(repo_root: Path, explicit_wave_id: str | None = None) -> st
     mission_wave = _mission_wave_id(repo_root)
     if mission_wave:
         return mission_wave
-    try:
-        import fractalpus
+    return _release_wave_id() or "release-untagged"
 
-        ver = str(getattr(fractalpus, "__version__", "") or "").strip()
-        if ver:
-            return f"release-v{ver.lstrip('v')}"
-    except Exception:
-        pass
-    return "release-untagged"
+
+def _release_wave_id() -> str:
+    """Group live executions without mission metadata by installed release."""
+    import fractalpus
+
+    ver = str(getattr(fractalpus, "__version__", "") or "").strip()
+    return f"release-v{ver.lstrip('v')}" if ver else ""
 
 
 def run_fast_edit_reflex(

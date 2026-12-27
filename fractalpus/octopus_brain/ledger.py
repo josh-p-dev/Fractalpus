@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import time
 import uuid
@@ -15,6 +16,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+from fractalpus.consolidation.autophagy import extract_wave_id
 
 if os.name == "nt":
     import msvcrt
@@ -132,6 +135,12 @@ def emit_organ_event(
     merged_detail["ms_saved"] = ms_val
 
     resolved_wave = _resolve_active_wave_id(repo_root, wave_id, merged_detail)
+    if not resolved_wave:
+        # Preserve explicit legacy wave labels. For new writes without a wave,
+        # use the same release as reflexes, never one wave per execution.
+        from fractalpus.octopus_reflexes.fast_reflex import _release_wave_id
+
+        resolved_wave = extract_wave_id({"execution_id": execution_id}) or _release_wave_id()
     if resolved_wave:
         merged_detail.setdefault("wave_id", resolved_wave)
 
@@ -192,7 +201,8 @@ def _persisted_organ_benefit(
             receipt = json.loads((ops / "evolution_strategies.json").read_text(encoding="utf-8"))
             if (
                 isinstance(receipt, dict)
-                and receipt.get("execution_id") == execution_id
+                and isinstance(receipt.get("execution_id"), (str, type(None)))
+                and (receipt.get("execution_id") or "").strip() == execution_id
                 and receipt.get("effective") is True
                 and any(
                     isinstance(receipt.get(key), list) and receipt[key]
@@ -209,7 +219,7 @@ def record_organ_result(
     repo_root: Path | str,
     *,
     capability_id: str,
-    execution_id: str,
+    execution_id: str | None = None,
     effective: bool,
     tokens_saved_est: int = 0,
     ms_saved: float = 0.0,
@@ -218,7 +228,10 @@ def record_organ_result(
     provenance: str = "live",
 ) -> int:
     """Record a single invocation and link any successful result to it."""
-    exec_id = execution_id.strip() or uuid.uuid4().hex
+    # The producer persists its original ID (including the empty default).
+    # A generated ID links the two ledger events only.
+    receipt_id = (execution_id or "").strip()
+    exec_id = receipt_id or uuid.uuid4().hex
     resolved_wave = _resolve_active_wave_id(repo_root, wave_id, detail)
     invoked = emit_organ_event(
         repo_root,
@@ -232,7 +245,7 @@ def record_organ_result(
     if effective is not True:
         return 1
     if not detail or "measured_benefit" not in detail:
-        benefit = _persisted_organ_benefit(repo_root, capability_id, exec_id)
+        benefit = _persisted_organ_benefit(repo_root, capability_id, receipt_id)
         if benefit:
             detail = {**(detail or {}), **benefit}
     emit_organ_event(
@@ -288,12 +301,29 @@ def read_ledger_events(
     return events
 
 
+def reported_organ_savings(event: dict[str, Any]) -> tuple[int, float]:
+    """Read raw report totals once per result, never as evidence of measured work."""
+    detail = event.get("detail")
+    if event.get("state") != "effective" or not isinstance(detail, dict):
+        return 0, 0.0
+
+    def positive(value: Any) -> int | float:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            try:
+                if math.isfinite(value):
+                    return value
+            except OverflowError:
+                pass
+        return 0
+
+    return int(positive(detail.get("tokens_saved_est"))), float(positive(detail.get("ms_saved")))
+
+
 def summarize_organ_ledger(repo_root: Path | str) -> dict[str, dict[str, Any]]:
     """Aggregate all capability ledger events grouped by ``capability_id``."""
     events = read_ledger_events(repo_root)
     grouped: dict[str, dict[str, Any]] = {}
-    exec_ids_by_cap: dict[str, set[str]] = {}
-    event_count_by_cap: dict[str, int] = {}
+    waves_by_cap: dict[str, set[str]] = {}
 
     for ev in events:
         cap_id = ev.get("capability_id")
@@ -312,29 +342,19 @@ def summarize_organ_ledger(repo_root: Path | str) -> dict[str, dict[str, Any]]:
                 "first_ts": "",
                 "last_ts": "",
             }
-            exec_ids_by_cap[cap_id] = set()
-            event_count_by_cap[cap_id] = 0
+            waves_by_cap[cap_id] = set()
 
         entry = grouped[cap_id]
-        event_count_by_cap[cap_id] += 1
 
         state = ev.get("state")
         if state in VALID_ORGAN_STATES:
             entry[state] += 1
 
-        detail = ev.get("detail")
-        # Older writers attached the same savings to both lifecycle events.
-        if state == "effective" and isinstance(detail, dict):
-            raw_tokens = detail.get("tokens_saved_est", 0)
-            if isinstance(raw_tokens, (int, float)) and not isinstance(raw_tokens, bool):
-                entry["tokens_saved_est"] += int(raw_tokens)
-            raw_ms = detail.get("ms_saved", 0.0)
-            if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool):
-                entry["ms_saved"] += float(raw_ms)
-
-        exec_id = ev.get("execution_id")
-        if isinstance(exec_id, str) and exec_id:
-            exec_ids_by_cap[cap_id].add(exec_id)
+        tokens, ms = reported_organ_savings(ev)
+        entry["tokens_saved_est"] += tokens
+        entry["ms_saved"] += ms
+        if wave_id := extract_wave_id(ev):
+            waves_by_cap[cap_id].add(wave_id)
 
         ts = ev.get("timestamp_utc")
         if isinstance(ts, str) and ts:
@@ -344,13 +364,7 @@ def summarize_organ_ledger(repo_root: Path | str) -> dict[str, dict[str, Any]]:
                 entry["last_ts"] = ts
 
     for cap_id, entry in grouped.items():
-        distinct_exec_ids = exec_ids_by_cap[cap_id]
-        if distinct_exec_ids:
-            entry["observation_waves"] = len(distinct_exec_ids)
-        elif event_count_by_cap[cap_id] > 0:
-            entry["observation_waves"] = 1
-        else:
-            entry["observation_waves"] = 0
+        entry["observation_waves"] = len(waves_by_cap[cap_id])
 
     return grouped
 

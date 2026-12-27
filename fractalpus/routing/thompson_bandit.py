@@ -11,7 +11,8 @@ Pure Python 3.10+ stdlib implementation with:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -418,24 +419,67 @@ def _is_verified_outcome_row(row: Mapping[str, Any]) -> bool:
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
         return []
     rows: list[dict[str, Any]] = []
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                raw = line.strip()
-                if not raw:
-                    continue
-                try:
-                    obj = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(obj, dict):
-                    rows.append(obj)
-    except OSError:
-        return []
+    for line in lines:
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
     return rows
+
+
+def _event_key(row: Mapping[str, Any]) -> str:
+    """Stable across re-reads and JSON field reordering, including legacy rows."""
+    return hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+
+
+def measured_cost(row: Mapping[str, Any], previous: BanditObservation | None = None) -> float | None:
+    """An omitted measurement leaves prior spend intact. An explicit zero replaces it."""
+    for field in ("actual_usd", "cost_usd", "token_cost_usd"):
+        value = _safe_float(row.get(field))
+        if value is not None:
+            return value
+    return previous.cost_usd if previous is not None else None
+
+
+def tier_outcome_rows(
+    root: Path, unwritten: Sequence[dict[str, Any]] = (),
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Overlay failed appends only until a new verified tier row supersedes them."""
+    rows = _read_jsonl(root / "tier_outcomes.jsonl")
+    try:
+        state = json.loads((root / "routing" / "thompson_state.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        state = {}
+    saved = state.get("pending_tier_outcomes", {}) if isinstance(state, dict) else {}
+    if not isinstance(saved, dict):
+        saved = {}
+    if not saved and not unwritten:
+        return rows, {}
+    latest: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        cid = str(row.get("conversation_id") or "").strip()
+        if cid and _is_verified_outcome_row(row):
+            latest[cid] = row
+
+    pending: dict[str, dict[str, Any]] = {}
+    for row in [*saved.values(), *unwritten]:
+        if not isinstance(row, dict):
+            continue
+        cid = str(row.get("conversation_id") or "").strip()
+        if not cid or not _is_verified_outcome_row(row):
+            continue
+        anchor = _event_key(latest[cid]) if cid in latest else None
+        if row.get("supersedes_tier_key", anchor) == anchor:
+            pending[cid] = {**row, "supersedes_tier_key": anchor}
+    rows.extend(pending.values())
+    return rows, pending
 
 
 def _load_budget_actuals(db_path: Path) -> dict[str, float]:
@@ -508,6 +552,16 @@ class ContextualThompsonBandit:
         self._ingested_conv_obs: dict[str, BanditObservation] = {}
         self._ingested_conv_source: dict[str, str] = {}
         self._unkeyed_obs: list[BanditObservation] = []
+        self._seen_events: set[tuple[str, str]] = set()
+        self.read_errors: list[OSError | UnicodeError] = []
+        self.pending_tier_outcomes: dict[str, dict[str, Any]] = {}
+
+    def _read_ledger(self, path: Path) -> list[dict[str, Any]]:
+        try:
+            return _read_jsonl(path)
+        except (OSError, UnicodeError) as exc:
+            self.read_errors.append(exc)
+            return []
 
     def _gear_prior(self, gear: str) -> tuple[float, float]:
         if gear in _DEFAULT_GEAR_PRIORS:
@@ -579,7 +633,7 @@ class ContextualThompsonBandit:
     def _apply_ledger_observations(
         self,
         latest_obs_or_none_by_conv: dict[str, BanditObservation | None],
-        unkeyed_obs: list[BanditObservation],
+        unkeyed_obs: dict[str, BanditObservation],
         *,
         ledger_source: str,
         higher_priority_sources: frozenset[str] = frozenset(),
@@ -591,6 +645,8 @@ class ContextualThompsonBandit:
             if existing_src and existing_src in higher_priority_sources:
                 continue
             prev_obs = self._ingested_conv_obs.get(conv_id)
+            if maybe_obs is not None and maybe_obs.cost_usd is None and prev_obs is not None:
+                maybe_obs = replace(maybe_obs, cost_usd=prev_obs.cost_usd)
             self._set_conversation_outcome(conv_id, ledger_source, maybe_obs)
             if maybe_obs is None:
                 if prev_obs is not None:
@@ -605,7 +661,11 @@ class ContextualThompsonBandit:
             ingested += 1
         if needs_rebuild:
             self._rebuild_posteriors()
-        for obs in unkeyed_obs:
+        for key, obs in unkeyed_obs.items():
+            identity = (ledger_source, key)
+            if identity in self._seen_events:
+                continue
+            self._seen_events.add(identity)
             self.observe(obs)
             if ledger_source == "routing_ledger":
                 self.routing_ledger_samples += 1
@@ -647,8 +707,8 @@ class ContextualThompsonBandit:
         """
         latest_gear_by_conv: dict[str, str] = {}
         latest_obs_or_none_by_conv: dict[str, BanditObservation | None] = {}
-        unkeyed_obs: list[BanditObservation] = []
-        for row in _read_jsonl(Path(ledger_path)):
+        unkeyed_obs: dict[str, BanditObservation] = {}
+        for row in self._read_ledger(Path(ledger_path)):
             input_features = (
                 row.get("input_features")
                 if isinstance(row.get("input_features"), Mapping)
@@ -722,11 +782,7 @@ class ContextualThompsonBandit:
             if budget_actuals and res_id is not None and str(res_id) in budget_actuals:
                 cost_usd = _safe_float(budget_actuals.get(str(res_id)))
             if cost_usd is None:
-                for cost_key in ("actual_usd", "cost_usd", "token_cost_usd"):
-                    if row.get(cost_key) is not None:
-                        cost_usd = _safe_float(row.get(cost_key))
-                        if cost_usd is not None:
-                            break
+                cost_usd = measured_cost(row, latest_obs_or_none_by_conv.get(conv_id_raw))
 
             latency_s: float | None = None
             for lat_key in ("latency_s", "wall_seconds"):
@@ -758,7 +814,7 @@ class ContextualThompsonBandit:
             if conv_id_raw:
                 latest_obs_or_none_by_conv[conv_id_raw] = obs
             else:
-                unkeyed_obs.append(obs)
+                unkeyed_obs[_event_key(row)] = obs
 
         return self._apply_ledger_observations(
             latest_obs_or_none_by_conv,
@@ -774,6 +830,7 @@ class ContextualThompsonBandit:
         ops_dir: str | Path,
         *,
         require_verified: bool = True,
+        unwritten: Sequence[dict[str, Any]] = (),
     ) -> int:
         """Ingest outcomes from an ``.ops`` directory, gracefully skipping missing/corrupt data.
 
@@ -788,14 +845,19 @@ class ContextualThompsonBandit:
         budget_actuals = _load_budget_actuals(root / "budget_ledger.db")
         ingested = 0
         verified_tier_by_conv: dict[str, dict[str, Any]] = {}
-        unkeyed_tier_obs: list[BanditObservation] = []
+        unkeyed_tier_obs: dict[str, BanditObservation] = {}
 
         # 1. .ops/tier_outcomes.jsonl
         # Resolve latest verified row per conversation_id BEFORE gear filtering so an
         # unknown-gear rollback supersedes (or retracts) an earlier success instead of retaining it.
         latest_gear_by_conv: dict[str, str] = {}
         latest_obs_or_none_by_conv: dict[str, BanditObservation | None] = {}
-        for row in _read_jsonl(root / "tier_outcomes.jsonl"):
+        try:
+            tier_rows, self.pending_tier_outcomes = tier_outcome_rows(root, unwritten)
+        except (OSError, UnicodeError) as exc:
+            self.read_errors.append(exc)
+            return 0
+        for row in tier_rows:
             if require_verified and not _is_verified_outcome_row(row):
                 self.quarantined_unverified_rows += 1
                 continue
@@ -821,7 +883,7 @@ class ContextualThompsonBandit:
             cost_usd = (
                 budget_actuals.get(str(res_id))
                 if res_id and str(res_id) in budget_actuals
-                else _safe_float(row.get("actual_usd"))
+                else measured_cost(row, latest_obs_or_none_by_conv.get(conv_id))
             )
             if cost_usd is None:
                 cost_usd = _safe_float(row.get("cost_per_merged_pr_usd"))
@@ -846,7 +908,7 @@ class ContextualThompsonBandit:
             if conv_id:
                 latest_obs_or_none_by_conv[conv_id] = obs
             else:
-                unkeyed_tier_obs.append(obs)
+                unkeyed_tier_obs[_event_key(row)] = obs
 
         ingested += self._apply_ledger_observations(
             latest_obs_or_none_by_conv,
@@ -857,8 +919,8 @@ class ContextualThompsonBandit:
         # 2. .ops/specialization/role_outcomes.jsonl
         spec_latest_gear: dict[str, str] = {}
         spec_latest_obs: dict[str, BanditObservation | None] = {}
-        spec_unkeyed: list[BanditObservation] = []
-        for row in _read_jsonl(root / "specialization" / "role_outcomes.jsonl"):
+        spec_unkeyed: dict[str, BanditObservation] = {}
+        for row in self._read_ledger(root / "specialization" / "role_outcomes.jsonl"):
             if require_verified and not _is_verified_outcome_row(row):
                 self.quarantined_unverified_rows += 1
                 continue
@@ -884,9 +946,9 @@ class ContextualThompsonBandit:
             )
             if pass_val is None:
                 continue
-            cost_usd = _safe_float(row.get("token_cost_usd") or row.get("cost_usd"))
+            cost_usd = measured_cost(row, spec_latest_obs.get(conv_id))
             if cost_usd is None and linked is not None:
-                cost_usd = _safe_float(linked.get("actual_usd"))
+                cost_usd = measured_cost(linked)
             latency_s = _safe_float(row.get("latency_sec") or row.get("latency_s"))
             if latency_s is None and linked is not None:
                 latency_s = _safe_float(linked.get("wall_seconds"))
@@ -907,7 +969,7 @@ class ContextualThompsonBandit:
             if conv_id:
                 spec_latest_obs[conv_id] = obs
             else:
-                spec_unkeyed.append(obs)
+                spec_unkeyed[_event_key(row)] = obs
         ingested += self._apply_ledger_observations(
             spec_latest_obs,
             spec_unkeyed,
@@ -918,8 +980,8 @@ class ContextualThompsonBandit:
         # 3. .ops/role_outcomes.jsonl
         role_latest_gear: dict[str, str] = {}
         role_latest_obs: dict[str, BanditObservation | None] = {}
-        role_unkeyed: list[BanditObservation] = []
-        for row in _read_jsonl(root / "role_outcomes.jsonl"):
+        role_unkeyed: dict[str, BanditObservation] = {}
+        for row in self._read_ledger(root / "role_outcomes.jsonl"):
             if require_verified and not _is_verified_outcome_row(row):
                 self.quarantined_unverified_rows += 1
                 continue
@@ -939,7 +1001,7 @@ class ContextualThompsonBandit:
             )
             if pass_val is None:
                 continue
-            cost_usd = _safe_float(row.get("cost_usd") or row.get("token_cost_usd") or row.get("actual_usd"))
+            cost_usd = measured_cost(row, role_latest_obs.get(conv_id))
             latency_s = _safe_float(row.get("wall_seconds") or row.get("latency_sec") or row.get("latency_s"))
             obs = BanditObservation(
                 gear=gear,
@@ -958,7 +1020,7 @@ class ContextualThompsonBandit:
             if conv_id:
                 role_latest_obs[conv_id] = obs
             else:
-                role_unkeyed.append(obs)
+                role_unkeyed[_event_key(row)] = obs
         ingested += self._apply_ledger_observations(
             role_latest_obs,
             role_unkeyed,

@@ -405,7 +405,7 @@ def _emit_retire_tier_outcome(
     complexity_bucket: str = "",
     repo_stack: str = "",
 ) -> dict[str, Any] | None:
-    """Fail-open emit verified TierOutcomeLedgerEntryV1 to tier_outcomes.jsonl, or administrative audit to retirement_audit.jsonl."""
+    """Return the persisted tier/audit row on success, or None for fail-open recovery."""
     entry_cls = _ob_attr("TierOutcomeLedgerEntryV1", _FALLBACK_TIER_OUTCOME_LEDGER_ENTRY_V1)
     emit_fn = _ob_attr("emit_tier_outcome_entry", _FALLBACK_EMIT_TIER_OUTCOME_ENTRY)
     if entry_cls is None or emit_fn is None:
@@ -507,7 +507,8 @@ def _emit_retire_tier_outcome(
             else entry
         )
         outcomes_path = ops_dir / "tier_outcomes.jsonl"
-        return emit_fn(outcomes_path, wrapped_entry)
+        written = emit_fn(outcomes_path, wrapped_entry)
+        return written if isinstance(written, dict) else None
     except Exception as exc:
         record_degraded_organ("tier_outcomes", exc, context=f"_emit_retire_tier_outcome:{conversation_id}", ops_dir=ops_dir)
         return None

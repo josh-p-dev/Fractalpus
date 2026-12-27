@@ -36,7 +36,7 @@ def _log_degraded_hook(
         recorder = getattr(_bus_deps, "record_degraded_organ", None)
         if callable(recorder):
             try:
-                recorder(organ=organ, error=detail, ops_dir=ops_dir)
+                recorder(organ, exc, ops_dir=ops_dir)
                 return
             except TypeError:
                 try:
@@ -331,17 +331,17 @@ def _extract_verified_outcome_evidence(
                 candidate_sha = s_sha
         compatible_sources.append(src)
 
-    # Apply outcome_verified veto ONLY from compatible sources (after filtering incompatible sources).
-    explicit_verified_flag: bool | None = None
-    for src in compatible_sources:
-        if "outcome_verified" in src and isinstance(src["outcome_verified"], bool):
-            explicit_verified_flag = src["outcome_verified"]
-            break
+    # A positive child must never mask an explicit veto for the same artifact.
+    def _verified_flag(key: str) -> bool | None:
+        flags = [src[key] for src in compatible_sources if isinstance(src.get(key), bool)]
+        return all(flags) if flags else None
 
     engineering_rolled_back = any(src.get("rolled_back") is True for src in compatible_sources)
     effective_rolled_back = bool(rollback_flag) or engineering_rolled_back
 
-    if explicit_verified_flag is False:
+    if _verified_flag("outcome_verified") is False or any(
+        src.get("retirement_only") is True for src in compatible_sources
+    ):
         return {
             "outcome_verified": False,
             "retirement_only": True,
@@ -359,57 +359,37 @@ def _extract_verified_outcome_evidence(
             "verified_non_pr_outcome": False,
         }
 
-    ci_passed: bool | None = None
-    explicit_first_pass_ci: bool | None = None
-    for src in compatible_sources:
-        if ci_passed is None and "ci_passed" in src and isinstance(src["ci_passed"], bool):
-            ci_passed = src["ci_passed"]
-        if explicit_first_pass_ci is None and "first_pass_ci" in src and isinstance(src["first_pass_ci"], bool):
-            explicit_first_pass_ci = src["first_pass_ci"]
+    ci_passed = _verified_flag("ci_passed")
+    explicit_first_pass_ci = _verified_flag("first_pass_ci")
     if ci_passed is None and explicit_first_pass_ci is not None:
         ci_passed = explicit_first_pass_ci
 
-    merged: bool | None = None
-    explicit_first_pass_merge: bool | None = None
-    for src in compatible_sources:
-        if merged is None and "merged" in src and isinstance(src["merged"], bool):
-            merged = src["merged"]
-        if explicit_first_pass_merge is None and "first_pass_merge" in src and isinstance(src["first_pass_merge"], bool):
-            explicit_first_pass_merge = src["first_pass_merge"]
+    merged = _verified_flag("merged")
+    explicit_first_pass_merge = _verified_flag("first_pass_merge")
     if merged is None and explicit_first_pass_merge is not None:
         merged = explicit_first_pass_merge
 
-    verifier_verdict = ""
+    verdicts: set[str] = set()
+    non_pr_receipt = False
     for src in compatible_sources:
-        raw_v = src.get("verifier_verdict")
-        if isinstance(raw_v, str) and raw_v.strip().upper() in {"PASS", "FAIL"}:
-            verifier_verdict = raw_v.strip().upper()
-            break
-
-    independent_verifier_passed: bool | None = None
-    for src in compatible_sources:
-        if "independent_verifier_passed" in src and isinstance(src["independent_verifier_passed"], bool):
-            independent_verifier_passed = src["independent_verifier_passed"]
-            break
-    if independent_verifier_passed is None and verifier_verdict in {"PASS", "FAIL"}:
-        independent_verifier_passed = verifier_verdict == "PASS"
-
-    verified_non_pr_outcome = False
-    for src in compatible_sources:
+        verdicts.add(str(src.get("verifier_verdict") or "").strip().upper())
         raw_non_pr = src.get("verified_non_pr_outcome")
         if raw_non_pr is True:
-            if verifier_verdict in {"PASS", "FAIL"}:
-                verified_non_pr_outcome = True
-                break
+            non_pr_receipt = True
         elif isinstance(raw_non_pr, dict):
-            nv = str(raw_non_pr.get("verdict") or raw_non_pr.get("verifier_verdict") or "").strip().upper()
-            if nv in {"PASS", "FAIL"}:
-                verified_non_pr_outcome = True
-                if not verifier_verdict:
-                    verifier_verdict = nv
-                    if independent_verifier_passed is None:
-                        independent_verifier_passed = nv == "PASS"
-                break
+            for key in ("verdict", "verifier_verdict"):
+                nv = str(raw_non_pr.get(key) or "").strip().upper()
+                if nv in {"PASS", "FAIL"}:
+                    non_pr_receipt = True
+                    verdicts.add(nv)
+
+    verifier_verdict = "FAIL" if "FAIL" in verdicts else "PASS" if "PASS" in verdicts else ""
+    verified_non_pr_outcome = non_pr_receipt and bool(verifier_verdict)
+    independent_verifier_passed = _verified_flag("independent_verifier_passed")
+    if verifier_verdict == "FAIL":
+        independent_verifier_passed = False
+    elif verifier_verdict == "PASS" and independent_verifier_passed is None:
+        independent_verifier_passed = True
 
     has_explicit_verification = (
         ci_passed is not None
@@ -452,14 +432,15 @@ def _extract_verified_outcome_evidence(
         explicit_first_pass_ci if explicit_first_pass_ci is not None else ci_out
     )
     iv_out = bool(independent_verifier_passed is True)
-    non_pr_success = (
-        verified_non_pr_outcome
-        and (verifier_verdict == "PASS" or independent_verifier_passed is True)
-        and ci_passed is not False
-        and verifier_verdict != "FAIL"
+    # A retry may merge after first-pass CI failure. An explicit verifier
+    # rejection still defeats both merge and non-PR credit.
+    non_pr_success = verified_non_pr_outcome and iv_out and ci_passed is not False
+    verified_success = (
+        not effective_rolled_back
         and independent_verifier_passed is not False
+        and _verified_flag("verified_pass") is not False
+        and (merged_out or non_pr_success)
     )
-    verified_success = (not effective_rolled_back) and (merged_out or non_pr_success)
     return {
         "outcome_verified": True,
         "retirement_only": False,
@@ -499,6 +480,7 @@ def _update_thompson_bandit_on_retire(
         BanditObservation,
         ContextualThompsonBandit,
         infer_repo_stack,
+        measured_cost,
         normalize_complexity_bucket,
     )
 
@@ -506,7 +488,15 @@ def _update_thompson_bandit_on_retire(
     prev_state = _read_json_dict_safe(state_path)
     prev_obs_count = int(prev_state.get("observation_count") or 0)
 
-    bandit = ContextualThompsonBandit.from_ops_dir(target_ops)
+    # Feed failed appends through the same keyed replay as durable tier rows.
+    # This also recovers the previous gear for a correction with unknown gear.
+    bandit = ContextualThompsonBandit()
+    bandit.ingest_ops_dir(
+        target_ops, unwritten=[rec for rec in shift_records if rec.get("tier_written") is False]
+    )
+    if bandit.read_errors:
+        _log_degraded_hook("thompson_replay", bandit.read_errors[0], ops_dir=target_ops)
+        return 0
     updates = 0
     for rec in shift_records:
         if not bool(rec.get("outcome_verified", False)):
@@ -520,20 +510,18 @@ def _update_thompson_bandit_on_retire(
             # Replay already applied an observation or an authoritative retraction.
             continue
         owned_globs = rec.get("owned_globs")
-        repo_stack = infer_repo_stack(owned_globs=owned_globs, cwd=repo_root)
+        repo_stack = rec.get("repo_stack") or infer_repo_stack(owned_globs=owned_globs, cwd=repo_root)
         complexity_bucket = normalize_complexity_bucket(
             rec.get("complexity_bucket") or rec.get("risk_tier") or gear
         )
-        usd_val = rec.get("actual_usd")
-        cost_usd = float(usd_val) if isinstance(usd_val, (int, float)) and not isinstance(usd_val, bool) and usd_val >= 0 else None
         obs = BanditObservation(
             gear=gear,
             level=str(rec.get("level") or "L2"),
             role=str(rec.get("role") or "coordinator"),
             complexity_bucket=complexity_bucket,
             repo_stack=repo_stack,
-            pass_at_1=bool(rec.get("passed", False)),
-            cost_usd=cost_usd,
+            pass_at_1=bool(rec.get("passed", False)) and not rec.get("rolled_back"),
+            cost_usd=measured_cost(rec),
             latency_s=rec.get("latency_s"),
             source="retire_hook",
             conversation_id=cid_str or None,
@@ -556,6 +544,7 @@ def _update_thompson_bandit_on_retire(
         updates == 0
         and total_obs == prev_obs_count
         and serialized_posteriors == prev_state.get("posteriors", {})
+        and bandit.pending_tier_outcomes == prev_state.get("pending_tier_outcomes", {})
     ):
         return 0
     effective_updates = updates if updates > 0 else max(0, total_obs - prev_obs_count)
@@ -566,6 +555,7 @@ def _update_thompson_bandit_on_retire(
         "total_bandit_observations": total_obs,
         "last_updates": effective_updates,
         "posteriors": serialized_posteriors,
+        "pending_tier_outcomes": bandit.pending_tier_outcomes,
     }
     _atomic_write_json_local(state_path, payload)
     return effective_updates
@@ -580,6 +570,7 @@ def _update_pareto_bandit_on_retire(
     if not shift_records or not target_ops.exists():
         return 0
     from fractalpus.economics.pareto_bandit import ArmSpec, ParetoBandit
+    from fractalpus.routing.thompson_bandit import measured_cost, tier_outcome_rows
 
     state_path = target_ops / "routing" / "pareto_bandit_state.json"
     pb = ParetoBandit()
@@ -588,44 +579,31 @@ def _update_pareto_bandit_on_retire(
     # so rollback corrections supersede earlier successes instead of double-counting pulls/spend.
     canonical_by_cid: dict[str, dict[str, Any]] = {}
     unkeyed_verified: list[dict[str, Any]] = []
-    tier_path = target_ops / "tier_outcomes.jsonl"
-    if tier_path.is_file():
-        try:
-            tier_text = tier_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            # Preserve existing pareto_bandit_state.json on incomplete/failed ledger read.
-            return 0
-        for raw_line in tier_text.splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(row, dict):
-                continue
-            if row.get("outcome_verified") is not True or row.get("retirement_only") is True:
-                continue
-            row_cid = str(row.get("conversation_id") or "").strip()
-            if row_cid:
-                canonical_by_cid[row_cid] = row
-            else:
-                unkeyed_verified.append(row)
+    try:
+        history, _ = tier_outcome_rows(target_ops)
+    except (OSError, UnicodeError):
+        return 0
 
-    new_verified = 0
-    for rec in shift_records:
-        if not bool(rec.get("outcome_verified", False)):
+    fresh = [
+        rec for rec in shift_records
+        if rec.get("outcome_verified") is True and rec.get("retirement_only") is not True
+    ]
+    if not fresh:
+        return 0
+    history.extend(fresh)
+    for rec in history:
+        if rec.get("outcome_verified") is not True or rec.get("retirement_only") is True:
             continue
-        new_verified += 1
         rec_cid = str(rec.get("conversation_id") or "").strip()
+        cost = measured_cost(rec)
+        if cost is None and rec_cid in canonical_by_cid:
+            cost = measured_cost(canonical_by_cid[rec_cid])
+        if cost is not None:
+            rec = {**rec, "actual_usd": cost}
         if rec_cid:
             canonical_by_cid[rec_cid] = rec
         else:
             unkeyed_verified.append(rec)
-
-    if new_verified == 0:
-        return 0
 
     dedup_records = list(canonical_by_cid.values()) + unkeyed_verified
     applied_records = 0
@@ -677,7 +655,7 @@ def _update_pareto_bandit_on_retire(
     if applied_records == 0:
         return 0
 
-    updates = new_verified
+    updates = len(fresh)
 
     arms_out: dict[str, dict[str, Any]] = {}
     for arm_id in pb.arm_ids:
@@ -1019,7 +997,9 @@ def _run_post_retire_hooks(
     ctx = dict(context or {})
     cids = [str(c).strip() for c in (retired_cids or ()) if str(c).strip()]
     rollback_flag = bool(ctx.get("rollback_budget", False))
-    actual_usd_arg = ctx.get("actual_usd", None)
+    actual_usd_arg = ctx.get("actual_usd")
+    if actual_usd_arg is None:
+        actual_usd_arg = ctx.get("cost_usd")
     passed_flag = not rollback_flag
     explicit_res_id = str(ctx.get("reservation_id") or "").strip()
     shifts_dir_hint: pathlib.Path | None = None
@@ -1065,6 +1045,19 @@ def _run_post_retire_hooks(
     settled_ids: list[str] = []
     seen_res_ids: set[str] = set()
     shift_records: list[dict[str, Any]] = []
+    prior_costs: dict[str, float] = {}
+    if cids and (actual_usd_arg is None or len(cids) > 1):
+        try:
+            from fractalpus.routing.thompson_bandit import measured_cost, tier_outcome_rows
+
+            history, _ = tier_outcome_rows(target_ops)
+            for row in history:
+                if row.get("outcome_verified") is True and row.get("retirement_only") is not True:
+                    cost = measured_cost(row)
+                    if cost is not None:
+                        prior_costs[str(row.get("conversation_id") or "").strip()] = cost
+        except (OSError, UnicodeError) as exc:
+            _log_degraded_hook("retire_cost_history", exc, ops_dir=target_ops)
     try:
         for cid in cids:
             card = ob._resolve_retire_card_metadata(cid, shifts_dir=shifts_dir_hint, repo_root=repo_root)
@@ -1095,7 +1088,10 @@ def _run_post_retire_hooks(
                 conversation_id=cid,
                 slot=str(slot or card.get("slot") or ""),
             )
-            usd_val = float(actual_usd_arg) if (actual_usd_arg is not None and len(cids) == 1) else 0.0
+            usd_val = (
+                float(actual_usd_arg) if actual_usd_arg is not None and len(cids) == 1
+                else prior_costs.get(cid, 0.0)
+            )
             latency_s = _extract_latency_s(card, ctx)
             wall_s = float(latency_s) if latency_s is not None else 0.0
             owned_globs_val = card.get("owned_globs") or ctx.get("owned_globs")
@@ -1147,7 +1143,8 @@ def _run_post_retire_hooks(
                 complexity_bucket=complexity_bucket_val,
                 repo_stack=repo_stack_val,
             )
-            if toe is not None:
+            tier_written = isinstance(toe, dict)
+            if tier_written:
                 result["tier_outcomes_emitted"] += 1
             if evidence["outcome_verified"] and ob._record_role_outcome_event(
                 ops_dir=target_ops,
@@ -1182,6 +1179,11 @@ def _run_post_retire_hooks(
                     "model": model_val,
                     "active_gear": gear_val,
                     "passed": evidence["verified_pass"],
+                    "tier_written": tier_written,
+                    "pr_number": evidence["pr_number"],
+                    "candidate_sha": evidence["candidate_sha"],
+                    "verified_non_pr_outcome": evidence["verified_non_pr_outcome"],
+                    "verifier_verdict": evidence["verifier_verdict"],
                     "rolled_back": evidence["rolled_back"],
                     "outcome_verified": evidence["outcome_verified"],
                     "reward_scalar": evidence["reward_scalar"],
@@ -1189,7 +1191,8 @@ def _run_post_retire_hooks(
                     "actual_usd": usd_val,
                     "latency_s": latency_s,
                     "owned_globs": card.get("owned_globs") or ctx.get("owned_globs"),
-                    "complexity_bucket": card.get("complexity_bucket") or ctx.get("complexity_bucket"),
+                    "complexity_bucket": complexity_bucket_val,
+                    "repo_stack": repo_stack_val,
                     "risk_tier": card.get("risk_tier") or ctx.get("risk_tier"),
                 }
             )

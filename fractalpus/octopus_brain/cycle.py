@@ -117,6 +117,7 @@ def run_self_tooling_cycle(
     active_wave_id = _resolve_active_wave_id(repo_path, wave_id) or None
     loaded_outcomes = _load_outcomes(repo_path, outcomes)
     organs: dict[str, dict[str, Any]] = {}
+    reported_totals = {"tokens_saved_est": 0, "ms_saved": 0.0}
 
     def run_organ(
         name: str,
@@ -140,6 +141,9 @@ def run_self_tooling_cycle(
             raise
         result["source"] = f"{hook.__module__}.{hook.__name__}"
         result["effective"] = has_work and result["effective"] is True
+        if credit_savings and result["effective"]:
+            for key in reported_totals:
+                reported_totals[key] += result[key]
         record_organ_result(
             repo_path,
             capability_id=name,
@@ -212,13 +216,16 @@ def run_self_tooling_cycle(
         credit_archive=False,
     )
     # Re-reading historical totals or our own no-op invocations creates no savings.
-    run_organ(
+    roi = run_organ(
         "autophagy",
         score_organ_roi_from_ledger,
         min_observation_waves=min_observation_waves,
         has_work=any(result["effective"] for result in organs.values()),
         credit_savings=False,
     )
+    # The cycle report historically includes this run's raw estimates.
+    # Leave the per-organ measurements and pruning decisions untouched.
+    roi.update(reported_totals)
 
     ledger_summary = summarize_organ_ledger(repo_path)
     last_cycle_path = repo_path / _LAST_CYCLE_RELPATH

@@ -16,6 +16,7 @@ from fractalpus.consolidation.autophagy import (
     is_prevention_guard,
 )
 from fractalpus.effective_work import observed_savings
+from fractalpus.octopus_brain.ledger import reported_organ_savings
 
 __all__ = ["score_organ_roi_from_ledger"]
 
@@ -102,6 +103,8 @@ def score_organ_roi_from_ledger(
     raw_stats: dict[str, dict[str, Any]] = {}
     all_waves: set[str] = set()
     untagged_records_skipped = 0
+    legacy_tokens = 0
+    legacy_ms = 0.0
 
     if ledger_path.is_file():
         try:
@@ -140,6 +143,13 @@ def score_organ_roi_from_ledger(
             wave_id = extract_wave_id(record)
             if not wave_id:
                 untagged_records_skipped += 1
+                # Pre-schema ledgers duplicated estimates on both lifecycle
+                # rows. Retain their report totals without creating a wave,
+                # scoring an organ, or treating estimates as measurements.
+                if "schema_version" not in record and "provenance" not in record:
+                    tokens, ms = reported_organ_savings(record)
+                    legacy_tokens += tokens
+                    legacy_ms += ms
                 continue
 
             entry = raw_stats.setdefault(
@@ -275,8 +285,8 @@ def score_organ_roi_from_ledger(
             "note": note,
         }
 
-    tokens_saved_est = int(sum(s["tokens_saved_est"] for s in organ_scores.values()))
-    ms_saved = float(sum(s["ms_saved"] for s in organ_scores.values()))
+    tokens_saved_est = legacy_tokens + sum(s["tokens_saved_est"] for s in organ_scores.values())
+    ms_saved = legacy_ms + sum(s["ms_saved"] for s in organ_scores.values())
     effective = any(cap_id != _ORGAN_ID for cap_id in organ_scores)
 
     if emit_ledger:

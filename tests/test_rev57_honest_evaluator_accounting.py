@@ -694,6 +694,16 @@ def test_autophagy_ten_executions_in_one_wave_counts_as_one_wave_in_both_engines
     assert cons["waves_observed"] == ["wave-single-1"]
     assert cons["compost_ids"] == []
 
+    from fractalpus.octopus_brain import run_self_tooling_cycle, summarize_organ_ledger
+
+    organ = "dummy_productivity_organ"
+    assert summarize_organ_ledger(tmp_path)[organ]["observation_waves"] == 1
+    report = run_self_tooling_cycle(tmp_path, wave_id="wave-single-1", min_observation_waves=2)
+    roi = report["organs"]["autophagy"]
+    assert roi["observation_waves_seen"] == 1
+    assert roi["organ_scores"][organ]["observation_waves"] == 1
+    assert report["ledger_summary"][organ]["observation_waves"] == 1
+
 
 def test_autophagy_exempts_bucket_a_prevention_guard_while_composting_productivity_organ(
     tmp_path: Path,
@@ -1022,6 +1032,38 @@ def test_prevention_guard_canary_verified_requires_explicit_canary_not_live_catc
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("veto", "verified"),
+    [
+        ({"outcome_verified": False}, False),
+        ({"retirement_only": True}, False),
+        ({"verifier_verdict": " fail "}, True),
+        ({"independent_verifier_passed": False}, True),
+        ({"verified_pass": False}, True),
+        ({"verified_non_pr_outcome": {"verdict": "FAIL"}}, True),
+    ],
+)
+def test_compatible_veto_overrides_nested_verified_merge(veto: dict[str, Any], verified: bool) -> None:
+    win = {
+        "outcome_verified": True, "merged": True, "verifier_verdict": "PASS",
+        "independent_verifier_passed": True, "verified_pass": True,
+    }
+    ctx = {"pr_number": 42, "outcome_evidence": win}
+    for card, evidence in (
+        ({}, {**ctx, **veto}),
+        ({}, {**ctx, "verified_outcome": veto}),
+        ({"pr_number": 42, **veto}, ctx),
+    ):
+        result = bus_retire._extract_verified_outcome_evidence(card, evidence, False)
+        assert result["outcome_verified"] is verified
+        assert result["retirement_only"] is not verified
+        assert result["verified_pass"] is False
+        assert result["reward_scalar"] == 0.0
+
+    unrelated = bus_retire._extract_verified_outcome_evidence({"pr_number": 43, **veto}, ctx, False)
+    assert unrelated["reward_scalar"] == 1.0
+
+
 def test_cross_pr_contamination_and_explicit_outcome_verified_false_veto() -> None:
     card = {"pr_number": 1, "merged": True, "ci_passed": True, "verifier_verdict": "PASS"}
     ctx = {"pr_number": 2, "verifier_verdict": "FAIL"}
@@ -1259,6 +1301,123 @@ def test_pareto_bandit_rollback_deduplicates_pulls_and_spend(tmp_path: Path) -> 
     assert arm["n_pulls"] == 1
     assert pb_state["total_spend_usd"] == 0.15
     assert arm["direct_mean"] == 0.0
+
+
+@pytest.mark.parametrize("fail_append", [False, True])
+def test_rollback_preserves_spend_and_reward_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_append: bool,
+) -> None:
+    ops = tmp_path / ".ops"
+    ops.mkdir()
+    cid = "12121212-1212-4121-8121-121212121213"
+
+    def retire(**evidence: Any) -> dict[str, Any]:
+        return bus_retire._run_post_retire_hooks(
+            repo_root=tmp_path, ops_dir=ops, retired_cids=[cid], wave_id="wave-1",
+            context={
+                "level": "L2", "role": "builder", "model": "model-a", "active_gear": "high",
+                "complexity_bucket": "low", "repo_stack": "python", "pr_number": 6002,
+                **evidence,
+            },
+        )
+
+    def fail_write(*args: Any, **kwargs: Any) -> None:
+        raise OSError("tier append unavailable")
+
+    assert retire(merged=True, actual_usd=0.15)["tier_outcomes_emitted"] == 1
+    with monkeypatch.context() as patch:
+        if fail_append:
+            patch.setattr(bus_retire.resolve_org_bus(), "emit_tier_outcome_entry", fail_write)
+        result = retire(rolled_back=True)
+    assert result["tier_outcomes_emitted"] == int(not fail_append)
+    assert result["role_outcomes_emitted"] == 1
+    rows = _read_jsonl(ops / "tier_outcomes.jsonl")
+    assert len(rows) == (1 if fail_append else 2)
+    assert rows[-1]["actual_usd"] == pytest.approx(0.15)
+    assert rows[-1]["reward_scalar"] == float(fail_append)
+
+    state = json.loads((ops / "routing" / "thompson_state.json").read_text(encoding="utf-8"))
+    assert state["observation_count"] == 1
+    post = state["posteriors"]["l2|builder|low|python"]["high"]
+    assert (post["alpha"], post["beta"], post["observations"]) == (2, 2, 1)
+    assert post["mean_cost_usd"] == pytest.approx(0.15)
+    fresh = ContextualThompsonBandit.from_ops_dir(ops)
+    assert fresh._total_observations == 1
+    assert fresh._ingested_conv_obs[cid].pass_at_1 is False
+    assert fresh._ingested_conv_obs[cid].cost_usd == pytest.approx(0.15)
+    pareto = json.loads((ops / "routing" / "pareto_bandit_state.json").read_text(encoding="utf-8"))
+    assert pareto["total_spend_usd"] == pytest.approx(0.15)
+    arm = pareto["arms"]["model-a"]
+    assert (arm["n_pulls"], arm["direct_mean"]) == (1, 0)
+    role, = _read_jsonl(ops / "specialization" / "role_outcomes.jsonl")
+    assert role["verified_pass"] is False and role["rolled_back"] is True
+    assert role["token_cost_usd"] == pytest.approx(0.15)
+
+    # A new durable outcome must retire any pending correction.
+    assert retire(merged=True, cost_usd=0.0)["tier_outcomes_emitted"] == 1
+    recovered = ContextualThompsonBandit.from_ops_dir(ops)
+    assert recovered._total_observations == 1
+    assert recovered._ingested_conv_obs[cid].pass_at_1 is True
+    assert recovered._ingested_conv_obs[cid].cost_usd == 0.0
+
+
+@pytest.mark.parametrize("ledger", [
+    "tier_outcomes.jsonl", "specialization/role_outcomes.jsonl", "role_outcomes.jsonl", "routing_ledger.jsonl",
+])
+def test_thompson_replay_read_error_preserves_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: str,
+) -> None:
+    state = _write_json(tmp_path / "routing" / "thompson_state.json", {"observation_count": 12})
+    original = state.read_bytes()
+    broken = _write_jsonl(tmp_path / ledger, [_verified_win()])
+    real_open = Path.open
+
+    def open_ledger(path: Path, *args: Any, **kwargs: Any) -> Any:
+        if path == broken:
+            raise PermissionError("transient read failure")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_ledger)
+    assert bus_retire._update_thompson_bandit_on_retire(
+        target_ops=tmp_path, repo_root=tmp_path,
+        shift_records=[{**_verified_win(), "active_gear": "high"}],
+    ) == 0
+    assert state.read_bytes() == original
+    diagnostic, = _read_jsonl(tmp_path / "degraded_organs.jsonl")
+    assert diagnostic["organ"] == "thompson_replay"
+    assert diagnostic["error_type"] == "PermissionError"
+
+
+@pytest.mark.parametrize("ledger", [
+    "tier_outcomes.jsonl", "specialization/role_outcomes.jsonl", "role_outcomes.jsonl", "routing_ledger.jsonl",
+])
+def test_thompson_unkeyed_incremental_ingest_is_idempotent(tmp_path: Path, ledger: str) -> None:
+    event = _verified_win()
+    del event["conversation_id"]
+    path = _write_jsonl(tmp_path / ledger, [event])
+    bandit = ContextualThompsonBandit()
+    assert [bandit.ingest_ops_dir(tmp_path) for _ in range(3)] == [1, 0, 0]
+    assert bandit._total_observations == 1
+    _write_jsonl(path, [dict(reversed(event.items())), {**event, "pr_number": 2}])
+    assert bandit.ingest_ops_dir(tmp_path) == 1
+    assert bandit._total_observations == 2
+    assert bandit._posteriors == ContextualThompsonBandit.from_ops_dir(tmp_path)._posteriors
+
+
+@pytest.mark.parametrize("ledger", [
+    "tier_outcomes.jsonl", "specialization/role_outcomes.jsonl", "role_outcomes.jsonl", "routing_ledger.jsonl",
+])
+def test_omitted_correction_cost_inherits_prior_measurement(tmp_path: Path, ledger: str) -> None:
+    win = {**_verified_win(), "model": "model-a", "cost_usd": 0.15}
+    rollback = {**_verified_win(), "model": "model-a", "rolled_back": True}
+    _write_jsonl(tmp_path / ledger, [win, rollback])
+    fresh = ContextualThompsonBandit.from_ops_dir(tmp_path)
+    assert fresh._total_observations == 1
+    assert fresh._ingested_conv_obs["corrected"].cost_usd == pytest.approx(0.15)
+    if ledger == "tier_outcomes.jsonl":
+        bus_retire._update_pareto_bandit_on_retire(target_ops=tmp_path, shift_records=[rollback])
+        path = tmp_path / "routing" / "pareto_bandit_state.json"
+        assert json.loads(path.read_text(encoding="utf-8"))["total_spend_usd"] == pytest.approx(0.15)
 
 
 def test_thompson_strict_routing_feedback_and_unknown_gear_rollback(tmp_path: Path) -> None:
@@ -2013,6 +2172,76 @@ def test_brain_and_reflex_use_only_active_mission_wave(
         assert _resolve_wave_id(tmp_path) not in ("current", "old")
 
 
+def test_launch_preflight_preserves_reported_mitigations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fractalpus.architect import ast_conflict_cones
+
+    lanes = [{"slot": role, "owned_globs": [f"{role}.py"]} for role in ("builder", "skeptic")]
+    report = {"safe_for_parallel_dispatch": False, "direct_glob_overlaps": ["shared.py"]}
+    monkeypatch.setattr(ast_conflict_cones, "analyze_conflict_cones", lambda *a, **kw: report)
+    mitigations = {
+        "lanes_reordered": 2, "lanes_shattered": 1,
+        "collisions_mitigated": 4, "dispatch_blocked": True,
+    }
+    risk_only = bus_launch._run_preflight_architect_cones(tmp_path, lanes)
+    assert risk_only and not any(risk_only.get(key) for key in mitigations)
+    report.update(mitigations)
+    result = bus_launch._run_preflight_architect_cones(tmp_path, lanes)
+    assert result and mitigations.items() <= result.items()
+
+
+def test_role_override_never_inherits_previous_lane_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_awakening_a1_dispatch_spine import _make_fake_org_bus_for_launch
+
+    model = "gemini-helium-high"
+    stub = _make_fake_org_bus_for_launch(captured_prompts=[], allowed_model=model)
+    stub.route_model_for_role = role_routing_cell.route_model_for_role
+    stub.get_last_dispatch_policy = role_routing_cell.get_last_dispatch_policy
+    stub.select_transmission_gear_and_model = lambda **kw: {
+        "selected_model": model, "gear": "high", "context_key": "l2|builder|low|python",
+    }
+    stub.validate_child_model = lambda *a, **kw: None
+    stub._emit_launch_routing_receipt = routing_telemetry_cell._emit_launch_routing_receipt
+    patches: list[dict[str, Any]] = []
+    stub._patch_written_shift_cards = lambda written, extra: patches.append(extra)
+    monkeypatch.setattr(role_routing_cell, "get_org_bus", lambda: stub)
+    monkeypatch.setattr(role_routing_cell, "_LAST_DISPATCH_POLICY", {})
+    monkeypatch.setattr(role_routing_cell, "_evaluate_pareto_bandit_telemetry", lambda **kw: None)
+    monkeypatch.setattr(role_routing_cell.config_loader, "load_config", lambda *a, **kw: {
+        "models": {"role_overrides": {"skeptic": model}},
+    })
+    (tmp_path / ".ops").mkdir()
+    brief = tmp_path / "brief.md"
+    brief.write_text("Review dispatch attribution", encoding="utf-8")
+    lanes = [
+        {
+            "slot": role, "role": role, "title": role, "brief_file": str(brief),
+            "output_dir": str(tmp_path / role), "owned_globs": [f"{role}.py"],
+            "dispatch_policy": {"thompson_bandit": {"selected_gear": "overdrive"}},
+        }
+        for role in ("builder", "skeptic")
+    ]
+    manifest = _write_json(tmp_path / "manifest.json", {
+        "parent_conversation_id": "0e76a2b6-6f27-4df9-a7d3-54aeae7bb1f8", "conversations": lanes,
+    })
+    args = argparse.Namespace(
+        manifest=str(manifest), registry_out="", slot="", project_id="test", repo_root=str(tmp_path),
+        shifts_dir=str(tmp_path / "shifts"), no_central_index=True, parent_cid="", allow_unverified_parent=True,
+        force_relaunch=True, no_gh_issue=True, allow_peer_takeover=False, allow_glob_overlap=False,
+        strict_topology=False, no_jev=True, no_auto_overlay=True, disk_warn_gb=None, disk_block_gb=None,
+        ignore_disk_guard=True, no_worktree_pool=True,
+    )
+    assert bus_launch.cmd_launch(args, org_bus_mod=stub) == 0
+    builder, skeptic = _read_jsonl(tmp_path / ".ops" / "routing_ledger.jsonl")
+    assert builder["active_gear"] == "high" and patches[0]["repo_stack"] == "python"
+    assert skeptic["active_gear"] == "unknown"
+    assert "thompson_bandit" not in skeptic["jev_signals"]
+    assert not {"active_gear", "complexity_bucket", "repo_stack"}.intersection(patches[1])
+
+
 def test_pinned_manifest_relaunch_clears_stale_policy(tmp_path: Path) -> None:
     from test_awakening_a1_dispatch_spine import _make_fake_org_bus_for_launch
 
@@ -2042,6 +2271,39 @@ def test_pinned_manifest_relaunch_clears_stale_policy(tmp_path: Path) -> None:
     assert bus_launch.cmd_launch(args, org_bus_mod=stub) == 0
     assert policies == [None]
     assert patches and not {"active_gear", "complexity_bucket", "repo_stack"}.intersection(patches[-1])
+
+
+def test_default_evolution_id_matches_persisted_promotion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fractalpus.effective_work import observed_savings
+    from fractalpus.evolution import evolve_repo_strategies
+
+    monkeypatch.setenv("FRACTALPUS_WAVE_ID", "wave-evolution")
+    result = evolve_repo_strategies(
+        tmp_path, outcomes=[{"candidate_id": "winner", "fitness": 0.95, "e_value": 1000, "ok": True}],
+    )
+    assert result["promoted_strategies"]
+    invoked, effective = _read_jsonl(tmp_path / ".ops" / "capability_ledger.jsonl")
+    assert invoked["execution_id"] == effective["execution_id"] != ""
+    assert effective["parent_event_id"] == invoked["event_id"]
+    assert effective["detail"]["strategy_updates"] == 1
+    assert observed_savings(effective) == {}
+    roi = score_organ_roi_from_ledger(tmp_path, emit_ledger=False)
+    assert roi["organ_scores"]["evolution"]["status"] == "keep"
+
+
+def test_legacy_estimates_never_create_live_observations(tmp_path: Path) -> None:
+    _write_jsonl(tmp_path / ".ops" / "capability_ledger.jsonl", [
+        {"capability_id": "library_compressor", "execution_id": "once", "state": state,
+         "detail": {"tokens_saved_est": 19, "ms_saved": 6.5}}
+        for state in ("invoked", "effective")
+    ])
+    roi = score_organ_roi_from_ledger(tmp_path, emit_ledger=False)
+    assert (roi["tokens_saved_est"], roi["ms_saved"]) == (19, 6.5)
+    assert roi["observation_waves_seen"] == 0
+    assert roi["organ_scores"] == {}
+    assert not roi["effective"] and not roi["eligible_for_pruning"]
 
 
 def test_organ_updates_need_persisted_results_and_never_credit_raw_time(tmp_path: Path) -> None:

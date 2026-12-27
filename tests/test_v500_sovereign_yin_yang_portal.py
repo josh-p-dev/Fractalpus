@@ -245,7 +245,7 @@ def test_verify_v500_sovereign_parity_cli_json_subprocess() -> None:
     assert hook_check["bucket_a_denied"] == 5
     assert hook_check["bucket_a_total"] == 5
     if hook_check["mode"] == "live_native":
-        assert hook_check["p95_latency_ms"] < 10.0
+        assert hook_check["p95_latency_ms"] < hook_check["p95_threshold_ms"]
 
     portal_check = checks["yin_yang_portal_roundtrip"]
     assert portal_check["passed"] is True
@@ -451,3 +451,68 @@ def test_specialist_liaison_redacts_egress_and_cli_entrypoint_smoke(tmp_path: Pa
 
     # Exercise live CLI entrypoint with a non-destructive help invocation
     assert cli_main(["--help"]) == 0
+
+
+def test_check_hook_latency_and_bucket_a_uses_plural_hooks_for_unified_native(
+    tmp_path: Path,
+) -> None:
+    import importlib.util
+
+    script_path = REPO_ROOT / "scripts" / "verify_v500_sovereign_parity.py"
+    spec = importlib.util.spec_from_file_location("_test_v500_parity_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    parity_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(parity_mod)
+
+    if os.name == "nt":
+        wrapper = tmp_path / "fractalpus-native-test.cmd"
+        wrapper.write_text(
+            "@echo off\r\n"
+            'if "%~1"=="hook" (\r\n'
+            "  echo fractalpus-native: unknown command 'hook' 1>&2\r\n"
+            "  exit /b 2\r\n"
+            ")\r\n"
+            'if "%~1"=="hooks" if "%~2"=="pre-tool-use" (\r\n'
+            '  echo {"decision": "deny"}\r\n'
+            "  exit /b 0\r\n"
+            ")\r\n"
+            "echo fractalpus-native: unknown command '%~1' 1>&2\r\n"
+            "exit /b 2\r\n",
+            encoding="utf-8",
+        )
+    else:
+        wrapper = tmp_path / "fractalpus-native-test"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "hook" ]; then\n'
+            "  echo \"fractalpus-native: unknown command 'hook'\" >&2\n"
+            "  exit 2\n"
+            "fi\n"
+            'if [ "$1" = "hooks" ] && [ "$2" = "pre-tool-use" ]; then\n'
+            '  echo \'{"decision": "deny"}\'\n'
+            "  exit 0\n"
+            "fi\n"
+            "echo \"fractalpus-native: unknown command '$1'\" >&2\n"
+            "exit 2\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+
+    # Confirm the wrapper itself rejects singular "hook"
+    bad_proc = subprocess.run(
+        [str(wrapper), "hook", "pre-tool-use"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert bad_proc.returncode == 2
+    assert "unknown command 'hook'" in bad_proc.stderr
+
+    result = parity_mod.check_hook_latency_and_bucket_a(
+        REPO_ROOT, native_bin=str(wrapper)
+    )
+    assert result["mode"] == "live_native"
+    assert result["bucket_a_denied"] == 5
+    assert result["bucket_a_total"] == 5
+    assert all(case["denied"] is True for case in result["cases"])

@@ -18,6 +18,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
+import os
+import pathlib
 from typing import Any
 
 from fractalpus import jev_adapter
@@ -26,6 +28,10 @@ from fractalpus.budget.ledger import (
     TYPESAFE_STD_2027_INPUT_USD_PER_1M,
     TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
     estimate_hosted_jev_cost_usd,
+)
+from fractalpus.economics.pareto_bandit import (
+    economics_provenance_scope,
+    resolve_economics_provenance,
 )
 from fractalpus.quorum_policy import QuorumBallot, QuorumResult, Vote
 from fractalpus.specialization.calibration import (
@@ -58,6 +64,63 @@ __all__ = [
     "replay_debate_ledger",
     "score_speculative_candidates",
 ]
+
+
+def _emit_cage_cal_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str | None = None,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    resolved_provenance = resolve_economics_provenance(provenance)
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.economics.cage_cal"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": resolved_provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"economics:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=resolved_provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
@@ -341,6 +404,21 @@ def debias_communication_graph(
         ``calibrated_probabilities``.
     """
     if not voters:
+        _emit_cage_cal_decision_effect(
+            action="debias_communication_graph",
+            consumer_id="fractalpus.quorum_policy.consensus_consumer",
+            activation_mechanism="fractalpus.economics.cage_cal:debias_communication_graph",
+            before="raw_winner:none:n=0",
+            after="debiased_winner:none:syc=0",
+            receipt_id="cage_cal_debias:n=0:syc=0:alert=0",
+            effective=False,
+            detail={
+                "voter_count": 0,
+                "sycophancy_alert": False,
+                "flip_cascade_ratio": 0.0,
+                "jev_rationale_used": False,
+            },
+        )
         return DebiasedConsensusResult(
             raw_post_tally={},
             pre_blind_tally={},
@@ -532,6 +610,22 @@ def debias_communication_graph(
             for vid, prob in calibrated_probs.items()
         }
 
+    _emit_cage_cal_decision_effect(
+        action="debias_communication_graph",
+        consumer_id="fractalpus.quorum_policy.consensus_consumer",
+        activation_mechanism="fractalpus.economics.cage_cal:debias_communication_graph",
+        before=f"raw_winner:{raw_post_winner or 'none'}:n={len(voters)}",
+        after=f"debiased_winner:{debiased_winner or 'none'}:syc={len(sycophantic_ids)}",
+        receipt_id=f"cage_cal_debias:n={len(voters)}:syc={len(sycophantic_ids)}:alert={int(sycophancy_alert)}",
+        effective=True,
+        detail={
+            "voter_count": len(voters),
+            "sycophancy_alert": sycophancy_alert,
+            "flip_cascade_ratio": round(flip_cascade_ratio, 6),
+            "jev_rationale_used": jev_used,
+        },
+    )
+
     return DebiasedConsensusResult(
         raw_post_tally=raw_post_tally,
         pre_blind_tally=pre_blind_tally,
@@ -581,6 +675,19 @@ def build_debiased_quorum_ballot(
             )
         )
     quorum_result = ballot.tally()
+    _emit_cage_cal_decision_effect(
+        action="build_debiased_quorum_ballot",
+        consumer_id="fractalpus.quorum_policy.QuorumBallot",
+        activation_mechanism="fractalpus.economics.cage_cal:build_debiased_quorum_ballot",
+        before=f"debiased_votes:{len(voters)}",
+        after=f"quorum:{getattr(quorum_result, 'outcome', 'unknown')}:winner={getattr(quorum_result, 'winner', None) or 'none'}",
+        receipt_id=f"cage_cal_ballot:n={len(voters)}:winner={getattr(quorum_result, 'winner', None) or 'none'}",
+        effective=bool(voters),
+        detail={
+            "voter_count": len(voters),
+            "winner": getattr(quorum_result, "winner", None),
+        },
+    )
     return (ballot, quorum_result)
 
 
@@ -765,6 +872,20 @@ def evaluate_apsm_round(
         voters, outcome_choice, weights=eff_weights
     )
     collective_utility = _collective_brier_utility(voters, outcome_choice, eff_weights)
+    _emit_cage_cal_decision_effect(
+        action="evaluate_apsm_round",
+        consumer_id="fractalpus.calibration.apsm_audit_consumer",
+        activation_mechanism="fractalpus.economics.cage_cal:evaluate_apsm_round",
+        before=f"outcome:{outcome_choice}:n={len(voters)}",
+        after=f"utility:{round(collective_utility, 6)}:audited={ipw_brier.audited_count}",
+        receipt_id=f"cage_cal_apsm:{outcome_choice}:n={len(voters)}",
+        effective=bool(voters),
+        detail={
+            "voter_count": len(voters),
+            "audited_count": ipw_brier.audited_count,
+            "collective_utility": round(collective_utility, 6),
+        },
+    )
     return APSMReport(
         ipw_brier=ipw_brier,
         pivot_scores=pivot_scores,
@@ -805,19 +926,20 @@ def extract_debiased_round_probabilities(
     use_jev: bool = False,
 ) -> list[tuple[float, bool]]:
     """Extract ``(raw_debiased_prob, outcome_correct)`` pairs across ledger entries."""
-    pairs: list[tuple[float, bool]] = []
-    for entry in entries:
-        result = debias_communication_graph(
-            entry.voters, entry.edges, use_jev=use_jev
-        )
-        cal_prob = _round_debiased_winner_prob(result, entry.voters)
-        pairs.append(
-            (
-                _clamp(cal_prob, 0.0, 1.0),
-                result.debiased_winner == entry.ground_truth_choice,
+    with economics_provenance_scope("synthetic_test"):
+        pairs: list[tuple[float, bool]] = []
+        for entry in entries:
+            result = debias_communication_graph(
+                entry.voters, entry.edges, use_jev=use_jev
             )
-        )
-    return pairs
+            cal_prob = _round_debiased_winner_prob(result, entry.voters)
+            pairs.append(
+                (
+                    _clamp(cal_prob, 0.0, 1.0),
+                    result.debiased_winner == entry.ground_truth_choice,
+                )
+            )
+        return pairs
 
 
 def replay_debate_ledger(
@@ -836,89 +958,90 @@ def replay_debate_ledger(
     ``TemperatureCalibrator`` is fit only on prior rounds ``0 .. t-1`` once
     ``len(past_probs) >= min_calibration_rounds``.
     """
-    if not entries:
-        return ECEReplayReport(
-            raw_ece_10bin=0.0,
-            calibrated_ece_10bin=0.0,
-            ece_reduction_ratio=0.0,
-            raw_brier=0.0,
-            calibrated_brier=0.0,
-            raw_accuracy=0.0,
-            debiased_accuracy=0.0,
-            sycophancy_alerts=0,
-            total_rounds=0,
-        )
+    with economics_provenance_scope("synthetic_test"):
+        if not entries:
+            return ECEReplayReport(
+                raw_ece_10bin=0.0,
+                calibrated_ece_10bin=0.0,
+                ece_reduction_ratio=0.0,
+                raw_brier=0.0,
+                calibrated_brier=0.0,
+                raw_accuracy=0.0,
+                debiased_accuracy=0.0,
+                sycophancy_alerts=0,
+                total_rounds=0,
+            )
 
-    raw_pairs: list[tuple[float, bool]] = []
-    cal_pairs: list[tuple[float, bool]] = []
-    past_probs: list[float] = []
-    past_outcomes: list[bool] = []
-    raw_correct = 0
-    debiased_correct = 0
-    alerts = 0
+        raw_pairs: list[tuple[float, bool]] = []
+        cal_pairs: list[tuple[float, bool]] = []
+        past_probs: list[float] = []
+        past_outcomes: list[bool] = []
+        raw_correct = 0
+        debiased_correct = 0
+        alerts = 0
 
-    for entry in entries:
-        result = debias_communication_graph(
-            entry.voters, entry.edges, use_jev=use_jev
-        )
-        if result.sycophancy_alert:
-            alerts += 1
+        for entry in entries:
+            result = debias_communication_graph(
+                entry.voters, entry.edges, use_jev=use_jev
+            )
+            if result.sycophancy_alert:
+                alerts += 1
 
-        raw_winner = result.raw_post_winner
-        debiased_winner = result.debiased_winner
+            raw_winner = result.raw_post_winner
+            debiased_winner = result.debiased_winner
 
-        raw_ok = raw_winner == entry.ground_truth_choice
-        deb_ok = debiased_winner == entry.ground_truth_choice
-        if raw_ok:
-            raw_correct += 1
-        if deb_ok:
-            debiased_correct += 1
+            raw_ok = raw_winner == entry.ground_truth_choice
+            deb_ok = debiased_winner == entry.ground_truth_choice
+            if raw_ok:
+                raw_correct += 1
+            if deb_ok:
+                debiased_correct += 1
 
-        # Aggregate raw post-discussion confidence of voters backing raw_winner.
-        raw_backers = [v for v in entry.voters if v.post_vote == raw_winner]
-        raw_prob = (
-            sum(v.post_confidence for v in raw_backers) / len(raw_backers)
-            if raw_backers
-            else 0.5
-        )
-        raw_pairs.append((_clamp(raw_prob, 0.0, 1.0), raw_ok))
+            # Aggregate raw post-discussion confidence of voters backing raw_winner.
+            raw_backers = [v for v in entry.voters if v.post_vote == raw_winner]
+            raw_prob = (
+                sum(v.post_confidence for v in raw_backers) / len(raw_backers)
+                if raw_backers
+                else 0.5
+            )
+            raw_pairs.append((_clamp(raw_prob, 0.0, 1.0), raw_ok))
 
-        # Aggregate raw CAGE-Cal debiased probability for backers of debiased_winner.
-        raw_debiased_prob = _round_debiased_winner_prob(result, entry.voters)
-        if calibrator is not None:
-            cal_prob = _apply_calibrator(calibrator, raw_debiased_prob)
-        elif rolling_calibration:
-            if past_probs and len(past_probs) >= min_calibration_rounds:
-                from fractalpus.calibration.brier_tracker import (
-                    TemperatureCalibrator,
-                )
+            # Aggregate raw CAGE-Cal debiased probability for backers of debiased_winner.
+            raw_debiased_prob = _round_debiased_winner_prob(result, entry.voters)
+            if calibrator is not None:
+                cal_prob = _apply_calibrator(calibrator, raw_debiased_prob)
+            elif rolling_calibration:
+                if past_probs and len(past_probs) >= min_calibration_rounds:
+                    from fractalpus.calibration.brier_tracker import (
+                        TemperatureCalibrator,
+                    )
 
-                cal = TemperatureCalibrator().fit(past_probs, past_outcomes)
-                cal_prob = _apply_calibrator(cal, raw_debiased_prob)
+                    cal = TemperatureCalibrator().fit(past_probs, past_outcomes)
+                    cal_prob = _apply_calibrator(cal, raw_debiased_prob)
+                else:
+                    cal_prob = raw_debiased_prob
+                past_probs.append(_clamp(raw_debiased_prob, 0.0, 1.0))
+                past_outcomes.append(deb_ok)
             else:
                 cal_prob = raw_debiased_prob
-            past_probs.append(_clamp(raw_debiased_prob, 0.0, 1.0))
-            past_outcomes.append(deb_ok)
-        else:
-            cal_prob = raw_debiased_prob
-        cal_pairs.append((_clamp(cal_prob, 0.0, 1.0), deb_ok))
+            cal_pairs.append((_clamp(cal_prob, 0.0, 1.0), deb_ok))
 
-    raw_ece = compute_ece_10bin(raw_pairs)
-    cal_ece = compute_ece_10bin(cal_pairs)
-    reduction = (raw_ece - cal_ece) / raw_ece if raw_ece > 0.0 else 0.0
-    n = len(entries)
+        raw_ece = compute_ece_10bin(raw_pairs)
+        cal_ece = compute_ece_10bin(cal_pairs)
+        reduction = (raw_ece - cal_ece) / raw_ece if raw_ece > 0.0 else 0.0
+        n = len(entries)
 
-    return ECEReplayReport(
-        raw_ece_10bin=raw_ece,
-        calibrated_ece_10bin=cal_ece,
-        ece_reduction_ratio=reduction,
-        raw_brier=compute_brier_score(raw_pairs),
-        calibrated_brier=compute_brier_score(cal_pairs),
-        raw_accuracy=raw_correct / n,
-        debiased_accuracy=debiased_correct / n,
-        sycophancy_alerts=alerts,
-        total_rounds=n,
-    )
+        return ECEReplayReport(
+            raw_ece_10bin=raw_ece,
+            calibrated_ece_10bin=cal_ece,
+            ece_reduction_ratio=reduction,
+            raw_brier=compute_brier_score(raw_pairs),
+            calibrated_brier=compute_brier_score(cal_pairs),
+            raw_accuracy=raw_correct / n,
+            debiased_accuracy=debiased_correct / n,
+            sycophancy_alerts=alerts,
+            total_rounds=n,
+        )
 
 
 _POSITIVE_BRANCH_VOTES: frozenset[str] = frozenset(
@@ -976,6 +1099,16 @@ def score_speculative_candidates(
 
     if isinstance(branch_votes, Mapping):
         if not branch_votes:
+            _emit_cage_cal_decision_effect(
+                action="score_speculative_candidates",
+                consumer_id="fractalpus.economics.swe_search",
+                activation_mechanism="fractalpus.economics.cage_cal:score_speculative_candidates",
+                before="branches:0:raw=none",
+                after="winner:none:p=0.0",
+                receipt_id="cage_cal_spec:mode=mapping:branches=0:winner=none",
+                effective=False,
+                detail={"mode": "mapping", "branch_count": 0, "winner_branch_id": None},
+            )
             return {
                 "winner_branch_id": None,
                 "winner_probability": 0.0,
@@ -1097,6 +1230,22 @@ def score_speculative_candidates(
             sum(eiv_values) / len(eiv_values) if eiv_values else 0.0
         )
 
+        _emit_cage_cal_decision_effect(
+            action="score_speculative_candidates",
+            consumer_id="fractalpus.economics.swe_search",
+            activation_mechanism="fractalpus.economics.cage_cal:score_speculative_candidates",
+            before=f"branches:{len(branch_votes)}:raw={raw_winner_branch_id or 'none'}",
+            after=f"winner:{winner_branch_id or 'none'}:p={winner_probability}",
+            receipt_id=f"cage_cal_spec:mode=mapping:branches={len(branch_votes)}:winner={winner_branch_id or 'none'}",
+            effective=bool(winner_branch_id is not None),
+            detail={
+                "mode": "mapping",
+                "branch_count": len(branch_votes),
+                "winner_branch_id": winner_branch_id,
+                "sycophancy_alert": sycophancy_alert,
+            },
+        )
+
         return {
             "winner_branch_id": winner_branch_id,
             "winner_probability": winner_probability,
@@ -1116,6 +1265,16 @@ def score_speculative_candidates(
     # Sequence[VoterRecord] mode: each voter's pre_vote/post_vote is a branch_id.
     voters = tuple(branch_votes)
     if not voters:
+        _emit_cage_cal_decision_effect(
+            action="score_speculative_candidates",
+            consumer_id="fractalpus.economics.swe_search",
+            activation_mechanism="fractalpus.economics.cage_cal:score_speculative_candidates",
+            before="voters:0:raw=none",
+            after="winner:none:p=0.0",
+            receipt_id="cage_cal_spec:mode=sequence:voters=0:winner=none",
+            effective=False,
+            detail={"mode": "sequence", "voter_count": 0, "winner_branch_id": None},
+        )
         return {
             "winner_branch_id": None,
             "winner_probability": 0.0,
@@ -1193,6 +1352,22 @@ def score_speculative_candidates(
             winner_branch_id,
             weights=res.voter_weights,
         )
+
+    _emit_cage_cal_decision_effect(
+        action="score_speculative_candidates",
+        consumer_id="fractalpus.economics.swe_search",
+        activation_mechanism="fractalpus.economics.cage_cal:score_speculative_candidates",
+        before=f"voters:{len(voters)}:raw={res.raw_post_winner or 'none'}",
+        after=f"winner:{winner_branch_id or 'none'}:p={winner_probability}",
+        receipt_id=f"cage_cal_spec:mode=sequence:voters={len(voters)}:winner={winner_branch_id or 'none'}",
+        effective=bool(winner_branch_id is not None),
+        detail={
+            "mode": "sequence",
+            "voter_count": len(voters),
+            "winner_branch_id": winner_branch_id,
+            "sycophancy_alert": res.sycophancy_alert,
+        },
+    )
 
     return {
         "winner_branch_id": winner_branch_id,

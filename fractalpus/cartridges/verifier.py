@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import math
+import os
+import queue
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -28,7 +32,116 @@ from .schema import (
     CartridgeVerificationViolation,
 )
 
-__all__ = ["verify_cartridge", "replay_ast_witnesses"]
+__all__ = ["verify_cartridge", "replay_ast_witnesses", "flush_verifier_telemetry"]
+
+_TELEMETRY_QUEUE: queue.SimpleQueue[tuple[str, dict[str, Any]]] = queue.SimpleQueue()
+_TELEMETRY_COND = threading.Condition(threading.Lock())
+_TELEMETRY_THREAD: threading.Thread | None = None
+_TELEMETRY_PENDING = 0
+_TELEMETRY_ATEXIT_REGISTERED = False
+
+
+def _telemetry_worker_loop() -> None:
+    global _TELEMETRY_PENDING
+    while True:
+        organ_id, kwargs = _TELEMETRY_QUEUE.get()
+        try:
+            from fractalpus.octopus_ledger import emitter as _ledger_emitter
+
+            _ledger_emitter.record_organ_activation(organ_id, **kwargs)
+        except Exception:
+            pass
+        finally:
+            with _TELEMETRY_COND:
+                _TELEMETRY_PENDING -= 1
+                if _TELEMETRY_PENDING <= 0:
+                    _TELEMETRY_PENDING = 0
+                    _TELEMETRY_COND.notify_all()
+
+
+def flush_verifier_telemetry(timeout: float = 2.0) -> bool:
+    """Wait up to ``timeout`` seconds for queued verifier telemetry to drain."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    with _TELEMETRY_COND:
+        while _TELEMETRY_PENDING > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            _TELEMETRY_COND.wait(timeout=remaining)
+        return True
+
+
+def _drain_verifier_telemetry_on_exit() -> None:
+    flush_verifier_telemetry(timeout=2.0)
+
+
+def _enqueue_telemetry(organ_id: str, kwargs: dict[str, Any]) -> None:
+    global _TELEMETRY_THREAD, _TELEMETRY_PENDING, _TELEMETRY_ATEXIT_REGISTERED
+    with _TELEMETRY_COND:
+        if not _TELEMETRY_ATEXIT_REGISTERED:
+            atexit.register(_drain_verifier_telemetry_on_exit)
+            _TELEMETRY_ATEXIT_REGISTERED = True
+        if _TELEMETRY_THREAD is None or not _TELEMETRY_THREAD.is_alive():
+            _TELEMETRY_THREAD = threading.Thread(
+                target=_telemetry_worker_loop,
+                name="fractalpus-cartridges-verifier-telemetry",
+                daemon=True,
+            )
+            _TELEMETRY_THREAD.start()
+        _TELEMETRY_PENDING += 1
+        _TELEMETRY_QUEUE.put((organ_id, kwargs))
+
+
+def _emit_cartridge_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    organ_id = "fractalpus.cartridges.verifier"
+    env_ops_dir = os.environ.get("FRACTALPUS_OPS_DIR")
+    eff_ops: Path | str | None = env_ops_dir if env_ops_dir else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    _enqueue_telemetry(
+        organ_id,
+        {
+            "phase": f"cartridges:{action}",
+            "invoked": True,
+            "effective": bool(effective),
+            "provenance": "live_execution",
+            "decision_contract": contract,
+            "decision_effect": effect,
+            "detail": {"action": action, **(detail or {})},
+            "ops_dir": eff_ops,
+        },
+    )
+    return None
 
 _REQUIRED_KEYS: tuple[str, ...] = (
     "schema_version",
@@ -369,11 +482,41 @@ def _eval_ast_node(
     raise _AstReplayError("witness_forbidden_op", f"Forbidden or unknown AST op {op!r}")
 
 
+def _emit_replay_ast_witnesses_effect(
+    *,
+    ok: bool,
+    witnesses_is_seq: bool,
+    witness_count: int,
+    violations_count: int,
+    step_limit: int,
+    budget_ms: float,
+    effective: bool,
+) -> dict[str, Any] | None:
+    before_label = witness_count if witnesses_is_seq else "invalid"
+    receipt_count = witness_count if witnesses_is_seq else 0
+    return _emit_cartridge_decision_effect(
+        action="replay_ast_witnesses",
+        consumer_id="fractalpus.cartridges.verify_cartridge",
+        activation_mechanism="fractalpus.cartridges.verifier:replay_ast_witnesses",
+        effective=effective,
+        crashed=False,
+        before=f"unreplayed_witnesses:{before_label}",
+        after=f"replayed:ok={ok},violations={violations_count}",
+        receipt_id=f"ast_replay:{receipt_count}:{violations_count}",
+        detail={
+            "violations_count": violations_count,
+            "step_limit": step_limit,
+            "budget_ms": budget_ms,
+        },
+    )
+
+
 def replay_ast_witnesses(
     witnesses: Sequence[Mapping[str, Any]],
     *,
     max_steps: int = 250,
     max_budget_ms: float = 50.0,
+    _emit_telemetry: bool = True,
 ) -> tuple[bool, list[CartridgeVerificationViolation]]:
     """Replay bounded pure-Python AST witnesses fail-closed with zero eval/exec/I/O."""
     step_limit = max(1, min(int(max_steps), 250))
@@ -389,7 +532,18 @@ def replay_ast_witnesses(
                 detail=f"Expected list/tuple for 'ast_witnesses', got {type(witnesses).__name__}",
             )
         )
-        return False, violations
+        ok = False
+        if _emit_telemetry:
+            _emit_replay_ast_witnesses_effect(
+                ok=ok,
+                witnesses_is_seq=False,
+                witness_count=0,
+                violations_count=len(violations),
+                step_limit=step_limit,
+                budget_ms=budget_ms,
+                effective=False,
+            )
+        return ok, violations
 
     for idx, witness in enumerate(witnesses):
         wpath = f"$.ast_witnesses[{idx}]"
@@ -519,7 +673,18 @@ def replay_ast_witnesses(
                     )
                 )
 
-    return len(violations) == 0, violations
+    ok = len(violations) == 0
+    if _emit_telemetry:
+        _emit_replay_ast_witnesses_effect(
+            ok=ok,
+            witnesses_is_seq=True,
+            witness_count=len(witnesses),
+            violations_count=len(violations),
+            step_limit=step_limit,
+            budget_ms=budget_ms,
+            effective=ok and len(witnesses) > 0,
+        )
+    return ok, violations
 
 
 def verify_cartridge(
@@ -543,9 +708,43 @@ def verify_cartridge(
         "smartscripts": 0,
         "invariant_probes": 0,
     }
+    deferred_replay_telemetry: dict[str, Any] | None = None
 
     def _elapsed_ms() -> float:
         return (time.perf_counter() - t0) * 1000.0
+
+    def _finalize(result: CartridgeVerificationResult) -> CartridgeVerificationResult:
+        timed_out = any(v.code == "verification_latency_exceeded" for v in result.violations)
+        if deferred_replay_telemetry is not None:
+            d = deferred_replay_telemetry
+            witness_count_pos = bool(d["witnesses_is_seq"] and d["witness_count"] > 0)
+            _emit_replay_ast_witnesses_effect(
+                ok=bool(d["ok"]),
+                witnesses_is_seq=bool(d["witnesses_is_seq"]),
+                witness_count=int(d["witness_count"]),
+                violations_count=int(d["violations_count"]),
+                step_limit=int(d["step_limit"]),
+                budget_ms=float(d["budget_ms"]),
+                effective=bool(d["ok"] and witness_count_pos and not timed_out),
+            )
+        _emit_cartridge_decision_effect(
+            action="verify_cartridge",
+            consumer_id="fractalpus.cartridges.trust_gate",
+            activation_mechanism="fractalpus.cartridges.verifier:verify_cartridge",
+            effective=bool(result.ok),
+            crashed=False,
+            before="unverified_cartridge",
+            after=f"verified:ok={result.ok},violations={len(result.violations)}",
+            receipt_id=result.bundle_sha256 or f"unverified:{len(result.violations)}",
+            detail={
+                "violations_count": len(result.violations),
+                "privacy_clean": result.privacy_clean,
+                "signature_valid": result.signature_valid,
+                "merkle_valid": result.merkle_valid,
+                "witness_replay_ok": result.witness_replay_ok,
+            },
+        )
+        return result
 
     raw: dict[str, Any]
     if isinstance(bundle_or_path, CartridgeV1):
@@ -564,12 +763,14 @@ def verify_cartridge(
                     detail=f"Failed to read cartridge file: {exc}",
                 )
             )
-            return CartridgeVerificationResult(
-                ok=False,
-                bundle_sha256="",
-                expected_sha256="",
-                violations=tuple(violations),
-                checked_counts=checked_counts,
+            return _finalize(
+                CartridgeVerificationResult(
+                    ok=False,
+                    bundle_sha256="",
+                    expected_sha256="",
+                    violations=tuple(violations),
+                    checked_counts=checked_counts,
+                )
             )
         try:
             parsed = json.loads(text)
@@ -581,12 +782,14 @@ def verify_cartridge(
                     detail=f"Invalid JSON in cartridge file: {exc}",
                 )
             )
-            return CartridgeVerificationResult(
-                ok=False,
-                bundle_sha256="",
-                expected_sha256="",
-                violations=tuple(violations),
-                checked_counts=checked_counts,
+            return _finalize(
+                CartridgeVerificationResult(
+                    ok=False,
+                    bundle_sha256="",
+                    expected_sha256="",
+                    violations=tuple(violations),
+                    checked_counts=checked_counts,
+                )
             )
         if not isinstance(parsed, Mapping):
             violations.append(
@@ -596,12 +799,14 @@ def verify_cartridge(
                     detail=f"Expected JSON object at top level, got {type(parsed).__name__}",
                 )
             )
-            return CartridgeVerificationResult(
-                ok=False,
-                bundle_sha256="",
-                expected_sha256="",
-                violations=tuple(violations),
-                checked_counts=checked_counts,
+            return _finalize(
+                CartridgeVerificationResult(
+                    ok=False,
+                    bundle_sha256="",
+                    expected_sha256="",
+                    violations=tuple(violations),
+                    checked_counts=checked_counts,
+                )
             )
         raw = dict(parsed)
     else:
@@ -612,12 +817,14 @@ def verify_cartridge(
                 detail=f"Unsupported cartridge input type: {type(bundle_or_path).__name__}",
             )
         )
-        return CartridgeVerificationResult(
-            ok=False,
-            bundle_sha256="",
-            expected_sha256="",
-            violations=tuple(violations),
-            checked_counts=checked_counts,
+        return _finalize(
+            CartridgeVerificationResult(
+                ok=False,
+                bundle_sha256="",
+                expected_sha256="",
+                violations=tuple(violations),
+                checked_counts=checked_counts,
+            )
         )
 
     # 1. Schema & structure validation
@@ -979,18 +1186,30 @@ def verify_cartridge(
     witness_replay_ok: bool | None = None
     raw_witnesses = raw.get("ast_witnesses")
     if raw_witnesses:
+        replay_step_limit = max(1, min(int(max_replay_steps), 250))
         replay_budget_ms = (
             min(50.0, float(max_verification_ms))
             if max_verification_ms is not None
             else 50.0
         )
+        replay_budget_clamped_ms = max(0.1, min(float(replay_budget_ms), 50.0))
         w_ok, w_violations = replay_ast_witnesses(
             raw_witnesses,
-            max_steps=max_replay_steps,
-            max_budget_ms=replay_budget_ms,
+            max_steps=replay_step_limit,
+            max_budget_ms=replay_budget_clamped_ms,
+            _emit_telemetry=False,
         )
         witness_replay_ok = w_ok
         violations.extend(w_violations)
+        witnesses_is_seq = isinstance(raw_witnesses, (list, tuple))
+        deferred_replay_telemetry = {
+            "ok": w_ok,
+            "witnesses_is_seq": witnesses_is_seq,
+            "witness_count": len(raw_witnesses) if witnesses_is_seq else 0,
+            "violations_count": len(w_violations),
+            "step_limit": replay_step_limit,
+            "budget_ms": replay_budget_clamped_ms,
+        }
 
     # 4. Banned model reference check (config-driven SSOT, zero hardcoded lists)
     policy = load_banned_models_from_config(config=config, is_child=True)
@@ -1180,15 +1399,17 @@ def verify_cartridge(
             )
         )
 
-    return CartridgeVerificationResult(
-        ok=len(violations) == 0,
-        bundle_sha256=actual_sha,
-        expected_sha256=expected_sha,
-        violations=tuple(violations),
-        checked_counts=checked_counts,
-        latency_ms=latency_ms,
-        signature_valid=signature_valid,
-        merkle_valid=merkle_valid,
-        witness_replay_ok=witness_replay_ok,
-        privacy_clean=privacy_clean,
+    return _finalize(
+        CartridgeVerificationResult(
+            ok=len(violations) == 0,
+            bundle_sha256=actual_sha,
+            expected_sha256=expected_sha,
+            violations=tuple(violations),
+            checked_counts=checked_counts,
+            latency_ms=latency_ms,
+            signature_valid=signature_valid,
+            merkle_valid=merkle_valid,
+            witness_replay_ok=witness_replay_ok,
+            privacy_clean=privacy_clean,
+        )
     )

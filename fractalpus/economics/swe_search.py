@@ -13,12 +13,16 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import fnmatch
 import math
+import os
+import pathlib
 from typing import Any
 
 from fractalpus.economics.pareto_bandit import (
     ArmSpec,
     ParetoBandit,
     TradeoffVector,
+    economics_provenance_scope,
+    resolve_economics_provenance,
 )
 
 __all__ = [
@@ -31,6 +35,63 @@ __all__ = [
 
 _VALID_RECEIPT_KINDS = frozenset({"deterministic_offline_parity", "measured_live"})
 _DETERMINISTIC_VOTER_FAMILIES = ("family_alpha", "family_beta", "family_gamma")
+
+
+def _emit_swe_search_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str | None = None,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    resolved_provenance = resolve_economics_provenance(provenance)
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.economics.swe_search"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": resolved_provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"economics:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=resolved_provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _clamp(value: float, lo: float = 0.0, hi: float = 1.0) -> float:
@@ -539,302 +600,365 @@ class SpeculativeTreeSearch:
         if not candidate_branches:
             raise ValueError("candidate_branches must be non-empty")
 
-        # Step 1: Epistemic uncertainty gating
-        if uncertainty is None:
-            uncertainty_dict, rec_fork_k, should_fork = _assess_uncertainty_with_fallback(
-                outcomes=outcomes,
-                plan_text=plan_text,
-                review_text=review_text,
-                persona=persona,
-                high_uncertainty_threshold=high_uncertainty_threshold,
-                max_branch_factor=self.max_branch_factor,
-            )
-        else:
-            uncertainty_dict, rec_fork_k, should_fork = _extract_assessment(
-                uncertainty,
-                max_branch_factor=self.max_branch_factor,
-            )
-
-        # Step 2: Determine fork_k and enforce disjoint ownership
-        branch_factor = min(len(candidate_branches), rec_fork_k, self.max_branch_factor)
-        fork_k = max(1, branch_factor)
-        selected_branches = list(candidate_branches[:fork_k])
-        if fork_k > 1:
-            _validate_disjoint_branches(selected_branches)
-
-        # Step 3: Initialize ParetoBandit and per-branch UCT states
-        bandit = ParetoBandit(
-            arms=[
-                ArmSpec(
-                    arm_id=b.branch_id,
-                    initial_cost_usd=b.estimated_usd_per_step,
-                    initial_latency_ms=b.estimated_latency_ms,
-                    warm_surrogate_score=b.prior_quality,
-                )
-                for b in selected_branches
-            ],
-            target_budget_per_step=self.target_budget_per_step,
-            tradeoff_vector=self.tradeoff_vector,
+        has_measured_inputs = (step_evaluator is not None) and (vote_provider is not None)
+        race_provenance = (
+            "live_execution"
+            if (self.receipt_kind != "deterministic_offline_parity" and has_measured_inputs)
+            else "synthetic_test"
         )
-        states: dict[str, _BranchState] = {
-            b.branch_id: _BranchState(branch=b) for b in selected_branches
-        }
-        ordered_ids = [b.branch_id for b in selected_branches]
 
-        prune_decisions: list[PruneDecision] = []
-        pruned_ids: list[str] = []
-        total_tokens_spent = 0
-        total_tokens_saved = 0
-        total_usd_spent = 0.0
-        total_usd_saved = 0.0
-
-        # Step 4: Multi-step MCTS/UCT + ParetoBandit loop with early pruning
-        total_step_budget = fork_k * self.max_depth
-        for global_step in range(1, total_step_budget + 1):
-            active_states = [states[bid] for bid in ordered_ids if not states[bid].pruned]
-            eligible_states = [s for s in active_states if s.visits < self.max_depth]
-            if not eligible_states:
-                break
-
-            # Round-robin warm-up until every active branch reaches min_steps_before_prune
-            warmup_states = [s for s in eligible_states if s.visits < self.min_steps_before_prune]
-            if warmup_states:
-                chosen_state = min(warmup_states, key=lambda s: (s.visits, s.branch.branch_id))
+        with economics_provenance_scope(race_provenance):
+            # Step 1: Epistemic uncertainty gating
+            if uncertainty is None:
+                uncertainty_dict, rec_fork_k, should_fork = _assess_uncertainty_with_fallback(
+                    outcomes=outcomes,
+                    plan_text=plan_text,
+                    review_text=review_text,
+                    persona=persona,
+                    high_uncertainty_threshold=high_uncertainty_threshold,
+                    max_branch_factor=self.max_branch_factor,
+                )
             else:
-                total_active_visits = max(1, sum(s.visits for s in active_states))
-                raw_pareto: dict[str, float] = {}
-                cost_scale = max(
-                    max(bandit.get_arm(s.branch.branch_id).cost_mean_usd for s in eligible_states),
-                    self.target_budget_per_step,
-                    1e-9,
+                uncertainty_dict, rec_fork_k, should_fork = _extract_assessment(
+                    uncertainty,
+                    max_branch_factor=self.max_branch_factor,
                 )
-                lat_scale = max(
-                    max(bandit.get_arm(s.branch.branch_id).latency_mean_ms for s in eligible_states),
-                    1.0,
-                )
-                tv = self.tradeoff_vector
-                for s in eligible_states:
-                    arm = bandit.get_arm(s.branch.branch_id)
-                    mixed_q = arm.estimate_mixed_reward(bandit._global_corr)[0]
-                    c_norm = arm.cost_mean_usd / cost_scale
-                    l_norm = arm.latency_mean_ms / lat_scale
-                    raw_pareto[s.branch.branch_id] = (
-                        tv.w_quality * mixed_q
-                        - tv.w_cost * c_norm
-                        - tv.w_latency * l_norm
-                        - bandit.lambda_t * (arm.cost_mean_usd / self.target_budget_per_step)
+
+            # Step 2: Determine fork_k and enforce disjoint ownership
+            branch_factor = min(len(candidate_branches), rec_fork_k, self.max_branch_factor)
+            fork_k = max(1, branch_factor)
+            selected_branches = list(candidate_branches[:fork_k])
+            if fork_k > 1:
+                _validate_disjoint_branches(selected_branches)
+
+            # Step 3: Initialize ParetoBandit and per-branch UCT states
+            bandit = ParetoBandit(
+                arms=[
+                    ArmSpec(
+                        arm_id=b.branch_id,
+                        initial_cost_usd=b.estimated_usd_per_step,
+                        initial_latency_ms=b.estimated_latency_ms,
+                        warm_surrogate_score=b.prior_quality,
                     )
-                p_min = min(raw_pareto.values())
-                p_max = max(raw_pareto.values())
-                p_span = p_max - p_min
-
-                def _branch_score(st: _BranchState) -> tuple[float, str]:
-                    mean_q = st.mean_quality
-                    uct_score = mean_q + self.uct_c * math.sqrt(
-                        math.log(total_active_visits + 1.0) / max(1, st.visits)
-                    )
-                    if p_span > 1e-12:
-                        norm_p = (raw_pareto[st.branch.branch_id] - p_min) / p_span
-                    else:
-                        norm_p = 0.5
-                    return (0.5 * uct_score + 0.5 * norm_p, st.branch.branch_id)
-
-                chosen_state = max(
-                    eligible_states,
-                    key=lambda st: (_branch_score(st)[0], -ordered_ids.index(st.branch.branch_id)),
-                )
-
-            branch = chosen_state.branch
-            visit_idx = chosen_state.visits
-            if step_evaluator is not None:
-                step_out = step_evaluator(branch, visit_idx)
-            else:
-                step_out = {
-                    "quality": branch.prior_quality,
-                    "tokens": branch.estimated_tokens_per_step,
-                    "cost_usd": branch.estimated_usd_per_step,
-                    "latency_ms": branch.estimated_latency_ms,
-                }
-
-            step_quality = _clamp(float(step_out.get("quality", branch.prior_quality)), 0.0, 1.0)
-            step_tokens = max(0, int(step_out.get("tokens", branch.estimated_tokens_per_step)))
-            step_cost = max(0.0, float(step_out.get("cost_usd", branch.estimated_usd_per_step)))
-            step_latency = max(0.0, float(step_out.get("latency_ms", branch.estimated_latency_ms)))
-
-            chosen_state.visits += 1
-            chosen_state.reward_sum += step_quality
-            chosen_state.tokens_spent += step_tokens
-            chosen_state.usd_spent += step_cost
-            chosen_state.latency_sum_ms += step_latency
-            total_tokens_spent += step_tokens
-            total_usd_spent += step_cost
-
-            bandit.update(
-                branch.branch_id,
-                direct_reward=step_quality,
-                cost_usd=step_cost,
-                latency_ms=step_latency,
+                    for b in selected_branches
+                ],
+                target_budget_per_step=self.target_budget_per_step,
+                tradeoff_vector=self.tradeoff_vector,
             )
+            states: dict[str, _BranchState] = {
+                b.branch_id: _BranchState(branch=b) for b in selected_branches
+            }
+            ordered_ids = [b.branch_id for b in selected_branches]
 
-            # Early pruning check
-            active_ids = [bid for bid in ordered_ids if not states[bid].pruned]
-            ready_ids = [bid for bid in active_ids if states[bid].visits >= self.min_steps_before_prune]
-            if len(active_ids) > 1 and len(ready_ids) >= 2:
-                dominated = bandit.identify_dominated_arms(
-                    eligible_arms=active_ids,
-                    min_pulls=self.min_steps_before_prune,
-                    quality_margin=self.prune_quality_margin,
-                )
-                for dom_info in dominated:
-                    current_active_count = sum(1 for bid in ordered_ids if not states[bid].pruned)
-                    if current_active_count <= 1:
-                        break
-                    bid = dom_info["arm_id"]
-                    st = states[bid]
-                    if st.pruned:
-                        continue
-                    remaining = max(0, self.max_depth - st.visits)
-                    avg_tok = (st.tokens_spent / st.visits) if st.visits > 0 else st.branch.estimated_tokens_per_step
-                    avg_usd = (st.usd_spent / st.visits) if st.visits > 0 else st.branch.estimated_usd_per_step
-                    tok_saved = int(round(remaining * avg_tok))
-                    usd_saved = round(remaining * avg_usd, 8)
-                    st.pruned = True
-                    st.prune_reason = dom_info["reason"]
-                    pruned_ids.append(bid)
-                    total_tokens_saved += tok_saved
-                    total_usd_saved += usd_saved
-                    prune_decisions.append(
-                        PruneDecision(
-                            branch_id=bid,
-                            step=global_step,
-                            reason=dom_info["reason"],
-                            dominated_by=dom_info["dominated_by"],
-                            branch_quality=dom_info["arm_quality"],
-                            dominator_quality=dom_info["dominator_quality"],
-                            branch_cost_usd=dom_info["arm_cost_usd"],
-                            remaining_steps_skipped=remaining,
-                            tokens_saved=tok_saved,
-                            usd_saved=usd_saved,
-                            lambda_t=bandit.lambda_t,
+            prune_decisions: list[PruneDecision] = []
+            pruned_ids: list[str] = []
+            total_tokens_spent = 0
+            total_tokens_saved = 0
+            total_usd_spent = 0.0
+            total_usd_saved = 0.0
+
+            # Step 4: Multi-step MCTS/UCT + ParetoBandit loop with early pruning
+            total_step_budget = fork_k * self.max_depth
+            for global_step in range(1, total_step_budget + 1):
+                active_states = [states[bid] for bid in ordered_ids if not states[bid].pruned]
+                eligible_states = [s for s in active_states if s.visits < self.max_depth]
+                if not eligible_states:
+                    break
+
+                # Round-robin warm-up until every active branch reaches min_steps_before_prune
+                warmup_states = [s for s in eligible_states if s.visits < self.min_steps_before_prune]
+                if warmup_states:
+                    chosen_state = min(warmup_states, key=lambda s: (s.visits, s.branch.branch_id))
+                else:
+                    total_active_visits = max(1, sum(s.visits for s in active_states))
+                    raw_pareto: dict[str, float] = {}
+                    cost_scale = max(
+                        max(bandit.get_arm(s.branch.branch_id).cost_mean_usd for s in eligible_states),
+                        self.target_budget_per_step,
+                        1e-9,
+                    )
+                    lat_scale = max(
+                        max(bandit.get_arm(s.branch.branch_id).latency_mean_ms for s in eligible_states),
+                        1.0,
+                    )
+                    tv = self.tradeoff_vector
+                    for s in eligible_states:
+                        arm = bandit.get_arm(s.branch.branch_id)
+                        mixed_q = arm.estimate_mixed_reward(bandit._global_corr)[0]
+                        c_norm = arm.cost_mean_usd / cost_scale
+                        l_norm = arm.latency_mean_ms / lat_scale
+                        raw_pareto[s.branch.branch_id] = (
+                            tv.w_quality * mixed_q
+                            - tv.w_cost * c_norm
+                            - tv.w_latency * l_norm
+                            - bandit.lambda_t * (arm.cost_mean_usd / self.target_budget_per_step)
                         )
+                    p_min = min(raw_pareto.values())
+                    p_max = max(raw_pareto.values())
+                    p_span = p_max - p_min
+
+                    def _branch_score(st: _BranchState) -> tuple[float, str]:
+                        mean_q = st.mean_quality
+                        uct_score = mean_q + self.uct_c * math.sqrt(
+                            math.log(total_active_visits + 1.0) / max(1, st.visits)
+                        )
+                        if p_span > 1e-12:
+                            norm_p = (raw_pareto[st.branch.branch_id] - p_min) / p_span
+                        else:
+                            norm_p = 0.5
+                        return (0.5 * uct_score + 0.5 * norm_p, st.branch.branch_id)
+
+                    chosen_state = max(
+                        eligible_states,
+                        key=lambda st: (_branch_score(st)[0], -ordered_ids.index(st.branch.branch_id)),
                     )
 
-                # Primal-dual budget-pressure pruning
+                branch = chosen_state.branch
+                visit_idx = chosen_state.visits
+                if step_evaluator is not None:
+                    step_out = step_evaluator(branch, visit_idx)
+                else:
+                    step_out = {
+                        "quality": branch.prior_quality,
+                        "tokens": branch.estimated_tokens_per_step,
+                        "cost_usd": branch.estimated_usd_per_step,
+                        "latency_ms": branch.estimated_latency_ms,
+                    }
+
+                step_quality = _clamp(float(step_out.get("quality", branch.prior_quality)), 0.0, 1.0)
+                step_tokens = max(0, int(step_out.get("tokens", branch.estimated_tokens_per_step)))
+                step_cost = max(0.0, float(step_out.get("cost_usd", branch.estimated_usd_per_step)))
+                step_latency = max(0.0, float(step_out.get("latency_ms", branch.estimated_latency_ms)))
+
+                chosen_state.visits += 1
+                chosen_state.reward_sum += step_quality
+                chosen_state.tokens_spent += step_tokens
+                chosen_state.usd_spent += step_cost
+                chosen_state.latency_sum_ms += step_latency
+                total_tokens_spent += step_tokens
+                total_usd_spent += step_cost
+
+                bandit.update(
+                    branch.branch_id,
+                    direct_reward=step_quality,
+                    cost_usd=step_cost,
+                    latency_ms=step_latency,
+                )
+
+                # Early pruning check
                 active_ids = [bid for bid in ordered_ids if not states[bid].pruned]
                 ready_ids = [bid for bid in active_ids if states[bid].visits >= self.min_steps_before_prune]
-                if (
-                    len(active_ids) > 1
-                    and len(ready_ids) >= 2
-                    and bandit.lambda_t >= self.budget_prune_lambda_threshold
-                ):
-                    best_id = max(
-                        ready_ids,
-                        key=lambda bid: (
-                            bandit.get_arm(bid).estimate_mixed_reward(bandit._global_corr)[0],
-                            -bandit.get_arm(bid).cost_mean_usd,
-                            bid,
-                        ),
+                if len(active_ids) > 1 and len(ready_ids) >= 2:
+                    dominated = bandit.identify_dominated_arms(
+                        eligible_arms=active_ids,
+                        min_pulls=self.min_steps_before_prune,
+                        quality_margin=self.prune_quality_margin,
                     )
-                    best_arm = bandit.get_arm(best_id)
-                    best_q = best_arm.estimate_mixed_reward(bandit._global_corr)[0]
-                    for bid in sorted(ready_ids):
-                        if bid == best_id:
-                            continue
-                        current_active_count = sum(1 for aid in ordered_ids if not states[aid].pruned)
+                    for dom_info in dominated:
+                        current_active_count = sum(1 for bid in ordered_ids if not states[bid].pruned)
                         if current_active_count <= 1:
                             break
+                        bid = dom_info["arm_id"]
                         st = states[bid]
                         if st.pruned:
                             continue
-                        arm = bandit.get_arm(bid)
-                        arm_q = arm.estimate_mixed_reward(bandit._global_corr)[0]
-                        if (
-                            arm_q <= best_q - self.prune_quality_margin
-                            and arm.cost_mean_usd > best_arm.cost_mean_usd
-                        ):
-                            remaining = max(0, self.max_depth - st.visits)
-                            avg_tok = (st.tokens_spent / st.visits) if st.visits > 0 else st.branch.estimated_tokens_per_step
-                            avg_usd = (st.usd_spent / st.visits) if st.visits > 0 else st.branch.estimated_usd_per_step
-                            tok_saved = int(round(remaining * avg_tok))
-                            usd_saved = round(remaining * avg_usd, 8)
-                            st.pruned = True
-                            st.prune_reason = "budget_pressure_pruned"
-                            pruned_ids.append(bid)
-                            total_tokens_saved += tok_saved
-                            total_usd_saved += usd_saved
-                            prune_decisions.append(
-                                PruneDecision(
-                                    branch_id=bid,
-                                    step=global_step,
-                                    reason="budget_pressure_pruned",
-                                    dominated_by=best_id,
-                                    branch_quality=arm_q,
-                                    dominator_quality=best_q,
-                                    branch_cost_usd=arm.cost_mean_usd,
-                                    remaining_steps_skipped=remaining,
-                                    tokens_saved=tok_saved,
-                                    usd_saved=usd_saved,
-                                    lambda_t=bandit.lambda_t,
-                                )
+                        remaining = max(0, self.max_depth - st.visits)
+                        avg_tok = (st.tokens_spent / st.visits) if st.visits > 0 else st.branch.estimated_tokens_per_step
+                        avg_usd = (st.usd_spent / st.visits) if st.visits > 0 else st.branch.estimated_usd_per_step
+                        tok_saved = int(round(remaining * avg_tok))
+                        usd_saved = round(remaining * avg_usd, 8)
+                        prune_reason = dom_info["reason"]
+                        st.pruned = True
+                        st.prune_reason = prune_reason
+                        pruned_ids.append(bid)
+                        total_tokens_saved += tok_saved
+                        total_usd_saved += usd_saved
+                        prune_decisions.append(
+                            PruneDecision(
+                                branch_id=bid,
+                                step=global_step,
+                                reason=prune_reason,
+                                dominated_by=dom_info["dominated_by"],
+                                branch_quality=dom_info["arm_quality"],
+                                dominator_quality=dom_info["dominator_quality"],
+                                branch_cost_usd=dom_info["arm_cost_usd"],
+                                remaining_steps_skipped=remaining,
+                                tokens_saved=tok_saved,
+                                usd_saved=usd_saved,
+                                lambda_t=bandit.lambda_t,
                             )
+                        )
+                        _emit_swe_search_decision_effect(
+                            action="prune_branch",
+                            consumer_id="fractalpus.voi_planner.speculative_race_consumer",
+                            activation_mechanism="fractalpus.economics.swe_search:SpeculativeTreeSearch.run_race",
+                            before=f"active:{bid}:step={global_step}",
+                            after=f"pruned:{bid}:reason={prune_reason}",
+                            receipt_id=f"swe_prune:{task_id}:{bid}:step={global_step}",
+                            effective=True,
+                            provenance=race_provenance,
+                            detail={
+                                "task_id": task_id,
+                                "branch_id": bid,
+                                "reason": prune_reason,
+                                "tokens_saved": tok_saved,
+                                "usd_saved": usd_saved,
+                            },
+                        )
 
-        # Build per-branch scores summary
-        branch_scores: dict[str, dict[str, Any]] = {}
-        for bid in ordered_ids:
-            st = states[bid]
-            arm = bandit.get_arm(bid)
-            mixed_q = arm.estimate_mixed_reward(bandit._global_corr)[0]
-            branch_scores[bid] = {
-                "branch_id": bid,
-                "strategy_name": st.branch.strategy_name,
-                "visits": st.visits,
-                "mean_quality": round(st.mean_quality, 6),
-                "mixed_reward": round(mixed_q, 6),
-                "cost_mean_usd": round(arm.cost_mean_usd, 8),
-                "latency_mean_ms": round(arm.latency_mean_ms, 3),
-                "tokens_spent": st.tokens_spent,
-                "usd_spent": round(st.usd_spent, 8),
-                "pruned": st.pruned,
-                "prune_reason": st.prune_reason,
-            }
+                    # Primal-dual budget-pressure pruning
+                    active_ids = [bid for bid in ordered_ids if not states[bid].pruned]
+                    ready_ids = [bid for bid in active_ids if states[bid].visits >= self.min_steps_before_prune]
+                    if (
+                        len(active_ids) > 1
+                        and len(ready_ids) >= 2
+                        and bandit.lambda_t >= self.budget_prune_lambda_threshold
+                    ):
+                        best_id = max(
+                            ready_ids,
+                            key=lambda bid: (
+                                bandit.get_arm(bid).estimate_mixed_reward(bandit._global_corr)[0],
+                                -bandit.get_arm(bid).cost_mean_usd,
+                                bid,
+                            ),
+                        )
+                        best_arm = bandit.get_arm(best_id)
+                        best_q = best_arm.estimate_mixed_reward(bandit._global_corr)[0]
+                        for bid in sorted(ready_ids):
+                            if bid == best_id:
+                                continue
+                            current_active_count = sum(1 for aid in ordered_ids if not states[aid].pruned)
+                            if current_active_count <= 1:
+                                break
+                            st = states[bid]
+                            if st.pruned:
+                                continue
+                            arm = bandit.get_arm(bid)
+                            arm_q = arm.estimate_mixed_reward(bandit._global_corr)[0]
+                            if (
+                                arm_q <= best_q - self.prune_quality_margin
+                                and arm.cost_mean_usd > best_arm.cost_mean_usd
+                            ):
+                                remaining = max(0, self.max_depth - st.visits)
+                                avg_tok = (st.tokens_spent / st.visits) if st.visits > 0 else st.branch.estimated_tokens_per_step
+                                avg_usd = (st.usd_spent / st.visits) if st.visits > 0 else st.branch.estimated_usd_per_step
+                                tok_saved = int(round(remaining * avg_tok))
+                                usd_saved = round(remaining * avg_usd, 8)
+                                prune_reason = "budget_pressure_pruned"
+                                st.pruned = True
+                                st.prune_reason = prune_reason
+                                pruned_ids.append(bid)
+                                total_tokens_saved += tok_saved
+                                total_usd_saved += usd_saved
+                                prune_decisions.append(
+                                    PruneDecision(
+                                        branch_id=bid,
+                                        step=global_step,
+                                        reason=prune_reason,
+                                        dominated_by=best_id,
+                                        branch_quality=arm_q,
+                                        dominator_quality=best_q,
+                                        branch_cost_usd=arm.cost_mean_usd,
+                                        remaining_steps_skipped=remaining,
+                                        tokens_saved=tok_saved,
+                                        usd_saved=usd_saved,
+                                        lambda_t=bandit.lambda_t,
+                                    )
+                                )
+                                _emit_swe_search_decision_effect(
+                                    action="prune_branch",
+                                    consumer_id="fractalpus.voi_planner.speculative_race_consumer",
+                                    activation_mechanism="fractalpus.economics.swe_search:SpeculativeTreeSearch.run_race",
+                                    before=f"active:{bid}:step={global_step}",
+                                    after=f"pruned:{bid}:reason={prune_reason}",
+                                    receipt_id=f"swe_prune:{task_id}:{bid}:step={global_step}",
+                                    effective=True,
+                                    provenance=race_provenance,
+                                    detail={
+                                        "task_id": task_id,
+                                        "branch_id": bid,
+                                        "reason": prune_reason,
+                                        "tokens_saved": tok_saved,
+                                        "usd_saved": usd_saved,
+                                    },
+                                )
 
-        surviving_branches = [states[bid].branch for bid in ordered_ids if not states[bid].pruned]
-        surviving_ids = tuple(b.branch_id for b in surviving_branches)
+            # Build per-branch scores summary
+            branch_scores: dict[str, dict[str, Any]] = {}
+            for bid in ordered_ids:
+                st = states[bid]
+                arm = bandit.get_arm(bid)
+                mixed_q = arm.estimate_mixed_reward(bandit._global_corr)[0]
+                branch_scores[bid] = {
+                    "branch_id": bid,
+                    "strategy_name": st.branch.strategy_name,
+                    "visits": st.visits,
+                    "mean_quality": round(st.mean_quality, 6),
+                    "mixed_reward": round(mixed_q, 6),
+                    "cost_mean_usd": round(arm.cost_mean_usd, 8),
+                    "latency_mean_ms": round(arm.latency_mean_ms, 3),
+                    "tokens_spent": st.tokens_spent,
+                    "usd_spent": round(st.usd_spent, 8),
+                    "pruned": st.pruned,
+                    "prune_reason": st.prune_reason,
+                }
 
-        # Step 5: Finalist Quorum Scoring via CAGE-Cal
-        winner_branch_id, winner_calibrated_prob, quorum_summary = _score_finalists(
-            surviving_branches,
-            branch_scores,
-            vote_provider=vote_provider,
-            calibrator=calibrator,
-            use_jev=use_jev,
-        )
+            surviving_branches = [states[bid].branch for bid in ordered_ids if not states[bid].pruned]
+            surviving_ids = tuple(b.branch_id for b in surviving_branches)
 
-        # Step 6: Calibrated ECE receipt
-        calibrated_ece: float | None = None
-        if calibrator is not None and getattr(calibrator, "fitted", False):
-            calibrated_ece = float(calibrator.ece_after)
+            # Step 5: Finalist Quorum Scoring via CAGE-Cal
+            winner_branch_id, winner_calibrated_prob, quorum_summary = _score_finalists(
+                surviving_branches,
+                branch_scores,
+                vote_provider=vote_provider,
+                calibrator=calibrator,
+                use_jev=use_jev,
+            )
 
-        return SpeculativeRaceReport(
-            task_id=task_id,
-            uncertainty_assessment=uncertainty_dict,
-            forked=bool(should_fork and fork_k > 1),
-            fork_k=fork_k,
-            total_branches_evaluated=len(selected_branches),
-            surviving_branch_ids=surviving_ids,
-            pruned_branch_ids=tuple(pruned_ids),
-            prune_decisions=tuple(prune_decisions),
-            winner_branch_id=winner_branch_id,
-            winner_calibrated_prob=winner_calibrated_prob,
-            branch_scores=branch_scores,
-            quorum_summary=quorum_summary,
-            tokens_spent=total_tokens_spent,
-            tokens_saved_by_pruning=total_tokens_saved,
-            usd_spent=round(total_usd_spent, 8),
-            usd_saved_by_pruning=round(total_usd_saved, 8),
-            calibrated_ece=calibrated_ece,
-            receipt_kind=self.receipt_kind,
-        )
+            # Step 6: Calibrated ECE receipt
+            calibrated_ece: float | None = None
+            if calibrator is not None and getattr(calibrator, "fitted", False):
+                calibrated_ece = float(calibrator.ece_after)
+
+            _emit_swe_search_decision_effect(
+                action="run_race",
+                consumer_id="fractalpus.voi_planner.speculative_race_consumer",
+                activation_mechanism="fractalpus.economics.swe_search:SpeculativeTreeSearch.run_race",
+                before=f"candidates:{len(candidate_branches)}:fork_k={fork_k}",
+                after=f"winner:{winner_branch_id or 'none'}:pruned={len(pruned_ids)}",
+                receipt_id=f"swe_race:{task_id}:{winner_branch_id or 'none'}:saved_tok={total_tokens_saved}",
+                effective=bool(winner_branch_id is not None),
+                provenance=race_provenance,
+                detail={
+                    "task_id": task_id,
+                    "forked": bool(should_fork and fork_k > 1),
+                    "fork_k": fork_k,
+                    "pruned_count": len(pruned_ids),
+                    "tokens_saved": total_tokens_saved,
+                    "usd_saved": round(total_usd_saved, 8),
+                },
+            )
+
+            return SpeculativeRaceReport(
+                task_id=task_id,
+                uncertainty_assessment=uncertainty_dict,
+                forked=bool(should_fork and fork_k > 1),
+                fork_k=fork_k,
+                total_branches_evaluated=len(selected_branches),
+                surviving_branch_ids=surviving_ids,
+                pruned_branch_ids=tuple(pruned_ids),
+                prune_decisions=tuple(prune_decisions),
+                winner_branch_id=winner_branch_id,
+                winner_calibrated_prob=winner_calibrated_prob,
+                branch_scores=branch_scores,
+                quorum_summary=quorum_summary,
+                tokens_spent=total_tokens_spent,
+                tokens_saved_by_pruning=total_tokens_saved,
+                usd_spent=round(total_usd_spent, 8),
+                usd_saved_by_pruning=round(total_usd_saved, 8),
+                calibrated_ece=calibrated_ece,
+                receipt_kind=self.receipt_kind,
+            )
 
 
 def run_speculative_race(

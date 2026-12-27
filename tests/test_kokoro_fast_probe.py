@@ -153,6 +153,102 @@ def test_fast_find_spec_probe_rejects_missing_packages(
     assert runtime["candidates_probed"] == 1
 
 
+def test_fast_mode_preserves_unverified_cuda_when_no_candidate_qualifies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fast find_spec mode keeps cuda_available=None and cuda_verified=False even when unavailable."""
+    monkeypatch.setattr(kokoro_driver, "_candidate_interpreters", lambda: [])
+
+    runtime = kokoro_driver.discover_kokoro_runtime(deep_import=False)
+    assert runtime["available"] is False
+    assert runtime["python"] is None
+    assert runtime["cuda_available"] is None
+    assert runtime["cuda_verified"] is False
+    assert runtime["gpu_name"] is None
+    assert runtime["probe_mode"] == "find_spec"
+    assert runtime["candidates_probed"] == 0
+
+
+def test_broken_cuda_device_query_falls_back_to_working_cpu_interpreter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject CUDA interpreter whose get_device_name(0) raises and fall back to working CPU env."""
+    broken_cuda_site = _write_site(
+        tmp_path / "broken_cuda_site",
+        {
+            "kokoro.py": "KPipeline = object\n",
+            "soundfile.py": "OK = True\n",
+            "torch.py": (
+                "class cuda:\n"
+                "    @staticmethod\n"
+                "    def is_available():\n        return True\n"
+                "    @staticmethod\n"
+                "    def get_device_name(idx=0):\n"
+                '        raise RuntimeError("cuda init failed")\n'
+            ),
+        },
+    )
+    cpu_site = _write_site(
+        tmp_path / "fallback_cpu_site",
+        {
+            "kokoro.py": "KPipeline = object\n",
+            "soundfile.py": "OK = True\n",
+            "torch.py": _working_torch_src(cuda=False),
+        },
+    )
+    cand_broken_cuda = tmp_path / "env_broken_cuda" / "python"
+    cand_cpu = tmp_path / "env_fallback_cpu" / "python"
+    _install_simulated_interpreters(
+        monkeypatch,
+        {cand_broken_cuda: broken_cuda_site, cand_cpu: cpu_site},
+    )
+
+    runtime = kokoro_driver.discover_kokoro_runtime()
+    assert runtime["available"] is True
+    assert runtime["python"] == str(cand_cpu)
+    assert runtime["cuda_available"] is False
+    assert runtime["cuda_verified"] is True
+    assert runtime["gpu_name"] is None
+    assert runtime["candidates_probed"] == 2
+
+
+def test_missing_kpipeline_export_rejected_and_falls_back_to_working_interpreter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deep validation requires KPipeline export from kokoro, not just an empty module."""
+    incomplete_kokoro_site = _write_site(
+        tmp_path / "incomplete_kokoro_site",
+        {
+            "kokoro.py": 'VERSION = "0.0"\n',
+            "soundfile.py": "OK = True\n",
+            "torch.py": _working_torch_src(cuda=True, gpu_name="IncompleteKokoroGPU"),
+        },
+    )
+    working_site = _write_site(
+        tmp_path / "complete_kokoro_site",
+        {
+            "kokoro.py": "KPipeline = object\n",
+            "soundfile.py": "OK = True\n",
+            "torch.py": _working_torch_src(cuda=False),
+        },
+    )
+    cand_incomplete = tmp_path / "env_incomplete" / "python"
+    cand_working = tmp_path / "env_complete" / "python"
+    _install_simulated_interpreters(
+        monkeypatch,
+        {cand_incomplete: incomplete_kokoro_site, cand_working: working_site},
+    )
+
+    runtime = kokoro_driver.discover_kokoro_runtime()
+    assert runtime["available"] is True
+    assert runtime["python"] == str(cand_working)
+    assert runtime["cuda_available"] is False
+    assert runtime["cuda_verified"] is True
+    assert runtime["candidates_probed"] == 2
+
+
 def test_broken_first_working_second_falls_back_to_working_interpreter(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

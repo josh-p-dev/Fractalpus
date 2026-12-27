@@ -49,7 +49,7 @@ out = {
     "probe_mode": "deep_import",
 }
 try:
-    import kokoro  # noqa: F401
+    from kokoro import KPipeline  # noqa: F401
     out["kokoro"] = True
 except Exception:
     pass
@@ -60,15 +60,12 @@ except Exception:
     pass
 try:
     import torch
-    out["torch"] = True
     cuda_ok = bool(torch.cuda.is_available())
+    gpu_name = str(torch.cuda.get_device_name(0)) if cuda_ok else None
+    out["torch"] = True
     out["cuda_available"] = cuda_ok
     out["cuda_verified"] = True
-    if cuda_ok:
-        try:
-            out["gpu_name"] = str(torch.cuda.get_device_name(0))
-        except Exception:
-            out["gpu_name"] = None
+    out["gpu_name"] = gpu_name
 except Exception:
     pass
 print(json.dumps(out))
@@ -367,16 +364,16 @@ def discover_kokoro_runtime(
             if best.get("cuda_available"):
                 break
 
-    if best is None:
-        cuda_available: bool | None = False
+    if not deep_import:
+        cuda_available: bool | None = None
         cuda_verified = False
-    elif deep_import:
+    elif best is None:
+        cuda_available = False
+        cuda_verified = False
+    else:
         raw_cuda = best.get("cuda_available")
         cuda_verified = bool(best.get("cuda_verified", raw_cuda is not None))
         cuda_available = bool(raw_cuda) if raw_cuda is not None else None
-    else:
-        cuda_available = None
-        cuda_verified = False
 
     return {
         "available": best is not None,

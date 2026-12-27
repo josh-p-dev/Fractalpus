@@ -838,9 +838,10 @@ def test_sweep_script_run_sweep_and_cli_dry_run(
     repo = _seed_temp_repo(tmp_path, organ_count=15)
 
     out_path = tmp_path / ".ops" / "sovereign" / "activation_map.json"
+    requested_minds = 12
     summary = sweep_mod.run_sweep(
         repo_root=repo,
-        minds=12,
+        minds=requested_minds,
         output=out_path,
         dry_run=True,
     )
@@ -854,7 +855,7 @@ def test_sweep_script_run_sweep_and_cli_dry_run(
 
     entries = payload["decision_contracts"]
     assert isinstance(entries, list)
-    assert len(entries) == 12
+    assert len(entries) == requested_minds
     for entry in entries:
         assert entry["schema_version"] == "DecisionContractV1"
         assert entry["provenance"] == "dry_run"

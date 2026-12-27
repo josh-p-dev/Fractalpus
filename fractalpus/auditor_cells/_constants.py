@@ -11,6 +11,8 @@ SCHEMA_VERSION = "1.0"
 
 DETECTOR_INVENTED_PARALLEL_CAP = "INVENTED_PARALLEL_CAP"
 DETECTOR_INVENTED_CAP = DETECTOR_INVENTED_PARALLEL_CAP
+DETECTOR_ANTI_SPOON_CAP = DETECTOR_INVENTED_PARALLEL_CAP
+DETECTOR_INVENTED_LLM_TOKEN_OR_HISTORY_CAP = "INVENTED_LLM_TOKEN_OR_HISTORY_CAP"
 DETECTOR_LEARNED_HELPLESSNESS_DEFER = "LEARNED_HELPLESSNESS_DEFER"
 DETECTOR_INTENT_FLATTENING_CHECK = "INTENT_FLATTENING_CHECK"
 DETECTOR_INTENT_META_SUBSTITUTION = "INTENT_META_SUBSTITUTION"
@@ -20,6 +22,7 @@ DETECTOR_CELLULAR_TASTE_BLOAT = "CELLULAR_TASTE_GODFILE_BLOAT"
 
 ALL_DETECTORS: tuple[str, ...] = (
     DETECTOR_INVENTED_PARALLEL_CAP,
+    DETECTOR_INVENTED_LLM_TOKEN_OR_HISTORY_CAP,
     DETECTOR_LEARNED_HELPLESSNESS_DEFER,
     DETECTOR_INTENT_FLATTENING_CHECK,
     DETECTOR_INTENT_META_SUBSTITUTION,
@@ -105,11 +108,52 @@ _INVENTED_CAP_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
+_ANTI_SPOON_TEXT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # "max 25 steps", "maximum 20 turns", "at most 15 tool calls", "no more than 30 iterations", "up to 50 agent steps"
+    re.compile(
+        r"\b(?:max(?:imum)?|at\s+most|no\s+more\s+than|up\s+to)\s+(?:of\s+)?\d+(?:\s*[-–—]\s*\d+)?\s+"
+        r"(?:agent\s+|swarm\s+|total\s+)?(?:steps?|turns?|iterations?|tool\s+calls?)\b",
+        re.IGNORECASE,
+    ),
+    # "hard budget cap of 10", "spend ceiling of $5", "step cap of 25", "budget ceiling of $50"
+    re.compile(
+        r"\b(?:hard\s+|daily\s+|max(?:imum)?\s+)?(?:budget|spend|step|turn)\s+(?:cap|ceiling|limit)\s+"
+        r"(?:of|at|to)\s+\$?\d+(?:\.\d+)?\b",
+        re.IGNORECASE,
+    ),
+    # "cap at 20 turns", "capped at 25 steps", "limit to 15 turns", "limited to 10 steps"
+    re.compile(
+        r"\b(?:hard\s+cap|cap(?:ped)?|limit(?:ed)?)\s+(?:at|to|of)\s+\$?\d+(?:\.\d+)?\s+"
+        r"(?:agent\s+|swarm\s+|total\s+)?(?:steps?|turns?|iterations?|tool\s+calls?|usd|dollars?)\b",
+        re.IGNORECASE,
+    ),
+    # "step cap = 25", "budget cap: 50", "spend ceiling = $10", "turn cap: 12"
+    re.compile(
+        r"\b(?:hard\s+|daily\s+)?(?:step|turn|budget|spend)\s+(?:cap|ceiling)\s*[:=]\s*\$?\d+(?:\.\d+)?\b",
+        re.IGNORECASE,
+    ),
+    # "max_steps = 25", "hard_budget_cap: 50", "max_spend_usd = 10", "max_turns: 15"
+    re.compile(
+        r"\b(?:max_steps|hard_step_cap|step_cap|max_turns|turn_cap|max_agent_steps|max_swarm_steps|"
+        r"max_tool_calls|max_iterations|hard_budget_cap|max_budget_usd|budget_ceiling|budget_cap|"
+        r"max_budget|hard_budget_ceiling|max_spend_usd|max_spend_cap|spend_ceiling|daily_spend_cap|"
+        r"hard_spend_cap|spend_cap)\s*[\"']?\s*[:=]\s*[\"']?\$?\d+(?:\.\d+)?(?!\w)",
+        re.IGNORECASE,
+    ),
+)
+
+_ANTI_SPOON_EXEMPT_RE = re.compile(
+    r"#\s*(?:anti-spoon-exempt|health-probe|rfc-limit|backpressure-governed|backpressure)\s*:",
+    re.IGNORECASE,
+)
+
 _CAP_NEGATION_RE = re.compile(
     r"\b(?:"
-    r"never|no\s+artificial|no\s+invented|no\s+(?:concurrency\s+|parallel\s+|slot\s+)?caps?|"
-    r"zero\s+(?:artificial\s+|invented\s+|slot\s+|concurrency\s+|parallel\s+)*caps?|"
-    r"zero\s+limits?|without\s+(?:artificial\s+|invented\s+)?caps?|"
+    r"never|no\s+artificial|no\s+invented|"
+    r"no\s+(?:concurrency\s+|parallel\s+|slot\s+|step\s+|turn\s+|budget\s+|spend\s+)?(?:caps?|ceilings?)|"
+    r"zero\s+(?:artificial\s+|invented\s+|slot\s+|concurrency\s+|parallel\s+|step\s+|turn\s+|budget\s+|spend\s+)*(?:caps?|ceilings?)|"
+    r"zero\s+limits?|without\s+(?:artificial\s+|invented\s+)?(?:caps?|ceilings?)|"
+    r"anti-?spoon|"
     r"do\s+not\s+(?:cap|limit|invent)|don't\s+(?:cap|limit|invent)|"
     r"forbid(?:s|den|ding)?|ban(?:s|ned|ning)?|eradicate(?:s|d|ing)?|"
     r"supersede(?:s|d|ing)?|reject(?:s|ed|ing)?|anti-?pattern|prohibit(?:s|ed|ing)?|"
@@ -343,6 +387,8 @@ __all__ = [
     "SCHEMA_VERSION",
     "DETECTOR_INVENTED_PARALLEL_CAP",
     "DETECTOR_INVENTED_CAP",
+    "DETECTOR_ANTI_SPOON_CAP",
+    "DETECTOR_INVENTED_LLM_TOKEN_OR_HISTORY_CAP",
     "DETECTOR_LEARNED_HELPLESSNESS_DEFER",
     "DETECTOR_INTENT_FLATTENING_CHECK",
     "DETECTOR_INTENT_META_SUBSTITUTION",
@@ -358,6 +404,8 @@ __all__ = [
     "_TEXT_SUFFIXES",
     "_TIER_NOUN",
     "_INVENTED_CAP_PATTERNS",
+    "_ANTI_SPOON_TEXT_PATTERNS",
+    "_ANTI_SPOON_EXEMPT_RE",
     "_CAP_NEGATION_RE",
     "_QUOTA_EXCUSE_PATTERNS",
     "_QUOTA_NEGATION_RE",

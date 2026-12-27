@@ -14,7 +14,7 @@ from ._responses import _advisory_response, _target_level_for
 from ._roles import _resolve_is_chief_of_staff, _resolve_shift_card_dict
 from ._shell import _count_launch_one_calls, _expand_command_candidates
 from ._state import _modify_l2_state
-from ._topology import _DEFAULT_TOPOLOGY
+from ._topology import _DEFAULT_TOPOLOGY, _resolve_non_central_shift_card
 from .cos_ops import (
     _READONLY_QUOTED_STR_RE,
     _is_exempt_bus_control_cmd,
@@ -236,6 +236,38 @@ def l1_execution_guard_decision(
     }
 
 
+def _extract_normalized_roles(source: dict[str, Any] | None) -> set[str]:
+    """Extract normalized role identifiers from ``role`` and ``composable_role`` fields."""
+    if not isinstance(source, dict):
+        return set()
+    roles: set[str] = set()
+    for key in ("role", "composable_role", "composableRole"):
+        val = source.get(key)
+        if isinstance(val, str):
+            norm = val.strip().lower()
+            if norm:
+                roles.add(norm)
+                roles.add(norm.replace("-", "_"))
+    return roles
+
+
+def _resolve_caller_roles(payload: dict[str, Any], ws_root: Path | None) -> set[str]:
+    """Resolve both ``role`` and ``composable_role`` from payload and active shift card."""
+    roles = _extract_normalized_roles(payload)
+    card = _resolve_shift_card_dict(payload, ws_root)
+    if isinstance(card, dict):
+        roles.update(_extract_normalized_roles(card))
+    if not (isinstance(card, dict) and (card.get("composable_role") or card.get("composableRole"))):
+        conv_id = _extract_caller_id(payload)
+        if conv_id:
+            art_dir = payload.get("artifactDirectoryPath")
+            art_path = Path(art_dir) if isinstance(art_dir, str) and art_dir.strip() else None
+            nc_card = _resolve_non_central_shift_card(payload, ws_root, conv_id, art_path)
+            if isinstance(nc_card, dict):
+                roles.update(_extract_normalized_roles(nc_card))
+    return roles
+
+
 @register_guard(priority=50, phases=("PreToolUse",))
 def check_command_ops_guards(ctx: GuardContext) -> dict[str, Any] | None:
     if not ctx.is_cmd:
@@ -255,18 +287,14 @@ def check_command_ops_guards(ctx: GuardContext) -> dict[str, Any] | None:
         )
         is_exempt_bus = _is_exempt_bus_control_cmd(cmd_text)
         is_exempt_readonly = _is_exempt_readonly_meta_cmd(cmd_text)
-        raw_role = payload.get("role")
-        if not raw_role:
-            _card = _resolve_shift_card_dict(payload, ws_root)
-            if isinstance(_card, dict):
-                raw_role = _card.get("role")
-        caller_role = str(raw_role or "").strip().lower()
-        readonly_roles = {
-            str(r).strip().lower()
-            for r in (topo.get("readonly_exempt_roles") or _DEFAULT_TOPOLOGY["readonly_exempt_roles"])
-            if str(r).strip()
-        }
-        is_exempt_readonly_role = caller_role in readonly_roles
+        caller_roles = _resolve_caller_roles(payload, ws_root)
+        readonly_roles: set[str] = set()
+        for r in (topo.get("readonly_exempt_roles") or _DEFAULT_TOPOLOGY["readonly_exempt_roles"]):
+            norm = str(r).strip().lower()
+            if norm:
+                readonly_roles.add(norm)
+                readonly_roles.add(norm.replace("-", "_"))
+        is_exempt_readonly_role = bool(caller_roles & readonly_roles)
         l2_is_del, l2_is_verif = (
             _is_l3_delegation_call(ctx.tool_name or "", ctx.args, l2_enforce_mode=ctx.l2_mode)
             if (level == "L2" and ctx.l2_mode != "off")

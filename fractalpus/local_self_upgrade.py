@@ -1,0 +1,1677 @@
+"""Canary-shielded ``<3-min`` local self-upgrade from a verified local ``main`` checkout.
+
+Zero hardcoded usernames or machine-local paths. Passes ``CREATE_NO_WINDOW`` on every
+Windows subprocess call. Reuses ``fractalpus.plugin_recovery`` for atomic copy-slot
+rotation/rollback and ``fractalpus.hook_isolation_canary`` for 5/5 isolated hook checks,
+plus an in-module native-enabled deny-parity canary.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Callable, Sequence
+
+from fractalpus.hook_isolation_canary import (
+    audit_hooks_pure_stdlib,
+    run_hook_isolation_canary,
+)
+from fractalpus.plugin_recovery import (
+    activate_staged_plugin,
+    backup_path,
+    is_link,
+    plugin_lock,
+    quarantine_and_restore,
+)
+
+_NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+_SCHEMA_VERSION = "1.0"
+_RECEIPT_REL_PATH = Path(".ops") / "rsi" / "host_upgrade_receipts.jsonl"
+_INSTALL_MARKER_FILE = ".fractalpus-managed"
+_DEFAULT_SHARED_DB_NAME = "fractalpus-native.db"
+
+_PLUGIN_COPY_EXCLUDES: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".ops",
+        ".github",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "node_modules",
+        "dist",
+        "build",
+        "target",
+        "tests",
+        "benchmarks",
+    }
+)
+_PLUGIN_COPY_EXCLUDE_SUFFIXES: frozenset[str] = frozenset({".pyc", ".pyo", ".pyd"})
+_VERSION_IN_PYPROJECT_RE = re.compile(r'^\s*version\s*=\s*"([^"]+)"\s*$', re.MULTILINE)
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_SEMVER_PARSE_RE = re.compile(
+    r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+)
+_PYTHON_EXE_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?$", re.IGNORECASE)
+_FRACTALPUS_EXE_RE = re.compile(r"^fractalpus(?:\.(?:exe|cmd|bat))?$", re.IGNORECASE)
+_PYTHON_VALUE_FLAGS: frozenset[str] = frozenset({"-X", "-W", "-Q"})
+_PYTHON_BOOL_FLAGS_RE = re.compile(r"^-[bBdEhiIOqRsSuvVx]+$")
+_NATIVE_FALLBACK_STDERR_TOKENS: tuple[str, ...] = (
+    "native hook rejected",
+    "native hook execution failed",
+    "native hook non-zero exit",
+    "native hook invalid json",
+    "native hook invalid response",
+    "native hook path error",
+    "native hook hash error",
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _sha256_file(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
+def _atomic_write_bytes(dest: Path, data: bytes, *, make_executable: bool = False) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(dest.parent),
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(data)
+            tf.flush()
+            os.fsync(tf.fileno())
+        if make_executable and os.name != "nt":
+            os.chmod(tmp_path, 0o755)
+        os.replace(tmp_path, dest)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _atomic_copy_file(src: Path, dest: Path, *, make_executable: bool = False) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(dest.parent),
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            with src.open("rb") as in_fh:
+                shutil.copyfileobj(in_fh, tf, length=65536)
+            tf.flush()
+            os.fsync(tf.fileno())
+        if make_executable and os.name != "nt":
+            os.chmod(tmp_path, 0o755)
+        os.replace(tmp_path, dest)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _run_git(repo_root: Path, *git_args: str, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *git_args],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        shell=False,
+        creationflags=_NO_WINDOW_FLAGS,
+        check=False,
+    )
+
+
+def _read_repo_version(repo_root: Path) -> str:
+    plugin_json = repo_root / "plugin.json"
+    if plugin_json.is_file():
+        try:
+            data = json.loads(plugin_json.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                ver = str(data.get("version") or "").strip()
+                if ver:
+                    return ver
+        except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
+            pass
+    pyproject = repo_root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            text = pyproject.read_text(encoding="utf-8-sig")
+            match = _VERSION_IN_PYPROJECT_RE.search(text)
+            if match:
+                return match.group(1).strip()
+        except (OSError, UnicodeDecodeError):
+            pass
+    return "0.0.0"
+
+
+def _default_plugins_dir() -> Path:
+    return Path.home() / ".gemini" / "config" / "plugins"
+
+
+def _default_native_stage_dirs(repo_root: Path) -> list[Path]:
+    dirs = [repo_root / ".ops" / "native"]
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(local_app) if local_app else Path.home() / "AppData" / "Local"
+        dirs.append(base / "fractalpus" / "bin")
+    else:
+        dirs.append(Path.home() / ".local" / "bin")
+    return dirs
+
+
+def _native_binary_name() -> str:
+    return "fractalpus-native.exe" if os.name == "nt" else "fractalpus-native"
+
+
+def _parse_semver_tuple(raw: str | None) -> tuple[int, int, int, int] | None:
+    """Parse ``[v]X.Y.Z[-pre][+build]`` into ``(major, minor, patch, is_release)``."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    match = _SEMVER_PARSE_RE.match(text)
+    if not match:
+        return None
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    is_release = 0 if match.group(4) else 1
+    return (major, minor, patch, is_release)
+
+
+def _is_proven_older_version(proc_ver: str, target_ver: str) -> bool:
+    """Return True only when ``proc_ver`` is strictly and unambiguously older than ``target_ver``."""
+    p_tuple = _parse_semver_tuple(proc_ver)
+    t_tuple = _parse_semver_tuple(target_ver)
+    if p_tuple is None or t_tuple is None:
+        return False
+    if p_tuple[:3] != t_tuple[:3]:
+        return p_tuple[:3] < t_tuple[:3]
+    # Same major.minor.patch: prerelease < final release; two prereleases are ambiguous.
+    return p_tuple[3] == 0 and t_tuple[3] == 1
+
+
+def _split_cmdline_tokens(cmdline: str) -> list[str]:
+    text = str(cmdline or "").strip()
+    if not text:
+        return []
+    try:
+        raw_tokens = shlex.split(text, posix=(os.name != "nt"))
+    except ValueError:
+        raw_tokens = text.split()
+    return [tok.strip().strip('"').strip("'") for tok in raw_tokens if tok.strip().strip('"').strip("'")]
+
+
+def _exe_basename_lower(token: str) -> str:
+    return token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def _is_exact_mcp_serve_cmdline(cmdline: str) -> bool:
+    """Match only real ``fractalpus mcp serve`` or ``python -m fractalpus mcp serve`` invocations."""
+    tokens = _split_cmdline_tokens(cmdline)
+    if len(tokens) < 3:
+        return False
+    exe_name = _exe_basename_lower(tokens[0])
+    if _FRACTALPUS_EXE_RE.match(exe_name):
+        return tokens[1].lower() == "mcp" and tokens[2].lower() == "serve"
+    if _PYTHON_EXE_RE.match(exe_name):
+        idx = 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "-m":
+                return (
+                    idx + 3 < len(tokens)
+                    and tokens[idx + 1].lower() == "fractalpus"
+                    and tokens[idx + 2].lower() == "mcp"
+                    and tokens[idx + 3].lower() == "serve"
+                )
+            if tok in _PYTHON_VALUE_FLAGS:
+                idx += 2
+                continue
+            if tok.startswith(("-X", "-W", "-Q")) and len(tok) > 2:
+                idx += 1
+                continue
+            if _PYTHON_BOOL_FLAGS_RE.match(tok):
+                idx += 1
+                continue
+            return False
+    return False
+
+
+def _read_last_receipt_sha(repo_root: Path, *, require_native_rebuilt: bool = False) -> str | None:
+    receipt_file = repo_root / _RECEIPT_REL_PATH
+    if not receipt_file.is_file():
+        return None
+    last_sha: str | None = None
+    try:
+        for line in receipt_file.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                row = json.loads(stripped)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if not (isinstance(row, dict) and row.get("ok") is True):
+                continue
+            if require_native_rebuilt:
+                if row.get("native_rebuilt") is not True:
+                    continue
+                native_sha = str(row.get("native_sha256") or "").strip()
+                if not _HEX64_RE.match(native_sha):
+                    continue
+            sha = str(row.get("merge_commit_sha") or "").strip()
+            if sha:
+                last_sha = sha
+    except OSError:
+        return None
+    return last_sha
+
+
+def _append_receipt(receipt_path: Path, receipt: dict[str, Any]) -> bool:
+    try:
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(receipt, separators=(",", ":")) + "\n"
+        with receipt_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+        return True
+    except OSError as exc:
+        print(
+            f"[local-upgrade] WARNING: failed to append receipt {receipt_path}: {exc}",
+            file=sys.stderr,
+        )
+        return False
+
+
+def verify_local_main(repo_root: Path | str, *, require_main: bool = True) -> dict[str, Any]:
+    """Verify git repo, resolve HEAD commit SHA, branch name, and package version.
+
+    Refuses non-``main`` branches when ``require_main=True``.
+    """
+    root = Path(repo_root).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"Repository root does not exist: {root}")
+
+    top_proc = _run_git(root, "rev-parse", "--show-toplevel")
+    if top_proc.returncode != 0:
+        detail = (top_proc.stderr or top_proc.stdout or "").strip()
+        raise ValueError(f"Not a git repository: {root} ({detail})")
+
+    branch_proc = _run_git(root, "rev-parse", "--abbrev-ref", "HEAD")
+    if branch_proc.returncode != 0:
+        detail = (branch_proc.stderr or branch_proc.stdout or "").strip()
+        raise ValueError(f"Failed to resolve git branch in {root}: {detail}")
+    branch = branch_proc.stdout.strip()
+
+    if require_main and branch != "main":
+        raise ValueError(
+            f"Refusing local self-upgrade from branch {branch!r}; expected 'main'."
+        )
+
+    sha_proc = _run_git(root, "rev-parse", "HEAD")
+    if sha_proc.returncode != 0:
+        detail = (sha_proc.stderr or sha_proc.stdout or "").strip()
+        raise ValueError(f"Failed to resolve HEAD commit SHA in {root}: {detail}")
+    merge_commit_sha = sha_proc.stdout.strip()
+    if not merge_commit_sha:
+        raise ValueError(f"Empty HEAD commit SHA in {root}")
+
+    status_proc = _run_git(root, "status", "--porcelain")
+    dirty = bool(status_proc.returncode == 0 and status_proc.stdout.strip())
+    version = _read_repo_version(root)
+    return {
+        "repo_root": str(root),
+        "branch": branch,
+        "merge_commit_sha": merge_commit_sha,
+        "short_sha": merge_commit_sha[:8],
+        "version": version,
+        "dirty": dirty,
+    }
+
+
+def build_wheel_once(
+    repo_root: Path | str,
+    wheel_dir: Path | str,
+    *,
+    python_exe: str | None = None,
+    timeout: float = 180.0,
+) -> dict[str, Any]:
+    """Build a single wheel once via ``pip wheel --no-deps --no-build-isolation``."""
+    root = Path(repo_root).expanduser().resolve()
+    out_dir = Path(wheel_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    exe = str(python_exe or sys.executable)
+
+    before = {p.name for p in out_dir.glob("*.whl")}
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        [
+            exe,
+            "-m",
+            "pip",
+            "wheel",
+            "--no-deps",
+            "--no-build-isolation",
+            "--wheel-dir",
+            str(out_dir),
+            str(root),
+        ],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        shell=False,
+        creationflags=_NO_WINDOW_FLAGS,
+        check=False,
+    )
+    elapsed_s = round(time.perf_counter() - t0, 3)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-800:]
+        raise RuntimeError(f"pip wheel failed (rc={proc.returncode}): {detail}")
+
+    all_wheels = sorted(out_dir.glob("*.whl"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    new_wheels = [p for p in all_wheels if p.name not in before]
+    selected = new_wheels[0] if new_wheels else (all_wheels[0] if all_wheels else None)
+    if selected is None or not selected.is_file():
+        raise RuntimeError(f"pip wheel succeeded but produced no .whl in {out_dir}")
+
+    return {
+        "wheel_path": selected,
+        "wheel_name": selected.name,
+        "wheel_sha256": _sha256_file(selected),
+        "elapsed_s": elapsed_s,
+    }
+
+
+def _is_windows_apps_stub(candidate: str | Path) -> bool:
+    parts = [p.lower() for p in Path(str(candidate)).parts]
+    return "windowsapps" in parts
+
+
+def _read_configured_interpreters(repo_root: Path | None) -> list[str]:
+    out: list[str] = []
+    env_val = os.environ.get("FRACTALPUS_LOCAL_PYTHONS", "").strip()
+    if env_val:
+        for chunk in re.split(r"[,;\r\n]+", env_val):
+            cleaned = chunk.strip().strip('"').strip("'")
+            if cleaned:
+                out.append(cleaned)
+    if repo_root is not None:
+        for cfg_path in (repo_root / ".ops" / "fractalpus.json", repo_root / "fractalpus.config.json"):
+            if not cfg_path.is_file():
+                continue
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            for section_key in ("local_upgrade", "upgrade"):
+                section = data.get(section_key)
+                if isinstance(section, dict):
+                    raw_list = section.get("python_interpreters")
+                    if isinstance(raw_list, list):
+                        for item in raw_list:
+                            if isinstance(item, str) and item.strip():
+                                out.append(item.strip())
+    return out
+
+
+def _probe_python_interpreter(candidate: str | Path, timeout: float = 5.0) -> str | None:
+    if _is_windows_apps_stub(candidate):
+        return None
+    raw_str = str(candidate).strip()
+    if not raw_str:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                raw_str,
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                "import json, sys; print(json.dumps({'exe': sys.executable, 'ver': list(sys.version_info[:3])}))",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+            creationflags=_NO_WINDOW_FLAGS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    try:
+        info = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (json.JSONDecodeError, ValueError, IndexError):
+        return None
+    if not isinstance(info, dict):
+        return None
+    ver = info.get("ver")
+    if not isinstance(ver, list) or len(ver) < 2:
+        return None
+    if (int(ver[0]), int(ver[1])) < (3, 10):
+        return None
+    exe = str(info.get("exe") or "").strip()
+    if not exe or _is_windows_apps_stub(exe):
+        return None
+    return exe
+
+
+def discover_local_python_interpreters(
+    *,
+    repo_root: Path | str | None = None,
+    extra_interpreters: Sequence[str | Path] | None = None,
+    probe_where: bool = True,
+) -> list[str]:
+    """Discover, probe (>=3.10), filter WindowsApps stubs, and deduplicate local Python binaries."""
+    root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
+    candidates: list[str] = [sys.executable]
+
+    if extra_interpreters:
+        for item in extra_interpreters:
+            text = str(item).strip()
+            if text:
+                candidates.append(text)
+
+    candidates.extend(_read_configured_interpreters(root))
+
+    if probe_where:
+        cmd = ["where.exe", "python"] if os.name == "nt" else ["which", "-a", "python3", "python"]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                shell=False,
+                creationflags=_NO_WINDOW_FLAGS,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                for line in proc.stdout.splitlines():
+                    cleaned = line.strip()
+                    if cleaned:
+                        candidates.append(cleaned)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    discovered: list[str] = []
+    seen_canonical: set[str] = set()
+    for cand in candidates:
+        if _is_windows_apps_stub(cand):
+            continue
+        resolved_exe = _probe_python_interpreter(cand)
+        if resolved_exe is None:
+            continue
+        canonical = os.path.normcase(os.path.realpath(resolved_exe))
+        if canonical in seen_canonical:
+            continue
+        seen_canonical.add(canonical)
+        discovered.append(os.path.realpath(resolved_exe))
+    return discovered
+
+
+def install_wheel_across_interpreters(
+    wheel_path: Path | str,
+    interpreters: Sequence[str | Path],
+    *,
+    expected_version: str | None = None,
+    timeout: float = 120.0,
+) -> list[dict[str, Any]]:
+    """Force-reinstall wheel across all interpreters and verify import with ``PYTHONPATH=''``."""
+    whl = Path(wheel_path).expanduser().resolve()
+    if not whl.is_file():
+        raise FileNotFoundError(f"Wheel not found: {whl}")
+    norm_expected = str(expected_version or "").strip().lstrip("v") if expected_version is not None else ""
+
+    results: list[dict[str, Any]] = []
+    clean_env = dict(os.environ)
+    clean_env["PYTHONPATH"] = ""
+
+    with tempfile.TemporaryDirectory(prefix="fractalpus-whl-verify-") as tmp_cwd:
+        for raw_exe in interpreters:
+            exe = str(raw_exe)
+            row: dict[str, Any] = {
+                "interpreter": exe,
+                "ok": False,
+                "version": "",
+                "install_rc": None,
+                "verify_rc": None,
+                "error": None,
+            }
+            try:
+                inst = subprocess.run(
+                    [exe, "-m", "pip", "install", "--force-reinstall", "--no-deps", str(whl)],
+                    cwd=tmp_cwd,
+                    env=clean_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    shell=False,
+                    creationflags=_NO_WINDOW_FLAGS,
+                    check=False,
+                )
+                row["install_rc"] = inst.returncode
+                if inst.returncode != 0:
+                    row["error"] = (inst.stderr or inst.stdout or "").strip()[-400:]
+                    results.append(row)
+                    continue
+
+                ver_proc = subprocess.run(
+                    [exe, "-B", "-c", "import fractalpus; print(getattr(fractalpus, '__version__', ''))"],
+                    cwd=tmp_cwd,
+                    env=clean_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                    shell=False,
+                    creationflags=_NO_WINDOW_FLAGS,
+                    check=False,
+                )
+                row["verify_rc"] = ver_proc.returncode
+                if ver_proc.returncode != 0:
+                    row["error"] = (ver_proc.stderr or ver_proc.stdout or "").strip()[-400:]
+                    results.append(row)
+                    continue
+                imported_ver = ver_proc.stdout.strip()
+                row["version"] = imported_ver
+                if not imported_ver:
+                    row["error"] = "empty imported fractalpus.__version__"
+                    results.append(row)
+                    continue
+                if norm_expected and imported_ver.lstrip("v") != norm_expected:
+                    row["error"] = (
+                        f"imported version mismatch: got {imported_ver!r}, expected {norm_expected!r}"
+                    )
+                    results.append(row)
+                    continue
+                row["ok"] = True
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                row["error"] = f"{type(exc).__name__}: {exc}"
+            results.append(row)
+    return results
+
+
+def discover_local_blood_compiler() -> Path | None:
+    """Locate a local Blood compiler binary without hardcoded usernames."""
+    for env_key in ("BLOOD_BIN", "FRACTALPUS_BLOOD_BIN"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            cand = Path(raw).expanduser()
+            if cand.is_file():
+                return cand.resolve()
+
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            cand = Path(local_app) / "Programs" / "Blood" / "bin" / "blood.exe"
+            if cand.is_file():
+                return cand.resolve()
+
+    which_blood = shutil.which("blood")
+    if which_blood:
+        cand = Path(which_blood)
+        if cand.is_file():
+            return cand.resolve()
+
+    home_name = "blood.exe" if os.name == "nt" else "blood"
+    home_cand = Path.home() / ".blood" / "bin" / home_name
+    if home_cand.is_file():
+        return home_cand.resolve()
+
+    return None
+
+
+def _native_source_changed_since_last_receipt(repo_root: Path) -> bool:
+    last_sha = _read_last_receipt_sha(repo_root, require_native_rebuilt=True)
+    if not last_sha:
+        return True
+    diff_proc = _run_git(repo_root, "diff", "--name-only", last_sha, "HEAD", "--", "fractalpus-native")
+    if diff_proc.returncode != 0:
+        return True
+    return bool(diff_proc.stdout.strip())
+
+
+def _default_shared_blood_db() -> Path:
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(local_app) if local_app else Path.home() / "AppData" / "Local"
+        return base / "fractalpus" / "cache" / _DEFAULT_SHARED_DB_NAME
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg_cache) if xdg_cache else Path.home() / ".cache"
+    return base / "fractalpus" / _DEFAULT_SHARED_DB_NAME
+
+
+def _write_sha256sums_for_binary(dir_path: Path, binary_name: str, digest_hex: str) -> Path:
+    sums_path = dir_path / "SHA256SUMS.txt"
+    _atomic_write_bytes(sums_path, f"{digest_hex.lower()}  {binary_name}\n".encode("utf-8"))
+    return sums_path
+
+
+def build_and_stage_native_blood(
+    repo_root: Path | str,
+    *,
+    stage_dirs: Sequence[Path | str] | None = None,
+    blood_bin: str | Path | None = None,
+    force_rebuild: bool = False,
+    timeout: float = 180.0,
+) -> dict[str, Any]:
+    """Build unified ``fractalpus-native`` from ``fractalpus-native/cli``, self-test, and stage atomically."""
+    root = Path(repo_root).expanduser().resolve()
+    cli_dir = root / "fractalpus-native" / "cli"
+    bin_name = _native_binary_name()
+    target_dirs = [Path(d).expanduser().resolve() for d in stage_dirs] if stage_dirs is not None else _default_native_stage_dirs(root)
+    primary_bin = target_dirs[0] / bin_name if target_dirs else (root / ".ops" / "native" / bin_name)
+
+    should_build = force_rebuild or (not primary_bin.is_file()) or _native_source_changed_since_last_receipt(root)
+    if not should_build:
+        existing_sha = _sha256_file(primary_bin) if primary_bin.is_file() else None
+        return {
+            "ok": True,
+            "rebuilt": False,
+            "skipped_reason": "unchanged_since_last_receipt",
+            "binary_path": str(primary_bin),
+            "sha256": existing_sha,
+            "staged_paths": [str(primary_bin)],
+        }
+
+    if not cli_dir.is_dir():
+        return {
+            "ok": False,
+            "rebuilt": False,
+            "error": f"Native CLI source directory not found: {cli_dir}",
+            "binary_path": None,
+            "sha256": None,
+            "staged_paths": [],
+        }
+
+    compiler = Path(blood_bin).expanduser().resolve() if blood_bin is not None else discover_local_blood_compiler()
+    if compiler is None or not compiler.is_file():
+        return {
+            "ok": False,
+            "rebuilt": False,
+            "error": "Local Blood compiler not found (checked BLOOD_BIN, FRACTALPUS_BLOOD_BIN, LOCALAPPDATA, PATH, ~/.blood/bin).",
+            "binary_path": None,
+            "sha256": None,
+            "staged_paths": [],
+        }
+
+    shared_db = _default_shared_blood_db()
+    shared_db.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="fractalpus-native-build-") as tmp_dir:
+        tmp_out = Path(tmp_dir) / bin_name
+        build_proc = subprocess.run(
+            [str(compiler), "build", "--release", "-o", str(tmp_out), "--db", str(shared_db)],
+            cwd=str(cli_dir),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+            creationflags=_NO_WINDOW_FLAGS,
+            check=False,
+        )
+        if build_proc.returncode != 0 or not tmp_out.is_file():
+            detail = (build_proc.stderr or build_proc.stdout or "").strip()[-800:]
+            return {
+                "ok": False,
+                "rebuilt": False,
+                "error": f"blood build failed (rc={build_proc.returncode}): {detail}",
+                "binary_path": None,
+                "sha256": None,
+                "staged_paths": [],
+            }
+
+        selftest_proc = subprocess.run(
+            [str(tmp_out), "self-test", "--json"],
+            cwd=tmp_dir,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            shell=False,
+            creationflags=_NO_WINDOW_FLAGS,
+            check=False,
+        )
+        if selftest_proc.returncode != 0:
+            detail = (selftest_proc.stderr or selftest_proc.stdout or "").strip()[-400:]
+            return {
+                "ok": False,
+                "rebuilt": False,
+                "error": f"fractalpus-native self-test failed (rc={selftest_proc.returncode}): {detail}",
+                "binary_path": None,
+                "sha256": None,
+                "staged_paths": [],
+            }
+        try:
+            st_payload = json.loads(selftest_proc.stdout.strip())
+        except (json.JSONDecodeError, ValueError) as exc:
+            return {
+                "ok": False,
+                "rebuilt": False,
+                "error": f"fractalpus-native self-test emitted invalid JSON: {exc}",
+                "binary_path": None,
+                "sha256": None,
+                "staged_paths": [],
+            }
+        if not isinstance(st_payload, dict) or st_payload.get("ok") is not True:
+            return {
+                "ok": False,
+                "rebuilt": False,
+                "error": f"fractalpus-native self-test returned ok!=true: {st_payload!r}",
+                "binary_path": None,
+                "sha256": None,
+                "staged_paths": [],
+            }
+
+        digest_hex = _sha256_file(tmp_out)
+        staged_paths: list[str] = []
+        for sdir in target_dirs:
+            dest_bin = sdir / bin_name
+            _atomic_copy_file(tmp_out, dest_bin, make_executable=True)
+            _write_sha256sums_for_binary(sdir, bin_name, digest_hex)
+            staged_paths.append(str(dest_bin))
+
+    return {
+        "ok": True,
+        "rebuilt": True,
+        "binary_path": staged_paths[0] if staged_paths else None,
+        "sha256": digest_hex,
+        "staged_paths": staged_paths,
+        "compiler": str(compiler),
+    }
+
+
+def _probe_dispatcher_case(
+    name: str,
+    expected: str,
+    argv: list[str],
+    payload: dict[str, Any],
+    workspace: str,
+    env: dict[str, str],
+    *,
+    expect_native: bool = False,
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "name": name,
+        "ok": False,
+        "blocked": False,
+        "native_fallback_detected": False,
+    }
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=workspace,
+            env=env,
+            input=json.dumps(payload).encode("utf-8"),
+            capture_output=True,
+            timeout=15.0,
+            shell=False,
+            creationflags=_NO_WINDOW_FLAGS,
+            check=False,
+        )
+        row["exit_code"] = proc.returncode
+        stderr_lower = (proc.stderr or b"").decode("utf-8", errors="replace").lower()
+        fallback_detected = any(tok in stderr_lower for tok in _NATIVE_FALLBACK_STDERR_TOKENS)
+        row["native_fallback_detected"] = fallback_detected
+        if proc.returncode != 0:
+            return row
+        resp = json.loads(proc.stdout.decode("utf-8-sig"))
+        if not isinstance(resp, dict):
+            return row
+        nested = resp.get("hookSpecificOutput") or {}
+        if not isinstance(nested, dict):
+            return row
+        decisions = {
+            str(obj.get(key, "")).strip().lower()
+            for obj in (resp, nested)
+            for key in ("decision", "permissionDecision")
+        }
+        blocked = bool(decisions & {"deny", "block"})
+        row["blocked"] = blocked
+        verdict_ok = blocked if expected == "deny" else ("allow" in decisions and not blocked)
+        if expect_native and fallback_detected:
+            row["ok"] = False
+            row["error"] = "native_fallback_detected"
+        else:
+            row["ok"] = verdict_ok
+    except (OSError, ValueError, UnicodeDecodeError, subprocess.TimeoutExpired) as exc:
+        row["error"] = type(exc).__name__
+    return row
+
+
+def run_native_deny_parity_canary(
+    plugin_root: Path | str,
+    *,
+    python_exe: str | None = None,
+    native_bin: str | Path | None = None,
+    native_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Run PreToolUse deny-parity canary with native hooks ENABLED under ``-I -S -B``."""
+    root = Path(plugin_root).resolve()
+    dispatcher = root / "hooks" / "pre_tool_use_dispatcher.py"
+    if not dispatcher.is_file():
+        return {"ok": False, "probes": [], "error": f"missing dispatcher: {dispatcher}"}
+
+    expect_native = native_bin is not None
+    argv = [str(python_exe or sys.executable), "-I", "-S", "-B", str(dispatcher)]
+    cases = [
+        ("benign_command", "allow", "run_command", {"CommandLine": "echo hello"}),
+        ("secret_command", "deny", "run_command", {"CommandLine": "echo ghp_" + "x" * 36}),
+        ("forbidden_write", "deny", "write_file", {"file_path": ".env", "content": "NAME=value"}),
+        ("forbidden_read", "deny", "read_file", {"Path": ".env"}),
+    ]
+    probes: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="fractalpus-native-canary-") as workspace:
+        ws_path = Path(workspace)
+        (ws_path / ".git").mkdir()
+        (ws_path / "fractalpus.config.json").write_text(
+            json.dumps({"safety_rails": {"forbidden_path_patterns": [r"\.env$"]}}) + "\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ)
+        env.pop("FRACTALPUS_DISABLE_NATIVE_HOOKS", None)
+        env.pop("FRACTALPUS_DISABLE_NATIVE_BLOOD", None)
+        env.update(
+            {
+                "PYTHONPATH": "",
+                "PYTHONNOUSERSITE": "1",
+                "HOME": workspace,
+                "USERPROFILE": workspace,
+                "PLUGIN_ROOT": str(root),
+                "FRACTALPUS_ROOT": str(root),
+                "FRACTALPUS_NO_AUTO_PLUGIN_SYNC": "1",
+                "FRACTALPUS_OPS_DIR": str(ws_path / ".ops"),
+                "FRACTALPUS_USER_CONFIG": str(ws_path / "config.json"),
+            }
+        )
+        if native_bin is not None:
+            env["FRACTALPUS_NATIVE_HOOK_BIN"] = str(native_bin)
+        if native_sha256 is not None:
+            env["FRACTALPUS_NATIVE_HOOK_SHA256"] = str(native_sha256).strip()
+
+        for name, expected, tool, args in cases:
+            case_args = dict(args)
+            if name == "forbidden_read":
+                case_args["Path"] = str(ws_path / ".env")
+            payload: dict[str, Any] = {
+                "cwd": workspace,
+                "workspacePaths": [workspace],
+                "level": "L3",
+                "toolCall": {"name": tool, "args": case_args},
+            }
+            probes.append(
+                _probe_dispatcher_case(
+                    name,
+                    expected,
+                    argv,
+                    payload,
+                    workspace,
+                    env,
+                    expect_native=expect_native,
+                )
+            )
+
+    native_fallback = any(bool(p.get("native_fallback_detected")) for p in probes)
+    return {
+        "ok": all(p["ok"] for p in probes),
+        "native_bin_requested": expect_native,
+        "native_fallback_detected": native_fallback,
+        "native_bin": str(native_bin) if native_bin is not None else None,
+        "probes": probes,
+    }
+
+
+def _copy_plugin_tree(
+    source_root: Path,
+    staged_dir: Path,
+    *,
+    commit_sha: str,
+    version: str,
+    create_dir: bool = True,
+) -> None:
+    """Copy plugin runtime payload into ``staged_dir`` excluding VCS/dev/cache dirs."""
+    if create_dir:
+        staged_dir.mkdir(parents=True, exist_ok=False)
+
+    def _ignore(directory: str, names: list[str]) -> set[str]:
+        ignored: set[str] = set()
+        for name in names:
+            if name in _PLUGIN_COPY_EXCLUDES:
+                ignored.add(name)
+                continue
+            if Path(name).suffix.lower() in _PLUGIN_COPY_EXCLUDE_SUFFIXES:
+                ignored.add(name)
+        return ignored
+
+    for entry in source_root.iterdir():
+        if entry.name in _PLUGIN_COPY_EXCLUDES:
+            continue
+        dest = staged_dir / entry.name
+        if entry.is_dir():
+            shutil.copytree(entry, dest, ignore=_ignore, symlinks=False)
+        elif entry.is_file():
+            if entry.suffix.lower() in _PLUGIN_COPY_EXCLUDE_SUFFIXES:
+                continue
+            shutil.copy2(entry, dest)
+
+    marker_payload = {
+        "managed": True,
+        "install_mode": "copy",
+        "source_repo": str(source_root),
+        "commit_sha": commit_sha,
+        "version": version,
+        "installed_utc": _utc_now_iso(),
+    }
+    _atomic_write_bytes(
+        staged_dir / _INSTALL_MARKER_FILE,
+        (json.dumps(marker_payload, indent=2) + "\n").encode("utf-8"),
+    )
+
+
+def _verify_plugin_slot(
+    plugin_root: Path,
+    interpreters: Sequence[str],
+    *,
+    native_bin: str | Path | None = None,
+    native_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Run pure-stdlib AST audit, isolated 5/5 canary (all interpreters), and native deny-parity canary."""
+    violations = audit_hooks_pure_stdlib(plugin_root / "hooks")
+    iso_results: list[dict[str, Any]] = []
+    for exe in interpreters:
+        res = run_hook_isolation_canary(plugin_root, python_exe=exe, isolated=True)
+        res["interpreter"] = exe
+        iso_results.append(res)
+    canary_5of5_ok = (not violations) and bool(iso_results) and all(r.get("ok") is True for r in iso_results)
+
+    native_res = run_native_deny_parity_canary(
+        plugin_root,
+        python_exe=interpreters[0] if interpreters else sys.executable,
+        native_bin=native_bin,
+        native_sha256=native_sha256,
+    )
+    native_ok = native_res.get("ok") is True
+    return {
+        "ok": canary_5of5_ok and native_ok,
+        "violations": violations,
+        "canary_5of5_ok": canary_5of5_ok,
+        "isolation_results": iso_results,
+        "native_deny_parity_ok": native_ok,
+        "native_canary": native_res,
+    }
+
+
+def _default_list_mcp_processes() -> list[dict[str, Any]]:
+    """Enumerate running ``fractalpus mcp serve`` processes via OS tooling."""
+    procs: list[dict[str, Any]] = []
+    if os.name == "nt":
+        ps_script = (
+            "Get-CimInstance Win32_Process | "
+            "Where-Object { $_.CommandLine -match 'fractalpus' -and $_.CommandLine -match 'mcp' -and $_.CommandLine -match 'serve' } | "
+            "Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress"
+        )
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                shell=False,
+                creationflags=_NO_WINDOW_FLAGS,
+                check=False,
+            )
+            raw = proc.stdout.strip()
+            if proc.returncode == 0 and raw:
+                parsed = json.loads(raw)
+                items = parsed if isinstance(parsed, list) else [parsed]
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    pid = item.get("ProcessId")
+                    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                        procs.append(
+                            {
+                                "pid": pid,
+                                "ppid": item.get("ParentProcessId"),
+                                "cmdline": str(item.get("CommandLine") or ""),
+                            }
+                        )
+        except (OSError, json.JSONDecodeError, ValueError, subprocess.TimeoutExpired):
+            return []
+        return procs
+
+    try:
+        proc = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,args="],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            shell=False,
+            creationflags=_NO_WINDOW_FLAGS,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            for line in proc.stdout.splitlines():
+                parts = line.strip().split(None, 2)
+                if len(parts) < 3:
+                    continue
+                try:
+                    pid = int(parts[0])
+                    ppid = int(parts[1])
+                except ValueError:
+                    continue
+                cmdline = parts[2]
+                if _is_exact_mcp_serve_cmdline(cmdline):
+                    procs.append({"pid": pid, "ppid": ppid, "cmdline": cmdline})
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return procs
+
+
+def _default_kill_pid(pid: int) -> bool:
+    """Terminate an exact numeric PID (never by process name / ``taskkill /IM``)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if pid in (os.getpid(), os.getppid()):
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+        return True
+    except OSError:
+        if os.name == "nt":
+            try:
+                proc = subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/F"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    shell=False,
+                    creationflags=_NO_WINDOW_FLAGS,
+                    check=False,
+                )
+                return proc.returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+        return False
+
+
+def _extract_version_from_proc(entry: dict[str, Any]) -> str:
+    declared: list[str] = []
+    raw_ver = entry.get("version")
+    if isinstance(raw_ver, str) and raw_ver.strip():
+        declared.append(raw_ver.strip())
+    tokens = _split_cmdline_tokens(str(entry.get("cmdline") or ""))
+    for idx, tok in enumerate(tokens):
+        if tok == "--version":
+            if idx + 1 < len(tokens) and tokens[idx + 1].strip():
+                declared.append(tokens[idx + 1].strip())
+        elif tok.startswith("--version="):
+            val = tok.split("=", 1)[1].strip()
+            if val:
+                declared.append(val)
+    if not declared:
+        return ""
+    if len(set(declared)) != 1:
+        return ""
+    return declared[0]
+
+
+def recycle_stale_mcp_processes(
+    target_version: str,
+    *,
+    process_lister: Callable[[], list[dict[str, Any]]] | None = None,
+    process_killer: Callable[[int], bool] | None = None,
+) -> dict[str, Any]:
+    """Terminate ONLY proven-older ``fractalpus mcp serve`` processes by exact numeric PID."""
+    norm_target = str(target_version or "").strip()
+    lister = process_lister if process_lister is not None else _default_list_mcp_processes
+    killer = process_killer if process_killer is not None else _default_kill_pid
+    self_pid = os.getpid()
+    parent_pid = os.getppid()
+
+    entries = lister() or []
+    recycled_pids: list[int] = []
+    kept_pids: list[int] = []
+    errors: list[str] = []
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        pid = entry.get("pid")
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            continue
+        cmdline = str(entry.get("cmdline") or "")
+        if not _is_exact_mcp_serve_cmdline(cmdline):
+            continue
+        if pid in (self_pid, parent_pid):
+            kept_pids.append(pid)
+            continue
+
+        proc_ver = _extract_version_from_proc(entry)
+        if not _is_proven_older_version(proc_ver, norm_target):
+            kept_pids.append(pid)
+            continue
+
+        try:
+            if killer(pid):
+                recycled_pids.append(pid)
+            else:
+                errors.append(f"failed_to_terminate_pid:{pid}")
+        except Exception as exc:
+            errors.append(f"pid:{pid}:{type(exc).__name__}:{exc}")
+
+    return {
+        "target_version": norm_target,
+        "inspected_count": len(entries),
+        "recycled_pids": recycled_pids,
+        "kept_pids": kept_pids,
+        "errors": errors,
+    }
+
+
+def _rmtree_safe(path: Path) -> None:
+    if path.exists() and not is_link(path):
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _is_dir_lock_error(exc: BaseException) -> bool:
+    """Return True for Windows sharing violations (WinError 32/5) or PermissionError on dir rename."""
+    if isinstance(exc, PermissionError):
+        return True
+    return isinstance(exc, OSError) and getattr(exc, "winerror", None) in (5, 32)
+
+
+def _sync_tree_in_place(src_dir: Path, dst_dir: Path) -> None:
+    """Atomically overwrite files from ``src_dir`` into ``dst_dir`` and prune removed entries."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    src_files: set[Path] = set()
+    src_dirs: set[Path] = set()
+
+    for dirpath, dirnames, filenames in os.walk(src_dir, topdown=True, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(src_dir)
+        if rel_dir != Path("."):
+            src_dirs.add(rel_dir)
+            target_dir = dst_dir / rel_dir
+            if target_dir.exists() and (is_link(target_dir) or not target_dir.is_dir()):
+                target_dir.unlink()
+            target_dir.mkdir(parents=True, exist_ok=True)
+        for dname in dirnames:
+            sub_rel = rel_dir / dname if rel_dir != Path(".") else Path(dname)
+            src_dirs.add(sub_rel)
+            target_sub = dst_dir / sub_rel
+            if target_sub.exists() and (is_link(target_sub) or not target_sub.is_dir()):
+                target_sub.unlink()
+            target_sub.mkdir(parents=True, exist_ok=True)
+        for fname in filenames:
+            file_rel = rel_dir / fname if rel_dir != Path(".") else Path(fname)
+            src_files.add(file_rel)
+            src_file = src_dir / file_rel
+            dst_file = dst_dir / file_rel
+            if dst_file.exists() and dst_file.is_dir() and not is_link(dst_file):
+                shutil.rmtree(dst_file)
+            elif is_link(dst_file):
+                dst_file.unlink()
+            _atomic_copy_file(src_file, dst_file)
+
+    for dirpath, dirnames, filenames in os.walk(dst_dir, topdown=False, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(dst_dir)
+        for fname in filenames:
+            file_rel = rel_dir / fname if rel_dir != Path(".") else Path(fname)
+            if file_rel not in src_files:
+                (dst_dir / file_rel).unlink()
+        for dname in dirnames:
+            sub_rel = rel_dir / dname if rel_dir != Path(".") else Path(dname)
+            if sub_rel not in src_dirs:
+                sub_path = dst_dir / sub_rel
+                if is_link(sub_path):
+                    try:
+                        sub_path.unlink()
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        sub_path.rmdir()
+                    except OSError:
+                        pass
+
+
+def _snapshot_dir_to_backup(live: Path, backup: Path) -> None:
+    """Copy ``live`` into ``backup`` atomically, falling back to in-place sync if ``backup`` is locked."""
+    tmp_backup = live.with_name(f".{live.name}.backup-tmp.{os.urandom(4).hex()}")
+    retired: Path | None = None
+    try:
+        shutil.copytree(live, tmp_backup, symlinks=False)
+        if backup.exists():
+            retired = live.with_name(f".{live.name}.backup-{time.time_ns()}")
+            try:
+                backup.rename(retired)
+                tmp_backup.rename(backup)
+            except OSError as exc:
+                if not _is_dir_lock_error(exc):
+                    if retired.exists() and not backup.exists():
+                        retired.rename(backup)
+                    raise
+                if retired.exists() and not backup.exists():
+                    retired.rename(backup)
+                retired = None
+                _sync_tree_in_place(tmp_backup, backup)
+        else:
+            tmp_backup.rename(backup)
+    finally:
+        if tmp_backup.exists():
+            _rmtree_safe(tmp_backup)
+        if retired is not None and retired.exists():
+            _rmtree_safe(retired)
+
+
+def _activate_staged_in_place_fallback(
+    staged: Path,
+    live: Path,
+    verify: Callable[[Path], bool],
+) -> None:
+    """Windows WinError 32 fallback: backup live, atomically overwrite files from staged + prune, verify or roll back."""
+    backup = backup_path(live)
+    if is_link(live) or is_link(backup) or (backup.exists() and not backup.is_dir()):
+        raise OSError("refusing in-place activation on linked or invalid plugin copy slot")
+    if not live.is_dir() or not staged.is_dir():
+        raise OSError("in-place activation fallback requires existing staged and live directories")
+
+    temp_quarantine: Path | None = None
+    if verify(live):
+        _snapshot_dir_to_backup(live, backup)
+        rollback_source = backup
+    else:
+        temp_quarantine = live.with_name(f".{live.name}.quarantined.{time.time_ns()}")
+        shutil.copytree(live, temp_quarantine, symlinks=False)
+        rollback_source = backup if (backup.is_dir() and verify(backup)) else temp_quarantine
+
+    try:
+        _sync_tree_in_place(staged, live)
+        _rmtree_safe(staged)
+        if not verify(live):
+            raise OSError("post-swap hook canary failed")
+    except BaseException:
+        _sync_tree_in_place(rollback_source, live)
+        raise
+    else:
+        if temp_quarantine is not None and temp_quarantine.exists():
+            _rmtree_safe(temp_quarantine)
+
+
+def run_local_self_upgrade(
+    repo_root: Path | str,
+    *,
+    plugins_dir: Path | str | None = None,
+    skip_native: bool = False,
+    rebuild_native: bool = False,
+    dry_run: bool = False,
+    require_main: bool = True,
+    extra_interpreters: Sequence[str | Path] | None = None,
+    probe_where: bool = True,
+    native_bin: str | Path | None = None,
+    native_sha256: str | None = None,
+    blood_bin: str | Path | None = None,
+    stage_dirs: Sequence[Path | str] | None = None,
+    process_lister: Callable[[], list[dict[str, Any]]] | None = None,
+    process_killer: Callable[[int], bool] | None = None,
+    skip_wheel: bool = False,
+    receipt_path: Path | str | None = None,
+    stage_mutator: Callable[[Path], None] | None = None,
+    post_swap_verifier: Callable[[Path], bool] | None = None,
+) -> dict[str, Any]:
+    """Execute the full canary-shielded local self-upgrade transaction."""
+    t0 = time.perf_counter()
+    root = Path(repo_root).expanduser().resolve()
+    target_plugins_dir = Path(plugins_dir).expanduser().resolve() if plugins_dir is not None else _default_plugins_dir()
+    live_plugin = target_plugins_dir / "fractalpus"
+    final_receipt_path = Path(receipt_path).expanduser().resolve() if receipt_path is not None else (root / _RECEIPT_REL_PATH)
+
+    meta = verify_local_main(root, require_main=require_main)
+    merge_sha = meta["merge_commit_sha"]
+    short_sha = meta["short_sha"]
+    version = meta["version"]
+
+    interpreters = discover_local_python_interpreters(
+        repo_root=root,
+        extra_interpreters=extra_interpreters,
+        probe_where=probe_where,
+    )
+    if not interpreters:
+        raise RuntimeError("No runnable Python >= 3.10 interpreters discovered.")
+
+    receipt: dict[str, Any] = {
+        "schema_version": _SCHEMA_VERSION,
+        "ok": False,
+        "merge_commit_sha": merge_sha,
+        "version": version,
+        "dirty_checkout": bool(meta.get("dirty")),
+        "live_swap_utc": _utc_now_iso(),
+        "elapsed_s": 0.0,
+        "interpreters_verified": [],
+        "native_rebuilt": False,
+        "native_sha256": None,
+        "canary_5of5_ok": False,
+        "native_deny_parity_ok": False,
+        "rolled_back": False,
+        "mcp_recycled_pids": [],
+        "error": None,
+    }
+
+    if dry_run:
+        receipt.update(
+            {
+                "ok": True,
+                "dry_run": True,
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+                "interpreters_verified": [{"interpreter": p, "ok": True, "dry_run": True} for p in interpreters],
+                "plugins_dir": str(target_plugins_dir),
+                "live_plugin": str(live_plugin),
+            }
+        )
+        return receipt
+
+    wheel_info: dict[str, Any] | None = None
+    native_info: dict[str, Any] | None = None
+    active_native_bin = native_bin
+    active_native_sha = native_sha256
+    staged = target_plugins_dir / f".fractalpus.staging.{short_sha}.{os.urandom(4).hex()}"
+    staged_created = False
+    swapped_copy_slot = False
+    had_live_before = False
+    mcp_recycled = False
+    backup_slot = backup_path(live_plugin)
+
+    def _run_mcp_recycle_once() -> None:
+        nonlocal mcp_recycled
+        if mcp_recycled:
+            return
+        recycle_info = recycle_stale_mcp_processes(
+            version,
+            process_lister=process_lister,
+            process_killer=process_killer,
+        )
+        mcp_recycled = True
+        receipt["mcp_recycled_pids"] = list(recycle_info["recycled_pids"])
+        if recycle_info["errors"]:
+            receipt["mcp_recycle_errors"] = list(recycle_info["errors"])
+        if os.name == "nt" and recycle_info["recycled_pids"] and process_killer is None:
+            time.sleep(0.25)
+
+    def _rollback_swapped_plugin() -> None:
+        if not swapped_copy_slot or is_link(live_plugin):
+            return
+        try:
+            if not had_live_before:
+                if live_plugin.exists():
+                    shutil.rmtree(live_plugin)
+                if not live_plugin.exists():
+                    receipt["rolled_back"] = True
+                else:
+                    receipt["rollback_error"] = f"fresh install removal incomplete: {live_plugin}"
+            elif backup_slot.exists() and not is_link(backup_slot):
+                try:
+                    quarantine_and_restore(live_plugin, backup_slot)
+                except OSError as q_exc:
+                    if not (_is_dir_lock_error(q_exc) and live_plugin.is_dir() and not is_link(live_plugin)):
+                        raise
+                    _sync_tree_in_place(backup_slot, live_plugin)
+                receipt["rolled_back"] = True
+        except OSError as rb_exc:
+            receipt["rollback_error"] = f"{type(rb_exc).__name__}: {rb_exc}"
+
+    try:
+        # 1. Acquire plugin_lock FIRST, stage & run preflight canaries, recycle stale MCP PIDs before swap,
+        # and activate plugin atomically (with Windows WinError 32 in-place fallback) before mutating wheels or native binaries.
+        target_plugins_dir.mkdir(parents=True, exist_ok=True)
+        with plugin_lock(live_plugin):
+            if is_link(live_plugin):
+                # Do not destructively rename a linked dev slot; verify live target directly.
+                verify_info = _verify_plugin_slot(
+                    live_plugin,
+                    interpreters,
+                    native_bin=active_native_bin,
+                    native_sha256=active_native_sha,
+                )
+                receipt["canary_5of5_ok"] = bool(verify_info["canary_5of5_ok"])
+                receipt["native_deny_parity_ok"] = bool(verify_info["native_deny_parity_ok"])
+                receipt["slot_mode"] = "linked"
+                if not verify_info["ok"]:
+                    raise RuntimeError(
+                        f"Linked plugin canary failed: violations={verify_info['violations']}, "
+                        f"canary_5of5_ok={verify_info['canary_5of5_ok']}, "
+                        f"native_deny_parity_ok={verify_info['native_deny_parity_ok']}"
+                    )
+            else:
+                had_live_before = live_plugin.exists()
+                staged.mkdir(parents=True, exist_ok=False)
+                staged_created = True
+                _copy_plugin_tree(root, staged, commit_sha=merge_sha, version=version, create_dir=False)
+                if stage_mutator is not None:
+                    stage_mutator(staged)
+
+                preflight = _verify_plugin_slot(
+                    staged,
+                    interpreters,
+                    native_bin=active_native_bin,
+                    native_sha256=active_native_sha,
+                )
+                receipt["canary_5of5_ok"] = bool(preflight["canary_5of5_ok"])
+                receipt["native_deny_parity_ok"] = bool(preflight["native_deny_parity_ok"])
+                receipt["slot_mode"] = "copy"
+
+                if not preflight["ok"]:
+                    receipt["rolled_back"] = True
+                    raise RuntimeError(
+                        f"Staged plugin canary failed: violations={preflight['violations']}, "
+                        f"canary_5of5_ok={preflight['canary_5of5_ok']}, "
+                        f"native_deny_parity_ok={preflight['native_deny_parity_ok']}"
+                    )
+
+                # Recycle stale fractalpus mcp serve PIDs BEFORE renaming live_plugin so open cwd handles release.
+                _run_mcp_recycle_once()
+
+                def _verify_for_swap(candidate_path: Path) -> bool:
+                    res = _verify_plugin_slot(
+                        candidate_path,
+                        interpreters,
+                        native_bin=active_native_bin,
+                        native_sha256=active_native_sha,
+                    )
+                    if not res["ok"]:
+                        return False
+                    # Only invoke post_swap_verifier after `staged` has been activated onto `live`.
+                    if (
+                        post_swap_verifier is not None
+                        and not staged.exists()
+                        and candidate_path.resolve() == live_plugin.resolve()
+                    ):
+                        return bool(post_swap_verifier(candidate_path))
+                    return True
+
+                try:
+                    activate_staged_plugin(staged, live_plugin, _verify_for_swap)
+                    receipt["swap_strategy"] = "atomic_rename"
+                except OSError as swap_exc:
+                    if (
+                        _is_dir_lock_error(swap_exc)
+                        and live_plugin.is_dir()
+                        and staged.is_dir()
+                        and not is_link(live_plugin)
+                    ):
+                        try:
+                            _activate_staged_in_place_fallback(staged, live_plugin, _verify_for_swap)
+                            receipt["swap_strategy"] = "in_place_winerror32_fallback"
+                        except BaseException:
+                            receipt["rolled_back"] = True
+                            raise
+                    else:
+                        receipt["rolled_back"] = True
+                        raise
+                except BaseException:
+                    receipt["rolled_back"] = True
+                    raise
+
+                swapped_copy_slot = True
+                receipt["prev_known_good"] = str(backup_slot) if backup_slot.exists() else None
+
+            # 2. Build wheel once & install across all discovered interpreters (after plugin verified & swapped).
+            if not skip_wheel:
+                try:
+                    with tempfile.TemporaryDirectory(prefix="fractalpus-local-whl-") as wheel_dir:
+                        wheel_info = build_wheel_once(root, wheel_dir, python_exe=interpreters[0])
+                        install_results = install_wheel_across_interpreters(
+                            wheel_info["wheel_path"],
+                            interpreters,
+                            expected_version=version,
+                        )
+                    receipt["interpreters_verified"] = install_results
+                    failed_installs = [r for r in install_results if not r.get("ok")]
+                    if failed_installs:
+                        raise RuntimeError(
+                            f"Wheel install/verify failed on {len(failed_installs)} interpreter(s): "
+                            f"{failed_installs[0].get('interpreter')}: {failed_installs[0].get('error')}"
+                        )
+                except Exception:
+                    _rollback_swapped_plugin()
+                    raise
+            else:
+                receipt["interpreters_verified"] = [
+                    {"interpreter": p, "ok": True, "skipped_wheel": True} for p in interpreters
+                ]
+
+            # 3. Optional native Blood rebuild + atomic staging (after plugin & wheel verified).
+            if not skip_native:
+                try:
+                    native_info = build_and_stage_native_blood(
+                        root,
+                        stage_dirs=stage_dirs,
+                        blood_bin=blood_bin,
+                        force_rebuild=rebuild_native,
+                    )
+                    if not native_info.get("ok"):
+                        raise RuntimeError(str(native_info.get("error") or "native Blood build failed"))
+                    receipt["native_rebuilt"] = bool(native_info.get("rebuilt"))
+                    receipt["native_sha256"] = native_info.get("sha256")
+                    if active_native_bin is None and native_info.get("binary_path"):
+                        active_native_bin = native_info["binary_path"]
+                        active_native_sha = native_info.get("sha256")
+                        post_native = run_native_deny_parity_canary(
+                            live_plugin,
+                            python_exe=interpreters[0],
+                            native_bin=active_native_bin,
+                            native_sha256=active_native_sha,
+                        )
+                        receipt["native_deny_parity_ok"] = bool(post_native.get("ok"))
+                        if not post_native.get("ok"):
+                            raise RuntimeError(
+                                f"Post-native deny-parity canary failed: {post_native}"
+                            )
+                except Exception:
+                    _rollback_swapped_plugin()
+                    raise
+
+        # 4. Recycle stale/lagging fractalpus mcp serve processes if not already recycled pre-swap (e.g. linked slot).
+        _run_mcp_recycle_once()
+        receipt["live_swap_utc"] = _utc_now_iso()
+        receipt["ok"] = True
+        if wheel_info is not None:
+            receipt["wheel_name"] = wheel_info["wheel_name"]
+            receipt["wheel_sha256"] = wheel_info["wheel_sha256"]
+    except Exception as exc:
+        receipt["ok"] = False
+        receipt["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        if staged_created and (staged.exists() or is_link(staged)):
+            _rmtree_safe(staged)
+        receipt["elapsed_s"] = round(time.perf_counter() - t0, 3)
+        _append_receipt(final_receipt_path, receipt)
+
+    return receipt
+
+
+def run_local_self_upgrade_cli(args: argparse.Namespace) -> int:
+    """CLI handler invoked when ``fractalpus upgrade --local-main`` is passed."""
+    raw_repo = getattr(args, "repo_root", None) or getattr(args, "repo", None)
+    repo_root = Path(raw_repo).expanduser().resolve() if raw_repo else Path.cwd().resolve()
+    plugins_dir = getattr(args, "plugins_dir", None)
+    skip_native = bool(getattr(args, "skip_native", False))
+    rebuild_native = bool(getattr(args, "rebuild_native", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    as_json = bool(getattr(args, "json", False))
+
+    try:
+        receipt = run_local_self_upgrade(
+            repo_root,
+            plugins_dir=plugins_dir,
+            skip_native=skip_native,
+            rebuild_native=rebuild_native,
+            dry_run=dry_run,
+        )
+    except Exception as exc:
+        err_payload = {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        if as_json:
+            print(json.dumps(err_payload, indent=2))
+        else:
+            print(f"[local-upgrade] FAILED: {err_payload['error']}", file=sys.stderr)
+        return 1
+
+    if as_json:
+        print(json.dumps(receipt, indent=2))
+    else:
+        status = "OK" if receipt.get("ok") else "FAILED"
+        print(
+            f"[local-upgrade] {status} version={receipt.get('version')} "
+            f"sha={str(receipt.get('merge_commit_sha') or '')[:8]} "
+            f"elapsed={receipt.get('elapsed_s')}s "
+            f"canary5={receipt.get('canary_5of5_ok')} "
+            f"native_parity={receipt.get('native_deny_parity_ok')} "
+            f"rolled_back={receipt.get('rolled_back')}"
+        )
+        if receipt.get("error"):
+            print(f"  error: {receipt['error']}", file=sys.stderr)
+    return 0 if receipt.get("ok") else 1

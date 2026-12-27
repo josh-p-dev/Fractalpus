@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from fractalpus.effective_work import evaluate_decision_effect_gates
 from fractalpus.immune.negative_ledger_antibodies import (
     AntibodyEvaluationResult,
     NegativeLedgerAntibody,
@@ -34,6 +35,7 @@ from fractalpus.jev_cells.rubric_self_optimizer import (
     brier_score_multiclass,
     compute_e_value_brier_diff,
     compute_f1_accuracy,
+    compute_log_e_value_brier_diff,
     diagnose_rubric,
     evaluate_promotion_gate,
     evaluate_rubric,
@@ -57,18 +59,29 @@ def _assert_decision_contract_v1(contract: dict[str, Any]) -> None:
     assert isinstance(contract.get("default_on"), bool)
 
 
-def _assert_decision_effect_v1(effect: dict[str, Any]) -> None:
+def _assert_decision_effect_v1(
+    effect: dict[str, Any],
+    *,
+    contract: dict[str, Any] | None = None,
+    expect_default_honest_invoked: bool = True,
+) -> None:
     assert isinstance(effect, dict)
     assert effect.get("schema_version") == "DecisionEffectV1"
     assert isinstance(effect.get("producer_id"), str) and effect["producer_id"]
     assert effect.get("claimed_state") in {"EFFECTIVE", "INVOKED"}
-    assert effect.get("provenance") == "live_execution"
     delta = effect.get("behavioral_delta")
     assert isinstance(delta, dict)
     assert isinstance(delta.get("changed"), bool)
     assert "before" in delta
     assert "after" in delta
     assert isinstance(delta.get("receipt_id"), str) and delta["receipt_id"]
+    if expect_default_honest_invoked:
+        assert effect.get("claimed_state") == "INVOKED"
+        assert effect.get("provenance") == "dry_run"
+        assert delta.get("changed") is False
+        if contract is not None:
+            gate_res = evaluate_decision_effect_gates(None, contract=contract, effect=effect)
+            assert gate_res["operational_credit"] == pytest.approx(0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -434,18 +447,111 @@ def test_promotion_gate_multiclass_class_union_consistency() -> None:
         for i in range(30)
     ]
     verdict = evaluate_promotion_gate(inc, cand, inc_obs, cand_obs, e_value_threshold=20.0)
-    expected_inc = brier_score_multiclass(
-        [o.prediction for o in inc_obs], [o.outcome for o in inc_obs], classes=("a", "b", "c")
-    )
-    expected_cand = brier_score_multiclass(
-        [o.prediction for o in cand_obs], [o.outcome for o in cand_obs], classes=("a", "b", "c")
-    )
+    # Hand-calculated exact multiclass Brier scores over union class set ("a", "b", "c"):
+    # inc:  {"a": 0.9, "b": 0.1, "c": 0.0} vs "c" -> 0.9^2 + 0.1^2 + (0.0-1)^2 = 1.82
+    # cand: {"a": 0.05, "b": 0.05, "c": 0.9} vs "c" -> 0.05^2 + 0.05^2 + (0.9-1)^2 = 0.015
+    expected_inc = 1.82
+    expected_cand = 0.015
     assert verdict.incumbent_heldout_brier == pytest.approx(expected_inc, abs=1e-12)
     assert verdict.candidate_heldout_brier == pytest.approx(expected_cand, abs=1e-12)
     assert verdict.heldout_brier_delta == pytest.approx(expected_inc - expected_cand, abs=1e-12)
     assert verdict.promoted is True
     assert verdict.e_value >= 20.0
-    _assert_decision_effect_v1(verdict.decision_effect)
+    _assert_decision_effect_v1(verdict.decision_effect, contract=verdict.decision_contract)
+
+
+def test_astra_p0_p1_p2_rubric_regressions(tmp_path: Path) -> None:
+    inc = RubricSpec("gate", "v1", "noul", "Return true if CI passes.")
+    cand = RubricSpec("gate", "v2", "noul", "Return true when exit code is 0.")
+
+    # P0 #1: 7 identical predictions with conflicting outcomes -> MUST NOT promote
+    inc_conflict = [
+        RubricObservation(f"c{i}", "gate", "v1", "noul", 0.2, 1, split="heldout") for i in range(7)
+    ]
+    cand_conflict = [
+        RubricObservation(f"c{i}", "gate", "v2", "noul", 0.9, 0, split="heldout") for i in range(7)
+    ]
+    v_conflict = evaluate_promotion_gate(inc, cand, inc_conflict, cand_conflict)
+    assert v_conflict.promoted is False
+
+    # P0 #1: Duplicate obs_ids -> fail-closed
+    inc_dup = [
+        RubricObservation("dup", "gate", "v1", "noul", 0.1, 1, split="heldout"),
+        RubricObservation("dup", "gate", "v1", "noul", 0.1, 1, split="heldout"),
+    ]
+    cand_dup = [
+        RubricObservation("dup", "gate", "v2", "noul", 0.9, 1, split="heldout"),
+        RubricObservation("dup", "gate", "v2", "noul", 0.9, 1, split="heldout"),
+    ]
+    assert evaluate_promotion_gate(inc, cand, inc_dup, cand_dup).promoted is False
+
+    # P0 #1: Disjoint obs_ids (positional pairing trap) -> fail-closed
+    inc_disjoint = [RubricObservation(f"inc_{i}", "gate", "v1", "noul", 0.1, 1, split="heldout") for i in range(10)]
+    cand_disjoint = [RubricObservation(f"cand_{i}", "gate", "v2", "noul", 0.9, 1, split="heldout") for i in range(10)]
+    v_disjoint = evaluate_promotion_gate(inc, cand, inc_disjoint, cand_disjoint)
+    assert v_disjoint.promoted is False
+    assert v_disjoint.heldout_count == 0
+
+    # P0 #1: Mismatched wire_type -> fail-closed
+    cand_score = RubricSpec("gate", "v2", "score", "Score CI.")
+    assert evaluate_promotion_gate(inc, cand_score, inc_disjoint, inc_disjoint).promoted is False
+
+    # P0 #2 & P2 #9: Split conflict & malformed records safely skipped in load_observations_jsonl
+    rec_path = tmp_path / "rec.jsonl"
+    out_path = tmp_path / "out.jsonl"
+    rec_path.write_text(
+        "\n".join(
+            [
+                json.dumps({"obs_id": "s1", "rubric_id": "r", "rubric_version": "v1", "wire_type": "noul", "prediction": 0.5, "split": "train"}),
+                json.dumps({"obs_id": "s2", "rubric_id": "r", "rubric_version": "v1", "wire_type": "noul", "prediction": 0.5, "input_tokens": 10**400}),
+                json.dumps({"obs_id": "s3", "rubric_id": "r", "rubric_version": "v1", "wire_type": "noul", "prediction": 0.5, "metadata": "not-a-dict"}),
+                json.dumps({"obs_id": "s4", "rubric_id": "r", "rubric_version": "v1", "wire_type": "noul", "prediction": 50.0, "outcome": 1}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_path.write_text(json.dumps({"obs_id": "s1", "outcome": 1, "split": "heldout"}) + "\n", encoding="utf-8")
+    loaded, skipped = load_observations_jsonl(rec_path, outcomes_path=out_path)
+    assert loaded == []
+    assert skipped == 4
+
+    # P1 #3: Invalid scoring inputs raise ValueError (no silent clamping or label imputation)
+    with pytest.raises(ValueError):
+        brier_score_binary([50.0], [1])
+    with pytest.raises(ValueError):
+        brier_score_binary([float("nan")], [1])
+    with pytest.raises(ValueError):
+        brier_score_binary([True], [1])  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        brier_score_multiclass([None], ["a"])  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        brier_score_multiclass([{"a": 0.2, "b": 0.2}], ["a"])
+
+    # P1 #4: 1,108 consecutive wins stay finite & JSON-serializable in log-space
+    log_e = compute_log_e_value_brier_diff([0.81] * 1108, [0.01] * 1108)
+    e_val = compute_e_value_brier_diff([0.81] * 1108, [0.01] * 1108)
+    assert math.isfinite(log_e) and log_e > math.log(20.0)
+    assert math.isfinite(e_val) and e_val >= 20.0
+    json.dumps({"e_value": e_val})
+
+    # P1 #5: Semantic preservation (never invert polarity; preserve all compound clauses)
+    neg_spec = RubricSpec("fraud", "v1", "noul", "Return true when there is no evidence of fraud.")
+    neg_variants = propose_non_jagged_variants(neg_spec)
+    for v in neg_variants:
+        lower = v.instructions.lower()
+        assert "no evidence of fraud" in lower or "without evidence of fraud" in lower
+
+    comp_spec = RubricSpec("comp", "v1", "noul", "Does the patch pass tests and is the diff clean?")
+    comp_variants = propose_non_jagged_variants(comp_spec)
+    assert any("pass tests" in v.instructions.lower() and "diff clean" in v.instructions.lower() for v in comp_variants)
+
+    # P0 #1: optimize_rubric with no train incumbent observations fails closed
+    heldout_only = [
+        RubricObservation(f"h{i}", "gate", "v1", "noul", 0.2, 1, split="heldout") for i in range(10)
+    ]
+    res_no_train = optimize_rubric(inc, heldout_only)
+    assert res_no_train["promoted"] is False
 
 
 def test_pareto_archive_dominance_and_round_trip(tmp_path: Path) -> None:
@@ -837,3 +943,143 @@ def test_counterfactual_prevention_and_fast_predicate_timing() -> None:
         pred(sample_ctx)
     avg_ms = ((time.perf_counter() - t0) * 1000.0) / 500.0
     assert avg_ms < 1.0
+
+
+def test_astra_p0_p1_p2_antibody_regressions(tmp_path: Path) -> None:
+    # P0 #6: CLI flag secrets, JSON client_secret, DB URI, spaced Windows path, AND idempotence
+    cli_pw = "cli_" + "pass_42"
+    client_sec = "client_" + "sec_99"
+    db_pass = "db_" + "pw_77"
+    spaced_win = "C:\\" + "Users\\" + "Jane Doe" + "\\proj\\secret.py"
+    raw = (
+        f"--password {cli_pw} "
+        f'{{"client_secret": "{client_sec}"}} '
+        f"postgres://admin:{db_pass}@db.internal:5432/app "
+        f"at {spaced_win}"
+    )
+    once = scrub_local_paths_and_secrets(raw)
+    for leaked in (cli_pw, client_sec, db_pass, "Jane Doe"):
+        assert leaked not in once
+    assert scrub_local_paths_and_secrets(once) == once
+
+    # P1 #7: Real singularity_arena AUTO_REVERT shape + quarantine lifecycle folding
+    neg_file = tmp_path / "negative_ledger.jsonl"
+    neg_file.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "event": "AUTO_REVERT",
+                        "timestamp_utc": "2026-12-27T01:00:00Z",
+                        "candidate_ref": "cand-a",
+                        "candidate_sha": "sha_aaa111",
+                        "critical_regressions": ["latency_spike"],
+                        "entry_sha256": "ent_aaa111",
+                        "e_value": 25.0,
+                        "alpha": 0.05,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "AUTO_REVERT",
+                        "timestamp_utc": "2026-12-27T02:00:00Z",
+                        "candidate_ref": "cand-b",
+                        "candidate_sha": "sha_bbb222",
+                        "critical_regressions": ["test_failure"],
+                        "entry_sha256": "ent_bbb222",
+                        "e_value": 30.0,
+                        "alpha": 0.05,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "quarantine",
+                        "entry_sha256": "ent_bbb222",
+                        "reason": "flaky fixture",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ar_entries, ar_skipped = mine_negative_ledger(negative_ledger_path=neg_file)
+    assert ar_skipped == 0
+    ar_abs = compile_antibodies(ar_entries)
+    assert len(ar_abs) == 1
+    assert "ent_aaa111" in ar_abs[0].source_receipt_ids
+    assert "ent_bbb222" not in ar_abs[0].source_receipt_ids
+    replay = evaluate_pre_dispatch(
+        {"brief": "replay sha_aaa111 latency_spike", "candidate_sha": "sha_aaa111"},
+        ar_abs,
+    )
+    assert replay.action == "BLOCK"
+    _assert_decision_effect_v1(replay.decision_effect, contract=replay.decision_contract)
+
+    # P1 #8: String "false" != auto_revert, go test != cargo test, no (file_a, cmd_b) cross-product
+    e_a = NegativeLedgerEntry(
+        entry_id="ea",
+        source="graveyard",
+        signature_key="sig-shared",
+        file_patterns=("file_a.py",),
+        command_patterns=("go test ./...",),
+        error_patterns=(),
+        anti_pattern_tags=(),
+        subsystem="core",
+        summary="A failed",
+        safe_alternative="Fix A",
+        is_auto_revert=False,
+        severity="warn",
+        receipt_id="rcpt-a",
+        created_at="2026-12-27T00:00:00Z",
+    )
+    e_b = NegativeLedgerEntry(
+        entry_id="eb",
+        source="graveyard",
+        signature_key="sig-shared",
+        file_patterns=("file_b.py",),
+        command_patterns=("cargo test",),
+        error_patterns=(),
+        anti_pattern_tags=(),
+        subsystem="core",
+        summary="B failed",
+        safe_alternative="Fix B",
+        is_auto_revert=False,
+        severity="warn",
+        receipt_id="rcpt-b",
+        created_at="2026-12-27T00:00:00Z",
+    )
+    merged_ab = compile_antibodies([e_a, e_b])[0]
+    assert merged_ab.matches({"files": ["file_a.py"], "commands": ["go test ./..."]}) is True
+    assert merged_ab.matches({"files": ["file_a.py"], "commands": ["cargo test"]}) is False
+
+    # Token boundary: "go test" must not match "cargo test"
+    go_ab = compile_antibodies([e_a])[0]
+    assert go_ab.matches({"files": ["file_a.py"], "commands": ["cargo test"]}) is False
+
+    # String "false" must NOT escalate auto_revert
+    bool_entries, _ = mine_negative_ledger(
+        trajectories=[
+            {
+                "entry_id": "bf",
+                "status": "failed",
+                "auto_revert": "false",
+                "files": ["x.py"],
+                "commands": ["pytest x.py"],
+                "summary": "Non-revert failure",
+            }
+        ]
+    )
+    assert len(bool_entries) == 1
+    assert bool_entries[0].is_auto_revert is False
+    assert compile_antibodies(bool_entries)[0].severity == "warn"
+
+    # P2 #9: Corrupt antibody JSONL records with bool/overflow safely skipped
+    bad_ab_path = tmp_path / "bad_ab.jsonl"
+    bad_ab_path.write_text(
+        json.dumps({"antibody_id": "x", "signature_key": "s", "auto_revert_count": True}) + "\n",
+        encoding="utf-8",
+    )
+    loaded_bad, skipped_bad = load_antibodies(bad_ab_path)
+    assert loaded_bad == []
+    assert skipped_bad == 1

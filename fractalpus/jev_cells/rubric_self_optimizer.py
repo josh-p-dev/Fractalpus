@@ -50,21 +50,6 @@ _NEGATION_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bnot\s+incomplete\b", re.IGNORECASE), "complete"),
     (re.compile(r"\bnot\s+incorrect\b", re.IGNORECASE), "correct"),
     (re.compile(r"\bnot\s+inactive\b", re.IGNORECASE), "active"),
-    (
-        re.compile(
-            r"\banswer\s+true\s+if\s+(?:it\s+is\s+)?(?:not|absent|missing|invalid|false)\b",
-            re.IGNORECASE,
-        ),
-        "answer true if it is explicitly present and valid",
-    ),
-    (
-        re.compile(r"\breturn\s+true\s+when\s+(?:there\s+is\s+)?no\b", re.IGNORECASE),
-        "return true when there is explicit evidence of",
-    ),
-    (
-        re.compile(r"\btrue\s*(?:=|->|means|maps to)\s*['\"]?no\b", re.IGNORECASE),
-        "true means yes",
-    ),
 )
 
 _COMPOUND_SPLIT_RE = re.compile(
@@ -337,11 +322,21 @@ class ParetoEntry:
         )
 
 
-def _require_finite_float(value: Any, name: str) -> float:
+def _require_finite_float(
+    value: Any,
+    name: str,
+    *,
+    allow_bool: bool = False,
+) -> float:
     if isinstance(value, bool):
+        if not allow_bool:
+            raise ValueError(f"{name} must be a real number, not bool")
         fval = 1.0 if value else 0.0
     elif isinstance(value, (int, float)):
-        fval = float(value)
+        try:
+            fval = float(value)
+        except OverflowError as exc:
+            raise ValueError(f"{name} overflows float range") from exc
     else:
         raise ValueError(f"{name} must be a real number, got {type(value).__name__}")
     if not math.isfinite(fval):
@@ -349,11 +344,35 @@ def _require_finite_float(value: Any, name: str) -> float:
     return fval
 
 
-def _validate_unit_prob(value: Any, name: str) -> float:
-    fval = _require_finite_float(value, name)
+def _validate_unit_prob(
+    value: Any,
+    name: str,
+    *,
+    allow_bool: bool = False,
+) -> float:
+    fval = _require_finite_float(value, name, allow_bool=allow_bool)
     if fval < 0.0 or fval > 1.0:
         raise ValueError(f"{name} must be in [0.0, 1.0], got {fval}")
     return fval
+
+
+def _validate_choice_prob_dict(
+    probs: Any,
+    name: str,
+) -> dict[str, float]:
+    if not isinstance(probs, Mapping):
+        raise ValueError(f"{name} must be a probability mapping, got {type(probs).__name__}")
+    if not probs:
+        raise ValueError(f"{name} must be a non-empty probability mapping")
+    cleaned: dict[str, float] = {}
+    for k, v in probs.items():
+        cleaned[str(k)] = _validate_unit_prob(v, f"{name}[{k!r}]", allow_bool=False)
+    total_mass = sum(cleaned.values())
+    if not math.isfinite(total_mass) or abs(total_mass - 1.0) > 1e-3:
+        raise ValueError(
+            f"{name} probability mass must sum to 1.0 (+/- 1e-3), got {total_mass}"
+        )
+    return cleaned
 
 
 def brier_score_binary(probs: Sequence[float], outcomes: Sequence[float]) -> float:
@@ -364,8 +383,8 @@ def brier_score_binary(probs: Sequence[float], outcomes: Sequence[float]) -> flo
         raise ValueError("probs and outcomes must be non-empty")
     total = 0.0
     for idx, (p_raw, y_raw) in enumerate(zip(probs, outcomes)):
-        p = _validate_unit_prob(p_raw, f"probs[{idx}]")
-        y = _validate_unit_prob(y_raw, f"outcomes[{idx}]")
+        p = _validate_unit_prob(p_raw, f"probs[{idx}]", allow_bool=False)
+        y = _validate_unit_prob(y_raw, f"outcomes[{idx}]", allow_bool=True)
         diff = p - y
         total += diff * diff
     return total / len(probs)
@@ -381,10 +400,14 @@ def brier_score_multiclass(
         raise ValueError("prob_dicts and outcomes must have equal length")
     if not prob_dicts:
         raise ValueError("prob_dicts and outcomes must be non-empty")
+    validated_dicts = [
+        _validate_choice_prob_dict(probs_raw, f"prob_dicts[{idx}]")
+        for idx, probs_raw in enumerate(prob_dicts)
+    ]
     if classes is None:
         label_set: set[str] = {str(y) for y in outcomes}
-        for d in prob_dicts:
-            label_set.update(str(k) for k in d)
+        for d in validated_dicts:
+            label_set.update(d.keys())
         class_list = sorted(label_set)
     else:
         class_list = [str(c) for c in classes]
@@ -392,16 +415,16 @@ def brier_score_multiclass(
         raise ValueError("classes must be non-empty")
 
     total = 0.0
-    for idx, (probs, y_raw) in enumerate(zip(prob_dicts, outcomes)):
+    for probs, y_raw in zip(validated_dicts, outcomes):
         y = str(y_raw)
         sample_loss = 0.0
         for cls_name in class_list:
-            p = _validate_unit_prob(probs.get(cls_name, 0.0), f"prob_dicts[{idx}][{cls_name!r}]")
+            p = probs.get(cls_name, 0.0)
             target = 1.0 if cls_name == y else 0.0
             diff = p - target
             sample_loss += diff * diff
         total += sample_loss
-    return total / len(prob_dicts)
+    return total / len(validated_dicts)
 
 
 def log_loss_binary(
@@ -418,8 +441,8 @@ def log_loss_binary(
         raise ValueError("eps must satisfy 0.0 < eps < 0.5")
     total = 0.0
     for idx, (p_raw, y_raw) in enumerate(zip(probs, outcomes)):
-        p = min(max(_validate_unit_prob(p_raw, f"probs[{idx}]"), eps), 1.0 - eps)
-        y = _validate_unit_prob(y_raw, f"outcomes[{idx}]")
+        p = min(max(_validate_unit_prob(p_raw, f"probs[{idx}]", allow_bool=False), eps), 1.0 - eps)
+        y = _validate_unit_prob(y_raw, f"outcomes[{idx}]", allow_bool=True)
         total += -(y * math.log(p) + (1.0 - y) * math.log(1.0 - p))
     return total / len(probs)
 
@@ -437,10 +460,11 @@ def log_loss_multiclass(
     if not (0.0 < eps < 0.5):
         raise ValueError("eps must satisfy 0.0 < eps < 0.5")
     total = 0.0
-    for idx, (probs, y_raw) in enumerate(zip(prob_dicts, outcomes)):
+    for idx, (probs_raw, y_raw) in enumerate(zip(prob_dicts, outcomes)):
+        probs = _validate_choice_prob_dict(probs_raw, f"prob_dicts[{idx}]")
         y = str(y_raw)
         p_raw = probs.get(y, 0.0)
-        p = min(max(_validate_unit_prob(p_raw, f"prob_dicts[{idx}][{y!r}]"), eps), 1.0 - eps)
+        p = min(max(p_raw, eps), 1.0 - eps)
         total += -math.log(p)
     return total / len(prob_dicts)
 
@@ -577,24 +601,25 @@ def spearman_correlation(xs: Sequence[float], ys: Sequence[float]) -> float | No
     return pearson_correlation(_average_ranks(x_vals), _average_ranks(y_vals))
 
 
-def compute_e_value_brier_diff(
+def compute_log_e_value_brier_diff(
     incumbent_briers: Sequence[float],
     candidate_briers: Sequence[float],
     *,
     is_multiclass: bool = False,
 ) -> float:
-    """Compute a valid sequential mixture-betting e-value under ``H0: E[d] <= 0``.
+    """Compute ``log(e_value)`` for the mixture-betting e-value under ``H0``.
 
-    For each paired sample ``i``, defines ``d_i = (incumbent_i - candidate_i) / scale``
-    where ``scale`` is ``2.0`` for multiclass Brier in ``[0, 2]`` and ``1.0`` for
-    binary Brier in ``[0, 1]``. Individual ``d_i`` are clamped to ``[-1.0, 1.0]``.
-    Averages ``prod_i (1 + lambda * d_i)`` over a fixed positive lambda grid in
-    log-space using log-sum-exp for numerical stability.
+    Sequential validity requires conditionally nonpositive expected gains
+    ``E[d_i | F_{i-1}] <= 0`` over unique precommitted evidence units
+    ``d_i = (incumbent_i - candidate_i) / scale`` bounded in ``[-1, 1]``
+    (``scale=2.0`` for multiclass Brier in ``[0, 2]``, ``1.0`` for binary
+    Brier in ``[0, 1]``). Duplicate ``obs_id`` rows are rejected by
+    ``evaluate_promotion_gate``.
     """
     if len(incumbent_briers) != len(candidate_briers):
         raise ValueError("incumbent_briers and candidate_briers must have equal length")
     if not incumbent_briers:
-        return 1.0
+        return 0.0
 
     scale = 2.0 if is_multiclass else 1.0
     diffs: list[float] = []
@@ -610,14 +635,31 @@ def compute_e_value_brier_diff(
         log_wealths.append(log_w)
 
     max_lw = max(log_wealths)
-    log_e = (
+    return (
         max_lw
         + math.log(sum(math.exp(lw - max_lw) for lw in log_wealths))
         - math.log(len(log_wealths))
     )
-    if log_e > 709.0:
-        return float("inf")
-    return math.exp(log_e)
+
+
+def compute_e_value_brier_diff(
+    incumbent_briers: Sequence[float],
+    candidate_briers: Sequence[float],
+    *,
+    is_multiclass: bool = False,
+) -> float:
+    """Compute a valid sequential mixture-betting e-value under ``H0: E[d] <= 0``.
+
+    Returns a JSON-safe finite float clamped at ``exp(709.0)`` on extreme
+    evidence; callers comparing against large thresholds should use
+    ``compute_log_e_value_brier_diff``.
+    """
+    log_e = compute_log_e_value_brier_diff(
+        incumbent_briers,
+        candidate_briers,
+        is_multiclass=is_multiclass,
+    )
+    return math.exp(min(log_e, 709.0))
 
 
 def _load_outcomes_index(
@@ -724,19 +766,53 @@ def load_observations_jsonl(
                 or rec.get("outcome_source")
                 or "ci"
             )
-            split = str(
-                (matched_outcome.get("split") if matched_outcome else None)
-                or rec.get("split")
-                or "train"
-            )
+
+            # Reject split conflicts between receipt and outcome records to prevent holdout leakage.
+            rec_split_raw = rec.get("split")
+            out_split_raw = matched_outcome.get("split") if matched_outcome is not None else None
+            rec_split = str(rec_split_raw).strip().lower() if rec_split_raw is not None and str(rec_split_raw).strip() else None
+            out_split = str(out_split_raw).strip().lower() if out_split_raw is not None and str(out_split_raw).strip() else None
+            if rec_split is not None and out_split is not None and rec_split != out_split:
+                skipped += 1
+                continue
+            split = out_split or rec_split or "train"
+
+            raw_latency = rec.get("latency_ms", 0.0)
+            raw_tokens = rec.get("input_tokens", 0)
+            raw_meta = rec.get("metadata")
             try:
-                latency_ms = float(rec.get("latency_ms") or 0.0)
-                input_tokens = int(rec.get("input_tokens") or 0)
-            except (TypeError, ValueError):
+                latency_ms = _require_finite_float(0.0 if raw_latency is None else raw_latency, "latency_ms")
+                if latency_ms < 0.0:
+                    raise ValueError("latency_ms must be >= 0")
+                if raw_tokens is None:
+                    input_tokens = 0
+                elif isinstance(raw_tokens, bool) or not isinstance(raw_tokens, int):
+                    raise ValueError("input_tokens must be an int")
+                else:
+                    input_tokens = raw_tokens
+                if input_tokens < 0:
+                    raise ValueError("input_tokens must be >= 0")
+                _require_finite_float(input_tokens, "input_tokens")
+                if raw_meta is not None and not isinstance(raw_meta, Mapping):
+                    raise ValueError("metadata must be a mapping")
+                if wire_type == "choice":
+                    _coerce_choice_probs(prediction)
+                else:
+                    pred_val = prediction
+                    if isinstance(pred_val, Mapping):
+                        for key in ("probability", "noul", "score", "expected_score"):
+                            if key in pred_val:
+                                pred_val = pred_val[key]
+                                break
+                    _require_finite_float(pred_val, "prediction", allow_bool=False)
+                    if wire_type == "noul":
+                        _validate_unit_prob(pred_val, "prediction", allow_bool=False)
+                        _validate_unit_prob(outcome, "outcome", allow_bool=True)
+            except (TypeError, ValueError, OverflowError):
                 skipped += 1
                 continue
 
-            meta = dict(rec.get("metadata") or {})
+            meta = dict(raw_meta or {})
             for extra_key in ("call_id", "state_digest", "requested_model", "answered_model"):
                 if extra_key in rec and extra_key not in meta:
                     meta[extra_key] = rec[extra_key]
@@ -760,19 +836,32 @@ def load_observations_jsonl(
     return observations, skipped
 
 
-def _normalize_scalar(value: Any, max_score: float | None, name: str) -> float:
-    fval = _require_finite_float(value, name)
+def _normalize_scalar(
+    value: Any,
+    max_score: float | None,
+    name: str,
+    *,
+    allow_bool: bool = False,
+) -> float:
+    fval = _require_finite_float(value, name, allow_bool=allow_bool)
     if max_score is not None and max_score > 1.0:
-        return max(0.0, min(1.0, fval / max_score))
-    return max(0.0, min(1.0, fval))
+        if fval < 0.0 or fval > max_score:
+            raise ValueError(f"{name} must be in [0.0, {max_score}], got {fval}")
+        return fval / max_score
+    if fval < 0.0 or fval > 1.0:
+        raise ValueError(f"{name} must be in [0.0, 1.0], got {fval}")
+    return fval
 
 
-def _coerce_choice_probs(pred: Any, label_hint: str) -> dict[str, float]:
-    if isinstance(pred, Mapping):
-        if "probabilities" in pred and isinstance(pred["probabilities"], Mapping):
-            return {str(k): float(v) for k, v in pred["probabilities"].items()}
-        return {str(k): float(v) for k, v in pred.items()}
-    return {str(pred): 1.0} if pred is not None else {label_hint: 0.0}
+def _coerce_choice_probs(pred: Any) -> dict[str, float]:
+    if pred is None or not isinstance(pred, Mapping):
+        raise ValueError("choice prediction must be a probability mapping")
+    if "probabilities" in pred:
+        probs_node = pred["probabilities"]
+        if not isinstance(probs_node, Mapping):
+            raise ValueError("choice prediction 'probabilities' must be a mapping")
+        return _validate_choice_prob_dict(probs_node, "prediction.probabilities")
+    return _validate_choice_prob_dict(pred, "prediction")
 
 
 def _median(values: Sequence[float]) -> float:
@@ -804,13 +893,9 @@ def evaluate_rubric(
     within_latency_target = p50_latency_ms <= latency_target_ms
 
     if wire == "choice":
-        prob_dicts = [_coerce_choice_probs(obs.prediction, str(obs.outcome)) for obs in observations]
+        prob_dicts = [_coerce_choice_probs(obs.prediction) for obs in observations]
         outcomes_str = [str(obs.outcome) for obs in observations]
-        classes_set: set[str] = set(spec.options)
-        classes_set.update(outcomes_str)
-        for d in prob_dicts:
-            classes_set.update(d.keys())
-        classes = sorted(classes_set)
+        classes = _collect_choice_classes(spec, observations)
 
         brier = brier_score_multiclass(prob_dicts, outcomes_str, classes=classes)
         ll = log_loss_multiclass(prob_dicts, outcomes_str)
@@ -869,8 +954,8 @@ def evaluate_rubric(
                     pred_raw = pred_raw["score"]
                 elif "expected_score" in pred_raw:
                     pred_raw = pred_raw["expected_score"]
-            p = _normalize_scalar(pred_raw, max_score, f"prediction[{idx}]")
-            y = _normalize_scalar(obs.outcome, max_score, f"outcome[{idx}]")
+            p = _normalize_scalar(pred_raw, max_score, f"prediction[{idx}]", allow_bool=False)
+            y = _normalize_scalar(obs.outcome, max_score, f"outcome[{idx}]", allow_bool=(wire != "score"))
             probs.append(p)
             outcomes.append(y)
 
@@ -957,25 +1042,24 @@ def _apply_rewrites(text: str, rules: Sequence[tuple[re.Pattern[str], str]]) -> 
 
 
 def _split_compound_instruction(text: str) -> str:
+    """Decompose compound instructions into explicit numbered checks without dropping clauses."""
     stripped = text.strip()
     if stripped.count("?") >= 2:
-        first_q = stripped.split("?", 1)[0].strip()
-        if first_q:
-            return f"{first_q}?"
-    parts = _COMPOUND_SPLIT_RE.split(stripped, maxsplit=1)
-    if len(parts) > 1 and parts[0].strip():
-        candidate = parts[0].strip().rstrip(",;:")
-        if stripped.endswith("?") and not candidate.endswith("?"):
-            candidate += "?"
-        return candidate
+        clauses = [c.strip().rstrip("?") for c in stripped.split("?") if c.strip()]
+        if len(clauses) >= 2:
+            numbered = "; ".join(f"({i}) {c}?" for i, c in enumerate(clauses, start=1))
+            return f"Verify ALL required conditions independently: {numbered}"
+    parts = [p.strip().rstrip(",;:") for p in _COMPOUND_SPLIT_RE.split(stripped) if p.strip()]
+    if len(parts) >= 2:
+        numbered = "; ".join(f"({i}) {c}" for i, c in enumerate(parts, start=1))
+        suffix = "?" if stripped.endswith("?") and not numbered.endswith("?") else ""
+        return f"Verify ALL required conditions independently: {numbered}{suffix}"
     return stripped
 
 
 def _normalize_criteria_text(
     criteria: dict[str, Any] | str | None,
     rules: Sequence[tuple[re.Pattern[str], str]],
-    *,
-    flip_inverted_noul: bool = False,
 ) -> dict[str, Any] | str | None:
     if criteria is None:
         return None
@@ -984,12 +1068,6 @@ def _normalize_criteria_text(
     updated: dict[str, Any] = {}
     for k, v in criteria.items():
         updated[k] = _apply_rewrites(v, rules) if isinstance(v, str) else copy.deepcopy(v)
-    if flip_inverted_noul:
-        true_val = updated.get("true")
-        if isinstance(true_val, str) and _INVERTED_TRUE_PREFIX_RE.match(true_val):
-            updated["true"] = "Yes, explicit positive evidence satisfies the criterion."
-            if "false" in updated:
-                updated["false"] = "No, explicit positive evidence is absent."
     return updated
 
 
@@ -1024,16 +1102,12 @@ def propose_non_jagged_variants(
             )
         )
 
-    # 1. Remove negations / double negatives & fix inverted noul phrasing.
+    # 1. Simplify double negatives without inverting polarity.
     neg_instr = _apply_rewrites(spec.instructions, _NEGATION_REWRITES)
-    neg_crit = _normalize_criteria_text(
-        spec.criteria,
-        _NEGATION_REWRITES,
-        flip_inverted_noul=(spec.wire_type.strip().lower() == "noul"),
-    )
+    neg_crit = _normalize_criteria_text(spec.criteria, _NEGATION_REWRITES)
     _maybe_add("pos", neg_instr, neg_crit)
 
-    # 2. Split compound clauses into an atomic question.
+    # 2. Split compound clauses into explicit conjunctive checks.
     split_instr = _split_compound_instruction(spec.instructions)
     _maybe_add("atomic", split_instr, copy.deepcopy(spec.criteria))
 
@@ -1059,11 +1133,7 @@ def propose_non_jagged_variants(
     )
     combo_crit = _normalize_criteria_text(
         _normalize_criteria_text(
-            _normalize_criteria_text(
-                spec.criteria,
-                _NEGATION_REWRITES,
-                flip_inverted_noul=(spec.wire_type.strip().lower() == "noul"),
-            ),
+            _normalize_criteria_text(spec.criteria, _NEGATION_REWRITES),
             _VAGUE_REWRITES,
         ),
         _FILLER_REWRITES,
@@ -1212,7 +1282,7 @@ def _collect_choice_classes(
     classes_set: set[str] = set(spec.options)
     for obs in observations:
         classes_set.add(str(obs.outcome))
-        prob_dict = _coerce_choice_probs(obs.prediction, str(obs.outcome))
+        prob_dict = _coerce_choice_probs(obs.prediction)
         classes_set.update(prob_dict.keys())
     return sorted(classes_set)
 
@@ -1225,7 +1295,7 @@ def _observation_brier(
 ) -> float:
     wire = spec.wire_type.strip().lower()
     if wire == "choice":
-        probs = _coerce_choice_probs(obs.prediction, str(obs.outcome))
+        probs = _coerce_choice_probs(obs.prediction)
         effective_classes = (
             list(classes)
             if classes is not None
@@ -1240,9 +1310,47 @@ def _observation_brier(
             if key in pred_raw:
                 pred_raw = pred_raw[key]
                 break
-    p = _normalize_scalar(pred_raw, max_score, "prediction")
-    y = _normalize_scalar(obs.outcome, max_score, "outcome")
+    p = _normalize_scalar(pred_raw, max_score, "prediction", allow_bool=False)
+    y = _normalize_scalar(obs.outcome, max_score, "outcome", allow_bool=(wire != "score"))
     return (p - y) ** 2
+
+
+def _index_unique_heldout(
+    observations: Sequence[RubricObservation],
+    label: str,
+) -> tuple[dict[str, RubricObservation], list[str]]:
+    indexed: dict[str, RubricObservation] = {}
+    duplicates: list[str] = []
+    for obs in observations:
+        if obs.split != "heldout":
+            continue
+        if obs.obs_id in indexed:
+            duplicates.append(obs.obs_id)
+        else:
+            indexed[obs.obs_id] = obs
+    if duplicates:
+        return {}, [f"fail-closed: duplicate obs_id(s) in {label} heldout observations: {sorted(set(duplicates))}"]
+    return indexed, []
+
+
+def _outcomes_match(
+    incumbent: RubricSpec,
+    candidate: RubricSpec,
+    inc_obs: RubricObservation,
+    cand_obs: RubricObservation,
+) -> bool:
+    wire = incumbent.wire_type.strip().lower()
+    if wire == "choice":
+        return str(inc_obs.outcome) == str(cand_obs.outcome)
+    inc_qspec = incumbent.to_jev_pack()["questions"][incumbent.rubric_id]
+    cand_qspec = candidate.to_jev_pack()["questions"][candidate.rubric_id]
+    inc_max = _max_score_from_qspec(inc_qspec) if wire == "score" else None
+    cand_max = _max_score_from_qspec(cand_qspec) if wire == "score" else None
+    if inc_max != cand_max:
+        return False
+    inc_y = _normalize_scalar(inc_obs.outcome, inc_max, "incumbent.outcome", allow_bool=(wire != "score"))
+    cand_y = _normalize_scalar(cand_obs.outcome, cand_max, "candidate.outcome", allow_bool=(wire != "score"))
+    return math.isclose(inc_y, cand_y, rel_tol=0.0, abs_tol=1e-9)
 
 
 def evaluate_promotion_gate(
@@ -1255,83 +1363,119 @@ def evaluate_promotion_gate(
     num_bins: int = 10,
     latency_target_ms: float = 150.0,
     consumer_id: str = "fractalpus.jev_cells.rubric_gate",
+    downstream_applied: bool = False,
+    provenance: str = "dry_run",
 ) -> RubricPromotionVerdict:
-    """Apply fail-closed held-out sequential e-value promotion gate."""
-    inc_by_id = {obs.obs_id: obs for obs in heldout_incumbent_obs if obs.split == "heldout"}
-    cand_by_id = {obs.obs_id: obs for obs in heldout_candidate_obs if obs.split == "heldout"}
-    paired_ids = sorted(set(inc_by_id) & set(cand_by_id))
+    """Apply fail-closed held-out sequential e-value promotion gate.
+
+    Compares ``log_e_value >= math.log(e_value_threshold)`` directly in log-space
+    to stay exact across thousands of consecutive wins. Rejects duplicate
+    ``obs_id``s, unmatched held-out sets, mismatched ``wire_type``, and
+    conflicting normalized outcomes on any paired observation.
+    """
+    if e_value_threshold <= 0.0 or not math.isfinite(e_value_threshold):
+        raise ValueError("e_value_threshold must be positive and finite")
+
+    inc_by_id, inc_errs = _index_unique_heldout(heldout_incumbent_obs, "incumbent")
+    cand_by_id, cand_errs = _index_unique_heldout(heldout_candidate_obs, "candidate")
+
+    inc_wire = incumbent.wire_type.strip().lower()
+    cand_wire = candidate.wire_type.strip().lower()
 
     reasons: list[str] = []
-    if not paired_ids:
-        inc_brier: float | None = None
-        cand_brier: float | None = None
-        brier_delta = 0.0
-        e_value = 1.0
-        promoted = False
+    inc_brier: float | None = None
+    cand_brier: float | None = None
+    brier_delta = 0.0
+    log_e_value = 0.0
+    e_value = 1.0
+    promoted = False
+    paired_ids: list[str] = []
+
+    if inc_errs or cand_errs:
+        reasons.extend(inc_errs)
+        reasons.extend(cand_errs)
+    elif inc_wire != cand_wire:
+        reasons.append(f"fail-closed: wire_type mismatch ({inc_wire!r} != {cand_wire!r})")
+    elif not inc_by_id or not cand_by_id:
         reasons.append("fail-closed: no paired heldout observations available")
+    elif set(inc_by_id) != set(cand_by_id):
+        reasons.append("fail-closed: unmatched heldout obs_id(s) between incumbent and candidate")
     else:
+        paired_ids = sorted(inc_by_id)
         inc_paired = [inc_by_id[oid] for oid in paired_ids]
         cand_paired = [cand_by_id[oid] for oid in paired_ids]
-        inc_metrics = evaluate_rubric(
-            incumbent,
-            inc_paired,
-            num_bins=num_bins,
-            latency_target_ms=latency_target_ms,
-        )
-        cand_metrics = evaluate_rubric(
-            candidate,
-            cand_paired,
-            num_bins=num_bins,
-            latency_target_ms=latency_target_ms,
-        )
-        is_multiclass = (
-            incumbent.wire_type.strip().lower() == "choice"
-            or candidate.wire_type.strip().lower() == "choice"
-        )
-        inc_classes = (
-            _collect_choice_classes(incumbent, inc_paired)
-            if incumbent.wire_type.strip().lower() == "choice"
-            else None
-        )
-        cand_classes = (
-            _collect_choice_classes(candidate, cand_paired)
-            if candidate.wire_type.strip().lower() == "choice"
-            else None
-        )
-        inc_briers = [_observation_brier(incumbent, obs, classes=inc_classes) for obs in inc_paired]
-        cand_briers = [_observation_brier(candidate, obs, classes=cand_classes) for obs in cand_paired]
-        inc_brier = inc_metrics.brier_score
-        cand_brier = cand_metrics.brier_score
-        brier_delta = inc_brier - cand_brier
-        e_value = compute_e_value_brier_diff(
-            inc_briers,
-            cand_briers,
-            is_multiclass=is_multiclass,
-        )
-        promoted = (
-            len(paired_ids) > 0
-            and brier_delta > 0.0
-            and e_value >= e_value_threshold
-        )
-        if promoted:
-            reasons.append(
-                f"promoted on {len(paired_ids)} paired heldout obs: "
-                f"brier_delta={brier_delta:.6f}, e_value={e_value:.4f} >= {e_value_threshold:.4f}"
+
+        outcome_mismatch = False
+        wire_mismatch = False
+        for oid, io, co in zip(paired_ids, inc_paired, cand_paired):
+            if io.wire_type.strip().lower() != inc_wire or co.wire_type.strip().lower() != cand_wire:
+                wire_mismatch = True
+                reasons.append(f"fail-closed: observation wire_type mismatch for obs_id={oid!r}")
+                break
+            if not _outcomes_match(incumbent, candidate, io, co):
+                outcome_mismatch = True
+                reasons.append(f"fail-closed: conflicting outcomes for obs_id={oid!r}")
+                break
+
+        if not outcome_mismatch and not wire_mismatch:
+            inc_metrics = evaluate_rubric(
+                incumbent,
+                inc_paired,
+                num_bins=num_bins,
+                latency_target_ms=latency_target_ms,
             )
-        else:
-            if brier_delta <= 0.0:
-                reasons.append(f"heldout_brier_delta ({brier_delta:.6f}) must be > 0.0")
-            if e_value < e_value_threshold:
-                reasons.append(
-                    f"e_value ({e_value:.4f}) below threshold ({e_value_threshold:.4f})"
+            cand_metrics = evaluate_rubric(
+                candidate,
+                cand_paired,
+                num_bins=num_bins,
+                latency_target_ms=latency_target_ms,
+            )
+            is_multiclass = inc_wire == "choice"
+            shared_classes = (
+                sorted(
+                    set(_collect_choice_classes(incumbent, inc_paired))
+                    | set(_collect_choice_classes(candidate, cand_paired))
                 )
+                if is_multiclass
+                else None
+            )
+            inc_briers = [_observation_brier(incumbent, obs, classes=shared_classes) for obs in inc_paired]
+            cand_briers = [_observation_brier(candidate, obs, classes=shared_classes) for obs in cand_paired]
+            inc_brier = sum(inc_briers) / len(inc_briers) if is_multiclass else inc_metrics.brier_score
+            cand_brier = sum(cand_briers) / len(cand_briers) if is_multiclass else cand_metrics.brier_score
+            brier_delta = inc_brier - cand_brier
+            log_e_value = compute_log_e_value_brier_diff(
+                inc_briers,
+                cand_briers,
+                is_multiclass=is_multiclass,
+            )
+            e_value = math.exp(min(log_e_value, 709.0))
+            log_threshold = math.log(e_value_threshold)
+            promoted = (
+                len(paired_ids) > 0
+                and brier_delta > 0.0
+                and log_e_value >= log_threshold
+            )
+            if promoted:
+                reasons.append(
+                    f"promoted on {len(paired_ids)} paired heldout obs: "
+                    f"brier_delta={brier_delta:.6f}, log_e={log_e_value:.4f} >= {log_threshold:.4f}"
+                )
+            else:
+                if brier_delta <= 0.0:
+                    reasons.append(f"heldout_brier_delta ({brier_delta:.6f}) must be > 0.0")
+                if log_e_value < log_threshold:
+                    reasons.append(
+                        f"e_value ({e_value:.4f}) below threshold ({e_value_threshold:.4f})"
+                    )
 
     receipt_seed = (
         f"{incumbent.rubric_id}@{incumbent.version}->{candidate.rubric_id}@{candidate.version}"
-        f":{len(paired_ids)}:{brier_delta:.8f}:{e_value:.8f}:{promoted}"
+        f":{len(paired_ids)}:{brier_delta:.8f}:{log_e_value:.8f}:{promoted}"
     )
     receipt_id = f"rubric-gate:{hashlib.sha256(receipt_seed.encode('utf-8')).hexdigest()[:16]}"
 
+    effective = bool(promoted and downstream_applied and provenance == "live_execution")
     decision_contract = {
         "schema_version": "DecisionContractV1",
         "producer_id": PRODUCER_ID,
@@ -1342,15 +1486,15 @@ def evaluate_promotion_gate(
     decision_effect = {
         "schema_version": "DecisionEffectV1",
         "producer_id": PRODUCER_ID,
-        "claimed_state": "EFFECTIVE" if promoted else "INVOKED",
-        "provenance": "live_execution",
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
         "crash_count": 0,
         "behavioral_delta": {
-            "changed": bool(promoted),
+            "changed": effective,
             "before": f"{incumbent.rubric_id}@{incumbent.version}",
             "after": (
                 f"{candidate.rubric_id}@{candidate.version}"
-                if promoted
+                if effective
                 else f"{incumbent.rubric_id}@{incumbent.version}"
             ),
             "receipt_id": receipt_id,
@@ -1385,17 +1529,40 @@ def optimize_rubric(
     num_bins: int = 10,
     latency_target_ms: float = 150.0,
 ) -> dict[str, Any]:
-    """Run evaluate -> diagnose -> propose variants -> gate -> Pareto archive update."""
+    """Run train-only diagnosis/selection followed by a single held-out gate check.
+
+    Prevents holdout leakage and multiple testing:
+    - Evaluates, diagnoses, generates variants, and selects AT MOST ONE best
+      candidate using ``split == "train"`` observations ONLY.
+    - Runs ``evaluate_promotion_gate`` once on the untouched ``split == "heldout"``
+      split for that single selected candidate.
+    """
     active_archive = archive if archive is not None else ParetoArchive()
-    inc_obs = [
+    train_obs = [obs for obs in observations if obs.split == "train"]
+    heldout_obs = [obs for obs in observations if obs.split == "heldout"]
+
+    inc_train = [
         obs
-        for obs in observations
+        for obs in train_obs
         if obs.rubric_id == incumbent.rubric_id and obs.rubric_version == incumbent.version
     ]
-    eval_obs = inc_obs if inc_obs else list(observations)
+    if not inc_train:
+        return {
+            "incumbent": incumbent.to_dict(),
+            "incumbent_metrics": None,
+            "incumbent_diagnosis": None,
+            "variants": [],
+            "selected_candidate": None,
+            "verdicts": [],
+            "best_verdict": None,
+            "promoted": False,
+            "reasons": ["fail-closed: no incumbent train observations available"],
+            "archive_frontier": [entry.to_dict() for entry in active_archive.frontier()],
+        }
+
     inc_metrics = evaluate_rubric(
         incumbent,
-        eval_obs,
+        inc_train,
         num_bins=num_bins,
         latency_target_ms=latency_target_ms,
     )
@@ -1407,49 +1574,70 @@ def optimize_rubric(
         llm_rewriter=llm_rewriter,
         diagnosis=inc_diagnosis,
     )
-    heldout_inc = [obs for obs in eval_obs if obs.split == "heldout"]
 
-    verdicts: list[RubricPromotionVerdict] = []
+    scored_candidates: list[tuple[RubricSpec, RubricMetrics]] = []
     for variant in variants:
-        cand_obs = [
+        cand_train = [
             obs
-            for obs in observations
+            for obs in train_obs
             if obs.rubric_id == variant.rubric_id and obs.rubric_version == variant.version
         ]
-        if cand_obs:
+        if cand_train:
             cand_metrics = evaluate_rubric(
                 variant,
-                cand_obs,
+                cand_train,
                 num_bins=num_bins,
                 latency_target_ms=latency_target_ms,
             )
             cand_diag = diagnose_rubric(variant, cand_metrics)
             active_archive.add(variant, cand_metrics, cand_diag)
-            heldout_cand = [obs for obs in cand_obs if obs.split == "heldout"]
-            verdicts.append(
-                evaluate_promotion_gate(
-                    incumbent,
-                    variant,
-                    heldout_inc,
-                    heldout_cand,
-                    e_value_threshold=e_value_threshold,
-                    num_bins=num_bins,
-                    latency_target_ms=latency_target_ms,
-                )
-            )
+            scored_candidates.append((variant, cand_metrics))
 
-    promoted_verdicts = [v for v in verdicts if v.promoted]
-    best_verdict = (
-        max(promoted_verdicts, key=lambda v: (v.heldout_brier_delta, v.e_value))
-        if promoted_verdicts
-        else None
-    )
+    selected_candidate: RubricSpec | None = None
+    verdicts: list[RubricPromotionVerdict] = []
+    if scored_candidates:
+        selected_candidate, _ = min(
+            scored_candidates,
+            key=lambda pair: (
+                pair[1].brier_score,
+                -pair[1].f1,
+                pair[1].mean_input_tokens,
+                pair[1].p50_latency_ms,
+                pair[0].rubric_id,
+                pair[0].version,
+            ),
+        )
+        heldout_inc = [
+            obs
+            for obs in heldout_obs
+            if obs.rubric_id == incumbent.rubric_id and obs.rubric_version == incumbent.version
+        ]
+        heldout_cand = [
+            obs
+            for obs in heldout_obs
+            if obs.rubric_id == selected_candidate.rubric_id
+            and obs.rubric_version == selected_candidate.version
+        ]
+        verdicts.append(
+            evaluate_promotion_gate(
+                incumbent,
+                selected_candidate,
+                heldout_inc,
+                heldout_cand,
+                e_value_threshold=e_value_threshold,
+                num_bins=num_bins,
+                latency_target_ms=latency_target_ms,
+            )
+        )
+
+    best_verdict = verdicts[0] if verdicts and verdicts[0].promoted else None
 
     return {
         "incumbent": incumbent.to_dict(),
         "incumbent_metrics": inc_metrics.to_dict(),
         "incumbent_diagnosis": inc_diagnosis.to_dict(),
         "variants": [v.to_dict() for v in variants],
+        "selected_candidate": selected_candidate.to_dict() if selected_candidate is not None else None,
         "verdicts": verdicts,
         "best_verdict": best_verdict,
         "promoted": best_verdict is not None,
@@ -1472,6 +1660,7 @@ __all__ = [
     "brier_score_multiclass",
     "compute_e_value_brier_diff",
     "compute_f1_accuracy",
+    "compute_log_e_value_brier_diff",
     "diagnose_rubric",
     "evaluate_promotion_gate",
     "evaluate_rubric",

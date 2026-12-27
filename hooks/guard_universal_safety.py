@@ -1126,6 +1126,32 @@ def _resolve_pre_pr_diff_stats(
 
 
 _ASTRA_COMPLETED_VERDICTS = frozenset({"PASS", "FAIL", "BLOCK MERGE", "CHANGES_REQUESTED"})
+_ASTRA_BAD_STATUSES = frozenset({"error", "timeout", "timed_out", "aborted", "crashed"})
+_ASTRA_BAD_DISPOSITIONS = frozenset({"unverified_hold"})
+
+
+def _astra_execution_error(data: dict[str, Any]) -> str | None:
+    """Reject errored/timed-out/unverified audit executions at top-level or nested review_disposition."""
+    scopes: list[tuple[str, dict[str, Any]]] = [("", data)]
+    raw_disp = data.get("review_disposition")
+    if raw_disp is not None:
+        if not isinstance(raw_disp, dict):
+            return "audit execution invalid (corrupt review_disposition)"
+        scopes.append(("review_disposition.", raw_disp))
+    for prefix, obj in scopes:
+        exit_code = obj.get("exit_code")
+        if exit_code is not None and (type(exit_code) is not int or exit_code != 0):
+            return f"audit execution failed ({prefix}exit_code={exit_code})"
+        if obj.get("timed_out") is True or obj.get("error"):
+            return f"audit execution errored/timed out ({prefix}error)"
+        status = str(obj.get("status") or "").strip().lower()
+        if status in _ASTRA_BAD_STATUSES:
+            return f"audit {prefix}status={status[:32]}"
+        if prefix:
+            disposition = str(obj.get("disposition") or "").strip().lower()
+            if disposition in _ASTRA_BAD_DISPOSITIONS:
+                return f"audit {prefix}disposition={disposition[:32]}"
+    return None
 
 
 def _has_valid_shift_left_astra_receipt(
@@ -1198,16 +1224,18 @@ def _has_valid_shift_left_astra_receipt(
             detail = "invalid p1_count"
             continue
         # Reject errored/timed-out/unverified audit executions before relaxing verdict checks.
-        exit_code = data.get("exit_code")
-        if exit_code is not None and (type(exit_code) is not int or exit_code != 0):
-            detail = f"audit execution failed (exit_code={exit_code})"
+        exec_err = _astra_execution_error(data)
+        if exec_err:
+            detail = exec_err
             continue
-        if data.get("timed_out") is True or data.get("error"):
-            detail = "audit execution errored/timed out"
-            continue
-        if str(data.get("status") or "").strip().lower() in ("error", "timeout", "timed_out", "aborted", "crashed"):
-            detail = f"audit status={str(data.get('status'))[:32]}"
-            continue
+        raw_disp = data.get("review_disposition")
+        if isinstance(raw_disp, dict):
+            rd_p0 = raw_disp.get("p0_count")
+            if rd_p0 is not None and (type(rd_p0) is not int or rd_p0 < 0):
+                detail = "invalid review_disposition.p0_count"
+                continue
+            if rd_p0 and rd_p0 > p0:
+                p0 = rd_p0
         if verdict != "PASS" and p0 == 0 and p1 == 0:
             detail = f"unverified {verdict} with 0 findings"
             continue
@@ -1219,6 +1247,57 @@ def _has_valid_shift_left_astra_receipt(
             continue
         return True, ""
     return False, detail
+
+
+def _find_receipt_p0_detail(
+    paths: list[Path],
+    commit_sha: str,
+    base: _PrBase | None,
+    *,
+    explicit: bool,
+) -> str | None:
+    """Detect recorded P0s independently of base-tip advancement or execution errors."""
+    for path in paths:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if str(data.get("head_sha") or "").strip().lower() != commit_sha:
+            continue
+        if base:
+            rec_base_ref = str(data.get("base_ref") or "").strip()
+            if (
+                explicit
+                and rec_base_ref
+                and rec_base_ref.removeprefix("origin/") != base.ref.removeprefix("origin/")
+            ):
+                continue
+            rec_merge_base = str(data.get("merge_base_sha") or "").strip().lower()
+            rec_base = str(data.get("base_sha") or "").strip().lower()
+            if not rec_merge_base and not rec_base:
+                continue
+            if rec_merge_base == commit_sha or (not rec_merge_base and rec_base == commit_sha):
+                continue
+            # Match merge_base even if base.sha advanced after the audit ran.
+            if rec_merge_base:
+                if rec_merge_base not in (base.merge_sha, base.sha):
+                    continue
+            elif rec_base not in (base.merge_sha, base.sha):
+                continue
+        p0_val = 0
+        raw_p0 = data.get("p0_count")
+        if type(raw_p0) is int and raw_p0 > 0:
+            p0_val = raw_p0
+        raw_disp = data.get("review_disposition")
+        if isinstance(raw_disp, dict):
+            rd_p0 = raw_disp.get("p0_count")
+            if type(rd_p0) is int and rd_p0 > p0_val:
+                p0_val = rd_p0
+        if p0_val > 0:
+            return f"p0_count>0 ({p0_val})"
+    return None
 
 
 def _is_git_ancestor(resolved_cwd: str, ancestor_sha: str, descendant_sha: str) -> bool:
@@ -1237,32 +1316,41 @@ def _is_git_ancestor(resolved_cwd: str, ancestor_sha: str, descendant_sha: str) 
 
 
 def _list_branch_ancestor_shas(
-    resolved_cwd: str, base: _PrBase | None, head_sha: str, *, limit: int = 200,
-) -> list[str]:
+    resolved_cwd: str,
+    base: _PrBase | None,
+    head_sha: str,
+    *,
+    first_parent: bool = False,
+) -> tuple[list[str], bool]:
+    """List all reachable ancestors in range_base..head_sha without truncating history."""
     if not base:
-        return []
+        return [], True
     range_base = base.merge_sha or base.sha
     if not range_base or range_base == head_sha:
-        return []
+        return [], True
+    cmd = ["git", "-C", resolved_cwd, "rev-list"]
+    if first_parent:
+        cmd.append("--first-parent")
+    cmd.append(f"{range_base}..{head_sha}")
     try:
         proc = subprocess.run(
-            ["git", "-C", resolved_cwd, "rev-list", f"--max-count={limit}", f"{range_base}..{head_sha}"],
+            cmd,
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=30,
             check=False,
             creationflags=_WIN32_NO_WINDOW,
         )
     except Exception:
-        return []
+        return [], False
     if proc.returncode != 0:
-        return []
+        return [], False
     ancestors: list[str] = []
     for line in proc.stdout.splitlines():
         sha = line.strip().lower()
         if sha and sha != head_sha and _HEX_40_RE.fullmatch(sha):
             ancestors.append(sha)
-    return ancestors
+    return ancestors, True
 
 
 def _has_rev60_one_pass_astra_receipt(
@@ -1282,13 +1370,18 @@ def _has_rev60_one_pass_astra_receipt(
         return True, ""
 
     # If exact-HEAD has a completed receipt with p0_count == 0 (e.g. p1_count > 0),
-    # allow ONLY if a prior ancestor commit on the branch already had a valid Astra receipt
-    # (>= 2 passes ran with 0 P0s — never trap a cured branch on Pass 2+ P1s).
-    head_p0_clean, _ = _has_valid_shift_left_astra_receipt(
+    # allow ONLY if a prior ancestor commit on the feature's first-parent lineage already
+    # had a valid Astra receipt (>= 2 passes ran with 0 P0s — never trap on Pass 2+ P1s).
+    head_p0_clean, head_p0_detail = _has_valid_shift_left_astra_receipt(
         head_paths, head_sha, base, explicit=explicit, allow_p1=True,
     )
     if head_p0_clean:
-        for anc_sha in _list_branch_ancestor_shas(resolved_cwd, base, head_sha):
+        fp_ancestors, fp_ok = _list_branch_ancestor_shas(
+            resolved_cwd, base, head_sha, first_parent=True,
+        )
+        if not fp_ok:
+            return False, "incomplete first-parent ancestry scan"
+        for anc_sha in fp_ancestors:
             anc_paths = [d / f"{anc_sha}.astra.json" for d in receipt_dirs]
             anc_valid, _ = _has_valid_shift_left_astra_receipt(
                 anc_paths, anc_sha, base, explicit=explicit, allow_p1=True, allow_p0=True,
@@ -1296,34 +1389,53 @@ def _has_rev60_one_pass_astra_receipt(
             if anc_valid:
                 return True, ""
         return False, detail
+    if head_p0_detail.startswith("audit "):
+        return False, head_p0_detail
 
     # If exact-HEAD receipt exists and failed even p0_count == 0 (e.g. p0_count > 0 or corrupt),
     # fail-closed: never let an older ancestor override a newer HEAD failure.
     if detail != "missing":
         return False, detail
 
-    # Rev 60 1-Pass-Per-PR Cure Flow: exact-HEAD .astra.json is absent; inspect branch ancestors.
-    # Every P0-bearing ancestor MUST be confirmed by a p0_count == 0 receipt on a DESCENDANT commit
-    # (a clean sibling branch in a merge DAG cannot override an unresolved P0).
-    clean_shas: list[str] = []
+    # Rev 60 1-Pass-Per-PR Cure Flow: exact-HEAD .astra.json is absent.
+    # 1. Check ALL reachable ancestors (no commit cap) for unresolved P0s, even after base-tip drift.
+    # 2. Restrict Pass-1 approval eligibility to the feature's first-parent lineage.
+    all_ancestors, all_ok = _list_branch_ancestor_shas(
+        resolved_cwd, base, head_sha, first_parent=False,
+    )
+    if not all_ok:
+        return False, "incomplete ancestry scan"
+    fp_ancestors, fp_ok = _list_branch_ancestor_shas(
+        resolved_cwd, base, head_sha, first_parent=True,
+    )
+    if not fp_ok:
+        return False, "incomplete first-parent ancestry scan"
+    fp_set = set(fp_ancestors)
+
+    clean_all_shas: list[str] = []
+    clean_fp_shas: list[str] = []
     p0_entries: list[tuple[str, str]] = []
-    for anc_sha in _list_branch_ancestor_shas(resolved_cwd, base, head_sha):
+    for anc_sha in all_ancestors:
         anc_paths = [d / f"{anc_sha}.astra.json" for d in receipt_dirs]
-        anc_valid, anc_detail = _has_valid_shift_left_astra_receipt(
+        p0_detail = _find_receipt_p0_detail(anc_paths, anc_sha, base, explicit=explicit)
+        if p0_detail is not None:
+            p0_entries.append((anc_sha, p0_detail))
+        anc_valid, _ = _has_valid_shift_left_astra_receipt(
             anc_paths, anc_sha, base, explicit=explicit, allow_p1=True,
         )
         if anc_valid:
-            clean_shas.append(anc_sha)
-        elif anc_detail.startswith("p0_count>0"):
-            p0_entries.append((anc_sha, anc_detail))
+            clean_all_shas.append(anc_sha)
+            if anc_sha in fp_set:
+                clean_fp_shas.append(anc_sha)
+
     for p0_sha, p0_detail in p0_entries:
-        if not any(_is_git_ancestor(resolved_cwd, p0_sha, c_sha) for c_sha in clean_shas):
+        if not any(_is_git_ancestor(resolved_cwd, p0_sha, c_sha) for c_sha in clean_all_shas):
             return (
                 False,
                 f"unresolved Pass-1 P0 on ancestor {p0_sha[:8]} ({p0_detail}); "
                 "requires descendant p0_count == 0 confirmation receipt",
             )
-    if clean_shas:
+    if clean_fp_shas:
         return True, ""
     return False, detail
 

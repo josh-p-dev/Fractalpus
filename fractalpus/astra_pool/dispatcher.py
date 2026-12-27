@@ -166,6 +166,7 @@ def build_review_disposition(
     parsed: Mapping[str, Any] | None = None,
     exit_code: int = 0,
     error: str = "",
+    timed_out: bool | None = None,
     scar_compilation: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a fail-closed T14 ReviewDisposition linking Astra catches to compiled immunity."""
@@ -174,11 +175,18 @@ def build_review_disposition(
     p0_count = int(data.get("p0_count") or 0)
     p1_count = int(data.get("p1_count") or 0)
     p2_count = int(data.get("p2_count") or 0)
+    err_str = str(error or "")
+    resolved_exit_code = int(exit_code)
+    is_timed_out = (
+        bool(timed_out)
+        if timed_out is not None
+        else (resolved_exit_code == 124 or err_str.strip().lower() in ("timeout", "timed_out"))
+    )
     raw_verdict = str(data.get("verdict") or "UNKNOWN").upper()
     has_blocking_findings = p0_count > 0 or p1_count > 0 or any(
         str(f.get("severity") or "").upper() in ("P0", "P1") for f in findings if isinstance(f, Mapping)
     )
-    if error or exit_code != 0:
+    if err_str or resolved_exit_code != 0 or is_timed_out:
         verdict = "FAIL" if has_blocking_findings else "UNKNOWN"
     elif has_blocking_findings:
         verdict = "FAIL"
@@ -215,7 +223,9 @@ def build_review_disposition(
         "disposition": disposition,
         "compiled_rule_ids": sorted(dict.fromkeys(rule_ids)),
         "compiled_tablet_ids": sorted(dict.fromkeys(tablet_ids)),
-        "error": str(error or ""),
+        "exit_code": resolved_exit_code,
+        "timed_out": is_timed_out,
+        "error": err_str,
         "timestamp_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
 
@@ -226,6 +236,9 @@ def write_astra_pre_pr_receipt(
     model: str = "", effort: str = "", wave_id: str = "", merge_base_sha: str = "",
     review_disposition: Mapping[str, Any] | None = None,
     scar_compilation: Mapping[str, Any] | None = None,
+    exit_code: int | None = None,
+    timed_out: bool | None = None,
+    error: str | None = None,
 ) -> Path:
     head_sha = head_sha.lower()
     if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
@@ -237,6 +250,27 @@ def write_astra_pre_pr_receipt(
         else (_git_sha(repo_root, "merge-base", base_ref, "HEAD") if base_ref else "")
         or resolved_base_sha
     )
+    rd = dict(review_disposition) if review_disposition is not None else None
+    resolved_exit_code = (
+        int(exit_code)
+        if exit_code is not None
+        else (int(rd["exit_code"]) if rd and rd.get("exit_code") is not None else None)
+    )
+    resolved_error = (
+        str(error)
+        if error is not None
+        else (str(rd["error"]) if rd and rd.get("error") else "")
+    )
+    resolved_timed_out: bool | None = (
+        bool(timed_out)
+        if timed_out is not None
+        else (bool(rd["timed_out"]) if rd and rd.get("timed_out") is not None else None)
+    )
+    if resolved_timed_out is None and (
+        resolved_exit_code == 124
+        or resolved_error.strip().lower() in ("timeout", "timed_out")
+    ):
+        resolved_timed_out = True
     path = repo_root / ".ops/pre_pr_receipts" / f"{head_sha}.astra.json"
     receipt = dict(
         schema_version="1.0", verdict=parsed["verdict"], head_sha=head_sha,
@@ -248,8 +282,14 @@ def write_astra_pre_pr_receipt(
         wave_id=resolve_active_wave_id(repo_root, wave_id),
         timestamp_utc=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     )
-    if review_disposition is not None:
-        receipt["review_disposition"] = dict(review_disposition)
+    if resolved_exit_code is not None:
+        receipt["exit_code"] = resolved_exit_code
+    if resolved_timed_out is not None:
+        receipt["timed_out"] = resolved_timed_out
+    if resolved_error:
+        receipt["error"] = resolved_error
+    if rd is not None:
+        receipt["review_disposition"] = rd
     if scar_compilation is not None:
         receipt["scar_compilation"] = dict(scar_compilation)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -490,10 +530,16 @@ def _record_audit(
         merge_base_sha = _git_sha(root, "merge-base", base, "HEAD") or base_sha
     # Persist the non-PASS receipt BEFORE optional scar compilation so an interrupted
     # compile can never leave a previous PASS receipt usable for this SHA.
+    err_str = str(result.get("error") or "")
+    is_timed_out = bool(
+        result.get("timed_out") is True
+        or result["exit_code"] == 124
+        or err_str.strip().lower() in ("timeout", "timed_out")
+    )
     provisional_disposition = build_review_disposition(
         pr_id=m.source_pr, reviewed_sha=head_sha, base_sha=base_sha,
         merge_base_sha=merge_base_sha, base_ref=base, parsed=parsed,
-        exit_code=result["exit_code"], error=str(result.get("error") or ""),
+        exit_code=result["exit_code"], error=err_str, timed_out=is_timed_out,
     )
     result["review_disposition"] = provisional_disposition
     result["compiled_tablet_ids"] = []
@@ -505,6 +551,7 @@ def _record_audit(
             output_sha256=result.get("output_sha256", ""), model=m.model,
             effort=result["effort"], wave_id=result["wave_id"],
             review_disposition=provisional_disposition,
+            exit_code=result["exit_code"], timed_out=is_timed_out, error=err_str,
         )
         result["astra_receipt_path"] = str(path)
         result["astra_receipt"] = json.loads(path.read_text(encoding="utf-8"))
@@ -516,7 +563,7 @@ def _record_audit(
         disposition = build_review_disposition(
             pr_id=m.source_pr, reviewed_sha=head_sha, base_sha=base_sha,
             merge_base_sha=merge_base_sha, base_ref=base, parsed=parsed,
-            exit_code=result["exit_code"], error=str(result.get("error") or ""),
+            exit_code=result["exit_code"], error=err_str, timed_out=is_timed_out,
             scar_compilation=scar_compilation,
         )
         result["review_disposition"] = disposition
@@ -529,6 +576,7 @@ def _record_audit(
                 output_sha256=result.get("output_sha256", ""), model=m.model,
                 effort=result["effort"], wave_id=result["wave_id"],
                 review_disposition=disposition, scar_compilation=scar_compilation,
+                exit_code=result["exit_code"], timed_out=is_timed_out, error=err_str,
             )
             result["astra_receipt_path"] = str(path)
             result["astra_receipt"] = json.loads(path.read_text(encoding="utf-8"))
@@ -583,7 +631,7 @@ def _run_one(
                     limited = bool(re.search(rb"\b429\b|too many requests|rate limit", stderr, re.I))
                     result["error"] = "rate_limited" if limited else "codex_failed"
             except subprocess.TimeoutExpired:
-                result.update(exit_code=124, error="timeout")
+                result.update(exit_code=124, error="timeout", timed_out=True)
             finally:
                 if proc.poll() is None:
                     portable._kill_process_tree(proc)

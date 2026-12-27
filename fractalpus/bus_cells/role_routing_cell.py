@@ -163,7 +163,7 @@ def _dispatch_wire_mesh_route(
             "binary_sha256": "",
         }
 
-    # Rev 64: L0 locks gemini-4-carbon-high; never let an older native binary reject or override L0.
+    # Rev 64/74: L0 locks Carbon / Orchestrator (Carbon); never let an older native binary reject or override L0.
     if allow_l0 and model.strip().lower() in _L0_CARBON_MODEL_EQUIVALENTS:
         return _py_fallback("l0_rev64_carbon_tier_pin")
 
@@ -320,6 +320,12 @@ def resolve_default_model(
 _L0_CARBON_MODEL_EQUIVALENTS: frozenset[str] = frozenset({
     "gemini-4-carbon-high",
     "gemini-carbon-high",
+    "orchestrator (carbon)",
+    "orchestrator-carbon",
+    "orchestrator-carbon-high",
+    "orchestrator_carbon",
+    "orchestrator_carbon_high",
+    "orchestrator · carbon high",
 })
 _DRY_SLASH_CMD_RE = re.compile(r"^/(?:swarm|goal)(?:[ \t]*$|[ \t]+)", re.IGNORECASE)
 
@@ -331,8 +337,9 @@ def validate_child_model(
     cwd: pathlib.Path | None = None,
 ) -> None:
     cfg = config_loader.load_config(cwd)
-    resolved = config_loader.resolve_model_alias(str(model or "").strip(), cfg)
-    banned, hit = config_loader.is_model_banned(resolved, allow_l0=allow_l0, cfg=cfg)
+    raw_model = str(model or "").strip()
+    resolved = config_loader.resolve_model_alias(raw_model, cfg)
+    banned, hit = config_loader.is_model_banned(raw_model, allow_l0=allow_l0, cfg=cfg)
     allowed = set(config_loader.resolve_allowed_models(allow_l0=allow_l0, cfg=cfg))
     allowed_low = {str(m).strip().lower() for m in allowed if str(m).strip()}
     if allow_l0 and not banned and (allowed_low & _L0_CARBON_MODEL_EQUIVALENTS):

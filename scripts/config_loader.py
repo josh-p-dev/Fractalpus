@@ -81,6 +81,30 @@ REPO_CONFIG_FILENAMES: tuple[str, ...] = (
 )
 _TEMPLATE_TOKEN_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
 
+MODEL_SLUG_ORCHESTRATOR_CARBON: str = "Orchestrator (Carbon)"
+MODEL_SLUG_ORCHESTRATOR_NEON: str = "Orchestrator (Neon)"
+MODEL_SLUG_GEMINI_4_CARBON_HIGH: str = "gemini-4-carbon-high"
+MODEL_SLUG_GEMINI_4_NEON_XHIGH: str = "gemini-4-neon-xhigh"
+
+# Empirically verified against ConversationService/CreateConversation:
+# Antigravity selector display names ("Orchestrator (Carbon)", "Orchestrator (Neon)")
+# and CLI aliases resolve to the exact wire slugs accepted by CreateConversation.
+_BUILTIN_MODEL_ALIASES: dict[str, str] = {
+    "orchestrator (carbon)": MODEL_SLUG_GEMINI_4_CARBON_HIGH,
+    "orchestrator · carbon high": MODEL_SLUG_GEMINI_4_CARBON_HIGH,
+    "orchestrator-carbon": MODEL_SLUG_GEMINI_4_CARBON_HIGH,
+    "orchestrator-carbon-high": MODEL_SLUG_GEMINI_4_CARBON_HIGH,
+    "orchestrator_carbon": MODEL_SLUG_GEMINI_4_CARBON_HIGH,
+    "orchestrator_carbon_high": MODEL_SLUG_GEMINI_4_CARBON_HIGH,
+    "orchestrator (neon)": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+    "orchestrator · neon high": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+    "orchestrator · neon xhigh": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+    "orchestrator-neon": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+    "orchestrator-neon-xhigh": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+    "orchestrator_neon": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+    "orchestrator_neon_xhigh": MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+}
+
 
 class ConfigError(ValueError):
     """Raised when a Fractalpus configuration file or value is invalid."""
@@ -1118,16 +1142,16 @@ def resolve_model_alias(model: str, cfg: dict[str, Any]) -> str:
     raw = str(model or "").strip()
     if not raw:
         return model
-    aliases = cfg.get("models", {}).get("aliases")
-    if not isinstance(aliases, dict) or not aliases:
-        return raw
-    ci_map: dict[str, str] = {}
-    for k, v in aliases.items():
-        if isinstance(k, str) and isinstance(v, str):
-            ks = k.strip().lower()
-            vs = v.strip()
-            if ks and vs:
-                ci_map[ks] = vs
+    ci_map: dict[str, str] = dict(_BUILTIN_MODEL_ALIASES)
+    models_cfg = cfg.get("models") if isinstance(cfg, dict) else None
+    aliases = models_cfg.get("aliases") if isinstance(models_cfg, dict) else None
+    if isinstance(aliases, dict):
+        for k, v in aliases.items():
+            if isinstance(k, str) and isinstance(v, str):
+                ks = k.strip().lower()
+                vs = v.strip()
+                if ks and vs:
+                    ci_map[ks] = vs
     cur = raw
     visited: set[str] = set()
     while True:
@@ -1306,6 +1330,10 @@ def is_model_banned(
         for sub in subs:
             if sub in cand:
                 return True, sub
+    if not allow_l0:
+        unban_all = set(bm["unban_substrings"]) | set(bm["child_only_unban_substrings"])
+        if "orchestrator" not in unban_all and any("orchestrator" in cand for cand in candidates):
+            return True, "orchestrator"
     return False, None
 
 
@@ -1328,16 +1356,20 @@ def resolve_allowed_models(
             base.append(resolve_model_alias(configured, loaded))
         return frozenset(m for m in base if not is_model_banned(m, allow_l0=True, cfg=loaded)[0])
 
-    base = [
-        resolve_model_alias(str(m).strip(), loaded)
+    raw_child_candidates: list[str] = [
+        str(m).strip()
         for m in (models.get("allowed_child_models") or [])
         if str(m).strip()
     ]
     for tier in ("l1", "l2", "l3", "l3_subagent", "worker", "subagent"):
         configured = str(models.get(tier) or "").strip()
         if configured:
-            base.append(resolve_model_alias(configured, loaded))
-    return frozenset(m for m in base if not is_model_banned(m, allow_l0=False, cfg=loaded)[0])
+            raw_child_candidates.append(configured)
+    return frozenset(
+        resolve_model_alias(m, loaded)
+        for m in raw_child_candidates
+        if not is_model_banned(m, allow_l0=False, cfg=loaded)[0]
+    )
 
 
 def resolve_allowed_peer_sniper_models(

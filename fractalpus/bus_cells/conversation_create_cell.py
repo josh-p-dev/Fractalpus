@@ -23,10 +23,23 @@ from ._shared import (
 _L0_CARBON_MODEL_EQUIVALENTS: frozenset[str] = frozenset({
     "gemini-4-carbon-high",
     "gemini-carbon-high",
+    "orchestrator (carbon)",
+    "orchestrator-carbon",
+    "orchestrator-carbon-high",
+    "orchestrator_carbon",
+    "orchestrator_carbon_high",
+    "orchestrator · carbon high",
 })
 _L0_MODEL_EQUIVALENCE_GROUPS: tuple[frozenset[str], ...] = (
     _L0_CARBON_MODEL_EQUIVALENTS,
-    frozenset({"gemini-4-neon-xhigh", "gemini-neon-xhigh"}),
+    frozenset({
+        "gemini-4-neon-xhigh",
+        "gemini-neon-xhigh",
+        "orchestrator (neon)",
+        "orchestrator-neon",
+        "orchestrator-neon-xhigh",
+        "orchestrator_neon",
+    }),
     frozenset({"gemini-4-neon-high", "gemini-neon-high"}),
 )
 _EXPLICIT_L0_TOKENS: frozenset[str] = frozenset({"0", "l0", "level0", "level-0", "level_0"})
@@ -565,6 +578,8 @@ def create_full_conversation(
     ob = get_org_bus()
     eff_allow_l0 = bool(allow_l0) or _is_explicit_l0_level(level)
     ob.validate_child_model(model, allow_l0=eff_allow_l0, cwd=cwd)
+    cfg = config_loader.load_config(cwd)
+    wire_model = config_loader.resolve_model_alias(str(model or "").strip(), cfg)
     try:
         from fractalpus.bus._title_guard import format_sidebar_title
         clean_title = format_sidebar_title(title, level=level, prepend_level=False)
@@ -585,19 +600,19 @@ def create_full_conversation(
         cwd=cwd,
         explicit_goal=explicit_goal,
         title=clean_title,
-        configured_l0_model=model if eff_allow_l0 else "",
+        configured_l0_model=wire_model if eff_allow_l0 else "",
     )
     payload = {
         "projectId": project_id,
         "title": clean_title,
-        "model": model,
+        "model": wire_model,
         "tags": tags,
         "prompt": [{"text": final_prompt}],
     }
     # Never silently downgrade or retry on HTTP 5xx (risks duplicate children or unverified alias routing!)
     resp = ob.call_cs("CreateConversation", payload)
     conv = _safe_dict(resp.get("conversation")) if isinstance(resp, dict) and "conversation" in resp else _safe_dict(resp)
-    ob._verify_returned_model(conv, model, allow_l0=eff_allow_l0, level=level, cwd=cwd)
+    ob._verify_returned_model(conv, wire_model, allow_l0=eff_allow_l0, level=level, cwd=cwd)
     if auto_pin is not None or bool(str(level or "").strip()) or bool(ephemeral):
         pin = bool(auto_pin) if auto_pin is not None else _should_auto_pin_level(
             level, is_sniper=is_sniper, ephemeral=ephemeral, cwd=cwd
@@ -625,7 +640,7 @@ def create_full_conversation(
                             emit_stderr=False,
                         )
                 raise
-    return conv, model
+    return conv, wire_model
 
 
 @contextlib.contextmanager

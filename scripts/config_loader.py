@@ -607,6 +607,29 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
             elif ov_has_default:
                 merged_gs["active_gear"] = merged_gs["default"]
             out["gear_state"] = merged_gs
+        elif k == "shift_budgets" and isinstance(v, dict) and isinstance(out.get(k), dict):
+            merged_sb = _deep_merge(out[k], v)
+            explicit_top = {
+                bk
+                for bk, bv in v.items()
+                if bk != "by_level" and isinstance(bv, (int, float)) and not isinstance(bv, bool)
+            }
+            if explicit_top and isinstance(merged_sb.get("by_level"), dict):
+                v_by_level_raw = v.get("by_level") if isinstance(v.get("by_level"), dict) else {}
+                v_by_level_keys: dict[str, set[str]] = {}
+                for raw_lvl, raw_tier in v_by_level_raw.items():
+                    norm_lvl = normalize_shift_budget_level(raw_lvl)
+                    if norm_lvl is not None and isinstance(raw_tier, dict):
+                        v_by_level_keys.setdefault(norm_lvl, set()).update(raw_tier.keys())
+                for lvl_key, tier_dict in merged_sb["by_level"].items():
+                    if not isinstance(tier_dict, dict):
+                        continue
+                    norm_lvl = normalize_shift_budget_level(lvl_key)
+                    explicit_lvl_keys = v_by_level_keys.get(norm_lvl, set()) if norm_lvl is not None else set()
+                    for bk in explicit_top:
+                        if bk in tier_dict and bk not in explicit_lvl_keys:
+                            del tier_dict[bk]
+            out["shift_budgets"] = merged_sb
         elif k == "live_hooks" and isinstance(v, dict):
             norm_v = _normalize_live_hooks_dict(v)
             if isinstance(out.get(k), dict):

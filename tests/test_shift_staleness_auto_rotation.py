@@ -27,15 +27,15 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 HOOKS_DIR = REPO_ROOT / "hooks"
 
-from fractalpus.autopilot.heartbeat_supervisor import (
+from fractalpus.autopilot.heartbeat_supervisor import (  # noqa: E402
     RED_ROTATION_ALERT_COOLDOWN_SEC,
     DynamicResourceGovernor,
     HeartbeatSupervisorDaemon,
 )
-from hooks import fractal_topology_guard as ftg
-from hooks import pre_tool_use_dispatcher as disp
-from hooks import shift_staleness_guard as ssg
-from hooks.guards._responses import _build_pre_invocation_pulse
+from hooks import fractal_topology_guard as ftg  # noqa: E402
+from hooks import pre_tool_use_dispatcher as disp  # noqa: E402
+from hooks import shift_staleness_guard as ssg  # noqa: E402
+from hooks.guards._responses import _build_pre_invocation_pulse  # noqa: E402
 
 
 def _write_repo_shift_config(ws: Path, overrides: dict[str, Any] | None = None) -> None:
@@ -563,7 +563,8 @@ sys.stdout.reconfigure(encoding="cp1252", errors="strict")
 runpy.run_path(sys.argv[1], run_name="__main__")
 """
     env = dict(os.environ, FRACTALPUS_USER_CONFIG=str(config),
-               FRACTALPUS_USER_CONFIG_TEST_PATH=str(config))
+               FRACTALPUS_USER_CONFIG_TEST_PATH=str(config),
+               FRACTALPUS_DISABLE_NATIVE_HOOKS="1")
     env.pop("FRACTALPUS_DISABLE_SHIFT_STALENESS_BLOCK", None)
     proc = subprocess.run(
         [sys.executable, "-I", "-S", "-B", "-c", bootstrap, str(HOOKS_DIR / script)],

@@ -52,6 +52,11 @@ _BLOOD_DEP_PATH_RE = re.compile(
     r'Dep\s*\{\s*name\s*:\s*"([^"]+)"[^}]*\.Path\s*\{\s*path\s*:\s*"([^"]+)"',
     re.DOTALL,
 )
+_BLOOD_FORMAL_VERIFY_DEP_RE = re.compile(
+    r'Dep\s*\{\s*name\s*:\s*"verify"\s*,\s*source\s*:\s*\.Blood\b'
+)
+_BLOOD_PKG_ENTRY_RE = re.compile(r"^\s*entry\s*:", re.MULTILINE)
+_BLOOD_EMPTY_CAPS_RE = re.compile(r"^\s*caps\s*:\s*\[\s*\]", re.MULTILINE)
 _BLOOD_MEMBERS_RE = re.compile(r"members\s*:\s*\[([^\]]*)\]", re.DOTALL)
 _BLOOD_QUOTED_RE = re.compile(r'"([^"]+)"')
 _BLOOD_TEST_FN_RE = re.compile(r"(?:@test\b|\bfn\s+test_[A-Za-z0-9_]*\s*\()")
@@ -844,6 +849,11 @@ def discover_blood_workspace(repo_root: Path) -> dict[str, Any]:
             "rel_dir": rel_dir,
             "rel_path": pkg_file.relative_to(repo_root).as_posix(),
             "in_workspace": rel_dir in members,
+            "is_formal_verify": bool(
+                _BLOOD_FORMAL_VERIFY_DEP_RE.search(raw)
+                and not _BLOOD_PKG_ENTRY_RE.search(raw)
+                and _BLOOD_EMPTY_CAPS_RE.search(raw)
+            ),
             "deps_resolved": deps_rel,
             "dep_dirs": [],
         }
@@ -875,6 +885,11 @@ def discover_blood_workspace(repo_root: Path) -> dict[str, Any]:
         consumed_crates.add(".")
     if "cli" in crates and crates["cli"]["in_workspace"]:
         consumed_crates.add("cli")
+    # Compile-time SMT/formal-verification crates cannot link into runtime cli/package.blood;
+    # listing them in workspace.blood ensures `blood check` executes their proofs.
+    for rel_dir, info in crates.items():
+        if info.get("is_formal_verify") and info.get("in_workspace"):
+            consumed_crates.add(rel_dir)
 
     # Collect non-test .blood source text per crate dir
     crate_sources: dict[str, str] = {}
@@ -1737,8 +1752,12 @@ def audit_organ_wiring(
         else:
             is_new_crate = False
 
-        wired = bool(info["in_workspace"] and (rel_dir in blood["cli_closure"] or rel_dir == "."))
-        consumed = rel_dir in blood["consumed_crates"]
+        is_formal_verify_wired = bool(info.get("is_formal_verify") and info["in_workspace"])
+        wired = bool(
+            info["in_workspace"]
+            and (rel_dir in blood["cli_closure"] or rel_dir == "." or is_formal_verify_wired)
+        )
+        consumed = (rel_dir in blood["consumed_crates"]) or is_formal_verify_wired
         invoked = invoked_counts.get(info["organ_id"], 0) + invoked_counts.get(info["crate_name"], 0)
         classification = (
             "ACTIVE"

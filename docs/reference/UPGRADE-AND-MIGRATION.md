@@ -6,12 +6,12 @@
 
 ## Why Upgrade to `v4.0.0`
 
-Upgrading to **`v4.0.0` ("FOOM")** delivers the latest wheel, plugin/skills (**19 bundled skills**, **88 top-level CLI commands**, **5×10 PCP matrix**), `15`-crate native Blood acceleration, and critical downstream reliability fixes:
+Upgrading to **`v4.0.0` ("FOOM")** delivers the latest wheel, plugin/skills (**19 bundled skills**, **88 top-level CLI commands**, **5×10 PCP matrix**), `16`-crate native Blood acceleration, and critical downstream reliability fixes:
 
 - **Clean `<3s` Day-0 Install & Workspace-Targeted Living MCP:** Zero-config `fractalpus init --auto` stack profiling, Day-0 polyglot AST cartography (`<=4KB` C5 Arrival Tablets in Blood), and a zero-dependency local Living MCP server (`roots/list` workspace auto-resolution, unified Octopus tool surface).
 - **Zero Windows Console Pop-ups (Epic `#2564`):** `CREATE_NO_WINDOW` (plus `SW_HIDE`) is now enforced across all 22 hook subprocesses (`PR #2577`) as well as autopilot, canary, bus, comms, and Astra runners (`PR #2578`) — eliminating disruptive console flashes on Windows / Miniconda setups.
 - **3-Layer Anti-Brick Shield (`python -I -S -B` Canary):** Pure-stdlib Bucket-A hook law, isolated `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py` verifying `5/5` probes outside site-packages and checkout), and atomic A/B plugin staging with auto-rollback and watchdog supervision.
-- **Prebuilt SHA-256 `15`-Crate `fractalpus-native` Binary (Zero Compiler Setup):** Automatic SHA-256-verified 3-OS native Blood (`v0.0.23`) binary install across `15` crates with zero local compiler required and fail-closed pure-Python fallback if unavailable.
+- **Prebuilt SHA-256 `16`-Crate `fractalpus-native` Binary (Zero Compiler Setup):** Automatic SHA-256-verified 3-OS native Blood (`v0.0.23`) binary install across `16` crates (including `lifecycle` native installer/doctor and `sys_ffi`) with zero local compiler required and fail-closed pure-Python fallback if unavailable.
 - **Downstream Field-Report Fixes (`#2588` / `PR #2599`):** Scoped public hygiene checks cleanly for downstream consumer repositories (`is_fractalpus_self: false`), deferred Day-0 native downloads (`PR #2554`), and hardened `pre-pr-verify` isolated-venv execution.
 - **Hosted-Jev System-1 API (Optional):** `jev-1.16.0` runs via the hosted HTTPS API (`https://api.typesafe.ai`) with deterministic offline parity; only local deterministic tiers (`UIA` / `DXGI` / `DOM` / `SmartScripts`) execute at `$0` local.
 
@@ -54,7 +54,7 @@ fractalpus init --sync
 > **Windows Multi-Interpreter Tip:** If you have multiple Python installations on `PATH` (for example, Miniconda + python.org + virtualenv), upgrade and verify using the exact interpreter your harness launches (`python -m pip install --upgrade ...` or `py -3 -m pip install --upgrade ...`, and verify `where python` / `python -c "import fractalpus; print(fractalpus.__version__)"`) so hooks and CLI resolve the same `4.0.0` wheel.
 
 This updates:
-1. The `fractalpus` Python package/CLI and prebuilt SHA-256 `15`-crate `fractalpus-native` binary (with fail-closed Python fallback)
+1. The `fractalpus` Python package/CLI and prebuilt SHA-256 `16`-crate `fractalpus-native` binary (with fail-closed Python fallback)
 2. Bundled plugin tree (19 skills, 5×10 PCP matrix, 22 silent Windows-safe hook subprocess calls) and harness manifests
 3. Managed sections of `AGENTS.md` and git hooks
 

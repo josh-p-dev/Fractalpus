@@ -65,7 +65,7 @@ fractalpus capabilities --verify-live
 
 | Pillar | Verified Runtime Capability |
 | :--- | :--- |
-| **Unified `15`-Crate Native Blood Core (`fractalpus-native/`)** | Dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects) across hooks, bus/comms, SmartScripts JIT, architect AST scanner, bi-temporal memory, quality gates, wire mesh, board/leases, oracle RSI, octopus brain, and MCP — SHA-256 3-OS release binaries with fail-closed Python fallback, on track to single-static-binary `v5.0.0` Pure Blood. |
+| **Unified `16`-Crate Native Blood Core (`fractalpus-native/`)** | Dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects) across hooks, bus/comms, SmartScripts JIT, architect AST scanner, bi-temporal memory, quality gates, wire mesh, board/leases, oracle RSI, octopus brain, and MCP — SHA-256 3-OS release binaries with fail-closed Python fallback, on track to single-static-binary `v5.0.0` Pure Blood. |
 | **3-Layer Anti-Brick Shield (`v3.9.5+`)** | Pure-stdlib Bucket-A hook law, `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py`), atomic A/B plugin staging with auto-rollback, and out-of-band watchdog (`fractalpus/autopilot/daemon_supervisor.py`). |
 | **Living MCP Server & Day-0 Awakening (`v3.9.3–v3.9.8`)** | Zero-dep local MCP (`roots/list` workspace auto-resolution, unified Octopus tool surface), `<3s` `init --auto` stack profiling, C5 Arrival Tablets, and universal `.ops/capability_ledger.jsonl` telemetry. |
 | **Dual-Engine Cross-Harness Verification & Compounding RSI** | Opt-in cross-harness peer review (`codex` / `gpt-6.3-astra`), Rev-43 Push-First Comms v2 (`@role`/`#topic`, zero `bus watch` polling), Sharded Multi-LLM CoS Pool (`fractalpus ship-sharded`), and Honesty-Ladder receipts (including our Blind 3-Mind Self-Audit & active Rev-57/58 Real-RSI evaluator cure). |
@@ -106,8 +106,8 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | **Bundled Skills** | `19` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 10` (`5` levels × `10` core roles) | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `70` | `scripts/*.py` |
-| **Core Python Modules** | `652` | `fractalpus/**/*.py` |
-| **Native Blood Crates** | `15` | `fractalpus-native/*/package.blood` |
+| **Core Python Modules** | `655` | `fractalpus/**/*.py` |
+| **Native Blood Crates** | `16` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (Rev 40)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` | `fractalpus.config.json` (`models`) |
 | **Shift Budgets (Turns)** | L0 `50/60` · L1–L3 `15/20` | `fractalpus.config.json` (`shift_budgets`) |
@@ -115,10 +115,10 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · `sniper_max_files: 20` | `fractalpus.config.json` (`topology`) |
 
 <details>
-<summary>Live Inventory (88 CLI commands · 10 PCP roles · 19 skills · 15 Blood crates)</summary>
+<summary>Live Inventory (88 CLI commands · 10 PCP roles · 19 skills · 16 Blood crates)</summary>
 
-- **Native Blood Crates (15):** `architect` · `autopilot` · `board_ship` · `bus_comms` · `cli` · `hooks` · `kernel` · `mcp` · `memory` · `octopus_brain` · `oracle_rsi` · `quality_gates` · `smartscripts` · `sys_ffi`
-  `wire_mesh`
+- **Native Blood Crates (16):** `architect` · `autopilot` · `board_ship` · `bus_comms` · `cli` · `hooks` · `kernel` · `lifecycle` · `mcp` · `memory` · `octopus_brain` · `oracle_rsi` · `quality_gates` · `smartscripts`
+  `sys_ffi` · `wire_mesh`
 - **PCP Roles (10):** `architect` · `blood_worker` · `builder` · `chief_of_staff` · `coordinator` · `integrator` · `mutation_verifier` · `researcher` · `skeptic` · `verifier`
 - **Skills (19):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/gh-board` · `/init-org` · `/l0` · `/l1` · `/l2` · `/l3` · `/ops-delegate` · `/pcp` · `/peer-reviewer`
   `/research-plan` · `/rsi-loop` · `/shift-handoff` · `/upgrade`

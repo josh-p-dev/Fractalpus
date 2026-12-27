@@ -30,7 +30,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from .ledger import _emit_decision_effect_safe
+try:
+    from .ledger import _emit_decision_effect_safe
+except ImportError:  # standalone spec_from_file_location under python -B -S
+    def _emit_decision_effect_safe(*args: Any, **kwargs: Any) -> Any:
+        return None
 
 TIER_A_SAFE = "TIER_A_SAFE"
 TIER_B_CONFIRM = "TIER_B_CONFIRM"

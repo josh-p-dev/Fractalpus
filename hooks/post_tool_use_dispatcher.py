@@ -16,10 +16,12 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import types
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 _HOOKS_DIR = Path(__file__).resolve().parent
 _MODULE_CACHE: dict[str, Any] = {}
@@ -271,15 +273,83 @@ def _load_hook_accelerators() -> Any | None:
         return None
 
 
+_SPOOL_MAX_READ_BYTES = 65536
+_SPOOL_HALF_READ_BYTES = 32768
+_SPOOL_URI_RE = re.compile(
+    r"(?:file://[^\s\"'<>|`)\]]*\.system_generated[^\s\"'<>|`)\]]*|"
+    r"[A-Za-z]:[/\\][^\s\"'<>|`)\]]*\.system_generated[^\s\"'<>|`)\]]*|"
+    r"(?<!\w)/[^\s\"'<>|`)\]]*\.system_generated[^\s\"'<>|`)\]]*)",
+    re.IGNORECASE,
+)
+
+
+def _resolve_safe_spool_path(candidate: str) -> Path | None:
+    """Resolve a ``.system_generated`` URI/path strictly rejecting arbitrary host files."""
+    raw = str(candidate or "").strip().strip("'\"`()[]<>")
+    if not raw or ".system_generated" not in raw:
+        return None
+    try:
+        if raw.lower().startswith("file://"):
+            parsed = urlparse(raw)
+            if parsed.scheme.lower() != "file":
+                return None
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                return None
+            path_part = unquote(parsed.path or "")
+            if os.name == "nt" and len(path_part) >= 3 and path_part[0] == "/" and path_part[2] == ":":
+                path_part = path_part[1:]
+            if not path_part:
+                return None
+            resolved = Path(path_part).resolve()
+        else:
+            resolved = Path(raw).resolve()
+        if ".system_generated" not in resolved.parts:
+            return None
+        if not resolved.is_file():
+            return None
+        return resolved
+    except (OSError, ValueError):
+        return None
+
+
+def _read_bounded_spool_file(path: Path, threshold_bytes: int) -> str:
+    """Read a ``.system_generated`` spool file (head+tail bounded to 64KB) if > threshold."""
+    try:
+        size = path.stat().st_size
+        if size <= threshold_bytes:
+            return ""
+        with path.open("rb") as fh:
+            if size <= _SPOOL_MAX_READ_BYTES:
+                return fh.read(_SPOOL_MAX_READ_BYTES).decode("utf-8", errors="replace")
+            head = fh.read(_SPOOL_HALF_READ_BYTES).decode("utf-8", errors="replace")
+            fh.seek(max(0, size - _SPOOL_HALF_READ_BYTES))
+            tail = fh.read(_SPOOL_HALF_READ_BYTES).decode("utf-8", errors="replace")
+            return f"{head}\n...[middle omitted]...\n{tail}"
+    except OSError:
+        return ""
+
+
 def _extract_oversized_tool_text(payload: dict[str, Any], threshold_bytes: int = 8192) -> str:
-    """Fast-path extraction of raw tool output text ONLY when > ``threshold_bytes``."""
+    """Fast-path extraction of raw tool output text (inline or ``.system_generated`` spool)."""
+    candidate_texts: list[str] = []
+    for key in ("output_file", "spool_path", "outputFile", "spoolPath"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            candidate_texts.append(val.strip())
+
     for key in ("toolResult", "tool_result", "tool_output", "tool_response", "output", "result"):
         val = payload.get(key)
         if isinstance(val, str):
             if len(val.encode("utf-8", errors="replace")) > threshold_bytes:
                 return val
-            return ""
+            if val.strip():
+                candidate_texts.append(val)
+            break
         if isinstance(val, dict):
+            for skey in ("output_file", "spool_path", "outputFile", "spoolPath"):
+                sval = val.get(skey)
+                if isinstance(sval, str) and sval.strip():
+                    candidate_texts.append(sval.strip())
             parts = [
                 str(val.get(k) or "")
                 for k in ("stdout", "stderr", "output", "text", "content")
@@ -289,7 +359,28 @@ def _extract_oversized_tool_text(payload: dict[str, Any], threshold_bytes: int =
                 joined = "\n".join(parts)
                 if len(joined.encode("utf-8", errors="replace")) > threshold_bytes:
                     return joined
-                return ""
+                candidate_texts.append(joined)
+            break
+
+    seen_refs: set[str] = set()
+    for text in candidate_texts:
+        if ".system_generated" not in text:
+            continue
+        direct = _resolve_safe_spool_path(text)
+        if direct is not None:
+            content = _read_bounded_spool_file(direct, threshold_bytes)
+            if content:
+                return content
+        for match in _SPOOL_URI_RE.finditer(text):
+            ref = match.group(0)
+            if ref in seen_refs:
+                continue
+            seen_refs.add(ref)
+            spool_path = _resolve_safe_spool_path(ref)
+            if spool_path is not None:
+                content = _read_bounded_spool_file(spool_path, threshold_bytes)
+                if content:
+                    return content
     return ""
 
 

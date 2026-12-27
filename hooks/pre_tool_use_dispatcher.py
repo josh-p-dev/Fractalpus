@@ -819,6 +819,29 @@ _STANDALONE_HOOKS_STEMS: frozenset[str] = frozenset({
 _NATIVE_CAPABILITY_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 
 
+def _is_unified_native_binary(bin_path: Path) -> bool:
+    """Return True for unified `fractalpus-native` binaries (`hooks pre-tool-use`)."""
+    stem_lower = bin_path.stem.lower()
+    if stem_lower in _STANDALONE_HOOKS_STEMS:
+        return False
+    name = bin_path.name.lower()
+    is_non_binary = name.endswith((".json", ".txt", ".md", ".sha256", ".sig")) or (
+        "manifest" in name or "sha256sums" in name
+    )
+    if is_non_binary:
+        return False
+    return stem_lower == "fractalpus-native" or (
+        name.startswith("fractalpus-native-") and "hooks" not in name
+    )
+
+
+def _build_native_pre_tool_use_cmd(bin_path: Path) -> list[str]:
+    """Build argv for unified `fractalpus-native` (`hooks pre-tool-use`) vs standalone/legacy binary."""
+    if _is_unified_native_binary(bin_path):
+        return [str(bin_path), "hooks", "pre-tool-use"]
+    return [str(bin_path), "pre-tool-use"]
+
+
 def check_native_hook_binary_capabilities(bin_path: Path) -> dict[str, Any]:
     """Probe a verified native binary for unified `hooks` subcommand support (cached by mtime+size)."""
     resolved = bin_path.resolve()
@@ -832,13 +855,12 @@ def check_native_hook_binary_capabilities(bin_path: Path) -> dict[str, Any]:
         if cached is not None:
             return dict(cached)
 
-    stem_lower = resolved.stem.lower()
-    is_standalone = stem_lower in _STANDALONE_HOOKS_STEMS
+    is_standalone = not _is_unified_native_binary(resolved)
     result: dict[str, Any] = {
         "ok": True,
         "unified": not is_standalone,
         "supports_hooks_subcommand": not is_standalone,
-        "argv": [str(resolved), "pre-tool-use"] if is_standalone else [str(resolved), "hooks", "pre-tool-use"],
+        "argv": _build_native_pre_tool_use_cmd(resolved),
         "probed": False,
     }
     if not is_standalone:
@@ -875,9 +897,7 @@ def check_native_hook_binary_capabilities(bin_path: Path) -> dict[str, Any]:
 
 def _build_native_pre_tool_use_argv(bin_path: Path) -> list[str]:
     """Return the exact CLI argv to invoke PreToolUse on a verified native binary."""
-    if bin_path.stem.lower() in _STANDALONE_HOOKS_STEMS:
-        return [str(bin_path), "pre-tool-use"]
-    return [str(bin_path), "hooks", "pre-tool-use"]
+    return _build_native_pre_tool_use_cmd(bin_path)
 
 
 def try_native_pre_tool_use_handoff(
@@ -887,7 +907,7 @@ def try_native_pre_tool_use_handoff(
     raw_json: bytes | None = None,
     drain_inbox: bool = True,
 ) -> dict[str, Any] | None:
-    """Attempt dual-mode handoff to verified `fractalpus-native hooks pre-tool-use` binary."""
+    """Attempt dual-mode handoff to verified `fractalpus-native hooks pre-tool-use` (or standalone/legacy) binary."""
     bin_path = resolve_verified_native_hook_binary(payload, event=event)
     if bin_path is None:
         return None

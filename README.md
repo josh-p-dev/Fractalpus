@@ -122,7 +122,7 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 - **PCP Roles (10):** `architect` · `blood_worker` · `builder` · `chief_of_staff` · `coordinator` · `integrator` · `mutation_verifier` · `researcher` · `skeptic` · `verifier`
 - **Skills (25):** `/astra-sniper` · `/auto-composer` · `/blood` · `/borax-party` · `/chief-of-staff` · `/cul` · `/exorcise` · `/gh-board` · `/gh-portal` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2`
   `/l3` · `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/podcast` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shift-handoff` · `/upgrade`
-- **CLI Commands (95):** `fractalpus architect` · `fractalpus auction` · `fractalpus autocurriculum` · `fractalpus autophagy-bot` · `fractalpus autopilot` · `fractalpus benchmark` · `fractalpus blackboard`
+- **CLI Commands (96):** `fractalpus architect` · `fractalpus auction` · `fractalpus autocurriculum` · `fractalpus autophagy-bot` · `fractalpus autopilot` · `fractalpus benchmark` · `fractalpus blackboard`
   `fractalpus board` · `fractalpus bon-mav` · `fractalpus bus` · `fractalpus capabilities` · `fractalpus capsule` · `fractalpus cartridge` · `fractalpus causal-replay` · `fractalpus ci` · `fractalpus ci-local`
   `fractalpus ci-triage` · `fractalpus compose` · `fractalpus config` · `fractalpus contribute` · `fractalpus crosscheck` · `fractalpus cul` · `fractalpus discover` · `fractalpus doctor` · `fractalpus dogfood`
   `fractalpus epistemic` · `fractalpus eval` · `fractalpus evo-daemon` · `fractalpus exorcise` · `fractalpus experiment-scientist` · `fractalpus fleet` · `fractalpus gear` · `fractalpus gh-browser-farm`
@@ -132,7 +132,7 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
   `fractalpus oss-shield` · `fractalpus peer-review` · `fractalpus pheromones` · `fractalpus podcast` · `fractalpus preset` · `fractalpus profile` · `fractalpus proof-verify` · `fractalpus quorum` · `fractalpus race`
   `fractalpus route` · `fractalpus rsi` · `fractalpus scar` · `fractalpus script` · `fractalpus shadow-rsi` · `fractalpus ship` · `fractalpus ship-sharded` · `fractalpus smartscripts` · `fractalpus specialization`
   `fractalpus stack-profile` · `fractalpus status` · `fractalpus stigmergic-board` · `fractalpus stigmergy` · `fractalpus supervisor-daemon` · `fractalpus tablets` · `fractalpus team` · `fractalpus top`
-  `fractalpus topology` · `fractalpus train` · `fractalpus upgrade` · `fractalpus v3-doctor` · `fractalpus v3-status` · `fractalpus vitals` · `fractalpus voi-plan` · `fractalpus watch` · `fractalpus wire`
+  `fractalpus topology` · `fractalpus train` · `fractalpus upgrade` · `fractalpus v3-doctor` · `fractalpus v3-status` · `fractalpus verify-falsify` · `fractalpus vitals` · `fractalpus voi-plan` · `fractalpus watch` · `fractalpus wire`
   `fractalpus worktree`
 
 </details>

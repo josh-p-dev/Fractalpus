@@ -260,6 +260,7 @@ Key nested v3 surfaces:
 | `fractalpus podcast` | `probe-tts\|plan\|compile-cues\|render\|verify` | Composable Kokoro-82M GPU podcast cue compiler, renderer, and fail-closed verifier |
 | `fractalpus stigmergic-board` | `[args...]` | Stigmergic Blackboard coordination and pheromone board |
 | `fractalpus supervisor-daemon` | `[args...]` | `120s/240s` Heartbeat Supervisor daemon for non-freezing swarms |
+| `fractalpus verify-falsify` | `[--diff-base <ref>] [--compile-graveyard] [--json]` | Shift-left counterfactual verification & executable Astra-to-graveyard antibody compiler |
 | `fractalpus voi-plan` | `[args...]` | Value-of-Information (VoI) Scout Allocator and wave planner |
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](archive/research/wave11_cli.md)).

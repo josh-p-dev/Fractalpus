@@ -1,0 +1,1094 @@
+"""Astra & Graveyard Antibody Compiler and Zero-False-Positive Evaluator.
+
+Pure-stdlib Python 3.10+ module (safe under ``python -I`` / ``PYTHONPATH=""``)
+that compiles P0/P1 Astra findings and ``.ops/graveyard.jsonl`` scars into
+expiring ``AntibodyRuleV1`` rules, evaluates them via AST and comment-masked
+regex scanning, and emits ``DecisionContractV1`` / ``DecisionEffectV1``
+telemetry to the capability ledger.
+"""
+
+from __future__ import annotations
+
+import ast
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import fnmatch
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import tokenize
+from typing import Any
+
+DEFAULT_TTL_DAYS = 90
+_VALID_SOURCES = frozenset({"astra", "graveyard"})
+_VALID_SEVERITIES = frozenset({"P0", "P1", "P2"})
+_VALID_KINDS = frozenset({"ast", "regex"})
+
+_SEVERITY_ALIASES: dict[str, str] = {
+    "P0": "P0",
+    "CRITICAL": "P0",
+    "BLOCKER": "P0",
+    "SEV0": "P0",
+    "P1": "P1",
+    "HIGH": "P1",
+    "MAJOR": "P1",
+    "SEV1": "P1",
+    "P2": "P2",
+    "MEDIUM": "P2",
+    "MODERATE": "P2",
+    "SEV2": "P2",
+}
+
+_MARKDOWN_HEADING_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*|\-\s*|\*\s*)?(?:\*\*)?\[?(P[012])\]?(?:\*\*)?\s*[:\-–—]\s*(.+)$",
+    re.IGNORECASE,
+)
+_BACKTICK_RE = re.compile(r"`([^`\n]{2,120})`")
+_IMPORT_TEXT_RE = re.compile(
+    r"\b(?:from\s+([a-zA-Z_][\w.]*)\s+import|import\s+([a-zA-Z_][\w.]*))\b"
+)
+
+__all__ = [
+    "AntibodyFinding",
+    "AntibodyRuleV1",
+    "CompilationResult",
+    "DEFAULT_TTL_DAYS",
+    "build_decision_telemetry",
+    "compile_antibodies",
+    "compile_astra_findings",
+    "compile_graveyard_scars",
+    "emit_verify_falsify_telemetry",
+    "evaluate_antibodies",
+]
+
+
+def _utc_now(now: datetime | None = None) -> datetime:
+    if now is None:
+        return datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=timezone.utc)
+    return now.astimezone(timezone.utc)
+
+
+def _format_utc(dt: datetime) -> str:
+    return _utc_now(dt).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_utc(value: str | None) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _normalize_severity(raw: Any, default: str = "P1") -> str:
+    if not isinstance(raw, str):
+        return default
+    cleaned = raw.strip().upper()
+    if cleaned in _SEVERITY_ALIASES:
+        return _SEVERITY_ALIASES[cleaned]
+    return default
+
+
+def _normalize_globs(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ("*.py",)
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+        return tuple(items) if items else ("*.py",)
+    if isinstance(raw, (list, tuple, set)):
+        items = [str(item).strip() for item in raw if str(item).strip()]
+        return tuple(items) if items else ("*.py",)
+    return ("*.py",)
+
+
+def _deterministic_rule_id(prefix: str, seed: str) -> str:
+    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
+    return f"{prefix}-{digest}"
+
+
+def _resolve_timestamps(
+    created_at: str | None,
+    expires_at: str | None,
+    *,
+    now: datetime | None = None,
+    default_ttl_days: int = DEFAULT_TTL_DAYS,
+) -> tuple[str, str]:
+    ref_now = _utc_now(now)
+    ttl_days = max(1, int(default_ttl_days))
+    created_dt = _parse_iso_utc(created_at) or ref_now
+    expires_dt = _parse_iso_utc(expires_at)
+    if expires_dt is None:
+        expires_dt = created_dt + timedelta(days=ttl_days)
+    return _format_utc(created_dt), _format_utc(expires_dt)
+
+
+@dataclass(frozen=True)
+class AntibodyRuleV1:
+    """Expiring antibody rule compiled from Astra findings or graveyard scars."""
+
+    rule_id: str
+    source: str
+    severity: str
+    kind: str
+    pattern: str
+    ast_predicate: str | None = None
+    reason: str = ""
+    created_at: str = ""
+    expires_at: str = ""
+    file_globs: tuple[str, ...] = ("*.py",)
+    exclude_comments: bool = True
+
+    def __post_init__(self) -> None:
+        norm_source = str(self.source).strip().lower()
+        if norm_source not in _VALID_SOURCES:
+            norm_source = "astra"
+        object.__setattr__(self, "source", norm_source)
+
+        norm_severity = _normalize_severity(self.severity, default="P1")
+        object.__setattr__(self, "severity", norm_severity)
+
+        norm_kind = str(self.kind).strip().lower()
+        if norm_kind not in _VALID_KINDS:
+            norm_kind = "ast" if self.ast_predicate else "regex"
+        object.__setattr__(self, "kind", norm_kind)
+
+        norm_globs = _normalize_globs(self.file_globs)
+        object.__setattr__(self, "file_globs", norm_globs)
+
+        created_str, expires_str = _resolve_timestamps(
+            self.created_at,
+            self.expires_at,
+            default_ttl_days=DEFAULT_TTL_DAYS,
+        )
+        object.__setattr__(self, "created_at", created_str)
+        object.__setattr__(self, "expires_at", expires_str)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_id": self.rule_id,
+            "source": self.source,
+            "severity": self.severity,
+            "kind": self.kind,
+            "pattern": self.pattern,
+            "ast_predicate": self.ast_predicate,
+            "reason": self.reason,
+            "created_at": self.created_at,
+            "expires_at": self.expires_at,
+            "file_globs": list(self.file_globs),
+            "exclude_comments": self.exclude_comments,
+        }
+
+    def is_expired(self, now: datetime | None = None) -> bool:
+        expires_dt = _parse_iso_utc(self.expires_at)
+        if expires_dt is None:
+            return True
+        return _utc_now(now) >= expires_dt
+
+
+@dataclass(frozen=True)
+class AntibodyFinding:
+    """A single violation detected by an active antibody rule."""
+
+    rule_id: str
+    source: str
+    severity: str
+    kind: str
+    file_path: str
+    line_number: int
+    message: str
+    reason: str
+    expires_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_id": self.rule_id,
+            "source": self.source,
+            "severity": self.severity,
+            "kind": self.kind,
+            "file_path": self.file_path,
+            "line_number": self.line_number,
+            "message": self.message,
+            "reason": self.reason,
+            "expires_at": self.expires_at,
+        }
+
+
+@dataclass(frozen=True)
+class CompilationResult:
+    """Result of compiling antibody rules from one or more sources."""
+
+    active_rules: tuple[AntibodyRuleV1, ...]
+    expired_rules_skipped: int
+    malformed_entries_skipped: int
+    sources_loaded: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "active_rules": [rule.to_dict() for rule in self.active_rules],
+            "expired_rules_skipped": self.expired_rules_skipped,
+            "malformed_entries_skipped": self.malformed_entries_skipped,
+            "sources_loaded": list(self.sources_loaded),
+        }
+
+
+def _infer_ast_predicate(text: str) -> tuple[str | None, str]:
+    """Infer a deterministic AST predicate from finding text or pattern."""
+    lower = text.lower()
+    if "bare except" in lower or re.search(r"\bexcept\s*:", text):
+        return "bare_except", "except:"
+    if "assert_mock_return_value" in lower or (
+        "return_value" in lower and "assert" in lower
+    ):
+        return "assert_mock_return_value", "assert *.return_value"
+    if "shell=true" in lower:
+        for fn in (
+            "subprocess.run",
+            "subprocess.Popen",
+            "subprocess.call",
+            "subprocess.check_call",
+            "subprocess.check_output",
+        ):
+            if fn.lower() in lower:
+                return f"call:{fn}:shell=True", f"{fn}(..., shell=True)"
+        return "call:subprocess.run:shell=True", "subprocess.run(..., shell=True)"
+    if "pickle.loads" in lower:
+        return "call:pickle.loads", "pickle.loads("
+    if "pickle.load" in lower:
+        return "call:pickle.load", "pickle.load("
+    if "os.system" in lower:
+        return "call:os.system", "os.system("
+    if re.search(r"\beval\s*\(", text):
+        return "call:eval", "eval("
+    if re.search(r"\bexec\s*\(", text):
+        return "call:exec", "exec("
+    imp_match = _IMPORT_TEXT_RE.search(text)
+    if imp_match:
+        mod = imp_match.group(1) or imp_match.group(2)
+        if mod:
+            return f"import:{mod}", f"import {mod}"
+    return None, ""
+
+
+def _extract_regex_pattern(text: str) -> str:
+    """Extract a safe regex pattern from a finding description."""
+    match = _BACKTICK_RE.search(text)
+    if match:
+        return re.escape(match.group(1).strip())
+    return ""
+
+
+def _parse_markdown_findings(text: str) -> list[dict[str, Any]]:
+    """Extract P0/P1 finding blocks from markdown text."""
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for raw_line in text.splitlines():
+        match = _MARKDOWN_HEADING_RE.match(raw_line)
+        if match:
+            if current is not None:
+                entries.append(current)
+            sev = match.group(1).upper()
+            title = match.group(2).strip()
+            current = {
+                "severity": sev,
+                "reason": title,
+                "text": title,
+            }
+        elif current is not None and raw_line.strip():
+            current["text"] = f"{current['text']}\n{raw_line.strip()}"
+    if current is not None:
+        entries.append(current)
+    return entries
+
+
+def _coerce_astra_entries(findings: Any) -> tuple[list[dict[str, Any]], int]:
+    """Normalize arbitrary Astra findings input into a list of dicts."""
+    if findings is None:
+        return [], 0
+
+    if isinstance(findings, Path):
+        if not findings.is_file():
+            return [], 0
+        try:
+            content = findings.read_text(encoding="utf-8-sig")
+        except OSError:
+            return [], 1
+        return _coerce_astra_entries(content)
+
+    if isinstance(findings, str):
+        stripped = findings.strip()
+        if not stripped:
+            return [], 0
+        if "\n" not in stripped and len(stripped) < 260:
+            try:
+                candidate = Path(stripped)
+                if candidate.is_file():
+                    return _coerce_astra_entries(candidate)
+            except OSError:
+                pass
+        # Try JSON first
+        try:
+            parsed = json.loads(stripped)
+            return _coerce_astra_entries(parsed)
+        except json.JSONDecodeError:
+            pass
+        # Try JSONL if lines look like JSON objects
+        lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+        if lines and all(line.startswith("{") for line in lines):
+            entries: list[dict[str, Any]] = []
+            malformed = 0
+            for line in lines:
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    malformed += 1
+                    continue
+                if isinstance(obj, dict):
+                    entries.append(obj)
+                else:
+                    malformed += 1
+            return entries, malformed
+        # Fall back to markdown P0/P1 blocks
+        return _parse_markdown_findings(stripped), 0
+
+    if isinstance(findings, dict):
+        for key in ("findings", "issues", "counterexamples"):
+            if key in findings and isinstance(findings[key], list):
+                return _coerce_astra_entries(findings[key])
+        return [findings], 0
+
+    if isinstance(findings, (list, tuple)):
+        entries = []
+        malformed = 0
+        for item in findings:
+            if isinstance(item, dict):
+                entries.append(item)
+            elif isinstance(item, str) and item.strip():
+                md_items = _parse_markdown_findings(item)
+                if md_items:
+                    entries.extend(md_items)
+                else:
+                    entries.append({"severity": "P1", "reason": item.strip(), "text": item.strip()})
+            else:
+                malformed += 1
+        return entries, malformed
+
+    return [], 1
+
+
+def compile_astra_findings(
+    findings: Any,
+    *,
+    now: datetime | None = None,
+    default_ttl_days: int = DEFAULT_TTL_DAYS,
+) -> CompilationResult:
+    """Compile P0/P1 Astra findings into expiring ``AntibodyRuleV1`` rules."""
+    ref_now = _utc_now(now)
+    raw_entries, malformed = _coerce_astra_entries(findings)
+    if not raw_entries and malformed == 0:
+        return CompilationResult(
+            active_rules=(),
+            expired_rules_skipped=0,
+            malformed_entries_skipped=0,
+            sources_loaded=(),
+        )
+
+    active: list[AntibodyRuleV1] = []
+    seen_ids: set[str] = set()
+    expired_skipped = 0
+
+    for entry in raw_entries:
+        raw_sev = entry.get("severity") or entry.get("priority") or "P1"
+        severity = _normalize_severity(raw_sev, default="P1")
+        if severity not in ("P0", "P1"):
+            continue
+
+        reason = str(
+            entry.get("reason")
+            or entry.get("title")
+            or entry.get("message")
+            or entry.get("description")
+            or entry.get("summary")
+            or ""
+        ).strip()
+        combined_text = "\n".join(
+            part
+            for part in (
+                reason,
+                str(entry.get("text") or ""),
+                str(entry.get("code") or ""),
+                str(entry.get("anti_pattern") or ""),
+                str(entry.get("pattern") or ""),
+            )
+            if part
+        )
+
+        explicit_pred = entry.get("ast_predicate")
+        explicit_pattern = str(entry.get("pattern") or entry.get("anti_pattern") or "").strip()
+        explicit_kind = str(entry.get("kind") or "").strip().lower()
+
+        ast_predicate: str | None = None
+        pattern = explicit_pattern
+        kind = explicit_kind
+
+        if isinstance(explicit_pred, str) and explicit_pred.strip():
+            ast_predicate = explicit_pred.strip()
+            kind = "ast"
+            if not pattern:
+                pattern = ast_predicate
+        else:
+            inferred_pred, inferred_pat = _infer_ast_predicate(combined_text)
+            if inferred_pred is not None and kind != "regex":
+                ast_predicate = inferred_pred
+                kind = "ast"
+                if not pattern:
+                    pattern = inferred_pat
+            else:
+                kind = "regex"
+                if not pattern:
+                    pattern = _extract_regex_pattern(combined_text)
+
+        if not pattern and not ast_predicate:
+            malformed += 1
+            continue
+
+        created_at, expires_at = _resolve_timestamps(
+            entry.get("created_at") or entry.get("timestamp"),
+            entry.get("expires_at"),
+            now=ref_now,
+            default_ttl_days=default_ttl_days,
+        )
+
+        rule_id = str(entry.get("rule_id") or entry.get("id") or "").strip()
+        if not rule_id:
+            seed = f"astra|{severity}|{kind}|{ast_predicate or ''}|{pattern}"
+            rule_id = _deterministic_rule_id(f"astra-{severity.lower()}", seed)
+
+        if rule_id in seen_ids:
+            continue
+
+        file_globs = _normalize_globs(
+            entry.get("file_globs") or entry.get("owned_globs")
+        )
+        exclude_comments = bool(entry.get("exclude_comments", True))
+
+        rule = AntibodyRuleV1(
+            rule_id=rule_id,
+            source="astra",
+            severity=severity,
+            kind=kind,
+            pattern=pattern,
+            ast_predicate=ast_predicate,
+            reason=reason or f"Astra {severity} antibody for {pattern}",
+            created_at=created_at,
+            expires_at=expires_at,
+            file_globs=file_globs,
+            exclude_comments=exclude_comments,
+        )
+
+        if rule.is_expired(ref_now):
+            expired_skipped += 1
+            continue
+
+        seen_ids.add(rule.rule_id)
+        active.append(rule)
+
+    return CompilationResult(
+        active_rules=tuple(active),
+        expired_rules_skipped=expired_skipped,
+        malformed_entries_skipped=malformed,
+        sources_loaded=("astra",),
+    )
+
+
+def compile_graveyard_scars(
+    graveyard_path: str | Path,
+    *,
+    now: datetime | None = None,
+    default_ttl_days: int = DEFAULT_TTL_DAYS,
+) -> CompilationResult:
+    """Compile antibody rules from a ``graveyard.jsonl`` file."""
+    path = Path(graveyard_path)
+    if not path.is_file():
+        return CompilationResult(
+            active_rules=(),
+            expired_rules_skipped=0,
+            malformed_entries_skipped=0,
+            sources_loaded=(),
+        )
+
+    ref_now = _utc_now(now)
+    active: list[AntibodyRuleV1] = []
+    seen_ids: set[str] = set()
+    expired_skipped = 0
+    malformed_skipped = 0
+
+    try:
+        raw_lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return CompilationResult(
+            active_rules=(),
+            expired_rules_skipped=0,
+            malformed_entries_skipped=1,
+            sources_loaded=(),
+        )
+
+    for raw_line in raw_lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            malformed_skipped += 1
+            continue
+        if not isinstance(record, dict):
+            malformed_skipped += 1
+            continue
+
+        nested = record.get("antibody_rule")
+        if nested is not None and not isinstance(nested, dict):
+            malformed_skipped += 1
+            continue
+
+        merged: dict[str, Any] = dict(record)
+        if isinstance(nested, dict):
+            merged.update(nested)
+
+        ast_predicate_raw = merged.get("ast_predicate")
+        pattern_raw = merged.get("pattern") or merged.get("anti_pattern")
+        if not ast_predicate_raw and not pattern_raw:
+            continue
+
+        severity = _normalize_severity(merged.get("severity"), default="P1")
+        ast_predicate = (
+            str(ast_predicate_raw).strip()
+            if isinstance(ast_predicate_raw, str) and ast_predicate_raw.strip()
+            else None
+        )
+        pattern = str(pattern_raw or "").strip()
+        explicit_kind = str(merged.get("kind") or "").strip().lower()
+
+        if ast_predicate:
+            kind = "ast"
+            if not pattern:
+                pattern = ast_predicate
+        elif explicit_kind == "ast":
+            inferred_pred, inferred_pat = _infer_ast_predicate(pattern)
+            if inferred_pred:
+                ast_predicate = inferred_pred
+                kind = "ast"
+                if not pattern:
+                    pattern = inferred_pat
+            else:
+                kind = "regex"
+        else:
+            kind = "regex"
+
+        reason = str(
+            merged.get("reason")
+            or merged.get("summary")
+            or merged.get("lesson")
+            or merged.get("description")
+            or f"Graveyard scar antibody for {pattern}"
+        ).strip()
+
+        created_at, expires_at = _resolve_timestamps(
+            merged.get("created_at") or merged.get("timestamp"),
+            merged.get("expires_at"),
+            now=ref_now,
+            default_ttl_days=default_ttl_days,
+        )
+
+        rule_id = str(
+            merged.get("rule_id") or merged.get("scar_id") or merged.get("id") or ""
+        ).strip()
+        if not rule_id:
+            seed = f"graveyard|{severity}|{kind}|{ast_predicate or ''}|{pattern}"
+            rule_id = _deterministic_rule_id("graveyard", seed)
+
+        if rule_id in seen_ids:
+            continue
+
+        file_globs = _normalize_globs(
+            merged.get("file_globs") or merged.get("owned_globs")
+        )
+        exclude_comments = bool(merged.get("exclude_comments", True))
+
+        rule = AntibodyRuleV1(
+            rule_id=rule_id,
+            source="graveyard",
+            severity=severity,
+            kind=kind,
+            pattern=pattern,
+            ast_predicate=ast_predicate,
+            reason=reason,
+            created_at=created_at,
+            expires_at=expires_at,
+            file_globs=file_globs,
+            exclude_comments=exclude_comments,
+        )
+
+        if rule.is_expired(ref_now):
+            expired_skipped += 1
+            continue
+
+        seen_ids.add(rule.rule_id)
+        active.append(rule)
+
+    return CompilationResult(
+        active_rules=tuple(active),
+        expired_rules_skipped=expired_skipped,
+        malformed_entries_skipped=malformed_skipped,
+        sources_loaded=("graveyard",),
+    )
+
+
+def compile_antibodies(
+    *,
+    graveyard_path: str | Path | None = None,
+    astra_findings: Any = None,
+    now: datetime | None = None,
+    default_ttl_days: int = DEFAULT_TTL_DAYS,
+) -> CompilationResult:
+    """Combine and deduplicate antibodies from graveyard scars and Astra findings."""
+    ref_now = _utc_now(now)
+    combined_rules: list[AntibodyRuleV1] = []
+    seen_ids: set[str] = set()
+    expired_skipped = 0
+    malformed_skipped = 0
+    sources: list[str] = []
+
+    results: list[CompilationResult] = []
+    if graveyard_path is not None:
+        results.append(
+            compile_graveyard_scars(
+                graveyard_path,
+                now=ref_now,
+                default_ttl_days=default_ttl_days,
+            )
+        )
+    if astra_findings is not None:
+        results.append(
+            compile_astra_findings(
+                astra_findings,
+                now=ref_now,
+                default_ttl_days=default_ttl_days,
+            )
+        )
+
+    for res in results:
+        expired_skipped += res.expired_rules_skipped
+        malformed_skipped += res.malformed_entries_skipped
+        for src in res.sources_loaded:
+            if src not in sources:
+                sources.append(src)
+        for rule in res.active_rules:
+            if rule.is_expired(ref_now):
+                expired_skipped += 1
+                continue
+            if rule.rule_id in seen_ids:
+                continue
+            seen_ids.add(rule.rule_id)
+            combined_rules.append(rule)
+
+    return CompilationResult(
+        active_rules=tuple(combined_rules),
+        expired_rules_skipped=expired_skipped,
+        malformed_entries_skipped=malformed_skipped,
+        sources_loaded=tuple(sources),
+    )
+
+
+def _matches_globs(rel_posix: str, filename: str, globs: Sequence[str]) -> bool:
+    for pattern in globs:
+        if fnmatch.fnmatch(rel_posix, pattern) or fnmatch.fnmatch(filename, pattern):
+            return True
+    return False
+
+
+def _dotted_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        parent = _dotted_name(node.value)
+        if parent:
+            return f"{parent}.{node.attr}"
+        return node.attr
+    return None
+
+
+def _ast_literal_matches(node: ast.AST, expected: str) -> bool:
+    if not isinstance(node, ast.Constant):
+        return False
+    val = node.value
+    if expected == "True":
+        return val is True
+    if expected == "False":
+        return val is False
+    if expected == "None":
+        return val is None
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return str(val) == expected
+    if isinstance(val, str):
+        return val == expected or val == expected.strip("'\"")
+    return False
+
+
+def _node_uses_return_value(node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Attribute) and child.attr == "return_value":
+            return True
+    return False
+
+
+def _evaluate_ast_predicate(tree: ast.AST, predicate: str) -> list[tuple[int, str]]:
+    """Return ``(line_number, message)`` hits for an AST predicate."""
+    hits: list[tuple[int, str]] = []
+    pred = predicate.strip()
+
+    if pred == "bare_except":
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler) and node.type is None:
+                hits.append((getattr(node, "lineno", 1), "Bare 'except:' handler detected"))
+        return hits
+
+    if pred == "assert_mock_return_value":
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert) and _node_uses_return_value(node.test):
+                hits.append(
+                    (
+                        getattr(node, "lineno", 1),
+                        "Assertion directly tests mock '.return_value'",
+                    )
+                )
+        return hits
+
+    if pred.startswith("import:"):
+        target_mod = pred[len("import:") :].strip()
+        if not target_mod:
+            return hits
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == target_mod or alias.name.startswith(f"{target_mod}."):
+                        hits.append(
+                            (
+                                getattr(node, "lineno", 1),
+                                f"Disallowed import '{alias.name}'",
+                            )
+                        )
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == target_mod or mod.startswith(f"{target_mod}."):
+                    hits.append(
+                        (
+                            getattr(node, "lineno", 1),
+                            f"Disallowed from-import '{mod}'",
+                        )
+                    )
+        return hits
+
+    if pred.startswith("call:"):
+        rest = pred[len("call:") :].strip()
+        if not rest:
+            return hits
+        kw_name: str | None = None
+        kw_val: str | None = None
+        if ":" in rest:
+            call_target, kw_spec = rest.split(":", 1)
+            if "=" in kw_spec:
+                kw_name, kw_val = kw_spec.split("=", 1)
+                kw_name = kw_name.strip()
+                kw_val = kw_val.strip()
+        else:
+            call_target = rest
+        call_target = call_target.strip()
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            callee = _dotted_name(node.func)
+            if callee != call_target:
+                continue
+            if kw_name is not None and kw_val is not None:
+                matched_kw = any(
+                    kw.arg == kw_name and _ast_literal_matches(kw.value, kw_val)
+                    for kw in node.keywords
+                )
+                if matched_kw:
+                    hits.append(
+                        (
+                            getattr(node, "lineno", 1),
+                            f"Disallowed call '{call_target}' with {kw_name}={kw_val}",
+                        )
+                    )
+            else:
+                hits.append(
+                    (
+                        getattr(node, "lineno", 1),
+                        f"Disallowed call '{call_target}'",
+                    )
+                )
+        return hits
+
+    return hits
+
+
+def _collect_docstring_positions(tree: ast.AST) -> set[tuple[int, int]]:
+    """Collect ``(lineno, col_offset)`` of module/class/function docstrings."""
+    positions: set[tuple[int, int]] = set()
+    for node in ast.walk(tree):
+        if isinstance(
+            node,
+            (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef),
+        ):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                val_node = node.body[0].value
+                positions.add((val_node.lineno, val_node.col_offset))
+    return positions
+
+
+def _mask_python_comments_and_docstrings(source: str, tree: ast.AST | None) -> str:
+    """Replace Python comments and docstrings with spaces while keeping line numbers."""
+    docstring_pos = _collect_docstring_positions(tree) if tree is not None else set()
+    lines = source.splitlines(keepends=True)
+    if not lines:
+        return source
+    char_grid = [list(line) for line in lines]
+
+    def _blank_span(start: tuple[int, int], end: tuple[int, int]) -> None:
+        s_line, s_col = start
+        e_line, e_col = end
+        for line_no in range(s_line, e_line + 1):
+            idx = line_no - 1
+            if idx < 0 or idx >= len(char_grid):
+                continue
+            row = char_grid[idx]
+            col_start = s_col if line_no == s_line else 0
+            col_end = e_col if line_no == e_line else len(row)
+            for col in range(max(0, col_start), min(len(row), col_end)):
+                if row[col] not in ("\n", "\r"):
+                    row[col] = " "
+
+    try:
+        tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+        for tok in tokens:
+            if tok.type == tokenize.COMMENT:
+                _blank_span(tok.start, tok.end)
+            elif tok.type == tokenize.STRING and tok.start in docstring_pos:
+                _blank_span(tok.start, tok.end)
+    except (tokenize.TokenError, IndentationError):
+        return source
+
+    return "".join("".join(row) for row in char_grid)
+
+
+def evaluate_antibodies(
+    files: Sequence[str | Path],
+    rules: Sequence[AntibodyRuleV1],
+    *,
+    repo_root: str | Path | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Evaluate active antibody rules against a sequence of files."""
+    ref_now = _utc_now(now)
+    active_rules: list[AntibodyRuleV1] = []
+    expired_skipped = 0
+    for rule in rules:
+        if rule.is_expired(ref_now):
+            expired_skipped += 1
+        else:
+            active_rules.append(rule)
+
+    root_path = Path(repo_root).resolve() if repo_root is not None else None
+    findings: list[AntibodyFinding] = []
+    files_scanned: list[str] = []
+
+    compiled_regexes: dict[str, re.Pattern[str] | None] = {}
+    for rule in active_rules:
+        if rule.kind == "regex":
+            try:
+                compiled_regexes[rule.rule_id] = re.compile(rule.pattern)
+            except re.error:
+                compiled_regexes[rule.rule_id] = None
+
+    for raw_file in files:
+        file_path = Path(raw_file)
+        if not file_path.is_absolute() and root_path is not None:
+            resolved = (root_path / file_path).resolve()
+        else:
+            resolved = file_path.resolve()
+
+        if not resolved.is_file():
+            continue
+
+        if root_path is not None:
+            try:
+                rel_posix = resolved.relative_to(root_path).as_posix()
+            except ValueError:
+                rel_posix = resolved.as_posix()
+        else:
+            rel_posix = file_path.as_posix()
+
+        files_scanned.append(rel_posix)
+
+        try:
+            source_text = resolved.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+
+        is_python = resolved.suffix.lower() == ".py"
+        ast_tree: ast.AST | None = None
+        if is_python:
+            try:
+                ast_tree = ast.parse(source_text, filename=str(resolved))
+            except SyntaxError:
+                ast_tree = None
+
+        masked_text: str | None = None
+
+        for rule in active_rules:
+            if not _matches_globs(rel_posix, resolved.name, rule.file_globs):
+                continue
+
+            if rule.kind == "ast":
+                if not is_python or ast_tree is None or not rule.ast_predicate:
+                    continue
+                for line_no, msg in _evaluate_ast_predicate(ast_tree, rule.ast_predicate):
+                    findings.append(
+                        AntibodyFinding(
+                            rule_id=rule.rule_id,
+                            source=rule.source,
+                            severity=rule.severity,
+                            kind=rule.kind,
+                            file_path=rel_posix,
+                            line_number=line_no,
+                            message=msg,
+                            reason=rule.reason,
+                            expires_at=rule.expires_at,
+                        )
+                    )
+            else:
+                regex = compiled_regexes.get(rule.rule_id)
+                if regex is None:
+                    continue
+                if is_python and rule.exclude_comments:
+                    if masked_text is None:
+                        masked_text = _mask_python_comments_and_docstrings(
+                            source_text, ast_tree
+                        )
+                    scan_text = masked_text
+                else:
+                    scan_text = source_text
+
+                for match in regex.finditer(scan_text):
+                    line_no = scan_text.count("\n", 0, match.start()) + 1
+                    findings.append(
+                        AntibodyFinding(
+                            rule_id=rule.rule_id,
+                            source=rule.source,
+                            severity=rule.severity,
+                            kind=rule.kind,
+                            file_path=rel_posix,
+                            line_number=line_no,
+                            message=f"Pattern matched: {match.group(0)!r}",
+                            reason=rule.reason,
+                            expires_at=rule.expires_at,
+                        )
+                    )
+
+    return {
+        "findings": [f.to_dict() for f in findings],
+        "active_rules_evaluated": len(active_rules),
+        "expired_rules_skipped": expired_skipped,
+        "files_scanned": files_scanned,
+    }
+
+
+def build_decision_telemetry(
+    *,
+    passed: bool,
+    files_scanned: Sequence[str],
+    active_antibodies: int,
+    expired_antibodies_skipped: int,
+    findings_count: int,
+    probe_findings_count: int,
+    elapsed_ms: float,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build ``DecisionContractV1`` and ``DecisionEffectV1`` telemetry payloads."""
+    timestamp_utc = _format_utc(datetime.now(timezone.utc))
+    decision = "pass" if passed else "block"
+    common: dict[str, Any] = {
+        "organ": "verify_falsify",
+        "decision": decision,
+        "passed": bool(passed),
+        "files_scanned_count": len(files_scanned),
+        "active_antibodies": int(active_antibodies),
+        "expired_antibodies_skipped": int(expired_antibodies_skipped),
+        "findings_count": int(findings_count),
+        "probe_findings_count": int(probe_findings_count),
+        "elapsed_ms": round(float(elapsed_ms), 3),
+        "timestamp_utc": timestamp_utc,
+        "provenance": "live_execution",
+    }
+    decision_contract = {"schema_version": "DecisionContractV1", **common}
+    decision_effect = {"schema_version": "DecisionEffectV1", **common}
+    return decision_contract, decision_effect
+
+
+def emit_verify_falsify_telemetry(
+    *,
+    decision_contract: dict[str, Any],
+    decision_effect: dict[str, Any],
+    repo_root: str | Path | None = None,
+) -> bool:
+    """Emit verify_falsify telemetry to the capability ledger (fail-open)."""
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return False
+
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_ops:
+        ops_dir: Path | None = Path(env_ops)
+    elif repo_root is not None:
+        ops_dir = Path(repo_root) / ".ops"
+    else:
+        ops_dir = None
+
+    latency_ms = float(decision_effect.get("elapsed_ms", 0.0) or 0.0)
+    try:
+        result = record_organ_activation(
+            "verify_falsify",
+            phase="verify",
+            invoked=True,
+            effective=True,
+            latency_ms=latency_ms,
+            ops_dir=ops_dir,
+            provenance="live_execution",
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
+        )
+        return result is not None
+    except Exception:
+        return False

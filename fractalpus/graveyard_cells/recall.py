@@ -11,29 +11,19 @@ import sys
 from typing import Any, Sequence
 from xml.sax.saxutils import escape as xml_escape
 
-from .file_lock import (
-    DEFAULT_MAX_CHARS,
-    DEFAULT_MAX_ITEMS,
-    GRAVEYARD_JSONL_RELPATH,
-    _parse_iso_utc,
-    config_loader,
-)
+from fractalpus.memory_rollup import append_episode, compact_scope, recall_memory, rollup_status
+from .blackboard_compat import post_blackboard_entry, read_blackboard_entries
+from .cli import build_parser, main as cli_main
+from .file_lock import DEFAULT_MAX_CHARS, DEFAULT_MAX_ITEMS, GRAVEYARD_JSONL_RELPATH, _has_invalid_receipt_sha256, _non_empty, _parse_iso_utc, config_loader
+from .github_search import consult_prior_art, normalize_keywords
+from .index_compiler import format_scars_for_launch, query_active_scars
+from .promotion import compact_graveyard, harden_scar, migrate_graveyard, promote_candidates, quarantine_graveyard_scar, supersede_graveyard_scar
+from .scar_store import _is_active_verified_scar, _materialize_graveyard_scars, record_graveyard_scar, resolve_graveyard_path
 
 
 # ---------------------------------------------------------------------------
 # Consolidated Read-Only Recall (from scripts/graveyard_recall.py)
 # ---------------------------------------------------------------------------
-
-def _non_empty(value: Any) -> bool:
-    if value is None:
-        return False
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return bool(value.strip())
-    if isinstance(value, (list, tuple, set, dict)):
-        return bool(value)
-    return True
 
 
 def _entry_id(entry: dict[str, Any]) -> str:
@@ -47,29 +37,9 @@ def _entry_id(entry: dict[str, Any]) -> str:
 def _entry_text_blob(entry: dict[str, Any]) -> str:
     parts: list[str] = []
     for key in (
-        "id",
-        "scar_id",
-        "title",
-        "summary",
-        "symptom_pattern",
-        "claim",
-        "hypothesis",
-        "reason",
-        "failure_mode",
-        "lesson",
-        "fix",
-        "falsifying_receipt",
-        "receipt",
-        "tags",
-        "topics",
-        "keywords",
-        "paths",
-        "files",
-        "file",
-        "path",
-        "module",
-        "component",
-        "owned_globs",
+        "id", "scar_id", "title", "summary", "symptom_pattern", "claim", "hypothesis", "reason",
+        "failure_mode", "lesson", "fix", "falsifying_receipt", "receipt", "tags", "topics",
+        "keywords", "paths", "files", "file", "path", "module", "component", "owned_globs",
     ):
         val = entry.get(key)
         if isinstance(val, str) and val:
@@ -153,6 +123,8 @@ def _matches_filters(
 
 def load_graveyard_entries(
     path: pathlib.Path | str,
+    *,
+    recorded_before_dt: datetime | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Load graveyard JSONL records and materialize lifecycle events in memory (never mutates disk)."""
     p = pathlib.Path(path)
@@ -177,6 +149,8 @@ def load_graveyard_entries(
                     continue
                 if not isinstance(obj, dict):
                     corrupt_count += 1
+                    continue
+                if recorded_before_dt is not None and not _recorded_before_ok(obj, recorded_before_dt):
                     continue
 
                 event_type = str(obj.get("event") or obj.get("type") or "").strip().lower()
@@ -333,6 +307,26 @@ def load_astra_scars(
     return (scars, warnings)
 
 
+def _valid_from_ok(entry: dict[str, Any], as_of_dt: datetime) -> bool:
+    raw = entry.get("valid_from")
+    if not _non_empty(raw):
+        return True
+    dt = _parse_iso_utc(raw)
+    return dt is None or dt <= as_of_dt
+
+
+def _recorded_before_ok(entry: dict[str, Any], recorded_before_dt: datetime | None) -> bool:
+    if recorded_before_dt is None:
+        return True
+    for key in ("created_utc", "recorded_at", "ts_utc", "timestamp", "recorded_utc", "event_utc", "updated_utc"):
+        raw = entry.get(key)
+        if _non_empty(raw):
+            dt = _parse_iso_utc(raw)
+            if dt is not None:
+                return dt <= recorded_before_dt
+    return True
+
+
 def classify_graveyard_entry(
     entry: dict[str, Any],
     *,
@@ -360,13 +354,18 @@ def classify_graveyard_entry(
     expires_raw = entry.get("valid_to") or entry.get("expires_utc")
     if _non_empty(expires_raw):
         expires_dt = _parse_iso_utc(expires_raw)
-        if expires_dt is not None and expires_dt < now_dt:
+        if expires_dt is not None and expires_dt <= now_dt:
             return ("stale", "expired")
+
+    if not _valid_from_ok(entry, now_dt):
+        return ("stale", "not_yet_valid")
 
     if entry.get("trust_tier") != "receipt_verified" or entry.get("receipt_verified") is False:
         return ("stale", "unverified_note")
     if not _non_empty(entry.get("falsifying_receipt")):
         return ("stale", "missing_receipt")
+    if entry.get("falsifying_receipt_sha256") is not None and _has_invalid_receipt_sha256(entry):
+        return ("stale", "invalid_receipt_sha256")
 
     return ("verified", "active")
 
@@ -526,6 +525,219 @@ def query_graveyard_recall(
         "warnings": warnings,
         "sources_checked": sources_checked,
     }
+
+
+def bi_temporal_scar_recall(
+    repo_root: pathlib.Path | str,
+    *,
+    scope_id: str = "graveyard",
+    paths: Sequence[str] = (),
+    keywords: Sequence[str] = (),
+    as_of_utc: str | None = None,
+    recorded_before_utc: str | None = None,
+    graveyard_path: pathlib.Path | str | None = None,
+    rollup_base_dir: pathlib.Path | str | None = None,
+    include_rollup: bool = True,
+    include_blackboard: bool = False,
+    include_prior_art: bool = False,
+    max_chars: int = 700,
+    limit: int = 5,
+) -> dict[str, Any]:
+    """Run bi-temporal scar recall across valid time, transaction time, rollup, blackboard, and prior art."""
+    root = pathlib.Path(repo_root)
+    if _non_empty(as_of_utc):
+        as_of_dt = _parse_iso_utc(as_of_utc)
+        if as_of_dt is None:
+            raise ValueError(f"Invalid as_of_utc timestamp: {as_of_utc!r}")
+    else:
+        as_of_dt = datetime.now(timezone.utc)
+    as_of_iso = as_of_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if _non_empty(recorded_before_utc):
+        recorded_before_dt = _parse_iso_utc(recorded_before_utc)
+        if recorded_before_dt is None:
+            raise ValueError(f"Invalid recorded_before_utc timestamp: {recorded_before_utc!r}")
+        recorded_before_iso: str | None = recorded_before_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    else:
+        recorded_before_dt = None
+        recorded_before_iso = None
+
+    eff_limit = max(0, int(limit))
+    is_historical = bool(_non_empty(as_of_utc) or _non_empty(recorded_before_utc))
+    norm_keywords = normalize_keywords(keywords)
+    gy_path = resolve_graveyard_path(root, graveyard_path=graveyard_path)
+    warnings: list[str] = []
+    gy_entries, gy_warnings = load_graveyard_entries(gy_path, recorded_before_dt=recorded_before_dt)
+    warnings.extend(gy_warnings)
+    verified_dead_ends: list[dict[str, Any]] = []
+    stale_entries: list[dict[str, Any]] = []
+    for entry in gy_entries:
+        if not _recorded_before_ok(entry, recorded_before_dt) or not _matches_filters(entry, paths, norm_keywords):
+            continue
+        bucket, reason = classify_graveyard_entry(entry, now_dt=as_of_dt)
+        if bucket == "verified":
+            verified_dead_ends.append(entry)
+        else:
+            stale_copy = dict(entry)
+            stale_copy["_stale_reason"] = reason
+            stale_entries.append(stale_copy)
+    if limit >= 0:
+        verified_dead_ends = verified_dead_ends[:eff_limit]
+
+    active_index_scars: list[dict[str, Any]] = []
+    if gy_path.is_file() and eff_limit > 0:
+        if recorded_before_dt is not None:
+            active_index_scars = [
+                dict(e)
+                for e in verified_dead_ends
+                if _is_active_verified_scar(e, now_dt=as_of_dt)
+            ][:eff_limit]
+        else:
+            mat_scars = _materialize_graveyard_scars(gy_path, now_dt=as_of_dt)
+            fetch_limit = max(eff_limit, len(mat_scars)) if mat_scars else eff_limit
+            try:
+                raw_active = query_active_scars(
+                    root, owned_globs=paths or None, tags=norm_keywords or None,
+                    limit=fetch_limit, now_utc=as_of_iso, graveyard_path=gy_path,
+                )
+                active_index_scars = [
+                    s for s in raw_active
+                    if _valid_from_ok(s, as_of_dt) and _is_active_verified_scar(s, now_dt=as_of_dt)
+                ][:eff_limit]
+            except ValueError as exc:
+                warnings.append(f"active index query skipped: {exc}")
+
+    memory_rollup: list[dict[str, Any]] = []
+    if include_rollup and eff_limit > 0:
+        try:
+            base_dir = (
+                pathlib.Path(rollup_base_dir) if rollup_base_dir is not None
+                else (config_loader.resolve_ops_root(root) / "memory_rollups")
+            )
+            query_text = " ".join(norm_keywords) if norm_keywords else " ".join(str(p) for p in paths if str(p).strip())
+            if rollup_status(scope_id, base_dir=base_dir).get("exists"):
+                fetch_n = max(eff_limit * 4, 20) if is_historical else eff_limit
+                raw_rollup = recall_memory(scope_id, query_text, max_chars=max_chars, limit=fetch_n, base_dir=base_dir)
+                if is_historical:
+                    cutoff_dt = recorded_before_dt or as_of_dt
+                    memory_rollup = [
+                        item for item in raw_rollup
+                        if isinstance(item, dict) and _recorded_before_ok(item, cutoff_dt) and _valid_from_ok(item, as_of_dt)
+                    ][:eff_limit]
+                else:
+                    memory_rollup = raw_rollup[:eff_limit]
+        except (ValueError, OSError) as exc:
+            warnings.append(f"memory rollup recall skipped: {exc}")
+
+    blackboard_entries: list[dict[str, Any]] = []
+    if include_blackboard and eff_limit > 0:
+        try:
+            bb_scope = "" if scope_id == "graveyard" else scope_id
+            bb_raw = read_blackboard_entries(scope=bb_scope, kind="graveyard", limit=0, for_injection=True, cwd=root)
+            blackboard_entries = [
+                e for e in bb_raw if _recorded_before_ok(e, recorded_before_dt) and _valid_from_ok(e, as_of_dt)
+            ][-eff_limit:]
+        except (ValueError, OSError) as exc:
+            warnings.append(f"blackboard recall skipped: {exc}")
+
+    prior_art: dict[str, Any] = {}
+    if include_prior_art and norm_keywords and eff_limit > 0:
+        report = consult_prior_art(
+            norm_keywords, repo_root=root, graveyard_path=gy_path, include_gh=False, max_matches=eff_limit
+        )
+        warnings.extend(report.get("warnings") or [])
+        if is_historical:
+            allowed_ids = {_entry_id(e) for e in verified_dead_ends}
+            raw_matches = report.get("matches")
+            if isinstance(raw_matches, dict):
+                report = dict(report)
+                filtered_matches = dict(raw_matches)
+                if isinstance(raw_matches.get("graveyard"), list):
+                    filtered_matches["graveyard"] = [
+                        m for m in raw_matches["graveyard"]
+                        if isinstance(m, dict) and _entry_id(m) in allowed_ids
+                    ][:eff_limit]
+                report["matches"] = filtered_matches
+            elif isinstance(raw_matches, list):
+                report = dict(report)
+                report["matches"] = [
+                    m for m in raw_matches
+                    if isinstance(m, dict) and _entry_id(m) in allowed_ids
+                ][:eff_limit]
+        prior_art = report
+
+    return {
+        "verified_dead_ends": verified_dead_ends,
+        "stale_entries": stale_entries,
+        "active_index_scars": active_index_scars,
+        "memory_rollup": memory_rollup,
+        "blackboard_entries": blackboard_entries,
+        "prior_art": prior_art,
+        "as_of_utc": as_of_iso,
+        "recorded_before_utc": recorded_before_iso,
+        "warnings": warnings,
+    }
+
+
+def record_scar_episode(
+    scope_id: str,
+    episode: dict[str, Any],
+    *,
+    base_dir: str | pathlib.Path = ".ops/memory_rollups",
+    compact: bool = True,
+) -> dict[str, Any]:
+    """Append a scar episode to the memory rollup and optionally compact."""
+    appended = append_episode(scope_id, episode, base_dir=base_dir)
+    compacted = compact_scope(scope_id, base_dir=base_dir) if compact else None
+    return {"episode": appended, "compacted": compacted}
+
+
+def record_recall_blackboard_note(scope: str, message: str, **kwargs: Any) -> dict[str, Any]:
+    """Post a recall note to the blackboard (default kind='graveyard')."""
+    return post_blackboard_entry(scope=scope, kind=kwargs.pop("kind", "graveyard"), message=message, **kwargs)
+
+
+def record_verified_scar(repo_root: pathlib.Path | str, **kwargs: Any) -> dict[str, Any]:
+    """Record a validated graveyard scar via `scar_store.record_graveyard_scar`."""
+    return record_graveyard_scar(repo_root, **kwargs)
+
+
+def format_recall_launch_brief(
+    repo_root: pathlib.Path | str,
+    *,
+    owned_globs: Sequence[str] | None = None,
+    tags: Sequence[str] | None = None,
+    graveyard_path: pathlib.Path | str | None = None,
+) -> str:
+    """Render a launch brief of active receipt-verified scars."""
+    return format_scars_for_launch(repo_root, owned_globs=owned_globs, tags=tags, graveyard_path=graveyard_path)
+
+
+_LIFECYCLE_ACTIONS = {
+    "promote": promote_candidates,
+    "harden": harden_scar,
+    "supersede": supersede_graveyard_scar,
+    "quarantine": quarantine_graveyard_scar,
+    "compact": compact_graveyard,
+    "migrate": migrate_graveyard,
+}
+
+
+def apply_scar_lifecycle(action: str, repo_root: pathlib.Path | str, **kwargs: Any) -> dict[str, Any]:
+    """Dispatch a graveyard scar lifecycle mutation by action name."""
+    fn = _LIFECYCLE_ACTIONS.get(str(action or "").strip().lower())
+    if fn is None:
+        raise ValueError(f"Unknown lifecycle action {action!r}; expected one of {sorted(_LIFECYCLE_ACTIONS)}.")
+    return fn(repo_root, **kwargs)
+
+
+def build_graveyard_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
+    """Return the graveyard CLI argument parser."""
+    return build_parser(prog=prog)
+
+
+def run_graveyard_cli(argv: list[str] | None = None) -> int:
+    """Invoke the graveyard CLI entry point."""
+    return cli_main(argv)
 
 
 def _format_citation(entry: dict[str, Any]) -> str:

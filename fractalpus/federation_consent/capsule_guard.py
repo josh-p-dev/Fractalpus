@@ -28,6 +28,7 @@ __all__ = [
     "CapsuleScanReport",
     "build_federation_capsule",
     "scan_federation_capsule",
+    "validate_proof_carrying_capsule",
     "verify_federation_capsule",
 ]
 
@@ -629,5 +630,44 @@ def verify_federation_capsule(
 
     if not report.clean:
         return False, "privacy_violation", report
+
+    return True, "ok", report
+
+
+def validate_proof_carrying_capsule(
+    capsule: Mapping[str, Any],
+    *,
+    forbidden_usernames: Sequence[str] = (),
+    forbidden_slugs: Sequence[str] = (),
+) -> tuple[bool, str, CapsuleScanReport]:
+    """Validate a ProofCarryingCapsule's schema, kind, proof metadata, hashes, and privacy rail."""
+    if not isinstance(capsule, Mapping):
+        empty_report = CapsuleScanReport(
+            clean=False,
+            violations=("invalid_capsule_type",),
+            payload_sha256="",
+            merkle_leaf_hash="",
+            latency_ms=0.0,
+        )
+        return False, "invalid_capsule_type", empty_report
+
+    ok, reason, report = verify_federation_capsule(
+        capsule,
+        forbidden_usernames=forbidden_usernames,
+        forbidden_slugs=forbidden_slugs,
+    )
+    if not ok:
+        return False, reason, report
+
+    if capsule.get("kind") != "proof_carrying_capsule":
+        return False, "invalid_proof_carrying_capsule_kind", report
+
+    if "proof" in capsule:
+        return False, "top_level_proof_not_hashed", report
+
+    payload = capsule.get("payload")
+    payload_proof = payload.get("proof") if isinstance(payload, Mapping) else None
+    if not isinstance(payload_proof, Mapping) or len(payload_proof) == 0:
+        return False, "invalid_proof_metadata", report
 
     return True, "ok", report

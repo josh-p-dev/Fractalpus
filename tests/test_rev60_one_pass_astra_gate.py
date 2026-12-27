@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -188,7 +189,7 @@ def test_case_f_pass2_exact_head_p0_zero_p1_nonzero_with_prior_ancestor_allowed(
     _git(repo, "commit", "-m", "fix: cure P0")
     sha2 = _git(repo, "rev-parse", "HEAD")
     _write_pre_pr_receipt(repo, sha2)
-    # Pass 2 confirmed p0_count == 0 even if a new P1 was raised — never trap on Pass 2+ P1s.
+    # Pass 2 confirmed p0_count == 0 even if a new P1 was raised â€” never trap on Pass 2+ P1s.
     _write_astra_receipt(repo, sha2, base_sha, verdict="FAIL", p0_count=0, p1_count=1)
 
     res = _check_pr_create(guard, repo)
@@ -416,3 +417,165 @@ def test_sibling_only_clean_audit_cannot_satisfy_feature_pr_approval(tmp_path: P
     res_p1 = _check_pr_create(guard, repo)
     assert res_p1 is not None
     assert "Blocked" in res_p1
+
+
+def test_merge_base_advancement_preserves_p0(tmp_path: Path) -> None:
+    guard = _load_guard()
+    repo, old, bad = _init_repo_with_feature_commit(tmp_path)
+    _write_astra_receipt(repo, bad, old, verdict="FAIL", p0_count=1, p1_count=0)
+    _git(repo, "checkout", "main")
+    _git(repo, "commit", "--allow-empty", "-m", "advance main")
+    new = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/main", new)
+    _git(repo, "checkout", "-b", "sibling")
+    _git(repo, "commit", "--allow-empty", "-m", "sibling")
+    clean = _git(repo, "rev-parse", "HEAD")
+    _write_astra_receipt(repo, clean, new, verdict="PASS", p0_count=0, p1_count=0)
+    _git(repo, "merge", "--no-ff", bad, "-m", "merge feature")
+    head = _git(repo, "rev-parse", "HEAD")
+    _write_pre_pr_receipt(repo, head)
+    for target in (None, "main"):
+        assert "unresolved" in (_check_pr_create(guard, repo, base=target) or "")
+    _write_astra_receipt(repo, head, new, verdict="PASS", p0_count=0, p1_count=0)
+    assert _check_pr_create(guard, repo) is None
+
+
+def test_rebased_p0_cannot_borrow_pass_from_new_parent(tmp_path: Path) -> None:
+    guard = _load_guard()
+    repo, old, bad = _init_repo_with_feature_commit(tmp_path)
+    _write_astra_receipt(repo, bad, old, verdict="FAIL", p0_count=1, p1_count=0)
+    _git(repo, "checkout", "main")
+    _git(repo, "commit", "--allow-empty", "-m", "advance main")
+    new = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/main", new)
+    _git(repo, "checkout", "-b", "reviewed")
+    _git(repo, "commit", "--allow-empty", "-m", "reviewed parent")
+    parent = _git(repo, "rev-parse", "HEAD")
+    _write_astra_receipt(repo, parent, new, verdict="PASS", p0_count=0, p1_count=0)
+    _git(repo, "checkout", "feat/rev60-test")
+    _git(repo, "rebase", "reviewed")
+    head = _git(repo, "rev-parse", "HEAD")
+    assert head != bad
+    _write_pre_pr_receipt(repo, head)
+    assert "pre-rebase P0" in (_check_pr_create(guard, repo) or "")
+    _git(repo, "checkout", "-b", "after-rebase")
+    assert "pre-rebase P0" in (_check_pr_create(guard, repo) or "")
+    _write_astra_receipt(repo, head, new, verdict="PASS", p0_count=0, p1_count=0)
+    _git(repo, "commit", "--allow-empty", "-m", "follow-up")
+    _write_pre_pr_receipt(repo, _git(repo, "rev-parse", "HEAD"))
+    assert _check_pr_create(guard, repo) is None
+
+
+@pytest.mark.parametrize("prior_p0", [0, 1])
+def test_timeout_preserves_p0_but_invalidates_pass(tmp_path: Path, prior_p0: int) -> None:
+    from fractalpus.astra_pool.dispatcher import write_astra_pre_pr_receipt
+
+    repo, base, head = _init_repo_with_feature_commit(tmp_path)
+    _write_astra_receipt(repo, head, base, verdict="FAIL" if prior_p0 else "PASS", p0_count=prior_p0, p1_count=0)
+    path = write_astra_pre_pr_receipt(
+        repo, head_sha=head, base_sha=base, base_ref="origin/main",
+        parsed={"verdict": "FAIL", "p1_count": 1}, exit_code=124,
+    )
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["p0_count"] == prior_p0
+    if not prior_p0:
+        assert saved["timed_out"]
+
+
+@pytest.mark.parametrize("report", [
+    "Verdict: FAIL\n[P1] Cannot read git diff",
+    "Verdict: ERROR\n[P1] Partial",
+    "Verdict: FAIL\n[P1] git diff origin/main...HEAD -- failed with exit code 128",
+    "Verdict: PASS\ndiff_verified: false",
+])
+def test_exit_zero_incomplete_review_cannot_confirm(tmp_path: Path, report: str) -> None:
+    from fractalpus.astra_pool.dispatcher import parse_astra_audit_report, write_astra_pre_pr_receipt
+
+    repo, base, bad = _init_repo_with_feature_commit(tmp_path)
+    _write_astra_receipt(repo, bad, base, verdict="FAIL", p0_count=1, p1_count=0)
+    _git(repo, "commit", "--allow-empty", "-m", "retry")
+    head = _git(repo, "rev-parse", "HEAD")
+    _write_pre_pr_receipt(repo, head)
+    write_astra_pre_pr_receipt(
+        repo, head_sha=head, base_sha=base, base_ref="origin/main",
+        parsed=parse_astra_audit_report(report), exit_code=0,
+    )
+    assert "audit execution" in (_check_pr_create(_load_guard(), repo) or "")
+
+
+@pytest.mark.parametrize("root_p0", [False, True])
+def test_conflicting_paths_cannot_self_confirm(tmp_path: Path, root_p0: bool) -> None:
+    guard = _load_guard()
+    repo, base, head = _init_repo_with_feature_commit(tmp_path)
+    sub = repo / "sub"
+    bad, good = (repo, sub) if root_p0 else (sub, repo)
+    _write_astra_receipt(bad, head, base, verdict="FAIL", p0_count=1, p1_count=0)
+    _write_astra_receipt(good, head, base, verdict="PASS", p0_count=0, p1_count=0)
+    _write_pre_pr_receipt(repo, head)
+    assert "p0_count" in (_check_pr_create(guard, sub) or "")
+    _git(repo, "commit", "--allow-empty", "-m", "follow-up")
+    _write_pre_pr_receipt(repo, _git(repo, "rev-parse", "HEAD"))
+    assert "unresolved" in (_check_pr_create(guard, sub) or "")
+
+
+def test_explicit_unverified_diff_blocks_receipt() -> None:
+    guard = _load_guard()
+    assert guard._astra_execution_error({"diff_verified": False})
+    assert guard._astra_execution_error({"review_disposition": {"diff_verified": False}})
+
+
+def test_pass_can_discuss_unreadable_diff() -> None:
+    from fractalpus.astra_pool.dispatcher import parse_astra_audit_report
+
+    parsed = parse_astra_audit_report("Verdict: PASS\nRegression tests cover unreadable diff handling.")
+    assert parsed["verdict"] == "PASS" and "error" not in parsed
+
+
+def test_timeout_serializes_with_p0_writer(tmp_path: Path) -> None:
+    from fractalpus.astra_pool.dispatcher import write_astra_pre_pr_receipt
+
+    head, base = "a" * 40, "b" * 40
+    staged = write_astra_pre_pr_receipt(
+        tmp_path / "staging", head_sha=head, base_sha=base, base_ref="",
+        parsed={"verdict": "FAIL", "p0_count": 1},
+    )
+    evidence = staged.read_bytes()
+    path = tmp_path / ".ops/pre_pr_receipts" / staged.name
+    path.parent.mkdir(parents=True)
+    child = """
+import sys
+from pathlib import Path
+from fractalpus.astra_pool.dispatcher import write_astra_pre_pr_receipt
+
+print("ready", flush=True)
+write_astra_pre_pr_receipt(
+    Path(sys.argv[1]), head_sha=sys.argv[2], base_sha=sys.argv[3], base_ref="",
+    parsed={"verdict": "FAIL"}, exit_code=124,
+)
+"""
+    with path.with_suffix(".lock").open("w+b") as lock:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+
+        args = [sys.executable, "-c", child, str(tmp_path), head, base]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as writer:
+            try:
+                assert writer.stdout.readline().strip() == "ready"
+                with pytest.raises(subprocess.TimeoutExpired):
+                    writer.wait(timeout=0.5)
+                assert not path.exists()
+                # Publish while the timeout is waiting so a stale read would lose the P0.
+                staged.replace(path)
+                lock.close()
+                assert writer.wait(timeout=15) == 0
+            finally:
+                if writer.poll() is None:
+                    writer.kill()
+
+    assert path.read_bytes() == evidence

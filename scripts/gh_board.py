@@ -68,12 +68,40 @@ def _bootstrap_board_cells() -> Any:
     """Bootstrap ``fractalpus.board_cells`` with active facade binding."""
     repo_root = _THIS_DIR.parent
     fp_init = repo_root / "fractalpus" / "__init__.py"
-    if fp_init.is_file() and "fractalpus" not in sys.modules:
-        _load_pkg_init("fractalpus", fp_init)
-
-    import fractalpus.board_cells as cells_mod
+    try:
+        if fp_init.is_file() and "fractalpus" not in sys.modules:
+            _load_pkg_init("fractalpus", fp_init)
+        import fractalpus.board_cells as cells_mod
+    except ModuleNotFoundError as exc:
+        if exc.name != "fractalpus._paths":
+            raise
+        # A partial wheel can still load the cells beside its _plugin_root.
+        pkg_dir = fp_init.parent if fp_init.is_file() else repo_root.parent
+        cells_mod = _load_pkg_init("fractalpus.board_cells", pkg_dir / "board_cells" / "__init__.py")
 
     cells_mod.set_facade_module(sys.modules.get(__name__))
+    try:
+        cells_mod.load_cell("_common")
+    except (ImportError, ModuleNotFoundError) as exc:
+        if exc.name not in {"fractalpus.subprocess_utils", "fractalpus._paths"}:
+            raise
+        import os
+        from types import ModuleType
+
+        def windows_silent_subprocess_kwargs() -> dict[str, int]:
+            return {"creationflags": 0x08000000} if os.name == "nt" else {}
+
+        # Only _common needs the optional helper. Keep its fallback local to this import.
+        name = "fractalpus.subprocess_utils"
+        fallback = ModuleType(name)
+        fallback.windows_silent_subprocess_kwargs = windows_silent_subprocess_kwargs
+        if sys.modules.setdefault(name, fallback) is not fallback:
+            raise
+        try:
+            cells_mod.load_cell("_common")
+        finally:
+            if sys.modules.get(name) is fallback:
+                del sys.modules[name]
     return cells_mod
 
 

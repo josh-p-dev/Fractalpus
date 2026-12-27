@@ -11,6 +11,7 @@ Covers:
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import subprocess
@@ -161,16 +162,24 @@ def test_incremental_ci_fails_closed_when_no_native_tests_match(tmp_path: Path) 
 
 
 def test_incremental_ci_selects_real_pathlib_blood_runtime_test() -> None:
-    target_test = "tests/test_blood_2a_smartscripts_runtime.py"
-    assert (REPO_ROOT / target_test).is_file()
-    receipt = incremental_ci.select_affected_tests(
-        REPO_ROOT,
-        ["fractalpus-native/smartscripts/package.blood"],
-        use_cache=False,
-    )
-
-    assert receipt["fallback_full_suite"] is False
-    assert target_test in receipt["selected_tests"]
+    packages = sorted(REPO_ROOT.glob("fractalpus-native/*/package.blood"))
+    for test in sorted(REPO_ROOT.glob("tests/test_blood*.py")):
+        if not test.is_file():
+            continue
+        # Normalize quotes and whitespace in pathlib expressions without importing the test.
+        source = ast.unparse(ast.parse(test.read_text(encoding="utf-8")))
+        if "from pathlib import Path" not in source and "import pathlib" not in source:
+            continue
+        for package in packages:
+            relative = package.relative_to(REPO_ROOT)
+            if not package.is_file() or " / ".join(map(repr, relative.parts)) not in source:
+                continue
+            asset = relative.as_posix()
+            receipt = incremental_ci.select_affected_tests(REPO_ROOT, [asset], use_cache=False)
+            assert receipt["fallback_full_suite"] is False
+            assert test.relative_to(REPO_ROOT).as_posix() in receipt["selected_tests"]
+            return
+    pytest.fail("No real Blood test references an existing package.blood via pathlib")
 
 
 @pytest.mark.parametrize(

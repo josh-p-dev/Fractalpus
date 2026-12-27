@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util as _importlib_util
+import inspect
 import json
 import os
 import re
@@ -901,23 +902,24 @@ def _harvest_scars_post_pass1(
     if comp is not None and callable(getattr(comp, "compile_scars_from_astra_report", None)):
         compile_fn = getattr(comp, "compile_scars_from_astra_report")
         try:
-            try:
-                comp_res = compile_fn(output_path, rules_out=target_rules, repo_root=base_root)
-            except TypeError:
-                try:
-                    comp_res = compile_fn(output_path, output_path=target_rules)
-                except TypeError:
-                    comp_res = compile_fn(output_path)
+            # Support older compilers without retrying a TypeError raised during compilation.
+            params = inspect.signature(compile_fn).parameters
+            if "rules_path" in params:
+                comp_res = compile_fn(output_path, repo_root=base_root, rules_path=target_rules)
+            elif "rules_out" in params:
+                comp_res = compile_fn(output_path, repo_root=base_root, rules_out=target_rules)
+            elif "output_path" in params:
+                comp_res = compile_fn(output_path, output_path=target_rules)
+            else:
+                comp_res = compile_fn(output_path)
 
             res_dict = comp_res if isinstance(comp_res, dict) else {"result": comp_res}
-            compiled_rules = res_dict.get("compiled_rules") or res_dict.get("rules") or []
-            compiled_count = int(
-                res_dict.get("compiled_count")
-                if isinstance(res_dict.get("compiled_count"), int)
-                else (len(compiled_rules) if isinstance(compiled_rules, list) else 0)
-            )
+            compiled_count = res_dict.get("promoted_count", res_dict.get("compiled_count"))
+            if not isinstance(compiled_count, int):
+                compiled_rules = res_dict.get("compiled_rules") or res_dict.get("rules") or []
+                compiled_count = len(compiled_rules) if isinstance(compiled_rules, list) else 0
             out_rules_path = str(res_dict.get("rules_path") or res_dict.get("output_path") or target_rules)
-            applied = bool(res_dict.get("applied", compiled_count > 0 or Path(out_rules_path).is_file()))
+            applied = bool(res_dict.get("applied", compiled_count > 0))
             receipt_row: dict[str, object] = {
                 "ts_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                 "source_report": str(output_path),

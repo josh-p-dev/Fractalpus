@@ -15,6 +15,9 @@ from fractalpus.podcast.pipeline import (
     render_episode,
     verify_manifest,
 )
+from fractalpus.smartscripts.humanizer_portal_pack import (
+    run_podcast_longform_portal,
+)
 
 
 def _read_text(input_arg: str | None) -> str:
@@ -68,6 +71,41 @@ def cmd_podcast(args: argparse.Namespace) -> int:
             min_minutes=int(getattr(args, "min_minutes", 45)),
             voices=voices,
             speed=float(getattr(args, "speed", 1.0)),
+            workers=int(getattr(args, "workers", 3)),
+        )
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+        return 0 if receipt.get("ok") else 1
+
+    if subcmd == "produce":
+        inline_text = getattr(args, "text", None)
+        source_arg = getattr(args, "source", None)
+        if inline_text is not None:
+            source_text = str(inline_text)
+        elif source_arg:
+            source_text = _read_text(source_arg)
+        else:
+            source_text = ""
+        voices_raw = str(getattr(args, "voices", "af_heart,am_michael") or "af_heart,am_michael")
+        voices = (
+            tuple(v.strip() for v in voices_raw.split(",") if v.strip())
+            or ("af_heart", "am_michael")
+        )
+        hosts_raw = str(getattr(args, "hosts", "Maya,Leo") or "Maya,Leo")
+        hosts = tuple(h.strip() for h in hosts_raw.split(",") if h.strip()) or ("Maya", "Leo")
+        receipt = run_podcast_longform_portal(
+            topic=str(getattr(args, "topic")),
+            out_dir=str(getattr(args, "out_dir")),
+            source_text=source_text,
+            repo_root=str(getattr(args, "repo_root", ".") or "."),
+            min_minutes=int(getattr(args, "min_minutes", 45)),
+            chapters=int(getattr(args, "chapters", 9)),
+            wpm=int(getattr(args, "wpm", 148)),
+            hosts=hosts,
+            voices=voices,
+            speed=float(getattr(args, "speed", 1.0)),
+            workers=int(getattr(args, "workers", 3)),
+            render=not bool(getattr(args, "no_render", False)),
+            deterministic=bool(getattr(args, "deterministic", False)),
         )
         print(json.dumps(receipt, indent=2, sort_keys=True))
         return 0 if receipt.get("ok") else 1
@@ -78,6 +116,7 @@ def cmd_podcast(args: argparse.Namespace) -> int:
         verdict = verify_manifest(
             manifest,
             min_minutes=int(getattr(args, "min_minutes", 45)),
+            expected_voices=getattr(args, "expected_voices", None),
         )
         print(json.dumps(verdict, indent=2, sort_keys=True))
         return 0 if verdict.get("ok") else 1
@@ -122,12 +161,46 @@ def register_parser(
     p_render.add_argument("--min-minutes", type=int, default=45)
     p_render.add_argument("--voices", default="af_heart,am_michael")
     p_render.add_argument("--speed", type=float, default=1.0)
+    p_render.add_argument("--workers", type=int, default=3, help="Parallel synthesis worker count.")
     p_render.add_argument("--json", action="store_true")
     p_render.set_defaults(func=cmd_podcast)
+
+    p_produce = pod_sub.add_parser(
+        "produce",
+        help="Produce a long-form anti-slop podcast episode via podcast-longform-portal.",
+    )
+    p_produce.add_argument("--topic", required=True, help="Episode topic or headline.")
+    p_produce.add_argument("--out-dir", required=True, help="Output directory for script, receipts, and audio.")
+    p_produce.add_argument(
+        "--source",
+        "--input",
+        dest="source",
+        default=None,
+        help="Optional source file path or '-' for stdin.",
+    )
+    p_produce.add_argument("--text", default=None, help="Optional inline source text.")
+    p_produce.add_argument("--repo-root", default=".", help="Repository root for read-only investigation.")
+    p_produce.add_argument("--min-minutes", type=int, default=45)
+    p_produce.add_argument("--chapters", type=int, default=9)
+    p_produce.add_argument("--wpm", type=int, default=148)
+    p_produce.add_argument("--voices", default="af_heart,am_michael")
+    p_produce.add_argument("--hosts", default="Maya,Leo")
+    p_produce.add_argument("--speed", type=float, default=1.0)
+    p_produce.add_argument("--workers", type=int, default=3, help="Parallel synthesis worker count.")
+    p_produce.add_argument("--no-render", action="store_true", help="Skip audio rendering.")
+    p_produce.add_argument("--deterministic", action="store_true", help="Force deterministic S0 fallback.")
+    p_produce.add_argument("--json", action="store_true")
+    p_produce.set_defaults(func=cmd_podcast)
 
     p_verify = pod_sub.add_parser("verify", help="Fail-closed verification of a synthesis manifest.")
     p_verify.add_argument("--input", required=True, help="Manifest JSON path or '-' for stdin.")
     p_verify.add_argument("--min-minutes", type=int, default=45)
+    p_verify.add_argument(
+        "--expected-voices",
+        type=int,
+        default=None,
+        help="Expected number of distinct active voices.",
+    )
     p_verify.add_argument("--json", action="store_true")
     p_verify.set_defaults(func=cmd_podcast)
 

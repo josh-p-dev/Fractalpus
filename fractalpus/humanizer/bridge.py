@@ -114,9 +114,15 @@ def discover_native_binary() -> str | None:
         return which_hit
 
     ext = ".exe" if os.name == "nt" else ""
-    for rel in (Path(".ops") / "bin" / f"fractalpus-native{ext}", Path("bin") / f"fractalpus-native{ext}"):
-        if rel.is_file():
-            return str(rel.resolve())
+    home = Path.home()
+    for candidate in (
+        Path(".ops") / "bin" / f"fractalpus-native{ext}",
+        Path("bin") / f"fractalpus-native{ext}",
+        home / ".local" / "bin" / f"fractalpus-native{ext}",
+        home / ".fractalpus" / "bin" / f"fractalpus-native{ext}",
+    ):
+        if candidate.is_file():
+            return str(candidate.resolve())
     return None
 
 

@@ -9,6 +9,7 @@ import sys
 from typing import Any
 
 from fractalpus.commands import CommandSpec
+from fractalpus.humanizer.anti_slop_prose_gate import audit_prose_slop
 from fractalpus.humanizer.bridge import (
     get_metaphor_pack,
     score_text,
@@ -99,6 +100,15 @@ def cmd_humanizer(args: argparse.Namespace) -> int:
         _emit(result, as_json=as_json, plain_key="prose")
         return 0
 
+    if subcmd == "audit-slop":
+        text = _read_input_text(args)
+        result = audit_prose_slop(
+            text,
+            strict_zero=bool(getattr(args, "strict_zero", False)),
+        )
+        _emit(result, as_json=True)
+        return 0 if result.get("ok") else 1
+
     print(json.dumps({"error": f"Unknown humanizer subcommand: {subcmd}"}), file=sys.stderr)
     return 2
 
@@ -185,6 +195,16 @@ def register_parser(
     p_inv.add_argument("--deterministic", action="store_true", help="Force Blood S0 / deterministic stdlib only.")
     p_inv.add_argument("--json", action="store_true", help="Emit full InvestigativeHumanizeReceipt JSON.")
     p_inv.set_defaults(func=cmd_humanizer)
+
+    p_slop = hum_sub.add_parser(
+        "audit-slop",
+        help="Audit prose or podcast scripts for AI slop clichés, sycophancy, metaphor reuse, and leaks.",
+    )
+    p_slop.add_argument("--input", default=None, help="Input file path or '-' for stdin.")
+    p_slop.add_argument("--text", default=None, help="Inline text to audit.")
+    p_slop.add_argument("--strict-zero", action="store_true", help="Enforce zero tolerance for slop findings.")
+    p_slop.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_slop.set_defaults(func=cmd_humanizer)
 
     p_hum.set_defaults(func=cmd_humanizer)
     return p_hum

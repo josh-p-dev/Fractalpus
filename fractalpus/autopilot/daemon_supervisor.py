@@ -729,6 +729,11 @@ class AutopilotDaemonSupervisor:
                 "reason": "merge_burst_debounce",
                 "debounce_remaining_s": remaining,
             }
+        if not (self.repo_dir / ".git").exists():
+            return {
+                "status": "skipped",
+                "reason": "not_a_git_repository",
+            }
         try:
             import importlib
 
@@ -757,6 +762,22 @@ class AutopilotDaemonSupervisor:
     def _run_smartscript_canary(self, *, dry_run: bool) -> dict[str, Any]:
         if dry_run:
             return {"dry_run": True, "status": "dry_run_fast_path"}
+        store_dir = self.repo_dir / ".ops" / "smartscripts"
+        if not store_dir.is_dir():
+            return {
+                "status": "skipped",
+                "reason": "smartscripts_store_absent",
+                "repo_root": str(self.repo_dir),
+                "store_dir": str(store_dir),
+                "heal": True,
+                "scanned": 0,
+                "healed": [],
+                "recovered": [],
+                "still_degraded": [],
+                "reports": [],
+                "capability_index_refreshed": False,
+                "healthy_skills_count": 0,
+            }
         try:
             import importlib
 
@@ -766,20 +787,30 @@ class AutopilotDaemonSupervisor:
                 "status": "unavailable",
                 "reason": "fractalpus.smartscripts.canary_not_installed",
             }
-        fn = (
-            getattr(mod, "run_canary_cycle", None)
-            or getattr(mod, "run_smartscript_canary", None)
-            or getattr(mod, "heal_degraded_smartscripts", None)
-        )
-        if not callable(fn):
+        entry_name: str | None = None
+        fn = None
+        for candidate in (
+            "run_canary_cycle",
+            "run_smartscript_canary",
+            "heal_degraded_smartscripts",
+        ):
+            attr = getattr(mod, candidate, None)
+            if callable(attr):
+                entry_name = candidate
+                fn = attr
+                break
+        if fn is None:
             return {
                 "status": "unavailable",
                 "reason": "smartscript_canary_entrypoint_missing",
             }
-        try:
-            res = fn(repo_root=self.repo_dir, dry_run=False)
-        except TypeError:
-            res = fn(self.repo_dir)
+        if entry_name == "run_smartscript_canary":
+            res = fn(repo_root=self.repo_dir, heal=True)
+        else:
+            try:
+                res = fn(repo_root=self.repo_dir, dry_run=False)
+            except TypeError:
+                res = fn(self.repo_dir)
         return res if isinstance(res, dict) else {"status": "ok", "result": res}
 
     def _subsystem_handlers(self) -> dict[str, Callable[..., dict[str, Any]]]:

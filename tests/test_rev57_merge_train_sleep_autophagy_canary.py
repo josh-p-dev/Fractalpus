@@ -283,9 +283,13 @@ def test_daemon_supervisor_isolates_slow_subsystem_without_stalling_siblings(
         assert tick1["subsystems"]["heartbeat"]["ok"] is True
         assert tick1["subsystems"]["merge_train"]["ok"] is False
         assert tick1["subsystems"]["merge_train"]["status"] == "timeout"
-        # Optional RSI subsystems never brick daemon when modules aren't installed.
+        # Optional RSI subsystems skip cleanly on non-git / uninitialized directories without stalling.
         assert tick1["subsystems"]["local_self_upgrade"]["ok"] is True
+        assert tick1["subsystems"]["local_self_upgrade"]["summary"]["status"] == "skipped"
+        assert tick1["subsystems"]["local_self_upgrade"]["summary"]["reason"] == "not_a_git_repository"
         assert tick1["subsystems"]["smartscript_canary"]["ok"] is True
+        assert tick1["subsystems"]["smartscript_canary"]["summary"]["status"] == "skipped"
+        assert tick1["subsystems"]["smartscript_canary"]["summary"]["reason"] == "smartscripts_store_absent"
 
         # Next tick while slow worker is still in flight must NOT double-spawn or stall.
         t1 = time.perf_counter()
@@ -296,6 +300,34 @@ def test_daemon_supervisor_isolates_slow_subsystem_without_stalling_siblings(
         assert tick2["subsystems"]["heartbeat"]["ok"] is True
     finally:
         release_slow.set()
+
+
+def test_daemon_supervisor_runs_real_smartscript_canary_when_store_exists(
+    tmp_path: Path,
+) -> None:
+    store_dir = tmp_path / ".ops" / "smartscripts"
+    store_dir.mkdir(parents=True)
+    gov = DynamicResourceGovernor(
+        repo_root=tmp_path,
+        ram_probe=lambda: 32.0,
+        cpu_probe=lambda: 10.0,
+        worktree_probe=lambda: 1,
+        clock=lambda: 2000.0,
+    )
+    sup = AutopilotDaemonSupervisor(
+        repo_dir=tmp_path,
+        subsystems=("smartscript_canary",),
+        governor=gov,
+        subsystem_timeout_seconds=10.0,
+        clock=lambda: 2000.0,
+    )
+    tick = sup.tick(dry_run=False, force_all=True)
+    receipt = tick["subsystems"]["smartscript_canary"]
+    assert receipt["ok"] is True, receipt
+    assert receipt["summary"]["heal"] is True
+    assert receipt["summary"]["scanned"] == 0
+    assert receipt["summary"]["capability_index_refreshed"] is True
+    assert (store_dir / "capability_index.json").is_file()
 
 
 def test_local_self_upgrade_respects_90s_merge_burst_debounce(tmp_path: Path) -> None:

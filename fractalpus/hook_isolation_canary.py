@@ -149,16 +149,21 @@ spec = importlib.util.spec_from_file_location("_canary_dispatcher", dispatcher_p
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 orig_handoff = mod.try_native_pre_tool_use_handoff
-handoff_state = {"called": False, "native_executed": False}
-def _wrapped_handoff(p, event=None, *, raw_json=None):
+handoff_state = {"called": False, "native_executed": False, "native_response": None}
+def _wrapped_handoff(p, event=None, *, raw_json=None, **kwargs):
     handoff_state["called"] = True
-    res = orig_handoff(p, event=event, raw_json=raw_json)
+    res = orig_handoff(p, event=event, raw_json=raw_json, **kwargs)
     if res is not None:
         handoff_state["native_executed"] = True
+        handoff_state["native_response"] = res
     return res
 mod.try_native_pre_tool_use_handoff = _wrapped_handoff
 resp = mod.dispatch_pre_tool_use(payload, allow_native=True)
-print(json.dumps({"native_executed": handoff_state["native_executed"], "response": resp}))
+print(json.dumps({
+    "native_executed": handoff_state["native_executed"],
+    "native_response": handoff_state["native_response"],
+    "response": resp,
+}))
 """.strip()
 
 
@@ -203,19 +208,42 @@ def _probe_native_handoff(
         nested = response.get("hookSpecificOutput") or {}
         if not isinstance(nested, dict):
             return result
-        decisions = {
+        resp_decisions = {
             str(obj.get(key, "")).strip().lower()
             for obj in (response, nested)
             for key in ("decision", "permissionDecision")
         }
-        blocked = bool(decisions & {"deny", "block"})
-        result["blocked"] = blocked
-        decision_ok = blocked if expected == "deny" else ("allow" in decisions and not blocked)
+        resp_blocked = bool(resp_decisions & {"deny", "block"})
         if not native_executed:
+            result["blocked"] = resp_blocked
             result["error"] = "native_handoff_fallback_to_python"
             result["ok"] = False
             return result
-        result["ok"] = decision_ok
+        # Inspect the raw native response directly so Python defense-in-depth
+        # after a native ALLOW cannot mask a leaky native hook binary.
+        native_response = envelope.get("native_response")
+        if not isinstance(native_response, dict):
+            result["error"] = "native_response_invalid"
+            result["ok"] = False
+            return result
+        native_nested = native_response.get("hookSpecificOutput") or {}
+        if not isinstance(native_nested, dict):
+            result["error"] = "native_response_invalid"
+            result["ok"] = False
+            return result
+        native_decisions = {
+            str(obj.get(key, "")).strip().lower()
+            for obj in (native_response, native_nested)
+            for key in ("decision", "permissionDecision")
+        }
+        blocked = bool(native_decisions & {"deny", "block"})
+        result["blocked"] = blocked
+        if expected == "deny":
+            result["ok"] = blocked
+        else:
+            native_allow = "allow" in native_decisions and not blocked
+            resp_allow = "allow" in resp_decisions and not resp_blocked
+            result["ok"] = native_allow and resp_allow
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         result["error"] = type(exc).__name__
     return result

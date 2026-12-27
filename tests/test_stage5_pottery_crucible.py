@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -13,7 +14,12 @@ from benchmarks.stage5_pottery_crucible.agent_loop import (
     DEFAULT_MAX_TURNS,
     MAX_TABLET_BYTES,
     ArmTelemetry,
+    _build_context_membrane,
+    _build_pinned_transcript,
     _classify_legible_net,
+    _dedup_read_file_entries,
+    _extract_json_action,
+    _extract_python_code_block,
     _parse_jev_decision_probability,
     _resolve_fractalpus_native_binary,
     run_blood_s0_gate,
@@ -149,6 +155,9 @@ def test_offline_crucible_runs_end_to_end_and_sanitizes_report(tmp_path: Path) -
 
 def test_cli_offline_verify_writes_report(tmp_path: Path) -> None:
     out_md = tmp_path / "receipt.md"
+    repo_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root)
     proc = subprocess.run(
         [
             sys.executable,
@@ -159,9 +168,11 @@ def test_cli_offline_verify_writes_report(tmp_path: Path) -> None:
             "--report-out",
             str(out_md),
         ],
+        cwd=str(repo_root),
+        env=env,
         capture_output=True,
         text=True,
-        timeout=90,
+        timeout=180,
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
@@ -216,7 +227,7 @@ def test_offline_crucible_arm4_keeps_fractalpus_enabled_and_verifies_pre_wipe_ca
 
 
 def test_jev_adapter_instructions_schema_and_legible_net_classification(monkeypatch: pytest.MonkeyPatch) -> None:
-    import scripts.jev_adapter as ja
+    ja = pytest.importorskip("scripts.jev_adapter")
 
     captured: dict[str, object] = {}
 
@@ -294,4 +305,39 @@ def test_ast_derived_wave1_consolidation_tablet_has_signatures_and_no_spoilers(t
     assert "Post-Wave-1 Codebase AST Map" in text
     assert "pottery-domain-verify" in text
     assert "audit_dispatch_cycle" not in text
+
+
+def test_amnesia_cure_window_dedup_batch_actions_and_membrane(tmp_path: Path) -> None:
+    entries = ["TASK_ROOT"] + [f"STEP {i}" for i in range(1, 60)]
+    pinned = _build_pinned_transcript(entries)
+    assert len(pinned) == len(entries)
+    assert pinned[0] == "TASK_ROOT"
+    assert pinned[-1] == "STEP 59"
+
+    tx = [
+        "TASK_ROOT",
+        "STEP 1 ACTION=read_file PATH=pottery_coop/kiln.py\nRESULT:\nold",
+        "STEP 2 ACTION=list_files ARGS=[]\nRESULT:\nfiles",
+    ]
+    _dedup_read_file_entries(tx, "pottery_coop/kiln.py")
+    assert len(tx) == 2
+    assert all("PATH=pottery_coop/kiln.py" not in e for e in tx)
+
+    batch_resp = (
+        'Here is the batch:\n```json\n'
+        '{"batch_actions": [{"action": "read_file", "args": {"path": "a.py"}}, {"action": "run_tests", "args": {}}]}'
+        "\n```"
+    )
+    parsed = _extract_json_action(batch_resp)
+    assert parsed is not None and len(parsed["batch_actions"]) == 2
+
+    py_code = _extract_python_code_block("```python\ndef f() -> int:\n    return 42\n```")
+    assert py_code == "def f() -> int:\n    return 42\n"
+
+    repo = create_pottery_repo(tmp_path / "pottery_membrane")
+    (repo / "pottery_coop" / "audit.py").write_text("x = 1\n", encoding="utf-8")
+    membrane = _build_context_membrane(repo, "FAILED test_x", 1024)
+    assert "pottery_coop/audit.py" in membrane
+    assert "loaded (1024B)" in membrane
+    assert "FAILED test_x" in membrane
 

@@ -11,6 +11,7 @@ Uses ``OpenRouterClient`` (``deepseek/deepseek-v4.1-flash-1214``, temperature ``
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
@@ -502,23 +503,282 @@ def _extract_json_action(text: str) -> dict[str, Any] | None:
     if raw.startswith("```"):
         raw = re.sub(r"^```(?:json)?\s*", "", raw)
         raw = re.sub(r"\s*```$", "", raw)
-    try:
-        obj = json.loads(raw, strict=False)
-        if isinstance(obj, dict) and "action" in obj:
+
+    def _valid(obj: Any) -> dict[str, Any] | None:
+        if not isinstance(obj, dict):
+            return None
+        if "action" in obj:
             return obj
+        batch = obj.get("batch_actions")
+        if isinstance(batch, list) and batch and all(isinstance(item, dict) and "action" in item for item in batch):
+            return obj
+        return None
+
+    try:
+        parsed = _valid(json.loads(raw, strict=False))
+        if parsed is not None:
+            return parsed
     except json.JSONDecodeError:
         pass
-    # Fallback: find outermost JSON object
+
+    # Fallback 1: fenced ```json ... ``` block anywhere in response
+    for match in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL):
+        try:
+            parsed = _valid(json.loads(match.group(1), strict=False))
+            if parsed is not None:
+                return parsed
+        except json.JSONDecodeError:
+            continue
+
+    # Fallback 2: outermost JSON object
     start = raw.find("{")
     end = raw.rfind("}")
     if start != -1 and end > start:
         try:
-            obj = json.loads(raw[start : end + 1], strict=False)
-            if isinstance(obj, dict) and "action" in obj:
-                return obj
+            parsed = _valid(json.loads(raw[start : end + 1], strict=False))
+            if parsed is not None:
+                return parsed
         except json.JSONDecodeError:
             return None
     return None
+
+
+def _extract_python_code_block(text: str) -> str | None:
+    """Extract a Python module from a fenced code block (or raw Python text)."""
+    raw = text.strip()
+    match = re.search(r"```(?:python|py)?\s*\n(.*?)```", raw, re.DOTALL)
+    if match:
+        return match.group(1).strip() + "\n"
+    if raw.startswith(('"""', "'''", "from ", "import ", "def ", "class ", "#")):
+        return raw + "\n"
+    return None
+
+
+def _build_pinned_transcript(transcript: list[str]) -> list[str]:
+    """Return the full transcript without any invented sliding-window clamp."""
+    return list(transcript)
+
+
+def _dedup_read_file_entries(transcript: list[str], path: str) -> None:
+    """Remove stale earlier read_file observations for the same path."""
+    marker = f"ACTION=read_file PATH={path}\n"
+    for idx in range(len(transcript) - 1, 0, -1):
+        if marker in transcript[idx]:
+            transcript.pop(idx)
+
+
+def _build_context_membrane(
+    repo_dir: Path,
+    latest_test_failures: str,
+    tablet_bytes: int,
+) -> str:
+    """Rev 68 Joint-Sufficiency Context Membrane header for Fractalpus turns."""
+    proc = subprocess.run(
+        ["git", "status", "--short"],
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    changed = [
+        line.strip()
+        for line in (proc.stdout or "").splitlines()
+        if line.strip() and ".ops" not in line
+    ]
+    lines = [
+        "[CONTEXT MEMBRANE — Rev 68 Joint-Sufficiency]",
+        f"- Modified/Untracked Files: {', '.join(changed) if changed else '(clean)'}",
+        f"- Arrival Tablet: {'loaded (' + str(tablet_bytes) + 'B)' if tablet_bytes > 0 else 'none'}",
+    ]
+    if latest_test_failures:
+        lines.append(f"- Latest Test Failures:\n{latest_test_failures[-800:]}")
+    else:
+        lines.append("- Latest Test Failures: none")
+    return "\n".join(lines)
+
+
+def _run_ephemeral_micromind_phase(
+    *,
+    repo_dir: Path,
+    user_prompt: str,
+    initial_files: str,
+    tablet_text: str,
+    has_inherited_tablet: bool,
+    or_client: OpenRouterClient,
+    tel: ArmTelemetry,
+) -> tuple[list[str], str]:
+    """Rev 67 Ephemeral Micro-Mind Decomposition: 1-call planner + parallel file-disjoint workers."""
+    tel.organs_invoked.append("ephemeral_microminds")
+    planner_system = (
+        "You are a Python software architect decomposing a coding task into file-disjoint "
+        "module edits. Return ONLY a single JSON object:\n"
+        '{"target_files": ["pottery_coop/foo.py", ...], '
+        '"file_briefs": {"pottery_coop/foo.py": "exact changes needed in this file"}}\n'
+        "Include both existing files to modify and any new .py files to create. "
+        "Maximum 6 target files. Only include repository .py files."
+    )
+    planner_parts = [f"TASK:\n{user_prompt}", f"REPOSITORY FILES:\n{initial_files}"]
+    if tablet_text:
+        planner_parts.append(f"ARRIVAL TABLET (<=4KB):\n{tablet_text}")
+    planner_prompt = "\n\n---\n\n".join(planner_parts)
+
+    try:
+        plan_res = or_client.ask_text(
+            planner_prompt,
+            system=planner_system,
+            model=DEFAULT_MODEL,
+            temperature=0.0,
+            max_tokens=None,
+            use_cache=False,
+        )
+    except InsufficientBudgetError as exc:
+        tel.budget_exhausted = True
+        tel.errors.append(f"Budget cap reached during planner: {exc}")
+        return [], ""
+    except Exception as exc:
+        tel.errors.append(f"Planner error: {exc}")
+        return [], ""
+
+    tel.steps += 1
+    tel.input_tokens += int(plan_res.input_tokens or 0)
+    tel.output_tokens += int(plan_res.output_tokens or 0)
+    tel.openrouter_usd += float(plan_res.estimated_cost_usd or 0.0)
+    if not plan_res.ok:
+        return [], ""
+
+    raw_plan = (plan_res.text or "").strip()
+    if raw_plan.startswith("```"):
+        raw_plan = re.sub(r"^```(?:json)?\s*", "", raw_plan)
+        raw_plan = re.sub(r"\s*```$", "", raw_plan)
+    start = raw_plan.find("{")
+    end = raw_plan.rfind("}")
+    plan_obj: dict[str, Any] = {}
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(raw_plan[start : end + 1], strict=False)
+            if isinstance(parsed, dict):
+                plan_obj = parsed
+        except json.JSONDecodeError:
+            plan_obj = {}
+
+    raw_targets = plan_obj.get("target_files") or []
+    file_briefs = plan_obj.get("file_briefs") or {}
+    if not isinstance(raw_targets, list):
+        return [], ""
+    if not isinstance(file_briefs, dict):
+        file_briefs = {}
+
+    # Sanitize target files strictly inside sandbox
+    target_files: list[str] = []
+    for item in raw_targets:
+        rel = str(item).strip().replace("\\", "/").lstrip("/")
+        if not rel or not rel.endswith(".py") or rel.startswith(".ops/") or rel.startswith(".git/"):
+            continue
+        try:
+            _safe_resolve(repo_dir, rel)
+        except ValueError:
+            continue
+        if rel not in target_files:
+            target_files.append(rel)
+        if len(target_files) >= 6:
+            break
+
+    if not target_files:
+        return [], ""
+
+    # Shared models context (read-only) so parallel micro-minds agree on types/dataclasses
+    models_path = repo_dir / "pottery_coop" / "models.py"
+    models_src = models_path.read_text(encoding="utf-8", errors="replace") if models_path.is_file() else ""
+
+    def _run_one_micromind(rel_path: str) -> dict[str, Any]:
+        target_p = _safe_resolve(repo_dir, rel_path)
+        current_src = (
+            target_p.read_text(encoding="utf-8", errors="replace")
+            if target_p.is_file()
+            else "# <NEW FILE TO CREATE>\n"
+        )
+        brief = str(file_briefs.get(rel_path, "Implement the required changes for this module."))
+        mm_system = (
+            "You are an Ephemeral Micro-Mind owning a single Python module. "
+            "Emit the COMPLETE, clean, syntax-valid updated Python module inside a single "
+            "```python ... ``` fenced code block. Do not omit existing intact functions or classes."
+        )
+        mm_parts = [
+            f"OVERALL TASK:\n{user_prompt}",
+            f"YOUR ASSIGNED MODULE: {rel_path}\nMODULE BRIEF:\n{brief}",
+            f"CURRENT CONTENT OF {rel_path}:\n```python\n{current_src}\n```",
+        ]
+        if models_src and rel_path != "pottery_coop/models.py":
+            mm_parts.append(f"SHARED TYPES (pottery_coop/models.py):\n```python\n{models_src}\n```")
+        if tablet_text:
+            mm_parts.append(f"ARRIVAL TABLET (<=4KB):\n{tablet_text}")
+
+        try:
+            res = or_client.ask_text(
+                "\n\n---\n\n".join(mm_parts),
+                system=mm_system,
+                model=DEFAULT_MODEL,
+                temperature=0.0,
+                max_tokens=None,
+                use_cache=False,
+            )
+            return {
+                "path": rel_path,
+                "ok": res.ok,
+                "text": res.text or "",
+                "input_tokens": int(res.input_tokens or 0),
+                "output_tokens": int(res.output_tokens or 0),
+                "cost_usd": float(res.estimated_cost_usd or 0.0),
+                "error": res.error,
+            }
+        except InsufficientBudgetError as exc:
+            return {"path": rel_path, "ok": False, "budget_exhausted": True, "error": str(exc)}
+        except Exception as exc:
+            return {"path": rel_path, "ok": False, "error": str(exc)}
+
+    written_files: list[str] = []
+    notes: list[str] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(target_files)) as pool:
+        futures = [pool.submit(_run_one_micromind, rel) for rel in target_files]
+        for fut in futures:
+            item = fut.result()
+            tel.input_tokens += int(item.get("input_tokens", 0))
+            tel.output_tokens += int(item.get("output_tokens", 0))
+            tel.openrouter_usd += float(item.get("cost_usd", 0.0))
+            if item.get("budget_exhausted"):
+                tel.budget_exhausted = True
+                tel.errors.append(f"Budget cap reached in micro-mind {item['path']}: {item.get('error')}")
+                continue
+            if not item.get("ok"):
+                notes.append(f"- {item['path']}: failed ({item.get('error')})")
+                continue
+            code = _extract_python_code_block(str(item.get("text", "")))
+            if not code:
+                notes.append(f"- {item['path']}: no Python code block returned")
+                continue
+            try:
+                compile(code, item["path"], "exec")
+            except SyntaxError as exc:
+                notes.append(f"- {item['path']}: SyntaxError line {exc.lineno}: {exc.msg}")
+                continue
+            tool_write_file(repo_dir, item["path"], code)
+            written_files.append(item["path"])
+            notes.append(f"- {item['path']}: updated ({len(code)} bytes)")
+
+    if written_files:
+        tel.organs_effective.append("ephemeral_microminds")
+        if has_inherited_tablet:
+            tel.changed_decisions.append(
+                {
+                    "code": "E5_TABLET_INHERITANCE",
+                    "target_files": list(written_files),
+                    "tablet_bytes": tel.arrival_tablet_bytes,
+                }
+            )
+
+    summary = "EPHEMERAL MICRO-MIND PHASE SUMMARY:\n" + "\n".join(notes)
+    return written_files, summary
 
 
 def run_agent_arm(
@@ -615,22 +875,98 @@ def run_agent_arm(
     transcript: list[str] = [
         f"TASK:\n{user_prompt}\n\nREPOSITORY FILES:\n{initial_files}"
     ]
+    latest_test_failures = ""
+    has_inherited_tablet = bool(
+        inherited_tablet_path is not None and inherited_tablet_path.exists()
+    )
 
-    for step in range(1, max_turns + 1):
+    # Rev 67: Ephemeral Micro-Mind Decomposition + Integrator Verification Reflex (Fractalpus live only)
+    if enable_fractalpus:
+        written_files, mm_summary = _run_ephemeral_micromind_phase(
+            repo_dir=repo_dir,
+            user_prompt=user_prompt,
+            initial_files=initial_files,
+            tablet_text=tablet_text,
+            has_inherited_tablet=has_inherited_tablet,
+            or_client=or_client,
+            tel=tel,
+        )
+        if mm_summary:
+            ss_name = inherited_smartscript_name or "py-test"
+            ss_res = run_smartscript_verify(repo_dir, ss_name)
+            tel.smartscript_zero_dollar_reuses += 1
+            tel.organs_invoked.append(f"smartscript:{ss_name}")
+            if ss_res["ok"]:
+                tel.organs_effective.append(f"smartscript:{ss_name}")
+                latest_test_failures = ""
+            else:
+                latest_test_failures = ss_res.get("output_tail", "")
+            if inherited_smartscript_name:
+                tel.changed_decisions.append(
+                    {
+                        "code": "E6_SMARTSCRIPT_REUSE",
+                        "artifact": inherited_smartscript_name,
+                        "cost_usd": 0.0,
+                        "ok": ss_res["ok"],
+                    }
+                )
+
+            mode, s0_ok, s0_issues = run_blood_s0_gate(repo_dir)
+            tel.blood_s0_mode = mode
+            tel.blood_s0_ok = s0_ok
+            tel.organs_invoked.append("blood_s0_gate")
+            if s0_ok:
+                tel.organs_effective.append("blood_s0_gate")
+
+            diff_text = tool_git_diff(repo_dir)
+            jev_res = run_hosted_jev_s1_gut_check(
+                diff_text,
+                live=live,
+                budget_ledger=budget_ledger,
+                budget_scope=budget_scope,
+            )
+            if jev_res.get("invoked"):
+                tel.jev_s1_calls += 1
+                tel.jev_usd += float(jev_res.get("cost_usd", 0.0))
+                prob = jev_res.get("probability")
+                if prob is not None:
+                    tel.jev_s1_probabilities.append(float(prob))
+                tel.organs_invoked.append("jev_s1_gate")
+                tel.organs_effective.append("jev_s1_gate")
+
+            reflex_block = (
+                f"{mm_summary}\n\n"
+                f"INTEGRATOR VERIFICATION REFLEX:\n"
+                f"- SmartScript ({ss_name}) ok={ss_res['ok']}:\n{ss_res['output_tail']}\n"
+                f"- Blood S0 ({mode}) ok={s0_ok}: {s0_issues}\n"
+                f"- Jev S1 verdict={jev_res.get('verdict')} p_wrong={jev_res.get('probability')}\n"
+                "Verify all task requirements against the updated files, fix any gaps or test "
+                "failures, and return `done` once completely verified."
+            )
+            transcript.append(reflex_block)
+
+    start_step = tel.steps + 1
+    for step in range(start_step, max_turns + 1):
+        if tel.budget_exhausted:
+            break
         tel.steps = step
-        # ALWAYS pin transcript[0] (the original TASK prompt!) so the LLM never forgets the task
-        if len(transcript) > 11:
-            pinned = [transcript[0]] + transcript[-10:]
-        else:
-            pinned = list(transcript)
+        # Full transcript history (zero invented sliding-window clamp)
+        pinned = _build_pinned_transcript(transcript)
         prompt_blob = "\n\n---\n\n".join(pinned)
+        if enable_fractalpus:
+            membrane = _build_context_membrane(
+                repo_dir, latest_test_failures, tel.arrival_tablet_bytes
+            )
+            prompt_blob = membrane + "\n\n---\n\n" + prompt_blob
+            tel.organs_invoked.append("context_membrane")
+            tel.organs_effective.append("context_membrane")
         try:
             res = or_client.ask_text(
                 prompt_blob,
                 system=system_prompt,
                 model=DEFAULT_MODEL,
                 temperature=0.0,
-                max_tokens=4096,
+                max_tokens=None,
                 use_cache=False,
             )
         except InsufficientBudgetError as exc:
@@ -657,151 +993,176 @@ def run_agent_arm(
             )
             continue
 
-        action = str(action_obj.get("action", "")).strip()
-        args = action_obj.get("args") or {}
-        if not isinstance(args, dict):
-            args = {}
-        tel.tool_calls.append({"step": step, "action": action, "args_keys": sorted(args.keys())})
+        actions_to_run = (
+            action_obj["batch_actions"]
+            if isinstance(action_obj.get("batch_actions"), list)
+            else [action_obj]
+        )
 
-        if action == "done":
-            # Fractalpus arms run $0 SmartScript + Blood S0 + Hosted Jev S1 pre-finalization
-            if enable_fractalpus:
-                ss_name = inherited_smartscript_name or "py-test"
-                ss_res = run_smartscript_verify(repo_dir, ss_name)
-                tel.smartscript_zero_dollar_reuses += 1
-                tel.organs_invoked.append(f"smartscript:{ss_name}")
-                if ss_res["ok"]:
-                    tel.organs_effective.append(f"smartscript:{ss_name}")
-                if inherited_smartscript_name:
-                    tel.changed_decisions.append(
-                        {
-                            "code": "E6_SMARTSCRIPT_REUSE",
-                            "artifact": inherited_smartscript_name,
-                            "cost_usd": 0.0,
-                            "ok": ss_res["ok"],
-                        }
-                    )
+        done_triggered = False
+        for sub_obj in actions_to_run:
+            action = str(sub_obj.get("action", "")).strip()
+            args = sub_obj.get("args") or {}
+            if not isinstance(args, dict):
+                args = {}
+            tel.tool_calls.append({"step": step, "action": action, "args_keys": sorted(args.keys())})
 
-                mode, s0_ok, s0_issues = run_blood_s0_gate(repo_dir)
-                tel.blood_s0_mode = mode
-                tel.blood_s0_ok = s0_ok
-                tel.organs_invoked.append("blood_s0_gate")
-                if s0_ok:
-                    tel.organs_effective.append("blood_s0_gate")
-
-                diff_text = tool_git_diff(repo_dir)
-                jev_res = run_hosted_jev_s1_gut_check(
-                    diff_text,
-                    live=live,
-                    budget_ledger=budget_ledger,
-                    budget_scope=budget_scope,
-                )
-                if jev_res.get("invoked"):
-                    tel.jev_s1_calls += 1
-                    tel.jev_usd += float(jev_res.get("cost_usd", 0.0))
-                    prob = jev_res.get("probability")
-                    if prob is not None:
-                        tel.jev_s1_probabilities.append(float(prob))
-                    tel.organs_invoked.append("jev_s1_gate")
-                    tel.organs_effective.append("jev_s1_gate")
-
-                # If $0 SmartScript, Blood S0, or Jev S1 (hold: p_wrong >= 0.65) caught a failure
-                # and turns remain, hold and feed the exact failure output back to the agent!
-                jev_hold = bool(jev_res.get("invoked")) and jev_res.get("verdict") == "hold"
-                if (not ss_res["ok"] or not s0_ok or jev_hold) and step < max_turns:
-                    jev_line = (
-                        f"Jev S1 (THE_LEGIBLE_NET) verdict={jev_res.get('verdict')} "
-                        f"p_wrong={jev_res.get('probability')}"
-                    )
-                    feedback = (
-                        f"PRE-FINALIZATION QUALITY REFLEX HELD:\n"
-                        f"SmartScript ({ss_name}) ok={ss_res['ok']}:\n{ss_res['output_tail']}\n"
-                        f"Blood S0 ({mode}) ok={s0_ok}: {s0_issues}\n"
-                        f"{jev_line}\n"
-                        "Fix these issues before calling done."
-                    )
-                    tel.changed_decisions.append(
-                        {
-                            "code": "E6_GATE_CAUGHT_FAILURE",
-                            "step": step,
-                            "smartscript_ok": ss_res["ok"],
-                            "blood_s0_ok": s0_ok,
-                            "jev_verdict": jev_res.get("verdict"),
-                            "jev_p_wrong": jev_res.get("probability"),
-                        }
-                    )
-                    transcript.append(feedback)
-                    continue
-
-            tel.completed = True
-            break
-
-        # Dispatch sandboxed tool
-        try:
-            if action == "list_files":
-                obs = tool_list_files(repo_dir)
-            elif action == "read_file":
-                obs = tool_read_file(repo_dir, str(args.get("path", "")))
-            elif action == "write_file":
-                obs = tool_write_file(
-                    repo_dir,
-                    str(args.get("path", "")),
-                    str(args.get("content", "")),
-                )
-            elif action == "edit_file":
-                obs = tool_edit_file(
-                    repo_dir,
-                    str(args.get("path", "")),
-                    str(args.get("target", "")),
-                    str(args.get("replacement", "")),
-                )
-            elif action == "run_tests":
-                t_res = tool_run_tests(repo_dir)
-                obs = f"pytest returncode={t_res['returncode']}\n{t_res['output']}"
-            elif action == "discover_organs" and enable_fractalpus:
-                ss_dir = repo_dir / ".ops" / "smartscripts"
-                found_ss = sorted(p.stem for p in ss_dir.glob("*.json")) if ss_dir.is_dir() else []
-                tel.model_invoked_organs.append("discover_organs")
-                tel.organs_invoked.append("discover_organs")
-                tel.organs_effective.append("discover_organs")
-                if inherited_tablet_path is not None and inherited_tablet_path.exists():
-                    tel.changed_decisions.append(
-                        {
-                            "code": "E5_MODEL_ORGAN_DISCOVERY",
-                            "step": step,
-                            "discovered_smartscripts": found_ss,
-                        }
-                    )
-                obs = json.dumps({"smartscripts": found_ss, "tablet_loaded": tel.tablet_loaded})
-            elif action == "run_smartscript" and enable_fractalpus:
-                req_name = str(args.get("name", inherited_smartscript_name or "py-test"))
-                ss_res = run_smartscript_verify(repo_dir, req_name)
-                tel.model_invoked_organs.append(f"smartscript:{req_name}")
-                tel.organs_invoked.append(f"smartscript:{req_name}")
-                if ss_res["ok"]:
+            if action == "done":
+                # Fractalpus arms run $0 SmartScript + Blood S0 + Hosted Jev S1 pre-finalization
+                if enable_fractalpus:
+                    ss_name = inherited_smartscript_name or "py-test"
+                    ss_res = run_smartscript_verify(repo_dir, ss_name)
                     tel.smartscript_zero_dollar_reuses += 1
-                    tel.organs_effective.append(f"smartscript:{req_name}")
-                if inherited_smartscript_name and req_name == inherited_smartscript_name:
-                    tel.changed_decisions.append(
-                        {
-                            "code": "E6_MODEL_SMARTSCRIPT_REUSE",
-                            "step": step,
-                            "artifact": req_name,
-                            "cost_usd": 0.0,
-                            "ok": ss_res["ok"],
-                        }
-                    )
-                obs = json.dumps(ss_res)
-            elif action == "git_diff":
-                obs = tool_git_diff(repo_dir) or "(empty diff)"
-            else:
-                obs = f"ERROR: Unknown action {action!r}"
-        except Exception as exc:
-            obs = f"ERROR executing {action}: {exc}"
+                    tel.organs_invoked.append(f"smartscript:{ss_name}")
+                    if ss_res["ok"]:
+                        tel.organs_effective.append(f"smartscript:{ss_name}")
+                        latest_test_failures = ""
+                    else:
+                        latest_test_failures = ss_res.get("output_tail", "")
+                    if inherited_smartscript_name:
+                        tel.changed_decisions.append(
+                            {
+                                "code": "E6_SMARTSCRIPT_REUSE",
+                                "artifact": inherited_smartscript_name,
+                                "cost_usd": 0.0,
+                                "ok": ss_res["ok"],
+                            }
+                        )
 
-        if len(obs) > 3000:
-            obs = obs[:3000] + "\n... [truncated]"
-        transcript.append(f"STEP {step} ACTION={action} ARGS={sorted(args.keys())}\nRESULT:\n{obs}")
+                    mode, s0_ok, s0_issues = run_blood_s0_gate(repo_dir)
+                    tel.blood_s0_mode = mode
+                    tel.blood_s0_ok = s0_ok
+                    tel.organs_invoked.append("blood_s0_gate")
+                    if s0_ok:
+                        tel.organs_effective.append("blood_s0_gate")
+
+                    diff_text = tool_git_diff(repo_dir)
+                    jev_res = run_hosted_jev_s1_gut_check(
+                        diff_text,
+                        live=live,
+                        budget_ledger=budget_ledger,
+                        budget_scope=budget_scope,
+                    )
+                    if jev_res.get("invoked"):
+                        tel.jev_s1_calls += 1
+                        tel.jev_usd += float(jev_res.get("cost_usd", 0.0))
+                        prob = jev_res.get("probability")
+                        if prob is not None:
+                            tel.jev_s1_probabilities.append(float(prob))
+                        tel.organs_invoked.append("jev_s1_gate")
+                        tel.organs_effective.append("jev_s1_gate")
+
+                    # If $0 SmartScript, Blood S0, or Jev S1 (hold: p_wrong >= 0.65) caught a failure
+                    # and turns remain, hold and feed the exact failure output back to the agent!
+                    jev_hold = bool(jev_res.get("invoked")) and jev_res.get("verdict") == "hold"
+                    if (not ss_res["ok"] or not s0_ok or jev_hold) and step < max_turns:
+                        jev_line = (
+                            f"Jev S1 (THE_LEGIBLE_NET) verdict={jev_res.get('verdict')} "
+                            f"p_wrong={jev_res.get('probability')}"
+                        )
+                        feedback = (
+                            f"PRE-FINALIZATION QUALITY REFLEX HELD:\n"
+                            f"SmartScript ({ss_name}) ok={ss_res['ok']}:\n{ss_res['output_tail']}\n"
+                            f"Blood S0 ({mode}) ok={s0_ok}: {s0_issues}\n"
+                            f"{jev_line}\n"
+                            "Fix these issues before calling done."
+                        )
+                        tel.changed_decisions.append(
+                            {
+                                "code": "E6_GATE_CAUGHT_FAILURE",
+                                "step": step,
+                                "smartscript_ok": ss_res["ok"],
+                                "blood_s0_ok": s0_ok,
+                                "jev_verdict": jev_res.get("verdict"),
+                                "jev_p_wrong": jev_res.get("probability"),
+                            }
+                        )
+                        transcript.append(feedback)
+                        break
+
+                tel.completed = True
+                done_triggered = True
+                break
+
+            # Dispatch sandboxed tool
+            read_path = ""
+            try:
+                if action == "list_files":
+                    obs = tool_list_files(repo_dir)
+                elif action == "read_file":
+                    read_path = str(args.get("path", ""))
+                    obs = tool_read_file(repo_dir, read_path)
+                    _dedup_read_file_entries(transcript, read_path)
+                elif action == "write_file":
+                    obs = tool_write_file(
+                        repo_dir,
+                        str(args.get("path", "")),
+                        str(args.get("content", "")),
+                    )
+                elif action == "edit_file":
+                    obs = tool_edit_file(
+                        repo_dir,
+                        str(args.get("path", "")),
+                        str(args.get("target", "")),
+                        str(args.get("replacement", "")),
+                    )
+                elif action == "run_tests":
+                    t_res = tool_run_tests(repo_dir)
+                    obs = f"pytest returncode={t_res['returncode']}\n{t_res['output']}"
+                    latest_test_failures = "" if t_res["ok"] else t_res["output"]
+                elif action == "discover_organs" and enable_fractalpus:
+                    ss_dir = repo_dir / ".ops" / "smartscripts"
+                    found_ss = sorted(p.stem for p in ss_dir.glob("*.json")) if ss_dir.is_dir() else []
+                    tel.model_invoked_organs.append("discover_organs")
+                    tel.organs_invoked.append("discover_organs")
+                    tel.organs_effective.append("discover_organs")
+                    if has_inherited_tablet:
+                        tel.changed_decisions.append(
+                            {
+                                "code": "E5_MODEL_ORGAN_DISCOVERY",
+                                "step": step,
+                                "discovered_smartscripts": found_ss,
+                            }
+                        )
+                    obs = json.dumps({"smartscripts": found_ss, "tablet_loaded": tel.tablet_loaded})
+                elif action == "run_smartscript" and enable_fractalpus:
+                    req_name = str(args.get("name", inherited_smartscript_name or "py-test"))
+                    ss_res = run_smartscript_verify(repo_dir, req_name)
+                    tel.model_invoked_organs.append(f"smartscript:{req_name}")
+                    tel.organs_invoked.append(f"smartscript:{req_name}")
+                    if ss_res["ok"]:
+                        tel.smartscript_zero_dollar_reuses += 1
+                        tel.organs_effective.append(f"smartscript:{req_name}")
+                        latest_test_failures = ""
+                    else:
+                        latest_test_failures = ss_res.get("output_tail", "")
+                    if inherited_smartscript_name and req_name == inherited_smartscript_name:
+                        tel.changed_decisions.append(
+                            {
+                                "code": "E6_MODEL_SMARTSCRIPT_REUSE",
+                                "step": step,
+                                "artifact": req_name,
+                                "cost_usd": 0.0,
+                                "ok": ss_res["ok"],
+                            }
+                        )
+                    obs = json.dumps(ss_res)
+                elif action == "git_diff":
+                    obs = tool_git_diff(repo_dir) or "(empty diff)"
+                else:
+                    obs = f"ERROR: Unknown action {action!r}"
+            except Exception as exc:
+                obs = f"ERROR executing {action}: {exc}"
+
+            if len(obs) > 3000:
+                obs = obs[:3000] + "\n... [truncated]"
+            if action == "read_file" and read_path:
+                transcript.append(f"STEP {step} ACTION=read_file PATH={read_path}\nRESULT:\n{obs}")
+            else:
+                transcript.append(f"STEP {step} ACTION={action} ARGS={sorted(args.keys())}\nRESULT:\n{obs}")
+
+        if done_triggered:
+            break
 
     # If Fractalpus arm exited max_turns without calling done, still run post-turn gates once
     if enable_fractalpus and not tel.completed and tel.jev_s1_calls == 0:

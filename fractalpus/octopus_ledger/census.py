@@ -17,11 +17,13 @@ from __future__ import annotations
 import ast
 from collections import defaultdict, deque
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import re
+import time
 from typing import Any
 
-from .emitter import read_ledger_events, resolve_ledger_path
+from .emitter import LEDGER_FILENAME, read_ledger_events, record_organ_activation, resolve_ledger_path
 
 try:
     import tomllib  # Python 3.11+
@@ -40,6 +42,13 @@ SCHEMA_VERSION = "1.0"
 _PACKAGE_SECTION_RE = re.compile(r"^\s*\[package\]\s*(?:#.*)?$", re.MULTILINE)
 _NEXT_SECTION_RE = re.compile(r"^\s*\[[^\]]+\]\s*(?:#.*)?$", re.MULTILINE)
 _TOML_NAME_RE = re.compile(r'^\s*name\s*=\s*(["\'])([^"\']+)\1\s*(?:#.*)?$', re.MULTILINE)
+_BLOOD_PKG_NAME_RE = re.compile(r'^\s*name\s*:\s*"([^"]+)"', re.MULTILINE)
+_BLOOD_MEMBERS_RE = re.compile(r"members\s*:\s*\[([^\]]*)\]", re.DOTALL)
+_BLOOD_QUOTED_RE = re.compile(r'"([^"]+)"')
+_HOOK_PY_PATH_RE = re.compile(r"(?:\./)?(hooks/[A-Za-z0-9_./-]+\.py)\b")
+_EXCLUDED_BLOOD_DIRS = frozenset(
+    {"neg_compile_test", "negative_compile", "target", ".blood-cache"}
+)
 
 
 def _utc_now_iso() -> str:
@@ -122,24 +131,93 @@ def _discover_python_organs(repo_root: Path) -> list[dict[str, str]]:
     return organs
 
 
+def _parse_blood_package_name(pkg_path: Path) -> str | None:
+    """Extract top-level ``name: "..."`` from a Blood ``package.blood`` manifest."""
+    try:
+        raw_text = pkg_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    stripped = "\n".join(line.split("//", 1)[0] for line in raw_text.splitlines())
+    match = _BLOOD_PKG_NAME_RE.search(stripped)
+    if not match:
+        return None
+    name = match.group(1).strip()
+    return name or None
+
+
+def _discover_active_hook_paths(repo_root: Path) -> set[str] | None:
+    """Dynamically parse active ``hooks/*.py`` entrypoints from ``hooks.json``.
+
+    Returns ``None`` only when ``hooks.json`` is absent (legacy synthetic test repos).
+    """
+    hooks_json = repo_root / "hooks.json"
+    if not hooks_json.is_file():
+        return None
+    try:
+        data = json.loads(hooks_json.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+
+    active: set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("enabled") is False:
+                return
+            cmd = node.get("command")
+            if isinstance(cmd, str):
+                for match in _HOOK_PY_PATH_RE.finditer(cmd.replace("\\", "/")):
+                    active.add(match.group(1).lstrip("./"))
+            for val in node.values():
+                _walk(val)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    if isinstance(data, dict):
+        for group in data.values():
+            _walk(group)
+    return active
+
+
 def _discover_native_crates(repo_root: Path) -> list[dict[str, str]]:
-    """Discover all Rust crates under ``fractalpus-native/**/Cargo.toml`` and ``crates/**/Cargo.toml``."""
+    """Discover Blood crates (``package.blood``) with legacy ``Cargo.toml`` fallback."""
     crates: list[dict[str, str]] = []
-    seen_paths: set[Path] = set()
+    seen_dirs: set[Path] = set()
     for base_name in ("fractalpus-native", "crates"):
         native_root = repo_root / base_name
         if not native_root.is_dir():
             continue
+        for pkg_file in sorted(native_root.rglob("package.blood")):
+            if any(part in _EXCLUDED_BLOOD_DIRS for part in pkg_file.relative_to(native_root).parts):
+                continue
+            crate_dir = pkg_file.parent.resolve()
+            if crate_dir in seen_dirs:
+                continue
+            crate_name = _parse_blood_package_name(pkg_file)
+            if not crate_name:
+                continue
+            seen_dirs.add(crate_dir)
+            rel_path = pkg_file.relative_to(repo_root).as_posix()
+            crates.append(
+                {
+                    "organ_id": f"native.{crate_name}",
+                    "kind": "native_crate",
+                    "rel_path": rel_path,
+                    "stem": crate_name,
+                    "manifest_kind": "package.blood",
+                }
+            )
         for cargo_file in sorted(native_root.rglob("Cargo.toml")):
             if "target" in cargo_file.parts:
                 continue
-            resolved = cargo_file.resolve()
-            if resolved in seen_paths:
+            crate_dir = cargo_file.parent.resolve()
+            if crate_dir in seen_dirs:
                 continue
-            seen_paths.add(resolved)
             crate_name = _parse_cargo_package_name(cargo_file)
             if not crate_name:
                 continue
+            seen_dirs.add(crate_dir)
             rel_path = cargo_file.relative_to(repo_root).as_posix()
             crates.append(
                 {
@@ -147,23 +225,35 @@ def _discover_native_crates(repo_root: Path) -> list[dict[str, str]]:
                     "kind": "native_crate",
                     "rel_path": rel_path,
                     "stem": crate_name,
+                    "manifest_kind": "Cargo.toml",
                 }
             )
     return crates
 
 
-def _is_entrypoint_root(rel_path: str) -> bool:
-    """Seed only executable hooks, package entrypoints and known launchers."""
+def _is_entrypoint_root(rel_path: str, active_hooks: set[str] | None = None) -> bool:
+    """Seed only hooks.json-active hooks, package entrypoints and known launchers."""
+    if active_hooks is not None:
+        is_active_hook = rel_path in active_hooks
+    else:
+        is_active_hook = rel_path.startswith("hooks/") and rel_path.endswith(".py")
     return (
-        (rel_path.startswith("hooks/") and rel_path.endswith(".py"))
+        is_active_hook
         or (rel_path.startswith("fractalpus/") and rel_path.endswith("/__main__.py"))
         or rel_path in {
             "fractalpus/cli.py",
             "fractalpus/bus/__init__.py",
             "fractalpus/mcp_server/server.py",
+            "fractalpus/mcp_server/tools.py",
             "fractalpus/autopilot/__init__.py",
+            "fractalpus/consolidation/__init__.py",
+            "fractalpus/octopus_bootstrap/__init__.py",
             "scripts/fractalpus_cli.py",
             "scripts/org_bus.py",
+            "scripts/init_org.py",
+            "scripts/upgrade.py",
+            "scripts/anti_theater_guard.py",
+            "scripts/check_organ_wiring.py",
         }
     )
 
@@ -292,6 +382,7 @@ def _build_import_graph(
 
     scan_dirs = (repo_root / "fractalpus", repo_root / "hooks", repo_root / "scripts")
     all_nodes = set(known_py_organs)
+    active_hooks = _discover_active_hook_paths(repo_root)
 
     parsed_files: list[tuple[str, str, ast.Module]] = []
     for scan_dir in scan_dirs:
@@ -314,7 +405,7 @@ def _build_import_graph(
                 tree = ast.parse(source_text, filename=rel_path)
             except SyntaxError:
                 continue
-            if _is_entrypoint_root(rel_path):
+            if _is_entrypoint_root(rel_path, active_hooks=active_hooks):
                 entrypoint_roots.add(module_id)
             parsed_files.append((rel_path, module_id, tree))
 
@@ -385,6 +476,27 @@ def _build_native_reference_corpus(
                 corpus[rel_path] = script_file.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
+
+    native_root = repo_root / "fractalpus-native"
+    if native_root.is_dir():
+        ws_file = native_root / "workspace.blood"
+        if ws_file.is_file():
+            try:
+                corpus["fractalpus-native/workspace.blood"] = ws_file.read_text(
+                    encoding="utf-8", errors="ignore"
+                )
+            except OSError:
+                pass
+        cli_dir = native_root / "cli"
+        if cli_dir.is_dir():
+            for blood_file in sorted(cli_dir.glob("*.blood")):
+                if blood_file.name.endswith("_tests.blood"):
+                    continue
+                rel_path = blood_file.relative_to(repo_root).as_posix()
+                try:
+                    corpus[rel_path] = blood_file.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
 
     return corpus
 
@@ -463,18 +575,22 @@ def _match_event_to_organ(
     norm_map: dict[str, str],
 ) -> str | None:
     """Match a ledger event ID to a discovered ``organ_id``."""
-    if event_id in exact_map:
-        return exact_map[event_id]
-    lower = event_id.lower()
-    if lower in exact_map:
-        return exact_map[lower]
-    if event_id in stem_map:
-        return stem_map[event_id]
-    if lower in stem_map:
-        return stem_map[lower]
-    norm = _normalize_hyphen_underscore(event_id)
-    if norm in norm_map:
-        return norm_map[norm]
+    candidates = [event_id]
+    if event_id.startswith("organ:") and len(event_id) > 6:
+        candidates.append(event_id[6:])
+    for cand in candidates:
+        if cand in exact_map:
+            return exact_map[cand]
+        lower = cand.lower()
+        if lower in exact_map:
+            return exact_map[lower]
+        if cand in stem_map:
+            return stem_map[cand]
+        if lower in stem_map:
+            return stem_map[lower]
+        norm = _normalize_hyphen_underscore(cand)
+        if norm in norm_map:
+            return norm_map[norm]
     return None
 
 
@@ -539,11 +655,20 @@ def _classify_organ(invoked: int, effective: int, wired: bool) -> str:
     return "UNWIRED"
 
 
+def _inactivity_classification(status: str, invoked: int, effective: int) -> str:
+    """Rev 62 Pillar 4: never treat invoked==0 as compost/delete; classify gap vs potential."""
+    if invoked > 0 or effective > 0:
+        return "ACTIVE"
+    if status == "UNWIRED":
+        return "INTEGRATION_GAP"
+    return "UNREALIZED_POTENTIAL"
+
+
 def _recommended_action(status: str) -> str:
     if status == "UNWIRED":
-        return "wire_or_prune"
+        return "investigate_integration_gap"
     if status == "WIRED_IDLE":
-        return "verify_invocation_or_prune"
+        return "investigate_unrealized_potential"
     return "monitor"
 
 
@@ -594,8 +719,10 @@ def run_organ_census(
     autophagy_min_waves: int = 3,
     top_n: int = 10,
     status_filter: str | None = None,
+    emit_receipt: bool = True,
 ) -> dict[str, Any]:
-    """Run a dynamic capability census across Python modules and Rust native crates."""
+    """Run a dynamic capability census across Python modules and Blood native crates."""
+    t0 = time.perf_counter()
     root = Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parents[2]
     resolved_ledger = (
         Path(ledger_path)
@@ -684,12 +811,15 @@ def run_organ_census(
             round(stats["latency_ms_sum"] / latency_count, 3) if latency_count > 0 else None
         )
 
+        inactivity_class = _inactivity_classification(status, invoked, effective)
         organ_rows.append(
             {
                 "organ_id": organ_id,
                 "kind": kind,
                 "rel_path": rel_path,
                 "status": status,
+                "inactivity_classification": inactivity_class,
+                "compost_eligible": False,
                 "wired": wired,
                 "reachable_from": reachable_from,
                 "available": int(stats["available"]),
@@ -724,18 +854,26 @@ def run_organ_census(
         reverse=True,
     )[: max(0, top_n)]
 
-    autophagy_candidates = [
+    integration_gaps = [
         {
             "organ_id": row["organ_id"],
             "kind": row["kind"],
             "rel_path": row["rel_path"],
             "status": row["status"],
+            "classification": row["inactivity_classification"],
+            "compost_eligible": False,
             "autophagy_min_waves": autophagy_min_waves,
             "recommended_action": _recommended_action(row["status"]),
         }
         for row in organ_rows
         if row["invoked"] == 0 and row["effective"] == 0
     ]
+    unrealized_potential = [
+        item for item in integration_gaps if item["classification"] == "UNREALIZED_POTENTIAL"
+    ]
+    # Legacy alias preserved for downstream readers; Rev 62 Pillar 4 guarantees
+    # compost_eligible=False and never tags invoked==0 organs for deletion/pruning.
+    autophagy_candidates = integration_gaps
 
     ledger_only_capabilities = [
         {
@@ -770,10 +908,30 @@ def run_organ_census(
         "counts": counts,
         "digest_banner": "",
         "top_roi_organs": top_roi_organs,
+        "integration_gaps": integration_gaps,
+        "unrealized_potential": unrealized_potential,
         "autophagy_candidates": autophagy_candidates,
         "organs": filtered_organs,
         "ledger_only_capabilities": ledger_only_capabilities,
         "ledger_summary": ledger_summary,
     }
     report["digest_banner"] = format_census_digest(report, max_len=200)
+    if emit_receipt and resolved_ledger.name == LEDGER_FILENAME and resolved_ledger.parent.is_dir():
+        try:
+            record_organ_activation(
+                "fractalpus.octopus_ledger.census",
+                phase="census",
+                invoked=True,
+                effective=True,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                detail={
+                    "total_organs": counts["total"],
+                    "native_crates": counts["native_crates"],
+                    "integration_gaps": len(integration_gaps),
+                },
+                ops_dir=resolved_ledger.parent,
+                kind="organ",
+            )
+        except Exception:
+            pass
     return report

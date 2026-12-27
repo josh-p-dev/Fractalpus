@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -749,7 +751,57 @@ def _format_text(report: dict[str, Any]) -> str:
         lines.append(
             f"TDD_SLOP_GUARD: {status} ({n_findings} finding(s), {n_errors} parse error(s))"
         )
+    wiring_report = report.get("organ_wiring_gate")
+    if isinstance(wiring_report, dict):
+        w_status = "PASS" if wiring_report.get("passed", False) else "FAIL"
+        w_findings = len(wiring_report.get("findings", ()))
+        w_base = wiring_report.get("diff_base", "n/a")
+        lines.append(f"ORGAN_WIRING_GATE: {w_status} (base={w_base}, {w_findings} finding(s))")
     return "\n".join(lines)
+
+
+def _load_organ_wiring_module() -> Any | None:
+    """Load sibling scripts/check_organ_wiring.py (python -I / PYTHONPATH='' safe)."""
+    mod_name = "_fractalpus_check_organ_wiring"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    gate_path = Path(__file__).resolve().with_name("check_organ_wiring.py")
+    if not gate_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(mod_name, gate_path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _resolve_wiring_diff_base(repo_root: Path, requested_diff_base: str | None) -> str | None:
+    """Resolve diff base for Must-Be-Wired gate; returns None when not inside a git repo."""
+    if requested_diff_base and requested_diff_base.strip():
+        return requested_diff_base.strip()
+    candidates: list[str] = []
+    gh_base = os.environ.get("GITHUB_BASE_REF", "").strip()
+    if gh_base:
+        candidates.append(f"origin/{gh_base}")
+    candidates.extend(("origin/main", "main"))
+    for ref in candidates:
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", ref],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return ref
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -805,6 +857,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     if tdd_report is not None:
         report["tdd_slop_guard"] = tdd_report
 
+    wiring_report: dict[str, Any] | None = None
+    if args.strict or args.diff_base:
+        wiring_base = _resolve_wiring_diff_base(Path(args.repo_root), args.diff_base)
+        if wiring_base is not None:
+            wiring_mod = _load_organ_wiring_module()
+            if wiring_mod is not None:
+                wiring_report = wiring_mod.audit_organ_wiring(
+                    Path(args.repo_root),
+                    diff_base=wiring_base,
+                    emit_ledger=True,
+                )
+                report["organ_wiring_gate"] = {
+                    "diff_base": wiring_base,
+                    "passed": wiring_report["passed"],
+                    "counts": wiring_report["counts"],
+                    "findings": wiring_report["findings"],
+                }
+                if wiring_report.get("findings"):
+                    report["findings"].extend(wiring_report["findings"])
+                    report["finding_count"] = len(report["findings"])
+                if wiring_report.get("parse_errors"):
+                    report["parse_errors"].extend(wiring_report["parse_errors"])
+
     if args.format == "json":
         print(json.dumps(report, indent=2))
     else:
@@ -816,6 +891,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         report["findings"]
         or report["parse_errors"]
         or (tdd_report is not None and not tdd_report.get("passed", False))
+        or (wiring_report is not None and not wiring_report.get("passed", False))
     ):
         return 1
     return 0

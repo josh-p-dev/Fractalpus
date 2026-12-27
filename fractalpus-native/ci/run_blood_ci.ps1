@@ -5,6 +5,25 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+function Invoke-NativeCapture {
+    param(
+        [scriptblock]$Action
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $rawLines = & $Action 2>&1
+        $rc = $LASTEXITCODE
+        $textLines = @($rawLines | ForEach-Object { "$_" })
+        return [pscustomobject]@{
+            ExitCode = $rc
+            Output   = ($textLines -join "`n")
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Write-GitHubEnv {
     param(
         [string]$Key,
@@ -284,15 +303,26 @@ function Get-ExecutedTestCount {
     param(
         [string]$OutputText,
         [string]$Label,
-        [int]$ExpectedMin = 0
+        [int]$ExpectedMin = 0,
+        [int]$ExpectedSkipped = 0,
+        [string]$HostOs = ''
     )
     $lines = $OutputText -split "`r?`n"
     $total = 0
     $sawSummary = $false
+    $skipMatches = New-Object System.Collections.Generic.List[string]
 
     foreach ($line in $lines) {
         if ($line -match 'test result:') {
             throw "blood test ($Label) emitted unsupported legacy 'test result:' summary (strict Blood v0.0.23 summary required): $line"
+        }
+        $skipRe = [regex]::Match($line, '^skipped ((?:live_raw_ffi_malformed_inputs_rejected|live_spawn_breakaway)_(linux|macos|windows)): target os mismatch \(requires (linux|macos|windows)\)$')
+        if ($skipRe.Success) {
+            if ($skipRe.Groups[2].Value -cne $skipRe.Groups[3].Value) {
+                throw "blood test ($Label) emitted inconsistent OS-skip line: $line"
+            }
+            $skipMatches.Add($skipRe.Groups[1].Value)
+            continue
         }
         if ($line -notmatch '(?:^|\s)(listed|picked|executed|passed|failed|skipped|refused|cached)=') {
             continue
@@ -301,14 +331,18 @@ function Get-ExecutedTestCount {
             throw "blood test ($Label) emitted multiple summaries for one invocation"
         }
         $sawSummary = $true
-        $summary = [regex]::Match($line, '^ok listed=0 picked=([0-9]+) executed=([0-9]+) passed=([0-9]+) failed=0 skipped=0 refused=0(?: cached=([0-9]+))?$')
+        $summary = [regex]::Match($line, '^ok listed=0 picked=([0-9]+) executed=([0-9]+) passed=([0-9]+) failed=0 skipped=([0-9]+) refused=0(?: cached=([0-9]+))?$')
         if (-not $summary.Success) {
             throw "blood test ($Label) expected a complete successful Blood v0.0.23 receipt: $line"
         }
         $picked = [int]$summary.Groups[1].Value
         $executed = [int]$summary.Groups[2].Value
         $total = [int]$summary.Groups[3].Value
-        $cached = [int]$summary.Groups[4].Value
+        $skipped = [int]$summary.Groups[4].Value
+        $cached = [int]$summary.Groups[5].Value
+        if ($skipped -ne $ExpectedSkipped) {
+            throw "blood test ($Label) expected skipped=$ExpectedSkipped, got skipped=${skipped}: $line"
+        }
         if ($picked -ne $total -or $total -ne ($executed + $cached)) {
             throw "blood test ($Label) expected picked == passed == executed + cached: $line"
         }
@@ -316,6 +350,28 @@ function Get-ExecutedTestCount {
 
     if (-not $sawSummary) {
         throw "Could not parse complete Blood v0.0.23 test summary line from blood test output ($Label)"
+    }
+    if ($ExpectedSkipped -gt 0) {
+        $otherOses = @('linux', 'macos', 'windows' | Where-Object { $_ -cne $HostOs })
+        if ([string]::IsNullOrEmpty($HostOs) -or $otherOses.Count -ne 2) {
+            throw "blood test ($Label) invalid HostOs '$HostOs' for ExpectedSkipped=$ExpectedSkipped"
+        }
+        $expectedSkipNames = @(
+            foreach ($o in $otherOses) {
+                "live_raw_ffi_malformed_inputs_rejected_$o"
+                "live_spawn_breakaway_$o"
+            }
+        ) | Sort-Object -Unique
+        $actualSkipNames = @($skipMatches | Sort-Object -Unique)
+        if ($skipMatches.Count -ne $ExpectedSkipped -or $actualSkipNames.Count -ne $ExpectedSkipped) {
+            throw "blood test ($Label) expected exactly $ExpectedSkipped unique sys_ffi target-os skip lines, got $($skipMatches.Count): $($skipMatches -join ', ')"
+        }
+        $skipDiff = Compare-Object -ReferenceObject $expectedSkipNames -DifferenceObject $actualSkipNames -CaseSensitive
+        if ($null -ne $skipDiff) {
+            throw "blood test ($Label) skip names mismatch: expected ($($expectedSkipNames -join ', ')), got ($($actualSkipNames -join ', '))"
+        }
+    } elseif ($skipMatches.Count -gt 0) {
+        throw "blood test ($Label) emitted unexpected skip lines when ExpectedSkipped=0: $($skipMatches -join ', ')"
     }
     if ($ExpectedMin -gt 0 -and $total -lt $ExpectedMin) {
         throw "blood test ($Label) passed=$total is below required minimum $ExpectedMin"
@@ -395,6 +451,18 @@ function Invoke-JsonAndSummarySelfTest {
     & $assertReject 'summary refused=1' { Get-ExecutedTestCount -OutputText 'ok listed=0 picked=473 executed=473 passed=473 failed=0 skipped=0 refused=1' -Label 't' | Out-Null }
     & $assertReject 'summary arithmetic mismatch' { Get-ExecutedTestCount -OutputText 'ok listed=0 picked=473 executed=287 passed=473 failed=0 skipped=0 refused=0 cached=185' -Label 't' | Out-Null }
     & $assertReject 'summary below min 473' { Get-ExecutedTestCount -OutputText 'ok listed=0 picked=472 executed=472 passed=472 failed=0 skipped=0 refused=0' -Label 't' -ExpectedMin 473 | Out-Null }
+    $winSkipSample = @(
+        'skipped live_raw_ffi_malformed_inputs_rejected_linux: target os mismatch (requires linux)'
+        'skipped live_raw_ffi_malformed_inputs_rejected_macos: target os mismatch (requires macos)'
+        'skipped live_spawn_breakaway_linux: target os mismatch (requires linux)'
+        'skipped live_spawn_breakaway_macos: target os mismatch (requires macos)'
+        'ok listed=0 picked=839 executed=624 passed=839 failed=0 skipped=4 refused=0 cached=215'
+    ) -join "`n"
+    $wsSkipCount = Get-ExecutedTestCount -OutputText $winSkipSample -Label 'selftest-ws-skip' -ExpectedMin 839 -ExpectedSkipped 4 -HostOs 'windows'
+    if ($wsSkipCount -ne 839) { throw "Expected 839 from ws-skip summary, got $wsSkipCount" }
+    & $assertReject 'summary skipped=4 without lines' { Get-ExecutedTestCount -OutputText 'ok listed=0 picked=839 executed=624 passed=839 failed=0 skipped=4 refused=0 cached=215' -Label 't' -ExpectedSkipped 4 -HostOs 'windows' | Out-Null }
+    & $assertReject 'summary skipped=4 wrong host os' { Get-ExecutedTestCount -OutputText $winSkipSample -Label 't' -ExpectedSkipped 4 -HostOs 'linux' | Out-Null }
+    & $assertReject 'summary skipped=5' { Get-ExecutedTestCount -OutputText ($winSkipSample -replace 'skipped=4', 'skipped=5') -Label 't' -ExpectedSkipped 4 -HostOs 'windows' | Out-Null }
 
     Write-Host "JSON strict-type and test-summary self-test passed (all positive and negative fixtures verified)."
 }
@@ -537,6 +605,13 @@ $negCompileRoots = @(
 
 $totalTests = 0
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$hostOs = if ($IsLinux) { 'linux' } elseif ($IsMacOS) { 'macos' } else { 'windows' }
+$wsTestTimeoutArgs = @(
+    '--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 0..2499=120',
+    '--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 2500..4999=120',
+    '--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 5000..7499=120',
+    '--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 7500..9999=120'
+)
 
 try {
     $wsPath = Join-Path $nativeDir 'workspace.blood'
@@ -561,12 +636,12 @@ try {
             Assert-StrictLintJson -RawJson $lintOut -Label 'workspace'
         } | Out-Null
 
+        $wsExpectedSkipped = if ($wsMembers -contains 'sys_ffi') { 4 } else { 0 }
         $wsTestCount = Invoke-TimedStep -Rows $rows -StepName 'workspace test' -Action {
-            $testOut = (& $fpBloodBin test --db $sharedDb 2>&1) -join "`n"
-            $rc = $LASTEXITCODE
-            Write-Host $testOut
-            if ($rc -ne 0) { throw "blood test failed with exit code $rc" }
-            return (Get-ExecutedTestCount -OutputText $testOut -Label 'workspace')
+            $res = Invoke-NativeCapture -Action { & $fpBloodBin test @wsTestTimeoutArgs --db $sharedDb }
+            Write-Host $res.Output
+            if ($res.ExitCode -ne 0) { throw "blood test failed with exit code $($res.ExitCode)" }
+            return (Get-ExecutedTestCount -OutputText $res.Output -Label 'workspace' -ExpectedMin 839 -ExpectedSkipped $wsExpectedSkipped -HostOs $hostOs)
         }
         $totalTests += [int]$wsTestCount
     } finally {
@@ -597,25 +672,28 @@ try {
         }
 
         Write-Host "Discovered extra package outside workspace members: $relDir"
+        # Use an isolated DB per standalone extra package so Blood does not redirect back to the parent workspace DB.
+        $extraSlug = ($relDir -replace '[\\/]', '_')
+        $extraDb = Join-Path (Join-Path $dbRoot 'extra') $extraSlug
+        New-Item -ItemType Directory -Path $extraDb -Force | Out-Null
         Push-Location $pkgDir
         try {
             Invoke-TimedStep -Rows $rows -StepName "extra check ($relDir)" -Action {
-                & $fpBloodBin check --db $sharedDb
+                & $fpBloodBin check --db $extraDb
                 if ($LASTEXITCODE -ne 0) { throw "blood check failed for $relDir with exit code $LASTEXITCODE" }
             } | Out-Null
 
             Invoke-TimedStep -Rows $rows -StepName "extra lint ($relDir)" -Action {
-                $lintOut = (& $fpBloodBin lint --format=json --db $sharedDb) -join "`n"
+                $lintOut = (& $fpBloodBin lint --format=json --db $extraDb) -join "`n"
                 if ($LASTEXITCODE -ne 0) { throw "blood lint failed for $relDir with exit code $($LASTEXITCODE): $lintOut" }
                 Assert-StrictLintJson -RawJson $lintOut -Label $relDir
             } | Out-Null
 
             $extraCount = Invoke-TimedStep -Rows $rows -StepName "extra test ($relDir)" -Action {
-                $testOut = (& $fpBloodBin test --db $sharedDb 2>&1) -join "`n"
-                $rc = $LASTEXITCODE
-                Write-Host $testOut
-                if ($rc -ne 0) { throw "blood test failed for $relDir with exit code $rc" }
-                return (Get-ExecutedTestCount -OutputText $testOut -Label $relDir)
+                $res = Invoke-NativeCapture -Action { & $fpBloodBin test --db $extraDb }
+                Write-Host $res.Output
+                if ($res.ExitCode -ne 0) { throw "blood test failed for $relDir with exit code $($res.ExitCode)" }
+                return (Get-ExecutedTestCount -OutputText $res.Output -Label $relDir)
             }
             $totalTests += [int]$extraCount
         } finally {
@@ -623,10 +701,10 @@ try {
         }
     }
 
-    if ($totalTests -lt 473) {
-        throw "Passed test count $totalTests is below required minimum 473"
+    if ($totalTests -lt 860) {
+        throw "Passed test count $totalTests is below required minimum 860"
     }
-    Write-Host "Total passed Blood tests (executed + cached): $totalTests (>= 473)"
+    Write-Host "Total passed Blood tests (executed + cached): $totalTests (>= 860, sys_ffi OS-skipped=$wsExpectedSkipped)"
 
     # Negative-compile suite (12 packages + 1 positive control)
     Invoke-TimedStep -Rows $rows -StepName 'neg_compile suite (12+1)' -Action {
@@ -664,8 +742,9 @@ try {
 
     # Smoke-test standalone SmartScripts binary (smartscripts/main.blood supports --version and packs list; no help/--help)
     Invoke-TimedStep -Rows $rows -StepName 'smartscripts smoke test' -Action {
-        $ssVer = (& $smartscriptsBinOut --version 2>&1) -join "`n"
-        if ($LASTEXITCODE -ne 0) { throw "smartscripts --version failed with exit code $($LASTEXITCODE): $ssVer" }
+        $ssVerRes = Invoke-NativeCapture -Action { & $smartscriptsBinOut --version }
+        $ssVer = $ssVerRes.Output
+        if ($ssVerRes.ExitCode -ne 0) { throw "smartscripts --version failed with exit code $($ssVerRes.ExitCode): $ssVer" }
         if (-not $ssVer.Contains('fractalpus-smartscripts')) {
             throw "smartscripts --version missing 'fractalpus-smartscripts': $ssVer"
         }

@@ -37,6 +37,7 @@ from fractalpus.smartscripts._primitives import (
     VerificationReceipt,
     WorkflowTrajectory,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 if TYPE_CHECKING:
     from fractalpus.smartscripts.trajectory_cerebellum import ActionTrajectory
@@ -1218,6 +1219,7 @@ class TrajectoryRecorder:
                 cwd=str(cwd) if cwd is not None else None,
                 env=env,
                 timeout=timeout_s,
+                **windows_silent_subprocess_kwargs(),
             )
             stdout = proc.stdout or ""
             stderr = proc.stderr or ""

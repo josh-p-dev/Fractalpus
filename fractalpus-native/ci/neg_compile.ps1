@@ -1,5 +1,21 @@
 $ErrorActionPreference = 'Stop'
 
+function Invoke-NativeCapture {
+    param([scriptblock]$Action)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $rawLines = & $Action 2>&1
+        $rc = $LASTEXITCODE
+        return [pscustomobject]@{
+            ExitCode = $rc
+            Output   = (@($rawLines | ForEach-Object { "$_" }) -join "`n")
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 $ciDir = $PSScriptRoot
 $nativeDir = Split-Path -Parent $ciDir
 
@@ -88,9 +104,10 @@ Workspace {
         [System.IO.File]::WriteAllText((Join-Path $mcpWsRoot 'workspace.blood'), $syntheticWs, $utf8NoBom)
         Push-Location $mcpWsRoot
         try {
-            $lockOut = (& $fpBloodBin pkg lock 2>&1) -join "`n"
-            if ($LASTEXITCODE -ne 0) {
-                throw "blood pkg lock failed in temp mcp workspace ($mcpWsRoot) with exit code $LASTEXITCODE`: $lockOut"
+            $lockRes = Invoke-NativeCapture -Action { & $fpBloodBin pkg lock }
+            $lockOut = $lockRes.Output
+            if ($lockRes.ExitCode -ne 0) {
+                throw "blood pkg lock failed in temp mcp workspace ($mcpWsRoot) with exit code $($lockRes.ExitCode)`: $lockOut"
             }
         } finally {
             Pop-Location

@@ -108,10 +108,15 @@ def test_clean_edit_passes_and_writes_capability_ledger(tmp_path: Path) -> None:
 
     assert ledger.is_file()
     summary = summarize_organ_ledger(ledger)
+    expected_eff = {
+        "oss_shield": 1 if result.oss_shield.get("findings_count", 0) > 0 else 0,
+        "elegance_gate": 1 if result.elegance_gate.get("findings_count", 0) > 0 else 0,
+        "anti_sandbag_auditor": 1 if result.anti_sandbag.get("findings_count", 0) > 0 else 0,
+    }
     for organ in ("oss_shield", "elegance_gate", "anti_sandbag_auditor"):
         assert organ in summary
         assert summary[organ]["invoked"] >= 1
-        assert summary[organ]["effective"] >= 1
+        assert summary[organ]["effective"] == expected_eff[organ]
 
 
 def test_oss_shield_blocks_synthetic_secrets_and_forbidden_paths(tmp_path: Path) -> None:

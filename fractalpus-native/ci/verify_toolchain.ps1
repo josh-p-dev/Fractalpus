@@ -7,6 +7,22 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
+function Invoke-NativeCapture {
+    param([scriptblock]$Action)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $rawLines = & $Action 2>&1
+        $rc = $LASTEXITCODE
+        return [pscustomobject]@{
+            ExitCode = $rc
+            Output   = (@($rawLines | ForEach-Object { "$_" }) -join "`n")
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Write-GitHubEnv {
     param(
         [string]$Key,
@@ -599,9 +615,10 @@ if ($needInstall) {
 $bloodExe = [System.IO.Path]::Combine($tcDir, ($binRel -replace '/', [System.IO.Path]::DirectorySeparatorChar))
 $bloodBinDir = Split-Path -Parent $bloodExe
 
-$verOutput = (& $bloodExe --version 2>&1) -join "`n"
-if ($LASTEXITCODE -ne 0) {
-    throw "blood --version failed with exit code $($LASTEXITCODE): $verOutput"
+$verRes = Invoke-NativeCapture -Action { & $bloodExe --version }
+$verOutput = $verRes.Output
+if ($verRes.ExitCode -ne 0) {
+    throw "blood --version failed with exit code $($verRes.ExitCode): $verOutput"
 }
 if (-not (Test-BloodVersionBannerExact -VersionOutput $verOutput -ExpectedVersion $fpVersion)) {
     throw "Unexpected blood --version output: expected exact token 'blood $fpVersion', got '$verOutput'"

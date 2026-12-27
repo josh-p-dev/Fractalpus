@@ -1,5 +1,5 @@
 /// Native CLI entrypoint for `fractalpus-architect`.
-/// Provides `scan`, `wave-compile`, and `voi-plan` subcommands with
+/// Provides `scan`, `wave-compile`, `voi-plan`, and `cartograph` subcommands with
 /// zero `std.Unsafe` and `std.SecureMap`-backed external-key indexing.
 namespace architect
 
@@ -22,7 +22,7 @@ priv fn cli_write_err(s: str) needs { std.sys.Stdio } {
 }
 
 priv fn cli_usage_text() -> str {
-    "usage: fractalpus-architect <scan|wave-compile|voi-plan> <dir> [options]\n\ncommands:\n  scan <dir> [--json] [--top N] [--include-tests]\n  wave-compile <dir> [--json] [--lock-loc N] [--lock-fan-in N]\n  voi-plan <dir> [--json] [--budget-tokens N] [--observe <path>] [--hazard]\n  --help, -h       show this help message\n  --version, -V    show version information"
+    "usage: fractalpus-architect <scan|wave-compile|voi-plan|cartograph> <dir> [options]\n\ncommands:\n  scan <dir> [--json] [--top N] [--include-tests]\n  wave-compile <dir> [--json] [--lock-loc N] [--lock-fan-in N]\n  voi-plan <dir> [--json] [--budget-tokens N] [--observe <path>] [--hazard]\n  cartograph <dir> [--json] [--max-bytes N] [--out <path>]\n  --help, -h       show this help message\n  --version, -V    show version information"
 }
 
 priv fn cli_parse_u64(raw: str) -> Option<u64> {
@@ -313,6 +313,149 @@ priv fn cmd_voi_plan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, s
     0u8
 }
 
+priv fn cli_write_exact(s: str) -> bool needs { std.sys.Stdio } {
+    let out = std.bytes.of_str(s)
+    match try std.sys.Stdio.write_out(out.view_of()) {
+        .Ok(_) => true,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("fractalpus-architect: stdout write failed")
+            false
+        },
+    }
+}
+
+priv fn cmd_cartograph(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let dir: str = ""
+    let emit_json: bool = false
+    let max_bytes: u64 = DEFAULT_MAX_TABLET_BYTES
+    let has_out: bool = false
+    let out_path: str = ""
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--json" {
+            emit_json = true
+            i = i + 1u64
+        } else if a == "--max-bytes" {
+            if i + 1u64 >= n {
+                cli_write_err("fractalpus-architect: missing value for --max-bytes")
+                return 2u8
+            }
+            let raw_val = args[i + 1u64]
+            if raw_val.is_empty() || raw_val.starts_with("-") {
+                cli_write_err("fractalpus-architect: missing value for --max-bytes")
+                return 2u8
+            }
+            match cli_parse_u64(raw_val) {
+                .Some(v) => { max_bytes = v },
+                .None => {
+                    cli_write_err("fractalpus-architect: invalid --max-bytes value")
+                    return 2u8
+                },
+            }
+            i = i + 2u64
+        } else if a == "--out" {
+            if i + 1u64 >= n {
+                cli_write_err("fractalpus-architect: missing value for --out")
+                return 2u8
+            }
+            let raw_out = args[i + 1u64]
+            if raw_out.is_empty() || raw_out.starts_with("-") {
+                cli_write_err("fractalpus-architect: invalid --out path")
+                return 2u8
+            }
+            has_out = true
+            out_path = raw_out.clone()
+            i = i + 2u64
+        } else if a.starts_with("-") {
+            cli_write_err("fractalpus-architect: unknown flag for cartograph: $a")
+            return 2u8
+        } else if dir.is_empty() {
+            dir = a.clone()
+            i = i + 1u64
+        } else {
+            cli_write_err("fractalpus-architect: unexpected argument: $a")
+            return 2u8
+        }
+    }
+
+    if dir.is_empty() {
+        cli_write_err("fractalpus-architect: missing required <dir> for cartograph")
+        return 2u8
+    }
+
+    if !validate_budget(max_bytes, emit_json) {
+        cli_write_err("fractalpus-architect: --max-bytes out of supported range")
+        return 2u8
+    }
+
+    if !validate_safe_path(dir) {
+        cli_write_err("fractalpus-architect: unsafe directory path rejected: $dir")
+        return 2u8
+    }
+
+    if has_out && !validate_safe_path(out_path) {
+        cli_write_err("fractalpus-architect: unsafe --out path rejected: $out_path")
+        return 2u8
+    }
+
+    let tablet = try {
+        cartograph_directory(dir, max_bytes)?
+    } catch {
+        CartographError.InvalidPath { message } => {
+            cli_write_err("fractalpus-architect: $message")
+            return 2u8
+        },
+        CartographError.InvalidBudget { message } => {
+            cli_write_err("fractalpus-architect: $message")
+            return 2u8
+        },
+        CartographError.IoFailure { message } => {
+            cli_write_err("fractalpus-architect: $message")
+            return 1u8
+        },
+    }
+
+    let rendered = try {
+        if emit_json {
+            render_tablet_json(tablet, max_bytes)?
+        } else {
+            render_tablet_markdown(tablet, max_bytes)?
+        }
+    } catch {
+        CartographError.InvalidPath { message } => {
+            cli_write_err("fractalpus-architect: $message")
+            return 2u8
+        },
+        CartographError.InvalidBudget { message } => {
+            cli_write_err("fractalpus-architect: $message")
+            return 2u8
+        },
+        CartographError.IoFailure { message } => {
+            cli_write_err("fractalpus-architect: $message")
+            return 1u8
+        },
+    }
+
+    if has_out {
+        let write_bytes = std.bytes.of_str(rendered)
+        match try std.sys.Fs.write_atomic(out_path, write_bytes.view_of()) {
+            .Ok(_) => (),
+            .Err(_) => {
+                cli_write_err("fractalpus-architect: failed to write --out path: $out_path")
+                return 1u8
+            },
+        }
+    }
+
+    if !cli_write_exact(rendered) {
+        return 1u8
+    }
+    0u8
+}
+
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     if args.is_empty() {
         cli_write_err(cli_usage_text())
@@ -331,6 +474,8 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.
         cmd_wave_compile(args)
     } else if cmd == "voi-plan" {
         cmd_voi_plan(args)
+    } else if cmd == "cartograph" {
+        cmd_cartograph(args)
     } else {
         cli_write_err("fractalpus-architect: unknown command: $cmd")
         cli_write_err(cli_usage_text())

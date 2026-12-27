@@ -605,28 +605,40 @@ class TestCardHints:
     def test_resolve_card_hints_path_env_override_and_os_defaults(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from pathlib import PurePosixPath, PureWindowsPath
+
         override = "/custom/hints/card_hints.json"
         assert resolve_card_hints_path(env={CARD_HINTS_PATH_ENV: override}) == Path(override)
 
-        # Windows LOCALAPPDATA default
-        monkeypatch.setattr(card_hints.os, "name", "nt")
-        monkeypatch.setattr(card_hints.sys, "platform", "win32")
-        win_path = resolve_card_hints_path(env={"LOCALAPPDATA": "C:\\" + "Users\\demo\\AppData\\Local"})
-        assert win_path.name == "card_hints.json"
-        assert "fractalpus" in str(win_path).lower()
-        assert "appdata" in str(win_path).lower()
-
-        # POSIX XDG_CACHE_HOME default (avoid mutating global os.name which breaks pathlib.Path on Windows)
-        monkeypatch.setattr(card_hints.os, "name", "posix")
-        monkeypatch.setattr(card_hints.sys, "platform", "linux")
-        from pathlib import PurePosixPath
+        class _FakeWindowsPath(PureWindowsPath):
+            def expanduser(self) -> "_FakeWindowsPath":
+                return self
 
         class _FakePosixPath(PurePosixPath):
             def expanduser(self) -> "_FakePosixPath":
                 return self
 
-        monkeypatch.setattr(card_hints, "Path", _FakePosixPath)
-        posix_path = resolve_card_hints_path(env={"XDG_CACHE_HOME": "/tmp/xdg-cache"})
+        # Windows LOCALAPPDATA default (use PureWindowsPath so Linux CI never instantiates WindowsPath)
+        with monkeypatch.context() as mp:
+            mp.setattr(card_hints.os, "name", "nt")
+            mp.setattr(card_hints.sys, "platform", "win32")
+            mp.setattr(card_hints, "Path", _FakeWindowsPath)
+            win_path = resolve_card_hints_path(
+                env={"LOCALAPPDATA": "C:\\" + "Users\\demo\\AppData\\Local"}
+            )
+        assert win_path == _FakeWindowsPath(
+            "C:\\" + "Users\\demo\\AppData\\Local\\fractalpus\\card_hints.json"
+        )
+        assert win_path.name == "card_hints.json"
+        assert "fractalpus" in str(win_path).lower()
+        assert "appdata" in str(win_path).lower()
+
+        # POSIX XDG_CACHE_HOME default (avoid leaking mutated global os.name across pytest internals)
+        with monkeypatch.context() as mp:
+            mp.setattr(card_hints.os, "name", "posix")
+            mp.setattr(card_hints.sys, "platform", "linux")
+            mp.setattr(card_hints, "Path", _FakePosixPath)
+            posix_path = resolve_card_hints_path(env={"XDG_CACHE_HOME": "/tmp/xdg-cache"})
         assert posix_path == _FakePosixPath("/tmp/xdg-cache/fractalpus/card_hints.json")
 
 

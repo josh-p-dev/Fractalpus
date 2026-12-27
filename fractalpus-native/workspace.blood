@@ -3,6 +3,7 @@
 Workspace {
   members: [
     ".",
+    "sys_ffi",
     "cli",
     "kernel",
     "hooks",

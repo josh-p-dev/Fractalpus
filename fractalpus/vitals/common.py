@@ -16,6 +16,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 # Canonical package path anchors (module lives at fractalpus/vitals/common.py).
 FRACTALPUS_PKG_DIR: Path = Path(__file__).resolve().parent.parent
 
@@ -816,6 +818,7 @@ def _run_git(args: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]
             errors="replace",
             timeout=_GIT_TIMEOUT_SECONDS,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None

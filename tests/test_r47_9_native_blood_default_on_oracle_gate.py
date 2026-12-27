@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -697,14 +699,35 @@ def test_verdict_receipt_roundtrip_tamper_and_hash_mismatch(tmp_path: Path) -> N
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture(scope="session")
-def blood_bin() -> Path:
-    found = discover_blood_compiler(REPO_ROOT)
+def _resolve_blood_compiler_or_skip(
+    found: Path | None,
+    *,
+    require_env: str | None = None,
+    path_blood: str | None = None,
+) -> Path:
+    raw_require = (
+        os.environ.get("FRACTALPUS_REQUIRE_BLOOD", "")
+        if require_env is None
+        else require_env
+    ).strip().lower()
+    require_blood = raw_require not in ("", "0", "false", "no", "off")
+    if found is None and not require_blood:
+        on_path = shutil.which("blood") if path_blood is None else path_blood
+        if not on_path:
+            pytest.skip(
+                "Blood compiler not installed in Python-only Fast gate runner "
+                "(set FRACTALPUS_REQUIRE_BLOOD=1 to fail loudly)"
+            )
     assert found is not None and found.is_file(), (
         "Blood compiler is required for live NativeParetoOracle tests; "
         "discover_blood_compiler(REPO_ROOT) returned None."
     )
     return found
+
+
+@pytest.fixture(scope="session")
+def blood_bin() -> Path:
+    return _resolve_blood_compiler_or_skip(discover_blood_compiler(REPO_ROOT))
 
 
 @pytest.fixture(scope="session")

@@ -82,6 +82,7 @@ pub struct MemProcessState {
     pub default_output: ExecOutput,
     pub responses: std.SecureMap<str, ExecOutput>,
     pub calls: Vec<str>,
+    pub arguments: Vec<Vec<str>>,
 }
 
 pub fn MemProcessState.new() -> MemProcessState {
@@ -89,6 +90,7 @@ pub fn MemProcessState.new() -> MemProcessState {
         default_output: ExecOutput { exit_code: 0, stdout: "", stderr: "" },
         responses: new_effects_secure_map<ExecOutput>(0x534d_4152_5450_0001u64, 0x4d45_4d50_524f_0001u64),
         calls: Vec.new(),
+        arguments: Vec.new(),
     }
 }
 
@@ -174,6 +176,7 @@ pub layer SmartProcess.MemShared(move state: std.sync.Shared<std.sync.Mutex<MemP
         std.sync.Shared.with_mutex<MemProcessState, ExecOutput>(state, { mut st: MemProcessState =>
             let key: str = format_argv_key(program, args)
             st.calls.push(key.clone())
+            st.arguments.push(args.clone())
             match st.responses.get_cloned_str(key) {
                 .Some(out) => out,
                 .None => match st.responses.get_cloned_str(program) {

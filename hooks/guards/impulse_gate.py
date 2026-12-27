@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -10,6 +11,8 @@ from typing import Any
 
 from . import GuardContext, register_guard
 from .lease_escalation import _deny_with_lease_escalation
+
+_WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 
 _IMPULSE_GH_PR_CREATE_RE = re.compile(r"\bgh\s+pr\s+create\b", re.IGNORECASE)
@@ -69,6 +72,7 @@ def _run_fail_closed_pre_pr_gate(ws_root: Path | None) -> str | None:
                 text=True,
                 timeout=3,
                 check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
         except Exception:
             return None
@@ -109,6 +113,7 @@ def _run_fail_closed_pre_pr_gate(ws_root: Path | None) -> str | None:
                 text=True,
                 timeout=5,
                 check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
             if proc.returncode != 0:
                 detail = (proc.stdout or proc.stderr or "").strip()[:500]
@@ -123,12 +128,13 @@ def _run_fail_closed_pre_pr_gate(ws_root: Path | None) -> str | None:
     if hygiene_script.is_file():
         try:
             proc = subprocess.run(
-                [sys.executable, "-I", "-B", str(hygiene_script), "--repo", str(root)],
+                [sys.executable, "-I", "-S", "-B", str(hygiene_script), "--repo", str(root), "--only-violations"],
                 cwd=str(root),
                 capture_output=True,
                 text=True,
                 timeout=5,
                 check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
             if proc.returncode != 0:
                 detail = (proc.stdout or proc.stderr or "").strip()[:500]

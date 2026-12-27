@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>Rev-56 · FOOM receipts</title>
+<style>
+*{box-sizing:border-box}
+body{background:#090f19;color:#e7eef9;margin:auto;padding:4vw;max-width:1210px;font:16px/1.5 system-ui;overflow-wrap:anywhere}
+header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #324159}
+pre{font:12px/1 monospace;color:#5ae6c1;white-space:pre-wrap}
+h1{font-size:clamp(36px,6vw,80px);line-height:1;margin:.25em 0;letter-spacing:-.05em}
+p,small,li{color:#acbed5}
+section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:12px;margin:16px 0 36px}
+article{background:#121e30;border:1px solid #283952;border-radius:14px;padding:18px}
+h3{font-size:15px;margin:0}
+strong{display:block;color:#5ae6c1;font:600 23px/1.3 monospace;margin:14px 0}
+.pending strong{color:#ffd184;font-size:17px}
+svg,small,code{display:block;margin-top:10px}
+svg{width:100%}
+button,code{background:#192a40;border:1px solid #476080;border-radius:7px;padding:8px;color:inherit}
+button,summary{cursor:pointer}
+button[aria-pressed=true]{background:#5ae6c1;color:#090f19}
+li{margin-bottom:12px}
+</style>
+<header><div>FRACTALPUS / REV-56<h1>FOOM receipts</h1></div><pre>{{art}}</pre></header>
+<p>{{scope}}</p>
+<h2>{{title}}</h2>
+<nav aria-label="Filter measures">
+<button data-filter="all" aria-pressed="true">All</button>
+<button data-filter="reported" aria-pressed="false">Reported</button>
+<button data-filter="pending" aria-pressed="false">Pending</button>
+</nav>
+<p>Bars compare before (slate) with after (mint) within each card.</p>
+<section>{{cards}}</section>
+<h2>{{history}}</h2><ol>{{corrections}}</ol>
+<details><summary>Reproduce and inspect the public JSON</summary><p>{{note}}</p>{{commands}}<pre id="raw"></pre></details>
+<script type="application/json" id="receipt">{{payload}}</script>
+<script>
+const buttons = document.querySelectorAll('button');
+for (const button of buttons) button.onclick = () => {
+  const filter = button.dataset.filter;
+  for (const b of buttons) b.setAttribute('aria-pressed', String(b === button));
+  for (const card of document.querySelectorAll('article'))
+    card.hidden = filter !== 'all' && !card.classList.contains(filter);
+};
+document.getElementById('raw').textContent = JSON.stringify(
+  JSON.parse(document.getElementById('receipt').textContent), null, 2);
+</script>
+</html>

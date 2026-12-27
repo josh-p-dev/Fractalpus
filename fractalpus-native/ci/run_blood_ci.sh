@@ -180,15 +180,23 @@ assert_strict_lint_json() {
 parse_test_count() {
   local label="$1"
   local raw="$2"
+  local expected_skipped="${3:-0}"
+  local host_os="${4:-}"
   # Blood v0.0.23 exact summary lines:
   #   cold: ok listed=0 picked=473 executed=473 passed=473 failed=0 skipped=0 refused=0
   #   warm: ok listed=0 picked=473 executed=287 passed=473 failed=0 skipped=0 refused=0 cached=186
+  #   sys_ffi workspace: skipped=4 (exact 2 non-host OSes * 2 @target(os:) tests)
   # One receipt per invocation. Multiple receipts would double-count tests.
   local out
-  out="$(printf '%s\n' "${raw}" | awk '
+  out="$(printf '%s\n' "${raw}" | awk -v exp_skip="${expected_skipped}" -v host_os="${host_os}" '
     function value(field) {
       sub(/^[a-z]+=/, "", field)
       return field + 0
+    }
+    BEGIN {
+      bad = 0
+      saw = 0
+      skip_n = 0
     }
     {
       line = $0
@@ -197,15 +205,34 @@ parse_test_count() {
         bad = 1
         next
       }
+      if (line ~ /^skipped (live_raw_ffi_malformed_inputs_rejected|live_spawn_breakaway)_(linux|macos|windows): target os mismatch \(requires (linux|macos|windows)\)$/) {
+        tmp = line
+        sub(/^skipped /, "", tmp)
+        name = tmp
+        sub(/:.*/, "", name)
+        req_os = tmp
+        sub(/.*requires /, "", req_os)
+        sub(/\)$/, "", req_os)
+        suffix_os = name
+        sub(/.*_/, "", suffix_os)
+        if (suffix_os != req_os || (host_os != "" && req_os == host_os) || (name in seen_skip)) {
+          bad = 1
+        } else {
+          seen_skip[name] = 1
+          skip_n++
+        }
+        next
+      }
       if (line ~ /(^|[ \t])(listed|picked|executed|passed|failed|skipped|refused|cached)=/) {
-        if (++saw > 1 || line !~ /^ok listed=0 picked=[0-9]+ executed=[0-9]+ passed=[0-9]+ failed=0 skipped=0 refused=0( cached=[0-9]+)?$/) {
+        if (++saw > 1 || line !~ /^ok listed=0 picked=[0-9]+ executed=[0-9]+ passed=[0-9]+ failed=0 skipped=[0-9]+ refused=0( cached=[0-9]+)?$/) {
           bad = 1
           next
         }
         split(line, fields, " ")
         total = value(fields[5])
+        skipped_v = value(fields[7])
         cached_n = (9 in fields) ? value(fields[9]) : 0
-        if (total > 2147483647 || total != value(fields[3]) || total != value(fields[4]) + cached_n) bad = 1
+        if (skipped_v != (exp_skip + 0) || total > 2147483647 || total != value(fields[3]) || total != value(fields[4]) + cached_n) bad = 1
       }
     }
     END {
@@ -213,13 +240,15 @@ parse_test_count() {
         print "BAD"
       } else if (saw == 0) {
         print "MISSING"
+      } else if (skip_n != (exp_skip + 0)) {
+        print "BAD"
       } else {
         printf "%.0f\n", total
       }
     }
   ')"
   if [ "${out}" = "BAD" ]; then
-    echo "ERROR: Expected one complete successful Blood receipt with picked == passed == executed + cached for ${label}" >&2
+    echo "ERROR: Expected one complete successful Blood receipt (skipped=${expected_skipped}, picked == passed == executed + cached) for ${label}" >&2
     exit 1
   fi
   if [ "${out}" = "MISSING" ]; then
@@ -295,10 +324,34 @@ record_step "Workspace strict lint" "$(( $(date +%s) - T0 ))"
 
 T0="$(date +%s)"
 echo "=== blood test (workspace) ==="
-WS_TEST_OUT="$( (cd "${NATIVE_ROOT}" && "${BLOOD_EXE}" test --db "${SHARED_DB}" 2>&1) )"
+case "$(uname -s)" in
+  Linux*)  HOST_OS="linux" ;;
+  Darwin*) HOST_OS="macos" ;;
+  MINGW*|MSYS*|CYGWIN*|Windows_NT*) HOST_OS="windows" ;;
+  *)
+    echo "ERROR: Unsupported host OS for sys_ffi target-os skip check: $(uname -s)" >&2
+    exit 1
+    ;;
+esac
+WS_EXPECTED_SKIPPED=0
+if grep -Fxq "sys_ffi" "${MEMBERS_FILE}"; then
+  WS_EXPECTED_SKIPPED=4
+fi
+WS_TEST_OUT="$( (
+  cd "${NATIVE_ROOT}" && "${BLOOD_EXE}" test \
+    "--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 0..2499=120" \
+    "--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 2500..4999=120" \
+    "--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 5000..7499=120" \
+    "--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 7500..9999=120" \
+    --db "${SHARED_DB}" 2>&1
+) )"
 printf '%s\n' "${WS_TEST_OUT}"
-TOTAL_TESTS="$(parse_test_count "workspace" "${WS_TEST_OUT}")"
-echo "Workspace parsed test count: ${TOTAL_TESTS}"
+TOTAL_TESTS="$(parse_test_count "workspace" "${WS_TEST_OUT}" "${WS_EXPECTED_SKIPPED}" "${HOST_OS}")"
+if [ "${TOTAL_TESTS}" -lt 839 ]; then
+  echo "ERROR: Expected at least 839 passed workspace tests, got ${TOTAL_TESTS}" >&2
+  exit 1
+fi
+echo "Workspace parsed test count: ${TOTAL_TESTS} (sys_ffi OS-skipped=${WS_EXPECTED_SKIPPED})"
 record_step "Workspace tests" "$(( $(date +%s) - T0 ))"
 
 # 2. Dynamically discover extra packages outside workspace.blood members and 6 neg-compile roots.
@@ -331,22 +384,25 @@ while IFS= read -r pkg_file; do
   fi
 
   EXTRA_COUNT=$(( EXTRA_COUNT + 1 ))
-  echo "=== Extra package: ${rel} ==="
-  (cd "${pkg_dir}" && "${BLOOD_EXE}" check --db "${SHARED_DB}")
-  EXTRA_LINT="$( (cd "${pkg_dir}" && "${BLOOD_EXE}" lint --format=json --db "${SHARED_DB}") )"
+  EXTRA_SLUG="$(printf '%s' "${rel}" | tr '/\\' '__')"
+  EXTRA_DB="${DB_ROOT}/extra/${EXTRA_SLUG}"
+  mkdir -p "${EXTRA_DB}"
+  echo "=== Extra package: ${rel} (db=${EXTRA_DB}) ==="
+  (cd "${pkg_dir}" && "${BLOOD_EXE}" check --db "${EXTRA_DB}")
+  EXTRA_LINT="$( (cd "${pkg_dir}" && "${BLOOD_EXE}" lint --format=json --db "${EXTRA_DB}") )"
   assert_strict_lint_json "${rel}" "${EXTRA_LINT}"
-  EXTRA_TEST_OUT="$( (cd "${pkg_dir}" && "${BLOOD_EXE}" test --db "${SHARED_DB}" 2>&1) )"
+  EXTRA_TEST_OUT="$( (cd "${pkg_dir}" && "${BLOOD_EXE}" test --db "${EXTRA_DB}" 2>&1) )"
   printf '%s\n' "${EXTRA_TEST_OUT}"
-  EXTRA_TESTS="$(parse_test_count "${rel}" "${EXTRA_TEST_OUT}")"
+  EXTRA_TESTS="$(parse_test_count "${rel}" "${EXTRA_TEST_OUT}" "0" "${HOST_OS}")"
   TOTAL_TESTS=$(( TOTAL_TESTS + EXTRA_TESTS ))
   echo "Extra package ${rel} parsed test count: ${EXTRA_TESTS} (running total: ${TOTAL_TESTS})"
 done < "${PKG_LIST}"
 echo "Discovered and verified ${EXTRA_COUNT} extra package(s)."
 record_step "Extra packages (${EXTRA_COUNT})" "$(( $(date +%s) - T0 ))"
 
-echo "Total passed tests (executed + cached): ${TOTAL_TESTS}"
-if [ "${TOTAL_TESTS}" -lt 473 ]; then
-  echo "ERROR: Expected at least 473 passed tests, got ${TOTAL_TESTS}" >&2
+echo "Total passed tests (executed + cached): ${TOTAL_TESTS} (sys_ffi OS-skipped=${WS_EXPECTED_SKIPPED})"
+if [ "${TOTAL_TESTS}" -lt 860 ]; then
+  echo "ERROR: Expected at least 860 passed tests, got ${TOTAL_TESTS}" >&2
   exit 1
 fi
 

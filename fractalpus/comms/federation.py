@@ -28,6 +28,7 @@ from fractalpus.comms.envelope import (
     redact_secret_text,
 )
 from fractalpus.comms.router import send_comms_message
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "FederatedRepoNode",
@@ -829,6 +830,7 @@ def send_via_mcp_stdio(
             shell=False,
             cwd=safe_cwd,
             env=env,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, ValueError) as exc:
         return _fail(f"failed_to_launch_mcp_process: {exc}")

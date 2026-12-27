@@ -1498,8 +1498,62 @@ fn speculative_action_batcher_happy_path_abort_and_epoch_drift() {
 // 10. JevBridgeVisionClient timeout, in_flight RAII, stderr, loopback IPC
 // ---------------------------------------------------------------------------
 
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serializes env-sensitive integration tests and clears `FRACTALPUS_CUL_KILL_SWITCH`
+/// for the duration of the guard, restoring the previous value on drop.
+struct KillSwitchEnvGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev_kill_switch: Option<String>,
+}
+
+impl KillSwitchEnvGuard {
+    fn clear() -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_kill_switch = std::env::var("FRACTALPUS_CUL_KILL_SWITCH").ok();
+        std::env::remove_var("FRACTALPUS_CUL_KILL_SWITCH");
+        Self {
+            _lock: lock,
+            prev_kill_switch,
+        }
+    }
+}
+
+impl Drop for KillSwitchEnvGuard {
+    fn drop(&mut self) {
+        match &self.prev_kill_switch {
+            Some(v) => std::env::set_var("FRACTALPUS_CUL_KILL_SWITCH", v),
+            None => std::env::remove_var("FRACTALPUS_CUL_KILL_SWITCH"),
+        }
+    }
+}
+
+fn accept_with_timeout(
+    listener: &std::net::TcpListener,
+    timeout: std::time::Duration,
+) -> Option<std::net::TcpStream> {
+    listener.set_nonblocking(true).ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                return Some(stream);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 #[test]
 fn jev_bridge_subprocess_timeout_stderr_and_in_flight_raii() {
+    let _env = KillSwitchEnvGuard::clear();
     let query = VisionQuery {
         query_id: 404,
         task: VisionTaskKind::Localize,
@@ -1520,54 +1574,62 @@ fn jev_bridge_subprocess_timeout_stderr_and_in_flight_raii() {
         binding_id: 1,
     };
 
-    // Subprocess timeout: spawn slow command with timeout_ms=50.
-    let mut timeout_client = JevBridgeVisionClient::default();
-    timeout_client.python_bin = if cfg!(windows) { "powershell" } else { "sleep" }.into();
-    timeout_client.bridge_module = "unused".into();
-    timeout_client.timeout_ms = 50;
-    let timeout_res = timeout_client.evaluate(&query);
-    assert_eq!(timeout_res.status, VisionQueryStatus::Unavailable);
-    assert_eq!(timeout_client.in_flight(), 0);
-    let reason = timeout_res.abstention_reason.unwrap_or_default();
-    assert!(
-        reason.contains("bridge_timeout")
-            || reason.contains("bridge_exit_nonzero")
-            || reason.contains("bridge_spawn_failed"),
-        "unexpected reason: {reason}"
+    // Legacy subprocess transport was removed in favor of native hosted HTTP; configuring
+    // `python_bin` must fail closed immediately with zero attempts and clean `in_flight` state.
+    let mut legacy_client = JevBridgeVisionClient::default();
+    legacy_client.python_bin = "python3".into();
+    legacy_client.bridge_module = "unused".into();
+    legacy_client.timeout_ms = 50;
+    let (res, receipt) = legacy_client.evaluate_with_receipt(&query);
+    assert_eq!(res.status, VisionQueryStatus::Unavailable);
+    assert_eq!(
+        res.abstention_reason.as_deref(),
+        Some("bridge_spawn_failed: subprocess_transport_removed_use_hosted_http")
     );
-
-    // Nonexistent binary still leaves in_flight == 0.
-    let mut missing_bin_client = JevBridgeVisionClient::default();
-    missing_bin_client.python_bin = "definitely_nonexistent_fractalpus_bin_xyz".into();
-    let err_res = missing_bin_client.evaluate(&query);
-    assert_eq!(err_res.status, VisionQueryStatus::Unavailable);
-    assert_eq!(missing_bin_client.in_flight(), 0);
-    assert!(err_res
-        .abstention_reason
-        .as_deref()
-        .is_some_and(|r| r.contains("bridge_spawn_failed")));
+    assert_eq!(receipt.attempts, 0);
+    assert_eq!(legacy_client.in_flight(), 0);
 }
 
 #[test]
 fn jev_bridge_ipc_loopback_roundtrip_and_serde_json() {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+    use std::time::Duration;
 
+    let _env = KillSwitchEnvGuard::clear();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
 
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let server = std::thread::spawn(move || -> Result<(), String> {
+        let mut stream = accept_with_timeout(&listener, Duration::from_secs(5))
+            .ok_or_else(|| "ipc_accept_timeout".to_string())?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| format!("set_read_timeout: {e}"))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| format!("set_write_timeout: {e}"))?;
+        let mut reader = BufReader::new(
+            stream
+                .try_clone()
+                .map_err(|e| format!("try_clone: {e}"))?,
+        );
         let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(req["query_id"], 55);
-        assert_eq!(req["prompt"], "submit");
+        reader
+            .read_line(&mut line)
+            .map_err(|e| format!("read_line: {e}"))?;
+        let req: serde_json::Value =
+            serde_json::from_str(line.trim()).map_err(|e| format!("invalid_req_json: {e}"))?;
+        if req["query_id"] != 55 || req["prompt"] != "submit" {
+            return Err(format!("unexpected_req: {req}"));
+        }
         let resp = r#"{"label":"submit_btn","confidence":0.91,"rect":{"x":4,"y":8,"width":40,"height":16}}"#;
-        stream.write_all(resp.as_bytes()).unwrap();
-        stream.write_all(b"\n").unwrap();
-        stream.flush().unwrap();
+        stream
+            .write_all(resp.as_bytes())
+            .and_then(|_| stream.write_all(b"\n"))
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("write_resp: {e}"))?;
+        Ok(())
     });
 
     let mut client = JevBridgeVisionClient::default();
@@ -1594,7 +1656,8 @@ fn jev_bridge_ipc_loopback_roundtrip_and_serde_json() {
     };
 
     let res = client.evaluate(&query);
-    server.join().unwrap();
+    let srv_res = server.join().unwrap();
+    assert!(srv_res.is_ok(), "IPC server failed: {srv_res:?}");
 
     assert_eq!(res.status, VisionQueryStatus::Resolved);
     assert_eq!(res.label.as_deref(), Some("submit_btn"));

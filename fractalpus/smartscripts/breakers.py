@@ -24,6 +24,7 @@ import time
 from typing import Any, Iterator, Mapping, Sequence
 
 from fractalpus.smartscripts._primitives import TRACE_MAX_ABORTS, TraceAbortTracker
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.train_state import is_pid_alive
 
 try:  # Opportunistic reuse when repo scripts/ package is importable.
@@ -393,6 +394,7 @@ def probe_indexless_merge_tree(
             capture_output=True,
             text=False,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except OSError as exc:
         return {
@@ -1043,24 +1045,24 @@ def _run_self_probe(selected: Sequence[str], *, repo_root: Path) -> dict[str, An
                 "GIT_COMMITTER_NAME": "Fractalpus Probe",
                 "GIT_COMMITTER_EMAIL": "probe@example.invalid",
             }
-            subprocess.run(["git", "init", "-b", "main", str(git_dir)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-b", "main", str(git_dir)], check=True, capture_output=True, **windows_silent_subprocess_kwargs())
             (git_dir / "f.txt").write_text("base\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(git_dir), "add", "f.txt"], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(git_dir), "commit", "-m", "base"], check=True, capture_output=True, env=env)
-            subprocess.run(["git", "-C", str(git_dir), "checkout", "-b", "clean"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(git_dir), "add", "f.txt"], check=True, capture_output=True, **windows_silent_subprocess_kwargs())
+            subprocess.run(["git", "-C", str(git_dir), "commit", "-m", "base"], check=True, capture_output=True, env=env, **windows_silent_subprocess_kwargs())
+            subprocess.run(["git", "-C", str(git_dir), "checkout", "-b", "clean"], check=True, capture_output=True, **windows_silent_subprocess_kwargs())
             (git_dir / "c.txt").write_text("clean\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(git_dir), "add", "c.txt"], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(git_dir), "commit", "-m", "clean"], check=True, capture_output=True, env=env)
+            subprocess.run(["git", "-C", str(git_dir), "add", "c.txt"], check=True, capture_output=True, **windows_silent_subprocess_kwargs())
+            subprocess.run(["git", "-C", str(git_dir), "commit", "-m", "clean"], check=True, capture_output=True, env=env, **windows_silent_subprocess_kwargs())
             clean_probe = probe_indexless_merge_tree(git_dir, "main", "clean")
 
-            subprocess.run(["git", "-C", str(git_dir), "checkout", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(git_dir), "checkout", "main"], check=True, capture_output=True, **windows_silent_subprocess_kwargs())
             (git_dir / "f.txt").write_text("main-edit\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(git_dir), "add", "f.txt"], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(git_dir), "commit", "-m", "main-edit"], check=True, capture_output=True, env=env)
-            subprocess.run(["git", "-C", str(git_dir), "checkout", "-b", "conflict", "HEAD~1"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(git_dir), "add", "f.txt"], check=True, capture_output=True, **windows_silent_subprocess_kwargs())
+            subprocess.run(["git", "-C", str(git_dir), "commit", "-m", "main-edit"], check=True, capture_output=True, env=env, **windows_silent_subprocess_kwargs())
+            subprocess.run(["git", "-C", str(git_dir), "checkout", "-b", "conflict", "HEAD~1"], check=True, capture_output=True, **windows_silent_subprocess_kwargs())
             (git_dir / "f.txt").write_text("branch-edit\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(git_dir), "add", "f.txt"], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(git_dir), "commit", "-m", "branch-edit"], check=True, capture_output=True, env=env)
+            subprocess.run(["git", "-C", str(git_dir), "add", "f.txt"], check=True, capture_output=True, **windows_silent_subprocess_kwargs())
+            subprocess.run(["git", "-C", str(git_dir), "commit", "-m", "branch-edit"], check=True, capture_output=True, env=env, **windows_silent_subprocess_kwargs())
             conflict_probe = probe_indexless_merge_tree(git_dir, "main", "conflict")
 
         ok = (

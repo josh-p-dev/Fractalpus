@@ -177,8 +177,16 @@ def _has_valid_publishable_lanes(report: Mapping[str, Any]) -> bool:
 
 
 def _dispatch_error(root: Path, report: Mapping[str, Any]) -> str:
-    """File disjointness alone doesn't prove independently dispatchable lanes."""
+    """Fail closed on overlapping owned globs, cone conflicts, or unserialized imports."""
     from fractalpus.architect.wave_compiler import _extract_regex_import_edges
+    from fractalpus.architect.wave_partitioner import _verify_all_lanes_disjoint
+
+    if report.get("disjoint_verified") is not True or int(report.get("overlap_count") or 0) > 0:
+        return f"Overlapping owned_globs reported (disjoint_verified={report.get('disjoint_verified')}, overlap_count={report.get('overlap_count')})"
+    exec_dag = report.get("execution_dag")
+    if isinstance(exec_dag, Mapping):
+        if exec_dag.get("disjoint_verified") is False or int(exec_dag.get("overlap_count") or 0) > 0:
+            return "ExecutionDAG reported overlapping owned_globs"
 
     audit = report.get("stage2_cone_audit") or {}
     if audit.get("safe_for_parallel_dispatch") is not True:
@@ -189,6 +197,26 @@ def _dispatch_error(root: Path, report: Mapping[str, Any]) -> str:
 
     # The compiler also finds imports via a polyglot fallback outside the cone graph.
     lanes = report["bus_launch_manifest"]["conversations"]
+    if isinstance(exec_dag, Mapping) and isinstance(exec_dag.get("lanes"), list):
+        dag_globs = {
+            str(ln.get("slot") or ""): list(ln.get("owned_globs") or ())
+            for ln in exec_dag["lanes"]
+            if isinstance(ln, Mapping)
+        }
+        manifest_globs = {
+            str(lane.get("slot") or ""): list(lane.get("owned_globs") or ())
+            for lane in lanes
+        }
+        if dag_globs and dag_globs != manifest_globs:
+            return "ExecutionDAG owned_globs disagree with manifest lane ownership"
+    named_globs = [
+        (str(lane.get("slot") or ""), [str(g) for g in (lane.get("owned_globs") or ())])
+        for lane in lanes
+    ]
+    try:
+        _verify_all_lanes_disjoint(named_globs)
+    except ValueError as exc:
+        return f"Overlapping owned_globs: {exc}"
     deps = {lane["slot"]: lane["depends_on"] for lane in lanes}
     if len(deps) != len(lanes) or any(dep not in deps for ds in deps.values() for dep in ds):
         return "Duplicate lane slot or unknown dependency"
@@ -233,6 +261,25 @@ def _constrain_scope(report: dict[str, Any], target_files: Sequence[str]) -> Non
         for issue in epic["sub_issues"]:
             lane = lanes[issue["key"]]
             issue.update(owned_globs=lane["owned_globs"], body=lane["brief_markdown"])
+    if isinstance(report.get("execution_dag"), Mapping):
+        from fractalpus.architect.wave_compiler import _build_execution_dag_from_report
+
+        convs = report["bus_launch_manifest"]["conversations"]
+        dag_meta = report["execution_dag"]
+        report["execution_dag"] = _build_execution_dag_from_report(
+            convs,
+            disjoint_verified=bool(report.get("disjoint_verified", True)),
+            overlap_count=int(report.get("overlap_count") or 0),
+            stage2_cone_audit=report.get("stage2_cone_audit") or {},
+            stage2_contention=report.get("stage2_contention") or {},
+            native_meta={
+                "engine": dag_meta.get("engine") or "python_fallback",
+                "used_native": bool(dag_meta.get("used_native", False)),
+                "elapsed_ms": dag_meta.get("elapsed_ms") or 0.0,
+                "fallback_reason": dag_meta.get("fallback_reason"),
+                "binary_sha256": dag_meta.get("binary_sha256"),
+            },
+        ).to_dict()
 
 
 def _publish_wave(
@@ -457,6 +504,11 @@ def shatter_wave(
     manifest["wave_id"] = resolved_wave_id
     metadata = manifest.setdefault("metadata", {})
     metadata["wave_id"] = resolved_wave_id
+    metadata["cone_partitioning_mode"] = "wave_compiler_default_on"
+    exec_dag = report.get("execution_dag")
+    if isinstance(exec_dag, Mapping):
+        metadata["execution_dag_engine"] = str(exec_dag.get("engine") or "python_fallback")
+        metadata["used_native_architect"] = bool(exec_dag.get("used_native", False))
     report["wave_id"] = resolved_wave_id
     report["dry_run"] = dry_run
 

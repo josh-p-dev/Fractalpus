@@ -682,22 +682,52 @@ def _is_research_scout_lane(lane: dict[str, Any]) -> bool:
     return False
 
 
+_PRUNABLE_SCOUT_ROLES = frozenset({"researcher", "scout", "investigator"})
+
+
+def _is_prunable_voi_scout_lane(lane: dict[str, Any]) -> bool:
+    """Only explicit non-L0 scout/researcher/investigator lanes may be dropped by VoI admission."""
+    entry = lane.get("entry") if isinstance(lane.get("entry"), dict) else {}
+    lvl = str(lane.get("norm_bus_lvl") or lane.get("pcp_level") or entry.get("level") or "").strip().lower()
+    if lvl in ("0", "l0", "level0", "level-0", "level_0"):
+        return False
+    role = str(lane.get("pcp_role") or entry.get("role") or "").strip().lower()
+    return role in _PRUNABLE_SCOUT_ROLES
+
+
+def _voi_skip_reason(val: Any, decision: Any) -> str:
+    """Return a deterministic reason code explaining why a scout target was skipped."""
+    net_voi = float(getattr(val, "net_voi", 0.0) or 0.0)
+    if net_voi < 0.0:
+        return "negative_net_voi"
+    if net_voi == 0.0:
+        return "zero_net_voi"
+    stop_reason = str(getattr(decision, "stop_reason", "") or "").strip()
+    if stop_reason:
+        return stop_reason
+    return "marginal_voi_below_cost"
+
+
 def _apply_voi_scout_allocation(
     prepared_lanes: list[dict[str, Any]],
     *,
     repo_root: pathlib.Path | None = None,
     ops_dir: pathlib.Path | None = None,
+    allow_overlap: bool = False,
 ) -> dict[str, Any] | None:
-    """Rank research/scout lanes via deterministic VoIScoutAllocator and attach voi_allocation receipts.
+    """Rank and admit ONLY VoI-selected research/scout lanes, dropping skipped scouts cleanly.
 
-    Never drops lanes; returns a summary dict when scout lanes are present, else None.
+    Cures T6 VoI causal inversion: never concatenates ``decision.selected + decision.skipped``
+    back into the launched list. Skipped scouts are logged with reason codes and returned in
+    ``skipped_scouts``. Zero-overlap assertions remain strictly fail-closed.
     """
     if not prepared_lanes or _VoIScoutAllocator is None or _VoIScoutTarget is None:
         return None
-    scout_positions = [i for i, lane in enumerate(prepared_lanes) if _is_research_scout_lane(lane)]
+    scout_positions = [i for i, lane in enumerate(prepared_lanes) if _is_prunable_voi_scout_lane(lane)]
     if not scout_positions:
         return None
 
+    result: dict[str, Any] | None = None
     try:
         targets: list[Any] = []
         pos_by_target_id: dict[str, int] = {}
@@ -753,28 +783,41 @@ def _apply_voi_scout_allocation(
 
         allocator = _VoIScoutAllocator(targets, use_jev=False)
         decision = allocator.select_next_batch()
-        ranked_vals = list(decision.selected) + list(decision.skipped)
-        val_by_tid = {v.target_id: v for v in ranked_vals}
-        selected_ids = {v.target_id for v in decision.selected}
+        selected_vals = list(decision.selected)
+        skipped_vals = list(decision.skipped)
+        val_by_tid = {v.target_id: v for v in selected_vals}
+        for v in skipped_vals:
+            val_by_tid[v.target_id] = v
 
-        # Reorder only the scout positions in-place by VoI-per-cost (never dropping any lane).
-        ordered_scout_lanes = [
+        # Admit ONLY decision.selected scout lanes in VoI-per-cost order; never re-add skipped.
+        selected_scout_lanes = [
             lane_by_target_id[v.target_id]
-            for v in ranked_vals
+            for v in selected_vals
             if v.target_id in lane_by_target_id
         ]
-        if len(ordered_scout_lanes) == len(scout_positions):
-            for idx_slot, pos in enumerate(scout_positions):
-                prepared_lanes[pos] = ordered_scout_lanes[idx_slot]
+        scout_pos_set = set(scout_positions)
+        selected_iter = iter(selected_scout_lanes)
+        admitted_lanes: list[dict[str, Any]] = []
+        for idx, lane in enumerate(prepared_lanes):
+            if idx not in scout_pos_set:
+                admitted_lanes.append(lane)
+                continue
+            next_selected = next(selected_iter, None)
+            if next_selected is not None:
+                admitted_lanes.append(next_selected)
+        # Keep any tail selected lanes (defensive guard if ids ever exceeded positions)
+        admitted_lanes.extend(selected_iter)
+        prepared_lanes[:] = admitted_lanes
 
-        for rank_idx, v in enumerate(ranked_vals, start=1):
+        for rank_idx, v in enumerate(selected_vals, start=1):
             lane_match = lane_by_target_id.get(v.target_id)
             if lane_match is None:
                 continue
             entry = lane_match["entry"]
             voi_rec = {
                 "rank": rank_idx,
-                "selected": v.target_id in selected_ids,
+                "selected": True,
+                "skipped": False,
                 "calibration_mode": decision.calibration_mode,
                 "valuation": v.to_dict(),
             }
@@ -785,12 +828,91 @@ def _apply_voi_scout_allocation(
                 entry["dispatch_policy"] = dp
             dp["voi_allocation"] = voi_rec
 
-        return {
+        skipped_scouts: list[dict[str, Any]] = []
+        for v in skipped_vals:
+            reason_code = _voi_skip_reason(v, decision)
+            lane_match = lane_by_target_id.get(v.target_id)
+            slot_name = str(lane_match["entry"].get("slot") or v.target_id) if lane_match else v.target_id
+            if lane_match is not None:
+                entry = lane_match["entry"]
+                voi_rec = {
+                    "rank": None,
+                    "selected": False,
+                    "skipped": True,
+                    "skip_reason": reason_code,
+                    "calibration_mode": decision.calibration_mode,
+                    "valuation": v.to_dict(),
+                }
+                entry["voi_allocation"] = voi_rec
+                dp = entry.get("dispatch_policy")
+                if not isinstance(dp, dict):
+                    dp = {}
+                    entry["dispatch_policy"] = dp
+                dp["voi_allocation"] = voi_rec
+            skipped_rec = {
+                "slot": slot_name,
+                "target_id": v.target_id,
+                "status": "skipped_voi",
+                "reason": reason_code,
+                "net_voi": round(float(v.net_voi), 6),
+                "voi_per_cost": round(float(v.voi_per_cost), 6),
+                "estimated_tokens": int(v.estimated_tokens),
+                "reservation_token": str(lane_match.get("reservation_token") or "") if lane_match else "",
+            }
+            skipped_scouts.append(skipped_rec)
+            print(
+                f"[voi-admission] skipped scout {slot_name} (reason={reason_code}, net_voi={skipped_rec['net_voi']})",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        # Transitively defer any surviving lane depending on a skipped/deferred prerequisite.
+        blocked_slots = {str(r["slot"]) for r in skipped_scouts if r.get("slot")}
+        while blocked_slots:
+            newly_blocked: list[dict[str, Any]] = []
+            next_admitted: list[dict[str, Any]] = []
+            for lane in prepared_lanes:
+                ent = lane.get("entry") if isinstance(lane.get("entry"), dict) else {}
+                raw_deps = ent.get("depends_on") or ent.get("dependencies") or ()
+                deps = [str(d).strip() for d in raw_deps if str(d).strip()] if isinstance(raw_deps, (list, tuple, set)) else []
+                hit_dep = next((d for d in deps if d in blocked_slots), None)
+                if hit_dep is not None:
+                    dep_slot = str(ent.get("slot") or "")
+                    dep_reason = f"prerequisite_scout_skipped:{hit_dep}"
+                    def_rec = {
+                        "slot": dep_slot,
+                        "target_id": dep_slot,
+                        "status": "deferred_voi_dependency",
+                        "reason": dep_reason,
+                        "net_voi": None,
+                        "voi_per_cost": None,
+                        "estimated_tokens": int(ent.get("estimated_tokens") or 0),
+                        "reservation_token": str(lane.get("reservation_token") or ""),
+                    }
+                    skipped_scouts.append(def_rec)
+                    newly_blocked.append(def_rec)
+                    print(
+                        f"[voi-admission] deferred dependent {dep_slot} (reason={dep_reason})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    next_admitted.append(lane)
+            if not newly_blocked:
+                break
+            prepared_lanes[:] = next_admitted
+            blocked_slots.update(str(r["slot"]) for r in newly_blocked if r.get("slot"))
+
+        result = {
             "scout_lane_count": len(scout_positions),
+            "selected_count": len(selected_vals),
+            "skipped_count": len(skipped_vals),
             "should_stop": bool(decision.should_stop),
             "stop_reason": decision.stop_reason,
             "calibration_mode": decision.calibration_mode,
-            "selected_targets": [v.target_id for v in decision.selected],
+            "selected_targets": [v.target_id for v in selected_vals],
+            "skipped_targets": [v.target_id for v in skipped_vals],
+            "skipped_scouts": skipped_scouts,
             "total_expected_voi": round(float(decision.total_expected_voi), 6),
             "total_cost": round(float(decision.total_cost), 6),
             "valuations": {tid: val_by_tid[tid].to_dict() for tid in val_by_tid},
@@ -802,4 +924,16 @@ def _apply_voi_scout_allocation(
             context="_apply_voi_scout_allocation",
             ops_dir=ops_dir,
         )
-        return None
+        result = None
+
+    # Fail-closed zero-overlap check ALWAYS runs outside the fail-open VoI handler.
+    if len(prepared_lanes) >= 2:
+        ob = get_org_bus()
+        assert_fn = getattr(ob, "assert_no_owned_glob_overlaps", None)
+        if callable(assert_fn):
+            assert_fn(
+                [lane["entry"] for lane in prepared_lanes if isinstance(lane.get("entry"), dict)],
+                allow_overlap=allow_overlap,
+            )
+
+    return result

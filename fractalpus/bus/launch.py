@@ -5,6 +5,7 @@ import argparse
 import concurrent.futures
 import copy
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 import pathlib
@@ -207,6 +208,284 @@ def _format_lane_pool_brief_section(plan: dict[str, Any] | None) -> str:
     if len(lines) == 1:
         return ""
     return "\n".join(lines)
+
+
+def _extract_bridge_route_summary(bridge_result: Any) -> dict[str, Any]:
+    """Extract non-empty pre-dispatch routing, FSM, and pheromone facts from BridgeLaunchResult."""
+    if bridge_result is None:
+        return {}
+    out: dict[str, Any] = {}
+    decision = getattr(bridge_result, "decision", None)
+    if decision is not None:
+        topo = str(getattr(decision, "topology", "") or "").strip()
+        arm_id = str(getattr(decision, "arm_id", "") or "").strip()
+        dag_shape = str(getattr(decision, "dag_shape", "") or "").strip()
+        if topo:
+            out["topology"] = topo
+        if arm_id:
+            out["arm_id"] = arm_id
+        if dag_shape:
+            out["dag_shape"] = dag_shape
+        conf = getattr(decision, "confidence", None)
+        if isinstance(conf, (int, float)) and not isinstance(conf, bool):
+            out["confidence"] = round(float(conf), 4)
+    claim_key = str(getattr(bridge_result, "claim_key", "") or "").strip()
+    if claim_key:
+        out["claim_key"] = claim_key
+    if bool(getattr(bridge_result, "fsm_bypassed", False)):
+        out["fsm_bypassed"] = True
+    signal = getattr(bridge_result, "pheromone_signal", None)
+    if signal is not None:
+        net_score = getattr(signal, "net_score", None)
+        if isinstance(net_score, (int, float)) and not isinstance(net_score, bool):
+            out["pheromone_net_score"] = round(float(net_score), 4)
+        if bool(getattr(signal, "is_claimed", False)):
+            out["pheromone_claimed"] = True
+    fallback_reason = str(getattr(bridge_result, "fallback_reason", "") or "").strip()
+    if fallback_reason:
+        out["fallback_reason"] = fallback_reason
+    return out
+
+
+def _bind_pre_dispatch_context(
+    ob: Any,
+    *,
+    prompt_text: str,
+    slot: str,
+    level: str,
+    role: str,
+    norm_bus_lvl: str,
+    task_family: str,
+    tags: list[str],
+    title: str,
+    owned_globs: list[str],
+    resolved_cwd: pathlib.Path | None,
+    ops_dir: pathlib.Path | None,
+    explicit_overlay: Any = None,
+    no_auto_overlay: bool = False,
+    architect_cones_summary: dict[str, Any] | None = None,
+    bridge_result: Any = None,
+) -> tuple[str, dict[str, Any], Any, str]:
+    """Bind specialist overlay, AST cones, ShiftCapsuleV1, memory cone digest & bridge BEFORE RPC send.
+
+    Preserves leading ``/goal `` at char index 0 for L0 shifts (and ``/swarm`` for child levels).
+    Returns ``(bound_prompt, binding_meta, effective_overlay, auto_overlay_id)``.
+    """
+    sections: list[str] = []
+    meta: dict[str, Any] = {}
+    effective_overlay: Any = None
+    auto_overlay_id = ""
+
+    # 1. Resolved specialization overlay (fail-closed RoleBoundaryFirewall validation)
+    resolve_ov = getattr(ob, "_resolve_auto_specialist_overlay", None)
+    if callable(resolve_ov):
+        try:
+            effective_overlay, auto_overlay_id = resolve_ov(
+                ops_dir=ops_dir,
+                role=role,
+                task_family=task_family,
+                tags=tags,
+                explicit_overlay=explicit_overlay,
+                disabled=no_auto_overlay,
+                repo_root=resolved_cwd,
+                task_title=title,
+                owned_globs=owned_globs,
+            )
+        except Exception:
+            effective_overlay, auto_overlay_id = None, ""
+    if effective_overlay is not None:
+        try:
+            pcp_mod = getattr(ob, "pcp_engine", None)
+            load_sib = getattr(pcp_mod, "_load_sibling", None)
+            role_overlay_mod = load_sib("role_overlay") if callable(load_sib) else None
+            if role_overlay_mod is None:
+                import role_overlay as role_overlay_mod  # type: ignore[no-redef]
+            if isinstance(effective_overlay, dict):
+                raw_tags = effective_overlay.get("tags", ())
+                tags_val: Any = tuple(raw_tags) if isinstance(raw_tags, list) else raw_tags
+                ov_obj = role_overlay_mod.RoleOverlay(
+                    role=effective_overlay.get("role", ""),
+                    instructions=effective_overlay.get("instructions", ""),
+                    max_chars=effective_overlay.get("max_chars", role_overlay_mod.DEFAULT_MAX_OVERLAY_CHARS),
+                    version=effective_overlay.get("version", "1.0"),
+                    tags=tags_val,
+                )
+            else:
+                ov_obj = effective_overlay
+            if not isinstance(ov_obj, role_overlay_mod.RoleOverlay):
+                raise role_overlay_mod.OverlayValidationError("overlay must be a RoleOverlay instance or dict")
+            if isinstance(ov_obj.max_chars, bool) or not isinstance(ov_obj.max_chars, int) or ov_obj.max_chars <= 0:
+                raise role_overlay_mod.OverlayValidationError("overlay.max_chars must be a positive int")
+            if ov_obj.max_chars > role_overlay_mod.HARD_MAX_OVERLAY_CHARS:
+                raise role_overlay_mod.OverlayValidationError("overlay.max_chars exceeds hard limit")
+            eff_max = min(ov_obj.max_chars, role_overlay_mod.HARD_MAX_OVERLAY_CHARS)
+            if not isinstance(ov_obj.instructions, str) or len(ov_obj.instructions) > eff_max:
+                raise role_overlay_mod.OverlayValidationError("overlay.instructions exceeds max_chars")
+            if not isinstance(ov_obj.role, str) or not role_overlay_mod._ROLE_ID_RE.fullmatch(ov_obj.role):
+                raise role_overlay_mod.OverlayValidationError("overlay.role must be a valid identifier")
+            if ov_obj.role.lower() not in role_overlay_mod._CORE_ROLES_SET:
+                raise role_overlay_mod.OverlayValidationError(f"overlay.role not allowed: {ov_obj.role!r}")
+            fw_rcpt = role_overlay_mod.RoleBoundaryFirewall().enforce(ov_obj)
+            composed_ov, _ = role_overlay_mod.compose_overlay("", ov_obj)
+            if composed_ov.strip():
+                header = f"### Specialist Overlay ({auto_overlay_id})" if auto_overlay_id else "### Specialist Overlay"
+                sections.append(f"{header}\n{composed_ov.strip()}")
+                meta["overlay_id"] = auto_overlay_id or "explicit"
+                meta["overlay_sha256"] = hashlib.sha256(composed_ov.encode("utf-8")).hexdigest()[:16]
+                meta["overlay_firewall_sha256"] = str(getattr(fw_rcpt, "receipt_sha256", "") or "")
+        except Exception as fw_exc:
+            meta["overlay_firewall_rejected"] = str(fw_exc)
+            print(
+                f"[pre-dispatch] warn: specialist overlay rejected by RoleBoundaryFirewall ({fw_exc})",
+                file=sys.stderr,
+                flush=True,
+            )
+            effective_overlay = None
+            auto_overlay_id = ""
+
+    # 2. AST conflict cones summary
+    if isinstance(architect_cones_summary, dict) and architect_cones_summary:
+        band = str(architect_cones_summary.get("overall_risk_band") or "low")
+        safe = bool(architect_cones_summary.get("safe_for_parallel_dispatch", True))
+        max_risk = architect_cones_summary.get("max_risk_score", 0.0)
+        edge_cnt = int(architect_cones_summary.get("cross_lane_symbol_edges_count") or 0)
+        overlaps = list(architect_cones_summary.get("direct_glob_overlaps") or ())
+        sections.append(
+            f"### AST Conflict Cones\n- safe_for_parallel_dispatch={safe}, risk_band={band}, "
+            f"max_risk={max_risk}, cross_lane_symbol_edges={edge_cnt}, overlaps={len(overlaps)}"
+        )
+        meta["cones_risk_band"] = band
+        meta["cones_safe_parallel"] = safe
+        meta["cones_edge_count"] = edge_cnt
+
+    # 3. Verified ShiftCapsuleV1 (deduplicated if already injected in cmd_launch_one)
+    load_cap = getattr(ob, "_load_verified_capsule_injection", None)
+    if callable(load_cap) and ops_dir is not None:
+        try:
+            cap_inj = str(
+                load_cap(
+                    ops_dir=ops_dir,
+                    repo_root=resolved_cwd or pathlib.Path.cwd(),
+                    scope_id=slot,
+                )
+                or ""
+            ).strip()
+        except Exception:
+            cap_inj = ""
+        if cap_inj:
+            meta["capsule_injected"] = True
+            meta["capsule_sha256"] = hashlib.sha256(cap_inj.encode("utf-8")).hexdigest()[:16]
+            if cap_inj not in prompt_text:
+                sections.append(cap_inj)
+
+    # 4. Memory cone digest (<10ms fail-open)
+    if resolved_cwd is not None and resolved_cwd.exists() and (owned_globs or prompt_text.strip()):
+        try:
+            from fractalpus.memory_cone_injector import inject_cone_memory
+
+            cone_res = inject_cone_memory(
+                resolved_cwd,
+                owned_globs=owned_globs,
+                task_context=prompt_text[:500],
+                ops_dir=ops_dir,
+                record_ledger=False,
+            )
+            cone_block = str(getattr(cone_res, "block", "") or "").strip()
+            if cone_block:
+                digest = hashlib.sha256(cone_block.encode("utf-8")).hexdigest()[:16]
+                sections.append(f"{cone_block}\n(memory_cone_digest={digest})")
+                meta["memory_cone_digest"] = digest
+        except Exception:
+            pass
+
+    # 5. Stigmergic bus bridge pre-launch route & claim return value
+    bridge_summary = _extract_bridge_route_summary(bridge_result)
+    if bridge_summary:
+        parts = [f"{k}={v}" for k, v in bridge_summary.items()]
+        sections.append(f"### Stigmergic Pre-Dispatch Route\n- {', '.join(parts)}")
+        meta["bridge_route"] = bridge_summary
+        if bridge_summary.get("claim_key"):
+            meta["bridge_claim_key"] = str(bridge_summary["claim_key"])
+        if bridge_summary.get("topology"):
+            meta["bridge_topology"] = str(bridge_summary["topology"])
+        if bridge_summary.get("fsm_bypassed"):
+            meta["bridge_fsm_bypassed"] = True
+
+    bound_prompt = prompt_text
+    if sections:
+        block = "## Pre-Dispatch Binding\n\n" + "\n\n".join(sections)
+        bound_prompt = prepend_preserving_leading_slash_command(block, bound_prompt)
+        bound_prompt = preserve_leading_slash_command_across(prompt_text, bound_prompt)
+
+    meta["prompt_sha256_pre_dispatch"] = hashlib.sha256(bound_prompt.encode("utf-8")).hexdigest()
+    meta["goal_at_char_zero"] = bound_prompt.startswith("/goal ") if norm_bus_lvl == "l0" else False
+    return bound_prompt, meta, effective_overlay, auto_overlay_id
+
+
+def _emit_l0_startup_receipt(
+    ob: Any,
+    *,
+    out_dir: pathlib.Path,
+    ops_dir: pathlib.Path | None,
+    conversation_id: str,
+    slot: str,
+    model: str,
+    requested_model: str,
+    parent_conversation_id: str,
+    retired_old_cid: str,
+    predecessor_retirement: dict[str, Any] | None = None,
+    dispatched_prompt: str,
+    pre_dispatch_binding: dict[str, Any] | None,
+    launch_mode: str,
+) -> tuple[pathlib.Path, dict[str, Any]]:
+    """Persist a durable ``L0StartupReceipt`` record for L0 launch or shift rotation."""
+    binding = pre_dispatch_binding or {}
+    goal_at_zero = dispatched_prompt.startswith("/goal ")
+    first_line = dispatched_prompt.splitlines()[0] if dispatched_prompt else ""
+    ret_info = predecessor_retirement or {}
+    verified_retired_cid = retired_old_cid if ret_info.get("ok") is True else ""
+    receipt: dict[str, Any] = {
+        "schema_version": "l0_startup_receipt/v1",
+        "receipt_type": "L0StartupReceipt",
+        "receipt_id": f"l0start_{uuid.uuid4().hex[:12]}",
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "conversation_id": conversation_id,
+        "slot": slot,
+        "model": model,
+        "requested_model": requested_model,
+        "parent_conversation_id": parent_conversation_id or "",
+        "retired_old_cid": verified_retired_cid,
+        "predecessor_retirement": (
+            {
+                "conversation_id": str(ret_info.get("conversation_id") or retired_old_cid),
+                "ok": bool(ret_info.get("ok", False)),
+                "status": "retired" if ret_info.get("ok") is True else "failed",
+                **({"error": str(ret_info["error"])} if ret_info.get("error") else {}),
+            }
+            if (retired_old_cid or ret_info)
+            else {"conversation_id": "", "ok": True, "status": "none"}
+        ),
+        "goal_mode": goal_at_zero,
+        "goal_at_char_zero": goal_at_zero,
+        "l0_goal_line_1": first_line if goal_at_zero else "",
+        "prompt_sha256": hashlib.sha256(dispatched_prompt.encode("utf-8")).hexdigest(),
+        "overlay_id": str(binding.get("overlay_id") or ""),
+        "capsule_injected": bool(binding.get("capsule_injected", False)),
+        "memory_cone_digest": str(binding.get("memory_cone_digest") or ""),
+        "bridge_claim_key": str(binding.get("bridge_claim_key") or ""),
+        "output_dir": str(out_dir),
+        "launch_mode": launch_mode,
+    }
+    receipt_path = out_dir / "L0StartupReceipt.json"
+    ob._atomic_write_json(receipt_path, receipt)
+    if ops_dir is not None and ops_dir.is_dir():
+        try:
+            ledger_file = ops_dir / "l0_startup_receipts.jsonl"
+            with ledger_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(receipt, sort_keys=True) + "\n")
+        except OSError:
+            pass
+    return receipt_path, receipt
 
 
 def _extract_worktree_pool_metadata(plan: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -1067,8 +1346,12 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     for slot_name, cid_val in skipped_slots:
         print(f"[skip] {slot_name} already active -> {cid_val}", flush=True)
 
-    budget_ops_dir = (resolved_cwd / ".ops") if resolved_cwd is not None else None
-    architect_cones_summary = _run_preflight_architect_cones(resolved_cwd, prepared_lanes)
+    effective_repo_root = (
+        resolved_cwd
+        or (pathlib.Path(str(manifest["repo_root"])) if str(manifest.get("repo_root") or "").strip() else pathlib.Path.cwd())
+    )
+    budget_ops_dir = effective_repo_root / ".ops"
+    architect_cones_summary = _run_preflight_architect_cones(effective_repo_root, prepared_lanes)
     _launch_attempt_id = uuid.uuid4().hex[:12]
     _launch_exec_id = f"launch:{spec_path.stem}:{_launch_attempt_id}"
     _launch_wave_id = str(manifest.get("wave_id") or getattr(args, "wave_id", "") or "").strip() or None
@@ -1136,18 +1419,40 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         )
     prepared_lanes, auction_warnings = ob._plan_manifest_launch_order_with_auction(
         prepared_lanes,
-        repo_root=resolved_cwd,
+        repo_root=effective_repo_root,
         ops_dir=budget_ops_dir,
     )
     voi_summary = ob._apply_voi_scout_allocation(
         prepared_lanes,
-        repo_root=resolved_cwd,
+        repo_root=effective_repo_root,
         ops_dir=budget_ops_dir,
+        allow_overlap=allow_overlap,
     )
+    voi_skipped_records: list[dict[str, Any]] = []
+    if isinstance(voi_summary, dict):
+        for sk in voi_summary.get("skipped_scouts") or ():
+            if not isinstance(sk, dict):
+                continue
+            sk_tok = str(sk.get("reservation_token") or "").strip()
+            if sk_tok:
+                try:
+                    ob._remove_reservation_by_token_locked(spec_path, sk_tok)
+                except Exception:
+                    pass
+            voi_skipped_records.append(
+                {
+                    "slot": str(sk.get("slot") or ""),
+                    "conversation_id": "",
+                    "status": str(sk.get("status") or "skipped_voi"),
+                    "reason": str(sk.get("reason") or "marginal_voi_below_cost"),
+                    "net_voi": sk.get("net_voi"),
+                }
+            )
 
     def _run_lane_rpc(lane: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None, str, BaseException | None]:
         entry = lane["entry"]
         try:
+            bridge_result: Any = None
             bridge = ob._make_stigmergic_bridge(
                 budget_ops_dir,
                 repo_id=proj_id or "fractalpus",
@@ -1155,7 +1460,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             )
             if bridge is not None:
                 try:
-                    bridge.pre_launch_route_and_claim(
+                    bridge_result = bridge.pre_launch_route_and_claim(
                         {
                             "slot": entry["slot"],
                             "level": lane["pcp_level"],
@@ -1174,6 +1479,46 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                         file=sys.stderr,
                         flush=True,
                     )
+            task_family_pre = ob.normalize_task_family(entry.get("task_family") or lane["epic_val"])
+            bound_prompt, pre_binding, pre_overlay, pre_overlay_id = _bind_pre_dispatch_context(
+                ob,
+                prompt_text=lane["brief_text"],
+                slot=str(entry["slot"]),
+                level=lane["pcp_level"],
+                role=lane["pcp_role"],
+                norm_bus_lvl=lane["norm_bus_lvl"],
+                task_family=task_family_pre,
+                tags=lane["tags"],
+                title=str(entry.get("title") or ""),
+                owned_globs=list(entry.get("owned_globs") or []),
+                resolved_cwd=effective_repo_root,
+                ops_dir=budget_ops_dir,
+                explicit_overlay=entry.get("overlay"),
+                no_auto_overlay=bool(getattr(args, "no_auto_overlay", False)),
+                architect_cones_summary=architect_cones_summary,
+                bridge_result=bridge_result,
+            )
+            _lane_explicit_goal = entry.get("goal_directive")
+            if _lane_explicit_goal is None:
+                _lane_explicit_goal = entry.get("goal") if entry.get("goal") is not None else (True if entry.get("goal_mode") is True else None)
+            if lane["norm_bus_lvl"] == "l0":
+                bound_prompt, _ = apply_l0_goal_prompt(
+                    bound_prompt,
+                    level=lane["pcp_level"],
+                    allow_l0=True,
+                    cwd=effective_repo_root,
+                    explicit_goal=_lane_explicit_goal if _lane_explicit_goal is not False else None,
+                    title=str(entry.get("title") or ""),
+                    configured_l0_model=lane["resolved_model"],
+                )
+            lane["brief_text"] = bound_prompt
+            lane["dispatched_prompt"] = bound_prompt
+            lane["pre_dispatch_binding"] = pre_binding
+            lane["effective_overlay"] = pre_overlay
+            lane["auto_overlay_id"] = pre_overlay_id
+            lane["has_pre_resolved_overlay"] = True
+            if pre_binding:
+                entry["pre_dispatch_binding"] = pre_binding
             active_ledger, b_handle = ob.budget_reserve_launch(
                 entry["slot"],
                 ops_runtime_dir=budget_ops_dir,
@@ -1187,11 +1532,16 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 title=entry["title"],
                 model=lane["resolved_model"],
                 tags=lane["tags"],
-                prompt_text=lane["brief_text"],
+                prompt_text=bound_prompt,
                 allow_l0=(lane["norm_bus_lvl"] == "l0"),
                 cwd=resolved_cwd,
                 level=lane["pcp_level"],
                 is_sniper=bool(entry.get("sniper")),
+                explicit_goal=(
+                    _lane_explicit_goal
+                    if (lane["norm_bus_lvl"] == "l0" and _lane_explicit_goal is not False)
+                    else None
+                ),
             )
             cid = conv.get("id")
             if not cid:
@@ -1316,7 +1666,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     skipped_records = [
         {"slot": slot_name, "conversation_id": cid_val, "status": "skipped"}
         for slot_name, cid_val in skipped_slots
-    ]
+    ] + voi_skipped_records
     launched_records: list[dict[str, Any]] = []
     launched = 0
     for lane, conv, used_model in succeeded:
@@ -1399,17 +1749,42 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             if entry.get("budget_reservation_id"):
                 card_extra["budget_reservation_id"] = str(entry["budget_reservation_id"])
             task_family_val = ob.normalize_task_family(entry.get("task_family") or lane["epic_val"])
-            effective_overlay, auto_overlay_id = ob._resolve_auto_specialist_overlay(
-                ops_dir=budget_ops_dir,
-                role=pcp_role,
-                task_family=task_family_val,
-                tags=lane["tags"],
-                explicit_overlay=entry.get("overlay"),
-                disabled=bool(getattr(args, "no_auto_overlay", False)),
-                repo_root=resolved_cwd,
-                task_title=str(entry.get("title") or ""),
-                owned_globs=list(entry.get("owned_globs") or []),
-            )
+            if lane.get("has_pre_resolved_overlay"):
+                effective_overlay = lane.get("effective_overlay")
+                auto_overlay_id = str(lane.get("auto_overlay_id") or "")
+            else:
+                effective_overlay, auto_overlay_id = ob._resolve_auto_specialist_overlay(
+                    ops_dir=budget_ops_dir,
+                    role=pcp_role,
+                    task_family=task_family_val,
+                    tags=lane["tags"],
+                    explicit_overlay=entry.get("overlay"),
+                    disabled=bool(getattr(args, "no_auto_overlay", False)),
+                    repo_root=resolved_cwd,
+                    task_title=str(entry.get("title") or ""),
+                    owned_globs=list(entry.get("owned_globs") or []),
+                )
+            if isinstance(lane.get("pre_dispatch_binding"), dict):
+                card_extra["pre_dispatch_binding"] = lane["pre_dispatch_binding"]
+                entry["pre_dispatch_binding"] = lane["pre_dispatch_binding"]
+            if norm_bus_lvl == "l0":
+                l0_rcpt_path, l0_rcpt = _emit_l0_startup_receipt(
+                    ob,
+                    out_dir=out_dir,
+                    ops_dir=budget_ops_dir,
+                    conversation_id=cid,
+                    slot=entry["slot"],
+                    model=used_model or resolved_model,
+                    requested_model=resolved_model,
+                    parent_conversation_id=pcp_parent,
+                    retired_old_cid="",
+                    dispatched_prompt=str(lane.get("dispatched_prompt") or lane["brief_text"]),
+                    pre_dispatch_binding=lane.get("pre_dispatch_binding"),
+                    launch_mode="launch",
+                )
+                card_extra["l0_startup_receipt_path"] = str(l0_rcpt_path)
+                entry["l0_startup_receipt_path"] = str(l0_rcpt_path)
+                entry["l0_startup_receipt"] = l0_rcpt
             if isinstance(effective_overlay, dict):
                 if effective_overlay.get("cartridge_overlay"):
                     card_extra["cartridge_overlay"] = effective_overlay["cartridge_overlay"]
@@ -1818,7 +2193,8 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             reg["conversations"] = convs
             ob._atomic_write_json(reg_path, reg)
 
-    budget_ops_dir = (resolved_cwd / ".ops") if resolved_cwd is not None else None
+    effective_repo_root_one = resolved_cwd or pathlib.Path.cwd()
+    budget_ops_dir = effective_repo_root_one / ".ops"
     if isinstance(lane_pool_plan, dict) and lane_pool_plan:
         reused_pool = bool(lane_pool_plan.get("reused_pool", False))
         saved_ms = float(lane_pool_plan.get("saved_ms") or 0.0)
@@ -1841,8 +2217,13 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     budget_ledger = ob.get_budget_ledger(budget_ops_dir)
     budget_handle: Any | None = None
     budget_receipt: dict[str, Any] | None = None
+    pre_dispatch_binding: dict[str, Any] = {}
+    pre_effective_overlay: Any = None
+    pre_auto_overlay_id = ""
+    dispatched_prompt = brief_text
     try:
         try:
+            bridge_result: Any = None
             bridge = ob._make_stigmergic_bridge(
                 budget_ops_dir,
                 repo_id=proj_id or "fractalpus",
@@ -1850,7 +2231,7 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             )
             if bridge is not None:
                 try:
-                    bridge.pre_launch_route_and_claim(
+                    bridge_result = bridge.pre_launch_route_and_claim(
                         {
                             "slot": args.slot,
                             "level": pcp_level,
@@ -1869,6 +2250,38 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                         file=sys.stderr,
                         flush=True,
                     )
+            task_family_pre = ob.normalize_task_family(epic_val)
+            dispatched_prompt, pre_dispatch_binding, pre_effective_overlay, pre_auto_overlay_id = (
+                _bind_pre_dispatch_context(
+                    ob,
+                    prompt_text=brief_text,
+                    slot=args.slot,
+                    level=pcp_level,
+                    role=pcp_role,
+                    norm_bus_lvl=norm_bus_lvl,
+                    task_family=task_family_pre,
+                    tags=tags,
+                    title=str(getattr(args, "title", "") or ""),
+                    owned_globs=owned_globs,
+                    resolved_cwd=effective_repo_root_one,
+                    ops_dir=budget_ops_dir,
+                    explicit_overlay=getattr(args, "overlay", None),
+                    no_auto_overlay=bool(getattr(args, "no_auto_overlay", False)),
+                    architect_cones_summary=None,
+                    bridge_result=bridge_result,
+                )
+            )
+            if norm_bus_lvl == "l0":
+                dispatched_prompt, _ = apply_l0_goal_prompt(
+                    dispatched_prompt,
+                    level=pcp_level,
+                    allow_l0=True,
+                    cwd=effective_repo_root_one,
+                    explicit_goal=raw_goal_arg if raw_goal_arg is not False else None,
+                    title=str(getattr(args, "title", "") or ""),
+                    configured_l0_model=resolved_model,
+                )
+            brief_text = dispatched_prompt
             active_ledger, budget_handle = ob.budget_reserve_launch(
                 args.slot,
                 ops_runtime_dir=budget_ops_dir,
@@ -1882,11 +2295,16 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 title=args.title,
                 model=resolved_model,
                 tags=tags,
-                prompt_text=brief_text,
+                prompt_text=dispatched_prompt,
                 allow_l0=(bool(args.allow_l0_model) or norm_bus_lvl == "l0"),
                 cwd=resolved_cwd,
                 level=pcp_level,
                 is_sniper=is_sniper,
+                explicit_goal=(
+                    raw_goal_arg
+                    if (norm_bus_lvl == "l0" and raw_goal_arg is not False)
+                    else None
+                ),
             )
             cid = conv.get("id")
             if not cid:
@@ -2042,17 +2460,11 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     if rec.get("budget_reservation_id"):
         card_extra["budget_reservation_id"] = str(rec["budget_reservation_id"])
     task_family_val = ob.normalize_task_family(epic_val)
-    effective_overlay, auto_overlay_id = ob._resolve_auto_specialist_overlay(
-        ops_dir=budget_ops_dir,
-        role=pcp_role,
-        task_family=task_family_val,
-        tags=tags,
-        explicit_overlay=getattr(args, "overlay", None),
-        disabled=bool(getattr(args, "no_auto_overlay", False)),
-        repo_root=resolved_cwd,
-        task_title=str(getattr(args, "title", "") or ""),
-        owned_globs=owned_globs,
-    )
+    effective_overlay = pre_effective_overlay
+    auto_overlay_id = pre_auto_overlay_id
+    if pre_dispatch_binding:
+        card_extra["pre_dispatch_binding"] = pre_dispatch_binding
+        rec["pre_dispatch_binding"] = pre_dispatch_binding
     if isinstance(effective_overlay, dict):
         if effective_overlay.get("cartridge_overlay"):
             card_extra["cartridge_overlay"] = effective_overlay["cartridge_overlay"]
@@ -2156,6 +2568,35 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 "ok": False,
                 "error": str(exc),
             }
+
+    if norm_bus_lvl == "l0":
+        l0_rcpt_path, l0_rcpt = _emit_l0_startup_receipt(
+            ob,
+            out_dir=out_dir,
+            ops_dir=budget_ops_dir,
+            conversation_id=cid,
+            slot=args.slot,
+            model=used_model or resolved_model,
+            requested_model=resolved_model,
+            parent_conversation_id=pcp_parent,
+            retired_old_cid=retire_old_cid,
+            predecessor_retirement=rec.get("retired_previous_l0"),
+            dispatched_prompt=dispatched_prompt,
+            pre_dispatch_binding=pre_dispatch_binding,
+            launch_mode="launch-one",
+        )
+        rec["l0_startup_receipt_path"] = str(l0_rcpt_path)
+        rec["l0_startup_receipt"] = l0_rcpt
+        ob._patch_written_shift_cards(written_cards, {"l0_startup_receipt_path": str(l0_rcpt_path)})
+        if reg_path is not None:
+            ob._update_manifest_record_locked(
+                reg_path,
+                proj_id=proj_id,
+                slot=args.slot,
+                rec=rec,
+                conversation_id=cid,
+                require_match=True,
+            )
 
     if norm_bus_lvl == "l2" and 1 <= len(raw_owned_globs) <= sniper_cap and all("*" not in g for g in raw_owned_globs):
         rec["warning"] = "SNIPER_FAST_PATH_RECOMMENDED"

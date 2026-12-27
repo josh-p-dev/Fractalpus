@@ -31,9 +31,12 @@ from fractalpus.hook_isolation_canary import (
 from fractalpus.plugin_recovery import (
     activate_staged_plugin,
     backup_path,
+    evict_shadow_plugin_dirs,
     is_link,
     plugin_lock,
+    plugin_state_dir,
     quarantine_and_restore,
+    staging_path,
 )
 
 _NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
@@ -1362,12 +1365,15 @@ def _sync_tree_in_place(src_dir: Path, dst_dir: Path) -> None:
 
 def _snapshot_dir_to_backup(live: Path, backup: Path) -> None:
     """Copy ``live`` into ``backup`` atomically, falling back to in-place sync if ``backup`` is locked."""
-    tmp_backup = live.with_name(f".{live.name}.backup-tmp.{os.urandom(4).hex()}")
+    state_dir = plugin_state_dir(live.parent)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    tmp_backup = state_dir / f"{live.name}.backup-tmp.{os.urandom(4).hex()}"
     retired: Path | None = None
     try:
         shutil.copytree(live, tmp_backup, symlinks=False)
         if backup.exists():
-            retired = live.with_name(f".{live.name}.backup-{time.time_ns()}")
+            retired = state_dir / f"{live.name}.backup-{time.time_ns()}"
             try:
                 backup.rename(retired)
                 tmp_backup.rename(backup)
@@ -1406,7 +1412,9 @@ def _activate_staged_in_place_fallback(
         _snapshot_dir_to_backup(live, backup)
         rollback_source = backup
     else:
-        temp_quarantine = live.with_name(f".{live.name}.quarantined.{time.time_ns()}")
+        qdir = plugin_state_dir(live.parent) / "quarantine"
+        qdir.mkdir(parents=True, exist_ok=True)
+        temp_quarantine = qdir / f"{live.name}.quarantined.{time.time_ns()}"
         shutil.copytree(live, temp_quarantine, symlinks=False)
         rollback_source = backup if (backup.is_dir() and verify(backup)) else temp_quarantine
 
@@ -1499,7 +1507,7 @@ def run_local_self_upgrade(
     native_info: dict[str, Any] | None = None
     active_native_bin = native_bin
     active_native_sha = native_sha256
-    staged = target_plugins_dir / f".fractalpus.staging.{short_sha}.{os.urandom(4).hex()}"
+    staged = staging_path(live_plugin, f"{short_sha}.{os.urandom(4).hex()}")
     staged_created = False
     swapped_copy_slot = False
     had_live_before = False
@@ -1545,9 +1553,13 @@ def run_local_self_upgrade(
             receipt["rollback_error"] = f"{type(rb_exc).__name__}: {rb_exc}"
 
     try:
-        # 1. Acquire plugin_lock FIRST, stage & run preflight canaries, recycle stale MCP PIDs before swap,
+        # 1. Acquire plugin_lock FIRST, evict any shadow plugin dirs out of plugins_dir,
+        # stage & run preflight canaries, recycle stale MCP PIDs before swap,
         # and activate plugin atomically (with Windows WinError 32 in-place fallback) before mutating wheels or native binaries.
         target_plugins_dir.mkdir(parents=True, exist_ok=True)
+        evicted_shadows = evict_shadow_plugin_dirs(target_plugins_dir)
+        if evicted_shadows:
+            receipt["evicted_shadow_plugins"] = evicted_shadows
         with plugin_lock(live_plugin):
             if is_link(live_plugin):
                 # Do not destructively rename a linked dev slot; verify live target directly.

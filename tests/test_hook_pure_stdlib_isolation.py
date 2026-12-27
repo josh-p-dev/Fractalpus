@@ -232,7 +232,8 @@ def test_upgrade_then_watchdog_recovers_verified_backup_with_receipt(tmp_path):
     assert event["blocked_benign"] == ["benign_command", "benign_edit"]
     assert (live / "current").is_file() and not backup.exists()
     quarantine = Path(event["quarantine"])
-    assert quarantine.name.startswith(".fractalpus.quarantined.")
+    assert quarantine.name.startswith("fractalpus.quarantined.")
+    assert quarantine.parent.name == "quarantine"
     assert (quarantine / "candidate").is_file()
     assert daemon.check_and_heal_plugin_hooks(live)["status"] == "healthy"
     receipt = tmp_path / ".ops" / "hook_watchdog_events.jsonl"
@@ -248,7 +249,10 @@ def test_failed_repair_of_broken_live_uses_older_good_backup(tmp_path):
     report = _refresh(source, live)
     assert report["status"] == "error" and "post-swap" in report["reason"]
     assert (live / "good").exists() and not (live / "candidate").exists()
-    assert next(live.parent.glob(".fractalpus.quarantined.*/broken")).is_file()
+    from fractalpus.plugin_recovery import plugin_state_dir
+
+    qdir = plugin_state_dir(live.parent) / "quarantine"
+    assert next(qdir.glob("fractalpus.quarantined.*/broken")).is_file()
 
 
 def test_watchdog_never_restores_unverified_backup(tmp_path):
@@ -297,7 +301,7 @@ def test_failed_promotion_undoes_quarantine(tmp_path, monkeypatch):
     live = tmp_path / "fractalpus"
     backup = backup_path(live)
     live.mkdir()
-    backup.mkdir()
+    backup.mkdir(parents=True)
     (live / "broken").touch()
     rename = Path.rename
 

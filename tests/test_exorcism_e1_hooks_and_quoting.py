@@ -339,10 +339,26 @@ def test_sk10_pre_invocation_dispatcher_merges_three_hooks(
     )
 
     merged = disp.dispatch_pre_invocation({"conversationId": "merge-test"})
-    assert "PCP_MSG" in merged.get("systemMessage", "")
-    assert "STALE_MSG" in merged.get("systemMessage", "")
-    assert "PCP_CTX" in merged.get("additionalContext", "")
-    assert "TOPO_CTX" in merged.get("additionalContext", "")
+    assert set(merged.keys()) <= {"injectSteps", "terminationBehavior"}
+    assert "systemMessage" not in merged and "additionalContext" not in merged
+    step_texts = "\n".join(
+        step["systemMessage"]["systemMessage"]
+        for step in merged.get("injectSteps", [])
+        if isinstance(step, dict) and isinstance(step.get("systemMessage"), dict)
+    )
+    assert "PCP_MSG" in step_texts
+    assert "STALE_MSG" in step_texts
+    assert "PCP_CTX" in step_texts
+    assert "TOPO_CTX" in step_texts
+
+    # Codex/Claude harness preserves top-level systemMessage & additionalContext
+    merged_codex = disp.dispatch_pre_invocation(
+        {"hook_event_name": "PreInvocation", "codex": True, "session_id": "merge-test"}
+    )
+    assert "PCP_MSG" in merged_codex.get("systemMessage", "")
+    assert "STALE_MSG" in merged_codex.get("systemMessage", "")
+    assert "PCP_CTX" in merged_codex.get("additionalContext", "")
+    assert "TOPO_CTX" in merged_codex.get("additionalContext", "")
 
 
 def test_sk10_single_process_dispatcher_faster_than_sequential_spawns(tmp_path: Path) -> None:

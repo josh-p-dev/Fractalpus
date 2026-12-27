@@ -1142,9 +1142,11 @@ class MergeVerifyPipeline:
                             except TypeError:
                                 p4_res = self.phase4_gate_fn(pr_ev)
                 else:
-                    from fractalpus.autopilot.phase4_semantic_gate import verify_ast_merge
+                    from fractalpus.autopilot.phase4_cells.gate_runner import (
+                        run_phase4_semantic_gate,
+                    )
 
-                    p4_res = verify_ast_merge(
+                    p4_res = run_phase4_semantic_gate(
                         eval_root,
                         list(pr_ev.files),
                         run_lint_type=self.phase4_run_lint_type,

@@ -810,13 +810,27 @@ def drain_urgent_bus_inbox(payload: dict[str, Any], event: Any | None = None) ->
         return ""
 
 
+def _build_native_pre_tool_use_cmd(bin_path: Path) -> list[str]:
+    """Build argv for unified `fractalpus-native` (`hooks pre-tool-use`) vs legacy binary."""
+    name = bin_path.name.lower()
+    is_non_binary = name.endswith((".json", ".txt", ".md", ".sha256", ".sig")) or (
+        "manifest" in name or "sha256sums" in name
+    )
+    if (
+        name in ("fractalpus-native", "fractalpus-native.exe")
+        or (name.startswith("fractalpus-native-") and not is_non_binary and "hooks" not in name)
+    ):
+        return [str(bin_path), "hooks", "pre-tool-use"]
+    return [str(bin_path), "pre-tool-use"]
+
+
 def try_native_pre_tool_use_handoff(
     payload: dict[str, Any],
     event: Any | None = None,
     *,
     raw_json: bytes | None = None,
 ) -> dict[str, Any] | None:
-    """Attempt dual-mode handoff to verified `fractalpus-native pre-tool-use` binary."""
+    """Attempt dual-mode handoff to verified `fractalpus-native hooks pre-tool-use` (or legacy) binary."""
     bin_path = resolve_verified_native_hook_binary(payload, event=event)
     if bin_path is None:
         return None
@@ -827,7 +841,7 @@ def try_native_pre_tool_use_handoff(
     )
     try:
         proc = subprocess.run(
-            [str(bin_path), "pre-tool-use"],
+            _build_native_pre_tool_use_cmd(bin_path),
             input=stdin_bytes,
             capture_output=True,
             shell=False,

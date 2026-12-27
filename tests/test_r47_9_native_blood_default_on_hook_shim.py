@@ -685,11 +685,12 @@ def test_shim_opt_out_env_and_open_breaker_short_circuit(tmp_path: Path) -> None
     assert proc_breaker.returncode == 0
     assert json.loads(proc_breaker.stdout.decode("utf-8")).get("decision") == "allow"
 
-    reasons = [
-        rec.get("provenance", {}).get("fallback_reason")
-        for rec in _read_ledger_records(ledger_path)
-        if rec.get("stage") == "degraded"
+    degraded_records = [
+        rec for rec in _read_ledger_records(ledger_path) if rec.get("stage") == "degraded"
     ]
+    assert degraded_records
+    assert all(rec.get("provenance") == "live_execution" for rec in degraded_records)
+    reasons = [rec.get("detail", {}).get("fallback_reason") for rec in degraded_records]
     assert "opt_out_env" in reasons
     assert "circuit_open" in reasons
 
@@ -822,8 +823,10 @@ def test_shim_invalid_utf8_stdin_fail_closed(phase: str, tmp_path: Path) -> None
     assert not marker.exists(), "Native binary must NOT be invoked on invalid UTF-8 stdin"
     assert _count_ledger_stage(ledger_path, "effective") == 0
     degraded = [r for r in _read_ledger_records(ledger_path) if r.get("stage") == "degraded"]
-    assert degraded and degraded[-1]["provenance"]["fallback_reason"] == "invalid_stdin_utf8"
-    assert degraded[-1]["provenance"]["used_native"] is False
+    assert degraded and degraded[-1]["provenance"] == "live_execution"
+    assert degraded[-1]["detail"]["fallback_reason"] == "invalid_stdin_utf8"
+    assert degraded[-1]["detail"]["used_native"] is False
+    assert degraded[-1]["used_native"] is False
 
 
 @pytest.mark.parametrize("phase", ["pre-tool-use", "safety"])
@@ -868,8 +871,10 @@ def test_shim_nonstandard_json_constants_stdin_fail_closed(
     assert not marker.exists(), "Native binary must NOT be invoked on non-standard JSON stdin"
     assert _count_ledger_stage(ledger_path, "effective") == 0
     degraded = [r for r in _read_ledger_records(ledger_path) if r.get("stage") == "degraded"]
-    assert degraded and degraded[-1]["provenance"]["fallback_reason"] == "invalid_stdin_json"
-    assert degraded[-1]["provenance"]["used_native"] is False
+    assert degraded and degraded[-1]["provenance"] == "live_execution"
+    assert degraded[-1]["detail"]["fallback_reason"] == "invalid_stdin_json"
+    assert degraded[-1]["detail"]["used_native"] is False
+    assert degraded[-1]["used_native"] is False
 
 
 @pytest.mark.parametrize(
@@ -902,6 +907,12 @@ def test_shim_native_invalid_stdout_records_breaker_and_falls_back(
     benign = _run_shim("pre-tool-use", _antigravity_run_command_payload("git status"), extra_args=args)
     assert benign.returncode == 0
     assert json.loads(benign.stdout.decode("utf-8")).get("decision") == "allow"
+
+    # Second benign invocation hits the native binary again (unsafe command is
+    # short-circuited by Bucket-A safety precheck before spawning native).
+    benign_2 = _run_shim("pre-tool-use", _antigravity_run_command_payload("git status"), extra_args=args)
+    assert benign_2.returncode == 0
+    assert json.loads(benign_2.stdout.decode("utf-8")).get("decision") == "allow"
 
     unsafe = _run_shim(
         "pre-tool-use",
@@ -966,7 +977,8 @@ def test_shim_expected_sha256_supports_unified_and_legacy_binary_names(
     assert json.loads(argv_log.read_text(encoding="utf-8")) == expected_argv
     effective = [r for r in _read_ledger_records(ledger_path) if r.get("stage") == "effective"]
     assert len(effective) == 1
-    assert effective[0]["provenance"]["used_native"] is True
+    assert effective[0]["provenance"] == "live_execution"
+    assert effective[0]["used_native"] is True
     assert effective[0]["detail"]["used_native"] is True
 
 
@@ -1139,8 +1151,10 @@ def test_shim_post_tool_use_python_parity_bypasses_native(tmp_path: Path) -> Non
     assert cb.get_state("hooks").state == CircuitState.CLOSED
     assert _count_ledger_stage(ledger_path, "effective") == 0
     degraded = [r for r in _read_ledger_records(ledger_path) if r.get("stage") == "degraded"]
-    assert degraded and degraded[-1]["provenance"]["fallback_reason"] == "post_tool_use_python_parity"
-    assert degraded[-1]["provenance"]["used_native"] is False
+    assert degraded and degraded[-1]["provenance"] == "live_execution"
+    assert degraded[-1]["detail"]["fallback_reason"] == "post_tool_use_python_parity"
+    assert degraded[-1]["detail"]["used_native"] is False
+    assert degraded[-1]["used_native"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -1362,7 +1376,8 @@ def test_p0_6_corrupt_or_non_finite_breaker_fails_closed_without_spawn(
     assert json.loads(proc.stdout.decode("utf-8")).get("decision") == "allow"
     assert not marker.exists(), f"Native binary MUST NOT spawn on corrupt breaker: {bad_breaker_content}"
     degraded = [r for r in _read_ledger_records(ledger_path) if r.get("stage") == "degraded"]
-    assert degraded and degraded[-1]["provenance"]["fallback_reason"] == "breaker_corrupt"
+    assert degraded and degraded[-1]["provenance"] == "live_execution"
+    assert degraded[-1]["detail"]["fallback_reason"] == "breaker_corrupt"
     assert _count_ledger_stage(ledger_path, "effective") == 0
 
 
@@ -1403,7 +1418,8 @@ def test_p0_6_half_open_occupied_denied_and_unoccupied_transitions(tmp_path: Pat
     assert json.loads(proc_occ.stdout.decode("utf-8")).get("decision") == "allow"
     assert not marker_occ.exists()
     degraded_occ = [r for r in _read_ledger_records(ledger_occ) if r.get("stage") == "degraded"]
-    assert degraded_occ and degraded_occ[-1]["provenance"]["fallback_reason"] == "half_open_probe_in_flight"
+    assert degraded_occ and degraded_occ[-1]["provenance"] == "live_execution"
+    assert degraded_occ[-1]["detail"]["fallback_reason"] == "half_open_probe_in_flight"
 
     # 2. Unoccupied HALF_OPEN probe acquires probe_in_flight=True, then resets to CLOSED on success
     ledger_ok = tmp_path / "ok.jsonl"
@@ -1695,7 +1711,7 @@ def test_p0_7_red_zone_staleness_overrides_native_allow(
     # Ledger must record staleness_denied: True
     effective = [r for r in _read_ledger_records(ledger_path) if r.get("stage") == "effective"]
     assert len(effective) == 1
-    assert effective[0]["provenance"]["staleness_denied"] is True
+    assert effective[0]["provenance"] == "live_execution"
     assert effective[0]["detail"]["staleness_denied"] is True
 
 

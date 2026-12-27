@@ -6,6 +6,7 @@ import asyncio
 import datetime
 import email.utils
 import inspect
+import os
 import random
 import threading
 import time
@@ -13,12 +14,70 @@ import urllib.parse
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from fractalpus.cul.pool_scheduler import (
     compute_headroom_slots,
     probe_live_host_headroom,
 )
+
+_ORGAN_ID = "fractalpus.cul.dogfood_rate_limiter"
+_CONSUMER_ID = "fractalpus.cul.dogfood_browser_swarm"
+
+
+def _emit_organ_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _ORGAN_ID,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            _ORGAN_ID,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True)
@@ -212,6 +271,7 @@ class DomainRateLimiter:
 
         while True:
             wait_s = 0.0
+            acquired_snapshot: tuple[float, int, int, int] | None = None
             with self._lock:
                 now = self._clock()
                 state = self._state_for(domain)
@@ -244,7 +304,25 @@ class DomainRateLimiter:
                         state.requests += 1
                         wait_ms = max(0.0, (now - start) * 1000.0)
                         state.total_wait_ms += wait_ms
-                        return wait_ms
+                        acquired_snapshot = (wait_ms, state.requests, state.active, effective_max)
+            if acquired_snapshot is not None:
+                wait_ms, req_count, active_count, eff_max = acquired_snapshot
+                _emit_organ_decision_effect(
+                    action="acquire",
+                    consumer_id=_CONSUMER_ID,
+                    activation_mechanism="fractalpus.cul.dogfood_rate_limiter:DomainRateLimiter.acquire",
+                    before=f"domain={domain},active={active_count - 1}",
+                    after=f"domain={domain},active={active_count},wait_ms={wait_ms:.2f}",
+                    receipt_id=f"rate_acquire:{domain}:{req_count}",
+                    effective=True,
+                    detail={
+                        "domain": domain,
+                        "wait_ms": round(wait_ms, 3),
+                        "active": active_count,
+                        "effective_max_concurrent": eff_max,
+                    },
+                )
+                return wait_ms
             await self._sleep(wait_s)
 
     def release(self, url_or_domain: str) -> None:
@@ -281,35 +359,69 @@ class DomainRateLimiter:
             base_limit = self._base_limit_for(rule)
             if status_code != 429:
                 state.consecutive_429 = 0
+                prev_window = state.aimd_window
                 if state.aimd_window is not None:
                     state.aimd_window = min(
                         float(base_limit), state.aimd_window + self._aimd_additive_step
                     )
-                return 0.0
-            state.status_429 += 1
-            state.consecutive_429 += 1
-            current = (
-                state.aimd_window
-                if state.aimd_window is not None
-                else float(base_limit)
+                next_window = state.aimd_window
+                backoff = 0.0
+                c429 = 0
+                current = prev_window
+            else:
+                state.status_429 += 1
+                state.consecutive_429 += 1
+                current = (
+                    state.aimd_window
+                    if state.aimd_window is not None
+                    else float(base_limit)
+                )
+                state.aimd_window = max(1.0, current * self._aimd_multiplicative_decrease)
+                base_backoff = min(60.0, float(2 ** min(state.consecutive_429 - 1, 6)))
+                jitter = random.uniform(0.0, min(1.0, base_backoff * 0.25))
+                backoff = base_backoff + jitter
+                parsed_retry = _parse_retry_after(retry_after)
+                if parsed_retry is not None:
+                    backoff = max(backoff, parsed_retry)
+                now = self._clock()
+                deadline = now + backoff
+                if deadline > state.cooldown_until:
+                    state.cooldown_until = deadline
+                next_window = state.aimd_window
+                c429 = state.consecutive_429
+        if status_code != 429:
+            _emit_organ_decision_effect(
+                action="record_http_status",
+                consumer_id=_CONSUMER_ID,
+                activation_mechanism="fractalpus.cul.dogfood_rate_limiter:DomainRateLimiter.record_http_status",
+                before=f"status={status_code},aimd={current}",
+                after=f"backoff=0.0,aimd={next_window}",
+                receipt_id=f"rate_status:{domain}:{status_code}",
+                effective=True,
+                detail={"domain": domain, "status_code": status_code, "backoff_s": 0.0},
             )
-            state.aimd_window = max(1.0, current * self._aimd_multiplicative_decrease)
-            base_backoff = min(60.0, float(2 ** min(state.consecutive_429 - 1, 6)))
-            jitter = random.uniform(0.0, min(1.0, base_backoff * 0.25))
-            backoff = base_backoff + jitter
-            parsed_retry = _parse_retry_after(retry_after)
-            if parsed_retry is not None:
-                backoff = max(backoff, parsed_retry)
-            now = self._clock()
-            deadline = now + backoff
-            if deadline > state.cooldown_until:
-                state.cooldown_until = deadline
-            return backoff
+            return 0.0
+        _emit_organ_decision_effect(
+            action="record_http_status",
+            consumer_id=_CONSUMER_ID,
+            activation_mechanism="fractalpus.cul.dogfood_rate_limiter:DomainRateLimiter.record_http_status",
+            before=f"status=429,aimd={current}",
+            after=f"backoff={backoff:.3f}s,aimd={next_window}",
+            receipt_id=f"rate_429:{domain}:{c429}",
+            effective=True,
+            detail={
+                "domain": domain,
+                "status_code": 429,
+                "backoff_s": round(backoff, 3),
+                "consecutive_429": c429,
+            },
+        )
+        return backoff
 
     def stats(self) -> dict[str, dict[str, int | float | None]]:
         """Return a snapshot of per-domain rate-limiter statistics."""
         with self._lock:
-            return {
+            snapshot = {
                 domain: {
                     "requests": state.requests,
                     "status_429": state.status_429,
@@ -323,3 +435,14 @@ class DomainRateLimiter:
                 }
                 for domain, state in self._states.items()
             }
+        _emit_organ_decision_effect(
+            action="stats",
+            consumer_id=_CONSUMER_ID,
+            activation_mechanism="fractalpus.cul.dogfood_rate_limiter:DomainRateLimiter.stats",
+            before="internal_states",
+            after=f"domains={len(snapshot)}",
+            receipt_id=f"rate_stats:{len(snapshot)}",
+            effective=True,
+            detail={"domain_count": len(snapshot)},
+        )
+        return snapshot

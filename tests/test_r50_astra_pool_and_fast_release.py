@@ -189,7 +189,11 @@ def test_discovered_cli_status_manifest_and_pr(codex, capsys):
     _git(codex, "commit", "--allow-empty", "-m", "base")
     assert main(["astra-pool", "audit-pr", "--cwd", str(codex), "--json"]) != 0
     assert not json.loads(capsys.readouterr().out)["ok"]
-    assert len(_events(codex)) == 2
+    astra_events = [e for e in _events(codex) if e.get("capability_id") == "astra-pool"]
+    assert [(e["state"], e["detail"]["slot"]) for e in astra_events] == [
+        ("invoked", "edit"),
+        ("effective", "edit"),
+    ]
     _git(codex, "branch", "origin/topic")
     audit = cli("audit-pr", "--cwd", str(codex), "--base", "origin/topic", "--effort", "medium")
     child = json.loads(Path(audit["missions"][0]["output_path"]).read_bytes())

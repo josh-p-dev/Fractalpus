@@ -25,7 +25,6 @@ from fractalpus.budget.ledger import (
     estimate_hosted_jev_cost_usd,
 )
 from fractalpus.specialization import (
-    RoleOutcomeEventV1,
     SpecializationStore,
     SquadBlueprintV1,
     SquadMemberV1,
@@ -273,6 +272,89 @@ def _directory_glob_for_files(files: Sequence[str], fallback: str) -> str:
     if "/" not in common and "." in common:
         return norm_files[0]
     return f"{common}/**"
+
+
+def _emit_squad_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"squads:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
+def _emit_speciation_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    return _emit_squad_decision_effect(
+        organ_id="fractalpus.squads.speciation_engine",
+        action=action,
+        consumer_id=consumer_id,
+        activation_mechanism=activation_mechanism,
+        before=before,
+        after=after,
+        receipt_id=receipt_id,
+        effective=effective,
+        crashed=crashed,
+        ops_dir=ops_dir,
+        detail=detail,
+    )
 
 
 @dataclass(frozen=True)
@@ -1106,6 +1188,20 @@ class SpeciationEngine:
                 f"Squad blueprint {norm_id!r} failed disjointness validation: "
                 + "; ".join(bp_warnings)
             )
+        _emit_speciation_decision_effect(
+            action="birth_squad",
+            consumer_id="squads.speciation_blueprint_consumer",
+            activation_mechanism="fractalpus.squads.speciation_engine:SpeciationEngine.birth_squad",
+            before=f"unborn:{norm_id}",
+            after=f"birthed:{norm_id}:{state}",
+            receipt_id=f"birth:{norm_id}:{blueprint.blueprint_sha256[:12]}",
+            effective=True,
+            detail={
+                "squad_id": norm_id,
+                "state": state,
+                "member_count": len(blueprint.members),
+            },
+        )
         return blueprint
 
     def evaluate_squad_fitness(
@@ -1164,7 +1260,7 @@ class SpeciationEngine:
             ci_high < eff_baseline or pass_rate < eff_baseline
         )
 
-        return SquadFitnessMetrics(
+        metrics = SquadFitnessMetrics(
             squad_id=squad.squad_id,
             n_attempts=n_attempts,
             n_verified=n_verified,
@@ -1179,6 +1275,22 @@ class SpeciationEngine:
             promote_eligible=promote_eligible,
             prune_eligible=prune_eligible,
         )
+        _emit_speciation_decision_effect(
+            action="evaluate_squad_fitness",
+            consumer_id="squads.fitness_consumer",
+            activation_mechanism="fractalpus.squads.speciation_engine:SpeciationEngine.evaluate_squad_fitness",
+            before=f"unevaluated:{squad.squad_id}",
+            after=f"evaluated:{squad.squad_id}:promote={promote_eligible}:prune={prune_eligible}",
+            receipt_id=f"fitness:{squad.squad_id}:{n_attempts}",
+            effective=True,
+            detail={
+                "squad_id": squad.squad_id,
+                "n_attempts": n_attempts,
+                "promote_eligible": promote_eligible,
+                "prune_eligible": prune_eligible,
+            },
+        )
+        return metrics
 
     def specialize_and_split(
         self,
@@ -1235,6 +1347,20 @@ class SpeciationEngine:
                 config=config,
             )
             children.append(child)
+        if children:
+            _emit_speciation_decision_effect(
+                action="specialize_and_split",
+                consumer_id="squads.speciation_split_consumer",
+                activation_mechanism="fractalpus.squads.speciation_engine:SpeciationEngine.specialize_and_split",
+                before=f"unsplit:{squad.squad_id}",
+                after=f"split:{squad.squad_id}:children={len(children)}",
+                receipt_id=f"split:{squad.squad_id}:{len(children)}",
+                effective=True,
+                detail={
+                    "squad_id": squad.squad_id,
+                    "children_count": len(children),
+                },
+            )
         return children
 
     def prune_underperformers(
@@ -1312,6 +1438,21 @@ class SpeciationEngine:
                     )
             else:
                 updated_squads.append(squad)
+
+        if pruned_ids:
+            _emit_speciation_decision_effect(
+                action="prune_underperformers",
+                consumer_id="squads.speciation_prune_consumer",
+                activation_mechanism="fractalpus.squads.speciation_engine:SpeciationEngine.prune_underperformers",
+                before=f"pool:{len(squads)}",
+                after=f"pruned:{len(pruned_ids)}",
+                receipt_id=f"prune:{','.join(pruned_ids)[:48]}",
+                effective=True,
+                detail={
+                    "pruned_ids": list(pruned_ids),
+                    "pruned_count": len(pruned_ids),
+                },
+            )
 
         return (updated_squads, pruned_ids, actions)
 
@@ -1531,7 +1672,30 @@ class SpeciationEngine:
                 )
 
         # 6. Persist squads.jsonl and merge overlays.jsonl cleanly.
+        persisted_state_changed = False
         if persist:
+            existing_squads_semantic = sorted(
+                (
+                    {
+                        k: v
+                        for k, v in s.to_dict().items()
+                        if k not in ("updated_utc", "blueprint_sha256")
+                    }
+                    for s in existing_squads
+                ),
+                key=lambda d: str(d.get("squad_id", "")),
+            )
+            final_squads_semantic = sorted(
+                (
+                    {
+                        k: v
+                        for k, v in s.to_dict().items()
+                        if k not in ("updated_utc", "blueprint_sha256")
+                    }
+                    for s in final_squads
+                ),
+                key=lambda d: str(d.get("squad_id", "")),
+            )
             store.save_squads_jsonl(final_squads)
             existing_overlays = store.load_overlays_jsonl()
             merged_by_overlay_id: dict[str, dict[str, Any]] = {}
@@ -1545,11 +1709,49 @@ class SpeciationEngine:
             for squad in final_squads:
                 for rec in _squad_to_overlay_records(squad):
                     merged_by_overlay_id[rec["overlay_id"]] = rec
-            store.save_overlays_jsonl(
-                passthrough_overlays + [merged_by_overlay_id[k] for k in sorted(merged_by_overlay_id)]
+            final_overlays = passthrough_overlays + [
+                merged_by_overlay_id[k] for k in sorted(merged_by_overlay_id)
+            ]
+            store.save_overlays_jsonl(final_overlays)
+            existing_overlays_semantic = [
+                {k: v for k, v in rec.items() if k != "updated_utc"}
+                for rec in existing_overlays
+            ]
+            final_overlays_semantic = [
+                {k: v for k, v in rec.items() if k != "updated_utc"}
+                for rec in final_overlays
+            ]
+            persisted_state_changed = (
+                existing_squads_semantic != final_squads_semantic
+                or existing_overlays_semantic != final_overlays_semantic
             )
 
         active_ids = tuple(s.squad_id for s in final_squads if s.state == "ACTIVE")
+        has_real_actions = bool(birthed_ids or promoted_ids or split_ids or pruned_ids)
+        cycle_effective = has_real_actions or persisted_state_changed
+
+        _emit_speciation_decision_effect(
+            action="run_speciation_cycle",
+            consumer_id="squads.speciation_cycle_consumer",
+            activation_mechanism="fractalpus.squads.speciation_engine:SpeciationEngine.run_speciation_cycle",
+            before=f"existing_squads:{len(existing_squads)}",
+            after=(
+                f"cycle:birthed={len(birthed_ids)}:promoted={len(promoted_ids)}"
+                f":split={len(split_ids)}:pruned={len(pruned_ids)}:active={len(active_ids)}"
+            ),
+            receipt_id=f"cycle:{root.name}:{len(final_squads)}",
+            effective=cycle_effective,
+            crashed=False,
+            detail={
+                "birthed_count": len(birthed_ids),
+                "promoted_count": len(promoted_ids),
+                "split_count": len(split_ids),
+                "pruned_count": len(pruned_ids),
+                "active_count": len(active_ids),
+                "persisted": bool(persist),
+                "persisted_state_changed": persisted_state_changed,
+            },
+        )
 
         return SpeciationReport(
             schema_version="1.0",
@@ -1666,4 +1868,18 @@ def resolve_squad_for_task(
             best_score = score
             best_squad = squad
 
+    _emit_speciation_decision_effect(
+        action="resolve_squad_for_task",
+        consumer_id="squads.task_resolver_consumer",
+        activation_mechanism="fractalpus.squads.speciation_engine:resolve_squad_for_task",
+        before=f"unresolved:{task_title[:48]}",
+        after=f"resolved:{best_squad.squad_id}" if best_squad is not None else "unresolved:none",
+        receipt_id=f"resolve:{best_squad.squad_id}" if best_squad is not None else "resolve:none",
+        effective=best_squad is not None,
+        crashed=False,
+        detail={
+            "squad_id": best_squad.squad_id if best_squad is not None else None,
+            "best_score": round(float(best_score), 4),
+        },
+    )
     return best_squad

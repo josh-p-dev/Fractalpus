@@ -24,6 +24,8 @@ from .models import (
     ExorcismAssessment,
     SemanticJudgment,
     _facade_attr,
+    emit_exorcist_decision_effect,
+    exorcist_ops_dir_context,
 )
 
 
@@ -166,7 +168,7 @@ def classify_three_buckets(
             for lane in bucket_c
         ]
 
-    return {
+    result = {
         "bucket_a_protected_invariants": tuple(bucket_a),
         "bucket_b_challenge_questions": tuple(bucket_b),
         "bucket_c_rescue_plan": tuple(bucket_c),
@@ -177,6 +179,36 @@ def classify_three_buckets(
             "uncapped_vision_prompts": uncapped_prompts,
         },
     }
+    emit_exorcist_decision_effect(
+        organ_id="fractalpus.exorcist_cells.classifier",
+        action="classify_three_buckets",
+        consumer_id="exorcist.bucket_classification_consumer",
+        activation_mechanism="fractalpus.exorcist_cells.classifier:classify_three_buckets",
+        before=(
+            f"judgments={len(judgments)},"
+            f"include_non_rule_docs={bool(include_non_rule_docs)}"
+        ),
+        after=(
+            f"bucket_a={len(bucket_a)},bucket_b={len(bucket_b)},"
+            f"bucket_c={len(bucket_c)},erosion={len(erosion_summaries)}"
+        ),
+        receipt_id=(
+            f"{evidence.repo_name}:classify:{len(judgments)}:"
+            f"{len(bucket_a)}-{len(bucket_b)}-{len(bucket_c)}"
+        ),
+        effective=bool(judgments),
+        ops_dir=Path(evidence.repo_root) / ".ops" if evidence.repo_root else None,
+        detail={
+            "repo_name": evidence.repo_name,
+            "judgments_count": len(judgments),
+            "bucket_a_count": len(bucket_a),
+            "bucket_b_count": len(bucket_b),
+            "bucket_c_lanes": len(bucket_c),
+            "erosion_count": len(erosion_summaries),
+            "include_non_rule_docs": bool(include_non_rule_docs),
+        },
+    )
+    return result
 
 
 def _compute_exorcism_score(
@@ -226,116 +258,182 @@ def evaluate_evidence_with_intelligence(
     jev_coverage_ratio: float | None = None
     jev_circuit_breaker_tripped = False
     jev_aborted_reason: str | None = None
+    target_ops_dir = Path(evidence.repo_root) / ".ops" if evidence.repo_root else None
 
-    if evaluator is not None:
-        mode = EVALUATION_MODE_CUSTOM_EVALUATOR
-        raw_out = evaluator(evidence)
-        judgments_list = [_coerce_judgment(item) for item in raw_out]
-    elif council_verdicts is not None:
-        mode = EVALUATION_MODE_COUNCIL_VERDICTS
-        judgments_list = [_coerce_judgment(item) for item in council_verdicts]
-    elif live_jev:
-        mode = EVALUATION_MODE_JEV_LIVE
-        jev_cls = _facade_attr("JevSemanticEvaluator", JevSemanticEvaluator)
-        jev_eval = jev_cls(model=jev_model, receipts_path=receipts_path)
-        judgments_list, receipts_list = jev_eval.evaluate(evidence)
-        jev_total_targets = int(jev_eval.last_total_targets)
-        jev_ok_count = sum(1 for r in receipts_list if r.get("status") == "ok")
-        jev_failed_count = max(0, jev_total_targets - jev_ok_count)
-        jev_coverage_ratio = (
-            round(jev_ok_count / jev_total_targets, 4)
-            if jev_total_targets > 0
-            else 1.0
+    with exorcist_ops_dir_context(target_ops_dir):
+        if evaluator is not None:
+            mode = EVALUATION_MODE_CUSTOM_EVALUATOR
+            raw_out = evaluator(evidence)
+            judgments_list = [_coerce_judgment(item) for item in raw_out]
+        elif council_verdicts is not None:
+            mode = EVALUATION_MODE_COUNCIL_VERDICTS
+            judgments_list = [_coerce_judgment(item) for item in council_verdicts]
+        elif live_jev:
+            mode = EVALUATION_MODE_JEV_LIVE
+            jev_cls = _facade_attr("JevSemanticEvaluator", JevSemanticEvaluator)
+            jev_eval = jev_cls(model=jev_model, receipts_path=receipts_path)
+            judgments_list, receipts_list = jev_eval.evaluate(evidence)
+            jev_total_targets = int(jev_eval.last_total_targets)
+            jev_ok_count = sum(1 for r in receipts_list if r.get("status") == "ok")
+            jev_failed_count = max(0, jev_total_targets - jev_ok_count)
+            jev_coverage_ratio = (
+                round(jev_ok_count / jev_total_targets, 4)
+                if jev_total_targets > 0
+                else 1.0
+            )
+            jev_circuit_breaker_tripped = bool(jev_eval.last_circuit_breaker_tripped)
+            jev_aborted_reason = jev_eval.last_aborted_reason
+            if (
+                not judgments_list
+                and receipts_list
+                and all(r.get("status") != "ok" for r in receipts_list)
+            ):
+                jev_total_outage = True
+        else:
+            mode = EVALUATION_MODE_HARVEST_ONLY
+
+        if mode == EVALUATION_MODE_HARVEST_ONLY:
+            empty_demon_counts = {axis: 0 for axis in _DEMON_AXES}
+            empty_erosion = {
+                "original_vision_signals": [
+                    str(c.get("subject", "")).strip()
+                    for c in evidence.git_archaeology.earliest_commits
+                    if str(c.get("subject", "")).strip()
+                ],
+                "erosion_summaries": [],
+                "uncapped_vision_prompts": [],
+            }
+            summary = {
+                "evaluation_mode": mode,
+                "total_judgments": 0,
+                "bucket_a_count": 0,
+                "bucket_b_count": 0,
+                "bucket_c_lanes": 0,
+                "demon_counts_by_axis": empty_demon_counts,
+                "exorcism_score": None,
+                "protected_invariants_intact": True,
+                "jev_total_targets": 0,
+                "jev_ok_count": 0,
+                "jev_failed_count": 0,
+                "jev_coverage_ratio": None,
+            }
+            emit_exorcist_decision_effect(
+                organ_id="fractalpus.exorcist_cells.classifier",
+                action="evaluate_evidence_with_intelligence",
+                consumer_id="exorcist.intelligence_assessment_consumer",
+                activation_mechanism=(
+                    "fractalpus.exorcist_cells.classifier:evaluate_evidence_with_intelligence"
+                ),
+                before=(
+                    f"mode={mode},repo={evidence.repo_name},"
+                    f"docs={len(evidence.instruction_docs)}"
+                ),
+                after=f"mode={mode},judgments=0,score=None",
+                receipt_id=f"{evidence.repo_name}:eval:{mode}:0",
+                effective=False,
+                ops_dir=target_ops_dir,
+                detail={
+                    "repo_name": evidence.repo_name,
+                    "evaluation_mode": mode,
+                    "total_judgments": 0,
+                    "bucket_a_count": 0,
+                    "bucket_b_count": 0,
+                    "bucket_c_lanes": 0,
+                    "exorcism_score": None,
+                    "jev_total_outage": False,
+                    "jev_partial_failure": False,
+                },
+            )
+            return ExorcismAssessment(
+                schema_version=SCHEMA_VERSION,
+                repo_root=evidence.repo_root,
+                repo_name=evidence.repo_name,
+                evaluation_mode=mode,
+                evidence=evidence,
+                judgments=(),
+                bucket_a_protected_invariants=(),
+                bucket_b_challenge_questions=(),
+                bucket_c_rescue_plan=(),
+                intent_erosion_report=empty_erosion,
+                exorcism_score=None,
+                jev_receipts=(),
+                summary=summary,
+            )
+
+        classify_fn = _facade_attr("classify_three_buckets", classify_three_buckets)
+        classified = classify_fn(
+            judgments_list, evidence, include_non_rule_docs=include_non_rule_docs
         )
-        jev_circuit_breaker_tripped = bool(jev_eval.last_circuit_breaker_tripped)
-        jev_aborted_reason = jev_eval.last_aborted_reason
-        if (
-            not judgments_list
-            and receipts_list
-            and all(r.get("status") != "ok" for r in receipts_list)
-        ):
-            jev_total_outage = True
-    else:
-        mode = EVALUATION_MODE_HARVEST_ONLY
+        bucket_a = classified["bucket_a_protected_invariants"]
+        bucket_b = classified["bucket_b_challenge_questions"]
+        bucket_c = classified["bucket_c_rescue_plan"]
+        erosion_report = classified["intent_erosion_report"]
+        demon_counts = classified["demon_counts_by_axis"]
 
-    if mode == EVALUATION_MODE_HARVEST_ONLY:
-        empty_demon_counts = {axis: 0 for axis in _DEMON_AXES}
-        empty_erosion = {
-            "original_vision_signals": [
-                str(c.get("subject", "")).strip()
-                for c in evidence.git_archaeology.earliest_commits
-                if str(c.get("subject", "")).strip()
-            ],
-            "erosion_summaries": [],
-            "uncapped_vision_prompts": [],
-        }
+        jev_partial_failure = mode == EVALUATION_MODE_JEV_LIVE and jev_failed_count > 0
+        score = _compute_exorcism_score(
+            evaluation_mode=mode,
+            bucket_b_count=len(bucket_b),
+            bucket_c_lanes=len(bucket_c),
+            erosion_count=len(erosion_report["erosion_summaries"]),
+            jev_total_outage=jev_total_outage,
+            jev_partial_failure=jev_partial_failure,
+        )
+
         summary = {
             "evaluation_mode": mode,
-            "total_judgments": 0,
-            "bucket_a_count": 0,
-            "bucket_b_count": 0,
-            "bucket_c_lanes": 0,
-            "demon_counts_by_axis": empty_demon_counts,
-            "exorcism_score": None,
+            "total_judgments": len(judgments_list),
+            "bucket_a_count": len(bucket_a),
+            "bucket_b_count": len(bucket_b),
+            "bucket_c_lanes": len(bucket_c),
+            "demon_counts_by_axis": demon_counts,
+            "exorcism_score": score,
             "protected_invariants_intact": True,
-            "jev_total_targets": 0,
-            "jev_ok_count": 0,
-            "jev_failed_count": 0,
-            "jev_coverage_ratio": None,
+            "jev_total_targets": jev_total_targets,
+            "jev_ok_count": jev_ok_count,
+            "jev_failed_count": jev_failed_count,
+            "jev_coverage_ratio": jev_coverage_ratio,
+            "jev_partial_failure": jev_partial_failure,
+            "jev_circuit_breaker_tripped": jev_circuit_breaker_tripped,
+            "jev_aborted_reason": jev_aborted_reason,
         }
-        return ExorcismAssessment(
-            schema_version=SCHEMA_VERSION,
-            repo_root=evidence.repo_root,
-            repo_name=evidence.repo_name,
-            evaluation_mode=mode,
-            evidence=evidence,
-            judgments=(),
-            bucket_a_protected_invariants=(),
-            bucket_b_challenge_questions=(),
-            bucket_c_rescue_plan=(),
-            intent_erosion_report=empty_erosion,
-            exorcism_score=None,
-            jev_receipts=(),
-            summary=summary,
+
+        emit_exorcist_decision_effect(
+            organ_id="fractalpus.exorcist_cells.classifier",
+            action="evaluate_evidence_with_intelligence",
+            consumer_id="exorcist.intelligence_assessment_consumer",
+            activation_mechanism=(
+                "fractalpus.exorcist_cells.classifier:evaluate_evidence_with_intelligence"
+            ),
+            before=(
+                f"mode={mode},repo={evidence.repo_name},"
+                f"docs={len(evidence.instruction_docs)}"
+            ),
+            after=(
+                f"mode={mode},judgments={len(judgments_list)},"
+                f"bucket_a={len(bucket_a)},bucket_b={len(bucket_b)},"
+                f"bucket_c={len(bucket_c)},score={score},outage={jev_total_outage}"
+            ),
+            receipt_id=f"{evidence.repo_name}:eval:{mode}:{len(judgments_list)}",
+            effective=not jev_total_outage,
+            crash_count=1 if jev_total_outage else 0,
+            ops_dir=target_ops_dir,
+            detail={
+                "repo_name": evidence.repo_name,
+                "evaluation_mode": mode,
+                "total_judgments": len(judgments_list),
+                "bucket_a_count": len(bucket_a),
+                "bucket_b_count": len(bucket_b),
+                "bucket_c_lanes": len(bucket_c),
+                "exorcism_score": score,
+                "jev_total_outage": jev_total_outage,
+                "jev_partial_failure": jev_partial_failure,
+                "jev_total_targets": jev_total_targets,
+                "jev_ok_count": jev_ok_count,
+                "jev_failed_count": jev_failed_count,
+                "jev_circuit_breaker_tripped": jev_circuit_breaker_tripped,
+            },
         )
-
-    classify_fn = _facade_attr("classify_three_buckets", classify_three_buckets)
-    classified = classify_fn(
-        judgments_list, evidence, include_non_rule_docs=include_non_rule_docs
-    )
-    bucket_a = classified["bucket_a_protected_invariants"]
-    bucket_b = classified["bucket_b_challenge_questions"]
-    bucket_c = classified["bucket_c_rescue_plan"]
-    erosion_report = classified["intent_erosion_report"]
-    demon_counts = classified["demon_counts_by_axis"]
-
-    jev_partial_failure = mode == EVALUATION_MODE_JEV_LIVE and jev_failed_count > 0
-    score = _compute_exorcism_score(
-        evaluation_mode=mode,
-        bucket_b_count=len(bucket_b),
-        bucket_c_lanes=len(bucket_c),
-        erosion_count=len(erosion_report["erosion_summaries"]),
-        jev_total_outage=jev_total_outage,
-        jev_partial_failure=jev_partial_failure,
-    )
-
-    summary = {
-        "evaluation_mode": mode,
-        "total_judgments": len(judgments_list),
-        "bucket_a_count": len(bucket_a),
-        "bucket_b_count": len(bucket_b),
-        "bucket_c_lanes": len(bucket_c),
-        "demon_counts_by_axis": demon_counts,
-        "exorcism_score": score,
-        "protected_invariants_intact": True,
-        "jev_total_targets": jev_total_targets,
-        "jev_ok_count": jev_ok_count,
-        "jev_failed_count": jev_failed_count,
-        "jev_coverage_ratio": jev_coverage_ratio,
-        "jev_partial_failure": jev_partial_failure,
-        "jev_circuit_breaker_tripped": jev_circuit_breaker_tripped,
-        "jev_aborted_reason": jev_aborted_reason,
-    }
 
     return ExorcismAssessment(
         schema_version=SCHEMA_VERSION,

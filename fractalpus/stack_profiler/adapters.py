@@ -150,6 +150,63 @@ def discover_adapters() -> list[StackAdapter]:
     return get_registered_adapters()
 
 
+def _has_recorded_stack_discovery(ops_dir: Path, detected_ids: list[str]) -> bool:
+    """Return True if *ops_dir* already logged this exact stack discovery."""
+    ledger = ops_dir / "capability_ledger.jsonl"
+    if not ledger.is_file():
+        return False
+    try:
+        for raw_line in ledger.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                continue
+            if row.get("capability_id") != __name__:
+                continue
+            detail = row.get("detail")
+            if not isinstance(detail, dict):
+                continue
+            if detail.get("event") != "stack_adapter_registry_discovered":
+                continue
+            effect = detail.get("decision_effect")
+            if isinstance(effect, dict):
+                delta = effect.get("behavioral_delta")
+                if isinstance(delta, dict) and delta.get("after") == detected_ids:
+                    return True
+    except (OSError, json.JSONDecodeError):
+        return False
+    return False
+
+
+def detect_registered_stacks(
+    snapshot: RepoSnapshot, *, ops_dir: Path | None = None,
+) -> list[StackDetection]:
+    """Dispatch the discovered registry once against the session's shared snapshot."""
+    detections = []
+    for adapter in discover_adapters():
+        match = adapter.detect(snapshot)
+        if match is not None:
+            detections.append(match)
+
+    if ops_dir is not None:
+        detected_ids = [match.stack_id for match in detections]
+        if not _has_recorded_stack_discovery(ops_dir, detected_ids):
+            from fractalpus.autophagy.runtime import record_consumer_decision
+
+            record_consumer_decision(
+                ops_dir,
+                producer=__name__,
+                consumer="fractalpus.stack_profiler.detector.profile_repo",
+                phase="session_start",
+                event="stack_adapter_registry_discovered",
+                before=[],
+                after=detected_ids,
+            )
+    return detections
+
+
 # ---------------------------------------------------------------------------
 # Helpers for package manager & manifest inspection
 # ---------------------------------------------------------------------------

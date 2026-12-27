@@ -2,10 +2,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 from typing import Callable
-from typing import Iterable
 import collections
 import json
 import os
@@ -18,6 +16,7 @@ from fractalpus.supervisor.common import (
     OrgPhysicsContract,
     TERMINAL_SHIFT_STATUSES,
     _default_brain_roots,
+    _emit_supervisor_decision_effect,
     _import_config_loader,
     _load_shift_cards_map,
     _parse_iso_utc_ts,
@@ -617,8 +616,28 @@ def has_active_descendants(
     """Breadth-first scan for active descendant conversation IDs (cycle-safe, max depth bounded)."""
     root_cid = str(parent_cid or "").strip()
     if not root_cid:
+        _emit_supervisor_decision_effect(
+            module_name="liveness",
+            action="has_active_descendants",
+            consumer_id="supervisor.descendant_liveness_consumer",
+            activation_mechanism="fractalpus.supervisor.liveness:has_active_descendants",
+            effective=False,
+            before="empty_cid",
+            after="descendants:0",
+            receipt_id="desc_liveness:empty",
+        )
         return []
     if active_children_fn is None and not _collect_candidate_shifts_dirs(shifts_dir, entry=entry) and not isinstance(entry, dict):
+        _emit_supervisor_decision_effect(
+            module_name="liveness",
+            action="has_active_descendants",
+            consumer_id="supervisor.descendant_liveness_consumer",
+            activation_mechanism="fractalpus.supervisor.liveness:has_active_descendants",
+            effective=False,
+            before=f"root:{root_cid}",
+            after="skipped:no_sources",
+            receipt_id=f"desc_liveness:{root_cid}",
+        )
         return []
     contract_max_depth = OrgPhysicsContract().max_depth
     effective_max_depth = min(max(0, int(max_depth)), contract_max_depth)
@@ -647,6 +666,16 @@ def has_active_descendants(
             visited.add(child_cid)
             descendants.append(child_cid)
             queue.append((child_cid, depth + 1))
+    _emit_supervisor_decision_effect(
+        module_name="liveness",
+        action="has_active_descendants",
+        consumer_id="supervisor.descendant_liveness_consumer",
+        activation_mechanism="fractalpus.supervisor.liveness:has_active_descendants",
+        effective=True,
+        before=f"root:{root_cid},max_depth:{effective_max_depth}",
+        after=f"descendants:{len(descendants)}",
+        receipt_id=f"desc_liveness:{root_cid}",
+    )
     return descendants
 
 
@@ -725,6 +754,16 @@ def check_child_liveness(
     }
     if background_task_busy and background_task_info:
         out["active_background_task"] = background_task_info
+    _emit_supervisor_decision_effect(
+        module_name="liveness",
+        action="check_child_liveness",
+        consumer_id="supervisor.liveness_consumer",
+        activation_mechanism="fractalpus.supervisor.liveness:check_child_liveness",
+        effective=bool(cid),
+        before=f"cid:{cid or 'empty'}",
+        after=f"busy:{out['busy']},reason:{reason},desc:{len(active_descendants)}",
+        receipt_id=f"liveness:{cid or 'empty'}",
+    )
     return out
 
 

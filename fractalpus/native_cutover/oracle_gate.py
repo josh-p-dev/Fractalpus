@@ -1589,6 +1589,74 @@ class CutoverGateSummary:
         )
 
 
+_ORACLE_GATE_ORGAN_ID = "fractalpus.native_cutover.oracle_gate"
+_ORACLE_GATE_CONSUMER_ID = "native_cutover.manager_oracle_consumer"
+_ORACLE_GATE_ACTIVATION_MECHANISM = (
+    "fractalpus/native_cutover/manager.py:NativeCutoverManager.evaluate_oracle"
+)
+_ORACLE_GATE_SURFACE = "session_start"
+_ORACLE_GATE_EVENT_VERIFIED = "native_cutover.oracle_gate.verdict_verified"
+_ORACLE_GATE_EVENT_RECEIPT_WRITTEN = "native_cutover.oracle_gate.receipt_written"
+_ORACLE_GATE_EVENT = _ORACLE_GATE_EVENT_VERIFIED
+
+
+def _emit_oracle_gate_decision_effect(
+    *,
+    effective: bool,
+    before: str,
+    after: str,
+    receipt_id: str,
+    phase: str = "session_start",
+    detail: Mapping[str, Any] | None = None,
+    crashed: bool = False,
+    event: str = _ORACLE_GATE_EVENT_VERIFIED,
+) -> dict[str, Any] | None:
+    if not os.environ.get("FRACTALPUS_OPS_DIR"):
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        merged_detail: dict[str, Any] = {
+            "surface": _ORACLE_GATE_SURFACE,
+        }
+        if detail:
+            for key, value in detail.items():
+                if key != "target":
+                    merged_detail[key] = value
+        merged_detail["event"] = str(event)
+        return record_organ_activation(
+            _ORACLE_GATE_ORGAN_ID,
+            phase=phase,
+            invoked=True,
+            effective=bool(effective),
+            detail=merged_detail,
+            ops_dir=None,
+            provenance="live_execution",
+            decision_contract={
+                "schema_version": "DecisionContractV1",
+                "producer_id": _ORACLE_GATE_ORGAN_ID,
+                "identified_consumer": _ORACLE_GATE_CONSUMER_ID,
+                "activation_mechanism": _ORACLE_GATE_ACTIVATION_MECHANISM,
+                "default_on": True,
+            },
+            decision_effect={
+                "schema_version": "DecisionEffectV1",
+                "producer_id": _ORACLE_GATE_ORGAN_ID,
+                "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+                "provenance": "live_execution",
+                "crash_count": 1 if crashed else 0,
+                "behavioral_delta": {
+                    "changed": bool(effective),
+                    "before": str(before),
+                    "after": str(after),
+                    "receipt_id": str(receipt_id),
+                },
+            },
+        )
+    except Exception:
+        return None
+
+
 class OracleCutoverGate:
     """Fail-closed NativeParetoOracle cutover gate for Blood M3 binaries."""
 
@@ -1678,7 +1746,7 @@ class OracleCutoverGate:
             promoted = False
             reasons.append("formal_proofs_failed")
 
-        return TargetGateReport(
+        report = TargetGateReport(
             target=target,
             candidate_path=exe_path.name,
             binary_sha256=binary_sha,
@@ -1705,6 +1773,20 @@ class OracleCutoverGate:
             passed_vectors=verdict.parity.passed,
             parity_mismatches=max(0, verdict.parity.total - verdict.parity.passed),
         )
+        _emit_oracle_gate_decision_effect(
+            effective=promoted,
+            before=f"candidate_unevaluated:{target}",
+            after=f"verdict:{'PROMOTE' if promoted else 'REJECT'}:{target}",
+            receipt_id=verdict.receipt_sha256 or f"eval:{target}",
+            detail={
+                "subject": target,
+                "verdict": report.verdict,
+                "promoted": promoted,
+                "parity_passed": report.parity_passed,
+                "parity_total": report.parity_total,
+            },
+        )
+        return report
 
     def evaluate_all(
         self,
@@ -1719,7 +1801,7 @@ class OracleCutoverGate:
         check_formal_proofs: bool = False,
     ) -> CutoverGateSummary:
         if not binaries:
-            return CutoverGateSummary(
+            summary = CutoverGateSummary(
                 schema_version=SCHEMA_VERSION,
                 release_tag=release_tag,
                 commit_sha=commit_sha,
@@ -1730,6 +1812,19 @@ class OracleCutoverGate:
                 targets={},
                 binary_hashes={},
             )
+            _emit_oracle_gate_decision_effect(
+                effective=False,
+                before="candidates_unevaluated",
+                after="summary:REJECT:count=0",
+                receipt_id=summary.receipt_sha256,
+                detail={
+                    "subjects": [],
+                    "promoted": False,
+                    "count": 0,
+                    "reasons": list(summary.reasons),
+                },
+            )
+            return summary
 
         reports: dict[str, TargetGateReport] = {}
         binary_hashes: dict[str, str] = {}
@@ -1769,7 +1864,7 @@ class OracleCutoverGate:
             for r in reports.values()
         )
         final_reasons = tuple(reasons) if reasons else ("all_targets_promoted",)
-        return CutoverGateSummary(
+        summary = CutoverGateSummary(
             schema_version=SCHEMA_VERSION,
             release_tag=release_tag,
             commit_sha=commit_sha,
@@ -1780,6 +1875,19 @@ class OracleCutoverGate:
             targets=reports,
             binary_hashes=binary_hashes,
         )
+        _emit_oracle_gate_decision_effect(
+            effective=promoted,
+            before="candidates_unevaluated",
+            after=f"summary:{'PROMOTE' if promoted else 'REJECT'}:count={len(reports)}",
+            receipt_id=summary.receipt_sha256,
+            detail={
+                "subjects": sorted(reports.keys()),
+                "promoted": promoted,
+                "count": len(reports),
+                "reasons": list(final_reasons),
+            },
+        )
+        return summary
 
     def write_verdict_receipt(
         self, summary: CutoverGateSummary, path: Path | str
@@ -1801,6 +1909,17 @@ class OracleCutoverGate:
             except OSError:
                 pass
             raise
+        _emit_oracle_gate_decision_effect(
+            effective=True,
+            before="receipt_unwritten",
+            after=f"receipt_written:{dest.name}",
+            receipt_id=summary.receipt_sha256,
+            event=_ORACLE_GATE_EVENT_RECEIPT_WRITTEN,
+            detail={
+                "receipt_file": dest.name,
+                "promoted": bool(summary.promoted),
+            },
+        )
         return dest
 
     def load_and_verify_verdict_receipt(
@@ -1811,103 +1930,143 @@ class OracleCutoverGate:
         signing_key: bytes | str | None = None,
     ) -> dict[str, Any]:
         receipt_path = Path(path)
+
+        def _finish(res: dict[str, Any]) -> dict[str, Any]:
+            ok = bool(res.get("ok"))
+            reason = str(res.get("reason") or "")
+            claimed = str(res.get("receipt_sha256") or "")
+            _emit_oracle_gate_decision_effect(
+                effective=ok,
+                before="receipt_unverified",
+                after=f"receipt:{'ok' if ok else reason}",
+                receipt_id=claimed or f"receipt_check:{reason}",
+                event=_ORACLE_GATE_EVENT_VERIFIED,
+                detail={
+                    "receipt_file": receipt_path.name,
+                    "ok": ok,
+                    "reason": reason,
+                    "promoted": bool(res.get("promoted", False)),
+                },
+            )
+            return res
+
         if not receipt_path.is_file():
-            return {
-                "ok": False,
-                "reason": "receipt_not_found",
-                "promoted": False,
-                "receipt_sha256": "",
-                "summary": None,
-            }
+            return _finish(
+                {
+                    "ok": False,
+                    "reason": "receipt_not_found",
+                    "promoted": False,
+                    "receipt_sha256": "",
+                    "summary": None,
+                }
+            )
         try:
             raw = json.loads(receipt_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            return {
-                "ok": False,
-                "reason": f"invalid_json:{exc}",
-                "promoted": False,
-                "receipt_sha256": "",
-                "summary": None,
-            }
+            return _finish(
+                {
+                    "ok": False,
+                    "reason": f"invalid_json:{exc}",
+                    "promoted": False,
+                    "receipt_sha256": "",
+                    "summary": None,
+                }
+            )
         if not isinstance(raw, dict):
-            return {
-                "ok": False,
-                "reason": "non_object_receipt",
-                "promoted": False,
-                "receipt_sha256": "",
-                "summary": None,
-            }
+            return _finish(
+                {
+                    "ok": False,
+                    "reason": "non_object_receipt",
+                    "promoted": False,
+                    "receipt_sha256": "",
+                    "summary": None,
+                }
+            )
 
         claimed_sha = str(raw.get("receipt_sha256", ""))
         canonical = {k: v for k, v in raw.items() if k != "receipt_sha256"}
         expected_sha = _sha256_canonical(canonical)
         if not (claimed_sha and hmac.compare_digest(claimed_sha, expected_sha)):
-            return {
-                "ok": False,
-                "reason": "receipt_sha256_mismatch",
-                "promoted": False,
-                "receipt_sha256": claimed_sha,
-                "summary": None,
-            }
-
-        if expected_binary_hashes is not None:
-            actual_hashes = raw.get("binary_hashes")
-            if not isinstance(actual_hashes, Mapping):
-                return {
+            return _finish(
+                {
                     "ok": False,
-                    "reason": "missing_binary_hashes",
+                    "reason": "receipt_sha256_mismatch",
                     "promoted": False,
                     "receipt_sha256": claimed_sha,
                     "summary": None,
                 }
+            )
+
+        if expected_binary_hashes is not None:
+            actual_hashes = raw.get("binary_hashes")
+            if not isinstance(actual_hashes, Mapping):
+                return _finish(
+                    {
+                        "ok": False,
+                        "reason": "missing_binary_hashes",
+                        "promoted": False,
+                        "receipt_sha256": claimed_sha,
+                        "summary": None,
+                    }
+                )
             for target_name, exp_digest in expected_binary_hashes.items():
                 got_digest = str(actual_hashes.get(target_name, ""))
                 if not (
                     got_digest
                     and hmac.compare_digest(got_digest, str(exp_digest))
                 ):
-                    return {
-                        "ok": False,
-                        "reason": f"binary_hash_mismatch:{target_name}",
-                        "promoted": False,
-                        "receipt_sha256": claimed_sha,
-                        "summary": None,
-                    }
+                    return _finish(
+                        {
+                            "ok": False,
+                            "reason": f"binary_hash_mismatch:{target_name}",
+                            "promoted": False,
+                            "receipt_sha256": claimed_sha,
+                            "summary": None,
+                        }
+                    )
 
         if signing_key is not None:
             raw_targets = raw.get("targets")
             if not isinstance(raw_targets, Mapping) or not raw_targets:
-                return {
-                    "ok": False,
-                    "reason": "missing_targets_for_signature_check",
-                    "promoted": False,
-                    "receipt_sha256": claimed_sha,
-                    "summary": None,
-                }
+                return _finish(
+                    {
+                        "ok": False,
+                        "reason": "missing_targets_for_signature_check",
+                        "promoted": False,
+                        "receipt_sha256": claimed_sha,
+                        "summary": None,
+                    }
+                )
             for target_name, tdata in raw_targets.items():
                 vdict = tdata.get("verdict_dict") if isinstance(tdata, Mapping) else None
                 if not isinstance(vdict, Mapping):
-                    return {
-                        "ok": False,
-                        "reason": f"missing_verdict_dict:{target_name}",
-                        "promoted": False,
-                        "receipt_sha256": claimed_sha,
-                        "summary": None,
-                    }
+                    return _finish(
+                        {
+                            "ok": False,
+                            "reason": f"missing_verdict_dict:{target_name}",
+                            "promoted": False,
+                            "receipt_sha256": claimed_sha,
+                            "summary": None,
+                        }
+                    )
                 vres = verify_native_pareto_verdict(vdict, signing_key)
                 if not vres.get("ok"):
-                    return {
-                        "ok": False,
-                        "reason": f"signature_invalid:{target_name}:{vres.get('reason')}",
-                        "promoted": False,
-                        "receipt_sha256": claimed_sha,
-                        "summary": None,
-                    }
+                    return _finish(
+                        {
+                            "ok": False,
+                            "reason": f"signature_invalid:{target_name}:{vres.get('reason')}",
+                            "promoted": False,
+                            "receipt_sha256": claimed_sha,
+                            "summary": None,
+                        }
+                    )
 
-        return {
-            "ok": True,
-            "reason": "ok",
-            "promoted": bool(raw.get("promoted", False)),
-            "receipt_sha256": claimed_sha,
-            "summary": raw,
-        }
+        return _finish(
+            {
+                "ok": True,
+                "reason": "ok",
+                "promoted": bool(raw.get("promoted", False)),
+                "receipt_sha256": claimed_sha,
+                "summary": raw,
+            }
+        )

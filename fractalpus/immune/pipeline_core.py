@@ -6,6 +6,7 @@ import argparse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import posixpath
 import re
@@ -126,6 +127,62 @@ __all__ = [
     "severity_to_priority",
     "verified_friction_to_receipt",
 ]
+
+
+def _emit_pipeline_core_decision_effect(
+    *,
+    action: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.immune.pipeline_core"
+    consumer_id = "fractalpus.immune.arena_consumer"
+    surface = "session_start"
+    event = "friction_pipeline_core_ingestion_normalized"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": f"{surface}:{event}",
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"{surface}:{event}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"surface": surface, "event": event, "action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _default_challenger_model() -> str:
@@ -523,13 +580,23 @@ def ingest_github_issue(issue_payload: Mapping[str, Any]) -> FrictionReceipt:
         re.IGNORECASE | re.MULTILINE,
     )
     observed = (body[: repro_match.start()].strip() if repro_match else body)[:_EXCERPT_LIMIT]
-    return _finalize_receipt(
+    receipt = _finalize_receipt(
         bug_id,
         "github_issue",
         title,
         severity,
         (target_files, repro_commands, expected, observed, body),
     )
+    _emit_pipeline_core_decision_effect(
+        action="ingest_github_issue",
+        before="raw_github_issue",
+        after=f"normalized:{receipt.bug_id}",
+        receipt_id=receipt.raw_sha256,
+        effective=True,
+        ops_dir=None,
+        detail={"source_kind": receipt.source_kind, "bug_id": receipt.bug_id},
+    )
+    return receipt
 
 
 def ingest_graveyard_scar(scar_record: Mapping[str, Any]) -> FrictionReceipt:
@@ -571,13 +638,23 @@ def ingest_graveyard_scar(scar_record: Mapping[str, Any]) -> FrictionReceipt:
         or ""
     ).strip()[:_EXCERPT_LIMIT]
     body = json.dumps(dict(scar_record), sort_keys=True, ensure_ascii=False)
-    return _finalize_receipt(
+    receipt = _finalize_receipt(
         bug_id,
         "graveyard_scar",
         title,
         severity,
         (target_files, repro_commands, expected, observed, body),
     )
+    _emit_pipeline_core_decision_effect(
+        action="ingest_graveyard_scar",
+        before="raw_graveyard_scar",
+        after=f"normalized:{receipt.bug_id}",
+        receipt_id=receipt.raw_sha256,
+        effective=True,
+        ops_dir=None,
+        detail={"source_kind": receipt.source_kind, "bug_id": receipt.bug_id},
+    )
+    return receipt
 
 
 def ingest_friction_candidate(candidate_record: Mapping[str, Any]) -> FrictionReceipt:
@@ -626,13 +703,23 @@ def ingest_friction_candidate(candidate_record: Mapping[str, Any]) -> FrictionRe
         or ""
     ).strip()[:_EXCERPT_LIMIT]
     body = json.dumps(dict(candidate_record), sort_keys=True, ensure_ascii=False)
-    return _finalize_receipt(
+    receipt = _finalize_receipt(
         bug_id,
         "friction_candidate",
         title,
         severity,
         (target_files, repro_commands, expected, observed, body),
     )
+    _emit_pipeline_core_decision_effect(
+        action="ingest_friction_candidate",
+        before="raw_friction_candidate",
+        after=f"normalized:{receipt.bug_id}",
+        receipt_id=receipt.raw_sha256,
+        effective=True,
+        ops_dir=None,
+        detail={"source_kind": receipt.source_kind, "bug_id": receipt.bug_id},
+    )
+    return receipt
 
 
 def verified_friction_to_receipt(friction: VerifiedFriction) -> FrictionReceipt:
@@ -843,8 +930,22 @@ def run_friction_to_pr(
         "receipt": active_receipt.to_dict(),
         "rail_check": rail_res.to_dict(),
     }
+    run_ops_dir = (active_root / ".ops") if (active_root / ".ops").is_dir() else None
     if not rail_res.allowed:
         payload["status"] = "BLOCKED_IMMUTABLE_RAIL"
+        _emit_pipeline_core_decision_effect(
+            action="run_friction_to_pr",
+            before="raw_friction_run",
+            after=str(payload["status"]),
+            receipt_id=str(rail_res.receipt_sha256),
+            effective=True,
+            ops_dir=run_ops_dir,
+            detail={
+                "pipeline_exit_code": EXIT_IMMUTABLE_RAIL,
+                "status": str(payload["status"]),
+                "bug_id": active_receipt.bug_id,
+            },
+        )
         return EXIT_IMMUTABLE_RAIL, payload
     repro_res = confirm_failing_repro(
         active_receipt,
@@ -857,6 +958,19 @@ def run_friction_to_pr(
     if not repro_res.repro_confirmed:
         payload["status"] = repro_res.status
         exit_code = EXIT_ERROR if repro_res.status == "SANDBOX_DIR_NOT_EMPTY" else EXIT_REPRO_NOT_CONFIRMED
+        _emit_pipeline_core_decision_effect(
+            action="run_friction_to_pr",
+            before="raw_friction_run",
+            after=str(payload["status"]),
+            receipt_id=str(rail_res.receipt_sha256),
+            effective=True,
+            ops_dir=run_ops_dir,
+            detail={
+                "pipeline_exit_code": exit_code,
+                "status": str(payload["status"]),
+                "bug_id": active_receipt.bug_id,
+            },
+        )
         return exit_code, payload
     extras = _run_arena_stages(
         cfg,
@@ -870,8 +984,34 @@ def run_friction_to_pr(
     verdict_dict = extras.get("verdict")
     if isinstance(verdict_dict, Mapping) and verdict_dict.get("decision") == "REJECT_ALL":
         payload["status"] = "REJECT_ALL"
+        _emit_pipeline_core_decision_effect(
+            action="run_friction_to_pr",
+            before="raw_friction_run",
+            after=str(payload["status"]),
+            receipt_id=str(rail_res.receipt_sha256),
+            effective=True,
+            ops_dir=run_ops_dir,
+            detail={
+                "pipeline_exit_code": EXIT_REJECT_ALL,
+                "status": str(payload["status"]),
+                "bug_id": active_receipt.bug_id,
+            },
+        )
         return EXIT_REJECT_ALL, payload
     payload["status"] = "OK"
+    _emit_pipeline_core_decision_effect(
+        action="run_friction_to_pr",
+        before="raw_friction_run",
+        after=str(payload["status"]),
+        receipt_id=str(rail_res.receipt_sha256),
+        effective=True,
+        ops_dir=run_ops_dir,
+        detail={
+            "pipeline_exit_code": EXIT_OK,
+            "status": str(payload["status"]),
+            "bug_id": active_receipt.bug_id,
+        },
+    )
     return EXIT_OK, payload
 
 

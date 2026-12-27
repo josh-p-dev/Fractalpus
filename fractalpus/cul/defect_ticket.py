@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
@@ -111,6 +112,61 @@ def _extract_bbox_from_element(elem: Mapping[str, Any]) -> dict[str, int]:
 
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _emit_organ_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: str | os.PathLike[str] | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.defect_ticket"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True)
@@ -280,6 +336,20 @@ def build_defect_ticket(
     errors = validate_defect_ticket(ticket, require_receipt=require_receipt)
     if errors:
         raise ValueError(f"Invalid DefectTicket: {'; '.join(errors)}")
+    _emit_organ_decision_effect(
+        action="build_defect_ticket",
+        consumer_id="fractalpus.cul.defect_ticket.DefectTicket",
+        activation_mechanism="fractalpus.cul.defect_ticket:build_defect_ticket",
+        before="raw_ticket_fields",
+        after=f"ticket:{ticket.defect_class}:{ticket.severity}",
+        receipt_id=ticket.defect_id,
+        effective=True,
+        detail={
+            "defect_class": ticket.defect_class,
+            "severity": ticket.severity,
+            "receipt_kind": ticket.receipt_kind,
+        },
+    )
     return ticket
 
 
@@ -1062,6 +1132,16 @@ def detect_all_defect_classes(
         raw_findings.extend(detect_component_width_text_truncation(elements))
 
     if not raw_findings:
+        _emit_organ_decision_effect(
+            action="detect_all_defect_classes",
+            consumer_id="fractalpus.cul.defect_ticket.DefectTicket",
+            activation_mechanism="fractalpus.cul.defect_ticket:detect_all_defect_classes",
+            before="visual_inputs",
+            after="tickets:0",
+            receipt_id=f"detect_all:{(image_sha256 or 'none')[:12]}:0",
+            effective=False,
+            detail={"ticket_count": 0},
+        )
         return []
 
     tickets: list[DefectTicket] = []
@@ -1084,6 +1164,16 @@ def detect_all_defect_classes(
             require_receipt=require_receipt,
         )
         tickets.append(ticket)
+    _emit_organ_decision_effect(
+        action="detect_all_defect_classes",
+        consumer_id="fractalpus.cul.defect_ticket.DefectTicket",
+        activation_mechanism="fractalpus.cul.defect_ticket:detect_all_defect_classes",
+        before="visual_inputs",
+        after=f"tickets:{len(tickets)}",
+        receipt_id=f"detect_all:{(image_sha256 or 'none')[:12]}:{len(tickets)}",
+        effective=bool(tickets),
+        detail={"ticket_count": len(tickets)},
+    )
     return tickets
 
 
@@ -1482,4 +1572,14 @@ def detect_html_defects(html: str) -> list[HuntDefect]:
         )
 
     defects.sort(key=lambda d: (_SEVERITY_RANK.get(d.severity, 9), -d.confidence, d.defect_id))
+    _emit_organ_decision_effect(
+        action="detect_html_defects",
+        consumer_id="fractalpus.cul.counterfactual_harness",
+        activation_mechanism="fractalpus.cul.defect_ticket:detect_html_defects",
+        before="html_snapshot",
+        after=f"hunt_defects:{len(defects)}",
+        receipt_id=f"html_scan:{len(defects)}",
+        effective=bool(defects),
+        detail={"defect_count": len(defects)},
+    )
     return defects

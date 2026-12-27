@@ -105,6 +105,61 @@ _UNICODE_BURST_SAMPLE = "héllo_世界_🚀_42.50"
 _HOTKEY_SEQUENCE = ("Ctrl+A", "Tab", "Shift+Tab", "Ctrl+C", "Ctrl+V")
 
 
+def _emit_cul_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.zero_axtree_gauntlet"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": max(0, int(crash_count)),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 @dataclass(frozen=True)
 class FaultInjectionConfig:
     """Optional fault injectors for adversarial self-testing."""
@@ -215,20 +270,51 @@ def assert_private_artifacts_dir(artifacts_dir: Path | str) -> Path:
     """Fail-closed privacy rail: artifacts MUST reside in ``.ops/captures`` or temp."""
     resolved = Path(artifacts_dir).resolve()
     parts_lower = [p.lower() for p in resolved.parts]
+    path_digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
 
     # Allow inside .ops/captures
     for idx in range(len(parts_lower) - 1):
         if parts_lower[idx] == ".ops" and parts_lower[idx + 1] == "captures":
+            _emit_cul_decision_effect(
+                action="assert_private_artifacts_dir",
+                consumer_id="fractalpus.cul.zero_axtree_gauntlet.ZeroAxTreeGauntlet",
+                activation_mechanism="ZeroAxTreeGauntlet.__init__ / direct assert_private_artifacts_dir privacy rail check",
+                before="unvalidated_artifacts_dir",
+                after="private_ops_captures",
+                receipt_id=f"privacy_rail:ops_captures:{path_digest}",
+                effective=True,
+                detail={"allowed_root": ".ops/captures"},
+            )
             return resolved
 
     # Allow inside OS temp directory
     temp_root = Path(tempfile.gettempdir()).resolve()
     try:
         resolved.relative_to(temp_root)
+        _emit_cul_decision_effect(
+            action="assert_private_artifacts_dir",
+            consumer_id="fractalpus.cul.zero_axtree_gauntlet.ZeroAxTreeGauntlet",
+            activation_mechanism="ZeroAxTreeGauntlet.__init__ / direct assert_private_artifacts_dir privacy rail check",
+            before="unvalidated_artifacts_dir",
+            after="private_temp_dir",
+            receipt_id=f"privacy_rail:temp:{path_digest}",
+            effective=True,
+            detail={"allowed_root": "os_temp_dir"},
+        )
         return resolved
     except ValueError:
         pass
 
+    _emit_cul_decision_effect(
+        action="assert_private_artifacts_dir",
+        consumer_id="fractalpus.cul.zero_axtree_gauntlet.ZeroAxTreeGauntlet",
+        activation_mechanism="ZeroAxTreeGauntlet.__init__ / direct assert_private_artifacts_dir privacy rail check",
+        before="unvalidated_artifacts_dir",
+        after="privacy_rail_violation",
+        receipt_id=f"privacy_rail:rejected:{path_digest}",
+        effective=False,
+        detail={"rejected": True},
+    )
     raise ValueError(
         "Hard Privacy Rail violation: gauntlet artifacts_dir must be inside "
         f"'.ops/captures/' or OS temp dir, got {resolved}"
@@ -926,6 +1012,28 @@ class ZeroAxTreeGauntlet:
         # Honest zero-token local estimate via SSOT budget ledger function
         est_cost = estimate_hosted_jev_cost_usd(input_tokens=0, output_tokens=0)
 
+        passed = exit_code == EXIT_OK
+        is_verified_live = bool(self.live_verified) and self.execution_mode != "synthetic_headless"
+        _emit_cul_decision_effect(
+            action="run_gauntlet",
+            consumer_id="fractalpus.cul.zero_axtree_gauntlet.GauntletReport",
+            activation_mechanism="ZeroAxTreeGauntlet.run adversarial scenario pack execution",
+            before=f"scenarios:{len(selected)}:pending",
+            after=f"exit_code:{exit_code}:failures:{len(all_failures)}",
+            receipt_id=f"gauntlet:{self.execution_mode}:{exit_code}:{len(results)}:{emitted}:{deduped}",
+            effective=bool(passed and is_verified_live),
+            crash_count=0,
+            detail={
+                "execution_mode": self.execution_mode,
+                "live_verified": bool(self.live_verified),
+                "exit_code": exit_code,
+                "scenarios": list(selected),
+                "failures": len(all_failures),
+                "defects_emitted": emitted,
+                "defects_deduplicated": deduped,
+            },
+        )
+
         return GauntletReport(
             schema_version=SCHEMA_VERSION,
             provenance=self.provenance,
@@ -936,7 +1044,7 @@ class ZeroAxTreeGauntlet:
             if isinstance(self.live_hdesk_receipt, dict)
             else None,
             exit_code=exit_code,
-            passed=exit_code == EXIT_OK,
+            passed=passed,
             scenarios=results,
             defects_emitted=emitted,
             defects_deduplicated=deduped,

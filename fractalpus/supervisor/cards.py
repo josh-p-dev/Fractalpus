@@ -15,6 +15,7 @@ from fractalpus.supervisor.common import (
     _atomic_write_json,
     _bus_io_canonical_path_key,
     _card_file_lock,
+    _emit_supervisor_decision_effect,
     _import_config_loader,
     _is_nonempty_str,
     _normalize_bus_level,
@@ -463,6 +464,16 @@ def _stamp_retired_shift_cards(
     """Locate and atomically stamp all shift cards associated with `cid` as retired or draining."""
     clean_cid = str(cid or "").strip()
     if not clean_cid:
+        _emit_supervisor_decision_effect(
+            module_name="cards",
+            action="stamp_retired_shift_cards",
+            consumer_id="supervisor.card_stamp_consumer",
+            activation_mechanism="fractalpus.supervisor.cards:_stamp_retired_shift_cards",
+            effective=False,
+            before="empty_cid",
+            after="updated:0",
+            receipt_id="stamp:empty",
+        )
         return []
     ts = now_utc or _utc_now_iso()
     write_json = atomic_write_json_fn or _atomic_write_json
@@ -539,6 +550,16 @@ def _stamp_retired_shift_cards(
             updated_card["updated_utc"] = ts
             write_json(cp, updated_card)
         updated_paths.append(str(cp))
+    _emit_supervisor_decision_effect(
+        module_name="cards",
+        action="stamp_retired_shift_cards",
+        consumer_id="supervisor.card_stamp_consumer",
+        activation_mechanism="fractalpus.supervisor.cards:_stamp_retired_shift_cards",
+        effective=bool(updated_paths),
+        before=f"cid:{clean_cid},status:{status}",
+        after=f"updated:{len(updated_paths)},archived:{bool(archived)}",
+        receipt_id=f"stamp:{clean_cid}:{status}",
+    )
     return updated_paths
 
 
@@ -590,6 +611,17 @@ def prune_shift_cards(
                 updated["updated_utc"] = ts
                 write_json(cp, updated)
             pruned.append(str(cp))
+    _emit_supervisor_decision_effect(
+        module_name="cards",
+        action="prune_shift_cards",
+        consumer_id="supervisor.card_prune_consumer",
+        activation_mechanism="fractalpus.supervisor.cards:prune_shift_cards",
+        effective=False if dry_run else bool(len(pruned) > 0),
+        provenance="dry_run" if dry_run else "live_execution",
+        before=f"scanned:{scanned},dry_run:{bool(dry_run)}",
+        after=f"pruned:{len(pruned)},dry_run:{bool(dry_run)}",
+        receipt_id=f"prune:{resolved_shifts_dir.name if resolved_shifts_dir is not None else 'none'}",
+    )
     return {
         "shifts_dir": str(resolved_shifts_dir) if resolved_shifts_dir is not None else "",
         "dry_run": bool(dry_run),
@@ -1075,11 +1107,31 @@ def rebind_children(
 
     clean_new_parent = str(new_parent_cid or "").strip()
     if not clean_new_parent:
+        _emit_supervisor_decision_effect(
+            module_name="cards",
+            action="rebind_children",
+            consumer_id="supervisor.rebind_consumer",
+            activation_mechanism="fractalpus.supervisor.cards:rebind_children",
+            effective=False,
+            before="empty_new_parent",
+            after="rc:2",
+            receipt_id="rebind:invalid_parent",
+        )
         return {"action": "rebind", "error": "--parent-cid (or --to-parent) must be a non-empty string."}, 2
 
     clean_from_parent = str(from_parent_cid or "").strip()
     raw_manifest = str(manifest_path or "").strip()
     if not raw_manifest and not clean_from_parent:
+        _emit_supervisor_decision_effect(
+            module_name="cards",
+            action="rebind_children",
+            consumer_id="supervisor.rebind_consumer",
+            activation_mechanism="fractalpus.supervisor.cards:rebind_children",
+            effective=False,
+            before="missing_manifest_and_from_parent",
+            after="rc:2",
+            receipt_id="rebind:missing_source",
+        )
         return {"action": "rebind", "error": "Provide --manifest and/or --from-parent."}, 2
 
     mp: pathlib.Path | None = None
@@ -1088,12 +1140,43 @@ def rebind_children(
     if raw_manifest:
         mp = pathlib.Path(raw_manifest).resolve()
         if not mp.is_file():
+            _emit_supervisor_decision_effect(
+                module_name="cards",
+                action="rebind_children",
+                consumer_id="supervisor.rebind_consumer",
+                activation_mechanism="fractalpus.supervisor.cards:rebind_children",
+                effective=False,
+                before=f"manifest:{mp.name}",
+                after="error:manifest_not_found,rc:2",
+                receipt_id=f"rebind:{clean_new_parent}",
+            )
             return {"action": "rebind", "error": f"Manifest not found: {mp}"}, 2
         try:
             manifest = json.loads(mp.read_text(encoding="utf-8-sig"))
         except Exception as exc:
+            _emit_supervisor_decision_effect(
+                module_name="cards",
+                action="rebind_children",
+                consumer_id="supervisor.rebind_consumer",
+                activation_mechanism="fractalpus.supervisor.cards:rebind_children",
+                effective=False,
+                before=f"manifest:{mp.name}",
+                after="error:manifest_read_failed,rc:2",
+                receipt_id=f"rebind:{clean_new_parent}",
+                crash_count=1,
+            )
             return {"action": "rebind", "error": f"Failed to read manifest {mp}: {exc}"}, 2
         if not isinstance(manifest, dict) or not isinstance(manifest.get("conversations"), list):
+            _emit_supervisor_decision_effect(
+                module_name="cards",
+                action="rebind_children",
+                consumer_id="supervisor.rebind_consumer",
+                activation_mechanism="fractalpus.supervisor.cards:rebind_children",
+                effective=False,
+                before=f"manifest:{mp.name}",
+                after="error:invalid_manifest_shape,rc:2",
+                receipt_id=f"rebind:{clean_new_parent}",
+            )
             return {"action": "rebind", "error": f"Manifest must be a JSON object with a 'conversations' list: {mp}"}, 2
 
     all_shifts_dirs = _resolve_all_shifts_dirs_for_manifest(
@@ -1128,6 +1211,16 @@ def rebind_children(
         if slot_filter:
             targets = [e for e in all_entries if str(e.get("slot") or "").strip() == slot_filter]
             if not targets:
+                _emit_supervisor_decision_effect(
+                    module_name="cards",
+                    action="rebind_children",
+                    consumer_id="supervisor.rebind_consumer",
+                    activation_mechanism="fractalpus.supervisor.cards:rebind_children",
+                    effective=False,
+                    before=f"slot:{slot_filter}",
+                    after="error:slot_not_found,rc:2",
+                    receipt_id=f"rebind:{clean_new_parent}",
+                )
                 return {"action": "rebind", "error": f"Slot {slot_filter!r} not found in manifest {mp}"}, 2
         else:
             targets = all_entries
@@ -1162,6 +1255,16 @@ def rebind_children(
         if slot_filter:
             targets = [e for e in targets if str(e.get("slot") or "").strip() == slot_filter]
             if not targets:
+                _emit_supervisor_decision_effect(
+                    module_name="cards",
+                    action="rebind_children",
+                    consumer_id="supervisor.rebind_consumer",
+                    activation_mechanism="fractalpus.supervisor.cards:rebind_children",
+                    effective=False,
+                    before=f"slot:{slot_filter},from:{clean_from_parent}",
+                    after="error:slot_not_found,rc:2",
+                    receipt_id=f"rebind:{clean_new_parent}",
+                )
                 return {"action": "rebind", "error": f"Slot {slot_filter!r} not found under parent {clean_from_parent!r}"}, 2
         discovered_count = len(targets)
 
@@ -1676,6 +1779,18 @@ def rebind_children(
         "warnings": warnings,
     }
     exit_code = 1 if (notify_errors or had_card_write_error) else 0
+    _emit_supervisor_decision_effect(
+        module_name="cards",
+        action="rebind_children",
+        consumer_id="supervisor.rebind_consumer",
+        activation_mechanism="fractalpus.supervisor.cards:rebind_children",
+        effective=False if dry_run else bool(exit_code == 0),
+        provenance="dry_run" if dry_run else "live_execution",
+        before=f"from:{old_parent_summary or 'unknown'},discovered:{discovered_count}",
+        after=f"to:{clean_new_parent},rebound:{len(rebound)},unchanged:{len(unchanged)},skipped:{len(skipped)},rc:{exit_code}",
+        receipt_id=f"rebind:{clean_new_parent}",
+        crash_count=1 if (notify_errors or had_card_write_error) else 0,
+    )
     return result, exit_code
 
 

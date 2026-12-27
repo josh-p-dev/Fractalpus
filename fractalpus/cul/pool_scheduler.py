@@ -42,7 +42,12 @@ T = TypeVar("T")
 _VALID_TIERS = (0, 1, 2, 3)
 _MAX_TX_RETRIES = 8
 
-JEV_MODEL_NAME = "jev-1.16.0"
+try:
+    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+except Exception:  # pragma: no cover - fallback when run outside repo root
+    MODEL_SLUG_JEV_1_16_0 = "jev-1.16.0"
+
+JEV_MODEL_NAME = MODEL_SLUG_JEV_1_16_0
 JEV_PRICING_TIER = "TypeSafe Std 2027"
 JEV_INPUT_USD_PER_MILLION_TOKENS = TYPESAFE_STD_2027_INPUT_USD_PER_1M
 JEV_OUTPUT_USD_PER_MILLION_TOKENS = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
@@ -71,6 +76,61 @@ def estimate_jev_cost_usd(
 
 
 DEFAULT_TIER3_ESTIMATED_COST_USD = estimate_jev_cost_usd(DEFAULT_JEV_VISION_INPUT_TOKENS)
+
+
+def _emit_cul_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.pool_scheduler"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def probe_live_host_headroom() -> dict[str, Any]:
@@ -161,13 +221,34 @@ def compute_headroom_slots(
         usable_bytes = max(
             0.0, float(ram_available_bytes) - float(min_free_ram_gb) * (1024**3)
         )
-        slots = int(usable_bytes // (float(per_slot_ram_mb) * (1024**2)))
-        return max(min_slots, slots)
+        slots = max(min_slots, int(usable_bytes // (float(per_slot_ram_mb) * (1024**2))))
+        _emit_cul_decision_effect(
+            action="compute_headroom_slots",
+            consumer_id="PoolScheduler",
+            activation_mechanism="dynamic_ram_headroom_sizing",
+            before=f"ram_available_bytes={int(ram_available_bytes)}",
+            after=f"slots={slots}",
+            receipt_id=f"headroom:{slots}:{per_slot_ram_mb}",
+            effective=True,
+            detail={"slots": slots, "per_slot_ram_mb": per_slot_ram_mb},
+        )
+        return slots
 
     cpu_count = resolved_headroom.get("cpu_count")
     if isinstance(cpu_count, bool) or not isinstance(cpu_count, int) or cpu_count < 1:
         cpu_count = os.cpu_count() or 4
-    return max(min_slots, cpu_count * 4)
+    slots = max(min_slots, cpu_count * 4)
+    _emit_cul_decision_effect(
+        action="compute_headroom_slots",
+        consumer_id="PoolScheduler",
+        activation_mechanism="dynamic_cpu_headroom_sizing",
+        before=f"cpu_count={cpu_count}",
+        after=f"slots={slots}",
+        receipt_id=f"headroom:{slots}:{per_slot_ram_mb}",
+        effective=True,
+        detail={"slots": slots, "per_slot_ram_mb": per_slot_ram_mb},
+    )
+    return slots
 
 
 SURFACE_DESKTOP_HDESK = "desktop_hdesk"
@@ -237,7 +318,7 @@ class PoolScheduler:
         tier3_per_slot_ram_mb: float = 512.0,
         paid_budget_usd: float | None = None,
         budget_ledger: BudgetLedger | None = None,
-        budget_scope_key: str = "cul:tier3:jev-1.16.0",
+        budget_scope_key: str = f"cul:tier3:{JEV_MODEL_NAME}",
         circuit_breaker_threshold: int = 5,
         circuit_breaker_cooldown_sec: float = 30.0,
         kill_switch: Callable[[], bool] | None = None,
@@ -687,6 +768,20 @@ class PoolScheduler:
             if fencing_token > self._last_fencing_token:
                 self._last_fencing_token = fencing_token
 
+        _emit_cul_decision_effect(
+            action="acquire_lease",
+            consumer_id="PoolScheduler.execute",
+            activation_mechanism="tier_lease_fencing",
+            before="lease:none",
+            after=f"lease:granted:{fencing_token}",
+            receipt_id=lease_id,
+            effective=True,
+            detail={
+                "tier": tier,
+                "fencing_token": fencing_token,
+                "worker_id": worker_id,
+            },
+        )
         return TierLease(
             lease_id=lease_id,
             worker_id=worker_id,
@@ -700,14 +795,31 @@ class PoolScheduler:
     def release_lease(self, lease: TierLease) -> None:
         """Release a previously acquired lease."""
 
-        def _release(conn: sqlite3.Connection) -> None:
-            conn.execute(
+        def _release(conn: sqlite3.Connection) -> int:
+            cur = conn.execute(
                 "UPDATE pool_leases SET released = 1 "
-                "WHERE lease_id = ? AND fencing_token = ?",
+                "WHERE lease_id = ? AND fencing_token = ? AND released = 0",
                 (lease.lease_id, lease.fencing_token),
             )
+            return cur.rowcount
 
-        self._run_write_tx(_release)
+        released_rows = self._run_write_tx(_release)
+        was_effective = released_rows == 1
+        _emit_cul_decision_effect(
+            action="release_lease",
+            consumer_id="PoolScheduler.execute",
+            activation_mechanism="tier_lease_release",
+            before=f"lease:active:{lease.fencing_token}",
+            after="lease:released" if was_effective else "lease:noop",
+            receipt_id=lease.lease_id,
+            effective=was_effective,
+            detail={
+                "tier": lease.tier,
+                "fencing_token": lease.fencing_token,
+                "worker_id": lease.worker_id,
+                "rowcount": released_rows,
+            },
+        )
 
     @staticmethod
     def _normalize_surface_key(surface_kind: str, surface_id: str) -> tuple[str, str]:
@@ -846,6 +958,16 @@ class PoolScheduler:
     ) -> SurfaceSlotLease:
         """Acquire an isolated multi-surface slot lease with FIFO fairness and fencing."""
         if self._closed:
+            _emit_cul_decision_effect(
+                action="acquire_surface_lease",
+                consumer_id="cul.surface_worker",
+                activation_mechanism="surface_slot_fencing",
+                before=f"surface:{surface_kind}:requested",
+                after="surface:denied:SCHEDULER_CLOSED",
+                receipt_id=f"surface:{surface_kind}:{surface_id}",
+                effective=False,
+                detail={"surface_kind": surface_kind, "code": "SCHEDULER_CLOSED"},
+            )
             raise CulError("PoolScheduler is closed", code="SCHEDULER_CLOSED")
         self._check_kill_switch()
         if surface_kind not in VALID_SURFACE_KINDS:
@@ -870,6 +992,20 @@ class PoolScheduler:
         if allow_foreground_steal:
             with self._surface_lock:
                 self._focus_collision_rejections += 1
+            _emit_cul_decision_effect(
+                action="acquire_surface_lease",
+                consumer_id="cul.surface_worker",
+                activation_mechanism="surface_focus_isolation",
+                before=f"surface:{surface_kind}:foreground_steal_requested",
+                after="surface:denied:FOCUS_COLLISION_FORBIDDEN",
+                receipt_id=f"surface:{surface_kind}:{surface_id_clean}",
+                effective=False,
+                detail={
+                    "worker_id": worker_id_clean,
+                    "surface_kind": surface_kind,
+                    "code": "FOCUS_COLLISION_FORBIDDEN",
+                },
+            )
             raise PermissionDeniedError(
                 "Foreground focus steal is forbidden on isolated multi-surface slots",
                 code="FOCUS_COLLISION_FORBIDDEN",
@@ -912,6 +1048,20 @@ class PoolScheduler:
                     if reclaimed:
                         self._surface_cond.notify_all()
                     if self._closed:
+                        _emit_cul_decision_effect(
+                            action="acquire_surface_lease",
+                            consumer_id="cul.surface_worker",
+                            activation_mechanism="surface_slot_fencing",
+                            before=f"surface:{surface_kind}:waiting",
+                            after="surface:denied:SCHEDULER_CLOSED",
+                            receipt_id=f"surface:{surface_kind}:{surface_id_clean}",
+                            effective=False,
+                            detail={
+                                "worker_id": worker_id_clean,
+                                "surface_kind": surface_kind,
+                                "code": "SCHEDULER_CLOSED",
+                            },
+                        )
                         raise CulError(
                             "PoolScheduler is closed", code="SCHEDULER_CLOSED"
                         )
@@ -933,6 +1083,20 @@ class PoolScheduler:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
                         self._surface_contention_timeouts += 1
+                        _emit_cul_decision_effect(
+                            action="acquire_surface_lease",
+                            consumer_id="cul.surface_worker",
+                            activation_mechanism="surface_slot_fair_queue",
+                            before=f"surface:{surface_kind}:waiting",
+                            after="surface:denied:SURFACE_SLOT_CONTENTION",
+                            receipt_id=f"surface:{surface_kind}:{surface_id_clean}",
+                            effective=False,
+                            detail={
+                                "worker_id": worker_id_clean,
+                                "surface_kind": surface_kind,
+                                "code": "SURFACE_SLOT_CONTENTION",
+                            },
+                        )
                         raise CulError(
                             "Surface slot contention timeout",
                             code="SURFACE_SLOT_CONTENTION",
@@ -1064,6 +1228,21 @@ class PoolScheduler:
                 }
             self._surface_cond.notify_all()
 
+        _emit_cul_decision_effect(
+            action="acquire_surface_lease",
+            consumer_id="cul.surface_worker",
+            activation_mechanism="surface_slot_fencing",
+            before=f"surface:{surface_kind}:requested",
+            after=f"surface:granted:{fencing_token}",
+            receipt_id=lease_id,
+            effective=True,
+            detail={
+                "worker_id": worker_id_clean,
+                "surface_kind": surface_kind,
+                "surface_id": surface_id_clean,
+                "fencing_token": fencing_token,
+            },
+        )
         return lease
 
     def release_surface_lease(self, lease: SurfaceSlotLease) -> bool:
@@ -1154,6 +1333,16 @@ class PoolScheduler:
     ) -> ClipboardLease:
         """Acquire the strictly exclusive global clipboard lease via FIFO queueing."""
         if self._closed:
+            _emit_cul_decision_effect(
+                action="acquire_clipboard_lease",
+                consumer_id="cul.clipboard_worker",
+                activation_mechanism="clipboard_exclusive_fencing",
+                before="clipboard:requested",
+                after="clipboard:denied:SCHEDULER_CLOSED",
+                receipt_id=f"clipboard:{surface_id}",
+                effective=False,
+                detail={"code": "SCHEDULER_CLOSED"},
+            )
             raise CulError("PoolScheduler is closed", code="SCHEDULER_CLOSED")
         self._check_kill_switch()
         if not isinstance(worker_id, str) or not worker_id.strip():
@@ -1181,6 +1370,19 @@ class PoolScheduler:
                     if self._reclaim_expired_clipboard_lease_locked(now):
                         self._clipboard_cond.notify_all()
                     if self._closed:
+                        _emit_cul_decision_effect(
+                            action="acquire_clipboard_lease",
+                            consumer_id="cul.clipboard_worker",
+                            activation_mechanism="clipboard_exclusive_fencing",
+                            before="clipboard:waiting",
+                            after="clipboard:denied:SCHEDULER_CLOSED",
+                            receipt_id=f"clipboard:{surface_id_clean}",
+                            effective=False,
+                            detail={
+                                "worker_id": worker_id_clean,
+                                "code": "SCHEDULER_CLOSED",
+                            },
+                        )
                         raise CulError(
                             "PoolScheduler is closed", code="SCHEDULER_CLOSED"
                         )
@@ -1198,6 +1400,19 @@ class PoolScheduler:
 
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
+                        _emit_cul_decision_effect(
+                            action="acquire_clipboard_lease",
+                            consumer_id="cul.clipboard_worker",
+                            activation_mechanism="clipboard_exclusive_fencing",
+                            before="clipboard:waiting",
+                            after="clipboard:denied:CLIPBOARD_CONTENTION",
+                            receipt_id=f"clipboard:{surface_id_clean}",
+                            effective=False,
+                            detail={
+                                "worker_id": worker_id_clean,
+                                "code": "CLIPBOARD_CONTENTION",
+                            },
+                        )
                         raise CulError(
                             "Exclusive clipboard lease contention timeout",
                             code="CLIPBOARD_CONTENTION",
@@ -1249,6 +1464,19 @@ class PoolScheduler:
                 self._clipboard_collision_rejections += 1
                 self._clipboard_reserved = False
                 self._clipboard_cond.notify_all()
+                _emit_cul_decision_effect(
+                    action="acquire_clipboard_lease",
+                    consumer_id="cul.clipboard_worker",
+                    activation_mechanism="clipboard_exclusive_fencing",
+                    before="clipboard:reserved",
+                    after="clipboard:denied:CLIPBOARD_COLLISION",
+                    receipt_id=lease_id,
+                    effective=False,
+                    detail={
+                        "worker_id": worker_id_clean,
+                        "code": "CLIPBOARD_COLLISION",
+                    },
+                )
                 raise CulError(
                     "Clipboard collision detected",
                     code="CLIPBOARD_COLLISION",
@@ -1263,6 +1491,20 @@ class PoolScheduler:
             self._clipboard_leases_issued += 1
             self._clipboard_cond.notify_all()
 
+        _emit_cul_decision_effect(
+            action="acquire_clipboard_lease",
+            consumer_id="cul.clipboard_worker",
+            activation_mechanism="clipboard_exclusive_fencing",
+            before="clipboard:requested",
+            after=f"clipboard:granted:{fencing_token}",
+            receipt_id=lease_id,
+            effective=True,
+            detail={
+                "worker_id": worker_id_clean,
+                "surface_id": surface_id_clean,
+                "fencing_token": fencing_token,
+            },
+        )
         return lease
 
     def release_clipboard_lease(self, lease: ClipboardLease) -> bool:
@@ -1491,6 +1733,21 @@ class PoolScheduler:
             )
         _, _, _, remaining = self._sync_budget_snapshot_locked()
         if remaining <= 0.0 or remaining < estimated_cost_usd:
+            _emit_cul_decision_effect(
+                action="budget_check",
+                consumer_id="PoolScheduler.execute",
+                activation_mechanism="budget_ledger_enforcement",
+                before=f"remaining_usd={remaining:.6f}",
+                after="budget:denied:BUDGET_EXHAUSTED",
+                receipt_id=f"budget:{self._budget_scope_key}",
+                effective=False,
+                detail={
+                    "tier": tier,
+                    "scope_key": self._budget_scope_key,
+                    "remaining_paid_budget_usd": remaining,
+                    "estimated_cost_usd": float(estimated_cost_usd),
+                },
+            )
             raise BudgetExhaustedError(
                 "Paid Tier-3 budget exhausted",
                 code="BUDGET_EXHAUSTED",
@@ -1501,6 +1758,21 @@ class PoolScheduler:
                     "estimated_cost_usd": float(estimated_cost_usd),
                 },
             )
+        _emit_cul_decision_effect(
+            action="budget_check",
+            consumer_id="PoolScheduler.execute",
+            activation_mechanism="budget_ledger_enforcement",
+            before=f"remaining_usd={remaining:.6f}",
+            after=f"budget:approved:{float(estimated_cost_usd):.6f}",
+            receipt_id=f"budget:{self._budget_scope_key}",
+            effective=True,
+            detail={
+                "tier": tier,
+                "scope_key": self._budget_scope_key,
+                "remaining_paid_budget_usd": remaining,
+                "estimated_cost_usd": float(estimated_cost_usd),
+            },
+        )
         return remaining
 
     def check_budget(
@@ -1537,6 +1809,21 @@ class PoolScheduler:
                 )
             except InsufficientBudgetError as exc:
                 self._sync_budget_snapshot_locked()
+                _emit_cul_decision_effect(
+                    action="budget_check",
+                    consumer_id="PoolScheduler.execute",
+                    activation_mechanism="budget_ledger_reservation",
+                    before=f"cost_usd={cost:.6f}",
+                    after="budget:denied:BUDGET_EXHAUSTED",
+                    receipt_id=f"budget:{self._budget_scope_key}:{worker_id}",
+                    effective=False,
+                    crash_count=1,
+                    detail={
+                        "tier": tier,
+                        "scope_key": self._budget_scope_key,
+                        "estimated_cost_usd": cost,
+                    },
+                )
                 raise BudgetExhaustedError(
                     "Paid Tier-3 budget exhausted",
                     code="BUDGET_EXHAUSTED",
@@ -1597,27 +1884,27 @@ class PoolScheduler:
     ) -> T:
         """Execute *fn* under tier semaphore, lease fencing, budget, and circuit controls."""
         self._validate_tier(tier)
-        self._check_kill_switch()
-        self.check_circuit(app_origin)
-        if tier in (0, 1, 2):
-            handle: ReservationHandle | None = None
-            reserved = 0.0
-        else:
-            cost = self._resolve_tier3_cost(
-                estimated_cost_usd, input_tokens, output_tokens
-            )
-            handle, reserved = self._reserve_paid_budget(
-                worker_id,
-                tier,
-                cost,
-                lease_ttl_sec=lease_ttl_sec,
-            )
+        handle: ReservationHandle | None = None
+        reserved = 0.0
         committed = False
         rollback_reason = "aborted"
         is_tier3 = tier == 3
         sem = self._tier3_sem if is_tier3 else self._tier0_2_sem
 
         try:
+            self._check_kill_switch()
+            self.check_circuit(app_origin)
+            if tier not in (0, 1, 2):
+                cost = self._resolve_tier3_cost(
+                    estimated_cost_usd, input_tokens, output_tokens
+                )
+                handle, reserved = self._reserve_paid_budget(
+                    worker_id,
+                    tier,
+                    cost,
+                    lease_ttl_sec=lease_ttl_sec,
+                )
+
             sem.acquire()
             with self._stats_lock:
                 if is_tier3:
@@ -1648,6 +1935,20 @@ class PoolScheduler:
                     with self._stats_lock:
                         self._total_executions += 1
                     self.record_app_success(app_origin)
+                    _emit_cul_decision_effect(
+                        action="execute",
+                        consumer_id="cul.caller",
+                        activation_mechanism="pool_scheduler_execution",
+                        before=f"exec:pending:tier={tier}",
+                        after=f"exec:completed:tier={tier}",
+                        receipt_id=lease.lease_id,
+                        effective=True,
+                        detail={
+                            "tier": tier,
+                            "worker_id": worker_id,
+                            "fencing_token": lease.fencing_token,
+                        },
+                    )
                     return result
                 finally:
                     try:
@@ -1664,6 +1965,21 @@ class PoolScheduler:
         except BaseException as exc:
             if rollback_reason == "aborted":
                 rollback_reason = f"exception:{type(exc).__name__}"
+            _emit_cul_decision_effect(
+                action="execute",
+                consumer_id="cul.caller",
+                activation_mechanism="pool_scheduler_execution",
+                before=f"exec:pending:tier={tier}",
+                after=f"exec:failed:{type(exc).__name__}",
+                receipt_id=f"exec:{worker_id}:tier={tier}",
+                effective=False,
+                crash_count=1,
+                detail={
+                    "tier": tier,
+                    "worker_id": worker_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
             raise
         finally:
             if not committed:

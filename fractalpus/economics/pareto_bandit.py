@@ -16,9 +16,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+import contextlib
+import contextvars
 import hashlib
 import math
 import os
+import pathlib
 import time
 from typing import Any
 
@@ -45,9 +48,11 @@ __all__ = [
     "SurrogateScore",
     "TraceStep",
     "TradeoffVector",
+    "economics_provenance_scope",
     "parse_tradeoff_vector",
     "price_surrogate_call_usd",
     "replay_nonstationary_trace",
+    "resolve_economics_provenance",
 ]
 
 
@@ -60,6 +65,98 @@ def _validate_finite(name: str, value: float) -> float:
     if not math.isfinite(val):
         raise ValueError(f"{name} must be finite, got {value!r}")
     return val
+
+
+_VALID_PROVENANCES = frozenset({"live_execution", "dry_run", "synthetic_test"})
+_ACTIVE_PROVENANCE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "fractalpus_economics_provenance",
+    default=None,
+)
+
+
+def resolve_economics_provenance(provenance: str | None = None) -> str:
+    """Resolve and validate economics ledger provenance."""
+    resolved = (
+        provenance
+        if provenance is not None
+        else (_ACTIVE_PROVENANCE.get() or "live_execution")
+    )
+    if resolved not in _VALID_PROVENANCES:
+        raise ValueError(
+            f"provenance must be one of {sorted(_VALID_PROVENANCES)}, got {resolved!r}"
+        )
+    return resolved
+
+
+@contextlib.contextmanager
+def economics_provenance_scope(provenance: str):
+    """Temporarily set active economics provenance in the current context."""
+    if provenance not in _VALID_PROVENANCES:
+        raise ValueError(
+            f"provenance must be one of {sorted(_VALID_PROVENANCES)}, got {provenance!r}"
+        )
+    token = _ACTIVE_PROVENANCE.set(provenance)
+    try:
+        yield provenance
+    finally:
+        _ACTIVE_PROVENANCE.reset(token)
+
+
+def _emit_pareto_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str | None = None,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    resolved_provenance = resolve_economics_provenance(provenance)
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.economics.pareto_bandit"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": resolved_provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"economics:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=resolved_provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def price_surrogate_call_usd(input_tokens: int, output_tokens: int = 0) -> float:
@@ -557,6 +654,21 @@ class ParetoBandit:
 
         assert best_arm is not None
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        _emit_pareto_decision_effect(
+            action="select_arm",
+            consumer_id="fractalpus.routing.bandit_router",
+            activation_mechanism="fractalpus.economics.pareto_bandit:ParetoBandit.select_arm",
+            before=f"candidates:{len(candidates)}:lambda={self.lambda_t:.4f}",
+            after=f"selected:{best_arm.arm_id}:score={best_score:.4f}",
+            receipt_id=f"pareto_select:{best_arm.arm_id}:step={self.total_steps}",
+            effective=True,
+            detail={
+                "arm_id": best_arm.arm_id,
+                "candidates": len(candidates),
+                "fallback_active": bool(best_meta[3]),
+                "step": self.total_steps,
+            },
+        )
         return RouteDecision(
             arm_id=best_arm.arm_id,
             score=best_score,
@@ -602,6 +714,8 @@ class ParetoBandit:
             ):
                 self.surrogate_fallback_triggered = True
 
+        prev_step = self.total_steps
+        prev_lambda = self.lambda_t
         self.total_steps += 1
         self.total_spend_usd += total_step_cost
 
@@ -616,6 +730,21 @@ class ParetoBandit:
             self.forgetting_gamma * self.lambda_t
             + self.dual_step_size * inst_excess
             + self.dual_cum_weight * cum_pressure,
+        )
+        _emit_pareto_decision_effect(
+            action="update",
+            consumer_id="fractalpus.routing.bandit_state",
+            activation_mechanism="fractalpus.economics.pareto_bandit:ParetoBandit.update",
+            before=f"step:{prev_step}:lambda={prev_lambda:.4f}",
+            after=f"step:{self.total_steps}:lambda={self.lambda_t:.4f}",
+            receipt_id=f"pareto_update:{arm_id}:step={self.total_steps}",
+            effective=True,
+            detail={
+                "arm_id": arm_id,
+                "step": self.total_steps,
+                "total_step_cost": round(total_step_cost, 8),
+                "lambda_t": round(self.lambda_t, 6),
+            },
         )
 
     def pareto_frontier(self) -> list[ParetoPoint]:
@@ -846,92 +975,93 @@ def replay_nonstationary_trace(
     ucb_c: float = 0.22,
 ) -> ReplaySummary:
     """Replay a non-stationary trace of arm rewards, costs, shocks, and surrogate predictions."""
-    bandit = ParetoBandit(
-        arms=initial_arms,
-        target_budget_per_step=target_budget_per_step,
-        tradeoff_vector=tradeoff_vector,
-        forgetting_gamma=forgetting_gamma,
-        dual_step_size=dual_step_size,
-        dual_cum_weight=dual_cum_weight,
-        ucb_c=ucb_c,
-    )
-
-    total_reward = 0.0
-    total_route_ms = 0.0
-    pull_counts: dict[str, int] = {a: 0 for a in bandit.arm_ids}
-
-    cold_start_registered_at: int | None = None
-    cold_start_converged_steps: int = 0
-    cold_start_converged: bool = False
-
-    for step_idx, raw_step in enumerate(trace):
-        step = _coerce_trace_step(raw_step)
-
-        for spec in step.register_arms:
-            bandit.register_arm(spec)
-            pull_counts.setdefault(spec.arm_id, 0)
-            if cold_start_arm is not None and spec.arm_id == cold_start_arm:
-                cold_start_registered_at = step_idx
-
-        eligible = [a for a in bandit.arm_ids if a in step.rewards]
-        decision = bandit.select_arm(eligible_arms=eligible)
-        total_route_ms += decision.cpu_route_ms
-
-        chosen = decision.arm_id
-        pull_counts[chosen] = pull_counts.get(chosen, 0) + 1
-
-        direct_r = float(step.rewards[chosen])
-        cost_usd = float(step.costs_usd[chosen])
-        latency_ms = float(step.latencies_ms[chosen])
-
-        surr_r: float | None = None
-        surr_cost_usd = 0.0
-        if step.surrogates is not None and chosen in step.surrogates:
-            raw_s = float(step.surrogates[chosen])
-            surr_r = (1.0 - _clamp(raw_s, 0.0, 1.0)) if adversarial_invert_surrogate else raw_s
-            surr_cost_usd = price_surrogate_call_usd(
-                step.surrogate_input_tokens,
-                step.surrogate_output_tokens,
-            )
-
-        bandit.update(
-            chosen,
-            direct_reward=direct_r,
-            surrogate_reward=surr_r,
-            cost_usd=cost_usd,
-            latency_ms=latency_ms,
-            surrogate_cost_usd=surr_cost_usd,
+    with economics_provenance_scope("synthetic_test"):
+        bandit = ParetoBandit(
+            arms=initial_arms,
+            target_budget_per_step=target_budget_per_step,
+            tradeoff_vector=tradeoff_vector,
+            forgetting_gamma=forgetting_gamma,
+            dual_step_size=dual_step_size,
+            dual_cum_weight=dual_cum_weight,
+            ucb_c=ucb_c,
         )
-        total_reward += direct_r
 
-        if (
-            cold_start_arm is not None
-            and cold_start_registered_at is not None
-            and not cold_start_converged
-            and cold_start_arm in step.rewards
-        ):
-            arm_metrics = bandit.get_arm(cold_start_arm)
-            if arm_metrics.n_direct >= 3:
-                est_r = arm_metrics.estimate_mixed_reward(bandit._global_corr)[0]
-                true_r = float(step.rewards[cold_start_arm])
-                if abs(est_r - true_r) <= cold_start_convergence_tol:
-                    cold_start_converged = True
-                    cold_start_converged_steps = (step_idx - cold_start_registered_at) + 1
+        total_reward = 0.0
+        total_route_ms = 0.0
+        pull_counts: dict[str, int] = {a: 0 for a in bandit.arm_ids}
 
-    n_steps = len(trace)
-    if cold_start_arm is not None and cold_start_registered_at is not None and not cold_start_converged:
-        cold_start_converged_steps = n_steps - cold_start_registered_at
+        cold_start_registered_at: int | None = None
+        cold_start_converged_steps: int = 0
+        cold_start_converged: bool = False
 
-    return ReplaySummary(
-        budget_overshoot_pct=bandit.budget_overshoot_pct,
-        cold_start_steps=cold_start_converged_steps,
-        avg_cpu_route_ms=(total_route_ms / n_steps) if n_steps > 0 else 0.0,
-        mean_reward=(total_reward / n_steps) if n_steps > 0 else 0.0,
-        surrogate_fallback_triggered=bandit.surrogate_fallback_triggered,
-        pareto_frontier_points=[pt.to_dict() for pt in bandit.pareto_frontier()],
-        total_steps=n_steps,
-        total_spend_usd=bandit.total_spend_usd,
-        total_budget_usd=bandit.total_budget_usd,
-        final_lambda=bandit.lambda_t,
-        arm_pull_counts=pull_counts,
-    )
+        for step_idx, raw_step in enumerate(trace):
+            step = _coerce_trace_step(raw_step)
+
+            for spec in step.register_arms:
+                bandit.register_arm(spec)
+                pull_counts.setdefault(spec.arm_id, 0)
+                if cold_start_arm is not None and spec.arm_id == cold_start_arm:
+                    cold_start_registered_at = step_idx
+
+            eligible = [a for a in bandit.arm_ids if a in step.rewards]
+            decision = bandit.select_arm(eligible_arms=eligible)
+            total_route_ms += decision.cpu_route_ms
+
+            chosen = decision.arm_id
+            pull_counts[chosen] = pull_counts.get(chosen, 0) + 1
+
+            direct_r = float(step.rewards[chosen])
+            cost_usd = float(step.costs_usd[chosen])
+            latency_ms = float(step.latencies_ms[chosen])
+
+            surr_r: float | None = None
+            surr_cost_usd = 0.0
+            if step.surrogates is not None and chosen in step.surrogates:
+                raw_s = float(step.surrogates[chosen])
+                surr_r = (1.0 - _clamp(raw_s, 0.0, 1.0)) if adversarial_invert_surrogate else raw_s
+                surr_cost_usd = price_surrogate_call_usd(
+                    step.surrogate_input_tokens,
+                    step.surrogate_output_tokens,
+                )
+
+            bandit.update(
+                chosen,
+                direct_reward=direct_r,
+                surrogate_reward=surr_r,
+                cost_usd=cost_usd,
+                latency_ms=latency_ms,
+                surrogate_cost_usd=surr_cost_usd,
+            )
+            total_reward += direct_r
+
+            if (
+                cold_start_arm is not None
+                and cold_start_registered_at is not None
+                and not cold_start_converged
+                and cold_start_arm in step.rewards
+            ):
+                arm_metrics = bandit.get_arm(cold_start_arm)
+                if arm_metrics.n_direct >= 3:
+                    est_r = arm_metrics.estimate_mixed_reward(bandit._global_corr)[0]
+                    true_r = float(step.rewards[cold_start_arm])
+                    if abs(est_r - true_r) <= cold_start_convergence_tol:
+                        cold_start_converged = True
+                        cold_start_converged_steps = (step_idx - cold_start_registered_at) + 1
+
+        n_steps = len(trace)
+        if cold_start_arm is not None and cold_start_registered_at is not None and not cold_start_converged:
+            cold_start_converged_steps = n_steps - cold_start_registered_at
+
+        return ReplaySummary(
+            budget_overshoot_pct=bandit.budget_overshoot_pct,
+            cold_start_steps=cold_start_converged_steps,
+            avg_cpu_route_ms=(total_route_ms / n_steps) if n_steps > 0 else 0.0,
+            mean_reward=(total_reward / n_steps) if n_steps > 0 else 0.0,
+            surrogate_fallback_triggered=bandit.surrogate_fallback_triggered,
+            pareto_frontier_points=[pt.to_dict() for pt in bandit.pareto_frontier()],
+            total_steps=n_steps,
+            total_spend_usd=bandit.total_spend_usd,
+            total_budget_usd=bandit.total_budget_usd,
+            final_lambda=bandit.lambda_t,
+            arm_pull_counts=pull_counts,
+        )

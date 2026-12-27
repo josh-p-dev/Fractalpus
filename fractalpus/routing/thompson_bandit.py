@@ -18,6 +18,7 @@ import math
 from pathlib import Path
 import random
 import sqlite3
+import time
 from typing import Any
 
 from fractalpus.budget.ledger import (
@@ -1132,8 +1133,10 @@ class ContextualThompsonBandit:
         cfg: dict[str, Any] | None = None,
         task_spec: Mapping[str, Any] | None = None,
         feature_vector: RoutingFeatureVectorV1 | None = None,
+        emit_ledger: bool = True,
     ) -> BanditSelection:
         _ = cfg  # Reserved for future catalog-driven overrides.
+        t0 = time.perf_counter()
         clamped_u = _clamp_unit_float(epistemic_uncertainty)
         candidates = self._candidate_gears(
             min_gear=min_gear,
@@ -1317,13 +1320,22 @@ class ContextualThompsonBandit:
             feature_vector=rfv.to_dict(),
         )
 
-        self._record_route(selection, pre_shift_gear, task_spec)
+        elapsed_ms = max(0.001, round((time.perf_counter() - t0) * 1000.0, 3))
+        if emit_ledger:
+            self._record_route(selection, pre_shift_gear, task_spec, elapsed_ms=elapsed_ms)
         return selection
 
     def _record_route(
-        self, selection: BanditSelection, pre_shift_gear: str, task_spec: Mapping[str, Any] | None,
+        self,
+        selection: BanditSelection,
+        pre_shift_gear: str,
+        task_spec: Mapping[str, Any] | None,
+        *,
+        elapsed_ms: float = 0.001,
     ) -> None:
         """Record the pre-dispatch recommendation, before downstream safety clamps."""
+        if self._ops_dir is None or not Path(self._ops_dir).is_dir():
+            return
         from fractalpus.effective_work import DECISION_CONTRACT_SCHEMA, DECISION_EFFECT_SCHEMA
         from fractalpus.octopus_ledger.emitter import record_organ_activation
 
@@ -1352,6 +1364,7 @@ class ContextualThompsonBandit:
                 "selected_gear": selection.selected_gear,
                 "feature_hash": selection.feature_hash,
                 "shifted_for_uncertainty": selection.shifted_for_uncertainty,
+                "elapsed_ms": elapsed_ms,
             },
             decision_contract={
                 "schema_version": DECISION_CONTRACT_SCHEMA,
@@ -1384,6 +1397,7 @@ class ContextualThompsonBandit:
         cfg: dict[str, Any] | None = None,
         task_spec: Mapping[str, Any] | None = None,
         feature_vector: RoutingFeatureVectorV1 | None = None,
+        emit_ledger: bool = True,
     ) -> BanditSelection:
         """Select a gear calibrated by empirical posteriors and epistemic uncertainty."""
         return self.select(
@@ -1401,6 +1415,7 @@ class ContextualThompsonBandit:
             cfg=cfg,
             task_spec=task_spec,
             feature_vector=feature_vector,
+            emit_ledger=emit_ledger,
         )
 
 

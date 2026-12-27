@@ -2,8 +2,68 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Sequence
+
+from fractalpus.voi_planner.token_accounting import get_voi_telemetry_provenance
+
+
+def _emit_manifest_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str | None = None,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.voi_planner.manifest_compiler"
+    resolved_provenance = provenance or get_voi_telemetry_provenance()
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": resolved_provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"voi_planner:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=resolved_provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _normalize_epic_issue(epic_issue: int | str | None) -> int | str | None:
@@ -87,6 +147,31 @@ def compile_voi_scout_manifest(
     summary = decision.to_dict()
     summary["selected_count"] = len(decision.selected)
     summary["skipped_count"] = len(decision.skipped)
+
+    is_effective = bool(conversations) and decision.stop_reason != "no_candidates"
+    _emit_manifest_decision_effect(
+        action="compile_voi_scout_manifest",
+        consumer_id="org_bus.manifest_launch_consumer",
+        activation_mechanism="fractalpus.voi_planner.manifest_compiler:compile_voi_scout_manifest",
+        before=f"candidate_targets:{len(targets)}",
+        after=(
+            f"manifest_compiled:selected={len(decision.selected)}"
+            f":skipped={len(decision.skipped)}:mode=unlimited"
+        ),
+        receipt_id=(
+            f"voi_manifest:selected={len(decision.selected)}"
+            f":skipped={len(decision.skipped)}:stop={decision.stop_reason}"
+        ),
+        effective=is_effective,
+        detail={
+            "selected_count": len(decision.selected),
+            "skipped_count": len(decision.skipped),
+            "candidate_count": len(targets),
+            "stop_reason": decision.stop_reason,
+            "parallelism_mode": "unlimited",
+            "calibration_mode": decision.calibration_mode,
+        },
+    )
 
     return {
         "conversations": conversations,
@@ -224,6 +309,32 @@ def run_stage1_voi_scouting(
         "allocator_summary": summary,
         "calibration_mode": decision.calibration_mode,
     }
+
+    is_effective = bool(conversations) and stop_reason != "no_candidates"
+    _emit_manifest_decision_effect(
+        action="run_stage1_voi_scouting",
+        consumer_id="wave_compiler.stage1_scouting_consumer",
+        activation_mechanism="fractalpus.voi_planner.manifest_compiler:run_stage1_voi_scouting",
+        before=f"unscouted_candidates:{total_candidate_count}",
+        after=(
+            f"stage1_scouted:selected={selected_count}:skipped={skipped_count}"
+            f":stop={stop_reason}:reduction_pct={token_reduction_pct:.2f}"
+        ),
+        receipt_id=(
+            f"stage1_voi:selected={selected_count}"
+            f":skipped={skipped_count}:stop={stop_reason}"
+        ),
+        effective=is_effective,
+        detail={
+            "selected_count": selected_count,
+            "skipped_count": skipped_count,
+            "candidate_count": total_candidate_count,
+            "stop_reason": stop_reason,
+            "parallelism_mode": "unlimited",
+            "reduction_pct": token_reduction_pct,
+            "calibration_mode": decision.calibration_mode,
+        },
+    )
 
     return {
         "schema_version": "1.0",

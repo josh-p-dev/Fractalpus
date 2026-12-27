@@ -45,6 +45,10 @@ from fractalpus.holdout_gate import (
     load_holdout_pack_readonly,
     sanitize_tasks_for_candidate,
 )
+from fractalpus.octopus_reflexes.ledger import (
+    build_decision_contract,
+    evaluate_decision_effect,
+)
 from fractalpus.octopus_reflexes.paths import diff_paths, evidence_paths, repo_path
 from fractalpus.proof_carrying_capsules import (
     ProofCarryingCapsule,
@@ -78,6 +82,8 @@ _REFLEX_KIND = "octopus_reflex"
 _DEFAULT_LEDGER_REL = Path(".ops") / "capability_ledger.jsonl"
 _DEFAULT_CAPSULE_DIR_REL = Path(".ops") / "proof_capsules"
 _PUBLISHER_ID = "fractalpus.octopus_reflexes.proof_reflex"
+_PROOF_CONSUMER_ID = "octopus_reflexes.proof_reflex.consumer"
+_PROOF_ACTIVATION_MECHANISM = "pre_pr:fractalpus.octopus_reflexes.proof_reflex"
 
 # Clean finite baseline calibration scores for default conformal gating.
 _BASELINE_CALIBRATION_SCORES: tuple[float, ...] = (
@@ -163,21 +169,82 @@ def _emit_organ_events(
     effective_detail: dict[str, Any],
     collector: list[dict[str, Any]] | None = None,
 ) -> None:
+    decision_contract = build_decision_contract(
+        organ=capability_id,
+        consumer_id=_PROOF_CONSUMER_ID,
+        activation_mechanism=_PROOF_ACTIVATION_MECHANISM,
+        default_on=True,
+        provenance=PROVENANCE_LIVE,
+    )
+
+    inv_detail = dict(invoked_detail)
+    inv_detail.setdefault("identified_consumer", _PROOF_CONSUMER_ID)
+    inv_detail.setdefault("activation_mechanism", _PROOF_ACTIVATION_MECHANISM)
+    inv_detail.setdefault("default_on", True)
+    inv_detail["decision_contract"] = decision_contract
+    inv_effect = evaluate_decision_effect(
+        organ=capability_id,
+        state="invoked",
+        execution_id=execution_id,
+        decision_contract=decision_contract,
+        behavioral_delta={"changed": False},
+        detail=inv_detail,
+        provenance=PROVENANCE_LIVE,
+    )
+    inv_detail["decision_effect"] = inv_effect
+    inv_detail["decision_effect_state"] = "INVOKED"
+    inv_detail["operational_credit"] = 0.0
+
     invoked = emit_capability_ledger_event(
         ledger_path,
         capability_id=capability_id,
         state="invoked",
         kind=_REFLEX_KIND,
-        detail=invoked_detail,
+        detail=inv_detail,
         execution_id=execution_id,
         provenance=PROVENANCE_LIVE,
     )
+
+    eff_detail = dict(effective_detail)
+    gate_passed = eff_detail.get("passed")
+    if gate_passed is None:
+        gate_passed = eff_detail.get("approved")
+    if gate_passed is None:
+        gate_passed = eff_detail.get("valid")
+    behavioral_delta: dict[str, Any] = {
+        "changed": True,
+        "receipt_id": f"{execution_id}:{capability_id}:effective",
+        "provenance": PROVENANCE_LIVE,
+    }
+    if gate_passed is not None:
+        behavioral_delta["gate_passed"] = gate_passed
+    if gate_passed is False:
+        behavioral_delta["decision_changed"] = True
+    eff_detail.setdefault("identified_consumer", _PROOF_CONSUMER_ID)
+    eff_detail.setdefault("activation_mechanism", _PROOF_ACTIVATION_MECHANISM)
+    eff_detail.setdefault("default_on", True)
+    eff_detail["behavioral_delta"] = behavioral_delta
+    eff_detail["decision_contract"] = decision_contract
+    eff_effect = evaluate_decision_effect(
+        organ=capability_id,
+        state="effective",
+        execution_id=execution_id,
+        decision_contract=decision_contract,
+        behavioral_delta=behavioral_delta,
+        detail=eff_detail,
+        provenance=PROVENANCE_LIVE,
+    )
+    eff_state = eff_effect["effective_state"]
+    eff_detail["decision_effect"] = eff_effect
+    eff_detail["decision_effect_state"] = eff_state
+    eff_detail["operational_credit"] = 1.0 if eff_state == "EFFECTIVE" else 0.0
+
     effective = emit_capability_ledger_event(
         ledger_path,
         capability_id=capability_id,
         state="effective",
         kind=_REFLEX_KIND,
-        detail=effective_detail,
+        detail=eff_detail,
         execution_id=execution_id,
         parent_event_id=invoked["event_id"],
         provenance=PROVENANCE_LIVE,
@@ -430,6 +497,11 @@ def _run_conformal_organ(
         if _is_finite_number(decision.nonconformity_score)
         else None
     )
+    measured_chars = (
+        len(diff_text or "")
+        + sum(len(p) for p in rel_paths)
+        + len(json.dumps(list(finite_scores)))
+    )
     return {
         "passed": not decision.should_escalate,
         "should_escalate": bool(decision.should_escalate),
@@ -445,7 +517,7 @@ def _run_conformal_organ(
         "native_quality_gate": native_gate,
         "_gate_obj": gate,
         "ms": ms,
-        "tokens_saved_est": 120,
+        "tokens_saved_est": max(0, measured_chars // 4),
     }
 
 
@@ -511,6 +583,9 @@ def _run_holdout_organ(
         and len(failed_sample_ids) == 0
     )
     ms = round((time.perf_counter_ns() - t0) / 1_000_000.0, 4)
+    measured_chars = len(json.dumps(scan_payload, default=str)) + len(
+        json.dumps(holdout_tasks, default=str)
+    )
     return {
         "passed": passed,
         "holdout_source": holdout_source,
@@ -520,7 +595,7 @@ def _run_holdout_organ(
         "forbidden_field_leaks": forbidden_field_leaks,
         "failed_sample_ids": failed_sample_ids,
         "ms": ms,
-        "tokens_saved_est": 240,
+        "tokens_saved_est": max(0, measured_chars // 4),
     }
 
 
@@ -597,6 +672,7 @@ def _run_eval_firewall_organ(
         and len(evaluator_tamper_findings) == 0
     )
     ms = round((time.perf_counter_ns() - t0) / 1_000_000.0, 4)
+    measured_chars = len(json.dumps(payload_to_scan, default=str))
     return {
         "passed": passed,
         "canary_leaks": canary_leaks,
@@ -606,7 +682,7 @@ def _run_eval_firewall_organ(
         "manifest_verified": manifest_verified,
         "digest_sha256": leakage_report.digest_sha256,
         "ms": ms,
-        "tokens_saved_est": 260,
+        "tokens_saved_est": max(0, measured_chars // 4),
     }
 
 
@@ -707,6 +783,11 @@ def _run_proof_verifier_organ(
 
     passed = len(failed_claims) == 0 and nsvif_report.passed
     ms = round((time.perf_counter_ns() - t0) / 1_000_000.0, 4)
+    measured_chars = (
+        len(json.dumps(claim_list, default=str))
+        + len(json.dumps(ev_map, default=str))
+        + sum(len(p) for p in rel_paths)
+    )
     return {
         "passed": passed,
         "claims_total": len(claim_list),
@@ -717,7 +798,7 @@ def _run_proof_verifier_organ(
         "nsvif_checked_count": int(nsvif_report.checked_count),
         "nsvif_violations": nsvif_violations,
         "ms": ms,
-        "tokens_saved_est": 220,
+        "tokens_saved_est": max(0, measured_chars // 4),
     }
 
 
@@ -864,6 +945,11 @@ def verify_proof_capsule_bundle(
 
     ms = round((time.perf_counter_ns() - t0) / 1_000_000.0, 4)
     if ledger_path is not None:
+        measured_bytes = (
+            len(raw_bytes)
+            if raw_bytes is not None
+            else (len(_canonical_json_bytes(data)) if data is not None else 0)
+        )
         _emit_organ_events(
             Path(ledger_path),
             capability_id="proof_carrying_capsules",
@@ -876,7 +962,7 @@ def verify_proof_capsule_bundle(
                 "reason": result["reason"],
                 "capsule_sha256": result["capsule_sha256"],
                 "ms": ms,
-                "tokens_saved_est": 80,
+                "tokens_saved_est": max(0, measured_bytes // 4),
             },
         )
     return result
@@ -1101,7 +1187,12 @@ def run_pre_pr_proof_reflex(
         _emit_organ_events(
             resolved_ledger, capability_id="bon_mav", execution_id=exec_id,
             invoked_detail={"verification_tier": verification_tier, "ms": 0.0},
-            effective_detail={"approved": bon_report.approved, "outcome": bon_report.outcome, "verification_tier": bon_report.verification_tier},
+            effective_detail={
+                "approved": bon_report.approved,
+                "outcome": bon_report.outcome,
+                "verification_tier": bon_report.verification_tier,
+                "tokens_saved_est": max(0, len(diff_text or "") // 4),
+            },
             collector=ledger_events,
         )
     if ladder_info.get("run_astra_1pass") and not (isinstance(astra_receipt, Mapping) and astra_receipt.get("passed") is True):
@@ -1168,6 +1259,7 @@ def run_pre_pr_proof_reflex(
         failures.append(f"proof_carrying_capsules:{verify_res['reason']}")
 
     cap_ms = round((time.perf_counter_ns() - t_cap) / 1_000_000.0, 4)
+    cap_tokens_saved_est = max(0, len(out_bytes) // 4)
     capsule_summary: dict[str, Any] = {
         "passed": bool(verify_res["valid"]),
         "valid": bool(verify_res["valid"]),
@@ -1179,7 +1271,7 @@ def run_pre_pr_proof_reflex(
         "verify_reason": verify_res["reason"],
         "payload": capsule_dict,
         "ms": cap_ms,
-        "tokens_saved_est": 180,
+        "tokens_saved_est": cap_tokens_saved_est,
     }
     _emit_organ_events(
         resolved_ledger,
@@ -1194,7 +1286,7 @@ def run_pre_pr_proof_reflex(
             "bundle_file_sha256": bundle_file_sha256,
             "verify_reason": verify_res["reason"],
             "ms": cap_ms,
-            "tokens_saved_est": 180,
+            "tokens_saved_est": cap_tokens_saved_est,
         },
         collector=ledger_events,
     )

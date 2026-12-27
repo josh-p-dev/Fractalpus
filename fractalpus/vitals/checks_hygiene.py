@@ -29,6 +29,61 @@ from fractalpus.vitals.common import (
     _resolve_fractalpus_plugin_dir,
 )
 
+def _emit_hygiene_telemetry(
+    *,
+    ops_dir: Path | None,
+    check_name: str,
+    effective: bool,
+    behavioral_delta: str,
+    detail: Mapping[str, Any] | None = None,
+) -> None:
+    """Emit fail-open DecisionContractV1/DecisionEffectV1 telemetry for hygiene checks."""
+    if not (
+        os.environ.get("FRACTALPUS_OPS_DIR")
+        or (ops_dir is not None and Path(ops_dir).is_dir())
+    ):
+        return
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        is_effective = bool(effective)
+        eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+        payload_detail: dict[str, Any] = {
+            "surface": "session_start",
+            "event": "vitals.hygiene.checks_hygiene.activation",
+            "check": check_name,
+        }
+        if detail:
+            payload_detail.update(detail)
+        record_organ_activation(
+            "fractalpus.vitals.checks_hygiene",
+            phase="session_start",
+            invoked=True,
+            effective=is_effective,
+            provenance="live_execution",
+            ops_dir=eff_ops,
+            detail=payload_detail,
+            decision_contract={
+                "schema_version": "DecisionContractV1",
+                "default_on": True,
+                "activation_mechanism": "session_start",
+                "producer_id": "fractalpus.vitals.checks_hygiene",
+                "consumer_id": "fractalpus.vitals.runner",
+            },
+            decision_effect={
+                "schema_version": "DecisionEffectV1",
+                "claimed_state": "EFFECTIVE" if is_effective else "INVOKED",
+                "behavioral_delta": (
+                    {"changed": True, "summary": behavioral_delta}
+                    if is_effective
+                    else {"changed": False, "reason": behavioral_delta}
+                ),
+            },
+        )
+    except Exception:
+        return
+
+
 def _parse_semver(raw: str | None) -> tuple[int, int, int, tuple[str, ...]] | None:
     """Parse a SemVer 2.0.0 string into ``(major, minor, patch, prerelease_tokens)``."""
     if not isinstance(raw, str):
@@ -84,10 +139,8 @@ def _compare_semver(
     return 0
 
 
-def _resolve_wheel_version(explicit_version: str | None = None) -> str | None:
-    """Resolve the installed ``fractalpus`` wheel version, fail-safe to ``None``."""
-    if explicit_version is not None:
-        return str(explicit_version).strip() or None
+def _resolve_installed_distribution_version() -> str | None:
+    """Resolve installed ``fractalpus`` distribution version from metadata only."""
     try:
         import importlib.metadata
 
@@ -96,6 +149,16 @@ def _resolve_wheel_version(explicit_version: str | None = None) -> str | None:
             return ver.strip()
     except Exception:
         pass
+    return None
+
+
+def _resolve_wheel_version(explicit_version: str | None = None) -> str | None:
+    """Resolve the installed ``fractalpus`` wheel version, fail-safe to ``None``."""
+    if explicit_version is not None:
+        return str(explicit_version).strip() or None
+    meta_ver = _resolve_installed_distribution_version()
+    if meta_ver is not None:
+        return meta_ver
     try:
         import fractalpus  # type: ignore[import-not-found]
 
@@ -157,9 +220,11 @@ def check_plugin_version_drift(
     wheel_version: str | None = None,
     plugins_dir: Path | str | None = None,
     include_host_split_brain: bool | None = None,
+    fast_local_only: bool = False,
 ) -> dict[str, Any]:
     """Detect plugin/wheel/repo drift plus multi-Python/MCP host split-brain."""
     root = Path(repo_root).expanduser()
+    ops_dir = root / ".ops"
     target_plugin_json = (
         Path(plugin_json_path).expanduser()
         if plugin_json_path is not None
@@ -182,13 +247,30 @@ def check_plugin_version_drift(
         else (plugin_json_path is None and wheel_version is None)
     )
 
+    def _emit_and_return(payload: dict[str, Any]) -> dict[str, Any]:
+        status = str(payload.get("status") or "unknown")
+        drift = bool(payload.get("drift_detected"))
+        _emit_hygiene_telemetry(
+            ops_dir=ops_dir,
+            check_name="check_plugin_version_drift",
+            effective=(status != "no_plugin_installed"),
+            behavioral_delta=f"status={status};drift={drift};fast_local_only={fast_local_only}",
+            detail={
+                "status": status,
+                "drift_detected": drift,
+                "fast_local_only": fast_local_only,
+            },
+        )
+        return payload
+
     def _attach_split_brain(payload: dict[str, Any]) -> dict[str, Any]:
         if not run_split_brain:
-            return payload
+            return _emit_and_return(payload)
         sb = check_host_split_brain(
             root,
             plugin_json_path=target_plugin_json,
             plugins_dir=plugins_dir,
+            fast_local_only=fast_local_only,
         )
         payload["host_split_brain"] = sb
         sb_alarms = sb.get("alarms") if isinstance(sb, Mapping) else None
@@ -199,7 +281,7 @@ def check_plugin_version_drift(
             if payload.get("status") == "ok":
                 payload["status"] = "advisory"
             payload["drift_detected"] = True
-        return payload
+        return _emit_and_return(payload)
 
     if plugin_data is None or plugin_ver is None or plugin_semver is None:
         if plugin_data is None:
@@ -208,19 +290,21 @@ def check_plugin_version_drift(
             reason = "missing_plugin_version"
         else:
             reason = "unparseable_plugin_version"
-        return {
-            "status": "no_plugin_installed",
-            "drift_detected": False,
-            "plugin_json_path": str(target_plugin_json),
-            "plugin_version": plugin_ver,
-            "wheel_version": resolved_wheel_ver,
-            "repo_version": repo_ver,
-            "target_version": None,
-            "target_source": None,
-            "remediation": None,
-            "reason": reason,
-            "alarms": [],
-        }
+        return _emit_and_return(
+            {
+                "status": "no_plugin_installed",
+                "drift_detected": False,
+                "plugin_json_path": str(target_plugin_json),
+                "plugin_version": plugin_ver,
+                "wheel_version": resolved_wheel_ver,
+                "repo_version": repo_ver,
+                "target_version": None,
+                "target_source": None,
+                "remediation": None,
+                "reason": reason,
+                "alarms": [],
+            }
+        )
 
     wheel_semver = _parse_semver(resolved_wheel_ver)
     repo_semver = _parse_semver(repo_ver)
@@ -370,8 +454,30 @@ def _discover_local_python_interpreters() -> list[Path]:
     return deduped
 
 
-def _probe_python_fractalpus_version(python_exe: str) -> str | None:
+def _is_same_python_executable(candidate: str | Path) -> bool:
+    """Return True when ``candidate`` matches the running ``sys.executable`` path."""
+    if not sys.executable:
+        return False
+    try:
+        cand_s = os.path.abspath(str(Path(candidate).expanduser()))
+        curr_s = os.path.abspath(sys.executable)
+    except OSError:
+        return False
+    if os.name == "nt":
+        return cand_s.lower() == curr_s.lower()
+    return cand_s == curr_s
+
+
+def _probe_python_fractalpus_version(
+    python_exe: str,
+    *,
+    allow_subprocess: bool = True,
+) -> str | None:
     """Return installed ``fractalpus`` version in ``python_exe``, or None if absent."""
+    if _is_same_python_executable(python_exe):
+        return _resolve_installed_distribution_version()
+    if not allow_subprocess:
+        return None
     try:
         proc = subprocess.run(
             [
@@ -599,6 +705,7 @@ def check_host_split_brain(
     expected_mcp_tool_count: int = EXPECTED_MCP_TOOL_COUNT,
     probe_fn: Any | None = None,
     require_positive_evidence: bool = False,
+    fast_local_only: bool = False,
 ) -> dict[str, Any]:
     """Detect multi-Python version drift (miniconda3 vs Python311/310) & stale MCP vs plugin.json."""
     root = Path(repo_root).expanduser()
@@ -613,12 +720,17 @@ def check_host_split_brain(
     plugin_semver = _parse_semver(plugin_ver)
     repo_ver = _resolve_repo_version(root)
 
-    interpreters = (
-        [str(p) for p in python_interpreters]
-        if python_interpreters is not None
-        else [str(p) for p in _discover_local_python_interpreters()]
+    if python_interpreters is not None:
+        interpreters = [str(p) for p in python_interpreters]
+    elif fast_local_only:
+        interpreters = [sys.executable] if sys.executable else []
+    else:
+        interpreters = [str(p) for p in _discover_local_python_interpreters()]
+    prober = (
+        probe_fn
+        if callable(probe_fn)
+        else (lambda py: _probe_python_fractalpus_version(py, allow_subprocess=not fast_local_only))
     )
-    prober = probe_fn if callable(probe_fn) else _probe_python_fractalpus_version
     interpreter_versions: dict[str, str | None] = {}
     for py in interpreters:
         interpreter_versions[py] = prober(py)
@@ -838,7 +950,7 @@ def check_compounding_hooks_unwired(
     hooks_json_exists = target_hooks_json.is_file()
 
     if not target_hooks_dir.is_dir():
-        return {
+        result = {
             "status": "ok",
             "hooks_dir": str(target_hooks_dir),
             "hooks_json_path": str(target_hooks_json),
@@ -850,6 +962,14 @@ def check_compounding_hooks_unwired(
             "reason": no_dir_reason,
             "alarms": [],
         }
+        _emit_hygiene_telemetry(
+            ops_dir=root / ".ops",
+            check_name="check_compounding_hooks_unwired",
+            effective=False,
+            behavioral_delta=f"status=ok;reason={no_dir_reason}",
+            detail={"status": "ok", "reason": no_dir_reason, "unwired_count": 0},
+        )
+        return result
 
     discovered_hooks = sorted(
         entry.name
@@ -896,7 +1016,7 @@ def check_compounding_hooks_unwired(
             ),
             "remediation": remediation,
         }
-        return {
+        result = {
             "status": "advisory",
             "hooks_dir": str(target_hooks_dir),
             "hooks_json_path": str(target_hooks_json),
@@ -908,8 +1028,16 @@ def check_compounding_hooks_unwired(
             "remediation": remediation,
             "alarms": [alarm],
         }
+        _emit_hygiene_telemetry(
+            ops_dir=root / ".ops",
+            check_name="check_compounding_hooks_unwired",
+            effective=True,
+            behavioral_delta=f"status=advisory;unwired_count={len(unwired_hooks)}",
+            detail={"status": "advisory", "unwired_count": len(unwired_hooks)},
+        )
+        return result
 
-    return {
+    result = {
         "status": "ok",
         "hooks_dir": str(target_hooks_dir),
         "hooks_json_path": str(target_hooks_json),
@@ -921,6 +1049,14 @@ def check_compounding_hooks_unwired(
         "remediation": None,
         "alarms": [],
     }
+    _emit_hygiene_telemetry(
+        ops_dir=root / ".ops",
+        check_name="check_compounding_hooks_unwired",
+        effective=bool(discovered_hooks),
+        behavioral_delta=f"status=ok;wired_count={len(wired_hooks)}",
+        detail={"status": "ok", "wired_count": len(wired_hooks), "unwired_count": 0},
+    )
+    return result
 
 
 def _derive_health_state(
@@ -979,18 +1115,23 @@ def _check_organ_activation(
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """Run runtime organ-activation audit and return (check_dict, alarms)."""
     if fast_local_only:
-        return (
-            {
-                "status": "skipped",
-                "available": True,
-                "ok": True,
-                "reason": "fast_local_only",
-                "summary": {},
-                "failing_organs": [],
-                "dormant_organs": [],
-            },
-            [],
+        check = {
+            "status": "skipped",
+            "available": True,
+            "ok": True,
+            "reason": "fast_local_only",
+            "summary": {},
+            "failing_organs": [],
+            "dormant_organs": [],
+        }
+        _emit_hygiene_telemetry(
+            ops_dir=root / ".ops",
+            check_name="_check_organ_activation",
+            effective=False,
+            behavioral_delta="status=skipped;reason=fast_local_only",
+            detail={"status": "skipped", "reason": "fast_local_only"},
         )
+        return check, []
 
     root_cfg_exists = (root / "fractalpus.config.json").is_file()
     ops_cfg_path = root / ".ops" / "fractalpus.json"
@@ -1167,6 +1308,19 @@ def _check_organ_activation(
         "failing_organs": failing_organs,
         "dormant_organs": dormant_organs,
     }
+    _emit_hygiene_telemetry(
+        ops_dir=root / ".ops",
+        check_name="_check_organ_activation",
+        effective=True,
+        behavioral_delta=(
+            f"status={status};failing={len(failing_organs)};dormant={len(dormant_organs)}"
+        ),
+        detail={
+            "status": status,
+            "failing_count": len(failing_organs),
+            "dormant_count": len(dormant_organs),
+        },
+    )
     return check, alarms
 
 
@@ -1355,7 +1509,7 @@ def check_registry_worktree_hygiene(
             }
         )
 
-    return {
+    result = {
         "status": _ADVISORY_SEVERITY if findings else "ok",
         "severity": _ADVISORY_SEVERITY,
         "stale_registry_count": stale_count,
@@ -1365,3 +1519,18 @@ def check_registry_worktree_hygiene(
         "findings": findings,
         "alarms": alarms,
     }
+    _emit_hygiene_telemetry(
+        ops_dir=ops_dir,
+        check_name="check_registry_worktree_hygiene",
+        effective=True,
+        behavioral_delta=(
+            f"status={result['status']};findings={len(findings)};git_skipped={git_skipped}"
+        ),
+        detail={
+            "status": result["status"],
+            "finding_count": len(findings),
+            "git_skipped": git_skipped,
+            "fast_local_only": fast_local_only,
+        },
+    )
+    return result

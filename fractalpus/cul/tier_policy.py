@@ -37,6 +37,61 @@ class SsrfBlockedError(BlockedOriginError):
     code: str = "ssrf_blocked"
 
 
+def _emit_cul_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.tier_policy"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 class ActionTier(str, Enum):
     """Execution authorization tier for CUL actions."""
 
@@ -229,6 +284,25 @@ def fence_web_content_with_telemetry(
         telemetry = base_telemetry
     fenced_text = fence_untrusted_web_content(payload, source_url=url_str)
     clean_url = _sanitize_source_url(url_str)
+    _emit_cul_decision_effect(
+        action="fence_web_content",
+        consumer_id="fractalpus.cul.tier_policy.FencedWebContent",
+        activation_mechanism="fence_web_content_with_telemetry",
+        before=f"raw_web_content:len={len('' if payload is None else str(payload))}",
+        after=f"fenced_web_content:suspicious={telemetry.suspicious}:len={len(fenced_text)}",
+        receipt_id=f"fence_web_content:{'suspicious' if telemetry.suspicious else 'clean'}",
+        effective=not telemetry.suspicious,
+        detail={
+            "suspicious": telemetry.suspicious,
+            "zero_width_count": telemetry.zero_width_count,
+            "bidi_override_count": telemetry.bidi_override_count,
+            "unicode_tag_count": telemetry.unicode_tag_count,
+            "hidden_css_hits": telemetry.hidden_css_hits,
+            "aria_hidden_hits": telemetry.aria_hidden_hits,
+            "embedded_fence_tag_hits": telemetry.embedded_fence_tag_hits,
+            "html_comment_count": telemetry.html_comment_count,
+        },
+    )
     return FencedWebContent(
         fenced_text=fenced_text,
         source_url=clean_url,
@@ -420,32 +494,71 @@ def validate_unauthenticated_headers(
     method: str = "GET",
 ) -> dict[str, str]:
     """Validate that a headless browse request carries no credentials, profiles, or forbidden headers."""
+    def _reject_unauth(
+        msg: str,
+        reason_code: str,
+        *,
+        cause: BaseException | None = None,
+    ) -> None:
+        _emit_cul_decision_effect(
+            action="validate_unauthenticated_headers",
+            consumer_id="fractalpus.cul.headless_browse",
+            activation_mechanism="validate_unauthenticated_headers",
+            before="unauth_request:unvalidated",
+            after=f"unauth_request:rejected:{reason_code}",
+            receipt_id=f"auth_credential_rejected:{reason_code}",
+            effective=False,
+            detail={"reason_code": reason_code, "allowed": False},
+        )
+        if cause is not None:
+            raise AuthCredentialRejectedError(msg) from cause
+        raise AuthCredentialRejectedError(msg)
+
     if profile_dir is not None and str(profile_dir).strip():
-        raise AuthCredentialRejectedError(
-            "Unauthenticated browse rejected non-empty profile_dir."
+        _reject_unauth(
+            "Unauthenticated browse rejected non-empty profile_dir.",
+            "non_empty_profile_dir",
         )
     norm_method = "" if method is None else str(method).strip().upper()
     if norm_method not in _ALLOWED_UNAUTH_METHODS:
-        raise AuthCredentialRejectedError(
-            f"Unauthenticated browse rejected HTTP method '{method}'; only GET/HEAD allowed."
+        _reject_unauth(
+            f"Unauthenticated browse rejected HTTP method '{method}'; only GET/HEAD allowed.",
+            "disallowed_method",
         )
     if url:
         url_str = str(url)
         try:
             parts = urlsplit(url_str)
         except ValueError as exc:
-            raise AuthCredentialRejectedError(
-                "Unauthenticated browse rejected malformed URL."
-            ) from exc
+            _reject_unauth(
+                "Unauthenticated browse rejected malformed URL.",
+                "malformed_url",
+                cause=exc,
+            )
         if (
             parts.username is not None
             or parts.password is not None
             or "@" in (parts.netloc or "")
         ):
-            raise AuthCredentialRejectedError(
-                "Unauthenticated browse rejected URL containing userinfo credentials."
+            _reject_unauth(
+                "Unauthenticated browse rejected URL containing userinfo credentials.",
+                "url_userinfo",
             )
-        _reject_credential_parameters(parts.query, parts.fragment)
+        try:
+            _reject_credential_parameters(parts.query, parts.fragment)
+        except AuthCredentialRejectedError:
+            _emit_cul_decision_effect(
+                action="validate_unauthenticated_headers",
+                consumer_id="fractalpus.cul.headless_browse",
+                activation_mechanism="validate_unauthenticated_headers",
+                before="unauth_request:unvalidated",
+                after="unauth_request:rejected:credential_parameter",
+                receipt_id="auth_credential_rejected:credential_parameter",
+                effective=False,
+                crash_count=1,
+                detail={"reason_code": "credential_parameter", "allowed": False},
+            )
+            raise
     clean_headers: dict[str, str] = {}
     if headers is not None:
         for raw_name, raw_value in headers.items():
@@ -454,19 +567,37 @@ def validate_unauthenticated_headers(
             if any(ch in name for ch in ("\r", "\n", "\x00")) or any(
                 ch in value for ch in ("\r", "\n", "\x00")
             ):
-                raise AuthCredentialRejectedError(
-                    "Unauthenticated browse rejected header containing CR/LF/NUL control characters."
+                _reject_unauth(
+                    "Unauthenticated browse rejected header containing CR/LF/NUL control characters.",
+                    "header_control_chars",
                 )
             if name.lower() not in _ALLOWED_UNAUTH_HEADERS:
-                raise AuthCredentialRejectedError(
-                    "Unauthenticated browse rejected a header outside the allowlist."
+                _reject_unauth(
+                    "Unauthenticated browse rejected a header outside the allowlist.",
+                    "header_not_allowlisted",
                 )
             for pattern in _FORBIDDEN_HEADER_VALUE_RES:
                 if pattern.search(value) is not None:
-                    raise AuthCredentialRejectedError(
-                        f"Unauthenticated browse rejected credential-bearing value in header '{name}'."
+                    _reject_unauth(
+                        f"Unauthenticated browse rejected credential-bearing value in header '{name}'.",
+                        "forbidden_header_value",
                     )
             clean_headers[name] = value
+    _emit_cul_decision_effect(
+        action="validate_unauthenticated_headers",
+        consumer_id="fractalpus.cul.headless_browse",
+        activation_mechanism="validate_unauthenticated_headers",
+        before="unauth_request:unvalidated",
+        after=f"unauth_request:accepted:headers={len(clean_headers)}",
+        receipt_id=f"unauth_request_accepted:{norm_method}",
+        effective=True,
+        detail={
+            "allowed": True,
+            "method": norm_method,
+            "header_count": len(clean_headers),
+            "has_url": bool(url),
+        },
+    )
     return clean_headers
 
 
@@ -549,34 +680,60 @@ def validate_headless_browse_url(
     dns_resolver: Callable[[str], Sequence[str]] | None = None,
 ) -> tuple[str, str, int, str]:
     """Validate a headless browse URL against SSRF, scheme, DNS-rebind, and loopback-grant policy."""
+    def _ssrf_block(
+        msg: str,
+        reason_code: str,
+        *,
+        cause: BaseException | None = None,
+    ) -> None:
+        _emit_cul_decision_effect(
+            action="validate_headless_browse_url",
+            consumer_id="fractalpus.cul.headless_browse",
+            activation_mechanism="validate_headless_browse_url",
+            before="headless_browse_url:unvalidated",
+            after=f"headless_browse_url:blocked:{reason_code}",
+            receipt_id=f"ssrf_blocked:{reason_code}",
+            effective=False,
+            detail={"reason_code": reason_code, "allowed": False},
+        )
+        if cause is not None:
+            raise SsrfBlockedError(msg) from cause
+        raise SsrfBlockedError(msg)
+
     if not isinstance(url, str) or not url.strip():
-        raise SsrfBlockedError("Headless browse URL must be a non-empty string.")
+        _ssrf_block("Headless browse URL must be a non-empty string.", "empty_url")
     raw = url
     if _CONTROL_CHARS_RE.search(raw) is not None:
-        raise SsrfBlockedError("Headless browse URL contains control characters.")
+        _ssrf_block("Headless browse URL contains control characters.", "control_chars")
     if any(ch.isspace() for ch in raw):
-        raise SsrfBlockedError("Headless browse URL contains whitespace.")
+        _ssrf_block("Headless browse URL contains whitespace.", "whitespace")
     if "\\" in raw:
-        raise SsrfBlockedError("Headless browse URL contains backslash.")
+        _ssrf_block("Headless browse URL contains backslash.", "backslash")
 
     # Bounded 5-pass percent-unquote check to catch encoded dangerous schemes.
     for candidate in (raw, _unquote_bounded(raw, max_passes=5)):
         cleaned = _CONTROL_CHARS_RE.sub("", candidate).strip().lower()
         match = _SCHEME_PREFIX_RE.match(cleaned)
         if match is not None and match.group(1) in _HEADLESS_DANGEROUS_SCHEMES:
-            raise SsrfBlockedError(
-                f"Headless browse blocked dangerous URL scheme '{match.group(1)}:'."
+            _ssrf_block(
+                f"Headless browse blocked dangerous URL scheme '{match.group(1)}:'.",
+                "dangerous_scheme",
             )
 
     try:
         parts = urlsplit(raw)
     except ValueError as exc:
-        raise SsrfBlockedError(f"Malformed headless browse URL '{raw}'.") from exc
+        _ssrf_block(
+            f"Malformed headless browse URL '{raw}'.",
+            "malformed_url",
+            cause=exc,
+        )
 
     scheme = (parts.scheme or "").lower()
     if scheme not in {"http", "https"}:
-        raise SsrfBlockedError(
-            f"Headless browse only allows http/https schemes; got '{scheme}'."
+        _ssrf_block(
+            f"Headless browse only allows http/https schemes; got '{scheme}'.",
+            "disallowed_scheme",
         )
 
     if (
@@ -584,9 +741,26 @@ def validate_headless_browse_url(
         or parts.password is not None
         or "@" in (parts.netloc or "")
     ):
-        raise SsrfBlockedError("Headless browse blocked URL containing userinfo (@).")
+        _ssrf_block(
+            "Headless browse blocked URL containing userinfo (@).",
+            "url_userinfo",
+        )
     # Redirects enter here directly, before the next DNS lookup or HTTP request.
-    _reject_credential_parameters(parts.query, parts.fragment)
+    try:
+        _reject_credential_parameters(parts.query, parts.fragment)
+    except AuthCredentialRejectedError:
+        _emit_cul_decision_effect(
+            action="validate_headless_browse_url",
+            consumer_id="fractalpus.cul.headless_browse",
+            activation_mechanism="validate_headless_browse_url",
+            before="headless_browse_url:unvalidated",
+            after="headless_browse_url:blocked:credential_parameter",
+            receipt_id="ssrf_blocked:credential_parameter",
+            effective=False,
+            crash_count=1,
+            detail={"reason_code": "credential_parameter", "allowed": False},
+        )
+        raise
 
     if (
         block_https_downgrade
@@ -594,22 +768,35 @@ def validate_headless_browse_url(
         and str(previous_scheme).strip().lower() == "https"
         and scheme == "http"
     ):
-        raise SsrfBlockedError("Headless browse blocked HTTPS-to-HTTP downgrade.")
+        _ssrf_block(
+            "Headless browse blocked HTTPS-to-HTTP downgrade.",
+            "https_downgrade",
+        )
 
     host = (parts.hostname or "").lower().rstrip(".")
     if not host:
-        raise SsrfBlockedError("Headless browse URL is missing a hostname.")
+        _ssrf_block("Headless browse URL is missing a hostname.", "missing_host")
 
     try:
         parsed_port = parts.port
     except ValueError as exc:
-        raise SsrfBlockedError("Headless browse URL has an invalid port.") from exc
+        _ssrf_block(
+            "Headless browse URL has an invalid port.",
+            "invalid_port",
+            cause=exc,
+        )
     port = parsed_port if parsed_port is not None else (80 if scheme == "http" else 443)
     if not (1 <= port <= 65535):
-        raise SsrfBlockedError(f"Headless browse URL port {port} is out of range.")
+        _ssrf_block(
+            f"Headless browse URL port {port} is out of range.",
+            "port_out_of_range",
+        )
 
     if host in _METADATA_HOSTS:
-        raise SsrfBlockedError(f"Headless browse blocked cloud metadata host '{host}'.")
+        _ssrf_block(
+            f"Headless browse blocked cloud metadata host '{host}'.",
+            "metadata_host",
+        )
 
     # Resolve IP literal directly without DNS; otherwise resolve via dns_resolver / socket.getaddrinfo.
     ip_literal_candidate = host[1:-1] if host.startswith("[") and host.endswith("]") else host
@@ -630,12 +817,15 @@ def validate_headless_browse_url(
                         if sockaddr[0] not in raw_ips:
                             raw_ips.append(sockaddr[0])
         except OSError as exc:
-            raise SsrfBlockedError(
-                f"Headless browse DNS resolution failed for '{host}'."
-            ) from exc
+            _ssrf_block(
+                f"Headless browse DNS resolution failed for '{host}'.",
+                "dns_resolution_failed",
+                cause=exc,
+            )
         if not raw_ips:
-            raise SsrfBlockedError(
-                f"Headless browse DNS resolution returned no addresses for '{host}'."
+            _ssrf_block(
+                f"Headless browse DNS resolution returned no addresses for '{host}'.",
+                "dns_empty",
             )
         resolved_ip_strs = [str(ip) for ip in raw_ips]
 
@@ -645,9 +835,11 @@ def validate_headless_browse_url(
         try:
             parsed_ips.append(ipaddress.ip_address(clean_ip_str))
         except ValueError as exc:
-            raise SsrfBlockedError(
-                f"Headless browse received invalid resolved IP '{ip_str}' for '{host}'."
-            ) from exc
+            _ssrf_block(
+                f"Headless browse received invalid resolved IP '{ip_str}' for '{host}'.",
+                "invalid_resolved_ip",
+                cause=exc,
+            )
 
     is_loopback_host = host in _STRICT_LOOPBACK_HOSTS
     any_loopback_ip = any(_is_loopback_ip(ip_obj) for ip_obj in parsed_ips)
@@ -655,23 +847,77 @@ def validate_headless_browse_url(
 
     if is_loopback_host or any_loopback_ip:
         if all_loopback_ip and loopback_grant is not None:
-            loopback_grant.consume(host, port)
+            try:
+                loopback_grant.consume(host, port)
+            except PermissionDeniedError:
+                _emit_cul_decision_effect(
+                    action="validate_headless_browse_url",
+                    consumer_id="fractalpus.cul.headless_browse",
+                    activation_mechanism="validate_headless_browse_url",
+                    before="headless_browse_url:unvalidated",
+                    after="headless_browse_url:blocked:loopback_grant_rejected",
+                    receipt_id="ssrf_blocked:loopback_grant_rejected",
+                    effective=False,
+                    crash_count=1,
+                    detail={
+                        "reason_code": "loopback_grant_rejected",
+                        "allowed": False,
+                        "scheme": scheme,
+                        "port": port,
+                    },
+                )
+                raise
+            _emit_cul_decision_effect(
+                action="validate_headless_browse_url",
+                consumer_id="fractalpus.cul.headless_browse",
+                activation_mechanism="validate_headless_browse_url",
+                before="headless_browse_url:unvalidated",
+                after=f"headless_browse_url:allowed:loopback_grant:{scheme}:{port}",
+                receipt_id=f"headless_browse_allowed:loopback_grant:{scheme}:{port}",
+                effective=True,
+                detail={
+                    "reason_code": "allowed_loopback_grant",
+                    "allowed": True,
+                    "scheme": scheme,
+                    "port": port,
+                    "is_loopback_grant": True,
+                },
+            )
             return (scheme, host, port, str(parsed_ips[0]))
-        raise SsrfBlockedError(
-            f"Headless browse blocked loopback target '{host}:{port}' without valid loopback grant."
+        _ssrf_block(
+            f"Headless browse blocked loopback target '{host}:{port}' without valid loopback grant.",
+            "loopback_without_grant",
         )
 
     if any(host.endswith(suffix) for suffix in _BLOCKED_INTERNAL_SUFFIXES):
-        raise SsrfBlockedError(
-            f"Headless browse blocked internal/local hostname '{host}'."
+        _ssrf_block(
+            f"Headless browse blocked internal/local hostname '{host}'.",
+            "internal_hostname",
         )
 
     for ip_obj in parsed_ips:
         if _is_blocked_non_public_ip(ip_obj):
-            raise SsrfBlockedError(
-                f"Headless browse blocked non-public IP '{ip_obj}' for host '{host}'."
+            _ssrf_block(
+                f"Headless browse blocked non-public IP '{ip_obj}' for host '{host}'.",
+                "non_public_ip",
             )
 
+    _emit_cul_decision_effect(
+        action="validate_headless_browse_url",
+        consumer_id="fractalpus.cul.headless_browse",
+        activation_mechanism="validate_headless_browse_url",
+        before="headless_browse_url:unvalidated",
+        after=f"headless_browse_url:allowed:public_ip:{scheme}:{port}",
+        receipt_id=f"headless_browse_allowed:public_ip:{scheme}:{port}",
+        effective=True,
+        detail={
+            "reason_code": "allowed_public_ip",
+            "allowed": True,
+            "scheme": scheme,
+            "port": port,
+            "is_loopback_grant": False,
+        },
+    )
     return (scheme, host, port, str(parsed_ips[0]))
 
 
@@ -1270,6 +1516,25 @@ class TierPolicy:
                 self._counts["tier_a_allowed"] += 1
             else:
                 self._counts["tier_b_paused"] += 1
+        _emit_cul_decision_effect(
+            action="evaluate_policy",
+            consumer_id="fractalpus.cul.tier_policy.TierPolicy.enforce",
+            activation_mechanism="TierPolicy._record_decision",
+            before="policy_decision:pending",
+            after=(
+                f"policy_decision:{decision.tier}:"
+                f"{'allowed' if decision.allowed else 'denied'}:{decision.rule_id}"
+            ),
+            receipt_id=f"{decision.rule_id}:{decision.tier}",
+            effective=bool(decision.allowed),
+            detail={
+                "rule_id": decision.rule_id,
+                "tier": decision.tier,
+                "surface": decision.surface,
+                "requires_human_handoff": decision.requires_human_handoff,
+                "kill_switch_engaged": decision.kill_switch_engaged,
+            },
+        )
         return decision
 
     def _is_strict_local_host(self, hostname: str) -> bool:

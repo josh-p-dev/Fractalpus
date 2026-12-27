@@ -340,6 +340,62 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _emit_epistemic_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    provenance: str = "live_execution",
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"epistemic:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def evaluate_effectiveness_gate(
     *,
     dry_run: bool,
@@ -347,19 +403,41 @@ def evaluate_effectiveness_gate(
     decision_changed: bool,
     independent_outcome_verified: bool,
     net_benefit: float,
+    emit_telemetry: bool = True,
 ) -> tuple[bool, str | None]:
     """Fail-closed effectiveness gate shared across epistemic modules."""
     if dry_run:
-        return False, "dry_run_only"
-    if not exposed:
-        return False, "not_exposed"
-    if not decision_changed:
-        return False, "unacted_ping"
-    if not independent_outcome_verified:
-        return False, "outcome_unverified"
-    if not math.isfinite(net_benefit) or net_benefit <= 0.0:
-        return False, "non_positive_net_benefit"
-    return True, None
+        effective, reason = False, "dry_run_only"
+    elif not exposed:
+        effective, reason = False, "not_exposed"
+    elif not decision_changed:
+        effective, reason = False, "unacted_ping"
+    elif not independent_outcome_verified:
+        effective, reason = False, "outcome_unverified"
+    elif not math.isfinite(net_benefit) or net_benefit <= 0.0:
+        effective, reason = False, "non_positive_net_benefit"
+    else:
+        effective, reason = True, None
+    if emit_telemetry:
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.reopen_triggers",
+            action="evaluate_effectiveness_gate",
+            consumer_id="epistemic_effectiveness_gate",
+            activation_mechanism="direct_call",
+            before="unverified_effect",
+            after="EFFECTIVE" if effective else str(reason),
+            receipt_id=f"gate:{'pass' if effective else reason}",
+            effective=bool(effective),
+            provenance="dry_run" if dry_run else "live_execution",
+            detail={
+                "dry_run": dry_run,
+                "exposed": exposed,
+                "decision_changed": decision_changed,
+                "independent_outcome_verified": independent_outcome_verified,
+                "reason": reason,
+            },
+        )
+    return effective, reason
 
 
 @dataclass(frozen=True)
@@ -891,6 +969,22 @@ class ReopenTriggerRegistry:
         """Register (or replace) a reopen trigger and persist to JSONL."""
         _append_jsonl(self.store_path, {"event": "register", "record": trigger.to_dict()})
         self._triggers[trigger.decision_id] = trigger
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.reopen_triggers",
+            action="register",
+            consumer_id="reopen_trigger_registry",
+            activation_mechanism="direct_call",
+            before="unregistered",
+            after=f"registered:{trigger.decision_id}",
+            receipt_id=trigger.decision_id,
+            effective=True,
+            ops_dir=self.store_path.parent,
+            detail={
+                "decision_id": trigger.decision_id,
+                "language": trigger.language,
+                "status": trigger.status,
+            },
+        )
         return trigger
 
     def get(self, decision_id: str) -> ReopenTrigger | None:
@@ -1012,6 +1106,23 @@ class ReopenTriggerRegistry:
                 if persist:
                     _append_jsonl(self.store_path, {"event": "affordance_unlock", "record": evt.to_dict()})
                     self._affordance_unlocks.append(evt)
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.reopen_triggers",
+            action="detect_affordance_unlocks",
+            consumer_id="open_lanes_affordance_alerts",
+            activation_mechanism="direct_call",
+            before=f"cards={len(cards)}:lanes={len(lanes)}",
+            after=f"unlocks={len(events)}",
+            receipt_id=f"unlocks:{len(events)}:{emitted_iso}",
+            effective=False,
+            ops_dir=self.store_path.parent,
+            detail={
+                "card_count": len(cards),
+                "lane_count": len(lanes),
+                "unlock_count": len(events),
+                "persist": persist,
+            },
+        )
         return events
 
     def expire_stale(self, now_utc: str | datetime | None = None) -> list[ReopenTrigger]:
@@ -1167,6 +1278,7 @@ class ReopenTriggerRegistry:
                     decision_changed=decision_changed,
                     independent_outcome_verified=independent_outcome_verified,
                     net_benefit=net_benefit,
+                    emit_telemetry=False,
                 )
                 if not dry_run and probe_res is not None and (
                     not probe_res.executed or probe_res.exit_code != 0
@@ -1224,6 +1336,25 @@ class ReopenTriggerRegistry:
                 )
             )
 
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.reopen_triggers",
+            action="evaluate_evidence",
+            consumer_id=f"reopen_evidence:{evidence.evidence_id}",
+            activation_mechanism="direct_call",
+            before=f"evidence:{evidence.evidence_id}",
+            after=f"matched={sum(r.matched for r in results)}:effective={sum(r.effective for r in results)}",
+            receipt_id=evidence.evidence_id,
+            effective=any(r.effective for r in results),
+            provenance="dry_run" if dry_run else "live_execution",
+            ops_dir=self.store_path.parent,
+            detail={
+                "evidence_id": evidence.evidence_id,
+                "result_count": len(results),
+                "matched_count": sum(r.matched for r in results),
+                "effective_count": sum(r.effective for r in results),
+                "dry_run": dry_run,
+            },
+        )
         return results
 
     def generate_cross_language_challenges(
@@ -1277,6 +1408,22 @@ class ReopenTriggerRegistry:
             _append_jsonl(self.store_path, {"event": "challenge", "record": challenge.to_dict()})
             self._challenges.append(challenge)
             generated.append(challenge)
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.reopen_triggers",
+            action="generate_cross_language_challenges",
+            consumer_id=f"xlang_defect:{defect.defect_id}",
+            activation_mechanism="direct_call",
+            before=f"defect:{defect.defect_id}",
+            after=f"challenges={len(generated)}",
+            receipt_id=defect.defect_id,
+            effective=bool(generated),
+            ops_dir=self.store_path.parent,
+            detail={
+                "defect_id": defect.defect_id,
+                "source_language": defect.language,
+                "challenge_count": len(generated),
+            },
+        )
         return generated
 
 

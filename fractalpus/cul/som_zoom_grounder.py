@@ -268,6 +268,93 @@ def project_crop_bbox_to_frame(
     return (x0, y0, x1 - x0, y1 - y0)
 
 
+_ALLOWED_GROUNDING_REASON_CODES: frozenset[str] = frozenset(
+    {
+        "no_som_candidates",
+        "jev_api_key_unset_local_fallback",
+        "hosted_jev_unavailable",
+        "budget_exhausted",
+        "grounding_miss",
+        "exception",
+    }
+)
+
+
+def _safe_query_digest(query: Any) -> str:
+    """Return an opaque 12-hex SHA-256 digest of a grounding query."""
+    try:
+        raw = str(query).encode("utf-8", errors="surrogateescape")
+    except Exception:
+        raw = repr(query).encode("utf-8", errors="replace")
+    return hashlib.sha256(raw).hexdigest()[:12]
+
+
+def _allowlisted_reason_code(reason: str | None) -> str:
+    if not reason:
+        return "grounding_miss"
+    norm = str(reason).strip()
+    if norm in _ALLOWED_GROUNDING_REASON_CODES:
+        return norm
+    if norm.startswith("max_seconds("):
+        return "budget_exhausted"
+    return "grounding_miss"
+
+
+def _emit_cul_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.som_zoom_grounder"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": max(0, int(crash_count)),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def compute_zoom_crop_bbox(
     focus_bbox_px: tuple[int, int, int, int],
     frame_size: tuple[int, int],
@@ -278,34 +365,62 @@ def compute_zoom_crop_bbox(
     prev_crop_size: tuple[int, int] | None = None,
 ) -> tuple[int, int, int, int]:
     """Compute a context-padded zoom crop window centered on ``focus_bbox_px``."""
-    fw = max(1, int(frame_size[0]))
-    fh = max(1, int(frame_size[1]))
-    fx, fy, fw_box, fh_box = (
-        int(focus_bbox_px[0]),
-        int(focus_bbox_px[1]),
-        max(1, int(focus_bbox_px[2])),
-        max(1, int(focus_bbox_px[3])),
+    try:
+        raw_fw, raw_fh = int(frame_size[0]), int(frame_size[1])
+        raw_fx, raw_fy, raw_bw, raw_bh = (
+            int(focus_bbox_px[0]),
+            int(focus_bbox_px[1]),
+            int(focus_bbox_px[2]),
+            int(focus_bbox_px[3]),
+        )
+        fw = max(1, raw_fw)
+        fh = max(1, raw_fh)
+        fx, fy, fw_box, fh_box = raw_fx, raw_fy, max(1, raw_bw), max(1, raw_bh)
+        cx = fx + fw_box / 2.0
+        cy = fy + fh_box / 2.0
+
+        pad = max(0.0, float(padding_ratio))
+        padded_w = fw_box * (1.0 + 2.0 * pad)
+        padded_h = fh_box * (1.0 + 2.0 * pad)
+
+        base_w, base_h = prev_crop_size if prev_crop_size is not None else (fw, fh)
+        eff_zoom = max(1.05, float(zoom_factor))
+        target_w = max(padded_w, base_w / eff_zoom, float(min_crop_px))
+        target_h = max(padded_h, base_h / eff_zoom, float(min_crop_px))
+
+        crop_w = max(1, min(fw, int(round(target_w))))
+        crop_h = max(1, min(fh, int(round(target_h))))
+
+        x0 = int(round(cx - crop_w / 2.0))
+        y0 = int(round(cy - crop_h / 2.0))
+        x0 = max(0, min(fw - crop_w, x0))
+        y0 = max(0, min(fh - crop_h, y0))
+        result = (x0, y0, crop_w, crop_h)
+    except Exception as exc:
+        _emit_cul_decision_effect(
+            action="compute_zoom_crop_bbox",
+            consumer_id="fractalpus.cul.som_zoom_grounder.SomZoomGrounder.ground",
+            activation_mechanism="zoom_crop_bbox_computation",
+            before=focus_bbox_px,
+            after=type(exc).__name__,
+            receipt_id=f"zoom_crop:error:{type(exc).__name__}",
+            effective=False,
+            detail={"frame_size": str(frame_size), "error": type(exc).__name__},
+        )
+        raise
+
+    valid_bbox = raw_fw > 0 and raw_fh > 0 and raw_bw > 0 and raw_bh > 0
+    _emit_cul_decision_effect(
+        action="compute_zoom_crop_bbox",
+        consumer_id="fractalpus.cul.som_zoom_grounder.SomZoomGrounder.ground",
+        activation_mechanism="zoom_crop_bbox_computation",
+        before=list(focus_bbox_px),
+        after=list(result),
+        receipt_id=f"zoom_crop:{x0},{y0},{crop_w},{crop_h}",
+        effective=valid_bbox,
+        detail={"frame_size": [raw_fw, raw_fh], "zoom_factor": float(zoom_factor)},
     )
-    cx = fx + fw_box / 2.0
-    cy = fy + fh_box / 2.0
-
-    pad = max(0.0, float(padding_ratio))
-    padded_w = fw_box * (1.0 + 2.0 * pad)
-    padded_h = fh_box * (1.0 + 2.0 * pad)
-
-    base_w, base_h = prev_crop_size if prev_crop_size is not None else (fw, fh)
-    eff_zoom = max(1.05, float(zoom_factor))
-    target_w = max(padded_w, base_w / eff_zoom, float(min_crop_px))
-    target_h = max(padded_h, base_h / eff_zoom, float(min_crop_px))
-
-    crop_w = max(1, min(fw, int(round(target_w))))
-    crop_h = max(1, min(fh, int(round(target_h))))
-
-    x0 = int(round(cx - crop_w / 2.0))
-    y0 = int(round(cy - crop_h / 2.0))
-    x0 = max(0, min(fw - crop_w, x0))
-    y0 = max(0, min(fh - crop_h, y0))
-    return (x0, y0, crop_w, crop_h)
+    return result
 
 
 def assign_mark_id(index_zero_based: int, *, alphanumeric: bool = False) -> str:
@@ -516,55 +631,90 @@ def build_som_overlay(
     MANDATORY PRIVACY RAIL: Sensitive regions are painted ``#000000`` BEFORE
     region extraction, overlay rendering, or any downstream wire transmission.
     """
-    raw_png = _read_image_bytes(image)
-    redacted_png, redacted_count = redact_png_regions(
-        raw_png,
-        sensitive_regions,
-        fill_rgb=(0, 0, 0),
-        force_stdlib=force_stdlib,
-    )
-    redaction_applied = redacted_count > 0
-
-    width, height, rgb_bytes = load_png_rgb(redacted_png, force_stdlib=force_stdlib)
-    regions = parse_dense_ui_regions(
-        redacted_png,
-        min_box_px=min_box_px,
-        edge_threshold=edge_threshold,
-    )
-    kept = _nms_region_candidates(regions, iou_threshold=nms_iou_threshold)
-    if max_marks is not None:
-        kept = kept[: max(0, int(max_marks))]
-
-    canvas = bytearray(rgb_bytes)
-    candidates: list[SomCandidate] = []
-    for idx, (reg, score) in enumerate(kept):
-        mark_id = assign_mark_id(idx, alphanumeric=alphanumeric)
-        color = _SOM_PALETTE[idx % len(_SOM_PALETTE)]
-        _draw_mark_badge(
-            canvas,
-            width,
-            height,
-            reg.bbox,
-            mark_id,
-            color,
-            scale=badge_scale,
-            border_thickness=border_thickness,
+    try:
+        raw_png = _read_image_bytes(image)
+        redacted_png, redacted_count = redact_png_regions(
+            raw_png,
+            sensitive_regions,
+            fill_rgb=(0, 0, 0),
+            force_stdlib=force_stdlib,
         )
-        candidates.append(
-            SomCandidate(
-                mark_id=mark_id,
-                bbox_px=reg.bbox,
-                center_px=reg.center,
-                roi_norm_milli=bbox_to_roi_norm_milli(reg.bbox, (width, height)),
-                contrast_score=reg.contrast_score,
-                edge_density=reg.edge_density,
-                kind_hint=reg.kind_hint,
-                dhash_64=reg.dhash_64,
-                score=score,
+        redaction_applied = redacted_count > 0
+
+        width, height, rgb_bytes = load_png_rgb(redacted_png, force_stdlib=force_stdlib)
+        regions = parse_dense_ui_regions(
+            redacted_png,
+            min_box_px=min_box_px,
+            edge_threshold=edge_threshold,
+        )
+        kept = _nms_region_candidates(regions, iou_threshold=nms_iou_threshold)
+        if max_marks is not None:
+            kept = kept[: max(0, int(max_marks))]
+
+        canvas = bytearray(rgb_bytes)
+        candidates: list[SomCandidate] = []
+        for idx, (reg, score) in enumerate(kept):
+            mark_id = assign_mark_id(idx, alphanumeric=alphanumeric)
+            color = _SOM_PALETTE[idx % len(_SOM_PALETTE)]
+            _draw_mark_badge(
+                canvas,
+                width,
+                height,
+                reg.bbox,
+                mark_id,
+                color,
+                scale=badge_scale,
+                border_thickness=border_thickness,
             )
-        )
+            candidates.append(
+                SomCandidate(
+                    mark_id=mark_id,
+                    bbox_px=reg.bbox,
+                    center_px=reg.center,
+                    roi_norm_milli=bbox_to_roi_norm_milli(reg.bbox, (width, height)),
+                    contrast_score=reg.contrast_score,
+                    edge_density=reg.edge_density,
+                    kind_hint=reg.kind_hint,
+                    dhash_64=reg.dhash_64,
+                    score=score,
+                )
+            )
 
-    overlay_png = encode_png_rgb(width, height, bytes(canvas))
+        overlay_png = encode_png_rgb(width, height, bytes(canvas))
+    except Exception as exc:
+        _emit_cul_decision_effect(
+            action="build_som_overlay",
+            consumer_id="fractalpus.cul.som_zoom_grounder.SomZoomGrounder.ground",
+            activation_mechanism="som_overlay_rendering",
+            before="raw_image",
+            after=type(exc).__name__,
+            receipt_id=f"som_overlay:error:{type(exc).__name__}",
+            effective=False,
+            detail={"error": type(exc).__name__},
+        )
+        raise
+
+    valid_overlay = (
+        width > 0
+        and height > 0
+        and bool(overlay_png)
+        and all(c.bbox_px[2] > 0 and c.bbox_px[3] > 0 for c in candidates)
+    )
+    _emit_cul_decision_effect(
+        action="build_som_overlay",
+        consumer_id="fractalpus.cul.som_zoom_grounder.SomZoomGrounder.ground",
+        activation_mechanism="som_overlay_rendering",
+        before=f"{width}x{height}:redacted={redacted_count}",
+        after=f"candidates={len(candidates)}:bytes={len(overlay_png)}",
+        receipt_id=f"som_overlay:{hashlib.sha256(overlay_png).hexdigest()[:12]}",
+        effective=valid_overlay,
+        detail={
+            "width": width,
+            "height": height,
+            "candidate_count": len(candidates),
+            "redaction_applied": redaction_applied,
+        },
+    )
     return SomOverlayResult(
         overlay_png=overlay_png,
         redacted_png=redacted_png,
@@ -920,99 +1070,270 @@ class SomZoomGrounder:
         max_marks: int | None = None,
     ) -> SomGroundResult:
         """Run Stage-1 SoM tagging and Stage-2 iterative crop zoom grounding."""
-        t0 = time.perf_counter()
-        start_mono = time.monotonic()
-        active_budget = budget if budget is not None else self.budget
-        hosted_ok = self._hosted_available(use_hosted_jev)
+        try:
+            t0 = time.perf_counter()
+            start_mono = time.monotonic()
+            active_budget = budget if budget is not None else self.budget
+            hosted_ok = self._hosted_available(use_hosted_jev)
 
-        # Stage 1 (Coarse): Mandatory #000000 redaction happens INSIDE build_som_overlay
-        # BEFORE any candidate extraction, badge render, crop, or wire call.
-        coarse = build_som_overlay(
-            image,
-            sensitive_regions=sensitive_regions,
-            min_box_px=self.min_box_px,
-            edge_threshold=self.edge_threshold,
-            nms_iou_threshold=self.nms_iou_threshold,
-            max_marks=max_marks,
-            alphanumeric=self.alphanumeric,
-            badge_scale=self.badge_scale,
-            border_thickness=self.border_thickness,
-            force_stdlib=self.force_stdlib,
-        )
-        frame_w, frame_h = coarse.width, coarse.height
-        redacted_full_png = coarse.redacted_png
-        trace: list[dict[str, Any]] = []
+            # Stage 1 (Coarse): Mandatory #000000 redaction happens INSIDE build_som_overlay
+            # BEFORE any candidate extraction, badge render, crop, or wire call.
+            coarse = build_som_overlay(
+                image,
+                sensitive_regions=sensitive_regions,
+                min_box_px=self.min_box_px,
+                edge_threshold=self.edge_threshold,
+                nms_iou_threshold=self.nms_iou_threshold,
+                max_marks=max_marks,
+                alphanumeric=self.alphanumeric,
+                badge_scale=self.badge_scale,
+                border_thickness=self.border_thickness,
+                force_stdlib=self.force_stdlib,
+            )
+            frame_w, frame_h = coarse.width, coarse.height
+            redacted_full_png = coarse.redacted_png
+            trace: list[dict[str, Any]] = []
 
-        tokens_used = 0
-        cost_usd = 0.0
-        requests_made = 0
-        used_hosted = False
-        last_call_id: str | None = None
-        answered_model: str | None = None
-        fallback_reason: str | None = None
+            tokens_used = 0
+            cost_usd = 0.0
+            requests_made = 0
+            used_hosted = False
+            last_call_id: str | None = None
+            answered_model: str | None = None
+            fallback_reason: str | None = None
 
-        best_cand, best_conf = _select_candidate_local(
-            coarse.candidates,
-            (frame_w, frame_h),
-            expected_bbox=expected_bbox,
-            expected_dhash=expected_dhash,
-            relative_anchor=relative_anchor,
-        )
-        best_mark_id = best_cand.mark_id if best_cand is not None else None
-        best_bbox = best_cand.bbox_px if best_cand is not None else None
-
-        should_call_hosted_coarse = hosted_ok and (
-            use_hosted_jev is True or best_conf < self.confidence_threshold
-        )
-        if should_call_hosted_coarse and self._can_spend_request(
-            active_budget,
-            requests_made=requests_made,
-            spent_usd=cost_usd,
-            start_mono=start_mono,
-        ):
-            parsed = self._invoke_hosted(
-                coarse.overlay_png,
-                query,
+            best_cand, best_conf = _select_candidate_local(
                 coarse.candidates,
                 (frame_w, frame_h),
-                stage="coarse",
-                zoom_depth=0,
+                expected_bbox=expected_bbox,
+                expected_dhash=expected_dhash,
+                relative_anchor=relative_anchor,
             )
-            requests_made += 1
-            used_hosted = True
-            tokens_used += int(parsed["tokens_used"])
-            cost_usd += float(parsed["cost_usd"])
-            last_call_id = parsed["call_id"]
-            answered_model = parsed["model_id"]
-            if parsed["bbox_px"] is not None:
-                best_bbox = parsed["bbox_px"]
-                best_mark_id = parsed["mark_id"]
-                best_conf = float(parsed["confidence"])
-        elif not hosted_ok and best_conf < self.confidence_threshold:
-            fallback_reason = "jev_api_key_unset_local_fallback"
+            best_mark_id = best_cand.mark_id if best_cand is not None else None
+            best_bbox = best_cand.bbox_px if best_cand is not None else None
 
-        trace.append(
-            {
-                "stage": "coarse",
-                "zoom_depth": 0,
-                "crop_bbox_px": [0, 0, frame_w, frame_h],
-                "candidate_count": len(coarse.candidates),
-                "selected_mark_id": best_mark_id,
-                "selected_bbox_px": list(best_bbox) if best_bbox is not None else None,
-                "confidence": round(best_conf, 4),
-            }
-        )
+            should_call_hosted_coarse = hosted_ok and (
+                use_hosted_jev is True or best_conf < self.confidence_threshold
+            )
+            if should_call_hosted_coarse and self._can_spend_request(
+                active_budget,
+                requests_made=requests_made,
+                spent_usd=cost_usd,
+                start_mono=start_mono,
+            ):
+                parsed = self._invoke_hosted(
+                    coarse.overlay_png,
+                    query,
+                    coarse.candidates,
+                    (frame_w, frame_h),
+                    stage="coarse",
+                    zoom_depth=0,
+                )
+                requests_made += 1
+                used_hosted = True
+                tokens_used += int(parsed["tokens_used"])
+                cost_usd += float(parsed["cost_usd"])
+                last_call_id = parsed["call_id"]
+                answered_model = parsed["model_id"]
+                if parsed["bbox_px"] is not None:
+                    best_bbox = parsed["bbox_px"]
+                    best_mark_id = parsed["mark_id"]
+                    best_conf = float(parsed["confidence"])
+            elif not hosted_ok and best_conf < self.confidence_threshold:
+                fallback_reason = "jev_api_key_unset_local_fallback"
 
-        if best_bbox is None:
+            trace.append(
+                {
+                    "stage": "coarse",
+                    "zoom_depth": 0,
+                    "crop_bbox_px": [0, 0, frame_w, frame_h],
+                    "candidate_count": len(coarse.candidates),
+                    "selected_mark_id": best_mark_id,
+                    "selected_bbox_px": list(best_bbox) if best_bbox is not None else None,
+                    "confidence": round(best_conf, 4),
+                }
+            )
+
+            if best_bbox is None:
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                miss_reason = fallback_reason or "no_som_candidates"
+                query_digest = _safe_query_digest(query)
+                reason_code = _allowlisted_reason_code(miss_reason)
+                _emit_cul_decision_effect(
+                    action="ground",
+                    consumer_id="fractalpus.cul.grounding_cascade",
+                    activation_mechanism="som_zoom_grounding",
+                    before=f"query_sha256={query_digest}:candidates={len(coarse.candidates)}",
+                    after=f"hit=False:reason={reason_code}",
+                    receipt_id=last_call_id or _make_call_id(f"miss:{query_digest}:{frame_w}x{frame_h}"),
+                    effective=False,
+                    crash_count=0,
+                    detail={
+                        "hit": False,
+                        "zoom_depth": 0,
+                        "candidate_count": len(coarse.candidates),
+                        "reason_code": reason_code,
+                        "query_sha256": query_digest,
+                    },
+                )
+                return SomGroundResult(
+                    hit=False,
+                    mark_id=None,
+                    bbox_px=None,
+                    click_xy=None,
+                    roi_norm_milli=None,
+                    zoom_depth=0,
+                    confidence=0.0,
+                    execution_kind=EXECUTION_KIND_HOSTED_JEV if used_hosted else EXECUTION_KIND_LOCAL,
+                    tokens_used=tokens_used,
+                    estimated_cost_usd=round(cost_usd, 10),
+                    redaction_applied=coarse.redaction_applied,
+                    redacted_regions_count=coarse.redacted_regions_count,
+                    model_id=answered_model if used_hosted else None,
+                    endpoint=self.endpoint if used_hosted else None,
+                    jev_call_id=last_call_id,
+                    latency_ms=round(latency_ms, 3),
+                    fallback_reason=miss_reason,
+                    trace=tuple(trace),
+                )
+
+            # Stage 2: Iterative coarse-to-fine visual crop zoom refinement
+            achieved_depth = 0
+            prev_crop_size = (frame_w, frame_h)
+            for depth in range(1, self.max_zoom_depth + 1):
+                if time.monotonic() - start_mono > active_budget.max_seconds:
+                    fallback_reason = fallback_reason or f"max_seconds({active_budget.max_seconds})"
+                    break
+
+                crop_bbox = compute_zoom_crop_bbox(
+                    best_bbox,
+                    (frame_w, frame_h),
+                    zoom_factor=self.zoom_factor,
+                    padding_ratio=self.padding_ratio,
+                    min_crop_px=self.min_crop_px,
+                    prev_crop_size=prev_crop_size,
+                )
+                cx, cy, cw, ch = crop_bbox
+                if cw >= prev_crop_size[0] and ch >= prev_crop_size[1]:
+                    break
+
+                crop_png = crop_png_bytes(
+                    redacted_full_png,
+                    crop_bbox,
+                    force_stdlib=self.force_stdlib,
+                )
+                fine_min_box = max(3, min(self.min_box_px, 4))
+                fine_overlay = build_som_overlay(
+                    crop_png,
+                    sensitive_regions=None,  # already redacted on full frame before cropping
+                    min_box_px=fine_min_box,
+                    edge_threshold=self.edge_threshold,
+                    nms_iou_threshold=self.nms_iou_threshold,
+                    max_marks=max_marks,
+                    alphanumeric=self.alphanumeric,
+                    badge_scale=self.badge_scale,
+                    border_thickness=self.border_thickness,
+                    force_stdlib=self.force_stdlib,
+                )
+
+                # Project optional expected_bbox into crop-local coordinates for local scoring.
+                local_expected_bbox: tuple[int, int, int, int] | None = None
+                if expected_bbox is not None:
+                    ex, ey, ew, eh = expected_bbox
+                    local_expected_bbox = (ex - cx, ey - cy, ew, eh)
+                elif best_bbox is not None:
+                    bx, by, bw, bh = best_bbox
+                    local_expected_bbox = (bx - cx, by - cy, bw, bh)
+
+                fine_cand, fine_conf = _select_candidate_local(
+                    fine_overlay.candidates,
+                    (cw, ch),
+                    expected_bbox=local_expected_bbox,
+                    expected_dhash=expected_dhash,
+                    relative_anchor=None,
+                )
+                fine_mark_id = fine_cand.mark_id if fine_cand is not None else None
+                fine_local_bbox = fine_cand.bbox_px if fine_cand is not None else None
+
+                if hosted_ok and self._can_spend_request(
+                    active_budget,
+                    requests_made=requests_made,
+                    spent_usd=cost_usd,
+                    start_mono=start_mono,
+                ):
+                    parsed = self._invoke_hosted(
+                        fine_overlay.overlay_png,
+                        query,
+                        fine_overlay.candidates,
+                        (cw, ch),
+                        stage="zoom",
+                        zoom_depth=depth,
+                    )
+                    requests_made += 1
+                    used_hosted = True
+                    tokens_used += int(parsed["tokens_used"])
+                    cost_usd += float(parsed["cost_usd"])
+                    last_call_id = parsed["call_id"]
+                    answered_model = parsed["model_id"]
+                    if parsed["bbox_px"] is not None:
+                        fine_local_bbox = parsed["bbox_px"]
+                        fine_mark_id = parsed["mark_id"]
+                        fine_conf = float(parsed["confidence"])
+
+                if fine_local_bbox is not None:
+                    projected = project_crop_bbox_to_frame(
+                        fine_local_bbox,
+                        (cx, cy),
+                        (frame_w, frame_h),
+                    )
+                    best_bbox = projected
+                    best_mark_id = fine_mark_id or best_mark_id
+                    best_conf = max(best_conf, fine_conf) if fine_conf >= 0.0 else best_conf
+                    achieved_depth = depth
+
+                prev_crop_size = (cw, ch)
+                trace.append(
+                    {
+                        "stage": "zoom",
+                        "zoom_depth": depth,
+                        "crop_bbox_px": [cx, cy, cw, ch],
+                        "candidate_count": len(fine_overlay.candidates),
+                        "selected_mark_id": best_mark_id,
+                        "selected_bbox_px": list(best_bbox),
+                        "confidence": round(best_conf, 4),
+                    }
+                )
+
             latency_ms = (time.perf_counter() - t0) * 1000.0
+            click_xy = _bbox_center(best_bbox)
+            roi_norm_milli = bbox_to_roi_norm_milli(best_bbox, (frame_w, frame_h))
+            query_digest = _safe_query_digest(query)
+            _emit_cul_decision_effect(
+                action="ground",
+                consumer_id="fractalpus.cul.grounding_cascade",
+                activation_mechanism="som_zoom_grounding",
+                before=f"query_sha256={query_digest}:candidates={len(coarse.candidates)}",
+                after=f"hit=True:mark={best_mark_id}:bbox={list(best_bbox)}:depth={achieved_depth}",
+                receipt_id=last_call_id
+                or _make_call_id(f"hit:{query_digest}:{best_mark_id}:{best_bbox}:{achieved_depth}"),
+                effective=True,
+                crash_count=0,
+                detail={
+                    "hit": True,
+                    "zoom_depth": achieved_depth,
+                    "confidence": round(best_conf, 4),
+                    "execution_kind": EXECUTION_KIND_HOSTED_JEV if used_hosted else EXECUTION_KIND_LOCAL,
+                    "query_sha256": query_digest,
+                },
+            )
             return SomGroundResult(
-                hit=False,
-                mark_id=None,
-                bbox_px=None,
-                click_xy=None,
-                roi_norm_milli=None,
-                zoom_depth=0,
-                confidence=0.0,
+                hit=True,
+                mark_id=best_mark_id,
+                bbox_px=best_bbox,
+                click_xy=click_xy,
+                roi_norm_milli=roi_norm_milli,
+                zoom_depth=achieved_depth,
+                confidence=round(best_conf, 4),
                 execution_kind=EXECUTION_KIND_HOSTED_JEV if used_hosted else EXECUTION_KIND_LOCAL,
                 tokens_used=tokens_used,
                 estimated_cost_usd=round(cost_usd, 10),
@@ -1022,137 +1343,24 @@ class SomZoomGrounder:
                 endpoint=self.endpoint if used_hosted else None,
                 jev_call_id=last_call_id,
                 latency_ms=round(latency_ms, 3),
-                fallback_reason=fallback_reason or "no_som_candidates",
+                fallback_reason=fallback_reason if not used_hosted else None,
                 trace=tuple(trace),
             )
-
-        # Stage 2: Iterative coarse-to-fine visual crop zoom refinement
-        achieved_depth = 0
-        prev_crop_size = (frame_w, frame_h)
-        for depth in range(1, self.max_zoom_depth + 1):
-            if time.monotonic() - start_mono > active_budget.max_seconds:
-                fallback_reason = fallback_reason or f"max_seconds({active_budget.max_seconds})"
-                break
-
-            crop_bbox = compute_zoom_crop_bbox(
-                best_bbox,
-                (frame_w, frame_h),
-                zoom_factor=self.zoom_factor,
-                padding_ratio=self.padding_ratio,
-                min_crop_px=self.min_crop_px,
-                prev_crop_size=prev_crop_size,
+        except Exception as exc:
+            query_digest = _safe_query_digest(query)
+            _emit_cul_decision_effect(
+                action="ground",
+                consumer_id="fractalpus.cul.grounding_cascade",
+                activation_mechanism="som_zoom_grounding",
+                before=f"query_sha256={query_digest}",
+                after=f"exception:{type(exc).__name__}",
+                receipt_id=_make_call_id(f"error:{query_digest}:{type(exc).__name__}"),
+                effective=False,
+                crash_count=1,
+                detail={
+                    "reason_code": "exception",
+                    "error_type": type(exc).__name__,
+                    "query_sha256": query_digest,
+                },
             )
-            cx, cy, cw, ch = crop_bbox
-            if cw >= prev_crop_size[0] and ch >= prev_crop_size[1]:
-                break
-
-            crop_png = crop_png_bytes(
-                redacted_full_png,
-                crop_bbox,
-                force_stdlib=self.force_stdlib,
-            )
-            fine_min_box = max(3, min(self.min_box_px, 4))
-            fine_overlay = build_som_overlay(
-                crop_png,
-                sensitive_regions=None,  # already redacted on full frame before cropping
-                min_box_px=fine_min_box,
-                edge_threshold=self.edge_threshold,
-                nms_iou_threshold=self.nms_iou_threshold,
-                max_marks=max_marks,
-                alphanumeric=self.alphanumeric,
-                badge_scale=self.badge_scale,
-                border_thickness=self.border_thickness,
-                force_stdlib=self.force_stdlib,
-            )
-
-            # Project optional expected_bbox into crop-local coordinates for local scoring.
-            local_expected_bbox: tuple[int, int, int, int] | None = None
-            if expected_bbox is not None:
-                ex, ey, ew, eh = expected_bbox
-                local_expected_bbox = (ex - cx, ey - cy, ew, eh)
-            elif best_bbox is not None:
-                bx, by, bw, bh = best_bbox
-                local_expected_bbox = (bx - cx, by - cy, bw, bh)
-
-            fine_cand, fine_conf = _select_candidate_local(
-                fine_overlay.candidates,
-                (cw, ch),
-                expected_bbox=local_expected_bbox,
-                expected_dhash=expected_dhash,
-                relative_anchor=None,
-            )
-            fine_mark_id = fine_cand.mark_id if fine_cand is not None else None
-            fine_local_bbox = fine_cand.bbox_px if fine_cand is not None else None
-
-            if hosted_ok and self._can_spend_request(
-                active_budget,
-                requests_made=requests_made,
-                spent_usd=cost_usd,
-                start_mono=start_mono,
-            ):
-                parsed = self._invoke_hosted(
-                    fine_overlay.overlay_png,
-                    query,
-                    fine_overlay.candidates,
-                    (cw, ch),
-                    stage="zoom",
-                    zoom_depth=depth,
-                )
-                requests_made += 1
-                used_hosted = True
-                tokens_used += int(parsed["tokens_used"])
-                cost_usd += float(parsed["cost_usd"])
-                last_call_id = parsed["call_id"]
-                answered_model = parsed["model_id"]
-                if parsed["bbox_px"] is not None:
-                    fine_local_bbox = parsed["bbox_px"]
-                    fine_mark_id = parsed["mark_id"]
-                    fine_conf = float(parsed["confidence"])
-
-            if fine_local_bbox is not None:
-                projected = project_crop_bbox_to_frame(
-                    fine_local_bbox,
-                    (cx, cy),
-                    (frame_w, frame_h),
-                )
-                best_bbox = projected
-                best_mark_id = fine_mark_id or best_mark_id
-                best_conf = max(best_conf, fine_conf) if fine_conf >= 0.0 else best_conf
-                achieved_depth = depth
-
-            prev_crop_size = (cw, ch)
-            trace.append(
-                {
-                    "stage": "zoom",
-                    "zoom_depth": depth,
-                    "crop_bbox_px": [cx, cy, cw, ch],
-                    "candidate_count": len(fine_overlay.candidates),
-                    "selected_mark_id": best_mark_id,
-                    "selected_bbox_px": list(best_bbox),
-                    "confidence": round(best_conf, 4),
-                }
-            )
-
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        click_xy = _bbox_center(best_bbox)
-        roi_norm_milli = bbox_to_roi_norm_milli(best_bbox, (frame_w, frame_h))
-        return SomGroundResult(
-            hit=True,
-            mark_id=best_mark_id,
-            bbox_px=best_bbox,
-            click_xy=click_xy,
-            roi_norm_milli=roi_norm_milli,
-            zoom_depth=achieved_depth,
-            confidence=round(best_conf, 4),
-            execution_kind=EXECUTION_KIND_HOSTED_JEV if used_hosted else EXECUTION_KIND_LOCAL,
-            tokens_used=tokens_used,
-            estimated_cost_usd=round(cost_usd, 10),
-            redaction_applied=coarse.redaction_applied,
-            redacted_regions_count=coarse.redacted_regions_count,
-            model_id=answered_model if used_hosted else None,
-            endpoint=self.endpoint if used_hosted else None,
-            jev_call_id=last_call_id,
-            latency_ms=round(latency_ms, 3),
-            fallback_reason=fallback_reason if not used_hosted else None,
-            trace=tuple(trace),
-        )
+            raise

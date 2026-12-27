@@ -26,8 +26,12 @@ def _code_root() -> Path:
 
 
 def _file_defines_any_symbol(py_file: Path, symbols: frozenset[str]) -> bool:
+    if not symbols:
+        return False
     try:
         source = py_file.read_text(encoding="utf-8", errors="replace")
+        if not any(sym in source for sym in symbols):
+            return False
         tree = ast.parse(source, filename=str(py_file))
     except (OSError, SyntaxError, ValueError):
         return False
@@ -707,6 +711,522 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
     }
 
 
+_VERIFIED_STATE_PRIORITY: dict[str, int] = {
+    "CONSUMED": 1,
+    "EFFECTIVE": 2,
+}
+
+
+def _pick_higher_verified_state(first: str | None, second: str | None) -> str | None:
+    if first == "EFFECTIVE" or second == "EFFECTIVE":
+        return "EFFECTIVE"
+    if first == "CONSUMED" or second == "CONSUMED":
+        return "CONSUMED"
+    return None
+
+
+def _subpkg_verified_state(
+    subpkg: str,
+    verified_state_by_organ: dict[str, str],
+) -> str | None:
+    """Return highest verified state matching ``subpkg``, ``fractalpus.<subpkg>``, or prefix."""
+    best: str | None = None
+    exact_keys = (subpkg, f"fractalpus.{subpkg}")
+    prefix = f"fractalpus.{subpkg}."
+    for oid, state in verified_state_by_organ.items():
+        if oid in exact_keys or oid.startswith(prefix):
+            if state == "EFFECTIVE":
+                return "EFFECTIVE"
+            if state == "CONSUMED":
+                best = "CONSUMED"
+    return best
+
+
+def _is_subsystem_entry(eid: str, eorgan: str, entry: dict[str, Any]) -> bool:
+    return (
+        entry.get("kind") == "subsystem"
+        or eid.startswith("subsystem:")
+        or eorgan.startswith("subsystem:")
+    )
+
+
+def _merge_backlog_entry(
+    prev: dict[str, Any],
+    raw: dict[str, Any],
+    *,
+    item_id: str,
+    source: str,
+    owner_scope: str,
+    owner: str,
+    now: str,
+    lifecycle_statuses: frozenset[str],
+    default_classification: str,
+    default_gap_type: str,
+) -> tuple[dict[str, Any], bool]:
+    """Merge an incoming backlog entry while preserving invariant and history fields."""
+    prev_owner = str(prev.get("owner") or "").strip()
+    prev_owners = [
+        str(x)
+        for x in (prev.get("previous_owners") or [])
+        if isinstance(x, str) and x.strip()
+    ]
+    incoming_owner = str(raw.get("owner") or prev_owner or owner).strip() or "org"
+    if prev_owner and prev_owner != incoming_owner and prev_owner not in prev_owners:
+        prev_owners.append(prev_owner)
+
+    sources = [
+        str(x)
+        for x in (prev.get("sources") or [])
+        if isinstance(x, str) and x.strip()
+    ]
+    if source and source not in sources:
+        sources.append(source)
+
+    raw_status = str(raw.get("status") or "").strip()
+    lifecycle_status = raw_status if raw_status in lifecycle_statuses else "open"
+    discovery_status = str(
+        raw.get("discovery_status")
+        or (raw_status if raw_status and raw_status not in lifecycle_statuses else "")
+        or prev.get("discovery_status")
+        or ""
+    ).strip()
+
+    merged: dict[str, Any] = dict(prev)
+    merged.update(
+        {
+            "item_id": item_id,
+            "organ_id": str(raw.get("organ_id") or prev.get("organ_id") or item_id),
+            "kind": str(raw.get("kind") or prev.get("kind") or "organ"),
+            "rel_path": str(raw.get("rel_path") or prev.get("rel_path") or ""),
+            "classification": str(
+                raw.get("classification")
+                or prev.get("classification")
+                or default_classification
+            ).strip(),
+            "gap_type": str(
+                raw.get("gap_type") or prev.get("gap_type") or default_gap_type
+            ).strip(),
+            "status": lifecycle_status,
+            "discovery_status": discovery_status,
+            "operational_credit": 0.0,
+            "compost_eligible": False,
+            "owner": incoming_owner,
+            "owner_scope": str(prev.get("owner_scope") or owner_scope),
+            "previous_owners": prev_owners,
+            "recommended_action": str(
+                raw.get("recommended_action")
+                or prev.get("recommended_action")
+                or "diagnose_and_integrate"
+            ),
+            "diagnostic_checks": [
+                str(c)
+                for c in (
+                    raw.get("diagnostic_checks")
+                    or prev.get("diagnostic_checks")
+                    or "check_trigger check_discovery check_consumer".split()
+                )
+                if isinstance(c, str) and c.strip()
+            ],
+            "first_seen_utc": str(prev.get("first_seen_utc") or now),
+            "last_seen_utc": str(prev.get("last_seen_utc") or now),
+            "seen_count": int(prev.get("seen_count", 0)),
+            "sources": sources,
+            "reason": str(raw.get("reason") or prev.get("reason") or ""),
+            "depends_on": [
+                str(d)
+                for d in (raw.get("depends_on") or prev.get("depends_on") or [])
+                if isinstance(d, str) and d.strip()
+            ],
+        }
+    )
+    if "decision_effect_state" in raw:
+        merged["decision_effect_state"] = raw["decision_effect_state"]
+
+    is_new = not prev
+    if is_new:
+        did_change = True
+    else:
+        did_change = any(
+            merged.get(k) != prev.get(k)
+            for k in merged
+            if k not in {"last_seen_utc", "seen_count"}
+        )
+
+    if did_change:
+        merged["last_seen_utc"] = now
+        merged["seen_count"] = int(prev.get("seen_count", 0)) + 1
+        if merged.get("status") == "resolved" and not merged.get("resolved_at_utc"):
+            merged["resolved_at_utc"] = now
+
+    return merged, did_change
+
+
+def sync_wiring_coverage_to_integration_backlog(
+    repo_root: Path,
+    ops_dir: Path | None = None,
+    *,
+    wiring: dict[str, Any] | None = None,
+    ledger_path: Path | None = None,
+) -> dict[str, Any]:
+    """Sync AST wiring coverage and 4-gate verified ledger effects to integration backlog."""
+    from fractalpus.effective_work import (
+        INTEGRATION_BACKLOG_FILENAME,
+        INTEGRATION_BACKLOG_SCHEMA_VERSION,
+        STATUS_ACTIVE_EFFECTIVE,
+        STATUS_INTEGRATION_GAP,
+        STATUS_UNREALIZED_POTENTIAL,
+        _LIFECYCLE_STATUSES,
+        _atomic_write_json,
+        _backlog_lock,
+        _read_backlog_strict,
+        _utc_now_iso,
+        evaluate_decision_effect_gates,
+    )
+    from fractalpus.octopus_ledger.emitter import LEDGER_FILENAME, read_ledger_events
+
+    root = Path(repo_root).resolve()
+    target_ops = Path(ops_dir).resolve() if ops_dir is not None else root / ".ops"
+    target_ledger = (
+        Path(ledger_path).resolve()
+        if ledger_path is not None
+        else target_ops / LEDGER_FILENAME
+    )
+    wiring_report = wiring if isinstance(wiring, dict) else audit_subpackage_wiring(root)
+    subpackages_map = (
+        wiring_report.get("subpackages")
+        if isinstance(wiring_report.get("subpackages"), dict)
+        else {}
+    )
+
+    events = read_ledger_events(ledger_path=target_ledger)
+    verified_effects_count = 0
+    verified_state_by_organ: dict[str, str] = {}
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        verdict = evaluate_decision_effect_gates(event)
+        eff_state = str(verdict.get("effective_state") or "").strip().upper()
+        if eff_state not in _VERIFIED_STATE_PRIORITY:
+            continue
+        verified_effects_count += 1
+        raw_oid = (
+            event.get("organ_id")
+            or event.get("capability_id")
+            or verdict.get("producer_id")
+        )
+        oid = str(raw_oid).strip() if raw_oid is not None else ""
+        if not oid:
+            continue
+        prev_st = verified_state_by_organ.get(oid)
+        if prev_st is None or _VERIFIED_STATE_PRIORITY[eff_state] > _VERIFIED_STATE_PRIORITY.get(prev_st, 0):
+            verified_state_by_organ[oid] = eff_state
+
+    consumed_ids = sorted(
+        oid for oid, st in verified_state_by_organ.items() if st == "CONSUMED"
+    )
+    wired_active_ids = sorted(verified_state_by_organ.keys())
+
+    resolved_ids: set[str] = set()
+    resolved_verified_state: dict[str, str] = dict(verified_state_by_organ)
+
+    upsert_entries: list[dict[str, Any]] = []
+    for organ_id in sorted(verified_state_by_organ):
+        state = verified_state_by_organ[organ_id]
+        is_subpkg = organ_id in subpackages_map
+        upsert_entries.append(
+            {
+                "item_id": organ_id,
+                "organ_id": organ_id,
+                "kind": "subpackage" if is_subpkg else "organ",
+                "rel_path": f"fractalpus/{organ_id}" if is_subpkg else "",
+                "classification": STATUS_ACTIVE_EFFECTIVE,
+                "gap_type": STATUS_INTEGRATION_GAP,
+                "status": "resolved",
+                "discovery_status": "WIRED_ACTIVE",
+                "decision_effect_state": state,
+                "reason": f"Verified 4-gate DecisionEffectV1 state={state}.",
+                "recommended_action": "keep_compounding",
+            }
+        )
+        resolved_ids.add(organ_id)
+
+    open_gap_id_set: set[str] = set()
+    gap_groups = (
+        (
+            "UNIT_ONLY_UNWIRED",
+            wiring_report.get("unit_only_unwired") or [],
+            "Subpackage has zero runtime or CLI callers (UNIT_ONLY_UNWIRED).",
+        ),
+        (
+            "CLI_ONLY_SHELFWARE",
+            wiring_report.get("cli_only_shelfware") or [],
+            "Subpackage has only CLI callers and zero runtime callers (CLI_ONLY_SHELFWARE).",
+        ),
+    )
+    for discovery_status, subpkgs, gap_reason in gap_groups:
+        for subpkg in subpkgs:
+            matched_state = _subpkg_verified_state(subpkg, verified_state_by_organ)
+            if matched_state is not None:
+                resolved_ids.add(subpkg)
+                resolved_verified_state[subpkg] = (
+                    _pick_higher_verified_state(
+                        resolved_verified_state.get(subpkg), matched_state
+                    )
+                    or matched_state
+                )
+                continue
+            if subpkg in open_gap_id_set:
+                continue
+            open_gap_id_set.add(subpkg)
+            upsert_entries.append(
+                {
+                    "item_id": subpkg,
+                    "organ_id": subpkg,
+                    "kind": "subpackage",
+                    "rel_path": f"fractalpus/{subpkg}",
+                    "classification": STATUS_UNREALIZED_POTENTIAL,
+                    "gap_type": STATUS_INTEGRATION_GAP,
+                    "status": "open",
+                    "discovery_status": discovery_status,
+                    "reason": gap_reason,
+                    "recommended_action": "diagnose_and_integrate",
+                    "diagnostic_checks": "check_trigger check_discovery check_consumer".split(),
+                }
+            )
+
+    backlog_path = target_ops / INTEGRATION_BACKLOG_FILENAME
+    now = _utc_now_iso()
+    changed = False
+    with _backlog_lock(backlog_path):
+        file_existed = backlog_path.is_file()
+        data = _read_backlog_strict(backlog_path)
+        owner_scope = str(data.get("owner_scope") or "org")
+        store: dict[str, dict[str, Any]] = {
+            k: dict(v)
+            for k, v in (data.get("entries") or {}).items()
+            if isinstance(k, str) and isinstance(v, dict)
+        }
+
+        # 1. Merge upserts into the locked snapshot (never clobber subsystem:* entries).
+        for raw in upsert_entries:
+            item_id = str(raw.get("item_id") or raw.get("organ_id") or "").strip()
+            if not item_id:
+                continue
+            prev = store.get(item_id, {})
+            eorgan = str(raw.get("organ_id") or prev.get("organ_id") or item_id).strip()
+            if prev and _is_subsystem_entry(item_id, eorgan, prev):
+                continue
+            merged, did_change = _merge_backlog_entry(
+                prev,
+                raw,
+                item_id=item_id,
+                source="subpackage_wiring_coverage",
+                owner_scope=owner_scope,
+                owner="org",
+                now=now,
+                lifecycle_statuses=_LIFECYCLE_STATUSES,
+                default_classification=STATUS_UNREALIZED_POTENTIAL,
+                default_gap_type=STATUS_INTEGRATION_GAP,
+            )
+            store[item_id] = merged
+            if did_change:
+                changed = True
+
+        # 2. Pass 1: Resolve verified non-subsystem entries in store.
+        subsystem_items: list[tuple[str, str, dict[str, Any]]] = []
+        for raw_key, entry in store.items():
+            eid = str(entry.get("item_id") or raw_key).strip()
+            eorgan = str(entry.get("organ_id") or eid).strip()
+            if _is_subsystem_entry(eid, eorgan, entry):
+                subsystem_items.append((raw_key, eid, entry))
+                continue
+
+            matched_state: str | None = None
+            is_subpkg_entry = entry.get("kind") == "subpackage"
+            for candidate in (eid, eorgan):
+                if not candidate:
+                    continue
+                matched_state = _pick_higher_verified_state(
+                    matched_state, verified_state_by_organ.get(candidate)
+                )
+                if is_subpkg_entry or candidate in subpackages_map:
+                    matched_state = _pick_higher_verified_state(
+                        matched_state,
+                        _subpkg_verified_state(candidate, verified_state_by_organ),
+                    )
+            if matched_state is None:
+                continue
+
+            target_state = (
+                _pick_higher_verified_state(
+                    resolved_verified_state.get(eid), matched_state
+                )
+                or matched_state
+            )
+            if eid:
+                resolved_ids.add(eid)
+                resolved_verified_state[eid] = target_state
+
+            prev_snapshot = dict(entry)
+            updates = {
+                "discovery_status": "WIRED_ACTIVE",
+                "decision_effect_state": target_state,
+                "compost_eligible": False,
+                "operational_credit": 0.0,
+                "status": "resolved",
+            }
+            entry.update(updates)
+            if any(entry.get(k) != prev_snapshot.get(k) for k in updates):
+                if prev_snapshot.get("status") != "resolved" or not entry.get("resolved_at_utc"):
+                    entry["resolved_at_utc"] = now
+                entry["last_seen_utc"] = now
+                changed = True
+
+        # 3. Pass 2: Resolve subsystem:* entries ONLY when ALL depends_on are wired/resolved
+        #    (or, when depends_on is empty, when the subsystem itself has an exact verified state).
+        for raw_key, eid, entry in subsystem_items:
+            eorgan = str(entry.get("organ_id") or eid).strip()
+            raw_deps = entry.get("depends_on")
+            deps = [
+                str(d).strip()
+                for d in (raw_deps if isinstance(raw_deps, list) else [])
+                if isinstance(d, str) and d.strip()
+            ]
+            if deps:
+                all_deps_resolved = True
+                dep_states: list[str | None] = []
+                for dep in deps:
+                    dep_entry = store.get(dep)
+                    dep_in_open_gap = dep in open_gap_id_set
+                    if not dep_in_open_gap and dep.startswith("fractalpus."):
+                        parts = dep.split(".")
+                        if len(parts) >= 2 and parts[1] in open_gap_id_set:
+                            dep_in_open_gap = True
+                    dep_is_open = (
+                        isinstance(dep_entry, dict) and dep_entry.get("status") == "open"
+                    )
+                    dep_state = _pick_higher_verified_state(
+                        resolved_verified_state.get(dep),
+                        verified_state_by_organ.get(dep),
+                    )
+                    if (
+                        dep_state is None
+                        and isinstance(dep_entry, dict)
+                        and dep_entry.get("status") == "resolved"
+                    ):
+                        es = str(dep_entry.get("decision_effect_state") or "").strip().upper()
+                        if es in _VERIFIED_STATE_PRIORITY:
+                            dep_state = es
+                    dep_is_resolved = (dep_state is not None) or (
+                        isinstance(dep_entry, dict)
+                        and dep_entry.get("status") == "resolved"
+                    )
+                    if dep_in_open_gap or dep_is_open or not dep_is_resolved:
+                        all_deps_resolved = False
+                        break
+                    dep_states.append(dep_state)
+
+                if not all_deps_resolved:
+                    if eid in resolved_ids:
+                        resolved_ids.discard(eid)
+                    if eid in resolved_verified_state:
+                        resolved_verified_state.pop(eid, None)
+                    if entry.get("status") not in _LIFECYCLE_STATUSES:
+                        entry["status"] = "open"
+                        entry["last_seen_utc"] = now
+                        changed = True
+                    continue
+
+                exact_state = _pick_higher_verified_state(
+                    verified_state_by_organ.get(eid),
+                    verified_state_by_organ.get(eorgan),
+                )
+                if exact_state is not None:
+                    sub_state: str | None = exact_state
+                elif all(st in _VERIFIED_STATE_PRIORITY for st in dep_states):
+                    sub_state = (
+                        "EFFECTIVE"
+                        if all(st == "EFFECTIVE" for st in dep_states)
+                        else "CONSUMED"
+                    )
+                else:
+                    sub_state = None
+
+                if eid:
+                    resolved_ids.add(eid)
+                    if sub_state is not None:
+                        resolved_verified_state[eid] = sub_state
+
+                prev_snapshot = dict(entry)
+                updates: dict[str, Any] = {
+                    "compost_eligible": False,
+                    "operational_credit": 0.0,
+                    "status": "resolved",
+                }
+                if sub_state is not None:
+                    updates["discovery_status"] = "WIRED_ACTIVE"
+                    updates["decision_effect_state"] = sub_state
+                entry.update(updates)
+                if any(entry.get(k) != prev_snapshot.get(k) for k in updates):
+                    if prev_snapshot.get("status") != "resolved" or not entry.get("resolved_at_utc"):
+                        entry["resolved_at_utc"] = now
+                    entry["last_seen_utc"] = now
+                    changed = True
+            else:
+                exact_state = _pick_higher_verified_state(
+                    verified_state_by_organ.get(eid),
+                    verified_state_by_organ.get(eorgan),
+                )
+                if exact_state is None:
+                    continue
+                if eid:
+                    resolved_ids.add(eid)
+                    resolved_verified_state[eid] = exact_state
+                prev_snapshot = dict(entry)
+                updates = {
+                    "discovery_status": "WIRED_ACTIVE",
+                    "decision_effect_state": exact_state,
+                    "compost_eligible": False,
+                    "operational_credit": 0.0,
+                    "status": "resolved",
+                }
+                entry.update(updates)
+                if any(entry.get(k) != prev_snapshot.get(k) for k in updates):
+                    if prev_snapshot.get("status") != "resolved" or not entry.get("resolved_at_utc"):
+                        entry["resolved_at_utc"] = now
+                    entry["last_seen_utc"] = now
+                    changed = True
+
+        entry_count = len(store)
+        open_count = sum(
+            1
+            for item in store.values()
+            if isinstance(item, dict) and item.get("status") == "open"
+        )
+        if changed or not file_existed:
+            payload: dict[str, Any] = {
+                "schema_version": INTEGRATION_BACKLOG_SCHEMA_VERSION,
+                "owner_scope": owner_scope,
+                "updated_at_utc": now,
+                "entry_count": entry_count,
+                "open_count": open_count,
+                "entries": store,
+            }
+            _atomic_write_json(backlog_path, payload)
+
+    return {
+        "backlog_path": str(backlog_path),
+        "changed": changed,
+        "resolved_ids": sorted(resolved_ids),
+        "wired_active_ids": wired_active_ids,
+        "consumed_ids": consumed_ids,
+        "open_gap_ids": sorted(open_gap_id_set),
+        "verified_effects_count": verified_effects_count,
+        "entry_count": entry_count,
+        "open_count": open_count,
+    }
+
+
 def dogfood_subpackage_wiring_coverage(
     sandbox_root: Path,
     package_root: Path,
@@ -899,6 +1419,61 @@ def audit_subpackage_wiring_coverage(ctx: OrganProbeContext) -> dict[str, Any]:
             "counts": counts,
         },
     )
+
+    ops_dir = ctx.repo_root / ".ops"
+    persist_backlog = getattr(ctx, "persist_backlog", True) is not False
+    synced_open_gaps: int | None = None
+    sync_changed = False
+    if ops_dir.is_dir() and persist_backlog:
+        try:
+            sync_res = sync_wiring_coverage_to_integration_backlog(
+                ctx.repo_root,
+                ops_dir=ops_dir,
+                wiring=wiring,
+            )
+            if isinstance(sync_res, dict):
+                synced_open_gaps = len(sync_res.get("open_gap_ids") or ())
+                sync_changed = sync_res.get("changed") is True
+        except Exception:
+            sync_changed = False
+
+    if sync_changed:
+        try:
+            from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+            organ_id = "fractalpus.organ_probes.subpackage_wiring_coverage"
+            record_organ_activation(
+                organ_id,
+                phase="organ_audit",
+                invoked=True,
+                effective=True,
+                ops_dir=ops_dir,
+                kind="organ_probe",
+                provenance="live_execution",
+                decision_contract={
+                    "schema_version": "DecisionContractV1",
+                    "producer_id": organ_id,
+                    "identified_consumer": "fractalpus.organ_activation_audit",
+                    "activation_mechanism": "organ_probes.audit_subpackage_wiring_coverage",
+                    "default_on": True,
+                    "provenance": "live_execution",
+                },
+                decision_effect={
+                    "schema_version": "DecisionEffectV1",
+                    "producer_id": organ_id,
+                    "identified_consumer": "fractalpus.organ_activation_audit",
+                    "claimed_state": "EFFECTIVE",
+                    "provenance": "live_execution",
+                    "behavioral_delta": {
+                        "changed": True,
+                        "certified_by": "fractalpus.organ_activation_audit",
+                        "verdict": verdict,
+                        "synced_open_gaps": synced_open_gaps,
+                    },
+                },
+            )
+        except Exception:
+            pass
 
     return {
         "id": ctx.spec["id"],

@@ -5,13 +5,84 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import json
+import os
 from pathlib import Path
-import sys
 from typing import Any
 
 from fractalpus.native_cutover.manager import NativeCutoverManager
 
 DEFAULT_ACTIVATE_MODE = "native_shim"
+
+_CLI_ORGAN_ID = "fractalpus.native_cutover.cli"
+_CLI_CONSUMER_ID = "native_cutover.cli_entrypoint_consumer"
+_CLI_ACTIVATION_MECHANISM = "python -m fractalpus.native_cutover"
+_CLI_SURFACE = "session_start"
+_CLI_EVENT = "native_cutover.cli.command_completed"
+
+
+def _emit_cli_decision_effect(
+    *,
+    command: str,
+    exit_code: int,
+    effective: bool,
+    crashed: bool = False,
+    error_type: str = "",
+    ops_dir: Path | str | None = None,
+) -> dict[str, Any] | None:
+    if os.environ.get("FRACTALPUS_OPS_DIR"):
+        eff_ops: Path | str | None = None
+    elif ops_dir is not None:
+        eff_ops = ops_dir
+    else:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        detail: dict[str, Any] = {
+            "surface": _CLI_SURFACE,
+            "event": _CLI_EVENT,
+            "command": str(command),
+            "rc": int(exit_code),
+            "crashed": bool(crashed),
+        }
+        if crashed and error_type:
+            detail["error_type"] = error_type
+        outcome = (
+            "ok"
+            if (effective and not crashed)
+            else (f"crashed:{error_type or 'Exception'}" if crashed else f"rc={exit_code}")
+        )
+        return record_organ_activation(
+            _CLI_ORGAN_ID,
+            phase="session_start",
+            invoked=True,
+            effective=bool(effective and not crashed),
+            detail=detail,
+            ops_dir=eff_ops,
+            provenance="live_execution",
+            decision_contract={
+                "schema_version": "DecisionContractV1",
+                "producer_id": _CLI_ORGAN_ID,
+                "identified_consumer": _CLI_CONSUMER_ID,
+                "activation_mechanism": _CLI_ACTIVATION_MECHANISM,
+                "default_on": True,
+            },
+            decision_effect={
+                "schema_version": "DecisionEffectV1",
+                "producer_id": _CLI_ORGAN_ID,
+                "claimed_state": "EFFECTIVE" if (effective and not crashed) else "INVOKED",
+                "provenance": "live_execution",
+                "crash_count": 1 if crashed else 0,
+                "behavioral_delta": {
+                    "changed": bool(effective and not crashed),
+                    "before": f"cli_command_pending:{command}",
+                    "after": f"cli_command:{command}:{outcome}",
+                    "receipt_id": f"cli:{command}:rc={exit_code}",
+                },
+            },
+        )
+    except Exception:
+        return None
 
 
 def _parse_binary_specs(items: Sequence[str] | None) -> dict[str, Path]:
@@ -103,6 +174,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
+    repo_ops_dir = Path(args.repo_root).expanduser().resolve() / ".ops"
+
     manager = NativeCutoverManager(
         args.repo_root,
         install_root=args.install_root,
@@ -111,6 +184,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         ledger_path=args.ledger_path,
     )
 
+    exit_code = 1
+    crashed = False
+    error_type = ""
     try:
         if args.command == "status":
             payload = manager.status(
@@ -118,9 +194,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 version=args.version,
             )
             _emit(payload, as_json=args.json)
-            return 0
+            exit_code = 0
 
-        if args.command == "install":
+        elif args.command == "install":
             res = manager.install_and_verify(
                 dist_dir=args.dist_dir,
                 version=args.version,
@@ -129,9 +205,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 check_abi=not args.no_abi,
             )
             _emit(res.to_dict(), as_json=args.json)
-            return 0 if res.ok else 1
+            exit_code = 0 if res.ok else 1
 
-        if args.command == "evaluate":
+        elif args.command == "evaluate":
             binaries = _parse_binary_specs(args.binary)
             summary = manager.evaluate_oracle(
                 binaries=binaries,
@@ -143,9 +219,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 check_formal_proofs=not args.no_formal_proofs,
             )
             _emit(summary.to_dict(), as_json=args.json)
-            return 0 if summary.promoted else 1
+            exit_code = 0 if summary.promoted else 1
 
-        if args.command == "activate":
+        elif args.command == "activate":
             if not args.hooks_json:
                 raise ValueError("--hooks-json is required for activate")
             binaries = _parse_binary_specs(args.binary) if args.binary else None
@@ -157,9 +233,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fallback_mode=args.fallback_mode,
             )
             _emit(res, as_json=args.json)
-            return 0 if res.get("ok") else 1
+            exit_code = 0 if res.get("ok") else 1
 
-        if args.command == "rollback":
+        elif args.command == "rollback":
             if not args.hooks_json:
                 raise ValueError("--hooks-json is required for rollback")
             res = manager.rollback_to_python(
@@ -168,12 +244,34 @@ def main(argv: Sequence[str] | None = None) -> int:
                 mode=args.mode,
             )
             _emit(res, as_json=args.json)
-            return 0 if res.get("ok") else 1
+            exit_code = 0 if res.get("ok") else 1
 
-        raise ValueError(f"Unsupported command: {args.command!r}")
+        else:
+            raise ValueError(f"Unsupported command: {args.command!r}")
     except Exception as exc:
+        crashed = True
+        error_type = type(exc).__name__
         _emit({"ok": False, "error": str(exc)}, as_json=args.json)
-        return 1
+        exit_code = 1
+    finally:
+        eff_ops = (
+            None
+            if os.environ.get("FRACTALPUS_OPS_DIR")
+            else (
+                Path(args.ledger_path).expanduser().resolve().parent
+                if args.ledger_path
+                else repo_ops_dir
+            )
+        )
+        _emit_cli_decision_effect(
+            command=str(args.command),
+            exit_code=exit_code,
+            effective=bool(exit_code == 0 and not crashed),
+            crashed=crashed,
+            error_type=error_type,
+            ops_dir=eff_ops,
+        )
+    return exit_code
 
 
 if __name__ == "__main__":

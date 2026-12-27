@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -29,8 +31,12 @@ from fractalpus.immune.rail_gate import validate_targets_immutable_rails
 from fractalpus.rsi._io import sha256_canonical_json
 from fractalpus.rsi.immutable_rails import ImmutableRailViolation
 
-_SNIPER_FILE_THRESHOLD = 10
+_DEFAULT_SNIPER_MAX_FILES = 10
 _CALLER_SCOPE = "fractalpus.immune.challenger_synthesizer"
+_ORGAN_ID = "fractalpus.immune.challenger_synthesizer"
+_CONSUMER_ID = "fractalpus.immune.tournament_consumer"
+_TELEMETRY_SURFACE = "immune_synth"
+_TELEMETRY_EVENT = "immune.challenger_synthesizer.packet_synthesized"
 
 _SEVERITY_SCORE: dict[str, float] = {
     "critical": 0.95,
@@ -125,14 +131,103 @@ def _derive_test_path(target_file: str) -> str:
     return f"tests/test_{stem}_regression.py"
 
 
+def _resolve_sniper_max_files(
+    work_dir: Path | None = None,
+    ops_dir: Path | None = None,
+) -> int:
+    candidates: list[Path] = []
+    if ops_dir is not None:
+        candidates.append(Path(ops_dir) / "fractalpus.json")
+    if work_dir is not None:
+        candidates.append(Path(work_dir) / ".ops" / "fractalpus.json")
+        candidates.append(Path(work_dir) / "fractalpus.config.json")
+    else:
+        candidates.append(Path(__file__).resolve().parents[2] / "fractalpus.config.json")
+    for cfg_path in candidates:
+        if not cfg_path.is_file():
+            continue
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        topology = data.get("topology")
+        if not isinstance(topology, Mapping):
+            continue
+        value = topology.get("sniper_max_files")
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return _DEFAULT_SNIPER_MAX_FILES
+
+
+def _emit_immune_synth_decision_effect(
+    *,
+    action: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    phase = f"{_TELEMETRY_SURFACE}:{_TELEMETRY_EVENT}"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _ORGAN_ID,
+        "identified_consumer": _CONSUMER_ID,
+        "activation_mechanism": phase,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            _ORGAN_ID,
+            phase=phase,
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"surface": _TELEMETRY_SURFACE, "event": _TELEMETRY_EVENT, "action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _build_launch_command(
     *,
     title: str,
     target_files: Sequence[str],
     epic_issue: int | None = None,
     parent_cid: str | None = None,
+    sniper_max_files: int | None = None,
 ) -> tuple[str, tuple[str, ...]]:
-    if len(target_files) <= _SNIPER_FILE_THRESHOLD:
+    threshold = (
+        sniper_max_files
+        if isinstance(sniper_max_files, int) and not isinstance(sniper_max_files, bool) and sniper_max_files > 0
+        else _resolve_sniper_max_files()
+    )
+    if len(target_files) <= threshold:
         mode = "launch-sniper"
         cmd: list[str] = ["fractalpus", "bus", "launch-sniper", "--title", title]
     else:
@@ -457,17 +552,21 @@ def synthesize_challenger_packet(
     box_a_title = f"[Box-A Tactical] Fix {friction.title}"
     box_z_title = f"[Box-Z Structural] Eliminate root-cause family for {friction.title}"
 
+    sniper_max_files = _resolve_sniper_max_files(work_dir=resolved_work, ops_dir=resolved_ops)
+
     box_a_mode, box_a_cmd = _build_launch_command(
         title=box_a_title,
         target_files=box_a_targets,
         epic_issue=epic_issue,
         parent_cid=parent_cid,
+        sniper_max_files=sniper_max_files,
     )
     box_z_mode, box_z_cmd = _build_launch_command(
         title=box_z_title,
         target_files=box_z_targets,
         epic_issue=epic_issue,
         parent_cid=parent_cid,
+        sniper_max_files=sniper_max_files,
     )
 
     repro_base = {
@@ -504,7 +603,7 @@ def synthesize_challenger_packet(
         ),
         target_files=box_z_targets,
         repro_fixture_spec={**repro_base, "fixture_kind": "family_invariant_gate"},
-        blast_radius="high" if len(box_z_targets) > _SNIPER_FILE_THRESHOLD else "medium",
+        blast_radius="high" if len(box_z_targets) > sniper_max_files else "medium",
         leverage_score=box_z_leverage,
         launch_mode=box_z_mode,
         launch_command=box_z_cmd,
@@ -541,6 +640,20 @@ def synthesize_challenger_packet(
             "box_z_targets": list(box_z.target_files),
         }
     )[:12]
+
+    _emit_immune_synth_decision_effect(
+        action="packet_synthesized",
+        before="verified_friction",
+        after=f"packet:{recommended}:{scoring_mode}",
+        receipt_id=packet_id,
+        effective=True,
+        ops_dir=resolved_ops if resolved_ops.is_dir() else None,
+        detail={
+            "scoring_mode": scoring_mode,
+            "recommended_strategy": recommended,
+            "sniper_max_files": sniper_max_files,
+        },
+    )
 
     return ChallengerTournamentPacket(
         packet_id=packet_id,

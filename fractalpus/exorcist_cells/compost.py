@@ -22,6 +22,7 @@ from .models import (
     _MARKDOWN_HEADING_RE,
     _sha256_bytes,
     _utc_timestamp_slug,
+    emit_exorcist_decision_effect,
 )
 
 
@@ -55,7 +56,43 @@ def apply_lossless_compost(
     include_non_rule_docs: bool = False,
 ) -> CompostResult:
     """Losslessly archive and distill confirmed Bucket B lines while protecting Bucket A."""
+    repo_label = Path(repo_root).name
+
+    def _emit_compost(
+        *,
+        after: str,
+        receipt_id: str,
+        effective: bool,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        emit_exorcist_decision_effect(
+            organ_id="fractalpus.exorcist_cells.compost",
+            action="apply_lossless_compost",
+            consumer_id="exorcist.lossless_compost_consumer",
+            activation_mechanism="fractalpus.exorcist_cells.compost:apply_lossless_compost",
+            before=(
+                f"repo={repo_label},mode={assessment.evaluation_mode},"
+                f"dry_run={bool(dry_run)}"
+            ),
+            after=after,
+            receipt_id=receipt_id,
+            effective=effective,
+            ops_dir=None,
+            detail=detail,
+        )
+
     if assessment.evaluation_mode == EVALUATION_MODE_HARVEST_ONLY:
+        _emit_compost(
+            after="refused:harvest_only_awaiting_intelligence",
+            receipt_id=f"{repo_label}:compost:refused",
+            effective=False,
+            detail={
+                "repo_name": repo_label,
+                "evaluation_mode": assessment.evaluation_mode,
+                "dry_run": bool(dry_run),
+                "reason": "harvest_only_awaiting_intelligence",
+            },
+        )
         raise ValueError(
             "Refusing to apply compost in harvest_only_awaiting_intelligence mode. "
             "Run Intelligence evaluation (--live-jev or --council-verdicts) first."
@@ -99,7 +136,7 @@ def apply_lossless_compost(
         targets_by_file.setdefault(rel, []).append(item)
 
     if not targets_by_file:
-        return CompostResult(
+        result = CompostResult(
             applied=not dry_run,
             dry_run=dry_run,
             archive_dir=None,
@@ -108,6 +145,20 @@ def apply_lossless_compost(
             distilled_files=(),
             protected_invariants_verified=True,
         )
+        _emit_compost(
+            after=f"applied={result.applied},dry_run={result.dry_run},distilled=0,archived=0",
+            receipt_id=f"{root.name}:compost:{ts}:no_targets",
+            effective=False,
+            detail={
+                "repo_name": root.name,
+                "applied": result.applied,
+                "dry_run": result.dry_run,
+                "archived_count": 0,
+                "distilled_count": 0,
+                "reason": "no_targets",
+            },
+        )
+        return result
 
     # Pre-compute planned backups and distilled outputs before touching disk.
     originals: dict[str, bytes] = {}
@@ -120,6 +171,17 @@ def apply_lossless_compost(
         try:
             target_path.relative_to(root)
         except ValueError as exc:
+            _emit_compost(
+                after=f"rejected:target_escapes_repo_root:{rel}",
+                receipt_id=f"{root.name}:compost:{ts}:path_escape",
+                effective=False,
+                detail={
+                    "repo_name": root.name,
+                    "dry_run": bool(dry_run),
+                    "reason": "target_escapes_repo_root",
+                    "target_rel": rel,
+                },
+            )
             raise ValueError(f"Compost target escapes repo root: {rel}") from exc
         if not target_path.is_file():
             continue
@@ -182,7 +244,7 @@ def apply_lossless_compost(
         )
 
     if dry_run:
-        return CompostResult(
+        result = CompostResult(
             applied=False,
             dry_run=True,
             archive_dir=str(run_archive_dir) if archived_records else None,
@@ -191,9 +253,26 @@ def apply_lossless_compost(
             distilled_files=tuple(distilled_records),
             protected_invariants_verified=True,
         )
+        _emit_compost(
+            after=(
+                f"applied=False,dry_run=True,"
+                f"distilled={len(result.distilled_files)},"
+                f"archived={len(result.archived_files)}"
+            ),
+            receipt_id=f"{root.name}:compost:{ts}:dry_run",
+            effective=False,
+            detail={
+                "repo_name": root.name,
+                "applied": False,
+                "dry_run": True,
+                "archived_count": len(result.archived_files),
+                "distilled_count": len(result.distilled_files),
+            },
+        )
+        return result
 
     if not originals:
-        return CompostResult(
+        result = CompostResult(
             applied=True,
             dry_run=False,
             archive_dir=None,
@@ -202,6 +281,20 @@ def apply_lossless_compost(
             distilled_files=(),
             protected_invariants_verified=True,
         )
+        _emit_compost(
+            after="applied=True,dry_run=False,distilled=0,archived=0",
+            receipt_id=f"{root.name}:compost:{ts}:no_originals",
+            effective=False,
+            detail={
+                "repo_name": root.name,
+                "applied": True,
+                "dry_run": False,
+                "archived_count": 0,
+                "distilled_count": 0,
+                "reason": "no_applicable_lines",
+            },
+        )
+        return result
 
     # Step 1: Write byte-for-byte backups and SHA-256 manifest BEFORE any edits.
     run_archive_dir.mkdir(parents=True, exist_ok=True)
@@ -252,9 +345,22 @@ def apply_lossless_compost(
             )
         except OSError:
             pass
+        _emit_compost(
+            after=f"rolled_back:{type(exc).__name__}",
+            receipt_id=f"{root.name}:compost:{ts}:rollback",
+            effective=False,
+            detail={
+                "repo_name": root.name,
+                "applied": False,
+                "dry_run": False,
+                "rolled_back": True,
+                "rolled_back_files": list(modified_rels),
+                "error_type": type(exc).__name__,
+            },
+        )
         raise
 
-    return CompostResult(
+    result = CompostResult(
         applied=True,
         dry_run=False,
         archive_dir=str(run_archive_dir),
@@ -263,3 +369,22 @@ def apply_lossless_compost(
         distilled_files=tuple(distilled_records),
         protected_invariants_verified=True,
     )
+    _emit_compost(
+        after=(
+            f"applied={result.applied},dry_run={result.dry_run},"
+            f"distilled={len(result.distilled_files)},"
+            f"archived={len(result.archived_files)}"
+        ),
+        receipt_id=f"{root.name}:compost:{ts}",
+        effective=bool(result.applied and not result.dry_run and result.distilled_files),
+        detail={
+            "repo_name": root.name,
+            "applied": result.applied,
+            "dry_run": result.dry_run,
+            "archive_dir": result.archive_dir,
+            "manifest_path": result.manifest_path,
+            "archived_count": len(result.archived_files),
+            "distilled_count": len(result.distilled_files),
+        },
+    )
+    return result

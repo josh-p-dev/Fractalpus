@@ -339,6 +339,61 @@ def detect_changed_visual_files(
     return visual_existing
 
 
+def _emit_organ_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.auto_pr_visual_reflex"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def append_cul_outcome(
     record: dict[str, Any],
     *,
@@ -377,6 +432,17 @@ def append_cul_outcome(
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
+    _emit_organ_decision_effect(
+        action="append_cul_outcome",
+        consumer_id="fractalpus.cul.outcomes_ledger",
+        activation_mechanism="fractalpus.cul.auto_pr_visual_reflex:append_cul_outcome",
+        before="outcome_record",
+        after=f"appended:{target.name}",
+        receipt_id=str(record.get("jev_call_id") or record.get("target") or "cul_outcome"),
+        effective=True,
+        ops_dir=None,
+        detail={"filename": target.name, "verdict": str(record.get("verdict") or "")},
+    )
     return target
 
 
@@ -1148,6 +1214,17 @@ def run_auto_pr_visual_reflex(
             "timestamp_utc": ts_utc,
         }
         report["markdown_comment"] = format_pr_comment_markdown(report)
+        _emit_organ_decision_effect(
+            action="run_auto_pr_visual_reflex",
+            consumer_id="fractalpus.cul.auto_pr_visual_reflex.pr_comment",
+            activation_mechanism="fractalpus.cul.auto_pr_visual_reflex:run_auto_pr_visual_reflex",
+            before="diff_check",
+            after="no_visual_files",
+            receipt_id=f"reflex:skip:{head_ref}",
+            effective=False,
+            ops_dir=None,
+            detail={"verdict": "PASS", "files_count": 0},
+        )
         return report
 
     shots_dir = Path(screenshots_dir) if screenshots_dir is not None else None
@@ -1490,6 +1567,24 @@ def run_auto_pr_visual_reflex(
         "timestamp_utc": ts_utc,
     }
     report["markdown_comment"] = format_pr_comment_markdown(report)
+    _emit_organ_decision_effect(
+        action="run_auto_pr_visual_reflex",
+        consumer_id="fractalpus.cul.auto_pr_visual_reflex.pr_comment",
+        activation_mechanism="fractalpus.cul.auto_pr_visual_reflex:run_auto_pr_visual_reflex",
+        before=f"files:{len(changed_files)}",
+        after=f"verdict:{overall_verdict}",
+        receipt_id=f"reflex:{overall_verdict}:{len(changed_files)}",
+        effective=True,
+        ops_dir=None,
+        detail={
+            "verdict": overall_verdict,
+            "files_count": len(changed_files),
+            "blocking_count": len(all_blocking),
+            "warnings_count": len(all_warnings),
+            "jev_vision_live": bool(any_jev_live),
+            "renderer": overall_renderer,
+        },
+    )
     return report
 
 

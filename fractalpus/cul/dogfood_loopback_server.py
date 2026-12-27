@@ -1,14 +1,111 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+_ORGAN_ID = "fractalpus.cul.dogfood_loopback_server"
+_DEFAULT_CONSUMER_ID = "fractalpus.cul.dogfood_browser_swarm"
+
 _DEFAULT_BLOATED_SIZE_MB = 17
 _MIN_BLOATED_SIZE_MB = 1
-_MAX_BLOATED_SIZE_MB = 128
+# Loopback response DoS/OOM memory safety bound (in MiB) applied as the upper
+# response-size ceiling on /bloated-dom and as the fail-closed fallback when
+# live host RAM headroom telemetry is unavailable, invalid, or non-positive.
+# Matches the prior 128 MiB loopback safety bound; this is NOT a concurrency cap.
+_FALLBACK_BLOATED_SIZE_MB_LIMIT = 128
+
+
+def _emit_organ_decision_effect(
+    *,
+    action: str,
+    consumer_id: str = _DEFAULT_CONSUMER_ID,
+    activation_mechanism: str | None = None,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: str | os.PathLike[str] | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    mechanism = activation_mechanism or f"fractalpus/cul/dogfood_loopback_server.py:{action}"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _ORGAN_ID,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            _ORGAN_ID,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
+def _max_bloated_size_mb_from_headroom() -> int:
+    """Compute a safe bloated-DOM response size ceiling from live host RAM headroom.
+
+    Fails closed to ``_FALLBACK_BLOATED_SIZE_MB_LIMIT`` (a loopback response
+    DoS/OOM memory safety bound, not a concurrency limit) when live RAM
+    telemetry is unavailable, invalid, or non-positive.
+    """
+    try:
+        from fractalpus.cul.pool_scheduler import probe_live_host_headroom
+
+        headroom = probe_live_host_headroom()
+    except Exception:
+        return _FALLBACK_BLOATED_SIZE_MB_LIMIT
+    ram_available_bytes = headroom.get("ram_available_bytes") if isinstance(headroom, dict) else None
+    if ram_available_bytes is None or isinstance(ram_available_bytes, bool):
+        return _FALLBACK_BLOATED_SIZE_MB_LIMIT
+    try:
+        avail_bytes = int(ram_available_bytes)
+    except (TypeError, ValueError, OverflowError):
+        return _FALLBACK_BLOATED_SIZE_MB_LIMIT
+    if avail_bytes <= 0:
+        return _FALLBACK_BLOATED_SIZE_MB_LIMIT
+    avail_mb = avail_bytes / (1024 * 1024)
+    headroom_mb = int(avail_mb * 0.25)
+    return max(_MIN_BLOATED_SIZE_MB, min(_FALLBACK_BLOATED_SIZE_MB_LIMIT, headroom_mb))
+
+
+def _clamp_bloated_size_mb(size_mb: int, ceiling: int | None = None) -> int:
+    """Clamp a bloated-DOM response size (MiB) into [_MIN_BLOATED_SIZE_MB, ceiling]."""
+    effective_ceiling = _max_bloated_size_mb_from_headroom() if ceiling is None else ceiling
+    safe_ceiling = max(_MIN_BLOATED_SIZE_MB, int(effective_ceiling))
+    return max(_MIN_BLOATED_SIZE_MB, min(int(size_mb), safe_ceiling))
 
 _CANVAS_HTML = """<!doctype html>
 <html lang="en">
@@ -289,23 +386,22 @@ class _DogfoodRequestHandler(BaseHTTPRequestHandler):
         params = parse_qs(query)
         raw_values = params.get("size_mb")
         if not raw_values:
-            return _DEFAULT_BLOATED_SIZE_MB
-        try:
-            parsed = int(raw_values[0])
-        except ValueError:
-            return _DEFAULT_BLOATED_SIZE_MB
-        if parsed < _MIN_BLOATED_SIZE_MB:
-            return _MIN_BLOATED_SIZE_MB
-        if parsed > _MAX_BLOATED_SIZE_MB:
-            return _MAX_BLOATED_SIZE_MB
-        return parsed
+            parsed = _DEFAULT_BLOATED_SIZE_MB
+        else:
+            try:
+                parsed = int(raw_values[0])
+            except ValueError:
+                parsed = _DEFAULT_BLOATED_SIZE_MB
+        return _clamp_bloated_size_mb(parsed)
 
     def _send_bloated_dom(self, size_mb: int) -> None:
+        size_mb = _clamp_bloated_size_mb(size_mb)
         target_bytes = size_mb * 1024 * 1024
         chunk_len = len(_BLOATED_CHUNK)
         inner_target = max(0, target_bytes - len(_BLOATED_PREFIX) - len(_BLOATED_SUFFIX))
         repeat_count = max(1, (inner_target + chunk_len - 1) // chunk_len)
         total_length = len(_BLOATED_PREFIX) + repeat_count * chunk_len + len(_BLOATED_SUFFIX)
+        completed = False
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -317,9 +413,25 @@ class _DogfoodRequestHandler(BaseHTTPRequestHandler):
             for _ in range(repeat_count):
                 if not self._safe_write(_BLOATED_CHUNK):
                     return
-            self._safe_write(_BLOATED_SUFFIX)
+            completed = self._safe_write(_BLOATED_SUFFIX)
         except (BrokenPipeError, ConnectionResetError):
             return
+        finally:
+            _emit_organ_decision_effect(
+                action="_send_bloated_dom",
+                consumer_id=_DEFAULT_CONSUMER_ID,
+                activation_mechanism="fractalpus/cul/dogfood_loopback_server.py:_DogfoodRequestHandler._send_bloated_dom",
+                before=f"requested_mb:{size_mb}",
+                after=f"sent_bytes:{total_length}" if completed else "aborted",
+                receipt_id=f"bloated_dom:{size_mb}:{total_length}",
+                effective=completed,
+                crashed=False,
+                detail={
+                    "size_mb": size_mb,
+                    "total_bytes": total_length,
+                    "completed": completed,
+                },
+            )
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlsplit(self.path)
@@ -406,9 +518,24 @@ class DogfoodLoopbackServer:
 
     def _record_bypass_input(self) -> None:
         with self._lock:
+            before = self._bypass_inputs_received
             self._bypass_inputs_received += 1
+            after = self._bypass_inputs_received
+        _emit_organ_decision_effect(
+            action="_record_bypass_input",
+            consumer_id=_DEFAULT_CONSUMER_ID,
+            activation_mechanism="fractalpus/cul/dogfood_loopback_server.py:DogfoodLoopbackServer._record_bypass_input",
+            before=f"bypass_inputs:{before}",
+            after=f"bypass_inputs:{after}",
+            receipt_id=f"bypass_input:{after}",
+            effective=True,
+            crashed=False,
+            detail={"bypass_inputs_received": after},
+        )
 
     def start(self) -> DogfoodLoopbackServer:
+        started = False
+        port = 0
         with self._lock:
             if self._server is not None:
                 return self
@@ -421,13 +548,28 @@ class DogfoodLoopbackServer:
             )
             self._server = server
             self._thread = thread
+            port = int(server.server_address[1])
             thread.start()
+            started = True
+        if started:
+            _emit_organ_decision_effect(
+                action="start",
+                consumer_id=_DEFAULT_CONSUMER_ID,
+                activation_mechanism="fractalpus/cul/dogfood_loopback_server.py:DogfoodLoopbackServer.start",
+                before="stopped",
+                after=f"listening:127.0.0.1:{port}",
+                receipt_id=f"loopback_start:{port}",
+                effective=True,
+                crashed=False,
+                detail={"host": self._host, "port": port},
+            )
         return self
 
     def stop(self) -> None:
         with self._lock:
             server = self._server
             thread = self._thread
+            port = int(server.server_address[1]) if server is not None else 0
             self._server = None
             self._thread = None
         if server is None:
@@ -438,6 +580,17 @@ class DogfoodLoopbackServer:
             server.server_close()
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
+        _emit_organ_decision_effect(
+            action="stop",
+            consumer_id=_DEFAULT_CONSUMER_ID,
+            activation_mechanism="fractalpus/cul/dogfood_loopback_server.py:DogfoodLoopbackServer.stop",
+            before=f"listening:127.0.0.1:{port}",
+            after="stopped",
+            receipt_id=f"loopback_stop:{port}",
+            effective=True,
+            crashed=False,
+            detail={"host": self._host, "port": port},
+        )
 
     def __enter__(self) -> DogfoodLoopbackServer:
         return self.start()

@@ -5,7 +5,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from typing import Callable
-from typing import Iterable
 import argparse
 import hashlib
 import json
@@ -17,6 +16,7 @@ import time
 import uuid
 import weakref
 
+from fractalpus.bus_parallel import parallel_map_rpc
 from fractalpus.supervisor.common import (
     CalibrationRecord,
     CalibrationStore,
@@ -45,6 +45,7 @@ from fractalpus.supervisor.common import (
     _append_jsonl_line,
     _atomic_write_json,
     _card_file_lock,
+    _emit_supervisor_decision_effect,
     _import_config_loader,
     _is_pid_alive,
     _load_shift_cards_map,
@@ -56,7 +57,6 @@ from fractalpus.supervisor.common import (
     build_supervisor_event,
     classify_terminal_status,
     is_retired_entry,
-    parallel_map_rpc,
 )
 from fractalpus.supervisor.liveness import (
     _default_check_done_minimal,
@@ -211,48 +211,80 @@ def validate_supervisor_contract(
     bounds: OrgRuntimeBounds | None = None,
     repo_root: Path | str | None = None,
     strict_layout: bool = False,
+    adaptive_inflight: bool = False,
 ) -> dict[str, Any]:
     """Validate watch entries and runtime bounds against ``OrgPhysicsContract``."""
     eff_contract = contract if contract is not None else OrgPhysicsContract()
     eff_bounds = bounds if bounds is not None else OrgRuntimeBounds()
-    eff_bounds.validate()
+    try:
+        eff_bounds.validate()
 
-    if len(entries) > eff_bounds.max_inflight_tasks:
-        raise ValueError(
-            f"Inflight entry count {len(entries)} exceeds max_inflight_tasks={eff_bounds.max_inflight_tasks}."
-        )
-
-    for idx, entry in enumerate(entries):
-        if not isinstance(entry, dict):
-            continue
-        raw_tier = str(entry.get("pcp_level") or entry.get("level") or "").strip()
-        if raw_tier and raw_tier.lower() != "worker":
-            norm_tier = raw_tier.upper()
-            if not eff_contract.validate_tier(norm_tier):
-                slot_hint = str(entry.get("slot") or entry.get("conversation_id") or idx)
-                raise ValueError(
-                    f"Entry {slot_hint!r} has invalid tier {raw_tier!r}; "
-                    f"allowed tiers are {eff_contract.allowed_tiers}."
-                )
-        if "depth" in entry and entry["depth"] is not None:
-            eff_contract.validate_depth(entry["depth"])
-
-    if strict_layout:
-        if repo_root is None or not str(repo_root).strip():
-            raise ValueError("strict_layout=True requires repo_root to validate repository layout.")
-        missing = eff_contract.validate_layout(repo_root)
-        if missing:
+        if not adaptive_inflight and len(entries) > eff_bounds.max_inflight_tasks:
             raise ValueError(
-                f"Repository layout under {str(repo_root)!r} is missing required directories: {missing}."
+                f"Inflight entry count {len(entries)} exceeds max_inflight_tasks={eff_bounds.max_inflight_tasks}."
             )
 
-    return {
+        for idx, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                continue
+            raw_tier = str(entry.get("pcp_level") or entry.get("level") or "").strip()
+            if raw_tier and raw_tier.lower() != "worker":
+                norm_tier = raw_tier.upper()
+                if not eff_contract.validate_tier(norm_tier):
+                    slot_hint = str(entry.get("slot") or entry.get("conversation_id") or idx)
+                    raise ValueError(
+                        f"Entry {slot_hint!r} has invalid tier {raw_tier!r}; "
+                        f"allowed tiers are {eff_contract.allowed_tiers}."
+                    )
+            if "depth" in entry and entry["depth"] is not None:
+                eff_contract.validate_depth(entry["depth"])
+
+        if strict_layout:
+            if repo_root is None or not str(repo_root).strip():
+                raise ValueError("strict_layout=True requires repo_root to validate repository layout.")
+            missing = eff_contract.validate_layout(repo_root)
+            if missing:
+                raise ValueError(
+                    f"Repository layout under {str(repo_root)!r} is missing required directories: {missing}."
+                )
+    except ValueError as exc:
+        _emit_supervisor_decision_effect(
+            module_name="watch",
+            action="validate_supervisor_contract",
+            consumer_id="supervisor.contract_consumer",
+            activation_mechanism="fractalpus.supervisor.watch:validate_supervisor_contract",
+            effective=False,
+            before={"entry_count": len(entries), "strict_layout": strict_layout},
+            after={"valid": False, "error": str(exc)},
+        )
+        raise
+
+    bounds_dict = eff_bounds.to_dict()
+    result = {
         "valid": True,
         "schema_version": eff_contract.schema_version,
         "max_depth": eff_contract.max_depth,
         "entry_count": len(entries),
-        "bounds": eff_bounds.to_dict(),
+        "watched_entry_count": len(entries),
+        "adaptive_inflight": bool(adaptive_inflight),
+        "bounds": bounds_dict,
     }
+    _emit_supervisor_decision_effect(
+        module_name="watch",
+        action="validate_supervisor_contract",
+        consumer_id="supervisor.contract_consumer",
+        activation_mechanism="fractalpus.supervisor.watch:validate_supervisor_contract",
+        effective=True,
+        before={"entry_count": len(entries), "strict_layout": strict_layout, "adaptive_inflight": adaptive_inflight},
+        after={
+            "valid": True,
+            "max_depth": eff_contract.max_depth,
+            "entry_count": len(entries),
+            "adaptive_inflight": adaptive_inflight,
+        },
+        receipt_id=f"contract:{eff_contract.schema_version}:{len(entries)}",
+    )
+    return result
 
 
 def build_typed_pivot_event(
@@ -316,8 +348,20 @@ def route_supervisor_pivot(
     """
     ctrl_lock = _get_pivot_controller_lock(controller)
     with ctrl_lock:
+        before_state = controller.state.value
         if controller.state in (PivotState.COMMITTED, PivotState.ESCALATED):
-            return controller.execute_or_pivot(baseline_synthesis=lambda: None)
+            decision = controller.execute_or_pivot(baseline_synthesis=lambda: None)
+            _emit_supervisor_decision_effect(
+                module_name="watch",
+                action="route_supervisor_pivot",
+                consumer_id="supervisor.pivot_consumer",
+                activation_mechanism="fractalpus.supervisor.watch:route_supervisor_pivot",
+                effective=False,
+                before={"state": before_state, "event_kind": event.kind.value, "source_id": event.source_id},
+                after={"state": controller.state.value, "reason": "already_terminal"},
+                receipt_id=f"pivot:{event.source_id}:{controller.state.value}",
+            )
+            return decision
 
         if controller.state == PivotState.RUNNING:
             controller.request_pivot(event)
@@ -325,10 +369,32 @@ def route_supervisor_pivot(
         elif controller.state in (PivotState.PIVOT_REQUESTED, PivotState.REPLANNING):
             next_state = controller.begin_replan()
         else:
-            return controller.execute_or_pivot(baseline_synthesis=lambda: None)
+            decision = controller.execute_or_pivot(baseline_synthesis=lambda: None)
+            _emit_supervisor_decision_effect(
+                module_name="watch",
+                action="route_supervisor_pivot",
+                consumer_id="supervisor.pivot_consumer",
+                activation_mechanism="fractalpus.supervisor.watch:route_supervisor_pivot",
+                effective=False,
+                before={"state": before_state, "event_kind": event.kind.value, "source_id": event.source_id},
+                after={"state": controller.state.value, "reason": "noop_state"},
+                receipt_id=f"pivot:{event.source_id}:{controller.state.value}",
+            )
+            return decision
 
         if next_state == PivotState.ESCALATED:
-            return controller.execute_or_pivot(baseline_synthesis=lambda: None)
+            decision = controller.execute_or_pivot(baseline_synthesis=lambda: None)
+            _emit_supervisor_decision_effect(
+                module_name="watch",
+                action="route_supervisor_pivot",
+                consumer_id="supervisor.pivot_consumer",
+                activation_mechanism="fractalpus.supervisor.watch:route_supervisor_pivot",
+                effective=True,
+                before={"state": before_state, "event_kind": event.kind.value, "source_id": event.source_id},
+                after={"state": controller.state.value, "reason": "escalated"},
+                receipt_id=f"pivot:{event.source_id}:{controller.state.value}",
+            )
+            return decision
 
         if next_state == PivotState.REPLANNING:
             if restart_fn is not None:
@@ -341,12 +407,45 @@ def route_supervisor_pivot(
                         metadata={"source_id": event.source_id},
                     )
                     controller.commit_replan(plan)
-                    return controller.execute_or_pivot(baseline_synthesis=lambda: None)
+                    decision = controller.execute_or_pivot(baseline_synthesis=lambda: None)
+                    _emit_supervisor_decision_effect(
+                        module_name="watch",
+                        action="route_supervisor_pivot",
+                        consumer_id="supervisor.pivot_consumer",
+                        activation_mechanism="fractalpus.supervisor.watch:route_supervisor_pivot",
+                        effective=True,
+                        before={"state": before_state, "event_kind": event.kind.value, "source_id": event.source_id},
+                        after={"state": controller.state.value, "plan_id": plan_id},
+                        receipt_id=f"pivot:{event.source_id}:{plan_id}",
+                    )
+                    return decision
                 controller.escalate(reason=f"restart_failed:{event.kind.value}:{plan_id}")
-                return controller.execute_or_pivot(baseline_synthesis=lambda: None)
+                decision = controller.execute_or_pivot(baseline_synthesis=lambda: None)
+                _emit_supervisor_decision_effect(
+                    module_name="watch",
+                    action="route_supervisor_pivot",
+                    consumer_id="supervisor.pivot_consumer",
+                    activation_mechanism="fractalpus.supervisor.watch:route_supervisor_pivot",
+                    effective=False,
+                    before={"state": before_state, "event_kind": event.kind.value, "source_id": event.source_id},
+                    after={"state": controller.state.value, "reason": "restart_failed", "plan_id": plan_id},
+                    receipt_id=f"pivot:{event.source_id}:{controller.state.value}",
+                )
+                return decision
             controller.escalate(reason=f"no_restart_fn:{event.kind.value}")
 
-        return controller.execute_or_pivot(baseline_synthesis=lambda: None)
+        decision = controller.execute_or_pivot(baseline_synthesis=lambda: None)
+        _emit_supervisor_decision_effect(
+            module_name="watch",
+            action="route_supervisor_pivot",
+            consumer_id="supervisor.pivot_consumer",
+            activation_mechanism="fractalpus.supervisor.watch:route_supervisor_pivot",
+            effective=False,
+            before={"state": before_state, "event_kind": event.kind.value, "source_id": event.source_id},
+            after={"state": controller.state.value, "reason": "no_restart_fn"},
+            receipt_id=f"pivot:{event.source_id}:{controller.state.value}",
+        )
+        return decision
 
 
 def record_supervisor_outcome(
@@ -359,17 +458,48 @@ def record_supervisor_outcome(
     metadata: dict[str, Any] | None = None,
 ) -> CalibrationRecord | None:
     """Fail-open calibration outcome recorder (no-op when ``store`` is ``None``)."""
+    outcome_val = outcome.value if hasattr(outcome, "value") else str(outcome)
     if store is None:
+        _emit_supervisor_decision_effect(
+            module_name="watch",
+            action="record_supervisor_outcome",
+            consumer_id="supervisor.outcome_consumer",
+            activation_mechanism="fractalpus.supervisor.watch:record_supervisor_outcome",
+            effective=False,
+            before={"evaluator_id": evaluator_id, "store_configured": False},
+            after={"recorded": False, "reason": "store_none"},
+        )
         return None
     try:
-        return store.record(
+        rec = store.record(
             evaluator_id=evaluator_id,
             raw_output=raw_output,
             confidence=confidence,
             outcome=outcome,
             metadata=metadata,
         )
-    except Exception:
+        _emit_supervisor_decision_effect(
+            module_name="watch",
+            action="record_supervisor_outcome",
+            consumer_id="supervisor.outcome_consumer",
+            activation_mechanism="fractalpus.supervisor.watch:record_supervisor_outcome",
+            effective=True,
+            before={"evaluator_id": evaluator_id, "store_configured": True},
+            after={"recorded": True, "outcome": outcome_val, "raw_output": raw_output},
+            receipt_id=f"cal:{evaluator_id}:{raw_output}",
+        )
+        return rec
+    except Exception as exc:
+        _emit_supervisor_decision_effect(
+            module_name="watch",
+            action="record_supervisor_outcome",
+            consumer_id="supervisor.outcome_consumer",
+            activation_mechanism="fractalpus.supervisor.watch:record_supervisor_outcome",
+            effective=False,
+            before={"evaluator_id": evaluator_id, "store_configured": True},
+            after={"recorded": False, "reason": "error", "error": str(exc)},
+            crash_count=1,
+        )
         return None
 
 
@@ -546,6 +676,7 @@ def cmd_watch(
 
     effective_contract = contract if contract is not None else OrgPhysicsContract()
     strict_contract = bool(getattr(args, "strict_contract", False))
+    adaptive_inflight = False
     try:
         if runtime_bounds is not None:
             effective_bounds = runtime_bounds
@@ -553,7 +684,8 @@ def cmd_watch(
         else:
             raw_max_inflight = getattr(args, "max_inflight_tasks", None)
             if raw_max_inflight is None and not strict_contract:
-                eff_max_inflight = min(max(16, len(entries)), 256)
+                adaptive_inflight = True
+                eff_max_inflight = 16
             else:
                 eff_max_inflight = int(16 if raw_max_inflight is None else raw_max_inflight)
             effective_bounds = OrgRuntimeBounds(
@@ -566,6 +698,7 @@ def cmd_watch(
             bounds=effective_bounds,
             repo_root=ws_hint,
             strict_layout=strict_contract,
+            adaptive_inflight=adaptive_inflight,
         )
     except ValueError as exc:
         print(f"[watch] Contract validation failed: {exc}", flush=True)
@@ -803,12 +936,45 @@ def cmd_watch(
                     state_by_cid[res.item] = (
                         res.value if res.ok and res.value is not None else "UNKNOWN"
                     )
+                # Mid-RPC local re-check ONCE per RPC batch (O(N), not O(N^2)).
+                for e_re in entries:
+                    s_re, c_re = e_re["slot"], e_re["conversation_id"]
+                    k_re = (s_re, c_re)
+                    if done_by_key[k_re][0]:
+                        continue
+                    done_by_key[k_re] = _safe_check_done(dp_by_key[k_re], c_re, s_re)
+                if args.wake_mode == "all" and all(
+                    done_by_key[(e_all["slot"], e_all["conversation_id"])][0] for e_all in entries
+                ):
+                    all_done_entries = [(e_all["slot"], e_all["conversation_id"], "DONE") for e_all in entries]
+                    for s_done, c_done, _ in all_done_entries:
+                        _record_done_outcome(s_done, c_done)
+                    line = _local_status_line()
+                    if line != last_line:
+                        print(f"[{elapsed:6.1f}s] {line}", flush=True)
+                        last_line = line
+                    print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {all_done_entries}", flush=True)
+                    _persist_watch_status("completed")
+                    return 0
 
             for e in entries:
                 slot, cid = e["slot"], e["conversation_id"]
                 key = (slot, cid)
                 done_ok, done_state = done_by_key[key]
+                if not done_ok and cid not in state_by_cid:
+                    # In serial `any` mode, refresh this entry before issuing its RPC.
+                    done_ok, done_state = _safe_check_done(dp_by_key[key], cid, slot)
+                    done_by_key[key] = (done_ok, done_state)
                 if done_ok:
+                    if args.wake_mode == "any":
+                        _record_done_outcome(slot, cid)
+                        line = _local_status_line()
+                        if line != last_line:
+                            print(f"[{elapsed:6.1f}s] {line}", flush=True)
+                            last_line = line
+                        print(f"[WAKE_ANY] Settled: {[(slot, cid, 'DONE')]}", flush=True)
+                        _persist_watch_status("completed")
+                        return 0
                     finished_count += 1
                     if key not in settled_keys:
                         settled_keys.add(key)
@@ -824,45 +990,23 @@ def cmd_watch(
                         flush=True,
                     )
 
-                st = state_by_cid[cid] if cid in state_by_cid else state_fn(cid)
-
-                # Mid-RPC local re-check: refresh pending DONE.json files in both `any` and `all` modes.
-                recheck_settled: list[tuple[str, str, str]] = []
-                recheck_keys: set[tuple[str, str]] = set()
-                for e_re in entries:
-                    s_re, c_re = e_re["slot"], e_re["conversation_id"]
-                    k_re = (s_re, c_re)
-                    if done_by_key[k_re][0]:
-                        continue
-                    r_ok, r_state = _safe_check_done(dp_by_key[k_re], c_re, s_re)
-                    done_by_key[k_re] = (r_ok, r_state)
-                    if r_ok and k_re not in recheck_keys:
-                        recheck_keys.add(k_re)
-                        recheck_settled.append((s_re, c_re, "DONE"))
-                if args.wake_mode == "any" and recheck_settled:
-                    for s_done, c_done, _ in recheck_settled:
-                        _record_done_outcome(s_done, c_done)
-                    line = _local_status_line()
-                    if line != last_line:
-                        print(f"[{elapsed:6.1f}s] {line}", flush=True)
-                        last_line = line
-                    print(f"[WAKE_ANY] Settled: {recheck_settled}", flush=True)
-                    _persist_watch_status("completed")
-                    return 0
-                if args.wake_mode == "all" and all(
-                    done_by_key[(e_all["slot"], e_all["conversation_id"])][0] for e_all in entries
-                ):
-                    all_done_entries = [(e_all["slot"], e_all["conversation_id"], "DONE") for e_all in entries]
-                    for s_done, c_done, _ in all_done_entries:
-                        _record_done_outcome(s_done, c_done)
-                    line = _local_status_line()
-                    if line != last_line:
-                        print(f"[{elapsed:6.1f}s] {line}", flush=True)
-                        last_line = line
-                    print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {all_done_entries}", flush=True)
-                    _persist_watch_status("completed")
-                    return 0
-                done_ok, done_state = done_by_key[key]
+                if cid in state_by_cid:
+                    st = state_by_cid[cid]
+                else:
+                    st = state_fn(cid)
+                    # Post-RPC local re-check for this entry only (O(1) per child = O(N) total).
+                    r_ok, r_state = _safe_check_done(dp_by_key[key], cid, slot)
+                    done_by_key[key] = (r_ok, r_state)
+                    done_ok, done_state = r_ok, r_state
+                    if args.wake_mode == "any" and r_ok:
+                        _record_done_outcome(slot, cid)
+                        line = _local_status_line()
+                        if line != last_line:
+                            print(f"[{elapsed:6.1f}s] {line}", flush=True)
+                            last_line = line
+                        print(f"[WAKE_ANY] Settled: {[(slot, cid, 'DONE')]}", flush=True)
+                        _persist_watch_status("completed")
+                        return 0
 
                 liveness = {"swarm_busy": False, "children_busy": False, "busy": False, "active_descendants": [], "reason": "idle"}
                 if st == "IDLE":
@@ -999,6 +1143,7 @@ def cmd_watch(
                         now_ts=now_t,
                         stall_seconds=stall_seconds,
                         liveness=liveness,
+                        nonblocking=True,
                     )
                     if stall_evt is not None:
                         if key not in stall_notified_keys:
@@ -1018,6 +1163,7 @@ def cmd_watch(
                         subtree_snapshot=subtree_snap,
                         only_done=only_done,
                         subtree_bg_task_busy=subtree_bg_task_busy,
+                        nonblocking=True,
                     )
                     if subtree_stall_evt is not None:
                         stalled_subtrees.append(subtree_stall_evt)
@@ -1333,6 +1479,16 @@ def restore_persisted_watches(
         "errors": [],
     }
     if not wpath.is_file():
+        _emit_supervisor_decision_effect(
+            module_name="watch",
+            action="restore_persisted_watches",
+            consumer_id="supervisor.watch_restore_consumer",
+            activation_mechanism="fractalpus.supervisor.watch:restore_persisted_watches",
+            effective=False,
+            before={"watches_path": str(wpath)},
+            after={"restored": 0, "reason": "missing_watches_file"},
+            ops_dir=wpath.parent if wpath.parent.name == ".ops" else None,
+        )
         return receipt
 
     pid = int(owner_pid if owner_pid is not None else os.getpid())
@@ -1344,6 +1500,16 @@ def restore_persisted_watches(
         raw_data = _read_json_dict_quiet(wpath) or {}
         watches_map = raw_data.get("watches")
         if not isinstance(watches_map, dict):
+            _emit_supervisor_decision_effect(
+                module_name="watch",
+                action="restore_persisted_watches",
+                consumer_id="supervisor.watch_restore_consumer",
+                activation_mechanism="fractalpus.supervisor.watch:restore_persisted_watches",
+                effective=False,
+                before={"watches_path": str(wpath)},
+                after={"restored": 0, "reason": "invalid_watches_map"},
+                ops_dir=wpath.parent if wpath.parent.name == ".ops" else None,
+            )
             return receipt
 
         dirty = _prune_dead_watches_map(watches_map, now_ts=now_ts)
@@ -1472,4 +1638,21 @@ def restore_persisted_watches(
         if dirty:
             _atomic_write_json(wpath, {"watches": watches_map})
 
+    _emit_supervisor_decision_effect(
+        module_name="watch",
+        action="restore_persisted_watches",
+        consumer_id="supervisor.watch_restore_consumer",
+        activation_mechanism="fractalpus.supervisor.watch:restore_persisted_watches",
+        effective=bool(receipt["restored"] > 0 or receipt["notified"] > 0),
+        before={"watches_path": str(wpath)},
+        after={
+            "restored": receipt["restored"],
+            "notified": receipt["notified"],
+            "skipped_leased": receipt["skipped_leased"],
+            "errors": len(receipt["errors"]),
+        },
+        receipt_id=f"watch_restore:{wpath.name}:{receipt['restored']}",
+        ops_dir=wpath.parent if wpath.parent.name == ".ops" else None,
+        crash_count=1 if receipt["errors"] else 0,
+    )
     return receipt

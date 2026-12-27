@@ -12,6 +12,7 @@ from .models import (
     SCHEMA_VERSION,
     EvidencePacket,
     SemanticJudgment,
+    emit_exorcist_decision_effect,
 )
 
 
@@ -254,13 +255,35 @@ class JevSemanticEvaluator:
         self, evidence: EvidencePacket
     ) -> tuple[list[SemanticJudgment], list[dict[str, Any]]]:
         """Evaluate harvested evidence via Jev, returning (judgments, receipt_records)."""
-        ask_fn = self.ask_pack_fn
-        if ask_fn is None:
-            from fractalpus import jev_adapter
+        try:
+            ask_fn = self.ask_pack_fn
+            if ask_fn is None:
+                from fractalpus import jev_adapter
 
-            ask_fn = jev_adapter.ask_pack
+                ask_fn = jev_adapter.ask_pack
 
-        targets = self._collect_evaluation_targets(evidence)
+            targets = self._collect_evaluation_targets(evidence)
+        except Exception as exc:
+            emit_exorcist_decision_effect(
+                organ_id="fractalpus.exorcist_cells.evaluator_jev",
+                action="jev_evaluate",
+                consumer_id="exorcist.jev_evaluator_consumer",
+                activation_mechanism=(
+                    "fractalpus.exorcist_cells.evaluator_jev:JevSemanticEvaluator.evaluate"
+                ),
+                before=f"repo={evidence.repo_name},model={self.model}",
+                after=f"error={type(exc).__name__}",
+                receipt_id=f"{evidence.repo_name}:jev_eval:error:{type(exc).__name__}",
+                effective=False,
+                ops_dir=None,
+                detail={
+                    "repo_name": evidence.repo_name,
+                    "model": self.model,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise
+
         judgments: list[SemanticJudgment] = []
         receipts: list[dict[str, Any]] = []
         self.last_total_targets = len(targets)
@@ -422,18 +445,76 @@ class JevSemanticEvaluator:
                 )
             )
 
+        ok_count = sum(1 for r in receipts if r.get("status") == "ok")
+        emit_exorcist_decision_effect(
+            organ_id="fractalpus.exorcist_cells.evaluator_jev",
+            action="jev_evaluate",
+            consumer_id="exorcist.jev_evaluator_consumer",
+            activation_mechanism=(
+                "fractalpus.exorcist_cells.evaluator_jev:JevSemanticEvaluator.evaluate"
+            ),
+            before=(
+                f"repo={evidence.repo_name},targets={len(targets)},model={self.model}"
+            ),
+            after=(
+                f"judgments={len(judgments)},ok={ok_count},"
+                f"receipts={len(receipts)},cb_tripped={self.last_circuit_breaker_tripped}"
+            ),
+            receipt_id=f"{evidence.repo_name}:jev_eval:{len(targets)}:{len(judgments)}",
+            effective=bool(judgments),
+            ops_dir=None,
+            detail={
+                "repo_name": evidence.repo_name,
+                "model": self.model,
+                "total_targets": len(targets),
+                "judgments_count": len(judgments),
+                "ok_count": ok_count,
+                "receipts_count": len(receipts),
+                "circuit_breaker_tripped": self.last_circuit_breaker_tripped,
+                "aborted_reason": self.last_aborted_reason,
+            },
+        )
         return judgments, receipts
 
 
 def load_council_verdicts(path: str | Path) -> list[SemanticJudgment]:
     """Load and validate semantic verdicts JSON produced by ``/exorcise`` council."""
     verdict_path = Path(path)
+
+    def _emit_verdicts(*, after: str, receipt_id: str, effective: bool, detail: dict[str, Any]) -> None:
+        emit_exorcist_decision_effect(
+            organ_id="fractalpus.exorcist_cells.evaluator_jev",
+            action="load_council_verdicts",
+            consumer_id="exorcist.council_verdicts_consumer",
+            activation_mechanism=(
+                "fractalpus.exorcist_cells.evaluator_jev:load_council_verdicts"
+            ),
+            before=f"path={verdict_path.name}",
+            after=after,
+            receipt_id=receipt_id,
+            effective=effective,
+            ops_dir=None,
+            detail=detail,
+        )
+
     if not verdict_path.is_file():
+        _emit_verdicts(
+            after="error:file_not_found",
+            receipt_id=f"{verdict_path.name}:verdicts:not_found",
+            effective=False,
+            detail={"path": str(verdict_path), "error": "file_not_found"},
+        )
         raise ValueError(f"Council verdicts file not found: {verdict_path}")
     try:
         raw_text = verdict_path.read_text(encoding="utf-8")
         payload = json.loads(raw_text)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _emit_verdicts(
+            after=f"error:malformed_json:{type(exc).__name__}",
+            receipt_id=f"{verdict_path.name}:verdicts:malformed",
+            effective=False,
+            detail={"path": str(verdict_path), "error": type(exc).__name__},
+        )
         raise ValueError(f"Malformed council verdicts JSON ({verdict_path}): {exc}") from exc
 
     if isinstance(payload, list):
@@ -441,12 +522,35 @@ def load_council_verdicts(path: str | Path) -> list[SemanticJudgment]:
     elif isinstance(payload, Mapping) and isinstance(payload.get("judgments"), list):
         items = payload["judgments"]
     else:
+        _emit_verdicts(
+            after="error:invalid_shape",
+            receipt_id=f"{verdict_path.name}:verdicts:invalid_shape",
+            effective=False,
+            detail={"path": str(verdict_path), "error": "invalid_shape"},
+        )
         raise ValueError(
             "Council verdicts JSON must be either a list of judgments or "
             '{"judgments": [...]}'
         )
 
-    return [SemanticJudgment.from_mapping(item) for item in items]
+    try:
+        verdicts = [SemanticJudgment.from_mapping(item) for item in items]
+    except Exception as exc:
+        _emit_verdicts(
+            after=f"error:invalid_item:{type(exc).__name__}",
+            receipt_id=f"{verdict_path.name}:verdicts:invalid_item",
+            effective=False,
+            detail={"path": str(verdict_path), "error": type(exc).__name__},
+        )
+        raise
+
+    _emit_verdicts(
+        after=f"verdicts={len(verdicts)}",
+        receipt_id=f"{verdict_path.name}:verdicts:{len(verdicts)}",
+        effective=bool(verdicts),
+        detail={"path": str(verdict_path), "verdicts_count": len(verdicts)},
+    )
+    return verdicts
 
 
 _COUNCIL_INVESTIGATOR_SPECS: tuple[tuple[str, str, str], ...] = (
@@ -481,7 +585,7 @@ def _format_council_brief(
         summary_lines.append(
             f"- Bulk reference docs indexed: {packet.get('reference_doc_count', 0)}"
         )
-        for p in (packet.get("instruction_doc_paths") or [])[:15]:
+        for p in packet.get("instruction_doc_paths") or []:
             summary_lines.append(f"  - `{p}`")
     elif slot == "vision_detective":
         summary_lines.append(f"- Git repo: `{packet.get('is_git_repo', False)}`")
@@ -627,6 +731,32 @@ def emit_council_manifest(
     manifest_path.write_text(
         json.dumps(manifest, indent=2, sort_keys=False) + "\n",
         encoding="utf-8",
+    )
+    emit_exorcist_decision_effect(
+        organ_id="fractalpus.exorcist_cells.evaluator_jev",
+        action="emit_council_manifest",
+        consumer_id="exorcist.council_manifest_consumer",
+        activation_mechanism=(
+            "fractalpus.exorcist_cells.evaluator_jev:emit_council_manifest"
+        ),
+        before=(
+            f"repo={evidence.repo_name},"
+            f"slots={len(_COUNCIL_INVESTIGATOR_SPECS)},level={council_level}"
+        ),
+        after=(
+            f"manifest={manifest_path.name},"
+            f"conversations={len(conversations)},briefs={len(brief_files)}"
+        ),
+        receipt_id=f"{manifest_path.name}:{len(conversations)}",
+        effective=True,
+        ops_dir=None,
+        detail={
+            "manifest_path": str(manifest_path),
+            "briefs_dir": str(resolved_briefs_dir),
+            "conversation_count": len(conversations),
+            "council_level": council_level,
+            "no_gh_issue": bool(no_gh_issue),
+        },
     )
     return {
         "manifest_path": str(manifest_path),

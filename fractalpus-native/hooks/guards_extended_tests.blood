@@ -612,22 +612,46 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
             "cd ../wt1 && echo ok & gh pr create --fill",
             "(cd ../wt1 && echo ok); gh pr create --fill",
             "if false; then\ncd ../wt1\nfi\ngh pr create --fill",
+            "cd ../wt1\nif cd ../wt_unv; then\n  gh pr create --fill\nfi",
         ]
+        std.sys.Fs.make_dir_all("/p2/wt_unv/.ops")?
+        std.sys.Fs.make_dir_all("/p2/repo/.git/worktrees/wt_unv")?
+        std.sys.write_text("/p2/wt_unv/.git", "gitdir: /p2/repo/.git/worktrees/wt_unv\n")?
+        std.sys.write_text("/p2/repo/.git/worktrees/wt_unv/commondir", "../..\n")?
+        std.sys.write_text("/p2/repo/.git/worktrees/wt_unv/HEAD", "ref: refs/heads/feat/unverified\n")?
         for cmd in conditional_bypass_cmds {
             let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
             ev.workspace_paths = ["/p2/repo"]
             assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_workspace"
         }
 
-        // PowerShell trailing backslash in directory path MUST NOT hide the following PR command.
-        std.sys.Fs.make_dir_all("/p2/wt_unv/.ops")?
-        std.sys.Fs.make_dir_all("/p2/repo/.git/worktrees/wt_unv")?
-        std.sys.write_text("/p2/wt_unv/.git", "gitdir: /p2/repo/.git/worktrees/wt_unv\n")?
-        std.sys.write_text("/p2/repo/.git/worktrees/wt_unv/commondir", "../..\n")?
-        std.sys.write_text("/p2/repo/.git/worktrees/wt_unv/HEAD", "ref: refs/heads/feat/unverified\n")?
-        let ev_ps_bs = gxt_make_cwd_cmd("/p2/repo", "run_command", "Set-Location ..\\wt_unv\\; gh pr create --fill")
-        ev_ps_bs.workspace_paths = ["/p2/repo"]
-        assert gxt_eval("{}", ev_ps_bs, "L3").rule == "pr_verify_gate_create_missing"
+        // PowerShell trailing backslash in directory path (semicolon, LF, CRLF, and double-quoted)
+        // MUST NOT hide the following PR command.
+        let ps_trailing_bs_unv = [
+            "Set-Location ..\\wt_unv\\; gh pr create --fill",
+            "Set-Location ..\\wt_unv\\\ngh pr create --fill",
+            "Set-Location ..\\wt_unv\\\r\ngh pr create --fill",
+            "Set-Location \"..\\wt_unv\\\"; gh pr create --fill",
+            "Set-Location \"..\\wt_unv\\\"\ngh pr create --fill",
+        ]
+        for cmd in ps_trailing_bs_unv {
+            let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
+            ev.workspace_paths = ["/p2/repo"]
+            assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_create_missing"
+        }
+
+        // Invocation-local directory overrides (`env -C`, `env --chdir`, `sudo -D`) MUST fail closed.
+        let wrapper_dir_cmds = [
+            "cd ../wt1 && env -C ../wt_unv gh pr create --fill",
+            "cd ../wt1 && env --chdir=../wt_unv gh pr create --fill",
+            "cd ../wt1 && env -iC ../wt_unv gh pr create --fill",
+            "cd ../wt1 && sudo -D ../wt_unv gh pr create --fill",
+        ]
+        for cmd in wrapper_dir_cmds {
+            let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
+            ev.workspace_paths = ["/p2/repo"]
+            assert !gxt_eval("{}", ev, "L3").allow
+        }
 
         // Piped stdin PR body MUST still enforce prohibited P0 marker tokens even with a passing receipt.
         let piped_p0_cmds = [
@@ -647,6 +671,8 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
             "cd ../wt1 && echo body | gh pr create --body-file -",
             "Set-Location /p2/wt1; gh pr create --fill",
             "Set-Location ..\\wt1\\; gh pr create --fill",
+            "Set-Location ..\\wt1\\\ngh pr create --fill",
+            "Set-Location \"..\\wt1\\\"; gh pr create --fill",
         ]
         for cmd in valid_cmds {
             let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
@@ -663,10 +689,14 @@ test "guards_extended: pr_verify_gate resolves explicit --head SHA and verifies 
         let unv_sha = "3333333333333333333333333333333333333333"
         std.sys.Fs.make_dir_all("/p3/repo/.git/worktrees/wt1")?
         std.sys.Fs.make_dir_all("/p3/repo/.git/refs/heads/feat")?
+        std.sys.Fs.make_dir_all("/p3/repo/.git/refs/remotes/origin/feat")?
         std.sys.write_text("/p3/repo/.git/HEAD", "ref: refs/heads/main\n")?
         std.sys.write_text("/p3/repo/.git/refs/heads/main", "$main_sha\n")?
         std.sys.write_text("/p3/repo/.git/refs/heads/feat/wt1", "$wt1_sha\n")?
+        std.sys.write_text("/p3/repo/.git/refs/remotes/origin/feat/wt1", "$wt1_sha\n")?
         std.sys.write_text("/p3/repo/.git/refs/heads/feat/unverified", "$unv_sha\n")?
+        std.sys.write_text("/p3/repo/.git/refs/remotes/origin/feat/unverified", "$unv_sha\n")?
+        std.sys.write_text("/p3/repo/.git/refs/heads/feat/local_only", "$wt1_sha\n")?
         std.sys.write_text("/p3/repo/.git/config", "[remote \"origin\"]\n\turl = https://github.com/org/project.git\n")?
         std.sys.write_text("/p3/repo/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"}}")?
 
@@ -678,19 +708,30 @@ test "guards_extended: pr_verify_gate resolves explicit --head SHA and verifies 
         let wt1_receipt = "/p3/wt1/.ops/pre_pr_receipts/$wt1_sha.json"
         std.sys.write_text(wt1_receipt, "{\"schema_version\":\"1.0\",\"head_sha\":\"$wt1_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
 
-        // Explicit --head targeting unverified branch MUST NOT pass using wt1's receipt.
+        // Explicit --head targeting unverified branch MUST NOT pass using wt1's receipt (including -eH / -dH clusters).
         let head_unverified_cmds = [
             "cd ../wt1 && gh pr create --head feat/unverified --fill",
             "cd ../wt1 && gh pr create -H feat/unverified --fill",
             "cd ../wt1 && gh pr create --head=feat/unverified --fill",
             "cd ../wt1 && gh pr create -Hfeat/unverified --fill",
             "cd ../wt1 && gh pr create -dH feat/unverified --fill",
+            "cd ../wt1 && gh pr create -eH feat/unverified --fill",
         ]
         for cmd in head_unverified_cmds {
             let ev = gxt_make_cwd_cmd("/p3/repo", "run_command", cmd)
             ev.workspace_paths = ["/p3/repo"]
             assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_create_missing"
         }
+
+        // Editor-mode -eR cluster targeting wrong repo MUST fail closed.
+        let ev_er_bad = gxt_make_cwd_cmd("/p3/repo", "run_command", "cd ../wt1 && gh pr create -eR org/other --fill")
+        ev_er_bad.workspace_paths = ["/p3/repo"]
+        assert gxt_eval("{}", ev_er_bad, "L3").rule == "pr_verify_gate_receipt"
+
+        // Local-only branch with NO origin/<branch> remote-tracking ref MUST fail closed.
+        let ev_local_only = gxt_make_cwd_cmd("/p3/repo", "run_command", "cd ../wt1 && gh pr create --head feat/local_only --fill")
+        ev_local_only.workspace_paths = ["/p3/repo"]
+        assert gxt_eval("{}", ev_local_only, "L3").rule == "pr_verify_gate_head"
 
         // Unresolvable, malformed, duplicate, or foreign-owner --head fails closed.
         let bad_head_cmds = [
@@ -807,6 +848,23 @@ test "guards_extended: pr_verify_gate tracks OLDPWD for cd - and denies unresolv
         let ev_toggle = gxt_make_cwd_cmd("/p5/repo", "run_command", "cd ../wt1 && cd - && cd - && gh pr create --fill")
         ev_toggle.workspace_paths = ["/p5/repo"]
         assert gxt_eval("{}", ev_toggle, "L3").allow
+
+        // Symlinked intermediate directory (`cd -P ../wt1/link/..` and `cd ../wt1/link/..`)
+        // and non-directory file target (`cd ../wt1/README.md; gh pr create`)
+        // MUST fail closed instead of lexically collapsing back to verified wt1.
+        std.sys.Fs.make_dir_all("/p5/wt2/subdir")?
+        std.sys.Fs.symlink("/p5/wt2/subdir", "/p5/wt1/link")?
+        std.sys.write_text("/p5/wt1/README.md", "hi\n")?
+        let sym_cmds = [
+            "cd -P ../wt1/link/.. && gh pr create --fill",
+            "cd ../wt1/link/.. && gh pr create --fill",
+            "cd ../wt1/README.md; gh pr create --fill",
+        ]
+        for cmd in sym_cmds {
+            let ev = gxt_make_cwd_cmd("/p5/repo", "run_command", cmd)
+            ev.workspace_paths = ["/p5/repo"]
+            assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_workspace"
+        }
 
         // Unresolved directory transitions fail closed instead of retaining wt1.
         let unresolved_cmds = [

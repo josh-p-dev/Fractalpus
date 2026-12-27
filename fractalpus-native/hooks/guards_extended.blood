@@ -571,6 +571,14 @@ priv fn ge_skip_leading_env_and_call_op(tokens: Vec<str>) -> u64 {
                     i += 2
                     continue
                 }
+                if et.starts_with("-") && !et.starts_with("--") && et.len() >= 2 {
+                    let last = et.byte(et.len() - 1)
+                    // Short cluster ending in value-taking flag (`-iC <dir>`, `-iu <var>`, `-iS <str>`).
+                    if last == 67 || last == 117 || last == 83 {
+                        i += 2
+                        continue
+                    }
+                }
                 if et.starts_with("-") {
                     i += 1
                     continue
@@ -613,10 +621,17 @@ priv fn ge_skip_leading_env_and_call_op(tokens: Vec<str>) -> u64 {
                 }
                 if (base == "nice" && (wt == "-n" || wt == "--adjustment"))
                     || (base == "stdbuf" && (wt == "-i" || wt == "-o" || wt == "-e"))
-                    || (base == "sudo" && (wt == "-u" || wt == "-g" || wt == "-C" || wt == "-p" || wt == "-h"))
+                    || (base == "sudo" && (wt == "-u" || wt == "-g" || wt == "-C" || wt == "-p" || wt == "-h" || wt == "-D" || wt == "--chdir" || wt == "-R" || wt == "--chroot"))
                 {
                     i += 2
                     continue
+                }
+                if base == "sudo" && wt.starts_with("-") && !wt.starts_with("--") && wt.len() >= 2 {
+                    let last = wt.byte(wt.len() - 1)
+                    if last == 68 || last == 82 || last == 117 || last == 103 || last == 67 || last == 112 || last == 104 {
+                        i += 2
+                        continue
+                    }
                 }
                 if wt.starts_with("-") {
                     i += 1
@@ -2180,19 +2195,16 @@ priv fn ge_resolve_git_branch_ref(cwd: str, branch_name: str) -> GeBranchRef nee
         .Some(s) if s.len() == 40 => s,
         _ => "",
     }
-    if !local_sha.is_empty() && !remote_sha.is_empty() {
-        if local_sha != remote_sha {
-            return .Divergent
-        }
-        return .Resolved(remote_sha)
+    // `gh pr create --head <branch>` skips pushing and targets the remote branch.
+    // Require a remote-tracking ref (`refs/remotes/origin/<branch>`) and fail closed
+    // if it is absent or diverges from the local branch ref.
+    if remote_sha.is_empty() {
+        return .Missing
     }
-    if !remote_sha.is_empty() {
-        return .Resolved(remote_sha)
+    if !local_sha.is_empty() && local_sha != remote_sha {
+        return .Divergent
     }
-    if !local_sha.is_empty() {
-        return .Resolved(local_sha)
-    }
-    .Missing
+    .Resolved(remote_sha)
 }
 
 priv fn ge_parse_remote_url_slug(url_raw: str) -> Option<str> {
@@ -2378,9 +2390,19 @@ priv enum GePrInvocation {
     Merge(u64, GeMergeTarget),
 }
 
-priv fn ge_parse_repo_flag_value(tok: str, tokens: Vec<str>, idx: u64, allow_cluster: str) -> Option<(str, u64)> {
+priv fn ge_byte_in_str(ch: u8, s: str) -> bool {
+    loop (m: u64 = 0) {
+        if m >= s.len() { break false }
+        if s.byte(m) == ch { break true }
+        continue(m + 1)
+    }
+}
+
+priv fn ge_parse_repo_flag_value(tok: str, tokens: Vec<str>, idx: u64, value_stop_flags: str) -> Option<(str, u64)> {
     // Returns (raw_val, next_idx) if tok is -R / --repo / --repo=... / -R=... / -R<val>
-    // or a pflag short-flag cluster like -sR<val> / -dR <val>.
+    // or a pflag short-flag cluster like -eR<val> / -sR <val>.
+    // `value_stop_flags` lists value-taking short flags (other than R) that consume the
+    // rest of a short-flag cluster as their own argument value.
     if tok == "-R" || tok == "--repo" {
         if idx + 1 < tokens.len() {
             return .Some((ge_trim(strip_shell_quotes(tokens[idx + 1])), idx + 2))
@@ -2396,7 +2418,7 @@ priv fn ge_parse_repo_flag_value(tok: str, tokens: Vec<str>, idx: u64, allow_clu
     if tok.starts_with("-R") && tok.len() > 2 {
         return .Some((ge_trim(ge_slice(tok, 2, tok.len())), idx + 1))
     }
-    if !allow_cluster.is_empty() && tok.starts_with("-") && !tok.starts_with("--") && tok.len() >= 2 {
+    if !value_stop_flags.is_empty() && tok.starts_with("-") && !tok.starts_with("--") && tok.len() >= 2 {
         loop (k: u64 = 1) {
             if k >= tok.len() { break }
             let ch = tok.byte(k)
@@ -2412,13 +2434,7 @@ priv fn ge_parse_repo_flag_value(tok: str, tokens: Vec<str>, idx: u64, allow_clu
                 }
                 return .Some(("", idx + 1))
             }
-            // Only advance past known boolean short flags in allow_cluster.
-            let allowed = loop (m: u64 = 0) {
-                if m >= allow_cluster.len() { break false }
-                if allow_cluster.byte(m) == ch { break true }
-                continue(m + 1)
-            }
-            if !allowed { break }
+            if !is_ascii_alpha(ch) || ge_byte_in_str(ch, value_stop_flags) { break }
             continue(k + 1)
         }
     }
@@ -2441,7 +2457,8 @@ priv fn ge_parse_head_flag_value(tok: str, tokens: Vec<str>, idx: u64) -> Option
     if tok.starts_with("-H") && tok.len() > 2 {
         return .Some((ge_trim(ge_slice(tok, 2, tok.len())), idx + 1))
     }
-    // Short-flag cluster on `gh pr create`: boolean short flags are d (--draft), f (--fill), w (--web).
+    // Short-flag cluster on `gh pr create`: advance past any boolean short flag (e.g. -d, -e, -f, -w)
+    // and stop only on value-taking short flags (a, b, B, F, l, m, p, r, R, t, T).
     if tok.starts_with("-") && !tok.starts_with("--") && tok.len() >= 2 {
         loop (k: u64 = 1) {
             if k >= tok.len() { break }
@@ -2458,7 +2475,7 @@ priv fn ge_parse_head_flag_value(tok: str, tokens: Vec<str>, idx: u64) -> Option
                 }
                 return .Some(("", idx + 1))
             }
-            if ch != 100 && ch != 102 && ch != 119 { break }
+            if !is_ascii_alpha(ch) || ge_byte_in_str(ch, "abBFlmprRtT") { break }
             continue(k + 1)
         }
     }
@@ -2481,7 +2498,7 @@ priv fn ge_extract_pr_create_target(
         if !tok.starts_with("-") {
             continue(i + 1)
         }
-        if ge_parse_repo_flag_value(tok, tokens, i, "dfw") is .Some((raw_val, next_i)) {
+        if ge_parse_repo_flag_value(tok, tokens, i, "abBFHlmprtT") is .Some((raw_val, next_i)) {
             if raw_val.is_empty() || raw_val.starts_with("-") || !cmd_repo.is_empty() {
                 if invalid_reason is .None {
                     invalid_reason = .Some("empty or ambiguous explicit --repo")
@@ -2536,7 +2553,7 @@ priv fn ge_extract_pr_merge_target(
                 after_dd = true
                 continue(i + 1)
             }
-            if ge_parse_repo_flag_value(tok, tokens, i, "dmrs") is .Some((raw_val, next_i)) {
+            if ge_parse_repo_flag_value(tok, tokens, i, "bFt") is .Some((raw_val, next_i)) {
                 if raw_val.is_empty() || raw_val.starts_with("-") || !cmd_repo.is_empty() {
                     if invalid_reason is .None {
                         invalid_reason = .Some("empty or ambiguous explicit --repo")
@@ -2703,6 +2720,8 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
     let cur = std.bytes.Bytes.new()
     let in_single = false
     let in_double = false
+    let has_double_start = false
+    let double_quote_start: u64 = 0
     let paren_depth: u64 = 0
     let brace_depth: u64 = 0
     let cur_prev_op: GeSegOp = .Start
@@ -2724,14 +2743,31 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
             continue
         }
         if in_double {
-            cur.push_byte(ch)
-            if (ch == 92 || ch == 96) && i + 1 < n {
+            if ch == 92 {
+                if sn_is_win_path_closing_quote(command, double_quote_start, has_double_start, i) {
+                    cur.push_byte(ch)
+                    i += 1
+                    continue
+                }
+                cur.push_byte(ch)
+                if i + 1 < n {
+                    cur.push_byte(command.byte(i + 1))
+                    i += 2
+                    continue
+                }
+                i += 1
+                continue
+            }
+            if ch == 96 && i + 1 < n {
+                cur.push_byte(ch)
                 cur.push_byte(command.byte(i + 1))
                 i += 2
                 continue
             }
+            cur.push_byte(ch)
             if ch == 34 {
                 in_double = false
+                has_double_start = false
             }
             i += 1
             continue
@@ -2744,20 +2780,20 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
         }
         if ch == 34 {
             in_double = true
+            has_double_start = true
+            double_quote_start = i
             cur.push_byte(ch)
             i += 1
             continue
         }
-        // Line continuation (`\` or `` ` `` immediately before LF/CRLF): keep accumulating
-        // without flushing or overwriting pending control operators.
+        // Only treat `\`/`\`` immediately before LF/CRLF as a line continuation when
+        // the current segment is empty (immediately after `&&`, `||`, `|`, `;`), so a
+        // PowerShell trailing-backslash path (`Set-Location ..\wt1\` + LF/CRLF + `gh pr create`)
+        // ALWAYS splits at the newline and never hides the next line's PR command.
         if (ch == 92 || ch == 96) && i + 1 < n {
             let nxt = command.byte(i + 1)
-            if nxt == 10 {
-                i += 2
-                continue
-            }
-            if nxt == 13 {
-                if i + 2 < n && command.byte(i + 2) == 10 {
+            if (nxt == 10 || nxt == 13) && ge_trim(cur.to_str() ?? "").is_empty() {
+                if nxt == 13 && i + 2 < n && command.byte(i + 2) == 10 {
                     i += 3
                 } else {
                     i += 2
@@ -2922,12 +2958,18 @@ priv fn ge_extract_cd_action(tokens: Vec<str>) -> GeCdAction {
     loop {
         if start >= tokens.len() { return .NotCd }
         let t_lo = ascii_lower(ge_trim(strip_shell_quotes(tokens[start])))
-        if t_lo == "then" || t_lo == "else" || t_lo == "do" || t_lo == "!" || t_lo == "(" || t_lo == "{" {
+        if t_lo == "if" || t_lo == "elif" || t_lo == "while" || t_lo == "until"
+            || t_lo == "then" || t_lo == "else" || t_lo == "do"
+            || t_lo == "!" || t_lo == "(" || t_lo == "{" || t_lo.ends_with(")")
+        {
             was_prefixed = true
             start += 1
             continue
         }
         break
+    }
+    if start >= tokens.len() {
+        return .NotCd
     }
     let raw_cmd = ge_trim(strip_shell_quotes(tokens[start]))
     let cmd_clean = raw_cmd.clone()
@@ -2940,6 +2982,9 @@ priv fn ge_extract_cd_action(tokens: Vec<str>) -> GeCdAction {
         break
     }
     let base = cmd_basename(cmd_clean)
+    if base == "eval" || base == "source" || base == "invoke-expression" || base == "iex" {
+        return .Unresolved
+    }
     if base == "popd" || base == "pop-location" {
         if was_prefixed || start + 1 < tokens.len() {
             return .Unresolved
@@ -3037,6 +3082,98 @@ priv fn ge_tokenize_pr_segment(seg: str) -> TokenizedSegment {
     tk
 }
 
+priv fn ge_is_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn ge_verify_no_symlink_ancestors(canon_path: str) -> bool needs { std.sys.Fs } {
+    let root = ""
+    let start_idx: u64 = 0
+    if ss_is_win_drive_prefix(canon_path) && canon_path.len() >= 3 && canon_path.byte(2) == 47 {
+        root = ge_slice(canon_path, 0, 3)
+        start_idx = 3
+    } else if canon_path.starts_with("/") {
+        root = "/"
+        start_idx = 1
+    } else {
+        return false
+    }
+    let rem = ge_slice(canon_path, start_idx, canon_path.len())
+    let cur = root
+    for seg in rem.split("/") {
+        if seg.is_empty() { continue }
+        cur = ss_join_canon_step(cur, seg)
+        if !ge_is_real_dir(cur) {
+            return false
+        }
+    }
+    true
+}
+
+// Stepwise, symlink-checked directory resolution: validates every traversed component
+// via `lstat` (requiring a real non-symlink directory) BEFORE collapsing `..`, so
+// symlink traversal (`cd -P ../wt1/link/..` or `cd ../wt1/link/..`), non-directory
+// targets (`cd ../wt1/file; gh pr create`), and nonexistent intermediates fail closed.
+priv fn ge_resolve_cd_target_stepwise(cur_canon: str, raw_target: str) -> Option<str> needs { std.sys.Fs } {
+    if ss_has_nul(raw_target) { return .None }
+    let norm = ss_normalize_slashes(ge_trim(raw_target))
+    if norm.is_empty() { return .None }
+    let step = ""
+    let root_len: u64 = 1
+    let rel_part = norm.clone()
+    if ss_is_win_drive_prefix(norm) {
+        if norm.len() < 3 || norm.byte(2) != 47 {
+            return .None
+        }
+        step = ge_slice(norm, 0, 3)
+        root_len = 3
+        rel_part = ge_slice(norm, 3, norm.len())
+    } else if norm.starts_with("/") {
+        step = "/"
+        root_len = 1
+        rel_part = ge_slice(norm, 1, norm.len())
+    } else {
+        if !ge_verify_no_symlink_ancestors(cur_canon) {
+            return .None
+        }
+        step = cur_canon.clone()
+        root_len = if ss_is_win_drive_prefix(cur_canon) { 3 } else { 1 }
+    }
+    for seg in rel_part.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if step.len() > root_len && !ge_is_real_dir(step) {
+                return .None
+            }
+            if step.len() <= root_len {
+                return .None
+            }
+            let parent = parent_dir(step)
+            step = if parent.len() < root_len { ge_slice(step, 0, root_len) } else { parent }
+            if step.len() > root_len && !ge_is_real_dir(step) {
+                return .None
+            }
+            continue
+        }
+        let next_step = ss_join_canon_step(step, seg)
+        if !ge_is_real_dir(next_step) {
+            return .None
+        }
+        step = next_step
+    }
+    if step.len() > root_len && !ge_is_real_dir(step) {
+        return .None
+    }
+    .Some(step)
+}
+
 priv fn ge_simulate_cwd_at(segs: Vec<GeCmdSeg>, stop_idx: u64, initial_cwd: str) -> GeCwdSim needs { std.sys.Fs } {
     let .Some(cur) = ss_canonicalize_path(initial_cwd) else { return .Ambiguous }
     let old_pwd: Option<str> = .None
@@ -3109,26 +3246,14 @@ priv fn ge_simulate_cwd_at(segs: Vec<GeCmdSeg>, stop_idx: u64, initial_cwd: str)
                             changed = true
                         }
                         .Pushd(target) => {
-                            let next_opt = if is_abs_path(target) {
-                                ss_canonicalize_path(target)
-                            } else {
-                                ss_canonicalize_against_root(cur, target)
-                            }
-                            let .Some(next_canon) = next_opt else { return .Ambiguous }
-                            if ss_lstat_state(next_canon) != .Safe { return .Ambiguous }
+                            let .Some(next_canon) = ge_resolve_cd_target_stepwise(cur, target) else { return .Ambiguous }
                             dir_stack.push(cur.clone())
                             old_pwd = .Some(cur.clone())
                             cur = next_canon
                             changed = true
                         }
                         .Chdir(target) => {
-                            let next_opt = if is_abs_path(target) {
-                                ss_canonicalize_path(target)
-                            } else {
-                                ss_canonicalize_against_root(cur, target)
-                            }
-                            let .Some(next_canon) = next_opt else { return .Ambiguous }
-                            if ss_lstat_state(next_canon) != .Safe { return .Ambiguous }
+                            let .Some(next_canon) = ge_resolve_cd_target_stepwise(cur, target) else { return .Ambiguous }
                             old_pwd = .Some(cur.clone())
                             cur = next_canon
                             changed = true
@@ -3212,6 +3337,85 @@ priv fn ge_resolve_pr_guard_root(
     .None
 }
 
+priv fn ge_has_wrapper_dir_override(tokens: Vec<str>, cmd_start: u64) -> bool {
+    let i: u64 = 0
+    while i < cmd_start && i < tokens.len() {
+        let base = cmd_basename(tokens[i])
+        if base == "env" {
+            i += 1
+            while i < cmd_start && i < tokens.len() {
+                let et = ge_trim(strip_shell_quotes(tokens[i]))
+                let elo = ascii_lower(et)
+                if et == "--" {
+                    i += 1
+                    break
+                }
+                if et == "-C" || et == "-S" || elo == "--chdir" || elo.starts_with("--chdir=")
+                    || elo == "--split-string" || elo.starts_with("--split-string=")
+                {
+                    return true
+                }
+                if et.starts_with("-") && !et.starts_with("--") {
+                    if ge_byte_in_str(67, ge_slice(et, 1, et.len())) || ge_byte_in_str(83, ge_slice(et, 1, et.len())) {
+                        return true
+                    }
+                    if et == "-u" {
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    continue
+                }
+                if elo == "--unset" {
+                    i += 2
+                    continue
+                }
+                if et.starts_with("-") || ge_is_env_assignment_tok(et) {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        if base == "sudo" {
+            i += 1
+            while i < cmd_start && i < tokens.len() {
+                let wt = ge_trim(strip_shell_quotes(tokens[i]))
+                let wlo = ascii_lower(wt)
+                if wt == "--" {
+                    i += 1
+                    break
+                }
+                if wt == "-D" || wt == "-R" || wlo == "--chdir" || wlo.starts_with("--chdir=")
+                    || wlo == "--chroot" || wlo.starts_with("--chroot=")
+                {
+                    return true
+                }
+                if wt.starts_with("-") && !wt.starts_with("--") {
+                    if ge_byte_in_str(68, ge_slice(wt, 1, wt.len())) || ge_byte_in_str(82, ge_slice(wt, 1, wt.len())) {
+                        return true
+                    }
+                    if wt == "-u" || wt == "-g" || wt == "-C" || wt == "-p" || wt == "-h" {
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    continue
+                }
+                if wt.starts_with("-") {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
 priv fn ge_extract_pr_invocation(seg_idx: u64, tokens: Vec<str>) -> Option<GePrInvocation> {
     let start = ge_skip_leading_env_and_call_op(tokens)
     if start >= tokens.len() {
@@ -3229,7 +3433,11 @@ priv fn ge_extract_pr_invocation(seg_idx: u64, tokens: Vec<str>) -> Option<GePrI
         return .None
     }
     let prefix_repo = ""
-    let prefix_invalid: Option<str> = .None
+    let prefix_invalid: Option<str> = if ge_has_wrapper_dir_override(tokens, start) {
+        .Some("invocation-local directory override before gh")
+    } else {
+        .None
+    }
     let ti: u64 = start + 1
     // Skip any flags before `pr`.
     loop {

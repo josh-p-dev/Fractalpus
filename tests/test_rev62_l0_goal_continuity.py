@@ -9,6 +9,12 @@ from typing import Any
 import pytest
 
 from fractalpus.bus_cells import conversation_create_cell, role_routing_cell
+from fractalpus.capability_discovery import record_capability_event
+from fractalpus.memory.shift_capsule import (
+    build_shift_capsule,
+    save_shift_capsule,
+    verify_shift_capsule,
+)
 from scripts import org_bus, org_bus_supervisor
 
 
@@ -91,6 +97,40 @@ def _sample_rev62_mission(**overrides: Any) -> dict[str, Any]:
     return data
 
 
+def _seed_real_capability_hints(repo: Path) -> None:
+    """Seed real capability ledger events so production capability_discovery emits hints."""
+    record_capability_event(
+        repo,
+        stage="available",
+        capability_id="shift_rotate_smartscript",
+        execution_id="seed-rev62-1",
+    )
+    record_capability_event(
+        repo,
+        stage="enabled",
+        capability_id="shift_rotate_smartscript",
+        execution_id="seed-rev62-2",
+    )
+
+
+def _seed_real_shift_capsule(repo: Path, scope_id: str) -> None:
+    """Persist a real verified ShiftCapsuleV1 so production launch loads & prepends it."""
+    cap = build_shift_capsule(
+        scope_id=scope_id,
+        wave_id="rev62-stage1",
+        git_head_sha="HEAD",
+        covered_files=[],
+        base_dir=repo,
+        verified_receipts=[],
+        invariants=[{"text": "Keep Rev 62 active across L0 shifts", "depends_on": []}],
+        blackboard_pointers=[],
+    )
+    verified = verify_shift_capsule(cap, base_dir=repo)
+    cap_dir = repo / ".ops" / "capsules"
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    save_shift_capsule(cap_dir / f"{scope_id}.json", verified)
+
+
 def test_l0_launch_one_invokes_slash_goal_at_char_zero_even_with_hints_capsule_and_swarm(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -99,6 +139,8 @@ def test_l0_launch_one_invokes_slash_goal_at_char_zero_even_with_hints_capsule_a
     _clear_org_env(monkeypatch, tmp_path)
     repo = tmp_path / "repo"
     _write_repo_ops(repo, mission=_sample_rev62_mission())
+    _seed_real_capability_hints(repo)
+    _seed_real_shift_capsule(repo, "l0_shift_43")
 
     brief = tmp_path / "l0_shift_43_brief.md"
     brief.write_text(
@@ -124,16 +166,6 @@ def test_l0_launch_one_invokes_slash_goal_at_char_zero_even_with_hints_capsule_a
         }
 
     monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
-    monkeypatch.setattr(
-        org_bus,
-        "_format_capability_hints_header",
-        lambda *a, **k: "## Situational Capability Hints\n- SmartScripts active (3): ci-unblock, seed-epic-tree, shift-rotate",
-    )
-    monkeypatch.setattr(
-        org_bus,
-        "_load_verified_capsule_injection",
-        lambda *a, **k: "## Verified Shift Capsule\n- invariant: keep Rev 62 active",
-    )
     monkeypatch.setattr(
         sys,
         "argv",
@@ -181,11 +213,11 @@ def test_l0_launch_one_invokes_slash_goal_at_char_zero_even_with_hints_capsule_a
     assert "Inhabit your own architecture across all 7 pillars" in prompt_text
     assert "EVERY L0 shift handoff MUST spawn on gemini-4-carbon-high" in prompt_text
     assert "## Situational Capability Hints" in prompt_text
-    assert "## Verified Shift Capsule" in prompt_text
+    assert "Keep Rev 62 active across L0 shifts" in prompt_text
     assert "# L0 Shift 43 Handoff" in prompt_text
     # Hints and capsule appear strictly AFTER line 1
     assert prompt_text.index("## Situational Capability Hints") > len(first_line)
-    assert prompt_text.index("## Verified Shift Capsule") > len(first_line)
+    assert prompt_text.index("Keep Rev 62 active across L0 shifts") > len(first_line)
     # Stripped leading /swarm must not reappear as a standalone slash line
     assert not any(ln.strip() == "/swarm" for ln in prompt_text.splitlines())
 
@@ -262,6 +294,7 @@ def test_child_levels_preserve_swarm_on_line_1_even_when_mission_goal_mode_activ
     _clear_org_env(monkeypatch, tmp_path)
     repo = tmp_path / f"repo_{child_level.lower()}"
     _write_repo_ops(repo, mission=_sample_rev62_mission())
+    _seed_real_capability_hints(repo)
 
     brief = tmp_path / f"brief_{child_level.lower()}.md"
     brief.write_text(f"/swarm\n# {child_level} Task\nExecute scoped lane.\n", encoding="utf-8")
@@ -277,11 +310,6 @@ def test_child_levels_preserve_swarm_on_line_1_even_when_mission_goal_mode_activ
         return {"conversation": {"id": f"cid-{child_level.lower()}-1", "model": payload["model"]}}
 
     monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
-    monkeypatch.setattr(
-        org_bus,
-        "_format_capability_hints_header",
-        lambda *a, **k: "## Situational Capability Hints\n- SmartScripts active (3): ci-unblock",
-    )
     monkeypatch.setattr(
         sys,
         "argv",
@@ -601,6 +629,7 @@ def test_manifest_batch_launch_applies_goal_for_l0_and_preserves_swarm_for_l1(
     _clear_org_env(monkeypatch, tmp_path)
     repo = tmp_path / "repo_manifest"
     _write_repo_ops(repo, mission=_sample_rev62_mission())
+    _seed_real_capability_hints(repo)
 
     l0_brief = tmp_path / "l0_brief.md"
     l0_brief.write_text("/swarm\n# L0 Manifest Rotation\nRun Rev 62.\n", encoding="utf-8")
@@ -654,11 +683,6 @@ def test_manifest_batch_launch_applies_goal_for_l0_and_preserves_swarm_for_l1(
         }
 
     monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
-    monkeypatch.setattr(
-        org_bus,
-        "_format_capability_hints_header",
-        lambda *a, **k: "## Situational Capability Hints\n- SmartScripts active (3): shift-rotate",
-    )
     monkeypatch.setattr(
         sys,
         "argv",

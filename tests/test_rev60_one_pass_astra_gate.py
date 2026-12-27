@@ -189,7 +189,7 @@ def test_case_f_pass2_exact_head_p0_zero_p1_nonzero_with_prior_ancestor_allowed(
     _git(repo, "commit", "-m", "fix: cure P0")
     sha2 = _git(repo, "rev-parse", "HEAD")
     _write_pre_pr_receipt(repo, sha2)
-    # Pass 2 confirmed p0_count == 0 even if a new P1 was raised — never trap on Pass 2+ P1s.
+    # Pass 2 confirmed p0_count == 0 even if a new P1 was raised â€” never trap on Pass 2+ P1s.
     _write_astra_receipt(repo, sha2, base_sha, verdict="FAIL", p0_count=0, p1_count=1)
 
     res = _check_pr_create(guard, repo)
@@ -531,39 +531,51 @@ def test_pass_can_discuss_unreadable_diff() -> None:
     assert parsed["verdict"] == "PASS" and "error" not in parsed
 
 
-def test_timeout_serializes_with_p0_writer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from fractalpus.astra_pool import dispatcher
+def test_timeout_serializes_with_p0_writer(tmp_path: Path) -> None:
+    from fractalpus.astra_pool.dispatcher import write_astra_pre_pr_receipt
 
+    head, base = "a" * 40, "b" * 40
+    staged = write_astra_pre_pr_receipt(
+        tmp_path / "staging", head_sha=head, base_sha=base, base_ref="",
+        parsed={"verdict": "FAIL", "p0_count": 1},
+    )
+    evidence = staged.read_bytes()
+    path = tmp_path / ".ops/pre_pr_receipts" / staged.name
+    path.parent.mkdir(parents=True)
     child = """
 import sys
 from pathlib import Path
-from fractalpus.astra_pool import dispatcher
-original = dispatcher._receipt_lock
-def signal(path):
-    print("locking", flush=True)
-    return original(path)
-dispatcher._receipt_lock = signal
-dispatcher.write_astra_pre_pr_receipt(
-    Path(sys.argv[1]), head_sha="a" * 40, base_sha="b" * 40, base_ref="",
-    parsed={"verdict": "FAIL", "p0_count": 1},
+from fractalpus.astra_pool.dispatcher import write_astra_pre_pr_receipt
+
+print("ready", flush=True)
+write_astra_pre_pr_receipt(
+    Path(sys.argv[1]), head_sha=sys.argv[2], base_sha=sys.argv[3], base_ref="",
+    parsed={"verdict": "FAIL"}, exit_code=124,
 )
 """
-    original = dispatcher._recorded_p0
-    writers = []
+    with path.with_suffix(".lock").open("w+b") as lock:
+        if sys.platform == "win32":
+            import msvcrt
 
-    def pause_after_read(path, sha):
-        result = original(path, sha)
-        writer = subprocess.Popen([sys.executable, "-c", child, str(tmp_path)], stdout=subprocess.PIPE, text=True)
-        writers.append(writer)
-        assert writer.stdout.readline().strip() == "locking"
-        with pytest.raises(subprocess.TimeoutExpired):
-            writer.wait(timeout=0.5)
-        return result
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
 
-    monkeypatch.setattr(dispatcher, "_recorded_p0", pause_after_read)
-    path = dispatcher.write_astra_pre_pr_receipt(
-        tmp_path, head_sha="a" * 40, base_sha="b" * 40, base_ref="",
-        parsed={"verdict": "FAIL"}, exit_code=124,
-    )
-    assert writers[0].wait(timeout=15) == 0
-    assert json.loads(path.read_text(encoding="utf-8"))["p0_count"] == 1
+            fcntl.flock(lock, fcntl.LOCK_EX)
+
+        args = [sys.executable, "-c", child, str(tmp_path), head, base]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as writer:
+            try:
+                assert writer.stdout.readline().strip() == "ready"
+                with pytest.raises(subprocess.TimeoutExpired):
+                    writer.wait(timeout=0.5)
+                assert not path.exists()
+                # Publish while the timeout is waiting so a stale read would lose the P0.
+                staged.replace(path)
+                lock.close()
+                assert writer.wait(timeout=15) == 0
+            finally:
+                if writer.poll() is None:
+                    writer.kill()
+
+    assert path.read_bytes() == evidence

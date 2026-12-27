@@ -68,7 +68,9 @@ __all__ = [
     "LEAGUE_ORGAN_ID",
     "SCHEMA_VERSION",
     "compute_evalue_contrast",
+    "evaluate_league_promotion",
     "main",
+    "record_league_decision_effect",
     "run_3arena_league",
 ]
 
@@ -415,48 +417,34 @@ def _execute_league_in_root(
     return arms, arenas, contrasts, summary, two_wave
 
 
-def run_3arena_league(
-    *,
-    workspace_root: str | Path | None = None,
-    repo_root: str | Path | None = None,
-    seed: int = 42,
-    provenance: str = "synthetic_test",
-    record_ledger: bool = True,
-    alpha: float = 0.05,
-) -> dict[str, Any]:
-    """Run all 5 arms across the 3 Ouroboros arenas and aggregate e-value contrasts."""
-    canonical_prov = normalize_provenance(provenance, strict=True)
-    alpha_f = _validate_alpha(alpha)
-    t0 = time.perf_counter()
-
-    if workspace_root is None:
-        with TemporaryDirectory(prefix="ouro05_league_") as tmp_dir:
-            arms, arenas, contrasts, summary, _two_wave = _execute_league_in_root(
-                Path(tmp_dir),
-                seed=seed,
-                canonical_prov=canonical_prov,
-                alpha_f=alpha_f,
-            )
-    else:
-        root = Path(workspace_root)
-        root.mkdir(parents=True, exist_ok=True)
-        arms, arenas, contrasts, summary, _two_wave = _execute_league_in_root(
-            root,
-            seed=seed,
-            canonical_prov=canonical_prov,
-            alpha_f=alpha_f,
-        )
-
-    total_elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
+def evaluate_league_promotion(
+    contrasts: Mapping[str, Mapping[str, Any]],
+    summary: Mapping[str, Any],
+) -> bool:
+    """Return True when league contrasts and summary satisfy promotion gates."""
     ba_rejected = bool(contrasts["B-A"]["rejected_null"])
     inh_wip_rejected = bool(contrasts["Inherited-Wiped"]["rejected_null"])
-    promoted = (
+    return (
         ba_rejected
         and inh_wip_rejected
         and float(summary["arm_d_transplant_score"]) >= 0.90
         and float(summary["ghost_cerebellum_demotion_rate"]) > 0.0
     )
+
+
+def record_league_decision_effect(
+    contrasts: Mapping[str, Mapping[str, Any]],
+    summary: Mapping[str, Any],
+    *,
+    seed: int,
+    provenance: str,
+    elapsed_ms: float = 0.0,
+    repo_root: str | Path | None = None,
+    record_ledger: bool = True,
+) -> dict[str, Any]:
+    """Evaluate league promotion and optionally record decision effect in ledger."""
+    canonical_prov = normalize_provenance(provenance, strict=True)
+    promoted = evaluate_league_promotion(contrasts, summary)
     before = "unverified_league"
     after = "verified_gauntlet_pass" if promoted else "unverified_league"
     changed = before != after
@@ -492,7 +480,7 @@ def run_3arena_league(
             phase="evaluation",
             invoked=True,
             effective=changed,
-            latency_ms=total_elapsed_ms,
+            latency_ms=elapsed_ms,
             detail={
                 "seed": seed,
                 "promoted": promoted,
@@ -507,6 +495,58 @@ def run_3arena_league(
         decision_effect_recorded = rec is not None
 
     return {
+        "promoted": promoted,
+        "decision_contract": decision_contract,
+        "decision_effect": decision_effect,
+        "decision_effect_recorded": decision_effect_recorded,
+    }
+
+
+def run_3arena_league(
+    *,
+    workspace_root: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    seed: int = 42,
+    provenance: str = "synthetic_test",
+    record_ledger: bool = True,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Run all 5 arms across the 3 Ouroboros arenas and aggregate e-value contrasts."""
+    canonical_prov = normalize_provenance(provenance, strict=True)
+    alpha_f = _validate_alpha(alpha)
+    t0 = time.perf_counter()
+
+    if workspace_root is None:
+        with TemporaryDirectory(prefix="ouro05_league_") as tmp_dir:
+            arms, arenas, contrasts, summary, _two_wave = _execute_league_in_root(
+                Path(tmp_dir),
+                seed=seed,
+                canonical_prov=canonical_prov,
+                alpha_f=alpha_f,
+            )
+    else:
+        root = Path(workspace_root)
+        root.mkdir(parents=True, exist_ok=True)
+        arms, arenas, contrasts, summary, _two_wave = _execute_league_in_root(
+            root,
+            seed=seed,
+            canonical_prov=canonical_prov,
+            alpha_f=alpha_f,
+        )
+
+    total_elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    decision = record_league_decision_effect(
+        contrasts,
+        summary,
+        seed=seed,
+        provenance=canonical_prov,
+        elapsed_ms=total_elapsed_ms,
+        repo_root=repo_root,
+        record_ledger=record_ledger,
+    )
+
+    return {
         "schema_version": SCHEMA_VERSION,
         "provenance": canonical_prov,
         "seed": seed,
@@ -514,9 +554,9 @@ def run_3arena_league(
         "arenas": arenas,
         "contrasts": contrasts,
         "summary": summary,
-        "decision_effect_recorded": decision_effect_recorded,
-        "decision_contract": decision_contract,
-        "decision_effect": decision_effect,
+        "decision_effect_recorded": decision["decision_effect_recorded"],
+        "decision_contract": decision["decision_contract"],
+        "decision_effect": decision["decision_effect"],
         "elapsed_ms": total_elapsed_ms,
     }
 

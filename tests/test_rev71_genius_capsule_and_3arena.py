@@ -1394,7 +1394,6 @@ class TestLeagueRunnerAndExports:
     def test_decision_effect_honesty_promoted_and_non_promoted(
         self,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         # Promoted league run.
         repo_promoted = tmp_path / "repo_promoted"
@@ -1415,39 +1414,36 @@ class TestLeagueRunnerAndExports:
         assert promoted_effect["claimed_state"] == "EFFECTIVE"
 
         # Non-promoted league run (B-A contrast fails to reject null).
-        def _fake_non_promoted(*_args: Any, **_kwargs: Any):
-            arms = {arm_id: {"arm_id": arm_id, "mean_score": 0.5} for arm_id in _CANONICAL_ARMS}
-            arenas = {arena_id: {"arena_id": arena_id, "arms": {}} for arena_id in _CANONICAL_ARENAS}
-            contrasts = {
-                "B-A": {"name": "B-A", "e_value": 1.0, "rejected_null": False},
-                "B-E": {"name": "B-E", "e_value": 1.0, "rejected_null": False},
-                "D-A": {"name": "D-A", "e_value": 1.0, "rejected_null": False},
-                "Inherited-Wiped": {
-                    "name": "Inherited-Wiped",
-                    "e_value": 25.0,
-                    "rejected_null": True,
-                },
-            }
-            summary = {
-                "arm_a_oss_score": 0.1,
-                "arm_d_transplant_score": 0.95,
-                "ghost_cerebellum_demotion_rate": 0.5,
-                "wave2_inherited_score": 0.9,
-                "wave2_wiped_score": 0.2,
-            }
-            return arms, arenas, contrasts, summary, {}
+        contrasts = {
+            "B-A": {"name": "B-A", "e_value": 1.0, "rejected_null": False},
+            "B-E": {"name": "B-E", "e_value": 1.0, "rejected_null": False},
+            "D-A": {"name": "D-A", "e_value": 1.0, "rejected_null": False},
+            "Inherited-Wiped": {
+                "name": "Inherited-Wiped",
+                "e_value": 25.0,
+                "rejected_null": True,
+            },
+        }
+        summary = {
+            "arm_a_oss_score": 0.1,
+            "arm_d_transplant_score": 0.95,
+            "ghost_cerebellum_demotion_rate": 0.5,
+            "wave2_inherited_score": 0.9,
+            "wave2_wiped_score": 0.2,
+        }
+        assert league_runner.evaluate_league_promotion(contrasts, summary) is False
 
-        monkeypatch.setattr(league_runner, "_execute_league_in_root", _fake_non_promoted)
         repo_non = tmp_path / "repo_non"
-        ws_non = tmp_path / "ws_non"
         repo_non.mkdir()
-        res_non = league_runner.run_3arena_league(
-            workspace_root=ws_non,
-            repo_root=repo_non,
+        res_non = league_runner.record_league_decision_effect(
+            contrasts,
+            summary,
             seed=42,
             provenance="live_execution",
+            repo_root=repo_non,
             record_ledger=True,
         )
+        assert res_non["decision_effect_recorded"] is True
         non_effect = res_non["decision_effect"]
         non_delta = non_effect["behavioral_delta"]
         assert non_delta["before"] == "unverified_league"

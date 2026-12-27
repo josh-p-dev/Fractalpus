@@ -1,17 +1,17 @@
-# Upgrade & Migration Guide (`v4.1.0 -> v5.0.0` — "Sovereign Yin-Yang Native-First")
+# Upgrade & Migration Guide (`v5.0.x -> v5.1.0` — "Downstream Velocity, Honest Holdout & Autonomous Fleet")
 
-> **Single Source of Truth** for upgrading to **`v5.0.0`** ("Sovereign Yin-Yang Native-First") or rescuing downstream Fractalpus installations stuck on **`v3.5`–`v4.0.0`** while preserving your `.ops/` mission state, model tiers, and local overrides.
+> **Single Source of Truth** for upgrading to **`v5.1.0`** ("Downstream Velocity, Honest Holdout & Autonomous Fleet") or rescuing downstream Fractalpus installations stuck on **`v3.5`–`v4.0.0`** while preserving your `.ops/` mission state, model tiers, and local overrides.
 
 ---
 
-## Why Upgrade to `v5.0.0` ("Sovereign Yin-Yang Native-First")
+## Why Upgrade to `v5.1.0` ("Downstream Velocity, Honest Holdout & Autonomous Fleet")
 
-`v5.0.0` ships the native-first Sovereign Yin-Yang organism while preserving full backwards-compatible `.ops/` state and universal `v3.5`–`v4.0.0` split-brain healing:
+`v5.1.0` ships downstream P0 velocity fixes, the complete 12-lane Wave N+2 autonomy stack, Wave N+3/N+4 coordination & work-market upgrades, and the honest Single Blind `#368` Holdout Dossier while preserving full backwards-compatible `.ops/` state and universal `v3.5`–`v4.0.0` split-brain healing:
 
-- **`<5ms` Direct Native Blood Hooks & Zero-Import CLI Hot-Path:** `hooks.json` cuts over directly to native Blood (`<5ms` execution, linked-worktree CWD parity, 3-Layer Anti-Brick Shield) and core CLI hot paths route through `cli_native_portal.py`.
-- **`20/20` 3-OS Static `fractalpus-native` Binary + `-NativeOnly` Zero-Python Install Option:** Prebuilt, SHA-256-verified static binaries across Windows, Linux, and macOS covering all `20/20` Blood crates (`fractalpus-native self-test --json`), with `-NativeOnly` (`install.ps1`) / `--native-only` (`install.sh`) zero-Python install support.
-- **Sovereign Yin-Yang C-ABI/JSON Portal (`Blood S0` + `Jev 1.16 S1` + `DeepSeek V4.1-1214 S2` + `Agentic L0–L4`):** Unites deterministic Blood S0 (`sovereign_portal.blood`), calibrated Jev `1.16.0` S1 gates, default-ON OpenRouter DeepSeek `V4.1-1214` S2 reasoning, and `SovereignKernelABI v1` Mojo/ctypes bridge.
-- **Quick `v5.0.0` Upgrade Commands:**
+- **Zero-Friction Downstream Key Setup & Capability Playbook (`PR #3026`, `PR #3015`):** Fixes `fractalpus keys verify --provider jev` `HTTP 404` (`/v1/models` + `/v1/systemone`), adds `fractalpus keys set --both`, elevates OpenRouter (`deepseek/deepseek-v4.1-flash-1214`) + Jev (`jev-1.16.0`) during Day-0 onboarding, and ships the `v5.1.0` capability playbook.
+- **First-Class `'Orchestrator (Carbon)'` L0 Routing & Headless Windows Hygiene (`PR #3006`, `PR #3005`, `PR #3008`, `PR #3013`):** Adds `'Orchestrator (Carbon)'` L0 routing, excludes `v*` tags from `ci.yml`, adds a pure-Python podcast mastering fallback, ships a Windows headless spawn helper, and cures background disk/CPU hemorrhage.
+- **12-Lane Wave N+2 Autonomy + Wave N+3/N+4 Work-Market & Honest `#368` Holdout Dossier (`PR #2985`–`PR #3024`):** Delivers AST 3-way auto-merging, Louvain auto-strangler, Conformal PID v2, Letta/FadeMem/MemoRAG, Cross-Platform Ghost Hands, flat `#1396` work-market & HEAD-SHA merge-train portal, and the sealed confirmatory `#368` holdout receipt (`PR #2997`, `verdict: "FALSIFIED"`).
+- **Quick `v5.1.0` Upgrade Commands:**
   ```powershell
   # Option A — Native-First Zero-Python Installer (Windows PowerShell; supports -NativeOnly)
   & .\install.ps1 -NativeOnly
@@ -20,16 +20,17 @@
   # Option B — Native-First Zero-Python Installer (macOS / Linux; supports --native-only)
   bash ./install.sh --native-only
 
-  # Option C — Pinned v5.0.0 Python Wheel (zero external dependencies)
-  pip install --upgrade --force-reinstall https://github.com/josh-p-dev/Fractalpus/releases/download/v5.0.0/fractalpus-5.0.0-py3-none-any.whl
+  # Option C — Pinned v5.1.0 Python Wheel (zero external dependencies)
+  pip install --upgrade --force-reinstall https://github.com/josh-p-dev/Fractalpus/releases/download/v5.1.0/fractalpus-5.1.0-py3-none-any.whl
 
   # Option D — CLI upgrade from GitHub Releases
   fractalpus upgrade --from-github
   ```
-- **Verify `v5.0.0` (including Windows multi-interpreter setups):**
+- **Verify `v5.1.0` (including Windows multi-interpreter setups):**
   ```bash
   # Windows: where.exe python   |   POSIX: which -a python3 python
   fractalpus --version
+  fractalpus keys verify --provider all
   fractalpus-native self-test --json
   python -I -S -B fractalpus/hook_isolation_canary.py --strict
   ```
@@ -78,9 +79,9 @@ bash ./install.sh --targets native --rescue
 
 ## Step 2: Standard GitHub / Wheel Upgrade
 
-Install the pinned `v5.0.0` wheel directly (zero external dependencies):
+Install the pinned `v5.1.0` wheel directly (zero external dependencies):
 ```bash
-pip install --upgrade --force-reinstall https://github.com/josh-p-dev/Fractalpus/releases/download/v5.0.0/fractalpus-5.0.0-py3-none-any.whl
+pip install --upgrade --force-reinstall https://github.com/josh-p-dev/Fractalpus/releases/download/v5.1.0/fractalpus-5.1.0-py3-none-any.whl
 ```
 
 Or use the CLI directly (including fleet upgrades and `--local-main` self-upgrade):

@@ -1125,8 +1125,17 @@ def _resolve_pre_pr_diff_stats(
     return files, code_loc, _PrBase(base, base_sha, merge_base_sha)
 
 
+_ASTRA_COMPLETED_VERDICTS = frozenset({"PASS", "FAIL", "BLOCK MERGE", "CHANGES_REQUESTED"})
+
+
 def _has_valid_shift_left_astra_receipt(
-    paths: list[Path], head_sha: str, base: _PrBase | None, *, explicit: bool,
+    paths: list[Path],
+    head_sha: str,
+    base: _PrBase | None,
+    *,
+    explicit: bool,
+    allow_p1: bool = False,
+    allow_p0: bool = False,
 ) -> tuple[bool, str]:
     detail = "missing"
     for path in paths:
@@ -1139,49 +1148,147 @@ def _has_valid_shift_left_astra_receipt(
             continue
         if not isinstance(data, dict):
             detail = "corrupt"
-        elif str(data.get("head_sha") or "").strip().lower() != head_sha:
+            continue
+        if str(data.get("head_sha") or "").strip().lower() != head_sha:
             detail = "stale/wrong SHA"
-        elif (verdict := str(data.get("verdict") or "").strip().upper()) != "PASS":
+            continue
+        verdict = str(data.get("verdict") or "").strip().upper()
+        if allow_p1 or allow_p0:
+            if verdict not in _ASTRA_COMPLETED_VERDICTS:
+                detail = f"verdict={verdict[:32] or 'missing'}"
+                continue
+        elif verdict != "PASS":
             detail = f"verdict={verdict[:32] or 'missing'}"
-        elif not any(isinstance(ts, str) and ts.strip() for ts in (data.get("timestamp_utc"), data.get("timestamp"))):
+            continue
+        if not any(isinstance(ts, str) and ts.strip() for ts in (data.get("timestamp_utc"), data.get("timestamp"))):
             detail = "missing timestamp"
-        else:
-            if base:
-                rec_merge_base = str(data.get("merge_base_sha") or "").strip().lower()
-                rec_base = str(data.get("base_sha") or "").strip().lower()
-                if explicit:
-                    if data.get("base_ref") != base.ref:
-                        detail = "mismatched base_ref"
-                        continue
-                    if rec_base != base.sha:
-                        detail = "mismatched base_sha"
-                        continue
-                    if rec_merge_base != base.merge_sha:
-                        detail = "mismatched merge_base_sha"
-                        continue
-                if not rec_merge_base and not rec_base:
-                    detail = "missing base_sha"
+            continue
+        if base:
+            rec_merge_base = str(data.get("merge_base_sha") or "").strip().lower()
+            rec_base = str(data.get("base_sha") or "").strip().lower()
+            if explicit:
+                if data.get("base_ref") != base.ref:
+                    detail = "mismatched base_ref"
                     continue
-                if rec_merge_base == head_sha or (not rec_merge_base and rec_base == head_sha):
-                    detail = "empty diff base==HEAD"
-                    continue
-                if rec_merge_base:
-                    if rec_merge_base not in (base.merge_sha, base.sha):
-                        detail = "mismatched merge_base_sha"
-                        continue
-                elif rec_base not in (base.merge_sha, base.sha):
+                if rec_base != base.sha:
                     detail = "mismatched base_sha"
                     continue
-            for key in ("p0_count", "p1_count"):
-                count = data.get(key)
-                if type(count) is not int or count < 0:
-                    detail = f"invalid {key}"
-                    break
-                if count:
-                    detail = f"{key}>0 ({count})"
-                    break
-            else:
+                if rec_merge_base != base.merge_sha:
+                    detail = "mismatched merge_base_sha"
+                    continue
+            if not rec_merge_base and not rec_base:
+                detail = "missing base_sha"
+                continue
+            if rec_merge_base == head_sha or (not rec_merge_base and rec_base == head_sha):
+                detail = "empty diff base==HEAD"
+                continue
+            if rec_merge_base:
+                if rec_merge_base not in (base.merge_sha, base.sha):
+                    detail = "mismatched merge_base_sha"
+                    continue
+            elif rec_base not in (base.merge_sha, base.sha):
+                detail = "mismatched base_sha"
+                continue
+        p0 = data.get("p0_count")
+        if type(p0) is not int or p0 < 0:
+            detail = "invalid p0_count"
+            continue
+        if p0 and not allow_p0:
+            detail = f"p0_count>0 ({p0})"
+            continue
+        p1 = data.get("p1_count")
+        if type(p1) is not int or p1 < 0:
+            detail = "invalid p1_count"
+            continue
+        if p1 and not allow_p1:
+            detail = f"p1_count>0 ({p1})"
+            continue
+        return True, ""
+    return False, detail
+
+
+def _list_branch_ancestor_shas(
+    resolved_cwd: str, base: _PrBase | None, head_sha: str, *, limit: int = 200,
+) -> list[str]:
+    if not base:
+        return []
+    range_base = base.merge_sha or base.sha
+    if not range_base or range_base == head_sha:
+        return []
+    try:
+        proc = subprocess.run(
+            ["git", "-C", resolved_cwd, "rev-list", f"--max-count={limit}", f"{range_base}..{head_sha}"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            creationflags=_WIN32_NO_WINDOW,
+        )
+    except Exception:
+        return []
+    if proc.returncode != 0:
+        return []
+    ancestors: list[str] = []
+    for line in proc.stdout.splitlines():
+        sha = line.strip().lower()
+        if sha and sha != head_sha and _HEX_40_RE.fullmatch(sha):
+            ancestors.append(sha)
+    return ancestors
+
+
+def _has_rev60_one_pass_astra_receipt(
+    resolved_cwd: str,
+    receipt_dirs: list[Path],
+    head_sha: str,
+    base: _PrBase | None,
+    *,
+    explicit: bool,
+) -> tuple[bool, str]:
+    """Rev 60 Law 1: 1-pass-per-PR Shift-Left Astra gate with fail-closed P0 safety."""
+    head_paths = [d / f"{head_sha}.astra.json" for d in receipt_dirs]
+    valid, detail = _has_valid_shift_left_astra_receipt(
+        head_paths, head_sha, base, explicit=explicit, allow_p1=False,
+    )
+    if valid:
+        return True, ""
+
+    # If exact-HEAD has a completed receipt with p0_count == 0 (e.g. p1_count > 0),
+    # allow ONLY if a prior ancestor commit on the branch already had a valid Astra receipt
+    # (>= 2 passes ran with 0 P0s — never trap a cured branch on Pass 2+ P1s).
+    head_p0_clean, _ = _has_valid_shift_left_astra_receipt(
+        head_paths, head_sha, base, explicit=explicit, allow_p1=True,
+    )
+    if head_p0_clean:
+        for anc_sha in _list_branch_ancestor_shas(resolved_cwd, base, head_sha):
+            anc_paths = [d / f"{anc_sha}.astra.json" for d in receipt_dirs]
+            anc_valid, _ = _has_valid_shift_left_astra_receipt(
+                anc_paths, anc_sha, base, explicit=explicit, allow_p1=True, allow_p0=True,
+            )
+            if anc_valid:
                 return True, ""
+        return False, detail
+
+    # If exact-HEAD receipt exists and failed even p0_count == 0 (e.g. p0_count > 0 or corrupt),
+    # fail-closed: never let an older ancestor override a newer HEAD failure.
+    if detail != "missing":
+        return False, detail
+
+    # Rev 60 1-Pass-Per-PR Cure Flow: exact-HEAD .astra.json is absent; inspect branch ancestors
+    # newest-first. Allow if the latest audited ancestor has p0_count == 0 (even if p1_count > 0,
+    # since HEAD is the post-Pass-1 cure commit verified by exact-HEAD pre-pr-verify).
+    for anc_sha in _list_branch_ancestor_shas(resolved_cwd, base, head_sha):
+        anc_paths = [d / f"{anc_sha}.astra.json" for d in receipt_dirs]
+        anc_valid, anc_detail = _has_valid_shift_left_astra_receipt(
+            anc_paths, anc_sha, base, explicit=explicit, allow_p1=True,
+        )
+        if anc_valid:
+            return True, ""
+        if anc_detail.startswith("p0_count>0"):
+            return (
+                False,
+                f"unresolved Pass-1 P0 on ancestor {anc_sha[:8]} ({anc_detail}); "
+                "requires p0_count == 0 confirmation receipt",
+            )
     return False, detail
 
 
@@ -1330,14 +1437,15 @@ def _check_pre_pr_receipt_guard(
             if violation:
                 return violation
         if require_astra and code_loc > min_code_loc:
-            astra_candidates = [path.with_suffix(".astra.json") for path in candidates]
-            valid, detail = _has_valid_shift_left_astra_receipt(
-                astra_candidates, head_sha, base, explicit=target is not None,
+            receipt_dirs = [path.parent for path in candidates]
+            valid, detail = _has_rev60_one_pass_astra_receipt(
+                resolved_cwd, receipt_dirs, head_sha, base, explicit=target is not None,
             )
             if not valid:
                 return (
                     f"Blocked: shift-left Astra receipt for HEAD {head_sha[:8]} is invalid ({detail}). "
-                    f"Expected .ops/pre_pr_receipts/{head_sha}.astra.json. Run "
+                    f"Expected .ops/pre_pr_receipts/{head_sha}.astra.json (or a Rev 60 Pass-1 ancestor "
+                    f"receipt with p0_count == 0 on {base.ref}..HEAD). Run "
                     f"`python -B -m fractalpus.astra_pool.cli audit-pr --cwd . --base {base.ref} --effort high`."
                 )
 

@@ -656,9 +656,10 @@ def test_waiting_parent_shift_card_replay_cli_and_rpc(autopilot_binary: Path, tm
     assert cli_receipt["alerted_240s"] == 1
 
     def _assert_heartbeat_inbox(inbox: Path) -> None:
-        path = inbox / "cid-l2-active.jsonl"
-        assert list(inbox.rglob("*.jsonl")) == [path]
-        [record] = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        alert_path = inbox / "cid-l2-active.jsonl"
+        nudge_path = inbox / "cid-l3-nudge.jsonl"
+        assert sorted(inbox.rglob("*.jsonl")) == [alert_path, nudge_path]
+        [record] = [json.loads(line) for line in alert_path.read_text(encoding="utf-8").splitlines()]
         assert record["recipient_key"] == "cid-l2-active"
         alert = record["envelope"]
         assert record["idempotency_key"] == alert["idempotency_key"] != ""
@@ -669,6 +670,19 @@ def test_waiting_parent_shift_card_replay_cli_and_rpc(autopilot_binary: Path, tm
         assert alert["child_cid"] == "cid-l3-alert"
         assert alert["parent_cid"] == "cid-l2-active"
         assert alert["canceled"] is True
+        [nudge_record] = [json.loads(line) for line in nudge_path.read_text(encoding="utf-8").splitlines()]
+        assert nudge_record["recipient_key"] == "cid-l3-nudge"
+        assert nudge_record["reason"] == "silence_nudge_120s"
+        nudge = nudge_record["envelope"]
+        assert nudge_record["idempotency_key"] == nudge["idempotency_key"] == "hb_nudge_120s:cid-l3-nudge:cid-l3-nudge"
+        assert nudge["recipient_cid"] == nudge["to"] == "cid-l3-nudge"
+        assert nudge["kind"] == "HEARTBEAT_ALERT"
+        assert nudge["priority"] == "URGENT"
+        assert nudge["status"] == "pending"
+        assert nudge["child_cid"] == "cid-l3-nudge"
+        assert nudge["parent_cid"] == "cid-l2-active"
+        assert nudge["canceled"] is False
+        assert nudge["event_tag"] == "[HEARTBEAT_NUDGE_120S]"
 
     _assert_heartbeat_inbox(cli_inbox)
 

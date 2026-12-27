@@ -1173,10 +1173,13 @@ pub struct ModelPolicy {
 
 pub fn load_model_policy(policy_root: str) -> ModelPolicy needs { std.sys.Fs, std.sys.Random } {
     let default_model: str = DEFAULT_MODEL
-    let allowed: Vec<str> = [DEFAULT_MODEL]
+    let allowed: Vec<str> = []
     let banned: Vec<str> = []
+    let has_explicit_models: bool = false
+    let has_peer_sniper: bool = false
 
     let .Some(root) = load_policy_json_obj(policy_root) else {
+        allowed.push(DEFAULT_MODEL.clone())
         return ModelPolicy {
             default_model: move default_model,
             allowed_models: move allowed,
@@ -1190,6 +1193,8 @@ pub fn load_model_policy(policy_root: str) -> ModelPolicy needs { std.sys.Fs, st
                 let ps = bus_comms.envelope.json_get_str(models_obj, "peer_sniper").trim()
                 if !ps.is_empty() {
                     default_model = ps.clone()
+                    has_explicit_models = true
+                    has_peer_sniper = true
                     if !allowed.contains(ps) {
                         allowed.push(move ps)
                     }
@@ -1197,13 +1202,22 @@ pub fn load_model_policy(policy_root: str) -> ModelPolicy needs { std.sys.Fs, st
                 let list = bus_comms.envelope.json_get_str_list(models_obj, "allowed_peer_sniper_models")
                 for item in list {
                     let t = item.trim()
-                    if !t.is_empty() && !allowed.contains(t) {
-                        allowed.push(move t)
+                    if !t.is_empty() {
+                        has_explicit_models = true
+                        if !allowed.contains(t) {
+                            allowed.push(move t)
+                        }
                     }
+                }
+                if !has_peer_sniper && !allowed.is_empty() {
+                    default_model = allowed[0u64].clone()
                 }
             },
             _ => (),
         }
+    }
+    if !has_explicit_models {
+        allowed.push(DEFAULT_MODEL.clone())
     }
 
     if root.get_view_str("banned_models") is .Some(bv) {
@@ -1297,6 +1311,11 @@ pub fn build_codex_argv(req: CodexArgvRequest) -> Vec<str> needs { std.sys.Fs, s
     let effort_cfg = "model_reasoning_effort=\"${req.effort}\""
 
     if req.mode == "review" {
+        if !req.images.is_empty() {
+            fail AstraError.InvalidArgs {
+                detail: "--image / -i is not supported with --mode review; use --mode audit or --mode challenger instead",
+            }
+        }
         let count: u64 = 0u64
         if req.review_base.is_some() {
             count += 1u64
@@ -1902,6 +1921,10 @@ pub fn run_astra_with_runner(
     for img in parsed.images {
         abs_images.push(resolve_abs_path(process_cwd, img))
     }
+    let abs_extra_files: Vec<str> = []
+    for ef in parsed.extra_files {
+        abs_extra_files.push(resolve_abs_path(process_cwd, ef))
+    }
 
     // Bucket-A forbidden-pattern preflight on ALL user-supplied paths BEFORE reading or opening
     // any files (--prompt-file, --out, --image, --file, --context-file, --cwd, --ops-dir).
@@ -1914,7 +1937,9 @@ pub fn run_astra_with_runner(
     }
     for ef in parsed.extra_files {
         check_paths.push(ef.clone())
-        check_paths.push(resolve_abs_path(process_cwd, ef))
+    }
+    for aef in abs_extra_files {
+        check_paths.push(aef.clone())
     }
     if parsed.prompt_file is .Some(pf) {
         check_paths.push(pf.clone())
@@ -1972,7 +1997,42 @@ pub fn run_astra_with_runner(
         }
     }
 
-    // Bucket-A forbidden-pattern preflight on prompt text BEFORE discovering/spawning codex.
+    // Attach --file / --context-file contents so requested context is never silently discarded.
+    if !abs_extra_files.is_empty() {
+        let has_review_selector = parsed.review_base.is_some()
+            || parsed.review_commit.is_some()
+            || parsed.review_uncommitted
+        if parsed.mode == "review" && has_review_selector {
+            fail AstraError.InvalidArgs {
+                detail: "--file / --context-file cannot be combined with --mode review diff selectors; use --mode audit instead",
+            }
+        }
+        let ctx_buf = std.bytes.Bytes.new()
+        if !prompt_text.is_empty() {
+            ctx_buf.push_str(prompt_text)
+            if !prompt_text.ends_with("\n") {
+                ctx_buf.push_str("\n")
+            }
+            ctx_buf.push_str("\n")
+        }
+        ctx_buf.push_str("### Attached Context Files\n")
+        for ef_path in abs_extra_files {
+            let content = std.sys.Fs.read_text(ef_path) catch {
+                _ => fail AstraError.IoFailure { detail: "failed to read --file/--context-file: $ef_path" },
+            }
+            ctx_buf.push_str("\n--- context-file: ${ef_path} ---\n")
+            ctx_buf.push_str(content)
+            if !content.ends_with("\n") {
+                ctx_buf.push_str("\n")
+            }
+        }
+        prompt_text = ctx_buf.to_str() catch {
+            _ => fail AstraError.InvalidInput { detail: "context file payload is not valid UTF-8" },
+        }
+    }
+
+    // Bucket-A forbidden-pattern preflight on prompt text (including attached context files)
+    // BEFORE discovering/spawning codex.
     validate_forbidden(prompt_text, [], patterns)?
 
     // Codex executable auto-discovery.
@@ -3051,5 +3111,142 @@ test "capability_ledger_matches_vitals_parser_contract" {
                 _ => assert(false),
             }
         }
+    }
+}
+
+test "context_files_forwarded_and_review_images_rejected" {
+    provide { std.sys.Host, CodexRunner.Live } {
+        let td = std.r#test.TempDir.with_prefix("astra-ctx-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let sep = if root.contains("\\") { "\\" } else { "/" }
+        let fixture_ok = create_codex_subprocess_fixture(root, "codex_ctx_ok", 0i32, "ctx00001-2222-3333-4444-555566667777")?
+        let file_a = join_path_sep(root, "notes_a.md", sep)
+        let file_b = join_path_sep(root, "notes_b.md", sep)
+        let img_a = join_path_sep(root, "shot.png", sep)
+        let out_file = join_path_sep(root, "ctx_out.md", sep)
+        write_dummy_file(file_a, "ALPHA_CONTEXT_PAYLOAD_123")?
+        write_dummy_file(file_b, "BETA_CONTEXT_PAYLOAD_456")?
+        write_dummy_file(img_a, "png")?
+
+        // 1. Both --file and --context-file contents MUST be forwarded in stdin to codex.
+        let rec = run_astra_with_runner([
+            "astra",
+            "--mode", "audit",
+            "--cwd", root.clone(),
+            "--codex-exe", fixture_ok.clone(),
+            "--prompt", "Analyze attached context",
+            "--file", file_a.clone(),
+            "--context-file", file_b,
+            "--out", out_file.clone(),
+        ])?
+        assert(rec.exit_code == 0i32)
+        let body = std.sys.Fs.read_text(out_file)?
+        assert(body.contains("Analyze attached context"))
+        assert(body.contains("ALPHA_CONTEXT_PAYLOAD_123"))
+        assert(body.contains("BETA_CONTEXT_PAYLOAD_456"))
+
+        // 2. Secret content inside an attached context file MUST be rejected before spawn.
+        let secret_ctx = join_path_sep(root, "innocent_name.txt", sep)
+        let pem_prefix = "-----BEGIN "
+        let pem_suffix = "PRIVATE KEY-----\nfake"
+        let secret_marker = "${pem_prefix}${pem_suffix}"
+        write_dummy_file(secret_ctx, secret_marker)?
+        let r_secret = try run_astra_with_runner([
+            "astra",
+            "--mode", "audit",
+            "--cwd", root.clone(),
+            "--codex-exe", fixture_ok.clone(),
+            "--prompt", "Analyze",
+            "--file", secret_ctx,
+            "--dry-run",
+        ])
+        let blocked_secret = match r_secret {
+            .Err(AstraError.ForbiddenPatternMatched { .. }) => true,
+            _ => false,
+        }
+        assert(blocked_secret)
+
+        // 3. --mode review + --image MUST fail closed with InvalidArgs (never silently drop).
+        let r_rev_img = try run_astra_with_runner([
+            "astra",
+            "--mode", "review",
+            "--cwd", root.clone(),
+            "--codex-exe", fixture_ok.clone(),
+            "--base", "main",
+            "--image", img_a,
+            "--dry-run",
+        ])
+        let rejected_img = match r_rev_img {
+            .Err(AstraError.InvalidArgs { .. }) => true,
+            _ => false,
+        }
+        assert(rejected_img)
+
+        // 4. --mode review + --base + --file MUST fail closed with InvalidArgs (never silently drop).
+        let r_rev_ctx = try run_astra_with_runner([
+            "astra",
+            "--mode", "review",
+            "--cwd", root,
+            "--codex-exe", fixture_ok,
+            "--base", "main",
+            "--file", file_a,
+            "--dry-run",
+        ])
+        let rejected_ctx = match r_rev_ctx {
+            .Err(AstraError.InvalidArgs { .. }) => true,
+            _ => false,
+        }
+        assert(rejected_ctx)
+    }
+}
+
+test "explicit_model_config_excludes_compiled_default" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("astra-defmod-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let sep = if root.contains("\\") { "\\" } else { "/" }
+        let cfg_path = join_path_sep(join_path_sep(root, ".ops", sep), "fractalpus.json", sep)
+
+        // 1. Explicit peer_sniper + allowed_peer_sniper_models WITHOUT DEFAULT_MODEL:
+        //    compiled DEFAULT_MODEL MUST be rejected; configured alternate model MUST be allowed.
+        write_dummy_file(
+            cfg_path,
+            "{\"models\":{\"peer_sniper\":\"gpt-6.3-alt\",\"allowed_peer_sniper_models\":[\"gpt-6.3-alt\"]}}",
+        )?
+        let pol = load_model_policy(root)
+        assert(pol.default_model == "gpt-6.3-alt")
+        assert(!pol.allowed_models.contains(DEFAULT_MODEL))
+        assert(pol.allowed_models.contains("gpt-6.3-alt"))
+
+        let r_def = try build_codex_argv(CodexArgvRequest {
+            codex_exe: "codex", mode: "audit", cwd: root.clone(), model: DEFAULT_MODEL, effort: "high",
+            output_path: .None, images: [], ephemeral: false, no_worktree: false, policy_root: root.clone(),
+            review_base: .None, review_commit: .None, review_uncommitted: false, review_title: .None, has_prompt: true,
+        })
+        let def_rejected = match r_def {
+            .Err(AstraError.ModelNotAllowed { .. }) => true,
+            _ => false,
+        }
+        assert(def_rejected)
+
+        let ok_alt = build_codex_argv(CodexArgvRequest {
+            codex_exe: "codex", mode: "audit", cwd: root.clone(), model: "gpt-6.3-alt", effort: "high",
+            output_path: .None, images: [], ephemeral: false, no_worktree: false, policy_root: root.clone(),
+            review_base: .None, review_commit: .None, review_uncommitted: false, review_title: .None, has_prompt: true,
+        })?
+        assert(ok_alt.contains("gpt-6.3-alt"))
+
+        // 2. Explicit allowed_peer_sniper_models only (no peer_sniper key):
+        //    default_model uses configured list[0] and compiled DEFAULT_MODEL is still excluded.
+        write_dummy_file(
+            cfg_path,
+            "{\"models\":{\"allowed_peer_sniper_models\":[\"gpt-6.3-only-this\"]}}",
+        )?
+        let pol_list_only = load_model_policy(root)
+        assert(pol_list_only.default_model == "gpt-6.3-only-this")
+        assert(!pol_list_only.allowed_models.contains(DEFAULT_MODEL))
+        assert(pol_list_only.allowed_models.contains("gpt-6.3-only-this"))
     }
 }

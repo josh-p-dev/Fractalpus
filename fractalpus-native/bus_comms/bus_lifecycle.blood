@@ -1537,7 +1537,14 @@ priv fn lane_from_json_obj(m: std.SecureMap<str, bus_comms.envelope.JsonVal>, de
     let bt = bus_comms.envelope.json_get_str(m, "brief_text")
     spec.brief_text = if bt.is_empty() { bus_comms.envelope.json_get_str(m, "brief") } else { bt }
     let out_d = bus_comms.envelope.json_get_str(m, "output_dir")
-    spec.output_dir = if !out_d.trim().is_empty() { out_d.trim() } else { defs.output_dir.clone() }
+    spec.output_dir = if !out_d.trim().is_empty() {
+        out_d.trim()
+    } else if !defs.output_dir.trim().is_empty() {
+        let slot_dir = bus_comms.directory.safe_cid(if !spec.slot.trim().is_empty() { spec.slot.trim() } else { "lane" })
+        std.path.join(defs.output_dir.trim(), slot_dir)
+    } else {
+        ""
+    }
     let reg_j = bus_comms.envelope.json_get_str(m, "registry_json")
     spec.registry_json = if !reg_j.trim().is_empty() { reg_j.trim() } else { defs.registry_json.clone() }
     let ep1 = json_get_str_or_int(m, "epic_issue")
@@ -1604,6 +1611,39 @@ pub fn parse_launch_manifest(
         fail BusError.InvalidInput { detail: "manifest contains zero launch lanes" }
     }
     out
+}
+
+/// Validates that no two lanes in a manifest resolve to duplicate `output_dir`,
+/// `pcp_card.json`, or `DONE.json` paths (which would overwrite each other's receipts).
+pub fn validate_disjoint_manifest_outputs(lanes: Vec<LaneSpec>) needs { std.sys.Fs, std.sys.Random } fails { BusError } {
+    let seen_dirs = new_secure_bool_map()?
+    let seen_cards = new_secure_bool_map()?
+    let seen_dones = new_secure_bool_map()?
+    for lane in lanes {
+        let od = lane.output_dir.trim()
+        if od.is_empty() {
+            continue
+        }
+        let norm_dir = normalize_drive_key((try std.path.resolve(od)).ok() ?? od)
+        if seen_dirs.contains_str(norm_dir) {
+            fail BusError.InvalidInput { detail: "duplicate resolved output_dir across manifest lanes: $od" }
+        }
+        seen_dirs.insert(norm_dir.clone(), true)
+
+        let card_p = std.path.join(od, "pcp_card.json")
+        let norm_card = normalize_drive_key((try std.path.resolve(card_p)).ok() ?? card_p)
+        if seen_cards.contains_str(norm_card) {
+            fail BusError.InvalidInput { detail: "duplicate resolved pcp_card.json path across manifest lanes: $card_p" }
+        }
+        seen_cards.insert(norm_card, true)
+
+        let done_p = std.path.join(od, "DONE.json")
+        let norm_done = normalize_drive_key((try std.path.resolve(done_p)).ok() ?? done_p)
+        if seen_dones.contains_str(norm_done) {
+            fail BusError.InvalidInput { detail: "duplicate resolved DONE.json path across manifest lanes: $done_p" }
+        }
+        seen_dones.insert(norm_done, true)
+    }
 }
 
 // ============================================================================
@@ -1822,6 +1862,38 @@ priv fn remove_worktree_verified(
     // Only after `git worktree remove` succeeds, prune stale admin metadata best-effort.
     if (try run_git_argv(repo_root, ["worktree", "prune"])) is .Err(_) {}
     true
+}
+
+/// Verified rollback for a freshly allocated worktree when creation fails before a live
+/// conversation is established (or after compensating remote archival succeeds).
+priv fn rollback_allocated_worktree(
+    repo_root: str,
+    wt_path: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let trimmed = wt_path.trim()
+    if trimmed.is_empty() || !path_exists_safe(trimmed) {
+        return
+    }
+    let can_rm = (try verify_worktree_removal_identity(repo_root, trimmed, "", [])).ok() ?? false
+    if !can_rm {
+        return
+    }
+    let owner_path = worktree_owner_file(trimmed)
+    if path_exists_safe(owner_path) {
+        if (try std.sys.Fs.remove(owner_path)) is .Err(_) {}
+        let ops_sub = std.path.join(trimmed, ".ops")
+        if path_exists_safe(ops_sub) {
+            if (try std.sys.Fs.list(ops_sub)) is .Ok(entries) {
+                if entries.is_empty() {
+                    if (try std.sys.Fs.remove(ops_sub)) is .Err(_) {}
+                }
+            }
+        }
+    }
+    if (try run_git_argv(repo_root, ["worktree", "remove", "--", trimmed.clone()])) is .Err(_) {
+        if (try run_git_argv(repo_root, ["worktree", "remove", "--force", "--", trimmed.clone()])) is .Err(_) {}
+    }
+    if (try run_git_argv(repo_root, ["worktree", "prune"])) is .Err(_) {}
 }
 
 // ============================================================================
@@ -2180,6 +2252,46 @@ priv fn mark_registry_entry_retired(
     }
 }
 
+/// Marks an already-committed conversation row as `quarantined_live` on post-commit I/O failure.
+priv fn mark_registry_entry_quarantined(
+    registry_path: str,
+    cid: str,
+    detail: str,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let reg = registry_path.trim()
+    let target = cid.trim()
+    if reg.is_empty() || target.is_empty() {
+        return
+    }
+    let lk_opt: Option<std.sys.Fs.Lock> = try acquire_registry_lock(reg)
+    let .Some(lk) = lk_opt else {
+        return
+    }
+    defer { std.sys.Fs.Lock.release(move lk) }
+
+    if (try load_registry_root_and_rows(reg, "")) is .Ok((root, existing_rows)) {
+        let kept: Vec<bus_comms.envelope.JsonVal> = []
+        let changed = false
+        for rv in existing_rows {
+            if rv is bus_comms.envelope.JsonVal.Obj(rm) {
+                if bus_comms.envelope.json_get_str(rm, "conversation_id").trim() == target {
+                    let copy = rm.clone()
+                    copy.insert("status", bus_comms.envelope.JsonVal.Str("quarantined_live"))
+                    copy.insert("pinned", bus_comms.envelope.JsonVal.Bool(false))
+                    copy.insert("error", bus_comms.envelope.JsonVal.Str(detail.clone()))
+                    kept.push(bus_comms.envelope.JsonVal.Obj(move copy))
+                    changed = true
+                } else {
+                    kept.push(bus_comms.envelope.JsonVal.Obj(rm.clone()))
+                }
+            }
+        }
+        if changed {
+            if (try write_merged_registry(reg, move root, move kept)) is .Err(_) {}
+        }
+    }
+}
+
 // ============================================================================
 // 9. Core Launch Helpers (Brief Validation, Output-Dir PCP Card, Annotation Quarantine)
 // ============================================================================
@@ -2327,14 +2439,26 @@ priv fn launch_single_lane(
     cfg: bus_comms.connect_rpc.ConnectRpcConfig,
     lane: LaneSpec,
 ) -> LaunchedLane needs { bus_comms.connect_rpc.ConnectRpcTransport, DiskSpace, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { BusError } {
-    if bus_comms.connect_rpc.is_banned_model(lane.model, lane.allow_l0) {
+    // P1 #6: `--allow-l0-model` / `allow_l0: true` is strictly restricted to L0 shift rotations.
+    let lv_upper = to_ascii_upper(lane.level.trim())
+    if lane.allow_l0 && lv_upper != "L0" {
+        fail BusError.InvalidInput { detail: "--allow-l0-model is strictly restricted to L0 shift rotations (--level L0), got level=${lane.level}" }
+    }
+    let eff_allow_l0 = lv_upper == "L0" && lane.allow_l0
+    if bus_comms.connect_rpc.is_banned_model(lane.model, eff_allow_l0) {
         fail BusError.InvalidInput { detail: "banned model requested: ${lane.model}" }
     }
-    let lv_upper = to_ascii_upper(lane.level.trim())
-    let pinned = lv_upper == "L0" && lane.allow_l0
+    let pinned = eff_allow_l0
 
     let eff_ops = if lane.ops_dir.trim().is_empty() { cfg.ops_dir.clone() } else { lane.ops_dir.trim() }
     let shifts_dir = effective_shifts_dir(eff_ops, lane.shifts_dir)
+    // P1 #9: Derive a lane-specific ConnectRpcConfig so lane-specific cooldown and model policy dirs are honored.
+    let lane_cfg = bus_comms.connect_rpc.ConnectRpcConfig {
+        ls_address: cfg.ls_address.clone(),
+        csrf_token: cfg.csrf_token.clone(),
+        ops_dir: eff_ops.clone(),
+        timeout_secs: cfg.timeout_secs,
+    }
 
     // P1 #12: Validate brief BEFORE any worktree/registry/RPC side effects.
     let raw_brief = resolve_effective_brief(lane)?
@@ -2374,10 +2498,10 @@ priv fn launch_single_lane(
         model: lane.model.clone(),
         tags: lane.tags.clone(),
         prompt_text: move prompt_text,
-        allow_l0: lane.allow_l0,
+        allow_l0: eff_allow_l0,
         pinned: pinned,
     }
-    let created_res = try bus_comms.connect_rpc.create_conversation_verified(cfg, req)
+    let created_res = try bus_comms.connect_rpc.create_conversation_verified(lane_cfg, req)
     let created = match created_res {
         .Ok(c) => c,
         .Err(bus_comms.connect_rpc.ConnectRpcError.AnnotationFailed { conversation_id, detail }) => {
@@ -2397,6 +2521,7 @@ priv fn launch_single_lane(
                 )
             } else {
                 release_registry_reservation(lane.registry_json, res_token)
+                rollback_allocated_worktree(lane.repo_root, wt_path)
             }
             fail BusError.RpcFailed { detail: "AnnotationFailed cid=$conversation_id: $detail" }
         },
@@ -2417,31 +2542,88 @@ priv fn launch_single_lane(
                 )
             } else {
                 release_registry_reservation(lane.registry_json, res_token)
+                rollback_allocated_worktree(lane.repo_root, wt_path)
             }
             fail BusError.RpcFailed { detail: "BannedModelReturned cid=$conversation_id returned=$returned_model requested=$requested_model archived=$archived" }
         },
         .Err(err) => {
-            // Pre-create failure: release registry reservation cleanly.
+            // P1 #8: Pre-create failure — release registry reservation AND roll back allocated worktree.
             release_registry_reservation(lane.registry_json, res_token)
+            rollback_allocated_worktree(lane.repo_root, wt_path)
             fail BusError.RpcFailed { detail: format_rpc_error(err) }
         },
+    }
+
+    // P1 #3: Commit registry reservation BEFORE writing active shift cards so a stale/expired
+    // reservation NEVER leaves an active shift card or unarchived duplicate live worker.
+    let expected_card_path = std.path.join(shifts_dir, "${bus_comms.directory.safe_cid(created.conversation_id)}.json")
+    if !lane.registry_json.trim().is_empty() {
+        let reg_entry = build_shift_card_map(
+            lane,
+            created.conversation_id,
+            created.model,
+            pinned,
+            wt_path,
+            out_dir,
+            done_sentinel,
+            "active",
+            "",
+        )?
+        reg_entry.insert("shift_card_path", bus_comms.envelope.JsonVal.Str(expected_card_path.clone()))
+        if (try commit_registry_record(lane.registry_json, res_token, reg_entry, lane.project_id)) is .Err(commit_err) {
+            let ann = bus_comms.connect_rpc.ConversationAnnotations {
+                pinned: false,
+                archived: true,
+                title: lane.title.clone(),
+            }
+            match try bus_comms.connect_rpc.update_annotations(lane_cfg, created.conversation_id, ann) {
+                .Ok(_) => {
+                    rollback_allocated_worktree(lane.repo_root, wt_path)
+                    fail BusError.ValidationFailed {
+                        detail: "reservation commit failed for cid=${created.conversation_id} (compensating remote archive succeeded): ${format_bus_error(commit_err)}",
+                    }
+                },
+                .Err(arch_err) => {
+                    let qmsg = "reservation commit failed (${format_bus_error(commit_err)}) and compensating archive failed (${format_rpc_error(arch_err)})"
+                    if (try write_shift_cards(
+                        shifts_dir,
+                        lane,
+                        created.conversation_id,
+                        created.model,
+                        false,
+                        wt_path,
+                        out_dir,
+                        done_sentinel,
+                        "quarantined_live",
+                        qmsg,
+                    )) is .Err(_) {}
+                    if !wt_path.is_empty() {
+                        if (try write_worktree_owner_marker(wt_path, created.conversation_id, lane.slot)) is .Err(_) {}
+                    }
+                    fail BusError.ValidationFailed {
+                        detail: "reservation commit failed for cid=${created.conversation_id}: $qmsg",
+                    }
+                },
+            }
+        }
     }
 
     if !wt_path.is_empty() {
         if (try write_worktree_owner_marker(wt_path, created.conversation_id, lane.slot)) is .Err(err) {
             let msg = "post-create worktree_owner write failed: ${format_bus_error(err)}"
-            quarantine_post_create_lane(
+            if (try write_shift_cards(
                 shifts_dir,
                 lane,
-                res_token,
                 created.conversation_id,
                 created.model,
+                false,
                 wt_path,
                 out_dir,
                 done_sentinel,
                 "quarantined_live",
                 msg,
-            )
+            )) is .Err(_) {}
+            mark_registry_entry_quarantined(lane.registry_json, created.conversation_id, msg)
             fail BusError.IoFailed { detail: "post-create failure cid=${created.conversation_id}: $msg" }
         }
     }
@@ -2461,36 +2643,9 @@ priv fn launch_single_lane(
         .Ok(p) => p,
         .Err(err) => {
             let msg = "post-create shift card write failed: ${format_bus_error(err)}"
-            quarantine_post_create_lane(
-                shifts_dir,
-                lane,
-                res_token,
-                created.conversation_id,
-                created.model,
-                wt_path,
-                out_dir,
-                done_sentinel,
-                "quarantined_live",
-                msg,
-            )
+            mark_registry_entry_quarantined(lane.registry_json, created.conversation_id, msg)
             fail BusError.IoFailed { detail: "post-create failure cid=${created.conversation_id}: $msg" }
         },
-    }
-
-    if !lane.registry_json.trim().is_empty() {
-        let reg_entry = build_shift_card_map(
-            lane,
-            created.conversation_id,
-            created.model,
-            pinned,
-            wt_path,
-            out_dir,
-            done_sentinel,
-            "active",
-            "",
-        )?
-        reg_entry.insert("shift_card_path", bus_comms.envelope.JsonVal.Str(card_path.clone()))
-        commit_registry_record(lane.registry_json, res_token, reg_entry, lane.project_id)?
     }
 
     let role_key = if !lane.slot.trim().is_empty() {
@@ -2858,7 +3013,22 @@ priv fn get_rpc_cfg(ops_dir: str) -> bus_comms.connect_rpc.ConnectRpcConfig need
     }
 }
 
-priv fn parse_lane_flags(args: Vec<str>, start_idx: u64) -> (LaneSpec, Vec<str>, str) {
+priv fn next_flag_value(args: Vec<str>, idx: u64, flag: str) -> str fails { BusError } {
+    if idx + 1u64 >= args.len() {
+        fail BusError.InvalidInput { detail: "missing value for flag: $flag" }
+    }
+    let val = args[idx + 1u64]
+    if val.starts_with("-") {
+        fail BusError.InvalidInput { detail: "missing value for flag $flag (got flag-like token: $val)" }
+    }
+    val.clone()
+}
+
+priv fn is_wildcard_glob(p: str) -> bool {
+    p.contains("*") || p.contains("?") || p.contains("[") || p.contains("{")
+}
+
+priv fn parse_lane_flags(args: Vec<str>, start_idx: u64) -> (LaneSpec, Vec<str>, str) fails { BusError } {
     let spec = default_lane_spec()
     let sniper_files: Vec<str> = []
     let manifest_path: str = ""
@@ -2866,62 +3036,63 @@ priv fn parse_lane_flags(args: Vec<str>, start_idx: u64) -> (LaneSpec, Vec<str>,
     let n = args.len()
     while i < n {
         let a = args[i]
-        if a == "--manifest" && i + 1u64 < n {
-            manifest_path = args[i + 1u64].clone()
+        if a == "--manifest" {
+            manifest_path = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--slot" && i + 1u64 < n {
-            spec.slot = args[i + 1u64].clone()
+        } else if a == "--slot" {
+            spec.slot = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--title" && i + 1u64 < n {
-            spec.title = args[i + 1u64].clone()
+        } else if a == "--title" {
+            spec.title = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--level" && i + 1u64 < n {
-            spec.level = args[i + 1u64].clone()
+        } else if a == "--level" {
+            spec.level = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--role" && i + 1u64 < n {
-            spec.role = args[i + 1u64].clone()
+        } else if a == "--role" {
+            spec.role = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--model" && i + 1u64 < n {
-            spec.model = args[i + 1u64].clone()
+        } else if a == "--model" {
+            spec.model = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--parent-cid" && i + 1u64 < n {
-            spec.parent_cid = args[i + 1u64].clone()
+        } else if a == "--parent-cid" {
+            spec.parent_cid = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--brief-file" && i + 1u64 < n {
-            spec.brief_file = args[i + 1u64].clone()
+        } else if a == "--brief-file" {
+            spec.brief_file = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--output-dir" && i + 1u64 < n {
-            spec.output_dir = args[i + 1u64].clone()
+        } else if a == "--output-dir" {
+            spec.output_dir = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--registry-json" && i + 1u64 < n {
-            spec.registry_json = args[i + 1u64].clone()
+        } else if a == "--registry-json" {
+            spec.registry_json = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--epic" && i + 1u64 < n {
-            spec.epic = args[i + 1u64].clone()
+        } else if a == "--epic" {
+            spec.epic = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--issue" && i + 1u64 < n {
-            spec.issue = args[i + 1u64].clone()
+        } else if a == "--issue" {
+            spec.issue = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--repo-root" && i + 1u64 < n {
-            spec.repo_root = args[i + 1u64].clone()
+        } else if a == "--repo-root" {
+            spec.repo_root = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--ops-dir" && i + 1u64 < n {
-            spec.ops_dir = args[i + 1u64].clone()
+        } else if a == "--ops-dir" {
+            spec.ops_dir = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--shifts-dir" && i + 1u64 < n {
-            spec.shifts_dir = args[i + 1u64].clone()
+        } else if a == "--shifts-dir" {
+            spec.shifts_dir = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--owned-glob" && i + 1u64 < n {
-            spec.owned_globs.push(args[i + 1u64].clone())
+        } else if a == "--owned-glob" {
+            spec.owned_globs.push(next_flag_value(args, i, a)?)
             i += 2u64
-        } else if a == "--sniper-file" && i + 1u64 < n {
-            sniper_files.push(args[i + 1u64].clone())
+        } else if a == "--sniper-file" {
+            sniper_files.push(next_flag_value(args, i, a)?)
             i += 2u64
-        } else if a == "--project-id" && i + 1u64 < n {
-            spec.project_id = args[i + 1u64].clone()
+        } else if a == "--project-id" {
+            spec.project_id = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--tags" && i + 1u64 < n {
-            for t in split_csv(args[i + 1u64]) {
+        } else if a == "--tags" {
+            let tv = next_flag_value(args, i, a)?
+            for t in split_csv(tv) {
                 spec.tags.push(t.clone())
             }
             i += 2u64
@@ -2934,24 +3105,32 @@ priv fn parse_lane_flags(args: Vec<str>, start_idx: u64) -> (LaneSpec, Vec<str>,
         } else if a == "--no-worktree-pool" {
             spec.use_worktree_pool = false
             i += 1u64
-        } else if a == "--worktree-path" && i + 1u64 < n {
-            spec.worktree_path = args[i + 1u64].clone()
+        } else if a == "--worktree-path" {
+            spec.worktree_path = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--branch" && i + 1u64 < n {
-            spec.branch = args[i + 1u64].clone()
+        } else if a == "--branch" {
+            spec.branch = next_flag_value(args, i, a)?
             i += 2u64
-        } else if a == "--candidate-drive" && i + 1u64 < n {
-            spec.candidate_drives.push(args[i + 1u64].clone())
+        } else if a == "--candidate-drive" {
+            spec.candidate_drives.push(next_flag_value(args, i, a)?)
             i += 2u64
         } else {
-            i += 1u64
+            // P1 #7: Reject ALL unknown/unsupported flags (including `--dry-run`) before any side effects.
+            fail BusError.InvalidInput { detail: "unknown or unsupported flag in launch: $a" }
         }
     }
     (spec, sniper_files, manifest_path)
 }
 
 priv fn verb_launch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
-    let (base, _, manifest_path) = parse_lane_flags(args, 1u64)
+    let parsed_flags = try parse_lane_flags(args, 1u64)
+    let (base, _, manifest_path) = match parsed_flags {
+        .Ok(v) => v,
+        .Err(e) => {
+            write_json_err(e)
+            return 2u8
+        },
+    }
     if manifest_path.trim().is_empty() {
         write_json_err(BusError.InvalidInput { detail: "launch requires --manifest <MANIFEST.json>" })
         return 2u8
@@ -2976,6 +3155,7 @@ priv fn verb_launch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
                 }
             }
             validate_disjoint_manifest_globs(lanes)?
+            validate_disjoint_manifest_outputs(lanes)?
             let cfg = get_rpc_cfg(eff_ops)?
             let launched = fan_out_launch_lanes(cfg, lanes)?
             let arr: Vec<bus_comms.envelope.JsonVal> = []
@@ -3002,7 +3182,14 @@ priv fn verb_launch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
 }
 
 priv fn verb_launch_one(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
-    let (spec, _, _) = parse_lane_flags(args, 1u64)
+    let parsed_flags = try parse_lane_flags(args, 1u64)
+    let (spec, _, _) = match parsed_flags {
+        .Ok(v) => v,
+        .Err(e) => {
+            write_json_err(e)
+            return 2u8
+        },
+    }
     let eff_ops = bus_comms.directory.resolve_comms_ops_dir(spec.ops_dir, spec.repo_root)
     spec.ops_dir = eff_ops.clone()
     let res: Result<bus_comms.envelope.JsonVal, BusError> = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live, DiskSpace.Default } {
@@ -3028,25 +3215,65 @@ priv fn verb_launch_one(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env
 }
 
 priv fn verb_launch_sniper(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
-    let (spec, sniper_files, _) = parse_lane_flags(args, 1u64)
+    let parsed_flags = try parse_lane_flags(args, 1u64)
+    let (spec, sniper_files, _) = match parsed_flags {
+        .Ok(v) => v,
+        .Err(e) => {
+            write_json_err(e)
+            return 2u8
+        },
+    }
     let eff_ops = bus_comms.directory.resolve_comms_ops_dir(spec.ops_dir, spec.repo_root)
     spec.ops_dir = eff_ops.clone()
-    spec.allow_l0 = false
+    if spec.allow_l0 {
+        write_json_err(BusError.InvalidInput { detail: "--allow-l0-model is not allowed on launch-sniper" })
+        return 2u8
+    }
+    // P2 #13: Require explicit `--sniper-file` targets, reject wildcards, and deduplicate normalized paths.
+    if sniper_files.is_empty() {
+        write_json_err(BusError.InvalidInput { detail: "launch-sniper requires at least 1 explicit --sniper-file target (wildcards/--owned-glob alone are not allowed)" })
+        return 2u8
+    }
+    let all_targets: Vec<str> = []
     for sf in sniper_files {
-        if sf.trim().is_empty() {
-            write_json_err(BusError.InvalidInput { detail: "launch-sniper received empty --sniper-file target" })
-            return 2u8
-        }
-        spec.owned_globs.push(sf.trim())
+        all_targets.push(sf.clone())
     }
     for og in spec.owned_globs {
-        if og.trim().is_empty() {
-            write_json_err(BusError.InvalidInput { detail: "launch-sniper received empty target glob" })
-            return 2u8
-        }
+        all_targets.push(og.clone())
     }
+    let dedup_res: Result<Vec<str>, BusError> = try {
+        let seen = new_secure_bool_map()?
+        let dedup: Vec<str> = []
+        for raw_t in all_targets {
+            let trimmed = raw_t.trim()
+            if trimmed.is_empty() {
+                fail BusError.InvalidInput { detail: "launch-sniper received empty target path" }
+            }
+            let norm = normalize_glob_path(trimmed)
+            if norm.is_empty() {
+                fail BusError.InvalidInput { detail: "launch-sniper received empty normalized target path" }
+            }
+            if is_wildcard_glob(norm) {
+                fail BusError.InvalidInput { detail: "launch-sniper requires explicit file paths, not wildcard globs: $norm" }
+            }
+            let key = to_ascii_lower(norm)
+            if !seen.contains_str(key) {
+                seen.insert(move key, true)
+                dedup.push(move norm)
+            }
+        }
+        dedup
+    }
+    let dedup_files = match dedup_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            write_json_err(e)
+            return 2u8
+        },
+    }
+    spec.owned_globs = dedup_files.clone()
     let max_files = read_sniper_max_files(eff_ops, spec.repo_root)
-    let file_count = spec.owned_globs.len()
+    let file_count = dedup_files.len()
     let res: Result<bus_comms.envelope.JsonVal, BusError> = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live, DiskSpace.Default } {
         try {
             check_sniper_limit(file_count, max_files)?
@@ -3301,12 +3528,72 @@ priv fn verb_rebind(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
     }
 }
 
+priv fn is_card_completed_for_retire(
+    cm: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    child_cid: str,
+) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let st = bus_comms.envelope.json_get_str(cm, "status")
+    if is_terminal_status(st) {
+        return true
+    }
+    let done_path = bus_comms.envelope.json_get_str(cm, "done_sentinel").trim()
+    if done_path.is_empty() {
+        let od = bus_comms.envelope.json_get_str(cm, "output_dir").trim()
+        if !od.is_empty() {
+            done_path = std.path.join(od, "DONE.json")
+        }
+    }
+    if !done_path.is_empty() {
+        if load_json_obj_file(done_path) is .Some(dm) {
+            let d_st = bus_comms.envelope.json_get_str(dm, "status")
+            let d_cid = bus_comms.envelope.json_get_str(dm, "conversation_id").trim()
+            let cid_ok = d_cid.is_empty() || d_cid == child_cid.trim()
+            if cid_ok && is_valid_done_status(d_st) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_child_live_running(
+    cfg_opt: Option<bus_comms.connect_rpc.ConnectRpcConfig>,
+    child_cid: str,
+) -> bool needs { bus_comms.connect_rpc.ConnectRpcTransport, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if cfg_opt is .Some(cfg) {
+        if (try bus_comms.connect_rpc.get_conversation_raw(cfg, child_cid)) is .Ok(raw) {
+            if extract_tidy_conv_fields(raw) is .Some(f) {
+                return f.run_state == "RUNNING"
+            }
+        }
+    }
+    false
+}
+
+priv fn is_retired_card(cm: std.SecureMap<str, bus_comms.envelope.JsonVal>) -> bool {
+    let st = to_ascii_lower(bus_comms.envelope.json_get_str(cm, "status").trim())
+    if st == "retired" || st == "archived" || st == "closed" {
+        return true
+    }
+    if json_get_bool_or(cm, "retired", false) || json_get_bool_or(cm, "archived", false) {
+        return true
+    }
+    if !bus_comms.envelope.json_get_str(cm, "retired_utc").trim().is_empty() {
+        return true
+    }
+    if !bus_comms.envelope.json_get_str(cm, "retired_at_utc").trim().is_empty() {
+        return true
+    }
+    false
+}
+
 priv fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let target_cid: str = ""
     let archive: bool = true
     let recursive: bool = true
     let reap_orphans: bool = false
     let dry_run: bool = false
+    let force: bool = false
     let ops_dir: str = ""
     let shifts_dir: str = ""
     let repo_root: str = "."
@@ -3336,6 +3623,9 @@ priv fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
             i += 1u64
         } else if a == "--dry-run" {
             dry_run = true
+            i += 1u64
+        } else if a == "--force" {
+            force = true
             i += 1u64
         } else if a == "--ops-dir" && i + 1u64 < n {
             ops_dir = args[i + 1u64].clone()
@@ -3370,10 +3660,14 @@ priv fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
     let res: Result<bus_comms.envelope.JsonVal, BusError> = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live } {
         try {
             let cards = (try bus_comms.directory.discover_shift_cards(eff_ops, extra_dirs)).ok() ?? []
+            let cfg_opt: Option<bus_comms.connect_rpc.ConnectRpcConfig> = try get_rpc_cfg(eff_ops)
             let visited = new_secure_bool_map()?
+            let root_cids = new_secure_bool_map()?
             let queue: Vec<str> = []
             if !target_cid.trim().is_empty() {
-                queue.push(target_cid.trim())
+                let tcid = target_cid.trim()
+                root_cids.insert(tcid.clone(), true)
+                queue.push(move tcid)
             } else if reap_orphans {
                 for cv in cards {
                     if cv is bus_comms.envelope.JsonVal.Obj(cm) {
@@ -3381,6 +3675,7 @@ priv fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
                         if is_terminal_status(st) {
                             let c = bus_comms.envelope.json_get_str(cm, "conversation_id")
                             if !c.is_empty() {
+                                root_cids.insert(c.clone(), true)
                                 queue.push(move c)
                             }
                         }
@@ -3391,6 +3686,7 @@ priv fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
             // Phase 1: Compute exact retirement plan BEFORE any mutations.
             let plan_cids: Vec<str> = []
             let plan_worktrees: Vec<str> = []
+            let skipped_active_children: Vec<str> = []
             let q_idx: u64 = 0u64
             while q_idx < queue.len() {
                 let cid = queue[q_idx].clone()
@@ -3407,8 +3703,17 @@ priv fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
                             let p1 = bus_comms.envelope.json_get_str(cm, "parent_cid")
                             let p2 = bus_comms.envelope.json_get_str(cm, "parent_conversation_id")
                             if p1 == cid || p2 == cid {
-                                let child = bus_comms.envelope.json_get_str(cm, "conversation_id")
+                                let child = bus_comms.envelope.json_get_str(cm, "conversation_id").trim()
                                 if !child.is_empty() && !visited.contains_str(child) {
+                                    // P1 #1: Protect live RUNNING children without valid DONE.json unless `--force`.
+                                    if !force && !root_cids.contains_str(child) {
+                                        let has_done = is_card_completed_for_retire(cm, child)
+                                        if !has_done && is_child_live_running(cfg_opt, child) {
+                                            visited.insert(child.clone(), true)
+                                            skipped_active_children.push(move child)
+                                            continue
+                                        }
+                                    }
                                     queue.push(move child)
                                 }
                             }
@@ -3440,13 +3745,13 @@ priv fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
                 out.insert("would_retire_count", bus_comms.envelope.JsonVal.Int(plan_cids.len().to_i64()))
                 out.insert("would_retire", str_vec_to_json_arr(plan_cids))
                 out.insert("would_prune_worktrees", str_vec_to_json_arr(plan_worktrees))
+                out.insert("skipped_active_children", str_vec_to_json_arr(skipped_active_children))
                 out.insert("retired_count", bus_comms.envelope.JsonVal.Int(0))
                 out.insert("retired", str_vec_to_json_arr([]))
                 out.insert("pruned_worktrees", bus_comms.envelope.JsonVal.Int(0))
                 bus_comms.envelope.JsonVal.Obj(move out)
             } else {
                 // Phase 2: Execute retirement mutations.
-                let cfg_opt: Option<bus_comms.connect_rpc.ConnectRpcConfig> = try get_rpc_cfg(eff_ops)
                 let retired_cids: Vec<str> = []
                 let pruned_worktrees: u64 = 0u64
                 let errors: Vec<str> = []
@@ -3456,6 +3761,7 @@ priv fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
                     let wt_path: str = ""
                     let card_src: str = ""
                     let card_registry_json: str = ""
+                    let matched_card: Option<std.SecureMap<str, bus_comms.envelope.JsonVal>> = .None
                     for cv in cards {
                         if cv is bus_comms.envelope.JsonVal.Obj(cm) {
                             if bus_comms.envelope.json_get_str(cm, "conversation_id") == cid {
@@ -3463,18 +3769,52 @@ priv fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
                                 wt_path = bus_comms.envelope.json_get_str(cm, "worktree_path")
                                 card_src = bus_comms.envelope.json_get_str(cm, "_source_path")
                                 card_registry_json = bus_comms.envelope.json_get_str(cm, "registry_json").trim()
-                                let copy = cm.clone()
-                                copy.insert("status", bus_comms.envelope.JsonVal.Str("retired"))
-                                copy.insert("archived", bus_comms.envelope.JsonVal.Bool(archive))
-                                copy.insert("pinned", bus_comms.envelope.JsonVal.Bool(false))
-                                copy.insert("retired_at_utc", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.utc_now_iso()))
-                                let _ = copy.remove("_source_path")
-                                if !card_src.is_empty() {
-                                    atomic_write_json(card_src, bus_comms.envelope.JsonVal.Obj(move copy))?
-                                }
+                                matched_card = .Some(cm.clone())
                                 break
                             }
                         }
+                    }
+
+                    // P1 #2: When archival is requested, perform remote archival FIRST and FAIL CLOSED
+                    // if RPC config is missing or remote archival fails — NEVER release ownership or
+                    // remove worktree/directory until archival succeeds.
+                    if archive {
+                        let .Some(cfg) = cfg_opt else {
+                            errors.push("archive requested for $cid but ConnectRPC config is missing (fail-closed: ownership retained)")
+                            continue
+                        }
+                        let ann = bus_comms.connect_rpc.ConversationAnnotations {
+                            pinned: false,
+                            archived: true,
+                            title: title.clone(),
+                        }
+                        let ann_res: Result<bus_comms.envelope.JsonVal, bus_comms.connect_rpc.ConnectRpcError> = try bus_comms.connect_rpc.update_annotations(cfg, cid, ann)
+                        if ann_res is .Err(err) {
+                            errors.push("update_annotations failed for $cid (ownership retained; retryable retire_pending): ${format_rpc_error(err)}")
+                            if matched_card is .Some(mc) && !card_src.is_empty() {
+                                let pending = mc.clone()
+                                pending.insert("status", bus_comms.envelope.JsonVal.Str("retire_pending"))
+                                pending.insert("archived", bus_comms.envelope.JsonVal.Bool(false))
+                                pending.insert("retired", bus_comms.envelope.JsonVal.Bool(false))
+                                let _ = pending.remove("_source_path")
+                                if (try atomic_write_json(card_src, bus_comms.envelope.JsonVal.Obj(move pending))) is .Err(_) {}
+                            }
+                            continue
+                        }
+                    }
+
+                    // Remote archival succeeded (or `--no-archive`): commit terminal retired state.
+                    let now_iso = bus_comms.envelope.utc_now_iso()
+                    if matched_card is .Some(mc) && !card_src.is_empty() {
+                        let copy = mc.clone()
+                        copy.insert("status", bus_comms.envelope.JsonVal.Str("retired"))
+                        copy.insert("retired", bus_comms.envelope.JsonVal.Bool(true))
+                        copy.insert("archived", bus_comms.envelope.JsonVal.Bool(archive))
+                        copy.insert("pinned", bus_comms.envelope.JsonVal.Bool(false))
+                        copy.insert("retired_at_utc", bus_comms.envelope.JsonVal.Str(now_iso.clone()))
+                        copy.insert("retired_utc", bus_comms.envelope.JsonVal.Str(now_iso.clone()))
+                        let _ = copy.remove("_source_path")
+                        atomic_write_json(card_src, bus_comms.envelope.JsonVal.Obj(move copy))?
                     }
 
                     // P1 #5: Release registry ownership for retired CID (from `--registry-json` and card's `registry_json`).
@@ -3491,17 +3831,6 @@ priv fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
                         }
                     }
 
-                    if cfg_opt is .Some(cfg) {
-                        let ann = bus_comms.connect_rpc.ConversationAnnotations {
-                            pinned: false,
-                            archived: archive,
-                            title: title.clone(),
-                        }
-                        let ann_res: Result<bus_comms.envelope.JsonVal, bus_comms.connect_rpc.ConnectRpcError> = try bus_comms.connect_rpc.update_annotations(cfg, cid, ann)
-                        if ann_res is .Err(err) {
-                            errors.push("update_annotations failed for $cid: ${format_rpc_error(err)}")
-                        }
-                    }
                     let unreg_res: Result<bus_comms.envelope.JsonVal, std.sys.IoError> = try bus_comms.directory.unregister_entry(cid, eff_ops)
                     if unreg_res is .Err(err) {
                         errors.push("unregister_entry failed for $cid: ${err.path}")
@@ -3526,6 +3855,7 @@ priv fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
                 out.insert("dry_run", bus_comms.envelope.JsonVal.Bool(false))
                 out.insert("retired_count", bus_comms.envelope.JsonVal.Int(retired_cids.len().to_i64()))
                 out.insert("retired", str_vec_to_json_arr(retired_cids))
+                out.insert("skipped_active_children", str_vec_to_json_arr(skipped_active_children))
                 out.insert("pruned_worktrees", bus_comms.envelope.JsonVal.Int(pruned_worktrees.to_i64()))
                 out.insert("errors", str_vec_to_json_arr(errors))
                 bus_comms.envelope.JsonVal.Obj(move out)
@@ -3592,7 +3922,28 @@ priv fn verb_send(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.
 
     let res: Result<bus_comms.envelope.JsonVal, BusError> = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live } {
         try {
-            let recipients = (try bus_comms.directory.resolve_address(to_addr, from_cid, eff_ops, shifts_dirs)).ok() ?? []
+            let raw_recipients = (try bus_comms.directory.resolve_address(to_addr, from_cid, eff_ops, shifts_dirs)).ok() ?? []
+            // P1 #4 defense-in-depth: exclude retired shift-card CIDs from resolved recipients so slot reuse
+            // delivers ONLY to the active worker.
+            let retired_cids = new_secure_bool_map()?
+            let send_cards = (try bus_comms.directory.discover_shift_cards(eff_ops, shifts_dirs)).ok() ?? []
+            for cv in send_cards {
+                if cv is bus_comms.envelope.JsonVal.Obj(cm) {
+                    if is_retired_card(cm) {
+                        let rc = bus_comms.envelope.json_get_str(cm, "conversation_id").trim()
+                        if !rc.is_empty() {
+                            retired_cids.insert(move rc, true)
+                        }
+                    }
+                }
+            }
+            let recipients: Vec<bus_comms.directory.ResolvedRecipient> = []
+            for r in raw_recipients {
+                if retired_cids.contains_str(r.conversation_id.trim()) {
+                    continue
+                }
+                recipients.push(r.clone())
+            }
             let payload = new_secure_obj()?
             let emeta = bus_comms.envelope.default_envelope_meta()
             emeta.sender_cid = from_cid.clone()
@@ -3828,7 +4179,7 @@ priv fn normalize_ws_key(raw: str) -> str {
         return ""
     }
     if s.starts_with("file:///") {
-        // Windows file URI: `file:///C:/...` -> `C:/...`; Unix: `file:///home/...` -> `/home/...`
+        // Windows file URI: `file:///C:/...` -> `C:/...`; Unix: `file:///workspace/...` -> `/workspace/...`
         if s.len() >= 10u64 && is_ascii_alpha_byte(s.byte(8u64)) && s.byte(9u64) == ':' {
             let tail: view str = s[8u64..s.len()]
             s = tail.to_owned()

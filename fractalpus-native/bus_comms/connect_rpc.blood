@@ -1480,10 +1480,8 @@ pub fn call_cs(
                     let _ = record_backpressure_best_effort(cfg.ops_dir, 0u16, .None)
                 },
                 ConnectRpcError.HttpError { status, retry_after_s, .. } => {
-                    if status == 429u16 || status == 402u16 {
+                    if status == 429u16 || status == 402u16 || (status >= 500u16 && status <= 599u16) {
                         let _ = record_backpressure_best_effort(cfg.ops_dir, status, retry_after_s)
-                    } else if status >= 500u16 && status <= 599u16 {
-                        let _ = record_backpressure_best_effort(cfg.ops_dir, status, .None)
                     }
                     // CRITICAL: HTTP 404 MUST NEVER record backpressure or trip circuit breaker.
                 },
@@ -1514,10 +1512,8 @@ pub fn call_cs(
     }
 
     let safe_body = redact_csrf(resp.body, cfg.csrf_token)
-    if status == 429u16 || status == 402u16 {
+    if status == 429u16 || status == 402u16 || (status >= 500u16 && status <= 599u16) {
         let _ = record_backpressure_best_effort(cfg.ops_dir, status, resp.retry_after_s)
-    } else if status >= 500u16 && status <= 599u16 {
-        let _ = record_backpressure_best_effort(cfg.ops_dir, status, .None)
     }
     // CRITICAL: HTTP 404 MUST NEVER record backpressure, increment consecutive_failures, or trip circuit.
     fail ConnectRpcError.HttpError {
@@ -2896,5 +2892,90 @@ test "P2 #13 late 500 preserves active longer 429 cooldown deadline" {
             .None => false,
         }
         assert race_preserved
+    }
+}
+
+priv layer MockRpcFailHttpError(status: u16, body: str, retry_after_s: Option<u64>): ConnectRpcTransport {
+    fn post_rpc(cfg: ConnectRpcConfig, method: str, payload_json: str) -> ConnectRpcResponse fails { ConnectRpcError } {
+        let _ = cfg
+        let _ = payload_json
+        fail ConnectRpcError.HttpError {
+            status,
+            method: method.clone(),
+            body: body.clone(),
+            retry_after_s,
+        }
+    }
+}
+
+test "P2 #15 HTTP 503 honors Retry-After across both response and HttpError transport paths" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 1. Returned ConnectRpcResponse with status 503 + Retry-After: 47.
+        let ops_resp = "/tmp/bp_p2_15_resp_503"
+        let cfg_resp = make_test_cfg(ops_resp)
+        let r_resp = provide { MockRpcStatus(503u16, "service unavailable", .Some(47u64)) } {
+            try call_cs(cfg_resp, "ListConversations", "{}")
+        }
+        let resp_err_ok = match r_resp {
+            .Err(ConnectRpcError.HttpError { status, retry_after_s, .. }) => {
+                status == 503u16 && retry_after_s == .Some(47u64)
+            },
+            _ => false,
+        }
+        assert resp_err_ok
+        assert check_backpressure_secs(ops_resp) == 47u64
+        let st_resp_ok = match read_backpressure_state(ops_resp) {
+            .Some(s) => s.status_code == 503 && s.retry_after_s == 47 && s.cooldown_until_epoch >= 47 && s.circuit_state == "open",
+            .None => false,
+        }
+        assert st_resp_ok
+
+        // 2. Failed transport ConnectRpcError.HttpError with status 503 + Retry-After: 83.
+        let ops_err = "/tmp/bp_p2_15_err_503"
+        let cfg_err = make_test_cfg(ops_err)
+        let r_err = provide { MockRpcFailHttpError(503u16, "upstream secret super-secret-csrf-token-999", .Some(83u64)) } {
+            try call_cs(cfg_err, "CreateConversation", "{}")
+        }
+        let err_path_ok = match r_err {
+            .Err(ConnectRpcError.HttpError { status, body, retry_after_s, .. }) => {
+                status == 503u16
+                    && retry_after_s == .Some(83u64)
+                    && !body.contains("super-secret-csrf-token-999")
+                    && body.contains("[REDACTED]")
+            },
+            _ => false,
+        }
+        assert err_path_ok
+        assert check_backpressure_secs(ops_err) == 83u64
+        let st_err_ok = match read_backpressure_state(ops_err) {
+            .Some(s) => s.status_code == 503 && s.retry_after_s == 83 && s.cooldown_until_epoch >= 83 && s.circuit_state == "open",
+            .None => false,
+        }
+        assert st_err_ok
+
+        // 3. Other 5xx (502) with Retry-After: 33 also honors server delay; 503 without Retry-After uses 10s default.
+        let ops_502 = "/tmp/bp_p2_15_resp_502"
+        let cfg_502 = make_test_cfg(ops_502)
+        let _ = provide { MockRpcStatus(502u16, "bad gateway", .Some(33u64)) } {
+            try call_cs(cfg_502, "ListConversations", "{}")
+        }
+        assert check_backpressure_secs(ops_502) == 33u64
+
+        let ops_def = "/tmp/bp_p2_15_resp_503_default"
+        let cfg_def = make_test_cfg(ops_def)
+        let _ = provide { MockRpcStatus(503u16, "no header", .None) } {
+            try call_cs(cfg_def, "ListConversations", "{}")
+        }
+        assert check_backpressure_secs(ops_def) == 10u64
+
+        // 4. Failed transport HttpError 404 MUST remain strictly excluded from backpressure.
+        let ops_404 = "/tmp/bp_p2_15_err_404"
+        let cfg_404 = make_test_cfg(ops_404)
+        let r_404 = provide { MockRpcFailHttpError(404u16, "not found", .Some(99u64)) } {
+            try call_cs(cfg_404, "SendUserCascadeMessage", "{}")
+        }
+        assert r_404.is_err()
+        assert check_backpressure_secs(ops_404) == 0u64
+        assert read_backpressure_state(ops_404).is_none()
     }
 }

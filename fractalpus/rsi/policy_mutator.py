@@ -24,6 +24,7 @@ import sys
 import textwrap
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 try:
@@ -92,6 +93,78 @@ _SAFE_BUILTINS: dict[str, Any] = {
     "bool": bool,
     "str": str,
 }
+
+
+def _emit_rsi_decision_effect(
+    *,
+    action: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+    activation_mechanism: str | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.rsi.policy_mutator"
+    surface = "post_tool_use"
+    event = "rsi.policy_mutator.policy_evaluated"
+    consumer_id = "fractalpus.rsi.daemon_and_proof_verifier_consumer"
+    eff_ops: Path | str | None = (
+        ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    )
+    if not eff_ops:
+        return None
+    eff = bool(effective)
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism or f"rsi.policy_mutator.{action}",
+        "surface": surface,
+        "event": event,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if eff else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": eff,
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"rsi:{surface}:{event}",
+            invoked=True,
+            effective=eff,
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 _MAX_AST_NODE_COUNT: int = 250
@@ -1026,6 +1099,28 @@ class PolicyMutator:
             if crossed is not None:
                 mutants.append(crossed)
 
+        first_id = mutants[0].program_id if mutants else "none"
+        receipt_id = (
+            (mutants[0].evolve_block_hash or first_id)
+            if mutants
+            else (program.evolve_block_hash or program.program_id)
+        )
+        _emit_rsi_decision_effect(
+            action="mutate",
+            before=f"{program.program_id}:gen={program.generation}",
+            after=f"mutants={len(mutants)}:first={first_id}",
+            receipt_id=receipt_id,
+            effective=bool(mutants),
+            crashed=False,
+            detail={
+                "surface": surface.value,
+                "parent_id": program.program_id,
+                "generation": program.generation,
+                "mutant_count": len(mutants),
+                "seed": seed,
+                "step": step,
+            },
+        )
         return mutants
 
     def certify_evolve_scaffold(
@@ -1622,6 +1717,7 @@ def replay_policy_on_trace(
     runner: Callable[..., Any] | None = None,
     clip_min: float = 0.05,
     clip_max: float = 20.0,
+    ops_dir: Path | str | None = None,
 ) -> ReplayOutcome:
     """Replay *program* over an empirical trace record using DR-OPE.
 
@@ -1633,7 +1729,7 @@ def replay_policy_on_trace(
     """
     empirical = _extract_empirical_outcome(trace)
     if empirical is None:
-        return ReplayOutcome(
+        outcome = ReplayOutcome(
             0.0,
             1.0,
             False,
@@ -1643,6 +1739,22 @@ def replay_policy_on_trace(
             clipping_rate=0.0,
             reason="missing_empirical_outcome_fields",
         )
+        _emit_rsi_decision_effect(
+            action="replay_policy_on_trace",
+            before=program.program_id,
+            after=outcome.reason,
+            receipt_id=program.evolve_block_hash or program.program_id,
+            effective=False,
+            crashed=False,
+            ops_dir=ops_dir,
+            detail={
+                "surface": program.surface.value,
+                "empirical_available": False,
+                "safety_ok": False,
+                "reason": outcome.reason,
+            },
+        )
+        return outcome
 
     fn = PolicyMutator().compile_sandboxed(program, timeout_s=timeout_s, runner=runner)
     target_action, safety_ok = _invoke_policy_for_trace(program, fn, trace)
@@ -1687,7 +1799,7 @@ def replay_policy_on_trace(
         empirical["cost_outcome"] if empirical["cost_outcome"] is not None else (1.0 - quality_score)
     )
     reason = "ok" if safety_ok else "policy_safety_check_failed"
-    return ReplayOutcome(
+    outcome = ReplayOutcome(
         round(quality_score, 4),
         round(cost_score, 4),
         safety_ok,
@@ -1697,6 +1809,34 @@ def replay_policy_on_trace(
         clipping_rate=clipping_rate,
         reason=reason,
     )
+    ess_attr = getattr(outcome, "ess", None)
+    ess_ok = ess_attr > 0.0 if ess_attr is not None else True
+    effective = bool(
+        outcome.empirical_available
+        and outcome.safety_ok
+        and outcome.dr_value is not None
+        and math.isfinite(outcome.dr_value)
+        and ess_ok
+    )
+    dr_txt = f"{outcome.dr_value:.4f}" if outcome.dr_value is not None else "none"
+    _emit_rsi_decision_effect(
+        action="replay_policy_on_trace",
+        before=program.program_id,
+        after=f"dr={dr_txt}:q={outcome.quality_score:.4f}:safe={outcome.safety_ok}",
+        receipt_id=program.evolve_block_hash or program.program_id,
+        effective=effective,
+        crashed=False,
+        ops_dir=ops_dir,
+        detail={
+            "surface": program.surface.value,
+            "empirical_available": outcome.empirical_available,
+            "safety_ok": outcome.safety_ok,
+            "ess": outcome.ess,
+            "clipping_rate": outcome.clipping_rate,
+            "reason": outcome.reason,
+        },
+    )
+    return outcome
 
 
 def _evaluate_actions_dr_ope(
@@ -1803,6 +1943,20 @@ def evaluate_policy_dr_ope(
         if baseline_program is not None:
             out["baseline_dr"] = None
             out["delta"] = None
+        _emit_rsi_decision_effect(
+            action="evaluate_policy_dr_ope",
+            before=baseline_program.program_id if baseline_program is not None else program.program_id,
+            after=out["reason"],
+            receipt_id=program.evolve_block_hash or program.program_id,
+            effective=False,
+            crashed=False,
+            detail={
+                "surface": program.surface.value,
+                "empirical_available": False,
+                "n_traces": 0,
+                "reason": out["reason"],
+            },
+        )
         return out
 
     empirical_entries: list[tuple[int, dict[str, Any]]] = []
@@ -1824,6 +1978,20 @@ def evaluate_policy_dr_ope(
         if baseline_program is not None:
             out["baseline_dr"] = None
             out["delta"] = None
+        _emit_rsi_decision_effect(
+            action="evaluate_policy_dr_ope",
+            before=baseline_program.program_id if baseline_program is not None else program.program_id,
+            after=out["reason"],
+            receipt_id=program.evolve_block_hash or program.program_id,
+            effective=False,
+            crashed=False,
+            detail={
+                "surface": program.surface.value,
+                "empirical_available": False,
+                "n_traces": 0,
+                "reason": out["reason"],
+            },
+        )
         return out
 
     mutator = PolicyMutator()
@@ -1872,4 +2040,51 @@ def evaluate_policy_dr_ope(
         result["baseline_dr"] = round(base_dr, 6)
         result["delta"] = round(dr - base_dr, 6)
 
+    dr_val = result["dr"]
+    reason_str = str(result.get("reason", ""))
+    bad_reason = reason_str.startswith(
+        (
+            "weights_collapsed",
+            "ess_below_min",
+            "excessive_clipping",
+            "policy_safety_check_failed",
+            "no_traces",
+            "missing_empirical_outcome_fields",
+        )
+    )
+    ess_val = result.get("ess")
+    clip_val = result.get("clipping_rate")
+    ess_ok = isinstance(ess_val, (int, float)) and math.isfinite(ess_val) and ess_val >= min_ess
+    clip_ok = isinstance(clip_val, (int, float)) and math.isfinite(clip_val) and clip_val <= 0.25
+    effective = bool(
+        result["empirical_available"]
+        and result["safety_ok"]
+        and isinstance(dr_val, (int, float))
+        and math.isfinite(dr_val)
+        and not bad_reason
+        and ess_ok
+        and clip_ok
+    )
+    delta_txt = (
+        f":delta={result['delta']:.4f}"
+        if "delta" in result and result["delta"] is not None
+        else ""
+    )
+    _emit_rsi_decision_effect(
+        action="evaluate_policy_dr_ope",
+        before=baseline_program.program_id if baseline_program is not None else program.program_id,
+        after=f"dr={dr_val:.4f}:n={result['n_traces']}:safe={result['safety_ok']}{delta_txt}",
+        receipt_id=program.evolve_block_hash or program.program_id,
+        effective=effective,
+        crashed=False,
+        detail={
+            "surface": program.surface.value,
+            "empirical_available": True,
+            "safety_ok": result["safety_ok"],
+            "n_traces": result["n_traces"],
+            "ess": result["ess"],
+            "clipping_rate": result["clipping_rate"],
+            "reason": result["reason"],
+        },
+    )
     return result

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 import importlib
 import json
+import os
 from pathlib import Path
 import posixpath
 from typing import Any
@@ -42,6 +43,110 @@ VALID_ARTIFACT_KINDS: tuple[str, ...] = (
 DEFAULT_MAX_CHAR_BUDGET = 8192
 
 _CALLER_SCOPE = "fractalpus.rsi.pareto_evolver"
+_RSI_ORGAN_ID = "fractalpus.rsi.pareto_evolver"
+_RSI_SURFACE = "stop"
+_RSI_EVENT = "rsi.pareto_evolver.proposal_evaluated"
+_RSI_CONSUMER_ID = "fractalpus.arena.gepa_evolve_loop_consumer"
+
+
+def _emit_rsi_decision_effect(
+    *,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops: Path | str | None = (
+        ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    )
+    if not eff_ops:
+        return None
+    eff = bool(effective)
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _RSI_ORGAN_ID,
+        "identified_consumer": _RSI_CONSUMER_ID,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+        "surface": _RSI_SURFACE,
+        "event": _RSI_EVENT,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _RSI_ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if eff else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": eff,
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            _RSI_ORGAN_ID,
+            phase=f"rsi:{_RSI_SURFACE}:{_RSI_EVENT}",
+            invoked=True,
+            effective=eff,
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={
+                "surface": _RSI_SURFACE,
+                "event": _RSI_EVENT,
+                **(detail or {}),
+            },
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
+_NON_EFFECTIVE_REFLECTION_STATUSES: frozenset[str] = frozenset(
+    {
+        "skipped_no_jev",
+        "skipped",
+        "disabled",
+        "timeout",
+        "unavailable",
+        "missing_key",
+        "error",
+        "unknown",
+        "degraded",
+        "fallback",
+    }
+)
+
+
+def _is_reflection_effective(result: JevReflectionResult) -> bool:
+    status = (result.status or "").strip().lower()
+    if status in _NON_EFFECTIVE_REFLECTION_STATUSES:
+        return False
+    if not (result.rationale or "").strip():
+        return False
+    if result.evidence_class != "live_external_receipt":
+        return False
+    return True
+
+
 _EVAL_HARNESS_EXACT: frozenset[str] = frozenset(
     {
         "fractalpus/arena/singularity_arena.py",
@@ -300,7 +405,7 @@ def harvest_execution_traces(
         f"graveyard_entries={len(graveyard_t)}, "
         f"failed_holdout_diagnostics={len(diagnostics)}."
     )
-    return TraceReflectionBundle(
+    bundle = TraceReflectionBundle(
         repo_root=str(resolved_root),
         ops_dir=str(resolved_ops),
         cognitive_traces=cognitive_t,
@@ -310,6 +415,38 @@ def harvest_execution_traces(
         trace_count=total,
         summary=summary,
     )
+    receipt_digest = sha256_canonical_json(
+        {
+            "ops_dir": str(resolved_ops),
+            "trace_count": total,
+            "cognitive": len(cognitive_t),
+            "role_outcomes": len(role_t),
+            "graveyard": len(graveyard_t),
+            "diagnostics": len(diagnostics),
+        }
+    )
+    _emit_rsi_decision_effect(
+        activation_mechanism="pareto_evolver.harvest_execution_traces",
+        before=f"harvest:{resolved_ops.name}:pending",
+        after=(
+            f"bundle:records={total}:cognitive={len(cognitive_t)}"
+            f":role_outcomes={len(role_t)}:graveyard={len(graveyard_t)}"
+            f":diagnostics={len(diagnostics)}"
+        ),
+        receipt_id=f"harvest-{receipt_digest[:16]}",
+        effective=bool(bundle.trace_count > 0),
+        crashed=False,
+        ops_dir=resolved_ops,
+        detail={
+            "operation": "harvest_execution_traces",
+            "trace_count": total,
+            "cognitive_trace_count": len(cognitive_t),
+            "role_outcome_count": len(role_t),
+            "graveyard_count": len(graveyard_t),
+            "diagnostic_count": len(diagnostics),
+        },
+    )
+    return bundle
 
 
 def reflect_with_jev(
@@ -320,31 +457,68 @@ def reflect_with_jev(
     parent_rationale: str = "",
     live_jev: bool = True,
     no_jev: bool = False,
+    ops_dir: Path | str | None = None,
     receipt_ledger_path: Path | str | None = None,
     timeout_s: float = 5.0,
 ) -> JevReflectionResult:
     """Reflect on harvested traces via hosted Jev API with strict receipt honesty."""
     default_axis, default_action = _derive_deterministic_axis(bundle)
+    eff_ops_dir = ops_dir if ops_dir is not None else bundle.ops_dir
+
+    def _finalize_reflection(result: JevReflectionResult) -> JevReflectionResult:
+        eff = _is_reflection_effective(result)
+        crashed = (result.status or "").strip().lower() == "error"
+        receipt_id = (
+            result.call_id
+            if result.call_id
+            else f"refl-{sha256_canonical_json({'status': result.status, 'axis': result.recommended_axis, 'action': result.recommended_action, 'trace_count': bundle.trace_count, 'target_path': _normalize_rel_path(target_path)})[:16]}"
+        )
+        _emit_rsi_decision_effect(
+            activation_mechanism="pareto_evolver.reflect_with_jev",
+            before=f"traces={bundle.trace_count}:artifact_kind={artifact_kind}:pending",
+            after=(
+                f"status={result.status}:evidence={result.evidence_class}"
+                f":axis={result.recommended_axis}:action={result.recommended_action}"
+            ),
+            receipt_id=receipt_id,
+            effective=eff,
+            crashed=crashed,
+            ops_dir=eff_ops_dir,
+            detail={
+                "operation": "reflect_with_jev",
+                "artifact_kind": artifact_kind,
+                "target_path": _normalize_rel_path(target_path),
+                "trace_count": bundle.trace_count,
+                "reflection_status": result.status,
+                "evidence_class": result.evidence_class,
+                "recommended_axis": result.recommended_axis,
+                "recommended_action": result.recommended_action,
+                "call_id": result.call_id,
+            },
+        )
+        return result
 
     if not live_jev or no_jev:
         rationale = (
             f"Deterministic reflection (Jev skipped): {bundle.summary} "
             f"Axis={default_axis}."
         )
-        return JevReflectionResult(
-            evidence_class="deterministic_fallback",
-            call_id=None,
-            model=None,
-            status="skipped_no_jev",
-            input_tokens=None,
-            output_tokens=None,
-            est_cost_usd=0.0,
-            latency_ms=0.0,
-            rationale=rationale,
-            recommended_axis=default_axis,
-            recommended_action=default_action,
-            raw_answer=None,
-            fallback_reason="jev_disabled_by_flag",
+        return _finalize_reflection(
+            JevReflectionResult(
+                evidence_class="deterministic_fallback",
+                call_id=None,
+                model=None,
+                status="skipped_no_jev",
+                input_tokens=None,
+                output_tokens=None,
+                est_cost_usd=0.0,
+                latency_ms=0.0,
+                rationale=rationale,
+                recommended_axis=default_axis,
+                recommended_action=default_action,
+                raw_answer=None,
+                fallback_reason="jev_disabled_by_flag",
+            )
         )
 
     ledger = (
@@ -394,20 +568,22 @@ def reflect_with_jev(
         )
     except Exception as exc:
         reason = f"{type(exc).__name__}: {exc}"
-        return JevReflectionResult(
-            evidence_class="deterministic_fallback",
-            call_id=None,
-            model=None,
-            status="error",
-            input_tokens=None,
-            output_tokens=None,
-            est_cost_usd=None,
-            latency_ms=0.0,
-            rationale=f"Deterministic fallback after Jev call error: {reason}",
-            recommended_axis=default_axis,
-            recommended_action=default_action,
-            raw_answer=None,
-            fallback_reason=reason,
+        return _finalize_reflection(
+            JevReflectionResult(
+                evidence_class="deterministic_fallback",
+                call_id=None,
+                model=None,
+                status="error",
+                input_tokens=None,
+                output_tokens=None,
+                est_cost_usd=None,
+                latency_ms=0.0,
+                rationale=f"Deterministic fallback after Jev call error: {reason}",
+                recommended_axis=default_axis,
+                recommended_action=default_action,
+                raw_answer=None,
+                fallback_reason=reason,
+            )
         )
 
     call_id_raw = getattr(decision, "call_id", None)
@@ -455,20 +631,22 @@ def reflect_with_jev(
             f"axis={rec_axis}, action={rec_action} across {bundle.trace_count} trace records."
         )
 
-    return JevReflectionResult(
-        evidence_class=evidence_class,
-        call_id=call_id,
-        model=model,
-        status=status,
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        est_cost_usd=est_cost_usd,
-        latency_ms=latency_ms,
-        rationale=rationale,
-        recommended_axis=rec_axis,
-        recommended_action=rec_action,
-        raw_answer=raw_answer,
-        fallback_reason=fallback_reason,
+    return _finalize_reflection(
+        JevReflectionResult(
+            evidence_class=evidence_class,
+            call_id=call_id,
+            model=model,
+            status=status,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            est_cost_usd=est_cost_usd,
+            latency_ms=latency_ms,
+            rationale=rationale,
+            recommended_axis=rec_axis,
+            recommended_action=rec_action,
+            raw_answer=raw_answer,
+            fallback_reason=fallback_reason,
+        )
     )
 
 
@@ -546,7 +724,7 @@ def enforce_mutation_firewall(
         or char_budget_exceeded
         or duplicate_rejected
     )
-    return FirewallCheckResult(
+    result = FirewallCheckResult(
         allowed=allowed,
         target_path=rel_path,
         violations=tuple(violations),
@@ -558,6 +736,44 @@ def enforce_mutation_firewall(
         duplicate_rejected=duplicate_rejected,
         patch_sha256=patch_sha256,
     )
+    fw_ops_dir = (
+        ops_dir
+        if ops_dir is not None
+        else (Path(repo_root).resolve() / ".ops" if repo_root is not None else None)
+    )
+    guard_unavailable = any(
+        v.startswith("anti_theater_guard_unavailable:") for v in violations
+    )
+    inputs_empty = not (before_text.strip() or after_text.strip())
+    fw_effective = bool(allowed and not guard_unavailable and not inputs_empty)
+    _emit_rsi_decision_effect(
+        activation_mechanism="pareto_evolver.enforce_mutation_firewall",
+        before=f"candidate:{rel_path}:pending",
+        after=(
+            f"allowed={allowed}:violations={len(violations)}"
+            f":patch={patch_sha256[:12]}"
+        ),
+        receipt_id=f"fw-{patch_sha256[:16]}",
+        effective=fw_effective,
+        crashed=False,
+        ops_dir=fw_ops_dir,
+        detail={
+            "operation": "enforce_mutation_firewall",
+            "target_path": rel_path,
+            "allowed": allowed,
+            "violation_count": len(violations),
+            "rail_blocked": rail_blocked,
+            "privacy_blocked": privacy_blocked,
+            "eval_harness_blocked": eval_harness_blocked,
+            "anti_theater_blocked": anti_theater_blocked,
+            "guard_unavailable": guard_unavailable,
+            "inputs_empty": inputs_empty,
+            "char_budget_exceeded": char_budget_exceeded,
+            "duplicate_rejected": duplicate_rejected,
+            "patch_sha256": patch_sha256,
+        },
+    )
+    return result
 
 
 def _synthesize_minimal_mutation(
@@ -631,6 +847,7 @@ def propose_reflective_mutation(
         parent_rationale=parent_rationale,
         live_jev=live_jev,
         no_jev=no_jev,
+        ops_dir=ops_dir,
         receipt_ledger_path=receipt_ledger_path,
     )
 
@@ -663,7 +880,7 @@ def propose_reflective_mutation(
     )
     proposal_id = f"prop-{proposal_digest[:16]}"
 
-    return MutationProposalRecord(
+    record = MutationProposalRecord(
         proposal_id=proposal_id,
         artifact_kind=artifact_kind,
         target_path=rel_path,
@@ -678,3 +895,40 @@ def propose_reflective_mutation(
         created_utc=created_utc,
         metadata=dict(metadata) if metadata is not None else {},
     )
+    prop_ops_dir = ops_dir if ops_dir is not None else bundle.ops_dir
+    reflection_effective = _is_reflection_effective(reflection)
+    prop_effective = bool(
+        firewall.allowed and candidate_text != before_text and reflection_effective
+    )
+    prop_crashed = (reflection.status or "").strip().lower() == "error"
+    _emit_rsi_decision_effect(
+        activation_mechanism="pareto_evolver.propose_reflective_mutation",
+        before=(
+            f"parent={parent_id or 'none'}:target={rel_path}:len={len(before_text)}"
+        ),
+        after=(
+            f"proposal={proposal_id}:allowed={firewall.allowed}"
+            f":len={len(candidate_text)}:delta={record.char_budget_delta}"
+        ),
+        receipt_id=proposal_id,
+        effective=prop_effective,
+        crashed=prop_crashed,
+        ops_dir=prop_ops_dir,
+        detail={
+            "operation": "propose_reflective_mutation",
+            "proposal_id": proposal_id,
+            "artifact_kind": artifact_kind,
+            "target_path": rel_path,
+            "parent_id": parent_id,
+            "firewall_allowed": firewall.allowed,
+            "violation_count": len(firewall.violations),
+            "reflection_status": reflection.status,
+            "reflection_effective": reflection_effective,
+            "changed": candidate_text != before_text,
+            "evidence_class": reflection.evidence_class,
+            "recommended_axis": reflection.recommended_axis,
+            "char_budget_delta": record.char_budget_delta,
+            "patch_sha256": patch_sha256,
+        },
+    )
+    return record

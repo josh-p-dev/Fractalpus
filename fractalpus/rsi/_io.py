@@ -7,12 +7,147 @@ import json
 import os
 import random
 import tempfile
+import threading
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+_EMIT_LOCAL = threading.local()
+_TELEMETRY_SUPPRESS_LOCAL = threading.local()
+_IO_READY_EMITTED = False
+_LEDGER_FILENAME = "capability_ledger.jsonl"
+
+
+def is_rsi_telemetry_suppressed() -> bool:
+    return int(getattr(_TELEMETRY_SUPPRESS_LOCAL, "depth", 0)) > 0
+
+
+@contextmanager
+def suppress_rsi_telemetry() -> Iterator[None]:
+    prev = int(getattr(_TELEMETRY_SUPPRESS_LOCAL, "depth", 0))
+    _TELEMETRY_SUPPRESS_LOCAL.depth = prev + 1
+    try:
+        yield
+    finally:
+        _TELEMETRY_SUPPRESS_LOCAL.depth = prev
+
+
+def _is_ledger_path(target: Path) -> bool:
+    name = target.name
+    return name == _LEDGER_FILENAME or name.endswith(_LEDGER_FILENAME)
+
+
+def _emit_rsi_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    surface: str,
+    event: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if is_rsi_telemetry_suppressed():
+        return None
+    if getattr(_EMIT_LOCAL, "active", False):
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.rsi._io"
+    eff_ops: Path | str | None = (
+        ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    )
+    if not eff_ops:
+        return None
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+        "surface": surface,
+        "event": event,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    _EMIT_LOCAL.active = True
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"rsi:{event}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, "surface": surface, "event": event, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+    finally:
+        _EMIT_LOCAL.active = False
+
+
+def emit_io_helpers_ready(
+    *,
+    ops_dir: Path | str | None = None,
+    surface: str = "session_start",
+    event: str = "rsi_io_helpers_ready",
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Emit a fail-open DecisionEffectV1 readiness event for RSI I/O helpers."""
+    global _IO_READY_EMITTED
+    if getattr(_EMIT_LOCAL, "active", False):
+        return None
+    result = _emit_rsi_decision_effect(
+        action="emit_io_helpers_ready",
+        consumer_id="fractalpus.rsi.io_consumer",
+        activation_mechanism="fractalpus.rsi._io:emit_io_helpers_ready",
+        surface=surface,
+        event=event,
+        before="rsi_io_uninitialized",
+        after="rsi_io_helpers_ready",
+        receipt_id=f"rsi_io:{event}",
+        effective=True,
+        ops_dir=ops_dir,
+        detail=detail,
+    )
+    if result is not None:
+        _IO_READY_EMITTED = True
+    return result
+
+
+def _maybe_emit_io_ready_once(target: Path, *, via: str) -> None:
+    if _IO_READY_EMITTED or getattr(_EMIT_LOCAL, "active", False):
+        return
+    if _is_ledger_path(target):
+        return
+    emit_io_helpers_ready(
+        ops_dir=None,
+        detail={"via": via, "target_name": target.name},
+    )
 
 if os.name == "nt":
     import msvcrt
@@ -99,6 +234,7 @@ def atomic_write_text(path: Path | str, text: str) -> Path:
             os.fsync(tmp.fileno())
         os.replace(tmp_path, str(target))
         tmp_path = None
+        _maybe_emit_io_ready_once(target, via="atomic_write_text")
         return target
     finally:
         if tmp_path is not None:
@@ -204,6 +340,7 @@ def append_jsonl_locked(
             fh.write(line_bytes)
             fh.flush()
             os.fsync(fh.fileno())
+    _maybe_emit_io_ready_once(target, via="append_jsonl_locked")
     return True
 
 

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import fnmatch
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,73 @@ _DEFAULT_LINEAGE_FILENAME = "causal_memory_lineage.jsonl"
 _DEFAULT_MEMORY_FILENAME = "causal_memory.jsonl"
 _DEFAULT_GRAVEYARD_FILENAME = "graveyard.jsonl"
 _GRAVEYARD_INDEX_FILENAME = "graveyard_scars_index.json"
+
+
+def _emit_rsi_decision_effect(
+    *,
+    surface: str,
+    event: str,
+    identified_consumer: str,
+    activation_mechanism: str,
+    phase: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    eff_ops: Path | str | None = ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    if not eff_ops:
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.rsi.causal_memory"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": identified_consumer,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+        "surface": surface,
+        "event": event,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=phase,
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"surface": surface, "event": event, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _normalize_posix(path: str) -> str:
@@ -857,6 +925,18 @@ class BiTemporalCausalGraph:
             self._refresh_graveyard_index(as_of_dt=now_dt)
 
         lineage_preserved_count = len(self._archive) if preserve_lineage else 0
+        _emit_rsi_decision_effect(
+            surface="session_start",
+            event="causal_memory.autophagy_compaction_applied",
+            identified_consumer="fractalpus.rsi.consult_consumer",
+            activation_mechanism="fractalpus.rsi.causal_memory:compact_active_forgetting",
+            phase="rsi:causal_memory.autophagy_compaction_applied",
+            effective=True,
+            before=f"total_before={total_before}",
+            after=f"active_after={len(self._node_order)}:pruned={superseded_pruned + expired_pruned}",
+            receipt_id=f"autophagy:{now_iso}",
+            ops_dir=self.ops_dir,
+        )
         return AutophagyCompactionReport(
             total_before=total_before,
             active_after=len(self._node_order),
@@ -882,7 +962,7 @@ def query_active_scars(
 ) -> list[CausalNode]:
     """Query active (non-superseded, non-expired) scar/antibody nodes."""
     graph = load_causal_graph(ops_dir)
-    return graph.query(
+    results = graph.query(
         as_of_valid=as_of_valid,
         as_of_recorded=as_of_recorded,
         kinds=("scar", "antibody"),
@@ -890,3 +970,16 @@ def query_active_scars(
         include_superseded=False,
         include_expired=False,
     )
+    _emit_rsi_decision_effect(
+        surface="session_start",
+        event="causal_memory.active_scars_queried",
+        identified_consumer="fractalpus.rsi.consult_consumer",
+        activation_mechanism="fractalpus.rsi.causal_memory:query_active_scars",
+        phase="rsi:causal_memory.active_scars_queried",
+        effective=True,
+        before="scars_query",
+        after=f"count={len(results)}",
+        receipt_id=f"scars_query:{len(results)}",
+        ops_dir=ops_dir,
+    )
+    return results

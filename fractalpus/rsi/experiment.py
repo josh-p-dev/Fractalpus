@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import sys
@@ -92,6 +93,78 @@ def _canonical_sha256(payload: Mapping[str, Any], *, ensure_ascii: bool = False)
         ensure_ascii=ensure_ascii,
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _emit_rsi_decision_effect(
+    *,
+    action: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+    activation_mechanism: str | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from ._io import is_rsi_telemetry_suppressed
+
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.rsi.experiment"
+    surface = "stop"
+    event = "rsi.experiment.hypothesis_evaluated"
+    consumer_id = "fractalpus.rsi.loop_and_lineage_consumer"
+    eff_ops: Path | str | None = (
+        ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
+    )
+    if not eff_ops:
+        return None
+    eff = bool(effective)
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism or f"rsi.experiment.{action}",
+        "surface": surface,
+        "event": event,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if eff else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": eff,
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"rsi:{surface}:{event}",
+            invoked=True,
+            effective=eff,
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -586,7 +659,7 @@ class AnytimeScientist:
                 "ess": ess,
                 "clipping_rate": clipping_rate,
             }
-            return ScientistCycleReceipt(
+            receipt = ScientistCycleReceipt(
                 hypothesis_id=hypothesis_id,
                 verdict="INCONCLUSIVE",
                 steps_executed=0,
@@ -598,6 +671,27 @@ class AnytimeScientist:
                 reason="ope_prescreen_failed",
                 provenance_sha256=_canonical_sha256(payload),
             )
+            if not dry_run or os.environ.get("FRACTALPUS_OPS_DIR"):
+                _emit_rsi_decision_effect(
+                    action="evaluate_stream",
+                    before="pending",
+                    after=f"{receipt.verdict}:e={receipt.e_value:.4f}",
+                    receipt_id=receipt.provenance_sha256[:16] or hypothesis_id,
+                    effective=False,
+                    crashed=False,
+                    provenance="dry_run" if dry_run else "live_execution",
+                    ops_dir=self.state_dir.parent if self.state_dir is not None else None,
+                    detail={
+                        "hypothesis_id": hypothesis_id,
+                        "verdict": receipt.verdict,
+                        "reason": receipt.reason,
+                        "steps_executed": 0,
+                        "ess": ess,
+                        "clipping_rate": clipping_rate,
+                        "dry_run": dry_run,
+                    },
+                )
+            return receipt
 
         verdict: VerdictType = "INCONCLUSIVE"
         reason = "max_steps_reached"
@@ -678,7 +772,7 @@ class AnytimeScientist:
             "clipping_rate": clipping_rate,
             "reason": reason,
         }
-        return ScientistCycleReceipt(
+        receipt = ScientistCycleReceipt(
             hypothesis_id=hypothesis_id,
             verdict=verdict,
             steps_executed=proc.steps,
@@ -692,10 +786,36 @@ class AnytimeScientist:
             reason=reason,
             provenance_sha256=_canonical_sha256(payload),
         )
+        if not dry_run or os.environ.get("FRACTALPUS_OPS_DIR"):
+            effective = (
+                not dry_run
+                and math.isfinite(receipt.e_value)
+                and receipt.verdict in {"CONFIRMED", "GRAVEYARDED", "CEILING_ABORT"}
+            )
+            _emit_rsi_decision_effect(
+                action="evaluate_stream",
+                before="pending",
+                after=f"{receipt.verdict}:e={receipt.e_value:.4f}",
+                receipt_id=receipt.provenance_sha256[:16] or hypothesis_id,
+                effective=effective,
+                crashed=False,
+                provenance="dry_run" if dry_run else "live_execution",
+                ops_dir=self.state_dir.parent if self.state_dir is not None else None,
+                detail={
+                    "hypothesis_id": hypothesis_id,
+                    "verdict": receipt.verdict,
+                    "reason": receipt.reason,
+                    "steps_executed": receipt.steps_executed,
+                    "ess": ess,
+                    "clipping_rate": clipping_rate,
+                    "dry_run": dry_run,
+                },
+            )
+        return receipt
 
 
 def _run_self_test() -> int:
-    cfg = AnytimeConfig(alpha=0.05, max_steps=100, ceiling_window=10, value_bounds=(-1.0, 1.0))
+    cfg = AnytimeConfig(alpha=0.05, ceiling_window=10, value_bounds=(-1.0, 1.0))
     sci = AnytimeScientist(config=cfg)
 
     pos_receipt = sci.evaluate_stream("hyp-pos", [0.4] * 60, ess=80.0, clipping_rate=0.05)
@@ -707,7 +827,7 @@ def _run_self_test() -> int:
     assert neg_receipt.steps_executed < 50
 
     ceil_sci = AnytimeScientist(
-        config=AnytimeConfig(alpha=0.05, max_steps=100, ceiling_window=5, value_bounds=(-1.0, 1.0))
+        config=AnytimeConfig(alpha=0.05, ceiling_window=5, value_bounds=(-1.0, 1.0))
     )
     ceil_receipt = ceil_sci.evaluate_stream("hyp-ceil", [1.0] * 30, ess=80.0, clipping_rate=0.05)
     assert ceil_receipt.verdict == "CEILING_ABORT", f"expected CEILING_ABORT, got {ceil_receipt}"
@@ -1053,7 +1173,7 @@ class ExperimentScientist:
         if ceiling_saturated and verdict == "PROMOTE":
             verdict = "INCONCLUSIVE"
 
-        return ExperimentReceipt(
+        receipt = ExperimentReceipt(
             hypothesis_id=hypothesis.hypothesis_id,
             hypothesis_hash=hypothesis.hypothesis_hash,
             pre_registered_utc=hypothesis.pre_registered_utc,
@@ -1072,6 +1192,29 @@ class ExperimentScientist:
             verdict=verdict,
             notes=notes,
         )
+        effective = math.isfinite(receipt.final_e_value) and receipt.verdict in {
+            "PROMOTE",
+            "REJECT",
+        }
+        _emit_rsi_decision_effect(
+            action="evaluate_paired_blind",
+            before=f"hypothesis:{receipt.hypothesis_hash[:12]}",
+            after=f"{receipt.verdict}:e={receipt.final_e_value:.4f}:n={receipt.num_pairs}",
+            receipt_id=receipt.provenance_sha256[:16] or receipt.hypothesis_id,
+            effective=effective,
+            crashed=False,
+            ops_dir=self.state_dir.parent if self.state_dir is not None else None,
+            detail={
+                "hypothesis_id": receipt.hypothesis_id,
+                "verdict": receipt.verdict,
+                "num_pairs": receipt.num_pairs,
+                "wins": receipt.wins,
+                "losses": receipt.losses,
+                "ties": receipt.ties,
+                "ceiling_saturated": ceiling_saturated,
+            },
+        )
+        return receipt
 
     @staticmethod
     def emit_receipt(receipt: ExperimentReceipt, output_path: Path | str) -> Path:

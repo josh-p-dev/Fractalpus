@@ -1,0 +1,598 @@
+"""Cryptographic signing and fail-closed verification for Domain Pack C5 tablets.
+
+Wraps ``fractalpus.proof_carrying_capsules`` primitives (``CAPSULE_SCHEMA_VERSION``,
+``CapsuleKeyring``, ``ProofCarryingCapsule``) with strict tablet budget, hygiene,
+expiry, revocation, and leakage-attestation checks.
+
+Pure Python 3.10+ stdlib + internal Fractalpus imports. ``python -I`` safe.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+import hashlib
+from typing import Any
+
+from fractalpus.proof_carrying_capsules import (
+    CAPSULE_SCHEMA_VERSION,
+    CapsuleKeyring,
+    ProofCarryingCapsule,
+)
+from fractalpus.tablets_federated.schema import (
+    CAPSULE_KIND,
+    SIGNATURE_SCHEMES,
+    DomainPackTablet,
+    SignedTabletCapsule,
+    TabletBudgetError,
+    TabletSchemaError,
+    compute_capsule_id,
+    parse_iso_utc,
+    utc_now_iso,
+    validate_tablet_budget,
+)
+from fractalpus.tablets_federated.scrubber import (
+    TabletHygieneError,
+    TabletHygieneReport,
+    assert_tablet_clean,
+    scan_tablet_hygiene,
+)
+
+__all__ = [
+    "TabletKeyring",
+    "TabletSigningError",
+    "TabletTrustPolicy",
+    "TabletVerificationResult",
+    "sign_tablet_capsule",
+    "to_proof_carrying_capsule",
+    "verify_tablet_capsule",
+]
+
+
+class TabletSigningError(ValueError):
+    """Raised when signing a Domain Pack tablet capsule fails."""
+
+
+@dataclass(frozen=True)
+class TabletTrustPolicy:
+    """Fail-closed trust policy governing Domain Pack tablet capsule admission."""
+
+    trusted_key_ids: tuple[str, ...] = ()
+    revoked_key_ids: tuple[str, ...] = ()
+    revoked_capsule_ids: tuple[str, ...] = ()
+    revoked_tablet_ids: tuple[str, ...] = ()
+    allowed_schemes: tuple[str, ...] = SIGNATURE_SCHEMES
+    require_signature: bool = True
+    allow_expired: bool = False
+    forbidden_patterns: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TabletVerificationResult:
+    """Structured result emitted by :func:`verify_tablet_capsule`."""
+
+    valid: bool
+    status: str
+    reason: str
+    capsule_id: str
+    tablet_id: str
+    signature_scheme: str
+    signature_valid: bool
+    hygiene_clean: bool
+    budget_bytes: int
+    verified_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "valid": bool(self.valid),
+            "status": str(self.status),
+            "reason": str(self.reason),
+            "capsule_id": str(self.capsule_id),
+            "tablet_id": str(self.tablet_id),
+            "signature_scheme": str(self.signature_scheme),
+            "signature_valid": bool(self.signature_valid),
+            "hygiene_clean": bool(self.hygiene_clean),
+            "budget_bytes": int(self.budget_bytes),
+            "verified_utc": str(self.verified_utc),
+        }
+
+
+class TabletKeyring:
+    """Keyring composing ``CapsuleKeyring`` with optional ``ed25519-envelope`` signers."""
+
+    def __init__(
+        self,
+        hmac_keys: Mapping[str, bytes | str] | None = None,
+        ed25519_signers: Mapping[str, Callable[[bytes], bytes]] | None = None,
+        ed25519_verifiers: Mapping[str, Callable[[bytes, bytes], bool]] | None = None,
+    ) -> None:
+        self._capsule_keyring = CapsuleKeyring(
+            hmac_keys=hmac_keys,
+            ed25519_verifiers=ed25519_verifiers,
+        )
+        self._ed25519_signers: dict[str, Callable[[bytes], bytes]] = {}
+        if ed25519_signers:
+            for key_id, signer in ed25519_signers.items():
+                self.register_ed25519_signer(key_id, signer)
+
+    @property
+    def capsule_keyring(self) -> CapsuleKeyring:
+        """Return the underlying :class:`CapsuleKeyring` instance."""
+        return self._capsule_keyring
+
+    def add_hmac_key(self, key_id: str, secret: bytes | str) -> None:
+        """Register an HMAC-SHA256 shared secret under *key_id*."""
+        kid = str(key_id).strip()
+        if not kid:
+            raise TabletSigningError("key_id must be non-empty")
+        self._capsule_keyring.add_hmac_key(kid, secret)
+
+    def register_ed25519_signer(
+        self,
+        key_id: str,
+        signer: Callable[[bytes], bytes],
+    ) -> None:
+        """Register an ``ed25519-envelope`` signing callable under *key_id*."""
+        kid = str(key_id).strip()
+        if not kid:
+            raise TabletSigningError("key_id must be non-empty")
+        if not callable(signer):
+            raise TypeError("ed25519 signer must be callable")
+        self._ed25519_signers[kid] = signer
+
+    def register_ed25519_verifier(
+        self,
+        key_id: str,
+        verifier: Callable[[bytes, bytes], bool],
+    ) -> None:
+        """Register an ``ed25519-envelope`` verification callable under *key_id*."""
+        kid = str(key_id).strip()
+        if not kid:
+            raise TabletSigningError("key_id must be non-empty")
+        self._capsule_keyring.register_ed25519_verifier(kid, verifier)
+
+    def sign(self, scheme: str, key_id: str, payload: bytes) -> str:
+        """Sign *payload* using *scheme* and *key_id*, returning lowercase hex."""
+        alg = str(scheme).strip().lower()
+        kid = str(key_id).strip()
+        if not kid:
+            raise TabletSigningError("key_id must be non-empty")
+        if alg == "hmac-sha256":
+            try:
+                return self._capsule_keyring.sign_hmac(kid, payload).lower()
+            except KeyError as exc:
+                raise TabletSigningError(f"unknown HMAC key_id: {kid}") from exc
+        if alg == "ed25519-envelope":
+            signer = self._ed25519_signers.get(kid)
+            if signer is None:
+                raise TabletSigningError(f"unknown ed25519 signer key_id: {kid}")
+            try:
+                sig_bytes = signer(payload)
+            except Exception as exc:
+                raise TabletSigningError(f"ed25519 signer failed for {kid}: {exc}") from exc
+            if not isinstance(sig_bytes, (bytes, bytearray, memoryview)):
+                raise TabletSigningError(
+                    f"ed25519 signer for {kid} must return bytes-like output"
+                )
+            return bytes(sig_bytes).hex().lower()
+        raise TabletSigningError(f"unsupported signature scheme: {scheme!r}")
+
+    def verify(self, scheme: str, key_id: str, payload: bytes, sig_hex: str) -> bool:
+        """Verify *sig_hex* over *payload* using the underlying ``CapsuleKeyring``."""
+        return self._capsule_keyring.verify(scheme, key_id, payload, sig_hex)
+
+
+def sign_tablet_capsule(
+    tablet: DomainPackTablet,
+    keyring: TabletKeyring,
+    key_id: str,
+    *,
+    signature_scheme: str = "hmac-sha256",
+    publisher_id: str | None = None,
+    created_utc: str | None = None,
+    expiry_utc: str | None = None,
+    min_fractalpus_version: str = "0.1.0",
+    parent_capsule_ids: Sequence[str] = (),
+    forbidden_patterns: Sequence[str] = (),
+) -> SignedTabletCapsule:
+    """Wrap *tablet* into a hygiene-attested, content-addressed, signed capsule."""
+    scheme = str(signature_scheme).strip().lower()
+    if scheme not in SIGNATURE_SCHEMES:
+        raise TabletSigningError(f"unsupported signature scheme: {signature_scheme!r}")
+
+    kid = str(key_id).strip()
+    if not kid:
+        raise TabletSigningError("key_id must be non-empty")
+
+    if not isinstance(tablet, DomainPackTablet):
+        raise TabletSigningError(
+            f"tablet must be a DomainPackTablet, got {type(tablet).__name__}"
+        )
+
+    raw_tablet_bytes = tablet.canonical_bytes()
+    byte_size = validate_tablet_budget(raw_tablet_bytes)
+
+    created = str(created_utc) if created_utc is not None else tablet.created_utc
+    expiry = str(expiry_utc) if expiry_utc is not None else tablet.expiry_utc
+    created_dt = parse_iso_utc(created, "created_utc")
+    expiry_dt = parse_iso_utc(expiry, "expiry_utc")
+    if expiry_dt <= created_dt:
+        raise TabletSigningError("expiry_utc must be strictly after created_utc")
+
+    tablet_dict = tablet.to_dict()
+    hygiene_report: TabletHygieneReport = assert_tablet_clean(
+        tablet_dict,
+        forbidden_patterns=forbidden_patterns,
+    )
+
+    tablet_sha256 = hashlib.sha256(raw_tablet_bytes).hexdigest()
+    proof_certificate: dict[str, Any] = {
+        "capsule_kind": CAPSULE_KIND,
+        "tablet_id": tablet.tablet_id,
+        "domain_pack": tablet.domain_pack,
+        "tablet_sha256": tablet_sha256,
+        "byte_size": byte_size,
+        "schema_version": tablet.schema_version,
+    }
+
+    pub_id = str(publisher_id) if publisher_id is not None else tablet.publisher_id
+    draft = SignedTabletCapsule(
+        schema_version=CAPSULE_SCHEMA_VERSION,
+        capsule_kind=CAPSULE_KIND,
+        capsule_id="",
+        tablet_id=tablet.tablet_id,
+        domain_pack=tablet.domain_pack,
+        publisher_id=pub_id,
+        created_utc=created,
+        expiry_utc=expiry,
+        min_fractalpus_version=str(min_fractalpus_version),
+        parent_capsule_ids=tuple(str(pid) for pid in parent_capsule_ids),
+        tablet=tablet_dict,
+        proof_certificate=proof_certificate,
+        leakage_attestation_digest=hygiene_report.digest_sha256,
+        signature_scheme=scheme,
+        signature=None,
+    )
+
+    # Ensure capsule envelope metadata is also free of hygiene violations before signing.
+    assert_tablet_clean(draft.canonical_body(), forbidden_patterns=forbidden_patterns)
+
+    capsule_id = compute_capsule_id(draft.canonical_body())
+    unsigned = replace(draft, capsule_id=capsule_id)
+    sig_hex = keyring.sign(scheme, kid, unsigned.signing_bytes())
+    return replace(
+        unsigned,
+        signature={
+            "algorithm": scheme,
+            "key_id": kid,
+            "sig_hex": sig_hex,
+        },
+    )
+
+
+def verify_tablet_capsule(
+    capsule: SignedTabletCapsule | Mapping[str, Any],
+    trust_policy: TabletTrustPolicy,
+    *,
+    keyring: TabletKeyring | None = None,
+    now_utc: str | None = None,
+) -> TabletVerificationResult:
+    """Fail-closed verification of a :class:`SignedTabletCapsule` under *trust_policy*."""
+    verified_ts = str(now_utc) if now_utc is not None else utc_now_iso()
+
+    def _reject(
+        reason: str,
+        *,
+        capsule_id: str = "",
+        tablet_id: str = "",
+        signature_scheme: str = "",
+        signature_valid: bool = False,
+        hygiene_clean: bool = False,
+        budget_bytes: int = 0,
+    ) -> TabletVerificationResult:
+        return TabletVerificationResult(
+            valid=False,
+            status="REJECTED",
+            reason=reason,
+            capsule_id=capsule_id,
+            tablet_id=tablet_id,
+            signature_scheme=signature_scheme,
+            signature_valid=signature_valid,
+            hygiene_clean=hygiene_clean,
+            budget_bytes=budget_bytes,
+            verified_utc=verified_ts,
+        )
+
+    # 1. Parse capsule and validate capsule kind.
+    try:
+        parsed = (
+            capsule
+            if isinstance(capsule, SignedTabletCapsule)
+            else SignedTabletCapsule.from_dict(capsule)
+        )
+    except (TabletSchemaError, ValueError, TypeError, KeyError) as exc:
+        return _reject(f"malformed_capsule:{exc}")
+
+    if parsed.capsule_kind != CAPSULE_KIND:
+        return _reject(
+            "invalid_capsule_kind",
+            capsule_id=parsed.capsule_id,
+            tablet_id=parsed.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+        )
+
+    # 2. Verify content-addressed capsule_id.
+    try:
+        expected_capsule_id = compute_capsule_id(parsed.canonical_body())
+    except TabletSchemaError as exc:
+        return _reject(
+            f"canonicalization_error:{exc}",
+            capsule_id=parsed.capsule_id,
+            tablet_id=parsed.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+        )
+    if parsed.capsule_id != expected_capsule_id:
+        return _reject(
+            "capsule_id_mismatch",
+            capsule_id=parsed.capsule_id,
+            tablet_id=parsed.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+        )
+
+    # 3. Re-parse embedded tablet (enforces strict < MAX_TABLET_BYTES and tablet_id).
+    try:
+        tablet = DomainPackTablet.from_dict(parsed.tablet)
+        budget_bytes = tablet.byte_size()
+    except TabletBudgetError as exc:
+        return _reject(
+            f"tablet_budget_exceeded:{exc}",
+            capsule_id=parsed.capsule_id,
+            tablet_id=parsed.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+        )
+    except (TabletSchemaError, ValueError, TypeError, KeyError) as exc:
+        return _reject(
+            f"invalid_tablet:{exc}",
+            capsule_id=parsed.capsule_id,
+            tablet_id=parsed.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+        )
+
+    if parsed.tablet_id != tablet.tablet_id:
+        return _reject(
+            "tablet_id_mismatch",
+            capsule_id=parsed.capsule_id,
+            tablet_id=parsed.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+            budget_bytes=budget_bytes,
+        )
+    if parsed.domain_pack != tablet.domain_pack:
+        return _reject(
+            "domain_pack_mismatch",
+            capsule_id=parsed.capsule_id,
+            tablet_id=tablet.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+            budget_bytes=budget_bytes,
+        )
+
+    # 4. Revocation checks.
+    if parsed.capsule_id in trust_policy.revoked_capsule_ids:
+        return _reject(
+            "capsule_revoked",
+            capsule_id=parsed.capsule_id,
+            tablet_id=tablet.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+            budget_bytes=budget_bytes,
+        )
+    if tablet.tablet_id in trust_policy.revoked_tablet_ids:
+        return _reject(
+            "tablet_revoked",
+            capsule_id=parsed.capsule_id,
+            tablet_id=tablet.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+            budget_bytes=budget_bytes,
+        )
+
+    # 5. Expiry checks (capsule and embedded tablet).
+    if not trust_policy.allow_expired:
+        try:
+            now_dt = parse_iso_utc(verified_ts, "now_utc")
+            cap_exp_dt = parse_iso_utc(parsed.expiry_utc, "expiry_utc")
+            tab_exp_dt = parse_iso_utc(tablet.expiry_utc, "tablet.expiry_utc")
+        except (TabletSchemaError, ValueError, TypeError):
+            return _reject(
+                "invalid_expiry_timestamp",
+                capsule_id=parsed.capsule_id,
+                tablet_id=tablet.tablet_id,
+                signature_scheme=parsed.signature_scheme,
+                budget_bytes=budget_bytes,
+            )
+        if now_dt > cap_exp_dt or now_dt > tab_exp_dt:
+            return _reject(
+                "capsule_expired",
+                capsule_id=parsed.capsule_id,
+                tablet_id=tablet.tablet_id,
+                signature_scheme=parsed.signature_scheme,
+                budget_bytes=budget_bytes,
+            )
+
+    # 6. Allowed signature scheme check.
+    parsed_scheme = str(parsed.signature_scheme).strip().lower()
+    allowed_schemes = {str(s).strip().lower() for s in trust_policy.allowed_schemes}
+    if parsed_scheme not in allowed_schemes:
+        return _reject(
+            "disallowed_signature_scheme",
+            capsule_id=parsed.capsule_id,
+            tablet_id=tablet.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+            budget_bytes=budget_bytes,
+        )
+
+    # 7. Detached signature & trust-policy checks.
+    sig_valid = False
+    if parsed.signature is None:
+        if trust_policy.require_signature:
+            return _reject(
+                "missing_signature",
+                capsule_id=parsed.capsule_id,
+                tablet_id=tablet.tablet_id,
+                signature_scheme=parsed.signature_scheme,
+                budget_bytes=budget_bytes,
+            )
+    else:
+        alg = str(parsed.signature.get("algorithm", "")).strip().lower()
+        key_id = str(parsed.signature.get("key_id", "")).strip()
+        sig_hex = str(parsed.signature.get("sig_hex", ""))
+        if alg != parsed_scheme:
+            return _reject(
+                "signature_scheme_mismatch",
+                capsule_id=parsed.capsule_id,
+                tablet_id=tablet.tablet_id,
+                signature_scheme=parsed.signature_scheme,
+                budget_bytes=budget_bytes,
+            )
+        if not key_id:
+            return _reject(
+                "missing_key_id",
+                capsule_id=parsed.capsule_id,
+                tablet_id=tablet.tablet_id,
+                signature_scheme=parsed.signature_scheme,
+                budget_bytes=budget_bytes,
+            )
+        if key_id in trust_policy.revoked_key_ids:
+            return _reject(
+                "key_revoked",
+                capsule_id=parsed.capsule_id,
+                tablet_id=tablet.tablet_id,
+                signature_scheme=parsed.signature_scheme,
+                budget_bytes=budget_bytes,
+            )
+        if trust_policy.trusted_key_ids and key_id not in trust_policy.trusted_key_ids:
+            return _reject(
+                "untrusted_key",
+                capsule_id=parsed.capsule_id,
+                tablet_id=tablet.tablet_id,
+                signature_scheme=parsed.signature_scheme,
+                budget_bytes=budget_bytes,
+            )
+        if keyring is None:
+            return _reject(
+                "missing_keyring",
+                capsule_id=parsed.capsule_id,
+                tablet_id=tablet.tablet_id,
+                signature_scheme=parsed.signature_scheme,
+                budget_bytes=budget_bytes,
+            )
+        if not keyring.verify(alg, key_id, parsed.signing_bytes(), sig_hex):
+            return _reject(
+                "invalid_signature",
+                capsule_id=parsed.capsule_id,
+                tablet_id=tablet.tablet_id,
+                signature_scheme=parsed.signature_scheme,
+                budget_bytes=budget_bytes,
+            )
+        sig_valid = True
+
+    # 8. Proof certificate consistency checks.
+    cert = parsed.proof_certificate
+    if (
+        not isinstance(cert, Mapping)
+        or cert.get("tablet_id") != tablet.tablet_id
+        or cert.get("capsule_kind") != CAPSULE_KIND
+    ):
+        return _reject(
+            "invalid_proof_certificate",
+            capsule_id=parsed.capsule_id,
+            tablet_id=tablet.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+            signature_valid=sig_valid,
+            budget_bytes=budget_bytes,
+        )
+    if "tablet_sha256" in cert:
+        expected_tablet_sha = hashlib.sha256(tablet.canonical_bytes()).hexdigest()
+        if str(cert.get("tablet_sha256")) != expected_tablet_sha:
+            return _reject(
+                "proof_certificate_digest_mismatch",
+                capsule_id=parsed.capsule_id,
+                tablet_id=tablet.tablet_id,
+                signature_scheme=parsed.signature_scheme,
+                signature_valid=sig_valid,
+                budget_bytes=budget_bytes,
+            )
+    if "byte_size" in cert and cert.get("byte_size") != budget_bytes:
+        return _reject(
+            "proof_certificate_size_mismatch",
+            capsule_id=parsed.capsule_id,
+            tablet_id=tablet.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+            signature_valid=sig_valid,
+            budget_bytes=budget_bytes,
+        )
+
+    # 9. Full capsule canonical body hygiene scan.
+    body_report = scan_tablet_hygiene(
+        parsed.canonical_body(),
+        forbidden_patterns=trust_policy.forbidden_patterns,
+    )
+    if not body_report.clean:
+        return _reject(
+            "hygiene_violation",
+            capsule_id=parsed.capsule_id,
+            tablet_id=tablet.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+            signature_valid=sig_valid,
+            hygiene_clean=False,
+            budget_bytes=budget_bytes,
+        )
+
+    # 10. Non-circular leakage attestation digest check against embedded tablet.
+    tablet_report = scan_tablet_hygiene(
+        tablet.to_dict(),
+        forbidden_patterns=trust_policy.forbidden_patterns,
+    )
+    if not tablet_report.clean:
+        return _reject(
+            "hygiene_violation",
+            capsule_id=parsed.capsule_id,
+            tablet_id=tablet.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+            signature_valid=sig_valid,
+            hygiene_clean=False,
+            budget_bytes=budget_bytes,
+        )
+    if parsed.leakage_attestation_digest != tablet_report.digest_sha256:
+        return _reject(
+            "leakage_digest_mismatch",
+            capsule_id=parsed.capsule_id,
+            tablet_id=tablet.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+            signature_valid=sig_valid,
+            hygiene_clean=True,
+            budget_bytes=budget_bytes,
+        )
+
+    return TabletVerificationResult(
+        valid=True,
+        status="ACCEPTED",
+        reason="ok",
+        capsule_id=parsed.capsule_id,
+        tablet_id=tablet.tablet_id,
+        signature_scheme=parsed.signature_scheme,
+        signature_valid=sig_valid,
+        hygiene_clean=True,
+        budget_bytes=budget_bytes,
+        verified_utc=verified_ts,
+    )
+
+
+def to_proof_carrying_capsule(capsule: SignedTabletCapsule) -> ProofCarryingCapsule:
+    """Convert *capsule* into a :class:`ProofCarryingCapsule` via its adapter dict."""
+    if not isinstance(capsule, SignedTabletCapsule):
+        raise TabletSigningError(
+            f"capsule must be a SignedTabletCapsule, got {type(capsule).__name__}"
+        )
+    try:
+        assert_tablet_clean(capsule.tablet)
+    except TabletHygieneError:
+        raise
+    return ProofCarryingCapsule.from_dict(capsule.to_proof_capsule_dict())

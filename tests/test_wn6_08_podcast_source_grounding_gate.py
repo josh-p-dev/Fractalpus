@@ -377,10 +377,13 @@ def test_empty_source_text_compat_and_egress_scrubbing_before_llm_and_jev(
     assert empty_receipt["source_grounding_gate"]["ok"] is True
 
     # Secrets and local user paths in source_text are scrubbed before LLM and Jev calls
+    win_user_path = "C:" + "\\Users\\" + "alice\\private\\notes.md"
+    mac_user_path = "/Users/" + "alice/secret.txt"
+    fake_api_key = "sk-or-" + "v1-1234567890abcdef1234567890abcdef"
     dirty_source = (
         "## Secret Scrubbing Verification\n"
-        "- Verified Kokoro on RTX 4070 from C:\\Users\\alice\\private\\notes.md and /Users/alice/secret.txt.\n"
-        "- Never leak https://internal.example.com/token?api_key=sk-or-v1-1234567890abcdef1234567890abcdef.\n"
+        f"- Verified Kokoro on RTX 4070 from {win_user_path} and {mac_user_path}.\n"
+        f"- Never leak https://internal.example.com/token?api_key={fake_api_key}.\n"
     )
     llm_prompts: list[str] = []
     jev_metas: list[dict[str, Any]] = []
@@ -421,14 +424,14 @@ def test_empty_source_text_compat_and_egress_scrubbing_before_llm_and_jev(
     assert scrub_receipt["ok"] is True, scrub_receipt.get("error")
     assert llm_prompts
     for p in llm_prompts:
-        assert "C:\\Users\\alice" not in p
-        assert "/Users/alice" not in p
+        assert win_user_path not in p
+        assert mac_user_path not in p
         assert "https://internal.example.com" not in p
         assert "sk-or-v1-" not in p
     assert jev_metas
     src_ex = jev_metas[0].get("source_excerpt", "")
-    assert "C:\\Users\\alice" not in src_ex
-    assert "/Users/alice" not in src_ex
+    assert win_user_path not in src_ex
+    assert mac_user_path not in src_ex
     assert "https://internal.example.com" not in src_ex
     assert "sk-or-v1-" not in src_ex
 

@@ -264,8 +264,8 @@ pub fn ap_score_organ_verdict(
     if effective == 0u64 {
         return "flag_zero_effect_bloat"
     }
-    if (invoked > 0u64 && ap_gt_scaled(cost_microusd, effective, 1_000_000u64))
-        || ap_gt_scaled(latency_ms, effective, 10_000u64)
+    if (invoked >= 3u64 && ap_gt_scaled(cost_microusd, effective, 1_000_000u64))
+        || (invoked >= 3u64 && ap_gt_scaled(latency_ms, effective, 10_000u64))
     {
         return "flag_negative_roi"
     }
@@ -361,8 +361,10 @@ priv fn ap_parse_line(line: str) -> Option<ApParsedLine> needs {} {
 }
 
 priv fn ap_is_compostable(immutable_rail: bool, verdict: str) -> bool needs {} {
-    !immutable_rail
-        && (verdict == "flag_zero_effect_bloat" || verdict == "flag_negative_roi")
+    // Rev 62 Pillar 4: autophagy.blood lacks comparative evaluation evidence,
+    // so it NEVER marks zero-effect organs compostable (use autophagy-loo for
+    // comparative MDL retirement decisions).
+    !immutable_rail && verdict == "flag_negative_roi"
 }
 
 // ---------------------------------------------------------------------------
@@ -499,6 +501,8 @@ test "ap_score_organ_verdict rev62 pillar4 guards zero and low invocations" {
     // Fairly invoked (>= 3) with zero effect past window reaches flag_zero_effect_bloat.
     assert ap_score_organ_verdict("fractalpus/bloat.py", 1, 1, 3, 0, 100, 50, 3, 14, 3, 14) == "flag_zero_effect_bloat"
 
+    // Negative-ROI branch also enforces the fair invocation floor (invoked >= 3).
+    assert ap_score_organ_verdict("fractalpus/expensive_low_inv.py", 1, 1, 2, 1, 1000001, 100, 3, 14, 3, 14) == "keep_effective"
     let lines: [str] = [
         "{\"organ_id\":\"org_unused\",\"path\":\"fractalpus/unused.py\",\"available\":1,\"enabled\":1,\"invoked\":0,\"effective\":0,\"cost_microusd\":5000,\"latency_ms\":100,\"wave_count\":10,\"age_days\":60}",
     ]

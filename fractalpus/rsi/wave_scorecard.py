@@ -51,6 +51,24 @@ except Exception:  # noqa: BLE001
     _ew_observed_savings = None
 
 
+try:
+    from fractalpus.consolidation.autophagy import extract_wave_id as _extract_wave_id
+except Exception:  # noqa: BLE001
+    _extract_wave_id = None
+
+
+def _row_wave_id(row: Mapping[str, Any]) -> str:
+    if _extract_wave_id is not None:
+        return str(_extract_wave_id(dict(row)) or "").strip()
+    detail = row.get("detail") if isinstance(row.get("detail"), Mapping) else {}
+    return str(row.get("wave_id") or detail.get("wave_id") or "").strip()
+
+
+_NON_INVOCATION_STATES: frozenset[str] = frozenset(
+    {"discovered", "available", "enabled", "registered", "disabled", "skipped"}
+)
+
+
 SCHEMA_VERSION = "1.0"
 DEFAULT_BANNER_MAX_CHARS = 320
 _ZERO_DOLLAR_MODES: frozenset[str] = frozenset({"system1", "native_blood"})
@@ -382,7 +400,7 @@ def _compute_organ_effectiveness_kpi(
         if not isinstance(row, Mapping):
             continue
         if wave_id:
-            row_wave = str(row.get("wave_id") or "").strip()
+            row_wave = _row_wave_id(row)
             if row_wave and row_wave != wave_id:
                 continue
         organ = str(
@@ -391,7 +409,7 @@ def _compute_organ_effectiveness_kpi(
         if not organ:
             continue
         state = str(row.get("state") or "").strip().lower()
-        if state == "discovered":
+        if state in _NON_INVOCATION_STATES:
             known_organs.add(organ)
             continue
         if not _is_live_event(row):

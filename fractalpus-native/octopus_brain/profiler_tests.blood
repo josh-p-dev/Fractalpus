@@ -182,7 +182,8 @@ test "ap_score_organ_verdict and ledger detect zero-effect bloat" {
     ]
     let out = provide { std.sys.Random.Fixed } { ap_score_ledger_jsonl(lines, 3, 14)? }
     assert out.contains("\"verdict\":\"flag_zero_effect_bloat\"")
-    assert out.contains("\"compostable\":true")
+    // Rev 62 Pillar 4: uncompared zero-effect verdict is never compostable without comparative evaluation.
+    assert out.contains("\"compostable\":false")
 }
 
 // ============================================================================
@@ -190,12 +191,12 @@ test "ap_score_organ_verdict and ledger detect zero-effect bloat" {
 // ============================================================================
 
 test "ap_score_organ_verdict detects negative ROI vs keep_effective" {
-    // High cost (> effective * 1_000_000)
-    assert ap_score_organ_verdict("fractalpus/expensive.py", 1, 1, 1, 1, 1000001, 100, 3, 14, 3, 14) == "flag_negative_roi"
-    // High latency (> effective * 10_000)
-    assert ap_score_organ_verdict("fractalpus/slow.py", 1, 1, 1, 1, 100, 10001, 3, 14, 3, 14) == "flag_negative_roi"
+    // High cost (> effective * 1_000_000) with fair invocations (>= 3)
+    assert ap_score_organ_verdict("fractalpus/expensive.py", 1, 1, 3, 1, 1000001, 100, 3, 14, 3, 14) == "flag_negative_roi"
+    // High latency (> effective * 10_000) with fair invocations (>= 3)
+    assert ap_score_organ_verdict("fractalpus/slow.py", 1, 1, 3, 1, 100, 10001, 3, 14, 3, 14) == "flag_negative_roi"
     // Exactly at threshold -> keep_effective
-    assert ap_score_organ_verdict("fractalpus/healthy.py", 1, 1, 1, 1, 1000000, 10000, 3, 14, 3, 14) == "keep_effective"
+    assert ap_score_organ_verdict("fractalpus/healthy.py", 1, 1, 3, 1, 1000000, 10000, 3, 14, 3, 14) == "keep_effective"
 }
 
 // ============================================================================

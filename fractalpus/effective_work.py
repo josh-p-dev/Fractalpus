@@ -122,13 +122,22 @@ def extract_comparative_evaluation_evidence(
 
     containers: list[Mapping[str, Any]] = []
     comp_blocks: list[Mapping[str, Any]] = []
+    enclosing_estimated = False
     for base in (record, record.get("detail"), record.get("provenance")):
         if not isinstance(base, Mapping):
+            continue
+        if is_estimated_benefit(base):
+            enclosing_estimated = True
+        if base.get("comparative_evaluated") is False:
             continue
         containers.append(base)
         for comp_key in ("comparative_evaluation", "comparative_eval"):
             nested = base.get(comp_key)
             if isinstance(nested, Mapping):
+                # Rev 62 Pillar 4: explicitly unevaluated comparative blocks MUST NOT
+                # authorize retirement even if they carry verdict/harmful/redundant fields.
+                if nested.get("evaluated") is False:
+                    continue
                 comp_blocks.append(nested)
                 containers.append(nested)
 
@@ -138,9 +147,8 @@ def extract_comparative_evaluation_evidence(
         if tag not in reasons:
             reasons.append(tag)
 
-    for block in comp_blocks:
-        if block.get("evaluated") is not False:
-            result["evaluated"] = True
+    for _block in comp_blocks:
+        result["evaluated"] = True
 
     for src in containers:
         if src.get("comparative_evaluated") is True:
@@ -197,7 +205,7 @@ def extract_comparative_evaluation_evidence(
                 result["negative_marginal_utility"] = True
                 _add_reason("negative_mdl_delta")
 
-        if not is_estimated_benefit(src):
+        if not enclosing_estimated and not is_estimated_benefit(src):
             mb = src.get("measured_benefit")
             savings_srcs = [mb] if isinstance(mb, Mapping) else [src]
             for ssrc in savings_srcs:

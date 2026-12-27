@@ -1059,22 +1059,60 @@ def _extract_borax_shelfware_list(
     return []
 
 
+def _coerce_invoked_int(raw: Any) -> int | None:
+    """Strictly coerce non-bool numeric invocation counts (including numeric strings)."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, float):
+        return int(raw) if raw >= 0 and raw.is_integer() else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            val = int(text)
+        except ValueError:
+            return None
+        return val if val >= 0 else None
+    return None
+
+
 def _is_blocked_from_compost_plan(item: Mapping[str, Any]) -> bool:
-    """Fail-closed Pillar 4 guard: never compost/delete invoked==0 or UNREALIZED_POTENTIAL organs."""
+    """Fail-closed Pillar 4 guard: require positive fair invocations AND comparative justification."""
     classification = str(item.get("classification") or "").strip().upper()
     if classification in {UNREALIZED_POTENTIAL_TAG, INTEGRATION_GAP_TAG, ACTIVE_LOW_EFFECT_TAG}:
+        return True
+    utilization_state = str(item.get("utilization_state") or "").strip().upper()
+    if utilization_state in {UNREALIZED_POTENTIAL_TAG, INTEGRATION_GAP_TAG}:
         return True
     action = str(item.get("recommended_action") or "").strip().lower()
     if action in {"diagnose_and_integrate", "investigate_and_comparatively_evaluate"}:
         return True
     if item.get("compost_candidate") is False:
         return True
-    for key in ("total_invoked", "invoked"):
+
+    saw_invoked_key = False
+    max_invoked = -1
+    for key in ("total_invoked", "invoked", "invoked_count"):
         if key in item:
-            val = _coerce_nonneg_int(item.get(key))
-            if val == 0:
+            saw_invoked_key = True
+            val = _coerce_invoked_int(item.get(key))
+            if val is None or val <= 0:
                 return True
-    return False
+            max_invoked = max(max_invoked, val)
+    if not saw_invoked_key or max_invoked < DEFAULT_MIN_FAIR_EVAL_INVOCATIONS:
+        return True
+
+    comp_ev = item.get("comparative_evidence")
+    if isinstance(comp_ev, Mapping):
+        return comp_ev.get("retirement_justified") is not True
+    reason_str = str(item.get("reason") or "").strip()
+    if reason_str.startswith("fair_eval_comparative_retirement:"):
+        return False
+    # Fail closed when comparative retirement evidence is absent.
+    return True
 
 
 def _compute_entropy_score(
@@ -2369,12 +2407,24 @@ def detect_stagnant_overlays_and_organs(
         if count >= threshold:
             candidates.append(_make_stagnant_candidate(oid, "overlay", state, count, threshold))
 
+    shelfware = detect_borax_shelfware_organs(
+        ops_path,
+        min_zero_effective_waves=min_zero_effective_waves,
+        min_fair_eval_invocations=min_fair_eval_invocations,
+    )
+    eligible_organ_ids = {sw["organ_id"] for sw in shelfware["borax_shelfware_organs"]}
+    blocked_organ_ids = set(shelfware["integration_gap_ids"]) | set(
+        shelfware["active_low_effect_ids"]
+    )
+
     organs = _collect_organ_entries(ops_path)
     for item_id, entry in organs.items():
         state = entry["state"]
         if not _is_active_or_qualified(state):
             continue
-        if entry.get("explicit_invoked") == 0:
+        # Rev 62 Pillar 4: legacy release-history stagnation CANNOT bypass shelfware
+        # eligibility or retire UNREALIZED_POTENTIAL / ACTIVE_LOW_EFFECT organs.
+        if item_id in blocked_organ_ids or item_id not in eligible_organ_ids:
             continue
         count = entry["explicit"]
         if count is None:
@@ -2382,11 +2432,6 @@ def detect_stagnant_overlays_and_organs(
         if count >= threshold:
             candidates.append(_make_stagnant_candidate(item_id, entry["kind"], state, count, threshold))
 
-    shelfware = detect_borax_shelfware_organs(
-        ops_path,
-        min_zero_effective_waves=min_zero_effective_waves,
-        min_fair_eval_invocations=min_fair_eval_invocations,
-    )
     by_id: dict[str, dict[str, Any]] = {item["id"]: item for item in candidates}
     for sw in shelfware["borax_shelfware_organs"]:
         oid = sw["organ_id"]

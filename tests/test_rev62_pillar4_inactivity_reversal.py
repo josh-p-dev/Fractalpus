@@ -380,3 +380,99 @@ def test_persistent_instructions_encode_pillar4_without_inactivity_compost_rules
         )
         for pat in forbidden_patterns:
             assert not pat.search(text), f"{rel_path} contains residual inactivity-compost rule: {pat.pattern}"
+
+
+def test_astra_p1_cures_stagnation_unevaluated_planner_and_scorecard(tmp_path: Path) -> None:
+    """Regression coverage for Shift-Left Astra Pass-1 P1 findings #1, #2, #3, #5."""
+    from fractalpus.effective_work import extract_comparative_evaluation_evidence
+    from fractalpus.rsi.wave_scorecard import compute_wave_scorecard
+
+    # P1 #1: Legacy release history without invocation counts + enabled event NEVER enters compost_ids
+    repo = _init_git_repo(tmp_path)
+    ops_dir = repo / ".ops"
+    _write_jsonl(
+        ops_dir / "consolidation" / "organ_release_history.jsonl",
+        [
+            {"organ_id": "silent_legacy_organ", "release_tag": "r1", "pareto_dominates": False},
+            {"organ_id": "silent_legacy_organ", "release_tag": "r2", "pareto_dominates": False},
+        ],
+    )
+    _write_jsonl(
+        ops_dir / "capability_ledger.jsonl",
+        [
+            {
+                "schema_version": "1.0",
+                "capability_id": "silent_legacy_organ",
+                "kind": "organ",
+                "state": "enabled",
+                "provenance": "live_execution",
+                "detail": {"wave_id": "w1"},
+            }
+        ],
+    )
+    stag = detect_stagnant_overlays_and_organs(ops_dir, max_non_dominating_releases=2)
+    assert "silent_legacy_organ" not in stag["compost_ids"]
+
+    # P1 #2: Explicitly unevaluated comparative block & enclosing estimated=True MUST NOT justify retirement
+    ev_uneval = extract_comparative_evaluation_evidence(
+        {"detail": {"comparative_evaluation": {"evaluated": False, "verdict": "harmful"}}}
+    )
+    assert ev_uneval["evaluated"] is False
+    assert ev_uneval["retirement_justified"] is False
+
+    ev_est = extract_comparative_evaluation_evidence(
+        {"estimated": True, "detail": {"measured_benefit": {"saved_ms": -5.0}}}
+    )
+    assert ev_est["retirement_justified"] is False
+
+    # P1 #3: Fail-closed deletion planner blocks invoked_count=0, total_invoked="0",
+    # utilization_state="UNREALIZED_POTENTIAL", and missing comparative evidence.
+    bad_findings = {
+        "cement_tests": {"cement_tests": []},
+        "ssot_drift": {"literal_drifts": []},
+        "borax_shelfware": {
+            "borax_shelfware_organs": [
+                {"organ_id": "b1", "path": "fractalpus/organ_probes/b1.py", "invoked_count": 0},
+                {"organ_id": "b2", "path": "fractalpus/organ_probes/b2.py", "total_invoked": "0"},
+                {
+                    "organ_id": "b3",
+                    "path": "fractalpus/organ_probes/b3.py",
+                    "total_invoked": 5,
+                    "utilization_state": UNREALIZED_POTENTIAL_TAG,
+                },
+                {"organ_id": "b4", "path": "fractalpus/organ_probes/b4.py", "total_invoked": 5},
+            ]
+        },
+    }
+    plan = build_entropy_reaper_pr_plan(repo, bad_findings, ops_dir=ops_dir, dry_run=True)
+    assert plan["safe_candidates"] == []
+    assert len(plan["skipped_unrealized_potential_candidates"]) == 4
+
+    # P1 #5: wave_scorecard ignores enabled-only events and honors detail.wave_id
+    sc = compute_wave_scorecard(
+        repo,
+        wave_id="w2",
+        ledger_events=[
+            {
+                "capability_id": "organ:enabled_only",
+                "state": "enabled",
+                "provenance": {"source": "live_execution"},
+                "detail": {"wave_id": "w2"},
+            },
+            {
+                "capability_id": "organ:prev_wave_only",
+                "state": "invoked",
+                "provenance": {"source": "live_execution"},
+                "detail": {"wave_id": "w1", "files_checked": 2},
+            },
+        ],
+        prev_scorecard={
+            "wave_id": "w1",
+            "organ_breakdown": {
+                "organ:enabled_only": {"invoked": 1, "effective_with_benefit": 0},
+                "organ:prev_wave_only": {"invoked": 1, "effective_with_benefit": 0},
+            },
+        },
+    )
+    assert sc["autophagy_due"] == []
+    assert sc["live_invoked_organs_count"] == 0

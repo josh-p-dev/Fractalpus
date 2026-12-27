@@ -68,7 +68,7 @@ class DecisionReceipt:
         self.invocation = emit_organ_event(
             root, capability_id=capability, state="invoked",
             execution_id=execution_id.strip() or uuid4().hex,
-            provenance=PROVENANCE_DRY_RUN if dry_run else "live",
+            **({"provenance": PROVENANCE_DRY_RUN} if dry_run else {}),
             detail={
                 "surface": surface, "event": event,
                 "decision_effect_state": "INVOKED", "operational_credit": 0.0,

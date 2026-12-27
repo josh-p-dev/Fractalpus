@@ -1031,6 +1031,9 @@ def render_episode(
         podcast_mp3.unlink(missing_ok=True)
 
     mastering_ok = False
+    mastering_engine = "none"
+    mastering_fallback_used = False
+    mastering_warnings: list[str] = []
     if ffmpeg and chapter_wavs:
         try:
             subprocess.run(
@@ -1073,10 +1076,18 @@ def render_episode(
                     **windows_silent_subprocess_kwargs(),
                 )
             mastering_ok = True
-        except (OSError, subprocess.SubprocessError):
+            mastering_engine = "ffmpeg"
+        except (OSError, subprocess.SubprocessError) as exc:
             mastering_ok = False
-    elif chapter_wavs:
+            podcast_mp3.unlink(missing_ok=True)
+            podcast_wav.unlink(missing_ok=True)
+            mastering_warnings.append(f"ffmpeg_mastering_failed:{exc}")
+    if not mastering_ok and chapter_wavs:
         mastering_ok = _master_chapters_python(chapter_wavs, podcast_wav, python_exe=python_exe)
+        if mastering_ok:
+            mastering_engine = "python"
+            if ffmpeg:
+                mastering_fallback_used = True
 
     final_audio = podcast_mp3 if (output_format == "mp3" and podcast_mp3.is_file()) else podcast_wav
     audio_exists = final_audio.is_file() and final_audio.stat().st_size > 0
@@ -1102,6 +1113,9 @@ def render_episode(
         "cue_sheet_path": str(cue_path),
         "podcast_wav": str(podcast_wav) if podcast_wav.is_file() else None,
         "podcast_mp3": str(podcast_mp3) if podcast_mp3.is_file() else None,
+        "mastering_engine": mastering_engine,
+        "mastering_fallback_used": mastering_fallback_used,
+        "mastering_warnings": mastering_warnings,
         "manifest": manifest,
         "verification": verification,
     }

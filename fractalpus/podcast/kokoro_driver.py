@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
@@ -313,6 +314,7 @@ def discover_kokoro_runtime(
     *,
     timeout_s: float | None = None,
     deep_import: bool = True,
+    candidates: Sequence[Path | str] | None = None,
 ) -> dict[str, Any]:
     """Dynamically discover a Kokoro-capable Python interpreter and ffmpeg/ffprobe.
 
@@ -323,6 +325,8 @@ def discover_kokoro_runtime(
     interpreters and CUDA-capable interpreters are preferred over CPU-only ones.
     When ``deep_import`` is False, only spec presence is checked and
     ``cuda_available`` is reported as ``None`` (``cuda_verified=False``).
+    Pass ``candidates`` to probe an explicit ordered sequence of interpreter
+    paths instead of auto-discovering candidates from the host environment.
     """
     ffmpeg_path = shutil.which("ffmpeg")
     ffprobe_path = shutil.which("ffprobe")
@@ -332,7 +336,13 @@ def discover_kokoro_runtime(
     probed: list[dict[str, Any]] = []
     best: dict[str, Any] | None = None
 
-    for candidate in _candidate_interpreters():
+    candidate_paths = (
+        _candidate_interpreters()
+        if candidates is None
+        else [Path(candidate) for candidate in candidates]
+    )
+
+    for candidate in candidate_paths:
         fast_info = _probe_python(candidate, timeout_s=fast_timeout, deep_import=False)
         if fast_info is None:
             continue
@@ -395,6 +405,7 @@ def run_kokoro_batch(
     out_dir: Path | str,
     *,
     python_exe: str | None = None,
+    candidates: Sequence[Path | str] | None = None,
     speed: float = 1.0,
     timeout_s: float = 3600.0,
 ) -> dict[str, Any]:
@@ -405,7 +416,7 @@ def run_kokoro_batch(
 
     py = python_exe
     if not py:
-        runtime = discover_kokoro_runtime(deep_import=True)
+        runtime = discover_kokoro_runtime(deep_import=True, candidates=candidates)
         if not runtime["available"] or not runtime["python"]:
             raise RuntimeError(
                 "No Kokoro-capable Python interpreter found. "

@@ -72,7 +72,6 @@ def _install_simulated_interpreters(
         return proc
 
     monkeypatch.setattr(kokoro_driver.subprocess, "run", routed_run)
-    monkeypatch.setattr(kokoro_driver, "_candidate_interpreters", lambda: list(env_map.keys()))
     return calls
 
 
@@ -91,7 +90,7 @@ def test_fast_find_spec_mode_succeeds_under_2s_without_importing_and_marks_cuda_
     _install_simulated_interpreters(monkeypatch, {cand: stub_site})
 
     t0 = time.perf_counter()
-    runtime = kokoro_driver.discover_kokoro_runtime(deep_import=False)
+    runtime = kokoro_driver.discover_kokoro_runtime(deep_import=False, candidates=[cand])
     elapsed = time.perf_counter() - t0
 
     assert elapsed < 2.0, f"Fast find_spec probe took {elapsed:.3f}s (expected <2.0s)"
@@ -119,7 +118,7 @@ def test_default_prefilter_skips_non_kokoro_envs_without_importing_torch(
     calls = _install_simulated_interpreters(monkeypatch, {cand: torch_only_site})
 
     t0 = time.perf_counter()
-    runtime = kokoro_driver.discover_kokoro_runtime()
+    runtime = kokoro_driver.discover_kokoro_runtime(candidates=[cand])
     elapsed = time.perf_counter() - t0
 
     assert elapsed < 2.0, f"Prefilter rejection took {elapsed:.3f}s (expected <2.0s)"
@@ -147,19 +146,15 @@ def test_fast_find_spec_probe_rejects_missing_packages(
     assert info is not None
     assert info["probe_mode"] == "find_spec"
 
-    runtime = kokoro_driver.discover_kokoro_runtime()
+    runtime = kokoro_driver.discover_kokoro_runtime(candidates=[cand])
     assert runtime["available"] is False
     assert runtime["python"] is None
     assert runtime["candidates_probed"] == 1
 
 
-def test_fast_mode_preserves_unverified_cuda_when_no_candidate_qualifies(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_fast_mode_preserves_unverified_cuda_when_no_candidate_qualifies() -> None:
     """Fast find_spec mode keeps cuda_available=None and cuda_verified=False even when unavailable."""
-    monkeypatch.setattr(kokoro_driver, "_candidate_interpreters", lambda: [])
-
-    runtime = kokoro_driver.discover_kokoro_runtime(deep_import=False)
+    runtime = kokoro_driver.discover_kokoro_runtime(deep_import=False, candidates=[])
     assert runtime["available"] is False
     assert runtime["python"] is None
     assert runtime["cuda_available"] is None
@@ -204,7 +199,7 @@ def test_broken_cuda_device_query_falls_back_to_working_cpu_interpreter(
         {cand_broken_cuda: broken_cuda_site, cand_cpu: cpu_site},
     )
 
-    runtime = kokoro_driver.discover_kokoro_runtime()
+    runtime = kokoro_driver.discover_kokoro_runtime(candidates=[cand_broken_cuda, cand_cpu])
     assert runtime["available"] is True
     assert runtime["python"] == str(cand_cpu)
     assert runtime["cuda_available"] is False
@@ -241,7 +236,7 @@ def test_missing_kpipeline_export_rejected_and_falls_back_to_working_interpreter
         {cand_incomplete: incomplete_kokoro_site, cand_working: working_site},
     )
 
-    runtime = kokoro_driver.discover_kokoro_runtime()
+    runtime = kokoro_driver.discover_kokoro_runtime(candidates=[cand_incomplete, cand_working])
     assert runtime["available"] is True
     assert runtime["python"] == str(cand_working)
     assert runtime["cuda_available"] is False
@@ -277,7 +272,7 @@ def test_broken_first_working_second_falls_back_to_working_interpreter(
         {cand_broken: broken_site, cand_working: working_site},
     )
 
-    runtime = kokoro_driver.discover_kokoro_runtime()
+    runtime = kokoro_driver.discover_kokoro_runtime(candidates=[cand_broken, cand_working])
     assert runtime["available"] is True
     assert runtime["python"] == str(cand_working)
     assert runtime["cuda_available"] is False
@@ -303,7 +298,7 @@ def test_broken_only_interpreter_reports_unavailable(
     cand_broken = tmp_path / "env_broken_only" / "python"
     _install_simulated_interpreters(monkeypatch, {cand_broken: broken_site})
 
-    runtime = kokoro_driver.discover_kokoro_runtime()
+    runtime = kokoro_driver.discover_kokoro_runtime(candidates=[cand_broken])
     assert runtime["available"] is False
     assert runtime["python"] is None
     assert runtime["candidates_probed"] == 1
@@ -346,7 +341,7 @@ def test_cpu_first_gpu_second_prefers_cuda_interpreter(
         {cand_cpu: cpu_site, cand_gpu: gpu_site, cand_gpu_after: gpu_after_site},
     )
 
-    runtime = kokoro_driver.discover_kokoro_runtime()
+    runtime = kokoro_driver.discover_kokoro_runtime(candidates=[cand_cpu, cand_gpu, cand_gpu_after])
     assert runtime["available"] is True
     assert runtime["python"] == str(cand_gpu)
     assert runtime["cuda_available"] is True
@@ -373,7 +368,7 @@ def test_gpu_only_interpreter_reports_cuda_and_gpu_name(
     cand_gpu = tmp_path / "env_gpu_only" / "python"
     _install_simulated_interpreters(monkeypatch, {cand_gpu: gpu_site})
 
-    runtime = kokoro_driver.discover_kokoro_runtime()
+    runtime = kokoro_driver.discover_kokoro_runtime(candidates=[cand_gpu])
     assert runtime["available"] is True
     assert runtime["python"] == str(cand_gpu)
     assert runtime["cuda_available"] is True
@@ -436,7 +431,11 @@ def test_run_kokoro_batch_selects_working_gpu_interpreter_over_broken_and_cpu(
     cue_path.write_text(json.dumps({"chapters": []}), encoding="utf-8")
     out_dir = tmp_path / "out"
 
-    manifest = kokoro_driver.run_kokoro_batch(cue_path, out_dir)
+    manifest = kokoro_driver.run_kokoro_batch(
+        cue_path,
+        out_dir,
+        candidates=[cand_broken, cand_cpu, cand_gpu],
+    )
     assert manifest["device"] == "cuda"
     assert len(batch_invocations) == 1
     assert batch_invocations[0][0] == str(cand_gpu)
@@ -463,14 +462,10 @@ def test_timeouts_and_signature_preservation(
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
 
     monkeypatch.setattr(kokoro_driver.subprocess, "run", fake_run)
-    monkeypatch.setattr(
-        kokoro_driver,
-        "_candidate_interpreters",
-        lambda: [Path(sys.executable)],
-    )
+    explicit_candidates = [Path(sys.executable)]
 
     # Explicit deep_import=False uses _PROBE_TIMEOUT_S (12.0s) and find_spec script only.
-    rt_fast = kokoro_driver.discover_kokoro_runtime(deep_import=False)
+    rt_fast = kokoro_driver.discover_kokoro_runtime(deep_import=False, candidates=explicit_candidates)
     assert rt_fast["available"] is True
     assert rt_fast["cuda_available"] is None
     assert rt_fast["cuda_verified"] is False
@@ -480,7 +475,7 @@ def test_timeouts_and_signature_preservation(
 
     # Default (deep_import=True) runs fast prefilter (12.0s) then deep import (45.0s).
     recorded.clear()
-    rt_deep = kokoro_driver.discover_kokoro_runtime()
+    rt_deep = kokoro_driver.discover_kokoro_runtime(candidates=explicit_candidates)
     assert rt_deep["available"] is True
     assert rt_deep["cuda_available"] is True
     assert rt_deep["cuda_verified"] is True
@@ -493,7 +488,11 @@ def test_timeouts_and_signature_preservation(
 
     # Explicit timeout_s override applies to both stages for backward compatibility.
     recorded.clear()
-    rt_custom = kokoro_driver.discover_kokoro_runtime(timeout_s=7.5, deep_import=True)
+    rt_custom = kokoro_driver.discover_kokoro_runtime(
+        timeout_s=7.5,
+        deep_import=True,
+        candidates=explicit_candidates,
+    )
     assert rt_custom["available"] is True
     assert len(recorded) == 2
     assert recorded[0]["timeout"] == 7.5

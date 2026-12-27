@@ -572,7 +572,8 @@ def test_abi_constants_and_error_type() -> None:
         "fp_mojo_frame_prehash",
         "fp_mojo_batch_brier_evalue_f64",
     )
-    assert len(REQUIRED_CABI_SYMBOLS) == 9
+    assert REQUIRED_CABI_SYMBOLS
+    assert len(set(REQUIRED_CABI_SYMBOLS)) == len(REQUIRED_CABI_SYMBOLS)
     assert tuple(REQUIRED_CABI_SYMBOLS) == expected_symbols
 
     err = SovereignKernelError(FP_MOJO_ERR_INVALID_ARG, "ppr_step", "bad alpha")
@@ -1385,9 +1386,11 @@ def test_batch_cosine_float32_underflow_parity_across_engines(tmp_path: Path) ->
 
 def test_frame_prehash_rejects_non_32_byte_memoryview_element_count(tmp_path: Path) -> None:
     payload = b"canonical frame"
-    bad_mv = memoryview(array.array("I", [0] * 32))
-    assert len(bad_mv) == 32
-    assert len(bytes(bad_mv)) == 128
+    expected_digest_bytes = hashlib.sha256().digest_size
+    bad_mv = memoryview(array.array("I", [0] * expected_digest_bytes))
+    assert len(bad_mv) == expected_digest_bytes
+    assert bad_mv.nbytes > expected_digest_bytes
+    assert len(bytes(bad_mv)) == bad_mv.nbytes
 
     def bad_blood_runner(operation: str, data: dict[str, Any]) -> dict[str, Any]:
         return {

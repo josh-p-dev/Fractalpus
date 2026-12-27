@@ -587,7 +587,8 @@ def test_autophagy_honest_compost_and_savings_aggregation_and_read_before_emit(t
                 "capability_id": "organ_detail_roi",
                 "kind": "organ",
                 "state": "effective",
-                "detail": {"tokens_saved_est": 1200, "ms_saved": 350.5},
+                "provenance": "live",
+                "detail": {"tokens_saved_est": 1200, "saved_ms": 350.5},
             }
         ),
         json.dumps(
@@ -606,8 +607,9 @@ def test_autophagy_honest_compost_and_savings_aggregation_and_read_before_emit(t
                 "capability_id": "organ_toplevel_roi",
                 "kind": "organ",
                 "state": "effective",
+                "provenance": "live",
                 "tokens_saved_est": 800,
-                "ms_saved": 149.5,
+                "saved_ms": 149.5,
             }
         ),
         json.dumps(

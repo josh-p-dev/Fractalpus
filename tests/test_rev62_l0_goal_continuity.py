@@ -10,7 +10,14 @@ import pytest
 
 from fractalpus.bus_cells import conversation_create_cell, role_routing_cell
 from fractalpus.capability_discovery import record_capability_event
-from scripts import org_bus, org_bus_supervisor
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import org_bus  # noqa: E402
+import org_bus_supervisor  # noqa: E402
 
 
 def _clear_org_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

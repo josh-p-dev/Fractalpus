@@ -17,11 +17,6 @@ import time
 import types
 from typing import Any
 
-from fractalpus.eval_firewall import (
-    pin_evaluator_manifest,
-    run_firewalled_evaluation,
-    sha256_file,
-)
 from fractalpus.neuro_pbt.synthesizer import InvariantSpec, synthesize_invariants
 
 _BOUNDARY_INTS: tuple[int, ...] = (0, 1, -1, 2, -2, 7, -7, 42, -42, 1024, -1024)
@@ -866,7 +861,32 @@ def run_firewalled_pbt_suite(
     seed: int = 42,
     timeout_sec: float = 15.0,
 ) -> PBTReport:
-    """Execute ``run_pbt_suite`` out-of-process behind ``eval_firewall``."""
+    """Run the pinned suite and consume only a validated subprocess verdict."""
+    from fractalpus.neuro_pbt import _pbt_decision, _verify_firewall_verdict
+
+    with _pbt_decision(__name__, "pbt_suite_firewall_verdict", _verify_firewall_verdict) as delta:
+        report = _execute_firewalled_suite(module_path, specs, trials, seed, timeout_sec)
+        if report.results and all(result.trials_run > 0 for result in report.results):
+            delta.update(
+                before="pending",
+                after="allow" if report.ok else "block",
+                passed=report.passed,
+                failed=report.failed,
+            )
+        return report
+
+
+def _execute_firewalled_suite(
+    module_path: str | Path,
+    specs: Sequence[InvariantSpec] | None,
+    trials: int,
+    seed: int,
+    timeout_sec: float,
+) -> PBTReport:
+    # Only the parent needs the evaluator and its platform configuration.
+    from fractalpus.eval_firewall import pin_evaluator_manifest, run_firewalled_evaluation, sha256_file
+    from fractalpus.neuro_pbt import _verify_firewall_verdict
+
     t0 = time.perf_counter()
     target = Path(module_path).resolve()
     if not target.is_file():
@@ -877,6 +897,18 @@ def run_firewalled_pbt_suite(
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
+    # Pin AST-only synthesis with the evaluator. The child has a scrubbed
+    # environment and must not write receipts to a different workspace.
+    if specs is None:
+        try:
+            specs = synthesize_invariants(target, use_jev=False).specs
+        except (OSError, SyntaxError, ValueError) as exc:
+            return _failed_firewall_report(
+                f"firewall_unavailable: {type(exc).__name__}: {exc}",
+                seed=seed,
+                trials=trials,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            )
     candidate_digest = sha256_file(target)
     with tempfile.TemporaryDirectory(prefix="fractalpus_pbt_fw_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -907,8 +939,12 @@ def run_firewalled_pbt_suite(
         parsed = json.loads(receipt.evaluator_stdout)
         if not isinstance(parsed, dict) or "results" not in parsed:
             raise ValueError("missing_results_field")
-        return _report_from_dict(parsed)
-    except (ValueError, KeyError, TypeError) as exc:
+        report = _report_from_dict(parsed)
+        _verify_firewall_verdict(report, score=receipt.score, trials=trials, seed=seed)
+        if [r.spec_name for r in report.results] != [spec.name for spec in specs]:
+            raise ValueError("firewall spec mismatch")
+        return report
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
         return _failed_firewall_report(
             f"firewall_invalid_json: {type(exc).__name__}: {exc}",
             seed=seed,

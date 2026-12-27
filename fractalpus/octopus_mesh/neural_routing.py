@@ -777,7 +777,7 @@ def route_task_neural(
         after=f"topology:{topo_decision.topology}:gear:{gearing_payload['gear']}:label:{final_label}",
         receipt_id=run_execution_id,
         phase="bus_pre_dispatch",
-        effective=bool(ok and eligible),
+        effective=bool(eligible and ok and final_label == OutcomeLabel.SOUND.value),
         provenance="dry_run" if task.get("dry_run") else "live_execution",
         latency_ms=round(max(0.0, (time.perf_counter() - t_route_start) * 1000.0), 4),
         repo_root=root,

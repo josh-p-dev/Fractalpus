@@ -198,6 +198,108 @@ def _emit_mesh_decision_effect(
     return None
 
 
+def _build_verified_decision_metadata(
+    *,
+    organ_id: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    provenance: str,
+    effective: bool,
+    crashed: bool = False,
+) -> dict[str, Any]:
+    """Construct DecisionContractV1/DecisionEffectV1 and evaluate via the 4-gate checker."""
+    from fractalpus.effective_work import evaluate_decision_effect_gates
+
+    changed = bool(effective and not crashed)
+    decision_contract: dict[str, Any] = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    decision_effect: dict[str, Any] = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if changed else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": changed,
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    probe_record: dict[str, Any] = {
+        "organ_id": organ_id,
+        "capability_id": organ_id,
+        "event_type": "effective" if changed else "invoked",
+        "state": "effective" if changed else "invoked",
+        "provenance": provenance,
+        "invoked": True,
+        "enabled": False,
+        "detail": {},
+    }
+    gate_res = evaluate_decision_effect_gates(
+        probe_record,
+        contract=decision_contract,
+        effect=decision_effect,
+    )
+    meta: dict[str, Any] = {
+        "decision_contract": decision_contract,
+        "decision_effect": decision_effect,
+        "decision_effect_state": gate_res["effective_state"],
+        "operational_credit": gate_res["operational_credit"],
+    }
+    if gate_res["gate_failures"]:
+        meta["gate_failures"] = gate_res["gate_failures"]
+    return meta
+
+
+def emit_mesh_ledger_decision_effect(
+    repo_root: str | Path,
+    *,
+    capability_id: str,
+    execution_id: str,
+    effective: bool,
+    outcome_label: str,
+    ops_dir: str | Path | None = None,
+    provenance: Any = "live_execution",
+    latency_ms: float = 0.0,
+    kind: str = "organ",
+) -> dict[str, Any] | None:
+    """Emit the 2-event ``fractalpus.octopus_mesh.ledger`` record on demand."""
+    cap_id = str(capability_id).strip()
+    exec_id = str(execution_id).strip()
+    resolved_outcome = str(outcome_label).strip()
+    return _emit_mesh_decision_effect(
+        "fractalpus.octopus_mesh.ledger",
+        consumer_id="bus_pre_dispatch.mesh_ledger_consumer",
+        activation_mechanism="bus_pre_dispatch:mesh_ledger_receipt_emitted",
+        before=f"pending:{cap_id}",
+        after=f"emitted:{cap_id}:{resolved_outcome}",
+        receipt_id=exec_id,
+        phase="bus_pre_dispatch",
+        effective=bool(effective),
+        crashed=False,
+        provenance=provenance,
+        latency_ms=float(latency_ms),
+        ops_dir=ops_dir,
+        repo_root=repo_root,
+        execution_id=f"{exec_id}:mesh_ledger",
+        detail={
+            "target_capability_id": cap_id,
+            "outcome_label": resolved_outcome,
+            "kind": str(kind),
+            "receipt_effective": bool(effective),
+        },
+    )
+
+
 def work_allowed(root: Path, spec: Mapping[str, Any] | None = None) -> bool:
     """Snapshot eligibility before the first receipt can create a missing root."""
     return root.is_dir() and not (spec or {}).get("dry_run")
@@ -304,6 +406,22 @@ def emit_organ_receipt(
     effective_event_id: str | None = None
 
     if effective:
+        effective_detail = dict(prov_meta)
+        try:
+            decision_meta = _build_verified_decision_metadata(
+                organ_id=cap_id,
+                consumer_id="bus_pre_dispatch.mesh_ledger_consumer",
+                activation_mechanism="bus_pre_dispatch:mesh_ledger_receipt_emitted",
+                before=f"pending:{cap_id}",
+                after=f"emitted:{cap_id}:{resolved_outcome}",
+                receipt_id=exec_id,
+                provenance=canonical_prov,
+                effective=True,
+                crashed=False,
+            )
+            effective_detail.update(decision_meta)
+        except Exception:
+            pass
         effective_evt = record_capability_event(
             repo_root,
             stage="effective",
@@ -311,33 +429,10 @@ def emit_organ_receipt(
             execution_id=exec_id,
             parent_event_id=executed_event_id,
             provenance=canonical_prov,
-            detail=prov_meta,
+            detail=effective_detail,
         )
         effective_event_id = effective_evt.get("event_id")
         events.append(effective_evt)
-
-    _emit_mesh_decision_effect(
-        "fractalpus.octopus_mesh.ledger",
-        consumer_id="bus_pre_dispatch.mesh_ledger_consumer",
-        activation_mechanism="bus_pre_dispatch:mesh_ledger_receipt_emitted",
-        before=f"pending:{cap_id}",
-        after=f"emitted:{cap_id}:{resolved_outcome}",
-        receipt_id=exec_id,
-        phase="bus_pre_dispatch",
-        effective=bool(effective),
-        crashed=False,
-        provenance=canonical_prov,
-        latency_ms=float(latency_ms) if latency_ms is not None else 0.0,
-        repo_root=repo_root,
-        execution_id=f"{exec_id}:mesh_ledger",
-        detail={
-            "target_capability_id": cap_id,
-            "outcome_label": resolved_outcome,
-            "kind": str(kind),
-            "receipt_effective": bool(effective),
-            "event_count": len(events),
-        },
-    )
 
     return _make_json_safe(
         {
@@ -412,4 +507,9 @@ def summarize_mesh_ledger(repo_root: str | Path) -> dict[str, Any]:
     }
 
 
-__all__ = ["emit_organ_receipt", "summarize_mesh_ledger", "work_allowed"]
+__all__ = [
+    "emit_mesh_ledger_decision_effect",
+    "emit_organ_receipt",
+    "summarize_mesh_ledger",
+    "work_allowed",
+]

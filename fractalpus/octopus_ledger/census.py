@@ -785,7 +785,7 @@ def run_organ_census(
     autophagy_min_waves: int = 3,
     top_n: int = 10,
     status_filter: str | None = None,
-    emit_receipt: bool = True,
+    emit_receipt: bool = False,
     persist_backlog: bool | None = None,
 ) -> dict[str, Any]:
     """Run a dynamic capability census across Python modules and Blood native crates."""

@@ -200,12 +200,12 @@ def _emit_mesh_decision_effect(
 def _spec_provenance(spec: Mapping[str, Any] | None) -> str:
     if not isinstance(spec, Mapping):
         return "live_execution"
-    if spec.get("provenance") is not None:
-        return _canonicalize_provenance(spec.get("provenance"))
-    if spec.get("synthetic_test") or spec.get("fixture"):
-        return "synthetic_test"
     if spec.get("dry_run"):
         return "dry_run"
+    if spec.get("fixture") or spec.get("synthetic_test"):
+        return "synthetic_test"
+    if spec.get("provenance") is not None:
+        return _canonicalize_provenance(spec.get("provenance"))
     return "live_execution"
 
 
@@ -724,7 +724,7 @@ def run_arena_eval(
         after=f"completed:run_arena_eval:{agg_label.value}",
         receipt_id=execution_id,
         phase="session_start",
-        effective=bool(ok),
+        effective=can_credit and agg_label is OutcomeLabel.SOUND,
         crashed=False,
         provenance=_spec_provenance(spec),
         repo_root=ledger_root,
@@ -804,7 +804,7 @@ def run_transfer_gate(
         after=f"completed:run_transfer_gate:{lbl.value}",
         receipt_id=execution_id,
         phase="session_start",
-        effective=bool(gate_ok),
+        effective=can_credit and gate_ok and lbl is OutcomeLabel.SOUND,
         crashed=False,
         provenance=_spec_provenance(options),
         repo_root=ledger_root,
@@ -915,7 +915,7 @@ def run_polyglot_onboard(
         after=f"completed:run_polyglot_onboard:{onboard_result.get('mode', 'error')}:{lbl.value}",
         receipt_id=execution_id,
         phase="session_start",
-        effective=bool(ok),
+        effective=can_credit and lbl is OutcomeLabel.SOUND and bool(onboard_result.get("applied_config_path")),
         crashed=False,
         provenance=_spec_provenance(opts),
         repo_root=ledger_root,
@@ -1181,7 +1181,7 @@ def run_release_intelligence(
         after=f"completed:run_release_intelligence:{agg_label.value}",
         receipt_id=execution_id,
         phase="session_start",
-        effective=bool(ok),
+        effective=can_credit and agg_label is OutcomeLabel.SOUND,
         crashed=False,
         provenance=_spec_provenance(spec),
         ops_dir=ops_dir if ops_dir.is_dir() else None,
@@ -1371,7 +1371,7 @@ def run_live_probes_pipeline(
         after=f"completed:run_live_probes_pipeline:{agg_label.value}",
         receipt_id=execution_id,
         phase="session_start",
-        effective=bool(ok),
+        effective=can_credit and agg_label is OutcomeLabel.SOUND and verified_count > 0,
         crashed=False,
         provenance=_spec_provenance(spec),
         repo_root=resolved_root,

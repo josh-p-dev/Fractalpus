@@ -239,19 +239,6 @@ def run_self_tooling_cycle(
     # Leave the per-organ measurements and pruning decisions untouched.
     roi.update(reported_totals)
 
-    _emit_decision_effect_safe(
-        "fractalpus.octopus_brain.cycle",
-        consumer_id="session_start.self_tooling_consumer",
-        activation_mechanism="session_start:self_tooling_cycle_completed",
-        phase="session_start",
-        before="cycle_idle",
-        after=f"cycle_completed:{len(organs)}",
-        receipt_id=exec_id,
-        effective=True,
-        repo_root=repo_path,
-        execution_id=exec_id,
-    )
-
     ledger_summary = summarize_organ_ledger(repo_path)
     unrealized_potential: list[str] = []
     active_low_effect: list[str] = []
@@ -294,4 +281,16 @@ def run_self_tooling_cycle(
         "last_cycle_path": str(last_cycle_path),
     }
     _atomic_write_json(last_cycle_path, report)
+    _emit_decision_effect_safe(
+        "fractalpus.octopus_brain.cycle",
+        consumer_id="session_start.self_tooling_consumer",
+        activation_mechanism="session_start:self_tooling_cycle_completed",
+        phase="session_start",
+        before="cycle_idle",
+        after=f"cycle_completed:{len(organs)}",
+        receipt_id=exec_id,
+        effective=True,
+        repo_root=repo_path,
+        execution_id=exec_id,
+    )
     return report

@@ -152,6 +152,98 @@ def _emit_decision_effect_safe(
         return None
 
 
+def _build_verified_decision_metadata(
+    *,
+    organ_id: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    provenance: str,
+    effective: bool,
+    crashed: bool = False,
+) -> dict[str, Any]:
+    """Construct DecisionContractV1/DecisionEffectV1 and evaluate via the 4-gate checker."""
+    from fractalpus.effective_work import evaluate_decision_effect_gates
+
+    changed = bool(effective and not crashed)
+    decision_contract: dict[str, Any] = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    decision_effect: dict[str, Any] = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if changed else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": changed,
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    probe_record: dict[str, Any] = {
+        "organ_id": organ_id,
+        "capability_id": organ_id,
+        "event_type": "effective" if changed else "invoked",
+        "state": "effective" if changed else "invoked",
+        "provenance": provenance,
+        "invoked": True,
+        "enabled": False,
+        "detail": {},
+    }
+    gate_res = evaluate_decision_effect_gates(
+        probe_record,
+        contract=decision_contract,
+        effect=decision_effect,
+    )
+    meta: dict[str, Any] = {
+        "decision_contract": decision_contract,
+        "decision_effect": decision_effect,
+        "decision_effect_state": gate_res["effective_state"],
+        "operational_credit": gate_res["operational_credit"],
+    }
+    if gate_res["gate_failures"]:
+        meta["gate_failures"] = gate_res["gate_failures"]
+    return meta
+
+
+def emit_brain_ledger_decision_effect(
+    repo_root: Path | str,
+    *,
+    capability_id: str,
+    execution_id: str,
+    effective: bool,
+    ops_dir: str | Path | None = None,
+    provenance: str = "live_execution",
+) -> dict[str, Any] | None:
+    """Emit the 2-event ``fractalpus.octopus_brain.ledger`` record on demand."""
+    cap_id = str(capability_id).strip()
+    exec_id = str(execution_id).strip()
+    canon_prov = _canonicalize_provenance(provenance)
+    suffix = "effective" if effective else "invoked"
+    return _emit_decision_effect_safe(
+        "fractalpus.octopus_brain.ledger",
+        consumer_id="octopus_brain.cycle_ledger_consumer",
+        activation_mechanism="session_start:self_tooling_cycle_completed",
+        before=f"recording:{cap_id}",
+        after=f"recorded:{cap_id}:{suffix}",
+        receipt_id=exec_id,
+        phase="session_start",
+        effective=bool(effective),
+        provenance=canon_prov,
+        ops_dir=ops_dir,
+        repo_root=repo_root,
+        execution_id=exec_id,
+    )
+
+
 @contextmanager
 def _exclusive_file_lock(fh: Any) -> Iterator[None]:
     """Acquire and release an exclusive advisory lock on an open file object."""
@@ -344,24 +436,27 @@ def record_organ_result(
     )
     is_eff = effective is True
     if not is_eff:
-        _emit_decision_effect_safe(
-            "fractalpus.octopus_brain.ledger",
-            consumer_id="octopus_brain.cycle_ledger_consumer",
-            activation_mechanism="session_start:self_tooling_cycle_completed",
-            before=f"recording:{capability_id}",
-            after=f"recorded:{capability_id}:invoked",
-            receipt_id=exec_id,
-            phase="session_start",
-            effective=False,
-            provenance=canon_prov,
-            repo_root=repo_root,
-            execution_id=exec_id,
-        )
         return 1
     if not detail or "measured_benefit" not in detail:
         benefit = _persisted_organ_benefit(repo_root, capability_id, receipt_id)
         if benefit:
             detail = {**(detail or {}), **benefit}
+    eff_detail: dict[str, Any] = {**(detail or {})}
+    try:
+        decision_meta = _build_verified_decision_metadata(
+            organ_id=capability_id,
+            consumer_id="octopus_brain.cycle_ledger_consumer",
+            activation_mechanism="session_start:self_tooling_cycle_completed",
+            before=f"recording:{capability_id}",
+            after=f"recorded:{capability_id}:effective",
+            receipt_id=exec_id,
+            provenance=canon_prov,
+            effective=True,
+            crashed=False,
+        )
+        eff_detail.update(decision_meta)
+    except Exception:
+        pass
     emit_organ_event(
         repo_root,
         capability_id=capability_id,
@@ -370,22 +465,9 @@ def record_organ_result(
         parent_event_id=invoked["event_id"],
         tokens_saved_est=tokens_saved_est,
         ms_saved=ms_saved,
-        detail=detail,
+        detail=eff_detail,
         provenance=canon_prov,
         wave_id=resolved_wave or None,
-    )
-    _emit_decision_effect_safe(
-        "fractalpus.octopus_brain.ledger",
-        consumer_id="octopus_brain.cycle_ledger_consumer",
-        activation_mechanism="session_start:self_tooling_cycle_completed",
-        before=f"recording:{capability_id}",
-        after=f"recorded:{capability_id}:effective",
-        receipt_id=exec_id,
-        phase="session_start",
-        effective=True,
-        provenance=canon_prov,
-        repo_root=repo_root,
-        execution_id=exec_id,
     )
     return 2
 
@@ -394,10 +476,13 @@ def read_ledger_events(
     repo_root: Path | str,
     *,
     capability_id: str | None = None,
+    include_decision_effects: bool = False,
 ) -> list[dict[str, Any]]:
     """Safely read ledger events from ``<repo_root>/.ops/capability_ledger.jsonl``.
 
     Returns an empty list if the file does not exist and skips blank or malformed lines.
+    By default, skips ``fractalpus.octopus_brain.*`` ``DecisionEffectV1`` telemetry rows
+    unless ``capability_id`` is explicitly provided or ``include_decision_effects=True``.
     """
     path = _ledger_path(repo_root)
     if not path.is_file():
@@ -421,8 +506,16 @@ def read_ledger_events(
             continue
         if not isinstance(obj, dict):
             continue
-        if filter_id is not None and obj.get("capability_id") != filter_id:
-            continue
+        if filter_id is not None:
+            if obj.get("capability_id") != filter_id:
+                continue
+        elif not include_decision_effects:
+            cap_val = str(obj.get("capability_id") or "")
+            org_val = str(obj.get("organ_id") or "")
+            if cap_val.startswith("fractalpus.octopus_brain.") or org_val.startswith(
+                "fractalpus.octopus_brain."
+            ):
+                continue
         events.append(obj)
 
     return events
@@ -499,6 +592,7 @@ def summarize_organ_ledger(repo_root: Path | str) -> dict[str, dict[str, Any]]:
 __all__ = [
     "ORGAN_CAPABILITY_IDS",
     "VALID_ORGAN_STATES",
+    "emit_brain_ledger_decision_effect",
     "emit_organ_event",
     "read_ledger_events",
     "summarize_organ_ledger",

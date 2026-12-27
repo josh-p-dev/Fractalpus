@@ -432,6 +432,25 @@ def _build_record(
         clean_detail["operational_credit"] = 0.0
         clean_detail["unverified_effective"] = True
 
+    if effective_event_type == "effective":
+        if not clean_detail.get("outcome_label"):
+            clean_detail["outcome_label"] = "SOUND"
+        if not clean_detail.get("evidence"):
+            eff_dict = decision_effect if isinstance(decision_effect, dict) else {}
+            delta = eff_dict.get("behavioral_delta")
+            receipt_id = (
+                delta.get("receipt_id")
+                if isinstance(delta, dict) and delta.get("receipt_id")
+                else execution_id
+            )
+            evidence: dict[str, Any] = {
+                "receipt_id": str(receipt_id),
+                "organ_id": organ_id,
+            }
+            if eff_dict.get("effect_id"):
+                evidence["decision_effect_id"] = str(eff_dict["effect_id"])
+            clean_detail["evidence"] = evidence
+
     organ_id = _redact_value(organ_id)
     return {
         "schema_version": SCHEMA_VERSION,
@@ -441,6 +460,7 @@ def _build_record(
         "organ_id": organ_id,
         "kind": _redact_value(kind),
         "event_type": effective_event_type,
+        "stage": effective_event_type,
         "state": effective_event_type,
         "phase": _redact_value(phase),
         "ts_utc": ts_utc,
@@ -597,10 +617,15 @@ def record_organ_activation(
             inv_detail["operational_credit"] = 0.0
             inv_detail.pop("downgraded_from", None)
             inv_detail.pop("unverified_effective", None)
+            if not (isinstance(detail, dict) and detail.get("outcome_label")):
+                inv_detail.pop("outcome_label", None)
+            if not (isinstance(detail, dict) and detail.get("evidence")):
+                inv_detail.pop("evidence", None)
             invoked_record = dict(
                 record,
                 event_id=uuid.uuid4().hex,
                 event_type="invoked",
+                stage="invoked",
                 state="invoked",
                 latency_ms=0.0,
                 tokens_saved_est=0,

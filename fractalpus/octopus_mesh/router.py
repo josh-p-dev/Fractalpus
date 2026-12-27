@@ -37,6 +37,7 @@ from fractalpus.octopus_mesh.neural_routing import (
 from fractalpus.octopus_mesh.wire_mesh import (
     dispatch_wire_frame,
 )
+from fractalpus.outcome_labels import OutcomeLabel
 
 WIRED_ORGANS: tuple[str, ...] = (
     "octopus_mesh.router",
@@ -301,7 +302,12 @@ def route_task(
             resolved_root,
             capability_id="octopus_mesh.router",
             execution_id=router_exec_id,
-            effective=eligible and ok and bool(topology_receipt),
+            effective=bool(
+                eligible
+                and ok
+                and topology_receipt
+                and result.get("outcome_label") == OutcomeLabel.SOUND.value
+            ),
             evidence={"topology_event_id": topology_receipt},
             outcome_label=outcome_label,
             latency_ms=latency_ms,
@@ -324,7 +330,12 @@ def route_task(
                 or router_exec_id
             ),
             phase="bus_pre_dispatch",
-            effective=bool(eligible and ok and topology_receipt),
+            effective=bool(
+                eligible
+                and ok
+                and topology_receipt
+                and result.get("outcome_label") == OutcomeLabel.SOUND.value
+            ),
             provenance="dry_run" if task.get("dry_run") else "live_execution",
             latency_ms=latency_ms,
             repo_root=resolved_root,

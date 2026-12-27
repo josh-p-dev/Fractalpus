@@ -1,4 +1,4 @@
-# Fractalpus Architecture (`v5.1.0`)
+# Fractalpus Architecture (`v5.1.1`)
 
 Fractalpus is a local-first organizational operating system for multi-agent engineering. It separates durable repository-level governance from runtime harnesses so teams can scale from a single focused shift to a coordinated swarm with deterministic gates, mutable model gearing, zero-trust knowledge exchange, and authorized, replayable computer-use automation.
 
@@ -7,7 +7,7 @@ For the motivation and design principles behind this model, see [ORIGIN_AND_PHIL
 ![Fractalpus Topology](../assets/fractal-topology-animated.svg)
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-> **Synced Snapshot (`v5.1.0`):** Self-registering Cellular Kernel (`10` registered organ probes, Honesty Ladder `LIVE_VERIFIED` receipts via `fractalpus capabilities --verify-live`), Dual-Mode Native Blood Core (`19` crates in `fractalpus-native/`, pinned Blood `v0.0.23`, fail-closed Python fallback) + **3-Layer Anti-Brick Shield** (`python -I -S -B` hook isolation canary, atomic A/B rollback, watchdog), Procedural Cerebellum Auto-Compiler, `fractalpus architect` Amdahl Scan, `fractalpus exorcise`, and Rev 40 QualityMaxx model routing (L0 `gemini-4-carbon-high`, L1 `gemini-4-neon-high`, L2 `gemini-4-neon-medium`, L3 `gemini-helium-high`, Worker `gemini-helium-medium`) + **Project Ghost Hands (`MAX CUL v4`)** (zero-Rust Windows binaries, Auto-CUL Visual PR Gate, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** (`https://api.typesafe.ai`, default-ON, deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + **Shift Budgets** (`45/60` turns sub-L0, `75/95` turns L0) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, `sniper_max_files: 20`, `113` top-level CLI commands, `10` core PCP roles, `25` bundled skills, `77` scripts, `863` `fractalpus/` Python modules, `19` native Blood crates). Deterministically synced via `python -B scripts/sync_living_docs.py --write`.
+> **Synced Snapshot (`v5.1.1`):** Self-registering Cellular Kernel (`10` registered organ probes, Honesty Ladder `LIVE_VERIFIED` receipts via `fractalpus capabilities --verify-live`), Dual-Mode Native Blood Core (`19` crates in `fractalpus-native/`, pinned Blood `v0.0.23`, fail-closed Python fallback) + **3-Layer Anti-Brick Shield** (`python -I -S -B` hook isolation canary, atomic A/B rollback, watchdog), Procedural Cerebellum Auto-Compiler, `fractalpus architect` Amdahl Scan, `fractalpus exorcise`, and Rev 40 QualityMaxx model routing (L0 `gemini-4-carbon-high`, L1 `gemini-4-neon-high`, L2 `gemini-4-neon-medium`, L3 `gemini-helium-high`, Worker `gemini-helium-medium`) + **Project Ghost Hands (`MAX CUL v4`)** (zero-Rust Windows binaries, Auto-CUL Visual PR Gate, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** (`https://api.typesafe.ai`, default-ON, deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + **Shift Budgets** (`45/60` turns sub-L0, `75/95` turns L0) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, `sniper_max_files: 20`, `117` top-level CLI commands, `10` core PCP roles, `25` bundled skills, `77` scripts, `871` `fractalpus/` Python modules, `19` native Blood crates). Deterministically synced via `python -B scripts/sync_living_docs.py --write`.
 <!-- FRACTALPUS:AUTOGEN:END -->
 
 ---
@@ -131,7 +131,7 @@ All core governance, budget, code-graph, and memory primitives run on **pure Pyt
 
 ## 4. Living RSI, Adaptive Anomaly Detection & CLI Observability
 
-In `v5.1.0`, Fractalpus provides **pure CLI / local-file observability and Living RSI** (`fractalpus/rsi/`) with zero HTTP dashboard server or browser daemon required:
+In `v5.1.1`, Fractalpus provides **pure CLI / local-file observability and Living RSI** (`fractalpus/rsi/`) with zero HTTP dashboard server or browser daemon required:
 
 - **Unified Living CLI Surfaces (`scripts/fractalpus_cli.py`, `fractalpus/live_probes.py`):**
   - `fractalpus --help` presents `15` clean domain verbs (including `fractalpus config` and `fractalpus stack-profile`), with `--all` preserving full backwards-compatible access to legacy/extended subcommands.

@@ -27,7 +27,12 @@ from fractalpus.effective_work import (
     classify_organ_utilization,
 )
 
-from .ledger import _resolve_active_wave_id, record_organ_result, summarize_organ_ledger
+from .ledger import (
+    _emit_decision_effect_safe,
+    _resolve_active_wave_id,
+    record_organ_result,
+    summarize_organ_ledger,
+)
 from .promote_gate import shadow_verify_and_promote
 
 __all__ = ["run_self_tooling_cycle"]
@@ -233,6 +238,19 @@ def run_self_tooling_cycle(
     # The cycle report historically includes this run's raw estimates.
     # Leave the per-organ measurements and pruning decisions untouched.
     roi.update(reported_totals)
+
+    _emit_decision_effect_safe(
+        "fractalpus.octopus_brain.cycle",
+        consumer_id="session_start.self_tooling_consumer",
+        activation_mechanism="session_start:self_tooling_cycle_completed",
+        phase="session_start",
+        before="cycle_idle",
+        after=f"cycle_completed:{len(organs)}",
+        receipt_id=exec_id,
+        effective=True,
+        repo_root=repo_path,
+        execution_id=exec_id,
+    )
 
     ledger_summary = summarize_organ_ledger(repo_path)
     unrealized_potential: list[str] = []

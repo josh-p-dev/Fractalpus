@@ -53,6 +53,105 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _canonicalize_provenance(provenance: Any) -> str:
+    """Normalize provenance strings to canonical values."""
+    if isinstance(provenance, str):
+        cand = provenance.strip()
+        if cand == "live":
+            return "live_execution"
+        if cand in ("live_execution", "dry_run", "synthetic_test"):
+            return cand
+    try:
+        from fractalpus.octopus_ledger.emitter import normalize_provenance
+
+        return str(normalize_provenance(provenance, strict=False))
+    except Exception:
+        return "synthetic_test"
+
+
+def _emit_decision_effect_safe(
+    organ_id: str,
+    *,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    phase: str = "session_start",
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    ops_dir: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    execution_id: str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Fail-open DecisionContractV1/DecisionEffectV1 telemetry emitter."""
+    canon_prov = _canonicalize_provenance(provenance)
+    try:
+        from fractalpus.octopus_ledger import emitter as _ledger_emitter
+
+        emit_fn = getattr(_ledger_emitter, "emit_decision_effect", None)
+        if callable(emit_fn):
+            return emit_fn(
+                organ_id,
+                consumer_id=consumer_id,
+                activation_mechanism=activation_mechanism,
+                before=before,
+                after=after,
+                receipt_id=receipt_id,
+                phase=phase,
+                effective=effective,
+                crashed=crashed,
+                provenance=canon_prov,
+                ops_dir=ops_dir,
+                repo_root=repo_root,
+                execution_id=execution_id,
+                detail=detail,
+            )
+
+        is_eff = bool(effective and not crashed)
+        eff_ops = (
+            Path(ops_dir)
+            if ops_dir is not None
+            else (Path(repo_root) / ".ops" if repo_root is not None else None)
+        )
+        decision_contract: dict[str, Any] = {
+            "schema_version": "DecisionContractV1",
+            "producer_id": organ_id,
+            "identified_consumer": consumer_id,
+            "activation_mechanism": activation_mechanism,
+            "default_on": True,
+        }
+        decision_effect: dict[str, Any] = {
+            "schema_version": "DecisionEffectV1",
+            "producer_id": organ_id,
+            "claimed_state": "EFFECTIVE" if is_eff else "INVOKED",
+            "provenance": canon_prov,
+            "crash_count": 1 if crashed else 0,
+            "behavioral_delta": {
+                "changed": is_eff,
+                "before": str(before),
+                "after": str(after),
+                "receipt_id": str(receipt_id),
+            },
+        }
+        return _ledger_emitter.record_organ_activation(
+            organ_id,
+            invoked=True,
+            effective=is_eff,
+            phase=phase,
+            ops_dir=eff_ops,
+            execution_id=execution_id,
+            provenance=canon_prov,
+            detail=detail,
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
+        )
+    except Exception:
+        return None
+
+
 @contextmanager
 def _exclusive_file_lock(fh: Any) -> Iterator[None]:
     """Acquire and release an exclusive advisory lock on an open file object."""
@@ -117,7 +216,7 @@ def emit_organ_event(
     detail: dict[str, Any] | None = None,
     execution_id: str = "",
     parent_event_id: str | None = None,
-    provenance: str = "live",
+    provenance: str = "live_execution",
     wave_id: str | None = None,
 ) -> dict[str, Any]:
     """Atomically append a single-line JSONL organ event to the capability ledger."""
@@ -154,7 +253,7 @@ def emit_organ_event(
         "kind": str(kind),
         "stage": str(state),
         "state": str(state),
-        "provenance": str(provenance),
+        "provenance": _canonicalize_provenance(provenance),
         "detail": merged_detail,
     }
     if resolved_wave:
@@ -225,13 +324,14 @@ def record_organ_result(
     ms_saved: float = 0.0,
     detail: dict[str, Any] | None = None,
     wave_id: str | None = None,
-    provenance: str = "live",
+    provenance: str = "live_execution",
 ) -> int:
     """Record a single invocation and link any successful result to it."""
     # The producer persists its original ID (including the empty default).
     # A generated ID links the two ledger events only.
     receipt_id = (execution_id or "").strip()
     exec_id = receipt_id or uuid.uuid4().hex
+    canon_prov = _canonicalize_provenance(provenance)
     resolved_wave = _resolve_active_wave_id(repo_root, wave_id, detail)
     invoked = emit_organ_event(
         repo_root,
@@ -239,10 +339,24 @@ def record_organ_result(
         state="invoked",
         execution_id=exec_id,
         detail=detail,
-        provenance=provenance,
+        provenance=canon_prov,
         wave_id=resolved_wave or None,
     )
-    if effective is not True:
+    is_eff = effective is True
+    if not is_eff:
+        _emit_decision_effect_safe(
+            "fractalpus.octopus_brain.ledger",
+            consumer_id="octopus_brain.cycle_ledger_consumer",
+            activation_mechanism="session_start:self_tooling_cycle_completed",
+            before=f"recording:{capability_id}",
+            after=f"recorded:{capability_id}:invoked",
+            receipt_id=exec_id,
+            phase="session_start",
+            effective=False,
+            provenance=canon_prov,
+            repo_root=repo_root,
+            execution_id=exec_id,
+        )
         return 1
     if not detail or "measured_benefit" not in detail:
         benefit = _persisted_organ_benefit(repo_root, capability_id, receipt_id)
@@ -257,8 +371,21 @@ def record_organ_result(
         tokens_saved_est=tokens_saved_est,
         ms_saved=ms_saved,
         detail=detail,
-        provenance=provenance,
+        provenance=canon_prov,
         wave_id=resolved_wave or None,
+    )
+    _emit_decision_effect_safe(
+        "fractalpus.octopus_brain.ledger",
+        consumer_id="octopus_brain.cycle_ledger_consumer",
+        activation_mechanism="session_start:self_tooling_cycle_completed",
+        before=f"recording:{capability_id}",
+        after=f"recorded:{capability_id}:effective",
+        receipt_id=exec_id,
+        phase="session_start",
+        effective=True,
+        provenance=canon_prov,
+        repo_root=repo_root,
+        execution_id=exec_id,
     )
     return 2
 

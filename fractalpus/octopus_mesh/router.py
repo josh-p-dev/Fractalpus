@@ -116,6 +116,109 @@ def _new_execution_id(prefix: str = "omr") -> str:
     return f"{prefix}_{uuid.uuid4().hex[:16]}"
 
 
+def _emit_mesh_decision_effect(
+    organ_id: str,
+    *,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    phase: str = "bus_pre_dispatch",
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    latency_ms: float = 0.0,
+    tokens_saved_est: int = 0,
+    cost_usd_saved: float = 0.0,
+    ops_dir: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    execution_id: str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Emit fail-open DecisionContractV1/DecisionEffectV1 telemetry."""
+    if consumer_id == organ_id:
+        return None
+    try:
+        from fractalpus.octopus_ledger import emitter as _ledger_emitter
+    except Exception:
+        return None
+    try:
+        raw_prov = provenance.strip() if isinstance(provenance, str) else ""
+        canonical_prov = (
+            raw_prov
+            if raw_prov in ("live_execution", "dry_run", "synthetic_test")
+            else "synthetic_test"
+        )
+        eff_flag = bool(effective and not crashed)
+        emit_fn = getattr(_ledger_emitter, "emit_decision_effect", None)
+        if callable(emit_fn):
+            return emit_fn(
+                organ_id,
+                consumer_id=consumer_id,
+                activation_mechanism=activation_mechanism,
+                before=before,
+                after=after,
+                receipt_id=receipt_id,
+                phase=phase,
+                effective=eff_flag,
+                crashed=bool(crashed),
+                provenance=canonical_prov,
+                latency_ms=latency_ms,
+                tokens_saved_est=tokens_saved_est,
+                cost_usd_saved=cost_usd_saved,
+                ops_dir=ops_dir,
+                repo_root=repo_root,
+                execution_id=execution_id,
+                detail=detail,
+            )
+        record_fn = getattr(_ledger_emitter, "record_organ_activation", None)
+        if not callable(record_fn):
+            return None
+        eff_ops = (
+            Path(ops_dir)
+            if ops_dir is not None
+            else (Path(repo_root) / ".ops" if repo_root is not None else None)
+        )
+        decision_contract = {
+            "schema_version": "DecisionContractV1",
+            "producer_id": organ_id,
+            "identified_consumer": consumer_id,
+            "activation_mechanism": activation_mechanism,
+            "default_on": True,
+        }
+        decision_effect = {
+            "schema_version": "DecisionEffectV1",
+            "producer_id": organ_id,
+            "claimed_state": "EFFECTIVE" if eff_flag else "INVOKED",
+            "provenance": canonical_prov,
+            "crash_count": 1 if crashed else 0,
+            "behavioral_delta": {
+                "changed": eff_flag,
+                "before": str(before),
+                "after": str(after),
+                "receipt_id": str(receipt_id),
+            },
+        }
+        return record_fn(
+            organ_id,
+            phase=phase,
+            invoked=True,
+            effective=eff_flag,
+            latency_ms=latency_ms,
+            tokens_saved_est=tokens_saved_est,
+            cost_usd_saved=cost_usd_saved,
+            detail=detail,
+            ops_dir=eff_ops,
+            execution_id=execution_id,
+            provenance=canonical_prov,
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
+        )
+    except Exception:
+        return None
+
+
 def _build_wire_propagation_spec(
     task_spec: Mapping[str, Any],
     neural_res: Mapping[str, Any],
@@ -209,6 +312,30 @@ def route_task(
             },
             kind="router",
         )
+        _emit_mesh_decision_effect(
+            "fractalpus.octopus_mesh.router",
+            consumer_id="bus_pre_dispatch.mesh_router_consumer",
+            activation_mechanism="bus_pre_dispatch:octopus_mesh.route_task.dispatched",
+            before=f"task:{task.get('task_id') or result.get('execution_id') or router_exec_id}:unrouted",
+            after=f"routed:{outcome_label}:wire={wire_propagation is not None}:organs={len(organs_invoked)}",
+            receipt_id=str(
+                router_receipt.get("effective_event_id")
+                or router_receipt.get("invoked_event_id")
+                or router_exec_id
+            ),
+            phase="bus_pre_dispatch",
+            effective=bool(eligible and ok and topology_receipt),
+            provenance="dry_run" if task.get("dry_run") else "live_execution",
+            latency_ms=latency_ms,
+            repo_root=resolved_root,
+            execution_id=f"{router_exec_id}:decision_effect",
+            detail={
+                "route_execution_id": result.get("execution_id"),
+                "wire_propagated": wire_propagation is not None,
+                "organs_invoked_count": len(organs_invoked),
+                "outcome_label": outcome_label,
+            },
+        )
         ledger_events.extend(router_receipt.get("events") or [])
         ledger_summary = summarize_mesh_ledger(resolved_root)
 
@@ -296,23 +423,30 @@ def mesh_status(repo_root: str | Path | None = None) -> dict[str, Any]:
     ledger_summary = summarize_mesh_ledger(resolved_root)
     capabilities = ledger_summary.get("capabilities") or {}
 
-    organs: dict[str, dict[str, int]] = {}
+    organs: dict[str, dict[str, Any]] = {}
     wired_invoked = 0
     wired_executed = 0
     wired_effective = 0
     for organ in WIRED_ORGANS:
         entry = capabilities.get(organ)
-        counts = {
-            "invoked": int(entry.get("invoked", 0)) if isinstance(entry, Mapping) else 0,
-            "executed": int(entry.get("executed", 0)) if isinstance(entry, Mapping) else 0,
-            "effective": int(entry.get("effective", 0)) if isinstance(entry, Mapping) else 0,
+        inv = int(entry.get("invoked", 0)) if isinstance(entry, Mapping) else 0
+        exe = int(entry.get("executed", 0)) if isinstance(entry, Mapping) else 0
+        eff = int(entry.get("effective", 0)) if isinstance(entry, Mapping) else 0
+        counts: dict[str, Any] = {
+            "invoked": inv,
+            "executed": exe,
+            "effective": eff,
+            "inactivity_classification": (
+                "ACTIVE" if (inv > 0 or eff > 0) else "UNREALIZED_POTENTIAL"
+            ),
+            "compost_eligible": False,
         }
         organs[organ] = counts
-        if counts["invoked"] > 0:
+        if inv > 0:
             wired_invoked += 1
-        if counts["executed"] > 0:
+        if exe > 0:
             wired_executed += 1
-        if counts["effective"] > 0:
+        if eff > 0:
             wired_effective += 1
 
     return _to_json_safe(

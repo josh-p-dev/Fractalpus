@@ -195,3 +195,31 @@ def test_intervention_aware_learning_credit_rewards_prevented_failures() -> None
     )
     assert missed["credit_class"] == "false_negative_missed_risk"
     assert missed["should_penalize_predictor"] is True
+
+
+def test_eval_firewall_live_wiring() -> None:
+    from fractalpus.eval_firewall import (
+        audit_consequential_intelligence,
+        check_flattening_realm,
+        credit_intervention_outcome,
+        gate_intelligence_trigger,
+    )
+
+    report = audit_consequential_intelligence(
+        _consequential_three_outcome_subject,
+        {"candidate_id": "pr-2705"},
+    )
+    assert report.consequential is True
+
+    all_clear = {noul_id: "no" for noul_id, _ in FLATTENING_REALM_NOULS}
+    realm = check_flattening_realm("ship full gate", "ship full gate", all_clear)
+    assert realm["decision"] == "act"
+
+    should_call, digest, _ = gate_intelligence_trigger(None, {"state": "v1", "clock": "2026-12-27T00:00:00Z"})
+    assert should_call is True
+    skip_call, _, skip_reason = gate_intelligence_trigger(digest, {"state": "v1", "clock": "2026-12-27T00:05:00Z"})
+    assert skip_call is False
+    assert skip_reason == "semantic_state_unchanged_skip"
+
+    credit = credit_intervention_outcome(0.9, True, "success")
+    assert credit["credit_class"] == "prevented_failure_positive_intervention"

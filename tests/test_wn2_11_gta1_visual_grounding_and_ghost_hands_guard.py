@@ -1024,12 +1024,12 @@ def test_screenseeker_zoom_plan_respects_secondary_monitor_origin() -> None:
 
 def test_ghost_hands_guard_does_not_claim_logged_when_disk_append_fails(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P2 #7: if _append_capability_gap_log returns False, fail-open without logged marker."""
+    """P2 #7: if _append_capability_gap_log fails on disk, fail-open without logged marker."""
     from hooks.guards import ghost_hands_browser_guard as gh_guard
 
-    monkeypatch.setattr(gh_guard, "_append_capability_gap_log", lambda *a, **kw: False)
+    ops_dir = tmp_path / ".ops"
+    (ops_dir / "capability_gaps.jsonl").mkdir(parents=True)
     payload = {
         "tool_name": "invoke_subagent",
         "tool_input": {
@@ -1044,6 +1044,6 @@ def test_ghost_hands_guard_does_not_claim_logged_when_disk_append_fails(
     res = gh_guard.evaluate_pre_tool_use(
         payload,
         repo_root=REPO_ROOT,
-        ops_dir=tmp_path / ".ops",
+        ops_dir=ops_dir,
     )
     assert res is None

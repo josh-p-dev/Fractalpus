@@ -961,6 +961,22 @@ def record_spool_reread_label(
     return entry
 
 
+def _project_context_membrane(
+    raw_text: str,
+    consumer_role: str | None,
+) -> dict[str, Any] | None:
+    """Lazy, fail-open bridge to ``fractalpus.context_membrane.joint_sufficiency``."""
+    if not consumer_role or not isinstance(consumer_role, str) or not consumer_role.strip():
+        return None
+    try:
+        from fractalpus.context_membrane.joint_sufficiency import project_for_consumer
+
+        projection = project_for_consumer(raw_text, consumer_role=consumer_role.strip())
+        return projection.to_dict()
+    except Exception:
+        return None
+
+
 def filter_tool_output(
     raw_text: str,
     *,
@@ -978,6 +994,7 @@ def filter_tool_output(
     reason: str | None = None,
     host_supports_output_replacement: bool = False,
     host_replacement_acknowledged: bool = False,
+    consumer_role: str | None = None,
 ) -> dict[str, Any]:
     """Filter oversized tool output into a lossless spool + compact receipt card."""
     resolved_spool_dir = Path(spool_dir) if spool_dir is not None else _resolve_default_spool_dir()
@@ -1018,7 +1035,7 @@ def filter_tool_output(
 
     original_bytes = len(raw_text.encode("utf-8"))
     if original_bytes <= threshold_bytes:
-        return {
+        passthrough_out: dict[str, Any] = {
             "spooled": False,
             "host_replaced": False,
             "jev_calls": 0,
@@ -1031,6 +1048,11 @@ def filter_tool_output(
             "threshold_bytes": threshold_bytes,
             "live": bool(live) if live is not None else False,
         }
+        if consumer_role is not None:
+            proj = _project_context_membrane(raw_text, consumer_role)
+            if proj is not None:
+                passthrough_out["membrane_projection"] = proj
+        return passthrough_out
 
     spool_path, digest = write_spool(raw_text, spool_dir=resolved_spool_dir)
     receipt_path = resolved_spool_dir / f"{digest}.json"
@@ -1052,6 +1074,11 @@ def filter_tool_output(
             cached_out.setdefault("original_bytes", original_bytes)
             cached_out.setdefault("threshold_bytes", threshold_bytes)
             cached_out.setdefault("live", bool(live) if live is not None else False)
+            cached_out.pop("membrane_projection", None)
+            if consumer_role is not None:
+                proj = _project_context_membrane(raw_text, consumer_role)
+                if proj is not None:
+                    cached_out["membrane_projection"] = proj
             return cached_out
     except Exception as exc:
         print(
@@ -1227,12 +1254,17 @@ def filter_tool_output(
         "failure_reasons": keep.get("failure_reasons") or [],
     }
     try:
+        # Persist role-agnostic receipt so cached hits never leak one consumer's projection.
         _env.atomic_write_json(receipt_path, result)
     except Exception as exc:
         print(
             f"[tool_output_spooled_filter] failed to persist receipt: {_env.redact_secret_text(str(exc))}",
             file=sys.stderr,
         )
+    if consumer_role is not None:
+        proj = _project_context_membrane(raw_text, consumer_role)
+        if proj is not None:
+            result["membrane_projection"] = proj
     return result
 
 
@@ -1289,6 +1321,7 @@ def handle_post_tool_use(
     spool_dir: str | Path | None = None,
     ledger_path: str | Path | None = None,
     offline: bool = False,
+    consumer_role: str | None = None,
 ) -> dict[str, Any] | None:
     """PostToolUse hook entrypoint called by ``hooks/post_tool_use.py``.
 
@@ -1342,6 +1375,11 @@ def handle_post_tool_use(
             if isinstance(payload_ack, bool)
             else bool(settings.get("host_replacement_acknowledged", False))
         )
+        effective_consumer_role = consumer_role
+        if effective_consumer_role is None:
+            raw_role = payload.get("consumer_role")
+            if isinstance(raw_role, str) and raw_role.strip():
+                effective_consumer_role = raw_role.strip()
         return filter_tool_output(
             raw_text,
             threshold_bytes=effective_threshold,
@@ -1356,6 +1394,7 @@ def handle_post_tool_use(
                 settings.get("host_supports_output_replacement", False)
             ),
             host_replacement_acknowledged=host_replacement_acknowledged,
+            consumer_role=effective_consumer_role,
         )
     except Exception as exc:
         print(
@@ -1375,6 +1414,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--spool-dir", default=None)
     parser.add_argument("--ledger-path", default=None)
     parser.add_argument("--offline", action="store_true", help="Force deterministic offline mode")
+    parser.add_argument("--consumer-role", default=None, help="Optional context membrane consumer role")
     return parser
 
 
@@ -1405,6 +1445,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         call_kwargs["ledger_path"] = args.ledger_path
     if args.offline:
         call_kwargs["offline"] = True
+    if getattr(args, "consumer_role", None):
+        call_kwargs["consumer_role"] = args.consumer_role
 
     result = handle_post_tool_use(payload, **call_kwargs)
     if result is not None:

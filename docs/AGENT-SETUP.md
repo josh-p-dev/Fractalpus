@@ -117,9 +117,9 @@ Files stamped by `fractalpus init`:
 <!-- FRACTALPUS:AUTOGEN:START -->
 > **Live Release Summary (`v4.0.0` — Auto-Synced):**
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus `topology.sniper_max_files: 20` — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
-> - **Rev 40 QualityMaxx Defaults:** L0 `gemini-4-neon-xhigh` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` (`models.peer_sniper_enabled: false`).
+> - **Rev 40 QualityMaxx Defaults:** L0 `gemini-4-carbon-high` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `88` top-level `fractalpus` CLI commands · `5` PCP levels × `10` core PCP roles · `19` bundled skills · `71` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
+> - **Verified Surface Parity:** `88` top-level `fractalpus` CLI commands · `5` PCP levels × `10` core PCP roles · `19` bundled skills · `72` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Latest Highlights (`v4.0.0` from `CHANGELOG.md`):**
 >   - **Clean `<3s` Day-0 Install & Workspace-Targeted Living MCP:** Zero-config `fractalpus init --auto` stack profiling, Day-0 polyglot AST cartography (`<=4KB` C5 Arrival Tablets in Blood), and a zero-dependency…
 >   - **Zero Windows Miniconda Console Pop-ups (Epic `#2564`):** Enforced `CREATE_NO_WINDOW` (plus `STARTF_USESHOWWINDOW` / `SW_HIDE`) across all 22 hook `subprocess.run` calls (`PR #2577`) and across autopilot…

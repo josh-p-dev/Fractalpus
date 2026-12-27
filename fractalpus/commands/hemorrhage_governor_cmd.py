@@ -59,7 +59,8 @@ def _emit_decision_effect_safe(
     receipt_id: str,
     effective: bool = True,
     crashed: bool = False,
-    detail: str | None = None,
+    provenance: str = "live_execution",
+    detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     try:
         return emit_hemorrhage_decision_effect(
@@ -69,6 +70,7 @@ def _emit_decision_effect_safe(
             receipt_id=receipt_id,
             effective=effective,
             crashed=crashed,
+            provenance=provenance,
             detail=detail,
         )
     except Exception:
@@ -152,19 +154,23 @@ def _run_profile(args: argparse.Namespace) -> int:
         "total_bytes_skipped_pass2": sum(item["bytes_skipped_pass2"] for item in ledgers),
         "total_cache_hits": sum(item["cache_hits"] for item in ledgers),
     }
+    profile_effective = bool(ledgers)
     decision_contract, decision_effect = build_decision_envelope(
         action="profile",
         before=before_state,
         after=after_state,
         receipt_id=receipt_id,
+        effective=profile_effective,
+        provenance="live_execution",
     )
     _emit_decision_effect_safe(
         action="profile",
         before=before_state,
         after=after_state,
         receipt_id=receipt_id,
-        effective=True,
+        effective=profile_effective,
         crashed=False,
+        provenance="live_execution",
     )
 
     payload: dict[str, Any] = {
@@ -258,19 +264,23 @@ def _run_relocate_check(args: argparse.Namespace) -> int:
         "git_exclude_protected": bool(git_exclude.protected),
         "added_patterns": list(git_exclude.added_patterns),
     }
+    relocate_effective = bool(git_exclude.added_patterns)
     decision_contract, decision_effect = build_decision_envelope(
         action="relocate-check",
         before=before_state,
         after=after_state,
         receipt_id=receipt_id,
+        effective=relocate_effective,
+        provenance="live_execution",
     )
     _emit_decision_effect_safe(
         action="relocate-check",
         before=before_state,
         after=after_state,
         receipt_id=receipt_id,
-        effective=True,
+        effective=relocate_effective,
         crashed=False,
+        provenance="live_execution",
     )
 
     payload: dict[str, Any] = {
@@ -466,14 +476,17 @@ def _run_benchmark(args: argparse.Namespace) -> int:
         before=before_state,
         after=after_state,
         receipt_id=receipt_id,
+        effective=False,
+        provenance="synthetic_test",
     )
     _emit_decision_effect_safe(
         action="benchmark",
         before=before_state,
         after=after_state,
         receipt_id=receipt_id,
-        effective=True,
+        effective=False,
         crashed=False,
+        provenance="synthetic_test",
     )
 
     payload: dict[str, Any] = {

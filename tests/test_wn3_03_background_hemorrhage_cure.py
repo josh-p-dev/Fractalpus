@@ -596,3 +596,181 @@ def test_atomic_write_json_persists_cleanly_without_temp_leftovers(tmp_path: Pat
     assert json.loads(target.read_text(encoding="utf-8")) == data
     siblings = list(target.parent.iterdir())
     assert siblings == [target]
+
+
+def test_failed_flush_retains_pending_events_for_retry(tmp_path: Path) -> None:
+    ledger = tmp_path / "retry_flush.jsonl"
+    normal_events = [{"seq": i, "kind": "normal"} for i in range(4)]
+    dedup_key = "speciation_engine:retry-warn"
+    dedup_repeats = 2
+    expected_pending_count = len(normal_events) + 1
+
+    coalescer = hc.LedgerWriteCoalescer(
+        ledger,
+        flush_interval_s=60.0,
+        max_batch_size=1024,
+        dedup_window_s=60.0,
+        fsync=False,
+        auto_atexit=False,
+    )
+    try:
+        for event in normal_events:
+            coalescer.append(event)
+        for idx in range(dedup_repeats):
+            coalescer.append(
+                {"seq": 100 + idx, "kind": "dedup_warn"},
+                dedup_key=dedup_key,
+            )
+
+        # Induce a real OS-level write failure (PermissionError on Windows / IsADirectoryError on POSIX).
+        ledger.mkdir()
+        with pytest.raises(OSError):
+            coalescer.flush(force=True)
+
+        assert coalescer.stats().buffered_events == expected_pending_count
+        assert coalescer.stats().physical_flushes == 0
+
+        ledger.rmdir()
+        flushed_count = coalescer.flush(force=True)
+        assert flushed_count == expected_pending_count
+        assert coalescer.stats().buffered_events == 0
+    finally:
+        if ledger.is_dir():
+            ledger.rmdir()
+        coalescer.close()
+
+    records = hc.IncrementalLedgerReader(ledger).read_records()
+    assert len(records) == expected_pending_count
+    normal_on_disk = [r for r in records if r.get("kind") == "normal"]
+    dedup_on_disk = [r for r in records if r.get("dedup_key") == dedup_key]
+    assert [r["seq"] for r in normal_on_disk] == [r["seq"] for r in normal_events]
+    expected_dedup_entries = 1
+    assert len(dedup_on_disk) == expected_dedup_entries
+    assert dedup_on_disk[0]["coalesced_count"] == dedup_repeats
+
+
+def test_same_size_tail_rewrite_past_prefix_returns_updated_record(tmp_path: Path) -> None:
+    ledger = tmp_path / "tail_rewrite.jsonl"
+    prefix_rows = [{"seq": i, "pad": "p" * 120} for i in range(20)]
+    old_payload = "a" * 100
+    new_payload = "b" * 100
+    prefix_text = "\n".join(json.dumps(r) for r in prefix_rows) + "\n"
+    assert len(prefix_text.encode("utf-8")) > hc.DEFAULT_PREFIX_HASH_BYTES
+
+    old_tail = json.dumps({"seq": 999, "payload": old_payload}) + "\n"
+    new_tail = json.dumps({"seq": 999, "payload": new_payload}) + "\n"
+    assert len(old_tail.encode("utf-8")) == len(new_tail.encode("utf-8"))
+
+    ledger.write_text(prefix_text + old_tail, encoding="utf-8")
+    initial_size = ledger.stat().st_size
+
+    reader = hc.IncrementalLedgerReader(ledger)
+    first_records = reader.read_records()
+    assert first_records[-1]["payload"] == old_payload
+    resets_before = reader.telemetry().resets
+    st_before = ledger.stat()
+
+    ledger.write_text(prefix_text + new_tail, encoding="utf-8")
+    assert ledger.stat().st_size == initial_size
+    os.utime(ledger, ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 1_000_000_000))
+
+    second_records = reader.read_records()
+    assert reader.telemetry().resets >= resets_before + 1
+    assert second_records[-1]["payload"] == new_payload
+
+
+def test_empty_profile_and_synthetic_benchmark_emit_invoked_not_effective(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    missing_ops = tmp_path / "missing_ops"
+    empty_ops = tmp_path / "empty_ops"
+    empty_ops.mkdir()
+
+    for ops_dir in (missing_ops, empty_ops):
+        code, payload = _run_cli(
+            ["hemorrhage-audit", "profile", "--ops-dir", str(ops_dir), "--json"],
+            capsys,
+        )
+        assert code == 0
+        effect = payload["decision_effect"]
+        assert effect["claimed_state"] == "INVOKED"
+        assert effect["behavioral_delta"]["changed"] is False
+        assert effect["provenance"] == "live_execution"
+
+    bench_code, bench_payload = _run_cli(
+        ["hemorrhage-audit", "benchmark", "--entries", "50", "--queries", "5", "--json"],
+        capsys,
+    )
+    assert bench_code == 0
+    bench_effect = bench_payload["decision_effect"]
+    assert bench_effect["claimed_state"] == "INVOKED"
+    assert bench_effect["behavioral_delta"]["changed"] is False
+    assert bench_effect["provenance"] == "synthetic_test"
+
+    _contract, guard_effect = hc.build_decision_envelope(
+        action="synthetic-check",
+        before={"count": 0},
+        after={"count": 1},
+        receipt_id="test-synthetic-guard",
+        effective=True,
+        provenance="synthetic_test",
+    )
+    assert guard_effect["claimed_state"] == "INVOKED"
+    assert guard_effect["behavioral_delta"]["changed"] is False
+    assert guard_effect["provenance"] == "synthetic_test"
+
+
+def test_append_after_close_raises_for_normal_and_bucket_a(tmp_path: Path) -> None:
+    ledger = tmp_path / "closed.jsonl"
+    coalescer = hc.LedgerWriteCoalescer(
+        ledger,
+        flush_interval_s=60.0,
+        max_batch_size=1024,
+        fsync=False,
+        auto_atexit=False,
+    )
+    coalescer.append({"ok": 1})
+    coalescer.close()
+    accepted_before = coalescer.stats().accepted_events
+
+    with pytest.raises(RuntimeError):
+        coalescer.append({"x": 1})
+    with pytest.raises(RuntimeError):
+        coalescer.append({"x": 2}, bucket="bucket_a", sync=True)
+
+    assert coalescer.stats().accepted_events == accepted_before
+
+
+def test_read_delta_unchanged_and_incremental_avoids_full_list_copy(tmp_path: Path) -> None:
+    ledger = tmp_path / "delta_no_copy.jsonl"
+    initial_rows = [{"id": i} for i in range(4)]
+    appended_rows = [{"id": 4}, {"id": 5}]
+    ledger.write_text("\n".join(json.dumps(r) for r in initial_rows) + "\n", encoding="utf-8")
+
+    class _NoReadRecordsSpy(hc.IncrementalLedgerReader):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path)
+            self.read_records_calls = 0
+
+        def read_records(self) -> list[dict[str, Any]]:
+            self.read_records_calls += 1
+            return super().read_records()
+
+    reader = _NoReadRecordsSpy(ledger)
+    assert reader.read_delta() == initial_rows
+    t_after_initial = reader.telemetry()
+
+    assert reader.read_delta() == []
+    t_after_unchanged = reader.telemetry()
+    assert t_after_unchanged.cache_hits == t_after_initial.cache_hits + 1
+    assert t_after_unchanged.bytes_read == t_after_initial.bytes_read
+
+    st_before = ledger.stat()
+    with ledger.open("a", encoding="utf-8") as fh:
+        fh.write("\n".join(json.dumps(r) for r in appended_rows) + "\n")
+    os.utime(ledger, ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 1_000_000_000))
+
+    assert reader.read_delta() == appended_rows
+    expected_read_records_calls = 0
+    assert reader.read_records_calls == expected_read_records_calls

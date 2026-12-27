@@ -36,6 +36,9 @@ DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
     ".ops/*.db-wal",
     ".ops/*.db-shm",
 )
+_VALID_PROVENANCES: frozenset[str] = frozenset(
+    {"live_execution", "dry_run", "synthetic_test"}
+)
 
 _T = TypeVar("_T")
 _SANITIZE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -82,6 +85,8 @@ class LedgerCursorState:
     prefix_hash: str
     prefix_len: int
     records_parsed: int = 0
+    dev: int = 0
+    ino: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary of all fields."""
@@ -92,6 +97,8 @@ class LedgerCursorState:
             "prefix_hash": self.prefix_hash,
             "prefix_len": self.prefix_len,
             "records_parsed": self.records_parsed,
+            "dev": self.dev,
+            "ino": self.ino,
         }
 
 
@@ -394,114 +401,134 @@ class IncrementalLedgerReader:
                 parsed.append(obj)
         return parsed
 
+    def _refresh_locked(self) -> None:
+        if not self.path.exists():
+            if self._cursor is not None or self._records:
+                self._resets += 1
+            self._clear_state_locked()
+            return
+
+        st = self.path.stat()
+        st_size = int(st.st_size)
+        st_mtime_ns = int(st.st_mtime_ns)
+        st_dev = int(getattr(st, "st_dev", 0))
+        st_ino = int(getattr(st, "st_ino", 0))
+        cursor = self._cursor
+
+        if (
+            cursor is not None
+            and st_size == cursor.size
+            and st_mtime_ns == cursor.mtime_ns
+            and st_dev == cursor.dev
+            and st_ino == cursor.ino
+        ):
+            self._cache_hits += 1
+            if cursor.size > 0:
+                self._bytes_skipped += cursor.size
+            return
+
+        need_reset = False
+        checked_prefix_bytes: bytes | None = None
+        target_prefix_len = min(st_size, self._prefix_hash_bytes)
+        if cursor is not None:
+            if (
+                st_size < cursor.offset
+                or st_dev != cursor.dev
+                or st_ino != cursor.ino
+                or (st_size == cursor.size and st_mtime_ns != cursor.mtime_ns)
+            ):
+                need_reset = True
+            elif cursor.prefix_len > 0:
+                check_len = min(cursor.prefix_len, st_size)
+                read_prefix_len = max(check_len, target_prefix_len)
+                with self.path.open("rb") as fh:
+                    checked_prefix_bytes = fh.read(read_prefix_len)
+                self._bytes_read += len(checked_prefix_bytes)
+                current_hash = hashlib.sha256(checked_prefix_bytes[:check_len]).hexdigest()
+                if current_hash != cursor.prefix_hash:
+                    need_reset = True
+
+        if cursor is None:
+            read_start = 0
+            self._full_reads += 1
+        elif need_reset:
+            self._resets += 1
+            self._clear_state_locked()
+            cursor = None
+            read_start = 0
+            self._full_reads += 1
+        else:
+            read_start = cursor.offset
+            if st_size > read_start:
+                self._incremental_reads += 1
+                if read_start > 0:
+                    self._bytes_skipped += read_start
+
+        raw = b""
+        if st_size > read_start:
+            with self.path.open("rb") as fh:
+                fh.seek(read_start)
+                raw = fh.read(st_size - read_start)
+            self._bytes_read += len(raw)
+
+        new_offset = read_start
+        if raw:
+            last_nl = raw.rfind(b"\n")
+            if last_nl >= 0:
+                complete = raw[: last_nl + 1]
+                new_offset = read_start + last_nl + 1
+                new_records = self._parse_complete_bytes(complete)
+                if new_records:
+                    self._records.extend(new_records)
+                    self._records_parsed += len(new_records)
+
+        if cursor is not None and cursor.prefix_len >= target_prefix_len and not need_reset:
+            prefix_hash = cursor.prefix_hash
+            prefix_len = cursor.prefix_len
+        elif (
+            checked_prefix_bytes is not None
+            and not need_reset
+            and len(checked_prefix_bytes) >= target_prefix_len
+        ):
+            prefix_bytes = checked_prefix_bytes[:target_prefix_len]
+            prefix_hash = hashlib.sha256(prefix_bytes).hexdigest()
+            prefix_len = len(prefix_bytes)
+        elif read_start == 0 and len(raw) >= target_prefix_len:
+            prefix_bytes = raw[:target_prefix_len]
+            prefix_hash = hashlib.sha256(prefix_bytes).hexdigest()
+            prefix_len = len(prefix_bytes)
+        elif target_prefix_len > 0:
+            prefix_hash, prefix_len = _sha256_prefix(self.path, target_prefix_len)
+            self._bytes_read += prefix_len
+        else:
+            prefix_hash = ""
+            prefix_len = 0
+
+        self._cursor = LedgerCursorState(
+            size=st_size,
+            mtime_ns=st_mtime_ns,
+            offset=new_offset,
+            prefix_hash=prefix_hash,
+            prefix_len=prefix_len,
+            records_parsed=self._records_parsed,
+            dev=st_dev,
+            ino=st_ino,
+        )
+
     def read_records(self) -> list[dict[str, Any]]:
         """Read all complete JSON object records, reusing unchanged prefixes."""
         with self._lock:
-            if not self.path.exists():
-                if self._cursor is not None or self._records:
-                    self._resets += 1
-                self._clear_state_locked()
-                return []
-
-            st = self.path.stat()
-            st_size = int(st.st_size)
-            st_mtime_ns = int(st.st_mtime_ns)
-            cursor = self._cursor
-
-            if cursor is not None and st_size == cursor.size and st_mtime_ns == cursor.mtime_ns:
-                self._cache_hits += 1
-                if cursor.size > 0:
-                    self._bytes_skipped += cursor.size
-                return list(self._records)
-
-            need_reset = False
-            checked_prefix_bytes: bytes | None = None
-            target_prefix_len = min(st_size, self._prefix_hash_bytes)
-            if cursor is not None:
-                if st_size < cursor.offset:
-                    need_reset = True
-                elif cursor.prefix_len > 0:
-                    check_len = min(cursor.prefix_len, st_size)
-                    read_prefix_len = max(check_len, target_prefix_len)
-                    with self.path.open("rb") as fh:
-                        checked_prefix_bytes = fh.read(read_prefix_len)
-                    self._bytes_read += len(checked_prefix_bytes)
-                    current_hash = hashlib.sha256(checked_prefix_bytes[:check_len]).hexdigest()
-                    if current_hash != cursor.prefix_hash:
-                        need_reset = True
-
-            if cursor is None:
-                read_start = 0
-                self._full_reads += 1
-            elif need_reset:
-                self._resets += 1
-                self._clear_state_locked()
-                cursor = None
-                read_start = 0
-                self._full_reads += 1
-            else:
-                read_start = cursor.offset
-                if st_size > read_start:
-                    self._incremental_reads += 1
-                    if read_start > 0:
-                        self._bytes_skipped += read_start
-
-            raw = b""
-            if st_size > read_start:
-                with self.path.open("rb") as fh:
-                    fh.seek(read_start)
-                    raw = fh.read(st_size - read_start)
-                self._bytes_read += len(raw)
-
-            new_offset = read_start
-            if raw:
-                last_nl = raw.rfind(b"\n")
-                if last_nl >= 0:
-                    complete = raw[: last_nl + 1]
-                    new_offset = read_start + last_nl + 1
-                    new_records = self._parse_complete_bytes(complete)
-                    if new_records:
-                        self._records.extend(new_records)
-                        self._records_parsed += len(new_records)
-
-            if cursor is not None and cursor.prefix_len >= target_prefix_len and not need_reset:
-                prefix_hash = cursor.prefix_hash
-                prefix_len = cursor.prefix_len
-            elif (
-                checked_prefix_bytes is not None
-                and not need_reset
-                and len(checked_prefix_bytes) >= target_prefix_len
-            ):
-                prefix_bytes = checked_prefix_bytes[:target_prefix_len]
-                prefix_hash = hashlib.sha256(prefix_bytes).hexdigest()
-                prefix_len = len(prefix_bytes)
-            elif read_start == 0 and len(raw) >= target_prefix_len:
-                prefix_bytes = raw[:target_prefix_len]
-                prefix_hash = hashlib.sha256(prefix_bytes).hexdigest()
-                prefix_len = len(prefix_bytes)
-            elif target_prefix_len > 0:
-                prefix_hash, prefix_len = _sha256_prefix(self.path, target_prefix_len)
-                self._bytes_read += prefix_len
-            else:
-                prefix_hash = ""
-                prefix_len = 0
-
-            self._cursor = LedgerCursorState(
-                size=st_size,
-                mtime_ns=st_mtime_ns,
-                offset=new_offset,
-                prefix_hash=prefix_hash,
-                prefix_len=prefix_len,
-                records_parsed=self._records_parsed,
-            )
+            self._refresh_locked()
             return list(self._records)
 
     def read_delta(self) -> list[dict[str, Any]]:
         """Return only records appended since the previous ``read_delta`` call."""
         with self._lock:
-            records = self.read_records()
-            delta = records[self._delta_index :]
-            self._delta_index = len(records)
+            self._refresh_locked()
+            if self._delta_index >= len(self._records):
+                return []
+            delta = self._records[self._delta_index :]
+            self._delta_index = len(self._records)
             return delta
 
     def telemetry(self) -> ReaderTelemetry:
@@ -616,6 +643,8 @@ class LedgerWriteCoalescer:
         if is_bucket_a:
             payload = _serialize_jsonl_record(record)
             with self._lock:
+                if self._closed:
+                    raise RuntimeError(f"LedgerWriteCoalescer is closed for {self.path}")
                 try:
                     self._write_blob(payload, force_fsync=True)
                 except OSError as exc:
@@ -634,6 +663,8 @@ class LedgerWriteCoalescer:
                 }
 
         with self._lock:
+            if self._closed:
+                raise RuntimeError(f"LedgerWriteCoalescer is closed for {self.path}")
             self._accepted_events += 1
             now_mono = time.monotonic()
             now_utc = _utc_now_iso()
@@ -699,12 +730,11 @@ class LedgerWriteCoalescer:
         with self._lock:
             now_mono = time.monotonic()
             lines_to_write: list[bytes] = list(self._buffer)
-            self._buffer.clear()
+            expired_keys: list[str] = []
 
             if force:
                 for entry in self._dedup_entries.values():
                     lines_to_write.append(self._dedup_entry_to_bytes(entry))
-                self._dedup_entries.clear()
             elif self._dedup_entries:
                 expired_keys = [
                     k
@@ -712,13 +742,21 @@ class LedgerWriteCoalescer:
                     if (now_mono - entry["first_monotonic"]) >= self._dedup_window_s
                 ]
                 for k in expired_keys:
-                    lines_to_write.append(self._dedup_entry_to_bytes(self._dedup_entries.pop(k)))
+                    lines_to_write.append(self._dedup_entry_to_bytes(self._dedup_entries[k]))
 
             if not lines_to_write:
                 return 0
 
             blob = b"".join(lines_to_write)
             self._write_blob(blob, force_fsync=self._fsync)
+
+            self._buffer.clear()
+            if force:
+                self._dedup_entries.clear()
+            else:
+                for k in expired_keys:
+                    self._dedup_entries.pop(k, None)
+
             written_count = len(lines_to_write)
             self._physical_flushes += 1
             self._coalesced_writes += written_count
@@ -1072,9 +1110,15 @@ def build_decision_envelope(
     activation_mechanism: str = "fractalpus hemorrhage-audit",
     effective: bool = True,
     crashed: bool = False,
+    provenance: str = "live_execution",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build ``DecisionContractV1`` and ``DecisionEffectV1`` telemetry envelopes."""
     _ = action
+    if provenance not in _VALID_PROVENANCES:
+        raise ValueError(
+            f"Invalid provenance {provenance!r}; expected one of {sorted(_VALID_PROVENANCES)}"
+        )
+    is_effective = bool(effective) and provenance == "live_execution"
     contract = {
         "schema_version": "DecisionContractV1",
         "producer_id": producer_id,
@@ -1085,11 +1129,11 @@ def build_decision_envelope(
     effect = {
         "schema_version": "DecisionEffectV1",
         "producer_id": producer_id,
-        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
-        "provenance": "live_execution",
+        "claimed_state": "EFFECTIVE" if is_effective else "INVOKED",
+        "provenance": provenance,
         "crash_count": 1 if crashed else 0,
         "behavioral_delta": {
-            "changed": bool(effective),
+            "changed": is_effective,
             "before": str(before),
             "after": str(after),
             "receipt_id": str(receipt_id),
@@ -1109,15 +1153,11 @@ def emit_hemorrhage_decision_effect(
     activation_mechanism: str = "fractalpus hemorrhage-audit",
     effective: bool = True,
     crashed: bool = False,
+    provenance: str = "live_execution",
     detail: dict[str, Any] | None = None,
     ops_dir: str | Path | None = None,
 ) -> dict[str, Any] | None:
     """Emit default-ON DecisionContractV1 + DecisionEffectV1 telemetry (fail-open)."""
-    try:
-        from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
-        return None
-
     contract, effect = build_decision_envelope(
         action=action,
         before=before,
@@ -1128,14 +1168,21 @@ def emit_hemorrhage_decision_effect(
         activation_mechanism=activation_mechanism,
         effective=effective,
         crashed=crashed,
+        provenance=provenance,
     )
+    is_effective = bool(effective) and provenance == "live_execution"
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+
     try:
         return record_organ_activation(
             producer_id,
             phase=f"infra:{action}",
             invoked=True,
-            effective=bool(effective),
-            provenance="live_execution",
+            effective=is_effective,
+            provenance=provenance,
             decision_contract=contract,
             decision_effect=effect,
             detail={"action": action, **(detail or {})},

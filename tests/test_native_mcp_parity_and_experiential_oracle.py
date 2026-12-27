@@ -39,26 +39,39 @@ def _extract_blood_fn_body(source: str, fn_marker: str) -> str:
     return source[start:end]
 
 
-def test_blood_mcp_unexecuted_handlers_never_emit_fake_effective_credit() -> None:
-    mcp_src = (REPO_ROOT / "fractalpus-native" / "mcp" / "octopus_tools.blood").read_text(
-        encoding="utf-8"
+def _find_blood_fn_body(module_sources: list[tuple[str, str]], fn_marker: str) -> str:
+    matches = [(name, src) for name, src in module_sources if fn_marker in src]
+    assert len(matches) == 1, (
+        f"Expected exactly 1 definition of {fn_marker!r} across octopus_tools*.blood, "
+        f"found {len(matches)}: {[name for name, _ in matches]}"
     )
+    return _extract_blood_fn_body(matches[0][1], fn_marker)
 
-    blood_bench_body = _extract_blood_fn_body(mcp_src, "pub fn tool_blood_bench(")
+
+def test_blood_mcp_unexecuted_handlers_never_emit_fake_effective_credit() -> None:
+    mcp_dir = REPO_ROOT / "fractalpus-native" / "mcp"
+    module_paths = sorted(mcp_dir.glob("octopus_tools*.blood"))
+    assert module_paths, f"Expected octopus_tools*.blood modules in {mcp_dir}"
+    module_sources = [
+        (path.name, path.read_text(encoding="utf-8"))
+        for path in module_paths
+    ]
+
+    blood_bench_body = _find_blood_fn_body(module_sources, "pub fn tool_blood_bench(")
     assert "effective: false" in blood_bench_body
     assert "effective: true" not in blood_bench_body
     assert 'inventory_only' in blood_bench_body
     assert '\\"executed\\":false' in blood_bench_body
     assert '\\"benchmark_executed\\":false' in blood_bench_body
 
-    astra_sniper_body = _extract_blood_fn_body(mcp_src, "pub fn tool_astra_sniper(")
+    astra_sniper_body = _find_blood_fn_body(module_sources, "pub fn tool_astra_sniper(")
     assert "effective: false" in astra_sniper_body
     assert "effective: true" not in astra_sniper_body
     assert '\\"executed\\":false' in astra_sniper_body
     assert '\\"sniper_executed\\":false' in astra_sniper_body
     assert '\\"external_calls_made\\":0' in astra_sniper_body
 
-    brain_body = _extract_blood_fn_body(mcp_src, "pub fn tool_octopus_brain(")
+    brain_body = _find_blood_fn_body(module_sources, "pub fn tool_octopus_brain(")
     assert '\\"mutation_executed\\":false' in brain_body
     assert '\\"inspection_completed\\":' in brain_body
 

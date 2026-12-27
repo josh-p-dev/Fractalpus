@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import re
 import subprocess
@@ -33,6 +34,27 @@ from fractalpus.smartscripts.runtime_cells.store import (
     _resolve_repo_root,
 )
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+
+def _resolve_recursive_renderer() -> Any:
+    """Dispatch nested rendering through ``self.render_step_params`` when invoked from ``SmartScriptRuntime``."""
+    frame = inspect.currentframe()
+    caller = None
+    try:
+        caller = frame.f_back.f_back if frame is not None and frame.f_back is not None else None
+        if (
+            caller is not None
+            and caller.f_code.co_name == "render_step_params"
+            and caller.f_globals.get("__name__") == "fractalpus.smartscripts.runtime"
+        ):
+            caller_self = caller.f_locals.get("self")
+            bound = getattr(caller_self, "render_step_params", None)
+            if callable(bound):
+                return bound
+    finally:
+        del caller
+        del frame
+    return render_step_params
 
 
 def render_step_params(
@@ -66,8 +88,9 @@ def render_step_params(
 
         return _PLACEHOLDER_RE.sub(_replace, params)
     if isinstance(params, list):
+        renderer = _resolve_recursive_renderer()
         return [
-            render_step_params(
+            renderer(
                 item,
                 inputs,
                 step_outputs,
@@ -76,8 +99,9 @@ def render_step_params(
             for item in params
         ]
     if isinstance(params, tuple):
+        renderer = _resolve_recursive_renderer()
         return tuple(
-            render_step_params(
+            renderer(
                 item,
                 inputs,
                 step_outputs,
@@ -86,8 +110,9 @@ def render_step_params(
             for item in params
         )
     if isinstance(params, dict):
+        renderer = _resolve_recursive_renderer()
         return {
-            k: render_step_params(
+            k: renderer(
                 v,
                 inputs,
                 step_outputs,

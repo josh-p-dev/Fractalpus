@@ -294,6 +294,18 @@ priv fn ap_loo_canon_has_protected_segment(canon: str) -> bool needs {} {
     false
 }
 
+priv fn ap_loo_is_counterfactual_module(canon: str) -> bool needs {} {
+    if canon.contains("counterfactual_ledger") || canon.contains("oracle_rsi/counterfactual_") {
+        return true
+    }
+    let segs: Vec<str> = canon.split("/")
+    if segs.is_empty() {
+        return false
+    }
+    let base: str = segs[segs.len() - 1u64]
+    base.starts_with("counterfactual_") && base.ends_with(".blood")
+}
+
 /// Returns true if the path is empty/whitespace/root-escaping (fail-closed),
 /// matches `ap_is_immutable_rail`, or matches any safety-critical kernel/hook/governance path
 /// after full POSIX/Win32 segment canonicalization.
@@ -314,7 +326,7 @@ pub fn ap_loo_is_safety_critical_path(path: str) -> bool needs {} {
         || canon.contains("/kernel/")
         || canon.contains("fractalpus-native/hooks")
         || canon.contains("/hooks/")
-        || canon.contains("counterfactual_ledger")
+        || ap_loo_is_counterfactual_module(canon)
         || canon.contains("eval_firewall")
         || canon.contains("guard_universal_safety")
         || canon.contains("fractal_topology_guard")

@@ -565,7 +565,7 @@ pub fn verify_worktree_removal_identity(
 
 /// Removes a verified worktree and propagates `git worktree remove` failures explicitly
 /// (NEVER lets a succeeding `git worktree prune` mask a failed removal).
-pub fn remove_worktree_verified(
+priv fn remove_worktree_verified(
     repo_root: str,
     wt_path: str,
     expected_cid: str,

@@ -512,10 +512,14 @@ test "guards_extended: pr_verify_gate resolves linked worktree via Set-Location/
         let wt_receipt = "/ws/wt1/.ops/pre_pr_receipts/$wt_sha.json"
         std.sys.write_text(wt_receipt, "{\"schema_version\":\"1.0\",\"head_sha\":\"$wt_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
 
-        // Set-Location into linked worktree allows gh pr create using wt1's HEAD and receipt.
-        let ev_sl = gxt_make_cwd_cmd("/ws/repo", "run_command", "Set-Location /ws/wt1; gh pr create --title test")
+        // Set-Location into linked worktree allows gh pr create under PowerShell,
+        // while Bash rejects PowerShell Set-Location fail-closed.
+        let ev_sl = gxt_make_cwd_cmd("/ws/repo", "powershell", "Set-Location /ws/wt1; gh pr create --title test")
         ev_sl.workspace_paths = ["/ws/repo"]
         assert gxt_eval("{}", ev_sl, "L3").allow
+        let ev_sl_bash = gxt_make_cwd_cmd("/ws/repo", "bash", "Set-Location /ws/wt1; gh pr create --title test")
+        ev_sl_bash.workspace_paths = ["/ws/repo"]
+        assert gxt_eval("{}", ev_sl_bash, "L3").rule == "pr_verify_gate_workspace"
 
         // Relative cd ../wt1 && gh pr create also resolves linked worktree.
         let ev_cd = gxt_make_cwd_cmd("/ws/repo", "run_command", "cd ../wt1 && gh pr create --title test")
@@ -536,13 +540,16 @@ test "guards_extended: pr_verify_gate resolves linked worktree via Set-Location/
         ev_evil.workspace_paths = ["/ws/repo"]
         assert gxt_eval("{}", ev_evil, "L3").rule == "pr_verify_gate_workspace"
 
-        // gh pr merge 2707 from main allows CoS merge by default, but blocks on block_unverified_merge: true.
+        // gh pr merge 2707 from main allows CoS merge by default, blocks on block_unverified_merge: true,
+        // and fails closed on truncated/malformed .ops/fractalpus.json (never silently reverting to optional).
         let ev_cos_merge = gxt_make_cwd_cmd("/ws/repo", "run_command", "gh pr merge 2707 --squash")
         ev_cos_merge.workspace_paths = ["/ws/repo"]
         assert gxt_eval("{}", ev_cos_merge, "L3").allow
         std.sys.Fs.make_dir_all("/ws/repo/.ops")?
         std.sys.write_text("/ws/repo/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"block_unverified_merge\":true}}")?
         assert gxt_eval("{}", ev_cos_merge, "L3").rule == "pr_verify_gate_merge_missing"
+        std.sys.write_text("/ws/repo/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"block_unverified_merge\":true")?
+        assert gxt_eval("{}", ev_cos_merge, "L3").rule == "pr_verify_gate_receipt"
     }
 }
 
@@ -655,6 +662,18 @@ test "guards_extended: pr_verify_gate validates each PR command independently ac
         let ev_cd_wt3 = gxt_make_cwd_cmd("/p1/repo", "run_command", "cd ../wt3 && gh pr merge 42 --squash")
         ev_cd_wt3.workspace_paths = ["/p1/repo"]
         assert gxt_eval("{}", ev_cd_wt3, "L3").rule == "pr_verify_gate_merge_missing"
+
+        // Command substitutions containing `cd` + `gh pr` from verified wt1 into unverified wt3
+        // MUST fail closed instead of inheriting wt1's receipt.
+        let ev_subst_wt = gxt_make_cwd_cmd("/p1/wt1", "run_command", "url=\"$$(cd ../wt3 && gh pr create --fill)\"")
+        ev_subst_wt.workspace_paths = ["/p1/wt1"]
+        assert gxt_eval("{}", ev_subst_wt, "L3").rule == "pr_verify_gate_workspace"
+
+        // Malformed primary `.ops/fractalpus.json` MUST fail closed in linked worktree too.
+        std.sys.write_text("/p1/repo/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"block_unverified_merge\":true")?
+        let ev_direct_wt1_merge = gxt_make_cwd_cmd("/p1/wt1", "run_command", "gh pr merge 42 --squash")
+        ev_direct_wt1_merge.workspace_paths = ["/p1/wt1"]
+        assert gxt_eval("{}", ev_direct_wt1_merge, "L3").rule == "pr_verify_gate_receipt"
     }
 }
 
@@ -707,7 +726,7 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
         }
 
         // PowerShell trailing backslash in directory path (semicolon, LF, CRLF, and double-quoted)
-        // MUST NOT hide the following PR command.
+        // MUST NOT hide the following PR command under PowerShell.
         let ps_trailing_bs_unv = [
             "Set-Location ..\\wt_unv\\; gh pr create --fill",
             "Set-Location ..\\wt_unv\\\ngh pr create --fill",
@@ -716,16 +735,35 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
             "Set-Location \"..\\wt_unv\\\"\ngh pr create --fill",
         ]
         for cmd in ps_trailing_bs_unv {
-            let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
-            ev.workspace_paths = ["/p2/repo"]
-            assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_create_missing"
+            let ev_ps = gxt_make_cwd_cmd("/p2/repo", "powershell", cmd)
+            ev_ps.workspace_paths = ["/p2/repo"]
+            assert gxt_eval("{}", ev_ps, "L3").rule == "pr_verify_gate_create_missing"
         }
+
+        // Shell-aware directory simulation: PowerShell `Set-Location` and Windows backslash `cd`
+        // MUST fail closed under Bash (and POSIX `run_command`), while `cd -` MUST fail closed under PowerShell.
+        let bash_rejects_ps_cmds = [
+            "Set-Location ../wt1; gh pr create --fill",
+            "Set-Location /p2/wt1; gh pr create --fill",
+            "Set-Location ..\\wt_unv\\; gh pr create --fill",
+            "cd ..\\wt1; gh pr create --fill",
+        ]
+        for cmd in bash_rejects_ps_cmds {
+            let ev_b = gxt_make_cwd_cmd("/p2/repo", "bash", cmd)
+            ev_b.workspace_paths = ["/p2/repo"]
+            assert gxt_eval("{}", ev_b, "L3").rule == "pr_verify_gate_workspace"
+            let ev_rc = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
+            ev_rc.workspace_paths = ["/p2/repo"]
+            assert gxt_eval("{}", ev_rc, "L3").rule == "pr_verify_gate_workspace"
+        }
+        let ev_ps_cd_dash = gxt_make_cwd_cmd("/p2/repo", "powershell", "cd ../wt1 && cd - && cd - && gh pr create --fill")
+        ev_ps_cd_dash.workspace_paths = ["/p2/repo"]
+        assert gxt_eval("{}", ev_ps_cd_dash, "L3").rule == "pr_verify_gate_workspace"
 
         // Commented-out `cd ../wt1` and heredoc/here-string data bodies MUST NOT select wt1's receipt.
         let comment_cd_cmds = [
             "# optional setup; cd ../wt1\ngh pr create --fill",
             "echo ok # ; cd ../wt1\ngh pr create --fill",
-            "<# ; cd ../wt1 #>\ngh pr create --fill",
             "cat <<'EOF'\ncd ../wt1\nEOF\ngh pr create --fill",
             "cat <<-EOF\n\tcd ../wt1\n\tEOF\ngh pr create --fill",
             "cat <<\"EOF\"\ncd ../wt1\nEOF\ngh pr create --fill",
@@ -736,12 +774,18 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
             "n=$$((1 << 2))\ngh pr create --fill",
             "(( x = 1 << 2 ))\ngh pr create --fill",
             "let x=1<<2\ngh pr create --fill",
+            "<# ; gh pr create --fill #>",
+            "gh pr cre\\\nate --fill",
         ]
         for cmd in comment_cd_cmds {
             let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
             ev.workspace_paths = ["/p2/repo"]
             assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_create_missing"
         }
+        // PowerShell block comment `<# ; cd ../wt1 #>` MUST NOT select wt1's receipt on PowerShell.
+        let ev_ps_blk = gxt_make_cwd_cmd("/p2/repo", "powershell", "<# ; cd ../wt1 #>\ngh pr create --fill")
+        ev_ps_blk.workspace_paths = ["/p2/repo"]
+        assert gxt_eval("{}", ev_ps_blk, "L3").rule == "pr_verify_gate_create_missing"
 
         // Invalid PowerShell `-Path=` / `-LiteralPath=` and shell-specific `cd` flags
         // (`/d`, `-P`, `-L`, `-e`, `-Path`) fail in one shell and stay in the original directory,
@@ -764,7 +808,7 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
             assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_workspace"
         }
 
-        // Conditional / control-flow-prefixed / executable-condition / command-substituted
+        // Conditional / control-flow-prefixed / executable-condition / PowerShell-assignment
         // PR invocations MUST still be recognized and gated.
         let conditional_pr_cmds = [
             "if true; then gh pr create --fill; fi",
@@ -773,13 +817,44 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
             "if ($$true) { gh pr create --fill }",
             "if (gh pr create --fill); then echo ok; fi",
             "if (gh pr create --fill) { echo ok }",
-            "url=$$(gh pr create --fill)",
+            "$$url = gh pr create --fill",
+            "$$url=gh pr create --fill",
+            "[string]$$url = gh pr create --fill",
             "(gh pr create)",
         ]
         for cmd in conditional_pr_cmds {
             let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
             ev.workspace_paths = ["/p2/repo"]
             assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_create_missing"
+        }
+
+        // Command substitutions (in assignments, PR flag args, unquoted/expandable heredocs,
+        // and PowerShell expandable `@"..."@` here-strings) MUST fail closed, while strictly
+        // quoted/literal heredocs (`<<'EOF'`, `@'...'@`) do not execute embedded `$(...)`.
+        let subst_fail_closed_cmds = [
+            "url=$$(gh pr create --fill)",
+            "cd ../wt1 && gh pr create --fill --title \"$$(git switch feature-B && git branch --show-current)\"",
+            "cd ../wt1 && gh pr create --fill --title `git switch feature-B`",
+            "cat <<EOF\n$$(gh pr create --fill)\nEOF",
+            "cat <<EOF\n`gh pr create --fill`\nEOF",
+            "$$b = @\"\n$$(gh pr create --fill)\n\"@",
+            "cat <(gh pr create --fill)",
+        ]
+        for cmd in subst_fail_closed_cmds {
+            let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
+            ev.workspace_paths = ["/p2/repo"]
+            assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_workspace"
+        }
+        // Quoted/literal heredocs and here-strings disable expansion -> not executed.
+        let quoted_heredoc_ok = [
+            "cat <<'EOF'\n$$(gh pr create --fill)\nEOF",
+            "cat <<\"EOF\"\n$$(gh pr create --fill)\nEOF",
+            "$$b = @'\n$$(gh pr create --fill)\n'@",
+        ]
+        for cmd in quoted_heredoc_ok {
+            let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
+            ev.workspace_paths = ["/p2/repo"]
+            assert gxt_eval("{}", ev, "L3").allow
         }
 
         // Preceding HEAD-mutating git commands (including clustered `git fetch -qu` / colon refspecs,
@@ -838,15 +913,21 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
             assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_p0_violation"
         }
 
-        // Unconditional and properly &&-guarded chains remain allowed (including PowerShell trailing backslash,
-        // valid PowerShell `-Path:` colon syntax, read-only/push git commands, and benign heredocs).
-        let valid_cmds = [
+        // Unconditional and properly &&-guarded chains remain allowed (shell-appropriate syntax).
+        let valid_bash_cmds = [
             "cd ../wt1 && gh pr create --fill",
             "git status && cd ../wt1 && gh pr create --fill",
             "cd ../wt1 && git push origin feat/wt1 && gh pr create --fill",
             "cd ../wt1 && git branch --show-current && gh pr create --fill",
             "cd ../wt1 && cat <<'EOF'\nnotes\nEOF\ngh pr create --fill",
             "cd ../wt1 && echo body | gh pr create --body-file -",
+        ]
+        for cmd in valid_bash_cmds {
+            let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
+            ev.workspace_paths = ["/p2/repo"]
+            assert gxt_eval("{}", ev, "L3").allow
+        }
+        let valid_ps_cmds = [
             "Set-Location /p2/wt1; gh pr create --fill",
             "Set-Location -Path:../wt1; gh pr create --fill",
             "Set-Location -LiteralPath ../wt1; gh pr create --fill",
@@ -854,8 +935,8 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
             "Set-Location ..\\wt1\\\ngh pr create --fill",
             "Set-Location \"..\\wt1\\\"; gh pr create --fill",
         ]
-        for cmd in valid_cmds {
-            let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
+        for cmd in valid_ps_cmds {
+            let ev = gxt_make_cwd_cmd("/p2/repo", "powershell", cmd)
             ev.workspace_paths = ["/p2/repo"]
             assert gxt_eval("{}", ev, "L3").allow
         }
@@ -898,7 +979,6 @@ test "guards_extended: pr_verify_gate resolves explicit --head SHA and verifies 
             "cd ../wt1 && gh pr create -dH feat/unverified --fill",
             "cd ../wt1 && gh pr create -eH feat/unverified --fill",
             "cd ../wt1 && gh pr create \\\n  --head feat/unverified --fill",
-            "cd ../wt1 && gh pr create `\n  --head feat/unverified --fill",
             "cd ../wt1 && gh pr create --head feat/wt1 --fill",
             "cd ../wt1 && gh pr create --head org:feat/wt1 --fill",
             "cd ../wt1 && gh pr create --head feat/local_only --fill",
@@ -912,6 +992,10 @@ test "guards_extended: pr_verify_gate resolves explicit --head SHA and verifies 
             ev.workspace_paths = ["/p3/repo"]
             assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_head"
         }
+        // PowerShell backtick line continuation with explicit --head also denies with head rule.
+        let ev_ps_bt_head = gxt_make_cwd_cmd("/p3/repo", "powershell", "Set-Location ../wt1; gh pr create `\n  --head feat/unverified --fill")
+        ev_ps_bt_head.workspace_paths = ["/p3/repo"]
+        assert gxt_eval("{}", ev_ps_bt_head, "L3").rule == "pr_verify_gate_head"
 
         // Editor-mode -eR cluster targeting wrong repo MUST fail closed.
         let ev_er_bad = gxt_make_cwd_cmd("/p3/repo", "run_command", "cd ../wt1 && gh pr create -eR org/other --fill")
@@ -963,6 +1047,8 @@ test "guards_extended: pr_verify_gate validates explicit -R/--repo independently
             "if true; then env GH_REPO=org/other gh pr merge 42 --squash; fi",
             "if (gh pr merge 42 -R org/other --squash); then echo ok; fi",
             "if (env GH_REPO=org/other gh pr merge 42 --squash); then echo ok; fi",
+            "$$out = gh pr merge 42 -R org/other --squash",
+            "$$out=gh pr merge 42 -R org/other --squash",
             "$$env:GH_REPO = \"org/other\"; gh pr merge 42 --squash",
             "Set-Item Env:GH_REPO org/other; gh pr merge 42 --squash",
             "Set-Item -Path:Env:GH_REPO -Value:org/other; gh pr merge 42 --squash",

@@ -761,10 +761,77 @@ priv fn ge_skip_control_flow_prefix(tokens: Vec<str>) -> u64 {
     i
 }
 
+priv fn ge_is_ps_var_lhs(tok: str) -> bool {
+    let lo = ascii_lower(ge_trim(strip_shell_quotes(tok)))
+    if lo.is_empty() || lo.starts_with("$$env:") {
+        return false
+    }
+    if lo.starts_with("$$") && lo.len() >= 2 {
+        return true
+    }
+    if lo.starts_with("[") && lo.contains("]$$") {
+        return true
+    }
+    false
+}
+
+priv fn ge_strip_ps_inline_assign(tok: str) -> str {
+    let raw = ge_trim(tok)
+    let lo = ascii_lower(raw)
+    if lo.starts_with("$$env:") {
+        return raw
+    }
+    let looks_ps_var = (lo.starts_with("$$") && lo.len() >= 2) || (lo.starts_with("[") && lo.contains("]$$"))
+    if !looks_ps_var {
+        return raw
+    }
+    let eq_pos: u64 = loop (k: u64 = 0) {
+        if k >= raw.len() { break 0 }
+        if raw.byte(k) == 61 { break k }
+        continue(k + 1)
+    }
+    if eq_pos > 0 && eq_pos + 1 < raw.len() {
+        return ge_trim(ge_slice(raw, eq_pos + 1, raw.len()))
+    }
+    raw
+}
+
+priv fn ge_skip_ps_assignment_prefix(tokens: Vec<str>, from_idx: u64) -> u64 {
+    let n = tokens.len()
+    if from_idx + 2 >= n {
+        return from_idx
+    }
+    if !ge_is_ps_var_lhs(tokens[from_idx]) {
+        return from_idx
+    }
+    // Support `$url = cmd`, `[string]$url = cmd`, `$a, $b = cmd`, `$url += cmd`.
+    let j = from_idx + 1
+    while j < n {
+        let t = ge_trim(tokens[j])
+        if t == "=" || t == "+=" || t == "-=" {
+            return if j + 1 < n { j + 1 } else { from_idx }
+        }
+        if t == "," || ge_is_ps_var_lhs(t) {
+            j += 1
+            continue
+        }
+        break
+    }
+    from_idx
+}
+
 priv fn ge_find_cmd_start(tokens: Vec<str>) -> (u64, u64) {
     let cf_end = ge_skip_control_flow_prefix(tokens)
-    let cmd_start = ge_skip_leading_env_and_call_op_from(tokens, cf_end)
-    (cf_end, cmd_start)
+    let after_ps = ge_skip_ps_assignment_prefix(tokens, cf_end)
+    // Do not let `ge_skip_leading_env_and_call_op_from` swallow an unspaced `$url=gh` token.
+    if after_ps < tokens.len() {
+        let stripped = ge_strip_ps_inline_assign(tokens[after_ps])
+        if stripped.len() < ge_trim(tokens[after_ps]).len() {
+            return (after_ps, after_ps)
+        }
+    }
+    let cmd_start = ge_skip_leading_env_and_call_op_from(tokens, after_ps)
+    (after_ps, cmd_start)
 }
 // Quote-aware segment splitter that splits on `;`, `&&`, `||`, `|`, `\n`, `\r\n`
 // while preserving parens/braces inside segments (does NOT split on `(`/`)`/`{`/`}`).
@@ -2119,14 +2186,20 @@ priv fn ge_resolve_guard_root(event: HookEvent) -> Option<str> needs { std.sys.F
 
 priv struct GeConfig {
     layers: Vec<std.SecureMap<str, std.json.Value>>,
+    malformed: bool,
 }
 
 priv fn ge_load_fractalpus_cfg(cwd: str) -> GeConfig needs { std.sys.Fs, std.sys.Random } {
-    let cfg = GeConfig { layers: [] }
+    let cfg = GeConfig { layers: [], malformed: false }
     if cwd.is_empty() { return cfg }
     let files = ["fractalpus.config.json", ".ops/fractalpus.json"]
     for file in files {
-        let .Some(layer) = ge_read_json_file_map(join_path(cwd, file)) else { continue }
+        let path = join_path(cwd, file)
+        if fs_presence(path) == .Absent { continue }
+        let .Some(layer) = ge_read_json_file_map(path) else {
+            cfg.malformed = true
+            continue
+        }
         cfg.layers.push(move layer)
     }
     cfg
@@ -2312,13 +2385,23 @@ priv fn ge_load_fractalpus_cfg_with_base(base_root: str, cwd: str) -> GeConfig n
         roots.push(base_root.clone())
     }
     roots.push(cwd.clone())
-    let cfg = GeConfig { layers: [] }
+    let cfg = GeConfig { layers: [], malformed: false }
     for r in roots {
-        let .Some(layer) = ge_read_json_file_map(join_path(r, "fractalpus.config.json")) else { continue }
+        let path = join_path(r, "fractalpus.config.json")
+        if fs_presence(path) == .Absent { continue }
+        let .Some(layer) = ge_read_json_file_map(path) else {
+            cfg.malformed = true
+            continue
+        }
         cfg.layers.push(move layer)
     }
     for r in roots {
-        let .Some(layer) = ge_read_json_file_map(join_path(r, ".ops/fractalpus.json")) else { continue }
+        let path = join_path(r, ".ops/fractalpus.json")
+        if fs_presence(path) == .Absent { continue }
+        let .Some(layer) = ge_read_json_file_map(path) else {
+            cfg.malformed = true
+            continue
+        }
         cfg.layers.push(move layer)
     }
     cfg
@@ -2366,8 +2449,10 @@ priv fn ge_eval_pr_gate_policy_cfg(cfg: GeConfig) -> GePrGatePolicy {
     }
 }
 
-priv fn ge_resolve_pr_gate_policy(base_root: str, cwd: str) -> (GePrGatePolicy, bool) needs { std.sys.Fs, std.sys.Random } {
-    let merged = ge_eval_pr_gate_policy_cfg(ge_load_fractalpus_cfg_with_base(base_root, cwd))
+priv fn ge_resolve_pr_gate_policy(base_root: str, cwd: str) -> (GePrGatePolicy, Option<str>) needs { std.sys.Fs, std.sys.Random } {
+    let merged_cfg = ge_load_fractalpus_cfg_with_base(base_root, cwd)
+    let malformed = merged_cfg.malformed
+    let merged = ge_eval_pr_gate_policy_cfg(merged_cfg)
     let primary_root = ge_resolve_primary_repo_root(cwd) ?? ""
     let cwd_key = ss_canon_key(cwd)
     let base_key = ss_canon_key(base_root)
@@ -2381,7 +2466,11 @@ priv fn ge_resolve_pr_gate_policy(base_root: str, cwd: str) -> (GePrGatePolicy, 
     }
     let repo_conflict = false
     for anc in roots {
-        let anc_pol = ge_eval_pr_gate_policy_cfg(ge_load_fractalpus_cfg(anc))
+        let anc_cfg = ge_load_fractalpus_cfg(anc)
+        if anc_cfg.malformed {
+            malformed = true
+        }
+        let anc_pol = ge_eval_pr_gate_policy_cfg(anc_cfg)
         // Monotonic floor: a linked worktree may strengthen policy, never weaken or disable
         // mandatory primary/base verification policies or spoof github.repo.
         if anc_pol.enabled {
@@ -2401,6 +2490,9 @@ priv fn ge_resolve_pr_gate_policy(base_root: str, cwd: str) -> (GePrGatePolicy, 
     // MUST NOT weaken mandatory policies configured inside the linked worktree's own config.
     if !roots.is_empty() {
         let cwd_cfg = ge_load_fractalpus_cfg(cwd)
+        if cwd_cfg.malformed {
+            malformed = true
+        }
         if !cwd_cfg.layers.is_empty() {
             let cwd_pol = ge_eval_pr_gate_policy_cfg(cwd_cfg)
             if cwd_pol.enabled {
@@ -2410,7 +2502,14 @@ priv fn ge_resolve_pr_gate_policy(base_root: str, cwd: str) -> (GePrGatePolicy, 
             }
         }
     }
-    (merged, repo_conflict)
+    let config_err: Option<str> = if malformed {
+        .Some("malformed or unreadable Fractalpus configuration file")
+    } else if repo_conflict {
+        .Some("linked worktree github.repo conflicts with primary repository policy")
+    } else {
+        .None
+    }
+    (merged, config_err)
 }
 
 priv struct GeEnvState {
@@ -2803,12 +2902,143 @@ priv struct GeCmdSeg {
     in_group: bool,
 }
 
+@derive(Copy, Eq)
+priv enum GeShellKind {
+    Bash,
+    PowerShell,
+    Cmd,
+}
+
+priv fn ge_shell_from_hint(hint_raw: str) -> Option<GeShellKind> {
+    let h = cmd_basename(ge_trim(hint_raw))
+    if h == "powershell" || h == "pwsh" {
+        return .Some(.PowerShell)
+    }
+    if h == "cmd" {
+        return .Some(.Cmd)
+    }
+    if h == "bash" || h == "sh" || h == "zsh" || h == "dash" || h == "fish" {
+        return .Some(.Bash)
+    }
+    .None
+}
+
+priv fn ge_detect_shell_kind(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> GeShellKind {
+    let sh_top = map_get_str(root, "shell")
+    if ge_shell_from_hint(sh_top) is .Some(sk) {
+        return sk
+    }
+    if root.get_view_str("tool_input") is .Some(ti) {
+        if ti.is_object() {
+            if ti.get_view("shell") is .Some(sv) {
+                if sv.as_str_view() is .Some(s) {
+                    if ge_shell_from_hint(s.to_owned()) is .Some(sk2) {
+                        return sk2
+                    }
+                }
+            }
+        }
+    }
+    let tool = ascii_lower(ge_trim(event.tool_name))
+    if tool == "powershell" || tool == "pwsh" {
+        return .PowerShell
+    }
+    if tool == "cmd" {
+        return .Cmd
+    }
+    if tool == "bash" || event.harness == .ClaudeCode {
+        return .Bash
+    }
+    if ss_is_win_drive_prefix(event.cwd) {
+        return .PowerShell
+    }
+    .Bash
+}
+
 priv struct GePendingHeredoc {
     delim: str,
     strip_tabs: bool,
+    quoted: bool,
 }
 
-priv fn ge_parse_heredoc_delim(command: str, start: u64) -> (str, u64, bool) {
+priv struct GeSplitResult {
+    segs: Vec<GeCmdSeg>,
+    has_cmd_subst: bool,
+    subst_mentions_pr: bool,
+}
+
+priv fn ge_text_mentions_gh_pr(s: str) -> bool {
+    let lo = ascii_lower(s)
+    ge_contains_word_ci(lo, "gh") && ge_contains_word_ci(lo, "pr")
+        && (ge_contains_word_ci(lo, "create") || ge_contains_word_ci(lo, "merge"))
+}
+
+priv fn ge_scan_expandable_text_for_subst(text: str, check_backticks: bool) -> (bool, bool) {
+    let n = text.len()
+    let has_subst = false
+    let mentions_pr = false
+    let i: u64 = 0
+    while i < n {
+        let ch = text.byte(i)
+        if ch == 92 && i + 1 < n {
+            i += 2
+            continue
+        }
+        if ch == 36 && i + 1 < n && text.byte(i + 1) == 40 {
+            if i + 2 < n && text.byte(i + 2) == 40 {
+                i += 3
+                continue
+            }
+            has_subst = true
+            let body_start = i + 2
+            let depth: u64 = 1
+            let j = body_start
+            while j < n && depth > 0 {
+                let bch = text.byte(j)
+                if bch == 92 && j + 1 < n {
+                    j += 2
+                    continue
+                }
+                if bch == 40 { depth += 1 }
+                else if bch == 41 { depth -= 1 }
+                j += 1
+            }
+            let body = ge_slice(text, body_start, if depth == 0 && j > 0 { j - 1 } else { j })
+            if ge_text_mentions_gh_pr(body) {
+                mentions_pr = true
+            }
+            i = j
+            continue
+        }
+        if check_backticks && ch == 96 {
+            has_subst = true
+            let body_start = i + 1
+            let j = body_start
+            while j < n {
+                let bch = text.byte(j)
+                if bch == 92 && j + 1 < n {
+                    j += 2
+                    continue
+                }
+                if bch == 96 { break }
+                j += 1
+            }
+            let body = ge_slice(text, body_start, j)
+            if ge_text_mentions_gh_pr(body) {
+                mentions_pr = true
+            }
+            i = if j < n { j + 1 } else { n }
+            continue
+        }
+        i += 1
+    }
+    (has_subst, mentions_pr)
+}
+
+priv fn ge_parse_heredoc_delim(command: str, start: u64) -> (str, u64, bool, bool) {
     let n = command.len()
     let i: u64 = start
     while i < n && (command.byte(i) == 32 || command.byte(i) == 9) {
@@ -2818,6 +3048,7 @@ priv fn ge_parse_heredoc_delim(command: str, start: u64) -> (str, u64, bool) {
     let out = std.bytes.Bytes.new()
     let in_sq = false
     let in_dq = false
+    let was_quoted = false
     while i < n {
         let ch = command.byte(i)
         if in_sq {
@@ -2848,15 +3079,18 @@ priv fn ge_parse_heredoc_delim(command: str, start: u64) -> (str, u64, bool) {
         }
         if ch == 39 {
             in_sq = true
+            was_quoted = true
             i += 1
             continue
         }
         if ch == 34 {
             in_dq = true
+            was_quoted = true
             i += 1
             continue
         }
         if ch == 92 && i + 1 < n {
+            was_quoted = true
             out.push_byte(command.byte(i + 1))
             i += 2
             continue
@@ -2864,13 +3098,17 @@ priv fn ge_parse_heredoc_delim(command: str, start: u64) -> (str, u64, bool) {
         out.push_byte(ch)
         i += 1
     }
-    (out.to_str() ?? "", i, i > word_start)
+    (out.to_str() ?? "", i, i > word_start, was_quoted)
 }
 
-priv fn ge_consume_heredoc_bodies(command: str, start: u64, heredocs: Vec<GePendingHeredoc>) -> u64 {
+priv fn ge_consume_heredoc_bodies(command: str, start: u64, heredocs: Vec<GePendingHeredoc>) -> (u64, bool, bool) {
     let n = command.len()
     let pos: u64 = start
+    let has_subst = false
+    let mentions_pr = false
     for hd in heredocs {
+        let body_start = pos
+        let body_end = pos
         while pos < n {
             let line_start = pos
             let line_end: u64 = loop (j: u64 = pos) {
@@ -2897,14 +3135,22 @@ priv fn ge_consume_heredoc_bodies(command: str, start: u64, heredocs: Vec<GePend
             let line_txt = ge_slice(command, cmp_start, line_end)
             pos = next_pos
             if line_txt == hd.delim {
+                body_end = line_start
                 break
             }
+            body_end = next_pos
+        }
+        // Unquoted Bash heredoc delimiters perform `$(...)` and backtick command substitution!
+        if !hd.quoted && body_end > body_start {
+            let (hs, mp) = ge_scan_expandable_text_for_subst(ge_slice(command, body_start, body_end), true)
+            if hs { has_subst = true }
+            if mp { mentions_pr = true }
         }
     }
-    pos
+    (pos, has_subst, mentions_pr)
 }
 
-priv fn ge_try_consume_ps_herestring(command: str, start: u64) -> Option<u64> {
+priv fn ge_try_consume_ps_herestring(command: str, start: u64, shell: GeShellKind) -> Option<(u64, bool, bool)> {
     let n = command.len()
     if start + 2 >= n || command.byte(start) != 64 {
         return .None
@@ -2920,21 +3166,32 @@ priv fn ge_try_consume_ps_herestring(command: str, start: u64) -> Option<u64> {
     if j >= n || (command.byte(j) != 10 && command.byte(j) != 13) {
         return .None
     }
-    let pos: u64 = if command.byte(j) == 13 && j + 1 < n && command.byte(j + 1) == 10 {
+    let body_start: u64 = if command.byte(j) == 13 && j + 1 < n && command.byte(j + 1) == 10 {
         j + 2
     } else {
         j + 1
     }
+    let pos = body_start
     while pos < n {
         if pos + 1 < n && command.byte(pos) == quote && command.byte(pos + 1) == 64 {
-            return .Some(pos + 2)
+            let (hs, mp) = if quote == 34 && pos > body_start {
+                ge_scan_expandable_text_for_subst(ge_slice(command, body_start, pos), shell == .Bash)
+            } else {
+                (false, false)
+            }
+            return .Some((pos + 2, hs, mp))
         }
         let line_end: u64 = loop (k: u64 = pos) {
             if k >= n || command.byte(k) == 10 || command.byte(k) == 13 { break k }
             continue(k + 1)
         }
         if line_end >= n {
-            return .Some(n)
+            let (hs, mp) = if quote == 34 && n > body_start {
+                ge_scan_expandable_text_for_subst(ge_slice(command, body_start, n), shell == .Bash)
+            } else {
+                (false, false)
+            }
+            return .Some((n, hs, mp))
         }
         pos = if command.byte(line_end) == 13 && line_end + 1 < n && command.byte(line_end + 1) == 10 {
             line_end + 2
@@ -2942,10 +3199,10 @@ priv fn ge_try_consume_ps_herestring(command: str, start: u64) -> Option<u64> {
             line_end + 1
         }
     }
-    .Some(n)
+    .Some((n, false, false))
 }
 
-priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
+priv fn ge_split_cmd_segments_with_ops(command: str, shell: GeShellKind) -> GeSplitResult {
     let segs: Vec<GeCmdSeg> = []
     let n = command.len()
     let cur = std.bytes.Bytes.new()
@@ -2961,6 +3218,8 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
     let cur_prev_op: GeSegOp = .Start
     let seg_had_group = false
     let pending_heredocs: Vec<GePendingHeredoc> = []
+    let has_cmd_subst = false
+    let subst_mentions_pr = false
     let i: u64 = 0
     while i < n {
         let ch = command.byte(i)
@@ -2993,10 +3252,60 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
                 i += 1
                 continue
             }
-            if ch == 96 && i + 1 < n {
-                cur.push_byte(ch)
-                cur.push_byte(command.byte(i + 1))
-                i += 2
+            if ch == 96 {
+                if shell == .PowerShell && i + 1 < n {
+                    cur.push_byte(ch)
+                    cur.push_byte(command.byte(i + 1))
+                    i += 2
+                    continue
+                }
+                if shell == .Bash {
+                    has_cmd_subst = true
+                    let bstart = i + 1
+                    let bj = bstart
+                    while bj < n {
+                        let bch = command.byte(bj)
+                        if bch == 92 && bj + 1 < n {
+                            bj += 2
+                            continue
+                        }
+                        if bch == 96 { break }
+                        bj += 1
+                    }
+                    if ge_text_mentions_gh_pr(ge_slice(command, bstart, bj)) {
+                        subst_mentions_pr = true
+                    }
+                    cur.push_str(ge_slice(command, i, if bj < n { bj + 1 } else { n }))
+                    i = if bj < n { bj + 1 } else { n }
+                    continue
+                }
+            }
+            if ch == 36 && i + 1 < n && command.byte(i + 1) == 40 {
+                if i + 2 < n && command.byte(i + 2) == 40 {
+                    cur.push_str("$$((")
+                    i += 3
+                    continue
+                }
+                has_cmd_subst = true
+                let sstart = i + 2
+                let sdepth: u64 = 1
+                let sj = sstart
+                while sj < n && sdepth > 0 {
+                    let sch = command.byte(sj)
+                    if sch == 92 && sj + 1 < n {
+                        sj += 2
+                        continue
+                    }
+                    if sch == 40 { sdepth += 1 }
+                    else if sch == 41 { sdepth -= 1 }
+                    sj += 1
+                }
+                let sbody = ge_slice(command, sstart, if sdepth == 0 && sj > 0 { sj - 1 } else { sj })
+                if ge_text_mentions_gh_pr(sbody) {
+                    subst_mentions_pr = true
+                }
+                cur.push_str(ge_slice(command, i, sj))
+                i = sj
                 continue
             }
             cur.push_byte(ch)
@@ -3014,6 +3323,50 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
             seg_had_group = true
             cur.push_str("$$((")
             i += 3
+            continue
+        }
+        // Unquoted command / subexpression / process substitution (`$(...)`, `@(...)`, `<(...)`, `>(...)`):
+        // record fail-closed substitution flags instead of unsafely simulating nested shells.
+        if (ch == 36 || ch == 64 || (shell == .Bash && (ch == 60 || ch == 62))) && i + 1 < n && command.byte(i + 1) == 40 {
+            has_cmd_subst = true
+            let sstart = i + 2
+            let sdepth: u64 = 1
+            let s_sq = false
+            let s_dq = false
+            let sj = sstart
+            while sj < n && sdepth > 0 {
+                let sch = command.byte(sj)
+                if s_sq {
+                    if sch == 39 { s_sq = false }
+                    sj += 1
+                    continue
+                }
+                if sch == 92 && sj + 1 < n {
+                    sj += 2
+                    continue
+                }
+                if !s_dq && sch == 39 {
+                    s_sq = true
+                    sj += 1
+                    continue
+                }
+                if sch == 34 {
+                    s_dq = !s_dq
+                    sj += 1
+                    continue
+                }
+                if !s_sq && !s_dq {
+                    if sch == 40 { sdepth += 1 }
+                    else if sch == 41 { sdepth -= 1 }
+                }
+                sj += 1
+            }
+            let sbody = ge_slice(command, sstart, if sdepth == 0 && sj > 0 { sj - 1 } else { sj })
+            if ge_text_mentions_gh_pr(sbody) {
+                subst_mentions_pr = true
+            }
+            cur.push_str(ge_slice(command, i, sj))
+            i = sj
             continue
         }
         if ch == 36 && i + 1 < n && command.byte(i + 1) == 91 {
@@ -3057,16 +3410,18 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
             continue
         }
         // PowerShell multiline here-strings (`@'\n...\n'@` and `@"\n...\n"@`):
-        // consume the body as literal string data so embedded `cd` lines cannot affect cwd.
+        // consume literal body; scan expandable `@"..."@` body for substitutions.
         if ch == 64 {
-            if ge_try_consume_ps_herestring(command, i) is .Some(after_hs) {
+            if ge_try_consume_ps_herestring(command, i, shell) is .Some((after_hs, hs_subst, hs_pr)) {
+                if hs_subst { has_cmd_subst = true }
+                if hs_pr { subst_mentions_pr = true }
                 cur.push_str("\"\"")
                 i = after_hs
                 continue
             }
         }
         // Bash heredocs (`<<DELIM` / `<<-DELIM`, excluding `<<<` here-strings and arithmetic `<<`):
-        // queue the delimiter and consume the heredoc body after the line ends.
+        // queue the delimiter (tracking whether quoted) and consume the heredoc body after EOL.
         if ch == 60 && i + 1 < n && command.byte(i + 1) == 60 {
             if i + 2 < n && command.byte(i + 2) == 60 {
                 cur.push_str("<<<")
@@ -3082,10 +3437,10 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
             }
             let strip_tabs = i + 2 < n && command.byte(i + 2) == 45
             let delim_start: u64 = if strip_tabs { i + 3 } else { i + 2 }
-            let (delim, delim_end, has_delim) = ge_parse_heredoc_delim(command, delim_start)
+            let (delim, delim_end, has_delim, was_quoted) = ge_parse_heredoc_delim(command, delim_start)
             cur.push_str(ge_slice(command, i, delim_end))
             if has_delim {
-                pending_heredocs.push(GePendingHeredoc { delim: delim, strip_tabs: strip_tabs })
+                pending_heredocs.push(GePendingHeredoc { delim: delim, strip_tabs: strip_tabs, quoted: was_quoted })
             }
             i = delim_end
             continue
@@ -3104,9 +3459,10 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
             i += 1
             continue
         }
-        // Shell comments (`# ...` to EOL at word boundary; PowerShell block comments `<# ... #>`):
-        // ignore commented-out text before segment splitting so `# note; cd ../wt1` cannot affect cwd.
-        if ch == 60 && i + 1 < n && command.byte(i + 1) == 35 {
+        // Shell comments (`# ...` to EOL at word boundary; PowerShell block comments `<# ... #>` ONLY on PowerShell):
+        // ignore commented-out text before segment splitting so `# note; cd ../wt1` cannot affect cwd,
+        // while Bash `<# ; gh pr create #>` is NOT misread as a PowerShell block comment.
+        if shell == .PowerShell && ch == 60 && i + 1 < n && command.byte(i + 1) == 35 {
             let end_c: u64 = loop (j: u64 = i + 2) {
                 if j + 1 >= n { break n }
                 if command.byte(j) == 35 && command.byte(j + 1) == 62 { break j + 2 }
@@ -3128,26 +3484,46 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
                 continue
             }
         }
-        // PowerShell backtick line continuation (`` `\n `` / `` `\r\n ``): always joins lines.
-        if ch == 96 && i + 1 < n {
-            let nxt = command.byte(i + 1)
-            if nxt == 10 || nxt == 13 {
-                if cur.len() > 0 {
-                    cur.push_byte(32)
+        // PowerShell backtick line continuation (`` `\n `` / `` `\r\n ``) vs Bash backtick command substitution.
+        if ch == 96 {
+            if shell == .PowerShell && i + 1 < n {
+                let nxt = command.byte(i + 1)
+                if nxt == 10 || nxt == 13 {
+                    if cur.len() > 0 {
+                        cur.push_byte(32)
+                    }
+                    if nxt == 13 && i + 2 < n && command.byte(i + 2) == 10 {
+                        i += 3
+                    } else {
+                        i += 2
+                    }
+                    continue
                 }
-                if nxt == 13 && i + 2 < n && command.byte(i + 2) == 10 {
-                    i += 3
-                } else {
-                    i += 2
+            }
+            if shell == .Bash {
+                has_cmd_subst = true
+                let bstart = i + 1
+                let bj = bstart
+                while bj < n {
+                    let bch = command.byte(bj)
+                    if bch == 92 && bj + 1 < n {
+                        bj += 2
+                        continue
+                    }
+                    if bch == 96 { break }
+                    bj += 1
                 }
+                if ge_text_mentions_gh_pr(ge_slice(command, bstart, bj)) {
+                    subst_mentions_pr = true
+                }
+                cur.push_str(ge_slice(command, i, if bj < n { bj + 1 } else { n }))
+                i = if bj < n { bj + 1 } else { n }
                 continue
             }
         }
-        // Bash backslash line continuation (`\\\n` / `\\\r\n`): join when `cur` is empty
-        // (after `&&`/`||`), ends with whitespace (`gh pr create \\\n --head ...`), or the
-        // next line starts with a flag (`-`). Keep PowerShell trailing-backslash paths
-        // (`Set-Location ..\wt1\\\ngh pr create`) split cleanly at the newline.
-        if ch == 92 && i + 1 < n {
+        // Bash backslash line continuation (`\\\n` / `\\\r\n`): ONLY on Bash; on PowerShell/cmd,
+        // trailing `\` is a path separator (`Set-Location ..\wt1\\\ngh pr create`).
+        if shell == .Bash && ch == 92 && i + 1 < n {
             let nxt = command.byte(i + 1)
             if nxt == 10 || nxt == 13 {
                 let after_nl: u64 = if nxt == 13 && i + 2 < n && command.byte(i + 2) == 10 {
@@ -3155,21 +3531,8 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
                 } else {
                     i + 2
                 }
-                let next_non_ws: u64 = loop (j: u64 = after_nl) {
-                    if j >= n || (command.byte(j) != 32 && command.byte(j) != 9) { break j }
-                    continue(j + 1)
-                }
-                let next_is_flag = next_non_ws < n && command.byte(next_non_ws) == 45
-                let cur_s = cur.to_str() ?? ""
-                let cur_empty = ge_trim(cur_s).is_empty()
-                let cur_ends_ws = !cur_s.is_empty() && is_ascii_space(cur_s.byte(cur_s.len() - 1))
-                if cur_empty || cur_ends_ws || next_is_flag {
-                    if !cur_empty {
-                        cur.push_byte(32)
-                    }
-                    i = after_nl
-                    continue
-                }
+                i = after_nl
+                continue
             }
         }
         if ch == 40 {
@@ -3239,7 +3602,10 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
                 i += 1
             }
             if !pending_heredocs.is_empty() {
-                i = ge_consume_heredoc_bodies(command, i, pending_heredocs)
+                let (after_hd, hd_subst, hd_pr) = ge_consume_heredoc_bodies(command, i, pending_heredocs)
+                if hd_subst { has_cmd_subst = true }
+                if hd_pr { subst_mentions_pr = true }
+                i = after_hd
                 pending_heredocs = []
             }
             continue
@@ -3312,7 +3678,11 @@ priv fn ge_split_cmd_segments_with_ops(command: str) -> Vec<GeCmdSeg> {
             in_group: seg_had_group || paren_depth > 0 || brace_depth > 0,
         })
     }
-    segs
+    GeSplitResult {
+        segs: segs,
+        has_cmd_subst: has_cmd_subst,
+        subst_mentions_pr: subst_mentions_pr,
+    }
 }
 
 priv enum GeCdAction {
@@ -3352,7 +3722,7 @@ priv fn ge_is_cd_wrapper_token(raw: str) -> bool {
         || b == "then" || b == "else" || b == "do" || b == "!"
 }
 
-priv fn ge_extract_cd_action(tokens: Vec<str>) -> GeCdAction {
+priv fn ge_extract_cd_action(tokens: Vec<str>, shell: GeShellKind) -> GeCdAction {
     if tokens.is_empty() {
         return .NotCd
     }
@@ -3366,12 +3736,12 @@ priv fn ge_extract_cd_action(tokens: Vec<str>) -> GeCdAction {
         return .Unresolved
     }
     // Never simulate wrapped/prefixed directory commands (`builtin cd`, `command -v cd`,
-    // `env cd`, `if ... cd`, `(cd ...)`): fail closed whenever a wrapped segment invokes
-    // or references a directory/eval command so simulation never diverges from shell reality.
-    if had_group_prefix || ge_is_cd_wrapper_token(tokens[0]) {
+    // `env cd`, `if ... cd`, `(cd ...)`, `$x = Set-Location ...`): fail closed whenever
+    // a wrapped segment invokes or references a directory/eval command.
+    if had_group_prefix || ge_is_cd_wrapper_token(tokens[0]) || ge_is_ps_var_lhs(tokens[0]) {
         loop (ti: u64 = 0) {
             if ti >= tokens.len() { break }
-            let clean = ge_strip_trailing_group_closers(ge_strip_leading_group_openers(ge_trim(strip_shell_quotes(tokens[ti]))))
+            let clean = ge_strip_trailing_group_closers(ge_strip_leading_group_openers(ge_strip_ps_inline_assign(ge_trim(strip_shell_quotes(tokens[ti])))))
             if ge_is_dir_or_eval_cmd(cmd_basename(clean)) {
                 return .Unresolved
             }
@@ -3381,6 +3751,11 @@ priv fn ge_extract_cd_action(tokens: Vec<str>) -> GeCdAction {
     }
     let start: u64 = 0
     let base = first_base
+    let is_ps_only_dir = base == "set-location" || base == "sl" || base == "push-location" || base == "pop-location"
+    if is_ps_only_dir && shell != .PowerShell {
+        // PowerShell cmdlets fail in Bash/cmd and leave the shell in the original directory.
+        return .Unresolved
+    }
     if base == "popd" || base == "pop-location" {
         if start + 1 < tokens.len() {
             return .Unresolved
@@ -3452,8 +3827,11 @@ priv fn ge_extract_cd_action(tokens: Vec<str>) -> GeCdAction {
         return .Unresolved
     }
     if target == "-" {
-        if is_push { return .Unresolved }
+        if is_push || shell != .Bash { return .Unresolved }
         return .ChdirPrev
+    }
+    if shell == .Bash && ge_contains_byte(target, 92) {
+        return .Unresolved
     }
     if target.starts_with("~") || target.contains("$") || target.contains("`")
         || target.contains("%") || target.contains("*") || target.contains("?")
@@ -3470,12 +3848,12 @@ priv enum GeCwdSim {
     Ambiguous,
 }
 
-priv fn ge_tokenize_pr_segment(seg: str) -> TokenizedSegment {
+priv fn ge_tokenize_pr_segment(seg: str, shell: GeShellKind) -> TokenizedSegment {
     let tk = tokenize_shell_segment(seg)
     if tk.ok { return tk }
     // Handle Windows/PowerShell directory paths ending in a trailing backslash
-    // (e.g. `Set-Location ..\wt1\; gh pr create`).
-    if seg.ends_with("\\") && !seg.ends_with("\\\\") {
+    // (e.g. `Set-Location ..\wt1\; gh pr create`), ONLY on PowerShell/cmd.
+    if shell != .Bash && seg.ends_with("\\") && !seg.ends_with("\\\\") {
         let trimmed = ge_slice(seg, 0, seg.len() - 1)
         let retry = tokenize_shell_segment(trimmed)
         if retry.ok { return retry }
@@ -3520,9 +3898,13 @@ priv fn ge_verify_no_symlink_ancestors(canon_path: str) -> bool needs { std.sys.
 // via `lstat` (requiring a real non-symlink directory) BEFORE collapsing `..`, so
 // symlink traversal (`cd -P ../wt1/link/..` or `cd ../wt1/link/..`), non-directory
 // targets (`cd ../wt1/file; gh pr create`), and nonexistent intermediates fail closed.
-priv fn ge_resolve_cd_target_stepwise(cur_canon: str, raw_target: str) -> Option<str> needs { std.sys.Fs } {
+priv fn ge_resolve_cd_target_stepwise(cur_canon: str, raw_target: str, shell: GeShellKind) -> Option<str> needs { std.sys.Fs } {
     if ss_has_nul(raw_target) { return .None }
-    let norm = ss_normalize_slashes(ge_trim(raw_target))
+    let trimmed = ge_trim(raw_target)
+    if shell == .Bash && ge_contains_byte(trimmed, 92) {
+        return .None
+    }
+    let norm = if shell == .Bash { trimmed } else { ss_normalize_slashes(trimmed) }
     if norm.is_empty() { return .None }
     let step = ""
     let root_len: u64 = 1
@@ -3612,7 +3994,7 @@ priv fn ge_is_head_mutating_segment(tokens: Vec<str>) -> bool {
     if start >= tokens.len() {
         return false
     }
-    let cmd_clean = ge_trim(strip_shell_quotes(tokens[start]))
+    let cmd_clean = ge_strip_ps_inline_assign(ge_trim(strip_shell_quotes(tokens[start])))
     loop {
         if cmd_clean.starts_with("(") || cmd_clean.starts_with("{") {
             cmd_clean = ge_slice(cmd_clean, 1, cmd_clean.len())
@@ -3934,13 +4316,13 @@ priv fn ge_seg_dominates_target(segs: Vec<GeCmdSeg>, idx: u64, stop_idx: u64, co
     }
 }
 
-priv fn ge_simulate_env_at(segs: Vec<GeCmdSeg>, stop_idx: u64) -> GeEnvState {
+priv fn ge_simulate_env_at(segs: Vec<GeCmdSeg>, stop_idx: u64, shell: GeShellKind) -> GeEnvState {
     let state = ge_empty_env_state()
     let compound_depth: u64 = 0
     loop (i: u64 = 0) {
         if i >= stop_idx || i >= segs.len() { break }
         let seg = segs[i]
-        let tk = ge_tokenize_pr_segment(seg.text)
+        let tk = ge_tokenize_pr_segment(seg.text, shell)
         if !tk.ok || tk.tokens.is_empty() {
             let raw_lo = ascii_lower(seg.text)
             if raw_lo.contains("gh_repo") {
@@ -4027,7 +4409,7 @@ priv fn ge_simulate_env_at(segs: Vec<GeCmdSeg>, stop_idx: u64) -> GeEnvState {
                 continue(ti + 1)
             }
         } else if base == "unset" {
-            if !conditional {
+            if !conditional && shell == .Bash {
                 loop (ti: u64 = start + 1) {
                     if ti >= tokens.len() { break }
                     let uvar = ascii_lower(ge_trim(strip_shell_quotes(tokens[ti])))
@@ -4090,7 +4472,7 @@ priv fn ge_simulate_env_at(segs: Vec<GeCmdSeg>, stop_idx: u64) -> GeEnvState {
                 state = ge_apply_env_kv(move state, ps_key, ps_val, conditional)
             }
         } else if base == "remove-item" || base == "ri" || base == "del" {
-            if !conditional {
+            if !conditional && shell == .PowerShell {
                 loop (ti: u64 = start + 1) {
                     if ti >= tokens.len() { break }
                     let pk = ge_env_var_name_from_ps_target(tokens[ti])
@@ -4110,86 +4492,7 @@ priv fn ge_simulate_env_at(segs: Vec<GeCmdSeg>, stop_idx: u64) -> GeEnvState {
     state
 }
 
-priv fn ge_extract_cmd_subst_bodies(seg: str) -> Vec<str> {
-    let bodies: Vec<str> = []
-    let n = seg.len()
-    let in_sq = false
-    let in_dq = false
-    let i: u64 = 0
-    while i < n {
-        let ch = seg.byte(i)
-        if in_sq {
-            if ch == 39 { in_sq = false }
-            i += 1
-            continue
-        }
-        if ch == 92 && i + 1 < n {
-            i += 2
-            continue
-        }
-        if !in_dq && ch == 39 {
-            in_sq = true
-            i += 1
-            continue
-        }
-        if ch == 34 {
-            in_dq = !in_dq
-            i += 1
-            continue
-        }
-        if ch == 36 && i + 1 < n && seg.byte(i + 1) == 40 {
-            // Skip arithmetic expansion `$((...))`.
-            if i + 2 < n && seg.byte(i + 2) == 40 {
-                i += 3
-                continue
-            }
-            let body_start = i + 2
-            let depth: u64 = 1
-            let b_sq = false
-            let b_dq = false
-            let j = body_start
-            while j < n && depth > 0 {
-                let bch = seg.byte(j)
-                if b_sq {
-                    if bch == 39 { b_sq = false }
-                    j += 1
-                    continue
-                }
-                if bch == 92 && j + 1 < n {
-                    j += 2
-                    continue
-                }
-                if !b_dq && bch == 39 {
-                    b_sq = true
-                    j += 1
-                    continue
-                }
-                if bch == 34 {
-                    b_dq = !b_dq
-                    j += 1
-                    continue
-                }
-                if !b_sq && !b_dq {
-                    if bch == 40 { depth += 1 }
-                    else if bch == 41 { depth -= 1 }
-                }
-                j += 1
-            }
-            if depth == 0 && j > body_start {
-                let inner = ge_trim(ge_slice(seg, body_start, j - 1))
-                if !inner.is_empty() {
-                    bodies.push(move inner)
-                }
-                i = j
-                continue
-            }
-        }
-        i += 1
-    }
-    bodies
-}
-
-priv fn ge_simulate_cwd_at(segs: Vec<GeCmdSeg>, stop_idx: u64, initial_cwd: str) -> GeCwdSim needs { std.sys.Fs } {
+priv fn ge_simulate_cwd_at(segs: Vec<GeCmdSeg>, stop_idx: u64, initial_cwd: str, shell: GeShellKind) -> GeCwdSim needs { std.sys.Fs } {
     let .Some(cur) = ss_canonicalize_path(initial_cwd) else { return .Ambiguous }
     let old_pwd: Option<str> = .None
     let dir_stack: Vec<str> = []
@@ -4214,23 +4517,13 @@ priv fn ge_simulate_cwd_at(segs: Vec<GeCmdSeg>, stop_idx: u64, initial_cwd: str)
             }
             .Start | .And | .Pipe => {}
         }
-        let tk = ge_tokenize_pr_segment(seg.text)
+        let tk = ge_tokenize_pr_segment(seg.text, shell)
         if !tk.ok {
             return .Ambiguous
         }
         if !tk.tokens.is_empty() {
             if ge_is_head_mutating_segment(tk.tokens) {
                 return .Ambiguous
-            }
-            let subst_bodies = ge_extract_cmd_subst_bodies(seg.text)
-            for sb in subst_bodies {
-                let inner_segs = ge_split_cmd_segments_with_ops(sb)
-                for iseg in inner_segs {
-                    let itk = ge_tokenize_pr_segment(iseg.text)
-                    if itk.ok && !itk.tokens.is_empty() && ge_is_head_mutating_segment(itk.tokens) {
-                        return .Ambiguous
-                    }
-                }
             }
             let first_lo = ascii_lower(ge_trim(strip_shell_quotes(tk.tokens[0])))
             if first_lo == "if" || first_lo == "for" || first_lo == "while"
@@ -4240,7 +4533,7 @@ priv fn ge_simulate_cwd_at(segs: Vec<GeCmdSeg>, stop_idx: u64, initial_cwd: str)
             } else if (first_lo == "fi" || first_lo == "done" || first_lo == "esac") && compound_depth > 0 {
                 compound_depth -= 1
             }
-            let act = ge_extract_cd_action(tk.tokens)
+            let act = ge_extract_cd_action(tk.tokens, shell)
             match act {
                 .NotCd => {}
                 _ => {
@@ -4274,14 +4567,14 @@ priv fn ge_simulate_cwd_at(segs: Vec<GeCmdSeg>, stop_idx: u64, initial_cwd: str)
                             changed = true
                         }
                         .Pushd(target) => {
-                            let .Some(next_canon) = ge_resolve_cd_target_stepwise(cur, target) else { return .Ambiguous }
+                            let .Some(next_canon) = ge_resolve_cd_target_stepwise(cur, target, shell) else { return .Ambiguous }
                             dir_stack.push(cur.clone())
                             old_pwd = .Some(cur.clone())
                             cur = next_canon
                             changed = true
                         }
                         .Chdir(target) => {
-                            let .Some(next_canon) = ge_resolve_cd_target_stepwise(cur, target) else { return .Ambiguous }
+                            let .Some(next_canon) = ge_resolve_cd_target_stepwise(cur, target, shell) else { return .Ambiguous }
                             old_pwd = .Some(cur.clone())
                             cur = next_canon
                             changed = true
@@ -4343,8 +4636,9 @@ priv fn ge_resolve_pr_guard_root(
     event_cwd: str,
     segs: Vec<GeCmdSeg>,
     pr_seg_idx: u64,
+    shell: GeShellKind,
 ) -> Option<str> needs { std.sys.Fs } {
-    let cd_dir = match ge_simulate_cwd_at(segs, pr_seg_idx, event_cwd) {
+    let cd_dir = match ge_simulate_cwd_at(segs, pr_seg_idx, event_cwd, shell) {
         .Unchanged => { return .Some(base_root.clone()) }
         .Ambiguous => { return .None }
         .Changed(d) => d,
@@ -4471,7 +4765,7 @@ priv fn ge_extract_pr_invocation(seg_idx: u64, tokens: Vec<str>) -> Option<GePrI
     if start >= tokens.len() {
         return .None
     }
-    let first_tok = ge_trim(strip_shell_quotes(tokens[start]))
+    let first_tok = ge_strip_ps_inline_assign(ge_trim(strip_shell_quotes(tokens[start])))
     loop {
         if first_tok.starts_with("(") || first_tok.starts_with("{") {
             first_tok = ge_slice(first_tok, 1, first_tok.len())
@@ -4555,17 +4849,18 @@ priv fn ge_eval_pr_invocation(
     command_line: str,
     segs: Vec<GeCmdSeg>,
     inv: GePrInvocation,
+    shell: GeShellKind,
 ) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
     let seg_idx: u64 = match inv {
         .Create(si, _) => si,
         .Merge(si, _) => si,
     }
-    let .Some(cwd) = ge_resolve_pr_guard_root(base_root, event_cwd, segs, seg_idx) else {
+    let .Some(cwd) = ge_resolve_pr_guard_root(base_root, event_cwd, segs, seg_idx, shell) else {
         return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Cannot resolve repository within workspace.")
     }
-    let (policy, repo_conflict) = ge_resolve_pr_gate_policy(base_root, cwd)
-    if repo_conflict {
-        return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Linked worktree github.repo conflicts with primary repository policy.")
+    let (policy, config_err) = ge_resolve_pr_gate_policy(base_root, cwd)
+    if config_err is .Some(why) {
+        return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Fail-closed on configuration error: $why.")
     }
     if !policy.enabled {
         return allow_decision()
@@ -4578,7 +4873,7 @@ priv fn ge_eval_pr_invocation(
     if ss_lstat_state(join_path(cwd, ".git")) != .Safe || ge_resolve_git_dirs(cwd) is .None {
         return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Cannot resolve Git repository root within workspace.")
     }
-    let inherited_env = ge_simulate_env_at(segs, seg_idx)
+    let inherited_env = ge_simulate_env_at(segs, seg_idx, shell)
     if inherited_env.gh_host_invalid {
         return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Unsupported GH_HOST environment override.")
     }
@@ -4736,25 +5031,30 @@ priv fn ge_eval_pr_invocation(
 }
 
 priv fn ge_check_pr_verify_gate(
-    _root: std.SecureMap<str, std.json.Value>,
+    root: std.SecureMap<str, std.json.Value>,
     event: HookEvent,
 ) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
     let tool = ascii_lower(ge_trim(event.tool_name))
     if !topo_is_shell_tool(tool) || event.command_line.is_empty() {
         return allow_decision()
     }
+    let shell = ge_detect_shell_kind(root, event)
     // Inspect original tokens. The generic message scrubber treats -m as a
     // value-taking option, but gh pr merge -m 42 selects merge mode for PR 42.
-    let segs = ge_split_cmd_segments_with_ops(event.command_line)
+    let split = ge_split_cmd_segments_with_ops(event.command_line, shell)
+    if split.subst_mentions_pr {
+        return deny_decision(
+            "pr_verify_gate_workspace",
+            "[PR-VERIFY-GATE] Command substitution containing `gh pr` is rejected (fail-closed).",
+        )
+    }
+    let segs = split.segs
     let invocations: Vec<GePrInvocation> = []
     loop (si: u64 = 0) {
         if si >= segs.len() { break }
-        let tk = ge_tokenize_pr_segment(segs[si].text)
+        let tk = ge_tokenize_pr_segment(segs[si].text, shell)
         if !tk.ok {
-            let raw_lo = ascii_lower(segs[si].text)
-            if ge_contains_word_ci(raw_lo, "gh") && ge_contains_word_ci(raw_lo, "pr")
-                && (ge_contains_word_ci(raw_lo, "create") || ge_contains_word_ci(raw_lo, "merge"))
-            {
+            if ge_text_mentions_gh_pr(segs[si].text) {
                 return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Unparseable `gh pr` command segment rejected (fail-closed).")
             }
             continue(si + 1)
@@ -4765,31 +5065,18 @@ priv fn ge_check_pr_verify_gate(
         if ge_extract_pr_invocation(si, tk.tokens) is .Some(inv) {
             invocations.push(move inv)
         }
-        let subst_bodies = ge_extract_cmd_subst_bodies(segs[si].text)
-        for sb in subst_bodies {
-            let inner_segs = ge_split_cmd_segments_with_ops(sb)
-            for iseg in inner_segs {
-                let itk = ge_tokenize_pr_segment(iseg.text)
-                if !itk.ok {
-                    let raw_ilo = ascii_lower(iseg.text)
-                    if ge_contains_word_ci(raw_ilo, "gh") && ge_contains_word_ci(raw_ilo, "pr")
-                        && (ge_contains_word_ci(raw_ilo, "create") || ge_contains_word_ci(raw_ilo, "merge"))
-                    {
-                        return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Unparseable `gh pr` command substitution rejected (fail-closed).")
-                    }
-                    continue
-                }
-                if !itk.tokens.is_empty() {
-                    if ge_extract_pr_invocation(si, itk.tokens) is .Some(sinv) {
-                        invocations.push(move sinv)
-                    }
-                }
-            }
-        }
         continue(si + 1)
     }
     if invocations.is_empty() {
         return allow_decision()
+    }
+    // Fail closed when ANY command/process/expandable-heredoc substitution accompanies
+    // a PR invocation (e.g. `gh pr create --title "$(git switch ...)"`).
+    if split.has_cmd_subst {
+        return deny_decision(
+            "pr_verify_gate_workspace",
+            "[PR-VERIFY-GATE] Command substitution alongside `gh pr` is rejected (fail-closed).",
+        )
     }
     let .Some(base_root) = ge_resolve_guard_root(event) else {
         return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Cannot resolve repository within workspace.")
@@ -4797,7 +5084,7 @@ priv fn ge_check_pr_verify_gate(
     // Resolve and validate EACH PR invocation independently against its own working
     // directory, control-flow state, target repository, explicit --head, and receipts.
     for inv in invocations {
-        let decision = ge_eval_pr_invocation(base_root, event.cwd, event.command_line, segs, inv)
+        let decision = ge_eval_pr_invocation(base_root, event.cwd, event.command_line, segs, inv, shell)
         if !decision.allow {
             return decision
         }

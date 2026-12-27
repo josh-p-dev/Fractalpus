@@ -261,7 +261,38 @@ def run_post_wave_consolidation(
                     ops_dir=resolved_ops,
                 )
                 if isinstance(result, dict):
-                    result["s2_trace_distill"] = distill_res
+                    updated_result = dict(result)
+                    updated_result["s2_trace_distill"] = distill_res
+                    if "receipt_sha256" in updated_result:
+                        unsigned_receipt = {
+                            k: v
+                            for k, v in updated_result.items()
+                            if k != "receipt_sha256"
+                        }
+                        updated_result["receipt_sha256"] = sleep_engine._sha256_canonical(
+                            unsigned_receipt
+                        )
+                    receipt_path_raw = updated_result.get("receipt_path")
+                    if receipt_path_raw:
+                        candidate_receipt_path = pathlib.Path(str(receipt_path_raw))
+                    else:
+                        wave_for_path = str(
+                            updated_result["wave_id"]
+                            if "wave_id" in updated_result
+                            and updated_result["wave_id"] is not None
+                            else resolved_wave
+                        )
+                        safe_wave = sleep_engine._slugify(wave_for_path, max_len=48)
+                        candidate_receipt_path = (
+                            pathlib.Path(resolved_ops)
+                            / "consolidation"
+                            / f"post_wave_{safe_wave}_receipt.json"
+                        )
+                    if candidate_receipt_path.is_file():
+                        sleep_engine._atomic_write_json(
+                            candidate_receipt_path, updated_result
+                        )
+                    result = updated_result
             except Exception:
                 pass
         is_eff = (

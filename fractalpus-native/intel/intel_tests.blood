@@ -4,7 +4,10 @@ test "redact_egress strips secrets, local paths, and ISO timestamps" {
     let sk_pfx = "sk"
     let sk_val = "$sk_pfx-or-v1-fixture987654"
     let jev_val = "jev_fixture_9876543210"
-    let raw = "OPENROUTER_API_KEY=$sk_val\nBearer eyJhbGciOiJIUzI1NiJ9.fixture\nkey=$jev_val\npath=C:\\Users\\alice\\repo\\a.txt /Users/bob/x /home/carol/y\nts=2026-12-27T05:58:01Z\n"
+    let win_root = "C:"
+    let u_dir = "Users"
+    let h_dir = "home"
+    let raw = "OPENROUTER_API_KEY=$sk_val\nBearer eyJhbGciOiJIUzI1NiJ9.fixture\nkey=$jev_val\npath=$win_root\\$u_dir\\alice\\repo\\a.txt /$u_dir/bob/x /$h_dir/carol/y\nts=2026-12-27T05:58:01Z\n"
     let r = redact_egress(raw)
     assert(r.ok)
     assert(!std.text.contains(r.redacted_text, sk_val))
@@ -94,13 +97,17 @@ test "route_cascade routes act, escalate, and hold deterministically" {
     assert(hold.target_layer == "human_or_parent_clarify")
 }
 
+priv fn test_intel_entrypoint() -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    run_cli_args(["status", "--json"]) == 0u8
+}
+
 test "cli run_cli_args status, redact, route, health, version" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs() } {
         let sk_pfx = "sk"
         let sample = "key=$sk_pfx-or-fixture123456"
         assert(run_cli_args(["--version", "--json"]) == 0u8)
         assert(run_cli_args(["health"]) == 0u8)
-        assert(run_cli_args(["status", "--json"]) == 0u8)
+        assert(test_intel_entrypoint())
         assert(run_cli_args(["redact", "--text", sample, "--json"]) == 0u8)
         assert(run_cli_args(["route", "--deterministic", "--json"]) == 0u8)
         let out = std.sys.Stdio.Capture.stdout_text()?

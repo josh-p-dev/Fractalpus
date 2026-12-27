@@ -621,6 +621,12 @@ def run_phase_with_fallback(
     """Layer 3: Try verified native binary first; seamlessly fall back to Python on any failure."""
     if not isinstance(payload, dict) or not payload:
         return {}
+    if phase == "pre-tool-use":
+        # The native process can acknowledge urgent messages before it returns.
+        dispatcher = _load_sibling_module(PHASE_FALLBACK_MODULES[phase])
+        safety_deny = dispatcher._run_universal_safety_guard(payload)
+        if safety_deny is not None:
+            return safety_deny
     native_res = try_native_hook_phase(phase, payload, raw_json=raw_json, timeout_s=timeout_s)
     if native_res.ok and native_res.response is not None:
         return native_res.response

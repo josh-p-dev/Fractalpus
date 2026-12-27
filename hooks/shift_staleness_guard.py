@@ -77,14 +77,25 @@ pcp_engine = _with_config_fallback(_hook_envelope.load_script_module, "pcp_engin
 
 
 _EXTRA_BUDGET_DEFAULTS: dict[str, float] = {
-    "yellow_turns": 150.0,
-    "red_turns": 240.0,
-    "yellow_steps": 300.0,
-    "red_steps": 400.0,
-    "yellow_context_pct": 0.65,
-    "red_context_pct": 0.85,
+    "yellow_turns": 45.0,
+    "red_turns": 60.0,
+    "yellow_steps": 240.0,
+    "red_steps": 320.0,
+    "yellow_context_pct": 0.28,
+    "red_context_pct": 0.36,
     "context_window_tokens": 1_000_000.0,
+    "yellow_transcript_mb": 0.55,
+    "red_transcript_mb": 0.72,
+    "red_compactions": 1.0,
+    "pcp_rotation_compactions": 1.0,
 }
+
+_ROTATION_SEND_MESSAGE_MARKERS: tuple[str, ...] = (
+    "[HANDOFF_ACK]",
+    "[L0-REBIND]",
+    "[HANDOFF_DISCREPANCY]",
+    "SHIFT_HANDOFF",
+)
 
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
@@ -427,8 +438,8 @@ def evaluate_staleness(
     # Step watchdog is a separate safeguard (not an else clause!)
     # When real transcript turns are available, raise the step floor so micro-events
     # (e.g. 185 steps for 14 real turns) do not false-trigger on lower repo yellow_steps.
-    eff_red_steps = max(thresholds["red_steps"], 400.0) if has_transcript else thresholds["red_steps"]
-    eff_yellow_steps = max(thresholds["yellow_steps"], 300.0) if has_transcript else thresholds["yellow_steps"]
+    eff_red_steps = max(thresholds["red_steps"], 360.0) if has_transcript else thresholds["red_steps"]
+    eff_yellow_steps = max(thresholds["yellow_steps"], 280.0) if has_transcript else thresholds["yellow_steps"]
     if initial_num_steps >= eff_red_steps:
         red_reasons.append(f"steps={initial_num_steps} >= {int(eff_red_steps)}")
     elif initial_num_steps >= eff_yellow_steps:
@@ -1029,6 +1040,19 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         # A busy or unreadable state cannot authorize product work.
         level, reasons = "red", ["shift state unavailable"]
 
+    if level == "yellow":
+        yellow_msg = (
+            f"[SHIFT-STALENESS YELLOW] PREPARE SHIFT HANDOFF ({', '.join(reasons)}). "
+            "Finish your current atomic step and invoke `/shift-handoff` before hitting RED."
+        )
+        return _hook_envelope.format_hook_response(
+            decision="allow",
+            harness=event.harness,
+            event_type=_hook_envelope.EventType.PRE_TOOL_USE,
+            additional_context=yellow_msg,
+            system_message=yellow_msg,
+        )
+
     if level != "red":
         return {}
 
@@ -1037,9 +1061,12 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     if tool_name_lower == "read_file":
         return {}
 
-    # 2. send_message (unconditionally allowed at RED so children can notify parents/merge-train)
+    # 2. send_message (allowed at RED ONLY for explicit shift-rotation messages)
     if tool_name_lower == "send_message":
-        return {}
+        msg_body = str(tool_args.get("Message") or tool_args.get("message") or "")
+        msg_upper = msg_body.upper()
+        if any(marker in msg_upper for marker in _ROTATION_SEND_MESSAGE_MARKERS):
+            return {}
 
     # 3. manage_task list / status
     if tool_name_lower == "manage_task":

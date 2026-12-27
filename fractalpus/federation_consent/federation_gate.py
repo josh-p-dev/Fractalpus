@@ -5,7 +5,7 @@ Pure Python 3.10+ standard library only, ``python -I`` safe, zero network calls.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import json
 import os
@@ -17,6 +17,7 @@ import uuid
 
 from fractalpus.capability_discovery import record_capability_event
 from fractalpus.federation_consent.capsule_guard import (
+    validate_proof_carrying_capsule,
     verify_federation_capsule,
 )
 from fractalpus.federation_consent.consent_store import (
@@ -28,12 +29,33 @@ from fractalpus.federation_consent.consent_store import (
 
 __all__ = [
     "ConsentGatedFederation",
+    "FederationBoundaryStatus",
     "FederationImportResult",
     "FederationTransferReceipt",
 ]
 
 FEDERATION_CAPABILITY_EXPORT: str = "federation.capsule.export"
 FEDERATION_CAPABILITY_IMPORT: str = "federation.capsule.import"
+
+
+@dataclass(frozen=True)
+class FederationBoundaryStatus:
+    """Result of checking the fail-closed federation consent boundary."""
+
+    allowed: bool
+    reason: str
+    consent_state: str
+    scope: str
+    source: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "allowed": self.allowed,
+            "reason": self.reason,
+            "consent_state": self.consent_state,
+            "scope": self.scope,
+            "source": self.source,
+        }
 
 
 @dataclass(frozen=True)
@@ -161,7 +183,8 @@ def _record_ledger_pair(
         stage="invoked",
         capability_id=capability_id,
         execution_id=execution_id,
-        provenance=dict(provenance),
+        provenance="live_execution",
+        detail=dict(provenance),
     )
     parent_event_id = invoked.get("event_id") if isinstance(invoked, Mapping) else None
     record_capability_event(
@@ -170,12 +193,83 @@ def _record_ledger_pair(
         capability_id=capability_id,
         execution_id=execution_id,
         parent_event_id=str(parent_event_id) if parent_event_id else None,
-        provenance=dict(provenance),
+        provenance="live_execution",
+        detail=dict(provenance),
+    )
+
+
+def _persist_verified_capsule(
+    repo_root: str | Path,
+    capsule: Mapping[str, Any],
+    *,
+    boundary: FederationBoundaryStatus,
+    federation_dir: str | Path | None,
+    payload_sha256: str,
+    record_ledger: bool,
+    t0: float,
+) -> FederationTransferReceipt:
+    """Atomically write an already-verified capsule and emit capability ledger events."""
+    capsule_id = str(capsule["capsule_id"])
+    sha256_hex = capsule_id.split(":", 1)[1] if capsule_id.startswith("sha256:") else payload_sha256
+    merkle_leaf_hash = str(capsule["merkle_leaf_hash"])
+    fed_dir = _resolve_federation_dir(federation_dir)
+    dest = fed_dir / "capsules" / f"{sha256_hex}.json"
+
+    raw_bytes = json.dumps(
+        dict(capsule),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    _atomic_write_bytes(dest, raw_bytes)
+    bytes_written = len(raw_bytes)
+
+    if record_ledger:
+        _record_ledger_pair(
+            repo_root,
+            capability_id=FEDERATION_CAPABILITY_EXPORT,
+            provenance={
+                "capsule_id": capsule_id,
+                "capsule_kind": str(capsule["kind"]),
+                "merkle_leaf_hash": merkle_leaf_hash,
+                "bytes_written": bytes_written,
+                "consent_state": boundary.consent_state,
+                "scope": boundary.scope,
+            },
+        )
+
+    return FederationTransferReceipt(
+        status="EXPORTED",
+        reason="ok",
+        capsule_id=capsule_id,
+        merkle_leaf_hash=merkle_leaf_hash,
+        consent_state=boundary.consent_state,
+        bytes_written=bytes_written,
+        violations=(),
+        latency_ms=_elapsed_ms(t0),
     )
 
 
 class ConsentGatedFederation:
     """Fail-closed gate for cross-repo federation capsule export and import."""
+
+    def check_consent_boundary(
+        self,
+        repo_root: str | Path,
+        *,
+        global_consent_path: str | Path | None = None,
+        peer_repo: str | Path | None = None,
+    ) -> FederationBoundaryStatus:
+        """Enforce fail-closed consent, airgap, and peer allowlist with zero disk writes."""
+        record = load_consent_record(repo_root, global_consent_path=global_consent_path)
+        allowed, reason = _check_consent_and_peer(record, peer_repo)
+        return FederationBoundaryStatus(
+            allowed=allowed,
+            reason=reason,
+            consent_state=record.consent_state,
+            scope=record.scope,
+            source=record.source,
+        )
 
     def export_capsule(
         self,
@@ -191,13 +285,16 @@ class ConsentGatedFederation:
         t0 = time.perf_counter()
 
         # 1-4. Consent, airgap override, and peer allowlist BEFORE any federation_dir touch.
-        record = load_consent_record(repo_root, global_consent_path=global_consent_path)
-        allowed, gate_reason = _check_consent_and_peer(record, target_peer_repo)
-        if not allowed:
+        boundary = self.check_consent_boundary(
+            repo_root,
+            global_consent_path=global_consent_path,
+            peer_repo=target_peer_repo,
+        )
+        if not boundary.allowed:
             return FederationTransferReceipt(
                 status="BLOCKED",
-                reason=gate_reason,
-                consent_state=record.consent_state,
+                reason=boundary.reason,
+                consent_state=boundary.consent_state,
                 bytes_written=0,
                 latency_ms=_elapsed_ms(t0),
             )
@@ -215,79 +312,132 @@ class ConsentGatedFederation:
                     else None
                 ),
                 merkle_leaf_hash=report.merkle_leaf_hash or None,
-                consent_state=record.consent_state,
+                consent_state=boundary.consent_state,
                 bytes_written=0,
                 violations=violations,
                 latency_ms=_elapsed_ms(t0),
             )
 
         # 6. All gates passed: atomically write capsule and record capability ledger events.
-        capsule_id = str(capsule["capsule_id"])
-        sha256_hex = capsule_id.split(":", 1)[1] if capsule_id.startswith("sha256:") else report.payload_sha256
-        merkle_leaf_hash = str(capsule["merkle_leaf_hash"])
-        fed_dir = _resolve_federation_dir(federation_dir)
-        dest = fed_dir / "capsules" / f"{sha256_hex}.json"
-
-        raw_bytes = json.dumps(
-            dict(capsule),
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        ).encode("utf-8")
-        _atomic_write_bytes(dest, raw_bytes)
-        bytes_written = len(raw_bytes)
-
-        if record_ledger:
-            _record_ledger_pair(
-                repo_root,
-                capability_id=FEDERATION_CAPABILITY_EXPORT,
-                provenance={
-                    "capsule_id": capsule_id,
-                    "capsule_kind": str(capsule["kind"]),
-                    "merkle_leaf_hash": merkle_leaf_hash,
-                    "bytes_written": bytes_written,
-                    "consent_state": record.consent_state,
-                    "scope": record.scope,
-                },
-            )
-
-        return FederationTransferReceipt(
-            status="EXPORTED",
-            reason="ok",
-            capsule_id=capsule_id,
-            merkle_leaf_hash=merkle_leaf_hash,
-            consent_state=record.consent_state,
-            bytes_written=bytes_written,
-            violations=(),
-            latency_ms=_elapsed_ms(t0),
+        return _persist_verified_capsule(
+            repo_root,
+            capsule,
+            boundary=boundary,
+            federation_dir=federation_dir,
+            payload_sha256=report.payload_sha256,
+            record_ledger=record_ledger,
+            t0=t0,
         )
 
-    def import_capsules(
+    def export_proof_carrying_capsule(
         self,
         repo_root: str | Path,
+        capsule: Mapping[str, Any],
         *,
         federation_dir: str | Path | None = None,
         global_consent_path: str | Path | None = None,
-        source_peer_repo: str | Path | None = None,
-        kind: str | None = None,
+        target_peer_repo: str | Path | None = None,
+        forbidden_usernames: Sequence[str] = (),
+        forbidden_slugs: Sequence[str] = (),
         record_ledger: bool = True,
+    ) -> FederationTransferReceipt:
+        """Verify consent boundary and ProofCarryingCapsule contract before exporting."""
+        t0 = time.perf_counter()
+
+        boundary = self.check_consent_boundary(
+            repo_root,
+            global_consent_path=global_consent_path,
+            peer_repo=target_peer_repo,
+        )
+        if not boundary.allowed:
+            return FederationTransferReceipt(
+                status="BLOCKED",
+                reason=boundary.reason,
+                consent_state=boundary.consent_state,
+                bytes_written=0,
+                latency_ms=_elapsed_ms(t0),
+            )
+
+        ok, verify_reason, report = validate_proof_carrying_capsule(
+            capsule,
+            forbidden_usernames=forbidden_usernames,
+            forbidden_slugs=forbidden_slugs,
+        )
+        if not ok:
+            violations = report.violations if report.violations else (verify_reason,)
+            reason = (
+                "privacy_or_integrity_violation"
+                if verify_reason == "privacy_violation"
+                else verify_reason
+            )
+            return FederationTransferReceipt(
+                status="REJECTED",
+                reason=reason,
+                capsule_id=(
+                    str(capsule.get("capsule_id"))
+                    if isinstance(capsule, Mapping) and isinstance(capsule.get("capsule_id"), str)
+                    else None
+                ),
+                merkle_leaf_hash=report.merkle_leaf_hash or None,
+                consent_state=boundary.consent_state,
+                bytes_written=0,
+                violations=violations,
+                latency_ms=_elapsed_ms(t0),
+            )
+
+        return _persist_verified_capsule(
+            repo_root,
+            capsule,
+            boundary=boundary,
+            federation_dir=federation_dir,
+            payload_sha256=report.payload_sha256,
+            record_ledger=record_ledger,
+            t0=t0,
+        )
+
+    def _import_with_validator(
+        self,
+        repo_root: str | Path,
+        *,
+        federation_dir: str | Path | None,
+        global_consent_path: str | Path | None,
+        source_peer_repo: str | Path | None,
+        kind: str | None,
+        proof_carrying_only: bool,
+        forbidden_usernames: Sequence[str] = (),
+        forbidden_slugs: Sequence[str] = (),
+        record_ledger: bool,
     ) -> FederationImportResult:
-        """Enforce consent and peer allowlist, then read and re-verify capsules."""
         t0 = time.perf_counter()
 
         # 1-4. Consent, airgap override, and peer allowlist BEFORE any federation_dir touch.
         record = load_consent_record(repo_root, global_consent_path=global_consent_path)
-        allowed, gate_reason = _check_consent_and_peer(record, source_peer_repo)
-        if not allowed:
+        boundary = self.check_consent_boundary(
+            repo_root,
+            global_consent_path=global_consent_path,
+            peer_repo=source_peer_repo,
+        )
+        if not boundary.allowed:
             return FederationImportResult(
                 status="BLOCKED",
-                reason=gate_reason,
-                consent_state=record.consent_state,
+                reason=boundary.reason,
+                consent_state=boundary.consent_state,
                 capsules=(),
                 rejected=(),
                 bytes_read=0,
                 latency_ms=_elapsed_ms(t0),
             )
+
+        enforce_producer_allowlist = record.scope == "selected_peer_repos"
+        allowed_peer_repos = (
+            {
+                canon
+                for peer in record.allowed_peer_repos
+                if (canon := canonicalize_repo_ref(peer))
+            }
+            if enforce_producer_allowlist
+            else set()
+        )
 
         fed_dir = _resolve_federation_dir(federation_dir)
         capsules_dir = fed_dir / "capsules"
@@ -328,7 +478,15 @@ class ConsentGatedFederation:
                     )
                     continue
 
-                ok, verify_reason, report = verify_federation_capsule(data)
+                if proof_carrying_only:
+                    ok, verify_reason, report = validate_proof_carrying_capsule(
+                        data,
+                        forbidden_usernames=forbidden_usernames,
+                        forbidden_slugs=forbidden_slugs,
+                    )
+                else:
+                    ok, verify_reason, report = verify_federation_capsule(data)
+
                 if not ok:
                     violations = list(report.violations) if report.violations else [verify_reason]
                     raw_cid = data.get("capsule_id")
@@ -342,12 +500,31 @@ class ConsentGatedFederation:
                     )
                     continue
 
-                if kind is not None and data.get("kind") != kind:
+                if enforce_producer_allowlist:
+                    producer_canon = canonicalize_repo_ref(data.get("producer_repo_slug"))
+                    if not producer_canon or producer_canon not in allowed_peer_repos:
+                        raw_cid = data.get("capsule_id")
+                        rejected.append(
+                            {
+                                "file": path.name,
+                                "capsule_id": raw_cid if isinstance(raw_cid, str) else None,
+                                "reason": "producer_not_allowlisted",
+                                "violations": ["producer_not_allowlisted"],
+                            }
+                        )
+                        continue
+
+                if not proof_carrying_only and kind is not None and data.get("kind") != kind:
                     continue
 
                 admitted.append(dict(data))
 
         if record_ledger:
+            kind_filter = (
+                "proof_carrying_capsule"
+                if proof_carrying_only
+                else (kind if kind is not None else "all")
+            )
             _record_ledger_pair(
                 repo_root,
                 capability_id=FEDERATION_CAPABILITY_IMPORT,
@@ -355,18 +532,63 @@ class ConsentGatedFederation:
                     "admitted_count": len(admitted),
                     "rejected_count": len(rejected),
                     "bytes_read": bytes_read,
-                    "kind_filter": kind if kind is not None else "all",
-                    "consent_state": record.consent_state,
-                    "scope": record.scope,
+                    "kind_filter": kind_filter,
+                    "consent_state": boundary.consent_state,
+                    "scope": boundary.scope,
                 },
             )
 
         return FederationImportResult(
             status="OK",
             reason=result_reason,
-            consent_state=record.consent_state,
+            consent_state=boundary.consent_state,
             capsules=tuple(admitted),
             rejected=tuple(rejected),
             bytes_read=bytes_read,
             latency_ms=_elapsed_ms(t0),
+        )
+
+    def import_capsules(
+        self,
+        repo_root: str | Path,
+        *,
+        federation_dir: str | Path | None = None,
+        global_consent_path: str | Path | None = None,
+        source_peer_repo: str | Path | None = None,
+        kind: str | None = None,
+        record_ledger: bool = True,
+    ) -> FederationImportResult:
+        """Enforce consent and peer allowlist, then read and re-verify capsules."""
+        return self._import_with_validator(
+            repo_root,
+            federation_dir=federation_dir,
+            global_consent_path=global_consent_path,
+            source_peer_repo=source_peer_repo,
+            kind=kind,
+            proof_carrying_only=False,
+            record_ledger=record_ledger,
+        )
+
+    def import_proof_carrying_capsules(
+        self,
+        repo_root: str | Path,
+        *,
+        federation_dir: str | Path | None = None,
+        global_consent_path: str | Path | None = None,
+        source_peer_repo: str | Path | None = None,
+        forbidden_usernames: Sequence[str] = (),
+        forbidden_slugs: Sequence[str] = (),
+        record_ledger: bool = True,
+    ) -> FederationImportResult:
+        """Enforce consent boundary, then read and validate ProofCarryingCapsules only."""
+        return self._import_with_validator(
+            repo_root,
+            federation_dir=federation_dir,
+            global_consent_path=global_consent_path,
+            source_peer_repo=source_peer_repo,
+            kind="proof_carrying_capsule",
+            proof_carrying_only=True,
+            forbidden_usernames=forbidden_usernames,
+            forbidden_slugs=forbidden_slugs,
+            record_ledger=record_ledger,
         )

@@ -40,6 +40,7 @@ from fractalpus.budget.ledger import (
 )
 from fractalpus.calibration.brier_tracker import (
     DEFAULT_OUTCOMES_PATH,
+    _record_calibration_decision,
     aggregate_colmad_verdict,
     compute_colmad_weights,
     load_outcomes,
@@ -585,6 +586,7 @@ def evaluate_dual_blade(
     sandbag_threshold: float = 0.45,
     rubber_stamp_threshold: float = 0.5,
     theater_threshold: float = 0.5,
+    provenance: str = "live_execution",
 ) -> DualBladeReport:
     """Run integrated Blade 1 + Blade 2 + optional live Jev + ColMAD calibration."""
     blade_one = evaluate_blade_one_sandbagging(
@@ -641,7 +643,7 @@ def evaluate_dual_blade(
     else:
         verdict = DualBladeVerdict.PASS
 
-    return DualBladeReport(
+    report = DualBladeReport(
         verdict=verdict,
         blade_one=blade_one,
         blade_two=blade_two,
@@ -649,6 +651,32 @@ def evaluate_dual_blade(
         colmad=colmad,
         evaluation_source=jev_rubric.evaluation_source,
     )
+
+    # Calibration affects the consensus, never the independent structural verdict.
+    unweighted = aggregate_colmad_verdict(votes, {})
+    _record_calibration_decision(
+        compute_colmad_weights.__module__,
+        consumer="fractalpus.calibration.dual_blade_scorer.evaluate_dual_blade",
+        surface="dual_blade_review",
+        event="colmad_verdict_calibrated",
+        before=unweighted["verdict"],
+        after=colmad_consensus["verdict"],
+        outcomes_path=outcomes_path,
+        provenance=provenance,
+    )
+    # DONE honesty warns only for a flagged verdict with nonempty evidence.
+    has_evidence = bool(plan_text.strip() or review_text.strip())
+    _record_calibration_decision(
+        "fractalpus.calibration.dual_blade_scorer",
+        consumer="fractalpus.bus_cells.done_honesty_cell",
+        surface="done_review",
+        event="dual_blade_verdict",
+        before=DualBladeVerdict.PASS.value,
+        after=report.verdict.value if has_evidence else DualBladeVerdict.PASS.value,
+        outcomes_path=outcomes_path,
+        provenance=provenance,
+    )
+    return report
 
 
 def _read_text_arg(text: str | None, file_path: Path | None) -> str | None:
@@ -703,12 +731,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     plan_text = _read_text_arg(args.plan_text, args.plan_file)
     review_text = _read_text_arg(args.review_text, args.review_file)
 
+    provenance = "live_execution"
     if plan_text is None and review_text is None:
         stdin_text = sys.stdin.read().strip() if args.stdin else ""
         if stdin_text:
             plan_text = stdin_text
             review_text = stdin_text
         else:
+            provenance = "synthetic_test"
             plan_text = _DEFAULT_PROBE_PLAN
             review_text = _DEFAULT_PROBE_REVIEW
 
@@ -718,6 +748,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         live_jev=args.live_jev,
         outcomes_path=args.outcomes_path,
         receipts_path=args.receipts_path,
+        provenance=provenance,
     )
     payload = report.to_dict()
     if args.json:

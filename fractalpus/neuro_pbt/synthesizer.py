@@ -606,27 +606,33 @@ def synthesize_invariants(
     use_jev: bool = True,
 ) -> SynthesisResult:
     """Synthesize property-based invariants from a Python module or source string."""
-    module_path, profiles = parse_module_functions(source_or_path)
-    specs = _synthesize_symbolic_specs(profiles)
-    extraction_mode = "deterministic_fallback"
-    jev_call_id: str | None = None
-    jev_cost_usd: float | None = None
+    from fractalpus.neuro_pbt import _bind_suite, _pbt_decision
 
-    if use_jev:
-        specs, extraction_mode, jev_call_id, jev_cost_usd = _augment_with_hosted_jev(
-            profiles, specs
+    with _pbt_decision(__name__, "pbt_invariant_synthesis_ready", _bind_suite) as delta:
+        module_path, profiles = parse_module_functions(source_or_path)
+        specs = _synthesize_symbolic_specs(profiles)
+        extraction_mode = "deterministic_fallback"
+        jev_call_id: str | None = None
+        jev_cost_usd: float | None = None
+
+        if use_jev:
+            specs, extraction_mode, jev_call_id, jev_cost_usd = _augment_with_hosted_jev(
+                profiles, specs
+            )
+
+        bound = _bind_suite(profiles, specs)
+        if bound:
+            delta.update(before=0, after=len(bound), extraction_mode=extraction_mode)
+        return SynthesisResult(
+            module_path=module_path,
+            functions=profiles,
+            specs=bound,
+            extraction_mode=extraction_mode,
+            jev_model=HOSTED_JEV_MODEL_ID,
+            jev_pricing_basis=HOSTED_JEV_PRICING_BASIS,
+            jev_call_id=jev_call_id,
+            jev_cost_usd=jev_cost_usd,
         )
-
-    return SynthesisResult(
-        module_path=module_path,
-        functions=profiles,
-        specs=tuple(specs),
-        extraction_mode=extraction_mode,
-        jev_model=HOSTED_JEV_MODEL_ID,
-        jev_pricing_basis=HOSTED_JEV_PRICING_BASIS,
-        jev_call_id=jev_call_id,
-        jev_cost_usd=jev_cost_usd,
-    )
 
 
 def render_pbt_harness(

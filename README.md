@@ -105,12 +105,12 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | **Top-Level CLI Commands** | `95` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `25` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 10` (`5` levels × `10` core roles) | `pcp/levels/` × `pcp/roles/` |
-| **Live Scripts** | `72` | `scripts/*.py` |
-| **Core Python Modules** | `706` | `fractalpus/**/*.py` |
+| **Live Scripts** | `76` | `scripts/*.py` |
+| **Core Python Modules** | `743` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `19` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (Rev 40)** | L0 `gemini-4-carbon-high` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` | `fractalpus.config.json` (`models`) |
-| **Shift Budgets (Turns)** | L0 `120/150` · L1–L3 `60/75` | `fractalpus.config.json` (`shift_budgets`) |
+| **Shift Budgets (Turns)** | L0 `75/95` · L1–L3 `45/60` | `fractalpus.config.json` (`shift_budgets`) |
 | **Gear & Auto-Transmission** | `cruise` (`auto_transmission: true`) | `fractalpus.config.json` (`gear_state`) |
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · `sniper_max_files: 20` | `fractalpus.config.json` (`topology`) |
 

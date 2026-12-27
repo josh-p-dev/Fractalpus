@@ -150,6 +150,31 @@ def discover_adapters() -> list[StackAdapter]:
     return get_registered_adapters()
 
 
+def detect_registered_stacks(
+    snapshot: RepoSnapshot, *, ops_dir: Path | None = None,
+) -> list[StackDetection]:
+    """Dispatch the discovered registry once against the session's shared snapshot."""
+    detections = []
+    for adapter in discover_adapters():
+        match = adapter.detect(snapshot)
+        if match is not None:
+            detections.append(match)
+
+    if ops_dir is not None:
+        from fractalpus.autophagy.runtime import record_consumer_decision
+
+        record_consumer_decision(
+            ops_dir,
+            producer=__name__,
+            consumer="fractalpus.stack_profiler.detector.profile_repo",
+            phase="session_start",
+            event="stack_adapter_registry_discovered",
+            before=[],
+            after=[match.stack_id for match in detections],
+        )
+    return detections
+
+
 # ---------------------------------------------------------------------------
 # Helpers for package manager & manifest inspection
 # ---------------------------------------------------------------------------

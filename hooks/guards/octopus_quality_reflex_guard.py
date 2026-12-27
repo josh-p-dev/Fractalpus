@@ -592,7 +592,7 @@ def _evaluate(payload: dict[str, Any], t0: float) -> dict[str, Any]:
 
     violation = _scan_bucket_a(changed_files, file_contents, diff_text, command)
     try:
-        from fractalpus.octopus_reflexes import fast_reflex as _fast_reflex_mod
+        import fractalpus.octopus_reflexes.fast_reflex as _fast_reflex_mod
         run_fast_edit_reflex = _fast_reflex_mod.run_fast_edit_reflex
     except ImportError as exc:
         # Missing third-party dependencies inside an installed package are

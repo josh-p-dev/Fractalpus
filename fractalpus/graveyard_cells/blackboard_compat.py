@@ -560,6 +560,86 @@ def blackboard_read(
     return entries
 
 
+def read_blackboard_entries(
+    *,
+    scope: str = "",
+    kind: str = "",
+    entry_type: str = "",
+    status: str = "",
+    key: str = "",
+    since_utc: str = "",
+    limit: int = 0,
+    for_injection: bool = False,
+    include_superseded: bool = False,
+    ops_dir: str = "",
+    blackboard_dir: str = "",
+    cwd: pathlib.Path | None = None,
+    use_stigmergic: bool = True,
+) -> list[dict[str, Any]]:
+    """Public alias delegating to ``blackboard_read``."""
+    return blackboard_read(
+        scope=scope,
+        kind=kind,
+        entry_type=entry_type,
+        status=status,
+        key=key,
+        since_utc=since_utc,
+        limit=limit,
+        for_injection=for_injection,
+        include_superseded=include_superseded,
+        ops_dir=ops_dir,
+        blackboard_dir=blackboard_dir,
+        cwd=cwd,
+        use_stigmergic=use_stigmergic,
+    )
+
+
+def post_blackboard_entry(
+    *,
+    scope: str,
+    kind: str,
+    message: str,
+    author: str = "",
+    key: str = "",
+    tags: list[str] | None = None,
+    status: str = "",
+    payload: dict[str, Any] | None = None,
+    strict_schema: bool = False,
+    valid_from: str = "",
+    invalid_at: str = "",
+    superseded_by: str = "",
+    trust_tier: str = "",
+    receipt_verified: bool | None = None,
+    supersedes: str = "",
+    ops_dir: str = "",
+    blackboard_dir: str = "",
+    cwd: pathlib.Path | None = None,
+    use_stigmergic: bool = True,
+) -> dict[str, Any]:
+    """Public alias delegating to ``blackboard_post``."""
+    return blackboard_post(
+        scope=scope,
+        kind=kind,
+        message=message,
+        author=author,
+        key=key,
+        tags=tags,
+        status=status,
+        payload=payload,
+        strict_schema=strict_schema,
+        valid_from=valid_from,
+        invalid_at=invalid_at,
+        superseded_by=superseded_by,
+        trust_tier=trust_tier,
+        receipt_verified=receipt_verified,
+        supersedes=supersedes,
+        ops_dir=ops_dir,
+        blackboard_dir=blackboard_dir,
+        cwd=cwd,
+        use_stigmergic=use_stigmergic,
+    )
+
+
 def blackboard_clear(
     *,
     scope: str,

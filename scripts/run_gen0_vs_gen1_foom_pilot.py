@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import runpy
 import secrets
 import subprocess
 import sys
@@ -703,16 +704,29 @@ def classify_foom_verdict(
 # ---------------------------------------------------------------------------
 
 
-def _resolve_gen0_commit() -> str | None:
+def _resolve_gen0_commit() -> tuple[str | None, str | None]:
+    root = Path(__file__).resolve().parents[1]
+    ref = f"refs/tags/{GEN0_TAG}"
     try:
         result = subprocess.run(
-            ["git", "rev-parse", "--verify", f"refs/tags/{GEN0_TAG}^{{commit}}"],
-            cwd=Path(__file__).resolve().parents[1],
-            capture_output=True, text=True, check=True, timeout=10,
+            ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
+            cwd=root, capture_output=True, text=True, timeout=10,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return result.stdout.strip()
+        if result.returncode == 0:
+            return result.stdout.strip(), "git_tag"
+
+        # Shallow checkouts may omit the tag. Never override a present, broken tag.
+        probe = subprocess.run(
+            ["git", "show-ref", "--verify", "--quiet", ref],
+            cwd=root, capture_output=True, timeout=10,
+        )
+        if probe.returncode == 1:
+            pins = runpy.run_path(str(root / "fractalpus/epistemic/gen_crucible/judge_qualifier.py"))
+            if pins["GEN0_TAG"] == GEN0_TAG:
+                return pins["GEN0_FULL_COMMIT"], "judge_qualifier"
+    except (OSError, subprocess.SubprocessError, ImportError, KeyError):
+        pass
+    return None, None
 
 
 def max_achievable_e_value(n_clusters: int) -> float:
@@ -752,7 +766,7 @@ def run_foom_pilot(
     # Step 2: #365 Canary-Verified Memory Wipe Check.
     canary_report = run_canary_wipe_verification(gen_crucible_mod=gen_crucible_mod, wipe=wipe)
 
-    resolved_commit = _resolve_gen0_commit()
+    resolved_commit, anchor_source = _resolve_gen0_commit()
     anchor_verified = resolved_commit == GEN0_COMMIT
     # five_arm_runner merges by family OR lineage. Distinct families give
     # an optimistic ceiling, as shared lineages can merge them further.
@@ -805,6 +819,7 @@ def run_foom_pilot(
         "gen0_tag": GEN0_TAG,
         "gen0_commit": GEN0_COMMIT,
         "gen0_resolved_commit": resolved_commit,
+        "gen0_anchor_source": anchor_source,
         "gen0_anchor_verified": anchor_verified,
         "gen0_version": GEN0_VERSION,
         "gen1_ref": gen1_ref,

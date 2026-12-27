@@ -253,6 +253,62 @@ def validate_capture_spec(
     )
 
 
+def _emit_cul_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.choreographer"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def compute_dynamic_concurrency(
     headroom: Mapping[str, Any] | None = None,
     *,
@@ -262,7 +318,7 @@ def compute_dynamic_concurrency(
 ) -> dict[str, Any]:
     """Derive lane concurrency purely from live host CPU and RAM headroom.
 
-    Imposes zero static MAX_DESKTOPS/MAX_TABS/HARD_CAP_* limits.
+    Imposes zero static desktop, tab, or concurrency hard limits.
     """
     live = dict(probe_live_host_headroom() if headroom is None else headroom)
     cpu_raw = live.get("cpu_count")
@@ -1152,13 +1208,47 @@ class MultiAppChoreographer:
 
             cascade = TieredGroundingCascade()
             self.grounding_cascade = cascade
-        return cascade.ground(
+        res = cascade.ground(
             target,
             ax_nodes=ax_nodes,
             image_bytes=image_bytes,
             force_tier=force_tier,
             visual_drift_detected=visual_drift_detected,
         )
+        if res is None:
+            tier_used = "unknown"
+            hit = False
+            has_coords = False
+        else:
+            raw_tier = (
+                res.get("tier_used") if isinstance(res, Mapping) else getattr(res, "tier_used", None)
+            )
+            tier_used = str(raw_tier) if raw_tier else "unknown"
+            raw_hit = res.get("hit") if isinstance(res, Mapping) else getattr(res, "hit", False)
+            hit = bool(raw_hit)
+            raw_bbox = res.get("bbox") if isinstance(res, Mapping) else getattr(res, "bbox", None)
+            raw_center = (
+                res.get("center") if isinstance(res, Mapping) else getattr(res, "center", None)
+            )
+            has_coords = raw_bbox is not None or raw_center is not None
+        grounded_ok = bool(hit and has_coords)
+        _emit_cul_decision_effect(
+            action="resolve_step_grounding",
+            consumer_id="cul.choreographer.grounding_consumer",
+            activation_mechanism="fractalpus/cul/choreographer.py:MultiAppChoreographer.resolve_step_grounding",
+            before=f"ungrounded:{type(target).__name__}",
+            after=f"grounded:{tier_used}" if grounded_ok else "grounded:miss",
+            receipt_id=f"ground:{tier_used}" if grounded_ok else f"ground:miss:{tier_used}",
+            effective=grounded_ok,
+            crashed=False,
+            provenance="live_execution",
+            detail={
+                "tier_used": tier_used,
+                "hit": hit,
+                "has_coords": has_coords,
+            },
+        )
+        return res
 
     def close(self) -> None:
         """Close the owned default PoolScheduler, if any."""
@@ -1191,6 +1281,11 @@ class MultiAppChoreographer:
         """Validate and execute *plan* across dynamically sized concurrent lanes."""
         started_at = time.time()
         run_id = f"run-{uuid.uuid4().hex[:12]}"
+        eff_prov = (
+            plan.provenance
+            if plan.provenance in ("live_execution", "dry_run", "synthetic_test")
+            else "live_execution"
+        )
         headroom = probe_live_host_headroom()
         dyn = compute_dynamic_concurrency(headroom)
         trace = GhostTraceV2(
@@ -1208,6 +1303,18 @@ class MultiAppChoreographer:
                 ).to_dict()
             if raise_on_kill_switch:
                 raise KillSwitchError("Kill switch engaged before choreography run")
+            _emit_cul_decision_effect(
+                action="run",
+                consumer_id="cul.choreographer.plan_report_consumer",
+                activation_mechanism="fractalpus/cul/choreographer.py:MultiAppChoreographer.run",
+                before=f"plan:{plan.plan_id}:lanes:{len(plan.lanes)}",
+                after="status:HALTED_KILL_SWITCH",
+                receipt_id=run_id,
+                effective=False,
+                crashed=False,
+                provenance=eff_prov,
+                detail={"plan_id": plan.plan_id, "status": "HALTED_KILL_SWITCH"},
+            )
             return ChoreographyPlanReport(
                 plan_id=plan.plan_id,
                 run_id=run_id,
@@ -1633,6 +1740,22 @@ class MultiAppChoreographer:
         else:
             overall = "SUCCEEDED"
 
+        _emit_cul_decision_effect(
+            action="run",
+            consumer_id="cul.choreographer.plan_report_consumer",
+            activation_mechanism="fractalpus/cul/choreographer.py:MultiAppChoreographer.run",
+            before=f"plan:{plan.plan_id}:lanes:{len(plan.lanes)}",
+            after=f"status:{overall}:completed:{len(results)}",
+            receipt_id=run_id,
+            effective=overall in ("SUCCEEDED", "PARTIAL_HANDOFF"),
+            crashed=False,
+            provenance=eff_prov,
+            detail={
+                "plan_id": plan.plan_id,
+                "status": overall,
+                "completed_lanes": len(results),
+            },
+        )
         return ChoreographyPlanReport(
             plan_id=plan.plan_id,
             run_id=run_id,

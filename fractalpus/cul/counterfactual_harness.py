@@ -15,6 +15,7 @@ import hashlib
 import http.server
 import json
 import math
+import os
 import re
 import sys
 import threading
@@ -409,7 +410,62 @@ _DOM_INVARIANT_JS = r"""(() => {
 })()"""
 
 
-def evaluate_variant_dom_defects(html: str, cdp_categories: Sequence[str] = ()) -> list[str]:
+def _emit_counterfactual_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.counterfactual_harness"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
+def _evaluate_variant_dom_defects_impl(html: str, cdp_categories: Sequence[str] = ()) -> list[str]:
     """Combine HTML defect scan with DOM invariant categories from CDP."""
     categories: list[str] = []
     for defect in detect_html_defects(html):
@@ -430,6 +486,23 @@ def evaluate_variant_dom_defects(html: str, cdp_categories: Sequence[str] = ()) 
         if cat and cat not in categories:
             categories.append(cat)
     return sorted(categories)
+
+
+def evaluate_variant_dom_defects(html: str, cdp_categories: Sequence[str] = ()) -> list[str]:
+    """Combine HTML defect scan with DOM invariant categories from CDP."""
+    categories = _evaluate_variant_dom_defects_impl(html, cdp_categories)
+    digest = hashlib.sha256(f"{len(html)}:{','.join(categories)}".encode("utf-8")).hexdigest()[:16]
+    _emit_counterfactual_decision_effect(
+        action="evaluate_variant_dom_defects",
+        consumer_id="cul.counterfactual.dom_defect_consumer",
+        activation_mechanism="fractalpus.cul.counterfactual_harness:evaluate_variant_dom_defects",
+        before="unscanned_html",
+        after="defects_found" if categories else "clean",
+        receipt_id=f"dom_{digest}",
+        effective=True,
+        detail={"defect_count": len(categories), "categories": categories},
+    )
+    return categories
 
 
 def load_external_rubric(rubric_path: Path) -> dict[str, Any]:
@@ -836,7 +909,7 @@ def run_counterfactual_harness(
         rubric_expected = rubric_info["expected_by_id"]
 
     if daemon_url is not None and not _is_trusted_loopback_url(daemon_url):
-        return CounterfactualReceipt(
+        receipt = CounterfactualReceipt(
             schema_version="1.0",
             mode=mode,
             ok=False,
@@ -845,9 +918,20 @@ def run_counterfactual_harness(
             rubric_applied=bool(rubric_info and rubric_info.get("rubric_loaded")),
             rubric_path=str(rubric_info["rubric_path"]) if rubric_info else None,
         )
+        _emit_counterfactual_decision_effect(
+            action="run_counterfactual_harness",
+            consumer_id="cul.counterfactual.harness_consumer",
+            activation_mechanism="fractalpus.cul.counterfactual_harness:run_counterfactual_harness",
+            before="requested",
+            after="rejected_untrusted_daemon_url",
+            receipt_id=f"cf_untrusted_{mode}",
+            effective=False,
+            detail={"mode": mode, "ok": False, "errors_count": 1},
+        )
+        return receipt
 
     if _is_kill_switch_tripped(kill_switch_active, kill_switch_check):
-        return CounterfactualReceipt(
+        receipt = CounterfactualReceipt(
             schema_version="1.0",
             mode=mode,
             ok=False,
@@ -856,6 +940,17 @@ def run_counterfactual_harness(
             rubric_applied=bool(rubric_info and rubric_info.get("rubric_loaded")),
             rubric_path=str(rubric_info["rubric_path"]) if rubric_info else None,
         )
+        _emit_counterfactual_decision_effect(
+            action="run_counterfactual_harness",
+            consumer_id="cul.counterfactual.harness_consumer",
+            activation_mechanism="fractalpus.cul.counterfactual_harness:run_counterfactual_harness",
+            before="requested",
+            after="aborted_kill_switch",
+            receipt_id=f"cf_aborted_{mode}",
+            effective=False,
+            detail={"mode": mode, "ok": False, "aborted": True, "errors_count": 0},
+        )
+        return receipt
 
     expected_ids = {v.id for v in variants}
 
@@ -882,7 +977,7 @@ def run_counterfactual_harness(
             if mode in ("sequential", "both"):
                 seq_outcomes, seq_s = _exec(False)
             if _is_kill_switch_tripped(kill_switch_active, kill_switch_check):
-                return CounterfactualReceipt(
+                receipt = CounterfactualReceipt(
                     schema_version="1.0",
                     mode=mode,
                     ok=False,
@@ -891,6 +986,17 @@ def run_counterfactual_harness(
                     rubric_applied=bool(rubric_info and rubric_info.get("rubric_loaded")),
                     rubric_path=str(rubric_info["rubric_path"]) if rubric_info else None,
                 )
+                _emit_counterfactual_decision_effect(
+                    action="run_counterfactual_harness",
+                    consumer_id="cul.counterfactual.harness_consumer",
+                    activation_mechanism="fractalpus.cul.counterfactual_harness:run_counterfactual_harness",
+                    before="sequential_completed",
+                    after="aborted_kill_switch",
+                    receipt_id=f"cf_aborted_{mode}",
+                    effective=False,
+                    detail={"mode": mode, "ok": False, "aborted": True, "errors_count": 0},
+                )
+                return receipt
             if mode in ("parallel", "both"):
                 par_outcomes, par_s = _exec(True)
         finally:
@@ -904,7 +1010,7 @@ def run_counterfactual_harness(
         if mode in ("sequential", "both"):
             seq_outcomes, seq_s = runner(variants=variants, parallel=False, headless=headless)
         if _is_kill_switch_tripped(kill_switch_active, kill_switch_check):
-            return CounterfactualReceipt(
+            receipt = CounterfactualReceipt(
                 schema_version="1.0",
                 mode=mode,
                 ok=False,
@@ -913,6 +1019,17 @@ def run_counterfactual_harness(
                 rubric_applied=bool(rubric_info and rubric_info.get("rubric_loaded")),
                 rubric_path=str(rubric_info["rubric_path"]) if rubric_info else None,
             )
+            _emit_counterfactual_decision_effect(
+                action="run_counterfactual_harness",
+                consumer_id="cul.counterfactual.harness_consumer",
+                activation_mechanism="fractalpus.cul.counterfactual_harness:run_counterfactual_harness",
+                before="sequential_completed",
+                after="aborted_kill_switch",
+                receipt_id=f"cf_aborted_{mode}",
+                effective=False,
+                detail={"mode": mode, "ok": False, "aborted": True, "errors_count": 0},
+            )
+            return receipt
         if mode in ("parallel", "both"):
             par_outcomes, par_s = runner(variants=variants, parallel=True, headless=headless)
 
@@ -973,7 +1090,7 @@ def run_counterfactual_harness(
 
     outcomes_per_min = (primary_correct / max(primary_duration_s, 1e-6)) * 60.0
 
-    return CounterfactualReceipt(
+    receipt = CounterfactualReceipt(
         schema_version="1.0",
         mode=mode,
         ok=overall_ok,
@@ -992,6 +1109,37 @@ def run_counterfactual_harness(
         sequential_receipt=seq_receipt,
         parallel_receipt=par_receipt,
     )
+    receipt_digest = hashlib.sha256(
+        json.dumps(
+            {
+                "mode": mode,
+                "ok": overall_ok,
+                "errors_count": total_errors,
+                "fp": fp,
+                "fn": fn,
+                "variants": len(primary_rows),
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()[:16]
+    _emit_counterfactual_decision_effect(
+        action="run_counterfactual_harness",
+        consumer_id="cul.counterfactual.harness_consumer",
+        activation_mechanism="fractalpus.cul.counterfactual_harness:run_counterfactual_harness",
+        before="unverified",
+        after="ok" if overall_ok else "defects_or_errors",
+        receipt_id=f"cf_{mode}_{receipt_digest}",
+        effective=(total_errors == 0),
+        detail={
+            "mode": mode,
+            "ok": overall_ok,
+            "errors_count": total_errors,
+            "false_positives": fp,
+            "false_negatives": fn,
+            "variant_count": len(primary_rows),
+        },
+    )
+    return receipt
 
 
 _VISUAL_DEFECT_CATEGORIES = frozenset({"low_contrast", "clipped_overflow", "hidden_control"})
@@ -1122,11 +1270,11 @@ def run_headless_deterministic_counterfactual(
                 categories: list[str] = []
                 predicted = "pass"
             elif variant.id in fp_set:
-                base_categories = evaluate_variant_dom_defects(variant.html)
+                base_categories = _evaluate_variant_dom_defects_impl(variant.html)
                 categories = sorted(set(base_categories) | {"injected_false_positive"})
                 predicted = "defect"
             else:
-                categories = evaluate_variant_dom_defects(variant.html)
+                categories = _evaluate_variant_dom_defects_impl(variant.html)
                 predicted = "defect" if categories else "pass"
 
             focus_theft = int(simulated_focus_theft) if (parallel and idx == 0) else 0
@@ -1431,7 +1579,7 @@ def score_counterfactual_ab_regression(
         json.dumps(canonical_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
 
-    return CounterfactualABScore(
+    score = CounterfactualABScore(
         schema_version="1.0",
         ok=ok,
         critical_checks_ok=critical_checks_ok,
@@ -1451,6 +1599,22 @@ def score_counterfactual_ab_regression(
         regressions=regressions_tuple,
         receipt_sha256=receipt_sha256,
     )
+    _emit_counterfactual_decision_effect(
+        action="score_counterfactual_ab_regression",
+        consumer_id="cul.counterfactual.ab_regression_consumer",
+        activation_mechanism="fractalpus.cul.counterfactual_harness:score_counterfactual_ab_regression",
+        before="unscored",
+        after="pass" if ok else "regressed",
+        receipt_id=receipt_sha256[:16],
+        effective=True,
+        detail={
+            "ok": ok,
+            "regressed": regressed,
+            "pass_rate": rounded_pass_rate,
+            "regression_count": len(regressions_tuple),
+        },
+    )
+    return score
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:

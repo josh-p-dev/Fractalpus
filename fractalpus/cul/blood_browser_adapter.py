@@ -315,6 +315,62 @@ class BloodBrowserFetchResult:
     sidecar_id: str = ""
 
 
+def _emit_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.blood_browser_adapter"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _is_docker_command(command: Sequence[str]) -> bool:
     if not command:
         return False
@@ -819,6 +875,15 @@ class BloodBrowserMcpClient:
             clean_text, raw_text, images, content_list = _extract_mcp_content(
                 result_dict
             )
+            _emit_decision_effect(
+                action="call_tool",
+                consumer_id="cul.blood_browser_mcp_consumer",
+                activation_mechanism="fractalpus/cul/blood_browser_adapter.py:BloodBrowserMcpClient.call_tool",
+                before=f"mcp_call:{name}",
+                after=f"ok={not is_error}:is_error={is_error}",
+                receipt_id=f"mcp:{self.sidecar_id or 'stdio'}:{name}",
+                effective=not is_error,
+            )
             return {
                 "ok": not is_error,
                 "is_error": is_error,
@@ -1061,6 +1126,7 @@ class BloodBrowserSidecarPool:
     def acquire(self, *, timeout_s: float = 30.0) -> tuple[str, Any]:
         """Acquire an idle shard or spawn a fresh sidecar shard."""
         now = self._clock()
+        reused: tuple[str, Any] | None = None
         with self._lock:
             for entry in self._shards.values():
                 if not entry.busy and self._shard_has_envelope_locked(entry, now):
@@ -1068,17 +1134,32 @@ class BloodBrowserSidecarPool:
                     entry.browsers_used += 1
                     entry.tabs_used += 1
                     entry.call_timestamps.append(now)
-                    return entry.sidecar_id, entry.client
+                    reused = (entry.sidecar_id, entry.client)
+                    break
 
-            self._shard_seq += 1
-            sidecar_id = f"bb-{self._shard_seq}-{uuid.uuid4().hex[:8]}"
-            client = self._spawn_client_locked(sidecar_id)
-            entry = _SidecarEntry(sidecar_id, client)
-            entry.busy = True
-            entry.browsers_used = 1
-            entry.tabs_used = 1
-            entry.call_timestamps.append(now)
-            self._shards[sidecar_id] = entry
+            if reused is None:
+                self._shard_seq += 1
+                sidecar_id = f"bb-{self._shard_seq}-{uuid.uuid4().hex[:8]}"
+                client = self._spawn_client_locked(sidecar_id)
+                entry = _SidecarEntry(sidecar_id, client)
+                entry.busy = True
+                entry.browsers_used = 1
+                entry.tabs_used = 1
+                entry.call_timestamps.append(now)
+                self._shards[sidecar_id] = entry
+
+        if reused is not None:
+            reused_id, reused_client = reused
+            _emit_decision_effect(
+                action="acquire",
+                consumer_id="cul.blood_browser_pool_consumer",
+                activation_mechanism="fractalpus/cul/blood_browser_adapter.py:BloodBrowserSidecarPool.acquire",
+                before="unleased",
+                after=f"leased:{reused_id}",
+                receipt_id=reused_id,
+                effective=True,
+            )
+            return reused_id, reused_client
 
         if isinstance(client, BloodBrowserMcpClient):
             try:
@@ -1086,8 +1167,27 @@ class BloodBrowserSidecarPool:
                 client.initialize(timeout_s=min(15.0, float(timeout_s)))
             except Exception:
                 self.release(sidecar_id, failed=True)
+                _emit_decision_effect(
+                    action="acquire",
+                    consumer_id="cul.blood_browser_pool_consumer",
+                    activation_mechanism="fractalpus/cul/blood_browser_adapter.py:BloodBrowserSidecarPool.acquire",
+                    before="unleased",
+                    after="acquire_failed",
+                    receipt_id=sidecar_id,
+                    effective=False,
+                    crashed=True,
+                )
                 raise
 
+        _emit_decision_effect(
+            action="acquire",
+            consumer_id="cul.blood_browser_pool_consumer",
+            activation_mechanism="fractalpus/cul/blood_browser_adapter.py:BloodBrowserSidecarPool.acquire",
+            before="unleased",
+            after=f"leased:{sidecar_id}",
+            receipt_id=sidecar_id,
+            effective=True,
+        )
         return sidecar_id, client
 
     def release(self, sidecar_id: str, *, failed: bool = False) -> None:
@@ -1321,6 +1421,18 @@ class BloodBrowserSwarmAdapter:
                 raise BrowserPreflightError(f"Preflight rejected HTTP {status_code}.")
             return current_url, status_code, resp_headers, redirect_hops, reason
 
+    def _emit_fetch_effect(self, res: BloodBrowserFetchResult) -> BloodBrowserFetchResult:
+        _emit_decision_effect(
+            action="fetch",
+            consumer_id="cul.blood_browser_fetch_consumer",
+            activation_mechanism="fractalpus/cul/blood_browser_adapter.py:BloodBrowserSwarmAdapter.fetch",
+            before="unfetched",
+            after=f"status={res.status_code}:ok={res.ok}:backend={res.backend_kind}",
+            receipt_id=res.sidecar_id or f"bb_fetch:{res.status_code}:{res.backend_kind}",
+            effective=bool(res.ok),
+        )
+        return res
+
     def _empty_result(
         self,
         *,
@@ -1335,22 +1447,24 @@ class BloodBrowserSwarmAdapter:
         redirect_hops: int = 0,
     ) -> BloodBrowserFetchResult:
         fenced = fence_web_content_with_telemetry("", source_url=final_url)
-        return BloodBrowserFetchResult(
-            ok=False,
-            url=url,
-            final_url=final_url,
-            status_code=status_code,
-            title="",
-            markdown="",
-            html="",
-            fenced_content=fenced,
-            telemetry=fenced.telemetry,
-            requires_tier2=requires_tier2,
-            escalation_reason=escalation_reason,
-            backend_kind=backend_kind,
-            elapsed_ms=(time.monotonic() - start_mono) * 1000.0,
-            redirect_hops=redirect_hops,
-            error=error,
+        return self._emit_fetch_effect(
+            BloodBrowserFetchResult(
+                ok=False,
+                url=url,
+                final_url=final_url,
+                status_code=status_code,
+                title="",
+                markdown="",
+                html="",
+                fenced_content=fenced,
+                telemetry=fenced.telemetry,
+                requires_tier2=requires_tier2,
+                escalation_reason=escalation_reason,
+                backend_kind=backend_kind,
+                elapsed_ms=(time.monotonic() - start_mono) * 1000.0,
+                redirect_hops=redirect_hops,
+                error=error,
+            )
         )
 
     def _execute_mcp_fetch(
@@ -1629,25 +1743,27 @@ class BloodBrowserSwarmAdapter:
                 ttl_sec=self._config.affinity_ttl_sec,
             )
 
-        return BloodBrowserFetchResult(
-            ok=not escalation_reason.requires_human,
-            url=url,
-            final_url=final_url,
-            status_code=status_code,
-            title=_extract_title(html),
-            markdown=markdown,
-            html=html,
-            fenced_content=fenced,
-            telemetry=fenced.telemetry,
-            requires_tier2=requires_tier2,
-            escalation_reason=escalation_reason,
-            backend_kind=probe.backend_kind,
-            elapsed_ms=(time.monotonic() - start_mono) * 1000.0,
-            redirect_hops=redirect_hops,
-            capture_path=saved_capture,
-            tree=tree,
-            elements=elements,
-            sidecar_id=sidecar_id,
+        return self._emit_fetch_effect(
+            BloodBrowserFetchResult(
+                ok=not escalation_reason.requires_human,
+                url=url,
+                final_url=final_url,
+                status_code=status_code,
+                title=_extract_title(html),
+                markdown=markdown,
+                html=html,
+                fenced_content=fenced,
+                telemetry=fenced.telemetry,
+                requires_tier2=requires_tier2,
+                escalation_reason=escalation_reason,
+                backend_kind=probe.backend_kind,
+                elapsed_ms=(time.monotonic() - start_mono) * 1000.0,
+                redirect_hops=redirect_hops,
+                capture_path=saved_capture,
+                tree=tree,
+                elements=elements,
+                sidecar_id=sidecar_id,
+            )
         )
 
     async def afetch(self, url: str, **kwargs: Any) -> BloodBrowserFetchResult:

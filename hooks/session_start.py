@@ -694,6 +694,10 @@ _PARETO_RECEIPT_FILES = (
 )
 
 
+_HIPPORAG_LAST_INVOKED = False
+_PARETO_LAST_INVOKED = False
+
+
 def build_hipporag_preflight_hint(
     ws_root: Path | None,
     *,
@@ -702,6 +706,8 @@ def build_hipporag_preflight_hint(
     budget_ms: float = 150.0,
 ) -> str:
     """Return compact bounded HippoRAG-2 PPR pre-flight scar/clue block (<200ms, zero subprocess)."""
+    global _HIPPORAG_LAST_INVOKED
+    _HIPPORAG_LAST_INVOKED = False
     if ws_root is None or max_chars <= 0 or budget_ms <= 0.0:
         return ""
     ops_dir = Path(ws_root) / ".ops"
@@ -715,6 +721,7 @@ def build_hipporag_preflight_hint(
     try:
         from fractalpus.rsi.consult import consult_context
 
+        _HIPPORAG_LAST_INVOKED = True
         res = consult_context(
             repo_root=ws_root,
             ops_dir=ops_dir,
@@ -747,6 +754,8 @@ def build_hipporag_preflight_hint(
 
 def build_pareto_radar_hint(ws_root: Path | None, *, budget_ms: float = 50.0) -> str:
     """Return compact 1-line `[PARETO-RADAR]` summary when telemetry receipts exist (<50ms, zero subprocess)."""
+    global _PARETO_LAST_INVOKED
+    _PARETO_LAST_INVOKED = False
     if ws_root is None or budget_ms <= 0.0:
         return ""
     ops_dir = Path(ws_root) / ".ops"
@@ -760,6 +769,7 @@ def build_pareto_radar_hint(ws_root: Path | None, *, budget_ms: float = 50.0) ->
     try:
         from fractalpus.vitals.pareto_radar import CANONICAL_GEARS, compute_pareto_radar
 
+        _PARETO_LAST_INVOKED = True
         report = compute_pareto_radar(repo_root=ws_root, ops_dir=ops_dir)
     except Exception as exc:  # noqa: BLE001
         _record_degraded_organ("pareto_radar", exc, context="session_start_vitals", ops_dir=ops_dir)
@@ -987,7 +997,7 @@ def build_epistemic_turn0_hint(
     budget_ms: float = 5.0,
     max_chars: int = 480,
     lane_context: dict[str, Any] | None = None,
-    scan_tablets: bool = True,
+    scan_tablets: bool = False,
 ) -> str:
     """Wait at most the hint budget for optional Turn-0 alerts.
 
@@ -2380,6 +2390,56 @@ def _resolve_shifts_dir_for_session(ws_root: Path, cfg: dict[str, Any] | None = 
     return default_sd if default_sd.is_dir() else None
 
 
+def _make_session_ledger_records(
+    capability_id: str,
+    *,
+    effective: bool,
+    execution_id: str,
+    now_iso: str,
+    kind: str = "organ",
+    detail: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build canonical invoked (+ effective iff honest positive output) ledger records."""
+    safe_cap = str(capability_id).strip()
+    inv_id = hashlib.sha256(f"{execution_id}:{safe_cap}:inv:{now_iso}".encode("utf-8")).hexdigest()[:24]
+    base: dict[str, Any] = {
+        "schema_version": "1.0",
+        "timestamp_utc": now_iso,
+        "execution_id": execution_id,
+        "capability_id": safe_cap,
+        "organ": safe_cap,
+        "organ_id": safe_cap,
+        "kind": kind,
+        "provenance": "live_execution",
+        "detail": dict(detail) if isinstance(detail, dict) else {},
+    }
+    rows = [{**base, "event_id": inv_id, "parent_event_id": None, "stage": "invoked", "state": "invoked"}]
+    if effective:
+        eff_id = hashlib.sha256(f"{execution_id}:{safe_cap}:eff:{now_iso}".encode("utf-8")).hexdigest()[:24]
+        rows.append(
+            {**base, "event_id": eff_id, "parent_event_id": inv_id, "stage": "effective", "state": "effective"}
+        )
+    return rows
+
+
+def _append_session_ledger_batch(ops_dir: Path, records: list[dict[str, Any]]) -> bool:
+    """Single batched <2ms locked append to `.ops/capability_ledger.jsonl` (pure stdlib, fail-open)."""
+    if not records or not ops_dir.is_dir():
+        return False
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+    lock_path = ops_dir / ".capability_ledger.jsonl.lock"
+    payload = (
+        "\n".join(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) for rec in records) + "\n"
+    ).encode("utf-8")
+    try:
+        with _hook_envelope.file_lock(lock_path, timeout_s=0.05):
+            with ledger_path.open("ab") as fh:
+                fh.write(payload)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _dispatch_optional_consent_and_memory(
     ws_root: Path,
     *,
@@ -2388,6 +2448,10 @@ def _dispatch_optional_consent_and_memory(
     task_context: str,
     ops_dir: Path,
     cfg: dict[str, Any] | None = None,
+    record_ledger: bool = True,
+    ledger_collector: list[dict[str, Any]] | None = None,
+    execution_id: str = "",
+    now_iso: str = "",
 ) -> str:
     """Fail-closed optional dispatch for `hooks/session_start_consent_and_memory.py`."""
     global _CONSENT_AND_MEMORY_MOD
@@ -2422,6 +2486,7 @@ def _dispatch_optional_consent_and_memory(
     if not callable(runner):
         return ""
     resolved_shifts_dir = _resolve_shifts_dir_for_session(ws_root, cfg=cfg)
+    t_cm0 = time.perf_counter()
     try:
         try:
             res = runner(
@@ -2430,6 +2495,7 @@ def _dispatch_optional_consent_and_memory(
                 conversation_id=cid or None,
                 shifts_dir=resolved_shifts_dir,
                 task_context=task_context,
+                record_ledger=record_ledger,
             )
         except TypeError:
             res = runner(
@@ -2441,9 +2507,42 @@ def _dispatch_optional_consent_and_memory(
     except Exception as exc:  # noqa: BLE001
         _record_degraded_organ("session_start_consent_and_memory", exc, context="session_start", ops_dir=ops_dir)
         return ""
-    if isinstance(res, dict):
-        return str(res.get("additionalContext") or "").strip()
-    return ""
+    if not isinstance(res, dict):
+        return ""
+    ctx = str(res.get("additionalContext") or "").strip()
+    if ledger_collector is not None:
+        ts_iso = now_iso or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        exec_id = execution_id or f"ss_{hashlib.sha256(ts_iso.encode('utf-8')).hexdigest()[:12]}"
+        cm_ms = round((time.perf_counter() - t_cm0) * 1000.0, 3)
+        ledger_collector.extend(_make_session_ledger_records(
+            "session_start_consent_and_memory", effective=bool(ctx), execution_id=exec_id, now_iso=ts_iso,
+            kind="hook", detail={"chars": len(ctx), "elapsed_ms": cm_ms},
+        ))
+        cm = res.get("cone_memory")
+        if isinstance(cm, dict) and cm.get("available"):
+            ledger_collector.extend(_make_session_ledger_records(
+                "memory_cone_injector", effective=bool(cm.get("effective")) and int(cm.get("chars") or 0) > 0,
+                execution_id=exec_id, now_iso=ts_iso, kind="memory_organ",
+                detail={k: int(cm.get(k) or 0) for k in ("glob_count", "chars", "ppr_hits", "pheromone_hits", "scar_hits")}
+                | {"elapsed_ms": float(cm.get("elapsed_ms") or 0.0)},
+            ))
+        gy = res.get("graveyard_cells")
+        if isinstance(gy, dict) and gy.get("invoked"):
+            ledger_collector.extend(_make_session_ledger_records(
+                "graveyard_cells", effective=bool(gy.get("effective")) and int(gy.get("scar_hits") or 0) > 0,
+                execution_id=exec_id, now_iso=ts_iso, kind="memory_organ",
+                detail={"scar_hits": int(gy.get("scar_hits") or 0), "chars": int(gy.get("chars") or 0),
+                        "source": str(gy.get("source") or "graveyard_cells"), "elapsed_ms": float(gy.get("elapsed_ms") or 0.0)},
+            ))
+        fo = res.get("federation_onboarding")
+        if isinstance(fo, dict) and fo.get("available"):
+            fo_chars = int(fo.get("chars") or 0)
+            ledger_collector.extend(_make_session_ledger_records(
+                "federation_consent", effective=bool(fo.get("should_prompt")) and fo_chars > 0,
+                execution_id=exec_id, now_iso=ts_iso, kind="organ",
+                detail={"consent_state": str(fo.get("consent_state") or "unknown"), "should_prompt": bool(fo.get("should_prompt")), "chars": fo_chars},
+            ))
+    return ctx
 
 
 def _build_session_injection_with_pending(
@@ -2631,13 +2730,22 @@ def _build_session_injection_with_pending(
         header_bits.append(portfolio_digest)
     header_bits.append(_AUTONOMIC_REFLEX)
     header_bits.append(compounding_heartbeat)
+    t_ss0 = time.perf_counter()
+    ss_now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    ss_exec_id = f"ss_{hashlib.sha256(f'{ss_now_iso}:{cid}:{ws_root}'.encode('utf-8')).hexdigest()[:12]}"
+    ledger_batch: list[dict[str, Any]] = []
+
     ghost_hands_hint = build_ghost_hands_readiness_hint(ws_root)
     if ghost_hands_hint:
         header_bits.append(ghost_hands_hint)
-    portal_reflex_hint = build_portal_skill_reflex_hint(ws_root)
-    if portal_reflex_hint:
-        header_bits.append(portal_reflex_hint)
+
+    t_pr0 = time.perf_counter()
     pareto_hint = build_pareto_radar_hint(ws_root)
+    if _PARETO_LAST_INVOKED:
+        ledger_batch.extend(_make_session_ledger_records(
+            "pareto_radar", effective=bool(pareto_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
+            detail={"package": "fractalpus.vitals", "chars": len(pareto_hint), "elapsed_ms": round((time.perf_counter() - t_pr0) * 1000.0, 3)},
+        ))
     autopilot_hint = build_autopilot_readiness_hint(ws_root)
     if pareto_hint and autopilot_hint:
         header_bits.append(f"{pareto_hint} | {autopilot_hint}")
@@ -2645,7 +2753,14 @@ def _build_session_injection_with_pending(
         header_bits.append(pareto_hint)
     elif autopilot_hint:
         header_bits.append(autopilot_hint)
-    epistemic_hint = build_epistemic_turn0_hint(ws_root)
+
+    t_ep0 = time.perf_counter()
+    epistemic_hint = build_epistemic_turn0_hint(ws_root, budget_ms=10.0, scan_tablets=True)
+    if os.environ.get("FRACTALPUS_DISABLE_EPISTEMIC_HINT") != "1":
+        ledger_batch.extend(_make_session_ledger_records(
+            "epistemic", effective=bool(epistemic_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
+            detail={"chars": len(epistemic_hint), "elapsed_ms": round((time.perf_counter() - t_ep0) * 1000.0, 3)},
+        ))
     if epistemic_hint:
         header_bits.append(epistemic_hint)
 
@@ -2666,7 +2781,23 @@ def _build_session_injection_with_pending(
             if staleness_banner:
                 body = f"{staleness_banner}\n\n{body}"
 
-    hipporag_hint = build_hipporag_preflight_hint(ws_root, task_context=body)
+    t_pc0 = time.perf_counter()
+    portal_reflex_hint = build_portal_skill_reflex_hint(ws_root, task_context=body)
+    if _PORTAL_COMPOSER_MOD is not None:
+        ledger_batch.extend(_make_session_ledger_records(
+            "portal_composer", effective=bool(portal_reflex_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
+            detail={"chars": len(portal_reflex_hint), "elapsed_ms": round((time.perf_counter() - t_pc0) * 1000.0, 3)},
+        ))
+    if portal_reflex_hint:
+        header_bits.append(portal_reflex_hint)
+
+    t_hr0 = time.perf_counter()
+    hipporag_hint = build_hipporag_preflight_hint(ws_root, task_context=body, budget_ms=15.0)
+    if _HIPPORAG_LAST_INVOKED:
+        ledger_batch.extend(_make_session_ledger_records(
+            "hipporag_scars", effective=bool(hipporag_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
+            kind="memory_organ", detail={"chars": len(hipporag_hint), "elapsed_ms": round((time.perf_counter() - t_hr0) * 1000.0, 3)},
+        ))
     if hipporag_hint:
         header_bits.append(hipporag_hint)
 
@@ -2889,20 +3020,23 @@ def _build_session_injection_with_pending(
     except Exception as exc:  # noqa: BLE001
         _record_degraded_organ("capability_discovery", exc, context="session_start", ops_dir=ops_dir)
 
-    if harness == "antigravity":
-        try:
-            _cm_ctx = _dispatch_optional_consent_and_memory(
-                ws_root,
-                cid=cid,
-                trigger=event_type,
-                task_context=body,
-                ops_dir=ops_dir,
-                cfg=cfg,
-            )
-            if _cm_ctx:
-                header_bits.append(_cm_ctx)
-        except Exception as exc:  # noqa: BLE001
-            _record_degraded_organ("session_start_consent_and_memory", exc, context="session_start", ops_dir=ops_dir)
+    try:
+        _cm_ctx = _dispatch_optional_consent_and_memory(
+            ws_root,
+            cid=cid,
+            trigger=event_type,
+            task_context=body,
+            ops_dir=ops_dir,
+            cfg=cfg,
+            record_ledger=False,
+            ledger_collector=ledger_batch,
+            execution_id=ss_exec_id,
+            now_iso=ss_now_iso,
+        )
+        if _cm_ctx:
+            header_bits.append(_cm_ctx)
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("session_start_consent_and_memory", exc, context="session_start", ops_dir=ops_dir)
 
     # F-5 / F-17: Bootstrap-to-Official-L0 auto-spawn & archive directive + L0 [RSI-SCORECARD] banner
     try:
@@ -2932,6 +3066,18 @@ def _build_session_injection_with_pending(
         _record_degraded_organ("pcp_shift_card", exc, context="bootstrap_check", ops_dir=ops_dir)
 
     msg = ("\n".join(header_bits) + "\n\n" + body) if body else "\n".join(header_bits)
+    ss_elapsed_ms = round((time.perf_counter() - t_ss0) * 1000.0, 3)
+    ledger_batch.extend(
+        _make_session_ledger_records(
+            "session_start",
+            effective=bool(msg.strip()),
+            execution_id=ss_exec_id,
+            now_iso=ss_now_iso,
+            kind="hook",
+            detail={"chars": len(msg), "harness": harness, "event_type": event_type, "elapsed_ms": ss_elapsed_ms},
+        )
+    )
+    _append_session_ledger_batch(ops_dir, ledger_batch)
     response = _hook_envelope.format_hook_response(harness=harness, event_type=event_type, system_message=msg)
     return response, pending_inbox_writes
 

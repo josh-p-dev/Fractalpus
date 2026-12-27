@@ -933,7 +933,7 @@ def test_deleted_blood_file_still_triggers_crate_verification(tmp_path: Path) ->
 
 
 def test_plugin_version_drift_wires_host_split_brain_into_vitals(
-    tmp_path: Path, monkeypatch: Any
+    tmp_path: Path,
 ) -> None:
     plugins_dir = tmp_path / "plugins"
     (plugins_dir / "fractalpus").mkdir(parents=True)
@@ -945,14 +945,6 @@ def test_plugin_version_drift_wires_host_split_brain_into_vitals(
     (tmp_path / ".ops" / "mcp_server_status.json").write_text(
         json.dumps({"version": "3.9.5"}),
         encoding="utf-8",
-    )
-    monkeypatch.setattr(
-        "fractalpus.vitals.checks_hygiene._discover_local_python_interpreters",
-        lambda: [Path(sys.executable)],
-    )
-    monkeypatch.setattr(
-        "fractalpus.vitals.checks_hygiene._probe_python_fractalpus_version",
-        lambda _py: "3.9.8",
     )
     res = check_plugin_version_drift(tmp_path, plugins_dir=plugins_dir)
     assert "host_split_brain" in res

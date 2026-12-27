@@ -101,7 +101,8 @@ def test_ledger_receipt_chaining_and_fast_summary_compat(tmp_path: Path) -> None
     assert executed["stage"] == "executed"
     assert executed["parent_event_id"] == invoked["event_id"]
     assert effective["stage"] == "effective"
-    assert effective["provenance"]["evidence"] == features
+    assert effective["provenance"] == "live_execution"
+    assert effective["detail"]["evidence"] == features
     assert effective["parent_event_id"] == executed["event_id"]
 
     summary = summarize_mesh_ledger(tmp_path)
@@ -142,7 +143,8 @@ def test_ledger_effective_false_defaults_unobserved_and_skips_effective_event(
     rows = _read_jsonl(tmp_path / ".ops" / "capability_ledger.jsonl")
     assert [r["stage"] for r in rows] == ["invoked", "executed"]
     assert rows[1]["parent_event_id"] == rows[0]["event_id"]
-    assert rows[0]["provenance"]["outcome_label"] == "UNOBSERVED"
+    assert rows[0]["provenance"] == "live_execution"
+    assert rows[0]["detail"]["outcome_label"] == "UNOBSERVED"
 
 
 def test_ledger_invalid_outcome_label_raises_value_error(tmp_path: Path) -> None:

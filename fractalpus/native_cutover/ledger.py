@@ -10,6 +10,7 @@ from typing import Any
 import uuid
 
 SCHEMA_VERSION = "1.0"
+PROVENANCE_LIVE = "live_execution"
 
 DEFAULT_PYTHON_BASELINE_MS: dict[str, float] = {
     "hooks": 60.0,
@@ -98,7 +99,9 @@ def record_native_invocation(
         "state": "invoked",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "detail": detail1,
-        "provenance": dict(detail1),
+        "metadata": dict(detail1),
+        "used_native": is_native,
+        "provenance": PROVENANCE_LIVE,
     }
 
     if is_native:
@@ -106,6 +109,7 @@ def record_native_invocation(
         detail2: dict[str, Any] = {
             "target": target,
             "phase": phase,
+            "used_native": is_native,
             "native_ms": round(elapsed_val, 3),
             "python_baseline_ms": round(baseline_ms, 3),
             "saved_ms": saved_ms,
@@ -116,6 +120,7 @@ def record_native_invocation(
         detail2 = {
             "target": target,
             "phase": phase,
+            "used_native": is_native,
             "elapsed_ms": round(elapsed_val, 3),
             "python_baseline_ms": round(baseline_ms, 3),
             "saved_ms": 0.0,
@@ -133,7 +138,9 @@ def record_native_invocation(
         "state": outcome,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "detail": detail2,
-        "provenance": dict(detail2),
+        "metadata": dict(detail2),
+        "used_native": is_native,
+        "provenance": PROVENANCE_LIVE,
     }
 
     payload_bytes = (
@@ -214,21 +221,27 @@ def summarize_native_ledger(
 
         cap_id = str(record.get("capability_id") or "")
         detail = record.get("detail") if isinstance(record.get("detail"), dict) else {}
-        provenance = (
+        metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+        legacy_provenance = (
             record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
         )
 
         is_native_blood = (
             cap_id.startswith("native_blood_")
             or "target" in detail
-            or "target" in provenance
+            or "target" in metadata
+            or "target" in legacy_provenance
         )
         if not is_native_blood:
             continue
 
         records_parsed += 1
 
-        target_name = detail.get("target") or provenance.get("target")
+        target_name = (
+            detail.get("target")
+            or metadata.get("target")
+            or legacy_provenance.get("target")
+        )
         if not target_name and cap_id.startswith("native_blood_"):
             target_name = cap_id[len("native_blood_") :]
         target_key = str(target_name or "unknown")
@@ -252,7 +265,7 @@ def summarize_native_ledger(
             effective += 1
             bucket["effective"] += 1
             try:
-                saved = float(detail.get("saved_ms", 0.0))
+                saved = float(detail.get("saved_ms", metadata.get("saved_ms", 0.0)))
             except (TypeError, ValueError):
                 saved = 0.0
             total_saved_ms += saved
@@ -262,7 +275,8 @@ def summarize_native_ledger(
             bucket["degraded"] += 1
             reason = str(
                 detail.get("fallback_reason")
-                or provenance.get("fallback_reason")
+                or metadata.get("fallback_reason")
+                or legacy_provenance.get("fallback_reason")
                 or "fallback_to_python"
             )
             reasons: dict[str, int] = bucket["fallback_reasons"]

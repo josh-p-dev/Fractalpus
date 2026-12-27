@@ -6,12 +6,13 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 import math
+import os
 from pathlib import Path
 import random
 import sqlite3
 import threading
 import time
-from typing import TypeVar
+from typing import Any, TypeVar
 import uuid
 
 _T = TypeVar("_T")
@@ -250,6 +251,156 @@ def _rollback_quietly(conn: sqlite3.Connection) -> None:
             raise
 
 
+def _parse_gitdir_pointer(git_file: Path) -> Path | None:
+    """Read a git worktree ``.git`` file's ``gitdir:`` target without spawning git."""
+    try:
+        raw = git_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("gitdir:"):
+            target = stripped[len("gitdir:") :].strip()
+            if not target:
+                return None
+            p = Path(target)
+            return p.resolve() if p.is_absolute() else (git_file.parent / p).resolve()
+    return None
+
+
+def _resolve_primary_git_common_dir(repo_root: Path) -> Path | None:
+    """Resolve the shared ``.git`` directory for either a primary repo or a linked worktree."""
+    dot_git = repo_root / ".git"
+    if dot_git.is_dir():
+        return dot_git.resolve()
+    if dot_git.is_file():
+        gitdir = _parse_gitdir_pointer(dot_git)
+        if gitdir is None:
+            return None
+        commondir_file = gitdir / "commondir"
+        if commondir_file.is_file():
+            try:
+                rel = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                rel = ""
+            if rel:
+                p = Path(rel)
+                resolved = p.resolve() if p.is_absolute() else (gitdir / p).resolve()
+                if resolved.is_dir():
+                    return resolved
+        if gitdir.parent.name == "worktrees" and gitdir.parent.parent.is_dir():
+            return gitdir.parent.parent.resolve()
+    return None
+
+
+def _discover_peer_ledger_db_paths(
+    db_path: Path,
+    explicit_peers: Sequence[Path | str] = (),
+) -> list[Path]:
+    """Discover existing canonical primary and sibling worktree budget_ledger DBs (zero subprocesses)."""
+    try:
+        self_resolved = db_path.expanduser().resolve()
+    except OSError:
+        self_resolved = db_path
+    db_name = db_path.name
+    candidates: list[Path] = []
+    seen: set[str] = {str(self_resolved).lower()}
+
+    def _add_candidate(path: Path) -> None:
+        try:
+            resolved = path.expanduser().resolve()
+        except OSError:
+            return
+        key = str(resolved).lower()
+        if key in seen:
+            return
+        if resolved.is_file():
+            seen.add(key)
+            candidates.append(resolved)
+
+    for peer in explicit_peers:
+        _add_candidate(Path(peer))
+
+    env_primary_ops = os.environ.get("FRACTALPUS_PRIMARY_OPS_DIR", "").strip()
+    if env_primary_ops:
+        _add_candidate(Path(env_primary_ops) / db_name)
+
+    if self_resolved.parent.name == ".ops":
+        repo_root = self_resolved.parent.parent
+        common_git = _resolve_primary_git_common_dir(repo_root)
+        if common_git is not None and common_git.name == ".git":
+            primary_repo = common_git.parent
+            _add_candidate(primary_repo / ".ops" / db_name)
+            wt_meta_dir = common_git / "worktrees"
+            if wt_meta_dir.is_dir():
+                try:
+                    entries = sorted(wt_meta_dir.iterdir(), key=lambda p: p.name)
+                except OSError:
+                    entries = []
+                for wt_entry in entries:
+                    gitdir_file = wt_entry / "gitdir"
+                    if not gitdir_file.is_file():
+                        continue
+                    try:
+                        raw_wt_git = gitdir_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    except OSError:
+                        continue
+                    if not raw_wt_git:
+                        continue
+                    wt_git_path = Path(raw_wt_git)
+                    if not wt_git_path.is_absolute():
+                        wt_git_path = (wt_entry / wt_git_path).resolve()
+                    wt_root = wt_git_path.parent if wt_git_path.name == ".git" else wt_git_path
+                    _add_candidate(wt_root / ".ops" / db_name)
+
+    return candidates
+
+
+def _emit_budget_capability_receipt(
+    db_path: Path,
+    *,
+    action: str,
+    effective: bool,
+    detail: Mapping[str, Any],
+) -> None:
+    """Emit canonical live_execution capability ledger events for budget_ledger (fail-open)."""
+    try:
+        resolved_db = db_path.expanduser().resolve()
+    except OSError:
+        resolved_db = db_path
+    if resolved_db.parent.name != ".ops":
+        return
+    repo_root = resolved_db.parent.parent
+    if not (repo_root / ".ops").is_dir():
+        return
+    try:
+        from fractalpus.capability_discovery import record_capability_event
+
+        exec_id = f"budget_{uuid.uuid4().hex[:16]}"
+        payload = {"organ": "budget_ledger", "action": action, **dict(detail)}
+        inv = record_capability_event(
+            repo_root,
+            stage="invoked",
+            capability_id="organ:budget_ledger",
+            execution_id=exec_id,
+            provenance="live_execution",
+            detail=payload,
+        )
+        if effective:
+            parent_id = inv.get("event_id") if isinstance(inv, Mapping) else None
+            record_capability_event(
+                repo_root,
+                stage="effective",
+                capability_id="organ:budget_ledger",
+                execution_id=exec_id,
+                parent_event_id=parent_id,
+                provenance="live_execution",
+                detail=payload,
+            )
+    except Exception:
+        return
+
+
 class BudgetLedger:
     """SQLite-backed budget ledger supporting atomic reserve/commit/rollback leases."""
 
@@ -262,9 +413,19 @@ class BudgetLedger:
         busy_timeout_ms: int = 30000,
         max_busy_retries: int = 120,
         seed_default_caps: bool = True,
+        peer_db_paths: Sequence[Path | str] | None = None,
+        reconcile_missing_scope: str | None = None,
     ) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._explicit_peer_db_paths: tuple[Path, ...] = tuple(
+            Path(p) for p in (peer_db_paths or ())
+        )
+        self._reconcile_missing_scope: str | None = (
+            _validate_non_empty_str("reconcile_missing_scope", reconcile_missing_scope)
+            if reconcile_missing_scope is not None
+            else None
+        )
 
         self._default_cap_usd: Decimal | None = (
             None
@@ -605,7 +766,20 @@ class BudgetLedger:
                 window_id=window_id,
             )
 
-        return self._run_write_txn(_op)
+        t0 = time.perf_counter()
+        handle = self._run_write_txn(_op)
+        _emit_budget_capability_receipt(
+            self._db_path,
+            action="reserve",
+            effective=True,
+            detail={
+                "scope_key": handle.scope_key,
+                "reservation_id": handle.reservation_id,
+                "estimated_usd": handle.estimated_usd,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            },
+        )
+        return handle
 
     def reserve_scopes(
         self,
@@ -699,6 +873,104 @@ class BudgetLedger:
 
         return self._run_write_txn(_op)
 
+    def _open_peer_ledger(self, peer_path: Path) -> BudgetLedger:
+        return BudgetLedger(
+            peer_path,
+            default_cap_usd=float(self._default_cap_usd) if self._default_cap_usd is not None else None,
+            window_seconds=float(self._window_seconds) if self._window_seconds is not None else None,
+            busy_timeout_ms=self._busy_timeout_ms,
+            max_busy_retries=self._max_busy_retries,
+            seed_default_caps=False,
+        )
+
+    def _find_peer_db_for_reservation(self, reservation_id: str) -> Path | None:
+        """Locate an existing canonical primary or sibling worktree DB holding ``reservation_id``."""
+        for peer_path in _discover_peer_ledger_db_paths(
+            self._db_path,
+            self._explicit_peer_db_paths,
+        ):
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = sqlite3.connect(
+                    str(peer_path),
+                    timeout=min(2.0, self._busy_timeout_ms / 1000.0),
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                row = conn.execute(
+                    "SELECT 1 FROM reservations WHERE reservation_id = ? LIMIT 1",
+                    (reservation_id,),
+                ).fetchone()
+                if row is not None:
+                    return peer_path
+            except sqlite3.Error:
+                continue
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+        return None
+
+    def _reconcile_missing_commit_in_txn(
+        self,
+        conn: sqlite3.Connection,
+        reservation_id: str,
+        actual: Decimal,
+        now_ts: float,
+        reconcile_scope: str,
+    ) -> CommitReceipt:
+        """Record an unreserved reconciliation commit atomically while preserving Decimal conservation."""
+        eff_cap, eff_win = self._resolve_scope_config(conn, reconcile_scope, None)
+        window_id = _window_id_for(now_ts, eff_win)
+        existing = self._get_window_spend(conn, reconcile_scope, window_id)
+        new_spent = existing + actual
+        if actual > _ZERO and eff_cap is not None and new_spent > eff_cap:
+            raise InsufficientBudgetError(
+                f"Reconciliation commit would exceed cap for {reconcile_scope!r}: "
+                f"new_spent={_format_decimal(new_spent)} > cap={_format_decimal(eff_cap)}"
+            )
+        conn.execute(
+            """
+            INSERT INTO reservations (
+                reservation_id, agent_id, scope_key, window_id,
+                estimated_usd, actual_usd, overage_usd, refund_usd,
+                state, lease_ttl_s, created_at, expires_at, committed_at
+            ) VALUES (?, ?, ?, ?, '0', ?, ?, '0', 'COMMITTED', 0.0, ?, ?, ?)
+            """,
+            (
+                reservation_id,
+                "reconciled_unreserved",
+                reconcile_scope,
+                window_id,
+                _format_decimal(actual),
+                _format_decimal(actual),
+                now_ts,
+                now_ts,
+                now_ts,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO window_spend (scope_key, window_id, spent_usd)
+            VALUES (?, ?, ?)
+            ON CONFLICT(scope_key, window_id) DO UPDATE SET
+                spent_usd = excluded.spent_usd
+            """,
+            (reconcile_scope, window_id, _format_decimal(new_spent)),
+        )
+        return CommitReceipt(
+            reservation_id=reservation_id,
+            scope_key=reconcile_scope,
+            estimated_usd=0.0,
+            actual_usd=float(actual),
+            overage_usd=float(actual),
+            refund_usd=0.0,
+            spent_usd_after=float(new_spent),
+            window_id=window_id,
+        )
+
     def _commit_reservation_in_txn(
         self,
         conn: sqlite3.Connection,
@@ -708,6 +980,7 @@ class BudgetLedger:
         *,
         allow_expired: bool,
         allow_missing: bool = True,
+        reconcile_missing_scope: str | None = None,
     ) -> CommitReceipt | None:
         row = conn.execute(
             """
@@ -729,6 +1002,15 @@ class BudgetLedger:
                     refund_usd=0.0,
                     spent_usd_after=0.0,
                     window_id="missing",
+                )
+            eff_scope = (
+                reconcile_missing_scope
+                if reconcile_missing_scope is not None
+                else self._reconcile_missing_scope
+            )
+            if allow_missing and eff_scope is not None:
+                return self._reconcile_missing_commit_in_txn(
+                    conn, reservation_id, actual, now_ts, eff_scope
                 )
             raise ReservationNotFoundError(f"Reservation not found: {reservation_id!r}")
 
@@ -918,6 +1200,8 @@ class BudgetLedger:
         now: float | None = None,
         allow_expired: bool = True,
         allow_missing: bool = True,
+        reconcile_missing_scope: str | None = None,
+        _search_peers: bool = True,
     ) -> list[CommitReceipt]:
         """Atomically commit multiple reservations in a single transaction."""
         actual = _to_decimal("actual_usd", actual_usd)
@@ -928,6 +1212,69 @@ class BudgetLedger:
         ]
         if not res_ids:
             return []
+        eff_reconcile_scope = (
+            _validate_non_empty_str("reconcile_missing_scope", reconcile_missing_scope)
+            if reconcile_missing_scope is not None
+            else self._reconcile_missing_scope
+        )
+        t0 = time.perf_counter()
+
+        if _search_peers and allow_missing:
+            local_present = self._run_read(
+                lambda conn: {
+                    r["reservation_id"]
+                    for r in conn.execute(
+                        f"SELECT reservation_id FROM reservations WHERE reservation_id IN ({','.join('?' for _ in res_ids)})",
+                        tuple(res_ids),
+                    ).fetchall()
+                }
+            )
+            missing_ids = [rid for rid in res_ids if rid not in local_present]
+            if missing_ids:
+                peer_by_res: dict[str, Path] = {}
+                for rid in missing_ids:
+                    peer = self._find_peer_db_for_reservation(rid)
+                    if peer is not None:
+                        peer_by_res[rid] = peer
+                if peer_by_res:
+                    receipt_map: dict[str, CommitReceipt] = {}
+                    for peer_path in set(peer_by_res.values()):
+                        peer_rids = [rid for rid, p in peer_by_res.items() if p == peer_path]
+                        with self._open_peer_ledger(peer_path) as peer_ledger:
+                            for rc in peer_ledger.commit_scopes(
+                                peer_rids,
+                                actual_usd,
+                                now=now,
+                                allow_expired=allow_expired,
+                                allow_missing=allow_missing,
+                                reconcile_missing_scope=eff_reconcile_scope,
+                                _search_peers=False,
+                            ):
+                                receipt_map[rc.reservation_id] = rc
+                    remaining = [rid for rid in res_ids if rid not in receipt_map]
+                    if remaining:
+                        for rc in self.commit_scopes(
+                            remaining,
+                            actual_usd,
+                            now=now,
+                            allow_expired=allow_expired,
+                            allow_missing=allow_missing,
+                            reconcile_missing_scope=eff_reconcile_scope,
+                            _search_peers=False,
+                        ):
+                            receipt_map[rc.reservation_id] = rc
+                    _emit_budget_capability_receipt(
+                        self._db_path,
+                        action="commit_scopes",
+                        effective=True,
+                        detail={
+                            "count": len(res_ids),
+                            "actual_usd": float(actual),
+                            "reconciled_cross_worktree": True,
+                            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                        },
+                    )
+                    return [receipt_map[rid] for rid in res_ids]
 
         def _op(conn: sqlite3.Connection) -> list[CommitReceipt]:
             now_ts = time.time() if fixed_now is None else fixed_now
@@ -940,6 +1287,7 @@ class BudgetLedger:
                     now_ts,
                     allow_expired=allow_expired,
                     allow_missing=allow_missing,
+                    reconcile_missing_scope=eff_reconcile_scope,
                 )
                 if receipt is None:
                     raise ReservationStateError(
@@ -948,7 +1296,19 @@ class BudgetLedger:
                 receipts.append(receipt)
             return receipts
 
-        return self._run_write_txn(_op)
+        receipts = self._run_write_txn(_op)
+        _emit_budget_capability_receipt(
+            self._db_path,
+            action="commit_scopes",
+            effective=any(r.scope_key != "missing" for r in receipts),
+            detail={
+                "count": len(receipts),
+                "actual_usd": float(actual),
+                "reconciled_cross_worktree": False,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            },
+        )
+        return receipts
 
     def rollback_scopes(
         self,
@@ -956,6 +1316,7 @@ class BudgetLedger:
         reason: str = "",
         *,
         allow_missing: bool = True,
+        _search_peers: bool = True,
     ) -> int:
         """Roll back all un-committed handles in a single transaction."""
         res_ids = [
@@ -964,6 +1325,8 @@ class BudgetLedger:
         ]
         if not res_ids:
             return 0
+        t0 = time.perf_counter()
+        missing_for_peers: list[str] = []
 
         def _op(conn: sqlite3.Connection) -> int:
             now_ts = time.time()
@@ -975,6 +1338,7 @@ class BudgetLedger:
                 ).fetchone()
                 if row is None:
                     if allow_missing:
+                        missing_for_peers.append(reservation_id)
                         continue
                     raise ReservationNotFoundError(f"Reservation not found: {reservation_id!r}")
                 state = row["state"]
@@ -997,7 +1361,34 @@ class BudgetLedger:
                 rolled += cur.rowcount
             return rolled
 
-        return self._run_write_txn(_op)
+        rolled_total = self._run_write_txn(_op)
+        reconciled_peer = False
+        if _search_peers and allow_missing and missing_for_peers:
+            by_peer: dict[Path, list[str]] = {}
+            for rid in missing_for_peers:
+                peer = self._find_peer_db_for_reservation(rid)
+                if peer is not None:
+                    by_peer.setdefault(peer, []).append(rid)
+            for peer_path, peer_rids in by_peer.items():
+                reconciled_peer = True
+                with self._open_peer_ledger(peer_path) as peer_ledger:
+                    rolled_total += peer_ledger.rollback_scopes(
+                        peer_rids,
+                        reason=reason,
+                        allow_missing=True,
+                        _search_peers=False,
+                    )
+        _emit_budget_capability_receipt(
+            self._db_path,
+            action="rollback_scopes",
+            effective=rolled_total > 0,
+            detail={
+                "rolled_count": rolled_total,
+                "reconciled_cross_worktree": reconciled_peer,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            },
+        )
+        return rolled_total
 
     def commit(
         self,
@@ -1007,10 +1398,52 @@ class BudgetLedger:
         now: float | None = None,
         allow_expired: bool = True,
         allow_missing: bool = True,
+        reconcile_missing_scope: str | None = None,
+        _search_peers: bool = True,
     ) -> CommitReceipt:
         _validate_non_empty_str("reservation_id", reservation_id)
         actual = _to_decimal("actual_usd", actual_usd)
         fixed_now = None if now is None else _validate_float("now", now, allow_zero=True)
+        eff_reconcile_scope = (
+            _validate_non_empty_str("reconcile_missing_scope", reconcile_missing_scope)
+            if reconcile_missing_scope is not None
+            else self._reconcile_missing_scope
+        )
+        t0 = time.perf_counter()
+
+        if _search_peers and allow_missing:
+            local_row = self._run_read(
+                lambda conn: conn.execute(
+                    "SELECT 1 FROM reservations WHERE reservation_id = ? LIMIT 1",
+                    (reservation_id,),
+                ).fetchone()
+            )
+            if local_row is None:
+                peer_path = self._find_peer_db_for_reservation(reservation_id)
+                if peer_path is not None:
+                    with self._open_peer_ledger(peer_path) as peer_ledger:
+                        peer_receipt = peer_ledger.commit(
+                            reservation_id,
+                            actual_usd,
+                            now=now,
+                            allow_expired=allow_expired,
+                            allow_missing=allow_missing,
+                            reconcile_missing_scope=eff_reconcile_scope,
+                            _search_peers=False,
+                        )
+                    _emit_budget_capability_receipt(
+                        self._db_path,
+                        action="commit",
+                        effective=True,
+                        detail={
+                            "reservation_id": reservation_id,
+                            "scope_key": peer_receipt.scope_key,
+                            "actual_usd": peer_receipt.actual_usd,
+                            "reconciled_cross_worktree": True,
+                            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                        },
+                    )
+                    return peer_receipt
 
         def _op(conn: sqlite3.Connection) -> CommitReceipt | None:
             now_ts = time.time() if fixed_now is None else fixed_now
@@ -1021,11 +1454,24 @@ class BudgetLedger:
                 now_ts,
                 allow_expired=allow_expired,
                 allow_missing=allow_missing,
+                reconcile_missing_scope=eff_reconcile_scope,
             )
 
         result = self._run_write_txn(_op)
         if result is None:
             raise ReservationStateError(f"Cannot commit expired reservation {reservation_id!r}")
+        _emit_budget_capability_receipt(
+            self._db_path,
+            action="commit",
+            effective=result.scope_key != "missing",
+            detail={
+                "reservation_id": reservation_id,
+                "scope_key": result.scope_key,
+                "actual_usd": result.actual_usd,
+                "reconciled_cross_worktree": False,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            },
+        )
         return result
 
     def settle_reservation(
@@ -1065,10 +1511,14 @@ class BudgetLedger:
         reason: str = "",
         *,
         allow_missing: bool = True,
+        _search_peers: bool = True,
     ) -> bool:
         _validate_non_empty_str("reservation_id", reservation_id)
+        t0 = time.perf_counter()
+        missing_locally = False
 
         def _op(conn: sqlite3.Connection) -> bool:
+            nonlocal missing_locally
             now_ts = time.time()
             row = conn.execute(
                 "SELECT state FROM reservations WHERE reservation_id = ?",
@@ -1076,6 +1526,7 @@ class BudgetLedger:
             ).fetchone()
             if row is None:
                 if allow_missing:
+                    missing_locally = True
                     return False
                 raise ReservationNotFoundError(f"Reservation not found: {reservation_id!r}")
             state = row["state"]
@@ -1098,20 +1549,54 @@ class BudgetLedger:
             )
             return cur.rowcount == 1
 
-        return self._run_write_txn(_op)
+        rolled = self._run_write_txn(_op)
+        reconciled_peer = False
+        if missing_locally and _search_peers and allow_missing:
+            peer_path = self._find_peer_db_for_reservation(reservation_id)
+            if peer_path is not None:
+                reconciled_peer = True
+                with self._open_peer_ledger(peer_path) as peer_ledger:
+                    rolled = peer_ledger.rollback(
+                        reservation_id,
+                        reason=reason,
+                        allow_missing=True,
+                        _search_peers=False,
+                    )
+        _emit_budget_capability_receipt(
+            self._db_path,
+            action="rollback",
+            effective=rolled,
+            detail={
+                "reservation_id": reservation_id,
+                "rolled_back": rolled,
+                "reconciled_cross_worktree": reconciled_peer,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            },
+        )
+        return rolled
 
-    def release_or_expire(self, reservation_id: str, reason: str = "") -> bool:
+    def release_or_expire(
+        self,
+        reservation_id: str,
+        reason: str = "",
+        *,
+        _search_peers: bool = True,
+    ) -> bool:
         """Idempotently release or expire a reservation without raising on terminal/missing states."""
         if not isinstance(reservation_id, str) or not reservation_id.strip():
             return False
+        t0 = time.perf_counter()
+        missing_locally = False
 
         def _op(conn: sqlite3.Connection) -> bool:
+            nonlocal missing_locally
             now_ts = time.time()
             row = conn.execute(
                 "SELECT state, expires_at FROM reservations WHERE reservation_id = ?",
                 (reservation_id,),
             ).fetchone()
             if row is None:
+                missing_locally = True
                 return False
             state = row["state"]
             if state in ("COMMITTED", "ROLLED_BACK", "EXPIRED"):
@@ -1139,7 +1624,30 @@ class BudgetLedger:
             )
             return cur.rowcount == 1
 
-        return self._run_write_txn(_op)
+        released = self._run_write_txn(_op)
+        reconciled_peer = False
+        if missing_locally and _search_peers:
+            peer_path = self._find_peer_db_for_reservation(reservation_id)
+            if peer_path is not None:
+                reconciled_peer = True
+                with self._open_peer_ledger(peer_path) as peer_ledger:
+                    released = peer_ledger.release_or_expire(
+                        reservation_id,
+                        reason=reason,
+                        _search_peers=False,
+                    )
+        _emit_budget_capability_receipt(
+            self._db_path,
+            action="release_or_expire",
+            effective=released,
+            detail={
+                "reservation_id": reservation_id,
+                "released": released,
+                "reconciled_cross_worktree": reconciled_peer,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            },
+        )
+        return released
 
     def reap_expired(
         self,

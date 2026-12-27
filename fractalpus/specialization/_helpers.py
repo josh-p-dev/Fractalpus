@@ -6,11 +6,79 @@ from datetime import datetime, timezone
 from functools import lru_cache
 import hashlib
 import math
+import os
 from pathlib import Path
 import re
+import time
 from typing import Any, Collection, Mapping, Sequence
+import uuid
 
 from .constants import MAX_RATIONALE_CHARS, _TOKEN_RE
+
+_TELEMETRY_LAST_EMIT: dict[str, float] = {}
+_TELEMETRY_THROTTLE_S = 1.0
+
+
+def _resolve_telemetry_repo_root(repo_root: Path | str | None = None) -> Path | None:
+    """Resolve an existing repo root with a live ``.ops/`` directory without side effects."""
+    if repo_root is not None:
+        root = Path(repo_root).expanduser().resolve()
+        return root if (root / ".ops").is_dir() else None
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_ops:
+        ops_path = Path(env_ops).expanduser().resolve()
+        if ops_path.is_dir() and ops_path.name == ".ops":
+            return ops_path.parent
+    root = _repo_root()
+    return root if (root / ".ops").is_dir() else None
+
+
+def _emit_specialization_capability_receipt(
+    capability_id: str,
+    *,
+    effective: bool,
+    detail: Mapping[str, Any],
+    repo_root: Path | str | None = None,
+    throttle_key: str | None = None,
+) -> None:
+    """Emit canonical live_execution capability ledger events for specialization organs (fail-open)."""
+    target_root = _resolve_telemetry_repo_root(repo_root)
+    if target_root is None:
+        return
+    if throttle_key is not None and repo_root is None:
+        now_m = time.monotonic()
+        last = _TELEMETRY_LAST_EMIT.get(throttle_key, 0.0)
+        if now_m - last < _TELEMETRY_THROTTLE_S:
+            return
+        _TELEMETRY_LAST_EMIT[throttle_key] = now_m
+    try:
+        from fractalpus.capability_discovery import record_capability_event
+
+        exec_id = f"spec_{uuid.uuid4().hex[:16]}"
+        payload = dict(detail)
+        inv = record_capability_event(
+            target_root,
+            stage="invoked",
+            capability_id=capability_id,
+            execution_id=exec_id,
+            provenance="live_execution",
+            detail=payload,
+        )
+        if effective:
+            parent_id = inv.get("event_id") if isinstance(inv, Mapping) else None
+            record_capability_event(
+                target_root,
+                stage="effective",
+                capability_id=capability_id,
+                execution_id=exec_id,
+                parent_event_id=parent_id,
+                provenance="live_execution",
+                detail=payload,
+            )
+    except Exception:
+        return
 
 
 def _repo_root() -> Path:
@@ -126,8 +194,10 @@ def _local_fit_score(
     task_family: str,
     task_tags: Sequence[str],
     candidate: Mapping[str, Any],
+    repo_root: Path | str | None = None,
 ) -> float:
     """Deterministic lexical and task-family fit score in [0.0, 1.0]."""
+    t0 = time.perf_counter()
     task_family_norm = task_family.strip().lower()
     combined_task_text = " ".join([task_text, task_family, " ".join(task_tags)]).lower()
     task_tokens = _tokenize(combined_task_text)
@@ -184,7 +254,21 @@ def _local_fit_score(
         fit = 0.45 * family_match + 0.55 * tag_score
     else:
         fit = tag_score
-    return _clamp(fit, 0.0, 1.0)
+    score = _clamp(fit, 0.0, 1.0)
+    _emit_specialization_capability_receipt(
+        "organ:specialization_selector",
+        effective=score > 0.0,
+        detail={
+            "organ": "specialization_selector",
+            "action": "_local_fit_score",
+            "task_family": task_family_norm or "general",
+            "fit_score": round(score, 4),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        },
+        repo_root=repo_root,
+        throttle_key=f"local_fit:{task_family_norm or 'general'}",
+    )
+    return score
 
 
 def _parse_iso_utc(value: str) -> datetime | None:
@@ -247,10 +331,38 @@ _DEFAULT_GENERIC_DIRS: frozenset[str] = frozenset({
 _SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 
+def _has_unsupported_brace_syntax(pattern: str) -> bool:
+    """Return True if ``pattern`` uses glob brace-expansion or malformed braces.
+
+    Allows literal balanced single-segment brace names such as Windows GUID
+    filenames (``{2D1F857F-C197-4CAA-A777-1152E79ACFA4} - OProcSessId.dat``) or
+    path template segments (``routes/{id}/index.ts``), while still rejecting
+    multi-branch alternation (``{a,b}``), sequence ranges (``{1..5}``), nested
+    braces (``{a,{b,c}}``), empty braces (``{}``), cross-segment braces
+    (``{a/b}``), and unbalanced ``{`` or ``}``.
+    """
+    if "{" not in pattern and "}" not in pattern:
+        return False
+    open_idx = -1
+    for idx, ch in enumerate(pattern):
+        if ch == "{":
+            if open_idx != -1:
+                return True  # Nested brace syntax
+            open_idx = idx
+        elif ch == "}":
+            if open_idx == -1:
+                return True  # Unmatched closing brace
+            inner = pattern[open_idx + 1 : idx]
+            if not inner or "," in inner or ".." in inner or "/" in inner:
+                return True
+            open_idx = -1
+    return open_idx != -1
+
+
 def _normalize_owned_glob(glob_str: str) -> str:
-    """Preserve path case and reject syntax the segment matcher cannot model."""
+    """Preserve path case and reject glob brace-expansion syntax the segment matcher cannot model."""
     s = str(glob_str or "").strip().replace("\\", "/")
-    if "{" in s or "}" in s:
+    if _has_unsupported_brace_syntax(s):
         raise ValueError(f"Unsupported brace syntax in ownership glob {glob_str!r}")
     while s.startswith("./") or s.startswith("/"):
         if s.startswith("./"):
@@ -480,8 +592,10 @@ def partition_files_into_disjoint_globs(
     generic_dirs: Collection[str] | None = None,
     prefix_label: str = "builder",
     default_fallback: tuple[str, tuple[str, ...]] | None = None,
+    repo_root: Path | str | None = None,
 ) -> list[tuple[str, tuple[str, ...]]]:
     """Partition relative file paths into strictly disjoint (slot_label, globs) buckets."""
+    t0 = time.perf_counter()
     raw_norm: list[str] = []
     for f in files:
         rel = _normalize_relative_posix_file(f)
@@ -618,13 +732,30 @@ def partition_files_into_disjoint_globs(
         raise ValueError(
             f"partition_files_into_disjoint_globs failed disjointness verification: {err}"
         )
+    literal_brace_files = sum(1 for rel in norm_files if "{" in rel or "}" in rel)
+    _emit_specialization_capability_receipt(
+        "organ:specialization",
+        effective=bool(result),
+        detail={
+            "organ": "specialization",
+            "action": "partition_files_into_disjoint_globs",
+            "file_count": len(norm_files),
+            "bucket_count": len(result),
+            "literal_brace_files": literal_brace_files,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        },
+        repo_root=repo_root,
+    )
     return result
 
 
 def validate_squad_blueprint_disjointness(
     blueprint: Any,
+    *,
+    repo_root: Path | str | None = None,
 ) -> tuple[bool, list[str]]:
     """Validate that all write-capable members in a squad blueprint have disjoint owned_globs."""
+    t0 = time.perf_counter()
     if blueprint is None:
         return (True, [])
     raw_members = (
@@ -675,7 +806,21 @@ def validate_squad_blueprint_disjointness(
                             f"Overlapping owned_globs between member {label_a!r} ({ga!r}) "
                             f"and member {label_b!r} ({gb!r})"
                         )
-    return (len(errors) == 0, errors)
+    ok = len(errors) == 0
+    if write_members:
+        _emit_specialization_capability_receipt(
+            "organ:specialization",
+            effective=ok,
+            detail={
+                "organ": "specialization",
+                "action": "validate_squad_blueprint_disjointness",
+                "write_member_count": len(write_members),
+                "error_count": len(errors),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            },
+            repo_root=repo_root,
+        )
+    return (ok, errors)
 
 
 def validate_all_registered_squads(

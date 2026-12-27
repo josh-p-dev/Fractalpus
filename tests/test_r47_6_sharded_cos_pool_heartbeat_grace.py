@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_rsi_tighten_reaper_prgate_bloodgate import (
+    _init_temp_git_repo_with_worktree,
+    _set_git_index_mtime,
+)
 
 from fractalpus.autopilot.heartbeat_supervisor import (
     DynamicResourceGovernor,
@@ -66,6 +70,7 @@ def _make_daemon(
         governor=gov,
         subprocess_runner=fake_runner,
         active_process_checker=fake_proc_check,
+        live_state_checker=lambda _cid: "IDLE",
         parent_push_dispatcher=(
             (lambda pcid, payload: parent_pushes.append((pcid, payload)))
             if parent_pushes is not None
@@ -183,7 +188,15 @@ def test_exact_2026_12_26_post_child_done_grace_race_replay(tmp_path: Path) -> N
     assert a1["action"] == "nudge"
     assert a1["effective_silence_sec"] == 140.0
     assert len(invoked) == 1
-    assert invoked[0][:5] == ["fractalpus", "bus", "send", "--cid", "cid-m3-parent"]
+    assert invoked[0][:7] == [
+        "fractalpus",
+        "bus",
+        "send",
+        "--to",
+        "cid-m3-parent",
+        "--kind",
+        "HEARTBEAT_ALERT",
+    ]
 
     # t0 + 240: 250s after child done -> rescue_and_retire
     clock_now[0] = float(t0 + 240)
@@ -279,10 +292,17 @@ def test_false_reap_during_retire(
     """A DONE file arrives while bus retire is in flight, after the grace decision."""
     now = 1_798_247_996.0
     shifts = tmp_path / "shifts"
+    _, parent_wt = _init_temp_git_repo_with_worktree(tmp_path / "wt_parent")
+    _set_git_index_mtime(parent_wt, now - 700)
     _write_card(
         shifts,
         "parent.json",
-        {"cid": "parent", "status": "running", "done_sentinel": str(tmp_path / "parent")},
+        {
+            "cid": "parent",
+            "status": "running",
+            "worktree": str(parent_wt),
+            "done_sentinel": str(tmp_path / "parent"),
+        },
         mtime=now - 700,
     )
     _write_card(

@@ -5,6 +5,151 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+function Invoke-ExternalProcess {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments = @(),
+        [string]$WorkingDirectory = '',
+        [string]$StdinText = $null,
+        [bool]$CombineStderr = $true
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $escaped = foreach ($a in $Arguments) {
+        if ($null -eq $a) { '""' }
+        elseif ($a -match '[\s"]') {
+            '"' + ($a -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+        } else {
+            $a
+        }
+    }
+    $psi.Arguments = ($escaped -join ' ')
+    if (-not [string]::IsNullOrEmpty($WorkingDirectory)) {
+        $psi.WorkingDirectory = $WorkingDirectory
+    }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    if ($null -ne $StdinText) {
+        $psi.RedirectStandardInput = $true
+    }
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    try {
+        if ($null -ne $StdinText) {
+            $proc.StandardInput.Write($StdinText)
+            $proc.StandardInput.Close()
+        }
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        $combined = if ($CombineStderr -and -not [string]::IsNullOrEmpty($stderr)) {
+            if ([string]::IsNullOrEmpty($stdout)) { $stderr } else { "$stdout`n$stderr" }
+        } else {
+            $stdout
+        }
+        return [pscustomobject]@{
+            ExitCode = $proc.ExitCode
+            Stdout   = $stdout
+            Stderr   = $stderr
+            Output   = $combined
+        }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
+function New-ParallelRunspacePool {
+    param(
+        [int]$MaxRunspaces = 8
+    )
+    $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $helperNames = @(
+        'Invoke-ExternalProcess',
+        'Add-StepTimingRow',
+        'Assert-StrictSingleJsonObject',
+        'Test-ExactJsonInt',
+        'Assert-JsonInt',
+        'Assert-JsonBool',
+        'Assert-JsonString',
+        'Assert-JsonArray',
+        'Assert-StrictLintJson',
+        'Assert-StrictSmartScriptsPacksJson',
+        'Assert-StrictVersionJson',
+        'Assert-StrictSelfTestJson',
+        'Assert-StrictHooksSafetyJson',
+        'Get-ExecutedTestCount'
+    )
+    foreach ($fnName in $helperNames) {
+        $cmd = Get-Command -Name $fnName -CommandType Function -ErrorAction Stop
+        $entry = New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($fnName, $cmd.Definition)
+        $iss.Commands.Add($entry)
+    }
+    $pool = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspacePool(1, [Math]::Max(2, $MaxRunspaces), $iss, $Host)
+    $pool.Open()
+    return $pool
+}
+
+function Start-ParallelTask {
+    param(
+        [System.Management.Automation.Runspaces.RunspacePool]$Pool,
+        [string]$Name,
+        [scriptblock]$ScriptBlock,
+        [hashtable]$Parameters = @{}
+    )
+    $ps = [powershell]::Create()
+    $ps.RunspacePool = $Pool
+    [void]$ps.AddScript($ScriptBlock)
+    if ($Parameters.Count -gt 0) {
+        [void]$ps.AddParameters($Parameters)
+    }
+    $handle = $ps.BeginInvoke()
+    return [pscustomobject]@{
+        Name   = $Name
+        Ps     = $ps
+        Handle = $handle
+    }
+}
+
+function Complete-ParallelTask {
+    param(
+        [psobject]$Task
+    )
+    try {
+        $res = $Task.Ps.EndInvoke($Task.Handle)
+        if ($Task.Ps.HadErrors) {
+            $errs = @($Task.Ps.Streams.Error | ForEach-Object { "$_" }) -join "`n"
+            return [pscustomobject]@{
+                Name   = $Task.Name
+                Ok     = $false
+                Error  = $errs
+                Result = $null
+            }
+        }
+        $val = if ($res -and $res.Count -gt 0) { $res[$res.Count - 1] } else { $null }
+        return [pscustomobject]@{
+            Name   = $Task.Name
+            Ok     = $true
+            Error  = ''
+            Result = $val
+        }
+    } catch {
+        return [pscustomobject]@{
+            Name   = $Task.Name
+            Ok     = $false
+            Error  = "$($_.Exception.Message)"
+            Result = $null
+        }
+    } finally {
+        $Task.Ps.Dispose()
+    }
+}
+
 function Invoke-NativeCapture {
     param(
         [scriptblock]$Action
@@ -223,8 +368,12 @@ function Assert-StrictSmartScriptsPacksJson {
 
 function Assert-StrictVersionJson {
     param(
-        [string]$RawJson
+        [string]$RawJson,
+        [int]$ExpectedCrateCount = 19
     )
+    if ($ExpectedCrateCount -lt 19) {
+        throw "ExpectedCrateCount must be >= 19, got $ExpectedCrateCount"
+    }
     $obj = Assert-StrictSingleJsonObject -RawText $RawJson -Label 'version --json'
     $okVal = Assert-JsonBool -Obj $obj -Field 'ok' -Label 'version --json' -RawJson $RawJson
     $unifiedVal = Assert-JsonBool -Obj $obj -Field 'unified' -Label 'version --json' -RawJson $RawJson
@@ -235,8 +384,8 @@ function Assert-StrictVersionJson {
     if ($unifiedVal -ne $true) {
         throw "version --json .unified != true: $RawJson"
     }
-    if ($cratesVal -ne 19) {
-        throw "version --json .crates != 19 (got $cratesVal): $RawJson"
+    if ($cratesVal -ne $ExpectedCrateCount) {
+        throw "version --json .crates != $ExpectedCrateCount (got $cratesVal): $RawJson"
     }
     if ($obj.PSObject.Properties.Name -ccontains 'version') {
         $verStr = Assert-JsonString -Obj $obj -Field 'version' -Label 'version --json' -RawJson $RawJson
@@ -251,6 +400,10 @@ function Assert-StrictSelfTestJson {
         [string]$RawJson,
         [string[]]$CanonicalCrates
     )
+    $expectedCount = $CanonicalCrates.Count
+    if ($expectedCount -lt 19) {
+        throw "self-test --json canonical crate count must be >= 19 (got $expectedCount)"
+    }
     $obj = Assert-StrictSingleJsonObject -RawText $RawJson -Label 'self-test --json'
     $okVal = Assert-JsonBool -Obj $obj -Field 'ok' -Label 'self-test --json' -RawJson $RawJson
     $totalVal = Assert-JsonInt -Obj $obj -Field 'total' -Label 'self-test --json' -RawJson $RawJson
@@ -260,14 +413,14 @@ function Assert-StrictSelfTestJson {
     if ($okVal -ne $true) {
         throw "self-test --json .ok != true: $RawJson"
     }
-    if ($totalVal -ne 19) {
-        throw "self-test --json .total != 19 (got $totalVal): $RawJson"
+    if ($totalVal -ne $expectedCount) {
+        throw "self-test --json .total != $expectedCount (got $totalVal): $RawJson"
     }
-    if ($passedVal -ne 19) {
-        throw "self-test --json .passed != 19 (got $passedVal): $RawJson"
+    if ($passedVal -ne $expectedCount) {
+        throw "self-test --json .passed != $expectedCount (got $passedVal): $RawJson"
     }
-    if ($cratesArr.Count -ne 19) {
-        throw "self-test --json .crates must contain 19 entries (got $($cratesArr.Count)): $RawJson"
+    if ($cratesArr.Count -ne $expectedCount) {
+        throw "self-test --json .crates must contain $expectedCount entries (got $($cratesArr.Count)): $RawJson"
     }
     $parsedCrates = New-Object System.Collections.Generic.List[string]
     foreach ($entry in $cratesArr) {
@@ -277,8 +430,8 @@ function Assert-StrictSelfTestJson {
         $parsedCrates.Add([string]$entry)
     }
     $actualCrates = @($parsedCrates | Sort-Object -Unique)
-    if ($actualCrates.Count -ne 19) {
-        throw "self-test --json .crates must contain 19 unique non-empty strings: $RawJson"
+    if ($actualCrates.Count -ne $expectedCount) {
+        throw "self-test --json .crates must contain $expectedCount unique non-empty strings: $RawJson"
     }
     $diff = Compare-Object -ReferenceObject $CanonicalCrates -DifferenceObject $actualCrates -CaseSensitive
     if ($null -ne $diff) {
@@ -410,21 +563,25 @@ function Invoke-JsonAndSummarySelfTest {
     & $assertReject 'packs ok:"true"' { Assert-StrictSmartScriptsPacksJson -RawJson '{"ok":"true","count":1,"packs":[{"skill_id":"x"}]}' }
     & $assertReject 'packs count:1.0' { Assert-StrictSmartScriptsPacksJson -RawJson '{"ok":true,"count":1.0,"packs":[{"skill_id":"x"}]}' }
 
+    $nCrates = $CanonicalCrates.Count
+    $nFloat = "$nCrates.0"
+    $nNear = "$($nCrates - 1).8"
+
     # version --json positive + negative fixtures
-    Assert-StrictVersionJson -RawJson '{"ok":true,"unified":true,"crates":19,"version":"0.1.0"}'
-    & $assertReject 'version ok:"true"' { Assert-StrictVersionJson -RawJson '{"ok":"true","unified":true,"crates":19}' }
-    & $assertReject 'version unified:1' { Assert-StrictVersionJson -RawJson '{"ok":true,"unified":1,"crates":19}' }
-    & $assertReject 'version crates:19.0' { Assert-StrictVersionJson -RawJson '{"ok":true,"unified":true,"crates":19.0}' }
-    & $assertReject 'version crates:"19"' { Assert-StrictVersionJson -RawJson '{"ok":true,"unified":true,"crates":"19"}' }
+    Assert-StrictVersionJson -RawJson "{`"ok`":true,`"unified`":true,`"crates`":$nCrates,`"version`":`"0.1.0`"}" -ExpectedCrateCount $nCrates
+    & $assertReject 'version ok:"true"' { Assert-StrictVersionJson -RawJson "{`"ok`":`"true`",`"unified`":true,`"crates`":$nCrates}" -ExpectedCrateCount $nCrates }
+    & $assertReject 'version unified:1' { Assert-StrictVersionJson -RawJson "{`"ok`":true,`"unified`":1,`"crates`":$nCrates}" -ExpectedCrateCount $nCrates }
+    & $assertReject "version crates:$nFloat" { Assert-StrictVersionJson -RawJson "{`"ok`":true,`"unified`":true,`"crates`":$nFloat}" -ExpectedCrateCount $nCrates }
+    & $assertReject "version crates:`"$nCrates`"" { Assert-StrictVersionJson -RawJson "{`"ok`":true,`"unified`":true,`"crates`":`"$nCrates`"}" -ExpectedCrateCount $nCrates }
 
     # self-test --json positive + negative fixtures
     $cratesJson = ($CanonicalCrates | ForEach-Object { "`"$_`"" }) -join ','
-    Assert-StrictSelfTestJson -RawJson "{`"ok`":true,`"total`":19,`"passed`":19,`"crates`":[$cratesJson]}" -CanonicalCrates $CanonicalCrates
-    & $assertReject 'self-test total:18.8' { Assert-StrictSelfTestJson -RawJson "{`"ok`":true,`"total`":18.8,`"passed`":19,`"crates`":[$cratesJson]}" -CanonicalCrates $CanonicalCrates }
-    & $assertReject 'self-test passed:19.0' { Assert-StrictSelfTestJson -RawJson "{`"ok`":true,`"total`":19,`"passed`":19.0,`"crates`":[$cratesJson]}" -CanonicalCrates $CanonicalCrates }
-    & $assertReject 'self-test ok:"true"' { Assert-StrictSelfTestJson -RawJson "{`"ok`":`"true`",`"total`":19,`"passed`":19,`"crates`":[$cratesJson]}" -CanonicalCrates $CanonicalCrates }
-    $badCrates = '1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19'
-    & $assertReject 'self-test non-string crates' { Assert-StrictSelfTestJson -RawJson "{`"ok`":true,`"total`":19,`"passed`":19,`"crates`":[$badCrates]}" -CanonicalCrates $CanonicalCrates }
+    Assert-StrictSelfTestJson -RawJson "{`"ok`":true,`"total`":$nCrates,`"passed`":$nCrates,`"crates`":[$cratesJson]}" -CanonicalCrates $CanonicalCrates
+    & $assertReject "self-test total:$nNear" { Assert-StrictSelfTestJson -RawJson "{`"ok`":true,`"total`":$nNear,`"passed`":$nCrates,`"crates`":[$cratesJson]}" -CanonicalCrates $CanonicalCrates }
+    & $assertReject "self-test passed:$nFloat" { Assert-StrictSelfTestJson -RawJson "{`"ok`":true,`"total`":$nCrates,`"passed`":$nFloat,`"crates`":[$cratesJson]}" -CanonicalCrates $CanonicalCrates }
+    & $assertReject 'self-test ok:"true"' { Assert-StrictSelfTestJson -RawJson "{`"ok`":`"true`",`"total`":$nCrates,`"passed`":$nCrates,`"crates`":[$cratesJson]}" -CanonicalCrates $CanonicalCrates }
+    $badCrates = (1..$nCrates) -join ','
+    & $assertReject 'self-test non-string crates' { Assert-StrictSelfTestJson -RawJson "{`"ok`":true,`"total`":$nCrates,`"passed`":$nCrates,`"crates`":[$badCrates]}" -CanonicalCrates $CanonicalCrates }
 
     # hooks safety positive + negative fixtures
     Assert-StrictHooksSafetyJson -RawJson '{"decision":"allow"}' -ExpectedDecision 'allow' -Label 'selftest-allow'
@@ -507,8 +664,8 @@ function Get-CanonicalCrateInventory {
     }
     $crates.Add('cli')
     $sorted = @($crates | Sort-Object -Unique)
-    if ($sorted.Count -ne 19) {
-        throw "Canonical crate inventory count mismatch: expected 19, got $($sorted.Count): $($sorted -join ', ')"
+    if ($sorted.Count -lt 19) {
+        throw "Canonical crate inventory count mismatch: expected >= 19, got $($sorted.Count): $($sorted -join ', ')"
     }
     return $sorted
 }
@@ -613,43 +770,29 @@ $wsTestTimeoutArgs = @(
     '--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 7500..9999=120'
 )
 
+$tmpWork = Join-Path $runnerTemp ("fp-ci-work-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $tmpWork -Force | Out-Null
+
+$pool = $null
 try {
     $wsPath = Join-Path $nativeDir 'workspace.blood'
     $wsMembers = Get-WorkspaceMembers -WorkspaceBloodPath $wsPath
     Write-Host "Parsed $($wsMembers.Count) workspace members from $wsPath"
 
+    # 1. Fast workspace pkg fetch prerequisite before Phase 1 parallel DAG.
     Push-Location $nativeDir
     try {
         Invoke-TimedStep -Rows $rows -StepName 'workspace pkg fetch' -Action {
             & $fpBloodBin pkg fetch
             if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed with exit code $LASTEXITCODE" }
         } | Out-Null
-
-        Invoke-TimedStep -Rows $rows -StepName 'workspace check' -Action {
-            & $fpBloodBin check --db $sharedDb
-            if ($LASTEXITCODE -ne 0) { throw "blood check failed with exit code $LASTEXITCODE" }
-        } | Out-Null
-
-        Invoke-TimedStep -Rows $rows -StepName 'workspace lint (strict JSON)' -Action {
-            $lintOut = (& $fpBloodBin lint --format=json --db $sharedDb) -join "`n"
-            if ($LASTEXITCODE -ne 0) { throw "blood lint failed with exit code $($LASTEXITCODE): $lintOut" }
-            Assert-StrictLintJson -RawJson $lintOut -Label 'workspace'
-        } | Out-Null
-
-        $wsExpectedSkipped = if ($wsMembers -contains 'sys_ffi') { 4 } else { 0 }
-        $wsTestCount = Invoke-TimedStep -Rows $rows -StepName 'workspace test' -Action {
-            $res = Invoke-NativeCapture -Action { & $fpBloodBin test @wsTestTimeoutArgs --db $sharedDb }
-            Write-Host $res.Output
-            if ($res.ExitCode -ne 0) { throw "blood test failed with exit code $($res.ExitCode)" }
-            return (Get-ExecutedTestCount -OutputText $res.Output -Label 'workspace' -ExpectedMin 839 -ExpectedSkipped $wsExpectedSkipped -HostOs $hostOs)
-        }
-        $totalTests += [int]$wsTestCount
     } finally {
         Pop-Location
     }
 
-    # Dynamically discover extra packages not in workspace.blood members and not in the 6 neg-compile roots
-    $allPkgFiles = Get-ChildItem -LiteralPath $nativeDir -Recurse -Force -File -Filter 'package.blood'
+    # Discover extra packages outside workspace.blood members and 6 neg-compile roots.
+    $allPkgFiles = Get-ChildItem -LiteralPath $nativeDir -Recurse -Force -File -Filter 'package.blood' | Sort-Object FullName
+    $extraPackages = New-Object System.Collections.Generic.List[psobject]
     foreach ($pf in $allPkgFiles) {
         $pkgDir = $pf.DirectoryName
         $relDir = (Get-RelativeUnixPath -BasePath $nativeDir -FullPath $pkgDir).Trim('/')
@@ -670,35 +813,203 @@ try {
         if ($isNeg) {
             continue
         }
-
-        Write-Host "Discovered extra package outside workspace members: $relDir"
-        # Use an isolated DB per standalone extra package so Blood does not redirect back to the parent workspace DB.
-        $extraSlug = ($relDir -replace '[\\/]', '_')
+        $extraSlug = "$($extraPackages.Count + 1)_" + ($relDir -replace '[\\/]', '_')
         $extraDb = Join-Path (Join-Path $dbRoot 'extra') $extraSlug
         New-Item -ItemType Directory -Path $extraDb -Force | Out-Null
-        Push-Location $pkgDir
-        try {
-            Invoke-TimedStep -Rows $rows -StepName "extra check ($relDir)" -Action {
-                & $fpBloodBin check --db $extraDb
-                if ($LASTEXITCODE -ne 0) { throw "blood check failed for $relDir with exit code $LASTEXITCODE" }
-            } | Out-Null
+        $extraPackages.Add([pscustomobject]@{
+            RelDir = $relDir
+            PkgDir = $pkgDir
+            Slug   = $extraSlug
+            DbPath = $extraDb
+        })
+    }
 
-            Invoke-TimedStep -Rows $rows -StepName "extra lint ($relDir)" -Action {
-                $lintOut = (& $fpBloodBin lint --format=json --db $extraDb) -join "`n"
-                if ($LASTEXITCODE -ne 0) { throw "blood lint failed for $relDir with exit code $($LASTEXITCODE): $lintOut" }
-                Assert-StrictLintJson -RawJson $lintOut -Label $relDir
-            } | Out-Null
+    $wsExpectedSkipped = if ($wsMembers -contains 'sys_ffi') { 4 } else { 0 }
+    $maxWorkers = [Math]::Max(4, 2 + $extraPackages.Count)
+    $pool = New-ParallelRunspacePool -MaxRunspaces $maxWorkers
 
-            $extraCount = Invoke-TimedStep -Rows $rows -StepName "extra test ($relDir)" -Action {
-                $res = Invoke-NativeCapture -Action { & $fpBloodBin test --db $extraDb }
-                Write-Host $res.Output
-                if ($res.ExitCode -ne 0) { throw "blood test failed for $relDir with exit code $($res.ExitCode)" }
-                return (Get-ExecutedTestCount -OutputText $res.Output -Label $relDir)
-            }
-            $totalTests += [int]$extraCount
-        } finally {
-            Pop-Location
+    # Phase 1: Parallel Verification Fan-Out (Track A: workspace, Track B: neg_compile, Track C: extra packages)
+    $p1Sw = [System.Diagnostics.Stopwatch]::StartNew()
+    Write-Host "=== Phase 1: Launching parallel verification DAG (workspace + neg_compile + $($extraPackages.Count) extra package(s)) ==="
+
+    $trackATask = Start-ParallelTask -Pool $pool -Name 'Track A (workspace)' -ScriptBlock {
+        param($FpBloodBin, $NativeDir, $SharedDb, $WsTestTimeoutArgs, $WsExpectedSkipped, $HostOs)
+        $logs = New-Object System.Collections.Generic.List[string]
+        $stepRows = New-Object System.Collections.Generic.List[string]
+
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $logs.Add('=== blood check (workspace) ===')
+        $chk = Invoke-ExternalProcess -FilePath $FpBloodBin -Arguments @('check', '--db', $SharedDb) -WorkingDirectory $NativeDir
+        if (-not [string]::IsNullOrEmpty($chk.Output)) { $logs.Add($chk.Output) }
+        $sw.Stop()
+        if ($chk.ExitCode -ne 0) {
+            Add-StepTimingRow -Rows $stepRows -StepName 'workspace check' -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'FAIL'
+            return [pscustomobject]@{ Ok = $false; Error = "blood check failed with exit code $($chk.ExitCode)"; Log = ($logs -join "`n"); Steps = $stepRows; Tests = 0 }
         }
+        Add-StepTimingRow -Rows $stepRows -StepName 'workspace check' -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'PASS'
+
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $logs.Add('=== blood lint --format=json (workspace) ===')
+        $lint = Invoke-ExternalProcess -FilePath $FpBloodBin -Arguments @('lint', '--format=json', '--db', $SharedDb) -WorkingDirectory $NativeDir -CombineStderr $false
+        $sw.Stop()
+        if ($lint.ExitCode -ne 0) {
+            Add-StepTimingRow -Rows $stepRows -StepName 'workspace lint (strict JSON)' -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'FAIL'
+            return [pscustomobject]@{ Ok = $false; Error = "blood lint failed with exit code $($lint.ExitCode): $($lint.Stdout)`n$($lint.Stderr)"; Log = ($logs -join "`n"); Steps = $stepRows; Tests = 0 }
+        }
+        try {
+            Assert-StrictLintJson -RawJson $lint.Stdout -Label 'workspace'
+        } catch {
+            Add-StepTimingRow -Rows $stepRows -StepName 'workspace lint (strict JSON)' -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'FAIL'
+            return [pscustomobject]@{ Ok = $false; Error = "$($_.Exception.Message)"; Log = ($logs -join "`n"); Steps = $stepRows; Tests = 0 }
+        }
+        $logs.Add("Workspace lint clean: $($lint.Stdout.Trim())")
+        Add-StepTimingRow -Rows $stepRows -StepName 'workspace lint (strict JSON)' -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'PASS'
+
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $logs.Add('=== blood test (workspace) ===')
+        $testArgs = @('test') + $WsTestTimeoutArgs + @('--db', $SharedDb)
+        $tst = Invoke-ExternalProcess -FilePath $FpBloodBin -Arguments $testArgs -WorkingDirectory $NativeDir
+        if (-not [string]::IsNullOrEmpty($tst.Output)) { $logs.Add($tst.Output) }
+        $sw.Stop()
+        if ($tst.ExitCode -ne 0) {
+            Add-StepTimingRow -Rows $stepRows -StepName 'workspace test' -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'FAIL'
+            return [pscustomobject]@{ Ok = $false; Error = "blood test failed with exit code $($tst.ExitCode)"; Log = ($logs -join "`n"); Steps = $stepRows; Tests = 0 }
+        }
+        try {
+            $wsCount = Get-ExecutedTestCount -OutputText $tst.Output -Label 'workspace' -ExpectedMin 839 -ExpectedSkipped $WsExpectedSkipped -HostOs $HostOs
+        } catch {
+            Add-StepTimingRow -Rows $stepRows -StepName 'workspace test' -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'FAIL'
+            return [pscustomobject]@{ Ok = $false; Error = "$($_.Exception.Message)"; Log = ($logs -join "`n"); Steps = $stepRows; Tests = 0 }
+        }
+        Add-StepTimingRow -Rows $stepRows -StepName 'workspace test' -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'PASS'
+        return [pscustomobject]@{ Ok = $true; Error = ''; Log = ($logs -join "`n"); Steps = $stepRows; Tests = [int]$wsCount }
+    } -Parameters @{
+        FpBloodBin        = $fpBloodBin
+        NativeDir         = $nativeDir
+        SharedDb          = $sharedDb
+        WsTestTimeoutArgs = $wsTestTimeoutArgs
+        WsExpectedSkipped = $wsExpectedSkipped
+        HostOs            = $hostOs
+    }
+
+    $negScript = Join-Path $ciDir 'neg_compile.ps1'
+    $psExe = (Get-Process -Id $PID).Path
+    $trackBTask = Start-ParallelTask -Pool $pool -Name 'Track B (neg_compile)' -ScriptBlock {
+        param($PsExe, $NegScript, $CiDir)
+        $stepRows = New-Object System.Collections.Generic.List[string]
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $res = Invoke-ExternalProcess -FilePath $PsExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $NegScript) -WorkingDirectory $CiDir
+        $sw.Stop()
+        if ($res.ExitCode -ne 0) {
+            Add-StepTimingRow -Rows $stepRows -StepName 'neg_compile suite (12+1)' -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'FAIL'
+            return [pscustomobject]@{ Ok = $false; Error = "neg_compile.ps1 failed with exit code $($res.ExitCode)"; Log = $res.Output; Steps = $stepRows }
+        }
+        Add-StepTimingRow -Rows $stepRows -StepName 'neg_compile suite (12+1)' -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'PASS'
+        return [pscustomobject]@{ Ok = $true; Error = ''; Log = $res.Output; Steps = $stepRows }
+    } -Parameters @{
+        PsExe     = $psExe
+        NegScript = $negScript
+        CiDir     = $ciDir
+    }
+
+    $extraTasks = New-Object System.Collections.Generic.List[psobject]
+    foreach ($ep in $extraPackages) {
+        $t = Start-ParallelTask -Pool $pool -Name "Track C ($($ep.RelDir))" -ScriptBlock {
+            param($FpBloodBin, $RelDir, $PkgDir, $ExtraDb)
+            $logs = New-Object System.Collections.Generic.List[string]
+            $stepRows = New-Object System.Collections.Generic.List[string]
+            $logs.Add("=== Extra package: $RelDir (db=$ExtraDb) ===")
+
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $chk = Invoke-ExternalProcess -FilePath $FpBloodBin -Arguments @('check', '--db', $ExtraDb) -WorkingDirectory $PkgDir
+            if (-not [string]::IsNullOrEmpty($chk.Output)) { $logs.Add($chk.Output) }
+            $sw.Stop()
+            if ($chk.ExitCode -ne 0) {
+                Add-StepTimingRow -Rows $stepRows -StepName "extra check ($RelDir)" -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'FAIL'
+                return [pscustomobject]@{ Ok = $false; Error = "blood check failed for $RelDir with exit code $($chk.ExitCode)"; Log = ($logs -join "`n"); Steps = $stepRows; Tests = 0 }
+            }
+            Add-StepTimingRow -Rows $stepRows -StepName "extra check ($RelDir)" -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'PASS'
+
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $lint = Invoke-ExternalProcess -FilePath $FpBloodBin -Arguments @('lint', '--format=json', '--db', $ExtraDb) -WorkingDirectory $PkgDir -CombineStderr $false
+            $sw.Stop()
+            if ($lint.ExitCode -ne 0) {
+                Add-StepTimingRow -Rows $stepRows -StepName "extra lint ($RelDir)" -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'FAIL'
+                return [pscustomobject]@{ Ok = $false; Error = "blood lint failed for $RelDir with exit code $($lint.ExitCode): $($lint.Stdout)`n$($lint.Stderr)"; Log = ($logs -join "`n"); Steps = $stepRows; Tests = 0 }
+            }
+            try {
+                Assert-StrictLintJson -RawJson $lint.Stdout -Label $RelDir
+            } catch {
+                Add-StepTimingRow -Rows $stepRows -StepName "extra lint ($RelDir)" -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'FAIL'
+                return [pscustomobject]@{ Ok = $false; Error = "$($_.Exception.Message)"; Log = ($logs -join "`n"); Steps = $stepRows; Tests = 0 }
+            }
+            Add-StepTimingRow -Rows $stepRows -StepName "extra lint ($RelDir)" -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'PASS'
+
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $tst = Invoke-ExternalProcess -FilePath $FpBloodBin -Arguments @('test', '--db', $ExtraDb) -WorkingDirectory $PkgDir
+            if (-not [string]::IsNullOrEmpty($tst.Output)) { $logs.Add($tst.Output) }
+            $sw.Stop()
+            if ($tst.ExitCode -ne 0) {
+                Add-StepTimingRow -Rows $stepRows -StepName "extra test ($RelDir)" -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'FAIL'
+                return [pscustomobject]@{ Ok = $false; Error = "blood test failed for $RelDir with exit code $($tst.ExitCode)"; Log = ($logs -join "`n"); Steps = $stepRows; Tests = 0 }
+            }
+            try {
+                $cnt = Get-ExecutedTestCount -OutputText $tst.Output -Label $RelDir
+            } catch {
+                Add-StepTimingRow -Rows $stepRows -StepName "extra test ($RelDir)" -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'FAIL'
+                return [pscustomobject]@{ Ok = $false; Error = "$($_.Exception.Message)"; Log = ($logs -join "`n"); Steps = $stepRows; Tests = 0 }
+            }
+            Add-StepTimingRow -Rows $stepRows -StepName "extra test ($RelDir)" -ElapsedSec $sw.Elapsed.TotalSeconds -Status 'PASS'
+            return [pscustomobject]@{ Ok = $true; Error = ''; Log = ($logs -join "`n"); Steps = $stepRows; Tests = [int]$cnt }
+        } -Parameters @{
+            FpBloodBin = $fpBloodBin
+            RelDir     = $ep.RelDir
+            PkgDir     = $ep.PkgDir
+            ExtraDb    = $ep.DbPath
+        }
+        $extraTasks.Add($t)
+    }
+
+    # Join all Phase 1 tasks deterministically and fail closed if any failed.
+    $p1Errors = New-Object System.Collections.Generic.List[string]
+    $resA = Complete-ParallelTask -Task $trackATask
+    $resB = Complete-ParallelTask -Task $trackBTask
+    $resExtras = New-Object System.Collections.Generic.List[psobject]
+    foreach ($et in $extraTasks) {
+        $resExtras.Add((Complete-ParallelTask -Task $et))
+    }
+    $p1Sw.Stop()
+
+    if ($resA.Result -and $resA.Result.Log) { Write-Host $resA.Result.Log }
+    if ($resA.Result -and $resA.Result.Steps) { foreach ($r in $resA.Result.Steps) { $rows.Add($r) } }
+    if (-not $resA.Ok -or ($resA.Result -and -not $resA.Result.Ok)) {
+        $errMsg = if ($resA.Result -and $resA.Result.Error) { $resA.Result.Error } else { $resA.Error }
+        $p1Errors.Add("Track A (workspace): $errMsg")
+    } elseif ($resA.Result) {
+        $totalTests += [int]$resA.Result.Tests
+    }
+
+    foreach ($re in $resExtras) {
+        if ($re.Result -and $re.Result.Log) { Write-Host $re.Result.Log }
+        if ($re.Result -and $re.Result.Steps) { foreach ($r in $re.Result.Steps) { $rows.Add($r) } }
+        if (-not $re.Ok -or ($re.Result -and -not $re.Result.Ok)) {
+            $errMsg = if ($re.Result -and $re.Result.Error) { $re.Result.Error } else { $re.Error }
+            $p1Errors.Add("$($re.Name): $errMsg")
+        } elseif ($re.Result) {
+            $totalTests += [int]$re.Result.Tests
+        }
+    }
+
+    if ($resB.Result -and $resB.Result.Log) { Write-Host $resB.Result.Log }
+    if ($resB.Result -and $resB.Result.Steps) { foreach ($r in $resB.Result.Steps) { $rows.Add($r) } }
+    if (-not $resB.Ok -or ($resB.Result -and -not $resB.Result.Ok)) {
+        $errMsg = if ($resB.Result -and $resB.Result.Error) { $resB.Result.Error } else { $resB.Error }
+        $p1Errors.Add("Track B (neg_compile): $errMsg")
+    }
+
+    Add-StepTimingRow -Rows $rows -StepName 'Phase 1 parallel verification DAG' -ElapsedSec $p1Sw.Elapsed.TotalSeconds -Status ($(if ($p1Errors.Count -eq 0) { 'PASS' } else { 'FAIL' }))
+    if ($p1Errors.Count -gt 0) {
+        throw ("Phase 1 parallel verification DAG failed:`n - " + ($p1Errors -join "`n - "))
     }
 
     if ($totalTests -lt 860) {
@@ -706,74 +1017,155 @@ try {
     }
     Write-Host "Total passed Blood tests (executed + cached): $totalTests (>= 860, sys_ffi OS-skipped=$wsExpectedSkipped)"
 
-    # Negative-compile suite (12 packages + 1 positive control)
-    Invoke-TimedStep -Rows $rows -StepName 'neg_compile suite (12+1)' -Action {
-        & (Join-Path $ciDir 'neg_compile.ps1')
-        if ($LASTEXITCODE -ne 0) { throw "neg_compile.ps1 failed with exit code $LASTEXITCODE" }
-    } | Out-Null
+    # Phase 2: Parallel Release Binary Builds (warm clone of SHARED_DB for smartscripts)
+    $p2Sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $ssBuildDb = Join-Path $tmpWork 'db-smartscripts'
+    Copy-Item -LiteralPath $sharedDb -Destination $ssBuildDb -Recurse -Force
 
-    # Build unified CLI (--release) from workspace root so --db resolves to shared workspace DB
-    Push-Location $nativeDir
-    try {
-        Invoke-TimedStep -Rows $rows -StepName 'build unified CLI (--release)' -Action {
-            & $fpBloodBin build --release fractalpus_cli.main --db $sharedDb -o $unifiedBinOut
-            if ($LASTEXITCODE -ne 0) { throw "unified CLI build failed with exit code $LASTEXITCODE" }
-            if (-not (Test-Path -LiteralPath $unifiedBinOut -PathType Leaf)) {
-                throw "Expected unified CLI binary not found at $unifiedBinOut"
-            }
-        } | Out-Null
-    } finally {
-        Pop-Location
-    }
-
-    # Build standalone SmartScripts (--release) from workspace root so --db resolves to shared workspace DB
-    Push-Location $nativeDir
-    try {
-        Invoke-TimedStep -Rows $rows -StepName 'build smartscripts (--release)' -Action {
-            & $fpBloodBin build --release smartscripts.main --db $sharedDb -o $smartscriptsBinOut
-            if ($LASTEXITCODE -ne 0) { throw "standalone smartscripts build failed with exit code $LASTEXITCODE" }
-            if (-not (Test-Path -LiteralPath $smartscriptsBinOut -PathType Leaf)) {
-                throw "Expected standalone smartscripts binary not found at $smartscriptsBinOut"
-            }
-        } | Out-Null
-    } finally {
-        Pop-Location
-    }
-
-    # Smoke-test standalone SmartScripts binary (smartscripts/main.blood supports --version and packs list; no help/--help)
-    Invoke-TimedStep -Rows $rows -StepName 'smartscripts smoke test' -Action {
-        $ssVerRes = Invoke-NativeCapture -Action { & $smartscriptsBinOut --version }
-        $ssVer = $ssVerRes.Output
-        if ($ssVerRes.ExitCode -ne 0) { throw "smartscripts --version failed with exit code $($ssVerRes.ExitCode): $ssVer" }
-        if (-not $ssVer.Contains('fractalpus-smartscripts')) {
-            throw "smartscripts --version missing 'fractalpus-smartscripts': $ssVer"
+    $buildCliTask = Start-ParallelTask -Pool $pool -Name 'build unified CLI' -ScriptBlock {
+        param($FpBloodBin, $NativeDir, $BuildDb, $OutPath)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $parent = Split-Path -Parent $OutPath
+        if (-not [string]::IsNullOrEmpty($parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        $res = Invoke-ExternalProcess -FilePath $FpBloodBin -Arguments @('build', '--release', 'fractalpus_cli.main', '--db', $BuildDb, '-o', $OutPath) -WorkingDirectory $NativeDir
+        $sw.Stop()
+        if ($res.ExitCode -ne 0) {
+            return [pscustomobject]@{ Ok = $false; Error = "unified CLI build failed with exit code $($res.ExitCode)"; Log = $res.Output; ElapsedSec = $sw.Elapsed.TotalSeconds }
         }
-        $ssPacksRaw = (& $smartscriptsBinOut packs list) -join "`n"
-        if ($LASTEXITCODE -ne 0) { throw "smartscripts packs list failed with exit code $($LASTEXITCODE): $ssPacksRaw" }
-        Assert-StrictSmartScriptsPacksJson -RawJson $ssPacksRaw
-    } | Out-Null
+        if (-not (Test-Path -LiteralPath $OutPath -PathType Leaf) -or (Get-Item -LiteralPath $OutPath).Length -le 0) {
+            return [pscustomobject]@{ Ok = $false; Error = "Expected unified CLI binary not found or empty at $OutPath"; Log = $res.Output; ElapsedSec = $sw.Elapsed.TotalSeconds }
+        }
+        return [pscustomobject]@{ Ok = $true; Error = ''; Log = $res.Output; ElapsedSec = $sw.Elapsed.TotalSeconds }
+    } -Parameters @{
+        FpBloodBin = $fpBloodBin
+        NativeDir  = $nativeDir
+        BuildDb    = $sharedDb
+        OutPath    = $unifiedBinOut
+    }
 
-    # Verify unified CLI version --json, self-test --json, and hooks safety JSON
-    Invoke-TimedStep -Rows $rows -StepName 'unified CLI self-verify' -Action {
-        $verRaw = (& $unifiedBinOut version --json) -join "`n"
-        if ($LASTEXITCODE -ne 0) { throw "fractalpus-native version --json failed with exit code $($LASTEXITCODE): $verRaw" }
-        Assert-StrictVersionJson -RawJson $verRaw
+    $buildSsTask = Start-ParallelTask -Pool $pool -Name 'build smartscripts' -ScriptBlock {
+        param($FpBloodBin, $NativeDir, $BuildDb, $OutPath)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $parent = Split-Path -Parent $OutPath
+        if (-not [string]::IsNullOrEmpty($parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        $res = Invoke-ExternalProcess -FilePath $FpBloodBin -Arguments @('build', '--release', 'smartscripts.main', '--db', $BuildDb, '-o', $OutPath) -WorkingDirectory $NativeDir
+        $sw.Stop()
+        if ($res.ExitCode -ne 0) {
+            return [pscustomobject]@{ Ok = $false; Error = "standalone smartscripts build failed with exit code $($res.ExitCode)"; Log = $res.Output; ElapsedSec = $sw.Elapsed.TotalSeconds }
+        }
+        if (-not (Test-Path -LiteralPath $OutPath -PathType Leaf) -or (Get-Item -LiteralPath $OutPath).Length -le 0) {
+            return [pscustomobject]@{ Ok = $false; Error = "Expected standalone smartscripts binary not found or empty at $OutPath"; Log = $res.Output; ElapsedSec = $sw.Elapsed.TotalSeconds }
+        }
+        return [pscustomobject]@{ Ok = $true; Error = ''; Log = $res.Output; ElapsedSec = $sw.Elapsed.TotalSeconds }
+    } -Parameters @{
+        FpBloodBin = $fpBloodBin
+        NativeDir  = $nativeDir
+        BuildDb    = $ssBuildDb
+        OutPath    = $smartscriptsBinOut
+    }
 
-        $selfTestRaw = (& $unifiedBinOut self-test --json) -join "`n"
-        if ($LASTEXITCODE -ne 0) { throw "fractalpus-native self-test --json failed with exit code $($LASTEXITCODE): $selfTestRaw" }
-        Assert-StrictSelfTestJson -RawJson $selfTestRaw -CanonicalCrates $canonicalCrates
+    $resBuildCli = Complete-ParallelTask -Task $buildCliTask
+    $resBuildSs = Complete-ParallelTask -Task $buildSsTask
+    $p2Sw.Stop()
 
-        $allowPayload = '{"tool_name":"run_command","tool_input":{"CommandLine":"git status"}}'
-        $allowRaw = ($allowPayload | & $unifiedBinOut hooks safety) -join "`n"
-        if ($LASTEXITCODE -ne 0) { throw "hooks safety allow check failed with exit code $($LASTEXITCODE): $allowRaw" }
-        Assert-StrictHooksSafetyJson -RawJson $allowRaw -ExpectedDecision 'allow' -Label 'allow'
+    if ($resBuildCli.Result -and $resBuildCli.Result.Log) { Write-Host $resBuildCli.Result.Log }
+    if ($resBuildSs.Result -and $resBuildSs.Result.Log) { Write-Host $resBuildSs.Result.Log }
 
-        $denyPayload = '{"tool_name":"run_command","tool_input":{"CommandLine":"git push --force origin main"}}'
-        $denyRaw = ($denyPayload | & $unifiedBinOut hooks safety) -join "`n"
-        if ($LASTEXITCODE -ne 0) { throw "hooks safety deny check failed with exit code $($LASTEXITCODE): $denyRaw" }
-        Assert-StrictHooksSafetyJson -RawJson $denyRaw -ExpectedDecision 'deny' -Label 'deny'
-    } | Out-Null
+    $cliOk = $resBuildCli.Ok -and ($resBuildCli.Result -and $resBuildCli.Result.Ok)
+    $ssOk = $resBuildSs.Ok -and ($resBuildSs.Result -and $resBuildSs.Result.Ok)
+    Add-StepTimingRow -Rows $rows -StepName 'build unified CLI (--release)' -ElapsedSec ($(if ($resBuildCli.Result) { $resBuildCli.Result.ElapsedSec } else { 0.0 })) -Status ($(if ($cliOk) { 'PASS' } else { 'FAIL' }))
+    Add-StepTimingRow -Rows $rows -StepName 'build smartscripts (--release)' -ElapsedSec ($(if ($resBuildSs.Result) { $resBuildSs.Result.ElapsedSec } else { 0.0 })) -Status ($(if ($ssOk) { 'PASS' } else { 'FAIL' }))
+    Add-StepTimingRow -Rows $rows -StepName 'Phase 2 parallel release builds' -ElapsedSec $p2Sw.Elapsed.TotalSeconds -Status ($(if ($cliOk -and $ssOk) { 'PASS' } else { 'FAIL' }))
+    if (-not $cliOk -or -not $ssOk) {
+        $bErrs = @()
+        if (-not $cliOk) { $bErrs += "unified CLI: $(if ($resBuildCli.Result -and $resBuildCli.Result.Error) { $resBuildCli.Result.Error } else { $resBuildCli.Error })" }
+        if (-not $ssOk) { $bErrs += "smartscripts: $(if ($resBuildSs.Result -and $resBuildSs.Result.Error) { $resBuildSs.Result.Error } else { $resBuildSs.Error })" }
+        throw ("Phase 2 parallel release builds failed:`n - " + ($bErrs -join "`n - "))
+    }
+
+    # Phase 3: Parallel Binary Smoke & Strict JSON Contracts
+    $p3Sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $smokeSsTask = Start-ParallelTask -Pool $pool -Name 'smartscripts smoke test' -ScriptBlock {
+        param($SmartscriptsBinOut)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        try {
+            $verRes = Invoke-ExternalProcess -FilePath $SmartscriptsBinOut -Arguments @('--version')
+            if ($verRes.ExitCode -ne 0) { throw "smartscripts --version failed with exit code $($verRes.ExitCode): $($verRes.Output)" }
+            if (-not $verRes.Output.Contains('fractalpus-smartscripts')) {
+                throw "smartscripts --version missing 'fractalpus-smartscripts': $($verRes.Output)"
+            }
+            $packsRes = Invoke-ExternalProcess -FilePath $SmartscriptsBinOut -Arguments @('packs', 'list') -CombineStderr $false
+            if ($packsRes.ExitCode -ne 0) { throw "smartscripts packs list failed with exit code $($packsRes.ExitCode): $($packsRes.Stdout)`n$($packsRes.Stderr)" }
+            Assert-StrictSmartScriptsPacksJson -RawJson $packsRes.Stdout
+            $sw.Stop()
+            return [pscustomobject]@{ Ok = $true; Error = ''; Log = "smartscripts --version => $($verRes.Output.Trim())`nStandalone SmartScripts smoke test passed."; ElapsedSec = $sw.Elapsed.TotalSeconds }
+        } catch {
+            $sw.Stop()
+            return [pscustomobject]@{ Ok = $false; Error = "$($_.Exception.Message)"; Log = ''; ElapsedSec = $sw.Elapsed.TotalSeconds }
+        }
+    } -Parameters @{
+        SmartscriptsBinOut = $smartscriptsBinOut
+    }
+
+    $smokeCliTask = Start-ParallelTask -Pool $pool -Name 'unified CLI self-verify' -ScriptBlock {
+        param($UnifiedBinOut, $CanonicalCrates)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        try {
+            $verRes = Invoke-ExternalProcess -FilePath $UnifiedBinOut -Arguments @('version', '--json') -CombineStderr $false
+            if ($verRes.ExitCode -ne 0) { throw "fractalpus-native version --json failed with exit code $($verRes.ExitCode): $($verRes.Stdout)`n$($verRes.Stderr)" }
+            Assert-StrictVersionJson -RawJson $verRes.Stdout -ExpectedCrateCount $CanonicalCrates.Count
+
+            $stRes = Invoke-ExternalProcess -FilePath $UnifiedBinOut -Arguments @('self-test', '--json') -CombineStderr $false
+            if ($stRes.ExitCode -ne 0) { throw "fractalpus-native self-test --json failed with exit code $($stRes.ExitCode): $($stRes.Stdout)`n$($stRes.Stderr)" }
+            Assert-StrictSelfTestJson -RawJson $stRes.Stdout -CanonicalCrates $CanonicalCrates
+
+            $allowPayload = '{"tool_name":"run_command","tool_input":{"CommandLine":"git status"}}'
+            $allowRes = Invoke-ExternalProcess -FilePath $UnifiedBinOut -Arguments @('hooks', 'safety') -StdinText $allowPayload -CombineStderr $false
+            if ($allowRes.ExitCode -ne 0) { throw "hooks safety allow check failed with exit code $($allowRes.ExitCode): $($allowRes.Stdout)`n$($allowRes.Stderr)" }
+            Assert-StrictHooksSafetyJson -RawJson $allowRes.Stdout -ExpectedDecision 'allow' -Label 'allow'
+
+            $denyPayload = '{"tool_name":"run_command","tool_input":{"CommandLine":"git push --force origin main"}}'
+            $denyRes = Invoke-ExternalProcess -FilePath $UnifiedBinOut -Arguments @('hooks', 'safety') -StdinText $denyPayload -CombineStderr $false
+            if ($denyRes.ExitCode -ne 0) { throw "hooks safety deny check failed with exit code $($denyRes.ExitCode): $($denyRes.Stdout)`n$($denyRes.Stderr)" }
+            Assert-StrictHooksSafetyJson -RawJson $denyRes.Stdout -ExpectedDecision 'deny' -Label 'deny'
+
+            $sw.Stop()
+            return [pscustomobject]@{ Ok = $true; Error = ''; Log = "version --json, self-test --json ($($CanonicalCrates.Count) crates), and hooks safety allow/deny passed."; ElapsedSec = $sw.Elapsed.TotalSeconds }
+        } catch {
+            $sw.Stop()
+            return [pscustomobject]@{ Ok = $false; Error = "$($_.Exception.Message)"; Log = ''; ElapsedSec = $sw.Elapsed.TotalSeconds }
+        }
+    } -Parameters @{
+        UnifiedBinOut   = $unifiedBinOut
+        CanonicalCrates = $canonicalCrates
+    }
+
+    $resSmokeSs = Complete-ParallelTask -Task $smokeSsTask
+    $resSmokeCli = Complete-ParallelTask -Task $smokeCliTask
+    $p3Sw.Stop()
+
+    if ($resSmokeSs.Result -and $resSmokeSs.Result.Log) { Write-Host $resSmokeSs.Result.Log }
+    if ($resSmokeCli.Result -and $resSmokeCli.Result.Log) { Write-Host $resSmokeCli.Result.Log }
+
+    $smokeSsOk = $resSmokeSs.Ok -and ($resSmokeSs.Result -and $resSmokeSs.Result.Ok)
+    $smokeCliOk = $resSmokeCli.Ok -and ($resSmokeCli.Result -and $resSmokeCli.Result.Ok)
+    Add-StepTimingRow -Rows $rows -StepName 'smartscripts smoke test' -ElapsedSec ($(if ($resSmokeSs.Result) { $resSmokeSs.Result.ElapsedSec } else { 0.0 })) -Status ($(if ($smokeSsOk) { 'PASS' } else { 'FAIL' }))
+    Add-StepTimingRow -Rows $rows -StepName 'unified CLI self-verify' -ElapsedSec ($(if ($resSmokeCli.Result) { $resSmokeCli.Result.ElapsedSec } else { 0.0 })) -Status ($(if ($smokeCliOk) { 'PASS' } else { 'FAIL' }))
+    Add-StepTimingRow -Rows $rows -StepName 'Phase 3 parallel binary smoke' -ElapsedSec $p3Sw.Elapsed.TotalSeconds -Status ($(if ($smokeSsOk -and $smokeCliOk) { 'PASS' } else { 'FAIL' }))
+    if (-not $smokeSsOk -or -not $smokeCliOk) {
+        $sErrs = @()
+        if (-not $smokeSsOk) { $sErrs += "smartscripts smoke: $(if ($resSmokeSs.Result -and $resSmokeSs.Result.Error) { $resSmokeSs.Result.Error } else { $resSmokeSs.Error })" }
+        if (-not $smokeCliOk) { $sErrs += "unified CLI self-verify: $(if ($resSmokeCli.Result -and $resSmokeCli.Result.Error) { $resSmokeCli.Result.Error } else { $resSmokeCli.Error })" }
+        throw ("Phase 3 parallel binary smoke failed:`n - " + ($sErrs -join "`n - "))
+    }
 } finally {
+    if ($null -ne $pool) {
+        $pool.Close()
+        $pool.Dispose()
+    }
+    if (Test-Path -LiteralPath $tmpWork) {
+        Remove-Item -LiteralPath $tmpWork -Recurse -Force -ErrorAction SilentlyContinue
+    }
     $bloodPhaseSw.Stop()
     $phaseBloodElapsed = $bloodPhaseSw.Elapsed.TotalSeconds
     [System.IO.File]::WriteAllText($summaryRowsFile, ($rows -join "`n") + "`n", $utf8NoBom)

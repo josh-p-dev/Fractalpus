@@ -31,6 +31,7 @@ __all__ = [
     "resolve_user_home_in_argv",
     "sanitize_and_parse_command",
     "split_and_sanitize_shell_chain",
+    "propose_hybrid_parameterization",
     "process_post_tool_use",
 ]
 
@@ -1205,6 +1206,151 @@ def _load_jit_index(index_path: Path) -> dict[str, Any]:
         return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError, ValueError):
         return {}
+
+
+# ---------------------------------------------------------------------------
+# Yin-Yang Hybrid JIT: S2 Embedded Semantic Parameterization (S0-enforced)
+# ---------------------------------------------------------------------------
+
+_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def propose_hybrid_parameterization(
+    trajectories: Sequence[Sequence[str]],
+    *,
+    repo_root: Path | str | None = None,
+    embedded_s2_fn: Any | None = None,
+    model: str | None = None,
+    openrouter_base_url: str | None = None,
+) -> dict[str, Any]:
+    """Propose ``--input K=V`` parameterization for related shell trajectories via embedded S2.
+
+    Hard Safety Rail: The LLM proposes, Blood/S0 enforces. Every proposed command
+    template is strictly validated through ``_has_unquoted_shell_metacharacters``,
+    ``_bucket_a_text_rejection_reason``, and ``jit_argv_rejection_reason``.
+    Strictly fail-open when embedded S2 is unconfigured or unavailable.
+    """
+    if len(trajectories) < 2:
+        return {"status": "skipped", "reason": "need_at_least_two_trajectories"}
+
+    root_path = Path(repo_root) if repo_root is not None else None
+    normalized_trajs: list[list[str]] = []
+    executables: set[str] = set()
+    for raw_argv in trajectories:
+        argv = [str(tok) for tok in raw_argv]
+        rej = jit_argv_rejection_reason(argv, root_path)
+        if rej:
+            return {"status": "rejected", "reason": f"input_trajectory_rejected:{rej}"}
+        executables.add(_normalize_executable(argv[0]))
+        normalized_trajs.append(argv)
+
+    if len(executables) != 1:
+        return {"status": "skipped", "reason": "mismatched_command_family"}
+
+    if all(t == normalized_trajs[0] for t in normalized_trajs[1:]):
+        return {
+            "status": "exact_match",
+            "command_template": list(normalized_trajs[0]),
+            "parameters": [],
+            "include_embedded_s2_summary": False,
+        }
+
+    from fractalpus.smartscripts.dag import resolve_embedded_s2_default_model
+    from fractalpus.smartscripts.dag_executor import (
+        _invoke_openrouter_embedded_s2,
+        _parse_json_output,
+    )
+
+    resolved_model = model or resolve_embedded_s2_default_model(root_path)
+    prompt = (
+        "Given these sanitized shell command trajectories from the same workflow family, "
+        "propose a parameterized argv template using {param_name} placeholders for variable "
+        "arguments, list the parameter names, and indicate whether a trailing embedded_s2 "
+        "summary/triage node is useful. Return JSON with keys: "
+        '{"command_template": [...], "parameters": [...], "include_embedded_s2_summary": bool, '
+        '"summary_prompt": str | null}.\n'
+        f"Trajectories: {json.dumps(normalized_trajs)}"
+    )
+
+    try:
+        if callable(embedded_s2_fn):
+            resp = dict(
+                embedded_s2_fn(
+                    prompt=prompt,
+                    model=resolved_model,
+                    trajectories=normalized_trajs,
+                )
+            )
+        else:
+            resp = _invoke_openrouter_embedded_s2(
+                prompt=prompt,
+                model=resolved_model,
+                output_schema="json_object",
+                base_url=openrouter_base_url,
+            )
+    except Exception as exc:
+        return {"status": "fail_open", "reason": f"{type(exc).__name__}: {exc}"}
+
+    resp_status = str(resp.get("status", "ok")).lower()
+    if resp_status in {"unconfigured", "error"}:
+        return {
+            "status": "fail_open",
+            "reason": str(resp.get("reason") or resp.get("error") or resp_status),
+        }
+
+    raw_content = resp.get("content", "")
+    if isinstance(raw_content, Mapping):
+        parsed: Any = dict(raw_content)
+        ok_json = True
+    else:
+        ok_json, parsed = _parse_json_output(str(raw_content))
+
+    if not ok_json or not isinstance(parsed, Mapping):
+        return {"status": "fail_open", "reason": "invalid_json_proposal"}
+
+    raw_template = parsed.get("command_template")
+    if not isinstance(raw_template, list) or not raw_template or not all(
+        isinstance(t, str) and t.strip() for t in raw_template
+    ):
+        return {"status": "rejected", "reason": "invalid_command_template"}
+
+    template_tokens = [str(t) for t in raw_template]
+
+    # Hard Safety Rail: S0 enforces shell-metacharacter, secret, and jit_argv_rejection_reason checks!
+    joined_template = " ".join(template_tokens)
+    meta_err = _has_unquoted_shell_metacharacters(joined_template)
+    if meta_err:
+        return {"status": "rejected", "reason": f"s0_safety_rejected:{meta_err}"}
+
+    bucket_err = _bucket_a_text_rejection_reason(joined_template)
+    if bucket_err:
+        return {"status": "rejected", "reason": f"s0_safety_rejected:{bucket_err}"}
+
+    substituted_argv = [_PLACEHOLDER_RE.sub("sample_arg", tok) for tok in template_tokens]
+    argv_err = jit_argv_rejection_reason(substituted_argv, root_path)
+    if argv_err:
+        return {"status": "rejected", "reason": f"s0_safety_rejected:{argv_err}"}
+
+    if _normalize_executable(substituted_argv[0]) not in executables:
+        return {"status": "rejected", "reason": "s0_safety_rejected:executable_mismatch"}
+
+    extracted_params = sorted(
+        {m.group(1) for tok in template_tokens for m in _PLACEHOLDER_RE.finditer(tok)}
+    )
+    raw_params = parsed.get("parameters")
+    if isinstance(raw_params, list):
+        params = [str(p) for p in raw_params if isinstance(p, str) and p.strip()]
+    else:
+        params = extracted_params
+
+    return {
+        "status": "proposed",
+        "model": str(resp.get("model") or resolved_model),
+        "command_template": template_tokens,
+        "parameters": params or extracted_params,
+        "include_embedded_s2_summary": bool(parsed.get("include_embedded_s2_summary", False)),
+        "summary_prompt": parsed.get("summary_prompt"),
+    }
 
 
 # ---------------------------------------------------------------------------

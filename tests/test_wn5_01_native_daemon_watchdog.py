@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from collections import namedtuple
 from pathlib import Path
@@ -299,6 +300,74 @@ def test_singleton_pid_lock_pid_mismatch_replaced_on_launch(tmp_path: Path) -> N
     assert 55555 not in inspector.terminated_pids
 
 
+def test_singleton_pid_lock_concurrent_launch_barrier(tmp_path: Path) -> None:
+    lock_path = tmp_path / "concurrent.lock.json"
+    argv = [sys.executable, "-c", "import time; time.sleep(30)"]
+    barrier = threading.Barrier(2)
+    receipts: list[Any] = []
+    errors: list[BaseException] = []
+    results_lock = threading.Lock()
+
+    def worker() -> None:
+        try:
+            lock = SingletonPidLock(lock_path, "concurrent-daemon")
+            barrier.wait(timeout=10.0)
+            rec = lock.launch_or_attach(argv)
+            with results_lock:
+                receipts.append(rec)
+        except BaseException as exc:
+            with results_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30.0)
+
+        assert not errors, f"Concurrent launch raised: {errors!r}"
+        assert len(receipts) == 2
+        assert sorted(r.status for r in receipts) == ["already_running", "launched"]
+        assert receipts[0].pid == receipts[1].pid
+        assert receipts[0].pid > 0
+    finally:
+        SingletonPidLock(lock_path, "concurrent-daemon").stop_verified()
+
+
+def test_singleton_pid_lock_incomplete_identity_fails_closed(tmp_path: Path) -> None:
+    lock_path = tmp_path / "incomplete.lock.json"
+    inspector = _FakeProcessInspector(
+        {
+            77777: ProcessIdentity(
+                pid=77777,
+                alive=True,
+                start_time_ns=123456789,
+                cmdline=(sys.executable, "-c", "pass"),
+                executable=sys.executable,
+            )
+        }
+    )
+    lock = SingletonPidLock(lock_path, "incomplete-daemon", inspector=inspector)
+    incomplete_record = PidLockRecord(
+        pid=77777,
+        start_time_ns=None,
+        cmdline=[],
+        executable="",
+        created_at_utc="2026-01-01T00:00:00Z",
+        daemon_name="incomplete-daemon",
+    )
+    lock.write_lock(incomplete_record)
+
+    ok, reason = lock.verify_owner(incomplete_record)
+    assert (ok, reason) == (False, "unverifiable_identity")
+
+    stop_res = lock.stop_verified()
+    assert stop_res["stopped"] is False
+    assert stop_res["reason"] == "unverifiable_identity"
+    assert inspector.terminated_pids == []
+
+
 # ---------------------------------------------------------------------------
 # 3. 60s Hook Watchdog & Audit Chain
 # ---------------------------------------------------------------------------
@@ -313,16 +382,72 @@ def test_hook_watchdog_defaults_and_probe_command(tmp_path: Path) -> None:
     audit_log = tmp_path / "audit.jsonl"
     wd = HookWatchdog(hooks_dir, backup_dir, audit_log)
     assert wd.interval_s == 60.0
-    assert wd.build_probe_command() == [
-        sys.executable,
-        "-I",
-        "-S",
-        "-B",
-        "-m",
-        "fractalpus.hook_isolation_canary",
-        "--hooks-dir",
-        str(hooks_dir),
-    ]
+    cmd = wd.build_probe_command()
+    assert cmd[:4] == [sys.executable, "-I", "-S", "-B"]
+    assert Path(cmd[4]).name == "hook_isolation_canary.py"
+    assert Path(cmd[4]).is_file()
+    assert cmd[5] == "--plugin-root"
+    assert Path(cmd[6]).resolve() == hooks_dir.parent.resolve()
+    assert cmd[7:] == ["--strict", "--json"]
+
+
+def test_hook_watchdog_real_isolated_canary_probe(tmp_path: Path) -> None:
+    plugin_root = tmp_path / "plugin"
+    hooks_dir = plugin_root / "hooks"
+    hooks_dir.mkdir(parents=True)
+    backup_dir = tmp_path / ".prev_known_good"
+    audit_log = tmp_path / "audit.jsonl"
+
+    (hooks_dir / "pre_tool_use_dispatcher.py").write_text(
+        (
+            "import json, sys\n"
+            "payload = json.loads(sys.stdin.read() or '{}')\n"
+            "args = (payload.get('toolCall') or {}).get('args') or {}\n"
+            "cmd = str(args.get('CommandLine', ''))\n"
+            "fpath = str(args.get('file_path', ''))\n"
+            "decision = 'deny' if ('ghp_' in cmd or '.env' in fpath) else 'allow'\n"
+            "print(json.dumps({'decision': decision}))\n"
+        ),
+        encoding="utf-8",
+    )
+    (hooks_dir / "session_start.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+
+    wd = HookWatchdog(hooks_dir, backup_dir, audit_log)
+    healthy = wd.run_once(auto_restore=False)
+    assert healthy.ok is True
+    assert healthy.exit_code == 0
+
+    (hooks_dir / "bricked_hook.py").write_text(
+        "import fractalpus.something\n",
+        encoding="utf-8",
+    )
+    unhealthy = wd.run_once(auto_restore=False)
+    assert unhealthy.ok is False
+    assert unhealthy.exit_code != 0
+
+
+def test_hook_watchdog_snapshot_prunes_obsolete_files(tmp_path: Path) -> None:
+    hooks_dir = tmp_path / "hooks"
+    hooks_dir.mkdir()
+    backup_dir = tmp_path / ".prev_known_good"
+    audit_log = tmp_path / "audit.jsonl"
+
+    hook_a = hooks_dir / "a.py"
+    hook_b = hooks_dir / "b.py"
+    hook_a.write_text("A = 1\n", encoding="utf-8")
+    hook_b.write_text("B = 2\n", encoding="utf-8")
+
+    wd = HookWatchdog(hooks_dir, backup_dir, audit_log)
+    wd.snapshot_known_good()
+
+    hook_b.unlink()
+    wd.snapshot_known_good()
+
+    hook_a.write_text("CORRUPTED {{{\n", encoding="utf-8")
+    res = wd.restore_from_known_good()
+    assert res["restored"] is True
+    assert hook_a.read_text(encoding="utf-8") == "A = 1\n"
+    assert not hook_b.exists()
 
 
 def test_hook_watchdog_healthy_probe_snapshots_and_audits(tmp_path: Path) -> None:
@@ -333,7 +458,9 @@ def test_hook_watchdog_healthy_probe_snapshots_and_audits(tmp_path: Path) -> Non
     audit_log = tmp_path / "audit.jsonl"
 
     def ok_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="ok", stderr="")
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout='{"ok": true}', stderr=""
+        )
 
     wd = HookWatchdog(hooks_dir, backup_dir, audit_log, runner=ok_runner)
     res = wd.run_once(auto_restore=True)
@@ -360,7 +487,9 @@ def test_hook_watchdog_brick_failure_restores_known_good(tmp_path: Path) -> None
         hooks_dir,
         backup_dir,
         audit_log,
-        runner=lambda cmd, **kw: subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr=""),
+        runner=lambda cmd, **kw: subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout='{"ok": true}', stderr=""
+        ),
     )
     assert wd_ok.run_once(auto_restore=True).ok is True
 
@@ -394,7 +523,9 @@ def test_hook_watchdog_timeout_restores_known_good(tmp_path: Path) -> None:
         hooks_dir,
         backup_dir,
         audit_log,
-        runner=lambda cmd, **kw: subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr=""),
+        runner=lambda cmd, **kw: subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout='{"ok": true}', stderr=""
+        ),
     )
     wd_ok.run_once(auto_restore=True)
 
@@ -485,6 +616,43 @@ def test_audit_chain_detects_hash_tampering_and_reordering(tmp_path: Path) -> No
     res_reorder = verify_audit_chain(reorder_log)
     assert res_reorder["valid"] is False
     assert res_reorder["broken_seq"] is not None
+
+
+def test_audit_chain_concurrent_multithreaded_append(tmp_path: Path) -> None:
+    audit_log = tmp_path / "concurrent_audit.jsonl"
+    num_threads = 4
+    per_thread = 10
+    barrier = threading.Barrier(num_threads)
+    errors: list[BaseException] = []
+    err_lock = threading.Lock()
+
+    def writer(worker_id: int) -> None:
+        try:
+            barrier.wait(timeout=10.0)
+            for idx in range(per_thread):
+                append_audit_receipt(
+                    audit_log,
+                    "concurrent_probe",
+                    {"worker": worker_id, "idx": idx},
+                )
+        except BaseException as exc:
+            with err_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(wid,)) for wid in range(num_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30.0)
+
+    assert not errors, f"Concurrent audit append raised: {errors!r}"
+    chain = verify_audit_chain(audit_log)
+    assert chain["valid"] is True
+    assert chain["count"] == num_threads * per_thread
+
+    lines = [ln for ln in audit_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    seqs = [json.loads(ln)["seq"] for ln in lines]
+    assert seqs == list(range(num_threads * per_thread))
 
 
 # ---------------------------------------------------------------------------
@@ -604,6 +772,25 @@ def test_disk_reaper_dry_run_does_not_delete(tmp_path: Path) -> None:
     assert stale.exists()
     assert report.dry_run is True
     assert report.reaped_count >= 1
+
+
+@pytest.mark.parametrize("bad_ttl", [float("nan"), float("inf"), float("-inf"), -1.0])
+def test_disk_reaper_rejects_invalid_ttl_without_deleting(
+    tmp_path: Path,
+    bad_ttl: float,
+) -> None:
+    ephemeral = tmp_path / "ephemeral"
+    ephemeral.mkdir()
+    stale = ephemeral / "stale.tmp"
+    stale.write_bytes(b"x" * 256)
+
+    now = time.time()
+    os.utime(stale, (now - 7200, now - 7200))
+
+    reaper = DiskPressureReaper(ephemeral_roots=[ephemeral])
+    with pytest.raises(ValueError):
+        reaper.reap(ttl_seconds=bad_ttl, dry_run=False, now=now)
+    assert stale.exists()
 
 
 # ---------------------------------------------------------------------------

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -192,7 +193,18 @@ def _handle_check_hooks(args: argparse.Namespace) -> dict[str, Any]:
 def _handle_disk_report(args: argparse.Namespace) -> dict[str, Any]:
     raw_drives = getattr(args, "drive", None) or []
     raw_reap_dirs = getattr(args, "reap_dir", None) or []
-    ttl_seconds = float(getattr(args, "ttl_seconds", 3600.0))
+    raw_ttl = getattr(args, "ttl_seconds", 3600.0)
+    try:
+        ttl_seconds = float(raw_ttl)
+    except (TypeError, ValueError):
+        ttl_seconds = float("nan")
+    if not math.isfinite(ttl_seconds) or ttl_seconds < 0:
+        return {
+            "command": "disk-report",
+            "ok": False,
+            "error": f"Invalid --ttl-seconds: {raw_ttl!r} (must be a finite number >= 0)",
+        }
+
     do_reap = bool(getattr(args, "reap", False))
     dry_run = bool(getattr(args, "dry_run", False))
 
@@ -208,7 +220,14 @@ def _handle_disk_report(args: argparse.Namespace) -> dict[str, Any]:
     reap_payload: dict[str, Any] | None = None
     reaped_count = 0
     if do_reap:
-        reap_report = reaper.reap(ttl_seconds=ttl_seconds, dry_run=dry_run)
+        try:
+            reap_report = reaper.reap(ttl_seconds=ttl_seconds, dry_run=dry_run)
+        except ValueError as exc:
+            return {
+                "command": "disk-report",
+                "ok": False,
+                "error": str(exc),
+            }
         reap_payload = reap_report.to_dict()
         reaped_count = int(reap_report.reaped_count)
 
@@ -454,11 +473,15 @@ def cmd_daemon_watchdog(args: argparse.Namespace) -> int:
         _emit(_handle_status(args), as_json=as_json)
         return 0
     if subcmd == "check-hooks":
-        _emit(_handle_check_hooks(args), as_json=as_json)
-        return 0
+        payload = _handle_check_hooks(args)
+        _emit(payload, as_json=as_json)
+        probe = payload.get("probe")
+        ok = bool(probe.get("ok")) if isinstance(probe, dict) else False
+        return 0 if ok else 1
     if subcmd == "disk-report":
-        _emit(_handle_disk_report(args), as_json=as_json)
-        return 0
+        payload = _handle_disk_report(args)
+        _emit(payload, as_json=as_json)
+        return 2 if payload.get("error") else 0
     if subcmd == "self-test":
         payload = _handle_self_test(args)
         _emit(payload, as_json=as_json)

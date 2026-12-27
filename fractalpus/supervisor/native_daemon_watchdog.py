@@ -8,20 +8,29 @@ Provides three pure-stdlib subsystems:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Iterator, Protocol, Sequence
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 try:
     from fractalpus.subprocess_utils import (
@@ -91,7 +100,12 @@ def _silent_subprocess_kwargs(
     return {"creationflags": int(creationflags)} if creationflags else {}
 
 
-def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
+def _atomic_write_bytes(
+    target_path: Path,
+    data: bytes,
+    *,
+    mode: int | None = None,
+) -> None:
     target_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{target_path.name}.",
@@ -104,6 +118,11 @@ def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        if mode is not None:
+            try:
+                os.chmod(tmp_path, stat.S_IMODE(mode))
+            except OSError:
+                pass
         os.replace(tmp_path, target_path)
     except Exception:
         try:
@@ -111,6 +130,87 @@ def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def _atomic_copy_file(src_path: Path, dst_path: Path) -> None:
+    src_stat = src_path.stat()
+    _atomic_write_bytes(dst_path, src_path.read_bytes(), mode=src_stat.st_mode)
+
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_thread_lock(path_key: str) -> threading.RLock:
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(path_key)
+        if lock is None:
+            lock = threading.RLock()
+            _THREAD_LOCKS[path_key] = lock
+        return lock
+
+
+@contextmanager
+def _interprocess_file_lock(lock_file: Path, timeout_s: float = 10.0) -> Iterator[None]:
+    """Acquire both an in-process per-path RLock and an OS file lock on `lock_file`."""
+    lck_path = Path(lock_file)
+    lck_path.parent.mkdir(parents=True, exist_ok=True)
+    path_key = _norm_path_for_compare(str(lck_path.resolve()))
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+
+    thread_lock = _get_thread_lock(path_key)
+    remaining = max(0.0, deadline - time.monotonic())
+    if not thread_lock.acquire(timeout=remaining):
+        raise TimeoutError(f"Timed out waiting for thread lock on {lck_path}")
+
+    handle: Any | None = None
+    os_locked = False
+    try:
+        handle = lck_path.open("a+b")
+        fd = handle.fileno()
+        if sys.platform == "win32":
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            while True:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    os_locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for OS file lock on {lck_path}")
+                    time.sleep(0.01)
+        else:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    os_locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for OS file lock on {lck_path}")
+                    time.sleep(0.01)
+        yield
+    finally:
+        if handle is not None:
+            if os_locked:
+                try:
+                    fd = handle.fileno()
+                    if sys.platform == "win32":
+                        handle.seek(0)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                handle.close()
+            except OSError:
+                pass
+        thread_lock.release()
 
 
 def _norm_path_for_compare(path_str: str) -> str:
@@ -407,28 +507,35 @@ class SingletonPidLock:
         payload = json.dumps(record.to_dict(), sort_keys=True, indent=2) + "\n"
         _atomic_write_bytes(self.lock_path, payload.encode("utf-8"))
 
+    def _sidecar_lock_path(self) -> Path:
+        return self.lock_path.with_suffix(self.lock_path.suffix + ".lck")
+
     def verify_owner(self, record: PidLockRecord) -> tuple[bool, str]:
         identity = self.inspector.inspect(record.pid)
         if not identity.alive:
             return False, "dead"
 
-        if (
-            record.start_time_ns is not None
-            and identity.start_time_ns is not None
-            and int(record.start_time_ns) != int(identity.start_time_ns)
-        ):
-            return False, "pid_mismatch"
+        matched_fields = 0
 
-        if record.cmdline and identity.cmdline and tuple(record.cmdline) != tuple(identity.cmdline):
-            return False, "pid_mismatch"
+        if record.start_time_ns is not None and identity.start_time_ns is not None:
+            if int(record.start_time_ns) != int(identity.start_time_ns):
+                return False, "pid_mismatch"
+            matched_fields += 1
 
-        if (
-            record.executable
-            and identity.executable
-            and _norm_path_for_compare(record.executable)
-            != _norm_path_for_compare(identity.executable)
-        ):
-            return False, "pid_mismatch"
+        if record.cmdline and identity.cmdline:
+            if tuple(record.cmdline) != tuple(identity.cmdline):
+                return False, "pid_mismatch"
+            matched_fields += 1
+
+        if record.executable and identity.executable:
+            if _norm_path_for_compare(record.executable) != _norm_path_for_compare(
+                identity.executable
+            ):
+                return False, "pid_mismatch"
+            matched_fields += 1
+
+        if matched_fields == 0:
+            return False, "unverifiable_identity"
 
         return True, "active_match"
 
@@ -441,113 +548,130 @@ class SingletonPidLock:
         log_path: Path | None = None,
         popen_factory: Callable[..., Any] | None = None,
     ) -> LaunchReceipt:
-        existing = self.read_lock()
-        launch_status = "launched"
-        previous_pid: int | None = None
+        with _interprocess_file_lock(self._sidecar_lock_path()):
+            existing = self.read_lock()
+            launch_status = "launched"
+            previous_pid: int | None = None
 
-        if existing is not None:
-            matched, reason = self.verify_owner(existing)
-            if matched:
-                return LaunchReceipt(
-                    status="already_running",
-                    pid=existing.pid,
-                    daemon_name=self.daemon_name,
-                    lock_path=str(self.lock_path),
-                    breakaway_fallback=False,
-                    previous_pid=existing.pid,
-                    identity_verified=True,
+            if existing is not None:
+                matched, reason = self.verify_owner(existing)
+                if matched:
+                    return LaunchReceipt(
+                        status="already_running",
+                        pid=existing.pid,
+                        daemon_name=self.daemon_name,
+                        lock_path=str(self.lock_path),
+                        breakaway_fallback=False,
+                        previous_pid=existing.pid,
+                        identity_verified=True,
+                    )
+                previous_pid = existing.pid
+                launch_status = (
+                    "pid_mismatch_replaced" if reason == "pid_mismatch" else "stale_lock_replaced"
                 )
-            previous_pid = existing.pid
-            launch_status = (
-                "pid_mismatch_replaced" if reason == "pid_mismatch" else "stale_lock_replaced"
+
+            popen = popen_factory if popen_factory is not None else subprocess.Popen
+            log_handle: Any | None = None
+            stdout_target: Any = subprocess.DEVNULL
+            stderr_target: Any = subprocess.DEVNULL
+            if log_path is not None:
+                log_file = Path(log_path)
+                log_file.parent.mkdir(parents=True, exist_ok=True)
+                log_handle = log_file.open("ab")
+                stdout_target = log_handle
+                stderr_target = log_handle
+
+            breakaway_fallback = False
+            try:
+                spawn_kwargs = build_breakaway_subprocess_kwargs(breakaway=True)
+                try:
+                    proc = popen(
+                        list(argv),
+                        stdin=subprocess.DEVNULL,
+                        stdout=stdout_target,
+                        stderr=stderr_target,
+                        cwd=str(cwd) if cwd is not None else None,
+                        env=env,
+                        **spawn_kwargs,
+                    )
+                except (PermissionError, OSError):
+                    if sys.platform != "win32" and not (
+                        int(spawn_kwargs.get("creationflags", 0)) & WIN32_CREATE_BREAKAWAY_FROM_JOB
+                    ):
+                        raise
+                    fallback_kwargs = build_breakaway_subprocess_kwargs(breakaway=False)
+                    proc = popen(
+                        list(argv),
+                        stdin=subprocess.DEVNULL,
+                        stdout=stdout_target,
+                        stderr=stderr_target,
+                        cwd=str(cwd) if cwd is not None else None,
+                        env=env,
+                        **fallback_kwargs,
+                    )
+                    breakaway_fallback = True
+            finally:
+                if log_handle is not None:
+                    log_handle.close()
+
+            new_pid = int(proc.pid)
+            try:
+                identity = self.inspector.inspect(new_pid)
+                record = PidLockRecord(
+                    pid=new_pid,
+                    start_time_ns=identity.start_time_ns,
+                    cmdline=list(identity.cmdline) if identity.cmdline else [str(a) for a in argv],
+                    executable=identity.executable or (str(argv[0]) if argv else ""),
+                    created_at_utc=_utc_now_iso(),
+                    daemon_name=self.daemon_name,
+                )
+                self.write_lock(record)
+            except Exception:
+                try:
+                    terminate_fn = getattr(proc, "terminate", None)
+                    if callable(terminate_fn):
+                        terminate_fn()
+                    else:
+                        self.inspector.terminate(new_pid)
+                except Exception:
+                    try:
+                        self.inspector.terminate(new_pid)
+                    except Exception:
+                        pass
+                raise
+
+            return LaunchReceipt(
+                status=launch_status,
+                pid=new_pid,
+                daemon_name=self.daemon_name,
+                lock_path=str(self.lock_path),
+                breakaway_fallback=breakaway_fallback,
+                previous_pid=previous_pid,
+                identity_verified=bool(identity.alive),
             )
 
-        popen = popen_factory if popen_factory is not None else subprocess.Popen
-        log_handle: Any | None = None
-        stdout_target: Any = subprocess.DEVNULL
-        stderr_target: Any = subprocess.DEVNULL
-        if log_path is not None:
-            log_file = Path(log_path)
-            log_file.parent.mkdir(parents=True, exist_ok=True)
-            log_handle = log_file.open("ab")
-            stdout_target = log_handle
-            stderr_target = log_handle
-
-        breakaway_fallback = False
-        try:
-            spawn_kwargs = build_breakaway_subprocess_kwargs(breakaway=True)
-            try:
-                proc = popen(
-                    list(argv),
-                    stdin=subprocess.DEVNULL,
-                    stdout=stdout_target,
-                    stderr=stderr_target,
-                    cwd=str(cwd) if cwd is not None else None,
-                    env=env,
-                    **spawn_kwargs,
-                )
-            except (PermissionError, OSError):
-                if sys.platform != "win32" and not (
-                    int(spawn_kwargs.get("creationflags", 0)) & WIN32_CREATE_BREAKAWAY_FROM_JOB
-                ):
-                    raise
-                fallback_kwargs = build_breakaway_subprocess_kwargs(breakaway=False)
-                proc = popen(
-                    list(argv),
-                    stdin=subprocess.DEVNULL,
-                    stdout=stdout_target,
-                    stderr=stderr_target,
-                    cwd=str(cwd) if cwd is not None else None,
-                    env=env,
-                    **fallback_kwargs,
-                )
-                breakaway_fallback = True
-        finally:
-            if log_handle is not None:
-                log_handle.close()
-
-        new_pid = int(proc.pid)
-        identity = self.inspector.inspect(new_pid)
-        record = PidLockRecord(
-            pid=new_pid,
-            start_time_ns=identity.start_time_ns,
-            cmdline=list(identity.cmdline) if identity.cmdline else [str(a) for a in argv],
-            executable=identity.executable or (str(argv[0]) if argv else ""),
-            created_at_utc=_utc_now_iso(),
-            daemon_name=self.daemon_name,
-        )
-        self.write_lock(record)
-        return LaunchReceipt(
-            status=launch_status,
-            pid=new_pid,
-            daemon_name=self.daemon_name,
-            lock_path=str(self.lock_path),
-            breakaway_fallback=breakaway_fallback,
-            previous_pid=previous_pid,
-            identity_verified=bool(identity.alive),
-        )
-
     def stop_verified(self) -> dict[str, Any]:
-        record = self.read_lock()
-        if record is None:
-            return {"stopped": False, "reason": "no_lock", "pid": None}
+        with _interprocess_file_lock(self._sidecar_lock_path()):
+            record = self.read_lock()
+            if record is None:
+                return {"stopped": False, "reason": "no_lock", "pid": None}
 
-        matched, reason = self.verify_owner(record)
-        if reason == "dead":
-            self.lock_path.unlink(missing_ok=True)
-            return {"stopped": False, "reason": "dead", "pid": record.pid}
+            matched, reason = self.verify_owner(record)
+            if reason == "dead":
+                self.lock_path.unlink(missing_ok=True)
+                return {"stopped": False, "reason": "dead", "pid": record.pid}
 
-        if not matched:
-            return {"stopped": False, "reason": "pid_mismatch", "pid": record.pid}
+            if not matched or reason != "active_match":
+                return {"stopped": False, "reason": reason, "pid": record.pid}
 
-        terminated = bool(self.inspector.terminate(record.pid))
-        if terminated:
-            self.lock_path.unlink(missing_ok=True)
-        return {
-            "stopped": terminated,
-            "reason": "stopped" if terminated else "terminate_failed",
-            "pid": record.pid,
-        }
+            terminated = bool(self.inspector.terminate(record.pid))
+            if terminated:
+                self.lock_path.unlink(missing_ok=True)
+            return {
+                "stopped": terminated,
+                "reason": "stopped" if terminated else "terminate_failed",
+                "pid": record.pid,
+            }
 
 
 # ---------------------------------------------------------------------------
@@ -599,37 +723,43 @@ def append_audit_receipt(
 ) -> dict[str, Any]:
     """Append a hash-chained JSONL audit receipt without logging secrets or raw stdio."""
     path = Path(log_path)
-    next_seq = 0
-    prev_hash = GENESIS_HASH
+    lock_file = path.with_suffix(path.suffix + ".lck")
 
-    if path.exists():
-        lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        if lines:
-            last = json.loads(lines[-1])
-            next_seq = int(last["seq"]) + 1
-            prev_hash = str(last["hash"])
+    with _interprocess_file_lock(lock_file):
+        next_seq = 0
+        prev_hash = GENESIS_HASH
 
-    clean_payload = _sanitize_audit_payload(dict(payload))
-    timestamp_utc = _utc_now_iso()
-    receipt_hash = compute_receipt_hash(
-        next_seq,
-        timestamp_utc,
-        str(event_type),
-        prev_hash,
-        clean_payload,
-    )
-    record: dict[str, Any] = {
-        "seq": next_seq,
-        "timestamp_utc": timestamp_utc,
-        "event_type": str(event_type),
-        "prev_hash": prev_hash,
-        "payload": clean_payload,
-        "hash": receipt_hash,
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
-    return record
+        if path.exists():
+            lines = [
+                line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+            ]
+            if lines:
+                last = json.loads(lines[-1])
+                next_seq = int(last["seq"]) + 1
+                prev_hash = str(last["hash"])
+
+        clean_payload = _sanitize_audit_payload(dict(payload))
+        timestamp_utc = _utc_now_iso()
+        receipt_hash = compute_receipt_hash(
+            next_seq,
+            timestamp_utc,
+            str(event_type),
+            prev_hash,
+            clean_payload,
+        )
+        record: dict[str, Any] = {
+            "seq": next_seq,
+            "timestamp_utc": timestamp_utc,
+            "event_type": str(event_type),
+            "prev_hash": prev_hash,
+            "payload": clean_payload,
+            "hash": receipt_hash,
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
+            handle.flush()
+        return record
 
 
 def verify_audit_chain(log_path: Path) -> dict[str, Any]:
@@ -728,6 +858,7 @@ class WatchdogProbeResult:
     restored: bool = False
     restore_status: str = "not_needed"
     receipt_hash: str = ""
+    infrastructure_error: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -738,6 +869,7 @@ class WatchdogProbeResult:
             "restored": bool(self.restored),
             "restore_status": self.restore_status,
             "receipt_hash": self.receipt_hash,
+            "infrastructure_error": bool(self.infrastructure_error),
         }
 
 
@@ -750,6 +882,7 @@ class HookWatchdog:
         backup_dir: Path,
         audit_log: Path,
         *,
+        plugin_root: Path | None = None,
         interval_s: float = DEFAULT_WATCHDOG_INTERVAL_S,
         probe_timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
         runner: Callable[..., Any] | None = None,
@@ -757,30 +890,66 @@ class HookWatchdog:
         self.hooks_dir = Path(hooks_dir)
         self.backup_dir = Path(backup_dir)
         self.audit_log = Path(audit_log)
+        self.plugin_root = (
+            Path(plugin_root)
+            if plugin_root is not None
+            else (self.hooks_dir.parent if self.hooks_dir.name == "hooks" else self.hooks_dir)
+        )
         self.interval_s = float(interval_s)
         self.probe_timeout_s = float(probe_timeout_s)
         self.runner = runner
 
+    def _canary_script_path(self) -> Path:
+        return Path(__file__).resolve().parents[1] / "hook_isolation_canary.py"
+
     def build_probe_command(self) -> list[str]:
+        canary_script_path = self._canary_script_path()
         return [
             sys.executable,
             "-I",
             "-S",
             "-B",
-            "-m",
-            "fractalpus.hook_isolation_canary",
-            "--hooks-dir",
-            str(self.hooks_dir),
+            str(canary_script_path),
+            "--plugin-root",
+            str(self.plugin_root),
+            "--strict",
+            "--json",
         ]
 
     def snapshot_known_good(self) -> dict[str, Any]:
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         files_copied = 0
+        current_names: set[str] = set()
         if self.hooks_dir.is_dir():
             for entry in sorted(self.hooks_dir.iterdir()):
                 if entry.is_file() and not entry.is_symlink():
-                    _atomic_write_bytes(self.backup_dir / entry.name, entry.read_bytes())
+                    _atomic_copy_file(entry, self.backup_dir / entry.name)
+                    current_names.add(entry.name)
                     files_copied += 1
+
+        # Prune obsolete files and empty obsolete subdirectories in backup_dir.
+        for dirpath, dirnames, filenames in os.walk(self.backup_dir, topdown=False):
+            current_dir = Path(dirpath)
+            is_root = current_dir == self.backup_dir
+            for fname in filenames:
+                if not is_root or fname not in current_names:
+                    try:
+                        (current_dir / fname).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            for dname in dirnames:
+                sub_dir = current_dir / dname
+                if sub_dir.is_symlink():
+                    try:
+                        sub_dir.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        sub_dir.rmdir()
+                    except OSError:
+                        pass
+
         return {
             "snapshotted": files_copied > 0,
             "files_copied": files_copied,
@@ -811,7 +980,7 @@ class HookWatchdog:
         self.hooks_dir.mkdir(parents=True, exist_ok=True)
         files_restored = 0
         for entry in backup_files:
-            _atomic_write_bytes(self.hooks_dir / entry.name, entry.read_bytes())
+            _atomic_copy_file(entry, self.hooks_dir / entry.name)
             files_restored += 1
 
         return {
@@ -823,35 +992,63 @@ class HookWatchdog:
 
     def run_once(self, *, auto_restore: bool = True) -> WatchdogProbeResult:
         cmd = self.build_probe_command()
+        canary_script = self._canary_script_path()
         run_fn = self.runner if self.runner is not None else subprocess.run
         silent_kwargs = _silent_subprocess_kwargs()
 
         exit_code = -1
         timed_out = False
+        infrastructure_error = False
         error: str | None = None
 
-        try:
-            completed = run_fn(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=self.probe_timeout_s,
-                **silent_kwargs,
-            )
-            exit_code = int(getattr(completed, "returncode", -1))
-            if exit_code != 0:
-                error = f"probe_exit_{exit_code}"
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            exit_code = -1
-            error = "probe_timeout"
-        except OSError as exc:
-            exit_code = -1
-            error = str(exc)
+        if self.runner is None and not canary_script.is_file():
+            infrastructure_error = True
+            error = "missing_canary_script"
+        else:
+            try:
+                completed = run_fn(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=self.probe_timeout_s,
+                    **silent_kwargs,
+                )
+                exit_code = int(getattr(completed, "returncode", -1))
+                raw_stdout = getattr(completed, "stdout", None)
+                stdout_str = raw_stdout if isinstance(raw_stdout, str) else ""
 
-        ok = (exit_code == 0) and not timed_out
+                if stdout_str.strip():
+                    try:
+                        parsed = json.loads(stdout_str)
+                    except json.JSONDecodeError:
+                        infrastructure_error = True
+                        error = "probe_non_json_output"
+                    else:
+                        if not isinstance(parsed, dict):
+                            infrastructure_error = True
+                            error = "probe_non_json_output"
+                        elif exit_code != 0:
+                            error = f"probe_exit_{exit_code}"
+                        elif parsed.get("ok") is False:
+                            error = "probe_unhealthy"
+                elif self.runner is None:
+                    infrastructure_error = True
+                    error = "probe_non_json_output"
+                elif exit_code != 0:
+                    error = f"probe_exit_{exit_code}"
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                infrastructure_error = True
+                exit_code = -1
+                error = "probe_timeout"
+            except OSError as exc:
+                infrastructure_error = True
+                exit_code = -1
+                error = str(exc)
+
+        ok = (exit_code == 0) and not timed_out and not infrastructure_error and error is None
         if ok:
             snap = self.snapshot_known_good()
             receipt = append_audit_receipt(
@@ -871,6 +1068,7 @@ class HookWatchdog:
                 restored=False,
                 restore_status="not_needed",
                 receipt_hash=str(receipt["hash"]),
+                infrastructure_error=False,
             )
 
         restored = False
@@ -886,6 +1084,7 @@ class HookWatchdog:
             {
                 "exit_code": exit_code,
                 "timed_out": timed_out,
+                "infrastructure_error": infrastructure_error,
                 "error": error,
                 "restored": restored,
                 "restore_status": restore_status,
@@ -899,6 +1098,7 @@ class HookWatchdog:
             restored=restored,
             restore_status=restore_status,
             receipt_hash=str(receipt["hash"]),
+            infrastructure_error=infrastructure_error,
         )
 
 
@@ -1142,6 +1342,15 @@ class DiskPressureReaper:
         dry_run: bool = False,
         now: float | None = None,
     ) -> ReaperReport:
+        if (
+            isinstance(ttl_seconds, bool)
+            or not isinstance(ttl_seconds, (int, float))
+            or not math.isfinite(ttl_seconds)
+            or ttl_seconds < 0
+        ):
+            raise ValueError(
+                f"ttl_seconds must be a finite non-negative number, got {ttl_seconds!r}"
+            )
         current_time = time.time() if now is None else float(now)
         protected_resolved: list[Path] = [p.resolve() for p in self.protected_paths]
         if self.repo_root is not None:

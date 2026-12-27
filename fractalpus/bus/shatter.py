@@ -163,6 +163,19 @@ def expand_scope_globs(
     return sorted(matched)
 
 
+def _has_valid_publishable_lanes(report: Mapping[str, Any]) -> bool:
+    manifest = report.get("bus_launch_manifest")
+    if not isinstance(manifest, Mapping):
+        return False
+    lanes = manifest.get("conversations", manifest.get("missions"))
+    if not isinstance(lanes, list) or not lanes:
+        return False
+    if not all(isinstance(lane, Mapping) for lane in lanes):
+        return False
+    lane_count = int(report.get("lane_count") or 0)
+    return lane_count > 0
+
+
 def _emit_shatter_ledger_receipts(
     root: Path,
     report: Mapping[str, Any],
@@ -183,10 +196,15 @@ def _emit_shatter_ledger_receipts(
     stage0_count = int(report.get("stage0_strangler_count") or 0)
     micro_count = int(report.get("micro_lane_count") or 0)
     disjoint_verified = bool(report.get("disjoint_verified", False))
+    compile_succeeded = (
+        report.get("ok") is True
+        and report.get("disjoint_verified") is True
+        and _has_valid_publishable_lanes(report)
+    )
     written = report.get("written_artifacts") if isinstance(report.get("written_artifacts"), Mapping) else {}
     manifest_out = str(
         written.get("bus_launch_manifest_out")
-        or (Path(out_manifest).resolve().as_posix() if out_manifest else "")
+        or (Path(out_manifest).resolve().as_posix() if out_manifest and compile_succeeded else "")
     )
 
     wc_receipt: dict[str, Any] = {
@@ -213,7 +231,7 @@ def _emit_shatter_ledger_receipts(
 
         wc_final_state = (
             "effective"
-            if (report.get("disjoint_verified") is True and lane_count > 0)
+            if compile_succeeded
             else "terminal_run"
         )
         wc_detail = {
@@ -274,7 +292,7 @@ def _emit_shatter_ledger_receipts(
 
         voi_final_state = (
             "effective"
-            if (selected_count > 0 or skipped_count > 0)
+            if (compile_succeeded and (selected_count > 0 or skipped_count > 0))
             else "terminal_run"
         )
         voi_detail = {
@@ -346,11 +364,30 @@ def shatter_wave(
     )
 
     manifest = report.setdefault("bus_launch_manifest", {})
+    manifest["repo_root"] = str(root.resolve())
+    manifest["wave_id"] = resolved_wave_id
     metadata = manifest.setdefault("metadata", {})
     metadata["wave_id"] = resolved_wave_id
     report["wave_id"] = resolved_wave_id
 
-    if out_manifest is not None and not dry_run:
+    compile_succeeded = (
+        report.get("ok") is True
+        and report.get("disjoint_verified") is True
+        and _has_valid_publishable_lanes(report)
+    )
+    if not compile_succeeded:
+        report["ok"] = False
+        if not report.get("error"):
+            reasons: list[str] = []
+            if report.get("disjoint_verified") is not True:
+                reasons.append("disjoint_verified is not True")
+            if not _has_valid_publishable_lanes(report):
+                reasons.append("no valid lanes compiled")
+            if not reasons:
+                reasons.append("wave compilation failed (ok=False)")
+            report["error"] = "; ".join(reasons)
+
+    if out_manifest is not None and not dry_run and compile_succeeded:
         written = report.setdefault("written_artifacts", {})
         written["bus_launch_manifest_out"] = _atomic_write_json(
             Path(out_manifest),
@@ -364,7 +401,7 @@ def shatter_wave(
             resolved_wave_id=resolved_wave_id,
             epic_issue=epic_issue,
             granularity=granularity,
-            out_manifest=out_manifest,
+            out_manifest=out_manifest if compile_succeeded else None,
         )
     else:
         report["shatter_ledger_receipts"] = {

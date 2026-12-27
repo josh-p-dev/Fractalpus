@@ -781,9 +781,82 @@ def _has_valid_pre_pr_receipt(paths: list[Path], head_sha: str) -> bool:
 
 
 _SCAR_SUFFIXES = {
-    "python": (".py",), "rust": (".rs",), "typescript": (".ts", ".tsx"),
-    "javascript": (".js", ".jsx"), "blood": (".blood",), "shell": (".sh", ".ps1"),
+    "python": (".py", ".pyw", ".pyi"),
+    "rust": (".rs",),
+    "typescript": (".ts", ".tsx", ".mts", ".cts"),
+    "javascript": (".js", ".jsx", ".mjs", ".cjs"),
+    "blood": (".blood", ".bld"),
+    "shell": (".sh", ".bash", ".zsh", ".ps1", ".cmd", ".bat"),
 }
+
+_WAVE_INDEX_RE = re.compile(r"(?:rev|wave)[_-]?(\d+)", re.IGNORECASE)
+
+
+def _parse_wave_index_value(value: Any) -> int | None:
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        match = _WAVE_INDEX_RE.search(value.strip())
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _resolve_current_wave_index(repo_root: Path) -> int | None:
+    mission_path = repo_root / ".ops" / "MISSION.json"
+    try:
+        data = json.loads(mission_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    active_wave = data.get("active_wave")
+    if isinstance(active_wave, dict) and type(active_wave.get("wave_index")) is int:
+        return active_wave["wave_index"]
+    if type(data.get("wave_index")) is int:
+        return data["wave_index"]
+    candidates = []
+    if isinstance(active_wave, dict):
+        candidates.append(active_wave.get("wave"))
+    candidates.append(data.get("wave"))
+    for cand in candidates:
+        idx = _parse_wave_index_value(cand)
+        if idx is not None:
+            return idx
+    return None
+
+
+def _read_git_blob_stdlib(repo_root: Path, head_ref: str, rel: str) -> str | None:
+    """Read committed file content from `head_ref:rel`, returning None only if absent in `head_ref`."""
+    spec = f"{head_ref}:{rel}"
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "show", spec],
+        capture_output=True,
+        timeout=15,
+        check=False,
+        creationflags=_WIN32_NO_WINDOW,
+    )
+    if proc.returncode == 0:
+        return proc.stdout.decode("utf-8-sig", errors="replace")
+    check_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "cat-file", "-e", spec],
+        capture_output=True,
+        timeout=15,
+        check=False,
+        creationflags=_WIN32_NO_WINDOW,
+    )
+    if check_proc.returncode != 0:
+        head_proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{head_ref}^{{commit}}"],
+            capture_output=True,
+            timeout=15,
+            check=False,
+            creationflags=_WIN32_NO_WINDOW,
+        )
+        if head_proc.returncode == 0:
+            return None
+    err = (proc.stderr or check_proc.stderr or b"").decode("utf-8", errors="replace").strip()
+    raise RuntimeError(f"git show {spec} failed (rc={proc.returncode}): {err or 'unknown error'}")
 
 
 def _scar_glob_matches(path: str, pattern: str) -> bool:
@@ -864,7 +937,9 @@ def _scar_ast_line(tree: ast.Module, predicate: str) -> int | None:
     return None
 
 
-def _evaluate_compiled_scar_rules_stdlib(repo_root: Path, changed_files: list[str]) -> str | None:
+def _evaluate_compiled_scar_rules_stdlib(
+    repo_root: Path, changed_files: list[str], head_ref: str = "HEAD",
+) -> str | None:
     rules_path = repo_root / ".ops" / "rsi" / "compiled_scar_rules.json"
     context = ".ops/rsi/compiled_scar_rules.json"
     try:
@@ -878,12 +953,29 @@ def _evaluate_compiled_scar_rules_stdlib(repo_root: Path, changed_files: list[st
         if not data.get("rules"):
             return None
 
-        # Compile once per rule, then read and parse each applicable file at most once.
+        current_wave_index = _resolve_current_wave_index(repo_root)
+
+        # Compile once per rule, then read and parse each applicable committed blob at most once.
         active = []
         for rule in data["rules"]:
             if not isinstance(rule, dict):
                 raise ValueError("Invalid scar rule")
             if not rule.get("active", True) or rule.get("severity") not in ("P0", "P1"):
+                continue
+            raw_created = rule.get("created_wave_index")
+            created_idx = raw_created if type(raw_created) is int else None
+            if created_idx is None or created_idx == 0:
+                parsed_wave = _parse_wave_index_value(rule.get("wave_id"))
+                if parsed_wave is not None:
+                    created_idx = parsed_wave
+            expires_after = rule.get("expires_after_waves", 5)
+            if (
+                current_wave_index is not None
+                and type(created_idx) is int
+                and type(expires_after) is int
+                and expires_after > 0
+                and (current_wave_index - created_idx >= expires_after)
+            ):
                 continue
             context = str(rule["rule_id"])
             globs = rule.get("affected_globs") or []
@@ -899,6 +991,9 @@ def _evaluate_compiled_scar_rules_stdlib(repo_root: Path, changed_files: list[st
             is_ast = rule.get("kind") == "ast_predicate" or pattern.startswith("ast:")
             active.append((rule, suffixes, globs, None if is_ast else re.compile(pattern, re.MULTILINE)))
 
+        if not active:
+            return None
+
         for rel in changed_files:
             norm_rel = rel.replace("\\", "/")
             while norm_rel.startswith("./"):
@@ -908,28 +1003,30 @@ def _evaluate_compiled_scar_rules_stdlib(repo_root: Path, changed_files: list[st
             source = None
             tree = None
             for rule, suffixes, globs, regex in active:
-                if suffixes and not rel.lower().endswith(suffixes):
+                if suffixes and not norm_rel.lower().endswith(suffixes):
                     continue
-                if regex is None and not rel.lower().endswith(".py"):
+                if regex is None and not norm_rel.lower().endswith(_SCAR_SUFFIXES["python"]):
                     continue
-                if globs and not any(_scar_glob_matches(rel, g) for g in globs):
+                if globs and not any(_scar_glob_matches(norm_rel, g) for g in globs):
                     continue
-                context = f"{rule['rule_id']} in {rel}"
+                context = f"{rule['rule_id']} in {norm_rel}"
                 if source is None:
-                    path = repo_root / rel
-                    if not path.is_file() or path.is_symlink():
+                    source = _read_git_blob_stdlib(repo_root, head_ref, norm_rel)
+                    if source is None:
                         break
-                    source = path.read_text(encoding="utf-8-sig", errors="replace")
                 if regex is None:
                     if tree is None:
-                        tree = ast.parse(source, filename=rel)
+                        tree = ast.parse(source, filename=norm_rel)
                     line = _scar_ast_line(tree, rule["pattern_or_ast_predicate"])
                 else:
                     match = regex.search(source)
                     line = source.count("\n", 0, match.start()) + 1 if match else None
                 if line is not None:
                     return f"Blocked by compiled scar rule {context}:{line}: {rule.get('reason') or 'violation'}"
-    except (OSError, ValueError, KeyError, SyntaxError, re.error, RecursionError, OverflowError) as exc:
+    except (
+        OSError, ValueError, KeyError, SyntaxError, re.error,
+        RecursionError, OverflowError, RuntimeError, subprocess.SubprocessError,
+    ) as exc:
         _log_degraded("compiled_scar_rules", exc)
         return f"Blocked by compiled scar rule check: cannot evaluate {context} ({type(exc).__name__})."
     return None
@@ -938,22 +1035,36 @@ def _evaluate_compiled_scar_rules_stdlib(repo_root: Path, changed_files: list[st
 _DOC_SUFFIXES = (".md", ".markdown", ".txt", ".rst", ".adoc", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".ico")
 
 
-def _resolve_pre_pr_diff_stats(resolved_cwd: str) -> tuple[list[str], int, bool]:
+def _resolve_pre_pr_diff_stats(resolved_cwd: str) -> tuple[list[str], int, bool, set[str]]:
     """Distinguish a repository without a base from a failed diff."""
     def git(*args: str) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run(
-            ["git", "-C", resolved_cwd, *args], capture_output=True, timeout=5,
+            ["git", "-C", resolved_cwd, *args], capture_output=True, timeout=15,
             check=False, creationflags=_WIN32_NO_WINDOW,
         )
 
-    for base in ("origin/main", "main", "origin/master", "master", "HEAD~1"):
-        probe = git("rev-parse", "--verify", "--quiet", base)
+    base = ""
+    base_sha = ""
+    for candidate in ("origin/main", "main", "origin/master", "master", "HEAD~1"):
+        probe = git("rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}")
         if probe.returncode == 0:
+            base = candidate
+            base_sha = probe.stdout.decode("utf-8", "replace").strip().lower()
             break
         if probe.returncode != 1:
             probe.check_returncode()
     else:
-        return [], 0, False
+        return [], 0, False, set()
+
+    mb_proc = git("merge-base", base, "HEAD")
+    merge_base_sha = (
+        mb_proc.stdout.decode("utf-8", "replace").strip().lower()
+        if mb_proc.returncode == 0
+        else ""
+    )
+    expected_base_shas = {
+        sha for sha in (merge_base_sha, base_sha) if _HEX_40_RE.fullmatch(sha)
+    }
 
     diff = git("diff", "--numstat", "-z", f"{base}...HEAD")
     if diff.returncode:
@@ -976,10 +1087,12 @@ def _resolve_pre_pr_diff_stats(resolved_cwd: str) -> tuple[list[str], int, bool]
         files.append(path)
         if not path.startswith("docs/") and not path.lower().endswith(_DOC_SUFFIXES):
             code_loc += sum(int(n) for n in (added, deleted) if n != "-")
-    return files, code_loc, True
+    return files, code_loc, True, expected_base_shas
 
 
-def _has_valid_shift_left_astra_receipt(paths: list[Path], head_sha: str) -> tuple[bool, str]:
+def _has_valid_shift_left_astra_receipt(
+    paths: list[Path], head_sha: str, expected_base_shas: set[str] | None = None,
+) -> tuple[bool, str]:
     detail = "missing"
     for path in paths:
         try:
@@ -998,6 +1111,22 @@ def _has_valid_shift_left_astra_receipt(paths: list[Path], head_sha: str) -> tup
         elif not any(isinstance(ts, str) and ts.strip() for ts in (data.get("timestamp_utc"), data.get("timestamp"))):
             detail = "missing timestamp"
         else:
+            if expected_base_shas:
+                rec_merge_base = str(data.get("merge_base_sha") or "").strip().lower()
+                rec_base = str(data.get("base_sha") or "").strip().lower()
+                if not rec_merge_base and not rec_base:
+                    detail = "missing base_sha"
+                    continue
+                if rec_merge_base == head_sha or (not rec_merge_base and rec_base == head_sha):
+                    detail = "empty diff base==HEAD"
+                    continue
+                if rec_merge_base:
+                    if rec_merge_base not in expected_base_shas:
+                        detail = "mismatched merge_base_sha"
+                        continue
+                elif rec_base not in expected_base_shas:
+                    detail = "mismatched base_sha"
+                    continue
             for key in ("p0_count", "p1_count"):
                 count = data.get(key)
                 if type(count) is not int or count < 0:
@@ -1098,7 +1227,7 @@ def _check_pre_pr_receipt_guard(
                 ["git", "-C", resolved_cwd, "rev-parse", "--show-toplevel"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,
                 check=False,
                 creationflags=_WIN32_NO_WINDOW,
             )
@@ -1106,7 +1235,7 @@ def _check_pre_pr_receipt_guard(
                 ["git", "-C", resolved_cwd, "rev-parse", "HEAD"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,
                 check=False,
                 creationflags=_WIN32_NO_WINDOW,
             )
@@ -1146,17 +1275,19 @@ def _check_pre_pr_receipt_guard(
             min_code_loc = 30
 
         try:
-            changed_files, code_loc, _ = _resolve_pre_pr_diff_stats(resolved_cwd)
+            changed_files, code_loc, _, expected_base_shas = _resolve_pre_pr_diff_stats(resolved_cwd)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             _log_degraded("pre_pr_diff", exc)
             return f"Blocked: unable to verify pre-PR diff for HEAD {head_sha[:8]} ({type(exc).__name__})."
         if changed_files:
-            violation = _evaluate_compiled_scar_rules_stdlib(repo_root, changed_files)
+            violation = _evaluate_compiled_scar_rules_stdlib(repo_root, changed_files, head_ref=head_sha)
             if violation:
                 return violation
         if require_astra and code_loc > min_code_loc:
             astra_candidates = [path.with_suffix(".astra.json") for path in candidates]
-            valid, detail = _has_valid_shift_left_astra_receipt(astra_candidates, head_sha)
+            valid, detail = _has_valid_shift_left_astra_receipt(
+                astra_candidates, head_sha, expected_base_shas=expected_base_shas,
+            )
             if not valid:
                 return (
                     f"Blocked: shift-left Astra receipt for HEAD {head_sha[:8]} is invalid ({detail}). "
@@ -1611,7 +1742,7 @@ def _run_self_test() -> int:
             def fixture_git(*args: str) -> str:
                 return subprocess.run(
                     ["git", "-C", tmp_git, *args], capture_output=True, text=True,
-                    check=True, timeout=2, creationflags=_WIN32_NO_WINDOW,
+                    check=True, timeout=15, creationflags=_WIN32_NO_WINDOW,
                 ).stdout.strip()
 
             fixture_git("init", "-b", "feature")
@@ -1768,13 +1899,18 @@ def _run_self_test() -> int:
             code_sha = fixture_change("feature.py", "x = 1\n" * 30 + "subprocess.run(cmd)\n")
             astra_path = receipts_dir / f"{code_sha}.astra.json"
             passing = {
-                "head_sha": code_sha, "verdict": "PASS", "p0_count": 0, "p1_count": 0,
+                "head_sha": code_sha, "base_sha": head_sha, "merge_base_sha": head_sha,
+                "verdict": "PASS", "p0_count": 0, "p1_count": 0,
                 "timestamp_utc": "2026-12-25T07:00:00Z",
             }
             for overrides, detail in (
                 (None, "missing"),
                 ({"verdict": "FAIL"}, "verdict=FAIL"),
                 ({"head_sha": wrong_sha}, "wrong SHA"),
+                ({"base_sha": "", "merge_base_sha": ""}, "missing base_sha"),
+                ({"base_sha": code_sha, "merge_base_sha": ""}, "empty diff base==HEAD"),
+                ({"base_sha": wrong_sha, "merge_base_sha": ""}, "mismatched base_sha"),
+                ({"merge_base_sha": wrong_sha}, "mismatched merge_base_sha"),
                 ({"p0_count": 1}, "p0_count>0"),
                 ({"p1_count": 1}, "p1_count>0"),
                 ({"p0_count": False}, "invalid p0_count"),

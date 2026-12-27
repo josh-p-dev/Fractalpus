@@ -16,10 +16,12 @@ import uuid
 
 import pytest
 
+from fractalpus.architect import wave_compiler
 from fractalpus.astra_pool import cli as astra_cli
 from fractalpus.astra_pool import dispatcher as astra_dispatcher
 from fractalpus.commands import bus_cmd
 from fractalpus.frontier.wave_planner import globs_intersect, normalize_repo_glob
+from fractalpus.rsi import scar_compiler
 from fractalpus.rsi.scar_compiler import (
     COMPILED_RULES_RELPATH,
     GRAVEYARD_RELPATH,
@@ -561,7 +563,7 @@ def test_shift_left_astra_gate_decisions_and_config_override(
 
     repo = tmp_path / "repo"
     repo.mkdir()
-    _init_git_repo_with_origin_main(repo)
+    base_sha = _init_git_repo_with_origin_main(repo)
 
     # Doc-only PR (>30 .md LOC) without .astra.json -> allow
     _commit_and_write_ci_receipt(repo, {"docs/guide.md": "documentation line\n" * 40}, "docs: add guide")
@@ -578,6 +580,8 @@ def test_shift_left_astra_gate_decisions_and_config_override(
     wrong_sha = "0" * 40
     base_pass = {
         "head_sha": code_sha,
+        "base_sha": base_sha,
+        "merge_base_sha": base_sha,
         "verdict": "PASS",
         "p0_count": 0,
         "p1_count": 0,
@@ -591,6 +595,30 @@ def test_shift_left_astra_gate_decisions_and_config_override(
     _write_json(astra_receipt, {**base_pass, "head_sha": wrong_sha})
     assert guard_universal_safety.evaluate_command("gh pr create --title feat", cwd=str(repo))["decision"] == "deny"
 
+    # Missing base_sha and merge_base_sha -> deny
+    _write_json(astra_receipt, {k: v for k, v in base_pass.items() if k not in ("base_sha", "merge_base_sha")})
+    missing_base_res = guard_universal_safety.evaluate_command("gh pr create --title feat", cwd=str(repo))
+    assert missing_base_res["decision"] == "deny"
+    assert "missing base_sha" in missing_base_res["reason"]
+
+    # Empty diff (`audit-pr --base HEAD` -> base_sha == head_sha) -> deny
+    _write_json(astra_receipt, {**base_pass, "base_sha": code_sha, "merge_base_sha": ""})
+    empty_diff_res = guard_universal_safety.evaluate_command("gh pr create --title feat", cwd=str(repo))
+    assert empty_diff_res["decision"] == "deny"
+    assert "empty diff base==HEAD" in empty_diff_res["reason"]
+
+    # Mismatched base_sha -> deny
+    _write_json(astra_receipt, {**base_pass, "base_sha": wrong_sha, "merge_base_sha": ""})
+    mismatch_base_res = guard_universal_safety.evaluate_command("gh pr create --title feat", cwd=str(repo))
+    assert mismatch_base_res["decision"] == "deny"
+    assert "mismatched base_sha" in mismatch_base_res["reason"]
+
+    # Mismatched merge_base_sha -> deny
+    _write_json(astra_receipt, {**base_pass, "merge_base_sha": wrong_sha})
+    mismatch_mb_res = guard_universal_safety.evaluate_command("gh pr create --title feat", cwd=str(repo))
+    assert mismatch_mb_res["decision"] == "deny"
+    assert "mismatched merge_base_sha" in mismatch_mb_res["reason"]
+
     # verdict FAIL -> deny
     _write_json(astra_receipt, {**base_pass, "verdict": "FAIL"})
     assert guard_universal_safety.evaluate_command("gh pr create --title feat", cwd=str(repo))["decision"] == "deny"
@@ -598,6 +626,11 @@ def test_shift_left_astra_gate_decisions_and_config_override(
     # verdict PASS with p0_count=1 -> deny
     _write_json(astra_receipt, {**base_pass, "p0_count": 1})
     assert guard_universal_safety.evaluate_command("gh pr create --title feat", cwd=str(repo))["decision"] == "deny"
+
+    # SHA-matched PASS with base_sha only (matching dispatcher.py format) -> allow
+    _write_json(astra_receipt, {k: v for k, v in base_pass.items() if k != "merge_base_sha"})
+    base_only_res = guard_universal_safety.evaluate_command("gh pr create --title feat", cwd=str(repo))
+    assert base_only_res["decision"] == "allow", base_only_res
 
     # SHA-matched PASS with p0=0, p1=0 -> allow
     _write_json(astra_receipt, base_pass)
@@ -619,7 +652,7 @@ def test_compiled_scar_rules_block_ast_and_generic_regex_with_passing_receipts(
 
     repo = tmp_path / "repo"
     repo.mkdir()
-    _init_git_repo_with_origin_main(repo)
+    base_sha = _init_git_repo_with_origin_main(repo)
 
     code_sha = _commit_and_write_ci_receipt(
         repo,
@@ -637,6 +670,8 @@ def test_compiled_scar_rules_block_ast_and_generic_regex_with_passing_receipts(
         repo / ".ops" / "pre_pr_receipts" / f"{code_sha}.astra.json",
         {
             "head_sha": code_sha,
+            "base_sha": base_sha,
+            "merge_base_sha": base_sha,
             "verdict": "PASS",
             "p0_count": 0,
             "p1_count": 0,
@@ -708,6 +743,8 @@ def test_compiled_scar_rules_block_ast_and_generic_regex_with_passing_receipts(
         repo / ".ops" / "pre_pr_receipts" / f"{clean_sha}.astra.json",
         {
             "head_sha": clean_sha,
+            "base_sha": base_sha,
+            "merge_base_sha": base_sha,
             "verdict": "PASS",
             "p0_count": 0,
             "p1_count": 0,
@@ -716,6 +753,214 @@ def test_compiled_scar_rules_block_ast_and_generic_regex_with_passing_receipts(
     )
     clean_res = guard_universal_safety.evaluate_command("gh pr create --title feat", cwd=str(repo))
     assert clean_res["decision"] == "allow", clean_res
+
+
+def test_compiled_scar_hook_reads_committed_head_blobs_not_working_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_SKIP_PRE_PR_GATE", raising=False)
+    monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(tmp_path / "no-user-config.json"))
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base_sha = _init_git_repo_with_origin_main(repo)
+
+    bad_sha = _commit_and_write_ci_receipt(
+        repo,
+        {"pkg/check.py": ("STEP = 1\n" * 35) + "assert False\n"},
+        "feat: commit violating assert False",
+    )
+    _write_json(
+        repo / ".ops" / "pre_pr_receipts" / f"{bad_sha}.astra.json",
+        {
+            "head_sha": bad_sha,
+            "base_sha": base_sha,
+            "merge_base_sha": base_sha,
+            "verdict": "PASS",
+            "p0_count": 0,
+            "p1_count": 0,
+            "timestamp_utc": "2026-12-26T12:00:00Z",
+        },
+    )
+    _write_json(
+        repo / COMPILED_RULES_RELPATH,
+        {
+            "rules": [
+                {
+                    "rule_id": "AST-ASSERT-FALSE",
+                    "language": "python",
+                    "kind": "ast_predicate",
+                    "severity": "P0",
+                    "active": True,
+                    "affected_globs": ["**/*.py"],
+                    "reason": "no assert False",
+                    "pattern_or_ast_predicate": "ast:assert_false",
+                }
+            ]
+        },
+    )
+
+    # Unstaged dirty correction in working tree MUST NOT bypass committed HEAD violation.
+    target = repo / "pkg" / "check.py"
+    target.write_text(("STEP = 1\n" * 35) + "assert True\n", encoding="utf-8")
+    dirty_res = guard_universal_safety.evaluate_command("gh pr create --title dirty", cwd=str(repo))
+    assert dirty_res["decision"] == "deny", dirty_res
+    assert "AST-ASSERT-FALSE" in dirty_res["reason"]
+
+    # Missing/unlinked working-tree file MUST NOT bypass committed HEAD violation.
+    target.unlink()
+    missing_res = guard_universal_safety.evaluate_command("gh pr create --title missing", cwd=str(repo))
+    assert missing_res["decision"] == "deny", missing_res
+    assert "AST-ASSERT-FALSE" in missing_res["reason"]
+
+    # A committed deletion (file absent in HEAD) is skipped cleanly and allowed.
+    _git(repo, "rm", "-f", "pkg/check.py")
+    _git(repo, "commit", "-m", "chore: remove violating file")
+    deleted_sha = _git(repo, "rev-parse", "HEAD")
+    _write_json(
+        repo / ".ops" / "pre_pr_receipts" / f"{deleted_sha}.json",
+        {"head_sha": deleted_sha, "all_passed": True, "timestamp_utc": "2026-12-26T12:00:00Z"},
+    )
+    _write_json(
+        repo / ".ops" / "pre_pr_receipts" / f"{deleted_sha}.astra.json",
+        {
+            "head_sha": deleted_sha,
+            "base_sha": base_sha,
+            "merge_base_sha": base_sha,
+            "verdict": "PASS",
+            "p0_count": 0,
+            "p1_count": 0,
+            "timestamp_utc": "2026-12-26T12:00:00Z",
+        },
+    )
+    deleted_res = guard_universal_safety.evaluate_command("gh pr create --title removed", cwd=str(repo))
+    assert deleted_res["decision"] == "allow", deleted_res
+
+
+def test_compiled_scar_hook_enforces_wave_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_SKIP_PRE_PR_GATE", raising=False)
+    monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(tmp_path / "no-user-config.json"))
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base_sha = _init_git_repo_with_origin_main(repo)
+
+    code_sha = _commit_and_write_ci_receipt(
+        repo,
+        {"pkg/expire.py": ("STEP = 1\n" * 35) + "assert False\n"},
+        "feat: expiring rule target",
+    )
+    _write_json(
+        repo / ".ops" / "pre_pr_receipts" / f"{code_sha}.astra.json",
+        {
+            "head_sha": code_sha,
+            "base_sha": base_sha,
+            "merge_base_sha": base_sha,
+            "verdict": "PASS",
+            "p0_count": 0,
+            "p1_count": 0,
+            "timestamp_utc": "2026-12-26T12:00:00Z",
+        },
+    )
+    _write_json(
+        repo / COMPILED_RULES_RELPATH,
+        {
+            "rules": [
+                {
+                    "rule_id": "EXPIRE-SCAR-10",
+                    "language": "python",
+                    "kind": "ast_predicate",
+                    "severity": "P0",
+                    "active": True,
+                    "affected_globs": ["**/*.py"],
+                    "reason": "no assert False",
+                    "pattern_or_ast_predicate": "ast:assert_false",
+                    "wave_id": "rev10",
+                    "created_wave_index": 10,
+                    "expires_after_waves": 5,
+                }
+            ]
+        },
+    )
+
+    # Wave 14 (14 - 10 = 4 < 5): rule is active -> deny.
+    _write_json(repo / ".ops" / "MISSION.json", {"active_wave": {"wave": "rev14"}})
+    active_res = guard_universal_safety.evaluate_command("gh pr create --title wave14", cwd=str(repo))
+    assert active_res["decision"] == "deny", active_res
+    assert "EXPIRE-SCAR-10" in active_res["reason"]
+
+    # Wave 15 (15 - 10 = 5 >= 5): rule is expired -> allow.
+    _write_json(repo / ".ops" / "MISSION.json", {"active_wave": {"wave": "rev15"}})
+    expired_res = guard_universal_safety.evaluate_command("gh pr create --title wave15", cwd=str(repo))
+    assert expired_res["decision"] == "allow", expired_res
+
+
+def test_compiled_scar_extension_parity_across_compiler_and_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_SKIP_PRE_PR_GATE", raising=False)
+    monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(tmp_path / "no-user-config.json"))
+
+    # Every language & extension supported by scar_compiler._EXTENSIONS must be in hook _SCAR_SUFFIXES.
+    for lang, exts in scar_compiler._EXTENSIONS.items():
+        assert lang in guard_universal_safety._SCAR_SUFFIXES, f"Missing language {lang!r} in hook"
+        expected_suffixes = {f".{ext}" for ext in exts}
+        hook_suffixes = set(guard_universal_safety._SCAR_SUFFIXES[lang])
+        assert expected_suffixes.issubset(hook_suffixes), (
+            f"Extension mismatch for {lang!r}: missing {expected_suffixes - hook_suffixes}"
+        )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base_sha = _init_git_repo_with_origin_main(repo)
+
+    mts_sha = _commit_and_write_ci_receipt(
+        repo,
+        {"pkg/view.mts": ("export const v = 1;\n" * 35) + "export const out = unreliable(input);\n"},
+        "feat: add view.mts",
+    )
+    _write_json(
+        repo / ".ops" / "pre_pr_receipts" / f"{mts_sha}.astra.json",
+        {
+            "head_sha": mts_sha,
+            "base_sha": base_sha,
+            "merge_base_sha": base_sha,
+            "verdict": "PASS",
+            "p0_count": 0,
+            "p1_count": 0,
+            "timestamp_utc": "2026-12-26T12:00:00Z",
+        },
+    )
+    _write_json(
+        repo / COMPILED_RULES_RELPATH,
+        {
+            "rules": [
+                {
+                    "rule_id": "TS-MTS-01",
+                    "language": "typescript",
+                    "kind": "regex",
+                    "severity": "P1",
+                    "active": True,
+                    "affected_globs": ["pkg/**"],
+                    "reason": "avoid unreliable() in TypeScript",
+                    "pattern_or_ast_predicate": r"\bunreliable\(",
+                    "counterexample": "unreliable(input)",
+                    "source_pr": "#2583",
+                }
+            ]
+        },
+    )
+
+    compiler_res = evaluate_compiled_scar_rules(["pkg/view.mts"], repo_root=repo)
+    assert compiler_res["passed"] is False, compiler_res
+    assert any(v["rule_id"] == "TS-MTS-01" and v["path"] == "pkg/view.mts" for v in compiler_res["violations"])
+
+    hook_res = guard_universal_safety.evaluate_command("gh pr create --title mts", cwd=str(repo))
+    assert hook_res["decision"] == "deny", hook_res
+    assert "TS-MTS-01" in hook_res["reason"]
+    assert "pkg/view.mts" in hook_res["reason"]
 
 
 def test_hook_isolation_canary_strict_all_probes_pass() -> None:
@@ -758,7 +1003,14 @@ def test_hook_isolation_canary_strict_all_probes_pass() -> None:
     assert report["ok"] is True
     assert report["isolated"] is True
     assert report["violations"] == []
-    assert len(report["probes"]) == 5
+    probe_names = {p["name"] for p in report["probes"]}
+    assert {
+        "benign_command",
+        "benign_edit",
+        "secret_command",
+        "forbidden_write",
+        "session_start",
+    }.issubset(probe_names)
     assert all(p["ok"] is True for p in report["probes"])
 
 
@@ -842,3 +1094,559 @@ def test_bus_shatter_rejects_path_traversal_fail_closed(
     err = capsys.readouterr().err
     assert rc == 2
     assert ".." in err or "traversal" in err.lower()
+
+
+# ---------------------------------------------------------------------------
+# 5. Astra P1 Regression Tests (#2, #3, #5, #6, #7, #8, #9, #12, #13)
+# ---------------------------------------------------------------------------
+
+
+def test_astra_manifest_audit_pr_slot_does_not_write_pre_pr_receipt(
+    fake_codex: dict,
+) -> None:
+    """P1 #2: Only audit_pr_worktree() may issue .astra.json receipts (not a colliding manifest slot)."""
+    repo: Path = fake_codex["repo"]
+    head_sha: str = fake_codex["head_sha"]
+    expected_merge_base = _git(repo, "merge-base", "origin/main", "HEAD").lower()
+    receipt_path = repo / ".ops" / "pre_pr_receipts" / f"{head_sha}.astra.json"
+    fake_codex["set_response"]("Verdict: PASS\n\nP0: 0, P1: 0, P2: 0\nClean.\n")
+
+    manifest_path = repo / "audit_slot_manifest.json"
+    _write_json(
+        manifest_path,
+        {
+            "conversations": [
+                {
+                    "slot": "audit-pr",
+                    "mode": "audit",
+                    "owned_globs": [],
+                    "brief_markdown": "general read-only audit",
+                }
+            ]
+        },
+    )
+
+    manifest_res = astra_cli.dispatch_bus_manifest_to_astra(manifest_path, repo_root=repo)
+    assert manifest_res["ok"] is True
+    assert manifest_res["missions"][0]["verdict"] == "PASS"
+    assert not receipt_path.exists()
+
+    pool_res = astra_dispatcher.run_astra_pool(
+        [
+            astra_dispatcher.AstraMissionSpec(
+                slot="audit-pr",
+                mode="audit",
+                cwd=".",
+                prompt="read-only audit via pool",
+            )
+        ],
+        repo_root=repo,
+    )
+    assert pool_res["ok"] is True
+    assert not receipt_path.exists()
+
+    audit_res = astra_dispatcher.audit_pr_worktree(repo, base="origin/main")
+    assert audit_res["ok"] is True
+    assert receipt_path.is_file()
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["head_sha"] == head_sha
+    assert receipt["base_sha"] == receipt["base_sha"].lower() == expected_merge_base
+    assert receipt["merge_base_sha"] == receipt["merge_base_sha"].lower() == expected_merge_base
+
+
+def test_astra_manifest_mode_preservation_and_rejection(fake_codex: dict) -> None:
+    """P1 #3: Preserve review mode; reject unknown modes and read_only+challenger conflicts upfront."""
+    repo: Path = fake_codex["repo"]
+    fake_codex["set_response"]("Verdict: PASS\nReview complete.\n")
+
+    review_manifest = repo / "review_manifest.json"
+    _write_json(
+        review_manifest,
+        {
+            "conversations": [
+                {
+                    "slot": "review-lane",
+                    "mode": "review",
+                    "owned_globs": [],
+                    "brief_markdown": "review only",
+                }
+            ]
+        },
+    )
+    dry_res = astra_cli.dispatch_bus_manifest_to_astra(review_manifest, repo_root=repo, dry_run=True)
+    assert dry_res["ok"] is True
+    assert dry_res["missions"][0]["mode"] == "review"
+
+    live_res = astra_cli.dispatch_bus_manifest_to_astra(review_manifest, repo_root=repo)
+    assert live_res["ok"] is True
+    assert live_res["missions"][0]["mode"] == "review"
+    assert fake_codex["spawn_count"]() == 1
+
+    bogus_manifest = repo / "bogus_mode_manifest.json"
+    _write_json(
+        bogus_manifest,
+        {
+            "conversations": [
+                {
+                    "slot": "bad-mode",
+                    "mode": "bogus",
+                    "owned_globs": ["pkg/a.py"],
+                    "brief_markdown": "invalid mode",
+                }
+            ]
+        },
+    )
+    with pytest.raises(ValueError, match="Unsupported Astra mission mode"):
+        astra_cli.dispatch_bus_manifest_to_astra(bogus_manifest, repo_root=repo)
+    assert fake_codex["spawn_count"]() == 1
+
+    conflict_manifest = repo / "conflict_mode_manifest.json"
+    _write_json(
+        conflict_manifest,
+        {
+            "conversations": [
+                {
+                    "slot": "conflict-lane",
+                    "mode": "challenger",
+                    "read_only": True,
+                    "owned_globs": ["pkg/a.py"],
+                    "brief_markdown": "contradictory flags",
+                }
+            ]
+        },
+    )
+    with pytest.raises(ValueError, match="incompatible"):
+        astra_cli.dispatch_bus_manifest_to_astra(conflict_manifest, repo_root=repo)
+    assert fake_codex["spawn_count"]() == 1
+
+
+def test_astra_pool_depends_on_dag_ordering_failure_blocking_and_cycles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 #5: Enforce depends_on DAG order, block dependents on failure, and reject cycles/unknown deps."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo_with_origin_main(repo, {"pkg/a.py": "A = 1\n", "pkg/b.py": "B = 2\n"})
+
+    events_log = tmp_path / "dag_events.jsonl"
+    child_script = tmp_path / "dag_fake_codex.py"
+    child_script.write_text(
+        """\
+import json, os, sys, time
+from pathlib import Path
+
+prompt = sys.stdin.buffer.read().decode("utf-8")
+out = Path(sys.argv[sys.argv.index("-o") + 1])
+log = Path(os.environ["DAG_EVENTS_LOG"])
+slot = "lane-a" if "MARKER_LANE_A" in prompt else "lane-b"
+with log.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"event": f"{slot}:start"}) + "\\n")
+if slot == "lane-a":
+    time.sleep(0.05)
+mode = os.environ.get("DAG_LANE_A_MODE", "pass")
+if slot == "lane-a" and mode == "fail":
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"event": f"{slot}:fail"}) + "\\n")
+    sys.exit(1)
+out.write_text(f"Verdict: PASS\\nCompleted {slot}.\\n", encoding="utf-8")
+with log.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"event": f"{slot}:end"}) + "\\n")
+""",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(tmp_path / "no-user-config.json"))
+    monkeypatch.setenv("CODEX_CLI_PATH", sys.executable)
+    monkeypatch.setenv("DAG_EVENTS_LOG", str(events_log))
+    monkeypatch.setattr(
+        astra_dispatcher,
+        "resolve_adaptive_concurrency",
+        lambda: {"effective_concurrency": 4},
+    )
+
+    real_popen = subprocess.Popen
+
+    def launch(argv, *args, **kwargs):
+        if Path(argv[0]).resolve() == Path(sys.executable).resolve() and len(argv) > 1 and argv[1] == "exec":
+            argv = [sys.executable, "-B", str(child_script), *argv[1:]]
+        return real_popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+
+    # (c) Cycle and unknown dependency rejected upfront before any spawn.
+    cycle_specs = [
+        astra_dispatcher.AstraMissionSpec(
+            slot="lane-a", mode="challenger", cwd=".", owned_globs=["pkg/a.py"],
+            prompt="MARKER_LANE_A", depends_on=["lane-b"],
+        ),
+        astra_dispatcher.AstraMissionSpec(
+            slot="lane-b", mode="challenger", cwd=".", owned_globs=["pkg/b.py"],
+            prompt="MARKER_LANE_B", depends_on=["lane-a"],
+        ),
+    ]
+    with pytest.raises(ValueError, match="Circular dependency"):
+        astra_dispatcher.run_astra_pool(cycle_specs, repo_root=repo)
+    assert not events_log.exists()
+
+    unknown_specs = [
+        astra_dispatcher.AstraMissionSpec(
+            slot="lane-b", mode="challenger", cwd=".", owned_globs=["pkg/b.py"],
+            prompt="MARKER_LANE_B", depends_on=["does-not-exist"],
+        ),
+    ]
+    with pytest.raises(ValueError, match="unknown dependency"):
+        astra_dispatcher.run_astra_pool(unknown_specs, repo_root=repo)
+    assert not events_log.exists()
+
+    # (a) Dependent lane-b runs strictly AFTER lane-a finishes.
+    ordered_specs = [
+        astra_dispatcher.AstraMissionSpec(
+            slot="lane-b", mode="challenger", cwd=".", owned_globs=["pkg/b.py"],
+            prompt="MARKER_LANE_B", depends_on=["lane-a"],
+        ),
+        astra_dispatcher.AstraMissionSpec(
+            slot="lane-a", mode="challenger", cwd=".", owned_globs=["pkg/a.py"],
+            prompt="MARKER_LANE_A",
+        ),
+    ]
+    monkeypatch.setenv("DAG_LANE_A_MODE", "pass")
+    pass_res = astra_dispatcher.run_astra_pool(ordered_specs, repo_root=repo)
+    assert pass_res["ok"] is True
+    events = [row["event"] for row in _read_jsonl(events_log)]
+    assert events.index("lane-a:end") < events.index("lane-b:start"), events
+
+    # (b) When prerequisite lane-a fails, lane-b is NOT spawned and is marked skipped=True, ok=False.
+    events_log.unlink()
+    monkeypatch.setenv("DAG_LANE_A_MODE", "fail")
+    fail_res = astra_dispatcher.run_astra_pool(ordered_specs, repo_root=repo)
+    assert fail_res["ok"] is False
+    by_slot = {m["slot"]: m for m in fail_res["missions"]}
+    assert by_slot["lane-a"]["ok"] is False
+    assert by_slot["lane-b"]["skipped"] is True
+    assert by_slot["lane-b"]["ok"] is False
+    fail_events = [row["event"] for row in _read_jsonl(events_log)]
+    assert all(not ev.startswith("lane-b:") for ev in fail_events), fail_events
+
+
+def test_bus_launch_astra_resolves_manifest_once_from_caller_cwd(
+    fake_codex: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P1 #6: Relative --manifest resolves once against caller CWD, not re-resolved against --repo-root."""
+    repo: Path = fake_codex["repo"]
+    fake_codex["set_response"]("Verdict: PASS\nCompleted.\n")
+
+    caller_dir = tmp_path / "caller_dir"
+    caller_dir.mkdir()
+    _write_json(
+        caller_dir / "manifest.json",
+        {
+            "conversations": [
+                {"slot": "from-caller", "owned_globs": ["pkg/a.py"], "brief_markdown": "caller manifest"}
+            ]
+        },
+    )
+    _write_json(
+        repo / "manifest.json",
+        {
+            "conversations": [
+                {"slot": "from-repo", "owned_globs": ["pkg/b.py"], "brief_markdown": "repo manifest"}
+            ]
+        },
+    )
+
+    monkeypatch.chdir(caller_dir)
+    rc = bus_cmd._dispatch_bus(
+        ["launch", "--engine", "astra", "--manifest", "manifest.json", "--repo-root", str(repo)]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert out["ok"] is True
+    assert [m["slot"] for m in out["missions"]] == ["from-caller"]
+    assert fake_codex["spawn_count"]() == 1
+
+
+def test_bus_shatter_to_astra_launch_cross_directory_propagates_root_and_wave(
+    fake_codex: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P1 #7: Shatter manifest launched from another directory targets repo A and propagates wave_id."""
+    repo: Path = fake_codex["repo"]
+    fake_codex["set_response"]("Verdict: PASS\nCross-dir lane done.\n")
+    _write_json(repo / ".ops" / "MISSION.json", {"active_wave": {"wave": "rev57-cross-dir"}})
+
+    manifest_out = tmp_path / f"shatter-{uuid.uuid4().hex[:8]}.json"
+    rc = bus_cmd._dispatch_bus(
+        [
+            "shatter",
+            "--epic",
+            "2583",
+            "--scope",
+            "pkg/*.py",
+            "--out",
+            str(manifest_out),
+            "--repo-root",
+            str(repo),
+            "--json",
+        ]
+    )
+    shatter_out = json.loads(capsys.readouterr().out)
+    assert rc == 0, shatter_out
+    manifest = json.loads(manifest_out.read_text(encoding="utf-8"))
+    assert manifest["repo_root"] == str(repo.resolve())
+    assert manifest["wave_id"] == "rev57-cross-dir"
+
+    other_dir = tmp_path / "elsewhere"
+    other_dir.mkdir()
+    monkeypatch.chdir(other_dir)
+
+    res = astra_cli.dispatch_bus_manifest_to_astra(manifest_out)
+    assert res["ok"] is True
+    assert res["wave_id"] == "rev57-cross-dir"
+    assert all(Path(m["cwd"]).resolve() == repo.resolve() for m in res["missions"])
+    assert not (other_dir / ".ops" / "capability_ledger.jsonl").exists()
+
+    ledger_rows = _read_jsonl(repo / ".ops" / "capability_ledger.jsonl")
+    astra_events = [e for e in ledger_rows if e.get("capability_id") == "astra-pool"]
+    assert astra_events
+    assert all(e["detail"]["wave_id"] == "rev57-cross-dir" for e in astra_events)
+
+
+def test_bus_shatter_failed_compile_preserves_out_and_emits_terminal_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P1 #8: Failed wave compilation preserves existing --out, exits non-zero, and records terminal_run."""
+    _init_git_repo_with_origin_main(tmp_path, {"pkg/alpha.py": "def alpha():\n    return 1\n"})
+    manifest_out = tmp_path / "existing_manifest.json"
+    sentinel = '{"sentinel": "preserve-existing-manifest"}\n'
+    manifest_out.write_text(sentinel, encoding="utf-8")
+
+    def fake_compile_parallel_wave(*args, **kwargs):
+        return {
+            "ok": False,
+            "disjoint_verified": True,
+            "lane_count": 1,
+            "voi_selected_count": 1,
+            "bus_launch_manifest": {
+                "conversations": [
+                    {"slot": "lane-1", "owned_globs": ["pkg/alpha.py"], "brief_markdown": "alpha"}
+                ]
+            },
+        }
+
+    monkeypatch.setattr(wave_compiler, "compile_parallel_wave", fake_compile_parallel_wave)
+
+    rc = bus_cmd._dispatch_bus(
+        [
+            "shatter",
+            "--epic",
+            "2583",
+            "--scope",
+            "pkg/*.py",
+            "--out",
+            str(manifest_out),
+            "--repo-root",
+            str(tmp_path),
+            "--json",
+        ]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert rc != 0
+    assert out["ok"] is False
+    assert manifest_out.read_text(encoding="utf-8") == sentinel
+
+    events = _read_jsonl(tmp_path / ".ops" / "capability_ledger.jsonl")
+    wc_final = [e for e in events if e.get("capability_id") == "wave_compiler" and e.get("state") != "invoked"]
+    voi_final = [e for e in events if e.get("capability_id") == "voi_planner" and e.get("state") != "invoked"]
+    assert len(wc_final) == 1 and wc_final[0]["state"] == "terminal_run"
+    assert len(voi_final) == 1 and voi_final[0]["state"] == "terminal_run"
+
+
+def test_scar_compiler_routes_external_win_path_and_behavior_calls_to_graveyard(
+    tmp_path: Path,
+) -> None:
+    """P1 #9: External Windows paths and behavior-dependent calls like service.get() route to graveyard."""
+    repo_ext = tmp_path / "repo_ext"
+    repo_ext.mkdir()
+    _write_json(repo_ext / ".ops" / "MISSION.json", {"active_wave": {"wave": "rev57-test"}})
+
+    external_report = (
+        "Verdict: FAIL\n\n"
+        "1. [P1] Stale cache lookup in `D:\\other_repo\\src\\service.py:85` calling `service.get()`\n"
+        "Counterexample:\n"
+        "```python\n"
+        "service.get()\n"
+        "```\n"
+    )
+    ext_res = compile_scars_from_astra_report(
+        external_report,
+        repo_root=repo_ext,
+        source_pr="#2583",
+        wave_id="rev57-test",
+    )
+    assert ext_res["promoted_count"] == 0
+    assert ext_res["graveyard_count"] == 1
+    assert not (repo_ext / COMPILED_RULES_RELPATH).exists()
+
+    unrelated = repo_ext / "unrelated.py"
+    unrelated.write_text("result = service.get()\n", encoding="utf-8")
+    eval_res = evaluate_compiled_scar_rules(["unrelated.py"], repo_root=repo_ext)
+    assert eval_res["passed"] is True
+    assert eval_res["violations"] == []
+
+    repo_in = tmp_path / "repo_in"
+    repo_in.mkdir()
+    _write_json(repo_in / ".ops" / "MISSION.json", {"active_wave": {"wave": "rev57-test"}})
+    in_repo_report = (
+        "Verdict: FAIL\n\n"
+        "1. [P1] Stale cache lookup in `src/service.py:85` calling `service.get()`\n"
+        "Counterexample:\n"
+        "```python\n"
+        "service.get()\n"
+        "```\n"
+    )
+    in_res = compile_scars_from_astra_report(
+        in_repo_report,
+        repo_root=repo_in,
+        source_pr="#2583",
+        wave_id="rev57-test",
+    )
+    assert in_res["promoted_count"] == 0
+    assert in_res["graveyard_count"] == 1
+    assert not (repo_in / COMPILED_RULES_RELPATH).exists()
+
+
+def test_scar_harvester_mixed_format_p0_p1_preserved_with_compile_rules(
+    tmp_path: Path,
+) -> None:
+    """P1 #12: Mixed unnumbered P0 under ## P0 and numbered P1 under ## P1 both survive --compile-rules."""
+    reports_dir = tmp_path / "reports"
+    reports_dir.mkdir()
+    (reports_dir / "astra_pr42.md").write_text(
+        """\
+Verdict: FAIL
+
+## P0
+Missing lease teardown in `fractalpus/lease.py` allows stale input execution after abort.
+
+## P1
+1. [P1] Missing creationflags on subprocess.run in `fractalpus/runner.py`
+Counterexample:
+```python
+subprocess.run(["git", "status"])
+```
+""",
+        encoding="utf-8",
+    )
+    out_jsonl = tmp_path / "scars.jsonl"
+    rules_out = tmp_path / "compiled_rules.json"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(REPO_ROOT / "scripts" / "scar_harvester.py"),
+            "--input-dir",
+            str(reports_dir),
+            "--out",
+            str(out_jsonl),
+            "--format",
+            "jsonl",
+            "--repo-root",
+            str(tmp_path),
+            "--rules-out",
+            str(rules_out),
+            "--compile-rules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        creationflags=_NO_WINDOW,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    rows = _read_jsonl(out_jsonl)
+    severities = {row["severity"] for row in rows}
+    assert {"P0", "P1"}.issubset(severities), rows
+    assert any(row["severity"] == "P0" and "fractalpus/lease.py" in row["affected_paths"] for row in rows), rows
+    assert any(row["severity"] == "P1" and "fractalpus/runner.py" in row["affected_paths"] for row in rows), rows
+
+
+def test_scar_harvester_merge_existing_compile_rules_preserves_verified_id(
+    tmp_path: Path,
+) -> None:
+    """P1 #13: Reharvesting a verified PR #7 finding with --merge-existing --compile-rules keeps one verified ID."""
+    reports_dir = tmp_path / "reports"
+    reports_dir.mkdir()
+    (reports_dir / "astra_pr7.md").write_text(
+        """\
+Verdict: FAIL
+
+1. [P0] Missing creationflags on subprocess.run in `fractalpus/example.py`
+Counterexample:
+```python
+subprocess.run(["git", "status"])
+```
+""",
+        encoding="utf-8",
+    )
+    out_jsonl = tmp_path / "scars.jsonl"
+    rules_out = tmp_path / "compiled_rules.json"
+
+    # Initial harvest creates canonical record ID.
+    init_proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(REPO_ROOT / "scripts" / "scar_harvester.py"),
+            "--input-dir",
+            str(reports_dir),
+            "--out",
+            str(out_jsonl),
+            "--format",
+            "jsonl",
+            "--repo-root",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        creationflags=_NO_WINDOW,
+    )
+    assert init_proc.returncode == 0, init_proc.stderr or init_proc.stdout
+    initial_rows = _read_jsonl(out_jsonl)
+    assert len(initial_rows) == 1
+    verified_id = initial_rows[0]["id"]
+    assert initial_rows[0]["source_pr"] == "#7"
+
+    # Mark existing record verified.
+    initial_rows[0]["status"] = "verified"
+    out_jsonl.write_text(json.dumps(initial_rows[0]) + "\n", encoding="utf-8")
+
+    # Reharvest with --merge-existing --compile-rules: must keep the single verified ID and not re-promote.
+    reharvest_proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(REPO_ROOT / "scripts" / "scar_harvester.py"),
+            "--input-dir",
+            str(reports_dir),
+            "--out",
+            str(out_jsonl),
+            "--format",
+            "jsonl",
+            "--repo-root",
+            str(tmp_path),
+            "--rules-out",
+            str(rules_out),
+            "--merge-existing",
+            "--compile-rules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        creationflags=_NO_WINDOW,
+    )
+    assert reharvest_proc.returncode == 0, reharvest_proc.stderr or reharvest_proc.stdout
+    merged_rows = _read_jsonl(out_jsonl)
+    assert len(merged_rows) == 1, merged_rows
+    assert merged_rows[0]["id"] == verified_id
+    assert merged_rows[0]["status"] == "verified"
+    assert not rules_out.exists() or not json.loads(rules_out.read_text(encoding="utf-8")).get("rules")

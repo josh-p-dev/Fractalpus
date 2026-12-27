@@ -187,7 +187,7 @@ def _dispatch_launch_astra(astra_args: list[str]) -> int:
         print("error: --engine astra requires --manifest (or --registry-json)", file=sys.stderr)
         return 2
 
-    manifest_path = Path(args.manifest)
+    manifest_path = Path(args.manifest).resolve()
     if not manifest_path.is_file():
         print(f"error: manifest file does not exist: {args.manifest}", file=sys.stderr)
         return 2

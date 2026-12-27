@@ -48,6 +48,7 @@ class AstraMissionSpec:
     timeout_s: int = 480
     source_pr: str = "#0"
     compile_scars: bool = True
+    depends_on: list[str] = field(default_factory=list)
 
 
 def resolve_active_wave_id(repo_root: Path | None = None, explicit: str = "") -> str:
@@ -151,15 +152,23 @@ def parse_astra_audit_report(report_text: str, *, exit_code: int = 0) -> dict[st
 def write_astra_pre_pr_receipt(
     repo_root: Path, *, head_sha: str, base_sha: str, base_ref: str,
     parsed: Mapping[str, Any], report_path: Path | None = None, output_sha256: str = "",
-    model: str = "", effort: str = "", wave_id: str = "",
+    model: str = "", effort: str = "", wave_id: str = "", merge_base_sha: str = "",
 ) -> Path:
     head_sha = head_sha.lower()
     if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
         raise ValueError("Expected a full HEAD SHA")
+    resolved_base_sha = base_sha.lower()
+    resolved_merge_base_sha = (
+        merge_base_sha.lower()
+        if merge_base_sha
+        else (_git_sha(repo_root, "merge-base", base_ref, "HEAD") if base_ref else "")
+        or resolved_base_sha
+    )
     path = repo_root / ".ops/pre_pr_receipts" / f"{head_sha}.astra.json"
     receipt = dict(
         schema_version="1.0", verdict=parsed["verdict"], head_sha=head_sha,
-        base_sha=base_sha, base_ref=base_ref, p0_count=parsed.get("p0_count", 0),
+        base_sha=resolved_base_sha, merge_base_sha=resolved_merge_base_sha,
+        base_ref=base_ref, p0_count=parsed.get("p0_count", 0),
         p1_count=parsed.get("p1_count", 0), p2_count=parsed.get("p2_count", 0),
         findings=parsed.get("findings", []), model=model, effort=effort,
         report_path=str(report_path or ""), output_sha256=output_sha256,
@@ -201,8 +210,50 @@ def _claim(claims: list[tuple[str, str]], slot: str, pattern: str) -> None:
     claims.append((slot, pattern))
 
 
+def _validate_dependencies(missions: Sequence[AstraMissionSpec]) -> dict[str, list[str]]:
+    """Reject unknown, malformed, or circular lane dependencies before dispatch."""
+    slot_map = {m.slot.casefold(): m.slot for m in missions}
+    deps_by_slot: dict[str, list[str]] = {}
+    in_degree: dict[str, int] = {}
+    dependents: dict[str, list[str]] = {m.slot: [] for m in missions}
+    for m in missions:
+        raw_deps = m.depends_on
+        if not isinstance(raw_deps, (tuple, list)):
+            raise ValueError(f"{m.slot}: depends_on must be a list of slot names")
+        resolved: list[str] = []
+        seen: set[str] = set()
+        for dep in raw_deps:
+            if not isinstance(dep, str) or not dep.strip():
+                raise ValueError(f"{m.slot}: invalid dependency name {dep!r}")
+            key = dep.strip().casefold()
+            if key not in slot_map:
+                raise ValueError(f"{m.slot}: unknown dependency {dep!r}")
+            canonical = slot_map[key]
+            if canonical == m.slot:
+                raise ValueError(f"{m.slot}: circular dependency on itself")
+            if canonical not in seen:
+                seen.add(canonical)
+                resolved.append(canonical)
+                dependents[canonical].append(m.slot)
+        deps_by_slot[m.slot] = resolved
+        in_degree[m.slot] = len(resolved)
+    queue = [m.slot for m in missions if in_degree[m.slot] == 0]
+    visited = 0
+    while queue:
+        current = queue.pop(0)
+        visited += 1
+        for child in dependents[current]:
+            in_degree[child] -= 1
+            if in_degree[child] == 0:
+                queue.append(child)
+    if visited != len(missions):
+        cyclic = sorted(slot for slot, deg in in_degree.items() if deg > 0)
+        raise ValueError(f"Circular dependency detected among slots: {', '.join(cyclic)}")
+    return deps_by_slot
+
+
 def validate_disjoint_missions(missions: Sequence[AstraMissionSpec]) -> None:
-    """Reject ambiguous ownership and duplicate slots before any process starts."""
+    """Reject ambiguous ownership, duplicate slots, and invalid dependencies before start."""
     slots: set[str] = set()
     claims: list[tuple[str, str]] = []
     for m in missions:
@@ -217,6 +268,7 @@ def validate_disjoint_missions(missions: Sequence[AstraMissionSpec]) -> None:
             raise ValueError(f"{m.slot}: a writable mission requires owned_globs")
         for raw in m.owned_globs:
             _claim(claims, m.slot, _normalize(raw))
+    _validate_dependencies(missions)
 
 
 def _physical(cwd: Path, pattern: str = "") -> str:
@@ -328,8 +380,10 @@ def _record_audit(
         if _audit_refs(root, base) != refs:
             result["error"] = "audit_refs_changed"
             return
+        merge_base_sha = _git_sha(root, "merge-base", base, "HEAD") or base_sha
         path = write_astra_pre_pr_receipt(
-            root, head_sha=head_sha, base_sha=base_sha, base_ref=base, parsed=parsed,
+            root, head_sha=head_sha, base_sha=base_sha, merge_base_sha=merge_base_sha,
+            base_ref=base, parsed=parsed,
             report_path=Path(m.output_path) if result.get("output_bytes") else None,
             output_sha256=result.get("output_sha256", ""), model=m.model,
             effort=result["effort"], wave_id=result["wave_id"],
@@ -342,6 +396,7 @@ def _record_audit(
 
 def _run_one(
     m: AstraMissionSpec, portable: ModuleType, exe: Path, ledger: Path, wave_id: str,
+    *, issue_pr_receipt: bool = False,
 ) -> dict[str, Any]:
     effort = m.effort
     if effort == "auto":
@@ -358,7 +413,7 @@ def _run_one(
     execution_id = uuid.uuid4().hex
     result = dict(slot=m.slot, mode=m.mode, model=m.model, effort=effort, wave_id=wave_id,
                   cwd=str(m.cwd), output_path=str(output), execution_id=execution_id)
-    audit = m.slot == "audit-pr"
+    audit = bool(issue_pr_receipt)
     if audit:
         match = re.search(r"\bgit\s+diff\s+(\S+?)\.\.\.HEAD\b", m.prompt)
         base = match[1] if match else "origin/main"
@@ -421,42 +476,85 @@ def _run_one(
     return result
 
 
+def _is_dependency_satisfied(dep_result: Mapping[str, Any]) -> bool:
+    if not dep_result.get("ok") or dep_result.get("exit_code", 0) != 0:
+        return False
+    if dep_result.get("mode") in ("audit", "review"):
+        return dep_result.get("verdict") not in ("FAIL", "BLOCK MERGE")
+    return True
+
+
 def run_astra_pool(
     missions: Sequence[AstraMissionSpec], *, repo_root: str | Path,
     dry_run: bool = False, max_concurrency: int | None = None, wave_id: str = "",
+    _issue_pr_receipt: bool = False,
 ) -> dict[str, Any]:
-    """Validate the whole batch, then collect per-slot results in manifest order."""
+    """Validate the whole batch, then run DAG waves and return results in manifest order."""
     if not missions:
         raise ValueError("Expected at least one mission")
+    if _issue_pr_receipt and (len(missions) != 1 or missions[0].mode != "audit"):
+        raise ValueError("PR receipt issuance is restricted to a single read-only audit mission")
     if max_concurrency is not None and (type(max_concurrency) is not int or max_concurrency <= 0):
         raise ValueError("max_concurrency must be a positive integer")
     root = Path(repo_root).resolve()
     wave_id = resolve_active_wave_id(root, wave_id)
     portable = load_plugin_script("invoke_astra_portable")
     jobs = _plan(missions, root, portable)
+    deps_by_slot = _validate_dependencies(jobs)
     if dry_run:
         return {"ok": True, "dry_run": True, "wave_id": wave_id, "missions": [
             dict(slot=m.slot, mode=m.mode, cwd=str(m.cwd), output_path=str(m.output_path),
-                 model=m.model, effort=m.effort, owned_globs=list(m.owned_globs), timeout_s=m.timeout_s)
+                 model=m.model, effort=m.effort, owned_globs=list(m.owned_globs),
+                 depends_on=list(deps_by_slot[m.slot]), timeout_s=m.timeout_s)
             for m in jobs
         ]}
 
     exe = portable.discover_codex_exe().resolve()
     ledger = root / ".ops/capability_ledger.jsonl"
-    results = {}
-    pending = iter(jobs)
-    active = {}
+    results: dict[str, dict[str, Any]] = {}
+    remaining = {job.slot: job for job in jobs}
+    active: dict[Any, str] = {}
     limited = False
-    # ThreadPoolExecutor creates threads lazily. Only submit work for the
-    # current headroom so a 429 can stop admission before queued jobs launch.
+    # ThreadPoolExecutor creates threads lazily. Only submit ready jobs for the
+    # current headroom so a 429 can stop admission and dependencies run in DAG order.
     with ThreadPoolExecutor(max_workers=max_concurrency or len(jobs)) as pool:
         while True:
+            progressed = True
+            while progressed:
+                progressed = False
+                for slot in list(remaining):
+                    failed_deps = [
+                        dep for dep in deps_by_slot[slot]
+                        if dep in results and not _is_dependency_satisfied(results[dep])
+                    ]
+                    if failed_deps:
+                        job = remaining.pop(slot)
+                        results[slot] = dict(
+                            slot=slot,
+                            mode=job.mode,
+                            ok=False,
+                            skipped=True,
+                            depends_on=list(deps_by_slot[slot]),
+                            error=f"prerequisite failed: {', '.join(failed_deps)}",
+                        )
+                        progressed = True
+
             capacity = resolve_adaptive_concurrency()["effective_concurrency"]
-            while not limited and len(active) < min(capacity, max_concurrency or len(jobs)):
-                job = next(pending, None)
-                if job is None:
-                    break
-                active[pool.submit(_run_one, job, portable, exe, ledger, wave_id)] = job.slot
+            limit = min(capacity, max_concurrency or len(jobs))
+            if not limited and len(active) < limit:
+                ready = [
+                    job for job in remaining.values()
+                    if all(dep in results and _is_dependency_satisfied(results[dep]) for dep in deps_by_slot[job.slot])
+                ]
+                for job in ready:
+                    if len(active) >= limit:
+                        break
+                    remaining.pop(job.slot)
+                    future = pool.submit(
+                        _run_one, job, portable, exe, ledger, wave_id,
+                        issue_pr_receipt=_issue_pr_receipt,
+                    )
+                    active[future] = job.slot
             if not active:
                 break
             done, _ = wait(active, return_when=FIRST_COMPLETED)
@@ -468,8 +566,8 @@ def run_astra_pool(
                     result = dict(slot=slot, ok=False, error=str(exc))
                 results[slot] = result
                 limited |= result.get("error") == "rate_limited"
-    for job in pending:
-        results[job.slot] = dict(slot=job.slot, ok=False, error="deferred_after_429")
+    for slot in list(remaining):
+        results[slot] = dict(slot=slot, ok=False, error="deferred_after_429")
     return {"ok": all(r["ok"] for r in results.values()), "dry_run": False, "wave_id": wave_id,
             "missions": [results[m.slot] for m in jobs]}
 
@@ -484,6 +582,7 @@ def audit_pr_worktree(
     head_sha, base_sha = _audit_refs(root, base)
     if not head_sha or not base_sha:
         raise ValueError(f"No merge base for {base} and HEAD in {root}")
+    merge_base_sha = _git_sha(root, "merge-base", base, "HEAD") or base_sha
     wave_id = resolve_active_wave_id(root, wave_id)
     mission = AstraMissionSpec(
         slot="audit-pr", mode="audit", cwd=".", effort=effort, timeout_s=timeout_s,
@@ -497,15 +596,20 @@ def audit_pr_worktree(
             "or there are any P0 or P1 findings."
         ),
     )
-    pool = run_astra_pool([mission], repo_root=root, wave_id=wave_id)
+    pool = run_astra_pool([mission], repo_root=root, wave_id=wave_id, _issue_pr_receipt=True)
     result = pool["missions"][0]
     verdict = result.get("verdict", "UNKNOWN")
     receipt = result.get("astra_receipt", {})
-    if receipt and (receipt["head_sha"], receipt["base_sha"]) != (head_sha, base_sha):
+    if receipt and (
+        receipt["head_sha"] != head_sha
+        or receipt["base_sha"] != base_sha
+        or receipt.get("merge_base_sha", merge_base_sha) != merge_base_sha
+    ):
         raise ValueError("Audit refs changed during dispatch")
     return dict(
         ok=pool["ok"] and verdict == "PASS", verdict=verdict, head_sha=head_sha,
-        base_sha=base_sha, base_ref=base, p0_count=result.get("p0_count", 0),
+        base_sha=base_sha, merge_base_sha=merge_base_sha, base_ref=base,
+        p0_count=result.get("p0_count", 0),
         p1_count=result.get("p1_count", 0), p2_count=result.get("p2_count", 0),
         findings=result.get("findings", []), astra_receipt_path=result.get("astra_receipt_path"),
         astra_receipt=receipt, scar_compilation=result.get("scar_compilation"),

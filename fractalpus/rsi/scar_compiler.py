@@ -89,8 +89,11 @@ _FENCE = re.compile(
     re.MULTILINE | re.DOTALL,
 )
 _INLINE = re.compile(r"`([^`\n]+)`")
+_LINE_COL = re.compile(r"[:#]L?\d+(?:[-:]\d+)?(?:,\d+(?:[-:]\d+)?)*$")
+_WIN_ABS_RE = re.compile(r"^[A-Za-z]:[/\\]")
+_WAVE_INDEX_RE = re.compile(r"(?:rev|wave)[_-]?(\d+)", re.I)
 _PATH = re.compile(
-    r"(?<![\w.:/\\-])(?:\./)?(?:[\w.-]+[/\\])*[\w.-]+\."
+    r"(?<![\w.:/\\-])(?:[A-Za-z]:[/\\]|/|\./)?(?:[\w.-]+[/\\])*[\w.-]+\."
     r"(?:" + "|".join(_LANGUAGES) + r"|md|jsonl?|ya?ml|toml|txt|sql|go|cpp|c|h)\b",
     re.I,
 )
@@ -139,7 +142,7 @@ def _example(text: str) -> tuple[str, str]:
         if _CALL.search(snippet) or _CODE.search(snippet):
             return snippet.strip(), ""
     for snippet in inline:
-        if not _PATH.fullmatch(snippet.split(":")[0]) and re.search(
+        if not _PATH.fullmatch(_LINE_COL.sub("", snippet)) and re.search(
             r"\w+\.\w+|[=:!<>]=", snippet
         ):
             return snippet.strip(), ""
@@ -329,8 +332,9 @@ _SUBPROCESS = (
     "subprocess.check_call",
     "subprocess.check_output",
 )
-_BANNED = ("os.system", "eval", "pickle.loads")
+_BANNED = ("os.system", "eval", "exec", "pickle.loads")
 _WORKTREE = r"""\brm\s+-(?:rf|fr)\s+(?:--\s+)?[^\n;&|]*?worktrees?\b"""
+_FORBIDDEN_TOKEN = re.compile(r"FORBIDDEN_[A-Z0-9_]{3,}")
 
 
 def _infer_pattern(code: str, context: str, language: str) -> str:
@@ -362,38 +366,121 @@ def _infer_pattern(code: str, context: str, language: str) -> str:
         # Don't turn a guarded call or corrected example into a literal ban.
         if any(name in source.calls for name in (*_SUBPROCESS, *_BANNED, "yaml.load")):
             return ""
-    # A literal example is intentionally narrower than a ban on the whole API.
-    call = _CALL.search(code)
-    if (
-        call
-        and len(call[1]) >= 4
-        and call[1] not in ("print", "range", "open", "list", "dict", "main")
-    ):
-        if ")" in code[call.end() :] and not code.startswith(
-            ("def ", "class ", "function ")
-        ):
-            return r"(?<!\w)" + re.escape(code) + r"(?!\w)"
-    if re.fullmatch(r"[\w.]{4,}\s*(?:==|=|:)\s*(?:true|false|True|False|0|null)", code):
-        return r"(?<!\w)" + re.escape(code) + r"(?!\w)"
+    if _FORBIDDEN_TOKEN.fullmatch(code.strip()):
+        return r"(?<!\w)" + re.escape(code.strip()) + r"(?!\w)"
     return ""
 
 
-def _globs(finding: Mapping[str, Any]) -> list[str]:
+def _derive_wave_index(wave_id: str, explicit: int = 0) -> int:
+    if explicit:
+        return int(explicit)
+    match = _WAVE_INDEX_RE.search(wave_id or "")
+    return int(match.group(1)) if match else 0
+
+
+def _collapse_posix_parts(rest: str) -> list[str] | None:
+    parts: list[str] = []
+    for seg in rest.lstrip("/").split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(seg)
+    return parts
+
+
+def _normalize_single_glob(raw: Any, repo_root: Path | None = None) -> str | None:
+    """Return a normalized repo-relative POSIX path/glob, or None if unresolved."""
+    cleaned = _LINE_COL.sub(
+        "",
+        str(raw).strip().strip("`'\"").replace("\\", "/"),
+    )
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned:
+        return None
+    is_win_abs = bool(_WIN_ABS_RE.match(cleaned))
+    is_posix_abs = cleaned.startswith("/")
+    if is_win_abs or is_posix_abs:
+        if repo_root is None:
+            return None
+        root_resolved = Path(repo_root).resolve(strict=False)
+        root_posix = root_resolved.as_posix().rstrip("/")
+        if is_win_abs and _WIN_ABS_RE.match(root_posix):
+            if cleaned[:2].lower() != root_posix[:2].lower():
+                return None
+            parts = _collapse_posix_parts(cleaned[2:])
+            root_parts = _collapse_posix_parts(root_posix[2:])
+            if parts is None or root_parts is None or len(parts) < len(root_parts):
+                return None
+            if [p.lower() for p in parts[: len(root_parts)]] != [
+                r.lower() for r in root_parts
+            ]:
+                return None
+            rel_parts = parts[len(root_parts) :]
+            return "/".join(rel_parts) if rel_parts else None
+        if is_posix_abs and root_posix.startswith("/"):
+            parts = _collapse_posix_parts(cleaned)
+            root_parts = _collapse_posix_parts(root_posix)
+            if (
+                parts is None
+                or root_parts is None
+                or len(parts) < len(root_parts)
+                or parts[: len(root_parts)] != root_parts
+            ):
+                return None
+            rel_parts = parts[len(root_parts) :]
+            return "/".join(rel_parts) if rel_parts else None
+        try:
+            rel = Path(cleaned).resolve(strict=False).relative_to(root_resolved)
+        except ValueError:
+            return None
+        rel_str = rel.as_posix().lstrip("/")
+        if not rel_str or rel_str == "." or ".." in rel_str.split("/"):
+            return None
+        return rel_str
+    if ":" in cleaned or ".." in cleaned.split("/"):
+        return None
+    return cleaned
+
+
+def _globs_with_status(
+    finding: Mapping[str, Any], repo_root: Path | None = None
+) -> tuple[list[str], bool]:
     paths = finding.get("affected_globs", finding.get("affected_paths")) or []
     if isinstance(paths, str):
         paths = [paths]
-    result = []
+    result: list[str] = []
+    unresolved = False
     for path in paths:
-        rel = re.sub(
-            r"[:#]L?\d+(?:[-:]\d+)?$",
-            "",
-            str(path).strip("`").replace("\\", "/").removeprefix("./"),
-        )
-        if not rel or rel.startswith("/") or ":" in rel or ".." in rel.split("/"):
-            raise ValueError(f"Expected a repository-relative glob, got {path!r}")
+        rel = _normalize_single_glob(path, repo_root=repo_root)
+        if rel is None:
+            unresolved = True
+            continue
         if rel not in result:
             result.append(rel)
-    return sorted(result)
+    return sorted(result), not unresolved
+
+
+def _globs(finding: Mapping[str, Any], repo_root: Path | None = None) -> list[str]:
+    paths, _ = _globs_with_status(finding, repo_root=repo_root)
+    return paths
+
+
+def _resolve_finding_scope(
+    finding: Mapping[str, Any], repo_root: Path | None = None
+) -> tuple[list[str], bool]:
+    if finding.get("affected_globs", finding.get("affected_paths")):
+        return _globs_with_status(finding, repo_root=repo_root)
+    title = str(finding.get("title") or "")
+    reason = str(finding.get("reason") or finding.get("description") or "")
+    inferred = _paths(f"{title}\n{reason}")
+    if inferred:
+        return _globs_with_status({"affected_paths": inferred}, repo_root=repo_root)
+    return [], True
 
 
 def _digest(*values: Any) -> str:
@@ -407,6 +494,7 @@ def synthesize_candidate_rule(
     source_pr: str = "#0",
     expires_after_waves: int = DEFAULT_EXPIRES_AFTER_WAVES,
     created_wave_index: int = 0,
+    repo_root: Path | None = None,
 ) -> CompiledScarRule | None:
     """Translate concrete evidence only. The caller must still run the promotion gate."""
     severity = str(finding.get("severity", "")).upper()
@@ -418,7 +506,9 @@ def synthesize_candidate_rule(
     title = str(finding.get("title") or "")
     reason = str(finding.get("reason") or finding.get("description") or title)
     code = str(finding.get("counterexample") or finding.get("snippet") or "")
-    paths = _globs(finding)
+    paths, scope_resolved = _resolve_finding_scope(finding, repo_root=repo_root)
+    if not scope_resolved:
+        return None
     language = str(
         finding.get("language") or (_language(paths[0]) if paths else "generic")
     ).lower()
@@ -460,6 +550,10 @@ def synthesize_candidate_rule(
         and "hook" in (title + reason).lower()
     ):
         paths = ["hooks/**"]
+    raw_wave_idx = finding.get("created_wave_index")
+    effective_wave_index = (
+        int(raw_wave_idx) if raw_wave_idx else _derive_wave_index(wave_id, created_wave_index)
+    )
     identity = _digest(language, kind, pattern, severity, paths, source_pr)
     return CompiledScarRule(
         rule_id="scar-rule-" + identity[:16],
@@ -476,7 +570,7 @@ def synthesize_candidate_rule(
             finding.get("expires_after_waves", expires_after_waves)
         ),
         title=title,
-        created_wave_index=int(finding.get("created_wave_index", created_wave_index)),
+        created_wave_index=effective_wave_index,
         created_at_utc=str(finding.get("created_at_utc") or ""),
     )
 
@@ -639,8 +733,10 @@ def _graveyard_event(
     pr: str,
     expires: int,
     now: str,
+    *,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    paths = _globs(finding)
+    paths, _ = _resolve_finding_scope(finding, repo_root=repo_root)
     title = str(finding.get("title") or finding.get("reason") or "Astra finding")
     code = str(finding.get("counterexample") or "")
     severity = finding["severity"].upper()
@@ -714,14 +810,16 @@ def compile_scars_from_findings(
             finding.get("severity")
         ).upper() not in ("P0", "P1"):
             continue
+        _, scope_resolved = _resolve_finding_scope(finding, repo_root=root)
         candidate = synthesize_candidate_rule(
             finding,
             wave_id=wave,
             source_pr=source_pr,
             expires_after_waves=expires_after_waves,
             created_wave_index=created_wave_index,
+            repo_root=root,
         )
-        rejection = "no deterministic rule"
+        rejection = "unresolved scope" if not scope_resolved else "no deterministic rule"
         if candidate:
             test = self_test_scar_rule(candidate, clean_corpus=clean_corpus)
             if test["passed"]:
@@ -742,6 +840,7 @@ def compile_scars_from_findings(
                 str(finding.get("source_pr") or source_pr),
                 int(finding.get("expires_after_waves", expires_after_waves)),
                 now,
+                repo_root=root,
             )
         )
     if promoted:

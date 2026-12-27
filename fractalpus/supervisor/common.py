@@ -187,6 +187,9 @@ TERMINAL_DONE_STATUSES = frozenset({
 TERMINAL_STATUS_ALIASES: dict[str, str] = {"done": "completed"}
 
 
+_NONBLOCKING_EMIT_SEMAPHORE = threading.BoundedSemaphore(8)
+
+
 def _emit_supervisor_decision_effect(
     *,
     module_name: str,
@@ -198,6 +201,9 @@ def _emit_supervisor_decision_effect(
     after: object,
     receipt_id: str = "",
     ops_dir: Path | str | None = None,
+    provenance: str = "live_execution",
+    crash_count: int = 0,
+    nonblocking: bool = False,
 ) -> None:
     """Fail-open emission of a DecisionContractV1/DecisionEffectV1 organ activation record."""
     try:
@@ -217,8 +223,8 @@ def _emit_supervisor_decision_effect(
         "schema_version": "DecisionEffectV1",
         "producer_id": organ_id,
         "claimed_state": "EFFECTIVE" if effective else "INVOKED",
-        "provenance": "live_execution",
-        "crash_count": 0 if effective else 1,
+        "provenance": provenance,
+        "crash_count": max(0, int(crash_count)),
         "behavioral_delta": {
             "changed": bool(effective),
             "before": str(before),
@@ -226,20 +232,42 @@ def _emit_supervisor_decision_effect(
             "receipt_id": str(receipt_id),
         },
     }
-    try:
-        record_organ_activation(
-            organ_id,
-            phase=f"supervisor:{action}",
-            invoked=True,
-            effective=bool(effective),
-            provenance="live_execution",
-            decision_contract=decision_contract,
-            decision_effect=decision_effect,
-            detail={"action": action},
-            ops_dir=eff_ops,
+
+    def _emit_once() -> None:
+        try:
+            record_organ_activation(
+                organ_id,
+                phase=f"supervisor:{action}",
+                invoked=True,
+                effective=bool(effective),
+                provenance=provenance,
+                decision_contract=decision_contract,
+                decision_effect=decision_effect,
+                detail={"action": action},
+                ops_dir=eff_ops,
+            )
+        except Exception:
+            return None
+
+    if nonblocking:
+        if not _NONBLOCKING_EMIT_SEMAPHORE.acquire(blocking=False):
+            return None
+
+        def _emit_nb() -> None:
+            try:
+                _emit_once()
+            finally:
+                _NONBLOCKING_EMIT_SEMAPHORE.release()
+
+        thread = threading.Thread(
+            target=_emit_nb,
+            name=f"supervisor-telemetry-{module_name}-{action}",
+            daemon=True,
         )
-    except Exception:
+        thread.start()
         return None
+
+    _emit_once()
 
 
 def classify_terminal_status(
@@ -436,6 +464,7 @@ def notify_and_maybe_retire_on_done(
                 before=f"done:{cid}:{status or 'empty'}",
                 after=f"notified={receipt['notified_parent']},retired={receipt['retired']},errors={len(receipt['errors'])}",
                 receipt_id=f"done:{cid}",
+                crash_count=1 if receipt["errors"] else 0,
             )
             return receipt
     receipt["active_children"] = live_children
@@ -455,6 +484,7 @@ def notify_and_maybe_retire_on_done(
         before=f"done:{cid}:{status or 'empty'}",
         after=f"notified={receipt['notified_parent']},retired={receipt['retired']},errors={len(receipt['errors'])}",
         receipt_id=f"done:{cid}",
+        crash_count=1 if receipt["errors"] else 0,
     )
     return receipt
 

@@ -616,7 +616,8 @@ def prune_shift_cards(
         action="prune_shift_cards",
         consumer_id="supervisor.card_prune_consumer",
         activation_mechanism="fractalpus.supervisor.cards:prune_shift_cards",
-        effective=bool(len(pruned) > 0 or scanned > 0),
+        effective=False if dry_run else bool(len(pruned) > 0),
+        provenance="dry_run" if dry_run else "live_execution",
         before=f"scanned:{scanned},dry_run:{bool(dry_run)}",
         after=f"pruned:{len(pruned)},dry_run:{bool(dry_run)}",
         receipt_id=f"prune:{resolved_shifts_dir.name if resolved_shifts_dir is not None else 'none'}",
@@ -1162,6 +1163,7 @@ def rebind_children(
                 before=f"manifest:{mp.name}",
                 after="error:manifest_read_failed,rc:2",
                 receipt_id=f"rebind:{clean_new_parent}",
+                crash_count=1,
             )
             return {"action": "rebind", "error": f"Failed to read manifest {mp}: {exc}"}, 2
         if not isinstance(manifest, dict) or not isinstance(manifest.get("conversations"), list):
@@ -1782,10 +1784,12 @@ def rebind_children(
         action="rebind_children",
         consumer_id="supervisor.rebind_consumer",
         activation_mechanism="fractalpus.supervisor.cards:rebind_children",
-        effective=bool(exit_code == 0),
+        effective=False if dry_run else bool(exit_code == 0),
+        provenance="dry_run" if dry_run else "live_execution",
         before=f"from:{old_parent_summary or 'unknown'},discovered:{discovered_count}",
         after=f"to:{clean_new_parent},rebound:{len(rebound)},unchanged:{len(unchanged)},skipped:{len(skipped)},rc:{exit_code}",
         receipt_id=f"rebind:{clean_new_parent}",
+        crash_count=1 if (notify_errors or had_card_write_error) else 0,
     )
     return result, exit_code
 

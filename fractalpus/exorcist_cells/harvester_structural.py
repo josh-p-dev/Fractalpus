@@ -48,6 +48,7 @@ from .models import (
     _is_test_path,
     _utc_now_iso,
     emit_exorcist_decision_effect,
+    exorcist_ops_dir_context,
 )
 
 
@@ -629,15 +630,16 @@ def harvest_repo_evidence(
     files, file_scan_truncated = _iter_repo_files(
         root, max_files=effective_max_files
     )
-    instruction_docs = _facade_attr(
-        "_harvest_instruction_docs", _harvest_instruction_docs
-    )(files, max_doc_chars=effective_max_doc_chars)
-    git_arch = _facade_attr("_harvest_git_archaeology", _harvest_git_archaeology)(
-        root, files, max_doc_chars=effective_max_doc_chars
-    )
-    structural, unparseable_py = _facade_attr(
-        "_harvest_structural_inventory", _harvest_structural_inventory
-    )(files, max_doc_chars=effective_max_doc_chars)
+    with exorcist_ops_dir_context(root / ".ops"):
+        instruction_docs = _facade_attr(
+            "_harvest_instruction_docs", _harvest_instruction_docs
+        )(files, max_doc_chars=effective_max_doc_chars)
+        git_arch = _facade_attr("_harvest_git_archaeology", _harvest_git_archaeology)(
+            root, files, max_doc_chars=effective_max_doc_chars
+        )
+        structural, unparseable_py = _facade_attr(
+            "_harvest_structural_inventory", _harvest_structural_inventory
+        )(files, max_doc_chars=effective_max_doc_chars)
     council_packets = _facade_attr(
         "_build_council_review_packets", _build_council_review_packets
     )(instruction_docs, git_arch, structural)
@@ -700,6 +702,7 @@ def harvest_repo_evidence(
         ),
         receipt_id=f"evidence_packet:{root.name}:{packet.harvested_utc}",
         effective=True,
+        ops_dir=root / ".ops",
         detail={
             "scanned_file_count": len(files),
             "instruction_doc_count": len(instruction_docs),

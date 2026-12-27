@@ -275,7 +275,7 @@ def render_exorcism_report_markdown(
         after=f"markdown:{len(rendered)}_chars:{len(lines)}_lines",
         receipt_id=f"render:{assessment.repo_name}:{ev.harvested_utc}",
         effective=bool(rendered),
-        ops_dir=None,
+        ops_dir=Path(assessment.repo_root) / ".ops" if assessment.repo_root else None,
         detail={
             "repo_name": assessment.repo_name,
             "evaluation_mode": assessment.evaluation_mode,
@@ -629,6 +629,7 @@ def _persist_exorcism_receipt(repo_root: Path, receipt: dict[str, Any]) -> Path:
             after=f"receipt_write_failed:{type(exc).__name__}",
             receipt_id=receipt_id,
             effective=False,
+            crash_count=1,
             ops_dir=ops_dir,
             detail={
                 "receipt_path": receipt_path.as_posix(),

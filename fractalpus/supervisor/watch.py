@@ -260,13 +260,13 @@ def validate_supervisor_contract(
         raise
 
     bounds_dict = eff_bounds.to_dict()
-    if adaptive_inflight:
-        bounds_dict["max_inflight_tasks"] = max(eff_bounds.max_inflight_tasks, len(entries))
     result = {
         "valid": True,
         "schema_version": eff_contract.schema_version,
         "max_depth": eff_contract.max_depth,
         "entry_count": len(entries),
+        "watched_entry_count": len(entries),
+        "adaptive_inflight": bool(adaptive_inflight),
         "bounds": bounds_dict,
     }
     _emit_supervisor_decision_effect(
@@ -498,6 +498,7 @@ def record_supervisor_outcome(
             effective=False,
             before={"evaluator_id": evaluator_id, "store_configured": True},
             after={"recorded": False, "reason": "error", "error": str(exc)},
+            crash_count=1,
         )
         return None
 
@@ -935,12 +936,45 @@ def cmd_watch(
                     state_by_cid[res.item] = (
                         res.value if res.ok and res.value is not None else "UNKNOWN"
                     )
+                # Mid-RPC local re-check ONCE per RPC batch (O(N), not O(N^2)).
+                for e_re in entries:
+                    s_re, c_re = e_re["slot"], e_re["conversation_id"]
+                    k_re = (s_re, c_re)
+                    if done_by_key[k_re][0]:
+                        continue
+                    done_by_key[k_re] = _safe_check_done(dp_by_key[k_re], c_re, s_re)
+                if args.wake_mode == "all" and all(
+                    done_by_key[(e_all["slot"], e_all["conversation_id"])][0] for e_all in entries
+                ):
+                    all_done_entries = [(e_all["slot"], e_all["conversation_id"], "DONE") for e_all in entries]
+                    for s_done, c_done, _ in all_done_entries:
+                        _record_done_outcome(s_done, c_done)
+                    line = _local_status_line()
+                    if line != last_line:
+                        print(f"[{elapsed:6.1f}s] {line}", flush=True)
+                        last_line = line
+                    print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {all_done_entries}", flush=True)
+                    _persist_watch_status("completed")
+                    return 0
 
             for e in entries:
                 slot, cid = e["slot"], e["conversation_id"]
                 key = (slot, cid)
                 done_ok, done_state = done_by_key[key]
+                if not done_ok and cid not in state_by_cid:
+                    # In serial `any` mode, refresh this entry before issuing its RPC.
+                    done_ok, done_state = _safe_check_done(dp_by_key[key], cid, slot)
+                    done_by_key[key] = (done_ok, done_state)
                 if done_ok:
+                    if args.wake_mode == "any":
+                        _record_done_outcome(slot, cid)
+                        line = _local_status_line()
+                        if line != last_line:
+                            print(f"[{elapsed:6.1f}s] {line}", flush=True)
+                            last_line = line
+                        print(f"[WAKE_ANY] Settled: {[(slot, cid, 'DONE')]}", flush=True)
+                        _persist_watch_status("completed")
+                        return 0
                     finished_count += 1
                     if key not in settled_keys:
                         settled_keys.add(key)
@@ -956,45 +990,23 @@ def cmd_watch(
                         flush=True,
                     )
 
-                st = state_by_cid[cid] if cid in state_by_cid else state_fn(cid)
-
-                # Mid-RPC local re-check: refresh pending DONE.json files in both `any` and `all` modes.
-                recheck_settled: list[tuple[str, str, str]] = []
-                recheck_keys: set[tuple[str, str]] = set()
-                for e_re in entries:
-                    s_re, c_re = e_re["slot"], e_re["conversation_id"]
-                    k_re = (s_re, c_re)
-                    if done_by_key[k_re][0]:
-                        continue
-                    r_ok, r_state = _safe_check_done(dp_by_key[k_re], c_re, s_re)
-                    done_by_key[k_re] = (r_ok, r_state)
-                    if r_ok and k_re not in recheck_keys:
-                        recheck_keys.add(k_re)
-                        recheck_settled.append((s_re, c_re, "DONE"))
-                if args.wake_mode == "any" and recheck_settled:
-                    for s_done, c_done, _ in recheck_settled:
-                        _record_done_outcome(s_done, c_done)
-                    line = _local_status_line()
-                    if line != last_line:
-                        print(f"[{elapsed:6.1f}s] {line}", flush=True)
-                        last_line = line
-                    print(f"[WAKE_ANY] Settled: {recheck_settled}", flush=True)
-                    _persist_watch_status("completed")
-                    return 0
-                if args.wake_mode == "all" and all(
-                    done_by_key[(e_all["slot"], e_all["conversation_id"])][0] for e_all in entries
-                ):
-                    all_done_entries = [(e_all["slot"], e_all["conversation_id"], "DONE") for e_all in entries]
-                    for s_done, c_done, _ in all_done_entries:
-                        _record_done_outcome(s_done, c_done)
-                    line = _local_status_line()
-                    if line != last_line:
-                        print(f"[{elapsed:6.1f}s] {line}", flush=True)
-                        last_line = line
-                    print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {all_done_entries}", flush=True)
-                    _persist_watch_status("completed")
-                    return 0
-                done_ok, done_state = done_by_key[key]
+                if cid in state_by_cid:
+                    st = state_by_cid[cid]
+                else:
+                    st = state_fn(cid)
+                    # Post-RPC local re-check for this entry only (O(1) per child = O(N) total).
+                    r_ok, r_state = _safe_check_done(dp_by_key[key], cid, slot)
+                    done_by_key[key] = (r_ok, r_state)
+                    done_ok, done_state = r_ok, r_state
+                    if args.wake_mode == "any" and r_ok:
+                        _record_done_outcome(slot, cid)
+                        line = _local_status_line()
+                        if line != last_line:
+                            print(f"[{elapsed:6.1f}s] {line}", flush=True)
+                            last_line = line
+                        print(f"[WAKE_ANY] Settled: {[(slot, cid, 'DONE')]}", flush=True)
+                        _persist_watch_status("completed")
+                        return 0
 
                 liveness = {"swarm_busy": False, "children_busy": False, "busy": False, "active_descendants": [], "reason": "idle"}
                 if st == "IDLE":
@@ -1131,6 +1143,7 @@ def cmd_watch(
                         now_ts=now_t,
                         stall_seconds=stall_seconds,
                         liveness=liveness,
+                        nonblocking=True,
                     )
                     if stall_evt is not None:
                         if key not in stall_notified_keys:
@@ -1150,6 +1163,7 @@ def cmd_watch(
                         subtree_snapshot=subtree_snap,
                         only_done=only_done,
                         subtree_bg_task_busy=subtree_bg_task_busy,
+                        nonblocking=True,
                     )
                     if subtree_stall_evt is not None:
                         stalled_subtrees.append(subtree_stall_evt)
@@ -1629,7 +1643,7 @@ def restore_persisted_watches(
         action="restore_persisted_watches",
         consumer_id="supervisor.watch_restore_consumer",
         activation_mechanism="fractalpus.supervisor.watch:restore_persisted_watches",
-        effective=len(receipt["errors"]) == 0,
+        effective=bool(receipt["restored"] > 0 or receipt["notified"] > 0),
         before={"watches_path": str(wpath)},
         after={
             "restored": receipt["restored"],
@@ -1639,5 +1653,6 @@ def restore_persisted_watches(
         },
         receipt_id=f"watch_restore:{wpath.name}:{receipt['restored']}",
         ops_dir=wpath.parent if wpath.parent.name == ".ops" else None,
+        crash_count=1 if receipt["errors"] else 0,
     )
     return receipt

@@ -416,6 +416,7 @@ def evaluate_stall_idle(
     now_ts: float,
     stall_seconds: float = DEFAULT_STALL_SECONDS,
     liveness: dict[str, Any] | None = None,
+    nonblocking: bool = False,
 ) -> dict[str, Any] | None:
     """Emit a typed `STALL_IDLE` event when IDLE beyond `stall_seconds` with no active descendants."""
     if conv_state != "IDLE":
@@ -427,6 +428,7 @@ def evaluate_stall_idle(
             effective=False,
             before={"slot": slot, "cid": cid, "conv_state": conv_state},
             after={"event": None, "reason": "not_idle"},
+            nonblocking=nonblocking,
         )
         return None
     if isinstance(liveness, dict) and bool(liveness.get("busy")):
@@ -438,6 +440,7 @@ def evaluate_stall_idle(
             effective=False,
             before={"slot": slot, "cid": cid, "conv_state": conv_state, "busy": True},
             after={"event": None, "reason": "liveness_busy"},
+            nonblocking=nonblocking,
         )
         return None
     idle_for = float(now_ts) - float(last_progress_ts)
@@ -451,6 +454,7 @@ def evaluate_stall_idle(
             effective=True,
             before={"slot": slot, "cid": cid, "idle_seconds": round(idle_for, 3), "stall_seconds": threshold},
             after={"event": None, "stalled": False},
+            nonblocking=nonblocking,
         )
         return None
     evt = build_supervisor_event(
@@ -489,6 +493,7 @@ def evaluate_stall_subtree(
     subtree_snapshot: dict[str, Any] | None = None,
     only_done: bool = False,
     subtree_bg_task_busy: bool = False,
+    nonblocking: bool = False,
 ) -> dict[str, Any] | None:
     """Emit a typed `STALL_SUBTREE` event when a busy subtree makes zero progress beyond `stall_seconds`."""
     if conv_state != "IDLE":
@@ -500,6 +505,7 @@ def evaluate_stall_subtree(
             effective=False,
             before={"slot": slot, "cid": cid, "conv_state": conv_state},
             after={"event": None, "reason": "not_idle"},
+            nonblocking=nonblocking,
         )
         return None
     live = liveness or {}
@@ -512,6 +518,7 @@ def evaluate_stall_subtree(
             effective=False,
             before={"slot": slot, "cid": cid, "bg_task_busy": True},
             after={"event": None, "reason": "background_task_busy"},
+            nonblocking=nonblocking,
         )
         return None
     if not (bool(live.get("children_busy")) or bool(live.get("swarm_busy"))):
@@ -523,6 +530,7 @@ def evaluate_stall_subtree(
             effective=False,
             before={"slot": slot, "cid": cid, "children_busy": False, "swarm_busy": False},
             after={"event": None, "reason": "subtree_not_busy"},
+            nonblocking=nonblocking,
         )
         return None
     idle_age_s = float(now_ts) - float(last_subtree_progress_ts)
@@ -536,6 +544,7 @@ def evaluate_stall_subtree(
             effective=True,
             before={"slot": slot, "cid": cid, "idle_age_s": round(max(0.0, idle_age_s), 3), "stall_seconds": threshold},
             after={"event": None, "stalled": False},
+            nonblocking=nonblocking,
         )
         return None
 
@@ -851,6 +860,7 @@ def attempt_one_for_one_restart(
             before={"slot": slot, "conversation_id": old_cid, "attempts": budget.count_for(slot)},
             after={"event": EVENT_RESTART_EXHAUSTED, "reason": "callback_error", "error": str(exc)},
             receipt_id=str(evt.get("event_id") or f"{EVENT_RESTART_EXHAUSTED}:{slot}:{old_cid}"),
+            crash_count=1,
         )
         return evt
     if not new_cid:

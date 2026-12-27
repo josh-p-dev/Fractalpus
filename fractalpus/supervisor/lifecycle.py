@@ -1000,6 +1000,7 @@ def retire_conversation_tree(
             before=f"root:{root_cid}",
             after=f"root_aborted:True,desc_errors:{len(descendant_errors)}",
             receipt_id=f"retire:{root_cid}:aborted",
+            crash_count=1 if descendant_errors else 0,
         )
         return result
 
@@ -1050,6 +1051,7 @@ def retire_conversation_tree(
         before=f"root:{root_cid},recursive:{bool(recursive)}",
         after=f"retired:{root_cid},desc:{len(descendants_retired)},cards:{len(cards_updated)},errors:{len(descendant_errors)}",
         receipt_id=f"retire:{root_cid}",
+        crash_count=1 if descendant_errors else 0,
     )
     return result
 
@@ -1294,7 +1296,8 @@ def rotate_conversation(
             action="rotate_conversation",
             consumer_id="supervisor.rotation_consumer",
             activation_mechanism="fractalpus.supervisor.lifecycle:rotate_conversation",
-            effective=bool(handoff_json_valid and handoff_md_valid),
+            effective=False,
+            provenance="dry_run",
             before=f"from:{cleaned_from},trigger:{cleaned_trigger},dry_run:True",
             after=f"to:{cleaned_new or 'pending'},ack:{successor_ack_valid}",
             receipt_id=f"rotate:{cleaned_from}:dry",
@@ -1388,6 +1391,7 @@ def rotate_conversation(
         before=f"from:{cleaned_from},trigger:{cleaned_trigger}",
         after=f"to:{cleaned_new},ok:{ok},desc_errors:{len(descendant_errors)}",
         receipt_id=f"rotate:{cleaned_from}:{cleaned_new}",
+        crash_count=1 if descendant_errors else 0,
     )
     return result
 

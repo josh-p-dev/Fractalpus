@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+import contextvars
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -640,6 +642,22 @@ def _facade_attr(name: str, default: Any) -> Any:
     return default
 
 
+_ACTIVE_EXORCIST_OPS_DIR: contextvars.ContextVar[Path | None] = (
+    contextvars.ContextVar("exorcist_ops_dir", default=None)
+)
+
+
+@contextmanager
+def exorcist_ops_dir_context(ops_dir: str | Path | None) -> Iterator[None]:
+    """Scope the default ledger ops_dir for nested exorcist cell emissions."""
+    target = Path(ops_dir) if ops_dir is not None else None
+    token = _ACTIVE_EXORCIST_OPS_DIR.set(target)
+    try:
+        yield
+    finally:
+        _ACTIVE_EXORCIST_OPS_DIR.reset(token)
+
+
 def emit_exorcist_decision_effect(
     *,
     organ_id: str,
@@ -650,6 +668,8 @@ def emit_exorcist_decision_effect(
     after: Any,
     receipt_id: str,
     effective: bool = True,
+    provenance: str = "live_execution",
+    crash_count: int = 0,
     ops_dir: Path | str | None = None,
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
@@ -658,7 +678,11 @@ def emit_exorcist_decision_effect(
         from fractalpus.octopus_ledger.emitter import record_organ_activation
     except Exception:
         return None
-    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    eff_ops = (
+        None
+        if os.environ.get("FRACTALPUS_OPS_DIR")
+        else (ops_dir if ops_dir is not None else _ACTIVE_EXORCIST_OPS_DIR.get())
+    )
     contract = {
         "schema_version": "DecisionContractV1",
         "producer_id": organ_id,
@@ -670,8 +694,8 @@ def emit_exorcist_decision_effect(
         "schema_version": "DecisionEffectV1",
         "producer_id": organ_id,
         "claimed_state": "EFFECTIVE" if effective else "INVOKED",
-        "provenance": "live_execution",
-        "crash_count": 0 if effective else 1,
+        "provenance": provenance,
+        "crash_count": max(0, int(crash_count)),
         "behavioral_delta": {
             "changed": bool(effective),
             "before": str(before),
@@ -685,7 +709,7 @@ def emit_exorcist_decision_effect(
             phase=f"exorcist_cells:{action}",
             invoked=True,
             effective=bool(effective),
-            provenance="live_execution",
+            provenance=provenance,
             decision_contract=contract,
             decision_effect=effect,
             detail={"action": action, **(detail or {})},

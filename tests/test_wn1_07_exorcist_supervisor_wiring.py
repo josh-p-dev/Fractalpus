@@ -17,6 +17,8 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -50,6 +52,7 @@ from fractalpus.supervisor import (  # noqa: E402
     telemetry,
     watch,
 )
+from fractalpus.supervisor.common import OrgRuntimeBounds  # noqa: E402
 
 
 @pytest.fixture
@@ -940,7 +943,18 @@ def test_supervisor_watch_unlimited_inflight_scaling(ops_dir: Path, tmp_path: Pa
     contract_res = watch.validate_supervisor_contract(entries, adaptive_inflight=True)
     assert contract_res["valid"] is True
     assert contract_res["entry_count"] == count
-    assert contract_res["bounds"]["max_inflight_tasks"] == count
+    assert contract_res["watched_entry_count"] == count
+    assert contract_res["adaptive_inflight"] is True
+    parsed_bounds = OrgRuntimeBounds.from_dict(contract_res["bounds"])
+    assert isinstance(parsed_bounds, OrgRuntimeBounds)
+    assert parsed_bounds.to_dict() == contract_res["bounds"]
+    assert contract_res["bounds"]["max_inflight_tasks"] == OrgRuntimeBounds().max_inflight_tasks
+
+    static_res = watch.validate_supervisor_contract(entries[:2], adaptive_inflight=False)
+    assert static_res["valid"] is True
+    assert static_res["watched_entry_count"] == 2
+    assert static_res["adaptive_inflight"] is False
+    assert OrgRuntimeBounds.from_dict(static_res["bounds"]).to_dict() == static_res["bounds"]
 
     manifest_path = tmp_path / "scale_manifest.json"
     manifest_path.write_text(
@@ -1010,3 +1024,411 @@ def test_exorcist_and_supervisor_fail_open_on_ledger_error(
     sup_res = supervisor_common.classify_terminal_status("completed", {"summary": "still works"})
     assert sup_res["is_terminal"] is True
     assert sup_res["terminal_status"] == "completed"
+
+
+# ---------------------------------------------------------------------------
+# 5. Regression tests for findings 1-6 (provenance, O(N) polling, nonblocking,
+#    crash_count, OrgRuntimeBounds round-trip, cross-repo ops_dir)
+# ---------------------------------------------------------------------------
+
+
+def _assert_invoked_only_with(
+    events: list[dict[str, Any]],
+    *,
+    organ_id: str,
+    action: str,
+    provenance: str = "live_execution",
+    crash_count: int = 0,
+) -> None:
+    invoked = [e for e in events if e.get("event_type") == "invoked"]
+    effective = [e for e in events if e.get("event_type") == "effective"]
+    assert invoked, f"expected invoked event for {organ_id}:{action}, got {events}"
+    assert not effective, f"expected NO effective event for {organ_id}:{action}, got {effective}"
+    for inv in invoked:
+        assert inv.get("provenance") == provenance
+        detail = inv.get("detail") or {}
+        assert detail.get("decision_effect_state") == "INVOKED"
+        assert detail.get("operational_credit") == 0.0
+        _assert_contract(detail, organ_id=organ_id, action=action)
+        effect = detail.get("decision_effect")
+        assert isinstance(effect, dict)
+        assert effect.get("provenance") == provenance
+        assert effect.get("claimed_state") == "INVOKED"
+        assert effect.get("crash_count") == crash_count
+        delta = effect.get("behavioral_delta")
+        assert isinstance(delta, dict) and delta.get("changed") is False
+
+
+def test_finding1_dry_run_and_noop_semantics(ops_dir: Path, tmp_path: Path) -> None:
+    # prune_shift_cards dry_run=True -> provenance="dry_run", effective=False
+    shifts_dry = tmp_path / "shifts_dry"
+    shifts_dry.mkdir(parents=True, exist_ok=True)
+    (shifts_dry / "cid-arch.json").write_text(
+        json.dumps({"conversation_id": "cid-arch", "archived": True, "status": "active"}),
+        encoding="utf-8",
+    )
+    dry_prune = cards.prune_shift_cards(shifts_dir=str(shifts_dry), dry_run=True)
+    assert dry_prune["dry_run"] is True
+    _assert_invoked_only_with(
+        _events_for(ops_dir, "fractalpus.supervisor.cards", "prune_shift_cards"),
+        organ_id="fractalpus.supervisor.cards",
+        action="prune_shift_cards",
+        provenance="dry_run",
+        crash_count=0,
+    )
+
+    # prune_shift_cards dry_run=False with 0 pruned -> live_execution, effective=False
+    noop_ops = tmp_path / "ops_prune_noop"
+    noop_ops.mkdir(parents=True, exist_ok=True)
+    shifts_noop = tmp_path / "shifts_noop"
+    shifts_noop.mkdir(parents=True, exist_ok=True)
+    (shifts_noop / "cid-active.json").write_text(
+        json.dumps({"conversation_id": "cid-active", "archived": False, "status": "running"}),
+        encoding="utf-8",
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("FRACTALPUS_OPS_DIR", str(noop_ops))
+        noop_prune = cards.prune_shift_cards(shifts_dir=str(shifts_noop), dry_run=False)
+    assert noop_prune["pruned_count"] == 0
+    _assert_invoked_only_with(
+        _events_for(noop_ops, "fractalpus.supervisor.cards", "prune_shift_cards"),
+        organ_id="fractalpus.supervisor.cards",
+        action="prune_shift_cards",
+        provenance="live_execution",
+        crash_count=0,
+    )
+
+    # rotate_conversation dry_run=True -> provenance="dry_run", effective=False
+    handoff_dir = tmp_path / "handoff"
+    handoff_dir.mkdir(parents=True, exist_ok=True)
+    (handoff_dir / "SHIFT_HANDOFF.json").write_text(
+        json.dumps({"from_cid": "cid-old", "new_cid": "cid-new"}),
+        encoding="utf-8",
+    )
+    (handoff_dir / "SHIFT_HANDOFF.md").write_text("# Handoff\n\nReady.\n", encoding="utf-8")
+    rot_res = lifecycle.rotate_conversation(
+        "cid-old",
+        handoff_dir,
+        "yellow",
+        new_cid="cid-new",
+        shifts_dir=str(shifts_noop),
+        dry_run=True,
+    )
+    assert rot_res["dry_run"] is True
+    _assert_invoked_only_with(
+        _events_for(ops_dir, "fractalpus.supervisor.lifecycle", "rotate_conversation"),
+        organ_id="fractalpus.supervisor.lifecycle",
+        action="rotate_conversation",
+        provenance="dry_run",
+        crash_count=0,
+    )
+
+    # restore_persisted_watches with empty registry -> live_execution, effective=False
+    empty_w_ops = tmp_path / "ops_empty_watches"
+    empty_w_ops.mkdir(parents=True, exist_ok=True)
+    empty_watches_file = empty_w_ops / "bus_watches.json"
+    empty_watches_file.write_text(json.dumps({"watches": {}}), encoding="utf-8")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("FRACTALPUS_OPS_DIR", str(empty_w_ops))
+        empty_res = watch.restore_persisted_watches(empty_watches_file)
+    assert empty_res["restored"] == 0
+    assert empty_res["notified"] == 0
+    _assert_invoked_only_with(
+        _events_for(empty_w_ops, "fractalpus.supervisor.watch", "restore_persisted_watches"),
+        organ_id="fractalpus.supervisor.watch",
+        action="restore_persisted_watches",
+        provenance="live_execution",
+        crash_count=0,
+    )
+
+
+def test_finding2_cmd_watch_pending_sentinel_checks_linear(ops_dir: Path, tmp_path: Path) -> None:
+    def _run_pending(count: int, wake_mode: str) -> int:
+        entries = [
+            {
+                "slot": f"p_{idx}",
+                "conversation_id": f"cid-pend-{wake_mode}-{count}-{idx}",
+                "pcp_level": "L2",
+                "done_sentinel": str(tmp_path / f"missing_{wake_mode}_{count}_{idx}.json"),
+            }
+            for idx in range(count)
+        ]
+        manifest_path = tmp_path / f"pending_{wake_mode}_{count}.json"
+        manifest_path.write_text(json.dumps({"conversations": entries}), encoding="utf-8")
+        sentinel_checks = 0
+
+        def _counting_check_done(
+            done_path: Path,
+            expected_cid: str = "",
+            expected_slot: str = "",
+        ) -> tuple[bool, str]:
+            nonlocal sentinel_checks
+            sentinel_checks += 1
+            return (False, "missing")
+
+        args = argparse.Namespace(
+            manifest=str(manifest_path),
+            registry_json="",
+            all_active=False,
+            slots="",
+            include_retired=False,
+            shifts_dir=str(tmp_path / "shifts_empty"),
+            only_done=False,
+            swarm_idle_grace=10.0,
+            stall_seconds=60.0,
+            loop_threshold=3,
+            ring_buffer_size=12,
+            max_restarts=0,
+            events_out="",
+            strict_contract=False,
+            max_inflight_tasks=None,
+            max_replan_passes=3,
+            calibration_out="",
+            wake_mode=wake_mode,
+            interval=0.0,
+            max_wait=0.0,
+            heartbeat_sec=0.0,
+            summary=True,
+        )
+        rc = watch.cmd_watch(
+            args,
+            get_conv_state_fn=lambda _cid: "RUNNING",
+            check_done_fn=_counting_check_done,
+            sleep_fn=lambda _s: None,
+        )
+        assert rc == 2
+        return sentinel_checks
+
+    # all mode: initial local scan + single post-RPC batch re-check = 2 * N (never O(N^2))
+    checks_all_80 = _run_pending(80, "all")
+    checks_all_160 = _run_pending(160, "all")
+    assert checks_all_80 <= 2 * 80
+    assert checks_all_160 <= 2 * 160
+    assert checks_all_160 <= 2.5 * checks_all_80
+
+    # any mode: initial local scan + per-child pre-RPC & post-RPC refresh = 3 * N (never O(N^2))
+    checks_any_80 = _run_pending(80, "any")
+    assert checks_any_80 <= 3 * 80
+
+
+def test_finding3_nonblocking_healthy_poll_under_ledger_lock_contention(
+    ops_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_record = ledger_emitter.record_organ_activation
+    release_evt = threading.Event()
+    blocked_calls: list[str] = []
+    done_evts: list[threading.Event] = []
+    state_lock = threading.Lock()
+
+    def _contended_record(organ_id: str, *args: Any, **kwargs: Any) -> Any:
+        phase = str(kwargs.get("phase") or "")
+        if phase.startswith("supervisor:evaluate_stall_"):
+            finished = threading.Event()
+            with state_lock:
+                blocked_calls.append(phase)
+                done_evts.append(finished)
+            try:
+                release_evt.wait(timeout=5.0)
+            finally:
+                finished.set()
+            return None
+        return real_record(organ_id, *args, **kwargs)
+
+    monkeypatch.setattr(ledger_emitter, "record_organ_activation", _contended_record)
+    try:
+        # Direct nonblocking healthy calls return immediately while ledger lock is contended.
+        t_start = time.monotonic()
+        assert (
+            stall.evaluate_stall_idle(
+                "slot_nb_a",
+                "cid-nb-a",
+                conv_state="RUNNING",
+                last_progress_ts=10.0,
+                now_ts=20.0,
+                stall_seconds=180.0,
+                nonblocking=True,
+            )
+            is None
+        )
+        assert (
+            stall.evaluate_stall_subtree(
+                "slot_nb_b",
+                "cid-nb-b",
+                conv_state="IDLE",
+                last_subtree_progress_ts=10.0,
+                now_ts=20.0,
+                stall_seconds=180.0,
+                liveness={"children_busy": False, "swarm_busy": False},
+                nonblocking=True,
+            )
+            is None
+        )
+        assert (time.monotonic() - t_start) < 1.0
+
+        # cmd_watch hot polling passes nonblocking=True and must not stall on contended stall telemetry.
+        entries = [
+            {
+                "slot": f"nb_{idx}",
+                "conversation_id": f"cid-nb-watch-{idx}",
+                "pcp_level": "L2",
+                "done_sentinel": str(tmp_path / f"nb_missing_{idx}.json"),
+            }
+            for idx in range(4)
+        ]
+        manifest_path = tmp_path / "nb_manifest.json"
+        manifest_path.write_text(json.dumps({"conversations": entries}), encoding="utf-8")
+        args = argparse.Namespace(
+            manifest=str(manifest_path),
+            registry_json="",
+            all_active=False,
+            slots="",
+            include_retired=False,
+            shifts_dir=str(tmp_path / "shifts_empty"),
+            only_done=False,
+            swarm_idle_grace=10.0,
+            stall_seconds=60.0,
+            loop_threshold=3,
+            ring_buffer_size=12,
+            max_restarts=0,
+            events_out="",
+            strict_contract=False,
+            max_inflight_tasks=None,
+            max_replan_passes=3,
+            calibration_out="",
+            wake_mode="all",
+            interval=0.0,
+            max_wait=0.0,
+            heartbeat_sec=0.0,
+            summary=True,
+        )
+        t_watch = time.monotonic()
+        rc = watch.cmd_watch(
+            args,
+            get_conv_state_fn=lambda _cid: "RUNNING",
+            sleep_fn=lambda _s: None,
+        )
+        assert rc == 2
+        assert (time.monotonic() - t_watch) < 1.0
+        assert blocked_calls
+    finally:
+        release_evt.set()
+        for ev in done_evts:
+            ev.wait(timeout=2.0)
+
+    # Triggered stall events stay synchronous and immediately emit invoked + effective.
+    sync_ops = tmp_path / "ops_sync_stall"
+    sync_ops.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(ledger_emitter, "record_organ_activation", real_record)
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(sync_ops))
+    idle_evt = stall.evaluate_stall_idle(
+        "slot_trig_a",
+        "cid-trig-a",
+        conv_state="IDLE",
+        last_progress_ts=10.0,
+        now_ts=300.0,
+        stall_seconds=180.0,
+        liveness={"busy": False},
+    )
+    assert idle_evt is not None and idle_evt["event"] == supervisor_common.EVENT_STALL_IDLE
+    _assert_paired_effective(
+        _events_for(sync_ops, "fractalpus.supervisor.stall", "evaluate_stall_idle"),
+        organ_id="fractalpus.supervisor.stall",
+        action="evaluate_stall_idle",
+    )
+
+    sub_evt = stall.evaluate_stall_subtree(
+        "slot_trig_b",
+        "cid-trig-b",
+        conv_state="IDLE",
+        last_subtree_progress_ts=10.0,
+        now_ts=300.0,
+        stall_seconds=180.0,
+        liveness={"children_busy": True, "active_descendants": ["cid-sub"], "reason": "active"},
+    )
+    assert sub_evt is not None and sub_evt["event"] == supervisor_common.EVENT_STALL_SUBTREE
+    _assert_paired_effective(
+        _events_for(sync_ops, "fractalpus.supervisor.stall", "evaluate_stall_subtree"),
+        organ_id="fractalpus.supervisor.stall",
+        action="evaluate_stall_subtree",
+    )
+
+
+def test_finding4_normal_invoked_only_zero_crash_count(ops_dir: Path, tmp_path: Path) -> None:
+    # classify_terminal_status("running") is a normal invoked-only outcome with crash_count=0
+    running_res = supervisor_common.classify_terminal_status("running")
+    assert running_res["is_terminal"] is False
+    _assert_invoked_only_with(
+        _events_for(ops_dir, "fractalpus.supervisor.common", "classify_terminal_status"),
+        organ_id="fractalpus.supervisor.common",
+        action="classify_terminal_status",
+        crash_count=0,
+    )
+
+    # Valid JSON config with 0 numeric constants is a normal invoked-only outcome with crash_count=0
+    extracted: list[dict[str, Any]] = []
+    harvester_config._harvest_json_numeric_constants(
+        "metadata.json",
+        json.dumps({"name": "demo", "enabled": True, "tags": ["a", "b"]}),
+        extracted,
+    )
+    assert extracted == []
+    _assert_invoked_only_with(
+        _events_for(ops_dir, "fractalpus.exorcist_cells.harvester_config", "harvest_json_numeric_constants"),
+        organ_id="fractalpus.exorcist_cells.harvester_config",
+        action="harvest_json_numeric_constants",
+        crash_count=0,
+    )
+
+    # classify_three_buckets with empty judgments is a normal invoked-only outcome with crash_count=0
+    repo = _make_sample_repo(tmp_path / "repo_zero_crash", init_git=False)
+    evidence = harvester_structural.harvest_repo_evidence(repo)
+    classifier.classify_three_buckets([], evidence)
+    _assert_invoked_only_with(
+        _events_for(ops_dir, "fractalpus.exorcist_cells.classifier", "classify_three_buckets"),
+        organ_id="fractalpus.exorcist_cells.classifier",
+        action="classify_three_buckets",
+        crash_count=0,
+    )
+
+
+def test_finding6_cross_repo_exorcist_ops_dir_consistency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_OPS_DIR", raising=False)
+    cwd_repo = tmp_path / "cwd_workspace"
+    cwd_repo.mkdir(parents=True, exist_ok=True)
+    target_repo = _make_sample_repo(tmp_path / "external_target_repo", init_git=False)
+    monkeypatch.chdir(cwd_repo)
+
+    evidence = harvester_structural.harvest_repo_evidence(target_repo)
+    judgments = _make_sample_judgments()
+    classifier.classify_three_buckets(judgments, evidence)
+    assessment = classifier.evaluate_evidence_with_intelligence(evidence, council_verdicts=judgments)
+    renderer.render_exorcism_report_markdown(assessment)
+    receipt_obj = renderer._build_exorcism_receipt(assessment)
+    receipt_path = renderer._persist_exorcism_receipt(target_repo, receipt_obj)
+    assert receipt_path.is_file()
+
+    cwd_ledger = cwd_repo / ".ops" / "capability_ledger.jsonl"
+    target_ops = target_repo / ".ops"
+    target_ledger = target_ops / "capability_ledger.jsonl"
+    assert not cwd_ledger.exists()
+    assert target_ledger.is_file()
+
+    expected_pairs = [
+        ("fractalpus.exorcist_cells.harvester_structural", "harvest_repo_evidence"),
+        ("fractalpus.exorcist_cells.classifier", "classify_three_buckets"),
+        ("fractalpus.exorcist_cells.classifier", "evaluate_evidence_with_intelligence"),
+        ("fractalpus.exorcist_cells.renderer", "render_exorcism_report_markdown"),
+        ("fractalpus.exorcist_cells.renderer", "persist_exorcism_receipt"),
+    ]
+    for organ_id, action in expected_pairs:
+        evts = _events_for(target_ops, organ_id, action)
+        _assert_paired_effective(evts, organ_id=organ_id, action=action)
+        for ev in evts:
+            effect = (ev.get("detail") or {}).get("decision_effect") or {}
+            assert effect.get("crash_count") == 0
+

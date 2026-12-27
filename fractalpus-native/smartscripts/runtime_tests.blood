@@ -2213,3 +2213,104 @@ test "fleet packs e2e input-only dry_run: dry_run=true input with dry_run_flag=f
         }
     }
 }
+
+// =========================================================================
+// 6. WN6-02: Hardened 6-Type Schema Coercion & Bucket-A Effect Sandbox
+// =========================================================================
+
+test "wn6_02: schema coercion for all 6 types (string, int, float, bool, json, path)" {
+    provide { std.sys.Random.Fixed } {
+        let schema: Vec<InputParam> = [
+            test_param("run_id", "string", true, .None, []),
+            test_param("count", "int", true, .None, []),
+            test_param("ratio", "float", true, .None, []),
+            test_param("enabled", "bool", true, .None, []),
+            test_param("payload", "json", true, .None, []),
+            test_param("target", "path", true, .None, []),
+        ]
+        let parsed = parse_input_pairs(
+            [
+                "run_id=0042",
+                "count=42",
+                "ratio=3.25",
+                "enabled=yes",
+                "payload={\"ok\":true}",
+                "target=src/keyword.blood",
+            ],
+            schema,
+        )?
+        assert parsed.get_view_str("run_id") is .Some(.Str("0042"))
+        assert parsed.get_view_str("count") is .Some(.Int(42))
+        assert parsed.get_view_str("ratio") is .Some(.Float(_))
+        assert parsed.get_view_str("enabled") is .Some(.Bool(true))
+        assert parsed.get_view_str("payload") is .Some(.Str("{\"ok\":true}"))
+        assert parsed.get_view_str("target") is .Some(.Str("src/keyword.blood"))
+
+        // Malformed int / float / NaN / Infinity / bool / json / path fail closed.
+        assert (try coerce_value("1.5", test_param("c", "int", true, .None, []))) is .Err(.TypeMismatch(_))
+        assert (try coerce_value("12abc", test_param("c", "int", true, .None, []))) is .Err(.TypeMismatch(_))
+        assert (try coerce_value("true", test_param("c", "int", true, .None, []))) is .Err(.TypeMismatch(_))
+        assert (try coerce_value("NaN", test_param("f", "float", true, .None, []))) is .Err(.TypeMismatch(_))
+        assert (try coerce_value("Infinity", test_param("f", "float", true, .None, []))) is .Err(.TypeMismatch(_))
+        assert (try coerce_value("-inf", test_param("f", "float", true, .None, []))) is .Err(.TypeMismatch(_))
+        assert (try coerce_value("maybe", test_param("b", "bool", true, .None, []))) is .Err(.TypeMismatch(_))
+        assert (try coerce_value("{bad", test_param("j", "json", true, .None, []))) is .Err(.TypeMismatch(_))
+        assert (try coerce_value("", test_param("j", "json", true, .None, []))) is .Err(.TypeMismatch(_))
+        assert (try coerce_value("../escape", test_param("p", "path", true, .None, []))) is .Err(.TypeMismatch(_))
+        assert (try coerce_value("config/.env", test_param("p", "path", true, .None, []))) is .Err(.TypeMismatch(_))
+        assert (try coerce_value("certs/tls.key", test_param("p", "path", true, .None, []))) is .Err(.TypeMismatch(_))
+        assert (try coerce_value("certs/server.pem", test_param("p", "path", true, .None, []))) is .Err(.TypeMismatch(_))
+    }
+}
+
+test "wn6_02: bucket_a effect sandbox blocks secrets, rm -rf, --no-verify, and force-push" {
+    let proc_state = MemProcessState.new().into_shared()
+    let proc_check = proc_state.share()
+    defer std.sync.Shared.release_mutex<MemProcessState>(move proc_check)
+    let fstate = MemFsState.new()
+    fstate.with_file("src/keyword.blood", "ok")
+    fstate.with_file(".env", "SECRET=1")
+    fstate.with_file("certs/tls.key", "PRIVATE")
+    fstate.with_file("certs/server.pem", "CERT")
+    fstate.with_file("app/keystore/store", "KEY")
+
+    provide {
+        SmartProcess.MemShared(move proc_state),
+        SmartFs.MemWith(fstate),
+    } {
+        // Blocked process invocations never execute or record calls.
+        assert (try SmartProcess.run_argv("cat", [".env"])) is .Err(.ProcessFailed(_))
+        assert (try SmartProcess.run_argv("cat", ["certs/tls.key"])) is .Err(.ProcessFailed(_))
+        assert (try SmartProcess.run_argv("cat", ["certs/server.pem"])) is .Err(.ProcessFailed(_))
+        assert (try SmartProcess.run_argv("cat", ["keys/.ssh/id_rsa"])) is .Err(.ProcessFailed(_))
+        assert (try SmartProcess.run_argv("cat", ["app/keystore/store"])) is .Err(.ProcessFailed(_))
+        assert (try SmartProcess.run_argv("rm", ["-rf", "/tmp/wt"])) is .Err(.ProcessFailed(_))
+        assert (try SmartProcess.run_argv("rm", ["-r", "-f", "/tmp/wt"])) is .Err(.ProcessFailed(_))
+        assert (try SmartProcess.run_argv("git", ["commit", "--no-verify", "-m", "x"])) is .Err(.ProcessFailed(_))
+        assert (try SmartProcess.run_argv("git", ["commit", "-n", "-m", "x"])) is .Err(.ProcessFailed(_))
+        assert (try SmartProcess.run_argv("git", ["push", "--force", "origin", "main"])) is .Err(.ProcessFailed(_))
+        assert (try SmartProcess.run_argv("git", ["push", "-f", "origin", "main"])) is .Err(.ProcessFailed(_))
+        assert (try SmartProcess.run_argv("git", ["push", "--force-with-lease", "origin", "main"])) is .Err(.ProcessFailed(_))
+        assert (try SmartProcess.run_argv("git", ["push", "origin", "+main"])) is .Err(.ProcessFailed(_))
+
+        // Blocked FS reads & exists fail closed.
+        assert (try SmartFs.read_file(".env")) is .Err(.FsFailed(_))
+        assert (try SmartFs.read_file("certs/tls.key")) is .Err(.FsFailed(_))
+        assert (try SmartFs.read_file("certs/server.pem")) is .Err(.FsFailed(_))
+        assert (try SmartFs.read_file("app/keystore/store")) is .Err(.FsFailed(_))
+        assert !SmartFs.exists(".env")
+        assert !SmartFs.exists("certs/tls.key")
+
+        // Benign commands and files succeed.
+        let ok_read = SmartFs.read_file("src/keyword.blood")?
+        assert ok_read == "ok"
+        assert SmartFs.exists("src/keyword.blood")
+        let ok_git = SmartProcess.run_argv("git", ["status"])?
+        assert ok_git.exit_code == 0
+    }
+
+    let recorded_calls = std.sync.Shared.with_mutex<MemProcessState, u64>(proc_check, { mut st: MemProcessState =>
+        st.calls.len()
+    })
+    assert recorded_calls == 1
+}

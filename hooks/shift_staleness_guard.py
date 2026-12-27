@@ -675,14 +675,8 @@ def _is_safe_explicit_pathspec(pathspec: str) -> bool:
     if any(ch in cleaned for ch in ("*", "?", "[")):
         return False
     norm_slashes = cleaned.replace("\\", "/")
-    if norm_slashes.startswith("/") or re.match(r"^[A-Za-z]:[/\\]?$", cleaned):
+    if norm_slashes.startswith("/") or re.match(r"^[A-Za-z]:", norm_slashes):
         return False
-    if re.match(r"^[A-Za-z]:", norm_slashes):
-        drive_rest = [p for p in norm_slashes[2:].split("/") if p]
-        if not drive_rest or any(p == ".." for p in drive_rest):
-            return False
-        if not [p for p in drive_rest if p != "."]:
-            return False
     parts = [p for p in norm_slashes.split("/") if p]
     if not parts or any(p == ".." for p in parts):
         return False

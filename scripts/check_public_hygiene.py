@@ -503,11 +503,18 @@ def _discover_repo_files(repo_root: Path) -> list[str]:
     walk_exclude_dirs = _FALLBACK_EXCLUDE_DIRS - {".ops"}
     discovered: list[str] = []
     for dirpath, dirnames, filenames in os.walk(repo_root):
-        dirnames[:] = sorted(
-            d for d in dirnames
-            if d not in walk_exclude_dirs and not d.endswith(".egg-info")
-        )
         base = Path(dirpath)
+        rel_base = "" if base == repo_root else base.relative_to(repo_root).as_posix()
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d == ".git":
+                continue
+            rel_child = f"{rel_base}/{d}" if rel_base else d
+            in_privacy_rail = _is_hard_privacy_rail_path(f"{rel_child}/_")
+            if not in_privacy_rail and (d in walk_exclude_dirs or d.endswith(".egg-info")):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
         for name in sorted(filenames):
             file_path = base / name
             if not file_path.is_file():

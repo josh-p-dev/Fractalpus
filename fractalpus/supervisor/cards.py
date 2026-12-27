@@ -213,6 +213,29 @@ def _notify_child_rebind(
     return send_msg_fn(cid, text)
 
 
+def _card_cid(rec: dict[str, Any] | None) -> str:
+    """Return normalized conversation ID from `conversation_id` or legacy `cid`."""
+    if not isinstance(rec, dict):
+        return ""
+    return str(rec.get("conversation_id") or rec.get("cid") or "").strip()
+
+
+def _card_parent_cid(rec: dict[str, Any] | None) -> str:
+    """Return normalized parent conversation ID from `parent_conversation_id` or legacy `parent_cid`."""
+    if not isinstance(rec, dict):
+        return ""
+    return str(rec.get("parent_conversation_id") or rec.get("parent_cid") or "").strip()
+
+
+def _is_ephemeral_staging_path(raw_path: pathlib.Path | str) -> bool:
+    """Return True when a path points inside an ephemeral `fractalpus_rebind_stage_*` temp dir."""
+    try:
+        parts = pathlib.Path(raw_path).parts
+    except Exception:
+        return False
+    return any(part.startswith("fractalpus_rebind_stage_") for part in parts)
+
+
 def _build_manifest_entry_from_card(card: dict[str, Any], cid: str, card_path: pathlib.Path | None = None) -> dict[str, Any]:
     """Extract a clean manifest conversation entry from a shift card."""
     keep_keys = (
@@ -246,7 +269,14 @@ def _build_manifest_entry_from_card(card: dict[str, Any], cid: str, card_path: p
         if k in card and card[k] is not None:
             entry[k] = card[k]
     entry["conversation_id"] = cid
-    if card_path is not None and not _is_nonempty_str(entry.get("pcp_card_path")):
+    parent_val = _card_parent_cid(card)
+    if parent_val and not _is_nonempty_str(entry.get("parent_conversation_id")):
+        entry["parent_conversation_id"] = parent_val
+    if (
+        card_path is not None
+        and not _is_ephemeral_staging_path(card_path)
+        and not _is_nonempty_str(entry.get("pcp_card_path"))
+    ):
         entry["pcp_card_path"] = str(card_path)
     return entry
 
@@ -447,6 +477,8 @@ def _stamp_retired_shift_cards(
             if ops_shifts_cand.is_file():
                 direct_candidates.append(ops_shifts_cand)
                 break
+            if (parent / ".git").exists() or (parent / ".ops" / "fractalpus.json").is_file():
+                break
     for cand in direct_candidates:
         try:
             resolved = cand.resolve()
@@ -597,7 +629,7 @@ def _build_predecessor_to_successor_index(
             card = _read_json_dict_quiet(cp)
             if card is None:
                 continue
-            card_cid = str(card.get("conversation_id") or cp.stem).strip()
+            card_cid = _card_cid(card) or cp.stem.strip()
             if not card_cid:
                 continue
             for pred_cid in sorted(_extract_predecessor_cids(card)):
@@ -607,6 +639,37 @@ def _build_predecessor_to_successor_index(
                 if card_cid not in bucket:
                     bucket.append(card_cid)
     return index
+
+
+def _read_shift_index_card(cid: str, all_shifts_dirs: list[pathlib.Path]) -> dict[str, Any] | None:
+    """Return the first readable `<shifts_dir>/<cid>.json` card for `cid`, if any."""
+    for sdir in all_shifts_dirs:
+        if sdir is None or not sdir.is_dir():
+            continue
+        card = _read_json_dict_quiet(sdir / f"{cid}.json")
+        if card is not None:
+            return card
+    return None
+
+
+def _is_card_inactive(
+    card: dict[str, Any] | None,
+    retired_fn: Callable[[dict[str, Any]], bool],
+) -> bool:
+    if not isinstance(card, dict):
+        return True
+    status = str(card.get("status") or "").strip().lower()
+    return status in TERMINAL_SHIFT_STATUSES or bool(retired_fn(card))
+
+
+def _card_recency_key(card: dict[str, Any] | None) -> str:
+    if not isinstance(card, dict):
+        return ""
+    for k in ("updated_utc", "rebind_utc", "created_utc", "started_utc"):
+        val = str(card.get(k) or "").strip()
+        if val:
+            return val
+    return ""
 
 
 def _lookup_successor_cid(
@@ -682,11 +745,13 @@ def _resolve_rotated_successor_cid(
     *,
     max_hops: int = 16,
     predecessor_index: dict[str, list[str]] | None = None,
+    retired_fn: Callable[[dict[str, Any]], bool] | None = None,
 ) -> tuple[str, set[str]]:
     """Follow verified shift-rotation chains from `origin_cid` to the latest successor CID.
 
     Returns `(effective_cid, superseded_predecessor_cids)`.
     """
+    is_retired = retired_fn or is_retired_entry
     effective_cid = origin_cid
     superseded: set[str] = set()
     visited: set[str] = {origin_cid}
@@ -695,6 +760,32 @@ def _resolve_rotated_successor_cid(
         if predecessor_index is not None
         else _build_predecessor_to_successor_index(all_shifts_dirs)
     )
+
+    def _select_best_rev_candidate(candidates: list[str], seen: set[str]) -> str:
+        if len(candidates) == 1:
+            return candidates[0]
+
+        def _branch_score(cand: str) -> tuple[int, str, str]:
+            # Follow each candidate branch to its tip to prefer active successors over retired ones.
+            cur = cand
+            branch_seen = set(seen) | {cand}
+            for _ in range(max_hops):
+                nxt_s = _lookup_successor_cid(cur, all_shifts_dirs)
+                if nxt_s and nxt_s not in branch_seen:
+                    branch_seen.add(nxt_s)
+                    cur = nxt_s
+                    continue
+                next_revs = [c for c in rev_index.get(cur, []) if c not in branch_seen]
+                if len(next_revs) == 1:
+                    branch_seen.add(next_revs[0])
+                    cur = next_revs[0]
+                    continue
+                break
+            tip_card = _read_shift_index_card(cur, all_shifts_dirs)
+            active_flag = 1 if not _is_card_inactive(tip_card, is_retired) else 0
+            return (active_flag, _card_recency_key(tip_card), cur)
+
+        return max(candidates, key=_branch_score)
 
     # Check inline successor_cid on manifest entry first.
     for key in ("successor_cid", "new_cid", "new_conversation_id"):
@@ -727,7 +818,7 @@ def _resolve_rotated_successor_cid(
             scard = _read_json_dict_quiet(sp)
             if scard is None:
                 continue
-            scid = str(scard.get("conversation_id") or "").strip()
+            scid = _card_cid(scard)
             if (
                 scid
                 and scid != effective_cid
@@ -744,7 +835,7 @@ def _resolve_rotated_successor_cid(
         # Step C: follow reverse `predecessor_cid` links on successor cards in `all_shifts_dirs`.
         rev_candidates = [c for c in rev_index.get(effective_cid, []) if c not in visited]
         if rev_candidates:
-            nxt_rev = rev_candidates[0]
+            nxt_rev = _select_best_rev_candidate(rev_candidates, visited)
             superseded.add(effective_cid)
             effective_cid = nxt_rev
             visited.add(effective_cid)
@@ -795,8 +886,19 @@ def _refresh_rotated_entry_from_live_cards(
     rotated_from_cid: str,
     card_records: list[tuple[pathlib.Path, dict[str, Any]]],
     superseded_cids: set[str],
+    durable_shifts_dirs: list[pathlib.Path] | None = None,
 ) -> None:
     """Clear stale predecessor retirement metadata and rebuild live fields from successor cards."""
+    orig_card_dirs: list[pathlib.Path] = list(durable_shifts_dirs or [])
+    orig_pcp_path = str(target.get("pcp_card_path") or "").strip()
+    if orig_pcp_path and not _is_ephemeral_staging_path(orig_pcp_path):
+        orig_card_dirs.append(pathlib.Path(orig_pcp_path).parent)
+    orig_indices = target.get("pcp_card_indices")
+    if isinstance(orig_indices, list):
+        for idx_p in orig_indices:
+            if _is_nonempty_str(idx_p) and not _is_ephemeral_staging_path(str(idx_p)):
+                orig_card_dirs.append(pathlib.Path(str(idx_p)).parent)
+
     for stale_key in _STALE_PREDECESSOR_KEYS:
         target.pop(stale_key, None)
     target["conversation_id"] = cid
@@ -832,7 +934,7 @@ def _refresh_rotated_entry_from_live_cards(
                 target[k] = c_rec[k]
                 break
 
-    # Rebuild pcp_card_path and filtered pcp_card_indices from live successor cards only.
+    # Rebuild pcp_card_path and filtered pcp_card_indices from live durable successor cards only.
     def _is_superseded_card_path(raw_p: str) -> bool:
         p = pathlib.Path(raw_p)
         if p.stem in superseded_cids:
@@ -840,26 +942,45 @@ def _refresh_rotated_entry_from_live_cards(
         if p.is_file():
             c_data = _read_json_dict_quiet(p)
             if isinstance(c_data, dict):
-                c_cid = str(c_data.get("conversation_id") or "").strip()
+                c_cid = _card_cid(c_data)
                 if c_cid and c_cid in superseded_cids:
                     return True
         return False
+
+    def _to_durable_card_path(raw_p: str) -> str:
+        clean_p = str(raw_p or "").strip()
+        if not clean_p:
+            return ""
+        if not _is_ephemeral_staging_path(clean_p):
+            return clean_p
+        # Translate staged `<staging_dir>/<cid>.json` back to a verified durable directory if known.
+        fname = pathlib.Path(clean_p).name
+        for ddir in orig_card_dirs:
+            if _is_ephemeral_staging_path(ddir):
+                continue
+            cand = ddir / fname
+            if cand.is_file():
+                try:
+                    return str(cand.resolve())
+                except OSError:
+                    return str(cand)
+        return ""
 
     live_paths: list[str] = []
     seen_path_keys: set[str] = set()
 
     def _add_live_path(raw_p: str) -> None:
-        clean_p = str(raw_p or "").strip()
-        if not clean_p or _is_superseded_card_path(clean_p):
+        durable_p = _to_durable_card_path(raw_p)
+        if not durable_p or _is_superseded_card_path(durable_p):
             return
-        key = _norm_dedup_path_key(pathlib.Path(clean_p))
+        key = _norm_dedup_path_key(pathlib.Path(durable_p))
         if key not in seen_path_keys:
             seen_path_keys.add(key)
-            live_paths.append(clean_p)
+            live_paths.append(durable_p)
 
     preferred_card_path = ""
     for cp, c_rec in card_records:
-        c_path = str(c_rec.get("pcp_card_path") or "").strip()
+        c_path = _to_durable_card_path(str(c_rec.get("pcp_card_path") or "").strip())
         if c_path and not _is_superseded_card_path(c_path) and not preferred_card_path:
             preferred_card_path = c_path
         _add_live_path(str(cp))
@@ -942,7 +1063,20 @@ def rebind_children(
         repo_root=repo_root,
         resolve_shifts_dir_fn=rshifts,
     )
-    old_manifest_parent = str(manifest.get("parent_conversation_id") or "").strip()
+    durable_shifts_dirs: list[pathlib.Path] = [
+        d for d in all_shifts_dirs if d is not None and not _is_ephemeral_staging_path(d)
+    ]
+    manifest_sdir_raw = str(manifest.get("shifts_dir") or "").strip()
+    manifest_repo_raw = str(repo_root or manifest.get("repo_root") or "").strip()
+    manifest_repo_hint = pathlib.Path(manifest_repo_raw) if manifest_repo_raw else None
+    if manifest_sdir_raw:
+        cand_ms = _resolve_path_against(manifest_sdir_raw, manifest_repo_hint)
+        if not _is_ephemeral_staging_path(cand_ms):
+            durable_shifts_dirs.append(cand_ms)
+    if manifest_repo_hint is not None:
+        durable_shifts_dirs.append(_resolve_path_against(".ops/shifts", manifest_repo_hint))
+
+    old_manifest_parent = _card_parent_cid(manifest)
     slot_filter = str(slot or "").strip()
 
     if mp is not None:
@@ -950,7 +1084,7 @@ def rebind_children(
         if clean_from_parent:
             all_entries = [
                 e for e in all_entries
-                if (str(e.get("parent_conversation_id") or "").strip() or old_manifest_parent) == clean_from_parent
+                if (_card_parent_cid(e) or old_manifest_parent) == clean_from_parent
             ]
         if slot_filter:
             targets = [e for e in all_entries if str(e.get("slot") or "").strip() == slot_filter]
@@ -972,9 +1106,9 @@ def rebind_children(
                     card = _read_json_dict_quiet(cp)
                     if card is None:
                         continue
-                    if str(card.get("parent_conversation_id") or "").strip() != clean_from_parent:
+                    if _card_parent_cid(card) != clean_from_parent:
                         continue
-                    card_cid = str(card.get("conversation_id") or cp.stem).strip()
+                    card_cid = _card_cid(card) or cp.stem.strip()
                     if not card_cid or card_cid in seen_cids:
                         continue
                     seen_cids.add(card_cid)
@@ -988,7 +1122,7 @@ def rebind_children(
     if clean_from_parent:
         old_parent_summary = clean_from_parent
     elif slot_filter and len(targets) == 1:
-        old_parent_summary = str(targets[0].get("parent_conversation_id") or old_manifest_parent).strip()
+        old_parent_summary = _card_parent_cid(targets[0]) or old_manifest_parent
     else:
         old_parent_summary = old_manifest_parent
 
@@ -1010,155 +1144,222 @@ def rebind_children(
     pending_notifications: list[tuple[dict[str, Any], str, str, str]] = []
     excluded_set = {str(x).strip() for x in (exclude_cids or []) if str(x).strip()}
     predecessor_index = _build_predecessor_to_successor_index(all_shifts_dirs)
-    seen_resolved_cids: set[str] = set()
+    manifest_drop_ids: set[int] = set()
 
-    for entry in targets:
+    # Phase 1: Resolve all target entries and group by resolved CID so live/direct entries
+    # take precedence over rotated/stale duplicates and duplicate identities are consolidated.
+    grouped_candidates: dict[str, list[tuple[int, dict[str, Any], str, str, set[str]]]] = {}
+    group_order: list[str] = []
+    for target_idx, entry in enumerate(targets):
         e_slot = str(entry.get("slot") or "").strip()
-        raw_cid = str(entry.get("conversation_id") or "").strip()
+        raw_cid = _card_cid(entry)
         if not raw_cid:
             skipped.append({"slot": e_slot, "conversation_id": "", "reason": "unlaunched"})
             continue
-
         cid, superseded_cids = _resolve_rotated_successor_cid(
             entry,
             raw_cid,
             all_shifts_dirs,
             predecessor_index=predecessor_index,
+            retired_fn=retired_fn,
         )
         rotated_from_cid = raw_cid if cid != raw_cid else ""
+        if cid not in grouped_candidates:
+            grouped_candidates[cid] = []
+            group_order.append(cid)
+        grouped_candidates[cid].append((target_idx, entry, raw_cid, rotated_from_cid, superseded_cids))
 
-        if cid in seen_resolved_cids:
-            skipped.append({"slot": e_slot, "conversation_id": cid, "reason": "duplicate_resolved_cid"})
-            continue
-        seen_resolved_cids.add(cid)
+    def _candidate_priority(item: tuple[int, dict[str, Any], str, str, set[str]]) -> tuple[int, int, int]:
+        t_idx, cand_entry, _raw, rot_from, _sup = item
+        cand_inactive = 1 if _is_card_inactive(cand_entry, retired_fn) else 0
+        return (0 if not rot_from else 1, cand_inactive, t_idx)
 
-        if cid == clean_new_parent:
-            skipped.append({"slot": e_slot, "conversation_id": cid, "reason": "self_loop"})
-            continue
+    for cid in group_order:
+        candidates = sorted(grouped_candidates[cid], key=_candidate_priority)
+        chosen_outcome: dict[str, Any] | None = None
+        first_skip_rec: dict[str, Any] | None = None
+        first_skip_warnings: list[str] = []
 
-        if cid in excluded_set:
-            skipped.append({"slot": e_slot, "conversation_id": cid, "reason": "excluded"})
-            continue
+        for _t_idx, entry, raw_cid, rotated_from_cid, superseded_cids in candidates:
+            e_slot = str(entry.get("slot") or "").strip()
+            entry_warnings: list[str] = []
 
-        if _is_l0_record(entry, normalize_bus_level_fn=normalize_bus_level_fn):
-            skipped.append({"slot": e_slot, "conversation_id": cid, "reason": "l0_peer"})
-            continue
-
-        e_status = str(entry.get("status") or "").strip().lower()
-        if not rotated_from_cid and (e_status in TERMINAL_SHIFT_STATUSES or retired_fn(entry)):
-            skipped.append({"slot": e_slot, "conversation_id": cid, "reason": "inactive_status"})
-            continue
-
-        raw_dp = str(entry.get("done_sentinel") or "").strip()
-        if not raw_dp and entry.get("output_dir"):
-            raw_dp = str(pathlib.Path(str(entry["output_dir"])) / "DONE.json")
-        if raw_dp:
-            dp = pathlib.Path(raw_dp)
-            if dp.is_file():
-                done_ok, _ = done_fn(dp, expected_cid=cid, expected_slot=e_slot)
-                if done_ok:
-                    skipped.append({"slot": e_slot, "conversation_id": cid, "reason": "done_sentinel"})
-                    continue
-
-        expected_old_parent = (
-            clean_from_parent
-            or str(entry.get("parent_conversation_id") or "").strip()
-            or old_manifest_parent
-        )
-
-        card_candidates: list[tuple[pathlib.Path, bool]] = []
-        seen_card_keys: set[str] = set()
-
-        def _enqueue_card_candidate(raw_p: pathlib.Path, explicit: bool) -> None:
-            try:
-                resolved_p = raw_p.resolve()
-            except OSError:
-                resolved_p = raw_p
-            key = _norm_dedup_path_key(resolved_p)
-            if key not in seen_card_keys:
-                seen_card_keys.add(key)
-                card_candidates.append((resolved_p, explicit))
-
-        for sdir in (all_shifts_dirs or [None]):
-            for cand, explicit in _collect_deduped_card_paths(entry, cid, sdir):
-                _enqueue_card_candidate(cand, explicit)
-
-        card_records: list[tuple[pathlib.Path, dict[str, Any]]] = []
-        card_skip_reason = ""
-        card_skip_extra: dict[str, Any] = {}
-        entry_warnings: list[str] = []
-        cand_idx = 0
-        while cand_idx < len(card_candidates):
-            cp, explicit = card_candidates[cand_idx]
-            cand_idx += 1
-            if not cp.is_file():
-                if explicit and cp.stem not in superseded_cids:
-                    entry_warnings.append(f"Missing shift card for {e_slot or cid}: {cp}")
+            if cid == clean_new_parent:
+                if first_skip_rec is None:
+                    first_skip_rec = {"slot": e_slot, "conversation_id": cid, "reason": "self_loop"}
                 continue
-            card = _read_json_dict_quiet(cp)
-            if card is None:
-                entry_warnings.append(f"Unreadable or non-object shift card for {e_slot or cid}: {cp}")
+
+            if cid in excluded_set:
+                if first_skip_rec is None:
+                    first_skip_rec = {"slot": e_slot, "conversation_id": cid, "reason": "excluded"}
                 continue
-            card_cid = str(card.get("conversation_id") or "").strip()
-            if card_cid and card_cid != cid:
-                if card_cid in superseded_cids:
-                    # Superseded Shift 1 index card after following successor chain to live Shift 2.
+
+            if _is_l0_record(entry, normalize_bus_level_fn=normalize_bus_level_fn):
+                if first_skip_rec is None:
+                    first_skip_rec = {"slot": e_slot, "conversation_id": cid, "reason": "l0_peer"}
+                continue
+
+            if not rotated_from_cid and _is_card_inactive(entry, retired_fn):
+                if first_skip_rec is None:
+                    first_skip_rec = {"slot": e_slot, "conversation_id": cid, "reason": "inactive_status"}
+                continue
+
+            raw_dp = str(entry.get("done_sentinel") or "").strip()
+            if not raw_dp and entry.get("output_dir"):
+                raw_dp = str(pathlib.Path(str(entry["output_dir"])) / "DONE.json")
+            if raw_dp:
+                dp = pathlib.Path(raw_dp)
+                if dp.is_file():
+                    done_ok, _ = done_fn(dp, expected_cid=cid, expected_slot=e_slot)
+                    if done_ok:
+                        if first_skip_rec is None:
+                            first_skip_rec = {"slot": e_slot, "conversation_id": cid, "reason": "done_sentinel"}
+                        continue
+
+            expected_old_parent = (
+                clean_from_parent
+                or _card_parent_cid(entry)
+                or old_manifest_parent
+            )
+
+            card_candidates: list[tuple[pathlib.Path, bool]] = []
+            seen_card_keys: set[str] = set()
+
+            def _enqueue_card_candidate(raw_p: pathlib.Path, explicit: bool) -> None:
+                try:
+                    resolved_p = raw_p.resolve()
+                except OSError:
+                    resolved_p = raw_p
+                key = _norm_dedup_path_key(resolved_p)
+                if key not in seen_card_keys:
+                    seen_card_keys.add(key)
+                    card_candidates.append((resolved_p, explicit))
+
+            for sdir in (all_shifts_dirs or [None]):
+                for cand, explicit in _collect_deduped_card_paths(entry, cid, sdir):
+                    _enqueue_card_candidate(cand, explicit)
+
+            card_records: list[tuple[pathlib.Path, dict[str, Any]]] = []
+            card_skip_reason = ""
+            card_skip_extra: dict[str, Any] = {}
+            cand_idx = 0
+            while cand_idx < len(card_candidates):
+                cp, explicit = card_candidates[cand_idx]
+                cand_idx += 1
+                if not cp.is_file():
+                    if explicit and cp.stem not in superseded_cids:
+                        entry_warnings.append(f"Missing shift card for {e_slot or cid}: {cp}")
                     continue
+                card = _read_json_dict_quiet(cp)
+                if card is None:
+                    entry_warnings.append(f"Unreadable or non-object shift card for {e_slot or cid}: {cp}")
+                    continue
+                card_cid = _card_cid(card)
+                if card_cid and card_cid != cid:
+                    if card_cid in superseded_cids:
+                        # Superseded Shift 1 index card after following successor chain to live Shift 2.
+                        continue
+                    entry_warnings.append(
+                        f"Skipping shift card with mismatched conversation_id ({card_cid!r} != {cid!r}): {cp}"
+                    )
+                    continue
+                # Follow additional live card paths referenced by this successor card.
+                if _is_nonempty_str(card.get("pcp_card_path")):
+                    _enqueue_card_candidate(pathlib.Path(str(card["pcp_card_path"])), False)
+                if _is_nonempty_str(card.get("output_dir")):
+                    _enqueue_card_candidate(pathlib.Path(str(card["output_dir"])) / "pcp_card.json", False)
+                c_indices = card.get("pcp_card_indices")
+                if isinstance(c_indices, list):
+                    for idx_p in c_indices:
+                        if _is_nonempty_str(idx_p):
+                            _enqueue_card_candidate(pathlib.Path(str(idx_p)), False)
+
+                if _is_l0_record({}, card, normalize_bus_level_fn=normalize_bus_level_fn):
+                    card_skip_reason = "l0_peer"
+                    break
+                if _is_card_inactive(card, retired_fn):
+                    card_skip_reason = "card_retired"
+                    break
+                card_parent = _card_parent_cid(card)
+                if (
+                    card_parent
+                    and expected_old_parent
+                    and card_parent != expected_old_parent
+                    and card_parent != clean_new_parent
+                ):
+                    card_skip_reason = "already_adopted"
+                    card_skip_extra = {"current_parent_cid": card_parent}
+                    break
+                card_dp = str(card.get("done_sentinel") or "").strip()
+                if not card_dp and _is_nonempty_str(card.get("output_dir")):
+                    card_dp = str(pathlib.Path(str(card["output_dir"])) / "DONE.json")
+                if card_dp and card_dp != raw_dp:
+                    cdp = pathlib.Path(card_dp)
+                    if cdp.is_file():
+                        c_done_ok, _ = done_fn(cdp, expected_cid=cid, expected_slot=e_slot)
+                        if c_done_ok:
+                            card_skip_reason = "done_sentinel"
+                            break
+                card_records.append((cp, card))
+
+            if not card_skip_reason and rotated_from_cid and not card_records:
+                card_skip_reason = "missing_successor"
                 entry_warnings.append(
-                    f"Skipping shift card with mismatched conversation_id ({card_cid!r} != {cid!r}): {cp}"
+                    f"Skipping rotated successor {cid!r} for {e_slot or raw_cid}: no verified live shift card found."
                 )
+
+            if card_skip_reason:
+                if first_skip_rec is None:
+                    skip_rec = {"slot": e_slot, "conversation_id": cid, "reason": card_skip_reason}
+                    skip_rec.update(card_skip_extra)
+                    first_skip_rec = skip_rec
+                    first_skip_warnings = list(entry_warnings)
                 continue
-            # Follow additional live card paths referenced by this successor card.
-            if _is_nonempty_str(card.get("pcp_card_path")):
-                _enqueue_card_candidate(pathlib.Path(str(card["pcp_card_path"])), False)
-            if _is_nonempty_str(card.get("output_dir")):
-                _enqueue_card_candidate(pathlib.Path(str(card["output_dir"])) / "pcp_card.json", False)
-            c_indices = card.get("pcp_card_indices")
-            if isinstance(c_indices, list):
-                for idx_p in c_indices:
-                    if _is_nonempty_str(idx_p):
-                        _enqueue_card_candidate(pathlib.Path(str(idx_p)), False)
 
-            if _is_l0_record({}, card, normalize_bus_level_fn=normalize_bus_level_fn):
-                card_skip_reason = "l0_peer"
-                break
-            card_status = str(card.get("status") or "").strip().lower()
-            if card_status in TERMINAL_SHIFT_STATUSES or retired_fn(card):
-                card_skip_reason = "card_retired"
-                break
-            card_parent = str(card.get("parent_conversation_id") or "").strip()
-            if (
-                card_parent
-                and expected_old_parent
-                and card_parent != expected_old_parent
-                and card_parent != clean_new_parent
-            ):
-                card_skip_reason = "already_adopted"
-                card_skip_extra = {"current_parent_cid": card_parent}
-                break
-            card_dp = str(card.get("done_sentinel") or "").strip()
-            if not card_dp and _is_nonempty_str(card.get("output_dir")):
-                card_dp = str(pathlib.Path(str(card["output_dir"])) / "DONE.json")
-            if card_dp and card_dp != raw_dp:
-                cdp = pathlib.Path(card_dp)
-                if cdp.is_file():
-                    c_done_ok, _ = done_fn(cdp, expected_cid=cid, expected_slot=e_slot)
-                    if c_done_ok:
-                        card_skip_reason = "done_sentinel"
-                        break
-            card_records.append((cp, card))
+            if only_live:
+                live_state = state_fn(cid)
+                if not _is_live_conv_state(live_state):
+                    if first_skip_rec is None:
+                        first_skip_rec = {
+                            "slot": e_slot,
+                            "conversation_id": cid,
+                            "reason": "not_live",
+                            "state": live_state,
+                        }
+                        first_skip_warnings = list(entry_warnings)
+                    continue
 
-        if card_skip_reason:
-            skip_rec = {"slot": e_slot, "conversation_id": cid, "reason": card_skip_reason}
-            skip_rec.update(card_skip_extra)
-            skipped.append(skip_rec)
+            chosen_outcome = {
+                "entry": entry,
+                "e_slot": e_slot,
+                "raw_cid": raw_cid,
+                "rotated_from_cid": rotated_from_cid,
+                "superseded_cids": superseded_cids,
+                "card_records": card_records,
+                "entry_warnings": entry_warnings,
+            }
+            break
+
+        if chosen_outcome is None:
+            warnings.extend(first_skip_warnings)
+            if first_skip_rec is not None:
+                skipped.append(first_skip_rec)
             continue
-        if only_live:
-            live_state = state_fn(cid)
-            if not _is_live_conv_state(live_state):
-                skipped.append({"slot": e_slot, "conversation_id": cid, "reason": "not_live", "state": live_state})
-                continue
-        warnings.extend(entry_warnings)
+
+        entry = chosen_outcome["entry"]
+        e_slot = chosen_outcome["e_slot"]
+        rotated_from_cid = chosen_outcome["rotated_from_cid"]
+        superseded_cids = chosen_outcome["superseded_cids"]
+        card_records = chosen_outcome["card_records"]
+        warnings.extend(chosen_outcome["entry_warnings"])
+
+        # Collect duplicate sibling entries in this resolved-CID group for consolidation.
+        duplicate_siblings = [
+            cand_entry for _, cand_entry, _, _, _ in candidates if cand_entry is not entry
+        ]
+        for dup_entry in duplicate_siblings:
+            dup_slot = str(dup_entry.get("slot") or "").strip()
+            skipped.append({"slot": dup_slot, "conversation_id": cid, "reason": "duplicate_resolved_cid"})
 
         if not e_slot:
             for _, c_rec in card_records:
@@ -1176,26 +1377,58 @@ def rebind_children(
                 rotated_from_cid=rotated_from_cid,
                 card_records=card_records,
                 superseded_cids=superseded_cids,
+                durable_shifts_dirs=durable_shifts_dirs,
             )
         for _, c_rec in card_records:
             for k in ("pcp_card_path", "pcp_card_indices", "output_dir", "done_sentinel", "deliverable_path", "requested_model", "effective_model_arg", "pcp_level", "pcp_role"):
                 if k not in surv_entry and k in c_rec and c_rec[k] is not None:
-                    surv_entry[k] = c_rec[k]
+                    val = c_rec[k]
+                    if k == "pcp_card_path" and _is_ephemeral_staging_path(str(val)):
+                        continue
+                    if k == "pcp_card_indices" and isinstance(val, list):
+                        val = [p for p in val if not _is_ephemeral_staging_path(str(p))]
+                        if not val:
+                            continue
+                    surv_entry[k] = val
 
-        entry_old_parent = str(entry.get("parent_conversation_id") or "").strip()
+        entry_old_parent = _card_parent_cid(entry)
         entry_effective_old = entry_old_parent or old_manifest_parent or clean_from_parent
         entry_needs_update = (
-            (entry_old_parent != clean_new_parent or bool(rotated_from_cid))
+            (
+                entry_old_parent != clean_new_parent
+                or bool(rotated_from_cid)
+                or bool(duplicate_siblings)
+            )
             if mp is not None
             else False
         )
         cards_to_update = [
             (cp, card)
             for cp, card in card_records
-            if str(card.get("parent_conversation_id") or "").strip() != clean_new_parent
+            if _card_parent_cid(card) != clean_new_parent
+            or (
+                "parent_cid" in card
+                and str(card.get("parent_cid") or "").strip() != clean_new_parent
+            )
         ]
 
         if not entry_needs_update and not cards_to_update:
+            surv_entry["parent_conversation_id"] = clean_new_parent
+            unchanged.append({"slot": e_slot, "conversation_id": cid, "reason": "already_bound"})
+            surviving_entries.append(surv_entry)
+            continue
+
+        only_pruning_duplicates = (
+            entry_old_parent == clean_new_parent
+            and not rotated_from_cid
+            and not cards_to_update
+            and bool(duplicate_siblings)
+        )
+        if only_pruning_duplicates:
+            if not dry_run and mp is not None:
+                manifest_dirty = True
+                for dup_entry in duplicate_siblings:
+                    manifest_drop_ids.add(id(dup_entry))
             surv_entry["parent_conversation_id"] = clean_new_parent
             unchanged.append({"slot": e_slot, "conversation_id": cid, "reason": "already_bound"})
             surviving_entries.append(surv_entry)
@@ -1217,6 +1450,31 @@ def rebind_children(
                 would_notify.append(cid)
             continue
 
+        # Persist shift card updates FIRST; commit manifest mutation and notification only
+        # when all card writes for this entry succeed so partial failures stay retryable.
+        updated_cards: list[str] = []
+        entry_card_write_failed = False
+        for cp, card in cards_to_update:
+            updated_card = dict(card)
+            card_old_parent = _card_parent_cid(updated_card)
+            if card_old_parent and card_old_parent != clean_new_parent:
+                updated_card["previous_parent_conversation_id"] = card_old_parent
+            updated_card["parent_conversation_id"] = clean_new_parent
+            if "parent_cid" in updated_card:
+                updated_card["parent_cid"] = clean_new_parent
+            updated_card["rebind_utc"] = now_utc
+            updated_card["updated_utc"] = now_utc
+            try:
+                write_json(cp, updated_card)
+                updated_cards.append(str(cp))
+            except Exception as exc:
+                entry_card_write_failed = True
+                had_card_write_error = True
+                warnings.append(f"Failed to update shift card {cp} for {e_slot or cid}: {exc}")
+
+        if entry_card_write_failed:
+            continue
+
         if entry_needs_update:
             if rotated_from_cid:
                 _refresh_rotated_entry_from_live_cards(
@@ -1225,33 +1483,24 @@ def rebind_children(
                     rotated_from_cid=rotated_from_cid,
                     card_records=card_records,
                     superseded_cids=superseded_cids,
+                    durable_shifts_dirs=durable_shifts_dirs,
                 )
             if entry_old_parent and entry_old_parent != clean_new_parent:
                 entry["previous_parent_conversation_id"] = entry_old_parent
             elif entry_effective_old and entry_effective_old != clean_new_parent:
                 entry["previous_parent_conversation_id"] = entry_effective_old
             entry["parent_conversation_id"] = clean_new_parent
+            if "parent_cid" in entry:
+                entry["parent_cid"] = clean_new_parent
             entry["rebind_utc"] = now_utc
             if mp is not None:
                 manifest_dirty = True
-
-        updated_cards: list[str] = []
-        for cp, card in cards_to_update:
-            updated_card = dict(card)
-            card_old_parent = str(updated_card.get("parent_conversation_id") or "").strip()
-            if card_old_parent:
-                updated_card["previous_parent_conversation_id"] = card_old_parent
-            updated_card["parent_conversation_id"] = clean_new_parent
-            updated_card["rebind_utc"] = now_utc
-            updated_card["updated_utc"] = now_utc
-            try:
-                write_json(cp, updated_card)
-                updated_cards.append(str(cp))
-            except Exception as exc:
-                had_card_write_error = True
-                warnings.append(f"Failed to update shift card {cp} for {e_slot or cid}: {exc}")
+                for dup_entry in duplicate_siblings:
+                    manifest_drop_ids.add(id(dup_entry))
 
         surv_entry["parent_conversation_id"] = clean_new_parent
+        if "parent_cid" in surv_entry:
+            surv_entry["parent_cid"] = clean_new_parent
         surv_entry["rebind_utc"] = now_utc
         if entry_effective_old and entry_effective_old != clean_new_parent:
             surv_entry["previous_parent_conversation_id"] = entry_effective_old
@@ -1271,8 +1520,14 @@ def rebind_children(
 
     if not dry_run:
         if mp is not None:
+            if manifest_drop_ids:
+                manifest["conversations"] = [
+                    e for e in manifest["conversations"] if id(e) not in manifest_drop_ids
+                ]
+                manifest_dirty = True
             should_update_top = (
-                not slot_filter
+                not had_card_write_error
+                and not slot_filter
                 and old_manifest_parent != clean_new_parent
                 and (not clean_from_parent or old_manifest_parent == clean_from_parent)
             )

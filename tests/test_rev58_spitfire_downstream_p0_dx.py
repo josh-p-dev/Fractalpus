@@ -523,6 +523,9 @@ def test_red_shift_staleness_allows_safe_closeout_git_and_blocks_unsafe_mutation
         "git add foo/../bar",
         "git add C:.",
         "git add C:./",
+        "git add C:/Fractalpus-worktrees/rev58-spitfire-p0-2588",
+        r"git add C:\Fractalpus-worktrees\rev58-spitfire-p0-2588",
+        "git add /tmp/repo",
         "git add -- .",
         "git add -u",
         "git add -f .env",
@@ -608,24 +611,28 @@ def test_adhoc_interceptor_allows_readonly_dir_and_grep_but_blocks_parsers_and_a
     ws = tmp_path / "repo"
     (ws / ".ops").mkdir(parents=True, exist_ok=True)
 
-    # Plain read-only listings of .ops/shifts and read-only rglob('*.py') grep MUST be allowed:
+    # Plain read-only listings of .ops/shifts and read-only rglob('*.py') grep
+    # (including `splitlines()` searches) MUST be allowed:
     for benign_cmd in (
         "Get-ChildItem .ops/shifts",
         r"Get-ChildItem .ops\shifts",
         "gci .ops/shifts",
         "python -c \"import pathlib, re; [print(p) for p in pathlib.Path('.').rglob('*.py') if re.search('render', p.read_text())]\"",
+        "python -c \"import pathlib, re; [print(p, ln) for p in pathlib.Path('.').rglob('*.py') for ln in p.read_text().splitlines() if re.search('render', ln)]\"",
         "python -c \"from pathlib import Path; [print(p) for p in Path('src').rglob('*.py') if 'TODO' in p.read_text()]\"",
     ):
         dec = evaluate_shell_command(benign_cmd, ws_root=ws)
         assert dec.action == "allow", f"Unexpected intercept on {benign_cmd!r}: {dec}"
 
-    # Status JSON parsers (including `gc` alias), polling loops, AST monolith scans,
-    # and LOC / `splitlines()` scans MUST still be blocked:
+    # Status JSON parsers (including `gc` & `cat` aliases), polling loops, AST monolith scans,
+    # and LOC / `splitlines()` / generator-based line-count scans MUST still be blocked:
     for intercepted_cmd, expected_rule in (
         ("Get-Content .ops/shifts/x.json | ConvertFrom-Json", "fractalpus-status"),
         ("gc .ops/shifts/x.json | ConvertFrom-Json", "fractalpus-status"),
+        ("cat .ops/shifts/x.json | ConvertFrom-Json", "fractalpus-status"),
         ("Get-ChildItem .ops/shifts | Get-Content | ConvertFrom-Json", "fractalpus-status"),
         ("gci .ops/shifts | gc | ConvertFrom-Json", "fractalpus-status"),
+        ("gci .ops/shifts | cat | ConvertFrom-Json", "fractalpus-status"),
         ("while ($true) { Get-ChildItem .ops/shifts; Start-Sleep 5 }", "fractalpus-status"),
         (
             "python -c \"import ast, pathlib; [ast.parse(p.read_text()) for p in pathlib.Path('.').rglob('*.py')]\"",
@@ -633,6 +640,10 @@ def test_adhoc_interceptor_allows_readonly_dir_and_grep_but_blocks_parsers_and_a
         ),
         (
             "python -c \"from pathlib import Path; [print(len(p.read_text().splitlines()), p) for p in Path('.').rglob('*.py')]\"",
+            "fractalpus-architect-scan",
+        ),
+        (
+            "python -c \"from pathlib import Path; print(sum(1 for p in Path('.').rglob('*.py') for _ in p.open()))\"",
             "fractalpus-architect-scan",
         ),
         ("wc -l src/*.py", "fractalpus-architect-scan"),
@@ -986,10 +997,12 @@ def test_public_hygiene_non_git_fallback_discovers_all_hard_privacy_rail_artifac
     repo = _init_downstream_git_repo(tmp_path / "spitfire_git_fail", is_self_flag=False)
     protected_paths = (
         ".ops/captures/root_leak.png",
+        ".ops/captures/build/frame.png",
         "nested/.ops/captures/sub_leak.png",
         ".ops/tmp/frame.cul-capture.png",
         ".ops/DevToolsActivePort",
         ".ops/browser-profile/Cookies",
+        ".ops/browser-profile/dist/cache.dat",
     )
     for rel in protected_paths:
         p = repo / rel
@@ -1014,3 +1027,437 @@ def test_public_hygiene_non_git_fallback_discovers_all_hard_privacy_rail_artifac
     flagged = {f["path"] for f in report["findings"]}
     assert set(protected_paths).issubset(flagged), report["findings"]
     assert ".ops/CURRENT.md" not in flagged
+
+
+# ---------------------------------------------------------------------------
+# 8. Confirming Astra Regression Suite (P1 #1-#6 & P2 #10)
+# ---------------------------------------------------------------------------
+
+
+def test_rebind_failed_card_write_defers_manifest_and_notify_and_retries_cleanly(
+    tmp_path: Path,
+) -> None:
+    shifts_dir = tmp_path / "shifts"
+    shifts_dir.mkdir(parents=True, exist_ok=True)
+    cid = "11111111-1111-4111-8111-111111111111"
+    card_path = shifts_dir / f"{cid}.json"
+    card_path.write_text(
+        json.dumps(
+            {
+                "conversation_id": cid,
+                "parent_conversation_id": "l0-old",
+                "slot": "l1-video",
+                "status": "active",
+                "active": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "parent_conversation_id": "l0-old",
+                "conversations": [
+                    {
+                        "slot": "l1-video",
+                        "conversation_id": cid,
+                        "parent_conversation_id": "l0-old",
+                        "status": "active",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    real_write = sup_cards._atomic_write_json
+
+    def failing_card_write(path: Path, payload: Any) -> None:
+        if path.resolve() == card_path.resolve():
+            raise OSError("simulated card write failure")
+        real_write(path, payload)
+
+    notified_fail: list[str] = []
+    res_fail, rc_fail = sup_cards.rebind_children(
+        manifest_path=manifest_path,
+        new_parent_cid="l0-new",
+        shifts_dir=str(shifts_dir),
+        send_msg_fn=lambda target_cid, _msg: (notified_fail.append(target_cid) or {"ok": True}),
+        atomic_write_json_fn=failing_card_write,
+    )
+    assert rc_fail == 1, res_fail
+    assert notified_fail == []
+    assert res_fail["rebound"] == []
+    # Manifest and card MUST remain on l0-old so retry succeeds without already_adopted.
+    assert json.loads(manifest_path.read_text(encoding="utf-8"))["parent_conversation_id"] == "l0-old"
+    assert json.loads(manifest_path.read_text(encoding="utf-8"))["conversations"][0]["parent_conversation_id"] == "l0-old"
+    assert json.loads(card_path.read_text(encoding="utf-8"))["parent_conversation_id"] == "l0-old"
+
+    notified_retry: list[str] = []
+    res_ok, rc_ok = sup_cards.rebind_children(
+        manifest_path=manifest_path,
+        new_parent_cid="l0-new",
+        shifts_dir=str(shifts_dir),
+        send_msg_fn=lambda target_cid, _msg: (notified_retry.append(target_cid) or {"ok": True}),
+    )
+    assert rc_ok == 0, res_ok
+    assert res_ok["skipped"] == []
+    assert notified_retry == [cid]
+    assert json.loads(card_path.read_text(encoding="utf-8"))["parent_conversation_id"] == "l0-new"
+    assert json.loads(manifest_path.read_text(encoding="utf-8"))["parent_conversation_id"] == "l0-new"
+
+
+def test_bus_rebind_wrapper_never_persists_temp_staging_paths_in_manifests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fractalpus.bus import rebind as bus_rebind
+
+    shifts_dir = tmp_path / "real_shifts"
+    shifts_dir.mkdir(parents=True, exist_ok=True)
+    lane_dir = tmp_path / "lane_wrap"
+    lane_dir.mkdir(parents=True, exist_ok=True)
+
+    old_parent = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    new_parent = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    cid_s1 = "11111111-aaaa-4aaa-8aaa-111111111111"
+    cid_s2 = "22222222-bbbb-4bbb-8bbb-222222222222"
+
+    s1_index = shifts_dir / f"{cid_s1}.json"
+    s1_index.write_text(
+        json.dumps(
+            {
+                "conversation_id": cid_s1,
+                "parent_conversation_id": old_parent,
+                "slot": "l1-wrap",
+                "status": "retired",
+                "retired": True,
+                "active": False,
+                "successor_cid": cid_s2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    s2_index = shifts_dir / f"{cid_s2}.json"
+    s2_payload = {
+        "conversation_id": cid_s2,
+        "predecessor_cid": cid_s1,
+        "parent_conversation_id": old_parent,
+        "slot": "l1-wrap",
+        "status": "active",
+        "active": True,
+        "retired": False,
+        "output_dir": str(lane_dir),
+    }
+    s2_index.write_text(json.dumps(s2_payload), encoding="utf-8")
+    (lane_dir / "pcp_card.json").write_text(json.dumps(s2_payload), encoding="utf-8")
+
+    manifest_path = tmp_path / "manifest.json"
+    out_manifest_path = tmp_path / "out_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "parent_conversation_id": old_parent,
+                "conversations": [
+                    {
+                        "slot": "l1-wrap",
+                        "conversation_id": cid_s1,
+                        "parent_conversation_id": old_parent,
+                        "status": "retired",
+                        "retired": True,
+                        "output_dir": str(lane_dir),
+                        "pcp_card_indices": [str(s1_index)],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ob = bus_rebind.resolve_org_bus()
+    monkeypatch.setattr(
+        ob,
+        "send_conversation_message",
+        lambda cid, _text: {"sent": True, "conversation_id": cid, "transport": "test"},
+    )
+    res, rc = bus_rebind.rebind_children(
+        manifest_path=manifest_path,
+        out_manifest_path=out_manifest_path,
+        new_parent_cid=new_parent,
+        shifts_dir=str(shifts_dir),
+    )
+    assert rc == 0, res
+    for mpath in (manifest_path, out_manifest_path):
+        raw_text = mpath.read_text(encoding="utf-8")
+        assert "fractalpus_rebind_stage_" not in raw_text, (mpath.name, raw_text)
+        mdata = json.loads(raw_text)
+        entry = mdata["conversations"][0]
+        assert entry["conversation_id"] == cid_s2
+        assert entry["parent_conversation_id"] == new_parent
+        assert any(Path(p).resolve() == s2_index.resolve() for p in entry.get("pcp_card_indices", [])), entry
+
+
+def test_rebind_missing_successor_legacy_aliases_duplicate_consolidation_and_ambiguous_order(
+    tmp_path: Path,
+) -> None:
+    # 8a. Missing successor must NOT be resurrected as active.
+    shifts_miss = tmp_path / "shifts_miss"
+    shifts_miss.mkdir(parents=True, exist_ok=True)
+    (shifts_miss / "child-old.json").write_text(
+        json.dumps(
+            {
+                "conversation_id": "child-old",
+                "parent_conversation_id": "l0-old",
+                "status": "retired",
+                "retired": True,
+                "successor_cid": "child-ghost",
+            }
+        ),
+        encoding="utf-8",
+    )
+    miss_manifest = tmp_path / "miss_manifest.json"
+    miss_manifest.write_text(
+        json.dumps(
+            {
+                "parent_conversation_id": "l0-old",
+                "conversations": [
+                    {
+                        "slot": "l1-miss",
+                        "conversation_id": "child-old",
+                        "parent_conversation_id": "l0-old",
+                        "status": "retired",
+                        "retired": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    notified_miss: list[str] = []
+    res_miss, rc_miss = sup_cards.rebind_children(
+        manifest_path=miss_manifest,
+        new_parent_cid="l0-new",
+        shifts_dir=str(shifts_miss),
+        send_msg_fn=lambda cid, _msg: (notified_miss.append(cid) or {"ok": True}),
+    )
+    assert rc_miss == 0, res_miss
+    assert res_miss["rebound"] == []
+    assert notified_miss == []
+    assert any(
+        s["conversation_id"] == "child-ghost" and s["reason"] == "missing_successor"
+        for s in res_miss["skipped"]
+    ), res_miss["skipped"]
+    assert json.loads(miss_manifest.read_text(encoding="utf-8"))["conversations"][0]["conversation_id"] == "child-old"
+
+    # 8b. Legacy `parent_cid` prevents theft and legacy `cid` prevents unrelated overwrite.
+    shifts_leg = tmp_path / "shifts_leg"
+    shifts_leg.mkdir(parents=True, exist_ok=True)
+    unrelated_card = tmp_path / "unrelated_pcp_card.json"
+    unrelated_card.write_text(
+        json.dumps({"cid": "cid-unrelated-c", "parent_cid": "l0-old", "status": "active"}),
+        encoding="utf-8",
+    )
+    adopted_card = shifts_leg / "child-leg-b.json"
+    adopted_card.write_text(
+        json.dumps({"cid": "child-leg-b", "parent_cid": "l0-third", "status": "active"}),
+        encoding="utf-8",
+    )
+    (shifts_leg / "child-leg-a.json").write_text(
+        json.dumps(
+            {
+                "cid": "child-leg-a",
+                "parent_cid": "l0-old",
+                "status": "retired",
+                "retired": True,
+                "successor_cid": "child-leg-b",
+            }
+        ),
+        encoding="utf-8",
+    )
+    leg_manifest = tmp_path / "leg_manifest.json"
+    leg_manifest.write_text(
+        json.dumps(
+            {
+                "parent_conversation_id": "l0-old",
+                "conversations": [
+                    {
+                        "slot": "l1-adopted",
+                        "conversation_id": "child-leg-a",
+                        "parent_cid": "l0-old",
+                        "status": "retired",
+                    },
+                    {
+                        "slot": "l1-unrelated",
+                        "conversation_id": "child-leg-expected",
+                        "parent_conversation_id": "l0-old",
+                        "pcp_card_path": str(unrelated_card),
+                        "status": "active",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_leg, rc_leg = sup_cards.rebind_children(
+        manifest_path=leg_manifest,
+        new_parent_cid="l0-new",
+        shifts_dir=str(shifts_leg),
+        no_notify=True,
+    )
+    assert rc_leg == 0, res_leg
+    assert any(
+        s["conversation_id"] == "child-leg-b" and s["reason"] == "already_adopted"
+        for s in res_leg["skipped"]
+    ), res_leg["skipped"]
+    assert json.loads(adopted_card.read_text(encoding="utf-8"))["parent_cid"] == "l0-third"
+    assert json.loads(unrelated_card.read_text(encoding="utf-8"))["parent_cid"] == "l0-old"
+
+    # 8c. Duplicate resolution consolidates original manifest (no duplicate B entries).
+    shifts_cons = tmp_path / "shifts_cons"
+    shifts_cons.mkdir(parents=True, exist_ok=True)
+    (shifts_cons / "dup-a.json").write_text(
+        json.dumps(
+            {
+                "conversation_id": "dup-a",
+                "parent_conversation_id": "l0-old",
+                "status": "retired",
+                "retired": True,
+                "successor_cid": "dup-b",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (shifts_cons / "dup-b.json").write_text(
+        json.dumps(
+            {
+                "conversation_id": "dup-b",
+                "predecessor_cid": "dup-a",
+                "parent_conversation_id": "l0-old",
+                "status": "active",
+                "active": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    cons_manifest = tmp_path / "cons_manifest.json"
+    cons_manifest.write_text(
+        json.dumps(
+            {
+                "parent_conversation_id": "l0-old",
+                "conversations": [
+                    {
+                        "slot": "l1-dup",
+                        "conversation_id": "dup-a",
+                        "parent_conversation_id": "l0-old",
+                        "status": "retired",
+                        "retired": True,
+                    },
+                    {
+                        "slot": "l1-dup",
+                        "conversation_id": "dup-b",
+                        "parent_conversation_id": "l0-old",
+                        "status": "active",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    notified_cons: list[str] = []
+    res_cons, rc_cons = sup_cards.rebind_children(
+        manifest_path=cons_manifest,
+        new_parent_cid="l0-new",
+        shifts_dir=str(shifts_cons),
+        send_msg_fn=lambda cid, _msg: (notified_cons.append(cid) or {"ok": True}),
+    )
+    assert rc_cons == 0, res_cons
+    assert notified_cons == ["dup-b"]
+    saved_convs = json.loads(cons_manifest.read_text(encoding="utf-8"))["conversations"]
+    assert len(saved_convs) == 1, saved_convs
+    assert saved_convs[0]["conversation_id"] == "dup-b"
+    assert saved_convs[0]["parent_conversation_id"] == "l0-new"
+
+    # 8d. Ambiguous successor chain prefers active successor over alphabetically first retired one.
+    shifts_amb = tmp_path / "shifts_amb"
+    shifts_amb.mkdir(parents=True, exist_ok=True)
+    (shifts_amb / "aaa-retired.json").write_text(
+        json.dumps(
+            {
+                "conversation_id": "aaa-retired",
+                "predecessor_cid": "orig-shift",
+                "parent_conversation_id": "l0-old",
+                "status": "retired",
+                "retired": True,
+                "active": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (shifts_amb / "zzz-active.json").write_text(
+        json.dumps(
+            {
+                "conversation_id": "zzz-active",
+                "predecessor_cid": "orig-shift",
+                "parent_conversation_id": "l0-old",
+                "status": "active",
+                "active": True,
+                "retired": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    amb_manifest = tmp_path / "amb_manifest.json"
+    amb_manifest.write_text(
+        json.dumps(
+            {
+                "parent_conversation_id": "l0-old",
+                "conversations": [
+                    {
+                        "slot": "l1-amb",
+                        "conversation_id": "orig-shift",
+                        "parent_conversation_id": "l0-old",
+                        "status": "retired",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_amb, rc_amb = sup_cards.rebind_children(
+        manifest_path=amb_manifest,
+        new_parent_cid="l0-new",
+        shifts_dir=str(shifts_amb),
+        no_notify=True,
+    )
+    assert rc_amb == 0, res_amb
+    assert [r["conversation_id"] for r in res_amb["rebound"]] == ["zzz-active"]
+
+
+def test_stamp_retired_shift_cards_respects_owning_repo_boundary(tmp_path: Path) -> None:
+    outer_repo = tmp_path / "outer_repo"
+    (outer_repo / ".git").mkdir(parents=True, exist_ok=True)
+    outer_shifts = outer_repo / ".ops" / "shifts"
+    outer_shifts.mkdir(parents=True, exist_ok=True)
+
+    nested_repo = outer_repo / "nested_repo"
+    (nested_repo / ".git").mkdir(parents=True, exist_ok=True)
+    nested_manifest = nested_repo / "manifests" / "m.json"
+    nested_manifest.parent.mkdir(parents=True, exist_ok=True)
+    nested_manifest.write_text(json.dumps({"conversations": []}), encoding="utf-8")
+
+    cid = "cid-boundary-check-2588"
+    outer_card = outer_shifts / f"{cid}.json"
+    outer_card.write_text(
+        json.dumps({"conversation_id": cid, "status": "active", "active": True, "retired": False}),
+        encoding="utf-8",
+    )
+
+    updated = sup_cards._stamp_retired_shift_cards(
+        cid,
+        archived=True,
+        manifest_path=str(nested_manifest),
+        resolve_shifts_dir_fn=lambda *_a, **_kw: None,
+    )
+    assert updated == []
+    assert json.loads(outer_card.read_text(encoding="utf-8"))["retired"] is False

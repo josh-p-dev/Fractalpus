@@ -266,10 +266,18 @@ class TheaterFinding:
     target_hints: tuple[str, ...] = ()
     inferred_invariant: str = "totality"
     filename: str = "<test>"
+    class_name: str | None = None
+
+    @property
+    def qualified_name(self) -> str:
+        if self.class_name:
+            return f"{self.class_name}.{self.test_name}"
+        return self.test_name
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "test_name": self.test_name,
+            "class_name": self.class_name,
             "kind": self.kind,
             "lineno": self.lineno,
             "end_lineno": self.end_lineno,
@@ -1030,22 +1038,42 @@ def _audit_single_test(info: _TestNodeInfo, filename: str) -> TheaterFinding | N
             target_hints=hints,
             inferred_invariant=invariant,
             filename=filename,
+            class_name=info.class_name,
         )
 
-    # 2. Tautology assertion check
-    for a_node in asserts:
-        taut_reason = _is_tautology_expr(a_node.test)
-        if taut_reason is not None:
-            return TheaterFinding(
-                test_name=info.test_name,
-                kind="tautology_assert",
-                lineno=info.start_lineno,
-                end_lineno=info.end_lineno,
-                reason=taut_reason,
-                target_hints=hints,
-                inferred_invariant=invariant,
-                filename=filename,
-            )
+    has_real_raises = bool(raises_checks)
+    has_real_unittest_assert = any(
+        not all(
+            _is_mock_derived_expr(arg, mock_vars, patched_names)
+            for arg in call.args
+        )
+        for call in unittest_asserts
+    )
+    has_substantive_assert = any(
+        _is_tautology_expr(a_node.test) is None
+        and (
+            not uses_mocking
+            or not _is_mock_derived_expr(a_node.test, mock_vars, patched_names)
+        )
+        for a_node in asserts
+    )
+
+    # 2. Tautology assertion check (only if no substantive behavioral assertions exist)
+    if not (has_substantive_assert or has_real_raises or has_real_unittest_assert):
+        for a_node in asserts:
+            taut_reason = _is_tautology_expr(a_node.test)
+            if taut_reason is not None:
+                return TheaterFinding(
+                    test_name=info.test_name,
+                    kind="tautology_assert",
+                    lineno=info.start_lineno,
+                    end_lineno=info.end_lineno,
+                    reason=taut_reason,
+                    target_hints=hints,
+                    inferred_invariant=invariant,
+                    filename=filename,
+                    class_name=info.class_name,
+                )
 
     # 3. Cement pin check
     for a_node in asserts:
@@ -1060,6 +1088,7 @@ def _audit_single_test(info: _TestNodeInfo, filename: str) -> TheaterFinding | N
                 target_hints=hints,
                 inferred_invariant=invariant,
                 filename=filename,
+                class_name=info.class_name,
             )
 
     # 4. Mock tautology check
@@ -1067,14 +1096,6 @@ def _audit_single_test(info: _TestNodeInfo, filename: str) -> TheaterFinding | N
         has_real_assert = any(
             not _is_mock_derived_expr(a_node.test, mock_vars, patched_names)
             for a_node in asserts
-        )
-        has_real_raises = bool(raises_checks)
-        has_real_unittest_assert = any(
-            not all(
-                _is_mock_derived_expr(arg, mock_vars, patched_names)
-                for arg in call.args
-            )
-            for call in unittest_asserts
         )
         if not (has_real_assert or has_real_raises or has_real_unittest_assert):
             reason = (
@@ -1091,6 +1112,7 @@ def _audit_single_test(info: _TestNodeInfo, filename: str) -> TheaterFinding | N
                 target_hints=hints,
                 inferred_invariant=invariant,
                 filename=filename,
+                class_name=info.class_name,
             )
 
     return None
@@ -1152,6 +1174,8 @@ def _select_spec_for_finding(
 
     best = max(specs, key=_sort_key)
     chosen_kind = best.kind if best.kind in _VALID_INVARIANTS else "totality"
+    if chosen_kind == "round_trip" and len(best.target_functions) < 2:
+        chosen_kind = "totality"
     return best, chosen_kind
 
 
@@ -1200,58 +1224,91 @@ def _render_invariant_check_lines(
     lines: list[str] = [
         "def _violates(_cand):",
         f"    _expected_raises = {expected_raises!r}",
-        "    try:",
+        "    if not isinstance(_cand, dict):",
+        "        return False",
     ]
+    if param_names:
+        lines.extend(
+            [
+                f"    _required_params = {tuple(param_names)!r}",
+                "    if not all(_k in _cand for _k in _required_params):",
+                "        return False",
+                "    for _k, _et in _expected_param_types.items():",
+                "        if _et is float and isinstance(_cand[_k], (int, float)) and not isinstance(_cand[_k], bool):",
+                "            continue",
+                "        if type(_cand[_k]) is not _et:",
+                "            return False",
+            ]
+        )
+    lines.append("    try:")
     arg_exprs = ", ".join(f"_cand[{p!r}]" for p in param_names)
-    first_p = param_names[0]
+    first_p = param_names[0] if param_names else None
 
-    if kind == "round_trip" and len(target_fns) >= 2:
+    if kind == "round_trip" and len(target_fns) >= 2 and first_p is not None:
         lines.extend(
             [
                 f"        _orig = copy.deepcopy(_cand[{first_p!r}])",
-                f"        _encoded = _fn_0(copy.deepcopy(_cand[{first_p!r}]))",
+                "        _call_arg = copy.deepcopy(_orig)",
+                "        _encoded = _fn_0(_call_arg)",
                 "        _decoded = _fn_1(_encoded)",
-                "        return _decoded != _orig",
+                "        return _decoded != _orig or _call_arg != _orig",
             ]
         )
-    elif kind == "idempotence":
+    elif kind == "idempotence" and first_p is not None:
         lines.extend(
             [
-                f"        _first = _fn_0(copy.deepcopy(_cand[{first_p!r}]))",
-                "        _second = _fn_0(copy.deepcopy(_first))",
-                "        return _second != _first",
+                f"        _orig = copy.deepcopy(_cand[{first_p!r}])",
+                "        _call_arg = copy.deepcopy(_orig)",
+                "        _first = _fn_0(_call_arg)",
+                "        _first_snap = copy.deepcopy(_first)",
+                "        _second_arg = copy.deepcopy(_first_snap)",
+                "        _second = _fn_0(_second_arg)",
+                "        return _second != _first_snap or _call_arg != _orig or _second_arg != _first_snap",
             ]
         )
-    elif kind == "monotonicity":
+    elif kind == "monotonicity" and first_p is not None:
         lines.extend(
             [
-                f"        _out = _fn_0(copy.deepcopy(_cand[{first_p!r}]))",
-                "        return any(_out[i] > _out[i + 1] for i in range(len(_out) - 1))",
+                f"        _orig = copy.deepcopy(_cand[{first_p!r}])",
+                "        _call_arg = copy.deepcopy(_orig)",
+                "        _out = _fn_0(_call_arg)",
+                "        return any(_out[i] > _out[i + 1] for i in range(len(_out) - 1)) or _call_arg != _orig",
             ]
         )
-    elif kind == "permutation_invariance":
+    elif kind == "permutation_invariance" and first_p is not None:
         lines.extend(
             [
-                f"        _a = list(copy.deepcopy(_cand[{first_p!r}]))",
-                "        _b = list(reversed(_a))",
-                "        return _fn_0(_a) != _fn_0(_b)",
+                f"        _a_orig = list(copy.deepcopy(_cand[{first_p!r}]))",
+                "        _a = copy.deepcopy(_a_orig)",
+                "        _b_orig = list(reversed(_a_orig))",
+                "        _b = copy.deepcopy(_b_orig)",
+                "        _r1 = _fn_0(_a)",
+                "        _r2 = _fn_0(_b)",
+                "        return _r1 != _r2 or _a != _a_orig or _b != _b_orig",
             ]
         )
     elif kind == "commutativity" and len(param_names) >= 2:
         p1, p2 = param_names[0], param_names[1]
         lines.extend(
             [
-                f"        _r1 = _fn_0(copy.deepcopy(_cand[{p1!r}]), copy.deepcopy(_cand[{p2!r}]))",
-                f"        _r2 = _fn_0(copy.deepcopy(_cand[{p2!r}]), copy.deepcopy(_cand[{p1!r}]))",
-                "        return _r1 != _r2",
+                f"        _orig_1 = copy.deepcopy(_cand[{p1!r}])",
+                f"        _orig_2 = copy.deepcopy(_cand[{p2!r}])",
+                "        _a1 = copy.deepcopy(_orig_1)",
+                "        _a2 = copy.deepcopy(_orig_2)",
+                "        _b1 = copy.deepcopy(_orig_2)",
+                "        _b2 = copy.deepcopy(_orig_1)",
+                "        _r1 = _fn_0(_a1, _a2)",
+                "        _r2 = _fn_0(_b1, _b2)",
+                "        return _r1 != _r2 or _a1 != _orig_1 or _a2 != _orig_2 or _b1 != _orig_2 or _b2 != _orig_1",
             ]
         )
-    elif kind == "length_preservation":
+    elif kind == "length_preservation" and first_p is not None:
         lines.extend(
             [
                 f"        _orig = copy.deepcopy(_cand[{first_p!r}])",
-                "        _out = _fn_0(copy.deepcopy(_orig))",
-                "        return len(_out) != len(_orig)",
+                "        _call_arg = copy.deepcopy(_orig)",
+                "        _out = _fn_0(_call_arg)",
+                "        return len(_out) != len(_orig) or _call_arg != _orig",
             ]
         )
     elif kind == "non_negativity":
@@ -1280,6 +1337,26 @@ def _render_invariant_check_lines(
     return lines
 
 
+def _effective_invariant_kind(
+    kind: str,
+    target_fns: tuple[str, ...],
+    param_names: list[str],
+) -> str:
+    """Degrade invariants honestly when resolved targets or params cannot satisfy them."""
+    if kind not in _VALID_INVARIANTS:
+        return "totality"
+    if kind == "round_trip" and (len(target_fns) < 2 or not param_names):
+        return "totality"
+    if kind == "commutativity" and len(param_names) < 2:
+        return "totality"
+    if (
+        kind in {"idempotence", "monotonicity", "permutation_invariance", "length_preservation"}
+        and not param_names
+    ):
+        return "totality"
+    return kind
+
+
 def _synthesize_pbt_function(
     info: _TestNodeInfo,
     finding: TheaterFinding,
@@ -1289,16 +1366,14 @@ def _synthesize_pbt_function(
     target_module_name: str | None,
     trials: int,
     seed: int,
-) -> str:
+) -> tuple[str, str]:
     """Render a single executable pytest PBT test function replacing ``finding``."""
     indent = " " * info.indent
     sig_params = "self" if info.class_name else ""
 
     if spec is not None:
         target_fns = tuple(spec.target_functions)
-        param_types = dict(spec.param_types) or _default_param_types_for_kind(
-            chosen_kind, finding.target_hints
-        )
+        param_types = dict(spec.param_types)
         expected_raises = tuple(spec.metadata.get("expected_raises", ()))
     else:
         target_fns = _infer_target_functions_without_source(finding, chosen_kind)
@@ -1307,11 +1382,11 @@ def _synthesize_pbt_function(
 
     param_names = list(param_types.keys())
     fn_label = " / ".join(target_fns)
-    check_kind = spec.kind if spec is not None else chosen_kind
+    effective_kind = _effective_invariant_kind(chosen_kind, target_fns, param_names)
 
     body: list[str] = [
         f"def {info.test_name}({sig_params}):",
-        f'    """Auto-rewritten from {finding.kind} TDD_THEATER into {chosen_kind} PBT."""',
+        f'    """Auto-rewritten from {finding.kind} TDD_THEATER into {effective_kind} PBT."""',
         "    import copy",
         "    import random",
         "    from fractalpus.neuro_pbt.counterexample_shrinker import pgs_shrink",
@@ -1327,8 +1402,11 @@ def _synthesize_pbt_function(
         for idx, fn_name in enumerate(target_fns):
             body.append(f"    _fn_{idx} = globals()[{fn_name!r}]")
 
+    body.append("    _expected_param_types = {}")
     body.append("")
-    for line in _render_invariant_check_lines(check_kind, target_fns, param_names, expected_raises):
+    for line in _render_invariant_check_lines(
+        effective_kind, target_fns, param_names, expected_raises
+    ):
         body.append(f"    {line}")
 
     body.extend(
@@ -1344,9 +1422,10 @@ def _synthesize_pbt_function(
             "            for _p, _t in _param_types.items()",
             "        }",
             "        if _violates(_inputs):",
+            "            _expected_param_types.update({_p: type(_v) for _p, _v in _inputs.items()})",
             "            _shrink_res = pgs_shrink(_inputs, _violates)",
             "            raise AssertionError(",
-            f'                f"PBT invariant {chosen_kind!r} failed for {fn_label!r}: "',
+            f'                f"PBT invariant {effective_kind!r} failed for {fn_label!r}: "',
             '                f"minimal_counterexample={_shrink_res.minimal_counterexample!r} "',
             '                f"(shrink_steps={_shrink_res.shrink_steps})"',
             "            )",
@@ -1355,7 +1434,7 @@ def _synthesize_pbt_function(
         ]
     )
 
-    return "\n".join(f"{indent}{line}" if line else "" for line in body)
+    return "\n".join(f"{indent}{line}" if line else "" for line in body), effective_kind
 
 
 def _record_rewrite_telemetry(
@@ -1424,15 +1503,40 @@ def rewrite_theater_test(
     test_nodes = _iter_test_nodes(tree)
 
     target_info: _TestNodeInfo | None = None
+    # 1. Exact (class_name, test_name, start_lineno, end_lineno) match
     for info in test_nodes:
-        if info.test_name == finding.test_name and info.start_lineno == finding.lineno:
+        if (
+            info.class_name == finding.class_name
+            and info.test_name == finding.test_name
+            and info.start_lineno == finding.lineno
+            and info.end_lineno == finding.end_lineno
+        ):
             target_info = info
             break
+    # 2. If finding.class_name is None, allow unique exact span match across classes
+    if target_info is None and finding.class_name is None:
+        span_matches = [
+            info
+            for info in test_nodes
+            if info.test_name == finding.test_name
+            and info.start_lineno == finding.lineno
+            and info.end_lineno == finding.end_lineno
+        ]
+        if len(span_matches) == 1:
+            target_info = span_matches[0]
+    # 3. For shifted/stale line numbers, never match across different classes;
+    #    require a unique same-class match that is still theater of the same kind.
     if target_info is None:
-        for info in test_nodes:
-            if info.test_name == finding.test_name:
-                target_info = info
-                break
+        name_matches = [
+            info
+            for info in test_nodes
+            if info.class_name == finding.class_name and info.test_name == finding.test_name
+        ]
+        if len(name_matches) == 1:
+            candidate = name_matches[0]
+            reaudit_finding = _audit_single_test(candidate, finding.filename)
+            if reaudit_finding is not None and reaudit_finding.kind == finding.kind:
+                target_info = candidate
 
     if target_info is None:
         syntax_valid = True
@@ -1452,7 +1556,7 @@ def rewrite_theater_test(
         )
 
     spec, chosen_kind = _select_spec_for_finding(finding, target_module_source)
-    replacement = _synthesize_pbt_function(
+    replacement, effective_kind = _synthesize_pbt_function(
         target_info,
         finding,
         spec,
@@ -1478,8 +1582,13 @@ def rewrite_theater_test(
     except SyntaxError:
         syntax_valid = False
 
-    rewritten_tests = (finding.test_name,)
-    invariant_kinds = {finding.test_name: chosen_kind}
+    result_key = (
+        f"{target_info.class_name}.{target_info.test_name}"
+        if target_info.class_name
+        else target_info.test_name
+    )
+    rewritten_tests = (result_key,)
+    invariant_kinds = {result_key: effective_kind}
     if record_telemetry:
         _record_rewrite_telemetry(audit, rewritten_tests, invariant_kinds, syntax_valid)
 
@@ -1539,7 +1648,7 @@ def rewrite_test_source(
         )
         if single_res.rewritten_count > 0:
             current_source = single_res.rewritten_source
-            rewritten_tests.append(finding.test_name)
+            rewritten_tests.extend(single_res.rewritten_tests)
             invariant_kinds.update(single_res.invariant_kinds)
 
     rewritten_tests.reverse()

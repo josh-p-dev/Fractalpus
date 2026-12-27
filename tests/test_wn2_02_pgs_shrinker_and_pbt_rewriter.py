@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import textwrap
+import types
 from typing import Any
 
 import pytest
@@ -612,3 +613,309 @@ def test_rewriter_telemetry_effective_and_clean_invoked(_isolated_ops_dir: Path)
     noop_gate = evaluate_decision_effect_gates(noop_ev)
     assert noop_gate["effective_state"] == "INVOKED"
     assert noop_ev["detail"]["decision_effect"]["claimed_state"] == "INVOKED"
+
+
+# ---------------------------------------------------------------------------
+# 8. Peer-review regression tests
+# ---------------------------------------------------------------------------
+
+
+def _run_generated_pbt_pytest(
+    run_dir: Path,
+    module_name: str,
+    module_source: str,
+    test_source: str,
+) -> subprocess.CompletedProcess[str]:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / f"{module_name}.py").write_text(module_source, encoding="utf-8")
+    test_file = run_dir / "test_generated_pbt.py"
+    test_file.write_text(test_source, encoding="utf-8")
+    env = dict(os.environ)
+    base_pythonpath = os.environ.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(run_dir) + os.pathsep + base_pythonpath
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "--noconftest",
+            "-p",
+            "no:cacheprovider",
+            "--rootdir",
+            str(run_dir),
+            "-o",
+            "addopts=",
+            str(test_file),
+        ],
+        cwd=str(run_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def _extract_minimal_counterexample_dict(message: str) -> dict[str, Any]:
+    marker = "minimal_counterexample={"
+    start = message.index(marker) + len("minimal_counterexample=")
+    depth = 0
+    end = start
+    for idx, ch in enumerate(message[start:], start=start):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = idx + 1
+                break
+    parsed = ast.literal_eval(message[start:end])
+    assert isinstance(parsed, dict)
+    return parsed
+
+
+def test_pgs_shrink_preserves_signed_zero_when_required() -> None:
+    neg_only = lambda x: isinstance(x, float) and math.copysign(1.0, x) < 0  # noqa: E731
+    res_neg = pgs_shrink(-0.02, neg_only, record_telemetry=False)
+    assert res_neg.shrunk is True
+    assert isinstance(res_neg.minimal_counterexample, float)
+    assert res_neg.minimal_counterexample == 0.0
+    assert math.copysign(1.0, res_neg.minimal_counterexample) < 0
+    assert neg_only(res_neg.minimal_counterexample) is True
+    assert res_neg.minimal_metric < res_neg.original_metric
+
+    res_pos = pgs_shrink(
+        -0.02,
+        lambda x: isinstance(x, float) and x <= 0.0,
+        record_telemetry=False,
+    )
+    assert res_pos.shrunk is True
+    assert res_pos.minimal_counterexample == 0.0
+    assert math.copysign(1.0, res_pos.minimal_counterexample) > 0
+
+    res_stay = pgs_shrink(-0.0, neg_only, record_telemetry=False)
+    assert res_stay.shrunk is False
+    assert res_stay.minimal_counterexample == 0.0
+    assert math.copysign(1.0, res_stay.minimal_counterexample) < 0
+
+
+def test_pgs_shrink_mutating_predicate_preserves_caller_and_metrics() -> None:
+    payload = [3, 7]
+
+    def mutating_pred(x: Any) -> bool:
+        if not isinstance(x, list) or not x:
+            return False
+        x.pop()
+        return len(x) >= 1
+
+    res = pgs_shrink(payload, mutating_pred, record_telemetry=False)
+    assert payload == [3, 7]
+    assert res.original_input == [3, 7]
+    assert res.original_metric == compute_shrink_metric([3, 7])
+    assert res.minimal_metric == compute_shrink_metric(res.minimal_counterexample)
+    assert isinstance(res.minimal_counterexample, list)
+    assert len(res.minimal_counterexample) >= 2
+    assert mutating_pred(list(res.minimal_counterexample)) is True
+
+
+def test_detect_and_rewrite_preserves_mixed_tautology_with_real_assertion() -> None:
+    mixed_src = textwrap.dedent("""\
+        def test_price():
+            assert True
+            assert price(2) == 10
+    """)
+    audit_mixed = detect_tdd_theater(mixed_src, filename="test_mixed.py")
+    assert not any(f.kind == "tautology_assert" for f in audit_mixed.findings)
+
+    res_mixed = rewrite_test_source(mixed_src, filename="test_mixed.py", record_telemetry=False)
+    assert res_mixed.rewritten_count == 0
+    assert "assert price(2) == 10" in res_mixed.rewritten_source
+
+    pure_src = textwrap.dedent("""\
+        def test_only_tautologies():
+            assert True
+            assert 1 == 1
+    """)
+    audit_pure = detect_tdd_theater(pure_src, filename="test_pure.py")
+    assert any(
+        f.test_name == "test_only_tautologies" and f.kind == "tautology_assert"
+        for f in audit_pure.findings
+    )
+
+
+def test_rewritten_pbt_shrink_keeps_required_param_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buggy_src = textwrap.dedent("""\
+        def sort_scores(items: list[int]) -> list[int]:
+            out = list(items)
+            if len(out) >= 2 and out[0] > out[1]:
+                return out
+            return sorted(out)
+    """)
+    theater_src = textwrap.dedent("""\
+        def test_sort_scores():
+            pass
+    """)
+    res = rewrite_test_source(
+        theater_src,
+        filename="test_sort_scores.py",
+        target_module_source=buggy_src,
+        target_module_name="buggy_sort_scores_mod",
+        trials=60,
+        seed=42,
+        record_telemetry=False,
+    )
+    assert res.syntax_valid is True
+    assert res.rewritten_count == 1
+
+    mod = types.ModuleType("buggy_sort_scores_mod")
+    exec(compile(buggy_src, "buggy_sort_scores_mod.py", "exec"), mod.__dict__)
+    monkeypatch.setitem(sys.modules, "buggy_sort_scores_mod", mod)
+
+    ns: dict[str, Any] = {}
+    exec(compile(res.rewritten_source, "test_generated_sort_scores.py", "exec"), ns)
+    with pytest.raises(AssertionError) as exc_info:
+        ns["test_sort_scores"]()
+
+    msg = str(exc_info.value)
+    assert "minimal_counterexample=" in msg
+    witness = _extract_minimal_counterexample_dict(msg)
+    assert witness != {}
+    assert "items" in witness
+    assert mod.sort_scores(list(witness["items"])) != sorted(witness["items"])
+
+
+def test_rewrite_unresolved_round_trip_degrades_to_totality() -> None:
+    src = textwrap.dedent("""\
+        def test_encode():
+            pass
+    """)
+    res = rewrite_test_source(
+        src,
+        filename="test_encode.py",
+        target_module_source=None,
+        record_telemetry=False,
+    )
+    assert res.syntax_valid is True
+    assert res.rewritten_count == 1
+    assert "round_trip" not in res.invariant_kinds.values()
+    assert res.invariant_kinds.get("test_encode") == "totality"
+    assert "round_trip" not in res.rewritten_source
+
+
+def test_rewrite_stale_or_ambiguous_class_method_does_not_overwrite_wrong_test() -> None:
+    src = textwrap.dedent("""\
+        class TestGood:
+            def test_behavior(self):
+                assert double(2) == 4
+
+        class TestBad:
+            def test_behavior(self):
+                pass
+    """)
+    audit = detect_tdd_theater(src, filename="test_classes.py")
+    bad_findings = [f for f in audit.findings if f.test_name == "test_behavior"]
+    assert len(bad_findings) == 1
+    finding = bad_findings[0]
+    assert finding.class_name == "TestBad"
+
+    shifted_src = "\n" + src
+    res_shifted = rewrite_theater_test(shifted_src, finding, record_telemetry=False)
+    tree = ast.parse(res_shifted.rewritten_source)
+    methods_by_class: dict[str, ast.FunctionDef] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "test_behavior":
+                    methods_by_class[node.name] = item
+
+    good_segment = ast.get_source_segment(res_shifted.rewritten_source, methods_by_class["TestGood"])
+    assert good_segment is not None
+    assert "assert double(2) == 4" in good_segment
+    if res_shifted.rewritten_count == 1:
+        bad_segment = ast.get_source_segment(
+            res_shifted.rewritten_source, methods_by_class["TestBad"]
+        )
+        assert bad_segment is not None
+        assert not any(isinstance(stmt, ast.Pass) for stmt in methods_by_class["TestBad"].body)
+
+    stale = TheaterFinding(
+        test_name="test_behavior",
+        kind="empty_test",
+        lineno=99,
+        end_lineno=100,
+        reason="stale",
+        class_name=None,
+    )
+    res_stale = rewrite_theater_test(shifted_src, stale, record_telemetry=False)
+    assert res_stale.rewritten_count == 0
+    assert res_stale.rewritten_source == shifted_src
+
+
+def test_rewritten_length_preservation_catches_inplace_aliasing(tmp_path: Path) -> None:
+    bad_mod_src = textwrap.dedent("""\
+        def bad_reverse(items: list[int]) -> list[int]:
+            items.reverse()
+            return items
+    """)
+    good_mod_src = textwrap.dedent("""\
+        def good_reverse(items: list[int]) -> list[int]:
+            return list(reversed(items))
+    """)
+
+    bad_res = rewrite_test_source(
+        "def test_bad_reverse():\n    pass\n",
+        filename="test_bad_reverse.py",
+        target_module_source=bad_mod_src,
+        target_module_name="aliasing_bad_mod",
+        trials=40,
+        seed=42,
+        record_telemetry=False,
+    )
+    good_res = rewrite_test_source(
+        "def test_good_reverse():\n    pass\n",
+        filename="test_good_reverse.py",
+        target_module_source=good_mod_src,
+        target_module_name="aliasing_good_mod",
+        trials=40,
+        seed=42,
+        record_telemetry=False,
+    )
+    assert bad_res.syntax_valid is True and bad_res.rewritten_count == 1
+    assert good_res.syntax_valid is True and good_res.rewritten_count == 1
+
+    bad_run = _run_generated_pbt_pytest(
+        tmp_path / "bad_alias", "aliasing_bad_mod", bad_mod_src, bad_res.rewritten_source
+    )
+    assert bad_run.returncode != 0, bad_run.stdout + bad_run.stderr
+
+    good_run = _run_generated_pbt_pytest(
+        tmp_path / "good_alias", "aliasing_good_mod", good_mod_src, good_res.rewritten_source
+    )
+    assert good_run.returncode == 0, good_run.stdout + good_run.stderr
+
+
+def test_rewrite_zero_arg_target_preserves_signature(tmp_path: Path) -> None:
+    mod_src = textwrap.dedent("""\
+        def version() -> int:
+            return 1
+    """)
+    res = rewrite_test_source(
+        "def test_version():\n    pass\n",
+        filename="test_version.py",
+        target_module_source=mod_src,
+        target_module_name="zero_arg_version_mod",
+        trials=20,
+        seed=42,
+        record_telemetry=False,
+    )
+    assert res.syntax_valid is True
+    assert res.rewritten_count == 1
+    assert "_param_types = {}" in res.rewritten_source
+
+    run = _run_generated_pbt_pytest(
+        tmp_path / "zero_arg", "zero_arg_version_mod", mod_src, res.rewritten_source
+    )
+    assert run.returncode == 0, run.stdout + run.stderr

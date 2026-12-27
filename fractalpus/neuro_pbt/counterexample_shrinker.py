@@ -162,7 +162,8 @@ def compute_shrink_metric(value: Any, *, ast_mode: bool = False) -> ShrinkMetric
         return ShrinkMetric(1, 0, mag)
     if isinstance(value, float):
         base = abs(value) if math.isfinite(value) else 1e308
-        return ShrinkMetric(1, 0, base + (0.25 if value < 0 else 0.0))
+        neg_penalty = 0.25 if (not math.isnan(value) and math.copysign(1.0, value) < 0) else 0.0
+        return ShrinkMetric(1, 0, base + neg_penalty)
     if isinstance(value, str):
         char_weight = sum(ord(c) for c in value) / (max(1, len(value)) * 1_200_000.0)
         if ast_mode:
@@ -202,6 +203,13 @@ def compute_shrink_metric(value: Any, *, ast_mode: bool = False) -> ShrinkMetric
             mag_sum += km.magnitude_score + vm.magnitude_score
         return ShrinkMetric(node_sum, 1 + max_depth, mag_sum)
     return ShrinkMetric(1, 0, float(len(repr(value))))
+
+
+def _float_differs(a: float, b: float) -> bool:
+    """Return True if two floats differ in value or sign bit (distinguishing -0.0 and +0.0)."""
+    if a != b:
+        return True
+    return a == 0.0 and math.copysign(1.0, a) != math.copysign(1.0, b)
 
 
 def _canonical_key(value: Any) -> Any:
@@ -295,13 +303,13 @@ class _PGSEngine:
         *,
         ast_mode: bool = False,
     ) -> None:
-        self.original = initial
-        self.current = initial
+        self.original = copy.deepcopy(initial)
+        self.current = copy.deepcopy(initial)
         self.predicate = predicate
         self.budget = budget
         self.ast_mode = ast_mode
         self.t0 = time.perf_counter()
-        self.original_metric = compute_shrink_metric(initial, ast_mode=ast_mode)
+        self.original_metric = compute_shrink_metric(self.original, ast_mode=ast_mode)
         self.current_metric = self.original_metric
         self.seen: dict[Any, bool] = {}
         self.evaluations = 0
@@ -327,7 +335,7 @@ class _PGSEngine:
             return False
         key = _canonical_key(self.original)
         try:
-            ok = bool(self.predicate(self.original))
+            ok = bool(self.predicate(copy.deepcopy(self.original)))
         except Exception:
             ok = False
         self.evaluations += 1
@@ -350,19 +358,19 @@ class _PGSEngine:
         cached = self.seen.get(key)
         if cached is not None:
             if cached:
-                self.current = candidate
+                self.current = copy.deepcopy(candidate)
                 self.current_metric = cand_metric
                 self.shrink_steps += 1
                 return True
             return False
         try:
-            ok = bool(self.predicate(candidate))
+            ok = bool(self.predicate(copy.deepcopy(candidate)))
         except Exception:
             ok = False
         self.evaluations += 1
         self.seen[key] = ok
         if ok:
-            self.current = candidate
+            self.current = copy.deepcopy(candidate)
             self.current_metric = cand_metric
             self.shrink_steps += 1
             return True
@@ -473,6 +481,8 @@ class _PGSEngine:
                 return val
 
         if val == 0.0:
+            if math.copysign(1.0, val) < 0 and self.try_candidate(wrap(0.0)):
+                return 0.0
             return val
         if self.try_candidate(wrap(0.0)):
             return 0.0
@@ -486,10 +496,13 @@ class _PGSEngine:
 
         # Try truncating/rounding before binary search.
         for cand in (float(int(cur)), round(cur, 2), round(cur, 1)):
-            if cand != cur and self.try_candidate(wrap(cand)):
+            if _float_differs(cand, cur) and self.try_candidate(wrap(cand)):
                 cur = cand
                 if cur == 0.0:
-                    return 0.0
+                    if math.copysign(1.0, cur) < 0 and not self.budget_exhausted:
+                        if self.try_candidate(wrap(0.0)):
+                            return 0.0
+                    return cur
             if self.budget_exhausted:
                 return cur
 
@@ -512,13 +525,16 @@ class _PGSEngine:
 
         if cur != 0.0 and not self.budget_exhausted:
             for cand in (round(cur, 2), round(cur, 1), float(int(cur))):
-                if cand != cur and self.try_candidate(wrap(cand)):
+                if _float_differs(cand, cur) and self.try_candidate(wrap(cand)):
                     cur = cand
                 if self.budget_exhausted:
                     break
         if cur < 0.0 and not self.budget_exhausted:
             if self.try_candidate(wrap(-cur)):
                 cur = -cur
+        if cur == 0.0 and math.copysign(1.0, cur) < 0 and not self.budget_exhausted:
+            if self.try_candidate(wrap(0.0)):
+                return 0.0
         return cur
 
     def _shrink_str(self, val: str, wrap: Callable[[str], Any]) -> str:
@@ -1282,8 +1298,8 @@ class _PGSEngine:
     def run(self) -> PGSShrinkResult:
         if not self.eval_initial():
             return PGSShrinkResult(
-                original_input=self.original,
-                minimal_counterexample=self.original,
+                original_input=copy.deepcopy(self.original),
+                minimal_counterexample=copy.deepcopy(self.original),
                 original_metric=self.original_metric,
                 minimal_metric=self.original_metric,
                 shrink_steps=0,
@@ -1314,8 +1330,8 @@ class _PGSEngine:
         minimal_metric = self.current_metric
         shrunk = minimal_metric < self.original_metric
         return PGSShrinkResult(
-            original_input=self.original,
-            minimal_counterexample=self.current,
+            original_input=copy.deepcopy(self.original),
+            minimal_counterexample=copy.deepcopy(self.current),
             original_metric=self.original_metric,
             minimal_metric=minimal_metric,
             shrink_steps=self.shrink_steps,

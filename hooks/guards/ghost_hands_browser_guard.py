@@ -339,10 +339,13 @@ def _append_capability_gap_log(
     tool_name: str,
     reason: str,
     conversation_id: str,
-) -> None:
-    """Append one JSONL record to ``<ops_dir>/capability_gaps.jsonl`` if ``ops_dir`` exists."""
+) -> bool:
+    """Append one JSONL record to ``<ops_dir>/capability_gaps.jsonl`` if ``ops_dir`` exists.
+
+    Returns ``True`` iff the record was actually written to disk.
+    """
     if ops_dir is None or not ops_dir.is_dir():
-        return
+        return False
     record = {
         "schema_version": _SCHEMA_VERSION,
         "timestamp_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -358,14 +361,16 @@ def _append_capability_gap_log(
     try:
         env = _get_hook_envelope()
         env.append_jsonl_locked(log_path, record)
+        return True
     except Exception:
         try:
             line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
             with open(log_path, "ab") as fh:
                 fh.write(line)
                 fh.flush()
+            return True
         except Exception:
-            pass
+            return False
 
 
 def _build_deny_reason(*, short_reason: bool) -> str:
@@ -427,12 +432,14 @@ def evaluate_pre_tool_use(
         fallback_reason = _extract_fallback_reason(tool_args)
         if fallback_reason is not None and len(fallback_reason) >= _MIN_FALLBACK_REASON_LEN:
             safe_reason = _sanitize_reason(fallback_reason)
-            _append_capability_gap_log(
+            logged = _append_capability_gap_log(
                 effective_ops_dir,
                 tool_name=tool_name,
                 reason=safe_reason,
                 conversation_id=conversation_id,
             )
+            if not logged:
+                return None
             msg = (
                 f"{_FALLBACK_MARKER_TAG} Allowed audited built-in `browser` subagent "
                 f"fallback: {safe_reason}"

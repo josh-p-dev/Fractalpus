@@ -866,3 +866,184 @@ def test_jev_pyramid_and_grounding_cascade_gta1_wrappers_redact_and_judge() -> N
     )
     assert inst_res.outcome == OUTCOME_ACT
     assert inst_res.selected_candidate_id == "c0"
+
+
+# ---------------------------------------------------------------------------
+# Pass-1 Astra P1 & P2 Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_gta1_default_transport_threads_provenance_endpoint_and_unwraps_jev_decision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #1 (capture_provenance), P1 #2 (JevDecision envelope unwrap), P2 #6 (base_url)."""
+    from types import SimpleNamespace
+    import fractalpus.jev_adapter as jev_adapter
+
+    monkeypatch.setenv("JEV_API_KEY", "test-key-for-unit-check")
+    recorded_calls: list[dict[str, Any]] = []
+
+    def fake_ask_pack(state: Any, questions: Any, **kwargs: Any) -> Any:
+        recorded_calls.append({"state": state, "questions": questions, "kwargs": kwargs})
+        return SimpleNamespace(
+            answer={
+                "answers": {
+                    "gta1_choice": "c0",
+                    "gta1_score_c0": 0.92,
+                    "gta1_score_c1": 0.21,
+                }
+            },
+            call_id="jev_live_01",
+            input_tokens=400,
+            output_tokens=0,
+            cost_usd_est=0.001,
+            answered_model=HOSTED_JEV_MODEL_ID,
+            status="ok",
+        )
+
+    monkeypatch.setattr(jev_adapter, "ask_pack", fake_ask_pack)
+
+    custom_endpoint = "https://custom-jev.example/v1/ask"
+    cfg = Gta1JudgeConfig(
+        live=True,
+        endpoint=custom_endpoint,
+        capture_provenance="sandbox_browser_tab",
+    )
+    raw_png = _make_scene_png(160, 120)
+    candidates = _make_candidates(2)
+
+    res = judge_candidates_gta1(
+        "click save",
+        candidates,
+        image_bytes=raw_png,
+        config=cfg,
+    )
+    assert res.outcome == OUTCOME_ACT
+    assert res.selected_candidate_id == "c0"
+    assert res.candidate_scores == {"c0": 0.92, "c1": 0.21}
+    assert len(recorded_calls) == 1
+    assert recorded_calls[0]["kwargs"]["capture_provenance"] == "sandbox_browser_tab"
+    assert recorded_calls[0]["kwargs"]["base_url"] == custom_endpoint
+
+    # Also verify wrapper threading via JevVisualPyramid and TieredGroundingCascade.
+    pyramid = JevVisualPyramid()
+    pyr_res = pyramid.judge_candidates_gta1(
+        "click save",
+        candidates,
+        image=raw_png,
+        config=Gta1JudgeConfig(live=True, endpoint=custom_endpoint),
+        capture_provenance="isolated_hdesk_hwnd",
+        force_stdlib=True,
+    )
+    assert pyr_res.outcome == OUTCOME_ACT
+    assert recorded_calls[1]["kwargs"]["capture_provenance"] == "isolated_hdesk_hwnd"
+
+    target = GroundingTarget(target_id="save_btn", role="button", name="Save")
+    cascade = TieredGroundingCascade()
+    casc_res = cascade.judge_candidates_gta1(
+        target,
+        candidates,
+        image_bytes=raw_png,
+        config=Gta1JudgeConfig(live=True, endpoint=custom_endpoint),
+        capture_provenance="repo_static_asset",
+    )
+    assert casc_res.outcome == OUTCOME_ACT
+    assert recorded_calls[2]["kwargs"]["capture_provenance"] == "repo_static_asset"
+
+
+def test_gta1_rejects_duplicate_candidate_ids_and_partial_scores() -> None:
+    """P1 #3: duplicate candidate IDs and incomplete score sets must fail closed."""
+    dup_candidates = [
+        Gta1Candidate(candidate_id="dup", bbox_px=(10, 10, 40, 20), label="A", prior_score=0.9),
+        Gta1Candidate(candidate_id="dup", bbox_px=(80, 10, 40, 20), label="B", prior_score=0.5),
+    ]
+    dup_res = judge_candidates_gta1(
+        "click A",
+        dup_candidates,
+        transport=lambda *a, **kw: {"scores": {"dup": 0.95}},
+    )
+    assert dup_res.outcome == OUTCOME_HOLD
+    assert dup_res.reason == "duplicate_candidate_ids"
+    assert dup_res.abstained is True
+
+    # Partial score response (only c0 returned out of c0, c1, c2) must fail closed.
+    three_cands = _make_candidates(3)
+    partial_res = judge_candidates_gta1(
+        "click save",
+        three_cands,
+        transport=lambda *a, **kw: {"scores": {"c0": 0.95}, "call_id": "jev_partial"},
+    )
+    assert partial_res.outcome == OUTCOME_HOLD
+    assert partial_res.reason == "incomplete_candidate_scores"
+    assert partial_res.abstained is True
+
+
+@pytest.mark.parametrize("bad_score", [95, 1.5, -0.1, float("nan"), float("inf")])
+def test_gta1_rejects_out_of_range_or_non_finite_scores(bad_score: float) -> None:
+    """P1 #4: out-of-range/non-finite scores must fail closed instead of clamping."""
+    cands = _make_candidates(2)
+    res = judge_candidates_gta1(
+        "click save",
+        cands,
+        transport=lambda *a, **kw: {"scores": {"c0": bad_score, "c1": 0.2}, "call_id": "jev_bad_score"},
+    )
+    assert res.outcome == OUTCOME_HOLD
+    assert res.abstained is True
+
+
+def test_screenseeker_zoom_plan_respects_secondary_monitor_origin() -> None:
+    """P2 #5: non-zero monitor (origin_x, origin_y) must be preserved in zoom crop."""
+    sec_mon = MonitorDpiGeometry(
+        monitor_id="secondary_right",
+        origin_x=1920,
+        origin_y=100,
+        width_px=1920,
+        height_px=1080,
+        dpi_scale=1.0,
+    )
+    cand = Gta1Candidate(
+        candidate_id="sec_btn",
+        bbox_px=(2120, 300, 80, 40),
+        label="Secondary Save",
+    )
+    plan = build_screenseeker_zoom_plan(
+        cand,
+        (sec_mon.width_px, sec_mon.height_px),
+        level=1,
+        monitor=sec_mon,
+    )
+    assert plan is not None
+    cx, cy, cw, ch = plan.crop_bbox_px
+    assert cx >= sec_mon.origin_x
+    assert cy >= sec_mon.origin_y
+    assert cx + cw <= sec_mon.origin_x + sec_mon.width_px
+    assert cy + ch <= sec_mon.origin_y + sec_mon.height_px
+    assert cx <= cand.bbox_px[0] and cx + cw >= cand.bbox_px[0] + cand.bbox_px[2]
+    assert plan.roi_norm_milli is not None
+
+
+def test_ghost_hands_guard_does_not_claim_logged_when_disk_append_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2 #7: if _append_capability_gap_log returns False, fail-open without logged marker."""
+    from hooks.guards import ghost_hands_browser_guard as gh_guard
+
+    monkeypatch.setattr(gh_guard, "_append_capability_gap_log", lambda *a, **kw: False)
+    payload = {
+        "tool_name": "invoke_subagent",
+        "tool_input": {
+            "TypeName": "browser",
+            "Prompt": (
+                "[GHOST_HANDS_FALLBACK_REASON: Ghost Hands unavailable on isolated host; "
+                "need built-in browser for login verification.]"
+            ),
+        },
+        "cwd": str(tmp_path),
+    }
+    res = gh_guard.evaluate_pre_tool_use(
+        payload,
+        repo_root=REPO_ROOT,
+        ops_dir=tmp_path / ".ops",
+    )
+    assert res is None

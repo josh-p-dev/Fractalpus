@@ -2041,6 +2041,7 @@ class JevVisualPyramid:
         current_zoom_level: int = 0,
         prev_crop_size: tuple[int, int] | None = None,
         force_stdlib: bool = False,
+        capture_provenance: str | None = None,
     ) -> Any:
         """Disambiguate candidate regions using the GTA1 K-candidate judge.
 
@@ -2064,6 +2065,11 @@ class JevVisualPyramid:
             else:
                 redacted_bytes = raw_png
 
+        eff_provenance = (
+            capture_provenance
+            if capture_provenance is not None
+            else getattr(self, "capture_provenance", None)
+        )
         return _judge_candidates_gta1(
             query,
             candidates,
@@ -2074,6 +2080,7 @@ class JevVisualPyramid:
             transport=transport,
             current_zoom_level=current_zoom_level,
             prev_crop_size=prev_crop_size,
+            capture_provenance=eff_provenance,
         )
 
     def inspect_visual_defects(

@@ -1356,6 +1356,7 @@ def resolve_gta1_disambiguation(
     transport: Callable[..., Any] | None = None,
     current_zoom_level: int = 0,
     prev_crop_size: tuple[int, int] | None = None,
+    capture_provenance: str | None = None,
 ) -> Any:
     """Disambiguate candidate UI regions with the GTA1 K-candidate judge.
 
@@ -1413,6 +1414,7 @@ def resolve_gta1_disambiguation(
         transport=transport,
         current_zoom_level=current_zoom_level,
         prev_crop_size=prev_crop_size,
+        capture_provenance=capture_provenance,
     )
 
 
@@ -1637,6 +1639,7 @@ class TieredGroundingCascade:
         transport: Callable[..., Any] | None = None,
         current_zoom_level: int = 0,
         prev_crop_size: tuple[int, int] | None = None,
+        capture_provenance: str | None = None,
     ) -> Any:
         """Delegate candidate disambiguation to :func:`resolve_gta1_disambiguation`."""
         return resolve_gta1_disambiguation(
@@ -1648,6 +1651,7 @@ class TieredGroundingCascade:
             transport=transport,
             current_zoom_level=current_zoom_level,
             prev_crop_size=prev_crop_size,
+            capture_provenance=capture_provenance,
         )
 
     def summary(self) -> dict[str, Any]:

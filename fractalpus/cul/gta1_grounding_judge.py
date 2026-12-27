@@ -123,8 +123,8 @@ def _parse_score(value: Any) -> float | None:
         return None
     if isinstance(value, (int, float)):
         fval = float(value)
-        if math.isfinite(fval):
-            return max(0.0, min(1.0, fval))
+        if math.isfinite(fval) and 0.0 <= fval <= 1.0:
+            return fval
         return None
     if isinstance(value, Mapping):
         for key in ("score", "confidence", "noul", "probability", "value"):
@@ -458,6 +458,7 @@ class Gta1JudgeConfig:
     endpoint: str = HOSTED_JEV_ENDPOINT
     live: bool = False
     require_redaction_check: bool = True
+    capture_provenance: str | None = None
 
     def __post_init__(self) -> None:
         k = _require_int(self.top_k, "top_k")
@@ -589,14 +590,29 @@ def build_screenseeker_zoom_plan(
         compute_zoom_crop_bbox,
     )
 
-    crop_bbox = compute_zoom_crop_bbox(
-        candidate.bbox_px,
-        (fw, fh),
-        zoom_factor=zoom_factor,
-        padding_ratio=padding_ratio,
-        min_crop_px=min_crop_px,
-        prev_crop_size=prev_crop_size,
-    )
+    ox = monitor.origin_x if monitor is not None else 0
+    oy = monitor.origin_y if monitor is not None else 0
+    if ox != 0 or oy != 0:
+        cx, cy, cw, ch = candidate.bbox_px
+        local_bbox = (cx - ox, cy - oy, cw, ch)
+        local_crop = compute_zoom_crop_bbox(
+            local_bbox,
+            (fw, fh),
+            zoom_factor=zoom_factor,
+            padding_ratio=padding_ratio,
+            min_crop_px=min_crop_px,
+            prev_crop_size=prev_crop_size,
+        )
+        crop_bbox = (local_crop[0] + ox, local_crop[1] + oy, local_crop[2], local_crop[3])
+    else:
+        crop_bbox = compute_zoom_crop_bbox(
+            candidate.bbox_px,
+            (fw, fh),
+            zoom_factor=zoom_factor,
+            padding_ratio=padding_ratio,
+            min_crop_px=min_crop_px,
+            prev_crop_size=prev_crop_size,
+        )
 
     roi_norm: RoiNormMilli | None = None
     if monitor is not None:
@@ -689,6 +705,7 @@ def _default_hosted_jev_transport(
     *,
     model_id: str = HOSTED_JEV_MODEL_ID,
     endpoint: str = HOSTED_JEV_ENDPOINT,
+    capture_provenance: str | None = None,
 ) -> dict[str, Any]:
     from fractalpus.jev_adapter import ask_pack
 
@@ -696,12 +713,18 @@ def _default_hosted_jev_transport(
         state,
         questions,
         model=model_id,
+        base_url=endpoint,
         assets=assets or {},
         enable_images=bool(assets),
         caller_scope="cul.gta1_grounding_judge",
+        capture_provenance=capture_provenance,
     )
     ans = getattr(decision, "answer", None)
-    answers_dict = dict(ans) if isinstance(ans, Mapping) else {}
+    if isinstance(ans, Mapping):
+        inner = ans.get("answers")
+        answers_dict = dict(inner) if isinstance(inner, Mapping) else dict(ans)
+    else:
+        answers_dict = {}
     return {
         "answers": answers_dict,
         "call_id": getattr(decision, "call_id", None),
@@ -726,6 +749,8 @@ def _extract_candidate_scores(
 
     valid_ids = {c.candidate_id for c in candidates}
     answers = raw_resp.get("answers")
+    if isinstance(answers, Mapping) and isinstance(answers.get("answers"), Mapping):
+        answers = answers["answers"]
     ans_map: Mapping[str, Any] = answers if isinstance(answers, Mapping) else raw_resp
 
     if ans_map.get("abstained") is True:
@@ -839,6 +864,7 @@ def judge_candidates_gta1(
     current_zoom_level: int = 0,
     prev_crop_size: tuple[int, int] | None = None,
     ops_dir: Path | str | None = None,
+    capture_provenance: str | None = None,
 ) -> Gta1JudgeResult:
     """Evaluate up to ``K`` candidates in one batched ``jev-1.16.0`` ``choice``/``score`` pass.
 
@@ -859,6 +885,18 @@ def judge_candidates_gta1(
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             ops_dir=ops_dir,
         )
+
+    # Reject duplicate candidate IDs (fail closed).
+    seen_ids: set[str] = set()
+    for c in candidates:
+        if not c.candidate_id or c.candidate_id in seen_ids:
+            return _hold_result(
+                reason="duplicate_candidate_ids",
+                cfg=cfg,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                ops_dir=ops_dir,
+            )
+        seen_ids.add(c.candidate_id)
 
     # Stable ranking by prior_score descending before slicing top-K.
     indexed = list(enumerate(candidates))
@@ -946,13 +984,20 @@ def judge_candidates_gta1(
             "data_base64": base64.b64encode(image_bytes).decode("ascii"),
         }
 
+    eff_provenance = capture_provenance if capture_provenance is not None else cfg.capture_provenance
+    transport_kwargs: dict[str, Any] = {
+        "model_id": cfg.model_id,
+        "endpoint": cfg.endpoint,
+    }
+    if active_transport is _default_hosted_jev_transport or eff_provenance is not None:
+        transport_kwargs["capture_provenance"] = eff_provenance
+
     try:
         raw_resp = active_transport(
             state,
             questions,
             assets,
-            model_id=cfg.model_id,
-            endpoint=cfg.endpoint,
+            **transport_kwargs,
         )
     except Exception as exc:
         return _hold_result(
@@ -1007,6 +1052,21 @@ def judge_candidates_gta1(
             jev_call_id=call_id,
             tokens_used=in_tok_i + out_tok_i,
             cost_usd_est=cost_usd,
+            redaction_verified=redaction_verified,
+            redacted_regions_count=redacted_count,
+            ops_dir=ops_dir,
+        )
+
+    if any(cid not in scores for cid in candidate_ids):
+        return _hold_result(
+            reason="incomplete_candidate_scores",
+            cfg=cfg,
+            latency_ms=latency_ms,
+            execution_kind=EXECUTION_KIND_HOSTED_API,
+            jev_call_id=call_id,
+            tokens_used=in_tok_i + out_tok_i,
+            cost_usd_est=cost_usd,
+            candidate_scores=scores,
             redaction_verified=redaction_verified,
             redacted_regions_count=redacted_count,
             ops_dir=ops_dir,
@@ -1158,6 +1218,7 @@ class Gta1GroundingJudge:
         current_zoom_level: int = 0,
         prev_crop_size: tuple[int, int] | None = None,
         ops_dir: Path | str | None = None,
+        capture_provenance: str | None = None,
     ) -> Gta1JudgeResult:
         return judge_candidates_gta1(
             query,
@@ -1171,4 +1232,5 @@ class Gta1GroundingJudge:
             current_zoom_level=current_zoom_level,
             prev_crop_size=prev_crop_size,
             ops_dir=ops_dir,
+            capture_provenance=capture_provenance,
         )

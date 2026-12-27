@@ -129,6 +129,7 @@ def _dispatch_wire_mesh_route(
     cwd: pathlib.Path | None,
     validate_fn: Any,
     pass_model_hint: bool = False,
+    emit_ledger: bool = True,
 ) -> dict[str, Any]:
     """Dispatch routing through verified ``fractalpus-native wire-mesh`` with fail-closed Python fallback."""
     eff_gear = gear.strip().lower() if isinstance(gear, str) else "cruise"
@@ -138,8 +139,10 @@ def _dispatch_wire_mesh_route(
     n_files = max(1, len(owned_globs)) if owned_globs else 1
     n_subsystems = _estimate_subsystems_count(owned_globs)
     effective_sniper_max = resolve_sniper_max_files(cwd=cwd, cfg=cfg)
+    has_explicit_globs = bool(owned_globs)
     is_isolated_single = (
-        n_subsystems <= 1
+        (has_explicit_globs or norm_lvl not in {"l0", "l1"})
+        and n_subsystems <= 1
         and not shared_contracts
         and not risk_high
         and n_files <= effective_sniper_max
@@ -163,6 +166,9 @@ def _dispatch_wire_mesh_route(
     # Rev 64: L0 locks gemini-4-carbon-high; never let an older native binary reject or override L0.
     if allow_l0 and model.strip().lower() in _L0_CARBON_MODEL_EQUIVALENTS:
         return _py_fallback("l0_rev64_carbon_tier_pin")
+
+    if not emit_ledger:
+        return _py_fallback("read_only_probe")
 
     if _NativeHotPathDispatcher is None:
         return _py_fallback("native_dispatcher_unavailable")
@@ -583,7 +589,7 @@ def route_model_for_role(
                 "auto_transmission",
                 exc,
                 context=f"route_model_for_role:{norm_lvl}/{norm_role}",
-                ops_dir=(cwd / ".ops") if cwd is not None else None,
+                ops_dir=(cwd / ".ops") if (cwd is not None and emit_ledger) else None,
             )
             auto_tx_model = ""
 
@@ -694,17 +700,44 @@ def route_model_for_role(
             cwd=cwd,
             validate_fn=_validate_child,
             pass_model_hint=(norm_lvl == "l0" or norm_role in norm_overrides),
+            emit_ledger=bool(emit_ledger),
         )
         engine = str(mesh_res.get("engine") or "python")
         mesh_fallback_reason = mesh_res.get("fallback_reason")
         mesh_topology = str(mesh_res.get("topology") or "")
         mesh_sha = str(mesh_res.get("binary_sha256") or "")
-        # Only allow native wire-mesh to update model when auto-selected and policy-valid.
+        # Only allow native wire-mesh to update model when auto-selected, policy-valid,
+        # inside the active gear's tier_range, and above the L1 tier floor.
         cand_mesh_model = str(mesh_res.get("selected_model") or "").strip()
         if engine == "native" and cand_mesh_model and norm_lvl != "l0" and norm_role not in norm_overrides:
             try:
-                _validate_child(cand_mesh_model, allow_l0=allow_l0, cwd=cwd)
-                model = cand_mesh_model
+                resolved_mesh_model = config_loader.resolve_model_alias(cand_mesh_model, cfg)
+                _validate_child(resolved_mesh_model, allow_l0=allow_l0, cwd=cwd)
+                raw_tx_tier_range = tx_dict.get("tier_range") if isinstance(tx_dict, dict) else None
+                tier_range_allowed: set[str] = set()
+                if isinstance(raw_tx_tier_range, (list, tuple)):
+                    for raw_rm in raw_tx_tier_range:
+                        rm_str = str(raw_rm or "").strip()
+                        if rm_str:
+                            tier_range_allowed.add(
+                                config_loader.resolve_model_alias(rm_str, cfg).strip().lower()
+                            )
+                in_tier_range = (not tier_range_allowed) or (
+                    resolved_mesh_model.strip().lower() in tier_range_allowed
+                )
+                l1_floor_ok = not (
+                    norm_lvl == "l1"
+                    and eff_gear.strip().lower() != "eco"
+                    and (
+                        "helium" in resolved_mesh_model.lower()
+                        or resolved_mesh_model.lower().endswith("-low")
+                    )
+                )
+                if in_tier_range and l1_floor_ok:
+                    model = resolved_mesh_model
+                else:
+                    engine = "python"
+                    mesh_fallback_reason = "native_model_below_tier_floor"
             except Exception:
                 engine = "python"
                 mesh_fallback_reason = "native_model_rejected_post_dispatch"
@@ -739,7 +772,7 @@ def route_model_for_role(
             allow_l0=allow_l0,
             cwd=cwd,
             validate_fn=_validate_child,
-            ops_dir=(cwd / ".ops") if cwd is not None else None,
+            ops_dir=(cwd / ".ops") if (cwd is not None and emit_ledger) else None,
         )
         if pareto_summary is not None:
             if not isinstance(_LAST_DISPATCH_POLICY, dict):

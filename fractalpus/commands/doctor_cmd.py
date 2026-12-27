@@ -7,16 +7,22 @@ from typing import Any
 
 from fractalpus.commands import CommandSpec
 from fractalpus.commands._shared import get_cli_module
+from fractalpus.commands.cli_cells.doctor_checks_cell import (
+    _run_doctor_checks as _cell_run_doctor_checks,
+    _run_tool_version as _cell_run_tool_version,
+)
 
 
 def _run_tool_version(*args: Any, **kwargs: Any) -> Any:
     cli = get_cli_module()
-    return cli._run_tool_version(*args, **kwargs)
+    fn = getattr(cli, "_run_tool_version", _cell_run_tool_version)
+    return fn(*args, **kwargs)
 
 
 def _run_doctor_checks(*args: Any, **kwargs: Any) -> Any:
     cli = get_cli_module()
-    return cli._run_doctor_checks(*args, **kwargs)
+    fn = getattr(cli, "_run_doctor_checks", _cell_run_doctor_checks)
+    return fn(*args, **kwargs)
 
 
 _LEGACY_TO_V2_OVERLAP: dict[str, tuple[str, ...]] = {

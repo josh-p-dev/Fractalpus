@@ -7,7 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -162,6 +162,13 @@ def judge_anti_fossilization_diff(
             )
 
     scores = _parse_jev_scores(raw)
+    if not scores:
+        return _fallback_jev_result(
+            model=str(raw.get("model", model)),
+            jev_invoked=True,
+            jev_status="malformed",
+            fallback_reason="hosted_jev returned no valid axis scores",
+        )
     flagged_axes = [
         axis for axis in ANTI_FOSSILIZATION_AXES
         if scores.get(axis, 0.0) >= _ANTI_FOSSILIZATION_FLAG_THRESHOLD
@@ -176,6 +183,37 @@ def judge_anti_fossilization_diff(
         "flagged": bool(flagged_axes),
         "fallback_reason": None,
     }
+
+
+def classify_jev_tri_state(
+    jev_result: Mapping[str, Any],
+    *,
+    escalate_threshold: float = 0.40,
+    hold_threshold: float = 0.70,
+) -> Literal["act", "escalate", "hold"]:
+    """Classify a Jev diff evaluation result into ``act``, ``escalate``, or ``hold``."""
+    if bool(jev_result.get("flagged")):
+        return "hold"
+
+    raw_scores = jev_result.get("scores", {})
+    numeric_scores: list[float] = []
+    if isinstance(raw_scores, Mapping):
+        for val in raw_scores.values():
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                continue
+            fval = float(val)
+            if math.isfinite(fval):
+                numeric_scores.append(fval)
+
+    if any(score >= hold_threshold for score in numeric_scores):
+        return "hold"
+    if any(score >= escalate_threshold for score in numeric_scores):
+        return "escalate"
+    if jev_result.get("jev_status") in ("error", "malformed") and bool(
+        jev_result.get("jev_invoked")
+    ):
+        return "escalate"
+    return "act"
 
 
 def _append_graveyard_antibody(graveyard_path: Path, record: Mapping[str, Any]) -> bool:

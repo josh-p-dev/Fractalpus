@@ -81,6 +81,13 @@ def _emit_cage_cal_decision_effect(
     ops_dir: pathlib.Path | str | None = None,
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
+    try:
+        from fractalpus.economics.pareto_bandit import is_economics_telemetry_suppressed
+
+        if is_economics_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
     if _is_readonly_telemetry_context():
         return None
     resolved_provenance = resolve_economics_provenance(provenance)

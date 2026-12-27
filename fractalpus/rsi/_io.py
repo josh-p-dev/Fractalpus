@@ -139,13 +139,32 @@ def emit_io_helpers_ready(
     return result
 
 
-def _maybe_emit_io_ready_once(target: Path, *, via: str) -> None:
+def _maybe_emit_io_ready_once(
+    target: Path,
+    *,
+    via: str,
+    ops_dir: Path | str | None = None,
+) -> None:
     if _IO_READY_EMITTED or getattr(_EMIT_LOCAL, "active", False):
         return
     if _is_ledger_path(target):
         return
+    if ops_dir is not None:
+        emit_io_helpers_ready(
+            ops_dir=ops_dir,
+            detail={"via": via, "target_name": target.name},
+        )
+        return
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR")
+    if not env_ops:
+        return
+    try:
+        if not target.resolve().is_relative_to(Path(env_ops).resolve()):
+            return
+    except (OSError, ValueError):
+        return
     emit_io_helpers_ready(
-        ops_dir=None,
+        ops_dir=env_ops,
         detail={"via": via, "target_name": target.name},
     )
 
@@ -213,7 +232,12 @@ def file_lock(path: Path | str, timeout_s: float = 5.0) -> Iterator[Path]:
             pass
 
 
-def atomic_write_text(path: Path | str, text: str) -> Path:
+def atomic_write_text(
+    path: Path | str,
+    text: str,
+    *,
+    ops_dir: Path | str | None = None,
+) -> Path:
     """Atomically write UTF-8 text to ``path`` using temp file + fsync + replace."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -234,7 +258,7 @@ def atomic_write_text(path: Path | str, text: str) -> Path:
             os.fsync(tmp.fileno())
         os.replace(tmp_path, str(target))
         tmp_path = None
-        _maybe_emit_io_ready_once(target, via="atomic_write_text")
+        _maybe_emit_io_ready_once(target, via="atomic_write_text", ops_dir=ops_dir)
         return target
     finally:
         if tmp_path is not None:
@@ -244,10 +268,15 @@ def atomic_write_text(path: Path | str, text: str) -> Path:
                 pass
 
 
-def atomic_write_json(path: Path | str, payload: Mapping[str, Any]) -> Path:
+def atomic_write_json(
+    path: Path | str,
+    payload: Mapping[str, Any],
+    *,
+    ops_dir: Path | str | None = None,
+) -> Path:
     """Atomically write canonical readable UTF-8 JSON with trailing newline."""
     text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    return atomic_write_text(path, text)
+    return atomic_write_text(path, text, ops_dir=ops_dir)
 
 
 def read_jsonl_safe(
@@ -309,6 +338,7 @@ def append_jsonl_locked(
     max_line_bytes: int = 16384,
     idempotency_key: str | None = None,
     timeout_s: float = 5.0,
+    ops_dir: Path | str | None = None,
 ) -> bool:
     """Append a single canonical JSONL record under an exclusive file lock.
 
@@ -340,7 +370,7 @@ def append_jsonl_locked(
             fh.write(line_bytes)
             fh.flush()
             os.fsync(fh.fileno())
-    _maybe_emit_io_ready_once(target, via="append_jsonl_locked")
+    _maybe_emit_io_ready_once(target, via="append_jsonl_locked", ops_dir=ops_dir)
     return True
 
 

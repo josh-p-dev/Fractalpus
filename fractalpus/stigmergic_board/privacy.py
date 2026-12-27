@@ -142,6 +142,13 @@ def _emit_stigmergy_decision_effect(
 ) -> dict[str, Any] | None:
     """Fail-open sync-once + coalesced async telemetry emitter for stigmergic_board."""
     global _FLUSH_THREAD
+    try:
+        from fractalpus.rsi._io import is_rsi_telemetry_suppressed
+
+        if is_rsi_telemetry_suppressed():
+            return None
+    except Exception:
+        pass
     env_ops_dir = os.environ.get("FRACTALPUS_OPS_DIR")
     eff_ops = None if env_ops_dir else ops_dir
     if eff_ops is not None:

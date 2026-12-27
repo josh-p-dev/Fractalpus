@@ -39,6 +39,7 @@ from pathlib import Path
 import statistics
 import sys
 import tempfile
+import time
 from typing import Any
 
 try:
@@ -657,6 +658,7 @@ def _emit_rsi_decision_effect(
     dry_run: bool = False,
     ops_dir: str | Path | None = None,
     detail: dict[str, Any] | None = None,
+    latency_ms: float = 0.0,
 ) -> dict[str, Any] | None:
     try:
         from ._io import is_rsi_telemetry_suppressed
@@ -704,6 +706,7 @@ def _emit_rsi_decision_effect(
             phase=f"rsi:{surface}:{event}",
             invoked=True,
             effective=bool(eff),
+            latency_ms=float(latency_ms),
             provenance=eff_prov,
             decision_contract=contract,
             decision_effect=effect,
@@ -805,9 +808,11 @@ def record_wave_scorecard(
     *,
     wave_id: str = "wave-current",
     ops_dir: str | Path | None = None,
+    emit_ledger: bool = True,
     **kwargs: Any,
 ) -> tuple[dict[str, Any], Path, Path]:
     """Compute and atomically persist the Wave RSI Scorecard to JSONL + latest JSON."""
+    t0 = time.perf_counter()
     root = Path(repo_root)
     resolved_ops = Path(ops_dir) if ops_dir is not None else (root / ".ops")
     scorecard = compute_wave_scorecard(
@@ -822,24 +827,37 @@ def record_wave_scorecard(
     _append_jsonl_atomic(history_path, scorecard)
     _atomic_write_json(latest_path, scorecard)
     eff_wave_id = str(scorecard.get("wave_id") or wave_id or "wave-current").strip() or "wave-current"
-    _emit_rsi_decision_effect(
-        organ_id="fractalpus.rsi.wave_scorecard",
-        surface="stop",
-        event="rsi.wave_scorecard.recorded",
-        consumer_id="fractalpus.consolidation.sleep_engine_consumer",
-        activation_mechanism="fractalpus/rsi/wave_scorecard.py:record_wave_scorecard",
-        before=f"wave={eff_wave_id}:unrecorded",
-        after=f"recorded:live_eff={scorecard['live_effective_organs_count']}:unrealized={len(scorecard['unrealized_potential'])}",
-        receipt_id=f"scorecard:{eff_wave_id}:{scorecard['computed_utc']}",
-        effective=True,
-        ops_dir=resolved_ops,
-        detail={
+    if emit_ledger:
+        elapsed_ms = max(0.001, round((time.perf_counter() - t0) * 1000.0, 3))
+        artifacts_written = int(history_path.is_file()) + int(latest_path.is_file())
+        is_effective = artifacts_written == 2
+        detail: dict[str, Any] = {
             "wave_id": eff_wave_id,
+            "elapsed_ms": elapsed_ms,
+            "artifacts_written": artifacts_written,
             "live_invoked_organs_count": scorecard["live_invoked_organs_count"],
             "live_effective_organs_count": scorecard["live_effective_organs_count"],
             "unrealized_potential_count": len(scorecard["unrealized_potential"]),
-        },
-    )
+        }
+        if is_effective:
+            detail["measured_benefit"] = {
+                "scorecards_recorded": 1,
+                "artifacts_written": artifacts_written,
+            }
+        _emit_rsi_decision_effect(
+            organ_id="fractalpus.rsi.wave_scorecard",
+            surface="stop",
+            event="rsi.wave_scorecard.recorded",
+            consumer_id="fractalpus.consolidation.sleep_engine_consumer",
+            activation_mechanism="fractalpus/rsi/wave_scorecard.py:record_wave_scorecard",
+            before=f"wave={eff_wave_id}:unrecorded",
+            after=f"recorded:wave={eff_wave_id}:artifacts={artifacts_written}",
+            receipt_id=f"scorecard:{eff_wave_id}:{scorecard['computed_utc']}",
+            effective=is_effective,
+            ops_dir=resolved_ops,
+            latency_ms=elapsed_ms,
+            detail=detail,
+        )
     return scorecard, history_path, latest_path
 
 

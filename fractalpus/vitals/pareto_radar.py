@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from decimal import Decimal, InvalidOperation
 import json
 import math
@@ -22,7 +22,12 @@ from fractalpus.budget.ledger import (
     estimate_hosted_jev_cost_usd,
 )
 from fractalpus.economics.cage_cal import VoterRecord, debias_communication_graph
-from fractalpus.economics.pareto_bandit import ArmSpec, ParetoBandit, TradeoffVector
+from fractalpus.economics.pareto_bandit import (
+    ArmSpec,
+    ParetoBandit,
+    TradeoffVector,
+    suppress_economics_telemetry,
+)
 
 SCHEMA_VERSION: str = "pareto_vitals_radar_v1"
 CANONICAL_GEARS: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
@@ -738,55 +743,57 @@ def compute_pareto_radar(
         "sycophancy_alert": False,
     }
     if active_gears:
-        bandit = ParetoBandit(tradeoff_vector=TradeoffVector.balanced())
-        for g in active_gears:
-            stats = per_gear[g]
-            avg_cost = stats["avg_cost_usd"]
-            avg_wall = stats["avg_wall_seconds"]
-            pass_at_1 = stats["pass_at_1"]
-            bandit.register_arm(
-                ArmSpec(
-                    arm_id=g,
-                    initial_cost_usd=max(0.0, avg_cost or 0.001),
-                    initial_latency_ms=max(1.0, (avg_wall or 1.0) * 1000.0),
+        suppress_econ = (ops_dir is not None) or (not os.environ.get("FRACTALPUS_OPS_DIR"))
+        with suppress_economics_telemetry() if suppress_econ else nullcontext():
+            bandit = ParetoBandit(tradeoff_vector=TradeoffVector.balanced())
+            for g in active_gears:
+                stats = per_gear[g]
+                avg_cost = stats["avg_cost_usd"]
+                avg_wall = stats["avg_wall_seconds"]
+                pass_at_1 = stats["pass_at_1"]
+                bandit.register_arm(
+                    ArmSpec(
+                        arm_id=g,
+                        initial_cost_usd=max(0.0, avg_cost or 0.001),
+                        initial_latency_ms=max(1.0, (avg_wall or 1.0) * 1000.0),
+                    )
                 )
-            )
-            bandit.update(
-                g,
-                direct_reward=pass_at_1 if pass_at_1 is not None else 0.5,
-                cost_usd=avg_cost or 0.0,
-                latency_ms=(avg_wall or 1.0) * 1000.0,
-            )
-        decision = bandit.select_arm()
-        frontier = [p.to_dict() for p in bandit.pareto_frontier()]
-        voters = [
-            VoterRecord(
-                voter_id=f"gear:{g}",
-                pre_vote=decision.arm_id,
-                pre_confidence=max(
-                    0.0,
-                    min(
-                        1.0,
-                        float(per_gear[g]["pass_at_1"])
-                        if per_gear[g]["pass_at_1"] is not None
-                        else 0.5,
+                bandit.update(
+                    g,
+                    direct_reward=pass_at_1 if pass_at_1 is not None else 0.5,
+                    cost_usd=avg_cost or 0.0,
+                    latency_ms=(avg_wall or 1.0) * 1000.0,
+                )
+            decision = bandit.select_arm()
+            frontier = [p.to_dict() for p in bandit.pareto_frontier()]
+            voters = [
+                VoterRecord(
+                    voter_id=f"gear:{g}",
+                    pre_vote=decision.arm_id,
+                    pre_confidence=max(
+                        0.0,
+                        min(
+                            1.0,
+                            float(per_gear[g]["pass_at_1"])
+                            if per_gear[g]["pass_at_1"] is not None
+                            else 0.5,
+                        ),
                     ),
-                ),
-                post_vote=decision.arm_id,
-                post_confidence=max(
-                    0.0,
-                    min(
-                        1.0,
-                        float(per_gear[g]["pass_at_1"])
-                        if per_gear[g]["pass_at_1"] is not None
-                        else 0.5,
+                    post_vote=decision.arm_id,
+                    post_confidence=max(
+                        0.0,
+                        min(
+                            1.0,
+                            float(per_gear[g]["pass_at_1"])
+                            if per_gear[g]["pass_at_1"] is not None
+                            else 0.5,
+                        ),
                     ),
-                ),
-                model_family=g,
-            )
-            for g in active_gears
-        ]
-        consensus = debias_communication_graph(voters, use_jev=False)
+                    model_family=g,
+                )
+                for g in active_gears
+            ]
+            consensus = debias_communication_graph(voters, use_jev=False)
         pareto_bandit_summary = {
             "recommended_gear": decision.arm_id,
             "score": round(decision.score, 6),

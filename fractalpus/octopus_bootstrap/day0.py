@@ -640,6 +640,7 @@ def _run_architect_scan(
                 max_commits=20,
                 git_timeout_s=git_timeout,
                 exclude_tests=True,
+                emit_ledger=False,
             )
             top_locks = [
                 {

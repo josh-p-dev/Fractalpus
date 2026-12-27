@@ -73,6 +73,25 @@ _ACTIVE_PROVENANCE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "fractalpus_economics_provenance",
     default=None,
 )
+_SUPPRESS_TELEMETRY_DEPTH: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "fractalpus_economics_suppress_telemetry_depth",
+    default=0,
+)
+
+
+def is_economics_telemetry_suppressed() -> bool:
+    """Return True when economics telemetry emission is suppressed in this context."""
+    return _SUPPRESS_TELEMETRY_DEPTH.get() > 0
+
+
+@contextlib.contextmanager
+def suppress_economics_telemetry():
+    """Temporarily suppress economics capability-ledger emissions in this context."""
+    token = _SUPPRESS_TELEMETRY_DEPTH.set(_SUPPRESS_TELEMETRY_DEPTH.get() + 1)
+    try:
+        yield
+    finally:
+        _SUPPRESS_TELEMETRY_DEPTH.reset(token)
 
 
 def resolve_economics_provenance(provenance: str | None = None) -> str:
@@ -139,7 +158,7 @@ def _emit_pareto_decision_effect(
     ops_dir: pathlib.Path | str | None = None,
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    if _is_readonly_telemetry_context():
+    if is_economics_telemetry_suppressed() or _is_readonly_telemetry_context():
         return None
     resolved_provenance = resolve_economics_provenance(provenance)
     try:

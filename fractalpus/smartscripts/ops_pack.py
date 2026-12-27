@@ -38,6 +38,7 @@ from fractalpus.smartscripts.jev_s1_adapter import (
     JevS1Decision,
     ask_s1_pack,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "OPS_SMARTSCRIPT_IDS",
@@ -122,6 +123,7 @@ def _default_runner(
             errors="replace",
             timeout=timeout_s,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         return proc.returncode, proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired:

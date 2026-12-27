@@ -1003,14 +1003,25 @@ def test_reap_orphans_done_sentinel_superseded_zombies_and_workspace_sweep(
     live_states = {
         "l0-new": "RUNNING",
         "l0-old": "IDLE",
-        "l1-old": "UNKNOWN",
+        "l1-old": "IDLE",
         "l2-running": "RUNNING",
         "l2-zombie": "IDLE",
         "l2-done": "IDLE",
+        "ws-orphan-idle": "IDLE",
+        "ws-orphan-running": "RUNNING",
     }
     pin_calls: list[tuple[str, bool, bool]] = []
 
     def _fake_call_cs(method: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        if method == "GetConversation":
+            cid = payload["conversationId"]
+            return {
+                "conversation": {
+                    "id": cid,
+                    "annotations": {"pinned": False},
+                    "state": {"runState": "RUN_STATE_" + live_states[cid]},
+                }
+            }
         if method == "ListConversations":
             return {
                 "conversations": [
@@ -1052,6 +1063,7 @@ def test_reap_orphans_done_sentinel_superseded_zombies_and_workspace_sweep(
         repo_root=str(tmp_path),
         dry_run=False,
         stale_zombie_minutes=30.0,
+        shift_rotation_grace_seconds=0.0,
         include_workspace_sweep=True,
         org_bus_mod=fake_ob,
     )

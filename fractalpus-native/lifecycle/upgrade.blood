@@ -1,0 +1,1744 @@
+// Fractalpus Lifecycle — `fractalpus upgrade`
+// Pure safe Blood v0.0.23. Zero std.Unsafe, zero std.crypto, zero std.hash.blake3, zero pkg/tls.
+// Uses std.SecureMap via std.json.decode_secure_map and parse_sha256sums for untrusted payloads.
+namespace fractalpus_lifecycle
+
+pub struct UpgradeOptions {
+    pub repo: str,
+    pub tag: str,
+    pub current_version: str,
+    pub install_root: str,
+    pub bin_name: str,
+    pub check_only: bool,
+    pub dry_run: bool,
+    pub json_out: bool,
+}
+
+pub struct UpgradeReport {
+    pub ok: bool,
+    pub mode: str,
+    pub current_version: str,
+    pub target_tag: str,
+    pub asset_name: str,
+    pub sha256_verified: bool,
+    pub canary_passed: bool,
+    pub swapped: bool,
+    pub rolled_back: bool,
+    pub message: str,
+}
+
+pub fn default_upgrade_options() -> UpgradeOptions {
+    UpgradeOptions {
+        repo: "josh-p-dev/Fractalpus",
+        tag: "",
+        current_version: "",
+        install_root: "",
+        bin_name: "",
+        check_only: false,
+        dry_run: false,
+        json_out: false,
+    }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let norm = normalize_slashes(s)
+    let end = norm.len()
+    loop (i: u64 = end) {
+        if i == 0u64 {
+            end = 0u64
+            break
+        }
+        if norm.byte(i - 1u64) != 47u8 {
+            end = i
+            break
+        }
+        continue(i - 1u64)
+    }
+    if end == norm.len() {
+        return norm
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    loop (k: u64 = 0u64) {
+        if k >= end {
+            break
+        }
+        out.push_byte(norm.byte(k))
+        continue(k + 1u64)
+    }
+    out.to_str() ?? norm
+}
+
+priv fn trim_leading_slashes(s: str) -> str {
+    let norm = normalize_slashes(s)
+    let n = norm.len()
+    let start = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            start = n
+            break
+        }
+        if norm.byte(i) != 47u8 {
+            start = i
+            break
+        }
+        continue(i + 1u64)
+    }
+    if start == 0u64 {
+        return norm
+    }
+    let out = std.bytes.Bytes.with_capacity(n - start)
+    loop (k: u64 = start) {
+        if k >= n {
+            break
+        }
+        out.push_byte(norm.byte(k))
+        continue(k + 1u64)
+    }
+    out.to_str() ?? norm
+}
+
+priv fn join_path(base: str, child: str) -> str {
+    let clean_base = trim_trailing_slashes(base)
+    let clean_child = trim_leading_slashes(child)
+    if clean_base.len() == 0u64 {
+        return clean_child
+    }
+    if clean_child.len() == 0u64 {
+        return clean_base
+    }
+    "${clean_base}/${clean_child}"
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn trim_ascii_ws(s: str) -> str {
+    let n = s.len()
+    let start = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            start = n
+            break
+        }
+        if !is_ascii_space(s.byte(i)) {
+            start = i
+            break
+        }
+        continue(i + 1u64)
+    }
+    let end = n
+    loop (j: u64 = n) {
+        if j <= start {
+            end = start
+            break
+        }
+        if !is_ascii_space(s.byte(j - 1u64)) {
+            end = j
+            break
+        }
+        continue(j - 1u64)
+    }
+    if start == 0u64 && end == n {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    loop (k: u64 = start) {
+        if k >= end {
+            break
+        }
+        out.push_byte(s.byte(k))
+        continue(k + 1u64)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn join_canary_names(names: Vec<str>) -> str {
+    let out = ""
+    let n = names.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(names[i])
+        continue(i + 1u64)
+    }
+    out
+}
+
+priv fn format_upgrade_error(err: LifecycleError) -> str {
+    match err {
+        .IoError { path, msg } => "io_error (${path}): ${msg}",
+        .CryptoError { msg } => "crypto_error: ${msg}",
+        .NetworkError { url, msg } => "network_error (${url}): ${msg}",
+        .IntegrityMismatch { path, expected, actual } => "integrity_mismatch (${path}): expected ${expected}, got ${actual}",
+        .CanaryFailed { check, msg } => "canary_failed (${check}): ${msg}",
+        .RollbackFailed { msg } => "rollback_failed: ${msg}",
+        .InvalidArgs { msg } => "invalid_args: ${msg}",
+        .ConfigError { msg } => "config_error: ${msg}",
+    }
+}
+
+priv fn ensure_dir_upgrade(path: str) needs { std.sys.Fs } fails { LifecycleError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to create directory ($kind)" },
+    }
+}
+
+priv fn best_effort_remove(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        return true
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+}
+
+priv fn best_effort_remove_tree(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        return true
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+}
+
+priv fn path_exists_strict(path: str) -> bool needs { std.sys.Fs } fails { LifecycleError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind == std.sys.IoKind.NotFound {
+                return false
+            }
+            fail .IoError { path: ep, msg: "failed to stat path ($kind)" }
+        },
+    }
+}
+
+priv fn write_atomic_bytes(data: [u8], dst: str) needs { std.sys.Fs } fails { LifecycleError } {
+    try {
+        std.sys.Fs.write_atomic(dst, data)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed atomic write ($kind)" },
+    }
+}
+
+priv fn write_atomic_from_file(src: str, dst: str) needs { std.sys.Fs } fails { LifecycleError } {
+    let data: std.Vec<u8> = try {
+        std.sys.Fs.read(src)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read file bytes ($kind)" },
+    }
+    try {
+        std.sys.Fs.write_atomic(dst, data.view_of())?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to atomically write file ($kind)" },
+    }
+}
+
+priv fn copy_snapshot(src: str, dst: str) needs { std.sys.Fs } fails { LifecycleError } {
+    write_atomic_from_file(src, dst)?
+}
+
+priv fn bytes_equal_exact(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let n = a.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if a[i] != b[i] {
+            return false
+        }
+        continue(i + 1u64)
+    }
+    true
+}
+
+priv fn random_hex_nonce() -> str needs { std.sys.Random } fails { LifecycleError } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(8u64)?
+    } catch {
+        std.os.Errno { code } => fail .IoError { path: "<random>", msg: "random nonce error (errno=$code)" },
+    }
+    let hex_chars: str = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    loop (i: u64 = 0u64) {
+        if i >= 8u64 {
+            break
+        }
+        let b = raw[i]
+        let hi = (b >> 4u8).to_u64()
+        let lo = (b & 15u8).to_u64()
+        out.push_byte(hex_chars.byte(hi))
+        out.push_byte(hex_chars.byte(lo))
+        continue(i + 1u64)
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+priv fn upg_is_fs_root_path(norm: str) -> bool {
+    let trimmed = trim_trailing_slashes(norm)
+    if norm == "/" || trimmed.is_empty() {
+        return true
+    }
+    if trimmed.len() == 2u64 && trimmed.byte(1) == ':' {
+        return true
+    }
+    // Reject UNC server root (//server) and UNC share root (//server/share).
+    if trimmed.starts_with("//") {
+        let rest = trimmed[2..].clone()
+        let parts = rest.split("/")
+        let non_empty: u64 = 0u64
+        let pn = parts.len()
+        loop (i: u64 = 0u64) {
+            if i >= pn {
+                break
+            }
+            if !parts[i].is_empty() {
+                non_empty = non_empty + 1u64
+            }
+            continue(i + 1u64)
+        }
+        if non_empty <= 2u64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn upg_resolve_path_physical_strict(raw_path: str) -> str needs { std.sys.Fs } fails { LifecycleError } {
+    let s = normalize_slashes(trim_ascii_ws(raw_path))
+    if s.is_empty() {
+        fail .InvalidArgs { msg: "refusing whitespace-only --install-root" }
+    }
+    // Fast path ONLY when no '..' segment and no UNC prefix is present (so non-existent
+    // intermediates before '..' and leading '//' UNC roots cannot be collapsed by MemFs).
+    if !s.contains("..") && !s.starts_with("//") {
+        let direct: Option<str> = try {
+            .Some(std.sys.Fs.resolve(s)?)
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if kind == std.sys.IoKind.NotFound {
+                    .None
+                } else {
+                    fail .InvalidArgs { msg: "failed to physically resolve --install-root '${raw_path}' (${ep}: $kind)" }
+                }
+            },
+        }
+        if direct is .Some(resolved) {
+            return upg_normalize_lexical(resolved)
+        }
+    }
+
+    // Walk left-to-right resolving existing physical components BEFORE collapsing any '..' segment.
+    // Refuse '..' crossing any non-existent or unresolvable component so lexical collapse cannot
+    // silently redirect lock/swap targets to the wrong parent directory.
+    let prefix = ""
+    let rest = s.clone()
+    if s.starts_with("//") {
+        prefix = "//"
+        rest = s[2..].clone()
+    } else if s.starts_with("/") {
+        prefix = "/"
+        rest = s[1..].clone()
+    } else if s.len() >= 3u64 && s.byte(1) == ':' && s.byte(2) == '/' {
+        prefix = s[0..3].clone()
+        rest = s[3..].clone()
+    }
+
+    let parts = rest.split("/")
+    let cur = if prefix.is_empty() { "." } else { prefix.clone() }
+    let unresolved: Vec<str> = []
+    let plen = parts.len()
+    loop (i: u64 = 0u64) {
+        if i >= plen {
+            break
+        }
+        let seg = parts[i].clone()
+        if seg.is_empty() || seg == "." {
+            continue(i + 1u64)
+        }
+        if unresolved.is_empty() {
+            if seg == ".." {
+                let res_cur = try {
+                    std.sys.Fs.resolve(cur)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => fail .InvalidArgs {
+                        msg: "failed to physically resolve parent of '..' in --install-root '${raw_path}' (${ep}: $kind)",
+                    },
+                }
+                let parent_cand = upg_normalize_lexical(upg_join_step(res_cur, ".."))
+                let parent_res = try {
+                    std.sys.Fs.resolve(parent_cand)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => {
+                        if kind == std.sys.IoKind.NotFound {
+                            parent_cand.clone()
+                        } else {
+                            fail .InvalidArgs {
+                                msg: "failed to physically resolve '..' in --install-root '${raw_path}' (${ep}: $kind)",
+                            }
+                        }
+                    },
+                }
+                cur = upg_normalize_lexical(parent_res)
+            } else {
+                let cand = upg_join_step(cur, seg)
+                let cand_exists = try {
+                    let _st = std.sys.Fs.lstat(cand)?
+                    true
+                } catch {
+                    std.sys.IoError { kind, path: ep } => {
+                        if kind == std.sys.IoKind.NotFound {
+                            false
+                        } else {
+                            fail .InvalidArgs {
+                                msg: "failed to stat component '${cand}' in --install-root '${raw_path}' (${ep}: $kind)",
+                            }
+                        }
+                    },
+                }
+                if !cand_exists {
+                    unresolved.push(move seg)
+                } else {
+                    let resolved_step = try {
+                        std.sys.Fs.resolve(cand)?
+                    } catch {
+                        std.sys.IoError { kind, path: ep } => fail .InvalidArgs {
+                            msg: "failed to physically resolve component '${cand}' in --install-root '${raw_path}' (${ep}: $kind)",
+                        },
+                    }
+                    cur = upg_normalize_lexical(resolved_step)
+                }
+            }
+        } else {
+            if seg == ".." {
+                fail .InvalidArgs {
+                    msg: "refusing '..' traversing non-existent component in --install-root '${raw_path}'",
+                }
+            }
+            unresolved.push(move seg)
+        }
+        continue(i + 1u64)
+    }
+
+    let out = cur
+    let ulen = unresolved.len()
+    loop (j: u64 = 0u64) {
+        if j >= ulen {
+            break
+        }
+        out = upg_join_step(out, unresolved[j])
+        continue(j + 1u64)
+    }
+    upg_normalize_lexical(out)
+}
+
+/// Resolves the canonical installation directory without ever defaulting to a CWD-relative path.
+/// Order: explicit `--install-root` -> resolved parent of `self_path()` -> platform standard bin dir.
+pub fn resolve_install_root(explicit_root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { LifecycleError } {
+    if !explicit_root.is_empty() {
+        let raw_trimmed = trim_ascii_ws(explicit_root)
+        if raw_trimmed.is_empty() {
+            fail .InvalidArgs { msg: "refusing whitespace-only --install-root" }
+        }
+        let lex_pre = upg_normalize_lexical(raw_trimmed)
+        if upg_is_fs_root_path(lex_pre) {
+            fail .InvalidArgs { msg: "refusing filesystem-root --install-root '${raw_trimmed}'" }
+        }
+        let norm = upg_resolve_path_physical_strict(raw_trimmed)?
+        if upg_is_fs_root_path(norm) {
+            fail .InvalidArgs { msg: "refusing filesystem-root --install-root '${raw_trimmed}'" }
+        }
+        return trim_trailing_slashes(norm)
+    }
+    let self_dir: Option<str> = try {
+        let sp = std.sys.Process.self_path()?
+        let resolved = std.sys.Fs.resolve(sp) catch {
+            std.sys.IoError { .. } => sp,
+        }
+        let parent = std.path.parent(resolved)?
+        if !parent.is_empty() {
+            .Some(trim_trailing_slashes(parent))
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        NotFound { .. } => .None,
+    }
+    if self_dir is .Some(d) {
+        return d
+    }
+    match std.path.host_flavor() {
+        .Windows => {
+            if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+                let clean = trim_trailing_slashes(la.trim())
+                if !clean.is_empty() {
+                    return join_path(clean, "Programs/Fractalpus/bin")
+                }
+            }
+            fail .ConfigError { msg: "unable to resolve canonical install directory (set LOCALAPPDATA or pass --install-root)" }
+        },
+        .Posix => {
+            if std.sys.Env.var("HOME") is .Some(h) {
+                let clean = trim_trailing_slashes(h.trim())
+                if !clean.is_empty() {
+                    return join_path(clean, ".local/bin")
+                }
+            }
+            fail .ConfigError { msg: "unable to resolve canonical install directory (set HOME or pass --install-root)" }
+        },
+    }
+}
+
+/// Validates that `--bin-name` (if supplied) is strictly a canonical basename with no path separators or traversal.
+pub fn validate_canonical_bin_name(raw_name: str, target: PlatformTarget) -> str fails { LifecycleError } {
+    let trimmed = trim_ascii_ws(raw_name)
+    if trimmed.is_empty() {
+        return target.bin_name.clone()
+    }
+    let n = trimmed.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = trimmed.byte(i)
+        if b == '/' || b == '\\' || b == ':' || b == 0u8 {
+            fail .InvalidArgs { msg: "unsafe --bin-name '${trimmed}': must be a canonical basename without path separators" }
+        }
+        continue(i + 1u64)
+    }
+    if trimmed.contains("..") {
+        fail .InvalidArgs { msg: "unsafe --bin-name '${trimmed}': path traversal forbidden" }
+    }
+    if trimmed != target.bin_name {
+        fail .InvalidArgs { msg: "non-canonical --bin-name '${trimmed}': expected '${target.bin_name}'" }
+    }
+    trimmed
+}
+
+priv fn extract_latest_tag(release_json: str, url: str) -> str needs { std.sys.Random } fails { LifecycleError } {
+    let obj: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(release_json)?
+    } catch {
+        std.json.Bad { .. } => fail .NetworkError { url: url.clone(), msg: "invalid JSON in latest release response" },
+        std.sys.IoError { .. } => fail .NetworkError { url: url.clone(), msg: "random source error decoding latest release JSON" },
+    }
+    match std.SecureMap.get_view_str<std.json.Value>(obj, "tag_name") {
+        .Some(v) => match v {
+            .Str { value } => {
+                let raw = value.clone()
+                let tag = trim_ascii_ws(raw)
+                if tag.len() == 0u64 {
+                    fail .NetworkError { url: url.clone(), msg: "latest release response has empty tag_name" }
+                }
+                tag
+            },
+            _ => fail .NetworkError { url: url.clone(), msg: "latest release tag_name is not a string" },
+        },
+        .None => fail .NetworkError { url: url.clone(), msg: "latest release response missing tag_name" },
+    }
+}
+
+priv fn require_flag_value(args: [str], idx: u64, flag: str) -> str fails { LifecycleError } {
+    let next_idx = idx + 1u64
+    if next_idx >= args.len() {
+        fail .InvalidArgs { msg: "missing value for flag ${flag}" }
+    }
+    let val = args[next_idx]
+    let trimmed = trim_ascii_ws(val)
+    if trimmed.len() == 0u64 {
+        fail .InvalidArgs { msg: "empty value for flag ${flag}" }
+    }
+    if trimmed.starts_with("-") {
+        fail .InvalidArgs { msg: "flag ${flag} received flag-shaped value '${val}' instead of an explicit argument" }
+    }
+    val.clone()
+}
+
+pub fn parse_upgrade_args(args: [str]) -> UpgradeOptions fails { LifecycleError } {
+    let opts = default_upgrade_options()
+    let n = args.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let arg = args[i]
+        if arg == "--from-github" {
+            continue(i + 1u64)
+        }
+        if arg == "--check" {
+            opts.check_only = true
+            continue(i + 1u64)
+        }
+        if arg == "--dry-run" {
+            opts.dry_run = true
+            continue(i + 1u64)
+        }
+        if arg == "--json" {
+            opts.json_out = true
+            continue(i + 1u64)
+        }
+        if arg == "--tag" {
+            opts.tag = require_flag_value(args, i, "--tag")?
+            continue(i + 2u64)
+        }
+        if arg == "--repo" {
+            opts.repo = require_flag_value(args, i, "--repo")?
+            continue(i + 2u64)
+        }
+        if arg == "--install-root" {
+            opts.install_root = require_flag_value(args, i, "--install-root")?
+            continue(i + 2u64)
+        }
+        if arg == "--current-version" {
+            opts.current_version = require_flag_value(args, i, "--current-version")?
+            continue(i + 2u64)
+        }
+        if arg == "--bin-name" {
+            opts.bin_name = require_flag_value(args, i, "--bin-name")?
+            continue(i + 2u64)
+        }
+        fail .InvalidArgs { msg: "unknown upgrade flag: ${arg}" }
+    }
+    opts
+}
+
+pub fn format_upgrade_report(report: UpgradeReport, json_out: bool) -> str {
+    if json_out {
+        let ok_str = if report.ok { "true" } else { "false" }
+        let sha_str = if report.sha256_verified { "true" } else { "false" }
+        let canary_str = if report.canary_passed { "true" } else { "false" }
+        let swapped_str = if report.swapped { "true" } else { "false" }
+        let rolled_str = if report.rolled_back { "true" } else { "false" }
+        let mode_esc = json_escape(report.mode)
+        let cur_esc = json_escape(report.current_version)
+        let tag_esc = json_escape(report.target_tag)
+        let asset_esc = json_escape(report.asset_name)
+        let msg_esc = json_escape(report.message)
+        return "{\"ok\":${ok_str},\"mode\":\"${mode_esc}\",\"current_version\":\"${cur_esc}\",\"target_tag\":\"${tag_esc}\",\"asset_name\":\"${asset_esc}\",\"sha256_verified\":${sha_str},\"canary_passed\":${canary_str},\"swapped\":${swapped_str},\"rolled_back\":${rolled_str},\"message\":\"${msg_esc}\"}"
+    }
+    let status = if report.ok { "OK" } else { "FAILED" }
+    let sha_line = if report.sha256_verified { "yes" } else { "no" }
+    let canary_line = if report.canary_passed { "yes" } else { "no" }
+    let swapped_line = if report.swapped { "yes" } else { "no" }
+    let rolled_line = if report.rolled_back { "yes" } else { "no" }
+    "Fractalpus upgrade [${status}] (mode=${report.mode})\n  Current: ${report.current_version}\n  Target: ${report.target_tag}\n  Asset: ${report.asset_name}\n  SHA-256 verified: ${sha_line}\n  Canary passed: ${canary_line}\n  Swapped: ${swapped_line}\n  Rolled back: ${rolled_line}\n  Message: ${report.message}\n"
+}
+
+priv struct ActivationPlan {
+    target: PlatformTarget,
+    target_tag: str,
+    current_version: str,
+    install_root: str,
+    effective_bin_name: str,
+    live_bin: str,
+    alias_bin: str,
+    staged_bin: str,
+    nonce: str,
+}
+
+priv fn ensure_prev_dir_safe(prev_dir: str) needs { std.sys.Fs } fails { LifecycleError } {
+    let dir_state: u8 = try {
+        let st = std.sys.Fs.lstat(prev_dir)?
+        if st.kind == std.sys.FileKind.Dir { 1u8 } else { 2u8 }
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind == std.sys.IoKind.NotFound {
+                0u8
+            } else {
+                fail .IoError { path: ep, msg: "failed to inspect rollback snapshot path ($kind)" }
+            }
+        },
+    }
+    if dir_state == 2u8 {
+        fail .IoError {
+            path: prev_dir.clone(),
+            msg: "refusing to use non-directory rollback snapshot path",
+        }
+    }
+    if dir_state == 0u8 {
+        ensure_dir_upgrade(prev_dir)?
+    }
+}
+
+/// Ensures the `fractalpus[.exe]` alias points to `fractalpus-native[.exe]`.
+priv fn update_binary_alias(plan: ActivationPlan) needs { std.sys.Fs, std.sys.Process } fails { LifecycleError } {
+    if plan.target.os != "windows" {
+        let tmp_link = "${plan.alias_bin}.tmp.${plan.nonce}"
+        let _rm = best_effort_remove(tmp_link)
+        try {
+            std.sys.Fs.symlink(plan.effective_bin_name, tmp_link)?
+            std.sys.Fs.rename(tmp_link, plan.alias_bin)?
+            return ()
+        } catch {
+            std.sys.IoError { .. } => {
+                let _rm2 = best_effort_remove(tmp_link)
+            },
+        }
+    }
+    // Windows (or POSIX fallback when symlink is unavailable): atomic copy to alias path.
+    write_atomic_from_file(plan.live_bin, plan.alias_bin)?
+    apply_posix_mode(plan.alias_bin, 493u16)?
+}
+
+priv fn restore_alias_snapshot(
+    alias_bin: str,
+    prev_alias_bin: str,
+    had_prev_alias: bool,
+    prev_alias_symlink_target: str,
+    prev_alias_mode: u16,
+    nonce: str,
+) needs { std.sys.Fs, std.sys.Process } fails { LifecycleError } {
+    if !had_prev_alias {
+        if path_exists_strict(alias_bin)? {
+            try {
+                std.sys.Fs.remove(alias_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
+                    msg: "failed to remove fresh alias ${ep} during rollback ($kind)",
+                },
+            }
+        }
+        return ()
+    }
+    if !prev_alias_symlink_target.is_empty() {
+        let tmp_link = "${alias_bin}.rb.${nonce}"
+        let _rm = best_effort_remove(tmp_link)
+        try {
+            std.sys.Fs.symlink(prev_alias_symlink_target, tmp_link)?
+            std.sys.Fs.rename(tmp_link, alias_bin)?
+            return ()
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                let _rm2 = best_effort_remove(tmp_link)
+                fail .RollbackFailed {
+                    msg: "failed to restore alias symlink ${ep} -> ${prev_alias_symlink_target} ($kind)",
+                }
+            },
+        }
+    }
+    write_atomic_from_file(prev_alias_bin, alias_bin) catch {
+        e => fail .RollbackFailed {
+            msg: "failed to restore alias file ${alias_bin}: ${format_upgrade_error(e)}",
+        },
+    }
+    apply_posix_mode(alias_bin, prev_alias_mode) catch {
+        e => fail .RollbackFailed {
+            msg: "restored alias ${alias_bin} but failed to restore POSIX permissions: ${format_upgrade_error(e)}",
+        },
+    }
+}
+
+priv fn upg_is_abs_path(p: str) -> bool {
+    let s = normalize_slashes(p)
+    if s.starts_with("/") {
+        return true
+    }
+    if s.len() >= 3u64 && s.byte(1) == ':' && s.byte(2) == '/' {
+        let b0 = s.byte(0)
+        return (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+    }
+    false
+}
+
+priv fn upg_normalize_lexical(raw: str) -> str {
+    let s = normalize_slashes(trim_ascii_ws(raw))
+    if s.is_empty() {
+        return ""
+    }
+    let prefix = ""
+    let rest = s.clone()
+    if s.starts_with("//") {
+        prefix = "//"
+        rest = s[2..].clone()
+    } else if s.starts_with("/") {
+        prefix = "/"
+        rest = s[1..].clone()
+    } else if s.len() >= 3u64 && s.byte(1) == ':' && s.byte(2) == '/' {
+        prefix = s[0..3].clone()
+        rest = s[3..].clone()
+    }
+    let parts = rest.split("/")
+    let stack: Vec<str> = []
+    let plen = parts.len()
+    loop (i: u64 = 0u64) {
+        if i >= plen {
+            break
+        }
+        let seg = parts[i].clone()
+        if seg.is_empty() || seg == "." {
+            continue(i + 1u64)
+        }
+        if seg == ".." {
+            if !stack.is_empty() && stack[stack.len() - 1u64] != ".." {
+                stack = stack.slice(0u64, stack.len() - 1u64)
+            } else if prefix.is_empty() {
+                stack.push("..")
+            }
+            continue(i + 1u64)
+        }
+        stack.push(move seg)
+        continue(i + 1u64)
+    }
+    let joined = ""
+    let slen = stack.len()
+    loop (j: u64 = 0u64) {
+        if j >= slen {
+            break
+        }
+        if j > 0u64 {
+            joined = "${joined}/${stack[j]}"
+        } else {
+            joined = stack[j].clone()
+        }
+        continue(j + 1u64)
+    }
+    if prefix.is_empty() {
+        if joined.is_empty() { "." } else { joined }
+    } else if joined.is_empty() {
+        prefix
+    } else {
+        "${prefix}${joined}"
+    }
+}
+
+priv fn upg_path_parent(norm_path: str) -> str {
+    let p = upg_normalize_lexical(norm_path)
+    if p.is_empty() || p == "/" || p == "." {
+        return "."
+    }
+    let n = p.len()
+    loop (i: u64 = n) {
+        if i == 0u64 {
+            break
+        }
+        let idx = i - 1u64
+        if p.byte(idx) == '/' {
+            if idx == 0u64 {
+                return "/"
+            }
+            if idx == 2u64 && p.byte(1) == ':' {
+                return p[0..3].clone()
+            }
+            return p[0..idx].clone()
+        }
+        continue(idx)
+    }
+    "."
+}
+
+priv fn upg_path_is_same_or_under(cand_raw: str, base_raw: str) -> bool {
+    let c = upg_normalize_lexical(cand_raw)
+    let b = upg_normalize_lexical(base_raw)
+    if c.is_empty() || b.is_empty() {
+        return false
+    }
+    if c == b || b == "/" {
+        return true
+    }
+    c.starts_with("${b}/")
+}
+
+priv fn upg_split_path_segments(raw: str) -> Vec<str> {
+    let s = normalize_slashes(raw)
+    let rest = if s.starts_with("/") {
+        s[1..].clone()
+    } else if s.len() >= 3u64 && s.byte(1) == ':' && s.byte(2) == '/' {
+        s[3..].clone()
+    } else {
+        s
+    }
+    let parts = rest.split("/")
+    let out: Vec<str> = []
+    let n = parts.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let seg = parts[i].clone()
+        if !seg.is_empty() && seg != "." {
+            out.push(move seg)
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+priv fn upg_prepend_segments(front: Vec<str>, back: Vec<str>, back_start: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(front.len() + (back.len() - back_start))
+    let flen = front.len()
+    loop (i: u64 = 0u64) {
+        if i >= flen {
+            break
+        }
+        out.push(front[i].clone())
+        continue(i + 1u64)
+    }
+    let blen = back.len()
+    loop (j: u64 = back_start) {
+        if j >= blen {
+            break
+        }
+        out.push(back[j].clone())
+        continue(j + 1u64)
+    }
+    out
+}
+
+priv fn upg_join_step(cur: str, seg: str) -> str {
+    if cur == "." || cur.is_empty() {
+        return seg.clone()
+    }
+    if cur == "/" {
+        return "/${seg}"
+    }
+    if cur.ends_with("/") {
+        return "${cur}${seg}"
+    }
+    "${cur}/${seg}"
+}
+
+priv fn upg_validate_symlink_not_in_prev(link_path: str, prev_dir: str) needs { std.sys.Fs } fails { LifecycleError } {
+    let norm_prev = upg_normalize_lexical(prev_dir)
+    let resolved_prev = std.sys.Fs.resolve(prev_dir) catch {
+        std.sys.IoError { .. } => norm_prev.clone(),
+    }
+    let norm_link = normalize_slashes(link_path)
+    let cur = if norm_link.starts_with("/") {
+        "/"
+    } else if norm_link.len() >= 3u64 && norm_link.byte(1) == ':' && norm_link.byte(2) == '/' {
+        norm_link[0..3].clone()
+    } else {
+        "."
+    }
+    let queue: Vec<str> = upg_split_path_segments(norm_link)
+    let idx: u64 = 0u64
+    let hops: u64 = 0u64
+    while idx < queue.len() {
+        let seg = queue[idx].clone()
+        idx = idx + 1u64
+        if seg == ".." {
+            cur = upg_path_parent(cur)
+            let cur_res = std.sys.Fs.resolve(cur) catch {
+                std.sys.IoError { .. } => cur.clone(),
+            }
+            if upg_path_is_same_or_under(cur, norm_prev)
+                || upg_path_is_same_or_under(cur, resolved_prev)
+                || upg_path_is_same_or_under(cur_res, norm_prev)
+                || upg_path_is_same_or_under(cur_res, resolved_prev)
+            {
+                fail .IoError {
+                    path: link_path.clone(),
+                    msg: "refusing symlink targeting rollback snapshot directory",
+                }
+            }
+            continue
+        }
+        let next = upg_join_step(cur, seg)
+        if upg_path_is_same_or_under(next, norm_prev)
+            || upg_path_is_same_or_under(next, resolved_prev)
+        {
+            fail .IoError {
+                path: link_path.clone(),
+                msg: "refusing symlink targeting rollback snapshot directory",
+            }
+        }
+        let is_sym = try {
+            let st = std.sys.Fs.lstat(next)?
+            st.kind == std.sys.FileKind.Symlink
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if kind == std.sys.IoKind.NotFound {
+                    false
+                } else {
+                    fail .IoError { path: ep, msg: "failed to inspect symlink referent ($kind)" }
+                }
+            },
+        }
+        if is_sym {
+            hops = hops + 1u64
+            if hops > 32u64 {
+                fail .IoError {
+                    path: link_path.clone(),
+                    msg: "symlink chain exceeded maximum depth while checking rollback snapshot dependency",
+                }
+            }
+            let target = try {
+                std.sys.Fs.read_link(next)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read symlink target ($kind)" },
+            }
+            let t_norm = normalize_slashes(target)
+            if t_norm.starts_with("/") {
+                cur = "/"
+            } else if t_norm.len() >= 3u64 && t_norm.byte(1) == ':' && t_norm.byte(2) == '/' {
+                cur = t_norm[0..3].clone()
+            }
+            let t_segs = upg_split_path_segments(t_norm)
+            queue = upg_prepend_segments(t_segs, queue, idx)
+            idx = 0u64
+            continue
+        }
+        cur = next
+        let cur_res = std.sys.Fs.resolve(cur) catch {
+            std.sys.IoError { .. } => cur.clone(),
+        }
+        if upg_path_is_same_or_under(cur_res, norm_prev)
+            || upg_path_is_same_or_under(cur_res, resolved_prev)
+        {
+            fail .IoError {
+                path: link_path.clone(),
+                msg: "refusing symlink targeting rollback snapshot directory",
+            }
+        }
+    }
+}
+
+priv fn run_upgrade_activation_locked(
+    plan: ActivationPlan,
+) -> UpgradeReport needs { std.sys.Fs, std.sys.Process, CanaryRunner } fails { LifecycleError } {
+    let prev_dir = join_path(plan.install_root, ".prev_known_good")
+    let prev_bin = join_path(prev_dir, plan.effective_bin_name)
+    let prev_alias_bin = join_path(prev_dir, plan.target.alias_name)
+    let failed_bin = "${plan.live_bin}.failed.${plan.nonce}"
+    let old_live_bin = "${plan.live_bin}.old.${plan.nonce}"
+
+    // Fail closed if .prev_known_good exists as an unrelated regular file or symlink.
+    let prev_is_non_dir = try {
+        let pst = std.sys.Fs.lstat(prev_dir)?
+        pst.kind != std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind == std.sys.IoKind.NotFound {
+                false
+            } else {
+                fail .IoError { path: ep, msg: "failed to inspect rollback snapshot path ($kind)" }
+            }
+        },
+    }
+    if prev_is_non_dir {
+        fail .IoError {
+            path: prev_dir,
+            msg: "refusing to use non-directory rollback snapshot path",
+        }
+    }
+
+    // Reject directory-valued binary or alias paths before snapshotting or mutating anything.
+    let live_is_dir = try {
+        let st = std.sys.Fs.stat(plan.live_bin)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind == std.sys.IoKind.NotFound {
+                false
+            } else {
+                fail .IoError { path: ep, msg: "failed to inspect existing live binary ($kind)" }
+            }
+        },
+    }
+    if live_is_dir {
+        fail .IoError {
+            path: plan.live_bin.clone(),
+            msg: "refusing to overwrite directory-valued binary path",
+        }
+    }
+    let alias_is_dir = try {
+        let st = std.sys.Fs.stat(plan.alias_bin)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind == std.sys.IoKind.NotFound {
+                false
+            } else {
+                fail .IoError { path: ep, msg: "failed to inspect existing alias path ($kind)" }
+            }
+        },
+    }
+    if alias_is_dir {
+        fail .IoError {
+            path: plan.alias_bin.clone(),
+            msg: "refusing to overwrite directory-valued alias path",
+        }
+    }
+
+    // Reject snapshot-dependent symlinks BEFORE writing or rotating .prev_known_good.
+    upg_validate_symlink_not_in_prev(plan.live_bin, prev_dir)?
+    upg_validate_symlink_not_in_prev(plan.alias_bin, prev_dir)?
+
+    // Step 10a: Complete ALL preflight metadata, symlink referent, and regular-file byte captures
+    // in memory BEFORE creating or overwriting any files in .prev_known_good.
+    let had_prev = path_exists_strict(plan.live_bin)?
+    let prev_bin_symlink_target = ""
+    let prev_bin_orig_bytes: Option<Vec<u8>> = .None
+    let prev_bin_referent_bytes: Option<Vec<u8>> = .None
+    let prev_mode: u16 = 493u16
+    if had_prev {
+        let lst = try {
+            std.sys.Fs.lstat(plan.live_bin)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to lstat existing live binary ($kind)" },
+        }
+        if lst.kind == std.sys.FileKind.Symlink {
+            prev_bin_symlink_target = try {
+                std.sys.Fs.read_link(plan.live_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read existing live binary symlink ($kind)" },
+            }
+            prev_bin_referent_bytes = try {
+                .Some(std.sys.Fs.read(plan.live_bin)?)
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    if kind == std.sys.IoKind.NotFound {
+                        .None
+                    } else {
+                        fail .IoError { path: ep, msg: "failed to read existing live binary symlink referent ($kind)" }
+                    }
+                },
+            }
+        } else {
+            if lst.mode != 0u16 {
+                prev_mode = lst.mode
+            }
+            prev_bin_orig_bytes = try {
+                .Some(std.sys.Fs.read(plan.live_bin)?)
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read existing live binary bytes ($kind)" },
+            }
+        }
+    }
+
+    let had_prev_alias = path_exists_strict(plan.alias_bin)?
+    let prev_alias_symlink_target = ""
+    let prev_alias_orig_bytes: Option<Vec<u8>> = .None
+    let prev_alias_referent_bytes: Option<Vec<u8>> = .None
+    let prev_alias_mode: u16 = 493u16
+    if had_prev_alias {
+        let ast = try {
+            std.sys.Fs.lstat(plan.alias_bin)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to lstat existing alias ($kind)" },
+        }
+        if ast.kind == std.sys.FileKind.Symlink {
+            prev_alias_symlink_target = try {
+                std.sys.Fs.read_link(plan.alias_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read existing alias symlink ($kind)" },
+            }
+            prev_alias_referent_bytes = try {
+                .Some(std.sys.Fs.read(plan.alias_bin)?)
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    if kind == std.sys.IoKind.NotFound {
+                        .None
+                    } else {
+                        fail .IoError { path: ep, msg: "failed to read existing alias symlink referent ($kind)" }
+                    }
+                },
+            }
+        } else {
+            if ast.mode != 0u16 {
+                prev_alias_mode = ast.mode
+            }
+            prev_alias_orig_bytes = try {
+                .Some(std.sys.Fs.read(plan.alias_bin)?)
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to read existing alias bytes ($kind)" },
+            }
+        }
+    }
+
+    // Step 10b: Persist snapshots ONLY after all preflight reads succeeded cleanly.
+    if had_prev || had_prev_alias {
+        ensure_prev_dir_safe(prev_dir)?
+    }
+    if prev_bin_orig_bytes is .Some(orig_b) {
+        write_atomic_bytes(orig_b.view_of(), prev_bin)?
+    }
+    if prev_alias_orig_bytes is .Some(orig_a) {
+        write_atomic_bytes(orig_a.view_of(), prev_alias_bin)?
+    }
+
+    // Step 11: Atomic A/B replacement without unnecessary missing-binary window.
+    ensure_dir_upgrade(plan.install_root)?
+    let direct_swapped = try {
+        std.sys.Fs.rename(plan.staged_bin, plan.live_bin)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let displaced = false
+    if !direct_swapped {
+        let atomic_written = try {
+            write_atomic_from_file(plan.staged_bin, plan.live_bin)?
+            let _rm = best_effort_remove(plan.staged_bin)
+            true
+        } catch {
+            LifecycleError.IoError { .. }
+            | LifecycleError.CryptoError { .. }
+            | LifecycleError.NetworkError { .. }
+            | LifecycleError.IntegrityMismatch { .. }
+            | LifecycleError.CanaryFailed { .. }
+            | LifecycleError.RollbackFailed { .. }
+            | LifecycleError.InvalidArgs { .. }
+            | LifecycleError.ConfigError { .. } => false,
+        }
+        if !atomic_written {
+            if had_prev {
+                let _rm_old = best_effort_remove(old_live_bin)
+                try {
+                    std.sys.Fs.rename(plan.live_bin, old_live_bin)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, msg: "failed to displace locked live binary ($kind)" },
+                }
+                displaced = true
+            }
+            try {
+                std.sys.Fs.rename(plan.staged_bin, plan.live_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    if displaced {
+                        try {
+                            std.sys.Fs.rename(old_live_bin, plan.live_bin)?
+                        } catch {
+                            std.sys.IoError { kind: rk, path: rep } => fail .RollbackFailed {
+                                msg: "swap failed ($kind on $ep) AND restore of displaced binary $rep failed ($rk)",
+                            },
+                        }
+                    }
+                    fail .IoError { path: ep, msg: "failed to move staged binary into place ($kind)" }
+                },
+            }
+        }
+    }
+    // Route EVERY post-swap failure (chmod, alias sync, post-swap doctor) through verified rollback.
+    let chmod_err: Option<LifecycleError> = try {
+        apply_posix_mode(plan.live_bin, 493u16)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    // Update or create fractalpus[.exe] alias pointing to canonical fractalpus-native[.exe].
+    let alias_err: Option<LifecycleError> = if chmod_err.is_some() {
+        .None
+    } else {
+        try {
+            update_binary_alias(plan)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+    }
+
+    // Step 12: Post-swap verification (Layer 3) with verified rollback on failure.
+    let doctor_ok = if chmod_err.is_some() || alias_err.is_some() {
+        false
+    } else {
+        try {
+            CanaryRunner.run_doctor(plan.live_bin)?
+        } catch {
+            LifecycleError.CanaryFailed { .. }
+            | LifecycleError.IoError { .. }
+            | LifecycleError.CryptoError { .. }
+            | LifecycleError.NetworkError { .. }
+            | LifecycleError.IntegrityMismatch { .. }
+            | LifecycleError.RollbackFailed { .. }
+            | LifecycleError.InvalidArgs { .. }
+            | LifecycleError.ConfigError { .. } => false,
+        }
+    }
+
+    if !doctor_ok {
+        // Quarantine failed new binary (checked).
+        let _rm_f = best_effort_remove(failed_bin)
+        if path_exists_strict(plan.live_bin)? {
+            try {
+                std.sys.Fs.rename(plan.live_bin, failed_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
+                    msg: "post-swap verification failed and quarantine of ${ep} -> ${failed_bin} failed ($kind)",
+                },
+            }
+        }
+
+        // Phase A1: Restore regular-file entries FIRST so symlink referents (including reverse
+        // native -> regular-alias dependencies) exist with verified bytes before any symlink dereference.
+        // Verify mutable snapshot files against immutable pre-mutation captured bytes BEFORE publication,
+        // and verify restored live files against those same immutable bytes AFTER publication.
+        if had_prev && prev_bin_symlink_target.is_empty() {
+            let .Some(orig_bin_bytes) = prev_bin_orig_bytes else {
+                fail .RollbackFailed {
+                    msg: "missing immutable pre-mutation bytes for ${plan.live_bin}",
+                }
+            }
+            let snap_bytes = try {
+                std.sys.Fs.read(prev_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
+                    msg: "failed to read snapshot ${ep} before rollback publication ($kind)",
+                },
+            }
+            if !bytes_equal_exact(orig_bin_bytes, snap_bytes) {
+                let _rm_a = best_effort_remove(plan.alias_bin)
+                fail .RollbackFailed {
+                    msg: "snapshot ${prev_bin} bytes changed since pre-mutation capture; refusing rollback publication",
+                }
+            }
+            write_atomic_from_file(prev_bin, plan.live_bin) catch {
+                e => fail .RollbackFailed {
+                    msg: "post-swap verification failed and restore from ${prev_bin} to ${plan.live_bin} failed: ${format_upgrade_error(e)}",
+                },
+            }
+            apply_posix_mode(plan.live_bin, prev_mode) catch {
+                e => {
+                    let _rm_b = best_effort_remove(plan.live_bin)
+                    fail .RollbackFailed {
+                        msg: "restored ${plan.live_bin} but failed to restore POSIX permissions: ${format_upgrade_error(e)}",
+                    }
+                },
+            }
+            let actual_bytes = try {
+                std.sys.Fs.read(plan.live_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    let _rm_b = best_effort_remove(plan.live_bin)
+                    fail .RollbackFailed {
+                        msg: "failed to read restored ${ep} for rollback verification ($kind)",
+                    }
+                },
+            }
+            if !bytes_equal_exact(orig_bin_bytes, actual_bytes) {
+                let _rm_b = best_effort_remove(plan.live_bin)
+                fail .RollbackFailed {
+                    msg: "restored binary ${plan.live_bin} failed byte-for-byte verification against original pre-mutation bytes",
+                }
+            }
+        }
+        if !had_prev_alias || prev_alias_symlink_target.is_empty() {
+            if had_prev_alias {
+                let .Some(orig_alias_bytes) = prev_alias_orig_bytes else {
+                    fail .RollbackFailed {
+                        msg: "missing immutable pre-mutation bytes for alias ${plan.alias_bin}",
+                    }
+                }
+                let snap_alias_bytes = try {
+                    std.sys.Fs.read(prev_alias_bin)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => fail .RollbackFailed {
+                        msg: "failed to read alias snapshot ${ep} before rollback publication ($kind)",
+                    },
+                }
+                if !bytes_equal_exact(orig_alias_bytes, snap_alias_bytes) {
+                    let _rm_a = best_effort_remove(plan.alias_bin)
+                    fail .RollbackFailed {
+                        msg: "alias snapshot ${prev_alias_bin} bytes changed since pre-mutation capture; refusing rollback publication",
+                    }
+                }
+                restore_alias_snapshot(plan.alias_bin, prev_alias_bin, had_prev_alias, "", prev_alias_mode, plan.nonce)?
+                let actual_alias = try {
+                    std.sys.Fs.read(plan.alias_bin)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => {
+                        let _rm_a = best_effort_remove(plan.alias_bin)
+                        fail .RollbackFailed {
+                            msg: "failed to read restored alias ${ep} for rollback verification ($kind)",
+                        }
+                    },
+                }
+                if !bytes_equal_exact(orig_alias_bytes, actual_alias) {
+                    let _rm_a = best_effort_remove(plan.alias_bin)
+                    fail .RollbackFailed {
+                        msg: "restored alias ${plan.alias_bin} failed byte-for-byte verification against original pre-mutation bytes",
+                    }
+                }
+            } else {
+                restore_alias_snapshot(plan.alias_bin, prev_alias_bin, false, "", prev_alias_mode, plan.nonce)?
+            }
+        }
+
+        // Phase A2: Restore symlink entries now that regular-file dependencies are verified in place.
+        if had_prev && !prev_bin_symlink_target.is_empty() {
+            let tmp_bin_link = "${plan.live_bin}.rb.${plan.nonce}"
+            let _rm_l = best_effort_remove(tmp_bin_link)
+            try {
+                std.sys.Fs.symlink(prev_bin_symlink_target, tmp_bin_link)?
+                std.sys.Fs.rename(tmp_bin_link, plan.live_bin)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    let _rm_l2 = best_effort_remove(tmp_bin_link)
+                    fail .RollbackFailed {
+                        msg: "post-swap verification failed and symlink restore of ${ep} -> ${prev_bin_symlink_target} failed ($kind)",
+                    }
+                },
+            }
+        }
+        if had_prev_alias && !prev_alias_symlink_target.is_empty() {
+            restore_alias_snapshot(plan.alias_bin, prev_alias_bin, had_prev_alias, prev_alias_symlink_target, prev_alias_mode, plan.nonce)?
+        }
+
+        // Phase B: Verify restored symlink referent bytes after all dependencies are restored;
+        // remove unverified symlinks on any failure.
+        if had_prev && !prev_bin_symlink_target.is_empty() {
+            if prev_bin_referent_bytes is .Some(exp_ref) {
+                let act_ref = try {
+                    std.sys.Fs.read(plan.live_bin)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => {
+                        let _rm_b = best_effort_remove(plan.live_bin)
+                        fail .RollbackFailed {
+                            msg: "failed to read restored symlink referent ${ep} for rollback verification ($kind)",
+                        }
+                    },
+                }
+                if !bytes_equal_exact(exp_ref, act_ref) {
+                    let _rm_b = best_effort_remove(plan.live_bin)
+                    fail .RollbackFailed {
+                        msg: "restored symlink binary ${plan.live_bin} failed referent byte verification",
+                    }
+                }
+            }
+        }
+        if had_prev_alias && !prev_alias_symlink_target.is_empty() {
+            if prev_alias_referent_bytes is .Some(exp_alias_ref) {
+                let act_alias_ref = try {
+                    std.sys.Fs.read(plan.alias_bin)?
+                } catch {
+                    std.sys.IoError { kind, path: ep } => {
+                        let _rm_a = best_effort_remove(plan.alias_bin)
+                        fail .RollbackFailed {
+                            msg: "failed to read restored alias symlink referent ${ep} for rollback verification ($kind)",
+                        }
+                    },
+                }
+                if !bytes_equal_exact(exp_alias_ref, act_alias_ref) {
+                    let _rm_a = best_effort_remove(plan.alias_bin)
+                    fail .RollbackFailed {
+                        msg: "restored alias symlink ${plan.alias_bin} failed referent byte verification",
+                    }
+                }
+            }
+        }
+
+        let fail_msg = if had_prev {
+            "Post-swap verification failed; rolled back and verified previous known-good binary and alias"
+        } else {
+            "Post-swap verification failed; quarantined failed new binary (no previous binary to restore)"
+        }
+        return UpgradeReport {
+            ok: false,
+            mode: "apply",
+            current_version: plan.current_version.clone(),
+            target_tag: plan.target_tag.clone(),
+            asset_name: plan.target.asset_name.clone(),
+            sha256_verified: true,
+            canary_passed: false,
+            swapped: true,
+            rolled_back: had_prev,
+            message: fail_msg,
+        }
+    }
+
+    if displaced {
+        let _rm_old = best_effort_remove(old_live_bin)
+    }
+
+    UpgradeReport {
+        ok: true,
+        mode: "apply",
+        current_version: plan.current_version.clone(),
+        target_tag: plan.target_tag.clone(),
+        asset_name: plan.target.asset_name.clone(),
+        sha256_verified: true,
+        canary_passed: true,
+        swapped: true,
+        rolled_back: false,
+        message: "Upgraded to ${plan.target_tag} (${plan.target.asset_name}) with SHA-256, alias preservation, and 3-layer canary verification",
+    }
+}
+
+/// Extracts a normalized semver token (without leading `v`/`V`) from either a release tag
+/// (`"v0.2.0"`) or a `--version` banner (`"fractalpus-native 0.2.0 (blood-native)"`).
+pub fn normalize_version_token(raw: str) -> str {
+    let trimmed = trim_ascii_ws(raw)
+    if trimmed.is_empty() {
+        return ""
+    }
+    let parts = trimmed.split(" ")
+    for part in parts {
+        let p = trim_ascii_ws(part)
+        if p.is_empty() {
+            continue
+        }
+        let cand = if p.len() > 1u64 && (p.byte(0) == 'v' || p.byte(0) == 'V') {
+            p[1..].clone()
+        } else {
+            p.clone()
+        }
+        if !cand.is_empty() && cand.byte(0) >= '0' && cand.byte(0) <= '9' && cand.contains(".") {
+            return cand
+        }
+    }
+    if trimmed.len() > 1u64 && (trimmed.byte(0) == 'v' || trimmed.byte(0) == 'V') {
+        trimmed[1..].clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+pub fn run_upgrade(opts: UpgradeOptions) -> UpgradeReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, PlatformProvider, ExternalHttps, AuditedCrypto, CanaryRunner } fails { LifecycleError } {
+    // Step 1: Detect canonical host platform target (strictly 3 published unversioned assets).
+    let target = PlatformProvider.target()?
+    let effective_bin_name = validate_canonical_bin_name(opts.bin_name, target)?
+
+    // Step 2: Resolve canonical installation root (never CWD-relative).
+    let install_root = resolve_install_root(opts.install_root)?
+    let live_bin = join_path(install_root, effective_bin_name)
+    let alias_bin = join_path(install_root, target.alias_name)
+
+    // Step 3: Resolve installed current version dynamically (never hardcoded v0.1.0).
+    let current_version = if !trim_ascii_ws(opts.current_version).is_empty() {
+        trim_ascii_ws(opts.current_version)
+    } else if path_exists_strict(live_bin)? {
+        match CanaryRunner.read_version(live_bin)? {
+            .Some(v) => v,
+            .None => "unknown",
+        }
+    } else {
+        "not-installed"
+    }
+
+    // Step 4: Resolve target tag via GitHub Releases latest API if opts.tag is empty.
+    let target_tag = if trim_ascii_ws(opts.tag).len() > 0u64 {
+        trim_ascii_ws(opts.tag)
+    } else {
+        let latest_url = "https://api.github.com/repos/${opts.repo}/releases/latest"
+        let release_json = ExternalHttps.get_text(latest_url)?
+        extract_latest_tag(release_json, latest_url)?
+    }
+
+    let asset_name = target.asset_name.clone()
+
+    // Step 5: Check-only mode (zero disk mutation).
+    if opts.check_only {
+        let norm_cur = normalize_version_token(current_version)
+        let norm_tgt = normalize_version_token(target_tag)
+        let up_to_date = !norm_cur.is_empty() && norm_cur == norm_tgt
+        let check_msg = if up_to_date {
+            "Already up to date at ${target_tag}"
+        } else {
+            "Update available: ${current_version} -> ${target_tag} (${asset_name})"
+        }
+        return UpgradeReport {
+            ok: true,
+            mode: "check",
+            current_version: current_version,
+            target_tag: target_tag,
+            asset_name: asset_name,
+            sha256_verified: false,
+            canary_passed: false,
+            swapped: false,
+            rolled_back: false,
+            message: check_msg,
+        }
+    }
+
+    let pid = std.sys.Process.pid()
+    let nonce = random_hex_nonce()?
+    let staging_dir = join_path(install_root, ".staging-${pid}-${nonce}")
+    let staged_bin = join_path(staging_dir, effective_bin_name)
+    let prev_bin = join_path(join_path(install_root, ".prev_known_good"), effective_bin_name)
+
+    // Step 6: Dry-run mode (full plan without downloading or mutating disk).
+    if opts.dry_run {
+        let plan_msg = "Dry run: would download ${asset_name} (${target_tag}), verify SHA256SUMS.txt, stage at ${staged_bin}, run pre-swap canaries, acquire exclusive lock, snapshot ${prev_bin}, swap ${live_bin} (alias ${alias_bin}), and run post-swap doctor"
+        return UpgradeReport {
+            ok: true,
+            mode: "dry-run",
+            current_version: current_version,
+            target_tag: target_tag,
+            asset_name: asset_name,
+            sha256_verified: false,
+            canary_passed: false,
+            swapped: false,
+            rolled_back: false,
+            message: plan_msg,
+        }
+    }
+
+    // Step 7: Fetch SHA256SUMS.txt for the target release tag.
+    let sums_url = "https://github.com/${opts.repo}/releases/download/${target_tag}/SHA256SUMS.txt"
+    let sums_text = ExternalHttps.get_text(sums_url)?
+
+    // Step 8: Parse SHA256SUMS.txt safely using keyed SipHash SecureMap; fail closed if missing/malformed.
+    let sums_map: std.SecureMap<str, str> = try {
+        parse_sha256sums(sums_text)?
+    } catch {
+        std.sys.IoError { .. } => fail .CryptoError { msg: "failed to seed SecureMap while parsing SHA256SUMS.txt" },
+    }
+    let expected_sha = match std.SecureMap.get_view_str<str>(sums_map, asset_name) {
+        .Some(v) => v.to_owned(),
+        .None => fail .IntegrityMismatch {
+            path: asset_name.clone(),
+            expected: "<present in SHA256SUMS.txt>",
+            actual: "<missing>",
+        },
+    }
+    if !is_valid_sha256_hex(expected_sha) {
+        fail .IntegrityMismatch {
+            path: asset_name.clone(),
+            expected: "<64-char hex sha256>",
+            actual: expected_sha,
+        }
+    }
+
+    // Step 9: Unique staging directory -> download -> SHA-256 verify -> POSIX chmod +x -> pre-swap canaries.
+    ensure_dir_upgrade(staging_dir)?
+    let asset_url = "https://github.com/${opts.repo}/releases/download/${target_tag}/${asset_name}"
+    let _downloaded = ExternalHttps.download_file(asset_url, staged_bin) catch {
+        e => {
+            let _c = best_effort_remove_tree(staging_dir)
+            fail e
+        },
+    }
+
+    let actual_sha = AuditedCrypto.sha256_file(staged_bin) catch {
+        e => {
+            let _c = best_effort_remove_tree(staging_dir)
+            fail e
+        },
+    }
+    if !sha256_hex_eq_ci(expected_sha, actual_sha) {
+        let _c = best_effort_remove_tree(staging_dir)
+        fail .IntegrityMismatch {
+            path: staged_bin,
+            expected: expected_sha,
+            actual: actual_sha,
+        }
+    }
+
+    // Mark executable on POSIX AFTER SHA-256 verification and BEFORE running pre-swap canaries.
+    apply_posix_mode(staged_bin, 493u16) catch {
+        e => {
+            let _c = best_effort_remove_tree(staging_dir)
+            fail e
+        },
+    }
+
+    let self_test_ok = CanaryRunner.run_self_test(staged_bin) catch {
+        e => {
+            let _c = best_effort_remove_tree(staging_dir)
+            fail e
+        },
+    }
+    if !self_test_ok {
+        let _c = best_effort_remove_tree(staging_dir)
+        fail .CanaryFailed {
+            check: "self-test",
+            msg: "staged binary failed pre-swap self-test",
+        }
+    }
+
+    let failed_hooks: Vec<str> = CanaryRunner.run_hook_canaries(staged_bin) catch {
+        e => {
+            let _c = best_effort_remove_tree(staging_dir)
+            fail e
+        },
+    }
+    if !failed_hooks.is_empty() {
+        let _c = best_effort_remove_tree(staging_dir)
+        let hook_list = join_canary_names(failed_hooks)
+        fail .CanaryFailed {
+            check: "hook-canaries",
+            msg: "staged binary failed pre-swap hook canaries: ${hook_list}",
+        }
+    }
+
+    // Acquire shared exclusive installation lock on `<install_root>/.fractalpus-install.lock`
+    // (`Fs.try_lock_path` computes sibling sentinel `<dir>/.<leaf>.lock`, matching install.sh & install.ps1).
+    ensure_dir_upgrade(install_root)?
+    let lock_target = join_path(install_root, "fractalpus-install")
+    let lock_sentinel = join_path(install_root, ".fractalpus-install.lock")
+    let lock_opt: Option<std.sys.Fs.Lock> = try {
+        std.sys.Fs.try_lock_path(lock_target, .Exclusive)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            let _c = best_effort_remove_tree(staging_dir)
+            fail .IoError { path: ep, msg: "failed to acquire exclusive upgrade lock ($kind)" }
+        },
+    }
+    let .Some(lock) = lock_opt else {
+        let _c = best_effort_remove_tree(staging_dir)
+        fail .IoError {
+            path: lock_sentinel,
+            msg: "another Fractalpus installation/upgrade holds the exclusive lock",
+        }
+    }
+
+    let plan = ActivationPlan {
+        target,
+        target_tag,
+        current_version,
+        install_root,
+        effective_bin_name,
+        live_bin,
+        alias_bin,
+        staged_bin,
+        nonce,
+    }
+    let report = run_upgrade_activation_locked(plan) catch {
+        e => {
+            std.sys.Fs.Lock.release(move lock)
+            let _c = best_effort_remove_tree(staging_dir)
+            fail e
+        },
+    }
+    std.sys.Fs.Lock.release(move lock)
+    let _c = best_effort_remove_tree(staging_dir)
+    report
+}
+
+priv fn write_stdout_upgrade(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("error: failed to write to stdout"),
+    }
+}
+
+pub fn run_upgrade_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Random, PlatformProvider, ExternalHttps, AuditedCrypto, CanaryRunner } {
+    let opts = parse_upgrade_args(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${format_upgrade_error(e)}")
+            return 1u8
+        },
+    }
+    let report = run_upgrade(opts) catch {
+        e => {
+            if opts.json_out {
+                let err_esc = json_escape(format_upgrade_error(e))
+                write_stdout_upgrade("{\"ok\":false,\"error\":\"${err_esc}\"}\n")
+            } else {
+                std.sys.Stdio.eprintln("error: ${format_upgrade_error(e)}")
+            }
+            return 1u8
+        },
+    }
+    let rendered = format_upgrade_report(report, opts.json_out)
+    if opts.json_out {
+        write_stdout_upgrade("${rendered}\n")
+    } else {
+        write_stdout_upgrade(rendered)
+    }
+    if report.ok { 0u8 } else { 1u8 }
+}

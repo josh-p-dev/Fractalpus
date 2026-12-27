@@ -15,6 +15,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_rsi_tighten_reaper_prgate_bloodgate import (
+    _init_temp_git_repo_with_worktree,
+    _set_git_index_mtime,
+)
 
 from fractalpus.autopilot import heartbeat_supervisor as hb_mod
 from fractalpus.autopilot.daemon_supervisor import AutopilotDaemonSupervisor
@@ -225,6 +229,8 @@ def test_100_timeline_pure_push_parent_child_non_regression_oracle(tmp_path: Pat
     escalated_dead_leaves = 0
 
     base_now = 1_700_050_000.0
+    _, clean_wt = _init_temp_git_repo_with_worktree(tmp_path / "clean")
+    _set_git_index_mtime(clean_wt, base_now - 500)
 
     for idx in range(total_timelines):
         tl_root = tmp_path / f"tl_{idx:03d}"
@@ -366,7 +372,6 @@ def test_100_timeline_pure_push_parent_child_non_regression_oracle(tmp_path: Pat
             leaf = f"leaf-dead-{idx}"
             dead_leaves[leaf] = p1
             expected_dead_leaves += 1
-            wt = tl_root / "wt" / leaf
             mode = (idx // 6) % 3
             if mode == 0:
                 lines = ['{"event": "err", "msg": "PLANNER_RESPONSE: CANCELED"}']
@@ -376,7 +381,7 @@ def test_100_timeline_pure_push_parent_child_non_regression_oracle(tmp_path: Pat
                 lines = ['{"event": "turn"}']
             _write_lane(
                 shifts_dir, brain_dir, cid=leaf, silence_sec=135.0, now=clock_now[0],
-                role="builder", level="L2", parent_cid=p1, worktree=wt, issue=2299,
+                role="builder", level="L2", parent_cid=p1, worktree=clean_wt, issue=2299,
                 transcript_lines=lines,
             )
 
@@ -391,6 +396,7 @@ def test_100_timeline_pure_push_parent_child_non_regression_oracle(tmp_path: Pat
             governor=_healthy_governor(tl_root, lambda c=clock_now: c[0]),
             subprocess_runner=lambda cmd, inv=invoked: (inv.append(cmd), _completed())[1],
             active_process_checker=lambda wt, wts=active_proc_wts: bool(wt and str(wt) in wts),
+            live_state_checker=lambda _cid: "IDLE",
             parent_push_dispatcher=lambda pcid, payload, ps=pushes: ps.append((pcid, payload)),
             clock=lambda c=clock_now: c[0],
         )

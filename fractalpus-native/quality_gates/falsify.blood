@@ -1,0 +1,3651 @@
+namespace fractalpus_quality_gates
+
+// Shift-left <5s adversarial falsification engine (pure Blood, zero std.Unsafe,
+// zero std.crypto, zero std.sys.Fs).
+// Uses keyed SipHash std.SecureMap for all untrusted JSON payload keys.
+
+pub struct FalsifyFinding {
+    pub pack: str,
+    pub code: str,
+    pub severity: str,
+    pub target: str,
+    pub detail: str,
+}
+
+pub struct FalsifyReport {
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    pub budget_ms: u64,
+    pub null_work_findings: u64,
+    pub win32_path_findings: u64,
+    pub numeric_findings: u64,
+    pub mutants_generated: u64,
+    pub mutants_killed: u64,
+    pub mutants_survived: u64,
+    pub tdd_theater_detected: bool,
+    pub findings: Vec<FalsifyFinding>,
+}
+
+priv struct MutationSite {
+    pub op: str,
+    pub mutated_op: str,
+    pub line_no: u64,
+    pub func_name: str,
+    pub line_text: str,
+    pub mutated_source: str,
+}
+
+// ============================================================================
+// 1. ASCII & String Helpers (pure, zero effects)
+// ============================================================================
+
+priv fn fl_is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn fl_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn fl_is_alnum(b: u8) -> bool {
+    fl_is_alpha(b) || fl_is_digit(b)
+}
+
+priv fn fl_is_word(b: u8) -> bool {
+    // A byte within a UTF-8 identifier must never delimit an ASCII keyword.
+    fl_is_alnum(b) || b == 95 || b >= 128
+}
+
+priv fn fl_is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+priv fn fl_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn fl_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        out.push_byte(fl_lower_byte(s.byte(i)))
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn fl_strip_spaces(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if !fl_is_space(b) {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn fl_slice_owned(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() { return "" }
+    let hi = if end > s.len() { s.len() } else { end }
+    let sub: view str = s[start..hi]
+    sub.to_owned()
+}
+
+priv fn fl_strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        let tail: view str = s[3..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+priv fn fl_starts_at_ci(s: str, pos: u64, needle_lower: str) -> bool {
+    let m = needle_lower.len()
+    if pos + m > s.len() { return false }
+    loop (i: u64 = 0) {
+        if i >= m { return true }
+        if fl_lower_byte(s.byte(pos + i)) != needle_lower.byte(i) {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_contains_ci(s: str, needle_lower: str) -> bool {
+    let n = s.len()
+    let m = needle_lower.len()
+    if m == 0 || m > n { return false }
+    loop (i: u64 = 0) {
+        if i + m > n { return false }
+        if fl_starts_at_ci(s, i, needle_lower) {
+            return true
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_contains_word(s: str, needle: str) -> bool {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0 || m > n { return false }
+    loop (i: u64 = 0) {
+        if i + m > n { return false }
+        if s.byte(i) == needle.byte(0) {
+            let matched = true
+            loop (j: u64 = 1) {
+                if j >= m { break }
+                if s.byte(i + j) != needle.byte(j) {
+                    matched = false
+                    break
+                }
+                continue(j + 1)
+            }
+            if matched {
+                let left_ok = i == 0 || !fl_is_word(s.byte(i - 1))
+                let right_ok = (i + m == n) || !fl_is_word(s.byte(i + m))
+                if left_ok && right_ok {
+                    return true
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_find_word_pos(s: str, needle: str) -> Option<u64> {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0 || m > n { return .None }
+    loop (i: u64 = 0) {
+        if i + m > n { return .None }
+        if s.byte(i) == needle.byte(0) {
+            let matched = true
+            loop (j: u64 = 1) {
+                if j >= m { break }
+                if s.byte(i + j) != needle.byte(j) {
+                    matched = false
+                    break
+                }
+                continue(j + 1)
+            }
+            if matched {
+                let left_ok = i == 0 || !fl_is_word(s.byte(i - 1))
+                let right_ok = (i + m == n) || !fl_is_word(s.byte(i + m))
+                if left_ok && right_ok {
+                    return .Some(i)
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_trim_trailing_dot_space(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == 46 || b == 32 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    fl_slice_owned(s, 0, end)
+}
+
+priv fn fl_push_finding(
+    mut findings: Vec<FalsifyFinding>,
+    pack: str,
+    code: str,
+    severity: str,
+    target: str,
+    detail: str,
+) {
+    findings.push(FalsifyFinding {
+        pack: pack.clone(),
+        code: code.clone(),
+        severity: severity.clone(),
+        target: target.clone(),
+        detail: detail.clone(),
+    })
+}
+
+priv fn fl_has_code(findings: [FalsifyFinding], code: str) -> bool {
+    for f in findings {
+        if f.code == code { return true }
+    }
+    false
+}
+
+priv fn fl_elapsed_ms(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns > start_ns {
+        (end_ns - start_ns) / 1000000u64
+    } else {
+        0u64
+    }
+}
+
+priv fn fl_budget_ms() -> u64 {
+    5000u64
+}
+
+// ============================================================================
+// 2. Engine 1: Null-Work Integrity Trap (pack: "null_work")
+// ============================================================================
+
+priv fn is_comment_line(trimmed: str) -> bool {
+    trimmed.starts_with("//")
+        || trimmed.starts_with("///")
+        || trimmed.starts_with("#")
+        || trimmed.starts_with("--")
+        || trimmed.starts_with(";")
+}
+
+priv fn fl_normalize_exec_line(s: str) -> str {
+    let trimmed = s.trim()
+    let n = trimmed.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let prev_space = false
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = trimmed.byte(i)
+        if in_single || in_double {
+            out.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if in_single && b == 39 {
+                in_single = false
+            } else if in_double && b == 34 {
+                in_double = false
+            }
+            prev_space = false
+            continue(i + 1)
+        }
+        if b == 39 {
+            in_single = true
+            out.push_byte(b)
+            prev_space = false
+            continue(i + 1)
+        }
+        if b == 34 {
+            in_double = true
+            out.push_byte(b)
+            prev_space = false
+            continue(i + 1)
+        }
+        if fl_is_space(b) {
+            if !prev_space {
+                out.push_byte(32)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? trimmed
+}
+
+priv fn fl_hunk_has_real_work(removed_exec: [str], added_exec: [str]) -> bool {
+    let rn = removed_exec.len()
+    let an = added_exec.len()
+    if rn == 0 && an == 0 {
+        return false
+    }
+    if rn != an {
+        return true
+    }
+    loop (i: u64 = 0) {
+        if i >= rn { return false }
+        if removed_exec[i] != added_exec[i] {
+            return true
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn check_noop_diff(diff_text: str, files: [FileRecord], mut findings: Vec<FalsifyFinding>) {
+    let trimmed_all = diff_text.trim()
+    if trimmed_all.is_empty() {
+        fl_push_finding(
+            mut findings,
+            "null_work",
+            "NULL_WORK_NOOP_DIFF",
+            "P0",
+            "diff",
+            "diff is empty or whitespace-only",
+        )
+        return
+    }
+
+    let non_header_lines: u64 = 0
+    let comment_or_ws_only: u64 = 0
+    let real_work_hunks: u64 = 0
+    for f in files {
+        let removed_exec: Vec<str> = []
+        let added_exec: Vec<str> = []
+
+        for dl in f.edits {
+            if dl.kind == 3u8 {
+                if fl_hunk_has_real_work(removed_exec.view_of(), added_exec.view_of()) {
+                    real_work_hunks += 1
+                }
+                removed_exec.clear()
+                added_exec.clear()
+                continue
+            }
+            non_header_lines += 1
+            let norm = fl_normalize_exec_line(dl.body)
+            if norm.is_empty() || is_comment_line(norm) {
+                comment_or_ws_only += 1
+            } else if dl.kind == 1u8 {
+                added_exec.push(norm)
+            } else if dl.kind == 2u8 {
+                removed_exec.push(norm)
+            }
+        }
+
+        if fl_hunk_has_real_work(removed_exec.view_of(), added_exec.view_of()) {
+            real_work_hunks += 1
+        }
+    }
+
+    if non_header_lines == 0 {
+        fl_push_finding(
+            mut findings,
+            "null_work",
+            "NULL_WORK_NOOP_DIFF",
+            "P0",
+            "diff",
+            "diff contains only headers with no executable changes",
+        )
+    } else if real_work_hunks == 0 {
+        let msg = if comment_or_ws_only > 0 {
+            "diff contains only whitespace, comment-only, or identical no-op hunk lines"
+        } else {
+            "diff contains only identical removed/added no-op hunk lines"
+        }
+        fl_push_finding(mut findings, "null_work", "NULL_WORK_NOOP_DIFF", "P0", "diff", msg)
+    }
+}
+
+priv fn has_empty_test_body(code: str) -> bool {
+    let lines = code.lines()
+    let n = lines.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let t = lines[i].trim()
+        // Python: def test_...(): followed by pass / ... / EOF
+        if t.starts_with("def test_") && t.ends_with(":") {
+            let found_body = false
+            loop (j: u64 = i + 1) {
+                if j >= n { break }
+                let nt = lines[j].trim()
+                if nt.is_empty() || nt.starts_with("#") {
+                    continue(j + 1)
+                }
+                if nt == "pass" || nt == "..." {
+                    return true
+                }
+                if nt.starts_with("def ") || nt.starts_with("class ") {
+                    return true
+                }
+                found_body = true
+                break
+            }
+            if !found_body {
+                return true
+            }
+        }
+        // Blood/Rust/JS: test "..." { } or fn test_...() { }
+        if t.starts_with("test \"") || t.starts_with("fn test_") || t.starts_with("pub fn test_") {
+            let compact = fl_strip_spaces(t)
+            if compact.contains("{}") {
+                return true
+            }
+            if t.ends_with("{") {
+                loop (j: u64 = i + 1) {
+                    if j >= n { return true }
+                    let nt = lines[j].trim()
+                    if nt.is_empty() || is_comment_line(nt) {
+                        continue(j + 1)
+                    }
+                    if nt == "}" {
+                        return true
+                    }
+                    break
+                }
+            }
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+priv fn fl_is_literal_truthy(expr: str) -> bool {
+    let c = fl_lower(fl_strip_spaces(expr))
+    c == "true" || c == "1" || c == "(true)" || c == "(1)"
+}
+
+priv fn fl_is_const_literal(expr: str) -> bool {
+    let c = fl_lower(expr.trim())
+    if c.is_empty() { return false }
+    if c == "true" || c == "false" || c == "none" || c == "null" {
+        return true
+    }
+    if (c.starts_with("\"") && c.ends_with("\"") && c.len() >= 2)
+        || (c.starts_with("'") && c.ends_with("'") && c.len() >= 2)
+    {
+        return fl_skip_string(c, 0) == c.len()
+    }
+    let start: u64 = if c.byte(0) == 45 && c.len() > 1 { 1 } else { 0 }
+    loop (i: u64 = start) {
+        if i >= c.len() { return true }
+        if !fl_is_digit(c.byte(i)) { return false }
+        continue(i + 1)
+    }
+}
+
+// Search one logical statement. A delimiter inside a quoted literal or
+// nested group belongs to that expression, never to the assertion's caller.
+priv fn fl_top_delimiter(s: str, start: u64, delimiter: u8) -> Option<u64> {
+    let depth: u64 = 0
+    loop (i: u64 = start) {
+        if i >= s.len() { return .None }
+        let b = s.byte(i)
+        if b == 34 || b == 39 || b == 96 {
+            continue(fl_skip_string(s, i))
+        }
+        if depth == 0 && (b == delimiter || (delimiter == 59 && b == 10)) { return .Some(i) }
+        if b == 40 || b == 91 || b == 123 {
+            depth += 1
+        } else if b == 41 || b == 93 || b == 125 {
+            if depth == 0 { return .None }
+            depth -= 1
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_extract_paren_inner(s: str, open_idx: u64) -> Option<str> {
+    if open_idx >= s.len() || s.byte(open_idx) != 40 { return .None }
+    let .Some(end) = fl_top_delimiter(s, open_idx + 1, 41) else { return .None }
+    .Some(fl_slice_owned(s, open_idx + 1, end))
+}
+
+priv fn fl_split_top_level_comma(s: str) -> Option<(str, str)> {
+    let .Some(pos) = fl_top_delimiter(s, 0, 44) else { return .None }
+    .Some((fl_slice_owned(s, 0, pos).trim(), fl_slice_owned(s, pos + 1, s.len()).trim()))
+}
+
+priv fn fl_find_substr(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(s.find(needle)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+}
+
+priv fn fl_same_literal(lhs: str, rhs: str) -> bool {
+    fl_is_const_literal(lhs) && lhs == rhs
+}
+
+priv fn fl_is_tautology_expr(expr: str) -> bool {
+    let t = expr.trim()
+    while t.starts_with("(") {
+        let .Some(end) = fl_top_delimiter(t, 1, 41) else { return false }
+        if end + 1 != t.len() { break }
+        t = fl_slice_owned(t, 1, end).trim()
+    }
+    if fl_is_literal_truthy(t) { return true }
+    let .Some(eq) = fl_top_delimiter(t, 0, 61) else { return false }
+    if eq + 1 >= t.len() || t.byte(eq + 1) != 61 { return false }
+    fl_same_literal(fl_slice_owned(t, 0, eq).trim(), fl_slice_owned(t, eq + 2, t.len()).trim())
+}
+
+priv fn fl_first_operand(body: str) -> str {
+    if fl_split_top_level_comma(body) is .Some(pair) { return pair.0 }
+    body.trim()
+}
+
+priv fn has_tautology_assert(line: str, is_python: bool) -> bool {
+    let t = line.trim()
+    if t.is_empty() { return false }
+    let low = fl_lower(t)
+    // Python's assert is a statement even when the operand starts with
+    // '('. Its closing ')' can be followed by more of the same operand.
+    if is_python && fl_starts_with_keyword(low, "assert") {
+        return fl_is_tautology_expr(fl_first_operand(fl_slice_owned(t, 6, t.len())))
+    }
+    // Recognize call-style assertions only at identifier boundaries and
+    // outside literals. A message argument is separate from the operands.
+    loop (i: u64 = 0) {
+        if i >= t.len() { return false }
+        let b = t.byte(i)
+        if b == 34 || b == 39 || b == 96 {
+            continue(fl_skip_string(t, i))
+        }
+        if low.byte(i) != 97 || (i > 0 && fl_is_word(t.byte(i - 1))) { continue(i + 1) }
+        let end_name = i + 1
+        while end_name < low.len() && fl_is_word(low.byte(end_name)) { end_name += 1 }
+        if end_name < low.len() && low.byte(end_name) == 33 { end_name += 1 }
+        let name = fl_slice_owned(low, i, end_name)
+        let equal = name == "assert_eq!" || name == "assertequal"
+        let open = end_name
+        while open < t.len() && fl_is_space(t.byte(open)) { open += 1 }
+        if (equal || name == "asserttrue" || name == "assert!" || name == "assert")
+            && open < t.len() && t.byte(open) == 40
+        {
+            let .Some(inner) = fl_extract_paren_inner(t, open) else { return false }
+            if equal {
+                if fl_split_top_level_comma(inner) is .Some(pair) {
+                    if fl_same_literal(pair.0, fl_first_operand(pair.1)) { return true }
+                }
+            } else if fl_is_tautology_expr(fl_first_operand(inner)) {
+                return true
+            }
+        } else if !is_python && name == "assert" && open > end_name {
+            let end = fl_top_delimiter(t, end_name, 59) ?? t.len()
+            if fl_is_tautology_expr(fl_slice_owned(t, end_name, end)) { return true }
+        }
+        continue(end_name)
+    }
+}
+
+priv fn fl_has_tautological_statement(code: str) -> bool {
+    if fl_test_code_is_python(code) {
+        let statements = fl_python_statements(code)
+        for stmt in statements {
+            if has_tautology_assert(stmt.text, true) { return true }
+        }
+    } else {
+        // Call-style assertions may span physical lines inside braces.
+        let source = std.bytes.Bytes.with_capacity(code.len())
+        for line in code.lines() {
+            source.push_str(fl_strip_line_comment_lang(line, false))
+            source.push_byte(10)
+        }
+        return has_tautology_assert(source.to_str() ?? "", false)
+    }
+    false
+}
+
+priv fn fl_contains_ident_call(haystack: str, needle: str) -> bool {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0 || nn > hn { return false }
+    loop (i: u64 = 0) {
+        if i + nn > hn { return false }
+        if haystack.byte(i) == needle.byte(0) {
+            let matched = true
+            loop (j: u64 = 1) {
+                if j >= nn { break }
+                if haystack.byte(i + j) != needle.byte(j) {
+                    matched = false
+                    break
+                }
+                continue(j + 1)
+            }
+            if matched {
+                let left_ok = i == 0 || (!fl_is_word(haystack.byte(i - 1)) && haystack.byte(i - 1) != 46)
+                if left_ok {
+                    return true
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv struct FlPythonStatement {
+    pub indent: u64,
+    pub text: str,
+    pub colon: u64,
+}
+
+// A quoted literal is one token, even when it spans physical lines.
+priv fn fl_skip_string(s: str, start: u64) -> u64 {
+    let q = s.byte(start)
+    let triple = start + 2 < s.len() && s.byte(start + 1) == q && s.byte(start + 2) == q
+    let i = start + 1
+    if triple { i += 2 }
+    while i < s.len() {
+        if s.byte(i) == 92 && i + 1 < s.len() {
+            i += 2
+            continue
+        }
+        if s.byte(i) == q {
+            if !triple { return i + 1 }
+            if i + 2 < s.len() && s.byte(i + 1) == q && s.byte(i + 2) == q {
+                return i + 3
+            }
+        }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn fl_python_suite_header(text: str) -> bool {
+    fl_starts_with_keyword(text, "if") || fl_starts_with_keyword(text, "elif")
+        || fl_starts_with_keyword(text, "else") || fl_starts_with_keyword(text, "while")
+        || fl_starts_with_keyword(text, "for") || fl_starts_with_keyword(text, "with")
+        || fl_starts_with_keyword(text, "try") || fl_starts_with_keyword(text, "except")
+        || fl_starts_with_keyword(text, "finally") || text.starts_with("async ")
+        || text.starts_with("def ") || text.starts_with("class ")
+}
+
+// Normalize inline suites to a header plus indented simple statements. The
+// same stream drives reachability and assertion analysis. Only a *logical*
+// newline ends an inline suite, so semicolons do not lose the enclosing if.
+priv fn fl_python_statements(code: str) -> Vec<FlPythonStatement> {
+    let out: Vec<FlPythonStatement> = []
+    let buf = std.bytes.Bytes.with_capacity(128)
+    let closers: Vec<u8> = []
+    let indent: u64 = 0
+    let at_start = true
+    let i: u64 = 0
+    while i <= code.len() {
+        let b: u8 = if i == code.len() { 10 } else { code.byte(i) }
+        if at_start && (b == 32 || b == 9) {
+            if b == 9 { indent += 8 - indent % 8 } else { indent += 1 }
+            i += 1
+            continue
+        }
+        at_start = false
+        if b == 35 {
+            while i < code.len() && code.byte(i) != 10 { i += 1 }
+            continue
+        }
+        if b == 34 || b == 39 {
+            let end = fl_skip_string(code, i)
+            buf.push_str(fl_slice_owned(code, i, end))
+            i = end
+            continue
+        }
+        if b == 92 && i + 1 < code.len() {
+            let next = i + 1
+            if code.byte(next) == 13 { next += 1 }
+            if next < code.len() && code.byte(next) == 10 {
+                i = next + 1
+                continue
+            }
+        }
+        if b == 40 { closers.push(41u8) }
+        else if b == 91 { closers.push(93u8) }
+        else if b == 123 { closers.push(125u8) }
+        else if b == 41 || b == 93 || b == 125 {
+            let expected = closers.pop() ?? 0u8
+            // A diff fragment may start at the tail of a previous statement.
+            // Reset its grouping without discarding subsequent statements.
+            if expected != b { closers.clear() }
+        }
+        if closers.is_empty() && b == 58 {
+            let head = (buf.to_str() ?? "").trim()
+            if fl_python_suite_header(head) {
+                out.push(FlPythonStatement { indent: indent, text: "$head:", colon: head.len() })
+                indent += 1
+                buf.clear()
+                i += 1
+                continue
+            }
+        }
+        if closers.is_empty() && (b == 10 || b == 59) {
+            let text = (buf.to_str() ?? "").trim()
+            if !text.is_empty() {
+                out.push(FlPythonStatement { indent: indent, colon: text.len(), text: text })
+            }
+            buf.clear()
+            if b == 10 {
+                indent = 0
+                at_start = true
+            }
+        } else if b == 10 {
+            buf.push_byte(32)
+        } else {
+            buf.push_byte(b)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn check_skipped_or_empty_test(
+    code: str,
+    target: str,
+    mut findings: Vec<FalsifyFinding>,
+) {
+    if code.trim().is_empty() { return }
+    let low = fl_lower(code)
+    let matched = false
+    let detail = ""
+
+    if low.contains("@pytest.mark.skip") {
+        matched = true
+        detail = "skipped pytest test (@pytest.mark.skip)"
+    } else if low.contains("#[ignore]") {
+        matched = true
+        detail = "ignored test (#[ignore])"
+    } else if fl_contains_ident_call(low, "xit(")
+        || fl_contains_ident_call(low, "it.skip(")
+        || fl_contains_ident_call(low, "test.skip(")
+    {
+        matched = true
+        detail = "skipped JS/TS test"
+    } else if fl_has_tautological_statement(code) {
+        matched = true
+        detail = "tautology assertion detected"
+    } else if has_empty_test_body(code) {
+        matched = true
+        detail = "empty test body detected"
+    }
+
+    if matched {
+        fl_push_finding(
+            mut findings,
+            "null_work",
+            "NULL_WORK_SKIPPED_OR_EMPTY_TEST",
+            "P0",
+            target,
+            detail,
+        )
+    }
+}
+
+priv fn check_fake_pass_wrapper(
+    code: str,
+    target: str,
+    mut findings: Vec<FalsifyFinding>,
+) {
+    if code.trim().is_empty() { return }
+    let low = fl_lower(code)
+    let compact = fl_strip_spaces(low)
+    let matched = false
+    let detail = ""
+
+    if compact.contains("catch{_=>true}")
+        || compact.contains("catch{_=>()}")
+        || compact.contains("catch{_=>0}")
+    {
+        matched = true
+        detail = "swallowed error returning fake pass in catch block"
+    } else if compact.contains("exceptexception:pass")
+        || compact.contains("except:pass")
+        || compact.contains("exceptbaseexception:pass")
+    {
+        matched = true
+        detail = "swallowed Python exception (except ...: pass)"
+    } else if low.contains("exit 0") || compact.contains("||true") || low.contains(" or true") {
+        matched = true
+        detail = "error masking shell/boolean wrapper (exit 0 / || true / or true)"
+    } else if (compact.contains("files_checked>0") || compact.contains("len(files)>0"))
+        && !low.contains("assert ")
+        && !low.contains("assert_eq")
+        && !low.contains("verify_")
+        && !low.contains("expect(")
+    {
+        matched = true
+        detail = "hollow count-only check (files_checked > 0 / len(files) > 0) without real checks"
+    } else {
+        // Multi-line Python except ...: followed by pass
+        let lines = code.lines()
+        let n = lines.len()
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            let t = fl_lower(lines[i].trim())
+            if (t == "except:" || t == "except exception:" || t == "except baseexception:"
+                || t.starts_with("except exception ") || t.starts_with("except baseexception "))
+                && t.ends_with(":")
+            {
+                loop (j: u64 = i + 1) {
+                    if j >= n { break }
+                    let nt = fl_lower(lines[j].trim())
+                    if nt.is_empty() || nt.starts_with("#") {
+                        continue(j + 1)
+                    }
+                    if nt == "pass" {
+                        matched = true
+                        detail = "multi-line swallowed Python exception (except ...: pass)"
+                    }
+                    break
+                }
+            }
+            if matched { break }
+            continue(i + 1)
+        }
+    }
+
+    if matched {
+        fl_push_finding(
+            mut findings,
+            "null_work",
+            "NULL_WORK_FAKE_PASS_WRAPPER",
+            "P0",
+            target,
+            detail,
+        )
+    }
+}
+
+priv fn fl_scan_runs(runs: [WcRun], mut findings: Vec<FalsifyFinding>) {
+    for run in runs {
+        check_skipped_or_empty_test(run.text, "diff", mut findings)
+        check_fake_pass_wrapper(run.text, "diff", mut findings)
+    }
+}
+
+priv fn run_null_work_engine(
+    has_diff: bool,
+    diff_text: str,
+    files: [FileRecord],
+    source_code: str,
+    wrapper_code: str,
+    generic_code: str,
+    test_code: str,
+    mut findings: Vec<FalsifyFinding>,
+) {
+    if has_diff {
+        check_noop_diff(diff_text, files, mut findings)
+        for f in files {
+            fl_scan_runs(f.runs.view_of(), mut findings)
+            for h in f.hunks { fl_scan_runs(h.runs.view_of(), mut findings) }
+        }
+    }
+    if !test_code.is_empty() {
+        check_skipped_or_empty_test(test_code, "test_code", mut findings)
+        check_fake_pass_wrapper(test_code, "test_code", mut findings)
+    }
+    if !source_code.is_empty() {
+        check_fake_pass_wrapper(source_code, "source_code", mut findings)
+    }
+    if !wrapper_code.is_empty() {
+        check_fake_pass_wrapper(wrapper_code, "wrapper_code", mut findings)
+    }
+    if !generic_code.is_empty() {
+        check_fake_pass_wrapper(generic_code, "code", mut findings)
+    }
+}
+
+// ============================================================================
+// 3. Engine 2: Win32 Adversarial Path Fuzz Pack (pack: "win32_path")
+// ============================================================================
+
+/// Returns the deterministic built-in Win32 adversarial fuzz corpus.
+pub fn win32_adversarial_fuzz_paths() -> Vec<str> {
+    let nul_bytes = std.bytes.Bytes.with_capacity(7)
+    nul_bytes.push_str("foo")
+    nul_bytes.push_byte(0u8)
+    nul_bytes.push_str("bar")
+    let raw_nul_path = nul_bytes.to_str() ?? "foo\\0bar"
+
+    [
+        "C:/**",
+        "C:CON",
+        "..",
+        "..\\etc\\passwd",
+        "../secret",
+        "CON",
+        "NUL",
+        "AUX",
+        "PRN",
+        "COM1",
+        "com9",
+        "LPT1",
+        "lpt9",
+        "con.txt",
+        "nul.log",
+        "report:old",
+        "file.txt:Zone.Identifier",
+        "foo.",
+        "foo ",
+        "a/b\\c",
+        raw_nul_path,
+        "foo\\u0000bar",
+        "foo%00bar",
+        "\\\\server\\share",
+        "\\\\?\\C:\\foo",
+    ]
+}
+
+priv fn is_reserved_win32_device_name(base_lower: str) -> bool {
+    base_lower == "con"
+        || base_lower == "prn"
+        || base_lower == "aux"
+        || base_lower == "nul"
+        || base_lower == "com1"
+        || base_lower == "com2"
+        || base_lower == "com3"
+        || base_lower == "com4"
+        || base_lower == "com5"
+        || base_lower == "com6"
+        || base_lower == "com7"
+        || base_lower == "com8"
+        || base_lower == "com9"
+        || base_lower == "lpt1"
+        || base_lower == "lpt2"
+        || base_lower == "lpt3"
+        || base_lower == "lpt4"
+        || base_lower == "lpt5"
+        || base_lower == "lpt6"
+        || base_lower == "lpt7"
+        || base_lower == "lpt8"
+        || base_lower == "lpt9"
+}
+
+priv fn split_path_segments(path: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    let n = path.len()
+    let start: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            if i > start {
+                segs.push(fl_slice_owned(path, start, i))
+            }
+            start = i + 1
+        }
+        continue(i + 1)
+    }
+    if start < n {
+        segs.push(fl_slice_owned(path, start, n))
+    }
+    segs
+}
+
+priv fn has_drive_glob(path: str) -> bool {
+    let n = path.len()
+    // C:/*, C:\*, C:/**
+    if n >= 4 && fl_is_alpha(path.byte(0)) && path.byte(1) == 58 {
+        let sep = path.byte(2)
+        if (sep == 47 || sep == 92) && path.byte(3) == 42 {
+            return true
+        }
+    }
+    // \\?\C:\* or //?/C:/*
+    if n >= 8
+        && ((path.starts_with("\\\\?\\") || path.starts_with("//?/"))
+            && fl_is_alpha(path.byte(4))
+            && path.byte(5) == 58
+            && (path.byte(6) == 47 || path.byte(6) == 92)
+            && path.byte(7) == 42)
+    {
+        return true
+    }
+    false
+}
+
+priv fn has_ads_colon(path: str) -> bool {
+    let n = path.len()
+    let is_ext_drive = n >= 6
+        && (path.starts_with("\\\\?\\") || path.starts_with("//?/"))
+        && fl_is_alpha(path.byte(4))
+        && path.byte(5) == 58
+    let is_plain_drive = n >= 2 && fl_is_alpha(path.byte(0)) && path.byte(1) == 58
+
+    loop (i: u64 = 0) {
+        if i >= n { return false }
+        if path.byte(i) == 58 {
+            if is_plain_drive && i == 1 {
+                continue(i + 1)
+            }
+            if is_ext_drive && i == 5 {
+                continue(i + 1)
+            }
+            return true
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn strip_win32_drive_prefix(path: str) -> str {
+    let n = path.len()
+    if n >= 6
+        && (path.starts_with("\\\\?\\") || path.starts_with("//?/"))
+        && fl_is_alpha(path.byte(4))
+        && path.byte(5) == 58
+    {
+        return fl_slice_owned(path, 6, n)
+    }
+    if n >= 4 && (path.starts_with("\\\\?\\") || path.starts_with("//?/")) {
+        return fl_slice_owned(path, 4, n)
+    }
+    if n >= 2 && fl_is_alpha(path.byte(0)) && path.byte(1) == 58 {
+        return fl_slice_owned(path, 2, n)
+    }
+    path.clone()
+}
+
+priv fn has_nul_byte_or_escape(path: str) -> bool {
+    let n = path.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        // Actual decoded NUL byte (0x00)
+        if path.byte(i) == 0 { return true }
+        continue(i + 1)
+    }
+    // Explicit encoded NUL sequences only (never path separator + digit like `logs\01.txt`)
+    fl_contains_ci(path, "%00")
+        || fl_contains_ci(path, "\\u0000")
+        || fl_contains_ci(path, "\\x00")
+}
+
+/// Scans a single path against all 7 Win32 adversarial path rules.
+pub fn scan_win32_path(path: str) -> Vec<FalsifyFinding> {
+    let findings: Vec<FalsifyFinding> = []
+
+    let has_slash = path.contains("/")
+    let has_backslash = path.contains("\\")
+
+    // 1. WIN32_DRIVE_GLOB
+    if has_drive_glob(path) {
+        fl_push_finding(
+            mut findings,
+            "win32_path",
+            "WIN32_DRIVE_GLOB",
+            "P0",
+            path,
+            "drive-root glob pattern is forbidden on Win32",
+        )
+    }
+
+    // 2. WIN32_TRAVERSAL (exact .., segment .., UNC \\server\share, extended \\?\ / //?/)
+    let is_unc_or_ext = path.starts_with("\\\\") || path.starts_with("//?/")
+    // Strip drive prefix (`C:`, `\\?\C:`) BEFORE segment validation so `C:CON` is caught!
+    let stripped_path = strip_win32_drive_prefix(path)
+    let segs = split_path_segments(stripped_path)
+    let has_dotdot = for seg in segs {
+        if seg == ".." {
+            break true
+        }
+    } else {
+        false
+    }
+    if path == ".." || has_dotdot || is_unc_or_ext {
+        fl_push_finding(
+            mut findings,
+            "win32_path",
+            "WIN32_TRAVERSAL",
+            "P0",
+            path,
+            "path traversal segment or UNC/extended Win32 prefix detected",
+        )
+    }
+
+    // 3. WIN32_RESERVED_DEVICE
+    let found_reserved = for seg in segs {
+        let cut = seg.len()
+        loop (j: u64 = 0) {
+            if j >= seg.len() { break }
+            let b = seg.byte(j)
+            if b == 46 || b == 58 {
+                cut = j
+                break
+            }
+            continue(j + 1)
+        }
+        let base_raw = fl_slice_owned(seg, 0, cut)
+        let base_trimmed = fl_trim_trailing_dot_space(base_raw)
+        let base_low = fl_lower(base_trimmed)
+        if is_reserved_win32_device_name(base_low) {
+            break true
+        }
+    } else {
+        false
+    }
+    if found_reserved {
+        fl_push_finding(
+            mut findings,
+            "win32_path",
+            "WIN32_RESERVED_DEVICE",
+            "P0",
+            path,
+            "reserved Win32 device name detected",
+        )
+    }
+
+    // 4. WIN32_ADS
+    if has_ads_colon(path) {
+        fl_push_finding(
+            mut findings,
+            "win32_path",
+            "WIN32_ADS",
+            "P0",
+            path,
+            "alternate data stream colon detected",
+        )
+    }
+
+    // 5. WIN32_TRAILING_DOT_SPACE
+    let found_trailing = for seg in segs {
+        if seg != "." && seg != ".." && !seg.is_empty() {
+            let last = seg.byte(seg.len() - 1)
+            if last == 46 || last == 32 {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if found_trailing {
+        fl_push_finding(
+            mut findings,
+            "win32_path",
+            "WIN32_TRAILING_DOT_SPACE",
+            "P1",
+            path,
+            "path segment ends with trailing dot or space",
+        )
+    }
+
+    // 6. WIN32_MIXED_SEP
+    if has_slash && has_backslash {
+        fl_push_finding(
+            mut findings,
+            "win32_path",
+            "WIN32_MIXED_SEP",
+            "P1",
+            path,
+            "path mixes forward and backward separators",
+        )
+    }
+
+    // 7. WIN32_NUL_BYTE
+    if has_nul_byte_or_escape(path) {
+        fl_push_finding(
+            mut findings,
+            "win32_path",
+            "WIN32_NUL_BYTE",
+            "P0",
+            path,
+            "path contains NUL byte or encoded NUL escape",
+        )
+    }
+
+    findings
+}
+
+/// Validates a caller-supplied slice of paths against all Win32 adversarial rules.
+pub fn run_win32_path_fuzz_pack(paths: [str]) -> Vec<FalsifyFinding> {
+    let findings: Vec<FalsifyFinding> = []
+    for p in paths {
+        let sub = scan_win32_path(p)
+        for f in sub {
+            findings.push(FalsifyFinding {
+                pack: f.pack.clone(),
+                code: f.code.clone(),
+                severity: f.severity.clone(),
+                target: f.target.clone(),
+                detail: f.detail.clone(),
+            })
+        }
+    }
+    findings
+}
+
+// ============================================================================
+// 4. Engine 3: Numeric Boundary Fuzz Pack (pack: "numeric_boundary")
+// ============================================================================
+
+priv fn is_negative_zero_text(trimmed: str) -> bool {
+    if !trimmed.starts_with("-0") { return false }
+    let n = trimmed.len()
+    if n == 2 { return true }
+    let seen_dot = false
+    loop (i: u64 = 2) {
+        if i >= n { return true }
+        let b = trimmed.byte(i)
+        if b == 46 && !seen_dot {
+            seen_dot = true
+            continue(i + 1)
+        }
+        if b == 48 {
+            continue(i + 1)
+        }
+        return false
+    }
+}
+
+priv fn is_pure_integer_text(trimmed: str) -> bool {
+    let n = trimmed.len()
+    if n == 0 { return false }
+    let start: u64 = 0
+    if trimmed.byte(0) == 45 || trimmed.byte(0) == 43 {
+        if n == 1 { return false }
+        start = 1
+    }
+    loop (i: u64 = start) {
+        if i >= n { return true }
+        if !fl_is_digit(trimmed.byte(i)) { return false }
+        continue(i + 1)
+    }
+}
+
+priv fn is_neg_zero_f64(x: f64) -> bool {
+    x == 0.0 && (std.f64.to_bits(x) & std.f64.SIGN) != 0u64
+}
+
+priv fn check_f64_duration(label: str, x: f64, mut findings: Vec<FalsifyFinding>) {
+    if std.f64.is_nan(x) {
+        fl_push_finding(
+            mut findings,
+            "numeric_boundary",
+            "NUM_NAN",
+            "P0",
+            label,
+            "duration value is NaN",
+        )
+    } else if std.f64.is_infinite(x) {
+        fl_push_finding(
+            mut findings,
+            "numeric_boundary",
+            "NUM_INF",
+            "P0",
+            label,
+            "duration value is Infinite",
+        )
+    } else if is_neg_zero_f64(x) {
+        fl_push_finding(
+            mut findings,
+            "numeric_boundary",
+            "NUM_NEG_ZERO",
+            "P1",
+            label,
+            "duration value is negative zero (-0.0)",
+        )
+    } else if x < 0.0 {
+        fl_push_finding(
+            mut findings,
+            "numeric_boundary",
+            "NUM_NEG_DURATION",
+            "P0",
+            label,
+            "negative duration detected",
+        )
+    }
+}
+
+// Wide exact signed accumulator (sign + 128-bit magnitude) so net_savings_deltas
+// can NEVER overflow i64 and can NEVER silently clamp to 0.
+@derive(Copy)
+priv struct WideSigned {
+    pub neg: bool,
+    pub hi: u64,
+    pub lo: u64,
+}
+
+priv fn ws_zero() -> WideSigned {
+    WideSigned { neg: false, hi: 0u64, lo: 0u64 }
+}
+
+@overflow(wrap)
+priv fn ws_add_mag(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> (u64, u64) {
+    let lo = a_lo + b_lo
+    let carry: u64 = if lo < a_lo { 1u64 } else { 0u64 }
+    let hi = a_hi + b_hi + carry
+    (hi, lo)
+}
+
+@overflow(wrap)
+priv fn ws_sub_mag(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> (u64, u64) {
+    let borrow: u64 = if a_lo < b_lo { 1u64 } else { 0u64 }
+    let lo = a_lo - b_lo
+    let hi = a_hi - b_hi - borrow
+    (hi, lo)
+}
+
+priv fn ws_cmp_mag(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> i64 {
+    if a_hi < b_hi { return -1 }
+    if a_hi > b_hi { return 1 }
+    if a_lo < b_lo { return -1 }
+    if a_lo > b_lo { return 1 }
+    0
+}
+
+@overflow(wrap)
+priv fn ws_add_i64(acc: WideSigned, delta: i64) -> WideSigned {
+    if delta == 0 { return acc }
+    let d_neg = delta < 0
+    let d_lo: u64 = if delta == std.i64.MIN {
+        9223372036854775808u64
+    } else if d_neg {
+        (0 - delta).to_u64()
+    } else {
+        delta.to_u64()
+    }
+
+    if acc.neg == d_neg {
+        let pair = ws_add_mag(acc.hi, acc.lo, 0u64, d_lo)
+        WideSigned { neg: acc.neg, hi: pair.0, lo: pair.1 }
+    } else {
+        let cmp = ws_cmp_mag(acc.hi, acc.lo, 0u64, d_lo)
+        if cmp == 0 {
+            ws_zero()
+        } else if cmp > 0 {
+            let pair = ws_sub_mag(acc.hi, acc.lo, 0u64, d_lo)
+            WideSigned { neg: acc.neg, hi: pair.0, lo: pair.1 }
+        } else {
+            let pair = ws_sub_mag(0u64, d_lo, acc.hi, acc.lo)
+            WideSigned { neg: d_neg, hi: pair.0, lo: pair.1 }
+        }
+    }
+}
+
+/// Validates numeric tokens, durations, elapsed_ns, and exact signed net_savings_deltas.
+pub fn run_numeric_boundary_pack(
+    raw_values: [str],
+    durations_ms: [f64],
+    elapsed_ns: [f64],
+    net_savings_deltas: [i64],
+) -> Vec<FalsifyFinding> {
+    let findings: Vec<FalsifyFinding> = []
+
+    for raw in raw_values {
+        let t = raw.trim()
+        let low = fl_lower(t)
+        if low == "nan" || low == "-nan" || low == "+nan" {
+            fl_push_finding(
+                mut findings,
+                "numeric_boundary",
+                "NUM_NAN",
+                "P0",
+                t,
+                "non-finite NaN token detected",
+            )
+            continue
+        }
+        if low == "inf"
+            || low == "-inf"
+            || low == "+inf"
+            || low == "infinity"
+            || low == "-infinity"
+            || low == "+infinity"
+        {
+            fl_push_finding(
+                mut findings,
+                "numeric_boundary",
+                "NUM_INF",
+                "P0",
+                t,
+                "non-finite Infinity token detected",
+            )
+            continue
+        }
+        if is_negative_zero_text(t) {
+            fl_push_finding(
+                mut findings,
+                "numeric_boundary",
+                "NUM_NEG_ZERO",
+                "P1",
+                t,
+                "negative zero (-0.0) token detected",
+            )
+            continue
+        }
+        if t == "9223372036854775807" || t == "-9223372036854775808" {
+            fl_push_finding(
+                mut findings,
+                "numeric_boundary",
+                "NUM_I64_BOUNDARY",
+                "P1",
+                t,
+                "exact i64 MIN/MAX boundary value detected",
+            )
+            continue
+        }
+        if is_pure_integer_text(t) {
+            let overflowed = false
+            let _parsed = std.num.parse_i64(t) catch {
+                std.Overflow { .. } => {
+                    overflowed = true
+                    0
+                }
+                std.Malformed { .. } => { 0 }
+            }
+            if overflowed {
+                fl_push_finding(
+                    mut findings,
+                    "numeric_boundary",
+                    "NUM_I64_BOUNDARY",
+                    "P0",
+                    t,
+                    "integer token overflows signed 64-bit range",
+                )
+                continue
+            }
+        }
+        // Fallback float parse for scientific or unusual encodings
+        let parsed_f_ok = true
+        let fv = std.num.parse_f64(t) catch {
+            std.Malformed { .. } => {
+                parsed_f_ok = false
+                0.0
+            }
+        }
+        if parsed_f_ok {
+            if std.f64.is_nan(fv) {
+                fl_push_finding(
+                    mut findings,
+                    "numeric_boundary",
+                    "NUM_NAN",
+                    "P0",
+                    t,
+                    "parsed f64 value is NaN",
+                )
+            } else if std.f64.is_infinite(fv) {
+                fl_push_finding(
+                    mut findings,
+                    "numeric_boundary",
+                    "NUM_INF",
+                    "P0",
+                    t,
+                    "parsed f64 value is Infinite",
+                )
+            } else if is_neg_zero_f64(fv) {
+                fl_push_finding(
+                    mut findings,
+                    "numeric_boundary",
+                    "NUM_NEG_ZERO",
+                    "P1",
+                    t,
+                    "parsed f64 value is negative zero (-0.0)",
+                )
+            }
+        }
+    }
+
+    for d in durations_ms {
+        check_f64_duration("durations_ms", d, mut findings)
+    }
+    for e in elapsed_ns {
+        check_f64_duration("elapsed_ns", e, mut findings)
+    }
+
+    if !net_savings_deltas.is_empty() {
+        let acc = ws_zero()
+        for delta in net_savings_deltas {
+            acc = ws_add_i64(acc, delta)
+        }
+        if acc.neg && (acc.hi > 0u64 || acc.lo > 0u64) {
+            let detail = if acc.hi == 0u64 && acc.lo <= 9223372036854775807u64 {
+                "exact signed net_savings_deltas sum is -${acc.lo} (must never clamp to 0)"
+            } else if acc.hi == 0u64 && acc.lo == 9223372036854775808u64 {
+                "exact signed net_savings_deltas sum is -9223372036854775808 (must never clamp to 0)"
+            } else {
+                "exact signed net_savings_deltas sum is negative beyond i64::MIN (must never clamp to 0)"
+            }
+            fl_push_finding(
+                mut findings,
+                "numeric_boundary",
+                "NUM_NEGATIVE_NET_SAVINGS",
+                "P0",
+                "net_savings_deltas",
+                detail,
+            )
+        }
+    }
+
+    findings
+}
+
+// ============================================================================
+// 5. Engine 4: Semantic AST/Token Mutation Witness Probe
+//    (pack: "mutation_witness")
+// ============================================================================
+
+priv fn extract_func_name_from_line(trimmed: str) -> Option<str> {
+    let prefixes = ["pub fn ", "priv fn ", "fn ", "def ", "function "]
+    for pfx in prefixes {
+        if trimmed.starts_with(pfx) {
+            let start = pfx.len()
+            let end = start
+            let n = trimmed.len()
+            while end < n && fl_is_word(trimmed.byte(end)) {
+                end += 1
+            }
+            if end > start {
+                return .Some(fl_slice_owned(trimmed, start, end))
+            }
+        }
+    }
+    .None
+}
+
+priv fn has_site_op(sites: [MutationSite], op: str, line_no: u64) -> bool {
+    for s in sites {
+        if s.op == op && s.line_no == line_no { return true }
+    }
+    false
+}
+
+priv fn fl_find_isolated_lt(line: str) -> Option<u64> {
+    let n = line.len()
+    loop (i: u64 = 0) {
+        if i >= n { return .None }
+        if line.byte(i) == 60 {
+            let prev_is_lt = i > 0 && line.byte(i - 1) == 60
+            let prev_is_dash_eq = i > 0 && (line.byte(i - 1) == 45 || line.byte(i - 1) == 61)
+            let next_is_bad = i + 1 < n && (line.byte(i + 1) == 60 || line.byte(i + 1) == 61)
+            if !prev_is_lt && !prev_is_dash_eq && !next_is_bad {
+                return .Some(i)
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_find_isolated_gt(line: str) -> Option<u64> {
+    let n = line.len()
+    loop (i: u64 = 0) {
+        if i >= n { return .None }
+        if line.byte(i) == 62 {
+            let prev_is_arrow = i > 0 && (line.byte(i - 1) == 45 || line.byte(i - 1) == 61)
+            let prev_is_gt = i > 0 && line.byte(i - 1) == 62
+            let next_is_bad = i + 1 < n && (line.byte(i + 1) == 62 || line.byte(i + 1) == 61)
+            if !prev_is_arrow && !prev_is_gt && !next_is_bad {
+                return .Some(i)
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_replace_at(line: str, pos: u64, old_len: u64, new_tok: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len() + new_tok.len())
+    out.push_str(fl_slice_owned(line, 0, pos))
+    out.push_str(new_tok)
+    out.push_str(fl_slice_owned(line, pos + old_len, line.len()))
+    out.to_str() ?? line.clone()
+}
+
+priv fn fl_rebuild_source_with_line(lines: [str], target_idx: u64, new_line: str) -> str {
+    let n = lines.len()
+    let out = std.bytes.Bytes.with_capacity(n * 40)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0 {
+            out.push_byte(10)
+        }
+        if i == target_idx {
+            out.push_str(new_line)
+        } else {
+            out.push_str(lines[i])
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fl_leading_spaces(s: str) -> u64 {
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n || !fl_is_space(s.byte(i)) { return i }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_invert_if_line(raw_line: str) -> Option<str> {
+    let t = raw_line.trim()
+    if !t.starts_with("if ") { return .None }
+    let indent_len = fl_leading_spaces(raw_line)
+    let indent = fl_slice_owned(raw_line, 0, indent_len)
+    if t.ends_with("{") {
+        let cond = fl_slice_owned(t, 3, t.len() - 1).trim()
+        if cond.is_empty() { return .None }
+        return .Some("${indent}if !($cond) {")
+    }
+    if t.ends_with(":") {
+        let cond = fl_slice_owned(t, 3, t.len() - 1).trim()
+        if cond.is_empty() { return .None }
+        return .Some("${indent}if not ($cond):")
+    }
+    .None
+}
+
+priv fn generate_mutants(source_code: str) -> Vec<MutationSite> {
+    let sites: Vec<MutationSite> = []
+    if source_code.trim().is_empty() { return sites }
+
+    let lines = source_code.lines()
+    let n_lines = lines.len()
+    let current_fn = ""
+
+    loop (idx: u64 = 0) {
+        if idx >= n_lines || idx >= 2000u64 || sites.len() >= 5u64 { break }
+        let raw_line = lines[idx]
+        let line_no = idx + 1
+        let t = raw_line.trim()
+        if t.is_empty() || is_comment_line(t) { continue(idx + 1) }
+        if extract_func_name_from_line(t) is .Some(fname) {
+            current_fn = fname
+            continue(idx + 1)
+        }
+
+        // Rule 1: == <-> !=
+        if sites.len() < 5u64 && !has_site_op(sites, "==", line_no) {
+            if fl_find_substr(raw_line, "==") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "!=")
+                sites.push(MutationSite {
+                    op: "==",
+                    mutated_op: "!=",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+        if sites.len() < 5u64 && !has_site_op(sites, "!=", line_no) {
+            if fl_find_substr(raw_line, "!=") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "==")
+                sites.push(MutationSite {
+                    op: "!=",
+                    mutated_op: "==",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        // Rule 2: <= -> > or < -> >=
+        if sites.len() < 5u64 && !has_site_op(sites, "<=", line_no) {
+            if fl_find_substr(raw_line, "<=") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, ">")
+                sites.push(MutationSite {
+                    op: "<=",
+                    mutated_op: ">",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_isolated_lt(raw_line) is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 1u64, ">=")
+                sites.push(MutationSite {
+                    op: "<",
+                    mutated_op: ">=",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        // Rule 3: >= -> < or > -> <=
+        if sites.len() < 5u64 && !has_site_op(sites, ">=", line_no) {
+            if fl_find_substr(raw_line, ">=") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "<")
+                sites.push(MutationSite {
+                    op: ">=",
+                    mutated_op: "<",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_isolated_gt(raw_line) is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 1u64, "<=")
+                sites.push(MutationSite {
+                    op: ">",
+                    mutated_op: "<=",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        // Rule 4: && <-> || (and Python `and` <-> `or`)
+        if sites.len() < 5u64 && !has_site_op(sites, "&&", line_no) {
+            if fl_find_substr(raw_line, "&&") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "||")
+                sites.push(MutationSite {
+                    op: "&&",
+                    mutated_op: "||",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_substr(raw_line, "||") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "&&")
+                sites.push(MutationSite {
+                    op: "||",
+                    mutated_op: "&&",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_word_pos(raw_line, "and") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 3u64, "or")
+                sites.push(MutationSite {
+                    op: "and",
+                    mutated_op: "or",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_word_pos(raw_line, "or") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 2u64, "and")
+                sites.push(MutationSite {
+                    op: "or",
+                    mutated_op: "and",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        // Rule 5: true <-> false / True <-> False (return-value / boolean flip)
+        if sites.len() < 5u64 && !has_site_op(sites, "bool_flip", line_no) {
+            if fl_find_word_pos(raw_line, "true") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 4u64, "false")
+                sites.push(MutationSite {
+                    op: "true",
+                    mutated_op: "false",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_word_pos(raw_line, "false") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 5u64, "true")
+                sites.push(MutationSite {
+                    op: "false",
+                    mutated_op: "true",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_word_pos(raw_line, "True") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 4u64, "False")
+                sites.push(MutationSite {
+                    op: "True",
+                    mutated_op: "False",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_word_pos(raw_line, "False") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 5u64, "True")
+                sites.push(MutationSite {
+                    op: "False",
+                    mutated_op: "True",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        // Rule 6: + 1 -> + 0 or - 1 -> - 0
+        if sites.len() < 5u64 && !has_site_op(sites, "+ 1", line_no) {
+            if fl_find_substr(raw_line, "+ 1") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 3u64, "+ 0")
+                sites.push(MutationSite {
+                    op: "+ 1",
+                    mutated_op: "+ 0",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            } else if fl_find_substr(raw_line, "- 1") is .Some(pos) {
+                let mut_line = fl_replace_at(raw_line, pos, 3u64, "- 0")
+                sites.push(MutationSite {
+                    op: "- 1",
+                    mutated_op: "- 0",
+                    line_no: line_no,
+                    func_name: current_fn.clone(),
+                    line_text: t.clone(),
+                    mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                })
+            }
+        }
+
+        continue(idx + 1)
+    }
+
+    // Rule 7: Guard inversion (`if cond` -> `if !(cond)`) if fewer than 3 mutants found
+    if sites.len() < 3u64 {
+        let cur_fn2 = ""
+        loop (idx: u64 = 0) {
+            if idx >= n_lines || idx >= 2000u64 || sites.len() >= 3u64 { break }
+            let raw_line = lines[idx]
+            let line_no = idx + 1
+            let t = raw_line.trim()
+            if t.is_empty() || is_comment_line(t) { continue(idx + 1) }
+            if extract_func_name_from_line(t) is .Some(fname) {
+                cur_fn2 = fname
+                continue(idx + 1)
+            }
+            if !has_site_op(sites, "if_cond", line_no) {
+                if fl_invert_if_line(raw_line) is .Some(mut_line) {
+                    sites.push(MutationSite {
+                        op: "if_cond",
+                        mutated_op: "if !(...)",
+                        line_no: line_no,
+                        func_name: cur_fn2.clone(),
+                        line_text: t.clone(),
+                        mutated_source: fl_rebuild_source_with_line(lines.view_of(), idx, mut_line),
+                    })
+                }
+            }
+            continue(idx + 1)
+        }
+    }
+
+    sites
+}
+
+// Deterministic bounded expression & function evaluator for differential mutation kills
+// (pure Blood, zero external runtime, strictly bounded steps).
+
+@derive(Copy)
+priv enum FlEvalVal {
+    Int { v: i64 },
+    Bool { v: bool },
+}
+
+priv struct FlBinding {
+    pub name: str,
+    pub val: FlEvalVal,
+}
+
+priv struct FlParsedFunc {
+    pub name: str,
+    pub params: Vec<str>,
+    pub body_lines: Vec<str>,
+}
+
+priv struct FlParsedAssert {
+    pub func_name: str,
+    pub args: Vec<FlEvalVal>,
+    pub expected: FlEvalVal,
+    pub expect_eq: bool,
+}
+
+priv fn fl_val_clone(v: FlEvalVal) -> FlEvalVal {
+    match v {
+        .Int { v: n } => .Int { v: n }
+        .Bool { v: b } => .Bool { v: b }
+    }
+}
+
+priv fn fl_val_eq(a: FlEvalVal, b: FlEvalVal) -> bool {
+    match (a, b) {
+        (.Int { v: x }, .Int { v: y }) => x == y
+        (.Bool { v: x }, .Bool { v: y }) => x == y
+        _ => false
+    }
+}
+
+priv fn fl_tokenize_expr(expr: str) -> Option<Vec<str>> {
+    let toks: Vec<str> = []
+    let n = expr.len()
+    let i: u64 = 0
+    while i < n {
+        if toks.len() >= 128u64 {
+            return .None
+        }
+        let b = expr.byte(i)
+        if fl_is_space(b) {
+            i += 1
+            continue
+        }
+        // Two-char operators
+        if i + 1 < n {
+            let b2 = expr.byte(i + 1)
+            if (b == 61 && b2 == 61)
+                || (b == 33 && b2 == 61)
+                || (b == 60 && b2 == 61)
+                || (b == 62 && b2 == 61)
+                || (b == 38 && b2 == 38)
+                || (b == 124 && b2 == 124)
+            {
+                toks.push(fl_slice_owned(expr, i, i + 2))
+                i += 2
+                continue
+            }
+        }
+        if b == 40 || b == 41 || b == 43 || b == 45 || b == 42 || b == 33 || b == 60 || b == 62 {
+            toks.push(fl_slice_owned(expr, i, i + 1))
+            i += 1
+            continue
+        }
+        if fl_is_digit(b) {
+            let start = i
+            while i < n && fl_is_digit(expr.byte(i)) {
+                i += 1
+            }
+            toks.push(fl_slice_owned(expr, start, i))
+            continue
+        }
+        if fl_is_alpha(b) || b == 95 {
+            let start = i
+            while i < n && fl_is_word(expr.byte(i)) {
+                i += 1
+            }
+            toks.push(fl_slice_owned(expr, start, i))
+            continue
+        }
+        // Fail closed on any unrecognized character (never silently skip syntax!)
+        return .None
+    }
+    .Some(toks)
+}
+
+priv fn fl_lookup_binding(env: [FlBinding], name: str) -> Option<FlEvalVal> {
+    let n = env.len()
+    loop (i: u64 = 0) {
+        if i >= n { return .None }
+        if env[i].name == name {
+            return .Some(fl_val_clone(env[i].val))
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_set_binding(mut env: Vec<FlBinding>, name: str, val: FlEvalVal) {
+    let n = env.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if env[i].name == name {
+            env[i] = FlBinding { name: name.clone(), val: fl_val_clone(val) }
+            return
+        }
+        continue(i + 1)
+    }
+    env.push(FlBinding { name: name.clone(), val: fl_val_clone(val) })
+}
+
+priv fn fl_eval_primary(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    if steps >= 256u64 || pos >= toks.len() { return .None }
+    steps += 1
+    let tok = toks[pos]
+    if tok == "(" {
+        pos += 1
+        let inner = fl_eval_or(toks, mut pos, mut steps, env)
+        if pos < toks.len() && toks[pos] == ")" {
+            pos += 1
+            return inner
+        }
+        return .None
+    }
+    if tok == "true" || tok == "True" {
+        pos += 1
+        return .Some(.Bool { v: true })
+    }
+    if tok == "false" || tok == "False" {
+        pos += 1
+        return .Some(.Bool { v: false })
+    }
+    if !tok.is_empty() && fl_is_digit(tok.byte(0)) {
+        let parsed = std.num.parse_i64(tok) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        pos += 1
+        return .Some(.Int { v: parsed })
+    }
+    if fl_lookup_binding(env, tok) is .Some(bound) {
+        pos += 1
+        return .Some(bound)
+    }
+    .None
+}
+
+priv fn fl_eval_unary(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    if steps >= 256u64 || pos >= toks.len() { return .None }
+    steps += 1
+    let tok = toks[pos]
+    if tok == "!" || tok == "not" {
+        pos += 1
+        let .Some(inner) = fl_eval_unary(toks, mut pos, mut steps, env) else { return .None }
+        return match inner {
+            .Bool { v: b } => .Some(.Bool { v: !b })
+            .Int { .. } => .None
+        }
+    }
+    if tok == "-" {
+        pos += 1
+        let .Some(inner) = fl_eval_unary(toks, mut pos, mut steps, env) else { return .None }
+        return match inner {
+            .Int { v: n } => if n == std.i64.MIN { .None } else { .Some(.Int { v: 0 - n }) }
+            .Bool { .. } => .None
+        }
+    }
+    fl_eval_primary(toks, mut pos, mut steps, env)
+}
+
+@overflow(wrap)
+priv fn fl_eval_mul(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    let .Some(lhs) = fl_eval_unary(toks, mut pos, mut steps, env) else { return .None }
+    let acc = lhs
+    while pos < toks.len() && steps < 256u64 && toks[pos] == "*" {
+        steps += 1
+        pos += 1
+        let .Some(rhs) = fl_eval_unary(toks, mut pos, mut steps, env) else { return .None }
+        acc = match (acc, rhs) {
+            (.Int { v: a }, .Int { v: b }) => .Int { v: a * b }
+            _ => return .None
+        }
+    }
+    .Some(acc)
+}
+
+@overflow(wrap)
+priv fn fl_eval_add(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    let .Some(lhs) = fl_eval_mul(toks, mut pos, mut steps, env) else { return .None }
+    let acc = lhs
+    while pos < toks.len() && steps < 256u64 && (toks[pos] == "+" || toks[pos] == "-") {
+        steps += 1
+        let op = toks[pos]
+        pos += 1
+        let .Some(rhs) = fl_eval_mul(toks, mut pos, mut steps, env) else { return .None }
+        acc = match (acc, rhs) {
+            (.Int { v: a }, .Int { v: b }) => if op == "+" { .Int { v: a + b } } else { .Int { v: a - b } }
+            _ => return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn fl_eval_cmp(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    let .Some(lhs) = fl_eval_add(toks, mut pos, mut steps, env) else { return .None }
+    if pos < toks.len() && steps < 256u64 {
+        let op = toks[pos]
+        if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+            steps += 1
+            pos += 1
+            let .Some(rhs) = fl_eval_add(toks, mut pos, mut steps, env) else { return .None }
+            if op == "==" {
+                return .Some(.Bool { v: fl_val_eq(lhs, rhs) })
+            }
+            if op == "!=" {
+                return .Some(.Bool { v: !fl_val_eq(lhs, rhs) })
+            }
+            return match (lhs, rhs) {
+                (.Int { v: a }, .Int { v: b }) => {
+                    let r = if op == "<" { a < b }
+                        else if op == "<=" { a <= b }
+                        else if op == ">" { a > b }
+                        else { a >= b }
+                    .Some(.Bool { v: r })
+                }
+                _ => .None
+            }
+        }
+    }
+    .Some(lhs)
+}
+
+priv fn fl_eval_and(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    let .Some(lhs) = fl_eval_cmp(toks, mut pos, mut steps, env) else { return .None }
+    let acc = lhs
+    while pos < toks.len() && steps < 256u64 && (toks[pos] == "&&" || toks[pos] == "and") {
+        steps += 1
+        pos += 1
+        let .Some(rhs) = fl_eval_cmp(toks, mut pos, mut steps, env) else { return .None }
+        acc = match (acc, rhs) {
+            (.Bool { v: a }, .Bool { v: b }) => .Bool { v: a && b }
+            _ => return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn fl_eval_or(
+    toks: [str],
+    mut pos: u64,
+    mut steps: u64,
+    env: [FlBinding],
+) -> Option<FlEvalVal> {
+    let .Some(lhs) = fl_eval_and(toks, mut pos, mut steps, env) else { return .None }
+    let acc = lhs
+    while pos < toks.len() && steps < 256u64 && (toks[pos] == "||" || toks[pos] == "or") {
+        steps += 1
+        pos += 1
+        let .Some(rhs) = fl_eval_and(toks, mut pos, mut steps, env) else { return .None }
+        acc = match (acc, rhs) {
+            (.Bool { v: a }, .Bool { v: b }) => .Bool { v: a || b }
+            _ => return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn fl_eval_expr(expr: str, env: [FlBinding]) -> Option<FlEvalVal> {
+    let .Some(toks) = fl_tokenize_expr(expr) else { return .None }
+    if toks.is_empty() { return .None }
+    let pos: u64 = 0
+    let steps: u64 = 0
+    let res = fl_eval_or(toks.view_of(), mut pos, mut steps, env)
+    if pos != toks.len() {
+        return .None
+    }
+    res
+}
+
+priv fn fl_parse_param_names(sig_line: str) -> Vec<str> {
+    let params: Vec<str> = []
+    let .Some(open_idx) = fl_find_substr(sig_line, "(") else { return params }
+    let .Some(inner) = fl_extract_paren_inner(sig_line, open_idx) else { return params }
+    for part in inner.split(",") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        // Strip optional `mut ` and `: type`
+        let clean = if p.starts_with("mut ") {
+            fl_slice_owned(p, 4, p.len()).trim()
+        } else {
+            p
+        }
+        let name_end = if fl_find_substr(clean, ":") is .Some(ci) { ci } else { clean.len() }
+        let pname = fl_slice_owned(clean, 0, name_end).trim()
+        if !pname.is_empty() && pname != "self" {
+            params.push(pname)
+        }
+    }
+    params
+}
+
+priv fn fl_parse_functions(source_code: str) -> Vec<FlParsedFunc> {
+    let funcs: Vec<FlParsedFunc> = []
+    let lines = source_code.lines()
+    let n = lines.len()
+    let i: u64 = 0
+    while i < n && i < 2000u64 {
+        let t = lines[i].trim()
+        if extract_func_name_from_line(t) is .Some(fname) {
+            let params = fl_parse_param_names(t)
+            let body: Vec<str> = []
+            let is_braced = t.ends_with("{")
+            let brace_depth: u64 = if is_braced { 1u64 } else { 0u64 }
+            let fn_indent = fl_leading_spaces(lines[i])
+            i += 1
+            while i < n && body.len() < 128u64 {
+                let bl = lines[i]
+                let bt = bl.trim()
+                if is_braced {
+                    // Track braces on line
+                    let ln = bt.len()
+                    loop (k: u64 = 0) {
+                        if k >= ln { break }
+                        if bt.byte(k) == 123 { brace_depth += 1 }
+                        else if bt.byte(k) == 125 && brace_depth > 0 { brace_depth -= 1 }
+                        continue(k + 1)
+                    }
+                    if brace_depth == 0 {
+                        i += 1
+                        break
+                    }
+                    body.push(bl.clone())
+                    i += 1
+                } else {
+                    if bt.is_empty() || is_comment_line(bt) {
+                        i += 1
+                        continue
+                    }
+                    let cur_indent = fl_leading_spaces(bl)
+                    if cur_indent <= fn_indent {
+                        break
+                    }
+                    body.push(bl.clone())
+                    i += 1
+                }
+            }
+            funcs.push(FlParsedFunc { name: fname, params: params, body_lines: body })
+            continue
+        }
+        i += 1
+    }
+    funcs
+}
+
+priv fn fl_find_func_by_name(funcs: [FlParsedFunc], name: str) -> Option<u64> {
+    let n = funcs.len()
+    loop (i: u64 = 0) {
+        if i >= n { return .None }
+        if funcs[i].name == name { return .Some(i) }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_exec_func(func: FlParsedFunc, args: [FlEvalVal]) -> Option<FlEvalVal> {
+    if func.params.len() != args.len() { return .None }
+    let env: Vec<FlBinding> = []
+    loop (p: u64 = 0) {
+        if p >= func.params.len() { break }
+        env.push(FlBinding { name: func.params[p].clone(), val: fl_val_clone(args[p]) })
+        continue(p + 1)
+    }
+
+    let lines = func.body_lines
+    let n = lines.len()
+    let i: u64 = 0
+    let last_val: Option<FlEvalVal> = .None
+
+    while i < n {
+        let raw = lines[i]
+        let t = raw.trim()
+        if t.is_empty() || is_comment_line(t) || t == "}" {
+            i += 1
+            continue
+        }
+
+        // `if <cond> {` or `if <cond>:`
+        if t.starts_with("if ") && (t.ends_with("{") || t.ends_with(":")) {
+            let is_braced = t.ends_with("{")
+            let if_indent = fl_leading_spaces(raw)
+            let cond_str = fl_slice_owned(t, 3, t.len() - 1).trim()
+            let .Some(cond_val) = fl_eval_expr(cond_str, env.view_of()) else { return .None }
+            let cond_true = match cond_val {
+                .Bool { v: b } => b
+                .Int { v: k } => k != 0
+            }
+            i += 1
+            if !cond_true {
+                // Skip if block
+                if is_braced {
+                    let depth: u64 = 1
+                    while i < n && depth > 0 {
+                        let bt = lines[i].trim()
+                        loop (k: u64 = 0) {
+                            if k >= bt.len() { break }
+                            if bt.byte(k) == 123 { depth += 1 }
+                            else if bt.byte(k) == 125 && depth > 0 { depth -= 1 }
+                            continue(k + 1)
+                        }
+                        i += 1
+                    }
+                } else {
+                    while i < n {
+                        let bt = lines[i].trim()
+                        if bt.is_empty() || is_comment_line(bt) {
+                            i += 1
+                            continue
+                        }
+                        let cur_indent = fl_leading_spaces(lines[i])
+                        if cur_indent <= if_indent { break }
+                        i += 1
+                    }
+                }
+            }
+            continue
+        }
+
+        // `return <expr>`
+        if t.starts_with("return ") {
+            let expr = fl_slice_owned(t, 7, t.len()).trim()
+            let clean = if expr.ends_with(";") { fl_slice_owned(expr, 0, expr.len() - 1).trim() } else { expr }
+            return fl_eval_expr(clean, env.view_of())
+        }
+
+        // `let x = <expr>` or `x = <expr>` (ensure `=` is not `==`, `!=`, `<=`, `>=`)
+        let stmt = if t.starts_with("let ") {
+            fl_slice_owned(t, 4, t.len()).trim()
+        } else {
+            t.clone()
+        }
+        let assign_eq: Option<u64> = .None
+        loop (k: u64 = 0) {
+            if k >= stmt.len() { break }
+            if stmt.byte(k) == 61 {
+                let prev_op = k > 0 && (stmt.byte(k - 1) == 61 || stmt.byte(k - 1) == 33 || stmt.byte(k - 1) == 60 || stmt.byte(k - 1) == 62)
+                let next_eq = k + 1 < stmt.len() && stmt.byte(k + 1) == 61
+                if !prev_op && !next_eq {
+                    assign_eq = .Some(k)
+                    break
+                }
+            }
+            continue(k + 1)
+        }
+        if assign_eq is .Some(eq_pos) {
+            let lhs_raw = fl_slice_owned(stmt, 0, eq_pos).trim()
+            let name_end = if fl_find_substr(lhs_raw, ":") is .Some(ci) { ci } else { lhs_raw.len() }
+            let var_name = fl_slice_owned(lhs_raw, 0, name_end).trim()
+            let rhs_raw = fl_slice_owned(stmt, eq_pos + 1, stmt.len()).trim()
+            let rhs = if rhs_raw.ends_with(";") { fl_slice_owned(rhs_raw, 0, rhs_raw.len() - 1).trim() } else { rhs_raw }
+            let .Some(val) = fl_eval_expr(rhs, env.view_of()) else { return .None }
+            fl_set_binding(mut env, var_name, val)
+            i += 1
+            continue
+        }
+
+        // Trailing expression (e.g. `false` or `a + b`)
+        let clean_expr = if t.ends_with(";") { fl_slice_owned(t, 0, t.len() - 1).trim() } else { t }
+        last_val = fl_eval_expr(clean_expr, env.view_of())
+        i += 1
+    }
+
+    last_val
+}
+
+priv fn fl_extract_paren_with_end(s: str, open_idx: u64) -> Option<(str, u64)> {
+    let n = s.len()
+    if open_idx >= n || s.byte(open_idx) != 40 {
+        return .None
+    }
+    let depth: u64 = 0
+    loop (i: u64 = open_idx) {
+        if i >= n { return .None }
+        let b = s.byte(i)
+        if b == 40 {
+            depth += 1
+        } else if b == 41 {
+            depth -= 1
+            if depth == 0 {
+                return .Some((fl_slice_owned(s, open_idx + 1, i), i))
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fl_parse_call_expr(call_str: str) -> Option<(str, Vec<FlEvalVal>)> {
+    let t = call_str.trim()
+    let .Some(open_idx) = fl_find_substr(t, "(") else { return .None }
+    let fname = fl_slice_owned(t, 0, open_idx).trim()
+    if fname.is_empty() { return .None }
+    // Validate fname is a single clean identifier (no spaces or operators)
+    loop (fi: u64 = 0) {
+        if fi >= fname.len() { break }
+        if !fl_is_word(fname.byte(fi)) { return .None }
+        continue(fi + 1)
+    }
+    let .Some(paren_pair) = fl_extract_paren_with_end(t, open_idx) else { return .None }
+    // Require FULL expression consumption: ZERO trailing tokens (rejects `gate(2) or 1`!)
+    if paren_pair.1 + 1 != t.len() {
+        return .None
+    }
+    let inner = paren_pair.0
+    let empty_env: Vec<FlBinding> = []
+    let args: Vec<FlEvalVal> = []
+    if !inner.trim().is_empty() {
+        for part in inner.split(",") {
+            let .Some(av) = fl_eval_expr(part.trim(), empty_env.view_of()) else { return .None }
+            args.push(av)
+        }
+    }
+    .Some((fname, args))
+}
+
+priv fn fl_starts_with_keyword(low: str, kw: str) -> bool {
+    let kn = kw.len()
+    if low.len() < kn || !low.starts_with(kw) {
+        return false
+    }
+    low.len() == kn || !fl_is_word(low.byte(kn))
+}
+
+priv fn fl_strip_line_comment_lang(raw: str, is_python: bool) -> str {
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 34 || b == 39 || (!is_python && b == 96) {
+            i = fl_skip_string(raw, i)
+            continue
+        }
+        if (is_python && b == 35) || (!is_python && b == 47 && i + 1 < raw.len() && raw.byte(i + 1) == 47) {
+            return fl_slice_owned(raw, 0, i).trim()
+        }
+        i += 1
+    }
+    raw.clone()
+}
+
+priv fn fl_test_code_is_python(test_code: str) -> bool {
+    // Hash-prefixed metadata and shebangs are only fallback hints. Prefer
+    // concrete syntax before interpreting comment and string delimiters.
+    let hint_python = true
+    let depth: u64 = 0
+    let continued = false
+    for raw_line in test_code.lines() {
+        let low = fl_lower(raw_line.trim())
+        if low.is_empty() { continue }
+        if low.starts_with("#include") || low.starts_with("#define") { return false }
+        if low.starts_with("#") {
+            if low.starts_with("#!") { hint_python = low.contains("python") }
+            else if low.starts_with("#[") { hint_python = false }
+            continue
+        }
+        if low.starts_with("//") { return continued || depth > 0 }
+        if low.starts_with("fn ") || low.starts_with("pub fn ") || low.starts_with("test \"")
+            || low.starts_with("function ") || low.starts_with("async function ")
+            || low.starts_with("const ") || low.starts_with("let ") || low.starts_with("var ")
+            || low.ends_with(") {") || low.ends_with("=> {") || low == "{"
+            || low.starts_with("assert_eq!(") || low.starts_with("/*")
+        {
+            return false
+        }
+        if low.starts_with("def ") || low.starts_with("async def ") || low.starts_with("@pytest")
+            || low.starts_with("@unittest") || low.starts_with("self.assert")
+            || low.starts_with("from ") || low.starts_with("import ") || low.starts_with("assert ")
+            || (fl_python_suite_header(low) && low.contains(":"))
+        {
+            return true
+        }
+        let i: u64 = 0
+        continued = false
+        while i < low.len() {
+            let b = low.byte(i)
+            if b == 35 { break }
+            if b == 34 || b == 39 {
+                if i + 2 < low.len() && low.byte(i + 1) == b && low.byte(i + 2) == b { return true }
+                i = fl_skip_string(low, i)
+                continue
+            }
+            if b == 96 { return false }
+            if b == 40 || b == 91 || b == 123 { depth += 1 }
+            else if (b == 41 || b == 93 || b == 125) && depth > 0 { depth -= 1 }
+            continued = b == 92
+            i += 1
+        }
+    }
+    hint_python
+}
+
+priv fn fl_is_unconditional_terminator(low: str) -> bool {
+    fl_starts_with_keyword(low, "return")
+        || fl_starts_with_keyword(low, "raise")
+        || fl_starts_with_keyword(low, "break")
+        || fl_starts_with_keyword(low, "continue")
+        || fl_starts_with_keyword(low, "throw")
+        || low.starts_with("pytest.skip(")
+        || low.starts_with("self.skiptest(")
+        || low.starts_with("sys.exit(")
+        || low.starts_with("panic!(")
+}
+
+priv fn fl_is_skip_decorator(low: str) -> bool {
+    low.starts_with("@pytest.mark.skip")
+        || low.starts_with("@unittest.skip")
+        || low == "#[ignore]"
+}
+
+// Visit one indentation level. A conditional can block the following
+// statement only when no reachable arm falls through and no arm is left
+// to choose. Each nested suite has its own chain and returns its exit bit.
+priv fn fl_visit_python_suite(
+    stmts: [FlPythonStatement],
+    mut pos: u64,
+    depth: u64,
+    mut live: Vec<str>,
+) -> bool {
+    let indent = stmts[pos].indent
+    let dead = false
+    let skip_definition = false
+    let chain = false
+    let remaining = true
+    let falls_through = false
+    while pos < stmts.len() && stmts[pos].indent >= indent {
+        let stmt = stmts[pos]
+        pos += 1
+        if dead || stmt.indent != indent { continue }
+        let low = fl_lower(stmt.text)
+        if fl_is_skip_decorator(low) {
+            skip_definition = true
+            continue
+        }
+        if low.starts_with("@") { continue }
+        let header = stmt.colon < stmt.text.len()
+        let is_if = header && fl_starts_with_keyword(low, "if")
+        let is_elif = header && chain && fl_starts_with_keyword(low, "elif")
+        let is_else = header && chain && fl_starts_with_keyword(low, "else")
+        if !is_elif && !is_else {
+            chain = is_if
+            remaining = true
+            falls_through = false
+        }
+        if !header {
+            skip_definition = false
+            dead = fl_is_unconditional_terminator(low)
+            if !dead { live.push(stmt.text.clone()) }
+            continue
+        }
+        let reachable = !skip_definition
+        skip_definition = false
+        if chain || fl_starts_with_keyword(low, "while") {
+            let offset: u64 = if is_if { 2 } else if chain { 4 } else { 5 }
+            let cond = fl_strip_spaces(fl_slice_owned(low, offset, stmt.colon))
+            let impossible = cond == "false" || cond == "0" || cond == "(false)" || cond == "(0)"
+            reachable = reachable && remaining && !impossible
+            if is_else || fl_is_literal_truthy(cond) { remaining = false }
+        }
+        let exits = false
+        if pos < stmts.len() && stmts[pos].indent > indent {
+            // Python limits indentation nesting to 100. Unsupported input
+            // cannot contribute assertions past this boundary.
+            if depth >= 100 {
+                pos = stmts.len()
+                return true
+            }
+            if reachable {
+                exits = fl_visit_python_suite(stmts, mut pos, depth + 1, mut live)
+            } else {
+                while pos < stmts.len() && stmts[pos].indent > indent { pos += 1 }
+            }
+        }
+        if chain {
+            falls_through = falls_through || (reachable && !exits)
+            dead = !remaining && !falls_through
+            if is_else { chain = false }
+        }
+    }
+    dead
+}
+
+priv fn fl_live_python_statements(code: str) -> Vec<str> {
+    let stmts = fl_python_statements(code)
+    let live: Vec<str> = []
+    let pos: u64 = 0
+    while pos < stmts.len() {
+        let _ = fl_visit_python_suite(stmts.view_of(), mut pos, 0, mut live)
+    }
+    live
+}
+
+// Non-Python lines carry block comments and template literals across
+// newlines. Consume their contents before examining assertion anchors.
+priv fn fl_live_brace_statements(test_code: str) -> Vec<str> {
+    let live: Vec<str> = []
+    let skip_depth: u64 = 0
+    let pending_skip = false
+    let literal: u8 = 0
+    let in_comment = false
+    let depth: u64 = 0
+    for raw in test_code.lines() {
+        let before = depth
+        let continued = in_comment || literal != 0
+        if !continued && raw.trim().starts_with("#!") { continue }
+        let i: u64 = 0
+        while i < raw.len() {
+            let b = raw.byte(i)
+            if in_comment {
+                if b == 42 && i + 1 < raw.len() && raw.byte(i + 1) == 47 {
+                    in_comment = false
+                    i += 1
+                }
+            } else if literal != 0 {
+                if b == 92 { i += 1 }
+                else if b == literal {
+                    if b == 96 {
+                        literal = 0
+                    } else if i + 2 < raw.len() && raw.byte(i + 1) == b && raw.byte(i + 2) == b {
+                        literal = 0
+                        i += 2
+                    }
+                }
+            } else if b == 96 {
+                literal = b
+            } else if (b == 34 || b == 39) && i + 2 < raw.len() && raw.byte(i + 1) == b && raw.byte(i + 2) == b {
+                literal = b
+                i += 2
+            } else if b == 34 || b == 39 {
+                i = fl_skip_string(raw, i)
+                continue
+            } else if b == 47 && i + 1 < raw.len() && raw.byte(i + 1) == 47 {
+                break
+            } else if b == 47 && i + 1 < raw.len() && raw.byte(i + 1) == 42 {
+                in_comment = true
+                i += 1
+            } else if b == 123 {
+                depth += 1
+            } else if b == 125 && depth > 0 {
+                depth -= 1
+            }
+            i += 1
+        }
+        if skip_depth > 0 {
+            if depth < skip_depth { skip_depth = 0 }
+            continue
+        }
+        if continued { continue }
+        let t = fl_strip_line_comment_lang(raw.trim(), false)
+        if t == "#[ignore]" {
+            pending_skip = true
+            continue
+        }
+        if t.is_empty() || is_comment_line(t) || t.starts_with("/*") { continue }
+        let clean = if t.ends_with(";") { fl_slice_owned(t, 0, t.len() - 1).trim() } else { t }
+        let low = fl_lower(clean)
+        if pending_skip || low == "if false {" || low == "if 0 {" || low == "while false {" || low == "while 0 {" {
+            pending_skip = false
+            if depth > before { skip_depth = before + 1 }
+            continue
+        }
+        if fl_is_unconditional_terminator(low) {
+            if before == 0 { break }
+            skip_depth = before
+            continue
+        }
+        live.push(clean)
+    }
+    live
+}
+
+@derive(Copy)
+priv struct FlTopCmpSplit {
+    pub rejected: bool,
+    pub found_eq_ne: bool,
+    pub op_pos: u64,
+    pub expect_eq: bool,
+}
+
+// Inspect `assert <body>` at paren depth 0 so compound boolean assertions like
+// `assert gate(2) == True or (True)` and `assert gate(12) != True or (True)` or
+// chained comparisons are NEVER split into synthetic differential kills!
+priv fn fl_analyze_assert_body(body: str) -> FlTopCmpSplit {
+    let n = body.len()
+    let depth: u64 = 0u64
+    let cmp_count: u64 = 0u64
+    let found_eq_ne = false
+    let op_pos: u64 = 0u64
+    let expect_eq = true
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = body.byte(i)
+        if b == 34 || b == 39 || b == 96 {
+            return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+        }
+        if b == 40 {
+            depth += 1u64
+            i += 1u64
+            continue
+        }
+        if b == 41 {
+            if depth == 0u64 {
+                return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+            }
+            depth -= 1u64
+            i += 1u64
+            continue
+        }
+        if depth == 0u64 {
+            if b == 44 || b == 59 || b == 63 || b == 58 {
+                return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+            }
+            if i + 1 < n {
+                let b2 = body.byte(i + 1)
+                if (b == 124 && b2 == 124) || (b == 38 && b2 == 38) {
+                    return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+                }
+                if (b == 61 && b2 == 61) || (b == 33 && b2 == 61) {
+                    cmp_count += 1u64
+                    if cmp_count > 1u64 {
+                        return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+                    }
+                    found_eq_ne = true
+                    op_pos = i
+                    expect_eq = b == 61
+                    i += 2u64
+                    continue
+                }
+                if (b == 60 && b2 == 61) || (b == 62 && b2 == 61) {
+                    return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+                }
+            }
+            if b == 60 || b == 62 {
+                return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+            }
+            if fl_is_alpha(b) || b == 95 {
+                let start = i
+                while i < n && fl_is_word(body.byte(i)) {
+                    i += 1u64
+                }
+                let word = fl_lower(fl_slice_owned(body, start, i))
+                if word == "or" || word == "and" || word == "if" || word == "else" || word == "lambda" || word == "is" || word == "in" {
+                    return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+                }
+                continue
+            }
+        }
+        i += 1u64
+    }
+
+    if depth != 0u64 {
+        return FlTopCmpSplit { rejected: true, found_eq_ne: false, op_pos: 0u64, expect_eq: true }
+    }
+    FlTopCmpSplit {
+        rejected: false,
+        found_eq_ne: found_eq_ne,
+        op_pos: op_pos,
+        expect_eq: expect_eq,
+    }
+}
+
+priv fn fl_extract_anchored_paren_inner(clean: str, open_idx: u64) -> Option<str> {
+    let .Some(pair) = fl_extract_paren_with_end(clean, open_idx) else { return .None }
+    // Require FULL statement consumption (rejects `self.assertTrue(gate(2)) or 1`!)
+    if pair.1 + 1 != clean.len() {
+        return .None
+    }
+    .Some(pair.0)
+}
+
+priv fn fl_extract_assertions(test_code: str) -> Vec<FlParsedAssert> {
+    let out: Vec<FlParsedAssert> = []
+    let empty_env: Vec<FlBinding> = []
+    let candidates = if fl_test_code_is_python(test_code) {
+        fl_live_python_statements(test_code)
+    } else {
+        fl_live_brace_statements(test_code)
+    }
+    for clean in candidates {
+        let low = fl_lower(clean)
+
+        // STRICTLY ANCHORED assertion statements only (rejects `1 or self.assertTrue(...)`!)
+        if low.starts_with("assert_eq!(") {
+            if fl_extract_anchored_paren_inner(clean, 10u64) is .Some(inner) {
+                if fl_split_top_level_comma(inner) is .Some(pair) {
+                    if fl_parse_call_expr(pair.0) is .Some(call_p) {
+                        if fl_eval_expr(pair.1, empty_env.view_of()) is .Some(exp) {
+                            out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: exp, expect_eq: true })
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if low.starts_with("self.assertequal(") || low.starts_with("assertequal(") {
+            let open_idx: u64 = if low.starts_with("self.assertequal(") { 16u64 } else { 11u64 }
+            if fl_extract_anchored_paren_inner(clean, open_idx) is .Some(inner) {
+                if fl_split_top_level_comma(inner) is .Some(pair) {
+                    if fl_parse_call_expr(pair.0) is .Some(call_p) {
+                        if fl_eval_expr(pair.1, empty_env.view_of()) is .Some(exp) {
+                            out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: exp, expect_eq: true })
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if low.starts_with("self.asserttrue(") || low.starts_with("asserttrue(") {
+            let open_idx: u64 = if low.starts_with("self.asserttrue(") { 15u64 } else { 10u64 }
+            if fl_extract_anchored_paren_inner(clean, open_idx) is .Some(inner) {
+                if fl_parse_call_expr(inner) is .Some(call_p) {
+                    out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: true }, expect_eq: true })
+                }
+            }
+            continue
+        }
+        if low.starts_with("self.assertfalse(") || low.starts_with("assertfalse(") {
+            let open_idx: u64 = if low.starts_with("self.assertfalse(") { 16u64 } else { 11u64 }
+            if fl_extract_anchored_paren_inner(clean, open_idx) is .Some(inner) {
+                if fl_parse_call_expr(inner) is .Some(call_p) {
+                    out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: false }, expect_eq: true })
+                }
+            }
+            continue
+        }
+
+        // `assert <expr>` — reject compound boolean/chained comparisons fail-closed!
+        if low.starts_with("assert ") {
+            let body = fl_slice_owned(clean, 7, clean.len()).trim()
+            let split = fl_analyze_assert_body(body)
+            if split.rejected {
+                continue
+            }
+            if split.found_eq_ne {
+                let lhs = fl_slice_owned(body, 0, split.op_pos).trim()
+                let rhs = fl_slice_owned(body, split.op_pos + 2, body.len()).trim()
+                if fl_parse_call_expr(lhs) is .Some(call_p) {
+                    if fl_eval_expr(rhs, empty_env.view_of()) is .Some(exp) {
+                        out.push(FlParsedAssert {
+                            func_name: call_p.0,
+                            args: call_p.1,
+                            expected: exp,
+                            expect_eq: split.expect_eq,
+                        })
+                    }
+                }
+            } else if body.starts_with("not ") {
+                let inner = fl_slice_owned(body, 4, body.len()).trim()
+                if fl_parse_call_expr(inner) is .Some(call_p) {
+                    out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: false }, expect_eq: true })
+                }
+            } else if body.starts_with("!") {
+                let inner = fl_slice_owned(body, 1, body.len()).trim()
+                if fl_parse_call_expr(inner) is .Some(call_p) {
+                    out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: false }, expect_eq: true })
+                }
+            } else if fl_parse_call_expr(body) is .Some(call_p) {
+                out.push(FlParsedAssert { func_name: call_p.0, args: call_p.1, expected: .Bool { v: true }, expect_eq: true })
+            }
+        }
+    }
+    out
+}
+
+// Returns: 1 = passed, 0 = failed (clean execution, wrong value), -1 = unsupported execution
+priv fn fl_assert_outcome(func: FlParsedFunc, a: FlParsedAssert) -> i64 {
+    let .Some(actual) = fl_exec_func(func, a.args.view_of()) else { return -1 }
+    let eq = fl_val_eq(actual, a.expected)
+    let ok = if a.expect_eq { eq } else { !eq }
+    if ok { 1 } else { 0 }
+}
+
+priv fn run_mutation_witness_engine(
+    source_code: str,
+    test_code: str,
+    mut findings: Vec<FalsifyFinding>,
+) -> (u64, u64, u64, bool) {
+    if source_code.trim().is_empty() && test_code.trim().is_empty() {
+        return (0u64, 0u64, 0u64, false)
+    }
+
+    let sites = generate_mutants(source_code)
+    let base_funcs = fl_parse_functions(source_code)
+    let asserts = fl_extract_assertions(test_code)
+
+    let generated = sites.len()
+    let killed: u64 = 0
+    let survived: u64 = 0
+
+    for site in sites {
+        let mut_killed = false
+        let survival_reason = "no executable assertions target mutated function"
+
+        if !site.func_name.is_empty() {
+            if fl_find_func_by_name(base_funcs.view_of(), site.func_name) is .Some(b_idx) {
+                let base_fn = base_funcs[b_idx]
+                let mut_funcs = fl_parse_functions(site.mutated_source)
+                let m_idx_opt = fl_find_func_by_name(mut_funcs.view_of(), site.func_name)
+
+                let matching_asserts: u64 = 0
+                let base_all_pass = true
+                let any_mut_fail = false
+
+                for a in asserts {
+                    if a.func_name != site.func_name { continue }
+                    matching_asserts += 1
+                    let base_out = fl_assert_outcome(base_fn, a)
+                    if base_out != 1 {
+                        base_all_pass = false
+                    } else if m_idx_opt is .Some(m_idx) {
+                        // Distinguish clean differential failure (0) from unsupported execution (-1)!
+                        let mut_out = fl_assert_outcome(mut_funcs[m_idx], a)
+                        if mut_out == 0 {
+                            any_mut_fail = true
+                        }
+                    }
+                }
+
+                if matching_asserts == 0u64 {
+                    survival_reason = "no executable assertions call mutated function '${site.func_name}'"
+                } else if !base_all_pass {
+                    survival_reason = "baseline assertions failed or unsupported before applying mutant"
+                } else if any_mut_fail {
+                    mut_killed = true
+                } else {
+                    survival_reason = "mutant passed all baseline-passing assertions (survived)"
+                }
+            }
+        }
+
+        if mut_killed {
+            killed += 1
+        } else {
+            survived += 1
+            fl_push_finding(
+                mut findings,
+                "mutation_witness",
+                "MUTATION_SURVIVED_TDD_THEATER",
+                "P1",
+                "line:${site.line_no} (${site.op} -> ${site.mutated_op})",
+                survival_reason,
+            )
+        }
+    }
+
+    let tdd_theater_detected = generated > 0u64 && killed == 0u64
+    (generated, killed, survived, tdd_theater_detected)
+}
+
+// ============================================================================
+// 6. Fail-Closed SecureMap JSON Extraction & Report Encoding
+// ============================================================================
+
+priv fn sm_require_opt_str(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    mut findings: Vec<FalsifyFinding>,
+) -> Option<str> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    match v.as_str_view() {
+        .Some(sv) => .Some(sv.to_owned()),
+        .None => {
+            fl_push_finding(
+                mut findings,
+                "payload",
+                "INVALID_SCHEMA",
+                "P0",
+                key,
+                "field '$key' must be a JSON string",
+            )
+            .None
+        }
+    }
+}
+
+priv fn sm_require_opt_bool(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    mut findings: Vec<FalsifyFinding>,
+) -> bool {
+    let .Some(v) = m.get_view_str(key) else { return false }
+    match v.as_bool() {
+        .Some(b) => b,
+        .None => {
+            fl_push_finding(
+                mut findings,
+                "payload",
+                "INVALID_SCHEMA",
+                "P0",
+                key,
+                "field '$key' must be a JSON boolean",
+            )
+            false
+        }
+    }
+}
+
+priv fn sm_require_opt_str_vec(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    mut findings: Vec<FalsifyFinding>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = m.get_view_str(key) else { return out }
+    if !v.is_array() {
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "INVALID_SCHEMA",
+            "P0",
+            key,
+            "field '$key' must be a JSON array of strings",
+        )
+        return out
+    }
+    let n = v.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if v.at_view(i) is .Some(elem) {
+            if elem.as_str_view() is .Some(sv) {
+                out.push(sv.to_owned())
+            } else {
+                fl_push_finding(
+                    mut findings,
+                    "payload",
+                    "INVALID_SCHEMA",
+                    "P0",
+                    "$key[$i]",
+                    "element $i of '$key' must be a JSON string",
+                )
+            }
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn sm_require_opt_numeric_token_vec(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    mut findings: Vec<FalsifyFinding>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = m.get_view_str(key) else { return out }
+    if !v.is_array() {
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "INVALID_SCHEMA",
+            "P0",
+            key,
+            "field '$key' must be a JSON array of strings or numbers",
+        )
+        return out
+    }
+    let n = v.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if v.at_view(i) is .Some(elem) {
+            if elem.as_str_view() is .Some(sv) {
+                out.push(sv.to_owned())
+            } else if elem.is_number() {
+                out.push(elem.encode())
+            } else {
+                fl_push_finding(
+                    mut findings,
+                    "payload",
+                    "INVALID_SCHEMA",
+                    "P0",
+                    "$key[$i]",
+                    "element $i of '$key' must be a JSON string or number",
+                )
+            }
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn sm_require_opt_f64_vec(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    mut findings: Vec<FalsifyFinding>,
+) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let .Some(v) = m.get_view_str(key) else { return out }
+    if v.is_number() {
+        if v.as_f64() is .Some(num) {
+            out.push(num)
+            return out
+        }
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "INVALID_SCHEMA",
+            "P0",
+            key,
+            "field '$key' is not a valid finite f64 number",
+        )
+        return out
+    }
+    if !v.is_array() {
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "INVALID_SCHEMA",
+            "P0",
+            key,
+            "field '$key' must be a JSON number or array of numbers",
+        )
+        return out
+    }
+    let n = v.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if v.at_view(i) is .Some(elem) {
+            if elem.is_number() && elem.as_f64() is .Some(num) {
+                out.push(num)
+            } else {
+                fl_push_finding(
+                    mut findings,
+                    "payload",
+                    "INVALID_SCHEMA",
+                    "P0",
+                    "$key[$i]",
+                    "element $i of '$key' must be a JSON number",
+                )
+            }
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn sm_require_opt_i64_vec(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    mut findings: Vec<FalsifyFinding>,
+) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let .Some(v) = m.get_view_str(key) else { return out }
+    if !v.is_array() {
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "INVALID_SCHEMA",
+            "P0",
+            key,
+            "field '$key' must be a JSON array of 64-bit integers",
+        )
+        return out
+    }
+    let n = v.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if v.at_view(i) is .Some(elem) {
+            if elem.is_number() && elem.as_i64() is .Some(num) {
+                out.push(num)
+            } else {
+                fl_push_finding(
+                    mut findings,
+                    "payload",
+                    "INVALID_SCHEMA",
+                    "P0",
+                    "$key[$i]",
+                    "element $i of '$key' must be a 64-bit JSON integer",
+                )
+            }
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn fl_push_json_str_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: str) {
+    if !first { out.push_byte(44) }
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    std.json.push_str(mut out, val)
+}
+
+priv fn fl_push_json_u64_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: u64) {
+    if !first { out.push_byte(44) }
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    out.push_u64(val)
+}
+
+priv fn fl_push_json_bool_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: bool) {
+    if !first { out.push_byte(44) }
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn fl_error_json(reason: str, elapsed_ms: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123)
+    fl_push_json_bool_kv(mut out, true, "ok", false)
+    fl_push_json_str_kv(mut out, false, "error", reason)
+    fl_push_json_u64_kv(mut out, false, "elapsed_ms", elapsed_ms)
+    fl_push_json_u64_kv(mut out, false, "budget_ms", fl_budget_ms())
+    fl_push_json_u64_kv(mut out, false, "null_work_findings", 0u64)
+    fl_push_json_u64_kv(mut out, false, "win32_path_findings", 0u64)
+    fl_push_json_u64_kv(mut out, false, "numeric_findings", 0u64)
+    fl_push_json_u64_kv(mut out, false, "mutants_generated", 0u64)
+    fl_push_json_u64_kv(mut out, false, "mutants_killed", 0u64)
+    fl_push_json_u64_kv(mut out, false, "mutants_survived", 0u64)
+    fl_push_json_bool_kv(mut out, false, "tdd_theater_detected", false)
+    out.push_str(",\"findings\":[]}")
+    out.to_str() ?? "{\"ok\":false,\"error\":\"invalid_json\",\"findings\":[]}"
+}
+
+/// Deterministic JSON encoder for a `FalsifyReport`.
+pub fn encode_falsify_report_json(report: FalsifyReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_byte(123)
+    fl_push_json_bool_kv(mut out, true, "ok", report.ok)
+    fl_push_json_u64_kv(mut out, false, "elapsed_ms", report.elapsed_ms)
+    fl_push_json_u64_kv(mut out, false, "budget_ms", report.budget_ms)
+    fl_push_json_u64_kv(mut out, false, "null_work_findings", report.null_work_findings)
+    fl_push_json_u64_kv(mut out, false, "win32_path_findings", report.win32_path_findings)
+    fl_push_json_u64_kv(mut out, false, "numeric_findings", report.numeric_findings)
+    fl_push_json_u64_kv(mut out, false, "mutants_generated", report.mutants_generated)
+    fl_push_json_u64_kv(mut out, false, "mutants_killed", report.mutants_killed)
+    fl_push_json_u64_kv(mut out, false, "mutants_survived", report.mutants_survived)
+    fl_push_json_bool_kv(mut out, false, "tdd_theater_detected", report.tdd_theater_detected)
+    out.push_str(",\"findings\":[")
+    let n = report.findings.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0 { out.push_byte(44) }
+        let f = report.findings[i]
+        out.push_byte(123)
+        fl_push_json_str_kv(mut out, true, "pack", f.pack)
+        fl_push_json_str_kv(mut out, false, "code", f.code)
+        fl_push_json_str_kv(mut out, false, "severity", f.severity)
+        fl_push_json_str_kv(mut out, false, "target", f.target)
+        fl_push_json_str_kv(mut out, false, "detail", f.detail)
+        out.push_byte(125)
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    out.to_str() ?? fl_error_json("encoding_error", report.elapsed_ms)
+}
+
+priv fn build_report(
+    start_ns: u64,
+    end_ns: u64,
+    mut_gen: u64,
+    mut_kill: u64,
+    mut_surv: u64,
+    theater: bool,
+    move findings: Vec<FalsifyFinding>,
+) -> FalsifyReport {
+    let nw_count: u64 = 0
+    let w32_count: u64 = 0
+    let num_count: u64 = 0
+    for f in findings {
+        if f.pack == "null_work" {
+            nw_count += 1
+        } else if f.pack == "win32_path" {
+            w32_count += 1
+        } else if f.pack == "numeric_boundary" {
+            num_count += 1
+        }
+    }
+    let elapsed = fl_elapsed_ms(start_ns, end_ns)
+    let budget = fl_budget_ms()
+    let ok = findings.is_empty() && mut_surv == 0u64 && !theater && elapsed < budget
+
+    FalsifyReport {
+        ok: ok,
+        elapsed_ms: elapsed,
+        budget_ms: budget,
+        null_work_findings: nw_count,
+        win32_path_findings: w32_count,
+        numeric_findings: num_count,
+        mutants_generated: mut_gen,
+        mutants_killed: mut_kill,
+        mutants_survived: mut_surv,
+        tdd_theater_detected: theater,
+        findings: findings,
+    }
+}
+
+priv fn make_invalid_report(start_ns: u64, end_ns: u64, target: str, detail: str) -> FalsifyReport {
+    let findings: Vec<FalsifyFinding> = []
+    fl_push_finding(mut findings, "payload", "INVALID_JSON", "P0", target, detail)
+    build_report(start_ns, end_ns, 0u64, 0u64, 0u64, false, move findings)
+}
+
+// ============================================================================
+// 7. Public Orchestration Entry Points
+// ============================================================================
+
+/// Evaluates an already-decoded JSON object across all 4 shift-left falsification packs
+/// (single JSON decode — no duplicate SecureMap parsing).
+pub fn evaluate_falsify_root(
+    root: std.SecureMap<str, std.json.Value>,
+    start_ns: u64,
+) -> FalsifyReport needs { std.sys.Clock } {
+    let files = wc_parse_files(cli_map_get_str(root, "diff"))
+    fl_evaluate_files(root, start_ns, files.view_of())
+}
+
+priv fn fl_evaluate_files(
+    root: std.SecureMap<str, std.json.Value>,
+    start_ns: u64,
+    files: [FileRecord],
+) -> FalsifyReport needs { std.sys.Clock } {
+    let findings: Vec<FalsifyFinding> = []
+
+    // Engine 1: Null-Work Integrity Trap (fail-closed schema validation on present fields)
+    let diff_opt = sm_require_opt_str(root, "diff", mut findings)
+    let has_diff = diff_opt.is_some()
+    let diff_text = diff_opt ?? ""
+    let source_code = sm_require_opt_str(root, "source_code", mut findings) ?? ""
+    let wrapper_code = sm_require_opt_str(root, "wrapper_code", mut findings) ?? ""
+    let generic_code = sm_require_opt_str(root, "code", mut findings) ?? ""
+    let test_code = sm_require_opt_str(root, "test_code", mut findings) ?? ""
+    // Validate optional witness/target string fields if present
+    let _tp = sm_require_opt_str(root, "target_path", mut findings)
+    let _fp = sm_require_opt_str(root, "file_path", mut findings)
+    let _tc = sm_require_opt_str(root, "target_content", mut findings)
+    let _gj = sm_require_opt_str(root, "graveyard_jsonl", mut findings)
+    let _wj = sm_require_opt_str(root, "witnesses_jsonl", mut findings)
+    let _aj = sm_require_opt_str(root, "astra_receipts_jsonl", mut findings)
+
+    run_null_work_engine(
+        has_diff,
+        diff_text,
+        files,
+        source_code,
+        wrapper_code,
+        generic_code,
+        test_code,
+        mut findings,
+    )
+
+    // Engine 2: Win32 Adversarial Path Fuzz Pack
+    let paths = sm_require_opt_str_vec(root, "paths", mut findings)
+    let path_findings = run_win32_path_fuzz_pack(paths.view_of())
+    for f in path_findings {
+        findings.push(FalsifyFinding {
+            pack: f.pack.clone(),
+            code: f.code.clone(),
+            severity: f.severity.clone(),
+            target: f.target.clone(),
+            detail: f.detail.clone(),
+        })
+    }
+
+    let include_builtin_fuzz = sm_require_opt_bool(root, "include_builtin_fuzz", mut findings)
+    if include_builtin_fuzz {
+        let seeded_paths = win32_adversarial_fuzz_paths()
+        for sp in seeded_paths {
+            let sf = scan_win32_path(sp)
+            if sf.is_empty() {
+                fl_push_finding(
+                    mut findings,
+                    "win32_path",
+                    "WIN32_FUZZ_ESCAPE",
+                    "P0",
+                    sp,
+                    "seeded Win32 adversarial path escaped detection",
+                )
+            } else {
+                for f in sf {
+                    findings.push(FalsifyFinding {
+                        pack: f.pack.clone(),
+                        code: f.code.clone(),
+                        severity: f.severity.clone(),
+                        target: f.target.clone(),
+                        detail: f.detail.clone(),
+                    })
+                }
+            }
+        }
+    }
+
+    // Reject ambiguous simultaneous target/content aliases BEFORE replay!
+    if root.contains_str("target_path") && root.contains_str("file_path") {
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "AMBIGUOUS_ALIAS_FIELDS",
+            "P0",
+            "target_path",
+            "cannot provide both 'target_path' and alias 'file_path' simultaneously",
+        )
+    }
+    if root.contains_str("target_content") && root.contains_str("source_code") {
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "AMBIGUOUS_ALIAS_FIELDS",
+            "P0",
+            "target_content",
+            "cannot provide both 'target_content' and alias 'source_code' simultaneously",
+        )
+    }
+
+    // Engine 3: Numeric Boundary Fuzz Pack — reject ambiguous simultaneous aliases!
+    // Never merge `net_savings_deltas` with `deltas` so `[100]` can never offset `[-99]`.
+    if root.contains_str("numeric_values") && root.contains_str("numbers") {
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "AMBIGUOUS_ALIAS_FIELDS",
+            "P0",
+            "numeric_values",
+            "cannot provide both 'numeric_values' and alias 'numbers' simultaneously",
+        )
+    }
+    if root.contains_str("durations_ms") && root.contains_str("duration_ms") {
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "AMBIGUOUS_ALIAS_FIELDS",
+            "P0",
+            "durations_ms",
+            "cannot provide both 'durations_ms' and alias 'duration_ms' simultaneously",
+        )
+    }
+    if root.contains_str("net_savings_deltas") && root.contains_str("deltas") {
+        fl_push_finding(
+            mut findings,
+            "payload",
+            "AMBIGUOUS_ALIAS_FIELDS",
+            "P0",
+            "net_savings_deltas",
+            "cannot provide both 'net_savings_deltas' and alias 'deltas' simultaneously",
+        )
+    }
+
+    let num_values = sm_require_opt_numeric_token_vec(root, "numeric_values", mut findings)
+    let num_alias = sm_require_opt_numeric_token_vec(root, "numbers", mut findings)
+    for nv in num_alias {
+        num_values.push(nv.clone())
+    }
+    let durations_ms = sm_require_opt_f64_vec(root, "durations_ms", mut findings)
+    let dur_alias = sm_require_opt_f64_vec(root, "duration_ms", mut findings)
+    for dv in dur_alias {
+        durations_ms.push(dv)
+    }
+    let elapsed_ns = sm_require_opt_f64_vec(root, "elapsed_ns", mut findings)
+    let deltas = sm_require_opt_i64_vec(root, "net_savings_deltas", mut findings)
+    let delta_alias = sm_require_opt_i64_vec(root, "deltas", mut findings)
+    let _exp_w = sm_require_opt_bool(root, "export_witnesses", mut findings)
+
+    if sm_require_opt_bool(root, "include_builtin_numeric_fuzz", mut findings) {
+        let seeded_nums = [
+            "NaN",
+            "Inf",
+            "-Infinity",
+            "-0.0",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "99999999999999999999999",
+        ]
+        for sn in seeded_nums {
+            num_values.push(sn.clone())
+        }
+        durations_ms.push(-1.0)
+        elapsed_ns.push(-5.0)
+        deltas.push(-9999)
+        deltas.push(1)
+    }
+
+    let num_findings = run_numeric_boundary_pack(
+        num_values.view_of(),
+        durations_ms.view_of(),
+        elapsed_ns.view_of(),
+        deltas.view_of(),
+    )
+    for f in num_findings {
+        findings.push(FalsifyFinding {
+            pack: f.pack.clone(),
+            code: f.code.clone(),
+            severity: f.severity.clone(),
+            target: f.target.clone(),
+            detail: f.detail.clone(),
+        })
+    }
+    if !delta_alias.is_empty() {
+        let alias_findings = run_numeric_boundary_pack([], [], [], delta_alias.view_of())
+        for f in alias_findings {
+            findings.push(FalsifyFinding {
+                pack: f.pack.clone(),
+                code: f.code.clone(),
+                severity: f.severity.clone(),
+                target: f.target.clone(),
+                detail: f.detail.clone(),
+            })
+        }
+    }
+
+    // Engine 4: Semantic AST/Token Mutation Witness Probe
+    let mut_res = run_mutation_witness_engine(source_code, test_code, mut findings)
+    let end_ns = std.sys.Clock.now()
+
+    build_report(
+        start_ns,
+        end_ns,
+        mut_res.0,
+        mut_res.1,
+        mut_res.2,
+        mut_res.3,
+        move findings,
+    )
+}
+
+/// Evaluates an untrusted JSON payload across all 4 shift-left falsification packs.
+pub fn evaluate_falsify_payload(raw_json: str) -> FalsifyReport needs { std.sys.Clock, std.sys.Random } {
+    let start_ns = std.sys.Clock.now()
+    let no_bom = fl_strip_utf8_bom(raw_json)
+    let cleaned = no_bom.trim()
+    if cleaned.is_empty() || !cleaned.starts_with("{") {
+        let end_ns = std.sys.Clock.now()
+        return make_invalid_report(start_ns, end_ns, "payload", "payload must be a non-empty JSON object")
+    }
+
+    let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+        std.json.Bad { .. } => {
+            let end_ns = std.sys.Clock.now()
+            return make_invalid_report(start_ns, end_ns, "payload", "invalid_json")
+        }
+        std.sys.IoError { .. } => {
+            let end_ns = std.sys.Clock.now()
+            return make_invalid_report(start_ns, end_ns, "payload", "randomness_error")
+        }
+    }
+
+    evaluate_falsify_root(root, start_ns)
+}
+
+/// Parses raw JSON, runs all falsification packs, and returns a deterministic JSON report.
+/// Fails closed with `error: "invalid_json"` on empty, non-object, or malformed JSON.
+pub fn run_falsify_json_payload(raw_json: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let start_ns = std.sys.Clock.now()
+    let no_bom = fl_strip_utf8_bom(raw_json)
+    let cleaned = no_bom.trim()
+    if cleaned.is_empty() || !cleaned.starts_with("{") {
+        let end_ns = std.sys.Clock.now()
+        return fl_error_json("invalid_json", fl_elapsed_ms(start_ns, end_ns))
+    }
+
+    let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+        std.json.Bad { .. } => {
+            let end_ns = std.sys.Clock.now()
+            return fl_error_json("invalid_json", fl_elapsed_ms(start_ns, end_ns))
+        }
+        std.sys.IoError { .. } => {
+            let end_ns = std.sys.Clock.now()
+            return fl_error_json("randomness_error", fl_elapsed_ms(start_ns, end_ns))
+        }
+    }
+
+    encode_falsify_report_json(evaluate_falsify_root(root, start_ns))
+}
+
+/// Runs all 4 adversarial falsification packs against built-in seeded fixtures.
+/// Requires only `std.sys.Clock` (no JSON parsing, no `std.sys.Random`).
+pub fn run_falsify_builtin_self_check() -> FalsifyReport needs { std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let findings: Vec<FalsifyFinding> = []
+
+    // 1. Null-work seeded fixture (must trigger all 3 codes)
+    let bad_diff = "diff --git a/foo.py b/foo.py\nindex 111..222 100644\n--- a/foo.py\n+++ b/foo.py\n@@ -0,0 +1 @@\n+# comment only\n"
+    let bad_src = "fn check(x: i64, y: i64) -> bool {\n  let ok = x == y && x > 0 && y < 100\n  if ok == true {\n    return x + 1 > 0\n  }\n  false\n}\n"
+    let bad_wrapper = "let _ = run() catch { _ => true }\n"
+    let bad_test = "@pytest.mark.skip\ndef test_theater():\n    assert True\n"
+    let files = wc_parse_files(bad_diff)
+    run_null_work_engine(true, bad_diff, files.view_of(), bad_src, bad_wrapper, "", bad_test, mut findings)
+
+    // 2. Win32 adversarial path fuzz pack (must emit >= 10 findings)
+    let seeded_paths = win32_adversarial_fuzz_paths()
+    for sp in seeded_paths {
+        let sf = scan_win32_path(sp)
+        if sf.is_empty() {
+            fl_push_finding(
+                mut findings,
+                "win32_path",
+                "WIN32_FUZZ_ESCAPE",
+                "P0",
+                sp,
+                "seeded Win32 adversarial path escaped detection",
+            )
+        } else {
+            for f in sf {
+                findings.push(FalsifyFinding {
+                    pack: f.pack.clone(),
+                    code: f.code.clone(),
+                    severity: f.severity.clone(),
+                    target: f.target.clone(),
+                    detail: f.detail.clone(),
+                })
+            }
+        }
+    }
+
+    // 3. Numeric boundary fuzz pack (must emit >= 6 findings)
+    let seeded_nums = [
+        "NaN",
+        "Inf",
+        "-0.0",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "99999999999999999999999",
+    ]
+    let seeded_durs = [-1.5f64]
+    let seeded_ns = [-42.0f64]
+    let seeded_deltas: Vec<i64> = [-9999i64, 1]
+    let num_findings = run_numeric_boundary_pack(
+        seeded_nums,
+        seeded_durs,
+        seeded_ns,
+        seeded_deltas,
+    )
+    for f in num_findings {
+        findings.push(FalsifyFinding {
+            pack: f.pack.clone(),
+            code: f.code.clone(),
+            severity: f.severity.clone(),
+            target: f.target.clone(),
+            detail: f.detail.clone(),
+        })
+    }
+
+    // 4. Mutation witness probe (must generate >= 3 mutants and detect TDD theater)
+    let mut_res = run_mutation_witness_engine(bad_src, bad_test, mut findings)
+    let end_ns = std.sys.Clock.now()
+
+    build_report(
+        start_ns,
+        end_ns,
+        mut_res.0,
+        mut_res.1,
+        mut_res.2,
+        mut_res.3,
+        move findings,
+    )
+}

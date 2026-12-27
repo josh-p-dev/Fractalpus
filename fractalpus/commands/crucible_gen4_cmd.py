@@ -125,6 +125,12 @@ def _cmd_solve(args: argparse.Namespace) -> int:
         prune_threshold = float(getattr(args, "prune_threshold", DEFAULT_PRUNE_THRESHOLD_GEN4))
         seed = int(getattr(args, "seed", 42))
         provenance = _validate_provenance(getattr(args, "provenance", PROVENANCE_SYNTHETIC))
+        if provenance == PROVENANCE_LIVE:
+            print(
+                "crucible-gen4 solve note: --provenance live_execution downgraded to synthetic_test "
+                "because the offline built-in solver has no live caller runner/verifier attached.",
+                file=sys.stderr,
+            )
 
         solver = SlimTabletBonSolver(
             k_branches=k_branches,
@@ -301,7 +307,11 @@ def register_parser(
         "--provenance",
         default=PROVENANCE_SYNTHETIC,
         choices=(PROVENANCE_LIVE, PROVENANCE_DRY_RUN, PROVENANCE_SYNTHETIC),
-        help="Canonical provenance tag for DecisionEffectV1 emission.",
+        help=(
+            "Canonical provenance tag for DecisionEffectV1 emission. "
+            "The offline built-in solver forces synthetic_test or dry_run and never emits "
+            "live_execution without a live caller runner and verifier."
+        ),
     )
     p_solve.add_argument("--json", dest="json_out", action="store_true", help="Emit structured JSON.")
     p_solve.set_defaults(func=cmd_crucible_gen4)

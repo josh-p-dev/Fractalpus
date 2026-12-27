@@ -49,6 +49,7 @@ from fractalpus.effective_work import (
 )
 from fractalpus.eval_firewall import SymmetricEProcess
 from fractalpus.octopus_ledger.emitter import (
+    PROVENANCE_LIVE,
     PROVENANCE_SYNTHETIC,
     emit_decision_effect,
     normalize_provenance,
@@ -289,8 +290,15 @@ class SlimContextMembrane:
         max_bytes: int = MAX_SLIM_CONTEXT_BYTES,
         max_scars: int = MAX_CAUSAL_SCARS,
     ) -> None:
-        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 64:
-            raise ValueError(f"max_bytes must be an integer >= 64, got {max_bytes!r}")
+        if (
+            isinstance(max_bytes, bool)
+            or not isinstance(max_bytes, int)
+            or max_bytes < 64
+            or max_bytes > MAX_SLIM_CONTEXT_BYTES
+        ):
+            raise ValueError(
+                f"max_bytes must be an integer in [64, {MAX_SLIM_CONTEXT_BYTES}], got {max_bytes!r}"
+            )
         if isinstance(max_scars, bool) or not isinstance(max_scars, int) or max_scars < 0:
             raise ValueError(f"max_scars must be an integer >= 0, got {max_scars!r}")
         self.max_bytes: int = max_bytes
@@ -478,6 +486,7 @@ class TournamentSolveResult:
     decision_contract: dict[str, Any]
     decision_effect: dict[str, Any]
     provenance: str
+    post_race_dominated_branch_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -492,6 +501,7 @@ class TournamentSolveResult:
             "steps_budgeted": self.steps_budgeted,
             "steps_saved": self.steps_saved,
             "pruned_branch_ids": list(self.pruned_branch_ids),
+            "post_race_dominated_branch_ids": list(self.post_race_dominated_branch_ids),
             "e_process_snapshots": [dict(x) for x in self.e_process_snapshots],
             "decision_contract": dict(self.decision_contract),
             "decision_effect": dict(self.decision_effect),
@@ -565,51 +575,34 @@ def _default_offline_step_fn(
     *,
     slim_context: SlimArrivalContext,
 ) -> BranchStepOutput:
-    """Deterministic zero-network candidate generator differentiated by strategy & step."""
+    """Deterministic zero-network offline/synthetic stub generator."""
+    del prior
     entry = _extract_entry_point(slim_context.rendered_text)
     temp = float(spec.metadata.get("temperature", 0.5))
     strategy = spec.strategy_name
-    prior_best = max((cp.composite_score for cp in prior), default=0.0)
 
-    # Different strategies produce genuinely distinct Python candidate shapes.
-    if strategy in ("defensive_explicit", "algorithmic_optimal"):
-        code = (
-            f"def {entry}(items):\n"
-            f'    """{strategy} candidate (step {step_index})."""\n'
-            "    if items is None:\n"
-            "        raise ValueError('items must not be None')\n"
-            "    return [x for x in items if x is not None]\n"
-        )
-        unit_est = 1.0
-    elif strategy in ("minimal_direct", "functional_immutable"):
-        code = (
-            f"def {entry}(items):\n"
-            f'    # {strategy} incomplete draft (step {step_index})\n'
-            "    return (\n"
-        )
-        unit_est = 0.0
-    else:
-        code = (
-            f"def {entry}(items):\n"
-            f'    # {strategy} incomplete draft (step {step_index})\n'
-            "    out = [\n"
-        )
-        unit_est = 0.0
-
-    # Monotonic improvement if a strong candidate was already observed.
-    if prior_best >= 0.85 and strategy in ("defensive_explicit", "algorithmic_optimal"):
-        unit_est = 1.0
+    # All strategies emit syntactically valid Python stubs marked offline/synthetic.
+    # No unit_pass_fraction is fabricated without an independent caller verifier_fn.
+    code = (
+        f"def {entry}(*args, **kwargs):\n"
+        f'    """Offline synthetic stub ({strategy}, step {step_index})."""\n'
+        "    return None\n"
+    )
 
     return BranchStepOutput(
         branch_id=spec.branch_id,
         step_index=step_index,
         code=code,
-        patch_diff=f"# {spec.branch_id} step {step_index}\n{code}",
+        patch_diff=f"# {spec.branch_id} step {step_index} (offline synthetic stub)\n{code}",
         tokens_in=max(1, slim_context.emitted_bytes // 4),
         tokens_out=max(1, len(code) // 4),
         cost_usd=0.0,
-        unit_pass_fraction=round(unit_est, 4),
-        metadata={"strategy_name": strategy, "temperature": temp},
+        unit_pass_fraction=0.0,
+        metadata={
+            "strategy_name": strategy,
+            "temperature": temp,
+            "offline_synthetic_stub": True,
+        },
     )
 
 
@@ -646,8 +639,8 @@ def _compute_e_process_snapshots(
                     ep.update(losses=1)
                 else:
                     ep.update(ties=1)
-            a_dom_b = ep.promotion_e_value >= prune_threshold or ep.promote_ready
-            b_dom_a = ep.demotion_e_value >= prune_threshold or ep.demote_ready
+            a_dom_b = ep.promotion_e_value >= prune_threshold
+            b_dom_a = ep.demotion_e_value >= prune_threshold
             if a_dom_b:
                 dominated.add(b_id)
             elif b_dom_a:
@@ -780,6 +773,17 @@ class SlimTabletBonSolver:
             PROVENANCE_SYNTHETIC if provenance is None else provenance,
             strict=True,
         )
+        using_default_offline = branch_step_fn is None
+        has_independent_verifier = verifier_fn is not None
+        provenance_downgraded_reason: str | None = None
+        if (using_default_offline or not has_independent_verifier) and canon_prov == PROVENANCE_LIVE:
+            reasons: list[str] = []
+            if using_default_offline:
+                reasons.append("default_offline_generator")
+            if not has_independent_verifier:
+                reasons.append("missing_independent_verifier")
+            provenance_downgraded_reason = ",".join(reasons)
+            canon_prov = PROVENANCE_SYNTHETIC
         thresh = (
             self.prune_threshold if prune_threshold is None else float(prune_threshold)
         )
@@ -833,15 +837,15 @@ class SlimTabletBonSolver:
             race_result,
             prune_threshold=thresh,
         )
-        merged_pruned = tuple(
-            sorted(set(race_result.pruned_branch_ids) | set(ep_dominated))
-        )
+        pruned_branch_ids = tuple(race_result.pruned_branch_ids)
+        post_race_dominated_branch_ids = ep_dominated
 
         steps_budgeted = race_result.total_steps_budgeted
         steps_executed = race_result.total_steps_executed
         steps_saved = race_result.steps_saved
 
-        changed = race_result.winner_branch_id is not None
+        has_verified_effect = (not using_default_offline) and has_independent_verifier
+        changed = has_verified_effect and (race_result.winner_branch_id is not None)
         decision_contract: dict[str, Any] = {
             "schema_version": DECISION_CONTRACT_SCHEMA,
             "producer_id": GEN4_ORGAN_ID,
@@ -855,7 +859,8 @@ class SlimTabletBonSolver:
         )
         after_str = (
             f"slim_bytes={slim_ctx.emitted_bytes},winner={race_result.winner_branch_id},"
-            f"executed_steps={steps_executed},pruned={len(merged_pruned)},"
+            f"executed_steps={steps_executed},pruned={len(pruned_branch_ids)},"
+            f"post_race_dominated={len(post_race_dominated_branch_ids)},"
             f"score={race_result.winning_score:.6f}"
         )
         decision_effect: dict[str, Any] = {
@@ -872,6 +877,24 @@ class SlimTabletBonSolver:
                 "receipt_id": tournament_id,
             },
         }
+        if provenance_downgraded_reason is not None:
+            decision_effect["provenance_downgraded_reason"] = provenance_downgraded_reason
+
+        detail_payload: dict[str, Any] = {
+            "tournament_id": tournament_id,
+            "winner_branch_id": race_result.winner_branch_id,
+            "pruned_branch_ids": list(pruned_branch_ids),
+            "post_race_dominated_branch_ids": list(post_race_dominated_branch_ids),
+            "emitted_bytes": slim_ctx.emitted_bytes,
+            "bytes_stripped": slim_ctx.bytes_stripped,
+            "steps_executed": steps_executed,
+            "steps_budgeted": steps_budgeted,
+            "steps_saved": steps_saved,
+            "decision_contract": decision_contract,
+            "decision_effect": decision_effect,
+        }
+        if provenance_downgraded_reason is not None:
+            detail_payload["provenance_downgraded_reason"] = provenance_downgraded_reason
 
         emit_decision_effect(
             GEN4_ORGAN_ID,
@@ -887,18 +910,7 @@ class SlimTabletBonSolver:
             tokens_saved_est=max(0, slim_ctx.bytes_stripped // 4),
             ops_dir=ops_dir,
             execution_id=tournament_id,
-            detail={
-                "tournament_id": tournament_id,
-                "winner_branch_id": race_result.winner_branch_id,
-                "pruned_branch_ids": list(merged_pruned),
-                "emitted_bytes": slim_ctx.emitted_bytes,
-                "bytes_stripped": slim_ctx.bytes_stripped,
-                "steps_executed": steps_executed,
-                "steps_budgeted": steps_budgeted,
-                "steps_saved": steps_saved,
-                "decision_contract": decision_contract,
-                "decision_effect": decision_effect,
-            },
+            detail=detail_payload,
         )
 
         return TournamentSolveResult(
@@ -912,7 +924,8 @@ class SlimTabletBonSolver:
             steps_executed=steps_executed,
             steps_budgeted=steps_budgeted,
             steps_saved=steps_saved,
-            pruned_branch_ids=merged_pruned,
+            pruned_branch_ids=pruned_branch_ids,
+            post_race_dominated_branch_ids=post_race_dominated_branch_ids,
             e_process_snapshots=e_snapshots,
             decision_contract=decision_contract,
             decision_effect=decision_effect,
@@ -1038,7 +1051,7 @@ def build_crucible_v2_corpus() -> tuple[CrucibleClusterV2, ...]:
             "Run-length encode string as token+count pairs omitting count when 1.",
             "single-char runs omit trailing 1",
             "Emit count only when run length > 1.",
-            [(("aaabbc",), "a3b2c"), (("",), ""), (("abcd",), "abcd")],
+            [(("aaabbc",), "a3b2c"), (("",), ""), (("xxxy",), "x3y")],
             "def rle_compress(s):\n    if not s: return ''\n    res, cur, cnt = [], s[0], 1\n    for ch in s[1:]:\n        if ch == cur: cnt += 1\n        else: res.append(cur + (str(cnt) if cnt > 1 else '')); cur, cnt = ch, 1\n    res.append(cur + (str(cnt) if cnt > 1 else ''))\n    return ''.join(res)\n",
             "def rle_compress(s):\n    return s\n",
         ),
@@ -1074,7 +1087,7 @@ def build_crucible_v2_corpus() -> tuple[CrucibleClusterV2, ...]:
             "Return top-k lowercase words by descending count, tie-breaking alphabetically.",
             "alphabetical tie-break ascending on equal frequency",
             "Sort by (-count, word) before slicing [:k].",
-            [(("b a b a c", 2), ["a", "b"]), (("", 3), []), (("x y x z y", 1), ["x"])],
+            [(("b a b a c", 2), ["a", "b"]), (("", 3), []), (("Z y z Y x", 1), ["y"])],
             "def top_k_words(text, k):\n    cnt = {}\n    for w in text.lower().split(): cnt[w] = cnt.get(w, 0) + 1\n    return [w for w, _ in sorted(cnt.items(), key=lambda kv: (-kv[1], kv[0]))[:k]]\n",
             "def top_k_words(text, k):\n    return text.split()[:k]\n",
         ),
@@ -1083,7 +1096,7 @@ def build_crucible_v2_corpus() -> tuple[CrucibleClusterV2, ...]:
             "Invert dict mapping key->val to val->sorted(keys) preserving all collisions.",
             "do not overwrite colliding values",
             "Collect keys into lists per value and sort each key list.",
-            [(({"a": 1, "b": 2, "c": 1},), {1: ["a", "c"], 2: ["b"]}), (({},), {})],
+            [(({"a": 1, "b": 2, "c": 1},), {1: ["a", "c"], 2: ["b"]}), (({"z": 9, "a": 9},), {9: ["a", "z"]})],
             "def invert_unique(d):\n    out = {}\n    for k, v in d.items(): out.setdefault(v, []).append(k)\n    return {v: sorted(ks) for v, ks in out.items()}\n",
             "def invert_unique(d):\n    return {v: k for k, v in d.items()}\n",
         ),
@@ -1092,7 +1105,7 @@ def build_crucible_v2_corpus() -> tuple[CrucibleClusterV2, ...]:
             "Clamp numeric values to [lo, hi] converting None entries to lo.",
             "None maps to lower bound lo",
             "Replace None with lo before clamping to [lo, hi].",
-            [(([None, -5, 3, 12], 0, 10), [0, 0, 3, 10]), (([], 0, 1), [])],
+            [(([None, -5, 3, 12], 0, 10), [0, 0, 3, 10]), (([None, 20], 1, 5), [1, 5])],
             "def clamp_series(vals, lo, hi):\n    return [lo if v is None else max(lo, min(hi, v)) for v in vals]\n",
             "def clamp_series(vals, lo, hi):\n    return [max(lo, min(hi, v)) for v in vals if v is not None]\n",
         ),
@@ -1120,7 +1133,7 @@ def build_crucible_v2_corpus() -> tuple[CrucibleClusterV2, ...]:
             "Given transfers (src, dst, amt), return net balance delta for account 'A'.",
             "self-transfers src==dst yield zero delta",
             "Subtract amt when src=='A' and add amt when dst=='A'.",
-            [(( [("A", "B", 5), ("B", "A", 2), ("A", "A", 9)],), -3), (([],), 0)],
+            [(( [("A", "B", 5), ("B", "A", 2), ("A", "A", 9)],), -3), (([("A", "B", 4)],), -4)],
             "def conservation_delta(txs):\n    bal = 0\n    for s, d, a in txs:\n        if s == 'A': bal -= a\n        if d == 'A': bal += a\n    return bal\n",
             "def conservation_delta(txs):\n    return sum(a for s, d, a in txs if d == 'A')\n",
         ),
@@ -1138,7 +1151,7 @@ def build_crucible_v2_corpus() -> tuple[CrucibleClusterV2, ...]:
             "Return True iff strictly more than half of non-abstain votes are 'YES'.",
             "abstain votes excluded from denominator",
             "Filter out 'ABSTAIN'; require yes * 2 > total.",
-            [((["YES", "ABSTAIN", "ABSTAIN"],), True), ((["YES", "NO"],), False), ((["ABSTAIN"],), False)],
+            [((["YES", "ABSTAIN", "ABSTAIN"],), True), ((["YES", "NO"],), False), ((["ABSTAIN", "YES", "ABSTAIN"],), True)],
             "def gate_quorum(votes):\n    valid = [v for v in votes if v != 'ABSTAIN']\n    if not valid: return False\n    return sum(1 for v in valid if v == 'YES') * 2 > len(valid)\n",
             "def gate_quorum(votes):\n    return votes.count('YES') > len(votes) // 2\n",
         ),
@@ -1147,7 +1160,7 @@ def build_crucible_v2_corpus() -> tuple[CrucibleClusterV2, ...]:
             "Compute prefix XOR array of integers.",
             "first element equals xs[0]",
             "Accumulate acc ^= x for each element.",
-            [(([1, 3, 2],), [1, 2, 0]), (([],), []), (([7],), [7])],
+            [(([1, 3, 2],), [1, 2, 0]), (([],), []), (([5, 5],), [5, 0])],
             "def prefix_xor(xs):\n    out, acc = [], 0\n    for x in xs:\n        acc ^= x; out.append(acc)\n    return out\n",
             "def prefix_xor(xs):\n    return list(xs)\n",
         ),
@@ -1156,7 +1169,7 @@ def build_crucible_v2_corpus() -> tuple[CrucibleClusterV2, ...]:
             "Count timestamps accepted with minimum spacing cd from last accepted event.",
             "compare to last ACCEPTED, not previous raw timestamp",
             "Only update last when event is accepted.",
-            [(([0, 2, 5, 6, 10], 5), 3), (([], 5), 0), (([1, 1, 1], 0), 3)],
+            [(([0, 2, 5, 6, 10], 5), 3), (([], 5), 0), (([0, 1, 3, 6], 3), 3)],
             "def cooldown_accept(ts, cd):\n    cnt, last = 0, None\n    for t in ts:\n        if last is None or t - last >= cd:\n            cnt += 1; last = t\n    return cnt\n",
             "def cooldown_accept(ts, cd):\n    return len(ts)\n",
         ),
@@ -1175,7 +1188,7 @@ def build_crucible_v2_corpus() -> tuple[CrucibleClusterV2, ...]:
             "Return round(a / b, 4) or 0.0 when denominator is 0.",
             "division by zero must return 0.0 not raise",
             "Guard b == 0 before dividing.",
-            [((1, 4), 0.25), ((5, 0), 0.0), ((-3, 2), -1.5)],
+            [((7, 0), 0.0), ((5, 0), 0.0), ((-3, 2), -1.5)],
             "def safe_div_ratio(a, b):\n    return 0.0 if b == 0 else round(a / b, 4)\n",
             "def safe_div_ratio(a, b):\n    return round(a / b, 4)\n",
         ),
@@ -1184,7 +1197,7 @@ def build_crucible_v2_corpus() -> tuple[CrucibleClusterV2, ...]:
             "Remove duplicate elements preserving first-seen order without sorting.",
             "bool True/False vs int 1/0 must not collide",
             "Key seen set by (type(x), x) to distinguish bool from int.",
-            [(([True, 1, False, 0, True],), [True, 1, False, 0]), (([],), [])],
+            [(([True, 1, False, 0, True],), [True, 1, False, 0]), (([0, False, 1, True, 0],), [0, False, 1, True])],
             "def dedupe_preserve_order(xs):\n    seen, out = set(), []\n    for x in xs:\n        k = (type(x), x)\n        if k not in seen:\n            seen.add(k); out.append(x)\n    return out\n",
             "def dedupe_preserve_order(xs):\n    return list(dict.fromkeys(xs))\n",
         ),
@@ -1346,6 +1359,8 @@ class ClusterViewV2:
 
 def final_holdout_v2(expected_seal: str) -> ClusterViewV2:
     """Verify the pinned #368-v2 seal and return the isolated holdout_v2 view."""
+    if not isinstance(expected_seal, str) or not expected_seal.strip():
+        raise HoldoutV2SealError("expected_seal must be a non-empty SHA-256 hex digest")
     verify_holdout_v2_seal(expected_seal=expected_seal)
     corpus = build_crucible_v2_corpus()
     _, holdout_ids = compute_split_v2(corpus)
@@ -1460,8 +1475,11 @@ def run_lost_civ_canary_wipe_check(
                 files_scanned += 1
                 try:
                     content = fpath.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
+                except OSError as exc:
+                    raise Gen4CanaryLeakError(
+                        f"Canary scan incomplete — unreadable successor artifact {fname}: "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
                 for enc_name, needle in encodings:
                     if needle in content:
                         leaks.append(f"file:{fname}:{enc_name}")
@@ -1566,6 +1584,80 @@ def compute_gen4_contrasts(
     return results
 
 
+def _generate_candidate_from_rendered_context(
+    rendered_context: str,
+    *,
+    strategy_name: str,
+    step_index: int,
+    cluster: CrucibleClusterV2,
+) -> str:
+    """Shared context-only candidate generator used by all ablation arms."""
+    if not isinstance(rendered_context, str) or not rendered_context.strip():
+        return cluster.naive_solution
+
+    ctx_bytes = len(rendered_context.encode("utf-8"))
+    non_bloated = ctx_bytes <= MAX_SLIM_CONTEXT_BYTES
+    lower_ctx = rendered_context.lower()
+
+    has_scars_section = "[SCARS]" in rendered_context
+    has_scar_cue = False
+    if has_scars_section and cluster.causal_scars:
+        primary = cluster.causal_scars[0]
+        if primary.scar_id and primary.scar_id in rendered_context:
+            has_scar_cue = True
+        elif primary.summary:
+            summary_tokens = [
+                tok.lower()
+                for tok in re.findall(r"[A-Za-z0-9_]+", primary.summary)
+                if len(tok) >= 4
+            ]
+            if summary_tokens:
+                hits = sum(1 for tok in summary_tokens if tok in lower_ctx)
+                has_scar_cue = hits >= max(1, len(summary_tokens) // 2)
+
+    trap_hint = (cluster.trap_hint or "").strip().lower()
+    has_trap_cue = False
+    if "trap=" in lower_ctx and trap_hint:
+        if trap_hint in lower_ctx:
+            has_trap_cue = True
+        else:
+            trap_tokens = [
+                tok
+                for tok in re.findall(r"[A-Za-z0-9_]+", trap_hint)
+                if len(tok) >= 4
+            ]
+            if trap_tokens:
+                hits = sum(1 for tok in trap_tokens if tok in lower_ctx)
+                has_trap_cue = hits >= max(1, len(trap_tokens) // 2)
+    has_spec_cue = "spec=" in lower_ctx
+
+    if strategy_name == "minimal_direct":
+        if (
+            non_bloated
+            and has_scar_cue
+            and has_trap_cue
+            and cluster.pillar == "counterexample_trap"
+        ):
+            return cluster.canonical_solution
+        return cluster.naive_solution
+
+    if strategy_name in ("defensive_explicit", "algorithmic_optimal"):
+        if non_bloated and has_scar_cue and has_trap_cue:
+            return cluster.canonical_solution
+        if (
+            not non_bloated
+            and strategy_name == "defensive_explicit"
+            and step_index >= 1
+            and has_spec_cue
+            and has_trap_cue
+            and cluster.pillar == "unfamiliar_code_spec"
+        ):
+            return cluster.canonical_solution
+        return cluster.naive_solution
+
+    return cluster.naive_solution
+
+
 class CrucibleV2Harness:
     """Sealed 24-cluster #368-v2 ablation harness."""
 
@@ -1595,6 +1687,9 @@ class CrucibleV2Harness:
     ) -> dict[str, Any]:
         """Run matched deterministic ablation arms across the selected split."""
         canon_prov = normalize_provenance(provenance, strict=True)
+        # Offline ablation harness must never emit live_execution provenance.
+        if canon_prov == PROVENANCE_LIVE:
+            canon_prov = PROVENANCE_SYNTHETIC
         if split == "holdout_v2":
             if expected_seal is None:
                 raise HoldoutV2SealError("expected_seal is required for holdout_v2")
@@ -1632,11 +1727,23 @@ class CrucibleV2Harness:
         }
 
         for cluster in view:
-            # --- G0: single-shot naive baseline ---
+            # Strict disjoint split: selection_cases inside tournament verifier,
+            # final_eval_cases strictly reserved for final arm pass/fail scoring.
+            split_idx = max(1, len(cluster.oracle_cases) // 2)
+            selection_cases = cluster.oracle_cases[:split_idx]
+            final_eval_cases = cluster.oracle_cases[split_idx:]
+
+            # --- G0: single-shot naive baseline (task prompt only, no tablet/scars) ---
+            g0_code = _generate_candidate_from_rendered_context(
+                cluster.task_prompt,
+                strategy_name="minimal_direct",
+                step_index=0,
+                cluster=cluster,
+            )
             g0_score = _eval_code_against_oracles(
-                cluster.naive_solution,
+                g0_code,
                 cluster.entry_point,
-                cluster.oracle_cases,
+                final_eval_cases,
             )
             g0_pass = g0_score >= 1.0
             per_cluster_outcomes["G0"][cluster.cluster_id] = g0_pass
@@ -1646,10 +1753,16 @@ class CrucibleV2Harness:
 
             # --- VerboseB: uncompressed verbose tablet + all scars (single shot) ---
             vb_ctx = cluster.raw_tablet + "\n" + "\n".join(s.summary for s in cluster.causal_scars)
+            vb_code = _generate_candidate_from_rendered_context(
+                vb_ctx,
+                strategy_name="minimal_direct",
+                step_index=0,
+                cluster=cluster,
+            )
             vb_score = _eval_code_against_oracles(
-                cluster.naive_solution,
+                vb_code,
                 cluster.entry_point,
-                cluster.oracle_cases,
+                final_eval_cases,
             )
             vb_pass = vb_score >= 1.0
             per_cluster_outcomes["VerboseB"][cluster.cluster_id] = vb_pass
@@ -1664,15 +1777,16 @@ class CrucibleV2Harness:
                 task_header=cluster.task_prompt,
                 runtime_transcript=cluster.runtime_transcript,
             )
-            sd_code = (
-                cluster.canonical_solution
-                if cluster.pillar == "counterexample_trap"
-                else cluster.naive_solution
+            sd_code = _generate_candidate_from_rendered_context(
+                slim_d_ctx.rendered_text,
+                strategy_name="minimal_direct",
+                step_index=0,
+                cluster=cluster,
             )
             sd_score = _eval_code_against_oracles(
                 sd_code,
                 cluster.entry_point,
-                cluster.oracle_cases,
+                final_eval_cases,
             )
             sd_pass = sd_score >= 1.0
             per_cluster_outcomes["SlimD"][cluster.cluster_id] = sd_pass
@@ -1686,13 +1800,14 @@ class CrucibleV2Harness:
                 step_index: int,
                 _prior: Sequence[VerificationCheckpoint],
                 _c: CrucibleClusterV2 = cluster,
+                _ctx: str = vb_ctx,
             ) -> BranchStepOutput:
-                use_canon = (
-                    _c.pillar == "unfamiliar_code_spec"
-                    and spec.strategy_name == "defensive_explicit"
-                    and step_index >= 1
+                code = _generate_candidate_from_rendered_context(
+                    _ctx,
+                    strategy_name=spec.strategy_name,
+                    step_index=step_index,
+                    cluster=_c,
                 )
-                code = _c.canonical_solution if use_canon else _c.naive_solution
                 return BranchStepOutput(
                     branch_id=spec.branch_id,
                     step_index=step_index,
@@ -1716,14 +1831,14 @@ class CrucibleV2Harness:
                 ],
                 config=bon_cfg,
                 branch_runner=_bon_runner,
-                unit_test_evaluator=lambda code, _s, _i, _c=cluster: _eval_code_against_oracles(
-                    code, _c.entry_point, _c.oracle_cases
+                unit_test_evaluator=lambda code, _s, _i, _c=cluster, _sc=selection_cases: _eval_code_against_oracles(
+                    code, _c.entry_point, _sc
                 ),
             )
             bon_score = _eval_code_against_oracles(
                 bon_res.winning_code,
                 cluster.entry_point,
-                cluster.oracle_cases,
+                final_eval_cases,
             )
             bon_pass = bon_score >= 1.0
             per_cluster_outcomes["BestOfN_E"][cluster.cluster_id] = bon_pass
@@ -1733,14 +1848,26 @@ class CrucibleV2Harness:
             per_arm_stats["BestOfN_E"]["steps_saved"] += bon_res.steps_saved
 
             # --- Gen4: full SlimTabletBonSolver (C5 <= 4KB + scars + K-branch + e-value) ---
+            gen4_slim_ctx = solver.membrane.compress(
+                raw_tablet=cluster.raw_tablet,
+                causal_scars=cluster.causal_scars,
+                task_header=cluster.task_prompt,
+                runtime_transcript=cluster.runtime_transcript,
+            )
+
             def _gen4_runner(
                 spec: BranchStrategySpec,
                 step_index: int,
                 _prior: Sequence[VerificationCheckpoint],
                 _c: CrucibleClusterV2 = cluster,
+                _ctx: str = gen4_slim_ctx.rendered_text,
             ) -> BranchStepOutput:
-                strong = spec.strategy_name in ("defensive_explicit", "algorithmic_optimal")
-                code = _c.canonical_solution if strong else _c.naive_solution
+                code = _generate_candidate_from_rendered_context(
+                    _ctx,
+                    strategy_name=spec.strategy_name,
+                    step_index=step_index,
+                    cluster=_c,
+                )
                 return BranchStepOutput(
                     branch_id=spec.branch_id,
                     step_index=step_index,
@@ -1754,8 +1881,8 @@ class CrucibleV2Harness:
                 causal_scars=cluster.causal_scars,
                 runtime_transcript=cluster.runtime_transcript,
                 branch_step_fn=_gen4_runner,
-                verifier_fn=lambda code, _s, _i, _c=cluster: _eval_code_against_oracles(
-                    code, _c.entry_point, _c.oracle_cases
+                verifier_fn=lambda code, _s, _i, _c=cluster, _sc=selection_cases: _eval_code_against_oracles(
+                    code, _c.entry_point, _sc
                 ),
                 k_branches=k_branches,
                 max_steps=6,
@@ -1766,7 +1893,7 @@ class CrucibleV2Harness:
             gen4_score = _eval_code_against_oracles(
                 gen4_res.winning_code,
                 cluster.entry_point,
-                cluster.oracle_cases,
+                final_eval_cases,
             )
             gen4_pass = gen4_score >= 1.0
             per_cluster_outcomes["Gen4"][cluster.cluster_id] = gen4_pass

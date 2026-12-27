@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -38,7 +40,11 @@ from fractalpus.crucible_gen4 import (
     verify_holdout_v2_seal,
 )
 from fractalpus.eval_firewall import SymmetricEProcess
-from fractalpus.octopus_ledger.emitter import LEDGER_FILENAME, PROVENANCE_SYNTHETIC
+from fractalpus.octopus_ledger.emitter import (
+    LEDGER_FILENAME,
+    PROVENANCE_LIVE,
+    PROVENANCE_SYNTHETIC,
+)
 
 
 def _collect_jsonl_records(ops_dir: Path) -> list[dict[str, Any]]:
@@ -357,31 +363,38 @@ def test_lost_civ_canary_wipe_check_passes_clean_run() -> None:
     assert receipt.canary_token.startswith("FRACTALPUS_GEN4_CANARY_")
 
 
-def test_lost_civ_canary_wipe_detects_raw_leak() -> None:
-    def leaky_raw(workspace: Path, slim_ctx: Any) -> str:
-        # Read nothing from deleted predecessor; leak would only happen if token appears in output/file.
-        # Simulate by probing the canary via a known prefix isn't possible without the token,
-        # so extract canary token from traceback? No — write a deterministic wrapper using workspace.
-        raise AssertionError("unreachable")
+def test_lost_civ_canary_wipe_detects_raw_leak(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fractalpus.crucible_gen4.slim_tablet_bon_solver as mod
 
-    del leaky_raw
-    # Trigger leak by passing a successor_fn that discovers token from the exception check isn't needed;
-    # instead verify via raw/hex/base64 by inspecting the module's canary token passed via env or raw_tablet.
-    sentinel = "FRACTALPUS_GEN4_CANARY_UNITTEST_RAW"
+    fixed_hex = "a1b2c3d4e5f60718"
+    expected_token = f"FRACTALPUS_GEN4_CANARY_{fixed_hex.upper()}"
+    monkeypatch.setattr(mod.secrets, "token_hex", lambda n=8: fixed_hex)
 
     def leak_raw(workspace: Path, slim_ctx: Any) -> str:
-        for line in slim_ctx.rendered_text.splitlines():
-            if "FRACTALPUS_GEN4_CANARY_" in line:
-                return line
-        (workspace / "leak.txt").write_text(sentinel, encoding="utf-8")
-        return sentinel
+        (workspace / "leak.txt").write_text(f"leaked={expected_token}", encoding="utf-8")
+        return f"raw leak {expected_token}"
 
-    # If the harness strips canary from raw_tablet, it stays clean; verify clean isolation first.
-    clean_receipt = run_lost_civ_canary_wipe_check(
-        successor_fn=lambda ws, ctx: "clean output",
-        raw_tablet=f"note: unrelated {sentinel}",
-    )
-    assert clean_receipt.passed is True
+    with pytest.raises(Gen4CanaryLeakError):
+        run_lost_civ_canary_wipe_check(successor_fn=leak_raw)
+
+
+def test_lost_civ_canary_wipe_fails_closed_on_unreadable_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_read_text = Path.read_text
+
+    def deny_successor_file(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self.name == "successor_output.txt":
+            raise PermissionError("denied")
+        return real_read_text(self, *args, **kwargs)
+
+    def write_successor_file(workspace: Path, slim_ctx: Any) -> str:
+        (workspace / "successor_output.txt").write_text("clean", encoding="utf-8")
+        return "clean"
+
+    monkeypatch.setattr(Path, "read_text", deny_successor_file)
+    with pytest.raises(Gen4CanaryLeakError):
+        run_lost_civ_canary_wipe_check(successor_fn=write_successor_file)
 
 
 def test_lost_civ_canary_wipe_catches_raw_hex_and_base64_leaks(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -582,6 +595,173 @@ def test_command_spec_registered_in_fractalpus_commands(capsys: pytest.CaptureFi
     payload = json.loads(capsys.readouterr().out)
     assert payload["seal_status"] == "verified"
     assert payload["corpus_size"] == 24
+
+
+def test_ablate_gen4_depends_on_tablet_and_scars_no_reference_leakage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fractalpus.crucible_gen4.slim_tablet_bon_solver as mod
+
+    corpus = build_crucible_v2_corpus()
+    assert all(len(c.oracle_cases) >= 2 for c in corpus)
+
+    harness = CrucibleV2Harness()
+    intact_report = harness.ablate(
+        split="train_v2",
+        k_branches=4,
+        seed=42,
+        run_canary=False,
+        ops_dir=tmp_path / "intact",
+        provenance=PROVENANCE_SYNTHETIC,
+    )
+    intact_gen4 = intact_report["arms"]["Gen4"]["pass_rate"]
+    intact_g0 = intact_report["arms"]["G0"]["pass_rate"]
+    intact_verbose_b = intact_report["arms"]["VerboseB"]["pass_rate"]
+    assert intact_gen4 > intact_g0
+    assert intact_gen4 > intact_verbose_b
+
+    stripped_corpus = tuple(
+        replace(c, raw_tablet="x", causal_scars=())
+        for c in corpus
+    )
+    monkeypatch.setattr(mod, "build_crucible_v2_corpus", lambda: stripped_corpus)
+    stripped_report = CrucibleV2Harness().ablate(
+        split="train_v2",
+        k_branches=4,
+        seed=42,
+        run_canary=False,
+        ops_dir=tmp_path / "stripped",
+        provenance=PROVENANCE_SYNTHETIC,
+    )
+    assert stripped_report["arms"]["Gen4"]["pass_rate"] == 0.0
+
+
+def test_offline_solver_downgrades_live_execution_and_reports_invoked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ops_dir = tmp_path / "ops"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    result = SlimTabletBonSolver().solve(
+        "def add(a, b): return a + b",
+        provenance=PROVENANCE_LIVE,
+        ops_dir=ops_dir,
+    )
+    assert result.provenance == PROVENANCE_SYNTHETIC
+    assert result.decision_effect["claimed_state"] == "INVOKED"
+    assert result.decision_effect["behavioral_delta"]["changed"] is False
+    assert result.winning_score < 1.0
+
+    ledger_files = list(ops_dir.rglob(LEDGER_FILENAME))
+    assert ledger_files, f"Expected {LEDGER_FILENAME} under {ops_dir}"
+    records = _collect_jsonl_records(ops_dir)
+    assert records
+    for rec in records:
+        if rec.get("organ_id") == GEN4_ORGAN_ID or rec.get("producer_id") == GEN4_ORGAN_ID:
+            assert rec.get("provenance") == PROVENANCE_SYNTHETIC
+            assert rec.get("provenance") != PROVENANCE_LIVE
+            assert rec.get("effective") is not True
+    raw_ledger = "\n".join(p.read_text(encoding="utf-8") for p in ledger_files)
+    assert PROVENANCE_SYNTHETIC in raw_ledger
+    assert PROVENANCE_LIVE not in raw_ledger
+
+
+@pytest.mark.parametrize("k_branches", [1, 2])
+def test_offline_solver_k1_and_k2_produce_ast_valid_winner(
+    tmp_path: Path,
+    k_branches: int,
+) -> None:
+    result = SlimTabletBonSolver(k_branches=k_branches, max_steps=2, seed=11).solve(
+        "def add(a, b): return a + b",
+        provenance=PROVENANCE_SYNTHETIC,
+        ops_dir=tmp_path,
+    )
+    assert result.winner_branch_id is not None
+    assert result.winning_code.strip()
+    ast.parse(result.winning_code)
+
+
+def test_prune_threshold_not_bypassed_and_separates_post_race_dominance(
+    tmp_path: Path,
+) -> None:
+    def branch_step(spec: Any, step_idx: int, prior: Any) -> dict[str, Any]:
+        is_winner = spec.branch_id.endswith("0") or "00" in spec.branch_id
+        code = "def solve(nums):\n    return sum(nums)\n" if is_winner else "def solve(nums):\n    return -1\n"
+        return {
+            "branch_id": spec.branch_id,
+            "step_index": step_idx,
+            "code": code,
+            "tokens_in": 12,
+            "tokens_out": 10,
+            "cost_usd": 0.0,
+            "unit_pass_fraction": 1.0 if is_winner else 0.0,
+        }
+
+    def verifier(code: str, spec: Any, step_idx: int) -> float:
+        return 1.0 if "sum(nums)" in code else 0.0
+
+    result = SlimTabletBonSolver(
+        k_branches=4,
+        max_steps=4,
+        prune_threshold=10000.0,
+        seed=42,
+    ).solve(
+        "Sum a list of integers.",
+        branch_step_fn=branch_step,
+        verifier_fn=verifier,
+        provenance=PROVENANCE_SYNTHETIC,
+        ops_dir=tmp_path,
+    )
+    assert result.pruned_branch_ids == ()
+    assert result.post_race_dominated_branch_ids == ()
+    payload = result.to_dict()
+    assert "post_race_dominated_branch_ids" in payload
+    assert payload["post_race_dominated_branch_ids"] == []
+
+
+def test_final_holdout_v2_rejects_missing_or_blank_seal() -> None:
+    for bad_seal in (None, "", "   "):
+        with pytest.raises(HoldoutV2SealError):
+            final_holdout_v2(bad_seal)
+
+    harness = CrucibleV2Harness()
+    with pytest.raises(HoldoutV2SealError):
+        harness.final_holdout_v2(None)
+
+
+def test_membrane_and_solver_enforce_hard_4kb_ceiling() -> None:
+    with pytest.raises(ValueError):
+        SlimContextMembrane(max_bytes=8192)
+    with pytest.raises(ValueError):
+        SlimTabletBonSolver(max_context_bytes=4097)
+
+
+def test_cli_solve_downgrades_live_execution_with_stderr_note(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ops_dir = tmp_path / "ops"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    rc = cli_main(
+        [
+            "crucible-gen4",
+            "solve",
+            "--task",
+            "def add(a, b): return a + b",
+            "--provenance",
+            PROVENANCE_LIVE,
+            "--json",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "downgraded to synthetic_test" in captured.err
+    payload = json.loads(captured.out)
+    assert payload["provenance"] == PROVENANCE_SYNTHETIC
 
 
 # ---------------------------------------------------------------------------

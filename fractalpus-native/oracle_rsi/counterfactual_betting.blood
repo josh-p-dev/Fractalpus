@@ -1,0 +1,852 @@
+namespace oracle_rsi
+// BettingKey, isolated per-key BettingLedger, strict JSON numeric parsing, carryover and provenance guards.
+
+// =========================================================================
+// 3. BettingKey & BettingLedger (Isolated Per-Key Martingale, Zero Carryover)
+// =========================================================================
+
+pub struct BettingKey {
+    pub candidate_digest: str,
+    pub baseline_digest: str,
+    pub hypothesis_id: str,
+}
+
+pub fn betting_key_valid(k: BettingKey) -> bool {
+    !k.candidate_digest.trim().is_empty()
+        && !k.baseline_digest.trim().is_empty()
+        && !k.hypothesis_id.trim().is_empty()
+}
+
+pub fn betting_key_encode(k: BettingKey) -> str {
+    let buf = std.bytes.Bytes.with_capacity(
+        k.candidate_digest.len() + k.baseline_digest.len() + k.hypothesis_id.len() + 32u64,
+    )
+    buf.push_str(std.text.show(k.candidate_digest.len()))
+    buf.push_byte(58u8)
+    buf.push_str(k.candidate_digest)
+    buf.push_byte(124u8)
+    buf.push_str(std.text.show(k.baseline_digest.len()))
+    buf.push_byte(58u8)
+    buf.push_str(k.baseline_digest)
+    buf.push_byte(124u8)
+    buf.push_str(std.text.show(k.hypothesis_id.len()))
+    buf.push_byte(58u8)
+    buf.push_str(k.hypothesis_id)
+    buf.to_str() ?? ""
+}
+
+pub struct BettingLedger {
+    priv states: std.SecureMap<str, PairedBettingMartingale>,
+}
+
+pub fn BettingLedger.new() -> Option<BettingLedger> needs { std.sys.Random } {
+    let m = try {
+        std.SecureMap.new<str, PairedBettingMartingale>()?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(BettingLedger { states: m })
+}
+
+pub fn BettingLedger.observe_delta(mut ledger: BettingLedger, key: BettingKey, delta: f64) -> Option<f64> {
+    if !betting_key_valid(key) || !std.f64.is_finite(delta) {
+        return .None
+    }
+    let ek = betting_key_encode(key)
+    let st = match ledger.states.get_view_str(ek) {
+        .Some(sv) => PairedBettingMartingale {
+            promote: sv.promote,
+            regress: sv.regress,
+            n: sv.n,
+            sum_delta: sv.sum_delta,
+        },
+        .None => PairedBettingMartingale.new(),
+    }
+    let _clamped = st.update_delta(delta)
+    let ep = st.e_promote()
+    ledger.states.insert(ek, st)
+    .Some(ep)
+}
+
+pub fn BettingLedger.e_promote(ledger: BettingLedger, key: BettingKey) -> f64 {
+    if !betting_key_valid(key) {
+        return 1.0
+    }
+    let ek = betting_key_encode(key)
+    match ledger.states.get_view_str(ek) {
+        .Some(sv) => sv.promote.e_value(),
+        .None => 1.0,
+    }
+}
+
+pub fn BettingLedger.lambda(ledger: BettingLedger, key: BettingKey) -> f64 {
+    if !betting_key_valid(key) {
+        return 0.0
+    }
+    let ek = betting_key_encode(key)
+    match ledger.states.get_view_str(ek) {
+        .Some(sv) => sv.promote.lambda,
+        .None => 0.0,
+    }
+}
+
+pub fn BettingLedger.count(ledger: BettingLedger, key: BettingKey) -> u64 {
+    if !betting_key_valid(key) {
+        return 0u64
+    }
+    let ek = betting_key_encode(key)
+    match ledger.states.get_view_str(ek) {
+        .Some(sv) => sv.n,
+        .None => 0u64,
+    }
+}
+
+// =========================================================================
+// Shared JSON Helpers (Strictly SecureMap-backed)
+// =========================================================================
+
+pub fn strip_utf8_bom_ledger(s: str) -> str {
+    if s.len() >= 3u64 && s.byte(0u64) == 239u8 && s.byte(1u64) == 187u8 && s.byte(2u64) == 191u8 {
+        let tail: view str = s[3u64..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+pub fn val_to_secure_map(
+    obj: std.json.Value,
+) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Random } fails { std.sys.IoError } {
+    let out = std.SecureMap.new<str, std.json.Value>()?
+    match obj {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break
+                }
+                out.insert(keys.get(i).clone(), values.get(i).clone())
+                continue(i + 1u64)
+            }
+            .Some(move out)
+        }
+        _ => .None,
+    }
+}
+
+pub fn smap_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    match v.as_str_view() {
+        .Some(sv) => .Some(sv.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn smap_get_bool(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<bool> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn is_ascii_int_text(text: str) -> bool {
+    let n = text.len()
+    if n == 0u64 {
+        return false
+    }
+    let start = if text.byte(0u64) == 45u8 { 1u64 } else { 0u64 }
+    if start >= n {
+        return false
+    }
+    loop (i: u64 = start) {
+        if i >= n {
+            break true
+        }
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            break false
+        }
+        continue(i + 1u64)
+    }
+}
+
+pub fn strict_parse_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { .. } => {
+            if v.as_f64() is .Some(f) {
+                if std.f64.is_finite(f) {
+                    return .Some(f)
+                }
+                return .None
+            }
+            if v.as_i64() is .Some(i) {
+                let f = i.to_f64()
+                if std.f64.is_finite(f) {
+                    return .Some(f)
+                }
+                return .None
+            }
+            if v.as_u64() is .Some(u) {
+                let f = u.to_f64()
+                if std.f64.is_finite(f) {
+                    return .Some(f)
+                }
+                return .None
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn parse_exact_integral_i64_text(tok: str) -> Option<i64> {
+    let n = tok.len()
+    if n == 0u64 {
+        return .None
+    }
+    let has_dec_or_exp = false
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = tok.byte(i)
+        if b == 46u8 || b == 101u8 || b == 69u8 {
+            has_dec_or_exp = true
+            break
+        }
+        continue(i + 1u64)
+    }
+    if !has_dec_or_exp {
+        return try {
+            .Some(std.num.parse_i64(tok)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    }
+    let pos = 0u64
+    let neg = false
+    if tok.byte(pos) == 45u8 {
+        neg = true
+        pos = pos + 1u64
+    }
+    let digits = std.bytes.Bytes.with_capacity(n)
+    let int_count = 0u64
+    loop () {
+        if pos >= n {
+            break
+        }
+        let b = tok.byte(pos)
+        if b >= 48u8 && b <= 57u8 {
+            digits.push_byte(b)
+            int_count = int_count + 1u64
+            pos = pos + 1u64
+            continue
+        }
+        break
+    }
+    if int_count == 0u64 {
+        return .None
+    }
+    let frac_count = 0u64
+    if pos < n && tok.byte(pos) == 46u8 {
+        pos = pos + 1u64
+        loop () {
+            if pos >= n {
+                break
+            }
+            let b = tok.byte(pos)
+            if b >= 48u8 && b <= 57u8 {
+                digits.push_byte(b)
+                frac_count = frac_count + 1u64
+                pos = pos + 1u64
+                continue
+            }
+            break
+        }
+        if frac_count == 0u64 {
+            return .None
+        }
+    }
+    let exp_val = 0i64
+    if pos < n && (tok.byte(pos) == 101u8 || tok.byte(pos) == 69u8) {
+        pos = pos + 1u64
+        let exp_neg = false
+        if pos < n && (tok.byte(pos) == 43u8 || tok.byte(pos) == 45u8) {
+            exp_neg = tok.byte(pos) == 45u8
+            pos = pos + 1u64
+        }
+        let exp_digits = 0u64
+        loop () {
+            if pos >= n {
+                break
+            }
+            let b = tok.byte(pos)
+            if b >= 48u8 && b <= 57u8 {
+                if exp_val < 1000000i64 {
+                    exp_val = exp_val * 10i64 + (b - 48u8).to_i64()
+                }
+                exp_digits = exp_digits + 1u64
+                pos = pos + 1u64
+                continue
+            }
+            break
+        }
+        if exp_digits == 0u64 {
+            return .None
+        }
+        if exp_neg {
+            exp_val = -exp_val
+        }
+    }
+    if pos != n {
+        return .None
+    }
+    let dstr = digits.to_str() ?? ""
+    let dlen = dstr.len()
+    let first_nz = 0u64
+    loop () {
+        if first_nz >= dlen || dstr.byte(first_nz) != 48u8 {
+            break
+        }
+        first_nz = first_nz + 1u64
+        continue
+    }
+    if first_nz == dlen {
+        return .Some(0i64)
+    }
+    let shift = exp_val - frac_count.to_i64()
+    let sig_len = dlen - first_nz
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    if neg {
+        out.push_byte(45u8)
+    }
+    if shift < 0i64 {
+        let trim = (-shift).to_u64()
+        if trim >= sig_len {
+            return .None
+        }
+        let cut = dlen - trim
+        let bad_frac = loop (j: u64 = cut) {
+            if j >= dlen {
+                break false
+            }
+            if dstr.byte(j) != 48u8 {
+                break true
+            }
+            continue(j + 1u64)
+        }
+        if bad_frac || cut - first_nz > 19u64 {
+            return .None
+        }
+        loop (j: u64 = first_nz) {
+            if j >= cut {
+                break
+            }
+            out.push_byte(dstr.byte(j))
+            continue(j + 1u64)
+        }
+    } else {
+        let zeros = shift.to_u64()
+        if sig_len > 19u64 || zeros > 19u64 || sig_len + zeros > 19u64 {
+            return .None
+        }
+        loop (j: u64 = first_nz) {
+            if j >= dlen {
+                break
+            }
+            out.push_byte(dstr.byte(j))
+            continue(j + 1u64)
+        }
+        loop (z: u64 = 0u64) {
+            if z >= zeros {
+                break
+            }
+            out.push_byte(48u8)
+            continue(z + 1u64)
+        }
+    }
+    let int_text = out.to_str() ?? ""
+    try {
+        .Some(std.num.parse_i64(int_text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn strict_parse_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => parse_exact_integral_i64_text(value.text),
+        _ => .None,
+    }
+}
+
+pub fn strict_parse_u64_default0(m: std.SecureMap<str, std.json.Value>, key: str) -> u64 {
+    let .Some(v) = m.get_view_str(key) else { return 0u64 }
+    match v {
+        .Number { value } => {
+            if !is_ascii_int_text(value.text) {
+                return 0u64
+            }
+            v.as_u64() ?? 0u64
+        }
+        _ => 0u64,
+    }
+}
+
+pub const MAX_JSON_RECURSION_DEPTH: u64 = 32u64
+
+priv fn check_carryover_kv(key: str, v: std.json.Value) -> Option<str> {
+    if key == "prior_wealth" {
+        let .Some(pw) = strict_parse_f64(v) else {
+            return .Some("carryover_prior_wealth")
+        }
+        if pw != 1.0 {
+            return .Some("carryover_prior_wealth")
+        }
+    } else if key == "carryover_e_value" {
+        return .Some("carryover_e_value")
+    } else if key == "carryover_log_e" {
+        return .Some("carryover_log_e")
+    } else if key == "seed_wealth" {
+        return .Some("seed_wealth")
+    } else if key == "inherited_state" {
+        return .Some("inherited_state")
+    } else if key == "initial_e_value" {
+        let .Some(ev) = strict_parse_f64(v) else {
+            return .Some("non_fresh_initial_state")
+        }
+        if ev != 1.0 {
+            return .Some("non_fresh_initial_state")
+        }
+    } else if key == "initial_lambda" {
+        let .Some(lv) = strict_parse_f64(v) else {
+            return .Some("non_fresh_initial_state")
+        }
+        if lv != 0.0 {
+            return .Some("non_fresh_initial_state")
+        }
+    } else if key == "initial_log_e" {
+        let .Some(lg) = strict_parse_f64(v) else {
+            return .Some("non_fresh_initial_state")
+        }
+        if lg != 0.0 {
+            return .Some("non_fresh_initial_state")
+        }
+    } else if key == "initial_n" {
+        let .Some(ni) = strict_parse_i64(v) else {
+            return .Some("non_fresh_initial_state")
+        }
+        if ni != 0i64 {
+            return .Some("non_fresh_initial_state")
+        }
+    }
+    .None
+}
+
+pub fn check_carryover_value(v: std.json.Value, depth: u64) -> Option<str> {
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        return .Some("json_depth_exceeded")
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break .None
+                }
+                let k = keys.get(i)
+                let val = values.get(i)
+                if check_carryover_kv(k, val) is .Some(reason) {
+                    return .Some(reason)
+                }
+                if check_carryover_value(val, depth + 1u64) is .Some(reason) {
+                    return .Some(reason)
+                }
+                continue(i + 1u64)
+            }
+        }
+        .List { items } => {
+            let n = items.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break .None
+                }
+                if check_carryover_value(items.get(i), depth + 1u64) is .Some(reason) {
+                    return .Some(reason)
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn ledger_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let buf = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+        continue(i + 1u64)
+    }
+    buf.to_str() ?? s.clone()
+}
+
+pub fn is_non_live_execution_mode(mode: str) -> bool {
+    let m = ledger_ascii_lower(mode.trim())
+    m == "dry_run"
+        || m == "dry-run"
+        || m == "fixture"
+        || m == "synthetic"
+        || m == "synthetic_test"
+        || m == "simulated"
+        || m == "simulation"
+        || m == "mock"
+        || m == "replay"
+        || m == "estimate"
+        || m == "estimated"
+        || m == "test"
+        || m == "shadow"
+        || m == "stub"
+        || m == "fake"
+}
+
+priv fn is_disqualifying_prov_bool_key(key: str) -> bool {
+    key == "dry_run"
+        || key == "fixture"
+        || key == "synthetic_test"
+        || key == "is_estimate"
+        || key == "estimated"
+        || key == "synthetic"
+        || key == "simulated"
+}
+
+pub fn check_provenance_value(v: std.json.Value, depth: u64) -> Option<str> {
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        return .Some("json_depth_exceeded")
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break .None
+                }
+                let k = keys.get(i)
+                let val = values.get(i)
+                if is_disqualifying_prov_bool_key(k) {
+                    match val {
+                        .Bool { value } => {
+                            if value {
+                                return .Some("disqualified_provenance_flag")
+                            }
+                        }
+                        _ => return .Some("malformed_provenance_flag"),
+                    }
+                } else if k == "live" {
+                    match val {
+                        .Bool { value } => {
+                            if !value {
+                                return .Some("non_live_provenance")
+                            }
+                        }
+                        _ => return .Some("malformed_provenance_flag"),
+                    }
+                } else if k == "provenance_source" {
+                    match val {
+                        .Str { value } => {
+                            if value != "live_execution" {
+                                return .Some("non_live_provenance")
+                            }
+                        }
+                        _ => return .Some("malformed_provenance_source"),
+                    }
+                } else if k == "provenance" {
+                    match val {
+                        .Str { value } => {
+                            if value != "live_execution" {
+                                return .Some("non_live_provenance")
+                            }
+                        }
+                        .Object { keys: pkeys, values: pvals } => {
+                            let pn = pkeys.len()
+                            loop (j: u64 = 0u64) {
+                                if j >= pn {
+                                    break
+                                }
+                                if pkeys.get(j) == "source" {
+                                    match pvals.get(j) {
+                                        .Str { value } => {
+                                            if value != "live_execution" {
+                                                return .Some("non_live_provenance")
+                                            }
+                                        }
+                                        _ => return .Some("malformed_provenance_source"),
+                                    }
+                                }
+                                continue(j + 1u64)
+                            }
+                        }
+                        _ => return .Some("malformed_provenance_source"),
+                    }
+                } else if k == "execution_mode" {
+                    match val {
+                        .Null => {}
+                        .Str { value } => {
+                            if is_non_live_execution_mode(value) {
+                                return .Some("non_live_provenance")
+                            }
+                        }
+                        _ => return .Some("malformed_provenance_source"),
+                    }
+                }
+                if check_provenance_value(val, depth + 1u64) is .Some(reason) {
+                    return .Some(reason)
+                }
+                continue(i + 1u64)
+            }
+        }
+        .List { items } => {
+            let n = items.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break .None
+                }
+                if check_provenance_value(items.get(i), depth + 1u64) is .Some(reason) {
+                    return .Some(reason)
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn check_carryover_fields(m: std.SecureMap<str, std.json.Value>) -> Option<str> {
+    if m.get_view_str("prior_wealth") is .Some(v) {
+        let .Some(pw) = strict_parse_f64(v) else {
+            return .Some("carryover_prior_wealth")
+        }
+        if pw != 1.0 {
+            return .Some("carryover_prior_wealth")
+        }
+    }
+    if m.contains_str("carryover_e_value") {
+        return .Some("carryover_e_value")
+    }
+    if m.contains_str("carryover_log_e") {
+        return .Some("carryover_log_e")
+    }
+    if m.contains_str("seed_wealth") {
+        return .Some("seed_wealth")
+    }
+    if m.contains_str("inherited_state") {
+        return .Some("inherited_state")
+    }
+    if m.get_view_str("initial_e_value") is .Some(v) {
+        let .Some(ev) = strict_parse_f64(v) else {
+            return .Some("non_fresh_initial_state")
+        }
+        if ev != 1.0 {
+            return .Some("non_fresh_initial_state")
+        }
+    }
+    if m.get_view_str("initial_lambda") is .Some(v) {
+        let .Some(lv) = strict_parse_f64(v) else {
+            return .Some("non_fresh_initial_state")
+        }
+        if lv != 0.0 {
+            return .Some("non_fresh_initial_state")
+        }
+    }
+    if m.get_view_str("initial_log_e") is .Some(v) {
+        let .Some(lg) = strict_parse_f64(v) else {
+            return .Some("non_fresh_initial_state")
+        }
+        if lg != 0.0 {
+            return .Some("non_fresh_initial_state")
+        }
+    }
+    if m.get_view_str("initial_n") is .Some(v) {
+        let .Some(ni) = strict_parse_i64(v) else {
+            return .Some("non_fresh_initial_state")
+        }
+        if ni != 0i64 {
+            return .Some("non_fresh_initial_state")
+        }
+    }
+    .None
+}
+
+priv fn format_batch_json(ok: bool, reject_reason: str, e_promote: f64, n: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("ok")
+    w.bool(ok)
+    w.key("reject_reason")
+    w.str(reject_reason)
+    w.key("e_promote")
+    w.f64(e_promote)
+    w.key("n")
+    w.u64(n)
+    w.end_object()
+    w.finish()
+}
+
+pub fn BettingLedger.observe_batch_json(mut ledger: BettingLedger, json_str: str) -> str needs { std.sys.Random } {
+    let cleaned = strip_utf8_bom_ledger(json_str).trim()
+    if cleaned.is_empty() {
+        return format_batch_json(false, "empty_batch_json", 1.0, 0u64)
+    }
+    let val = try {
+        std.json.decode<std.json.Value>(cleaned)?
+    } catch {
+        std.json.Bad { .. } => return format_batch_json(false, "invalid_json", 1.0, 0u64),
+    }
+    if check_carryover_value(val, 0u64) is .Some(reason) {
+        return format_batch_json(false, reason, 1.0, 0u64)
+    }
+    if check_provenance_value(val, 0u64) is .Some(reason) {
+        return format_batch_json(false, reason, 1.0, 0u64)
+    }
+    let root_opt = try {
+        val_to_secure_map(val)?
+    } catch {
+        std.sys.IoError { .. } => return format_batch_json(false, "secure_map_io_error", 1.0, 0u64),
+    }
+    let .Some(root) = root_opt else {
+        return format_batch_json(false, "invalid_json", 1.0, 0u64)
+    }
+
+    if check_carryover_fields(root) is .Some(reason) {
+        return format_batch_json(false, reason, 1.0, 0u64)
+    }
+
+    let cand = smap_get_str(root, "candidate_digest") ?? ""
+    if root.contains_str("candidate_id") {
+        let .Some(cid) = smap_get_str(root, "candidate_id") else {
+            return format_batch_json(false, "conflicting_candidate_alias", 1.0, 0u64)
+        }
+        if cid != cand {
+            return format_batch_json(false, "conflicting_candidate_alias", 1.0, 0u64)
+        }
+    }
+    let batch_container_count = (if root.contains_str("deltas") { 1u64 } else { 0u64 })
+        + (if root.contains_str("observations") { 1u64 } else { 0u64 })
+        + (if root.contains_str("delta") { 1u64 } else { 0u64 })
+    if batch_container_count > 1u64 {
+        return format_batch_json(false, "ambiguous_batch_container", 1.0, 0u64)
+    }
+    let base = smap_get_str(root, "baseline_digest") ?? ""
+    let hyp = smap_get_str(root, "hypothesis_id") ?? ""
+    let batch_key = BettingKey {
+        candidate_digest: cand,
+        baseline_digest: base,
+        hypothesis_id: hyp,
+    }
+    if !betting_key_valid(batch_key) {
+        return format_batch_json(false, "invalid_betting_key", 1.0, 0u64)
+    }
+
+    let batch_scope_cand = batch_key.candidate_digest.clone()
+    let batch_scope_base = batch_key.baseline_digest.clone()
+    let batch_scope_hyp = batch_key.hypothesis_id.clone()
+    if validate_value_scope_keys(
+        val,
+        0u64,
+        mut batch_scope_cand,
+        mut batch_scope_base,
+        mut batch_scope_hyp,
+        "mixed_key_batch",
+    ) is .Some(reason) {
+        return format_batch_json(false, reason, 1.0, 0u64)
+    }
+
+    let deltas: Vec<f64> = []
+    if root.get_view_str("deltas") is .Some(dv) {
+        if !dv.is_array() {
+            return format_batch_json(false, "invalid_deltas_array", 1.0, 0u64)
+        }
+        let n = dv.len()
+        loop (i: u64 = 0u64) {
+            if i >= n {
+                break
+            }
+            let .Some(item) = dv.at_view(i) else {
+                return format_batch_json(false, "invalid_delta_entry", 1.0, 0u64)
+            }
+            let .Some(d) = strict_parse_f64(item) else {
+                return format_batch_json(false, "non_finite_delta", 1.0, 0u64)
+            }
+            deltas.push(d)
+            continue(i + 1u64)
+        }
+    } else if root.get_view_str("observations") is .Some(ov) {
+        if !ov.is_array() {
+            return format_batch_json(false, "invalid_observations_array", 1.0, 0u64)
+        }
+        let n = ov.len()
+        loop (i: u64 = 0u64) {
+            if i >= n {
+                break
+            }
+            let .Some(item) = ov.at_view(i) else {
+                return format_batch_json(false, "invalid_observation_entry", 1.0, 0u64)
+            }
+            let item_map_opt = try {
+                val_to_secure_map(item)?
+            } catch {
+                std.sys.IoError { .. } => return format_batch_json(false, "secure_map_io_error", 1.0, 0u64),
+            }
+            let .Some(im) = item_map_opt else {
+                return format_batch_json(false, "invalid_observation_object", 1.0, 0u64)
+            }
+            if check_carryover_fields(im) is .Some(reason) {
+                return format_batch_json(false, reason, 1.0, 0u64)
+            }
+            let .Some(dv) = im.get_view_str("delta") else {
+                return format_batch_json(false, "missing_delta", 1.0, 0u64)
+            }
+            let .Some(d) = strict_parse_f64(dv) else {
+                return format_batch_json(false, "non_finite_delta", 1.0, 0u64)
+            }
+            deltas.push(d)
+            continue(i + 1u64)
+        }
+    } else if root.get_view_str("delta") is .Some(dv) {
+        let .Some(d) = strict_parse_f64(dv) else {
+            return format_batch_json(false, "non_finite_delta", 1.0, 0u64)
+        }
+        deltas.push(d)
+    } else {
+        return format_batch_json(false, "missing_deltas", 1.0, 0u64)
+    }
+
+    if deltas.len() == 0u64 {
+        return format_batch_json(false, "empty_batch", 1.0, 0u64)
+    }
+
+    let last_ep = ledger.e_promote(batch_key)
+    let dn = deltas.len()
+    loop (i: u64 = 0u64) {
+        if i >= dn {
+            break
+        }
+        let .Some(ep) = ledger.observe_delta(batch_key, deltas[i]) else {
+            return format_batch_json(false, "observe_failed", 1.0, 0u64)
+        }
+        last_ep = ep
+        continue(i + 1u64)
+    }
+    let cnt = ledger.count(batch_key)
+    format_batch_json(true, "", last_ep, cnt)
+}

@@ -1,0 +1,779 @@
+/// File-locked shared registry and pure done-JSON / status validation helpers.
+namespace bus_comms.lifecycle
+
+// ============================================================================
+// 8. File-Locked Shared Registry (Read -> Reserve -> Conflict-Check -> Merge -> Atomic Write)
+// ============================================================================
+
+priv fn registry_lock_path(registry_path: str) -> str {
+    "$registry_path.lock"
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { BusError } {
+    if (try std.path.parent(path)) is .Ok(par) {
+        if !par.is_empty() && !path_exists_safe(par) {
+            try {
+                std.sys.Fs.make_dir_all(par)?
+            } catch {
+                std.sys.IoError { path: ep, .. } => {
+                    fail BusError.IoFailed { detail: "make_dir_all failed: $ep" }
+                },
+            }
+        }
+    }
+}
+
+priv fn acquire_registry_lock(registry_path: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { BusError } {
+    let lock_path = registry_lock_path(registry_path)
+    ensure_parent_dir(lock_path)?
+    try {
+        std.sys.Fs.lock_path(lock_path, .Exclusive)?
+    } catch {
+        std.sys.IoError { path: ep, .. } => {
+            fail BusError.IoFailed { detail: "registry lock failed: $ep" }
+        },
+    }
+}
+
+priv fn load_registry_root_and_rows(
+    registry_path: str,
+    default_project_id: str,
+) -> (std.SecureMap<str, bus_comms.envelope.JsonVal>, Vec<bus_comms.envelope.JsonVal>) needs { std.sys.Fs, std.sys.Random } fails { BusError } {
+    let exists = try {
+        std.sys.Fs.exists(registry_path)?
+    } catch {
+        std.sys.IoError { path: ep, .. } => {
+            fail BusError.IoFailed { detail: "cannot stat registry file: $ep" }
+        },
+    }
+    if !exists {
+        let root = new_secure_obj()?
+        if !default_project_id.trim().is_empty() {
+            root.insert("project_id", bus_comms.envelope.JsonVal.Str(default_project_id.trim()))
+        }
+        return (root, [])
+    }
+    let raw = try {
+        std.sys.Fs.read_text(registry_path)?
+    } catch {
+        std.sys.IoError { path: ep, .. } => {
+            fail BusError.IoFailed { detail: "cannot read existing registry file: $ep" }
+        },
+        std.Malformed { at } => {
+            fail BusError.InvalidInput { detail: "existing registry file is not valid UTF-8 ($registry_path at byte $at)" }
+        },
+    }
+    if raw.trim().is_empty() {
+        fail BusError.InvalidInput { detail: "existing registry file is empty: $registry_path" }
+    }
+    let parsed = parse_json_bus(raw)?
+    let root = match parsed {
+        bus_comms.envelope.JsonVal.Obj(m) => m,
+        _ => fail BusError.InvalidInput { detail: "existing registry root must be a JSON object: $registry_path" },
+    }
+    if root.contains_str("conversations") {
+        match root.get_view_str("conversations") {
+            .Some(bus_comms.envelope.JsonVal.Arr(_)) => (),
+            _ => fail BusError.InvalidInput { detail: "registry 'conversations' must be a JSON array: $registry_path" },
+        }
+    }
+    if root.contains_str("lanes") {
+        match root.get_view_str("lanes") {
+            .Some(bus_comms.envelope.JsonVal.Arr(_)) => (),
+            _ => fail BusError.InvalidInput { detail: "registry 'lanes' must be a JSON array: $registry_path" },
+        }
+    }
+    if bus_comms.envelope.json_get_str(root, "project_id").trim().is_empty() && !default_project_id.trim().is_empty() {
+        root.insert("project_id", bus_comms.envelope.JsonVal.Str(default_project_id.trim()))
+    }
+    let rows = bus_comms.envelope.json_get_arr(root, "conversations")
+    if rows.is_empty() {
+        rows = bus_comms.envelope.json_get_arr(root, "lanes")
+    }
+    (root, rows)
+}
+
+priv fn is_expired_reservation(entry: std.SecureMap<str, bus_comms.envelope.JsonVal>, now_s: i64) -> bool {
+    let st = to_ascii_lower(bus_comms.envelope.json_get_str(entry, "status").trim())
+    if st != "reserving" {
+        return false
+    }
+    if bus_comms.envelope.json_get_opt_i64(entry, "reserved_at_epoch") is .Some(ts) {
+        if ts > 0 && now_s > ts + RESERVATION_TTL_SECS {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_active_registry_row(entry: std.SecureMap<str, bus_comms.envelope.JsonVal>) -> bool {
+    let st = to_ascii_lower(bus_comms.envelope.json_get_str(entry, "status").trim())
+    if st == "quarantined_live" || st == "unresolved_create" || st == "retire_pending" {
+        return true
+    }
+    if st == "failed_post_create" || st == "failed" || is_terminal_status(st) {
+        return false
+    }
+    true
+}
+
+pub fn is_ambiguous_create_error(err: bus_comms.connect_rpc.ConnectRpcError) -> bool {
+    match err {
+        bus_comms.connect_rpc.ConnectRpcError.TransportError { .. } => true,
+        bus_comms.connect_rpc.ConnectRpcError.MalformedResponse { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn write_merged_registry(
+    registry_path: str,
+    move root: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    move rows: Vec<bus_comms.envelope.JsonVal>,
+) needs { std.sys.Clock, std.sys.Fs } fails { BusError } {
+    let lanes_copy = rows.clone()
+    root.insert("updated_at_utc", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.utc_now_iso()))
+    root.insert("count", bus_comms.envelope.JsonVal.Int(rows.len().to_i64()))
+    root.insert("conversations", bus_comms.envelope.JsonVal.Arr(move rows))
+    root.insert("lanes", bus_comms.envelope.JsonVal.Arr(move lanes_copy))
+    atomic_write_json(registry_path, bus_comms.envelope.JsonVal.Obj(move root))?
+}
+
+priv fn make_reservation_token(slot: str, now_s: i64) -> str needs { std.sys.Random } {
+    let rand_hex: str = (try bus_comms.envelope.random_hex_32()).ok() ?? "0000"
+    let safe_slot = bus_comms.directory.safe_cid(if slot.trim().is_empty() { "lane" } else { slot.trim() })
+    "res_${safe_slot}_${now_s}_${rand_hex}"
+}
+
+/// Acquires `<registry>.lock`, reads existing rows & metadata, prunes expired reservations,
+/// checks same-slot and overlapping `owned_globs` conflicts, writes reservation record,
+/// and returns the `reservation_token`.
+pub fn reserve_registry_slot(
+    registry_path: str,
+    lane: LaneSpec,
+    out_dir: str,
+    done_sentinel: str,
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BusError } {
+    if registry_path.trim().is_empty() {
+        return ""
+    }
+    let lk = acquire_registry_lock(registry_path)?
+    defer { std.sys.Fs.Lock.release(move lk) }
+
+    let now_s = now_epoch_secs()
+    let (root, existing_rows) = load_registry_root_and_rows(registry_path, lane.project_id)?
+    let kept: Vec<bus_comms.envelope.JsonVal> = []
+    let cand_slot = lane.slot.trim()
+
+    for rv in existing_rows {
+        if rv is bus_comms.envelope.JsonVal.Obj(rm) {
+            if is_expired_reservation(rm, now_s) {
+                continue
+            }
+            if is_active_registry_row(rm) {
+                let row_slot = bus_comms.envelope.json_get_str(rm, "slot").trim()
+                if !cand_slot.is_empty() && !row_slot.is_empty() && row_slot == cand_slot {
+                    fail BusError.InvalidInput { detail: "registry conflict: slot already active or reserved: $cand_slot" }
+                }
+                let row_globs = bus_comms.envelope.json_get_str_list(rm, "owned_globs")
+                for ga in lane.owned_globs {
+                    for gb in row_globs {
+                        if globs_overlap(ga, gb) {
+                            fail BusError.GlobOverlap {
+                                slot_a: if cand_slot.is_empty() { "new-lane" } else { cand_slot.clone() },
+                                slot_b: if row_slot.is_empty() { "existing-lane" } else { row_slot.clone() },
+                                glob_a: normalize_glob_path(ga),
+                                glob_b: normalize_glob_path(gb),
+                            }
+                        }
+                    }
+                }
+            }
+            kept.push(bus_comms.envelope.JsonVal.Obj(rm.clone()))
+        }
+    }
+
+    let token = make_reservation_token(cand_slot, now_s)
+    let res_obj = new_secure_obj()?
+    res_obj.insert("slot", bus_comms.envelope.JsonVal.Str(cand_slot.clone()))
+    res_obj.insert("level", bus_comms.envelope.JsonVal.Str(lane.level.clone()))
+    res_obj.insert("role", bus_comms.envelope.JsonVal.Str(lane.role.clone()))
+    res_obj.insert("owned_globs", str_vec_to_json_arr(lane.owned_globs))
+    res_obj.insert("parent_conversation_id", bus_comms.envelope.JsonVal.Str(lane.parent_cid.clone()))
+    res_obj.insert("output_dir", bus_comms.envelope.JsonVal.Str(out_dir.clone()))
+    res_obj.insert("done_sentinel", bus_comms.envelope.JsonVal.Str(done_sentinel.clone()))
+    res_obj.insert("status", bus_comms.envelope.JsonVal.Str("reserving"))
+    res_obj.insert("reservation_token", bus_comms.envelope.JsonVal.Str(token.clone()))
+    res_obj.insert("reserved_at_epoch", bus_comms.envelope.JsonVal.Int(now_s))
+    res_obj.insert("reserved_at_utc", bus_comms.envelope.JsonVal.Str(bus_comms.envelope.utc_now_iso()))
+    kept.push(bus_comms.envelope.JsonVal.Obj(move res_obj))
+
+    write_merged_registry(registry_path, move root, move kept)?
+    token
+}
+
+/// Removes an uncommitted reservation on pre-create failure.
+pub fn release_registry_reservation(
+    registry_path: str,
+    reservation_token: str,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if registry_path.trim().is_empty() || reservation_token.trim().is_empty() {
+        return
+    }
+    let lk_opt: Option<std.sys.Fs.Lock> = try acquire_registry_lock(registry_path)
+    let .Some(lk) = lk_opt else {
+        return
+    }
+    defer { std.sys.Fs.Lock.release(move lk) }
+
+    if (try load_registry_root_and_rows(registry_path, "")) is .Ok((root, existing_rows)) {
+        let kept: Vec<bus_comms.envelope.JsonVal> = []
+        for rv in existing_rows {
+            if rv is bus_comms.envelope.JsonVal.Obj(rm) {
+                if bus_comms.envelope.json_get_str(rm, "reservation_token") == reservation_token {
+                    continue
+                }
+                kept.push(bus_comms.envelope.JsonVal.Obj(rm.clone()))
+            }
+        }
+        if (try write_merged_registry(registry_path, move root, move kept)) is .Err(_) {}
+    }
+}
+
+/// Replaces an active reservation with a committed record (`active` or `quarantined_live`).
+/// Fails closed if `reservation_token` is empty, expired, or missing from the locked registry.
+pub fn commit_registry_record(
+    registry_path: str,
+    reservation_token: str,
+    entry: std.SecureMap<str, bus_comms.envelope.JsonVal>,
+    project_id: str,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BusError } {
+    if registry_path.trim().is_empty() {
+        return
+    }
+    if reservation_token.trim().is_empty() {
+        fail BusError.ValidationFailed { detail: "commit_registry_record requires a non-empty reservation_token" }
+    }
+    let lk = acquire_registry_lock(registry_path)?
+    defer { std.sys.Fs.Lock.release(move lk) }
+
+    let now_s = now_epoch_secs()
+    let (root, existing_rows) = load_registry_root_and_rows(registry_path, project_id)?
+    let kept: Vec<bus_comms.envelope.JsonVal> = []
+    let replaced = false
+
+    for rv in existing_rows {
+        if rv is bus_comms.envelope.JsonVal.Obj(rm) {
+            if bus_comms.envelope.json_get_str(rm, "reservation_token") == reservation_token {
+                if is_expired_reservation(rm, now_s) {
+                    fail BusError.ValidationFailed { detail: "registry reservation expired before commit: $reservation_token" }
+                }
+                if !replaced {
+                    kept.push(bus_comms.envelope.JsonVal.Obj(entry.clone()))
+                    replaced = true
+                }
+                continue
+            }
+            kept.push(bus_comms.envelope.JsonVal.Obj(rm.clone()))
+        }
+    }
+    if !replaced {
+        fail BusError.ValidationFailed { detail: "registry reservation token not found or already expired: $reservation_token" }
+    }
+    write_merged_registry(registry_path, move root, move kept)?
+}
+
+/// Marks matching conversation row(s) in a locked registry as `retired` so slot/glob ownership is released.
+pub fn mark_registry_entry_retired(
+    registry_path: str,
+    cid: str,
+    archived: bool,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BusError } {
+    let reg = registry_path.trim()
+    let target = cid.trim()
+    if reg.is_empty() || target.is_empty() {
+        return
+    }
+    let exists = try {
+        std.sys.Fs.exists(reg)?
+    } catch {
+        std.sys.IoError { path: ep, .. } => {
+            fail BusError.IoFailed { detail: "cannot stat registry during retire: $ep" }
+        },
+    }
+    if !exists {
+        return
+    }
+    let lk = acquire_registry_lock(reg)?
+    defer { std.sys.Fs.Lock.release(move lk) }
+
+    let (root, existing_rows) = load_registry_root_and_rows(reg, "")?
+    let kept: Vec<bus_comms.envelope.JsonVal> = []
+    let changed = false
+    let retired_utc = bus_comms.envelope.utc_now_iso()
+    for rv in existing_rows {
+        if rv is bus_comms.envelope.JsonVal.Obj(rm) {
+            if bus_comms.envelope.json_get_str(rm, "conversation_id").trim() == target {
+                let copy = rm.clone()
+                copy.insert("status", bus_comms.envelope.JsonVal.Str("retired"))
+                copy.insert("archived", bus_comms.envelope.JsonVal.Bool(archived))
+                copy.insert("pinned", bus_comms.envelope.JsonVal.Bool(false))
+                copy.insert("retired_at_utc", bus_comms.envelope.JsonVal.Str(retired_utc.clone()))
+                kept.push(bus_comms.envelope.JsonVal.Obj(move copy))
+                changed = true
+            } else {
+                kept.push(bus_comms.envelope.JsonVal.Obj(rm.clone()))
+            }
+        }
+    }
+    if changed {
+        write_merged_registry(reg, move root, move kept)?
+    }
+}
+
+/// Marks an already-committed conversation row as `quarantined_live` on post-commit I/O failure.
+pub fn mark_registry_entry_quarantined(
+    registry_path: str,
+    cid: str,
+    detail: str,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let reg = registry_path.trim()
+    let target = cid.trim()
+    if reg.is_empty() || target.is_empty() {
+        return
+    }
+    let lk_opt: Option<std.sys.Fs.Lock> = try acquire_registry_lock(reg)
+    let .Some(lk) = lk_opt else {
+        return
+    }
+    defer { std.sys.Fs.Lock.release(move lk) }
+
+    if (try load_registry_root_and_rows(reg, "")) is .Ok((root, existing_rows)) {
+        let kept: Vec<bus_comms.envelope.JsonVal> = []
+        let changed = false
+        for rv in existing_rows {
+            if rv is bus_comms.envelope.JsonVal.Obj(rm) {
+                if bus_comms.envelope.json_get_str(rm, "conversation_id").trim() == target {
+                    let copy = rm.clone()
+                    copy.insert("status", bus_comms.envelope.JsonVal.Str("quarantined_live"))
+                    copy.insert("pinned", bus_comms.envelope.JsonVal.Bool(false))
+                    copy.insert("error", bus_comms.envelope.JsonVal.Str(detail.clone()))
+                    kept.push(bus_comms.envelope.JsonVal.Obj(move copy))
+                    changed = true
+                } else {
+                    kept.push(bus_comms.envelope.JsonVal.Obj(rm.clone()))
+                }
+            }
+        }
+        if changed {
+            if (try write_merged_registry(reg, move root, move kept)) is .Err(_) {}
+        }
+    }
+}
+
+/// Transitions an ambiguous CreateConversation reservation to `unresolved_create` so slot/glob
+/// and worktree ownership remain preserved until reconciliation.
+pub fn mark_reservation_unresolved(
+    registry_path: str,
+    reservation_token: str,
+    placeholder_cid: str,
+    wt_path: str,
+    detail: str,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let reg = registry_path.trim()
+    let tok = reservation_token.trim()
+    if reg.is_empty() || tok.is_empty() {
+        return
+    }
+    let lk_opt: Option<std.sys.Fs.Lock> = try acquire_registry_lock(reg)
+    let .Some(lk) = lk_opt else {
+        return
+    }
+    defer { std.sys.Fs.Lock.release(move lk) }
+
+    if (try load_registry_root_and_rows(reg, "")) is .Ok((root, existing_rows)) {
+        let kept: Vec<bus_comms.envelope.JsonVal> = []
+        let changed = false
+        let now_iso = bus_comms.envelope.utc_now_iso()
+        for rv in existing_rows {
+            if rv is bus_comms.envelope.JsonVal.Obj(rm) {
+                if bus_comms.envelope.json_get_str(rm, "reservation_token") == tok {
+                    let copy = rm.clone()
+                    copy.insert("status", bus_comms.envelope.JsonVal.Str("unresolved_create"))
+                    copy.insert("quarantined", bus_comms.envelope.JsonVal.Bool(true))
+                    copy.insert("pinned", bus_comms.envelope.JsonVal.Bool(false))
+                    copy.insert("archived", bus_comms.envelope.JsonVal.Bool(false))
+                    if !placeholder_cid.trim().is_empty() {
+                        copy.insert("conversation_id", bus_comms.envelope.JsonVal.Str(placeholder_cid.trim()))
+                    }
+                    if !wt_path.trim().is_empty() {
+                        copy.insert("worktree_path", bus_comms.envelope.JsonVal.Str(wt_path.trim()))
+                    }
+                    copy.insert("error", bus_comms.envelope.JsonVal.Str(detail.clone()))
+                    copy.insert("unresolved_at_utc", bus_comms.envelope.JsonVal.Str(now_iso.clone()))
+                    kept.push(bus_comms.envelope.JsonVal.Obj(move copy))
+                    changed = true
+                } else {
+                    kept.push(bus_comms.envelope.JsonVal.Obj(rm.clone()))
+                }
+            }
+        }
+        if changed {
+            if (try write_merged_registry(reg, move root, move kept)) is .Err(_) {}
+        }
+    }
+}
+
+// ============================================================================
+// 10. Pure Validation & Status Helpers (`validate`, `tidy`)
+// ============================================================================
+
+/// Returns true when a status string represents a terminal/retired/done conversation.
+pub fn is_terminal_status(status: str) -> bool {
+    let s = to_ascii_lower(status.trim())
+    s == "done" || s == "retired" || s == "archived" || s == "completed" || s == "succeeded" || s == "closed" || s == "cancelled" || s == "canceled"
+}
+
+pub fn is_valid_done_status(status: str) -> bool {
+    let s = to_ascii_lower(status.trim())
+    s == "completed"
+        || s == "partial"
+        || s == "completed_partial"
+        || s == "blocked"
+        || s == "blocked_partial"
+        || s == "failed"
+        || s == "cancelled"
+        || s == "done"
+        || s == "handoff_requested"
+}
+
+priv fn is_valid_handoff_trigger_level(level: str) -> bool {
+    let s = to_ascii_lower(level.trim())
+    s == "yellow" || s == "red" || s == "phase_boundary" || s == "emergency_recovery"
+}
+
+priv fn is_placeholder_value(val: str) -> bool {
+    let s = to_ascii_lower(val.trim())
+    if s.is_empty() {
+        return true
+    }
+    s == "todo" || s == "tbd" || s == "placeholder" || s == "n/a" || s == "pending" || s == "..." || s == "<todo>" || s == "<tbd>"
+}
+
+priv fn parse_2_digits(s: str, off: u64) -> Option<u64> {
+    if off + 2u64 > s.len() {
+        return .None
+    }
+    let a = s.byte(off)
+    let b = s.byte(off + 1u64)
+    if !is_ascii_digit_byte(a) || !is_ascii_digit_byte(b) {
+        return .None
+    }
+    .Some(((a - '0').to_u64() * 10u64) + (b - '0').to_u64())
+}
+
+/// Validates an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+00:00|-00:00)`).
+priv fn is_valid_iso_utc(raw: str) -> bool {
+    let s = raw.trim()
+    let n = s.len()
+    if n < 20u64 {
+        return false
+    }
+    for idx in 0u64..4u64 {
+        if !is_ascii_digit_byte(s.byte(idx)) {
+            return false
+        }
+    }
+    if s.byte(4u64) != '-' || s.byte(7u64) != '-' {
+        return false
+    }
+    let t_sep = s.byte(10u64)
+    if t_sep != 'T' && t_sep != 't' {
+        return false
+    }
+    if s.byte(13u64) != ':' || s.byte(16u64) != ':' {
+        return false
+    }
+    let .Some(mo) = parse_2_digits(s, 5u64) else { return false }
+    let .Some(dy) = parse_2_digits(s, 8u64) else { return false }
+    let .Some(hr) = parse_2_digits(s, 11u64) else { return false }
+    let .Some(mi) = parse_2_digits(s, 14u64) else { return false }
+    let .Some(sc) = parse_2_digits(s, 17u64) else { return false }
+    if mo < 1u64 || mo > 12u64 || dy < 1u64 || dy > 31u64 || hr > 23u64 || mi > 59u64 || sc > 59u64 {
+        return false
+    }
+    let pos: u64 = 19u64
+    if pos < n && s.byte(pos) == '.' {
+        pos += 1u64
+        let frac_start = pos
+        while pos < n && is_ascii_digit_byte(s.byte(pos)) {
+            pos += 1u64
+        }
+        if pos == frac_start {
+            return false
+        }
+    }
+    let tz: view str = s[pos..n]
+    tz == "Z" || tz == "z" || tz == "+00:00" || tz == "-00:00"
+}
+
+pub fn validate_done_json_full(
+    raw_json: str,
+    kind: str,
+    expected_cid: str,
+    expected_slot: str,
+    expected_level: str,
+    strict_mode: bool,
+    check_deliverable_file: bool,
+    base_dir: str,
+    bound_ticket: str,
+    card_expected_deliverables: Vec<str>,
+) -> bus_comms.envelope.JsonVal needs { std.sys.Fs, std.sys.Random } fails { BusError } {
+    let parsed = parse_json_bus(raw_json)?
+    let obj = match parsed {
+        bus_comms.envelope.JsonVal.Obj(m) => m,
+        _ => fail BusError.ValidationFailed { detail: "receipt must be a JSON object" },
+    }
+
+    let errors: Vec<str> = []
+    let kind_low = to_ascii_lower(kind.trim())
+    let status = bus_comms.envelope.json_get_str(obj, "status")
+
+    if kind_low == "handoff" {
+        let req_handoff_keys: Vec<str> = [
+            "schema_version",
+            "shift_id",
+            "role_level",
+            "conversation_id",
+            "parent_conversation_id",
+            "handoff_utc",
+            "trigger_level",
+            "trigger_reasons",
+            "original_intent_verbatim",
+            "verified_receipts",
+            "active_state",
+            "rejected_paths",
+            "unresolved_tensions",
+            "first_three_moves",
+        ]
+        for hk in req_handoff_keys {
+            if !obj.contains_str(hk) {
+                errors.push("missing_handoff_key:$hk")
+            }
+        }
+        let req_handoff_strs: Vec<str> = [
+            "schema_version",
+            "shift_id",
+            "role_level",
+            "conversation_id",
+            "parent_conversation_id",
+            "original_intent_verbatim",
+        ]
+        for hsk in req_handoff_strs {
+            if obj.contains_str(hsk) {
+                let v = bus_comms.envelope.json_get_str(obj, hsk)
+                if v.trim().is_empty() || is_placeholder_value(v) {
+                    errors.push("invalid_or_empty_string:$hsk")
+                }
+            }
+        }
+        let handoff_utc = bus_comms.envelope.json_get_str(obj, "handoff_utc")
+        if !is_valid_iso_utc(handoff_utc) {
+            errors.push("invalid_handoff_utc")
+        }
+        let trigger_level = bus_comms.envelope.json_get_str(obj, "trigger_level")
+        if !is_valid_handoff_trigger_level(trigger_level) {
+            errors.push("invalid_trigger_level:\"$trigger_level\" (expected yellow|red|phase_boundary|emergency_recovery)")
+        }
+        match obj.get_view_str("trigger_reasons") {
+            .Some(bus_comms.envelope.JsonVal.Arr(arr)) => {
+                if arr.is_empty() {
+                    errors.push("empty_trigger_reasons")
+                }
+            },
+            .Some(_) => errors.push("invalid_type:trigger_reasons_must_be_list"),
+            .None => (),
+        }
+        match obj.get_view_str("unresolved_tensions") {
+            .Some(bus_comms.envelope.JsonVal.Arr(_)) => (),
+            .Some(_) => errors.push("invalid_type:unresolved_tensions_must_be_list"),
+            .None => (),
+        }
+        match obj.get_view_str("first_three_moves") {
+            .Some(bus_comms.envelope.JsonVal.Arr(arr)) => {
+                if arr.len() < 3u64 {
+                    errors.push("first_three_moves_too_short:need_at_least_3")
+                }
+            },
+            .Some(_) => errors.push("invalid_type:first_three_moves_must_be_list"),
+            .None => (),
+        }
+        if !expected_cid.trim().is_empty() {
+            let got_cid = bus_comms.envelope.json_get_str(obj, "conversation_id").trim()
+            if got_cid != expected_cid.trim() {
+                errors.push("conversation_id_mismatch:got=$got_cid,expected=${expected_cid.trim()}")
+            }
+        }
+    } else {
+        if status.trim().is_empty() {
+            errors.push("missing or empty \"status\"")
+        } else if !is_valid_done_status(status) {
+            errors.push("invalid_done_status: \"$status\" (expected completed|partial|completed_partial|blocked|blocked_partial|failed|cancelled|done|handoff_requested)")
+        }
+
+        let schema_ver = bus_comms.envelope.json_get_str(obj, "schema_version").trim()
+        let enforce_strict = strict_mode || !schema_ver.is_empty()
+
+        let req_str_keys: Vec<str> = if enforce_strict {
+            ["slot", "role", "level", "model", "conversation_id", "deliverable_path"]
+        } else {
+            ["slot", "conversation_id", "deliverable_path"]
+        }
+        for k in req_str_keys {
+            let v = bus_comms.envelope.json_get_str(obj, k)
+            if v.trim().is_empty() || is_placeholder_value(v) {
+                errors.push("invalid_or_empty_string:$k")
+            }
+        }
+
+        let completed_utc = bus_comms.envelope.json_get_str(obj, "completed_utc")
+        if !is_valid_iso_utc(completed_utc) {
+            errors.push("invalid_completed_utc")
+        }
+
+        if !expected_cid.trim().is_empty() {
+            let got_cid = bus_comms.envelope.json_get_str(obj, "conversation_id").trim()
+            if got_cid != expected_cid.trim() {
+                errors.push("conversation_id_mismatch:got=$got_cid,expected=${expected_cid.trim()}")
+            }
+        }
+        if !expected_slot.trim().is_empty() {
+            let got_slot = bus_comms.envelope.json_get_str(obj, "slot").trim()
+            if got_slot != expected_slot.trim() {
+                errors.push("slot_mismatch:got=$got_slot,expected=${expected_slot.trim()}")
+            }
+        }
+        if !expected_level.trim().is_empty() {
+            let got_level = bus_comms.envelope.json_get_str(obj, "level").trim()
+            if !got_level.is_empty() && to_ascii_upper(got_level) != to_ascii_upper(expected_level.trim()) {
+                errors.push("level_mismatch:got=$got_level,expected=${expected_level.trim()}")
+            }
+        }
+
+        if check_deliverable_file {
+            let deliv = bus_comms.envelope.json_get_str(obj, "deliverable_path").trim()
+            if !deliv.is_empty() {
+                let d_ok = if path_exists_safe(deliv) {
+                    match try std.sys.Fs.read(deliv) {
+                        .Ok(bytes) => !bytes.is_empty(),
+                        .Err(_) => false,
+                    }
+                } else {
+                    false
+                }
+                if !d_ok {
+                    errors.push("deliverable_missing_or_empty:$deliv")
+                }
+            }
+        }
+
+        let check_fields: Vec<str> = ["summary", "deliverable", "receipt"]
+        for fld in check_fields {
+            if obj.contains_str(fld) {
+                let v = bus_comms.envelope.json_get_str(obj, fld)
+                if is_placeholder_value(v) {
+                    errors.push("empty or placeholder \"$fld\"")
+                }
+            }
+        }
+
+        if obj.contains_str("gh_issue_updated") {
+            match json_get_bool_opt(obj, "gh_issue_updated") {
+                .Some(b) => {
+                    let st_low = to_ascii_lower(status.trim())
+                    if !b && (st_low == "done" || st_low == "completed") {
+                        errors.push("\"gh_issue_updated\" must be true for done receipt")
+                    }
+                },
+                .None => errors.push("invalid_or_non_bool:gh_issue_updated"),
+            }
+        } else {
+            errors.push("missing required \"gh_issue_updated\" boolean for done receipt")
+        }
+
+        let eff_bound_ticket = if !bound_ticket.trim().is_empty() {
+            bound_ticket.trim()
+        } else {
+            let t1 = json_get_str_or_int(obj, "ticket_issue")
+            if !t1.is_empty() { t1 } else { json_get_str_or_int(obj, "issue") }
+        }
+        if eff_bound_ticket.starts_with("#") {
+            let tail: view str = eff_bound_ticket[1u64..eff_bound_ticket.len()]
+            eff_bound_ticket = tail.trim()
+        }
+        let pr_opened = !json_get_str_or_int(obj, "pr_url").is_empty()
+            || !json_get_str_or_int(obj, "pr_number").is_empty()
+            || !json_get_str_or_int(obj, "pr").is_empty()
+        let has_sha_citation = !bus_comms.envelope.json_get_str(obj, "commit_sha").trim().is_empty()
+            || !bus_comms.envelope.json_get_str(obj, "head_sha").trim().is_empty()
+            || !bus_comms.envelope.json_get_str(obj, "merge_sha").trim().is_empty()
+            || !bus_comms.envelope.json_get_str(obj, "sha").trim().is_empty()
+            || !bus_comms.envelope.json_get_str(obj, "pr_sha").trim().is_empty()
+            || !bus_comms.envelope.json_get_str(obj, "gh_comment_url").trim().is_empty()
+        if !eff_bound_ticket.is_empty() && pr_opened && !has_sha_citation {
+            errors.push("missing_pr_sha_citation:include commit_sha/head_sha/merge_sha/sha (or gh_comment_url) when a PR is opened for bound issue #$eff_bound_ticket")
+        }
+
+        let exp_delivs: Vec<str> = []
+        let seen_exp = new_secure_bool_map()?
+        for dx in bus_comms.envelope.json_get_str_list(obj, "expected_deliverables") {
+            let dt = dx.trim()
+            if !dt.is_empty() && !seen_exp.contains_str(dt) {
+                seen_exp.insert(dt.clone(), true)
+                exp_delivs.push(move dt)
+            }
+        }
+        for cx in card_expected_deliverables {
+            let ct = cx.trim()
+            if !ct.is_empty() && !seen_exp.contains_str(ct) {
+                seen_exp.insert(ct.clone(), true)
+                exp_delivs.push(move ct)
+            }
+        }
+        if !exp_delivs.is_empty() {
+            if json_get_bool_opt(obj, "no_change_justified") is .Some(true) {
+                let rat = bus_comms.envelope.json_get_str(obj, "no_change_rationale")
+                if rat.trim().is_empty() || is_placeholder_value(rat) {
+                    errors.push("missing_no_change_rationale:no_change_justified=true requires non-empty no_change_rationale")
+                }
+            } else if check_deliverable_file {
+                for exp_p in exp_delivs {
+                    let direct_ok = path_exists_safe(exp_p)
+                    let rel_ok = if !direct_ok && !base_dir.trim().is_empty() && !is_abs_path(exp_p) {
+                        path_exists_safe(std.path.join(base_dir.trim(), exp_p))
+                    } else {
+                        false
+                    }
+                    if !direct_ok && !rel_ok {
+                        errors.push("missing_expected_deliverable:$exp_p")
+                    }
+                }
+            }
+        }
+    }
+
+    let ok = errors.is_empty()
+    let out = new_secure_obj()?
+    out.insert("ok", bus_comms.envelope.JsonVal.Bool(ok))
+    out.insert("kind", bus_comms.envelope.JsonVal.Str(if kind_low.is_empty() { "done" } else { kind_low }))
+    out.insert("status", bus_comms.envelope.JsonVal.Str(move status))
+    out.insert("errors", str_vec_to_json_arr(errors))
+    bus_comms.envelope.JsonVal.Obj(move out)
+}
+
+/// Validates a `done` receipt JSON string (strict terminal status, required identity,
+/// deliverable_path, ISO-8601 UTC `completed_utc`, and boolean `gh_issue_updated`).
+pub fn validate_done_json(raw_json: str, kind: str) -> bus_comms.envelope.JsonVal needs { std.sys.Random } fails { BusError } {
+    provide { std.sys.Fs.Empty } {
+        validate_done_json_full(raw_json, kind, "", "", "", false, false, "", "", [])?
+    }
+}

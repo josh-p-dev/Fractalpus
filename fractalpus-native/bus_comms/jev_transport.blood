@@ -1,0 +1,804 @@
+namespace bus_comms.jev
+
+// ============================================================================
+// 1. Constants & Pricing Basis (Hosted TypeSafe Jev 1.16.0)
+// ============================================================================
+
+pub const DEFAULT_BASE_URL: str = "https://api.typesafe.ai"
+pub const DEFAULT_MODEL: str = "jev-1.16.0"
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30u64
+pub const DEFAULT_MAX_RETRIES: u64 = 2u64
+pub const MAX_RETRY_AFTER_MS: u64 = 60_000u64
+pub const MAX_REQUEST_BODY_BYTES: u64 = 33_554_432u64
+pub const MAX_JSON_DEPTH: u64 = 64u64
+pub const JEV_RECEIPT_SCHEMA_VERSION: str = "1.0"
+pub const JEV_PROVIDER: str = "typesafe"
+
+pub const TYPESAFE_STD_2027_INPUT_USD_PER_1M: f64 = 0.042
+pub const TYPESAFE_STD_2027_OUTPUT_USD_PER_1M: f64 = 0.0
+pub const HOSTED_JEV_PRICING_BASIS: str = "typesafe_std_2027_0.042_per_1M_in_0_out"
+
+pub fn estimate_hosted_jev_cost_usd(input_tokens: u64, output_tokens: u64) -> f64 {
+    let in_cost = (input_tokens.to_f64() / 1_000_000.0) * TYPESAFE_STD_2027_INPUT_USD_PER_1M
+    let out_cost = (output_tokens.to_f64() / 1_000_000.0) * TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
+    in_cost + out_cost
+}
+
+// ============================================================================
+// 2. Types & ExternalHttps Effect Service
+// ============================================================================
+
+pub struct HttpsPostRequest {
+    pub endpoint_url: str,
+    pub json_body: str,
+    pub api_key: str,
+    pub timeout_secs: u64,
+}
+
+pub struct HttpsPostResponse {
+    pub status_code: u16,
+    pub body: str,
+    pub stderr_summary: str,
+    pub retry_after_ms: Option<u64>,
+}
+
+pub enum JevError {
+    Config { message: str },
+    Transport { status_code: u16, message: str },
+    Http { status_code: u16, message: str },
+    Parse { message: str },
+    Io { message: str },
+}
+
+pub fn jev_error_message(err: JevError) -> str {
+    match err {
+        JevError.Config { message } => message.clone(),
+        JevError.Transport { status_code: _, message } => message.clone(),
+        JevError.Http { status_code: _, message } => message.clone(),
+        JevError.Parse { message } => message.clone(),
+        JevError.Io { message } => message.clone(),
+    }
+}
+
+pub struct JevReceipt {
+    pub schema_version: str,
+    pub provider: str,
+    pub hosted: bool,
+    pub requested_model: str,
+    pub answered_model: str,
+    pub endpoint_url: str,
+    pub status: str,
+    pub latency_ms: u64,
+    pub attempts: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd_est: f64,
+    pub pricing_basis: str,
+    pub error_summary: str,
+}
+
+pub struct JevAskResult {
+    pub answer: str,
+    pub raw_body: str,
+    pub receipt: JevReceipt,
+}
+
+pub struct JevFailure {
+    pub error: JevError,
+    pub receipt: JevReceipt,
+}
+
+pub service ExternalHttps {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError }
+}
+
+// ============================================================================
+// 3. Secret Redaction & URL Normalization
+// ============================================================================
+
+priv fn to_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn starts_with_ci_at(s: str, pos: u64, pat_lower: str) -> bool {
+    let plen = pat_lower.len()
+    if pos + plen > s.len() {
+        return false
+    }
+    for i in 0u64..plen {
+        if to_ascii_lower_byte(s.byte(pos + i)) != pat_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn redact_auth_headers(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if starts_with_ci_at(s, i, "authorization") {
+            let j = i + 13u64
+            while j < n && (s.byte(j) == 32u8 || s.byte(j) == 9u8) {
+                j += 1u64
+            }
+            if j < n && s.byte(j) == 58u8 {
+                let k = j + 1u64
+                while k < n && s.byte(k) != 10u8 && s.byte(k) != 13u8 {
+                    k += 1u64
+                }
+                out.push_str("[REDACTED AUTH HEADER]")
+                i = k
+                continue
+            }
+            if j + 2u64 < n && s.byte(j) == 37u8 && to_ascii_lower_byte(s.byte(j + 1u64)) == 51u8 && to_ascii_lower_byte(s.byte(j + 2u64)) == 97u8 {
+                let k = j + 3u64
+                while k < n && s.byte(k) != 10u8 && s.byte(k) != 13u8 {
+                    k += 1u64
+                }
+                out.push_str("[REDACTED AUTH HEADER]")
+                i = k
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn redact_bearer_any(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if starts_with_ci_at(s, i, "bearer") {
+            let after = i + 6u64
+            if after < n && (s.byte(after) == 32u8 || s.byte(after) == 9u8 || s.byte(after) == 43u8) {
+                let j = after
+                while j < n && (s.byte(j) == 32u8 || s.byte(j) == 9u8 || s.byte(j) == 43u8) {
+                    j += 1u64
+                }
+                let tok_start = j
+                while j < n {
+                    let b = s.byte(j)
+                    if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 34u8 || b == 39u8 || b == 38u8 || b == 59u8 || b == 44u8 || b == 93u8 || b == 41u8 {
+                        break
+                    }
+                    j += 1u64
+                }
+                if j > tok_start {
+                    out.push_str("Bearer [REDACTED]")
+                    i = j
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn redact_secrets(text: str, active_key: str) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let step1 = if !active_key.is_empty() {
+        text.replace(active_key, "[REDACTED]")
+    } else {
+        text.clone()
+    }
+    let step2 = redact_auth_headers(step1)
+    let step3 = redact_bearer_any(step2)
+    bus_comms.envelope.redact_secret_text(step3, 0u64)
+}
+
+pub fn has_ctrl_bytes(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Enforces HTTPS-only endpoint URLs and rejects control characters in URL/key
+/// to prevent SSRF (`file://`, `gopher://`), cleartext Bearer token exfiltration,
+/// and `curl -K` header injection.
+pub fn validate_jev_endpoint_url(url: str) fails { JevError } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() || has_ctrl_bytes(trimmed) {
+        fail JevError.Config { message: "endpoint URL must be non-empty without control characters" }
+    }
+    if !starts_with_ci_at(trimmed, 0u64, "https://") {
+        fail JevError.Config { message: "hosted Jev endpoint must use https:// scheme" }
+    }
+    if trimmed.len() <= 8u64 {
+        fail JevError.Config { message: "hosted Jev endpoint missing host" }
+    }
+}
+
+pub fn has_utf8_bom(s: str) -> bool {
+    s.len() >= 3u64 && s.byte(0u64) == 0xEFu8 && s.byte(1u64) == 0xBBu8 && s.byte(2u64) == 0xBFu8
+}
+
+priv fn strip_utf8_bom(s: str) -> str {
+    if has_utf8_bom(s) {
+        let rest: view str = s[3u64..s.len()]
+        return rest.to_owned()
+    }
+    s.clone()
+}
+
+pub fn normalize_jev_endpoint(base_url: str) -> str {
+    let trimmed = base_url.trim()
+    let raw = if trimmed.is_empty() { DEFAULT_BASE_URL } else { trimmed }
+    let end = raw.len()
+    while end > 0u64 && raw.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let base: view str = raw[0u64..end]
+    if base.ends_with("/v1/systemone") {
+        return base.to_owned()
+    }
+    if base.ends_with("/v1/ask") {
+        let prefix: view str = base[0u64..(base.len() - 7u64)]
+        let out = std.bytes.Bytes.with_capacity(prefix.len() + 13u64)
+        out.push_str(prefix)
+        out.push_str("/v1/systemone")
+        return out.to_str() ?? "https://api.typesafe.ai/v1/systemone"
+    }
+    if base.ends_with("/v1") {
+        let out = std.bytes.Bytes.with_capacity(base.len() + 10u64)
+        out.push_str(base)
+        out.push_str("/systemone")
+        return out.to_str() ?? "https://api.typesafe.ai/v1/systemone"
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 13u64)
+    out.push_str(base)
+    out.push_str("/v1/systemone")
+    out.to_str() ?? "https://api.typesafe.ai/v1/systemone"
+}
+
+pub fn resolve_api_key() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("JEV_API_KEY") is .Some(v) {
+        let t = strip_utf8_bom(v).trim()
+        if !t.is_empty() {
+            return move t
+        }
+    }
+    ""
+}
+
+pub fn resolve_base_url(override_url: str) -> str needs { std.sys.Env } {
+    let ov = override_url.trim()
+    if !ov.is_empty() {
+        return move ov
+    }
+    if std.sys.Env.var("JEV_BASE_URL") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return move t
+        }
+    }
+    DEFAULT_BASE_URL
+}
+
+// ============================================================================
+// 4. OS-Audited curl Argv & Stdin Config (-K -) Builder
+// ============================================================================
+
+pub fn clamp_timeout_secs(timeout_secs: u64) -> u64 {
+    if timeout_secs == 0u64 {
+        DEFAULT_TIMEOUT_SECS
+    } else if timeout_secs > 600u64 {
+        600u64
+    } else {
+        timeout_secs
+    }
+}
+
+priv fn escape_curl_config_value(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn build_curl_argv(timeout_secs: u64) -> Vec<str> {
+    let clamped = clamp_timeout_secs(timeout_secs)
+    let timeout_str = std.text.show(clamped)
+    [
+        "--silent",
+        "--show-error",
+        "--include",
+        "--fail-with-body",
+        "--max-time",
+        move timeout_str,
+        "--request",
+        "POST",
+        "--write-out",
+        "\n%{http_code}",
+        "--config",
+        "-",
+    ]
+}
+
+pub fn build_curl_stdin_config(endpoint_url: str, api_key: str, json_body: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(endpoint_url.len() + api_key.len() + json_body.len() + 160u64)
+    out.push_str("url = \"")
+    out.push_str(escape_curl_config_value(endpoint_url))
+    out.push_str("\"\n")
+    out.push_str("header = \"Content-Type: application/json\"\n")
+    if !api_key.is_empty() {
+        out.push_str("header = \"Authorization: Bearer ")
+        out.push_str(escape_curl_config_value(api_key))
+        out.push_str("\"\n")
+    }
+    out.push_str("data-raw = \"")
+    out.push_str(escape_curl_config_value(json_body))
+    out.push_str("\"\n")
+    out.to_str() ?? ""
+}
+
+priv fn resolve_os_curl_binary() -> str needs { std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let win_curl = "C:\\Windows\\System32\\curl.exe"
+        let exists_res: Option<bool> = try std.sys.Fs.exists(win_curl)
+        if exists_res is .Some(true) {
+            return win_curl
+        }
+        return "curl"
+    }
+    let posix_curl = "/usr/bin/curl"
+    let exists_res: Option<bool> = try std.sys.Fs.exists(posix_curl)
+    if exists_res is .Some(true) {
+        return posix_curl
+    }
+    "curl"
+}
+
+priv fn parse_curl_write_out(raw_stdout: str) -> (u16, str) {
+    let trimmed = raw_stdout.trim()
+    if trimmed.is_empty() {
+        return (0u16, "")
+    }
+    // Find the last newline separating response body from %{http_code}
+    let n = trimmed.len()
+    let nl_pos: u64 = n
+    let i: u64 = n
+    while i > 0u64 {
+        let idx = i - 1u64
+        if trimmed.byte(idx) == 10u8 {
+            nl_pos = idx
+            break
+        }
+        i -= 1u64
+    }
+    if nl_pos == n {
+        // No newline: stdout might be just the status code
+        let code_opt: Option<u64> = try std.num.parse_u64(trimmed)
+        match code_opt {
+            .Some(c) => {
+                if c <= 999u64 {
+                    return (c.to_u16(), "")
+                }
+            },
+            .None => (),
+        }
+        return (0u16, trimmed.clone())
+    }
+    let code_slice: view str = trimmed[(nl_pos + 1u64)..n]
+    let code_trimmed = code_slice.trim()
+    let code_opt: Option<u64> = try std.num.parse_u64(code_trimmed)
+    match code_opt {
+        .Some(c) => {
+            if c <= 999u64 {
+                let body_slice: view str = trimmed[0u64..nl_pos]
+                return (c.to_u16(), body_slice.to_owned())
+            }
+        },
+        .None => (),
+    }
+    (0u16, trimmed.clone())
+}
+
+pub fn parse_retry_after_ms(raw_val: str) -> Option<u64> {
+    let t = raw_val.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let int_opt: Option<u64> = try std.num.parse_u64(t)
+    if int_opt is .Some(secs) {
+        let ms = if secs > (MAX_RETRY_AFTER_MS / 1000u64) {
+            MAX_RETRY_AFTER_MS
+        } else {
+            secs * 1000u64
+        }
+        return .Some(ms)
+    }
+    let flt_opt: Option<f64> = try std.num.parse_f64(t)
+    if flt_opt is .Some(f) {
+        if is_finite_f64(f) && f >= 0.0 {
+            let scaled = f * 1000.0
+            if scaled >= MAX_RETRY_AFTER_MS.to_f64() {
+                return .Some(MAX_RETRY_AFTER_MS)
+            }
+            let floored = scaled.to_u64()
+            let rounded = if scaled > floored.to_f64() { floored + 1u64 } else { floored }
+            return .Some(if rounded > MAX_RETRY_AFTER_MS { MAX_RETRY_AFTER_MS } else { rounded })
+        }
+    }
+    .None
+}
+
+priv fn extract_retry_after_from_headers(header_block: str) -> Option<u64> {
+    let lines = header_block.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if starts_with_ci_at(trimmed, 0u64, "retry-after") {
+            let j: u64 = 11u64
+            let n = trimmed.len()
+            while j < n && (trimmed.byte(j) == 32u8 || trimmed.byte(j) == 9u8) {
+                j += 1u64
+            }
+            if j < n && trimmed.byte(j) == 58u8 {
+                let val_slice: view str = trimmed[(j + 1u64)..n]
+                return parse_retry_after_ms(val_slice)
+            }
+        }
+    }
+    .None
+}
+
+pub fn parse_curl_response_with_headers(raw_stdout: str) -> (u16, str, Option<u64>) {
+    let (status_code, payload) = parse_curl_write_out(raw_stdout)
+    if status_code == 0u16 {
+        return (0u16, move payload, .None)
+    }
+    let cur = payload
+    let retry_after: Option<u64> = .None
+    while starts_with_ci_at(cur, 0u64, "http/") {
+        let sep_len: u64 = 4u64
+        let sep_opt: Option<u64> = try cur.find("\r\n\r\n")
+        let sep_pos: u64 = match sep_opt {
+            .Some(pos) => pos,
+            .None => {
+                sep_len = 2u64
+                let lf_opt: Option<u64> = try cur.find("\n\n")
+                match lf_opt {
+                    .Some(pos2) => pos2,
+                    .None => break,
+                }
+            },
+        }
+        let hdr_slice: view str = cur[0u64..sep_pos]
+        retry_after = extract_retry_after_from_headers(hdr_slice)
+        let rest_slice: view str = cur[(sep_pos + sep_len)..cur.len()]
+        cur = rest_slice.to_owned()
+    }
+    (status_code, move cur, retry_after)
+}
+
+pub fn process_curl_output(
+    exit_status: std.sys.Exit,
+    timed_out: bool,
+    stdout: str,
+    stderr: str,
+    api_key: str,
+    clamped_timeout: u64,
+) -> HttpsPostResponse fails { JevError } {
+    let safe_stderr = redact_secrets(stderr.trim(), api_key)
+    if timed_out {
+        fail JevError.Transport {
+            status_code: 0u16,
+            message: redact_secrets("curl timed out after ${std.text.show(clamped_timeout)}s", api_key),
+        }
+    }
+
+    let exit_code: i32 = match exit_status {
+        std.sys.Exit.Code { code } => code.to_i32(),
+        std.sys.Exit.Signal { number } => 128i32 + number.to_i32(),
+        std.sys.Exit.Unknown => -1i32,
+    }
+    // curl exit 22 indicates HTTP error status with --fail/--fail-with-body;
+    // any other nonzero exit (e.g. exit 28 timeout after HTTP 200 headers arrived)
+    // is a transport failure and must NOT enter JSON response parsing.
+    if exit_code != 0i32 && exit_code != 22i32 {
+        let base_msg = if safe_stderr.is_empty() {
+            "curl failed with exit code ${std.text.show(exit_code)}"
+        } else {
+            "curl failed (exit ${std.text.show(exit_code)}): $safe_stderr"
+        }
+        fail JevError.Transport {
+            status_code: 0u16,
+            message: redact_secrets(base_msg, api_key),
+        }
+    }
+
+    let (status_code, body, retry_after_ms) = parse_curl_response_with_headers(stdout)
+    if status_code == 0u16 {
+        let msg = if safe_stderr.is_empty() {
+            "curl exited without HTTP status code"
+        } else {
+            safe_stderr.clone()
+        }
+        fail JevError.Transport {
+            status_code: 0u16,
+            message: redact_secrets(msg, api_key),
+        }
+    }
+    if exit_code == 22i32 && status_code >= 200u16 && status_code < 300u16 {
+        let msg = if safe_stderr.is_empty() {
+            "curl failed with exit 22 despite HTTP ${std.text.show(status_code)}"
+        } else {
+            "curl failed (exit 22): $safe_stderr"
+        }
+        fail JevError.Transport {
+            status_code: 0u16,
+            message: redact_secrets(msg, api_key),
+        }
+    }
+
+    HttpsPostResponse {
+        status_code: status_code,
+        body: move body,
+        stderr_summary: move safe_stderr,
+        retry_after_ms: retry_after_ms,
+    }
+}
+
+pub layer ExternalHttps.OsCurl: ExternalHttps needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
+        validate_jev_endpoint_url(req.endpoint_url)?
+        if has_ctrl_bytes(req.api_key) {
+            fail JevError.Config { message: "API key must not contain control characters" }
+        }
+        let clamped_timeout = clamp_timeout_secs(req.timeout_secs)
+        let curl_bin = resolve_os_curl_binary()
+        let argv = build_curl_argv(clamped_timeout)
+        let cfg = build_curl_stdin_config(req.endpoint_url, req.api_key, req.json_body)
+
+        let cmd = std.sys.Command {
+            program: move curl_bin,
+            args: move argv,
+            cwd: "",
+            env: .None,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: (clamped_timeout + 5u64) * 1_000_000_000u64,
+            raw_win_args: .None,
+        }
+
+        let child = std.sys.spawn_stdin(cmd) catch {
+            e => fail JevError.Transport {
+                status_code: 0u16,
+                message: redact_secrets("curl spawn failed: ${e.path}", req.api_key),
+            }
+        }
+
+        let cfg_bytes = std.bytes.Bytes.with_capacity(cfg.len())
+        cfg_bytes.push_str(cfg)
+        let write_res: Result<(), std.sys.IoError> = try std.sys.PipeChild.write_all(mut child, cfg_bytes.view_of())
+        if write_res is .Err(_) {
+            std.sys.PipeChild.abort(move child)
+            fail JevError.Transport {
+                status_code: 0u16,
+                message: redact_secrets("curl stdin config write failed", req.api_key),
+            }
+        }
+        std.sys.PipeChild.close_stdin(mut child)
+
+        let out = std.sys.PipeChild.close(move child) catch {
+            e => fail JevError.Transport {
+                status_code: 0u16,
+                message: redact_secrets("curl process wait failed: ${e.path}", req.api_key),
+            }
+        }
+
+        process_curl_output(out.status, out.timed_out, out.stdout, out.stderr, req.api_key, clamped_timeout)?
+    }
+}
+
+
+pub fn is_finite_f64(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+// ============================================================================
+// Transport, Redaction & curl Unit Tests
+// ============================================================================
+
+test "normalize_jev_endpoint always targets /v1/systemone" {
+    assert(normalize_jev_endpoint("") == "https://api.typesafe.ai/v1/systemone")
+    assert(normalize_jev_endpoint("https://api.typesafe.ai") == "https://api.typesafe.ai/v1/systemone")
+    assert(normalize_jev_endpoint("https://api.typesafe.ai/") == "https://api.typesafe.ai/v1/systemone")
+    assert(normalize_jev_endpoint("https://api.typesafe.ai/v1") == "https://api.typesafe.ai/v1/systemone")
+    assert(normalize_jev_endpoint("https://api.typesafe.ai/v1/ask") == "https://api.typesafe.ai/v1/systemone")
+    assert(normalize_jev_endpoint("https://api.typesafe.ai/v1/systemone") == "https://api.typesafe.ai/v1/systemone")
+}
+
+test "curl argv has no secret and uses stdin config" {
+    let argv = build_curl_argv(45u64)
+    let has_config_stdin: bool = false
+    let has_write_out: bool = false
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        assert(!a.contains("Bearer"))
+        assert(!a.contains("Authorization"))
+        assert(!a.contains("sk-"))
+        assert(!a.contains("JEV_API_KEY"))
+        if a == "--config" && i + 1u64 < argv.len() && argv[i + 1u64] == "-" {
+            has_config_stdin = true
+        }
+        if a == "--write-out" && i + 1u64 < argv.len() && argv[i + 1u64] == "\n%{http_code}" {
+            has_write_out = true
+        }
+        i += 1u64
+    }
+    assert(has_config_stdin)
+    assert(has_write_out)
+}
+
+test "curl stdin config uses /v1/systemone and escapes headers and payload" {
+    let secret = "test-secret-xyz-123"
+    let body = "{\"model\":\"jev-1.16.0\",\"state\":{\"prompt\":\"line1\\nline2\t\\\"q\\\"\r\nend\"},\"questions\":{\"q_0\":{\"type\":\"noul\",\"criteria\":\"ok\"}}}"
+    let cfg = build_curl_stdin_config("https://api.typesafe.ai/v1/systemone", secret, body)
+    assert(cfg.contains("url = \"https://api.typesafe.ai/v1/systemone\""))
+    assert(cfg.contains("header = \"Content-Type: application/json\""))
+    assert(cfg.contains("header = \"Authorization: Bearer test-secret-xyz-123\""))
+    assert(cfg.contains("data-raw = \""))
+    assert(cfg.contains("\\\"questions\\\""))
+    assert(cfg.contains("\\r\\n"))
+    assert(cfg.contains("\\t"))
+}
+
+test "redact_secrets strips key bearer auth and kv" {
+    let active = "jev_live_super_secret_token_987654"
+    let raw = "err key=jev_live_super_secret_token_987654 Authorization: Bearer abcdef123456\nBearer tok_99999999 api_key=my_other_secret"
+    let cleaned = redact_secrets(raw, active)
+    assert(!cleaned.contains(active))
+    assert(!cleaned.contains("abcdef123456"))
+    assert(!cleaned.contains("tok_99999999"))
+    assert(!cleaned.contains("my_other_secret"))
+    assert(cleaned.contains("[REDACTED"))
+}
+
+test "parse curl write-out splits status and body" {
+    let (code, body) = parse_curl_write_out("{\"ok\":true}\n200")
+    assert(code == 200u16)
+    assert(body == "{\"ok\":true}")
+
+    let (code2, body2) = parse_curl_write_out("{\"err\":1}\n429\n")
+    assert(code2 == 429u16)
+    assert(body2 == "{\"err\":1}")
+}
+
+priv layer SimulatedCurlHttps(
+    exit_codes: Vec<u8>,
+    stdouts: Vec<str>,
+    stderrs: Vec<str>,
+    counter_path: str,
+): ExternalHttps needs { std.sys.Fs } {
+    fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
+        let idx: u64 = 0u64
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(counter_path)
+        if raw_opt is .Some(s) {
+            let parsed_cnt: Option<u64> = try std.num.parse_u64(s.trim())
+            if parsed_cnt is .Some(n) {
+                idx = n
+            }
+        }
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(std.text.show(idx + 1u64))
+        std.sys.Fs.write_atomic(counter_path, buf.view_of()) catch {
+            e => fail JevError.Io { message: "counter write failed: ${e.path}" }
+        }
+        let code = if idx < exit_codes.len() { exit_codes[idx] } else { 28u8 }
+        let out = if idx < stdouts.len() { stdouts[idx].clone() } else { "" }
+        let err = if idx < stderrs.len() { stderrs[idx].clone() } else { "" }
+        process_curl_output(std.sys.Exit.Code { code: code }, false, out, err, req.api_key, req.timeout_secs)?
+    }
+}
+
+test "P2-11 curl exit 28 after HTTP 200 headers triggers transport retry while exit 22 preserves HTTP error handling" {
+    let secret = "k-p211-secret-999"
+    let truncated_200 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":0\n200"
+    let err_429 = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 3\r\n\r\n{\"error\":\"rate_limited\"}\n429"
+    let err_500 = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\r\n{\"error\":\"boom\"}\n500"
+    let ok_200 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"model\":\"jev-1.16.0\",\"answers\":{\"q_0\":{\"noul\":0.92}}}\n200"
+
+    // Direct exit 28 after HTTP 200 MUST return JevError.Transport (NOT Ok / Parse)
+    let r28: Result<HttpsPostResponse, JevError> = try process_curl_output(
+        std.sys.Exit.Code { code: 28 },
+        false,
+        truncated_200,
+        "curl: (28) Operation timed out with secret=$secret",
+        secret,
+        10u64,
+    )
+    match r28 {
+        .Err(JevError.Transport { status_code, message }) => {
+            assert(status_code == 0u16)
+            assert(message.contains("exit 28"))
+            assert(!message.contains(secret))
+        },
+        _ => assert(false),
+    }
+
+    // Exit 22 with HTTP 429 MUST preserve status_code 429 and Retry-After
+    let r429 = process_curl_output(std.sys.Exit.Code { code: 22 }, false, err_429, "curl: (22) HTTP error 429", secret, 10u64)?
+    assert(r429.status_code == 429u16)
+    assert(r429.retry_after_ms == .Some(3000u64))
+    assert(r429.body == "{\"error\":\"rate_limited\"}")
+
+    // Exit 22 with HTTP 500 MUST preserve status_code 500
+    let r500 = process_curl_output(std.sys.Exit.Code { code: 22 }, false, err_500, "curl: (22) HTTP error 500", secret, 10u64)?
+    assert(r500.status_code == 500u16)
+
+    // Exit 22 with HTTP 200 MUST fail as transport error (inconsistent status)
+    let r22_200: Result<HttpsPostResponse, JevError> = try process_curl_output(
+        std.sys.Exit.Code { code: 22 },
+        false,
+        ok_200,
+        "curl: (22) unexpected",
+        secret,
+        10u64,
+    )
+    assert(r22_200.is_err())
+
+    // End-to-end retry: exit 28 with HTTP 200 headers retries and succeeds on attempt 2
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let counter_path = "/tmp/jev_p211_cnt.txt"
+        let res = provide {
+            SimulatedCurlHttps(
+                [28u8, 0u8],
+                [truncated_200, ok_200],
+                ["curl: (28) timeout", ""],
+                counter_path,
+            ),
+        } {
+            ask_jev_detailed(JevAskRequest {
+                prompt: "p211 retry test",
+                state_json: "",
+                questions_json: "",
+                requested_model: DEFAULT_MODEL,
+                base_url: DEFAULT_BASE_URL,
+                api_key: secret,
+                timeout_secs: 10u64,
+                max_retries: 1u64,
+            })
+        }
+        match res {
+            .Ok(ok_res) => {
+                assert(ok_res.receipt.status == "ok")
+                assert(ok_res.receipt.attempts == 2u64)
+                assert(ok_res.answer.contains("\"noul\":0.92"))
+            },
+            .Err(_) => assert(false),
+        }
+    }
+}

@@ -1,0 +1,699 @@
+namespace oracle_rsi
+// Diff path/syntax classification, string helpers, whitespace normalization, and block-comment scanners.
+
+// =========================================================================
+// 2. Null / Comment / Docstring / No-Op Diff Guard
+// =========================================================================
+
+pub fn str_starts_with(s: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    if s.len() < plen {
+        return false
+    }
+    loop (i: u64 = 0u64) {
+        if i >= plen {
+            break true
+        }
+        if s.byte(i) != prefix.byte(i) {
+            break false
+        }
+        continue(i + 1u64)
+    }
+}
+
+pub fn str_find_from(s: str, needle: str, start: u64) -> Option<u64> {
+    let slen = s.len()
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return .Some(start)
+    }
+    if start + nlen > slen {
+        return .None
+    }
+    let limit = slen - nlen
+    loop (i: u64 = start) {
+        if i > limit {
+            break .None
+        }
+        let matched = loop (j: u64 = 0u64) {
+            if j >= nlen {
+                break true
+            }
+            if s.byte(i + j) != needle.byte(j) {
+                break false
+            }
+            continue(j + 1u64)
+        }
+        if matched {
+            break .Some(i)
+        }
+        continue(i + 1u64)
+    }
+}
+
+pub fn ledger_slice_owned(s: str, start: u64, end: u64) -> str {
+    let slen = s.len()
+    let a = if start > slen { slen } else { start }
+    let b = if end > slen { slen } else { end }
+    if a >= b {
+        return ""
+    }
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+pub fn split_lines_owned(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            if start < n {
+                out.push(ledger_slice_owned(text, start, n))
+            }
+            break
+        }
+        if text.byte(i) == 10u8 {
+            let end = if i > start && text.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            out.push(ledger_slice_owned(text, start, end))
+            start = i + 1u64
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+pub fn ledger_is_diff_header_line(line: str) -> bool {
+    str_starts_with(line, "diff --git")
+        || str_starts_with(line, "index ")
+        || str_starts_with(line, "--- ")
+        || str_starts_with(line, "+++ ")
+        || str_starts_with(line, "@@ ")
+        || str_starts_with(line, "new file mode ")
+        || str_starts_with(line, "deleted file mode ")
+        || str_starts_with(line, "old mode ")
+        || str_starts_with(line, "new mode ")
+        || str_starts_with(line, "similarity index ")
+        || str_starts_with(line, "rename from ")
+        || str_starts_with(line, "rename to ")
+        || str_starts_with(line, "\\ No newline at end of file")
+}
+
+priv fn str_ends_with(s: str, suffix: str) -> bool {
+    let slen = s.len()
+    let suflen = suffix.len()
+    if slen < suflen {
+        return false
+    }
+    let offset = slen - suflen
+    loop (i: u64 = 0u64) {
+        if i >= suflen {
+            break true
+        }
+        if s.byte(offset + i) != suffix.byte(i) {
+            break false
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let n = s.len()
+    let buf = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+        continue(i + 1u64)
+    }
+    buf.to_str() ?? ""
+}
+
+@derive(Copy, Eq)
+pub enum DiffCommentSyntax {
+    HashOnly,
+    SlashOnly,
+    Go,
+    Rust,
+    Both,
+}
+
+pub fn syntax_allows_bquote(syntax: DiffCommentSyntax) -> bool {
+    (syntax is .SlashOnly) || (syntax is .Go) || (syntax is .Both)
+}
+
+pub fn syntax_bquote_escapes(syntax: DiffCommentSyntax) -> bool {
+    !(syntax is .Go)
+}
+
+pub fn syntax_nested_block_comments(syntax: DiffCommentSyntax) -> bool {
+    syntax is .Rust
+}
+
+pub fn detect_diff_comment_syntax_from_path(raw_path: str) -> Option<DiffCommentSyntax> {
+    let p = ascii_lower_str(raw_path.trim())
+    if p.is_empty() || p == "/dev/null" {
+        return .None
+    }
+    if str_ends_with(p, ".py")
+        || str_ends_with(p, ".pyi")
+        || str_ends_with(p, ".pyw")
+        || str_ends_with(p, ".sh")
+        || str_ends_with(p, ".bash")
+        || str_ends_with(p, ".zsh")
+        || str_ends_with(p, ".yml")
+        || str_ends_with(p, ".yaml")
+        || str_ends_with(p, ".toml")
+        || str_ends_with(p, ".rb")
+        || str_ends_with(p, ".pl")
+        || str_ends_with(p, ".mk")
+        || str_ends_with(p, ".cmake")
+        || str_ends_with(p, ".ini")
+        || str_ends_with(p, ".cfg")
+        || str_ends_with(p, ".conf")
+        || str_ends_with(p, ".ps1")
+        || str_ends_with(p, ".psm1")
+        || str_ends_with(p, ".dockerfile")
+        || str_ends_with(p, "/dockerfile")
+        || p == "dockerfile"
+        || str_ends_with(p, "/makefile")
+        || p == "makefile" {
+        return .Some(.HashOnly)
+    }
+    if str_ends_with(p, ".rs") {
+        return .Some(.Rust)
+    }
+    if str_ends_with(p, ".go") {
+        return .Some(.Go)
+    }
+    if str_ends_with(p, ".blood")
+        || str_ends_with(p, ".c")
+        || str_ends_with(p, ".h")
+        || str_ends_with(p, ".cc")
+        || str_ends_with(p, ".cpp")
+        || str_ends_with(p, ".cxx")
+        || str_ends_with(p, ".hpp")
+        || str_ends_with(p, ".hh")
+        || str_ends_with(p, ".js")
+        || str_ends_with(p, ".jsx")
+        || str_ends_with(p, ".mjs")
+        || str_ends_with(p, ".cjs")
+        || str_ends_with(p, ".ts")
+        || str_ends_with(p, ".tsx")
+        || str_ends_with(p, ".mts")
+        || str_ends_with(p, ".cts")
+        || str_ends_with(p, ".java")
+        || str_ends_with(p, ".kt")
+        || str_ends_with(p, ".kts")
+        || str_ends_with(p, ".swift")
+        || str_ends_with(p, ".cs")
+        || str_ends_with(p, ".zig")
+        || str_ends_with(p, ".dart")
+        || str_ends_with(p, ".scala")
+        || str_ends_with(p, ".groovy")
+        || str_ends_with(p, ".php")
+        || str_ends_with(p, ".proto")
+        || str_ends_with(p, ".jsonc") {
+        return .Some(.SlashOnly)
+    }
+    .None
+}
+
+pub fn extract_path_header_token(line: str, prefix_len: u64) -> str {
+    let rest = ledger_slice_owned(line, prefix_len, line.len()).trim()
+    let n = rest.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break rest
+        }
+        let b = rest.byte(i)
+        if b == 9u8 || b == 32u8 {
+            break ledger_slice_owned(rest, 0u64, i)
+        }
+        continue(i + 1u64)
+    }
+}
+
+pub fn extract_git_diff_path(line: str) -> str {
+    let trimmed = line.trim()
+    let n = trimmed.len()
+    let last_space = 0u64
+    let found = false
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if trimmed.byte(i) == 32u8 {
+            last_space = i
+            found = true
+        }
+        continue(i + 1u64)
+    }
+    if found && last_space + 1u64 < n {
+        ledger_slice_owned(trimmed, last_space + 1u64, n)
+    } else {
+        ""
+    }
+}
+
+pub fn is_comment_only_trimmed(t: str, syntax: DiffCommentSyntax) -> bool {
+    match syntax {
+        .HashOnly => str_starts_with(t, "#"),
+        .SlashOnly => str_starts_with(t, "//"),
+        .Go => str_starts_with(t, "//"),
+        .Rust => str_starts_with(t, "//"),
+        .Both => str_starts_with(t, "#") || str_starts_with(t, "//"),
+    }
+}
+
+priv fn is_rust_char_literal_at(s: str, i: u64) -> bool {
+    let n = s.len()
+    if i >= n || s.byte(i) != 39u8 || i + 2u64 >= n {
+        return false
+    }
+    let b1 = s.byte(i + 1u64)
+    if b1 == 39u8 {
+        return false
+    }
+    if b1 == 92u8 {
+        let limit = if i + 13u64 < n { i + 13u64 } else { n }
+        let escaped = true
+        return loop (j: u64 = i + 2u64) {
+            if j >= limit {
+                break false
+            }
+            let c = s.byte(j)
+            if escaped {
+                escaped = false
+                continue(j + 1u64)
+            }
+            if c == 39u8 {
+                break true
+            }
+            if c == 92u8 {
+                escaped = true
+            }
+            continue(j + 1u64)
+        }
+    }
+    if b1 < 128u8 {
+        return s.byte(i + 2u64) == 39u8
+    }
+    let limit = if i + 5u64 < n { i + 5u64 } else { n }
+    loop (j: u64 = i + 2u64) {
+        if j >= limit {
+            break false
+        }
+        if s.byte(j) == 39u8 {
+            break true
+        }
+        continue(j + 1u64)
+    }
+}
+
+priv fn has_closing_squote_on_line(s: str, start: u64) -> bool {
+    let n = s.len()
+    let escaped = false
+    loop (j: u64 = start) {
+        if j >= n {
+            break false
+        }
+        let b = s.byte(j)
+        if escaped {
+            escaped = false
+            continue(j + 1u64)
+        }
+        if b == 92u8 {
+            escaped = true
+            continue(j + 1u64)
+        }
+        if b == 39u8 {
+            break true
+        }
+        continue(j + 1u64)
+    }
+}
+
+pub fn starts_squote_literal_at(s: str, i: u64, syntax: DiffCommentSyntax) -> bool {
+    match syntax {
+        .Rust => is_rust_char_literal_at(s, i),
+        .Both => {
+            if !has_closing_squote_on_line(s, i + 1u64) {
+                return false
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+pub fn detect_diff_indent_sensitive_from_path(raw_path: str) -> Option<bool> {
+    let p = ascii_lower_str(raw_path.trim())
+    if p.is_empty() || p == "/dev/null" {
+        return .None
+    }
+    if str_ends_with(p, ".py")
+        || str_ends_with(p, ".pyi")
+        || str_ends_with(p, ".pyw")
+        || str_ends_with(p, ".yml")
+        || str_ends_with(p, ".yaml") {
+        return .Some(true)
+    }
+    .Some(false)
+}
+
+priv fn trim_right_ws(s: str) -> str {
+    let end = s.len()
+    loop (e: u64 = end) {
+        if e == 0u64 {
+            break ""
+        }
+        let b = s.byte(e - 1u64)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            continue(e - 1u64)
+        }
+        break ledger_slice_owned(s, 0u64, e)
+    }
+}
+
+pub fn normalize_code_horizontal_ws(
+    s: str,
+    preserve_indent: bool,
+    syntax: DiffCommentSyntax,
+    start_in_bquote: bool,
+) -> str {
+    let allow_bquote = syntax_allows_bquote(syntax)
+    let bquote_escapes = syntax_bquote_escapes(syntax)
+    let n = s.len()
+    let start = 0u64
+    let buf = std.bytes.Bytes.with_capacity(n)
+    if preserve_indent && !start_in_bquote {
+        loop (i: u64 = 0u64) {
+            if i >= n {
+                start = i
+                break
+            }
+            let b = s.byte(i)
+            if b == 32u8 || b == 9u8 {
+                buf.push_byte(b)
+                continue(i + 1u64)
+            }
+            start = i
+            break
+        }
+    }
+    let in_dquote = false
+    let in_squote = false
+    let in_bquote = allow_bquote && start_in_bquote
+    let escaped = false
+    let pending_space = false
+    let emitted_code = false
+    loop (i: u64 = start) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if in_dquote {
+            if pending_space && emitted_code {
+                buf.push_byte(32u8)
+                pending_space = false
+            }
+            buf.push_byte(b)
+            emitted_code = true
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_dquote = false
+            }
+            continue(i + 1u64)
+        }
+        if in_squote {
+            if pending_space && emitted_code {
+                buf.push_byte(32u8)
+                pending_space = false
+            }
+            buf.push_byte(b)
+            emitted_code = true
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 39u8 {
+                in_squote = false
+            }
+            continue(i + 1u64)
+        }
+        if in_bquote {
+            if pending_space && emitted_code {
+                buf.push_byte(32u8)
+                pending_space = false
+            }
+            buf.push_byte(b)
+            emitted_code = true
+            if bquote_escapes && escaped {
+                escaped = false
+            } else if bquote_escapes && b == 92u8 {
+                escaped = true
+            } else if b == 96u8 {
+                in_bquote = false
+                escaped = false
+            }
+            continue(i + 1u64)
+        }
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            if emitted_code {
+                pending_space = true
+            }
+            continue(i + 1u64)
+        }
+        if pending_space && emitted_code {
+            buf.push_byte(32u8)
+            pending_space = false
+        }
+        if b == 34u8 {
+            in_dquote = true
+        } else if b == 39u8 && starts_squote_literal_at(s, i, syntax) {
+            in_squote = true
+        } else if allow_bquote && b == 96u8 {
+            in_bquote = true
+        }
+        buf.push_byte(b)
+        emitted_code = true
+        continue(i + 1u64)
+    }
+    if !emitted_code {
+        return ""
+    }
+    let out = buf.to_str() ?? ""
+    if start_in_bquote {
+        out
+    } else if preserve_indent {
+        trim_right_ws(out)
+    } else {
+        out.trim()
+    }
+}
+
+pub fn hunk_initial_block_comment_depth(raw_lines: Vec<str>, syntax: DiffCommentSyntax) -> u64 {
+    if syntax is .HashOnly {
+        return 0u64
+    }
+    let allow_bquote = syntax_allows_bquote(syntax)
+    let bquote_escapes = syntax_bquote_escapes(syntax)
+    let nested_bc = syntax_nested_block_comments(syntax)
+    let in_bq = false
+    let bq_escaped = false
+    let depth = 0u64
+    let needed_open = 0u64
+    let saw_any_open = false
+    let n = raw_lines.len()
+    loop (li: u64 = 0u64) {
+        if li >= n {
+            break needed_open
+        }
+        let line = raw_lines[li].clone()
+        let slen = line.len()
+        let in_dq = false
+        let in_sq = false
+        let escaped = false
+        let i = 0u64
+        loop () {
+            if i >= slen {
+                break
+            }
+            let b = line.byte(i)
+            if in_bq {
+                if bquote_escapes && bq_escaped {
+                    bq_escaped = false
+                } else if bquote_escapes && b == 92u8 {
+                    bq_escaped = true
+                } else if b == 96u8 {
+                    in_bq = false
+                    bq_escaped = false
+                }
+                i = i + 1u64
+                continue
+            }
+            if in_dq {
+                if escaped {
+                    escaped = false
+                } else if b == 92u8 {
+                    escaped = true
+                } else if b == 34u8 {
+                    in_dq = false
+                }
+                i = i + 1u64
+                continue
+            }
+            if in_sq {
+                if escaped {
+                    escaped = false
+                } else if b == 92u8 {
+                    escaped = true
+                } else if b == 39u8 {
+                    in_sq = false
+                }
+                i = i + 1u64
+                continue
+            }
+            if depth == 0u64 {
+                if b == 34u8 {
+                    in_dq = true
+                    i = i + 1u64
+                    continue
+                }
+                if b == 39u8 && starts_squote_literal_at(line, i, syntax) {
+                    in_sq = true
+                    i = i + 1u64
+                    continue
+                }
+                if allow_bquote && b == 96u8 {
+                    in_bq = true
+                    bq_escaped = false
+                    i = i + 1u64
+                    continue
+                }
+                if b == 47u8 && i + 1u64 < slen && line.byte(i + 1u64) == 47u8 {
+                    break
+                }
+            }
+            if b == 47u8 && i + 1u64 < slen && line.byte(i + 1u64) == 42u8 {
+                if nested_bc || depth == 0u64 {
+                    depth = depth + 1u64
+                    saw_any_open = true
+                }
+                i = i + 2u64
+                continue
+            }
+            if b == 42u8 && i + 1u64 < slen && line.byte(i + 1u64) == 47u8 {
+                if depth > 0u64 {
+                    depth = depth - 1u64
+                } else if nested_bc || !saw_any_open {
+                    needed_open = needed_open + 1u64
+                }
+                i = i + 2u64
+                continue
+            }
+            i = i + 1u64
+        }
+        continue(li + 1u64)
+    }
+}
+
+pub fn hunk_is_pure_block_comment_body(raw_lines: Vec<str>, syntax: DiffCommentSyntax) -> bool {
+    if syntax is .HashOnly {
+        return false
+    }
+    let n = raw_lines.len()
+    let non_empty = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break non_empty > 0u64
+        }
+        let t = raw_lines[i].trim()
+        if t.is_empty() {
+            continue(i + 1u64)
+        }
+        non_empty = non_empty + 1u64
+        let is_star_cont = t == "*"
+            || (t.len() >= 2u64 && t.byte(0u64) == 42u8 && (t.byte(1u64) == 32u8 || t.byte(1u64) == 9u8))
+        if !is_star_cont {
+            return false
+        }
+        // Exclude multiline arithmetic continuation lines containing code punctuation.
+        let tlen = t.len()
+        let has_code_punct = loop (j: u64 = 1u64) {
+            if j >= tlen {
+                break false
+            }
+            let b = t.byte(j)
+            if b == 59u8 || b == 61u8 || b == 123u8 || b == 125u8 {
+                break true
+            }
+            continue(j + 1u64)
+        }
+        if has_code_punct {
+            return false
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn is_ascii_ident_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 36u8
+}
+
+pub fn block_comment_needs_separator(prev: u8, next: u8) -> bool {
+    if is_ascii_ident_byte(prev) && is_ascii_ident_byte(next) {
+        return true
+    }
+    if prev == next
+        && (prev == 43u8
+            || prev == 45u8
+            || prev == 47u8
+            || prev == 61u8
+            || prev == 38u8
+            || prev == 124u8
+            || prev == 60u8
+            || prev == 62u8
+            || prev == 58u8
+            || prev == 46u8)
+    {
+        return true
+    }
+    if next == 61u8
+        && (prev == 43u8
+            || prev == 45u8
+            || prev == 42u8
+            || prev == 47u8
+            || prev == 37u8
+            || prev == 33u8
+            || prev == 61u8
+            || prev == 60u8
+            || prev == 62u8
+            || prev == 38u8
+            || prev == 124u8
+            || prev == 94u8)
+    {
+        return true
+    }
+    if (prev == 45u8 || prev == 61u8) && next == 62u8 {
+        return true
+    }
+    if (prev == 47u8 && next == 42u8) || (prev == 42u8 && next == 47u8) {
+        return true
+    }
+    false
+}

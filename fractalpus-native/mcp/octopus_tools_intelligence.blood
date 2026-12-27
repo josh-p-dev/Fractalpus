@@ -1,0 +1,631 @@
+namespace fractalpus.mcp
+
+// Unified Octopus tools: octopus_brain, octopus_quality, astra_sniper, epistemic_tablets.
+
+priv struct TabletEntry {
+    name: str,
+    path: str,
+    bytes: u64,
+    excerpt: str,
+}
+
+pub fn tool_octopus_brain(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let action = secure_get_str(args, "action", "profile")
+    let valid_action = action == "profile"
+        || action == "cycle"
+        || action == "rollback"
+        || action == "autophagy"
+        || action == "approve_tier_b"
+    if !valid_action {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unknown_brain_action\"}" }
+    }
+    if action == "cycle" || action == "rollback" || action == "approve_tier_b" {
+        let uout = std.bytes.Bytes.with_capacity(256u64)
+        uout.push_str("{\"ok\":false,\"action\":")
+        push_json_str(mut uout, action)
+        uout.push_str(",\"status\":\"unsupported\",\"error\":\"unsupported_action\",\"executed\":false,\"mode\":\"read_only\",\"message\":\"Action is not implemented in the read-only native MCP server.\"}")
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: uout.to_str() ?? "{\"ok\":false,\"status\":\"unsupported\",\"error\":\"unsupported_action\",\"executed\":false}",
+        }
+    }
+
+    let ops_dir = canonicalize_path_lex(std.path.join(repo_root, ".ops"))
+    let profile_path = canonicalize_path_lex(std.path.join(ops_dir, "cognitive_profile.json"))
+    let autophagy_path = canonicalize_path_lex(std.path.join(ops_dir, "autophagy_state.json"))
+    let tier_b_path = canonicalize_path_lex(std.path.join(ops_dir, "tier_b_approvals.json"))
+    let ledger_path = canonicalize_path_lex(std.path.join(ops_dir, "capability_ledger.jsonl"))
+
+    let target_path = if action == "autophagy" { autophagy_path.clone() } else { profile_path.clone() }
+    let (target_present, target_raw) = match read_config_classified(target_path) {
+        .Missing => (false, ""),
+        .Unreadable(reason) => {
+            let eb = std.bytes.Bytes.with_capacity(160u64)
+            eb.push_str("{\"ok\":false,\"action\":")
+            push_json_str(mut eb, action)
+            eb.push_str(",\"error\":\"brain_state_unreadable\",\"executed\":false,\"detail\":")
+            push_json_str(mut eb, reason)
+            eb.push_byte(125u8)
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"brain_state_unreadable\"}" }
+        },
+        .InvalidJson => {
+            let eb = std.bytes.Bytes.with_capacity(160u64)
+            eb.push_str("{\"ok\":false,\"action\":")
+            push_json_str(mut eb, action)
+            eb.push_str(",\"error\":\"invalid_brain_state_json\",\"executed\":false}")
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_brain_state_json\"}" }
+        },
+        .Valid(_, raw) => (true, raw),
+    }
+
+    // Use the same snapshot for the reported target and the ledger credit.
+    let other_path = if action == "autophagy" { profile_path } else { autophagy_path }
+    let (other_present, other_valid, _other) = read_config_map(other_path)
+    let (profile_present, profile_valid, autophagy_present, autophagy_valid) = if action == "autophagy" {
+        (other_present, other_valid, target_present, target_present)
+    } else {
+        (target_present, target_present, other_present, other_valid)
+    }
+    let (tier_b_present, tier_b_valid, _tm) = read_config_map(tier_b_path)
+    let (_ledger_present, ledger_events, ledger_invoked, ledger_effective) = count_ledger_stats(ledger_path)
+
+    let (redacted_state, _rc) = redact_sensitive_text(slice_utf8_prefix(target_raw, 2000u64))
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"action\":")
+    push_json_str(mut out, action)
+    out.push_str(",\"status\":\"inspected\",\"executed\":false,\"mutation_executed\":false,\"inspection_completed\":")
+    push_bool(mut out, target_present)
+    out.push_str(",\"mode\":\"read_only\",\"profile_present\":")
+    push_bool(mut out, profile_present)
+    out.push_str(",\"profile_valid\":")
+    push_bool(mut out, profile_valid)
+    out.push_str(",\"autophagy_present\":")
+    push_bool(mut out, autophagy_present)
+    out.push_str(",\"autophagy_valid\":")
+    push_bool(mut out, autophagy_valid)
+    out.push_str(",\"tier_b_present\":")
+    push_bool(mut out, tier_b_present)
+    out.push_str(",\"tier_b_valid\":")
+    push_bool(mut out, tier_b_valid)
+    out.push_str(",\"ledger_events\":")
+    push_u64(mut out, ledger_events)
+    out.push_str(",\"ledger_invoked\":")
+    push_u64(mut out, ledger_invoked)
+    out.push_str(",\"ledger_effective\":")
+    push_u64(mut out, ledger_effective)
+    out.push_str(",\"state_excerpt\":")
+    push_json_str(mut out, redacted_state)
+    out.push_byte(125u8)
+    ToolCallOutcome { ok: true, effective: target_present, payload_json: out.to_str() ?? "{\"ok\":true}" }
+}
+
+priv fn is_supported_capsule_schema(schema: str) -> bool {
+    schema == "proof_carrying_capsule.v1"
+}
+
+priv fn decode_capsule_target_map(
+    args: std.SecureMap<str, std.json.Value>,
+) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Random } {
+    match args.get_view_str("capsule") {
+        .Some(cv) => {
+            if cv.is_object() {
+                let buf = std.bytes.Bytes.with_capacity(256u64)
+                encode_json_val_into(mut buf, cv)
+                let raw = buf.to_str() ?? ""
+                return decode_json_map_opt(raw)
+            }
+            if cv.as_str_view() is .Some(sv) {
+                return decode_json_map_opt(sv.to_owned())
+            }
+            .None
+        },
+        .None => {
+            let cap_map = try {
+                std.SecureMap.new<str, std.json.Value>()?
+            } catch {
+                std.sys.IoError { .. } => return .None,
+            }
+            let ks = args.keys_view()
+            for k in ks {
+                if k == "action" || k == "repo_root" || k == "expected_capsule_id" || k == "source_path" {
+                    continue
+                }
+                if args.get_view_str(k) is .Some(v) {
+                    cap_map.insert(k.clone(), v.to_owned())
+                }
+            }
+            .Some(cap_map)
+        },
+    }
+}
+
+priv fn map_get_nonneg_int(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<i64> {
+    match m.get_view_str(key) {
+        .Some(v) => match v {
+            .Number { value } => {
+                let parsed = try {
+                    std.num.parse_i64(value.text)?
+                } catch {
+                    std.Malformed { .. } => return .None,
+                    std.Overflow { .. } => return .None,
+                }
+                if parsed >= 0 { .Some(parsed) } else { .None }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn tool_octopus_quality(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let action = secure_get_str(args, "action", "reflex")
+    if action == "reflex" {
+        let paths = extract_str_list_arg(args, "paths")
+        let content = secure_get_str(args, "content", "")
+        if paths.is_empty() && content.trim().is_empty() {
+            return ToolCallOutcome {
+                ok: false,
+                effective: false,
+                payload_json: "{\"ok\":false,\"action\":\"reflex\",\"passed\":false,\"error\":\"missing_reflex_inputs\",\"message\":\"Provide non-empty 'paths' or 'content' for reflex verification.\"}",
+            }
+        }
+        let violations: Vec<str> = Vec.new()
+        for i in 0u64..paths.len() {
+            let p = paths[i].clone()
+            if is_unsafe_path_syntax(p) || is_forbidden_secret_path(p) || is_plugin_install_dir(p) {
+                violations.push(p)
+            }
+        }
+        let (redacted, redaction_count) = redact_sensitive_text(content)
+        let passed = violations.len() == 0u64 && redaction_count == 0u64
+
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"ok\":true,\"action\":\"reflex\",\"passed\":")
+        push_bool(mut out, passed)
+        out.push_str(",\"checked_paths\":")
+        push_u64(mut out, paths.len())
+        out.push_str(",\"path_violations\":")
+        push_str_vec_json(mut out, violations)
+        out.push_str(",\"redaction_count\":")
+        push_u64(mut out, redaction_count)
+        out.push_str(",\"redacted_content\":")
+        push_json_str(mut out, redacted)
+        out.push_byte(125u8)
+        return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"action\":\"reflex\"}" }
+    }
+
+    if action == "verify_capsule" {
+        let cap_map = match decode_capsule_target_map(args) {
+            .Some(m) => m,
+            .None => return ToolCallOutcome {
+                ok: false,
+                effective: false,
+                payload_json: "{\"ok\":false,\"action\":\"verify_capsule\",\"verified\":false,\"error\":\"invalid_capsule_json\",\"issues\":[\"invalid_capsule_json\"]}",
+            },
+        }
+        let schema = secure_get_str(cap_map, "schema", "").trim()
+        let content = secure_get_str(cap_map, "content", "")
+        let peer = secure_get_str(cap_map, "peer", "").trim()
+        let content_sha256 = secure_get_str(cap_map, "content_sha256", "").trim()
+        let cap_id = secure_get_str(cap_map, "capsule_id", "").trim()
+        let wrapper_expected_id = secure_get_str(args, "expected_capsule_id", "").trim()
+        let expected_id = if !wrapper_expected_id.is_empty() { wrapper_expected_id.clone() } else { cap_id.clone() }
+        let source_path = secure_get_str(args, "source_path", "").trim()
+
+        let issues: Vec<str> = Vec.new()
+        let schema_ok = is_supported_capsule_schema(schema)
+        if schema.is_empty() {
+            issues.push("missing_schema")
+        } else if !schema_ok {
+            issues.push("unsupported_schema")
+        }
+
+        let peer_ok = !peer.is_empty()
+        if !peer_ok {
+            issues.push("missing_peer")
+        }
+
+        let created_ok = map_get_nonneg_int(cap_map, "created_epoch_sec").is_some()
+        if !created_ok {
+            issues.push("missing_or_invalid_created_epoch_sec")
+        }
+
+        let redaction_field_ok = map_get_nonneg_int(cap_map, "redaction_count").is_some()
+        if !redaction_field_ok {
+            issues.push("missing_or_invalid_redaction_count")
+        }
+
+        let content_ok = !content.trim().is_empty()
+        if !content_ok {
+            issues.push("missing_content")
+        }
+
+        let source_safe = source_path.is_empty()
+            || (!is_unsafe_path_syntax(source_path) && !is_forbidden_secret_path(source_path))
+        if !source_safe {
+            issues.push("unsafe_or_forbidden_source_path")
+        }
+
+        let (redacted, redaction_count) = redact_sensitive_text(content)
+        let secret_free = redaction_count == 0u64
+        if !secret_free {
+            issues.push("unredacted_sensitive_content")
+        }
+
+        let computed_content_sha256 = cap_sha256_str_hex(content)
+        let content_sha256_valid = cap_is_valid_hex64(content_sha256) && content_sha256 == computed_content_sha256
+        if content_sha256.is_empty() {
+            issues.push("missing_content_sha256")
+        } else if !content_sha256_valid {
+            issues.push("content_sha256_mismatch")
+        }
+
+        let computed_capsule_id = cap_compute_capsule_id_from_map(cap_map)
+        let ids_consistent = cap_id.is_empty() || cap_id == computed_capsule_id
+        let digest_valid = !expected_id.is_empty()
+            && cap_is_valid_capsule_id_format(expected_id)
+            && computed_capsule_id == expected_id
+            && ids_consistent
+        if expected_id.is_empty() {
+            issues.push("missing_capsule_id")
+        } else if !cap_is_valid_capsule_id_format(expected_id) {
+            issues.push("invalid_capsule_id_format")
+        } else if !digest_valid {
+            issues.push("capsule_digest_mismatch")
+        }
+
+        let verified = schema_ok
+            && peer_ok
+            && created_ok
+            && redaction_field_ok
+            && content_ok
+            && source_safe
+            && secret_free
+            && content_sha256_valid
+            && digest_valid
+
+        let out = std.bytes.Bytes.with_capacity(640u64)
+        out.push_str("{\"ok\":")
+        push_bool(mut out, verified)
+        out.push_str(",\"action\":\"verify_capsule\",\"status\":")
+        push_json_str(mut out, if verified { "ACCEPTED" } else { "REJECTED" })
+        out.push_str(",\"verified\":")
+        push_bool(mut out, verified)
+        out.push_str(",\"schema_ok\":")
+        push_bool(mut out, schema_ok)
+        out.push_str(",\"content_ok\":")
+        push_bool(mut out, content_ok)
+        out.push_str(",\"content_sha256_valid\":")
+        push_bool(mut out, content_sha256_valid)
+        out.push_str(",\"digest_valid\":")
+        push_bool(mut out, digest_valid)
+        out.push_str(",\"computed_capsule_id\":")
+        push_json_str(mut out, computed_capsule_id)
+        out.push_str(",\"expected_capsule_id\":")
+        push_json_str(mut out, expected_id)
+        out.push_str(",\"source_safe\":")
+        push_bool(mut out, source_safe)
+        out.push_str(",\"secret_free\":")
+        push_bool(mut out, secret_free)
+        out.push_str(",\"redaction_count\":")
+        push_u64(mut out, redaction_count)
+        out.push_str(",\"issues\":")
+        push_str_vec_json(mut out, issues)
+        out.push_str(",\"redacted_content\":")
+        push_json_str(mut out, redacted)
+        out.push_byte(125u8)
+        return ToolCallOutcome {
+            ok: verified,
+            effective: verified,
+            payload_json: out.to_str() ?? "{\"ok\":false,\"action\":\"verify_capsule\",\"verified\":false}",
+        }
+    }
+
+    if action == "causal_replay" {
+        let replay_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/causal_replay.jsonl"))
+        let ledger_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/capability_ledger.jsonl"))
+        let source = ".ops/causal_replay.jsonl"
+        let raw_opt: Option<str> = match read_file_classified(replay_path) {
+            .Ok(raw) => .Some(raw),
+            .Unreadable(reason) => {
+                let eb = std.bytes.Bytes.with_capacity(160u64)
+                eb.push_str("{\"ok\":false,\"action\":\"causal_replay\",\"source\":\".ops/causal_replay.jsonl\",\"error\":\"replay_unreadable\",\"detail\":")
+                push_json_str(mut eb, reason)
+                eb.push_byte(125u8)
+                return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"replay_unreadable\"}" }
+            },
+            .Missing => {
+                source = ".ops/capability_ledger.jsonl"
+                match read_file_classified(ledger_path) {
+                    .Ok(raw) => .Some(raw),
+                    .Missing => .None,
+                    .Unreadable(reason) => {
+                        let eb = std.bytes.Bytes.with_capacity(160u64)
+                        eb.push_str("{\"ok\":false,\"action\":\"causal_replay\",\"source\":\".ops/capability_ledger.jsonl\",\"error\":\"ledger_unreadable\",\"detail\":")
+                        push_json_str(mut eb, reason)
+                        eb.push_byte(125u8)
+                        return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"ledger_unreadable\"}" }
+                    },
+                }
+            },
+        }
+        let events: Vec<str> = Vec.new()
+        let malformed_lines: u64 = 0u64
+        let present = false
+        match raw_opt {
+            .None => (),
+            .Some(raw) => {
+                present = true
+                let lines = split_lines_nonempty(raw)
+                for i in 0u64..lines.len() {
+                    match decode_json_map_opt(lines[i]) {
+                        .Some(_) => {
+                            let (red, _rc) = redact_sensitive_text(lines[i])
+                            events.push(red)
+                        },
+                        .None => malformed_lines = malformed_lines + 1u64,
+                    }
+                }
+            },
+        }
+        if malformed_lines > 0u64 {
+            let eb = std.bytes.Bytes.with_capacity(192u64)
+            eb.push_str("{\"ok\":false,\"action\":\"causal_replay\",\"source\":")
+            push_json_str(mut eb, source)
+            eb.push_str(",\"error\":\"malformed_replay_jsonl\",\"malformed_lines\":")
+            push_u64(mut eb, malformed_lines)
+            eb.push_byte(125u8)
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"malformed_replay_jsonl\"}" }
+        }
+        let start_idx: u64 = if events.len() > 10u64 { events.len() - 10u64 } else { 0u64 }
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"ok\":true,\"action\":\"causal_replay\",\"source\":")
+        push_json_str(mut out, source)
+        out.push_str(",\"present\":")
+        push_bool(mut out, present)
+        out.push_str(",\"event_count\":")
+        push_u64(mut out, events.len())
+        out.push_str(",\"recent_events\":[")
+        let emitted: u64 = 0u64
+        for i in start_idx..events.len() {
+            if emitted > 0u64 {
+                out.push_byte(44u8)
+            }
+            push_json_str(mut out, events[i])
+            emitted = emitted + 1u64
+        }
+        out.push_str("]}")
+        return ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"action\":\"causal_replay\"}" }
+    }
+
+    ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"unknown_quality_action\"}" }
+}
+
+pub fn tool_astra_sniper(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let mode = secure_get_str(args, "mode", "status")
+    if mode != "status" && mode != "dry_run" {
+        return ToolCallOutcome { ok: false, effective: false, payload_json: "{\"ok\":false,\"error\":\"read_only_mode_only\"}" }
+    }
+
+    let base_cfg_path = canonicalize_path_lex(std.path.join(repo_root, "fractalpus.config.json"))
+    let ops_cfg_path = canonicalize_path_lex(std.path.join(repo_root, ".ops/fractalpus.json"))
+
+    let base_present = false
+    let ops_present = false
+    let peer_sniper_enabled = false
+    let codex_enabled = false
+
+    match read_config_classified(base_cfg_path) {
+        .Missing => (),
+        .Unreadable(reason) => {
+            let eb = std.bytes.Bytes.with_capacity(192u64)
+            eb.push_str("{\"ok\":false,\"mode\":")
+            push_json_str(mut eb, mode)
+            eb.push_str(",\"error\":\"invalid_base_config\",\"detail\":")
+            push_json_str(mut eb, reason)
+            eb.push_str(",\"ready_for_dispatch\":false,\"external_calls_made\":0}")
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_base_config\",\"ready_for_dispatch\":false}" }
+        },
+        .InvalidJson => {
+            return ToolCallOutcome {
+                ok: false,
+                effective: false,
+                payload_json: "{\"ok\":false,\"error\":\"invalid_base_config\",\"detail\":\"invalid_json\",\"ready_for_dispatch\":false,\"external_calls_made\":0}",
+            }
+        },
+        .Valid(bm, _) => {
+            base_present = true
+            match get_nested_bool_checked(bm, "models", "peer_sniper_enabled") {
+                .Val(b) => peer_sniper_enabled = b,
+                .Absent => (),
+                .Malformed(detail) => {
+                    let eb = std.bytes.Bytes.with_capacity(192u64)
+                    eb.push_str("{\"ok\":false,\"error\":\"invalid_sniper_flag_type\",\"detail\":")
+                    push_json_str(mut eb, detail)
+                    eb.push_str(",\"ready_for_dispatch\":false,\"external_calls_made\":0}")
+                    return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_sniper_flag_type\",\"ready_for_dispatch\":false}" }
+                },
+            }
+            match get_nested_bool_2_checked(bm, "peer_reviewers", "codex", "enabled") {
+                .Val(b) => codex_enabled = b,
+                .Absent => (),
+                .Malformed(detail) => {
+                    let eb = std.bytes.Bytes.with_capacity(192u64)
+                    eb.push_str("{\"ok\":false,\"error\":\"invalid_sniper_flag_type\",\"detail\":")
+                    push_json_str(mut eb, detail)
+                    eb.push_str(",\"ready_for_dispatch\":false,\"external_calls_made\":0}")
+                    return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_sniper_flag_type\",\"ready_for_dispatch\":false}" }
+                },
+            }
+        },
+    }
+
+    match read_config_classified(ops_cfg_path) {
+        .Missing => (),
+        .Unreadable(reason) => {
+            let eb = std.bytes.Bytes.with_capacity(192u64)
+            eb.push_str("{\"ok\":false,\"mode\":")
+            push_json_str(mut eb, mode)
+            eb.push_str(",\"error\":\"invalid_override_config\",\"detail\":")
+            push_json_str(mut eb, reason)
+            eb.push_str(",\"ready_for_dispatch\":false,\"external_calls_made\":0}")
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_override_config\",\"ready_for_dispatch\":false}" }
+        },
+        .InvalidJson => {
+            return ToolCallOutcome {
+                ok: false,
+                effective: false,
+                payload_json: "{\"ok\":false,\"error\":\"invalid_override_config\",\"detail\":\"invalid_json\",\"ready_for_dispatch\":false,\"external_calls_made\":0}",
+            }
+        },
+        .Valid(om, _) => {
+            ops_present = true
+            match get_nested_bool_checked(om, "models", "peer_sniper_enabled") {
+                .Val(b) => peer_sniper_enabled = b,
+                .Absent => (),
+                .Malformed(detail) => {
+                    let eb = std.bytes.Bytes.with_capacity(192u64)
+                    eb.push_str("{\"ok\":false,\"error\":\"invalid_sniper_flag_type\",\"detail\":")
+                    push_json_str(mut eb, detail)
+                    eb.push_str(",\"ready_for_dispatch\":false,\"external_calls_made\":0}")
+                    return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_sniper_flag_type\",\"ready_for_dispatch\":false}" }
+                },
+            }
+            match get_nested_bool_2_checked(om, "peer_reviewers", "codex", "enabled") {
+                .Val(b) => codex_enabled = b,
+                .Absent => (),
+                .Malformed(detail) => {
+                    let eb = std.bytes.Bytes.with_capacity(192u64)
+                    eb.push_str("{\"ok\":false,\"error\":\"invalid_sniper_flag_type\",\"detail\":")
+                    push_json_str(mut eb, detail)
+                    eb.push_str(",\"ready_for_dispatch\":false,\"external_calls_made\":0}")
+                    return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"invalid_sniper_flag_type\",\"ready_for_dispatch\":false}" }
+                },
+            }
+        },
+    }
+
+    let ready = peer_sniper_enabled && codex_enabled
+    let status_label = if mode == "dry_run" { "dry_run" } else { "status_only" }
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"ok\":true,\"status\":")
+    push_json_str(mut out, status_label)
+    out.push_str(",\"mode\":")
+    push_json_str(mut out, mode)
+    out.push_str(",\"executed\":false,\"sniper_executed\":false,\"config_present\":")
+    push_bool(mut out, base_present)
+    out.push_str(",\"override_present\":")
+    push_bool(mut out, ops_present)
+    out.push_str(",\"peer_sniper_enabled\":")
+    push_bool(mut out, peer_sniper_enabled)
+    out.push_str(",\"codex_enabled\":")
+    push_bool(mut out, codex_enabled)
+    out.push_str(",\"ready_for_dispatch\":")
+    push_bool(mut out, ready)
+    out.push_str(",\"external_calls_made\":0}")
+    ToolCallOutcome { ok: true, effective: false, payload_json: out.to_str() ?? "{\"ok\":true,\"status\":\"status_only\",\"executed\":false,\"external_calls_made\":0}" }
+}
+
+pub fn tool_epistemic_tablets(repo_root: str, args: std.SecureMap<str, std.json.Value>) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Random } {
+    let limit_raw = secure_get_i64(args, "limit", 20)
+    if limit_raw < 1 || limit_raw > 100 {
+        return ToolCallOutcome {
+            ok: false,
+            effective: false,
+            payload_json: "{\"ok\":false,\"error\":\"invalid_limit\",\"minimum\":1,\"maximum\":100}",
+        }
+    }
+    let limit: u64 = limit_raw.to_u64()
+
+    let rel_dir = ".ops/epistemic_tablets"
+    let abs_dir = canonicalize_path_lex(std.path.join(repo_root, rel_dir))
+    let entries = match list_dir_classified(abs_dir) {
+        .Ok(es) => es,
+        .Unreadable(reason) => {
+            let eb = std.bytes.Bytes.with_capacity(160u64)
+            eb.push_str("{\"ok\":false,\"dir\":\".ops/epistemic_tablets\",\"error\":\"tablets_dir_unreadable\",\"detail\":")
+            push_json_str(mut eb, reason)
+            eb.push_byte(125u8)
+            return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"tablets_dir_unreadable\"}" }
+        },
+        .Missing => {
+            rel_dir = ".ops/tablets"
+            abs_dir = canonicalize_path_lex(std.path.join(repo_root, rel_dir))
+            match list_dir_classified(abs_dir) {
+                .Ok(es2) => es2,
+                .Missing => return ToolCallOutcome {
+                    ok: true,
+                    effective: true,
+                    payload_json: "{\"ok\":true,\"dir\":\".ops/epistemic_tablets\",\"present\":false,\"count\":0,\"tablets\":[]}",
+                },
+                .Unreadable(reason2) => {
+                    let eb = std.bytes.Bytes.with_capacity(160u64)
+                    eb.push_str("{\"ok\":false,\"dir\":\".ops/tablets\",\"error\":\"tablets_dir_unreadable\",\"detail\":")
+                    push_json_str(mut eb, reason2)
+                    eb.push_byte(125u8)
+                    return ToolCallOutcome { ok: false, effective: false, payload_json: eb.to_str() ?? "{\"ok\":false,\"error\":\"tablets_dir_unreadable\"}" }
+                },
+            }
+        },
+    }
+
+    let allow_fed_read = federation_read_allowed(repo_root)
+    let tablets: Vec<TabletEntry> = Vec.new()
+    for i in 0u64..entries.len() {
+        if tablets.len() >= limit {
+            break
+        }
+        let name = entries[i].name.clone()
+        if name == "." || name == ".." {
+            continue
+        }
+        if !ends_with_ci(name, ".md") && !ends_with_ci(name, ".json") {
+            continue
+        }
+        let child_abs = canonicalize_path_lex(std.path.join(abs_dir, name))
+        let child_rel = join_rel(rel_dir, name)
+        if is_forbidden_secret_path(child_abs) || is_forbidden_secret_path(child_rel) {
+            continue
+        }
+        if !allow_fed_read && (is_protected_federation_artifact(child_abs) || is_protected_federation_artifact(child_rel)) {
+            continue
+        }
+        match read_file_text_opt(child_abs) {
+            .Some(content) => {
+                let (red, _rc) = redact_sensitive_text(slice_utf8_prefix(content, 240u64))
+                tablets.push(TabletEntry {
+                    name,
+                    path: child_rel,
+                    bytes: content.len(),
+                    excerpt: red,
+                })
+            },
+            .None => (),
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":true,\"dir\":")
+    push_json_str(mut out, rel_dir)
+    out.push_str(",\"present\":true,\"count\":")
+    push_u64(mut out, tablets.len())
+    out.push_str(",\"tablets\":[")
+    for i in 0u64..tablets.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"name\":")
+        push_json_str(mut out, tablets[i].name)
+        out.push_str(",\"path\":")
+        push_json_str(mut out, tablets[i].path)
+        out.push_str(",\"bytes\":")
+        push_u64(mut out, tablets[i].bytes)
+        out.push_str(",\"excerpt\":")
+        push_json_str(mut out, tablets[i].excerpt)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    ToolCallOutcome { ok: true, effective: true, payload_json: out.to_str() ?? "{\"ok\":true,\"present\":true,\"count\":0,\"tablets\":[]}" }
+}

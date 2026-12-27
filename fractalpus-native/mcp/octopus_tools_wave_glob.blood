@@ -1,0 +1,613 @@
+namespace fractalpus.mcp
+
+// Sound POSIX glob normalizer, char-class fnmatch, brace/inline-globstar expansion, DP overlap.
+
+@derive(Copy)
+priv struct WaveClassMatch {
+    matched: bool,
+    next_idx: u64,
+}
+
+priv fn wave_slice_str(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn wave_contains_byte(s: str, target: u8) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        if s.byte(i) == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wave_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn wave_is_glob_segment(seg: str) -> bool {
+    let n = seg.len()
+    for i in 0u64..n {
+        let b = seg.byte(i)
+        if b == 42u8 || b == 63u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wave_has_unclosed_bracket(seg: str) -> bool {
+    let n = seg.len()
+    let i: u64 = 0u64
+    while i < n {
+        if seg.byte(i) == 91u8 {
+            let j: u64 = i + 1u64
+            if j < n && seg.byte(j) == 33u8 {
+                j += 1u64
+            }
+            if j < n && seg.byte(j) == 93u8 {
+                j += 1u64
+            }
+            while j < n && seg.byte(j) != 93u8 {
+                j += 1u64
+            }
+            if j >= n {
+                return true
+            }
+            i = j + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+pub fn wave_normalize_glob(pattern: str) -> Option<str> {
+    let raw = pattern.trim()
+    if raw.is_empty() || is_unsafe_root_or_path(raw) {
+        return .None
+    }
+    let posix = raw.replace("\\", "/")
+    if posix.starts_with("/") {
+        return .None
+    }
+    if posix.len() >= 2u64 && wave_is_ascii_alpha(posix.byte(0u64)) && posix.byte(1u64) == 58u8 {
+        if posix.len() == 2u64 || posix.byte(2u64) == 47u8 {
+            return .None
+        }
+    }
+    let raw_parts = posix.split("/")
+    let parts: Vec<str> = Vec.new()
+    for seg in raw_parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." || wave_has_unclosed_bracket(seg) {
+            return .None
+        }
+        parts.push(seg.clone())
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    .Some(std.text.lower(std.text.join(parts, "/")))
+}
+
+priv fn wave_literal_extension(seg: str) -> Option<str> {
+    let n = seg.len()
+    let has_dot = false
+    let dot: u64 = 0u64
+    for i in 0u64..n {
+        if seg.byte(i) == 46u8 {
+            has_dot = true
+            dot = i
+        }
+    }
+    if !has_dot || dot == 0u64 {
+        return .None
+    }
+    let ext = wave_slice_str(seg, dot + 1u64, n)
+    if ext.is_empty() || wave_is_glob_segment(ext) {
+        return .None
+    }
+    .Some(ext)
+}
+
+priv fn wave_literal_prefix(seg: str) -> str {
+    let n = seg.len()
+    for i in 0u64..n {
+        let b = seg.byte(i)
+        if b == 42u8 || b == 63u8 || b == 91u8 || b == 123u8 {
+            return wave_slice_str(seg, 0u64, i)
+        }
+    }
+    seg.clone()
+}
+
+priv fn wave_str_to_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for c: u32 in s.chars() {
+        out.push(c)
+    }
+    out
+}
+
+priv fn wave_match_char_class(pat: [u32], start_idx: u64, ch: u32) -> Option<WaveClassMatch> {
+    let plen = pat.len()
+    let j: u64 = start_idx + 1u64
+    let negate = false
+    if j < plen && pat[j] == 33u32 {
+        negate = true
+        j += 1u64
+    }
+    let scan: u64 = j
+    if scan < plen && pat[scan] == 93u32 {
+        scan += 1u64
+    }
+    while scan < plen && pat[scan] != 93u32 {
+        scan += 1u64
+    }
+    if scan >= plen {
+        return .None
+    }
+    let found = false
+    let k: u64 = j
+    while k < scan {
+        if k + 2u64 < scan && pat[k + 1u64] == 45u32 {
+            let lo = pat[k]
+            let hi = pat[k + 2u64]
+            if ch >= lo && ch <= hi {
+                found = true
+            }
+            k += 3u64
+        } else {
+            if ch == pat[k] {
+                found = true
+            }
+            k += 1u64
+        }
+    }
+    let matched = if negate { !found } else { found }
+    .Some(WaveClassMatch { matched, next_idx: scan + 1u64 })
+}
+
+priv fn wave_fnmatchcase(name: str, pat: str) -> bool {
+    let n_chars = wave_str_to_chars(name)
+    let p_chars = wave_str_to_chars(pat)
+    let nlen = n_chars.len()
+    let plen = p_chars.len()
+    let ni: u64 = 0u64
+    let pi: u64 = 0u64
+    let has_star = false
+    let star_pi: u64 = 0u64
+    let star_ni: u64 = 0u64
+
+    while ni < nlen {
+        if pi < plen {
+            let pc = p_chars[pi]
+            if pc == 42u32 {
+                has_star = true
+                star_pi = pi + 1u64
+                star_ni = ni
+                pi += 1u64
+                continue
+            }
+            if pc == 63u32 {
+                ni += 1u64
+                pi += 1u64
+                continue
+            }
+            if pc == 91u32 {
+                if wave_match_char_class(p_chars.view_of(), pi, n_chars[ni]) is .Some(res) {
+                    if res.matched {
+                        ni += 1u64
+                        pi = res.next_idx
+                        continue
+                    }
+                } else if n_chars[ni] == 91u32 {
+                    ni += 1u64
+                    pi += 1u64
+                    continue
+                }
+            } else if pc == n_chars[ni] {
+                ni += 1u64
+                pi += 1u64
+                continue
+            }
+        }
+        if has_star {
+            star_ni += 1u64
+            ni = star_ni
+            pi = star_pi
+            continue
+        }
+        return false
+    }
+    while pi < plen && p_chars[pi] == 42u32 {
+        pi += 1u64
+    }
+    pi == plen
+}
+
+priv fn wave_segment_may_overlap(pa: str, pb: str) -> bool {
+    let ga = wave_is_glob_segment(pa)
+    let gb = wave_is_glob_segment(pb)
+    if !ga && !gb {
+        return pa == pb
+    }
+    if ga && !gb {
+        return wave_fnmatchcase(pb, pa)
+    }
+    if gb && !ga {
+        return wave_fnmatchcase(pa, pb)
+    }
+    let ea = wave_literal_extension(pa)
+    let eb = wave_literal_extension(pb)
+    if ea is .Some(ext_a) {
+        if eb is .Some(ext_b) {
+            if ext_a != ext_b {
+                return false
+            }
+        }
+    }
+    let pre_a = wave_literal_prefix(pa)
+    let pre_b = wave_literal_prefix(pb)
+    if !pre_a.is_empty() && !pre_b.is_empty() {
+        if !pre_a.starts_with(pre_b) && !pre_b.starts_with(pre_a) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wave_split_top_braces(inner: str) -> Vec<str> {
+    let parts: Vec<str> = Vec.new()
+    let n = inner.len()
+    let depth: u64 = 0u64
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        let b = inner.byte(i)
+        if b == 123u8 {
+            depth += 1u64
+        } else if b == 125u8 && depth > 0u64 {
+            depth -= 1u64
+        } else if b == 44u8 && depth == 0u64 {
+            parts.push(wave_slice_str(inner, start, i))
+            start = i + 1u64
+        }
+    }
+    parts.push(wave_slice_str(inner, start, n))
+    parts
+}
+
+priv fn wave_expand_brace_seg(seg: str, depth: u64) -> Vec<str> {
+    if depth > 12u64 {
+        return ["*"]
+    }
+    let n = seg.len()
+    let i: u64 = 0u64
+    let found = false
+    let open_idx: u64 = 0u64
+    let close_idx: u64 = 0u64
+    while i < n {
+        if seg.byte(i) == 123u8 {
+            let bd: u64 = 1u64
+            let j: u64 = i + 1u64
+            let has_comma = false
+            while j < n && bd > 0u64 {
+                let b = seg.byte(j)
+                if b == 123u8 { bd += 1u64 }
+                else if b == 125u8 { bd -= 1u64 }
+                else if b == 44u8 && bd == 1u64 { has_comma = true }
+                j += 1u64
+            }
+            if bd == 0u64 && has_comma {
+                found = true
+                open_idx = i
+                close_idx = j - 1u64
+                break
+            }
+        }
+        i += 1u64
+    }
+    if !found {
+        return [seg.clone()]
+    }
+    let prefix = wave_slice_str(seg, 0u64, open_idx)
+    let inner = wave_slice_str(seg, open_idx + 1u64, close_idx)
+    let suffix = wave_slice_str(seg, close_idx + 1u64, n)
+    let alts = wave_split_top_braces(inner)
+    let suf_vars = wave_expand_brace_seg(suffix, depth + 1u64)
+    let out: Vec<str> = Vec.new()
+    for alt in alts {
+        let alt_vars = wave_expand_brace_seg(alt, depth + 1u64)
+        for av in alt_vars {
+            for sv in suf_vars {
+                if out.len() >= 64u64 {
+                    return ["*"]
+                }
+                let buf = std.bytes.Bytes.new()
+                buf.push_str(prefix)
+                buf.push_str(av)
+                buf.push_str(sv)
+                out.push(buf.to_str() ?? "")
+            }
+        }
+    }
+    out
+}
+
+priv fn wave_expand_brace_segs(segs: Vec<str>) -> Vec<Vec<str>> {
+    let has_brace = for seg in segs {
+        if wave_contains_byte(seg, 123u8) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_brace {
+        let copy: Vec<str> = Vec.new()
+        for seg in segs { copy.push(seg.clone()) }
+        return [copy]
+    }
+    let variants: Vec<Vec<str>> = [[]]
+    for seg in segs {
+        let seg_vars = wave_expand_brace_seg(seg, 0u64)
+        if variants.len() * seg_vars.len() > 64u64 {
+            for v in mut variants {
+                v.push("*")
+            }
+            continue
+        }
+        let next: Vec<Vec<str>> = Vec.new()
+        for v in variants {
+            for sv in seg_vars {
+                let nv: Vec<str> = Vec.new()
+                for item in v { nv.push(item.clone()) }
+                if !sv.is_empty() && sv != "." {
+                    nv.push(sv.clone())
+                }
+                next.push(move nv)
+            }
+        }
+        variants = move next
+    }
+    variants
+}
+
+priv fn wave_split_globstar_runs(seg: str) -> Vec<str> {
+    let parts: Vec<str> = Vec.new()
+    let n = seg.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if seg.byte(i) == 42u8 {
+            let run_end = i
+            while run_end < n && seg.byte(run_end) == 42u8 {
+                run_end += 1u64
+            }
+            if run_end - i >= 2u64 {
+                parts.push(wave_slice_str(seg, start, i))
+                start = run_end
+            }
+            i = run_end
+        } else {
+            i += 1u64
+        }
+    }
+    parts.push(wave_slice_str(seg, start, n))
+    parts
+}
+
+priv fn wave_collapse_globstar_runs(seg: str) -> str {
+    let n = seg.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if seg.byte(i) == 42u8 {
+            let run_end = i
+            while run_end < n && seg.byte(run_end) == 42u8 {
+                run_end += 1u64
+            }
+            out.push_byte(42u8)
+            i = run_end
+        } else {
+            out.push_byte(seg.byte(i))
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn wave_expand_inline_globstars(segs: Vec<str>) -> Vec<Vec<str>> {
+    let has_inline = for seg in segs {
+        if seg.contains("**") && seg != "**" {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_inline {
+        let copy: Vec<str> = Vec.new()
+        for seg in segs { copy.push(seg.clone()) }
+        return [copy]
+    }
+    let multi: Vec<str> = Vec.new()
+    let single: Vec<str> = Vec.new()
+    for seg in segs {
+        if seg.contains("**") && seg != "**" {
+            let parts = wave_split_globstar_runs(seg)
+            let plen = parts.len()
+            for idx in 0u64..plen {
+                if idx > 0u64 {
+                    multi.push("**")
+                }
+                let part = parts[idx]
+                if !part.is_empty() {
+                    let buf = std.bytes.Bytes.new()
+                    if idx > 0u64 { buf.push_byte(42u8) }
+                    buf.push_str(part)
+                    if idx + 1u64 < plen { buf.push_byte(42u8) }
+                    multi.push(buf.to_str() ?? "")
+                }
+            }
+            single.push(wave_collapse_globstar_runs(seg))
+        } else {
+            multi.push(seg.clone())
+            single.push(seg.clone())
+        }
+    }
+    [multi, single]
+}
+
+priv fn wave_expand_all_variants(lower_norm: str) -> Vec<Vec<str>> {
+    let braced = wave_expand_brace_segs(lower_norm.split("/"))
+    let out: Vec<Vec<str>> = Vec.new()
+    for bv in braced {
+        let expanded = wave_expand_inline_globstars(bv)
+        for ev in expanded {
+            let copy: Vec<str> = Vec.new()
+            for s in ev { copy.push(s.clone()) }
+            out.push(move copy)
+        }
+    }
+    out
+}
+
+priv fn wave_strict_segments_overlap(sa: [str], sb: [str]) -> bool {
+    let la = sa.len()
+    let lb = sb.len()
+    let head: u64 = 0u64
+    while head < la && head < lb && sa[head] != "**" && sb[head] != "**" {
+        if !wave_segment_may_overlap(sa[head], sb[head]) {
+            return false
+        }
+        head += 1u64
+    }
+    if head == la && head == lb {
+        return true
+    }
+    if head == la {
+        for r in head..lb {
+            if sb[r] != "**" { return false }
+        }
+        return true
+    }
+    if head == lb {
+        for r in head..la {
+            if sa[r] != "**" { return false }
+        }
+        return true
+    }
+    let tail_a = la
+    let tail_b = lb
+    while tail_a > head && tail_b > head && sa[tail_a - 1u64] != "**" && sb[tail_b - 1u64] != "**" {
+        if !wave_segment_may_overlap(sa[tail_a - 1u64], sb[tail_b - 1u64]) {
+            return false
+        }
+        tail_a -= 1u64
+        tail_b -= 1u64
+    }
+    let ra = tail_a - head
+    let rb = tail_b - head
+    if ra == 0u64 && rb == 0u64 {
+        return true
+    }
+    let cols = rb + 1u64
+    let dp = Vec.filled<bool>((ra + 1u64) * cols, false)
+    dp[ra * cols + rb] = true
+    let ri: u64 = 0u64
+    while ri <= ra {
+        let i = ra - ri
+        let rj: u64 = 0u64
+        while rj <= rb {
+            let j = rb - rj
+            if !(i == ra && j == rb) {
+                let val = false
+                if i < ra && sa[head + i] == "**" {
+                    val = dp[(i + 1u64) * cols + j] || (j < rb && dp[i * cols + (j + 1u64)])
+                } else if j < rb && sb[head + j] == "**" {
+                    val = dp[i * cols + (j + 1u64)] || (i < ra && dp[(i + 1u64) * cols + j])
+                } else if i < ra && j < rb {
+                    val = wave_segment_may_overlap(sa[head + i], sb[head + j]) && dp[(i + 1u64) * cols + (j + 1u64)]
+                }
+                dp[i * cols + j] = val
+            }
+            rj += 1u64
+        }
+        ri += 1u64
+    }
+    dp[0u64]
+}
+
+priv fn wave_segment_pair_overlaps(sa: [str], sb: [str]) -> bool {
+    let la = sa.len()
+    let lb = sb.len()
+    if la == 0u64 || lb == 0u64 {
+        return la == 0u64 && lb == 0u64
+    }
+    let p: u64 = 0u64
+    while p < la && p < lb && sa[p] != "**" && sb[p] != "**" {
+        if !wave_segment_may_overlap(sa[p], sb[p]) {
+            return false
+        }
+        p += 1u64
+    }
+    if wave_strict_segments_overlap(sa, sb) {
+        return true
+    }
+    let last_a = sa[la - 1u64]
+    if last_a != "**" {
+        for k in 1u64..lb {
+            let prev_b = sb[k - 1u64]
+            if prev_b != "**" && wave_segment_may_overlap(last_a, prev_b) {
+                if wave_strict_segments_overlap(sa, sb[0u64..k]) {
+                    return true
+                }
+            }
+        }
+    }
+    let last_b = sb[lb - 1u64]
+    if last_b != "**" {
+        for k in 1u64..la {
+            let prev_a = sa[k - 1u64]
+            if prev_a != "**" && wave_segment_may_overlap(last_b, prev_a) {
+                if wave_strict_segments_overlap(sb, sa[0u64..k]) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn wave_patterns_overlap(a: str, b: str) -> bool {
+    let na = match wave_normalize_glob(a) {
+        .Some(v) => v,
+        .None => return true,
+    }
+    let nb = match wave_normalize_glob(b) {
+        .Some(v) => v,
+        .None => return true,
+    }
+    if na == nb {
+        return true
+    }
+    let va = wave_expand_all_variants(na)
+    let vb = wave_expand_all_variants(nb)
+    for sa in va {
+        for sb in vb {
+            if wave_segment_pair_overlaps(sa.view_of(), sb.view_of()) {
+                return true
+            }
+        }
+    }
+    false
+}

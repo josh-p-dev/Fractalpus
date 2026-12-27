@@ -9,10 +9,12 @@ optional live observations without self-certifying fidelity.
 from __future__ import annotations
 
 import math
+import os
 import re
 import time
 from dataclasses import dataclass, field
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Protocol, Sequence
 
 VALID_EVENT_TYPES: frozenset[str] = frozenset(
@@ -57,6 +59,62 @@ _MULTI_STAR_RE = re.compile(r"\*+")
 def _require_nonnegative(name: str, value: float) -> None:
     if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
         raise ValueError(f"{name} must be finite and nonnegative")
+
+
+def _emit_epistemic_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash_count: int = 0,
+    provenance: str = "live_execution",
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"epistemic:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True)
@@ -750,7 +808,7 @@ class SpeculativePolicyReplayEngine:
             else 0.0
         )
 
-        return PolicyOutcome(
+        outcome = PolicyOutcome(
             policy_name=policy.name,
             total_tasks=len(task_ids),
             work_units_completed=completed_work_units,
@@ -767,6 +825,26 @@ class SpeculativePolicyReplayEngine:
             rate_limit_respected=rate_limit_respected,
             score=score,
         )
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.policy_tournament.event_replay",
+            action="replay",
+            consumer_id="SpeculativePolicyReplayEngine.run_tournament",
+            activation_mechanism="direct_call",
+            before=f"policy:{policy.name}:events:{len(ordered_events)},tasks:{len(task_ids)}",
+            after=f"score:{score:.2f},work:{completed_work_units},pruned:{pruned}",
+            receipt_id=f"{policy.name}:{len(ordered_events)}e:{completed_work_units}w",
+            effective=bool(not pruned and completed_work_units > 0),
+            detail={
+                "policy_name": policy.name,
+                "total_tasks": len(task_ids),
+                "work_units_completed": completed_work_units,
+                "merged_prs": merged_prs,
+                "pruned": pruned,
+                "disqualified_reason": disqualified_reason,
+                "violations": len(violations),
+            },
+        )
+        return outcome
 
     def run_tournament(
         self,
@@ -897,7 +975,7 @@ class SpeculativePolicyReplayEngine:
 
             calibration_status = "drifted" if research_triggers else "within_tolerance"
 
-        return TournamentReport(
+        report = TournamentReport(
             winner_name=winner.policy_name if winner is not None else None,
             ranked_policies=ranked,
             strongest_loser=strongest_loser,
@@ -913,6 +991,27 @@ class SpeculativePolicyReplayEngine:
             total_events=len(events),
             total_tasks=ranked[0].total_tasks,
         )
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.policy_tournament.event_replay",
+            action="run_tournament",
+            consumer_id="evaluate_flat_lease_challenge",
+            activation_mechanism="direct_call",
+            before=f"policies:{len(candidate_list)}:events:{len(events)},tasks:{ranked[0].total_tasks}",
+            after=f"winner:{winner.policy_name if winner is not None else 'none'},calibration:{calibration_status}",
+            receipt_id=f"tournament:{len(candidate_list)}p:{len(events)}e:{winner.policy_name if winner is not None else 'none'}",
+            effective=bool(winner is not None),
+            detail={
+                "winner_name": winner.policy_name if winner is not None else None,
+                "policy_count": len(candidate_list),
+                "total_events": len(events),
+                "total_tasks": ranked[0].total_tasks,
+                "null_work_rejected": list(null_work_rejected),
+                "calibration_status": calibration_status,
+                "fidelity_status": fidelity_status,
+                "research_trigger_count": len(research_triggers),
+            },
+        )
+        return report
 
 
 __all__ = [

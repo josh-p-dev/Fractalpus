@@ -25,6 +25,8 @@ from typing import Any, Iterator
 
 from fractalpus.jev_receipts import ReceiptPrivacyError, validate_receipt_privacy
 
+APPEND_ENTRY_EVENT = "provenance.ledger.append_entry"
+
 LEAF_DOMAIN_PREFIX: bytes = b"\x00"
 NODE_DOMAIN_PREFIX: bytes = b"\x01"
 GENESIS_HASH: str = "0" * 64
@@ -663,6 +665,80 @@ def _cross_process_lock(lock_path: Path, timeout_s: float = 10.0) -> Iterator[No
         os.close(fd)
 
 
+def record_provenance_decision(
+    organ: str,
+    *,
+    surface: str,
+    event: str,
+    consumer: str,
+    before: str,
+    after: str | None,
+    ops_dir: Path | None = None,
+    **evidence: Any,
+) -> dict[str, Any] | None:
+    """Record an observed transition. No decision means invocation only."""
+    from fractalpus.effective_work import DECISION_CONTRACT_SCHEMA, DECISION_EFFECT_SCHEMA
+    from fractalpus.octopus_ledger import record_organ_activation
+
+    contract = {
+        "schema_version": DECISION_CONTRACT_SCHEMA,
+        "producer_id": organ,
+        "consumer_id": consumer,
+        "activation_mechanism": event,
+        "default_on": True,
+    }
+    effect = None
+    if after is not None and before != after:
+        effect = {
+            "schema_version": DECISION_EFFECT_SCHEMA,
+            "consumer_id": consumer,
+            "behavioral_delta": {"before": before, "after": after},
+        }
+    return record_organ_activation(
+        organ,
+        phase=surface,
+        ops_dir=ops_dir,
+        invoked=True,
+        effective=effect is not None,
+        decision_contract=contract,
+        decision_effect=effect,
+        detail={"surface": surface, "event": event, **evidence},
+    )
+
+
+def _append_entry(path: Path, entry: LedgerEntry, *, fsync: bool) -> None:
+    """Commit a complete entry while the caller holds the provenance lock."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = canonical_json_bytes(entry.to_dict()).decode("utf-8") + "\n"
+    with path.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(line)
+        fh.flush()
+        if fsync:
+            os.fsync(fh.fileno())
+
+
+def _record_append(path: Path, entry: LedgerEntry, *, consumer: str) -> None:
+    # Hook callers resolve their own workspace, which can differ from cwd.
+    ops_dir = path.parent if path.parent.name == ".ops" else None
+    if os.environ.get("FRACTALPUS_OPS_DIR"):
+        ops_dir = None
+    from fractalpus.octopus_ledger import resolve_ledger_path
+
+    if resolve_ledger_path(ops_dir) == path.absolute():
+        return  # Never interleave capability records with the hash chain.
+    record_provenance_decision(
+        __name__,
+        surface="post_tool_use",
+        event=APPEND_ENTRY_EVENT,
+        consumer=consumer,
+        before=entry.prev_entry_hash,
+        after=entry.entry_hash,
+        ops_dir=ops_dir,
+        merkle_root=entry.merkle_root,
+        seq=entry.seq,
+    )
+
+
 class MerkleProvenanceLedger:
     """Append-only tamper-evident JSONL action-provenance Merkle ledger."""
 
@@ -749,14 +825,9 @@ class MerkleProvenanceLedger:
                 merkle_root=root,
             )
 
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            line = canonical_json_bytes(entry.to_dict()).decode("utf-8") + "\n"
-            with open(self.path, "a", encoding="utf-8", newline="\n") as fh:
-                fh.write(line)
-                fh.flush()
-                if fsync:
-                    os.fsync(fh.fileno())
-            return entry
+            _append_entry(self.path, entry, fsync=fsync)
+        _record_append(self.path, entry, consumer="MerkleProvenanceLedger.record_action")
+        return entry
 
     def record_tool_call(
         self,
@@ -1084,14 +1155,9 @@ def append_hook_provenance_receipt(
             merkle_root=root,
         )
 
-        path.parent.mkdir(parents=True, exist_ok=True)
-        line_out = canonical_json_bytes(entry.to_dict()).decode("utf-8") + "\n"
-        with open(path, "a", encoding="utf-8", newline="\n") as fh:
-            fh.write(line_out)
-            fh.flush()
-            if fsync:
-                os.fsync(fh.fileno())
-        return entry
+        _append_entry(path, entry, fsync=fsync)
+    _record_append(path, entry, consumer="append_hook_provenance_receipt")
+    return entry
 
 
 def verify_checkpoint_signature(

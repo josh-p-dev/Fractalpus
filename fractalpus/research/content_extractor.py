@@ -575,21 +575,30 @@ def allocate_dynamic_excerpts(
     Short sources yield unused characters to richer siblings so the total
     budget is utilized without dropping any source.
     """
-    n = len(sources)
-    if n == 0:
-        return []
+    from fractalpus.research import _research_decision
 
-    texts = [
-        _normalize_text(
-            str(s.get("full_text") or s.get("text") or s.get("excerpt") or "")
-        )
-        for s in sources
-    ]
+    with _research_decision(
+        __name__, "pre_tool_use", "content_extractor.excerpt_budget_allocated",
+        truncate_at_sentence_boundary,
+    ) as delta:
+        texts = [
+            _normalize_text(str(s.get("full_text") or s.get("text") or s.get("excerpt") or ""))
+            for s in sources
+        ]
+        lengths = [len(text) for text in texts]
+        allocations = _allocate_characters(lengths, batch_char_budget)
+        excerpts = [
+            truncate_at_sentence_boundary(text, limit)
+            for text, limit in zip(texts, allocations, strict=True)
+        ]
+        used = sum(map(len, excerpts))
+        if 0 < used <= batch_char_budget:
+            delta.update(before=sum(lengths), after=used, budget=batch_char_budget)
+        return excerpts
 
-    if batch_char_budget <= 0:
-        return ["" for _ in range(n)]
 
-    lengths = [len(t) for t in texts]
+def _allocate_characters(lengths: Sequence[int], batch_char_budget: int) -> list[int]:
+    n = len(lengths)
     allocations = [0] * n
     remaining_budget = batch_char_budget
     active = list(range(n))
@@ -624,7 +633,4 @@ def allocate_dynamic_excerpts(
 
         active = still_active
 
-    return [
-        truncate_at_sentence_boundary(texts[i], allocations[i])
-        for i in range(n)
-    ]
+    return allocations

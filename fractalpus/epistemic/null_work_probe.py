@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import inspect
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -29,6 +30,7 @@ from fractalpus.smartscripts.recorder import (
 )
 from fractalpus.smartscripts.runtime import SmartScriptRuntime
 
+_ORGAN_ID = "fractalpus.epistemic.null_work_probe"
 _PROBE_ID = "T-PROBE-NULL-WORK"
 _PROBE_ASSUMPTION = (
     "null work and dry runs never earn effective events, skipped and null "
@@ -372,6 +374,62 @@ def _default_runtime_factory(
     )
 
 
+def _emit_epistemic_decision_effect(
+    *,
+    organ_id: str,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    provenance: str = "live_execution",
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": provenance,
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"epistemic:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance=provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def probe_custom_runtime(
     runtime_factory: Callable[..., Any],
     *,
@@ -381,15 +439,50 @@ def probe_custom_runtime(
     if work_dir is not None:
         base = Path(work_dir)
         base.mkdir(parents=True, exist_ok=True)
-        return _run_specimens(runtime_factory, base)
+        diff = _run_specimens(runtime_factory, base)
+    else:
+        with tempfile.TemporaryDirectory(prefix="null_work_probe_") as tmp:
+            diff = _run_specimens(runtime_factory, Path(tmp))
 
-    with tempfile.TemporaryDirectory(prefix="null_work_probe_") as tmp:
-        return _run_specimens(runtime_factory, Path(tmp))
+    _emit_epistemic_decision_effect(
+        organ_id=_ORGAN_ID,
+        action="probe_custom_runtime",
+        consumer_id="null_work_gate",
+        activation_mechanism="direct_call",
+        effective=(diff.verdict == "CONFIRMED"),
+        before="unprobed_runtime",
+        after=f"{diff.verdict}:findings={len(diff.evidence)}",
+        receipt_id=diff.tablet_id,
+        ops_dir=(Path(work_dir) if work_dir is not None else None),
+        detail={
+            "verdict": diff.verdict,
+            "findings": len(diff.evidence),
+            "elapsed_ms": round(diff.elapsed_ms, 4),
+        },
+    )
+    return diff
 
 
 def run_null_work_probe(work_dir: Path | str | None = None) -> FalsificationDiff:
     """Run the Null-Work Counterexample Gate against real ``SmartScriptRuntime``."""
-    return probe_custom_runtime(_default_runtime_factory, work_dir=work_dir)
+    diff = probe_custom_runtime(_default_runtime_factory, work_dir=work_dir)
+    _emit_epistemic_decision_effect(
+        organ_id=_ORGAN_ID,
+        action="run_null_work_probe",
+        consumer_id="smartscript_runtime_gate",
+        activation_mechanism="direct_call",
+        effective=(diff.verdict == "CONFIRMED"),
+        before="smartscript_runtime",
+        after=f"{diff.verdict}:findings={len(diff.evidence)}",
+        receipt_id=diff.tablet_id,
+        ops_dir=(Path(work_dir) if work_dir is not None else None),
+        detail={
+            "verdict": diff.verdict,
+            "findings": len(diff.evidence),
+            "elapsed_ms": round(diff.elapsed_ms, 4),
+        },
+    )
+    return diff
 
 
 def build_parser() -> argparse.ArgumentParser:

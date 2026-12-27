@@ -1,5 +1,7 @@
 """Fractalpus routing package."""
 
+from typing import TYPE_CHECKING, Any
+
 from fractalpus.routing.thompson_bandit import (
     BANDIT_GEARS,
     HOSTED_JEV_ENDPOINT,
@@ -16,6 +18,19 @@ from fractalpus.routing.thompson_bandit import (
     normalize_complexity_bucket,
 )
 
+if TYPE_CHECKING:
+    from fractalpus.auto_transmission import select_transmission_gear_and_model
+
+
+def __getattr__(name: str) -> Any:
+    # Auto-transmission itself imports the bandit. Keep the public bus entrypoint lazy.
+    if name == "select_transmission_gear_and_model":
+        from fractalpus.auto_transmission import select_transmission_gear_and_model
+
+        return select_transmission_gear_and_model
+    raise AttributeError(name)
+
+
 __all__ = [
     "BANDIT_GEARS",
     "HOSTED_JEV_ENDPOINT",
@@ -30,4 +45,5 @@ __all__ = [
     "estimate_hosted_jev_cost_usd",
     "infer_repo_stack",
     "normalize_complexity_bucket",
+    "select_transmission_gear_and_model",
 ]

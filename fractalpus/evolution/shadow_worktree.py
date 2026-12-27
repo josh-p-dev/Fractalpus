@@ -13,6 +13,7 @@ import tempfile
 import time
 from typing import Any
 
+from fractalpus.map_elites.runtime import DecisionReceipt
 from fractalpus.rsi.autopr import is_tier2_allowlisted
 from fractalpus.rsi.immutable_rails import (
     ImmutableRailViolation,
@@ -145,8 +146,12 @@ class ShadowWorktree:
         worktree_parent: Path | str | None = None,
         ops_dir: Path | str | None = None,
         prefix: str = "fp_shadow_",
+        execution_id: str = "",
+        emit_ledger: bool = True,
     ) -> None:
         self._repo_root = Path(repo_root).resolve()
+        self._execution_id = execution_id
+        self._emit_ledger = emit_ledger
         self._base_ref = str(base_ref or "HEAD")
         self._worktree_parent = (
             Path(worktree_parent).resolve() if worktree_parent is not None else None
@@ -212,6 +217,12 @@ class ShadowWorktree:
 
     def apply_tier2_mutation(self, target_path: str, new_content: str) -> ShadowMutationResult:
         """Apply a fail-closed Tier-2 mutation inside the active shadow worktree."""
+        decision = DecisionReceipt(
+            self.repo_root, "evolution", surface="shadow_worktree",
+            event="evolution.shadow_mutation_checked",
+            consumer="fractalpus.rsi.immutable_rails.check_diff_immutable",
+            execution_id=self._execution_id, emit_ledger=self._emit_ledger,
+        )
         wt = self.worktree_path
         norm = _normalize_rel_target(target_path)
         assert_mutation_allowed([norm], repo_root=wt, ops_dir=self._ops_dir)
@@ -222,9 +233,14 @@ class ShadowWorktree:
         prior_bytes = dest.read_bytes() if dest.is_file() else None
         _atomic_write_utf8(dest, new_content)
 
-        diff_proc = _run_git(["diff", "--", norm], wt)
-        diff_text = diff_proc.stdout or ""
         try:
+            diff_proc = _run_git(["diff", "--", norm], wt)
+            if diff_proc.returncode != 0:
+                raise ShadowWorktreeError(f"Cannot verify shadow diff for {norm!r}")
+            diff_text = diff_proc.stdout or ""
+            applied = dest.read_bytes()
+            if applied != new_content.encode("utf-8"):
+                raise ShadowWorktreeError(f"Shadow mutation readback failed for {norm!r}")
             check_diff_immutable(
                 norm,
                 diff_text,
@@ -232,11 +248,15 @@ class ShadowWorktree:
                 repo_root=wt,
                 ops_dir=self._ops_dir,
             )
-        except ImmutableRailViolation:
+        except (ImmutableRailViolation, ShadowWorktreeError, OSError):
             _revert_file(dest, prior_bytes)
             raise
 
-        patch_sha = hashlib.sha256(new_content.encode("utf-8")).hexdigest()
+        patch_sha = hashlib.sha256(applied).hexdigest()
+        decision.verify_change(
+            hashlib.sha256(prior_bytes).hexdigest() if prior_bytes is not None else None,
+            patch_sha,
+        )
         return ShadowMutationResult(
             target_path=norm,
             applied_path=str(dest),

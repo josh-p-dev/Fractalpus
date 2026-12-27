@@ -4,7 +4,8 @@ Provides a pure-stdlib, self-registering cellular adapter registry and
 single-pass repository profiler that synthesizes stack detections,
 build/test/verify commands, disjoint risk globs, recommended specialists,
 Amdahl monolith hotspots, onboarding readiness hints, and brownfield
-rule-bloat signals.
+rule-bloat signals. Initialized sessions record registry dispatch and consumed
+recommendations in the repository ledger. Uninitialized previews stay read-only.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from fractalpus.stack_profiler.adapters import (
     RepoSnapshot,
     StackAdapter,
     StackDetection,
+    detect_registered_stacks,
     discover_adapters,
     get_registered_adapters,
     register_stack_adapter,
@@ -34,6 +36,7 @@ __all__ = [
     "StackDetection",
     "StackProfileReport",
     "build_repo_snapshot",
+    "detect_registered_stacks",
     "discover_adapters",
     "get_registered_adapters",
     "profile_repo",

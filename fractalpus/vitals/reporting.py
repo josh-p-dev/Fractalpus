@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -22,6 +22,68 @@ from fractalpus.vitals.common import (
     _read_json_object,
     get_remediation_hint,
 )
+
+def _emit_reporting_telemetry(
+    *,
+    event: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    is_effective: bool,
+    before: str,
+    after: str,
+    receipt_id: str,
+    ops_dir: Path | str | None = None,
+    extra_detail: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Emit fail-open 4-gate DecisionContractV1/DecisionEffectV1 telemetry."""
+    if not (
+        os.environ.get("FRACTALPUS_OPS_DIR")
+        or (ops_dir is not None and Path(ops_dir).is_dir())
+    ):
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        organ_id = "fractalpus.vitals.reporting"
+        eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+        effective_flag = bool(is_effective)
+        return record_organ_activation(
+            organ_id,
+            phase=f"session_start:{event}",
+            invoked=True,
+            effective=effective_flag,
+            provenance="live_execution",
+            ops_dir=eff_ops,
+            decision_contract={
+                "schema_version": "DecisionContractV1",
+                "producer_id": organ_id,
+                "identified_consumer": consumer_id,
+                "activation_mechanism": activation_mechanism,
+                "default_on": True,
+                "activation_mode": "default_on",
+            },
+            decision_effect={
+                "schema_version": "DecisionEffectV1",
+                "producer_id": organ_id,
+                "claimed_state": "EFFECTIVE" if effective_flag else "INVOKED",
+                "provenance": "live_execution",
+                "crash_count": 0,
+                "behavioral_delta": {
+                    "changed": effective_flag,
+                    "before": before,
+                    "after": after,
+                    "receipt_id": receipt_id,
+                },
+            },
+            detail={
+                "surface": "session_start",
+                "event": event,
+                **(extra_detail or {}),
+            },
+        )
+    except Exception:
+        return None
+
 
 def _has_failing_alarm(alarms: Any, *, strict_advisory: bool = False) -> bool:
     """Return True if ``alarms`` contains a gate-failing entry."""
@@ -72,20 +134,32 @@ def format_vitals_banner(report: Mapping[str, Any]) -> str:
     """Render a compact ``[META-RSI VITALS]`` banner, or ``''`` when there are no alarms."""
     alarms = report.get("alarms")
     if not isinstance(alarms, list) or not alarms:
-        return ""
-
-    lines = ["[META-RSI VITALS]"]
-    for item in alarms:
-        if not isinstance(item, Mapping):
-            continue
-        code = str(item.get("code", "ALARM"))
-        severity = str(item.get("severity", "warning")).upper()
-        detail = str(item.get("detail", "")).strip()
-        lines.append(f"- [{severity}] {code}: {detail}")
-        hint = str(item.get("remediation") or get_remediation_hint(code)).strip()
-        if hint:
-            lines.append(f"  -> Fix: {hint}")
-    return "\n".join(lines)
+        rendered = ""
+    else:
+        lines = ["[META-RSI VITALS]"]
+        for item in alarms:
+            if not isinstance(item, Mapping):
+                continue
+            code = str(item.get("code", "ALARM"))
+            severity = str(item.get("severity", "warning")).upper()
+            detail = str(item.get("detail", "")).strip()
+            lines.append(f"- [{severity}] {code}: {detail}")
+            hint = str(item.get("remediation") or get_remediation_hint(code)).strip()
+            if hint:
+                lines.append(f"  -> Fix: {hint}")
+        rendered = "\n".join(lines)
+    if os.environ.get("FRACTALPUS_OPS_DIR"):
+        _emit_reporting_telemetry(
+            event="vitals.reporting.rendered",
+            consumer_id="fractalpus.hooks.session_start",
+            activation_mechanism="fractalpus.vitals.reporting:format_vitals_banner",
+            is_effective=bool(rendered),
+            before="raw_report",
+            after=f"banner_len={len(rendered)}",
+            receipt_id=f"banner:{len(rendered)}",
+            extra_detail={"format": "banner", "rendered_len": len(rendered)},
+        )
+    return rendered
 
 
 def _escape_md_cell(value: Any) -> str:
@@ -235,6 +309,23 @@ def format_vitals_json_summary(report: Mapping[str, Any]) -> dict[str, Any]:
         recommended_action = "remediate"
     else:
         recommended_action = "review_advisories"
+
+    if os.environ.get("FRACTALPUS_OPS_DIR"):
+        _emit_reporting_telemetry(
+            event="vitals.reporting.rendered",
+            consumer_id="fractalpus.shift_handoff",
+            activation_mechanism="fractalpus.vitals.reporting:format_vitals_json_summary",
+            is_effective=True,
+            before="raw_report",
+            after=f"status={status}:alarms={len(alarms)}:action={recommended_action}",
+            receipt_id=f"json_summary:{status}:{len(alarms)}:{recommended_action}",
+            extra_detail={
+                "format": "json_summary",
+                "status": status,
+                "alarms_count": len(alarms),
+                "recommended_action": recommended_action,
+            },
+        )
 
     return {
         "alarm_codes": alarm_codes,
@@ -488,6 +579,30 @@ def check_board_drift(
                     "remediation": get_remediation_hint("BOARD_MEGA_EPIC_STARVED"),
                 }
             )
+
+    _emit_reporting_telemetry(
+        event="vitals.reporting.board_drift_checked",
+        consumer_id="fractalpus.vitals.cli",
+        activation_mechanism="fractalpus.vitals.reporting:check_board_drift",
+        is_effective=bool(
+            refreshed
+            or (isinstance(cache_data, Mapping) and len(cache_data) > 0)
+            or alarms
+        ),
+        before="unchecked",
+        after=f"refreshed={refreshed}:alarms={len(alarms)}",
+        receipt_id=(
+            f"board_drift:"
+            f"{'refreshed' if refreshed else 'cached' if cache_data is not None else 'missing'}:"
+            f"{len(alarms)}"
+        ),
+        ops_dir=root / ".ops",
+        extra_detail={
+            "refreshed": refreshed,
+            "has_cache": cache_data is not None,
+            "alarms_count": len(alarms),
+        },
+    )
 
     return {
         "schema": BOARD_AUDIT_CACHE_SCHEMA,

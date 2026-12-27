@@ -12,6 +12,7 @@ import ast
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import fnmatch
+import hashlib
 import os
 from pathlib import Path
 import posixpath
@@ -26,7 +27,14 @@ from fractalpus.budget.ledger import (
     estimate_hosted_jev_cost_usd,
 )
 from fractalpus.conformal_gate import ConformalGate, dispatch_native_quality_gate
-from fractalpus.quorum_policy import BallotOutcome, QuorumBallot
+from fractalpus.effective_work import (
+    DECISION_CONTRACT_SCHEMA,
+    DECISION_EFFECT_SCHEMA,
+    PROVENANCE_LIVE,
+    PROVENANCE_SYNTHETIC,
+)
+from fractalpus.octopus_ledger.emitter import normalize_provenance, record_organ_activation
+from fractalpus.quorum_policy import BallotOutcome, QuorumBallot, QuorumResult
 
 
 @dataclass(frozen=True)
@@ -1303,6 +1311,21 @@ def _maybe_refine_with_jev(
 # ---------------------------------------------------------------------------
 
 
+def resolve_review_outcome(
+    verdicts: Sequence[AspectVerdict],
+    quorum: QuorumResult,
+    vetoed_by: Sequence[str],
+) -> str:
+    """Apply hard vetoes and require affirmative consensus across the selected aspects."""
+    if vetoed_by or any(v.hard_veto and not v.passed for v in verdicts):
+        return "VETOED"
+    if not verdicts or any(not v.passed for v in verdicts):
+        return "REJECTED"
+    if quorum.outcome != BallotOutcome.CONSENSUS or quorum.winner != "APPROVE":
+        return "REJECTED"
+    return "APPROVED"
+
+
 def verify_diff(
     diff_text: str,
     *,
@@ -1317,8 +1340,10 @@ def verify_diff(
     repo_root: Path | str | None = None,
     ledger_path: Path | str | None = None,
     use_native_quality_gates: bool | None = None,
+    provenance: str = PROVENANCE_LIVE,
 ) -> BoNMAVReport:
     """Run orthogonal Aspect Verifiers over a unified diff and aggregate via QuorumBallot."""
+    provenance = normalize_provenance(provenance, strict=True)
     if best_of_n < 1:
         raise ValueError("best_of_n must be >= 1")
 
@@ -1393,17 +1418,6 @@ def verify_diff(
     quorum_res = ballot.tally()
 
     vetoed_by = tuple(v.aspect for v in verdicts if v.hard_veto and not v.passed)
-    any_failed = any(not v.passed for v in verdicts)
-
-    if vetoed_by:
-        approved = False
-        outcome = "VETOED"
-    elif any_failed or quorum_res.outcome != BallotOutcome.CONSENSUS or quorum_res.winner != "APPROVE":
-        approved = False
-        outcome = "REJECTED"
-    else:
-        approved = True
-        outcome = "APPROVED"
 
     native_gate_results: dict[str, Any] = {}
     native_enabled = (repo_root is not None) if use_native_quality_gates is None else bool(use_native_quality_gates)
@@ -1413,8 +1427,6 @@ def verify_diff(
             sec_verdict = verify_privacy_security_rails(chunks, diff_text)
             if not sec_verdict.passed:
                 vetoed_by = (*vetoed_by, "privacy_security_rails")
-                approved = False
-                outcome = "VETOED"
         per_file_results: list[dict[str, Any]] = []
         for chunk in (c for c in chunks if not _is_pure_file_deletion(c)):
             fpath = chunk.file_path if chunk.file_path != "<inline>" else "diff.py"
@@ -1439,8 +1451,6 @@ def verify_diff(
             ):
                 if "native_oss_shield" not in vetoed_by and "privacy_security_rails" not in vetoed_by:
                     vetoed_by = (*vetoed_by, "native_oss_shield")
-                    approved = False
-                    outcome = "VETOED"
         agg_passed = all(
             isinstance(r["result"], dict) and r["result"].get("passed") is not False and str(r["result"].get("verdict") or "").upper() != "BLOCK"
             for r in per_file_results
@@ -1457,8 +1467,9 @@ def verify_diff(
     mono_cost = estimate_hosted_jev_cost_usd(mono_tokens, 0) or 0.0
     ratio = (total_tokens / mono_tokens) if mono_tokens > 0 else 0.0
 
-    return BoNMAVReport(
-        approved=approved,
+    outcome = resolve_review_outcome(verdicts, quorum_res, vetoed_by)
+    report = BoNMAVReport(
+        approved=outcome == "APPROVED",
         outcome=outcome,
         vetoed_by=vetoed_by,
         quorum_outcome=quorum_res.outcome.value,
@@ -1474,6 +1485,37 @@ def verify_diff(
         ladder_decision=ladder_dict,
         native_gate_results=native_gate_results,
     )
+    # A veto is a decision too. Empty diffs and benchmark fixtures earn no live credit.
+    reviewed = any(c.added_lines or c.removed_lines for c in chunks)
+    producer = "fractalpus.bon_mav.verifier"
+    consumer = "fractalpus.bon_mav.verifier.resolve_review_outcome"
+    record_organ_activation(
+        producer,
+        phase="diff_review",
+        invoked=True,
+        effective=reviewed and provenance == PROVENANCE_LIVE,
+        provenance=provenance,
+        decision_contract={
+            "schema_version": DECISION_CONTRACT_SCHEMA,
+            "producer_id": producer,
+            "identified_consumer": consumer,
+            "activation_mechanism": "fractalpus.bon_mav.verifier.verify_diff",
+            "default_on": True,
+        },
+        decision_effect={
+            "schema_version": DECISION_EFFECT_SCHEMA,
+            "producer_id": producer,
+            "consumer_id": consumer,
+            "behavioral_delta": {
+                "changed": reviewed,
+                "before": "PENDING",
+                "after": report.outcome,
+                "receipt_id": hashlib.sha256(diff_text.encode("utf-8", "surrogatepass")).hexdigest(),
+            },
+        },
+        detail={"approved": report.approved, "quorum_outcome": report.quorum_outcome},
+    )
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -1525,7 +1567,7 @@ def benchmark_diff_corpus(
     per_case: list[dict[str, Any]] = []
 
     for case in cases:
-        report = verify_diff(case.diff_text, use_jev=use_jev)
+        report = verify_diff(case.diff_text, use_jev=use_jev, provenance=PROVENANCE_SYNTHETIC)
         bon_flagged = not report.approved
         bon_tokens += report.total_tokens
 

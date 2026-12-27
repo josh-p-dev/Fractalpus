@@ -432,6 +432,25 @@ def _build_record(
         clean_detail["operational_credit"] = 0.0
         clean_detail["unverified_effective"] = True
 
+    if effective_event_type == "effective":
+        if not clean_detail.get("outcome_label"):
+            clean_detail["outcome_label"] = "SOUND"
+        if not clean_detail.get("evidence"):
+            eff_dict = decision_effect if isinstance(decision_effect, dict) else {}
+            delta = eff_dict.get("behavioral_delta")
+            receipt_id = (
+                delta.get("receipt_id")
+                if isinstance(delta, dict) and delta.get("receipt_id")
+                else execution_id
+            )
+            evidence: dict[str, Any] = {
+                "receipt_id": str(receipt_id),
+                "organ_id": organ_id,
+            }
+            if eff_dict.get("effect_id"):
+                evidence["decision_effect_id"] = str(eff_dict["effect_id"])
+            clean_detail["evidence"] = evidence
+
     organ_id = _redact_value(organ_id)
     return {
         "schema_version": SCHEMA_VERSION,
@@ -441,6 +460,7 @@ def _build_record(
         "organ_id": organ_id,
         "kind": _redact_value(kind),
         "event_type": effective_event_type,
+        "stage": effective_event_type,
         "state": effective_event_type,
         "phase": _redact_value(phase),
         "ts_utc": ts_utc,
@@ -597,10 +617,15 @@ def record_organ_activation(
             inv_detail["operational_credit"] = 0.0
             inv_detail.pop("downgraded_from", None)
             inv_detail.pop("unverified_effective", None)
+            if not (isinstance(detail, dict) and detail.get("outcome_label")):
+                inv_detail.pop("outcome_label", None)
+            if not (isinstance(detail, dict) and detail.get("evidence")):
+                inv_detail.pop("evidence", None)
             invoked_record = dict(
                 record,
                 event_id=uuid.uuid4().hex,
                 event_type="invoked",
+                stage="invoked",
                 state="invoked",
                 latency_ms=0.0,
                 tokens_saved_est=0,
@@ -609,6 +634,79 @@ def record_organ_activation(
             )
             records.insert(0, invoked_record)
         return record if _atomic_append_records(path, records) else None
+    except OSError:
+        return None
+
+
+def emit_decision_effect(
+    organ_id: str,
+    *,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    phase: str = "runtime",
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str = PROVENANCE_LIVE,
+    latency_ms: float = 0.0,
+    tokens_saved_est: int = 0,
+    cost_usd_saved: float = 0.0,
+    ops_dir: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    execution_id: str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Emit a 4-gate DecisionContractV1 + DecisionEffectV1 activation record.
+
+    Raises ValueError if ``provenance`` is not a canonical provenance string.
+    Fail-open on IO/OS errors: returns None without raising.
+    """
+    canonical_prov = normalize_provenance(provenance, strict=True)
+    changed = bool(effective and not crashed)
+    decision_contract: dict[str, Any] = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    decision_effect: dict[str, Any] = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if changed else "INVOKED",
+        "provenance": canonical_prov,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": changed,
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    if ops_dir is not None:
+        eff_ops: Path | None = Path(ops_dir)
+    elif repo_root is not None:
+        eff_ops = Path(repo_root) / ".ops"
+    else:
+        eff_ops = None
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=phase,
+            invoked=True,
+            effective=changed,
+            latency_ms=latency_ms,
+            tokens_saved_est=tokens_saved_est,
+            cost_usd_saved=cost_usd_saved,
+            detail=detail,
+            ops_dir=eff_ops,
+            execution_id=execution_id,
+            provenance=canonical_prov,
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
+        )
     except OSError:
         return None
 
@@ -627,6 +725,8 @@ class OrganInstrumentationSpan:
         cost_usd_saved: float = 0.0,
         detail: dict[str, Any] | None = None,
         provenance: str = PROVENANCE_LIVE,
+        decision_contract: dict[str, Any] | None = None,
+        decision_effect: dict[str, Any] | None = None,
     ) -> None:
         self.organ_id = organ_id
         self.phase = phase
@@ -636,6 +736,12 @@ class OrganInstrumentationSpan:
         self.cost_usd_saved = cost_usd_saved
         self.provenance = normalize_provenance(provenance, strict=True)
         self.detail: dict[str, Any] = dict(detail) if detail else {}
+        self.decision_contract: dict[str, Any] | None = (
+            dict(decision_contract) if decision_contract is not None else None
+        )
+        self.decision_effect: dict[str, Any] | None = (
+            dict(decision_effect) if decision_effect is not None else None
+        )
         self.effective = False
         self.execution_id = uuid.uuid4().hex
         self._start_ns = 0.0
@@ -677,6 +783,8 @@ class OrganInstrumentationSpan:
                 ops_dir=self.ops_dir,
                 execution_id=execution_id or self.execution_id,
                 provenance=self.provenance,
+                decision_contract=self.decision_contract,
+                decision_effect=self.decision_effect,
             )
         except Exception:
             # Fail-open: never break runtime callers during instrumentation teardown.
@@ -792,6 +900,8 @@ def instrument_organ(
     cost_usd_saved: float = 0.0,
     detail: dict[str, Any] | None = None,
     provenance: str = PROVENANCE_LIVE,
+    decision_contract: dict[str, Any] | None = None,
+    decision_effect: dict[str, Any] | None = None,
 ) -> OrganInstrumentationSpan:
     """Create an OrganInstrumentationSpan usable as a decorator or (async) context manager."""
     return OrganInstrumentationSpan(
@@ -803,6 +913,8 @@ def instrument_organ(
         cost_usd_saved=cost_usd_saved,
         detail=detail,
         provenance=provenance,
+        decision_contract=decision_contract,
+        decision_effect=decision_effect,
     )
 
 
@@ -961,6 +1073,7 @@ __all__ = [
     "VALID_EVENT_TYPES",
     "VALID_PROVENANCES",
     "OrganInstrumentationSpan",
+    "emit_decision_effect",
     "emit_organ_event",
     "instrument_organ",
     "normalize_provenance",

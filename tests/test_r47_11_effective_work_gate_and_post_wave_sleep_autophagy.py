@@ -22,7 +22,10 @@ from typing import Any
 import pytest
 
 from fractalpus.consolidation.autophagy import (
+    ACTIVE_LOW_EFFECT_TAG,
     BORAX_SHELFWARE_TAG,
+    INTEGRATION_GAP_TAG,
+    UNREALIZED_POTENTIAL_TAG,
     build_entropy_reaper_pr_plan,
     detect_borax_shelfware_organs,
     detect_stagnant_overlays_and_organs,
@@ -75,26 +78,46 @@ def _init_minimal_git_repo(tmp_path: Path) -> Path:
 def test_flags_organ_with_zero_effective_across_two_consecutive_waves_even_if_invoked(
     tmp_path: Path,
 ) -> None:
-    """Test 1: effective == 0 across 2 consecutive waves flags BORAX_SHELFWARE_CANDIDATE even if invoked > 0."""
+    """Test 1: effective == 0 across 2 consecutive waves requires fair invocations + comparative
+    evaluation before flagging BORAX_SHELFWARE_CANDIDATE (Rev 62 Pillar 4).
+    """
     ops_dir = tmp_path / ".ops"
     _write_jsonl(
         ops_dir / "consolidation" / "organ_effectiveness_history.jsonl",
         [
-            {"wave_id": "wave-1", "organ_id": "synth_theater_organ", "invoked": 4, "effective": 0},
-            {"wave_id": "wave-2", "organ_id": "synth_theater_organ", "invoked": 3, "effective": 0},
+            {"wave_id": "wave-1", "organ_id": "synth_active_low_organ", "invoked": 4, "effective": 0},
+            {"wave_id": "wave-2", "organ_id": "synth_active_low_organ", "invoked": 3, "effective": 0},
+            {
+                "wave_id": "wave-1",
+                "organ_id": "synth_theater_organ",
+                "invoked": 4,
+                "effective": 0,
+            },
+            {
+                "wave_id": "wave-2",
+                "organ_id": "synth_theater_organ",
+                "invoked": 3,
+                "effective": 0,
+                "comparative_evaluation": {
+                    "evaluated": True,
+                    "marginal_utility": -0.25,
+                    "redundant": True,
+                },
+            },
         ],
     )
 
     result = detect_borax_shelfware_organs(
         ops_dir,
         min_zero_effective_waves=2,
-        organ_ids=["synth_theater_organ"],
+        organ_ids=["synth_active_low_organ", "synth_theater_organ"],
     )
 
     assert result["classification"] == BORAX_SHELFWARE_TAG
     assert result["borax_shelfware_count"] == 1
     assert result["shelfware_count"] == 1
     assert result["compost_ids"] == ["synth_theater_organ"]
+    assert result["active_low_effect_ids"] == ["synth_active_low_organ"]
 
     flagged = result["borax_shelfware_organs"]
     assert len(flagged) == 1
@@ -102,10 +125,15 @@ def test_flags_organ_with_zero_effective_across_two_consecutive_waves_even_if_in
     assert entry["classification"] == BORAX_SHELFWARE_TAG
     assert entry["organ_id"] == "synth_theater_organ"
     assert entry["consecutive_zero_effective_waves"] == 2
-    assert entry["total_invoked"] > 0
+    assert entry["total_invoked"] >= 3
     assert entry["total_effective"] == 0
     assert entry["recommended_action"] == "borax_compost"
     assert entry["compost_candidate"] is True
+
+    low_entry = result["active_low_effect_organs"][0]
+    assert low_entry["classification"] == ACTIVE_LOW_EFFECT_TAG
+    assert low_entry["compost_candidate"] is False
+    assert low_entry["recommended_action"] == "investigate_and_comparatively_evaluate"
 
 
 def test_does_not_flag_organ_with_zero_effective_in_only_one_wave(tmp_path: Path) -> None:
@@ -158,9 +186,10 @@ def test_ledger_cannot_infer_effectiveness_from_zero_or_execution_cost(
         ],
     )
     report = detect_borax_shelfware_organs(tmp_path, organ_ids=["router"])
-    assert report["compost_ids"] == ["router"]
-    assert report["shelfware_organs"][0]["total_invoked"] == 2
-    assert report["shelfware_organs"][0]["total_effective"] == 0
+    assert report["compost_ids"] == []
+    assert report["active_low_effect_ids"] == ["router"]
+    assert report["active_low_effect_organs"][0]["total_invoked"] == 2
+    assert report["active_low_effect_organs"][0]["total_effective"] == 0
 
 
 def test_observed_sleep_outcome_breaks_zero_wave_streak(tmp_path: Path) -> None:
@@ -215,9 +244,10 @@ def test_old_positive_ledger_entry_precedes_two_newer_zero_waves_across_sources(
     )
     report = detect_borax_shelfware_organs(tmp_path, organ_ids=["router"])
     assert report["waves_observed"] == list(waves)
-    assert report["compost_ids"] == ["router"]
-    assert report["shelfware_organs"][0]["consecutive_zero_effective_waves"] == 2
-    assert report["shelfware_organs"][0]["total_effective"] == 1
+    assert report["compost_ids"] == []
+    assert report["active_low_effect_ids"] == ["router"]
+    assert report["active_low_effect_organs"][0]["consecutive_zero_effective_waves"] == 2
+    assert report["active_low_effect_organs"][0]["total_effective"] == 1
 
 
 def test_recovered_organ_with_positive_effective_in_third_wave_is_not_flagged(
@@ -260,7 +290,17 @@ def test_run_autophagy_sweep_emits_idempotent_v2_borax_shelfware_scar(
         ops_dir / "consolidation" / "organ_effectiveness_history.jsonl",
         [
             {"wave_id": "wave-1", "organ_id": "synth_dormant_organ", "invoked": 5, "effective": 0},
-            {"wave_id": "wave-2", "organ_id": "synth_dormant_organ", "invoked": 4, "effective": 0},
+            {
+                "wave_id": "wave-2",
+                "organ_id": "synth_dormant_organ",
+                "invoked": 4,
+                "effective": 0,
+                "comparative_evaluation": {
+                    "evaluated": True,
+                    "marginal_utility": -0.4,
+                    "redundant": True,
+                },
+            },
         ],
     )
 
@@ -334,7 +374,8 @@ def test_multi_source_ingestion_theater_rejection_legacy_pareto_and_corrupt_json
                 "state": "verified",
                 "detail": {"wave_id": "wave-2", "tokens_saved": 120},
             },
-            # Theater via stage + provenance (zero benefit and empty provenance) -> FLAGGED.
+            # Theater via stage + provenance (zero benefit and empty provenance) ->
+            # rejected as non-effective, kept as ACTIVE_LOW_EFFECT (not composted without comparative eval).
             {
                 "capability_id": "synth_ledger_theater",
                 "stage": "invoked",
@@ -353,7 +394,7 @@ def test_multi_source_ingestion_theater_rejection_legacy_pareto_and_corrupt_json
         ],
     )
 
-    # 2. organ_effectiveness_history.jsonl: zero-benefit theater rejected + corrupt line.
+    # 2. organ_effectiveness_history.jsonl: zero-benefit theater rejected + comparative eval -> FLAGGED.
     _write_jsonl(
         ops_dir / "consolidation" / "organ_effectiveness_history.jsonl",
         [
@@ -371,11 +412,15 @@ def test_multi_source_ingestion_theater_rejection_legacy_pareto_and_corrupt_json
                 "invoked": 2,
                 "effective": 1,
                 "measured_benefit": {"saved_ms": 0.0, "usd_saved": 0.0},
+                "comparative_evaluation": {
+                    "evaluated": True,
+                    "marginal_utility": -0.1,
+                },
             },
         ],
     )
 
-    # 3. organ_release_history.jsonl: legacy Pareto-only rows ignored + explicit zero-effective flagged + corrupt line.
+    # 3. organ_release_history.jsonl: legacy Pareto-only rows ignored + fair-eval comparative zero-effective -> FLAGGED.
     _write_jsonl(
         ops_dir / "consolidation" / "organ_release_history.jsonl",
         [
@@ -383,9 +428,15 @@ def test_multi_source_ingestion_theater_rejection_legacy_pareto_and_corrupt_json
             # Legacy Pareto-only rows (NO effectiveness fields) -> must be ignored!
             {"organ_id": "synth_legacy_pareto", "release_tag": "wave-1", "pareto_dominates": True},
             {"organ_id": "synth_legacy_pareto", "release_tag": "wave-2", "pareto_dominates": True},
-            # Explicit effectiveness fields with effective == 0 -> FLAGGED!
+            # Explicit effectiveness fields with effective == 0 + fair invocations + comparative redundancy -> FLAGGED!
             {"organ_id": "synth_release_shelfware", "release_tag": "wave-1", "invoked": 2, "effective": 0},
-            {"organ_id": "synth_release_shelfware", "release_tag": "wave-2", "invoked": 1, "effective": 0},
+            {
+                "organ_id": "synth_release_shelfware",
+                "release_tag": "wave-2",
+                "invoked": 1,
+                "effective": 0,
+                "demonstrated_redundancy": True,
+            },
         ],
     )
 
@@ -401,7 +452,8 @@ def test_multi_source_ingestion_theater_rejection_legacy_pareto_and_corrupt_json
     )
 
     compost_ids = set(result["compost_ids"])
-    assert "synth_ledger_theater" in compost_ids
+    assert "synth_ledger_theater" not in compost_ids
+    assert "synth_ledger_theater" in set(result["active_low_effect_ids"])
     assert "synth_history_theater" in compost_ids
     assert "synth_release_shelfware" in compost_ids
     assert "synth_ledger_effective" not in compost_ids
@@ -462,22 +514,38 @@ def test_dynamic_probe_registry_discovery_stagnant_merge_and_immutable_rail_fail
         ],
     )
 
-    # 1. Dynamic discovery without passing organ_ids.
+    # 1. Dynamic discovery without passing organ_ids:
+    # Rev 62 Pillar 4 Hard Law — an uninvoked organ (invoked == 0) is UNREALIZED_POTENTIAL /
+    # INTEGRATION_GAP (diagnose_and_integrate), NEVER a compost candidate!
     shelfware = detect_borax_shelfware_organs(ops_dir, min_zero_effective_waves=2)
-    assert "synth_silent_required_organ" in shelfware["compost_ids"]
+    assert "synth_silent_required_organ" not in shelfware["compost_ids"]
     assert "synth_active_required_organ" not in shelfware["compost_ids"]
-
-    # 2. detect_stagnant_overlays_and_organs merges shelfware cleanly.
-    stagnant = detect_stagnant_overlays_and_organs(ops_dir, min_zero_effective_waves=2)
-    assert stagnant["borax_shelfware_count"] >= 1
-    assert "synth_silent_required_organ" in stagnant["compost_ids"]
-    merged_entry = next(
-        item for item in stagnant["stagnant_candidates"] if item["id"] == "synth_silent_required_organ"
+    assert "synth_silent_required_organ" in shelfware["integration_gap_ids"]
+    gap_entry = next(
+        item
+        for item in shelfware["unrealized_potential_organs"]
+        if item["organ_id"] == "synth_silent_required_organ"
     )
-    assert merged_entry["classification"] == BORAX_SHELFWARE_TAG
-    assert merged_entry["recommended_action"] == "borax_compost"
+    assert gap_entry["classification"] == UNREALIZED_POTENTIAL_TAG
+    assert gap_entry["gap_type"] == INTEGRATION_GAP_TAG
+    assert gap_entry["recommended_action"] == "diagnose_and_integrate"
+    assert gap_entry["compost_candidate"] is False
 
-    # 3. build_entropy_reaper_pr_plan scores shelfware and stays fail-closed on immutable rails & .ops/.
+    # 2. detect_stagnant_overlays_and_organs surfaces integration_gaps without composting them.
+    stagnant = detect_stagnant_overlays_and_organs(ops_dir, min_zero_effective_waves=2)
+    assert stagnant["borax_shelfware_count"] == 0
+    assert "synth_silent_required_organ" not in stagnant["compost_ids"]
+    assert "synth_silent_required_organ" in stagnant["integration_gap_ids"]
+    gap_merged = next(
+        item
+        for item in stagnant["unrealized_potential_organs"]
+        if item["id"] == "synth_silent_required_organ"
+    )
+    assert gap_merged["classification"] == UNREALIZED_POTENTIAL_TAG
+    assert gap_merged["recommended_action"] == "diagnose_and_integrate"
+
+    # 3. build_entropy_reaper_pr_plan scores legitimate shelfware, blocks invoked==0,
+    #    and stays fail-closed on immutable rails & .ops/.
     repo = _init_minimal_git_repo(tmp_path)
     findings = {
         "cement_tests": {"cement_tests": []},
@@ -486,23 +554,34 @@ def test_dynamic_probe_registry_discovery_stagnant_merge_and_immutable_rail_fail
             "borax_shelfware_organs": [
                 {
                     "classification": BORAX_SHELFWARE_TAG,
+                    "organ_id": "synth_uninvoked_blocked",
+                    "path": "fractalpus/organ_probes/synth_uninvoked_blocked.py",
+                    "total_invoked": 0,
+                    "reason": "never_invoked",
+                    "recommended_action": "borax_compost",
+                },
+                {
+                    "classification": BORAX_SHELFWARE_TAG,
                     "organ_id": "synth_immutable_rail_target",
                     "path": "fractalpus/rsi/immutable_rails.py",
-                    "reason": "effective_zero_for_2_consecutive_waves",
+                    "total_invoked": 5,
+                    "reason": "fair_eval_comparative_retirement:demonstrated_redundancy",
                     "recommended_action": "borax_compost",
                 },
                 {
                     "classification": BORAX_SHELFWARE_TAG,
                     "organ_id": "synth_ops_target",
                     "path": ".ops/state.json",
-                    "reason": "effective_zero_for_2_consecutive_waves",
+                    "total_invoked": 5,
+                    "reason": "fair_eval_comparative_retirement:demonstrated_redundancy",
                     "recommended_action": "borax_compost",
                 },
                 {
                     "classification": BORAX_SHELFWARE_TAG,
                     "organ_id": "synth_safe_organ",
                     "path": "fractalpus/organ_probes/synth_safe_organ.py",
-                    "reason": "effective_zero_for_2_consecutive_waves",
+                    "total_invoked": 5,
+                    "reason": "fair_eval_comparative_retirement:demonstrated_redundancy",
                     "recommended_action": "borax_compost",
                 },
             ]
@@ -521,12 +600,16 @@ def test_dynamic_probe_registry_discovery_stagnant_merge_and_immutable_rail_fail
     assert plan["immutable_rails_ok"] is False
     assert plan["auto_merge_safe_allowed"] is False
 
+    skipped_ids = {item["organ_id"] for item in plan["skipped_unrealized_potential_candidates"]}
+    assert "synth_uninvoked_blocked" in skipped_ids
+
     rejected_paths = {item["path"] for item in plan["rejected_immutable_rail_candidates"]}
     assert "fractalpus/rsi/immutable_rails.py" in rejected_paths
     assert ".ops/state.json" in rejected_paths
 
     safe_paths = {item["path"] for item in plan["safe_candidates"]}
     assert "fractalpus/organ_probes/synth_safe_organ.py" in safe_paths
+    assert "fractalpus/organ_probes/synth_uninvoked_blocked.py" not in safe_paths
     assert "fractalpus/rsi/immutable_rails.py" not in safe_paths
     assert ".ops/state.json" not in safe_paths
 

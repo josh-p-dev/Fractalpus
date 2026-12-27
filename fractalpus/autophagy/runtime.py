@@ -15,7 +15,18 @@ from fractalpus.consolidation.autophagy import (
     is_live_autophagy_event,
     is_prevention_guard,
 )
-from fractalpus.effective_work import observed_savings
+from fractalpus.effective_work import (
+    DEFAULT_MIN_FAIR_EVAL_INVOCATIONS,
+    STATUS_ACTIVE_EFFECTIVE,
+    STATUS_ACTIVE_LOW_EFFECT,
+    STATUS_INTEGRATION_GAP,
+    STATUS_UNREALIZED_POTENTIAL,
+    classify_organ_utilization,
+    extract_comparative_evaluation_evidence,
+    is_eligible_for_comparative_retirement,
+    merge_comparative_evaluation_evidence,
+    observed_savings,
+)
 from fractalpus.octopus_brain.ledger import reported_organ_savings
 
 __all__ = ["score_organ_roi_from_ledger"]
@@ -83,6 +94,7 @@ def score_organ_roi_from_ledger(
     repo_root: Path | str,
     *,
     min_observation_waves: int = 1,
+    min_fair_eval_invocations: int = DEFAULT_MIN_FAIR_EVAL_INVOCATIONS,
     execution_id: str = "",
     emit_ledger: bool = True,
 ) -> dict[str, Any]:
@@ -92,13 +104,21 @@ def score_organ_roi_from_ledger(
     never inflate the observed metrics for this invocation. Never deletes or
     modifies any source files.
 
-    Wave counting uses real distinct ``wave_id`` values via the shared SSOT
-    ``extract_wave_id`` helper (never raw ``execution_id``), and Bucket-A
-    prevention guards are strictly exempt from 0-effective compost recommendations.
+    Rev 62 Pillar 4 Hard Law:
+    - Zero invocation (``invoked == 0``) provides ZERO evidence of negative utility
+      and is classified as ``integration_gap`` / ``UNREALIZED_POTENTIAL`` with
+      diagnostic remediation (``check_trigger``, ``check_discovery``, ``check_consumer``)
+      — NEVER recommended for compost/retirement.
+    - Retirement recommendations require BOTH fair-integration invocation evidence
+      (``invoked >= min_fair_eval_invocations`` across ``>= min_observation_waves``)
+      AND comparative evaluation demonstrating redundancy, harm, or negative/insufficient
+      marginal utility.
+    - Bucket-A prevention guards are strictly exempt from compost recommendations.
     """
     root = Path(repo_root)
     ledger_path = root / _LEDGER_REL_PATH
     min_waves = max(1, int(min_observation_waves))
+    inv_floor = max(1, int(min_fair_eval_invocations))
 
     raw_stats: dict[str, dict[str, Any]] = {}
     all_waves: set[str] = set()
@@ -162,12 +182,19 @@ def score_organ_roi_from_ledger(
                     "waves": set(),
                     "is_prevention_guard": False,
                     "canary_verified": False,
+                    "comparative_evidence": extract_comparative_evaluation_evidence(None),
                 },
             )
             if is_prevention_guard(cap_id, record):
                 entry["is_prevention_guard"] = True
             if live and has_canary_verification(record):
                 entry["canary_verified"] = True
+
+            rec_comp = extract_comparative_evaluation_evidence(record)
+            if rec_comp["evaluated"]:
+                entry["comparative_evidence"] = merge_comparative_evaluation_evidence(
+                    entry["comparative_evidence"], rec_comp
+                )
 
             entry["waves"].add(wave_id)
             all_waves.add(wave_id)
@@ -196,6 +223,8 @@ def score_organ_roi_from_ledger(
 
     organ_scores: dict[str, dict[str, Any]] = {}
     compost_recommendations: list[dict[str, Any]] = []
+    integration_gaps: list[dict[str, Any]] = []
+    active_low_effect_organs: list[str] = []
     keep_organs: list[str] = []
     protected_prevention_guards: list[str] = []
 
@@ -209,6 +238,8 @@ def score_organ_roi_from_ledger(
         tokens_val = int(stats["tokens_saved_est"])
         ms_val = float(stats["ms_saved"])
         is_guard = bool(stats["is_prevention_guard"]) or is_prevention_guard(cap_id)
+        util = classify_organ_utilization(invoked=invoked, effective=effective_count)
+        comp_ev = stats["comparative_evidence"]
 
         if is_guard:
             protected_prevention_guards.append(cap_id)
@@ -222,12 +253,14 @@ def score_organ_roi_from_ledger(
             )
             organ_scores[cap_id] = {
                 "organ_class": organ_class,
+                "utilization_state": util["status"],
                 "invoked": invoked,
                 "eligible_exposure_count": invoked,
                 "effective": effective_count,
                 "effective_rate": effective_rate,
                 "canary_verified": canary_ok,
                 "compost_candidate": False,
+                "recommended_action": "keep_protected_guard",
                 "tokens_saved_est": tokens_val,
                 "ms_saved": ms_val,
                 "observation_waves": obs_waves,
@@ -238,28 +271,29 @@ def score_organ_roi_from_ledger(
             continue
 
         organ_class = "productivity_organ"
-        if effective_count > 0:
-            keep_organs.append(cap_id)
-            status = "keep"
-            note = f"Organ {cap_id!r} recorded {effective_count} effective receipt(s)."
-        elif not eligible_for_pruning or obs_waves < min_waves:
-            status = "insufficient_observation_waves"
+        recommended_action = util["recommended_action"]
+        diagnostic_checks = list(util["diagnostic_checks"])
+
+        if invoked == 0 and effective_count == 0:
+            status = "integration_gap"
+            recommended_action = "diagnose_and_integrate"
+            diagnostic_checks = ["check_trigger", "check_discovery", "check_consumer"]
             note = (
-                f"Only {obs_waves}/{min_waves} observation wave(s) seen "
-                f"(global={observation_waves_seen}/{min_waves}); pruning deferred."
+                f"Organ {cap_id!r} has 0 invocations across {obs_waves} wave(s); "
+                "zero invocation provides zero evidence of negative utility — "
+                "diagnose trigger, discovery, and consumer integration."
             )
-        elif invoked > 0:
-            status = "review_for_compost"
-            note = (
-                f"Organ {cap_id!r} was invoked {invoked} time(s) across "
-                f"{obs_waves} wave(s) with 0 effective receipts."
-            )
-            compost_recommendations.append(
+            integration_gaps.append(
                 {
                     "capability_id": cap_id,
                     "organ_class": organ_class,
-                    "action": "review_for_compost",
-                    "read_only": True,
+                    "classification": STATUS_UNREALIZED_POTENTIAL,
+                    "gap_type": STATUS_INTEGRATION_GAP,
+                    "status": status,
+                    "action": "diagnose_and_integrate",
+                    "recommended_action": "diagnose_and_integrate",
+                    "diagnostic_checks": diagnostic_checks,
+                    "compost_candidate": False,
                     "invoked": invoked,
                     "effective": effective_count,
                     "observation_waves": obs_waves,
@@ -268,15 +302,89 @@ def score_organ_roi_from_ledger(
                 }
             )
         else:
-            status = "unobserved"
-            note = f"Organ {cap_id!r} has 0 invoked and 0 effective receipts."
+            eligible_retire, retire_reason = is_eligible_for_comparative_retirement(
+                invoked=invoked,
+                effective=effective_count,
+                observation_waves=obs_waves,
+                min_fair_eval_invocations=inv_floor,
+                min_waves=min_waves,
+                comparative_evidence=comp_ev,
+            )
+            if (
+                eligible_for_pruning
+                and eligible_retire
+                and (effective_count == 0 or comp_ev.get("harmful") or comp_ev.get("redundant"))
+            ):
+                status = "review_for_compost"
+                recommended_action = "comparative_retirement_review"
+                diagnostic_checks = []
+                note = (
+                    f"Organ {cap_id!r} met fair-integration floor (invoked={invoked}>={inv_floor} "
+                    f"across {obs_waves} wave(s)) with comparative retirement evidence ({retire_reason})."
+                )
+                compost_recommendations.append(
+                    {
+                        "capability_id": cap_id,
+                        "organ_class": organ_class,
+                        "action": "review_for_compost",
+                        "recommended_action": recommended_action,
+                        "read_only": True,
+                        "fair_eval_invocations_met": True,
+                        "comparative_evidence": comp_ev,
+                        "invoked": invoked,
+                        "effective": effective_count,
+                        "observation_waves": obs_waves,
+                        "wave_ids": wave_ids,
+                        "reason": note,
+                    }
+                )
+            elif effective_count > 0:
+                keep_organs.append(cap_id)
+                status = "keep"
+                recommended_action = "keep_compounding"
+                diagnostic_checks = []
+                note = f"Organ {cap_id!r} recorded {effective_count} effective receipt(s)."
+            elif not eligible_for_pruning or obs_waves < min_waves:
+                status = "insufficient_observation_waves"
+                recommended_action = "observe_and_evaluate"
+                note = (
+                    f"Only {obs_waves}/{min_waves} observation wave(s) seen "
+                    f"(global={observation_waves_seen}/{min_waves}); comparative evaluation deferred."
+                )
+            else:
+                status = "active_low_effect"
+                recommended_action = "investigate_and_comparatively_evaluate"
+                diagnostic_checks = [
+                    "check_applicability",
+                    "check_measurement",
+                    "run_comparative_eval",
+                ]
+                active_low_effect_organs.append(cap_id)
+                note = (
+                    f"Organ {cap_id!r} was invoked {invoked} time(s) across {obs_waves} wave(s) "
+                    f"with 0 effective receipts ({retire_reason}); investigate and run comparative "
+                    "evaluation before considering retirement."
+                )
 
         organ_scores[cap_id] = {
             "organ_class": organ_class,
+            "classification": (
+                STATUS_UNREALIZED_POTENTIAL
+                if status == "integration_gap"
+                else (
+                    STATUS_ACTIVE_EFFECTIVE
+                    if effective_count > 0
+                    else STATUS_ACTIVE_LOW_EFFECT
+                )
+            ),
+            "utilization_state": util["status"],
             "invoked": invoked,
             "effective": effective_count,
             "effective_rate": effective_rate,
             "compost_candidate": status == "review_for_compost",
+            "recommended_action": recommended_action,
+            "diagnostic_checks": diagnostic_checks,
+            "comparative_evidence": comp_ev,
             "tokens_saved_est": tokens_val,
             "ms_saved": ms_val,
             "observation_waves": obs_waves,
@@ -302,10 +410,14 @@ def score_organ_roi_from_ledger(
     return {
         "organ": _ORGAN_ID,
         "observation_waves_seen": observation_waves_seen,
+        "min_fair_eval_invocations": inv_floor,
         "eligible_for_pruning": eligible_for_pruning,
         "untagged_records_skipped": untagged_records_skipped,
         "organ_scores": organ_scores,
         "compost_recommendations": compost_recommendations,
+        "integration_gaps": integration_gaps,
+        "unrealized_potential_organs": [g["capability_id"] for g in integration_gaps],
+        "active_low_effect_organs": active_low_effect_organs,
         "keep_organs": keep_organs,
         "protected_prevention_guards": protected_prevention_guards,
         "tokens_saved_est": tokens_saved_est,

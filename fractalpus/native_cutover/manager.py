@@ -17,8 +17,10 @@ from fractalpus.native_cutover.circuit_breaker import (
     NativeCircuitBreaker,
 )
 from fractalpus.native_cutover.dispatcher import (
+    SUPPORTED_DISPATCH_DOMAINS,
     DispatchResult,
     NativeHotPathDispatcher,
+    emit_native_dispatch_ledger,
 )
 from fractalpus.native_cutover.hooks_rewriter import (
     VALID_HOOK_MODES,
@@ -31,7 +33,6 @@ from fractalpus.native_cutover.installer import (
     NativeBinaryInstaller,
 )
 from fractalpus.native_cutover.ledger import (
-    record_native_invocation,
     summarize_native_ledger,
 )
 from fractalpus.native_cutover.manifest import (
@@ -71,9 +72,12 @@ class NativeCutoverManager:
         e_value_threshold: float = DEFAULT_E_VALUE_THRESHOLD,
         failure_threshold: int = 3,
         cooldown_seconds: float = 300.0,
+        search_path: bool | None = None,
+        require_verdict: bool = False,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.ops_dir = self.repo_root / ".ops"
+        self._explicit_install_root = install_root is not None
         self.install_root = NativeBinaryInstaller.default_bin_root(install_root)
         self.breaker_path = (
             Path(breaker_path)
@@ -103,11 +107,13 @@ class NativeCutoverManager:
         )
         self.dispatcher = NativeHotPathDispatcher(
             self.repo_root,
-            install_root=self.install_root,
+            install_root=install_root,
             breaker_path=self.breaker_path,
             verdict_path=self.verdict_path,
             ledger_path=self.ledger_path,
             e_value_threshold=self.e_value_threshold,
+            search_path=search_path,
+            require_verdict=require_verdict,
         )
 
     def _safe_host_platform(self) -> str:
@@ -153,7 +159,7 @@ class NativeCutoverManager:
         target: str,
         version: str | None = None,
     ) -> tuple[Path | None, BinaryVerificationResult, str]:
-        """Resolve unified binary first (fail-closed on tamper), else fall back to legacy target."""
+        """Resolve unified binary first (install_root -> staged -> PATH, fail-closed on tamper), else legacy."""
         unified_path, unified_vr = self.installer.resolve_verified_binary(
             UNIFIED_BINARY_TARGET,
             version=version,
@@ -162,6 +168,12 @@ class NativeCutoverManager:
             return unified_path, unified_vr, UNIFIED_BINARY_TARGET
         if unified_vr.tampered:
             return unified_path, unified_vr, UNIFIED_BINARY_TARGET
+        if version is None:
+            staged_path, staged_vr, _source = self.dispatcher.resolve_verified_unified_binary()
+            if staged_path is not None and staged_vr.verified:
+                return staged_path, staged_vr, UNIFIED_BINARY_TARGET
+            if staged_vr.tampered:
+                return staged_path, staged_vr, UNIFIED_BINARY_TARGET
         legacy_path, legacy_vr = self.installer.resolve_verified_binary(
             target,
             version=version,
@@ -221,6 +233,8 @@ class NativeCutoverManager:
         canary_fn: Callable[[Path], Any] | None = None,
         python_baseline_ms: float | None = None,
         parse_json: bool = True,
+        require_verdict: bool | None = None,
+        bucket_a_check_fn: Callable[[], Any] | None = None,
     ) -> DispatchResult:
         """Dispatch a domain hot-path call through :attr:`dispatcher`."""
         return self.dispatcher.dispatch(
@@ -234,7 +248,35 @@ class NativeCutoverManager:
             canary_fn=canary_fn,
             python_baseline_ms=python_baseline_ms,
             parse_json=parse_json,
+            require_verdict=require_verdict,
+            bucket_a_check_fn=bucket_a_check_fn,
         )
+
+    def auto_dispatch_status(self, *, version: str | None = None) -> dict[str, Any]:
+        """Report default-ON hot-path dispatch readiness across all unified domains."""
+        if self.dispatcher.is_env_opted_out():
+            return {
+                "default_on_enabled": False,
+                "verified_binary_ready": False,
+                "tampered": False,
+                "source": "disabled",
+                "binary_path": None,
+                "binary_sha256": None,
+                "reason": "env_opt_out",
+                "domains": list(SUPPORTED_DISPATCH_DOMAINS),
+            }
+        exe, vr, source = self.dispatcher.resolve_verified_unified_binary(version=version)
+        ready = bool(exe is not None and vr.verified)
+        return {
+            "default_on_enabled": True,
+            "verified_binary_ready": ready,
+            "tampered": bool(vr.tampered),
+            "source": source,
+            "binary_path": str(exe) if exe is not None else vr.binary_path,
+            "binary_sha256": vr.actual_sha256 if ready else None,
+            "reason": vr.reason,
+            "domains": list(SUPPORTED_DISPATCH_DOMAINS),
+        }
 
     def install_and_verify(
         self,
@@ -258,7 +300,11 @@ class NativeCutoverManager:
         if not result.ok:
             return result
 
-        selected_targets = tuple(targets) if targets is not None else tuple(NATIVE_TARGETS)
+        selected_targets = (
+            tuple(targets)
+            if targets is not None
+            else (tuple(result.installed_binaries) or tuple(NATIVE_TARGETS))
+        )
         verifications = self.installer.verify_installed(
             version,
             platform_name=result.platform,
@@ -279,6 +325,8 @@ class NativeCutoverManager:
                     abi_preflight=result.abi_preflight,
                     reason=f"post_install_verify_failed:{target_name}:{vr.reason}",
                     rolled_back=False,
+                    binary_mode=result.binary_mode,
+                    verified=False,
                 )
 
         abi_details: dict[str, dict[str, Any]] = {}
@@ -299,6 +347,8 @@ class NativeCutoverManager:
                         abi_preflight=result.abi_preflight,
                         reason=f"post_install_missing_binary:{target_name}",
                         rolled_back=False,
+                        binary_mode=result.binary_mode,
+                        verified=False,
                     )
                 abi_res = check_host_abi_preflight(
                     Path(bin_path_str),
@@ -323,6 +373,8 @@ class NativeCutoverManager:
                         },
                         reason=f"post_install_abi_failed:{target_name}:{abi_res.reason}",
                         rolled_back=False,
+                        binary_mode=result.binary_mode,
+                        verified=False,
                     )
 
         return InstallResult(
@@ -346,6 +398,8 @@ class NativeCutoverManager:
             ),
             reason="installed_and_verified",
             rolled_back=False,
+            binary_mode=result.binary_mode,
+            verified=True,
         )
 
     def evaluate_oracle(
@@ -404,15 +458,14 @@ class NativeCutoverManager:
             backup_path=backup_path,
             template_path=template_path,
         )
-        record_native_invocation(
-            self.repo_root,
-            target=target,
+        emit_native_dispatch_ledger(
+            self.ledger_path,
+            domain=target,
             phase="activate",
             used_native=False,
             elapsed_ms=elapsed_ms,
             binary_sha256=binary_sha256,
             fallback_reason=reason,
-            ledger_path=self.ledger_path,
         )
         return {
             "ok": False,
@@ -487,14 +540,13 @@ class NativeCutoverManager:
             else:
                 fallback_ok = True
                 fallback_reason = "explicit_python_fallback"
-            record_native_invocation(
-                self.repo_root,
-                target=target,
+            emit_native_dispatch_ledger(
+                self.ledger_path,
+                domain=target,
                 phase="activate",
                 used_native=False,
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                 fallback_reason=fallback_reason,
-                ledger_path=self.ledger_path,
             )
             return {
                 "ok": fallback_ok,
@@ -968,15 +1020,14 @@ class NativeCutoverManager:
             self.breaker.record_success(target)
             probe_completed = True
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            record_native_invocation(
-                self.repo_root,
-                target=target,
+            emit_native_dispatch_ledger(
+                self.ledger_path,
+                domain=target,
                 phase="activate",
                 used_native=False,
                 elapsed_ms=elapsed_ms,
                 binary_sha256=actual_sha256,
                 fallback_reason="config_rewrite_not_native_exec",
-                ledger_path=self.ledger_path,
             )
             return {
                 "ok": True,
@@ -1025,14 +1076,13 @@ class NativeCutoverManager:
             template_path=template_path,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        record_native_invocation(
-            self.repo_root,
-            target=target,
+        emit_native_dispatch_ledger(
+            self.ledger_path,
+            domain=target,
             phase="rollback",
             used_native=False,
             elapsed_ms=elapsed_ms,
             fallback_reason=reason,
-            ledger_path=self.ledger_path,
         )
         if rewrite_dict is None:
             return {
@@ -1135,6 +1185,7 @@ class NativeCutoverManager:
             "platform": platform_name,
             "install_root": str(self.install_root),
             "installed": installed_info,
+            "default_on_dispatch": self.auto_dispatch_status(version=version),
             "breaker": self.breaker.snapshot(),
             "hooks": hooks_info,
             "verdict": verdict_info,

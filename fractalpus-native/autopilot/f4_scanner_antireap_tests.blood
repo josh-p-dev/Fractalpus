@@ -994,12 +994,34 @@ test "f4 red zone detects unmodified production minted card via canonical temp s
         std.sys.Fs.make_dir_all(inbox) catch { std.sys.IoError { .. } => { assert false; return } }
 
         let cid = "cid-f4-minted-rz-probe"
-        let tmp_dir = match std.sys.Env.var("TEMP") {
-            .Some(v) => if v.trim() != "" { v.trim() } else { "/tmp" },
-            .None => match std.sys.Env.var("TMP") {
+        let tmp_dir = if std.os.target() is .Windows {
+            match std.sys.Env.var("TEMP") {
+                .Some(v) => if v.trim() != "" { v.trim() } else { "" },
+                .None => "",
+            }
+        } else {
+            match std.sys.Env.var("TMPDIR") {
+                .Some(v) => if v.trim() != "" { v.trim() } else { "" },
+                .None => "",
+            }
+        }
+        if tmp_dir == "" {
+            tmp_dir = match std.sys.Env.var("TEMP") {
+                .Some(v) => if v.trim() != "" { v.trim() } else { "" },
+                .None => "",
+            }
+        }
+        if tmp_dir == "" {
+            tmp_dir = match std.sys.Env.var("TMP") {
+                .Some(v) => if v.trim() != "" { v.trim() } else { "" },
+                .None => "",
+            }
+        }
+        if tmp_dir == "" {
+            tmp_dir = match std.sys.Env.var("TMPDIR") {
                 .Some(v) => if v.trim() != "" { v.trim() } else { "/tmp" },
                 .None => "/tmp",
-            },
+            }
         }
         let temp_state = std.path.join(tmp_dir, "fractalpus_shift_state_${cid}.json")
         _f4_write_str(

@@ -165,8 +165,8 @@ test "autophagy_loo rejects fake effective inflation" {
 test "autophagy_loo preserves signed negative savings verbatim" {
     provide { std.sys.Random.Fixed } {
         let lines: [str] = [
-            "{\"organ_id\":\"neg_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/neg_widget.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":4,\"saved_ms\":-9999.0,\"tokens_saved\":-500,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"neg_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/neg_widget.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":4,\"saved_ms\":1.0,\"tokens_saved\":10,\"loo_loss_delta\":0.0}"
+            "{\"organ_id\":\"neg_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/neg_widget.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":4,\"saved_ms\":-9999.0,\"tokens_saved\":-500,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"neg_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/neg_widget.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":4,\"saved_ms\":1.0,\"tokens_saved\":10,\"loo_loss_delta\":0.0}"
         ]
         let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64) catch {
             std.sys.IoError { .. } => {
@@ -316,8 +316,8 @@ test "autophagy_loo explicit empty path on row 1 stays safety protected" {
 test "autophagy_loo omitted path on row 1 adopts benign row 2 path" {
     provide { std.sys.Random.Fixed } {
         let lines: [str] = [
-            "{\"organ_id\":\"omit_then_benign\",\"kind\":\"organ\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"omit_then_benign\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/widget.py\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+            "{\"organ_id\":\"omit_then_benign\",\"kind\":\"organ\",\"invoked\":4,\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"omit_then_benign\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/widget.py\",\"invoked\":4,\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
         ]
         let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
         assert out.contains("\"ok\":true")
@@ -627,9 +627,9 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         // P1 #5 & Astra P1 #1: Explicit wave_id takes deterministic precedence over execution_id in BOTH key orders;
         // three executions within one wave count as 1 wave (OBSERVE_MORE, never DELETE).
         let same_wave_exec_first: [str] = [
-            "{\"organ_id\":\"w_same_a\",\"path\":\"fractalpus/experimental/a.py\",\"effective\":0,\"tokens\":1000,\"execution_id\":\"e1\",\"detail\":{\"wave_id\":\"w1\"},\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"w_same_a\",\"path\":\"fractalpus/experimental/a.py\",\"effective\":0,\"tokens\":1000,\"execution_id\":\"e2\",\"detail\":{\"wave_id\":\"w1\"},\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"w_same_a\",\"path\":\"fractalpus/experimental/a.py\",\"effective\":0,\"tokens\":1000,\"execution_id\":\"e3\",\"detail\":{\"wave_id\":\"w1\"},\"loo_loss_delta\":0.0}"
+            "{\"organ_id\":\"w_same_a\",\"path\":\"fractalpus/experimental/a.py\",\"invoked\":1,\"effective\":0,\"tokens\":1000,\"execution_id\":\"e1\",\"detail\":{\"wave_id\":\"w1\"},\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"w_same_a\",\"path\":\"fractalpus/experimental/a.py\",\"invoked\":1,\"effective\":0,\"tokens\":1000,\"execution_id\":\"e2\",\"detail\":{\"wave_id\":\"w1\"},\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"w_same_a\",\"path\":\"fractalpus/experimental/a.py\",\"invoked\":1,\"effective\":0,\"tokens\":1000,\"execution_id\":\"e3\",\"detail\":{\"wave_id\":\"w1\"},\"loo_loss_delta\":0.0}"
         ]
         let r_ws_a = ap_loo_score_ledger_jsonl(same_wave_exec_first, 0.001, 3u64)?
         assert r_ws_a.contains("\"ok\":true")
@@ -638,9 +638,9 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         assert r_ws_a.contains("\"deletion_count\":0")
 
         let same_wave_wave_first: [str] = [
-            "{\"organ_id\":\"w_same_b\",\"path\":\"fractalpus/experimental/a.py\",\"effective\":0,\"tokens\":1000,\"detail\":{\"wave_id\":\"w1\"},\"execution_id\":\"e1\",\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"w_same_b\",\"path\":\"fractalpus/experimental/a.py\",\"effective\":0,\"tokens\":1000,\"detail\":{\"wave_id\":\"w1\"},\"execution_id\":\"e2\",\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"w_same_b\",\"path\":\"fractalpus/experimental/a.py\",\"effective\":0,\"tokens\":1000,\"detail\":{\"wave_id\":\"w1\"},\"execution_id\":\"e3\",\"loo_loss_delta\":0.0}"
+            "{\"organ_id\":\"w_same_b\",\"path\":\"fractalpus/experimental/a.py\",\"invoked\":1,\"effective\":0,\"tokens\":1000,\"detail\":{\"wave_id\":\"w1\"},\"execution_id\":\"e1\",\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"w_same_b\",\"path\":\"fractalpus/experimental/a.py\",\"invoked\":1,\"effective\":0,\"tokens\":1000,\"detail\":{\"wave_id\":\"w1\"},\"execution_id\":\"e2\",\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"w_same_b\",\"path\":\"fractalpus/experimental/a.py\",\"invoked\":1,\"effective\":0,\"tokens\":1000,\"detail\":{\"wave_id\":\"w1\"},\"execution_id\":\"e3\",\"loo_loss_delta\":0.0}"
         ]
         let r_ws_b = ap_loo_score_ledger_jsonl(same_wave_wave_first, 0.001, 3u64)?
         assert r_ws_b.contains("\"ok\":true")
@@ -768,7 +768,7 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
             assert r_cr.stdout.contains("\"ok\":false")
             assert !r_cr.stdout.contains("\"action\":\"DELETE\"")
 
-            let crlf_line: str = "{\"organ_id\":\"crlf_org\",\"path\":\"fractalpus/experimental/crlf.py\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}\r\n"
+            let crlf_line: str = "{\"organ_id\":\"crlf_org\",\"path\":\"fractalpus/experimental/crlf.py\",\"invoked\":4,\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}\r\n"
             let r_crlf = loo_test_run_cli(["autophagy-loo", "-", "--lambda-tokens", "0.001", "--min-waves", "3"], crlf_line)?
             assert r_crlf.code == 0u8
             assert r_crlf.stdout.contains("\"ok\":true")
@@ -796,7 +796,7 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
 
         // Shift-Left P1 #2: Synthetic executions do NOT satisfy deletion wave horizon.
         let synth_waves: [str] = [
-            "{\"organ_id\":\"syn_org\",\"path\":\"fractalpus/experimental/syn.py\",\"effective\":0,\"tokens\":2000,\"wave_id\":\"w1\",\"provenance\":\"live_execution\",\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"syn_org\",\"path\":\"fractalpus/experimental/syn.py\",\"invoked\":1,\"effective\":0,\"tokens\":2000,\"wave_id\":\"w1\",\"provenance\":\"live_execution\",\"loo_loss_delta\":0.0}",
             "{\"organ_id\":\"syn_org\",\"path\":\"fractalpus/experimental/syn.py\",\"effective\":0,\"tokens\":2000,\"execution_id\":\"s1\",\"provenance\":\"synthetic\",\"loo_loss_delta\":0.0}",
             "{\"organ_id\":\"syn_org\",\"path\":\"fractalpus/experimental/syn.py\",\"effective\":0,\"tokens\":2000,\"execution_id\":\"s2\",\"provenance\":\"synthetic\",\"loo_loss_delta\":0.0}"
         ]
@@ -922,8 +922,8 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
 
         // Split consistent loss_when_present + loss_when_removed derives +5 delta -> KEEP_MDL_NEUTRAL (never DELETE).
         let split_consistent: [str] = [
-            "{\"organ_id\":\"sc_org\",\"path\":\"fractalpus/experimental/sc.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loss_when_present\":0.0}",
-            "{\"organ_id\":\"sc_org\",\"path\":\"fractalpus/experimental/sc.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loss_when_removed\":5.0}"
+            "{\"organ_id\":\"sc_org\",\"path\":\"fractalpus/experimental/sc.py\",\"invoked\":2,\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loss_when_present\":0.0}",
+            "{\"organ_id\":\"sc_org\",\"path\":\"fractalpus/experimental/sc.py\",\"invoked\":2,\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loss_when_removed\":5.0}"
         ]
         let r_sc = ap_loo_score_ledger_jsonl(split_consistent, 0.001, 3u64)?
         assert r_sc.contains("\"ok\":true")
@@ -1041,7 +1041,7 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
 
         // Shift-Left Pass-5 P1 #3 & P1 #4: Unmeasured dogfood estimates cannot prevent DELETE; measured dogfood with integral float tokens_saved:10.0 earns KEEP_EFFECTIVE; fractional 10.5 rejected.
         let unmeas_dogfood: [str] = [
-            "{\"organ_id\":\"df_unmeas\",\"path\":\"fractalpus/experimental/df_u.py\",\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"dogfood\":true,\"saved_ms\":250,\"tokens_saved\":800}}"
+            "{\"organ_id\":\"df_unmeas\",\"path\":\"fractalpus/experimental/df_u.py\",\"invoked\":4,\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"dogfood\":true,\"saved_ms\":250,\"tokens_saved\":800}}"
         ]
         let r_dfu = ap_loo_score_ledger_jsonl(unmeas_dogfood, 0.001, 3u64)?
         assert r_dfu.contains("\"ok\":true")
@@ -1081,8 +1081,8 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
 
         // Shift-Left Pass-5 P2 #7: Distributed derived 0.4 - 0.1 and explicit 0.3 agree within 1e-6 tolerance.
         let dist_tol_rows: [str] = [
-            "{\"organ_id\":\"dt_org\",\"path\":\"fractalpus/experimental/dt.py\",\"effective\":0,\"tokens\":100,\"wave_count\":4,\"loss_when_present\":0.1,\"loss_when_removed\":0.4}",
-            "{\"organ_id\":\"dt_org\",\"path\":\"fractalpus/experimental/dt.py\",\"effective\":0,\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.3}"
+            "{\"organ_id\":\"dt_org\",\"path\":\"fractalpus/experimental/dt.py\",\"invoked\":2,\"effective\":0,\"tokens\":100,\"wave_count\":4,\"loss_when_present\":0.1,\"loss_when_removed\":0.4}",
+            "{\"organ_id\":\"dt_org\",\"path\":\"fractalpus/experimental/dt.py\",\"invoked\":2,\"effective\":0,\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.3}"
         ]
         let r_dt = ap_loo_score_ledger_jsonl(dist_tol_rows, 0.001, 3u64)?
         assert r_dt.contains("\"ok\":true")
@@ -1122,7 +1122,7 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
 
         // Shift-Left Pass-6 P1 #4: tokens_saved_est inside dogfood measured_benefit does NOT earn genuine effectiveness.
         let est_dogfood: [str] = [
-            "{\"organ_id\":\"df_est\",\"path\":\"fractalpus/experimental/df_e.py\",\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"dogfood\":true,\"measured_benefit\":{\"tokens_saved_est\":10}}}"
+            "{\"organ_id\":\"df_est\",\"path\":\"fractalpus/experimental/df_e.py\",\"invoked\":4,\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"dogfood\":true,\"measured_benefit\":{\"tokens_saved_est\":10}}}"
         ]
         let r_dfe = ap_loo_score_ledger_jsonl(est_dogfood, 0.001, 3u64)?
         assert r_dfe.contains("\"ok\":true")
@@ -1133,7 +1133,7 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         // Shift-Left Pass-6 P1 #5: Shared file path reconciles KEEP_EFFECTIVE + DELETE (zero deletions in both orders) and deduplicates reclaimed tokens for co-deleted organs.
         let shared_keep_a: [str] = [
             "{\"organ_id\":\"keep_co\",\"path\":\"fractalpus/experimental/co.py\",\"state\":\"effective\",\"findings\":2,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"del_co\",\"path\":\"./fractalpus/experimental\\\\co.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+            "{\"organ_id\":\"del_co\",\"path\":\"./fractalpus/experimental\\\\co.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
         ]
         let r_ska = ap_loo_score_ledger_jsonl(shared_keep_a, 0.001, 3u64)?
         assert r_ska.contains("\"ok\":true")
@@ -1142,7 +1142,7 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         assert !r_ska.contains("\"action\":\"DELETE\"")
 
         let shared_keep_b: [str] = [
-            "{\"organ_id\":\"del_co\",\"path\":\"./fractalpus/experimental\\\\co.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"del_co\",\"path\":\"./fractalpus/experimental\\\\co.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
             "{\"organ_id\":\"keep_co\",\"path\":\"fractalpus/experimental/co.py\",\"state\":\"effective\",\"findings\":2,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
         ]
         let r_skb = ap_loo_score_ledger_jsonl(shared_keep_b, 0.001, 3u64)?
@@ -1152,8 +1152,8 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         assert !r_skb.contains("\"action\":\"DELETE\"")
 
         let shared_del_dedup: [str] = [
-            "{\"organ_id\":\"del_a\",\"path\":\"fractalpus/experimental/co_del.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"del_b\",\"path\":\"./fractalpus/experimental\\\\co_del.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+            "{\"organ_id\":\"del_a\",\"path\":\"fractalpus/experimental/co_del.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"del_b\",\"path\":\"./fractalpus/experimental\\\\co_del.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
         ]
         let r_sdd = ap_loo_score_ledger_jsonl(shared_del_dedup, 0.001, 3u64)?
         assert r_sdd.contains("\"ok\":true")
@@ -1181,8 +1181,8 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         // Two organs sharing co_mdl.py each with loo_loss_delta=0.75, tokens=1000, lambda=0.001 have
         // combined loss 1.5 > 1.0 token benefit (net MDL reduction would be -0.5) -> NEITHER may delete!
         let shared_mdl_inc: [str] = [
-            "{\"organ_id\":\"mdl_a\",\"path\":\"fractalpus/experimental/co_mdl.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.75}",
-            "{\"organ_id\":\"mdl_b\",\"path\":\"./fractalpus/experimental\\\\co_mdl.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.75}"
+            "{\"organ_id\":\"mdl_a\",\"path\":\"fractalpus/experimental/co_mdl.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.75}",
+            "{\"organ_id\":\"mdl_b\",\"path\":\"./fractalpus/experimental\\\\co_mdl.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.75}"
         ]
         let r_smi = ap_loo_score_ledger_jsonl(shared_mdl_inc, 0.001, 3u64)?
         assert r_smi.contains("\"ok\":true")
@@ -1194,8 +1194,8 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
 
         // Positive control: shared file with combined loss 0.6 < 1.0 token benefit still deletes both (net reduction +0.4).
         let shared_mdl_ok: [str] = [
-            "{\"organ_id\":\"mdl_ok_a\",\"path\":\"fractalpus/experimental/co_mdl_ok.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.3}",
-            "{\"organ_id\":\"mdl_ok_b\",\"path\":\"./fractalpus/experimental\\\\co_mdl_ok.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.3}"
+            "{\"organ_id\":\"mdl_ok_a\",\"path\":\"fractalpus/experimental/co_mdl_ok.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.3}",
+            "{\"organ_id\":\"mdl_ok_b\",\"path\":\"./fractalpus/experimental\\\\co_mdl_ok.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.3}"
         ]
         let r_smok = ap_loo_score_ledger_jsonl(shared_mdl_ok, 0.001, 3u64)?
         assert r_smok.contains("\"ok\":true")
@@ -1205,8 +1205,8 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         // Shift-Left Pass-7 P1 #4: Replayed lifecycle evidence under the same execution_id cannot
         // rehabilitate fake zero-finding work in EITHER row order.
         let replay_fake_a: [str] = [
-            "{\"organ_id\":\"rep_fake\",\"path\":\"fractalpus/experimental/rf.py\",\"execution_id\":\"ex-rf\",\"state\":\"effective\",\"files_checked\":42,\"findings\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"rep_fake\",\"path\":\"fractalpus/experimental/rf.py\",\"execution_id\":\"ex-rf\",\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+            "{\"organ_id\":\"rep_fake\",\"path\":\"fractalpus/experimental/rf.py\",\"execution_id\":\"ex-rf\",\"invoked\":4,\"state\":\"effective\",\"files_checked\":42,\"findings\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"rep_fake\",\"path\":\"fractalpus/experimental/rf.py\",\"execution_id\":\"ex-rf\",\"invoked\":4,\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
         ]
         let r_rfa = ap_loo_score_ledger_jsonl(replay_fake_a, 0.001, 3u64)?
         assert r_rfa.contains("\"ok\":true")
@@ -1215,8 +1215,8 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         assert r_rfa.contains("\"action\":\"DELETE\"")
 
         let replay_fake_b: [str] = [
-            "{\"organ_id\":\"rep_fake\",\"path\":\"fractalpus/experimental/rf.py\",\"execution_id\":\"ex-rf\",\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"rep_fake\",\"path\":\"fractalpus/experimental/rf.py\",\"execution_id\":\"ex-rf\",\"state\":\"effective\",\"files_checked\":42,\"findings\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+            "{\"organ_id\":\"rep_fake\",\"path\":\"fractalpus/experimental/rf.py\",\"execution_id\":\"ex-rf\",\"invoked\":4,\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"rep_fake\",\"path\":\"fractalpus/experimental/rf.py\",\"execution_id\":\"ex-rf\",\"invoked\":4,\"state\":\"effective\",\"files_checked\":42,\"findings\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
         ]
         let r_rfb = ap_loo_score_ledger_jsonl(replay_fake_b, 0.001, 3u64)?
         assert r_rfb.contains("\"ok\":true")
@@ -1227,7 +1227,7 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         // Shift-Left Pass-7 P1 #5: Failed executions (detail.success:false) cannot qualify as genuinely effective,
         // even when scan metrics are absent or replayed under the same execution_id.
         let failed_eff: [str] = [
-            "{\"organ_id\":\"fail_org\",\"path\":\"fractalpus/experimental/fo.py\",\"state\":\"effective\",\"detail\":{\"success\":false,\"saved_ms\":250},\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+            "{\"organ_id\":\"fail_org\",\"path\":\"fractalpus/experimental/fo.py\",\"invoked\":4,\"state\":\"effective\",\"detail\":{\"success\":false,\"saved_ms\":250},\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
         ]
         let r_fe = ap_loo_score_ledger_jsonl(failed_eff, 0.001, 3u64)?
         assert r_fe.contains("\"ok\":true")
@@ -1237,8 +1237,8 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         assert r_fe.contains("\"action\":\"DELETE\"")
 
         let failed_split: [str] = [
-            "{\"organ_id\":\"fail_sp\",\"path\":\"fractalpus/experimental/fsp.py\",\"execution_id\":\"ex-fsp\",\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"fail_sp\",\"path\":\"fractalpus/experimental/fsp.py\",\"execution_id\":\"ex-fsp\",\"state\":\"executed\",\"detail\":{\"success\":false},\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+            "{\"organ_id\":\"fail_sp\",\"path\":\"fractalpus/experimental/fsp.py\",\"execution_id\":\"ex-fsp\",\"invoked\":4,\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"fail_sp\",\"path\":\"fractalpus/experimental/fsp.py\",\"execution_id\":\"ex-fsp\",\"invoked\":4,\"state\":\"executed\",\"detail\":{\"success\":false},\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
         ]
         let r_fsp = ap_loo_score_ledger_jsonl(failed_split, 0.001, 3u64)?
         assert r_fsp.contains("\"ok\":true")
@@ -1303,18 +1303,18 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
         // Shift-Left Pass-8 P1 #5: Split dogfood execution (invoked+dogfood:true and effective+saved_ms:10)
         // matches combined single-row eligibility, signed savings (-5 ms), and DELETE decision in BOTH row orders.
         let df_split_combined: [str] = [
-            "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-real\",\"state\":\"effective\",\"findings\":1,\"saved_ms\":-5,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-real\",\"invoked\":4,\"state\":\"effective\",\"findings\":1,\"saved_ms\":-5,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
             "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-df\",\"state\":\"effective\",\"dogfood\":true,\"saved_ms\":10,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
         ]
         let df_split_ab: [str] = [
-            "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-real\",\"state\":\"effective\",\"findings\":1,\"saved_ms\":-5,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
+            "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-real\",\"invoked\":4,\"state\":\"effective\",\"findings\":1,\"saved_ms\":-5,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
             "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-df\",\"state\":\"invoked\",\"dogfood\":true,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
             "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-df\",\"state\":\"effective\",\"saved_ms\":10,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
         ]
         let df_split_ba: [str] = [
             "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-df\",\"state\":\"effective\",\"saved_ms\":10,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
             "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-df\",\"state\":\"invoked\",\"dogfood\":true,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-real\",\"state\":\"effective\",\"findings\":1,\"saved_ms\":-5,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
+            "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-real\",\"invoked\":4,\"state\":\"effective\",\"findings\":1,\"saved_ms\":-5,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
         ]
         let r_dfc = ap_loo_score_ledger_jsonl(df_split_combined, 0.001, 3u64)?
         let r_dfab = ap_loo_score_ledger_jsonl(df_split_ab, 0.001, 3u64)?
@@ -1338,5 +1338,47 @@ test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neu
             "{\"organ_id\":\"lc_bad\",\"path\":\"fractalpus/experimental/lcb.py\",\"status\":\"available\",\"detail\":{\"state\":\"effective\"},\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
         ]
         assert ap_loo_score_ledger_jsonl(lc_conflict, 0.001, 3u64)?.contains("\"ok\":false")
+    }
+}
+
+test "autophagy_loo_tests pillar4 integration gap never deletes on zero invocations" {
+    provide { std.sys.Random.Fixed } {
+        // Explicit invoked:0 with huge token cost and negative savings MUST stay INTEGRATION_GAP.
+        let zero_inv_neg: [str] = [
+            "{\"organ_id\":\"gap_neg\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/gap_neg.py\",\"invoked\":0,\"effective\":0,\"tokens\":9000,\"wave_count\":12,\"saved_ms\":-500.0,\"loo_loss_delta\":0.0}"
+        ]
+        let r_zn = ap_loo_score_ledger_jsonl(zero_inv_neg, 0.001, 3u64)?
+        assert r_zn.contains("\"ok\":true")
+        assert r_zn.contains("\"deletion_count\":0")
+        assert r_zn.contains("\"integration_gap_count\":1")
+        assert r_zn.contains("\"action\":\"INTEGRATION_GAP\"")
+        assert r_zn.contains("\"utilization_state\":\"UNREALIZED_POTENTIAL\"")
+        assert r_zn.contains("\"delete_allowed\":false")
+        assert !r_zn.contains("\"action\":\"DELETE\"")
+
+        // Omitted invoked field (defaults to 0) is also UNREALIZED_POTENTIAL / INTEGRATION_GAP.
+        let omitted_inv: [str] = [
+            "{\"organ_id\":\"gap_omit\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/gap_omit.py\",\"effective\":0,\"tokens\":5000,\"wave_count\":8,\"loo_loss_delta\":0.0}"
+        ]
+        let r_om = ap_loo_score_ledger_jsonl(omitted_inv, 0.001, 3u64)?
+        assert r_om.contains("\"ok\":true")
+        assert r_om.contains("\"deletion_count\":0")
+        assert r_om.contains("\"integration_gap_count\":1")
+        assert r_om.contains("\"action\":\"INTEGRATION_GAP\"")
+        assert r_om.contains("\"utilization_state\":\"UNREALIZED_POTENTIAL\"")
+        assert !r_om.contains("\"action\":\"DELETE\"")
+
+        // CLI autophagy-loo also refuses DELETE when invoked == 0.
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let cli_gap = loo_test_run_cli(
+                ["autophagy-loo", "-", "--lambda-tokens", "0.001", "--min-waves", "3"],
+                "{\"organ_id\":\"cli_gap\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/cli_gap.py\",\"invoked\":0,\"effective\":0,\"tokens\":4000,\"wave_count\":6,\"loo_loss_delta\":0.0}\n",
+            )?
+            assert cli_gap.code == 0u8
+            assert cli_gap.stdout.contains("\"integration_gap_count\":1")
+            assert cli_gap.stdout.contains("\"deletion_count\":0")
+            assert cli_gap.stdout.contains("\"action\":\"INTEGRATION_GAP\"")
+            assert !cli_gap.stdout.contains("\"action\":\"DELETE\"")
+        }
     }
 }

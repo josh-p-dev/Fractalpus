@@ -124,6 +124,70 @@ def run_post_wave_consolidation(
         }
 
 
+def _record_wave_scorecard(
+    args: argparse.Namespace,
+    *,
+    repo_root: pathlib.Path | str | None = None,
+    ops_dir: pathlib.Path | str | None = None,
+    wave_id: str | None = None,
+    dry_run: bool | None = None,
+) -> dict[str, Any]:
+    """Compute (and persist when not dry-run) the 6-KPI Wave RSI Scorecard on close-wave."""
+    raw_wave = wave_id if wave_id is not None else getattr(args, "wave", "")
+    resolved_wave = str(raw_wave or "").strip() or "wave-current"
+    resolved_dry_run = (
+        bool(dry_run)
+        if dry_run is not None
+        else bool(getattr(args, "dry_run", False))
+    )
+    try:
+        from fractalpus.rsi.wave_scorecard import (
+            compute_wave_scorecard,
+            record_wave_scorecard,
+        )
+
+        resolved_repo, resolved_ops = _resolve_repo_and_ops(
+            args, repo_root=repo_root, ops_dir=ops_dir
+        )
+        if resolved_dry_run:
+            sc = compute_wave_scorecard(
+                resolved_repo,
+                wave_id=resolved_wave,
+                ops_dir=resolved_ops,
+            )
+            return {
+                "ok": True,
+                "dry_run": True,
+                "wave_id": resolved_wave,
+                "organ_effective_ratio": sc.get("organ_effective_ratio"),
+                "autophagy_due": sc.get("autophagy_due", []),
+                "unrealized_potential": sc.get("unrealized_potential", []),
+            }
+        sc, history_path, latest_path = record_wave_scorecard(
+            resolved_repo,
+            wave_id=resolved_wave,
+            ops_dir=resolved_ops,
+        )
+        return {
+            "ok": True,
+            "dry_run": False,
+            "wave_id": resolved_wave,
+            "history_path": str(history_path),
+            "latest_path": str(latest_path),
+            "organ_effective_ratio": sc.get("organ_effective_ratio"),
+            "autophagy_due": sc.get("autophagy_due", []),
+            "unrealized_potential": sc.get("unrealized_potential", []),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": "error",
+            "error": f"{type(exc).__name__}: {exc}",
+            "wave_id": resolved_wave,
+            "dry_run": resolved_dry_run,
+        }
+
+
 def cmd_close_wave(args: argparse.Namespace) -> int:
     """Execute close-wave and run bounded post-wave sleep consolidation on rc == 0."""
     setattr(args, "_consolidation_ran", True)
@@ -133,6 +197,7 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
         rc = resolve_org_bus().cmd_close_wave(args)
 
     sleep_receipt: dict[str, Any] | None
+    scorecard_receipt: dict[str, Any] | None = None
     if rc == 0:
         if bool(getattr(args, "no_sleep", False)):
             sleep_receipt = {"skipped": True, "reason": "disabled_by_flag", "ok": True}
@@ -153,6 +218,7 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
                     "wave_id": str(getattr(args, "wave", "") or "").strip(),
                     "dry_run": bool(getattr(args, "dry_run", False)),
                 }
+        scorecard_receipt = _record_wave_scorecard(args)
     else:
         sleep_receipt = None
 
@@ -166,6 +232,8 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
                 parsed = None
         if isinstance(parsed, dict):
             parsed["post_wave_consolidation"] = sleep_receipt
+            if scorecard_receipt is not None:
+                parsed["wave_scorecard"] = scorecard_receipt
             print(json.dumps(parsed, indent=2), flush=True)
         else:
             sys.stdout.write(raw_stdout)

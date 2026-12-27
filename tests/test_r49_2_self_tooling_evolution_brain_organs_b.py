@@ -632,6 +632,24 @@ def test_autophagy_honest_compost_and_savings_aggregation_and_read_before_emit(t
                 "detail": {"tokens_saved_est": 0, "ms_saved": 0.0},
             }
         ),
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "execution_id": "wave-2",
+                "capability_id": "organ_dead_weight",
+                "kind": "organ",
+                "state": "invoked",
+                "detail": {
+                    "tokens_saved_est": 0,
+                    "ms_saved": 0.0,
+                    "comparative_evaluation": {
+                        "evaluated": True,
+                        "redundant": True,
+                        "marginal_utility": -0.25,
+                    },
+                },
+            }
+        ),
     ]
     ledger.write_text("\n".join(seed_rows) + "\n", encoding="utf-8")
 

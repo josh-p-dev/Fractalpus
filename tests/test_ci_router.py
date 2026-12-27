@@ -183,6 +183,120 @@ def test_select_impacted_tests_leaf_vs_core_high_risk() -> None:
     assert "fractalpus/cli.py" in core["high_risk_matches"]
 
 
+def test_select_impacted_tests_native_bridge_triggers_include_bridge_tests(tmp_path: Path) -> None:
+    expected_targets = (
+        "tests/test_r50_native_blood_runner.py",
+        "tests/test_r53_2_unified_native_blood_binary.py",
+        "tests/test_bb6_native_security_concurrency_interop.py",
+    )
+    trigger_paths = (
+        "fractalpus-native/cli/main.blood",
+        "fractalpus/native_blood_runner.py",
+        "fractalpus/native_cutover/installer.py",
+        "hooks/native_hook_shim.py",
+        ".github/workflows/blood-ci.yml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        "scripts/dual_mode_dispatch.py",
+        "skills/blood/SKILL.md",
+        "pcp/roles/blood_worker.md",
+        "pcp/roles/registry.json",
+        "scripts/pcp_engine.py",
+        "fractalpus/bus_cells/_shared.py",
+        *expected_targets,
+    )
+
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    for rel in expected_targets:
+        (tmp_path / rel).touch()
+
+    expected_set = set(expected_targets)
+    for trigger in trigger_paths:
+        res = ci_router.select_impacted_tests(tmp_path, [trigger])
+        targets = set(res["pytest_targets"])
+        if targets == {"tests"}:
+            assert res["pytest_targets"] == ["tests"], trigger
+        else:
+            assert expected_set.issubset(targets), (trigger, targets)
+        assert res["native_interop_required"] is True, trigger
+        assert res["missing_native_bridge_targets"] == [], trigger
+        assert set(res["selected_tests"]) == targets, trigger
+        assert res["selected_test_count"] == len(targets), trigger
+
+    # A full-matrix fallback must not append duplicate individual test files.
+    full = ci_router.select_impacted_tests(tmp_path, [trigger_paths[0], "tests/conftest.py"])
+    assert full["full_matrix_required"] is True
+    assert full["native_interop_required"] is True
+    assert full["missing_native_bridge_targets"] == []
+    assert full["pytest_targets"] == ["tests"]
+    assert full["selected_test_count"] == 1
+
+
+def test_select_impacted_tests_missing_native_interop_fails_closed(tmp_path: Path) -> None:
+    present_targets = (
+        "tests/test_r50_native_blood_runner.py",
+        "tests/test_r53_2_unified_native_blood_binary.py",
+    )
+    missing_interop = "tests/test_bb6_native_security_concurrency_interop.py"
+    blood_workflow = ".github/workflows/blood-ci.yml"
+
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    for rel in present_targets:
+        (tmp_path / rel).touch()
+
+    res = ci_router.select_impacted_tests(tmp_path, [blood_workflow])
+    assert res["native_interop_required"] is True
+    assert missing_interop in res["pytest_targets"]
+    assert missing_interop in res["selected_tests"]
+    assert res["missing_native_bridge_targets"] == [missing_interop]
+    assert res["selected_test_count"] == len(res["pytest_targets"])
+
+    gh_out = tmp_path / "github_output.txt"
+    rc = ci_router.main(
+        [
+            "--select-tests",
+            "--repo-root",
+            str(tmp_path),
+            "--changed-files",
+            blood_workflow,
+            "--github-output",
+            str(gh_out),
+        ]
+    )
+    assert rc == 0
+    kv = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert kv.get("native_interop_required") == "true"
+    assert missing_interop in kv.get("pytest_targets", "").split()
+
+
+def test_select_impacted_tests_pcp_registry_triggers_native_interop(tmp_path: Path) -> None:
+    interop_target = "tests/test_bb6_native_security_concurrency_interop.py"
+    expected_targets = (
+        "tests/test_r50_native_blood_runner.py",
+        "tests/test_r53_2_unified_native_blood_binary.py",
+        interop_target,
+    )
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    for rel in expected_targets:
+        (tmp_path / rel).touch()
+    # Provide a PCP fast-path test so pcp/roles/registry.json stays on docs_release_fast.
+    (tests_dir / "test_packaging_and_hygiene.py").touch()
+
+    for trigger in (
+        "pcp/roles/registry.json",
+        "scripts/pcp_engine.py",
+        "fractalpus/bus_cells/_shared.py",
+    ):
+        res = ci_router.select_impacted_tests(tmp_path, [trigger])
+        assert res["native_interop_required"] is True, trigger
+        assert interop_target in res["pytest_targets"], trigger
+        assert interop_target in res["selected_tests"], trigger
+        assert res["missing_native_bridge_targets"] == [], trigger
+
+
 def test_parse_notify_cmd_rejects_shell_metacharacters() -> None:
     import pytest
 

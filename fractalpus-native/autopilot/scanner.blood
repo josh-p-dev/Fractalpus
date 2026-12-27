@@ -1279,6 +1279,7 @@ priv fn eval_card_red_zone(
             }
             if !(std.os.target() is .Windows) {
                 push_unique_str(mut candidates, std.path.join("/tmp", "fractalpus_shift_state_${safe_cid}.json"))
+                push_unique_str(mut candidates, std.path.join("/private/tmp", "fractalpus_shift_state_${safe_cid}.json"))
             }
         },
         .None => (),

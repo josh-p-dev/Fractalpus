@@ -51,6 +51,24 @@ except Exception:  # noqa: BLE001
     _ew_observed_savings = None
 
 
+try:
+    from fractalpus.consolidation.autophagy import extract_wave_id as _extract_wave_id
+except Exception:  # noqa: BLE001
+    _extract_wave_id = None
+
+
+def _row_wave_id(row: Mapping[str, Any]) -> str:
+    if _extract_wave_id is not None:
+        return str(_extract_wave_id(dict(row)) or "").strip()
+    detail = row.get("detail") if isinstance(row.get("detail"), Mapping) else {}
+    return str(row.get("wave_id") or detail.get("wave_id") or "").strip()
+
+
+_NON_INVOCATION_STATES: frozenset[str] = frozenset(
+    {"discovered", "available", "enabled", "registered", "disabled", "skipped"}
+)
+
+
 SCHEMA_VERSION = "1.0"
 DEFAULT_BANNER_MAX_CHARS = 320
 _ZERO_DOLLAR_MODES: frozenset[str] = frozenset({"system1", "native_blood"})
@@ -382,14 +400,16 @@ def _compute_organ_effectiveness_kpi(
         if not isinstance(row, Mapping):
             continue
         if wave_id:
-            row_wave = str(row.get("wave_id") or "").strip()
+            row_wave = _row_wave_id(row)
             if row_wave and row_wave != wave_id:
                 continue
-        organ = str(row.get("organ") or row.get("capability") or "").strip()
+        organ = str(
+            row.get("organ") or row.get("capability") or row.get("capability_id") or ""
+        ).strip()
         if not organ:
             continue
         state = str(row.get("state") or "").strip().lower()
-        if state == "discovered":
+        if state in _NON_INVOCATION_STATES:
             known_organs.add(organ)
             continue
         if not _is_live_event(row):
@@ -439,9 +459,16 @@ def _compute_organ_effectiveness_kpi(
         for organ in sorted(known_organs)
     }
 
-    # Autophagy due: organs with invoked == 0 or effective_with_benefit == 0
-    # across 2 distinct consecutive waves (never treat current wave as its own predecessor).
+    # Autophagy due (Rev 62 Pillar 4): ONLY organs with invoked > 0 and
+    # effective_with_benefit == 0 across 2 distinct consecutive waves may be
+    # marked autophagy_due. Zero-invocation organs (invoked == 0) are
+    # UNREALIZED_POTENTIAL, NEVER autophagy_due.
     autophagy_due: list[str] = []
+    unrealized_potential: list[str] = [
+        organ
+        for organ in sorted(known_organs)
+        if per_organ_summary[organ]["invoked"] == 0
+    ]
     prev_wave_id = (
         str(prev_scorecard.get("wave_id") or "").strip()
         if isinstance(prev_scorecard, Mapping)
@@ -462,12 +489,13 @@ def _compute_organ_effectiveness_kpi(
             prev_info = prev_organs.get(organ)
             if not isinstance(prev_info, Mapping):
                 continue
-            cur_zero = cur_info["invoked"] == 0 or cur_info["effective_with_benefit"] == 0
-            prev_zero = (
-                (_as_int(prev_info.get("invoked"), 0) or 0) == 0
-                or (_as_int(prev_info.get("effective_with_benefit"), 0) or 0) == 0
-            )
-            if cur_zero and prev_zero:
+            cur_inv = _as_int(cur_info.get("invoked"), 0) or 0
+            prev_inv = _as_int(prev_info.get("invoked"), 0) or 0
+            if cur_inv == 0 or prev_inv == 0:
+                continue
+            cur_eff = _as_int(cur_info.get("effective_with_benefit"), 0) or 0
+            prev_eff = _as_int(prev_info.get("effective_with_benefit"), 0) or 0
+            if cur_eff == 0 and prev_eff == 0:
                 autophagy_due.append(organ)
 
     return {
@@ -478,6 +506,7 @@ def _compute_organ_effectiveness_kpi(
         "live_invoked_events": live_invoked_events,
         "organ_breakdown": per_organ_summary,
         "autophagy_due": autophagy_due,
+        "unrealized_potential": unrealized_potential,
     }
 
 

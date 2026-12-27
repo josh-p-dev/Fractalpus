@@ -16,10 +16,13 @@ priv fn assert_valid_health(out: str) needs {} {
     assert(std.text.contains(out, "\"memory\""))
     assert(std.text.contains(out, "\"mcp\""))
     assert(std.text.contains(out, "\"oracle_rsi\""))
-    assert(std.text.contains(out, "\"board_ship\""))
+    assert(std.text.contains(out, "\"board_ship_lease\""))
+    assert(std.text.contains(out, "\"board_ship_disjoint\""))
+    assert(std.text.contains(out, "\"board_ship_browser_mcp\""))
     assert(std.text.contains(out, "\"octopus_brain\""))
     assert(std.text.contains(out, "\"quality_gates\""))
     assert(std.text.contains(out, "\"wire_mesh\""))
+    assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
     assert(std.text.contains(out, "\"pending_modules\":[]"))
     assert(std.text.contains(out, "\"unsafe_free\":true"))
@@ -47,7 +50,24 @@ priv fn assert_valid_capabilities(out: str) needs {} {
     assert(std.text.contains(out, "\"octopus-brain\""))
     assert(std.text.contains(out, "\"quality-gates\""))
     assert(std.text.contains(out, "\"wire-mesh\""))
+    assert(std.text.contains(out, "\"sys-ffi\""))
     assert(std.text.contains(out, "\"kernel\""))
+    assert(std.text.contains(out, "\"hooks\""))
+    assert(std.text.contains(out, "\"bus_comms\""))
+    assert(std.text.contains(out, "\"autopilot\""))
+    assert(std.text.contains(out, "\"smartscripts\""))
+    assert(std.text.contains(out, "\"architect\""))
+    assert(std.text.contains(out, "\"memory\""))
+    assert(std.text.contains(out, "\"mcp\""))
+    assert(std.text.contains(out, "\"oracle_rsi\""))
+    assert(std.text.contains(out, "\"board_ship_lease\""))
+    assert(std.text.contains(out, "\"board_ship_disjoint\""))
+    assert(std.text.contains(out, "\"board_ship_browser_mcp\""))
+    assert(std.text.contains(out, "\"octopus_brain\""))
+    assert(std.text.contains(out, "\"quality_gates\""))
+    assert(std.text.contains(out, "\"wire_mesh\""))
+    assert(std.text.contains(out, "\"sys_ffi\""))
+    assert(std.text.contains(out, "\"cli\""))
     assert(std.text.contains(out, "\"fallback_commands\":[]"))
 }
 
@@ -74,7 +94,7 @@ test "route version flags and json" {
     assert(std.text.contains(r4.stdout, "\"binary\":\"fractalpus-native\""))
     assert(std.text.contains(r4.stdout, "\"version\":\"0.1.0\""))
     assert(std.text.contains(r4.stdout, "\"blood_toolchain\":\"0.0.23\""))
-    assert(std.text.contains(r4.stdout, "\"crates\":14"))
+    assert(std.text.contains(r4.stdout, "\"crates\":17"))
     assert(std.text.contains(r4.stdout, "\"unified\":true"))
 }
 
@@ -147,7 +167,7 @@ test "route unknown command" {
 }
 
 test "stdio capture run_cli version" {
-    provide { std.sys.Host, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         provide { std.sys.Stdio.Capture } {
             try {
                 let code = run_cli(["--version"])?
@@ -165,7 +185,7 @@ test "stdio capture run_cli version" {
 }
 
 test "run_cli hooks session-start uses the caller's clock" {
-    provide { std.sys.Host, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test } {
             std.sys.Clock.Test.reset()
             std.sys.Clock.Test.advance(std.time.nanos(37_000_000_000u64))
@@ -182,7 +202,7 @@ test "run_cli hooks session-start uses the caller's clock" {
 }
 
 test "run_cli hooks isolation-canary reports all five dispatcher results" {
-    provide { std.sys.Host, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test } {
             let code = run_cli(["hooks", "isolation-canary", "--strict", "--json"])?
             let report = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
@@ -204,7 +224,7 @@ test "run_cli hooks isolation-canary reports all five dispatcher results" {
 }
 
 test "stdio capture run_cli health json" {
-    provide { std.sys.Host, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         provide { std.sys.Stdio.Capture } {
             try {
                 let code = run_cli(["health", "--json"])?
@@ -222,7 +242,7 @@ test "stdio capture run_cli health json" {
 }
 
 test "stdio capture run_cli capabilities json" {
-    provide { std.sys.Host, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         provide { std.sys.Stdio.Capture } {
             try {
                 let code = run_cli(["capabilities", "--json"])?
@@ -240,7 +260,7 @@ test "stdio capture run_cli capabilities json" {
 }
 
 test "stdio capture run_cli self-test json" {
-    provide { std.sys.Host, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         provide { std.sys.Stdio.Capture } {
             try {
                 let code = run_cli(["self-test", "--json"])?
@@ -248,8 +268,45 @@ test "stdio capture run_cli self-test json" {
                 let out = std.sys.Stdio.Capture.stdout_text()?
                 let err = std.sys.Stdio.Capture.stderr_text()?
                 assert(std.text.contains(out, "\"ok\":true"))
-                assert(std.text.contains(out, "\"passed\":14"))
-                assert(std.text.contains(out, "\"total\":14"))
+                assert(std.text.contains(out, "\"passed\":17"))
+                assert(std.text.contains(out, "\"total\":17"))
+                assert(std.text.contains(out, "\"kernel\""))
+                assert(std.text.contains(out, "\"hooks\""))
+                assert(std.text.contains(out, "\"bus_comms\""))
+                assert(std.text.contains(out, "\"autopilot\""))
+                assert(std.text.contains(out, "\"smartscripts\""))
+                assert(std.text.contains(out, "\"architect\""))
+                assert(std.text.contains(out, "\"memory\""))
+                assert(std.text.contains(out, "\"mcp\""))
+                assert(std.text.contains(out, "\"oracle_rsi\""))
+                assert(std.text.contains(out, "\"board_ship_lease\""))
+                assert(std.text.contains(out, "\"board_ship_disjoint\""))
+                assert(std.text.contains(out, "\"board_ship_browser_mcp\""))
+                assert(std.text.contains(out, "\"octopus_brain\""))
+                assert(std.text.contains(out, "\"quality_gates\""))
+                assert(std.text.contains(out, "\"wire_mesh\""))
+                assert(std.text.contains(out, "\"sys_ffi\""))
+                assert(std.text.contains(out, "\"cli\""))
+                assert(err.is_empty())
+            } catch {
+                std.sys.IoError { .. } => assert(false)
+                std.Malformed { .. } => assert(false)
+            }
+        }
+    }
+}
+
+test "stdio capture run_cli sys-ffi json" {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+        provide { std.sys.Stdio.Capture } {
+            try {
+                let code = run_cli(["sys-ffi", "--json"])?
+                assert(code == 0)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                let err = std.sys.Stdio.Capture.stderr_text()?
+                assert(std.text.contains(out, "\"ok\":true"))
+                assert(std.text.contains(out, "\"crate\":\"sys_ffi\""))
+                assert(std.text.contains(out, "\"sha256_ok\":true"))
                 assert(err.is_empty())
             } catch {
                 std.sys.IoError { .. } => assert(false)
@@ -260,7 +317,7 @@ test "stdio capture run_cli self-test json" {
 }
 
 test "stdio capture run_cli board version and health" {
-    provide { std.sys.Host, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         provide { std.sys.Stdio.Capture } {
             try {
                 let c1 = run_cli(["board", "--version"])?
@@ -278,7 +335,7 @@ test "stdio capture run_cli board version and health" {
 }
 
 test "stdio capture run_cli unknown_cmd" {
-    provide { std.sys.Host, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         provide { std.sys.Stdio.Capture } {
             try {
                 let code = run_cli(["unknown_cmd"])?

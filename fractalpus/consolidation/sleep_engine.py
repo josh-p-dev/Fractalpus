@@ -21,6 +21,7 @@ import dataclasses
 from datetime import datetime, timezone
 from functools import lru_cache
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -30,8 +31,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
+import uuid
 
 from fractalpus.arena.singularity_arena import (
     EXIT_REGRESSION,
@@ -52,7 +55,7 @@ from fractalpus.consolidation.reflex_harvester import (
 )
 from fractalpus.consolidation.shift_compactor import run_shift_compaction
 from fractalpus.economics.pareto_bandit import ArmSpec, ParetoBandit, TradeoffVector
-from fractalpus.effective_work import is_live_event
+from fractalpus.effective_work import is_live_event, observed_savings
 from fractalpus.evolution.gepa_dgm_daemon import EvolutionDaemonConfig, run_evolution_daemon
 from fractalpus.immune.immune_loop import run_immune_cycle
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
@@ -104,6 +107,7 @@ _DEFAULT_CORE_ROLES: frozenset[str] = frozenset(
 __all__ = [
     "SCHEMA_VERSION",
     "VALID_ARENA_MODES",
+    "compute_wave_tagged_autophagy_candidates",
     "normalize_glob",
     "globs_overlap",
     "verify_lanes_disjoint",
@@ -1405,7 +1409,31 @@ def _run_autophagy_stagnation_step(
             ops_path,
             max_non_dominating_releases=max_non_dominating_releases,
         )
-        return {"enabled": True, "status": "ok", **dict(result)}
+        wave_autophagy = compute_wave_tagged_autophagy_candidates(ops_path, min_waves=2)
+        payload = {"enabled": True, "status": "ok", **dict(result), "wave_autophagy": wave_autophagy}
+        if wave_autophagy.get("quarantined"):
+            raw_candidates = payload.get("stagnant_candidates")
+            filtered_candidates = (
+                [
+                    item
+                    for item in raw_candidates
+                    if isinstance(item, dict)
+                    and str(item.get("kind") or "").lower() != "organ"
+                    and "organ_id" not in item
+                ]
+                if isinstance(raw_candidates, list)
+                else []
+            )
+            payload["stagnant_candidates"] = filtered_candidates
+            payload["stagnant_count"] = len(filtered_candidates)
+            payload["compost_ids"] = [
+                str(item["id"]) for item in filtered_candidates if isinstance(item.get("id"), str)
+            ]
+            payload["borax_shelfware_organs"] = []
+            payload["borax_shelfware_count"] = 0
+            payload["quarantined"] = True
+            payload["quarantine_reason"] = wave_autophagy.get("quarantine_reason")
+        return payload
     except Exception as exc:  # noqa: BLE001
         return {
             "enabled": True,
@@ -3042,6 +3070,411 @@ def _stage4_evolution_firewall(
     }
 
 
+def _extract_real_wave_id(row: Mapping[str, Any]) -> str:
+    """Return an explicit non-empty ``wave_id``; never fabricate from ``execution_id``."""
+    for container in (row, row.get("detail"), row.get("provenance")):
+        if not isinstance(container, Mapping):
+            continue
+        raw = container.get("wave_id")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return ""
+
+
+def _row_has_verified_positive_signal(row: Mapping[str, Any]) -> bool:
+    """Require real positive signal (measured benefit, savings, or catches) for effective credit."""
+    if observed_savings(row):
+        return True
+    for container in (row, row.get("detail")):
+        if not isinstance(container, Mapping):
+            continue
+        mb = container.get("measured_benefit")
+        if isinstance(mb, (int, float)) and not isinstance(mb, bool) and mb > 0:
+            return True
+        if isinstance(mb, Mapping) and any(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+            for v in mb.values()
+        ):
+            return True
+        vc = container.get("violations_caught")
+        if isinstance(vc, (int, float)) and not isinstance(vc, bool) and vc > 0:
+            return True
+        if container.get("blocked") is True:
+            return True
+    return False
+
+
+def compute_wave_tagged_autophagy_candidates(
+    ops_dir: Path | str,
+    *,
+    min_waves: int = 2,
+) -> dict[str, Any]:
+    """Compute 2-wave autophagy candidates STRICTLY from real ``wave_id``-tagged live rows.
+
+    Enforces P0 quarantine: refuses to prune or flag any organ when fewer than
+    ``min_waves`` distinct genuinely ``wave_id``-tagged waves exist, ignores
+    untagged/fake-effective historical rows, quarantines malformed numeric rows,
+    and orders waves chronologically across both history and ledger sources.
+    """
+    ops_path = Path(ops_dir)
+    threshold = max(2, int(min_waves))
+    seen_index: dict[str, int] = {}
+    wave_first_ts: dict[str, float] = {}
+    # organ_id -> {wave_id: [invoked, effective]}
+    per_organ: dict[str, dict[str, list[int]]] = {}
+    untagged_ignored = 0
+    malformed_rows_quarantined = 0
+
+    def _parse_row_ts(row: dict[str, Any]) -> float | None:
+        for key in ("timestamp_utc", "ts_utc", "recorded_at", "evaluated_utc", "timestamp", "ts"):
+            raw = row.get(key)
+            if raw is None or isinstance(raw, bool):
+                continue
+            if isinstance(raw, (int, float)):
+                return float(raw)
+            if isinstance(raw, str):
+                text = raw.strip()
+                if not text:
+                    continue
+                try:
+                    return float(text)
+                except ValueError:
+                    pass
+                try:
+                    dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    return dt.timestamp()
+                except ValueError:
+                    continue
+        return None
+
+    def _safe_nonneg_int(val: Any) -> int | None:
+        if val is None:
+            return 0
+        if isinstance(val, bool):
+            return 0
+        if isinstance(val, int):
+            return max(0, val)
+        if isinstance(val, float):
+            return max(0, int(val))
+        if isinstance(val, str):
+            text = val.strip()
+            if not text:
+                return 0
+            try:
+                return max(0, int(text))
+            except ValueError:
+                return None
+        return None
+
+    def _natural_wave_key(wid: str) -> tuple[tuple[int, int | str], ...]:
+        tokens: list[tuple[int, int | str]] = []
+        for part in re.split(r"(\d+)", wid.lower()):
+            if not part:
+                continue
+            if part.isdigit():
+                tokens.append((0, int(part)))
+            else:
+                tokens.append((1, part))
+        return tuple(tokens)
+
+    def _record_wave_id(wid: str, row_ts: float | None) -> None:
+        if wid not in seen_index:
+            seen_index[wid] = len(seen_index)
+        if row_ts is not None:
+            prev = wave_first_ts.get(wid)
+            if prev is None or row_ts < prev:
+                wave_first_ts[wid] = row_ts
+
+    history_path = ops_path / "consolidation" / "organ_effectiveness_history.jsonl"
+    for row in _iter_jsonl_safe(history_path):
+        if not isinstance(row, dict) or not _is_live_post_wave_input(row):
+            continue
+        wid = _extract_real_wave_id(row)
+        if not wid:
+            untagged_ignored += 1
+            continue
+        oid = str(row.get("organ_id") or row.get("capability_id") or row.get("id") or "").strip()
+        if not oid:
+            continue
+        inv = _safe_nonneg_int(row.get("invoked"))
+        raw_eff = _safe_nonneg_int(row.get("effective"))
+        if inv is None or raw_eff is None:
+            malformed_rows_quarantined += 1
+            continue
+        _record_wave_id(wid, _parse_row_ts(row))
+        eff = raw_eff if (raw_eff > 0 and ("measured_benefit" not in row or _row_has_verified_positive_signal(row))) else 0
+        bucket = per_organ.setdefault(oid, {}).setdefault(wid, [0, 0])
+        bucket[0] += inv
+        bucket[1] += eff
+
+    ledger_path = ops_path / "capability_ledger.jsonl"
+    for row in _iter_jsonl_safe(ledger_path):
+        if not isinstance(row, dict):
+            continue
+        state = str(row.get("state") or row.get("stage") or "").strip().lower()
+        if state == "discovered":
+            continue
+        prov = row.get("provenance")
+        if prov is not None and not is_live_event(row):
+            continue
+        if not _is_live_post_wave_input(row):
+            continue
+        wid = _extract_real_wave_id(row)
+        if not wid:
+            untagged_ignored += 1
+            continue
+        oid = str(row.get("organ_id") or row.get("capability_id") or row.get("id") or "").strip().removeprefix("organ:").strip()
+        if not oid:
+            continue
+        _record_wave_id(wid, _parse_row_ts(row))
+        inv_delta = 1 if state == "invoked" else 0
+        eff_delta = 1 if (state == "effective" and _row_has_verified_positive_signal(row)) else 0
+        bucket = per_organ.setdefault(oid, {}).setdefault(wid, [0, 0])
+        bucket[0] += inv_delta
+        bucket[1] += eff_delta
+
+    all_waves = list(seen_index.keys())
+    if all_waves and all(w in wave_first_ts for w in all_waves):
+        wave_order = sorted(
+            all_waves,
+            key=lambda w: (wave_first_ts[w], _natural_wave_key(w), seen_index[w]),
+        )
+    elif all_waves and all(any(ch.isdigit() for ch in w) for w in all_waves):
+        wave_order = sorted(
+            all_waves,
+            key=lambda w: (_natural_wave_key(w), wave_first_ts.get(w, float("inf")), seen_index[w]),
+        )
+    else:
+        wave_order = sorted(
+            all_waves,
+            key=lambda w: (wave_first_ts.get(w, float("inf")), _natural_wave_key(w), seen_index[w]),
+        )
+
+    if len(wave_order) < threshold:
+        return {
+            "quarantined": True,
+            "quarantine_reason": f"insufficient_wave_tagged_history:{len(wave_order)}<{threshold}",
+            "min_waves_required": threshold,
+            "tagged_waves_count": len(wave_order),
+            "tagged_waves": wave_order,
+            "untagged_rows_ignored": untagged_ignored,
+            "malformed_rows_quarantined": malformed_rows_quarantined,
+            "candidates": [],
+            "compost_ids": [],
+        }
+
+    candidates: list[dict[str, Any]] = []
+    for oid in sorted(per_organ):
+        organ_waves = [w for w in wave_order if w in per_organ[oid]]
+        trailing_zero = 0
+        for wid in reversed(organ_waves):
+            _inv, eff = per_organ[oid][wid]
+            if eff > 0:
+                break
+            trailing_zero += 1
+        if trailing_zero >= threshold:
+            candidates.append(
+                {
+                    "organ_id": oid,
+                    "consecutive_zero_effective_waves": trailing_zero,
+                    "min_waves_required": threshold,
+                    "waves_observed": organ_waves,
+                    "total_invoked": sum(per_organ[oid][w][0] for w in organ_waves),
+                    "total_effective": sum(per_organ[oid][w][1] for w in organ_waves),
+                    "recommended_action": "borax_compost",
+                    "reason": f"effective_zero_for_{trailing_zero}_real_tagged_waves",
+                }
+            )
+
+    return {
+        "quarantined": False,
+        "quarantine_reason": None,
+        "min_waves_required": threshold,
+        "tagged_waves_count": len(wave_order),
+        "tagged_waves": wave_order,
+        "untagged_rows_ignored": untagged_ignored,
+        "malformed_rows_quarantined": malformed_rows_quarantined,
+        "candidates": candidates,
+        "compost_ids": [c["organ_id"] for c in candidates],
+    }
+
+
+def _emit_post_wave_scorecard(
+    repo_path: Path,
+    ops_path: Path,
+    *,
+    wave_id: str,
+    persist: bool,
+) -> dict[str, Any]:
+    """Emit ``.ops/rsi/wave_scorecard.jsonl`` when ``wave_scorecard.py`` is available (fail-open)."""
+    try:
+        from fractalpus.rsi import wave_scorecard as ws_mod
+    except ImportError:
+        return {"status": "unavailable", "written": False}
+    try:
+        if persist:
+            scorecard, hist_path, latest_path = ws_mod.record_wave_scorecard(
+                repo_path, wave_id=wave_id, ops_dir=ops_path
+            )
+            return {
+                "status": "ok",
+                "written": True,
+                "history_path": str(hist_path),
+                "latest_path": str(latest_path),
+                "scorecard": scorecard,
+            }
+        scorecard = ws_mod.compute_wave_scorecard(repo_path, wave_id=wave_id, ops_dir=ops_path)
+        return {"status": "ok", "written": False, "scorecard": scorecard}
+    except Exception as exc:
+        return {"status": "error", "written": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _stamp_octopus_cycle_ledger_elapsed_ms(
+    repo_path: Path,
+    *,
+    execution_id: str,
+    elapsed_ms: float,
+    wave_id: str | None = None,
+) -> None:
+    """Backfill positive wall-clock ``elapsed_ms`` on rows emitted by *execution_id*.
+
+    ``octopus_brain.ledger.record_organ_result`` omits ``detail.elapsed_ms``; stamping
+    the measured cycle wall-clock duration on rows belonging to this exact ``execution_id``
+    keeps ``.ops/capability_ledger.jsonl`` compliant with post-wave ``close-wave``
+    invariants without mutating unrelated historical rows.
+    """
+    ledger_path = repo_path / ".ops" / "capability_ledger.jsonl"
+    if not ledger_path.is_file():
+        return
+    try:
+        raw_lines = ledger_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    changed = False
+    updated_lines: list[str] = []
+    safe_elapsed = max(0.001, round(float(elapsed_ms), 3))
+    clean_wave = str(wave_id or "").strip()
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped:
+            updated_lines.append(line)
+            continue
+        try:
+            row = json.loads(stripped)
+        except json.JSONDecodeError:
+            updated_lines.append(line)
+            continue
+        if isinstance(row, dict) and row.get("execution_id") == execution_id:
+            detail = row.get("detail")
+            if not isinstance(detail, dict):
+                detail = {}
+                row["detail"] = detail
+            raw_el = detail.get("elapsed_ms")
+            needs_el = True
+            if isinstance(raw_el, (int, float)) and not isinstance(raw_el, bool) and float(raw_el) > 0.0:
+                needs_el = False
+            if needs_el:
+                detail["elapsed_ms"] = safe_elapsed
+                changed = True
+            if clean_wave and not str(row.get("wave_id") or "").strip():
+                row["wave_id"] = clean_wave
+                if not str(detail.get("wave_id") or "").strip():
+                    detail["wave_id"] = clean_wave
+                changed = True
+            updated_lines.append(json.dumps(row, sort_keys=True))
+        else:
+            updated_lines.append(line)
+    if not changed:
+        return
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=ledger_path.parent,
+            prefix=f".{ledger_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_name = fh.name
+            fh.write("\n".join(updated_lines) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, ledger_path)
+    except OSError:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _run_bounded_octopus_cycle(
+    repo_path: Path,
+    *,
+    timeout_s: float,
+    wave_id: str | None = None,
+) -> dict[str, Any]:
+    """Run ``octopus_brain.cycle.run_self_tooling_cycle()`` bounded & fail-open."""
+    try:
+        from fractalpus.octopus_brain.cycle import run_self_tooling_cycle
+    except ImportError:
+        return {"status": "unavailable", "ran": False}
+
+    box: dict[str, Any] = {}
+    done = threading.Event()
+    exec_id = f"sleep-{uuid.uuid4().hex[:12]}"
+    call_kwargs: dict[str, Any] = {"min_observation_waves": 2}
+    try:
+        params = inspect.signature(run_self_tooling_cycle).parameters
+        if "execution_id" in params:
+            call_kwargs["execution_id"] = exec_id
+        if wave_id and "wave_id" in params:
+            call_kwargs["wave_id"] = str(wave_id)
+    except (TypeError, ValueError):
+        pass
+    t0 = time.perf_counter()
+
+    def _target() -> None:
+        try:
+            box["report"] = run_self_tooling_cycle(repo_path, **call_kwargs)
+        except Exception as exc:
+            box["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_target, name="sleep-octopus-cycle", daemon=True)
+    worker.start()
+    finished = done.wait(timeout=max(0.1, float(timeout_s)))
+    elapsed_ms = max(0.001, round((time.perf_counter() - t0) * 1000.0, 2))
+    if finished:
+        _stamp_octopus_cycle_ledger_elapsed_ms(
+            repo_path,
+            execution_id=exec_id,
+            elapsed_ms=elapsed_ms,
+            wave_id=wave_id,
+        )
+    if not finished:
+        return {
+            "status": "timeout",
+            "ran": True,
+            "elapsed_ms": elapsed_ms,
+            "timeout_s": round(float(timeout_s), 2),
+        }
+    if "error" in box:
+        return {"status": "error", "ran": True, "elapsed_ms": elapsed_ms, "error": box["error"]}
+    report = box.get("report")
+    return {
+        "status": "ok",
+        "ran": True,
+        "elapsed_ms": elapsed_ms,
+        "execution_id": report.get("execution_id") if isinstance(report, Mapping) else exec_id,
+        "promoted_count": len(report.get("promoted") or []) if isinstance(report, Mapping) else 0,
+    }
+
+
 def run_post_wave_consolidation(
     repo_root: Path | str,
     *,
@@ -3053,6 +3486,7 @@ def run_post_wave_consolidation(
     min_motif_occurrences: int = 2,
     evalue_min_promote: float = 20.0,
     candidates: Sequence[Mapping[str, Any]] | None = None,
+    enable_octopus_cycle: bool = True,
 ) -> dict[str, Any]:
     """Run the 4-stage post-wave sleep consolidation pipeline under a strict <60s budget."""
     repo_path = Path(repo_root)
@@ -3213,6 +3647,44 @@ def run_post_wave_consolidation(
                 },
             )
 
+    wave_scorecard_receipt: dict[str, Any] = {"status": "skipped", "written": False}
+    octopus_cycle_receipt: dict[str, Any] = {"status": "skipped", "ran": False}
+    if not repo_error and (deadline - time.monotonic()) > 0.0:
+        wave_scorecard_receipt = _emit_post_wave_scorecard(
+            repo_path, ops_path, wave_id=str(wave_id), persist=persist
+        )
+        rem_octo = deadline - time.monotonic()
+        if persist and enable_octopus_cycle and rem_octo > 0.5:
+            if ops_path.resolve() == (repo_path / ".ops").resolve():
+                octopus_cycle_receipt = _run_bounded_octopus_cycle(
+                    repo_path, timeout_s=min(10.0, rem_octo), wave_id=str(wave_id)
+                )
+            else:
+                octopus_cycle_receipt = {
+                    "status": "skipped_custom_ops_dir",
+                    "ran": False,
+                }
+        elif dry_run:
+            octopus_cycle_receipt = {"status": "skipped_dry_run", "ran": False}
+
+    if repo_error:
+        wave_autophagy: dict[str, Any] = {
+            "quarantined": True,
+            "quarantine_reason": "repo_error",
+            "candidates": [],
+            "compost_ids": [],
+        }
+    else:
+        try:
+            wave_autophagy = compute_wave_tagged_autophagy_candidates(ops_path, min_waves=2)
+        except Exception as exc:  # noqa: BLE001
+            wave_autophagy = {
+                "quarantined": True,
+                "quarantine_reason": f"wave_autophagy_error:{type(exc).__name__}:{exc}",
+                "candidates": [],
+                "compost_ids": [],
+            }
+
     receipt: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "status": top_status,
@@ -3226,6 +3698,9 @@ def run_post_wave_consolidation(
         "ops_dir": str(ops_path),
         "stages": stages,
         "all_stages_ok": all_stages_ok,
+        "wave_scorecard": wave_scorecard_receipt,
+        "octopus_brain_cycle": octopus_cycle_receipt,
+        "wave_autophagy": wave_autophagy,
     }
     if repo_error:
         receipt["error"] = repo_error

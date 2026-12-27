@@ -5,28 +5,30 @@ on:
     paths:
       - "fractalpus-native/**"
       - "fractalpus/native_cutover/**"
+      - "fractalpus/native_blood_runner.py"
       - "hooks/native_hook_shim.py"
       - "skills/blood/**"
       - "pcp/roles/blood_worker.md"
       - "scripts/dual_mode_dispatch.py"
       - ".github/workflows/blood-ci.yml"
-      - "tests/test_blood_*.py"
       - "tests/test_r53_2_unified_native_blood_binary.py"
       - "tests/test_r50_native_blood_runner.py"
+      - "tests/test_bb6_native_security_concurrency_interop.py"
   push:
     branches:
       - main
     paths:
       - "fractalpus-native/**"
       - "fractalpus/native_cutover/**"
+      - "fractalpus/native_blood_runner.py"
       - "hooks/native_hook_shim.py"
       - "skills/blood/**"
       - "pcp/roles/blood_worker.md"
       - "scripts/dual_mode_dispatch.py"
       - ".github/workflows/blood-ci.yml"
-      - "tests/test_blood_*.py"
       - "tests/test_r53_2_unified_native_blood_binary.py"
       - "tests/test_r50_native_blood_runner.py"
+      - "tests/test_bb6_native_security_concurrency_interop.py"
   workflow_dispatch:
 
 permissions:
@@ -40,35 +42,60 @@ jobs:
   blood-native:
     name: Blood Native (${{ matrix.blood_platform }})
     runs-on: ${{ matrix.os }}
+    env:
+      FP_BLOOD_VERSION: "0.0.23"
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             blood_platform: linux-x86_64
+            archive: blood-0.0.23-linux-x86_64.tar.gz
+            url: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
+            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
             blood_bin_rel: blood
+            std_store_rel: std-store
             exe_ext: ""
           - os: macos-latest
             blood_platform: macos-arm64
+            archive: blood-0.0.23-macos-arm64.tar.gz
+            url: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz
+            sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
             blood_bin_rel: blood
+            std_store_rel: std-store
             exe_ext: ""
           - os: windows-latest
             blood_platform: windows-x86_64
+            archive: blood-0.0.23-windows-x86_64.zip
+            url: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip
+            sha256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
             blood_bin_rel: bin/blood.exe
+            std_store_rel: share/blood/std-store
             exe_ext: ".exe"
 
     steps:
+      - name: Record job start timestamp (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          FP_JOB_STARTED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          FP_JOB_START_EPOCH="$(date +%s)"
+          printf 'FP_JOB_STARTED_UTC=%s\n' "${FP_JOB_STARTED_UTC}" >> "${GITHUB_ENV}"
+          printf 'FP_JOB_START_EPOCH=%s\n' "${FP_JOB_START_EPOCH}" >> "${GITHUB_ENV}"
+
+      - name: Record job start timestamp (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $startedUtc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $startMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "FP_JOB_STARTED_UTC=$startedUtc" -Encoding utf8
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "FP_JOB_START_MS=$startMs" -Encoding utf8
+
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Fractalpus and pytest
-        if: runner.os == 'Linux'
-        run: python -m pip install --disable-pip-version-check -e ".[dev]"
 
       - name: Verify Clang 16+ (Linux)
         if: runner.os == 'Linux'
@@ -80,278 +107,198 @@ jobs:
             sudo apt-get install -y clang
           fi
           clang --version
-          MAJOR=$(clang --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 | cut -d. -f1)
+          MAJOR="$(clang --version | sed -n '1s/.*clang version \([0-9][0-9]*\)\..*/\1/p')"
           if [ "${MAJOR:-0}" -lt 16 ]; then
             sudo apt-get update
             sudo apt-get install -y clang-16 || sudo apt-get install -y clang
+            if command -v clang-16 >/dev/null 2>&1; then
+              LLVM_BIN="/usr/lib/llvm-16/bin"
+              if [ -d "${LLVM_BIN}" ]; then
+                printf '%s\n' "${LLVM_BIN}" >> "${GITHUB_PATH}"
+                export PATH="${LLVM_BIN}:${PATH}"
+              fi
+              export CC="clang-16"
+              printf 'CC=clang-16\n' >> "${GITHUB_ENV}"
+            fi
+            clang --version
+            MAJOR="$(clang --version | sed -n '1s/.*clang version \([0-9][0-9]*\)\..*/\1/p')"
+            if [ "${MAJOR:-0}" -lt 16 ]; then
+              echo "ERROR: Clang 16+ required on Linux, found major version ${MAJOR:-unknown}" >&2
+              exit 1
+            fi
           fi
+          echo "Verified Clang major=${MAJOR} (>= 16)"
 
-      - name: Verify Clang (macOS)
+      - name: Verify Clang 16+ (macOS)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            echo "ERROR: clang not found on macOS runner" >&2
+            exit 1
+          fi
           clang --version
+          MAJOR="$(clang --version | sed -n '1s/.*Apple clang version \([0-9][0-9]*\)\..*/\1/p')"
+          if [ -z "${MAJOR}" ]; then
+            MAJOR="$(clang --version | sed -n '1s/.*clang version \([0-9][0-9]*\)\..*/\1/p')"
+          fi
+          if [ -z "${MAJOR}" ] || [ "${MAJOR}" -lt 16 ]; then
+            echo "ERROR: Clang 16+ required on macOS, found major version ${MAJOR:-unknown}" >&2
+            exit 1
+          fi
+          echo "Verified Clang major=${MAJOR} (>= 16)"
 
-      - name: Verify Clang and VCRUNTIME140.dll (Windows)
+      - name: Verify Clang 16+ and VCRUNTIME140.dll (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          clang --version
-          $vcrt = Join-Path $env:SystemRoot "System32\VCRUNTIME140.dll"
-          if (-not (Test-Path $vcrt)) {
-            Write-Error "Missing required runtime: $vcrt"
-            exit 1
+          $ErrorActionPreference = 'Stop'
+          $clangOut = (& clang --version 2>&1) -join "`n"
+          if ($LASTEXITCODE -ne 0) {
+            throw "clang --version failed with exit code $LASTEXITCODE"
           }
-          Write-Host "Verified runtime: $vcrt"
+          Write-Host $clangOut
+          if ($clangOut -notmatch '(?i)clang version\s+(\d+)\.(\d+)') {
+            throw "Could not parse Clang version from: $clangOut"
+          }
+          $major = [int]$Matches[1]
+          if ($major -lt 16) {
+            throw "Clang 16+ required on Windows, found major version $major"
+          }
+          $vcrt = Join-Path $env:SystemRoot "System32\VCRUNTIME140.dll"
+          if (-not (Test-Path -LiteralPath $vcrt -PathType Leaf)) {
+            throw "Missing required runtime: $vcrt"
+          }
+          Write-Host "Verified Clang major=$major (>= 16) and runtime: $vcrt"
 
       - name: Cache Blood v0.0.23 toolchain
         id: cache-blood-toolchain
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/blood-toolchain
-          key: ${{ matrix.blood_platform }}-${{ hashFiles('fractalpus-native/toolchain/BLOOD_VERSION', 'fractalpus-native/toolchain/toolchain.lock.json') }}
+          key: blood-tc-v2-${{ matrix.blood_platform }}-${{ matrix.sha256 }}-${{ env.FP_BLOOD_VERSION }}-${{ hashFiles('fractalpus-native/toolchain/BLOOD_VERSION', 'fractalpus-native/toolchain/toolchain.lock.json') }}
 
-      - name: Cache shared Blood build DB
+      - name: Restore shared Blood build DB
         id: cache-blood-db
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/blood-db
           key: ${{ matrix.blood_platform }}-blood-db-${{ hashFiles('fractalpus-native/**/*.blood', 'fractalpus-native/**/package.lock', 'fractalpus-native/blood-lint.json') }}
           restore-keys: |
             ${{ matrix.blood_platform }}-blood-db-
 
-      - name: Install pinned Blood v0.0.23 toolchain (SHA-256 verified)
+      - name: Install and verify pinned Blood v0.0.23 toolchain (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         env:
-          BLOOD_PLATFORM: ${{ matrix.blood_platform }}
-          BLOOD_BIN_REL: ${{ matrix.blood_bin_rel }}
-          BLOOD_DEST: ${{ runner.temp }}/blood-toolchain
-        run: |
-          python -B - <<'PY'
-          import json
-          import os
-          import pathlib
-          import subprocess
-          import sys
+          FP_BLOOD_PLATFORM: ${{ matrix.blood_platform }}
+          FP_BLOOD_TOOLCHAIN_DIR: ${{ runner.temp }}/blood-toolchain
+          FP_BLOOD_ARCHIVE: ${{ matrix.archive }}
+          FP_BLOOD_URL: ${{ matrix.url }}
+          FP_BLOOD_SHA256: ${{ matrix.sha256 }}
+          FP_BLOOD_BIN_REL: ${{ matrix.blood_bin_rel }}
+          FP_BLOOD_STD_STORE_REL: ${{ matrix.std_store_rel }}
+          FP_BLOOD_EXE_EXT: ${{ matrix.exe_ext }}
+          FP_CACHE_TC_HIT: ${{ steps.cache-blood-toolchain.outputs.cache-hit }}
+        run: bash fractalpus-native/ci/verify_toolchain.sh
 
-          dest = pathlib.Path(os.environ["BLOOD_DEST"])
-          platform_name = os.environ["BLOOD_PLATFORM"]
-          bin_rel = os.environ["BLOOD_BIN_REL"]
-          blood_bin = dest / bin_rel
+      - name: Install and verify pinned Blood v0.0.23 toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          FP_BLOOD_PLATFORM: ${{ matrix.blood_platform }}
+          FP_BLOOD_TOOLCHAIN_DIR: ${{ runner.temp }}/blood-toolchain
+          FP_BLOOD_ARCHIVE: ${{ matrix.archive }}
+          FP_BLOOD_URL: ${{ matrix.url }}
+          FP_BLOOD_SHA256: ${{ matrix.sha256 }}
+          FP_BLOOD_BIN_REL: ${{ matrix.blood_bin_rel }}
+          FP_BLOOD_STD_STORE_REL: ${{ matrix.std_store_rel }}
+          FP_BLOOD_EXE_EXT: ${{ matrix.exe_ext }}
+          FP_CACHE_TC_HIT: ${{ steps.cache-blood-toolchain.outputs.cache-hit }}
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File fractalpus-native/ci/verify_toolchain.ps1
 
-          if blood_bin.is_file():
-              print(f"Cache hit: reusing pinned Blood toolchain at {blood_bin}")
-          else:
-              cmd = [
-                  sys.executable,
-                  "-B",
-                  "fractalpus-native/toolchain/bootstrap_blood.py",
-                  "install",
-                  "--platform",
-                  platform_name,
-                  "--dest",
-                  str(dest),
-                  "--json",
-              ]
-              proc = subprocess.run(cmd, capture_output=True, text=True)
-              if proc.stdout:
-                  print(proc.stdout, end="")
-              if proc.stderr:
-                  print(proc.stderr, end="", file=sys.stderr)
-              if proc.returncode != 0:
-                  sys.exit(proc.returncode)
-
-              try:
-                  payload = json.loads(proc.stdout)
-                  if isinstance(payload, dict) and payload.get("blood_bin"):
-                      blood_bin = pathlib.Path(payload["blood_bin"])
-              except Exception:
-                  blood_bin = dest / bin_rel
-
-          blood_bin = blood_bin.resolve()
-          if not blood_bin.exists():
-              print(f"ERROR: Blood binary not found at {blood_bin}", file=sys.stderr)
-              sys.exit(1)
-
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
-              fh.write(f"BLOOD_BIN={blood_bin}\n")
-          with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as fh:
-              fh.write(f"{blood_bin.parent}\n")
-
-          print(f"Exported BLOOD_BIN={blood_bin}")
-          PY
-
-      - name: Run Blood preflight
-        run: >
-          python -B fractalpus-native/toolchain/bootstrap_blood.py preflight
-          --blood-bin "${{ env.BLOOD_BIN }}"
-          --workspace fractalpus-native
-          --db-dir "${{ runner.temp }}/blood-db"
-          --json
-
-      - name: Run Blood hazard scan
-        run: >
-          python -B fractalpus-native/toolchain/bootstrap_blood.py hazard-scan
-          --root fractalpus-native
-          --workflow .github/workflows/blood-ci.yml
-          --json
-
-      - name: Check, lint, test, and build unified fractalpus-native
+      - name: Quarantine and static hazard scan (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         env:
-          BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
-          UNIFIED_BIN_OUT: ${{ runner.temp }}/fractalpus-native${{ matrix.exe_ext }}
-        run: |
-          python -B - <<'PY'
-          import json
-          import os
-          import pathlib
-          import re
-          import subprocess
-          import sys
-          import time
+          FP_BLOOD_SCAN_ROOT: fractalpus-native
+        run: bash fractalpus-native/ci/quarantine.sh
 
-          t0 = time.perf_counter()
-          blood_bin = os.environ["BLOOD_BIN"]
-          db_root = pathlib.Path(os.environ["BLOOD_DB_ROOT"])
-          out_path = pathlib.Path(os.environ["UNIFIED_BIN_OUT"]).resolve()
-          workspace = pathlib.Path("fractalpus-native").resolve()
+      - name: Quarantine and static hazard scan (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          FP_BLOOD_SCAN_ROOT: fractalpus-native
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File fractalpus-native/ci/quarantine.ps1
 
-          def run_step(label: str, cmd: list[str], cwd: pathlib.Path, *, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
-              st = time.perf_counter()
-              print(f"=== {label}: {' '.join(cmd)} (cwd={cwd}) ===", flush=True)
-              res = subprocess.run(cmd, cwd=str(cwd), input=input_bytes, capture_output=True)
-              dt = time.perf_counter() - st
-              print(f"    -> rc={res.returncode} ({dt:.2f}s)", flush=True)
-              if res.returncode != 0:
-                  if res.stdout:
-                      sys.stdout.write(res.stdout.decode("utf-8", errors="replace"))
-                  if res.stderr:
-                      sys.stderr.write(res.stderr.decode("utf-8", errors="replace"))
-                  sys.exit(res.returncode)
-              return res
-
-          def lock_dep_hashes(lock_path: pathlib.Path) -> set[str]:
-              text = lock_path.read_text(encoding="utf-8", errors="replace")
-              return set(re.findall(r'hash:\s*"([^"]+)"', text))
-
-          covered_hashes: set[str] = set()
-          root_lock = workspace / "package.lock"
-          if root_lock.is_file():
-              run_step("pkg fetch (root)", [blood_bin, "pkg", "fetch"], workspace)
-              covered_hashes.update(lock_dep_hashes(root_lock))
-
-          for sub_lock in sorted(workspace.rglob("package.lock")):
-              if sub_lock == root_lock:
-                  continue
-              sub_hashes = lock_dep_hashes(sub_lock)
-              if sub_hashes and not sub_hashes.issubset(covered_hashes):
-                  run_step(f"pkg fetch ({sub_lock.parent.relative_to(workspace)})", [blood_bin, "pkg", "fetch"], sub_lock.parent)
-                  covered_hashes.update(sub_hashes)
-
-          shared_db = db_root / "workspace"
-          shared_db.mkdir(parents=True, exist_ok=True)
-          run_step("check (workspace)", [blood_bin, "check", "--db", str(shared_db)], workspace)
-          run_step("lint (workspace)", [blood_bin, "lint", "--format=json", "--db", str(shared_db)], workspace)
-          run_step("test (workspace)", [blood_bin, "test", "--db", str(shared_db)], workspace)
-
-          for ws_file in sorted(workspace.glob("*/workspace.blood")):
-              sub_ws = ws_file.parent
-              sub_db = db_root / sub_ws.name
-              sub_db.mkdir(parents=True, exist_ok=True)
-              run_step(f"check ({sub_ws.name})", [blood_bin, "check", "--db", str(sub_db)], sub_ws)
-              run_step(f"lint ({sub_ws.name})", [blood_bin, "lint", "--format=json", "--db", str(sub_db)], sub_ws)
-              run_step(f"test ({sub_ws.name})", [blood_bin, "test", "--db", str(sub_db)], sub_ws)
-
-          out_path.parent.mkdir(parents=True, exist_ok=True)
-          cli_dir = workspace / "cli"
-          run_step(
-              "build unified fractalpus-native (--release)",
-              [blood_bin, "build", "--release", "-o", str(out_path), "--db", str(shared_db)],
-              cli_dir,
-          )
-          if not out_path.is_file():
-              print(f"ERROR: Unified binary not produced at {out_path}", file=sys.stderr)
-              sys.exit(1)
-
-          ver_res = run_step("self-verify version --json", [str(out_path), "version", "--json"], workspace)
-          ver = json.loads(ver_res.stdout.decode("utf-8"))
-          assert ver.get("ok") is True and ver.get("unified") is True and ver.get("crates") == 14, ver
-
-          st_res = run_step("self-verify self-test --json", [str(out_path), "self-test", "--json"], workspace)
-          st_data = json.loads(st_res.stdout.decode("utf-8"))
-          expected_14 = {
-              "kernel",
-              "hooks",
-              "bus_comms",
-              "autopilot",
-              "smartscripts",
-              "architect",
-              "memory",
-              "mcp",
-              "oracle_rsi",
-              "board_ship",
-              "octopus_brain",
-              "quality_gates",
-              "wire_mesh",
-              "cli",
-          }
-          assert st_data.get("ok") is True and st_data.get("passed") == 14 and st_data.get("total") == 14, st_data
-          assert set(st_data.get("crates", [])) == expected_14, st_data
-
-          allow_payload = json.dumps({"tool_name": "run_command", "tool_input": {"CommandLine": "git status"}}).encode("utf-8")
-          allow_res = run_step("self-verify hooks safety (allow)", [str(out_path), "hooks", "safety"], workspace, input_bytes=allow_payload)
-          allow_out = allow_res.stdout.decode("utf-8").strip()
-          if allow_out:
-              assert json.loads(allow_out).get("decision", "allow") not in ("deny", "block"), allow_out
-
-          deny_payload = json.dumps({"tool_name": "run_command", "tool_input": {"CommandLine": "git push --force origin main"}}).encode("utf-8")
-          deny_res = run_step("self-verify hooks safety (deny)", [str(out_path), "hooks", "safety"], workspace, input_bytes=deny_payload)
-          deny_data = json.loads(deny_res.stdout.decode("utf-8"))
-          assert deny_data.get("decision") == "deny", deny_data
-
-          github_env = os.environ.get("GITHUB_ENV")
-          if github_env:
-              with open(github_env, "a", encoding="utf-8") as fh:
-                  fh.write(f"FRACTALPUS_UNIFIED_NATIVE_BIN={out_path}\n")
-              print(f"Exported FRACTALPUS_UNIFIED_NATIVE_BIN={out_path}", flush=True)
-
-          print(f"Unified Blood CI phase completed in {time.perf_counter() - t0:.2f}s", flush=True)
-          PY
-
-      - name: Run fast Linux Python-to-Blood bridge smoke (no recompilation)
-        if: runner.os == 'Linux'
+      - name: Check, lint, test, neg-compile, build, and self-verify (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         env:
-          PYTHONPATH: ""
-          BLOOD_BIN: ""
-          FRACTALPUS_BLOOD_BIN: ""
-          FRACTALPUS_UNIFIED_NATIVE_BIN: ${{ env.FRACTALPUS_UNIFIED_NATIVE_BIN }}
-        run: |
-          set -euo pipefail
-          # Hide the Blood compiler dir from PATH during pytest so bridge tests
-          # never re-invoke `blood build` / `blood check` / `blood test`.
-          FILTERED_PATH="$(python -B -c '
-          import os, pathlib, sys
-          drop = pathlib.Path(sys.argv[1]).resolve()
-          kept = []
-          for entry in os.environ.get("PATH", "").split(os.pathsep):
-              if not entry:
-                  continue
-              cand = pathlib.Path(entry).resolve()
-              if cand == drop or drop in cand.parents:
-                  continue
-              kept.append(entry)
-          print(os.pathsep.join(kept))
-          ' "${{ runner.temp }}/blood-toolchain")"
-          PATH="${FILTERED_PATH}" python -B -m pytest -n auto -q \
-            tests/test_blood_1e_toolchain.py \
-            tests/test_r53_2_unified_native_blood_binary.py
+          BLOOD_DAEMON: "1"
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+          FP_BLOOD_NEG_DB: ${{ runner.temp }}/blood-neg-db
+          FP_UNIFIED_BIN_OUT: ${{ runner.temp }}/fractalpus-native${{ matrix.exe_ext }}
+          FP_SMARTSCRIPTS_BIN_OUT: ${{ runner.temp }}/fractalpus-smartscripts${{ matrix.exe_ext }}
+          FP_CACHE_DB_HIT: ${{ steps.cache-blood-db.outputs.cache-hit }}
+          FP_CACHE_DB_MATCHED_KEY: ${{ steps.cache-blood-db.outputs.cache-matched-key }}
+        run: bash fractalpus-native/ci/run_blood_ci.sh
 
-      - name: Prune Blood cache
-        if: always()
-        run: >
-          python -B fractalpus-native/toolchain/bootstrap_blood.py cache-prune
-          --blood-bin "${{ env.BLOOD_BIN }}"
-          --json
+      - name: Check, lint, test, neg-compile, build, and self-verify (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+          FP_BLOOD_NEG_DB: ${{ runner.temp }}/blood-neg-db
+          FP_UNIFIED_BIN_OUT: ${{ runner.temp }}/fractalpus-native${{ matrix.exe_ext }}
+          FP_SMARTSCRIPTS_BIN_OUT: ${{ runner.temp }}/fractalpus-smartscripts${{ matrix.exe_ext }}
+          FP_CACHE_DB_HIT: ${{ steps.cache-blood-db.outputs.cache-hit }}
+          FP_CACHE_DB_MATCHED_KEY: ${{ steps.cache-blood-db.outputs.cache-matched-key }}
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File fractalpus-native/ci/run_blood_ci.ps1
+
+      - name: Clean teardown (Unix)
+        if: always() && runner.os != 'Windows'
+        shell: bash
+        env:
+          BLOOD_DAEMON: "1"
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+        run: bash fractalpus-native/ci/teardown.sh
+
+      - name: Clean teardown (Windows)
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File fractalpus-native/ci/teardown.ps1
+
+      - name: Save shared Blood build DB
+        if: success() && steps.cache-blood-db.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/blood-db
+          key: ${{ matrix.blood_platform }}-blood-db-${{ hashFiles('fractalpus-native/**/*.blood', 'fractalpus-native/**/package.lock', 'fractalpus-native/blood-lint.json') }}
+
+      - name: Record E2E budget telemetry (Unix)
+        if: success() && runner.os != 'Windows'
+        shell: bash
+        env:
+          FP_CACHE_TC_HIT: ${{ steps.cache-blood-toolchain.outputs.cache-hit }}
+          FP_CACHE_DB_HIT: ${{ steps.cache-blood-db.outputs.cache-hit }}
+          FP_CACHE_DB_MATCHED_KEY: ${{ steps.cache-blood-db.outputs.cache-matched-key }}
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+          FP_UNIFIED_BIN_OUT: ${{ runner.temp }}/fractalpus-native${{ matrix.exe_ext }}
+          FP_SMARTSCRIPTS_BIN_OUT: ${{ runner.temp }}/fractalpus-smartscripts${{ matrix.exe_ext }}
+        run: bash fractalpus-native/ci/e2e_budget.sh
+
+      - name: Record E2E budget telemetry (Windows)
+        if: success() && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          FP_CACHE_TC_HIT: ${{ steps.cache-blood-toolchain.outputs.cache-hit }}
+          FP_CACHE_DB_HIT: ${{ steps.cache-blood-db.outputs.cache-hit }}
+          FP_CACHE_DB_MATCHED_KEY: ${{ steps.cache-blood-db.outputs.cache-matched-key }}
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+          FP_UNIFIED_BIN_OUT: ${{ runner.temp }}/fractalpus-native${{ matrix.exe_ext }}
+          FP_SMARTSCRIPTS_BIN_OUT: ${{ runner.temp }}/fractalpus-smartscripts${{ matrix.exe_ext }}
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File fractalpus-native/ci/e2e_budget.ps1

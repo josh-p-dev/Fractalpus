@@ -66,12 +66,24 @@ priv fn smoke_oracle_rsi() -> bool needs { std.sys.Fs, std.sys.Random } {
     }
 }
 
-priv fn smoke_board_ship() -> bool needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn smoke_board_ship_lease() -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
     provide { std.sys.Stdio.Capture } {
-        let c1 = board_ship_lease.run_cli_args(["--version"])
-        let c2 = board_ship_disjoint.run_cli_args(["--version"])
-        let c3 = board_ship_browser_mcp.run_cli_args(["--version"])
-        c1 == 0u8 && c2 == 0u8 && c3 == 0u8
+        let code = board_ship_lease.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_board_ship_disjoint() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = board_ship_disjoint.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_board_ship_browser_mcp() -> bool needs { std.sys.Dns, std.sys.Process, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = board_ship_browser_mcp.run_cli_args(["--version"])
+        code == 0u8
     }
 }
 
@@ -96,14 +108,45 @@ priv fn smoke_wire_mesh() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Ran
     }
 }
 
+priv fn sys_ffi_self_check() -> bool needs { AuditedCrypto } {
+    let digest = try sha256_bytes(std.bytes.of_str("abc"))
+    match digest {
+        .Ok(h) => h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        .Err(_) => false,
+    }
+}
+
+priv fn run_sys_ffi_cmd(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Stdio } fails { std.sys.IoError } {
+    let ok = sys_ffi_self_check()
+    let json = has_flag(args, "--json")
+    if !ok {
+        if json {
+            std.sys.Stdio.write_out("{\"ok\":false,\"crate\":\"sys_ffi\",\"sha256_ok\":false}\n")?
+        } else {
+            std.sys.Stdio.eprintln("fractalpus-native: sys_ffi SHA-256 self-check failed")
+        }
+        return 1u8
+    }
+    if json {
+        std.sys.Stdio.write_out("{\"ok\":true,\"crate\":\"sys_ffi\",\"sha256_ok\":true}\n")?
+    } else {
+        std.sys.Stdio.write_out("sys_ffi 0.1.0 (sha256: ok)\n")?
+    }
+    0u8
+}
+
+priv fn smoke_sys_ffi() -> bool needs { AuditedCrypto } {
+    sys_ffi_self_check()
+}
+
 priv fn smoke_cli() -> bool needs {} {
     let res = route_args(["health", "--json"])
     res.exit_code == 0u8 && std.text.contains(res.stdout, "\"native_unified\"")
 }
 
-priv fn run_self_test(json: bool) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, autopilot.Win32Kernel32 } fails { std.sys.IoError } {
+priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, autopilot.Win32Kernel32 } fails { std.sys.IoError } {
     let passed_crates: Vec<str> = []
-    let total: u64 = 14u64
+    let total: u64 = canonical_crates().len()
 
     if kernel_self_check() { passed_crates.push("kernel") }
     if smoke_hooks() { passed_crates.push("hooks") }
@@ -114,10 +157,13 @@ priv fn run_self_test(json: bool) -> u8 needs { std.sys.Clock, std.sys.Dns, std.
     if smoke_memory() { passed_crates.push("memory") }
     if smoke_mcp() { passed_crates.push("mcp") }
     if smoke_oracle_rsi() { passed_crates.push("oracle_rsi") }
-    if smoke_board_ship() { passed_crates.push("board_ship") }
+    if smoke_board_ship_lease() { passed_crates.push("board_ship_lease") }
+    if smoke_board_ship_disjoint() { passed_crates.push("board_ship_disjoint") }
+    if smoke_board_ship_browser_mcp() { passed_crates.push("board_ship_browser_mcp") }
     if smoke_octopus_brain() { passed_crates.push("octopus_brain") }
     if smoke_quality_gates() { passed_crates.push("quality_gates") }
     if smoke_wire_mesh() { passed_crates.push("wire_mesh") }
+    if smoke_sys_ffi() { passed_crates.push("sys_ffi") }
     if smoke_cli() { passed_crates.push("cli") }
 
     let passed = passed_crates.len()
@@ -177,7 +223,7 @@ priv fn run_board_cmd(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Dns, std
     }
 }
 
-priv fn run_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, autopilot.Win32Kernel32 } fails { std.sys.IoError } {
+priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, autopilot.Win32Kernel32 } fails { std.sys.IoError } {
     if args.is_empty() {
         return write_route_result(route_args(args))?
     }
@@ -214,12 +260,13 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.E
         "octopus-brain" => fractalpus_octopus_brain.run_cli_args(tail.view_of()),
         "quality-gates" => fractalpus_quality_gates.run_cli_args_with_fs(tail.view_of()),
         "wire-mesh" => wire_mesh.run_cli_args(tail.view_of()),
+        "sys-ffi" => run_sys_ffi_cmd(tail.view_of())?,
         _ => write_route_result(route_args(args))?,
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         let args = std.os.args()
         try {
             run_cli(args.view_of())?
@@ -244,7 +291,7 @@ priv fn write_cli_test_file(path: str, content: str) needs { std.sys.Fs } fails 
 }
 
 test "unified run_cli dispatches bus lifecycle, jev, and astra without bypassing unified dispatch" {
-    provide { std.sys.Host, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         let td = std.r#test.TempDir.with_prefix("cli-unified-bus-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()

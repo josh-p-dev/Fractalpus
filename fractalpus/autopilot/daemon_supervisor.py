@@ -47,6 +47,8 @@ SUBSYSTEM_NAMES: tuple[str, ...] = (
     "orphan_reaper",
     "stigmergic_reaper",
     "cerebellum",
+    "local_self_upgrade",
+    "smartscript_canary",
 )
 
 DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
@@ -56,7 +58,12 @@ DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
     "orphan_reaper": 60.0,
     "stigmergic_reaper": 60.0,
     "cerebellum": 120.0,
+    "local_self_upgrade": 60.0,
+    "smartscript_canary": 900.0,
 }
+
+DEFAULT_SUBSYSTEM_TIMEOUT_SECONDS: float = 30.0
+DEFAULT_LOCAL_UPGRADE_DEBOUNCE_SECONDS: float = 90.0
 
 WIN32_CREATE_BREAKAWAY_FROM_JOB: int = int(getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000))
 WIN32_CREATE_NEW_PROCESS_GROUP: int = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
@@ -316,6 +323,9 @@ class AutopilotDaemonSupervisor:
         subsystems: Sequence[str] | None = None,
         governor: DynamicResourceGovernor | None = None,
         cadences: Mapping[str, float] | None = None,
+        subsystem_timeout_seconds: float = DEFAULT_SUBSYSTEM_TIMEOUT_SECONDS,
+        subsystem_timeouts: Mapping[str, float] | None = None,
+        local_upgrade_debounce_seconds: float = DEFAULT_LOCAL_UPGRADE_DEBOUNCE_SECONDS,
         clock: Callable[[], float] = _now_ts,
         sleep_fn: Callable[[float], None] = time.sleep,
         pid_alive_checker: Callable[[int], bool] = is_pid_alive,
@@ -394,11 +404,19 @@ class AutopilotDaemonSupervisor:
             for k, v in cadences.items():
                 if k in self.cadences:
                     self.cadences[k] = max(0.0, float(v))
+        self.subsystem_timeout_seconds: float = max(0.05, float(subsystem_timeout_seconds))
+        self.subsystem_timeouts: dict[str, float] = {
+            k: max(0.05, float(v)) for k, v in (subsystem_timeouts or {}).items()
+        }
+        self.local_upgrade_debounce_seconds: float = max(0.0, float(local_upgrade_debounce_seconds))
 
         self._started_utc: str = _utc_iso(self._clock())
         self._tick_count: int = 0
         self._last_run_ts: dict[str, float] = {}
         self._last_receipts: dict[str, dict[str, Any]] = {}
+        self._in_flight: dict[str, dict[str, Any]] = {}
+        self._in_flight_lock = threading.Lock()
+        self._last_merge_seen_ts: float | None = None
         self._stop_requested: bool = False
         self._hook_watchdog: threading.Thread | None = None
         self._next_hook_check = 0.0
@@ -675,6 +693,293 @@ class AutopilotDaemonSupervisor:
             return dataclasses.asdict(report)
         return {"report": str(report)}
 
+    def _latest_merge_event_ts(self) -> float | None:
+        latest = self._last_merge_seen_ts
+        log_path = self.repo_dir / ".ops" / "autopilot" / "merge_train_v2.jsonl"
+        if log_path.is_file():
+            try:
+                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                for line in reversed(lines[-20:]):
+                    row = json.loads(line)
+                    if isinstance(row, dict) and row.get("merged_prs"):
+                        raw_ts = str(row.get("timestamp") or "").strip()
+                        if raw_ts:
+                            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                            ts_val = dt.timestamp()
+                            if latest is None or ts_val > latest:
+                                latest = ts_val
+                        break
+            except Exception:
+                pass
+        return latest
+
+    def _run_local_self_upgrade(self, *, dry_run: bool) -> dict[str, Any]:
+        if dry_run:
+            return {"dry_run": True, "status": "dry_run_fast_path"}
+        now_ts = self._clock()
+        last_merge = self._latest_merge_event_ts()
+        if (
+            self.local_upgrade_debounce_seconds > 0.0
+            and last_merge is not None
+            and (now_ts - last_merge) < self.local_upgrade_debounce_seconds
+        ):
+            remaining = round(self.local_upgrade_debounce_seconds - (now_ts - last_merge), 2)
+            return {
+                "status": "debounced",
+                "reason": "merge_burst_debounce",
+                "debounce_remaining_s": remaining,
+            }
+        if not (self.repo_dir / ".git").exists():
+            return {
+                "status": "skipped",
+                "reason": "not_a_git_repository",
+            }
+        try:
+            import importlib
+
+            mod = importlib.import_module("fractalpus.local_self_upgrade")
+        except ImportError:
+            return {
+                "status": "unavailable",
+                "reason": "fractalpus.local_self_upgrade_not_installed",
+            }
+        fn = (
+            getattr(mod, "run_local_self_upgrade", None)
+            or getattr(mod, "upgrade_local_main", None)
+            or getattr(mod, "run_upgrade", None)
+        )
+        if not callable(fn):
+            return {
+                "status": "unavailable",
+                "reason": "local_self_upgrade_entrypoint_missing",
+            }
+        try:
+            res = fn(repo_root=self.repo_dir, dry_run=False)
+        except TypeError:
+            res = fn(self.repo_dir)
+        return res if isinstance(res, dict) else {"status": "ok", "result": res}
+
+    def _run_smartscript_canary(self, *, dry_run: bool) -> dict[str, Any]:
+        if dry_run:
+            return {"dry_run": True, "status": "dry_run_fast_path"}
+        store_dir = self.repo_dir / ".ops" / "smartscripts"
+        if not store_dir.is_dir():
+            return {
+                "status": "skipped",
+                "reason": "smartscripts_store_absent",
+                "repo_root": str(self.repo_dir),
+                "store_dir": str(store_dir),
+                "heal": True,
+                "scanned": 0,
+                "healed": [],
+                "recovered": [],
+                "still_degraded": [],
+                "reports": [],
+                "capability_index_refreshed": False,
+                "healthy_skills_count": 0,
+            }
+        try:
+            import importlib
+
+            mod = importlib.import_module("fractalpus.smartscripts.canary")
+        except ImportError:
+            return {
+                "status": "unavailable",
+                "reason": "fractalpus.smartscripts.canary_not_installed",
+            }
+        entry_name: str | None = None
+        fn = None
+        for candidate in (
+            "run_canary_cycle",
+            "run_smartscript_canary",
+            "heal_degraded_smartscripts",
+        ):
+            attr = getattr(mod, candidate, None)
+            if callable(attr):
+                entry_name = candidate
+                fn = attr
+                break
+        if fn is None:
+            return {
+                "status": "unavailable",
+                "reason": "smartscript_canary_entrypoint_missing",
+            }
+        if entry_name == "run_smartscript_canary":
+            res = fn(repo_root=self.repo_dir, heal=True)
+        else:
+            try:
+                res = fn(repo_root=self.repo_dir, dry_run=False)
+            except TypeError:
+                res = fn(self.repo_dir)
+        return res if isinstance(res, dict) else {"status": "ok", "result": res}
+
+    def _subsystem_handlers(self) -> dict[str, Callable[..., dict[str, Any]]]:
+        return {
+            "merge_train": self._run_merge_train,
+            "heartbeat": self._run_heartbeat,
+            "ci_triage": self._run_ci_triage,
+            "orphan_reaper": self._run_orphan_reaper,
+            "stigmergic_reaper": self._run_stigmergic_reaper,
+            "cerebellum": self._run_cerebellum,
+            "local_self_upgrade": self._run_local_self_upgrade,
+            "smartscript_canary": self._run_smartscript_canary,
+        }
+
+    def _timeout_for_subsystem(self, name: str) -> float:
+        return self.subsystem_timeouts.get(name, self.subsystem_timeout_seconds)
+
+    def _check_stalled_in_flight(self, name: str, now_ts: float) -> SubsystemReceipt | None:
+        cadence = self.cadences[name]
+        with self._in_flight_lock:
+            existing = self._in_flight.get(name)
+            if existing is None:
+                return None
+            thread: threading.Thread = existing["thread"]
+            if thread.is_alive():
+                return SubsystemReceipt(
+                    name=name,
+                    ok=False,
+                    status="in_flight_timeout",
+                    ran_utc=_utc_iso(now_ts),
+                    duration_ms=0.0,
+                    cadence_sec=cadence,
+                    summary={"reason": "previous_execution_still_running"},
+                    error="previous_execution_still_running",
+                )
+            self._in_flight.pop(name, None)
+            return None
+
+    def _start_isolated_subsystem(
+        self,
+        name: str,
+        handler: Callable[..., dict[str, Any]],
+        *,
+        dry_run: bool,
+        now_ts: float,
+    ) -> dict[str, Any] | SubsystemReceipt:
+        cadence = self.cadences[name]
+        with self._in_flight_lock:
+            existing = self._in_flight.get(name)
+            if existing is not None:
+                thread: threading.Thread = existing["thread"]
+                if thread.is_alive():
+                    return SubsystemReceipt(
+                        name=name,
+                        ok=False,
+                        status="in_flight_timeout",
+                        ran_utc=_utc_iso(now_ts),
+                        duration_ms=0.0,
+                        cadence_sec=cadence,
+                        summary={"reason": "previous_execution_still_running"},
+                        error="previous_execution_still_running",
+                    )
+                self._in_flight.pop(name, None)
+
+            done_evt = threading.Event()
+            state: dict[str, Any] = {
+                "name": name,
+                "cadence": cadence,
+                "now_ts": now_ts,
+                "t0": time.perf_counter(),
+                "finished_at": None,
+                "done": done_evt,
+                "summary": None,
+                "error": None,
+            }
+
+            def _worker() -> None:
+                try:
+                    state["summary"] = handler(dry_run=dry_run)
+                except Exception as exc:
+                    state["error"] = f"{type(exc).__name__}: {exc}"
+                finally:
+                    finished_at = time.perf_counter()
+                    state["finished_at"] = finished_at
+                    state["elapsed_ms"] = round((finished_at - state["t0"]) * 1000.0, 2)
+                    done_evt.set()
+                    with self._in_flight_lock:
+                        if self._in_flight.get(name) is state:
+                            self._in_flight.pop(name, None)
+
+            worker_thread = threading.Thread(
+                target=_worker,
+                name=f"autopilot-{name}",
+                daemon=True,
+            )
+            state["thread"] = worker_thread
+            self._in_flight[name] = state
+            worker_thread.start()
+            return state
+
+    def _finalize_isolated_subsystem(
+        self,
+        state: dict[str, Any],
+        *,
+        dry_run: bool,
+        timeout_s: float,
+    ) -> SubsystemReceipt:
+        name = str(state["name"])
+        cadence = float(state["cadence"])
+        now_ts = float(state["now_ts"])
+        t0 = float(state["t0"])
+        done_evt: threading.Event = state["done"]
+        remaining = max(0.0, timeout_s - (time.perf_counter() - t0))
+        finished = done_evt.wait(timeout=remaining)
+        self._last_run_ts[name] = now_ts
+        finished_at = state.get("finished_at")
+        elapsed_s = (
+            (float(finished_at) - t0)
+            if isinstance(finished_at, (int, float))
+            else (time.perf_counter() - t0)
+        )
+        if not finished or elapsed_s > timeout_s:
+            elapsed_ms = round(elapsed_s * 1000.0, 2)
+            receipt = SubsystemReceipt(
+                name=name,
+                ok=False,
+                status="timeout",
+                ran_utc=_utc_iso(now_ts),
+                duration_ms=elapsed_ms,
+                cadence_sec=cadence,
+                summary={"timeout_seconds": timeout_s, "isolated_worker": True},
+                error=f"subsystem_timeout:{timeout_s}s",
+            )
+            self._last_receipts[name] = receipt.to_dict()
+            return receipt
+
+        elapsed_ms = float(state.get("elapsed_ms", 0.0))
+        err = state.get("error")
+        if err is not None:
+            receipt = SubsystemReceipt(
+                name=name,
+                ok=False,
+                status="error",
+                ran_utc=_utc_iso(now_ts),
+                duration_ms=elapsed_ms,
+                cadence_sec=cadence,
+                summary={},
+                error=str(err),
+            )
+            self._last_receipts[name] = receipt.to_dict()
+            return receipt
+
+        summary = state.get("summary")
+        summary_dict = summary if isinstance(summary, dict) else {"result": summary}
+        if name == "merge_train" and summary_dict.get("merged_prs"):
+            self._last_merge_seen_ts = now_ts
+        receipt = SubsystemReceipt(
+            name=name,
+            ok=True,
+            status="dry_run" if dry_run else "ok",
+            ran_utc=_utc_iso(now_ts),
+            duration_ms=elapsed_ms,
+            cadence_sec=cadence,
+            summary=summary_dict,
+            error=None,
+        )
+        self._last_receipts[name] = receipt.to_dict()
+        return receipt
+
     def _dispatch_subsystem(
         self,
         name: str,
@@ -683,6 +988,10 @@ class AutopilotDaemonSupervisor:
         now_ts: float,
         force: bool,
     ) -> SubsystemReceipt:
+        stalled = self._check_stalled_in_flight(name, now_ts)
+        if stalled is not None:
+            self._last_receipts[name] = stalled.to_dict()
+            return stalled
         cadence = self.cadences[name]
         last_ts = self._last_run_ts.get(name)
         if not force and last_ts is not None and (now_ts - last_ts) < cadence:
@@ -698,47 +1007,14 @@ class AutopilotDaemonSupervisor:
                 error=None,
             )
 
-        handlers: dict[str, Callable[..., dict[str, Any]]] = {
-            "merge_train": self._run_merge_train,
-            "heartbeat": self._run_heartbeat,
-            "ci_triage": self._run_ci_triage,
-            "orphan_reaper": self._run_orphan_reaper,
-            "stigmergic_reaper": self._run_stigmergic_reaper,
-            "cerebellum": self._run_cerebellum,
-        }
-
-        t0 = time.perf_counter()
-        try:
-            summary = handlers[name](dry_run=dry_run)
-            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            self._last_run_ts[name] = now_ts
-            receipt = SubsystemReceipt(
-                name=name,
-                ok=True,
-                status="dry_run" if dry_run else "ok",
-                ran_utc=_utc_iso(now_ts),
-                duration_ms=elapsed_ms,
-                cadence_sec=cadence,
-                summary=summary if isinstance(summary, dict) else {"result": summary},
-                error=None,
-            )
-            self._last_receipts[name] = receipt.to_dict()
-            return receipt
-        except Exception as exc:
-            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            self._last_run_ts[name] = now_ts
-            receipt = SubsystemReceipt(
-                name=name,
-                ok=False,
-                status="error",
-                ran_utc=_utc_iso(now_ts),
-                duration_ms=elapsed_ms,
-                cadence_sec=cadence,
-                summary={},
-                error=f"{type(exc).__name__}: {exc}",
-            )
-            self._last_receipts[name] = receipt.to_dict()
-            return receipt
+        handler = self._subsystem_handlers()[name]
+        started = self._start_isolated_subsystem(name, handler, dry_run=dry_run, now_ts=now_ts)
+        if isinstance(started, SubsystemReceipt):
+            self._last_receipts[name] = started.to_dict()
+            return started
+        return self._finalize_isolated_subsystem(
+            started, dry_run=dry_run, timeout_s=self._timeout_for_subsystem(name)
+        )
 
     # ------------------------------------------------------------------
     # Lifecycle methods: tick, run_forever, start, stop, status
@@ -747,7 +1023,7 @@ class AutopilotDaemonSupervisor:
         _atomic_write_json(self.status_path, payload)
 
     def tick(self, *, dry_run: bool = False, force_all: bool = True) -> dict[str, Any]:
-        """Run one coordinated pass across all 6 subsystems and persist atomic heartbeat."""
+        """Run one coordinated non-blocking pass across active subsystems and persist heartbeat."""
         t0 = time.perf_counter()
         now_ts = self._clock()
         now_iso = _utc_iso(now_ts)
@@ -759,13 +1035,53 @@ class AutopilotDaemonSupervisor:
         subsystems_out: dict[str, dict[str, Any]] = {}
         errors: list[str] = []
 
+        handlers = self._subsystem_handlers()
+        pending_states: list[tuple[str, dict[str, Any]]] = []
+        immediate_receipts: dict[str, SubsystemReceipt] = {}
+
         for name in self.active_subsystems:
-            receipt = self._dispatch_subsystem(
-                name,
-                dry_run=dry_run,
-                now_ts=now_ts,
-                force=force_all,
+            stalled = self._check_stalled_in_flight(name, now_ts)
+            if stalled is not None:
+                self._last_receipts[name] = stalled.to_dict()
+                immediate_receipts[name] = stalled
+                continue
+            cadence = self.cadences[name]
+            last_ts = self._last_run_ts.get(name)
+            if not force_all and last_ts is not None and (now_ts - last_ts) < cadence:
+                prev = self._last_receipts.get(name)
+                immediate_receipts[name] = SubsystemReceipt(
+                    name=name,
+                    ok=True,
+                    status="skipped",
+                    ran_utc=str(prev.get("ran_utc")) if isinstance(prev, dict) else now_iso,
+                    duration_ms=0.0,
+                    cadence_sec=cadence,
+                    summary={"reason": "cadence_not_elapsed"},
+                    error=None,
+                )
+                continue
+            started = self._start_isolated_subsystem(
+                name, handlers[name], dry_run=dry_run, now_ts=now_ts
             )
+            if isinstance(started, SubsystemReceipt):
+                self._last_receipts[name] = started.to_dict()
+                immediate_receipts[name] = started
+            else:
+                pending_states.append((name, started))
+
+        # Collect isolated worker results ordered by ascending deadline so tight budgets fail promptly.
+        for name, state in sorted(
+            pending_states, key=lambda item: self._timeout_for_subsystem(item[0])
+        ):
+            receipt = self._finalize_isolated_subsystem(
+                state,
+                dry_run=dry_run,
+                timeout_s=self._timeout_for_subsystem(name),
+            )
+            immediate_receipts[name] = receipt
+
+        for name in self.active_subsystems:
+            receipt = immediate_receipts[name]
             subsystems_out[name] = receipt.to_dict()
             if not receipt.ok and receipt.error:
                 errors.append(f"{name}: {receipt.error}")

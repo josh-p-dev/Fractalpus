@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import argparse
+from array import array
 import json
+import math
 import os
 from pathlib import Path
+import sys
 import wave
 
-import numpy as np
 import pytest
-import soundfile as sf
 
 from fractalpus.cli import main as cli_main
 from fractalpus.commands.podcast_cmd import COMMAND_SPEC as PODCAST_COMMAND_SPEC
@@ -231,21 +232,49 @@ def test_discover_native_binary_finds_home_bin_candidates(
     assert humanizer_bridge.discover_native_binary() == str(fp_bin.resolve())
 
 
+def _write_pcm16_wav(path: Path, samples: list[float], sample_rate: int) -> None:
+    pcm = array("h", (max(-32768, min(32767, int(round(s * 32767.0)))) for s in samples))
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm.tobytes())
+
+
+def _read_pcm16_stats(path: Path) -> tuple[int, int, int, int, float, float]:
+    with wave.open(str(path), "rb") as wf:
+        nchannels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        framerate = wf.getframerate()
+        nframes = wf.getnframes()
+        raw = wf.readframes(nframes)
+    pcm = array("h")
+    pcm.frombytes(raw)
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    floats = [s / 32768.0 for s in pcm]
+    rms = math.sqrt(sum(x * x for x in floats) / float(len(floats))) if floats else 0.0
+    peak = max((abs(x) for x in floats), default=0.0)
+    return nchannels, sampwidth, framerate, nframes, rms, peak
+
+
 def _write_test_chapter_wavs(out_dir: Path, sample_rate: int = 24000) -> tuple[Path, Path, int]:
-    t = np.linspace(0.0, 1.0, sample_rate, endpoint=False, dtype=np.float32)
-    ch1 = 0.01 * np.sin(2.0 * np.pi * 440.0 * t)
-    ch2 = 0.02 * np.sin(2.0 * np.pi * 660.0 * t)
+    two_pi_over_sr = (2.0 * math.pi) / float(sample_rate)
+    ch1 = [0.01 * math.sin(two_pi_over_sr * 440.0 * i) for i in range(sample_rate)]
+    ch2 = [0.02 * math.sin(two_pi_over_sr * 660.0 * i) for i in range(sample_rate)]
     # Inject a short loud burst so RMS normalization pushes the burst past PEAK_CEILING.
     burst_len = max(1, sample_rate // 100)
-    ch2[sample_rate // 2 : sample_rate // 2 + burst_len] = 0.99 * np.sin(
-        2.0 * np.pi * 880.0 * t[:burst_len]
-    )
+    burst_start = sample_rate // 2
+    for j in range(burst_len):
+        ch2[burst_start + j] = 0.99 * math.sin(two_pi_over_sr * 880.0 * j)
 
     ch1_path = out_dir / "ch_01.wav"
     ch2_path = out_dir / "ch_02.wav"
-    sf.write(str(ch1_path), ch1, sample_rate, subtype="FLOAT")
-    sf.write(str(ch2_path), ch2, sample_rate, subtype="FLOAT")
-    return ch1_path, ch2_path, int(ch1.size + ch2.size)
+    _write_pcm16_wav(ch1_path, ch1, sample_rate)
+    _write_pcm16_wav(ch2_path, ch2, sample_rate)
+    return ch1_path, ch2_path, len(ch1) + len(ch2)
 
 
 def test_master_chapters_python_stitches_and_limits_without_ffmpeg(tmp_path: Path) -> None:
@@ -256,18 +285,39 @@ def test_master_chapters_python_stitches_and_limits_without_ffmpeg(tmp_path: Pat
     assert _master_chapters_python([ch1_path, ch2_path], out_wav) is True
     assert out_wav.is_file()
 
-    with wave.open(str(out_wav), "rb") as wf:
-        assert wf.getnchannels() == 1
-        assert wf.getsampwidth() == 2
-        assert wf.getframerate() == sample_rate
-        assert wf.getnframes() == expected_frames
-        raw = wf.readframes(wf.getnframes())
+    nchannels, sampwidth, framerate, nframes, rms, peak = _read_pcm16_stats(out_wav)
+    assert nchannels == 1
+    assert sampwidth == 2
+    assert framerate == sample_rate
+    assert nframes == expected_frames
 
-    pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    rms = float(np.sqrt(np.mean(np.square(pcm))))
-    peak = float(np.max(np.abs(pcm)))
     quantization_margin = 1.0 / 32768.0
+    assert 0.04 <= rms <= TARGET_RMS + 0.02
+    assert peak <= PEAK_CEILING + quantization_margin
 
+
+def test_master_chapters_python_stdlib_fallback_without_numpy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sample_rate = 24000
+    ch1_path, ch2_path, expected_frames = _write_test_chapter_wavs(tmp_path, sample_rate=sample_rate)
+    out_wav = tmp_path / "mastered_stdlib.wav"
+
+    monkeypatch.setitem(sys.modules, "numpy", None)
+    monkeypatch.setitem(sys.modules, "soundfile", None)
+    monkeypatch.setattr(podcast_pipeline, "discover_kokoro_runtime", lambda **_kwargs: {})
+
+    assert _master_chapters_python([ch1_path, ch2_path], out_wav) is True
+    assert out_wav.is_file()
+
+    nchannels, sampwidth, framerate, nframes, rms, peak = _read_pcm16_stats(out_wav)
+    assert nchannels == 1
+    assert sampwidth == 2
+    assert framerate == sample_rate
+    assert nframes == expected_frames
+
+    quantization_margin = 1.0 / 32768.0
     assert 0.04 <= rms <= TARGET_RMS + 0.02
     assert peak <= PEAK_CEILING + quantization_margin
 
@@ -343,13 +393,10 @@ def test_render_episode_uses_python_mastering_when_ffmpeg_missing(
     podcast_wav = Path(str(receipt["podcast_wav"]))
     assert podcast_wav.is_file()
 
-    with wave.open(str(podcast_wav), "rb") as wf:
-        assert wf.getsampwidth() == 2
-        assert wf.getnframes() == expected_frames
-        raw = wf.readframes(wf.getnframes())
-
-    pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    assert float(np.max(np.abs(pcm))) <= PEAK_CEILING + (1.0 / 32768.0)
+    _nchannels, sampwidth, _framerate, nframes, _rms, peak = _read_pcm16_stats(podcast_wav)
+    assert sampwidth == 2
+    assert nframes == expected_frames
+    assert peak <= PEAK_CEILING + (1.0 / 32768.0)
 
 
 def test_prose_slop_auditor_flags_cliches_sycophancy_metaphors_and_leaks() -> None:

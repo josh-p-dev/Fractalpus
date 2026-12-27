@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from array import array
 from collections.abc import Mapping, Sequence
 import json
+import math
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from typing import Any
 import wave
 
@@ -764,6 +767,93 @@ def verify_manifest(
     }
 
 
+def _master_chapters_stdlib(chapter_wavs: Sequence[Path], out_wav: Path) -> bool:
+    """Pure-stdlib PCM_16 WAV stitching, RMS normalization, and soft-knee limiting."""
+    samples: list[float] = []
+    target_sr: int | None = None
+
+    try:
+        for path in chapter_wavs:
+            with wave.open(str(path), "rb") as wf:
+                nchannels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+                sr = wf.getframerate()
+                nframes = wf.getnframes()
+                if sampwidth != 2 or nchannels < 1 or sr <= 0:
+                    return False
+                raw = wf.readframes(nframes)
+
+            pcm = array("h")
+            pcm.frombytes(raw)
+            if sys.byteorder != "little":
+                pcm.byteswap()
+            if not pcm:
+                continue
+
+            if nchannels == 1:
+                ch_samples = [s / 32768.0 for s in pcm]
+            else:
+                inv_scale = 1.0 / (32768.0 * float(nchannels))
+                ch_samples = [
+                    sum(pcm[i : i + nchannels]) * inv_scale
+                    for i in range(0, len(pcm) - (len(pcm) % nchannels), nchannels)
+                ]
+            if not ch_samples:
+                continue
+
+            if target_sr is None:
+                target_sr = int(sr)
+            elif int(sr) != target_sr and len(ch_samples) > 1:
+                src_len = len(ch_samples)
+                new_len = max(1, int(round(src_len * (float(target_sr) / float(sr)))))
+                if new_len == 1:
+                    ch_samples = [ch_samples[0]]
+                else:
+                    scale = float(src_len - 1) / float(new_len - 1)
+                    resampled: list[float] = []
+                    for idx in range(new_len):
+                        pos = idx * scale
+                        lo = int(pos)
+                        hi = min(lo + 1, src_len - 1)
+                        frac = pos - lo
+                        resampled.append(ch_samples[lo] * (1.0 - frac) + ch_samples[hi] * frac)
+                    ch_samples = resampled
+
+            samples.extend(ch_samples)
+
+        if not samples or target_sr is None:
+            return False
+
+        rms = math.sqrt(sum(x * x for x in samples) / float(len(samples)))
+        gain = (TARGET_RMS / rms) if rms > 1e-6 else 1.0
+        knee = 0.70 * PEAK_CEILING
+        headroom = PEAK_CEILING - knee
+
+        out_pcm = array("h")
+        for x in samples:
+            v = x * gain
+            av = abs(v)
+            if av > knee:
+                v = math.copysign(knee + headroom * math.tanh((av - knee) / headroom), v)
+            if v > PEAK_CEILING:
+                v = PEAK_CEILING
+            elif v < -PEAK_CEILING:
+                v = -PEAK_CEILING
+            out_pcm.append(max(-32768, min(32767, int(round(v * 32767.0)))))
+
+        if sys.byteorder != "little":
+            out_pcm.byteswap()
+
+        with wave.open(str(out_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(target_sr)
+            wf.writeframes(out_pcm.tobytes())
+        return out_wav.is_file()
+    except (OSError, wave.Error, ValueError):
+        return False
+
+
 def _master_chapters_python(
     chapter_wavs: Sequence[Path],
     out_wav: Path,
@@ -829,30 +919,31 @@ def _master_chapters_python(
                 py = str(runtime["python"])
         except Exception:
             py = None
-    if not py:
-        return False
+    if py:
+        try:
+            proc = subprocess.run(
+                [
+                    py,
+                    "-c",
+                    _PYTHON_MASTER_SCRIPT,
+                    json.dumps([str(p) for p in existing]),
+                    str(out_wav),
+                ],
+                shell=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=600.0,
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+            if proc.returncode == 0 and out_wav.is_file():
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
 
-    try:
-        proc = subprocess.run(
-            [
-                py,
-                "-c",
-                _PYTHON_MASTER_SCRIPT,
-                json.dumps([str(p) for p in existing]),
-                str(out_wav),
-            ],
-            shell=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=600.0,
-            check=False,
-            **windows_silent_subprocess_kwargs(),
-        )
-        return proc.returncode == 0 and out_wav.is_file()
-    except (OSError, subprocess.SubprocessError):
-        return False
+    return _master_chapters_stdlib(existing, out_wav)
 
 
 def _measure_audio_duration(audio_path: Path) -> float:

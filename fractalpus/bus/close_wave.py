@@ -263,6 +263,7 @@ def run_post_wave_consolidation(
                 if isinstance(result, dict):
                     updated_result = dict(result)
                     updated_result["s2_trace_distill"] = distill_res
+                    orig_sha256 = updated_result.get("receipt_sha256")
                     if "receipt_sha256" in updated_result:
                         unsigned_receipt = {
                             k: v
@@ -272,26 +273,61 @@ def run_post_wave_consolidation(
                         updated_result["receipt_sha256"] = sleep_engine._sha256_canonical(
                             unsigned_receipt
                         )
-                    receipt_path_raw = updated_result.get("receipt_path")
-                    if receipt_path_raw:
-                        candidate_receipt_path = pathlib.Path(str(receipt_path_raw))
-                    else:
-                        wave_for_path = str(
-                            updated_result["wave_id"]
-                            if "wave_id" in updated_result
-                            and updated_result["wave_id"] is not None
-                            else resolved_wave
-                        )
-                        safe_wave = sleep_engine._slugify(wave_for_path, max_len=48)
-                        candidate_receipt_path = (
-                            pathlib.Path(resolved_ops)
-                            / "consolidation"
-                            / f"post_wave_{safe_wave}_receipt.json"
-                        )
-                    if candidate_receipt_path.is_file():
-                        sleep_engine._atomic_write_json(
-                            candidate_receipt_path, updated_result
-                        )
+                    can_update_persisted = (
+                        bool(orig_sha256)
+                        and updated_result.get("status") != "error"
+                        and not updated_result.get("error")
+                    )
+                    if can_update_persisted:
+                        receipt_path_raw = updated_result.get("receipt_path")
+                        if receipt_path_raw:
+                            candidate_receipt_path = pathlib.Path(str(receipt_path_raw))
+                        else:
+                            wave_for_path = str(
+                                updated_result["wave_id"]
+                                if "wave_id" in updated_result
+                                and updated_result["wave_id"] is not None
+                                else resolved_wave
+                            )
+                            safe_wave = sleep_engine._slugify(wave_for_path, max_len=48)
+                            candidate_receipt_path = (
+                                pathlib.Path(resolved_ops)
+                                / "consolidation"
+                                / f"post_wave_{safe_wave}_receipt.json"
+                            )
+                        if candidate_receipt_path.is_file():
+                            disk_receipt = json.loads(
+                                candidate_receipt_path.read_text(encoding="utf-8")
+                            )
+                            if (
+                                isinstance(disk_receipt, dict)
+                                and disk_receipt.get("receipt_sha256") == orig_sha256
+                            ):
+                                sleep_engine._atomic_write_json(
+                                    candidate_receipt_path, updated_result
+                                )
+                                sleep_engine._append_jsonl_line(
+                                    candidate_receipt_path.parent
+                                    / "post_wave_receipts.jsonl",
+                                    {
+                                        "schema_version": updated_result.get(
+                                            "schema_version",
+                                            getattr(sleep_engine, "SCHEMA_VERSION", "1.0"),
+                                        ),
+                                        "wave_id": str(
+                                            updated_result.get("wave_id", resolved_wave)
+                                        ),
+                                        "evaluated_utc": updated_result.get("evaluated_utc"),
+                                        "wall_clock_ms": updated_result.get("wall_clock_ms"),
+                                        "budget_exhausted": bool(
+                                            updated_result.get("budget_exhausted", False)
+                                        ),
+                                        "all_stages_ok": updated_result.get("all_stages_ok"),
+                                        "receipt_sha256": updated_result["receipt_sha256"],
+                                        "supersedes_receipt_sha256": orig_sha256,
+                                        "receipt_path": str(candidate_receipt_path),
+                                    },
+                                )
                     result = updated_result
             except Exception:
                 pass

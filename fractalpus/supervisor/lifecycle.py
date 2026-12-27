@@ -1385,12 +1385,10 @@ def _run_lifecycle_action(
     cfg = load_config_fn(repo_root)
     paths = resolve_paths_fn(repo_root, cfg=cfg)
     ops_dir = resolve_lifecycle_ops_dir(repo_root, ops_dir_arg, paths=paths)
-    if str(current_md_arg or "").strip():
-        current_md_path = pathlib.Path(current_md_arg)
-    else:
-        raw_cur = str(paths.get("current_state_path") or ".ops/CURRENT.md").strip()
-        cur_p = pathlib.Path(raw_cur)
-        current_md_path = cur_p if cur_p.is_absolute() else (repo_root / cur_p)
+    canonical_board = repo_root / ".ops" / "CURRENT.md"
+    raw_cur = str(paths.get("current_state_path") or "").strip()
+    configured_board = repo_root / raw_cur if raw_cur else canonical_board
+    current_md_path = pathlib.Path(current_md_arg) if str(current_md_arg or "").strip() else configured_board
 
     if str(handoff_out_arg or "").strip():
         ho_p = pathlib.Path(handoff_out_arg)
@@ -1405,6 +1403,11 @@ def _run_lifecycle_action(
         handoff_md_path = handoff_json_path.with_suffix(".md")
 
     gh_repo = str((cfg.get("github") or {}).get("repo") or cfg.get("github_repo") or "").strip()
+    if action == "rotate-shift":
+        boards = {configured_board.resolve(), current_md_path.resolve(), canonical_board.resolve()}
+        if any(path.resolve() in boards for path in (handoff_json_path, handoff_md_path)):
+            raise ValueError("rotate-shift handoff would overwrite the current board")
+
     manifest_path = pathlib.Path(manifest).resolve() if str(manifest or "").strip() else None
     snap_fn = snapshot_fn or collect_live_shift_snapshot
     snapshot = snap_fn(
@@ -1666,7 +1669,8 @@ def _run_lifecycle_action(
                 pin_error = {"conversation_id": clean_new_cid, "error": str(exc)}
 
     current_md_info: dict[str, Any] = {"path": str(current_md_path), "updated": False}
-    if not dry_run:
+    # Rotation publishes SHIFT_HANDOFF.* only. The project owns the live wave board.
+    if action == "close-wave" and not dry_run:
         max_chars = int(resolve_shift_budgets_fn(repo_root, cfg=cfg).get("max_current_chars", 4096))
         summary_lines = [
             "# Live Ops Board (`.ops/CURRENT.md`)",

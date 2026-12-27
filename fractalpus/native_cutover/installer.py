@@ -43,6 +43,7 @@ from fractalpus.native_cutover.manifest import (
     verify_manifest_directory,
     write_sha256sums,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
 ALLOWED_GITHUB_HOSTS = frozenset(
@@ -191,6 +192,7 @@ def _run_smoke_command(cmd: list[str], *, expect_json_ok: bool, timeout: float) 
             text=True,
             timeout=timeout,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired:
         return {"ok": False, "command": cmd, "returncode": None, "reason": "smoke_timeout"}

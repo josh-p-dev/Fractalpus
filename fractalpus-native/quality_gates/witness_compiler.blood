@@ -1,0 +1,2546 @@
+namespace fractalpus_quality_gates
+
+// Deterministic Graveyard Witness Compiler, Spam Purger, and Replay Engine.
+// Zero std.Unsafe, zero std.crypto, zero std.sys.Fs.
+// Uses std.SecureMap (SipHash keyed) via std.json.decode_secure_map for all
+// untrusted JSONL parsing and pure FNV-1a 64-bit hashing for witness_id.
+
+pub struct WitnessDecodeError {
+    pub line: u64,
+    pub code: str,
+    pub detail: str,
+}
+
+pub struct WitnessExtraField {
+    pub key: str,
+    pub raw_json: str,
+}
+
+pub struct GraveyardWitness {
+    pub witness_id: str,
+    pub schema_version: str,
+    pub source: str,
+    pub severity: str,
+    pub kind: str,
+    pub pattern: str,
+    pub target_glob: str,
+    pub target_globs: Vec<str>,
+    pub title: str,
+    pub trigger_matcher: str,
+    pub tags: Vec<str>,
+    pub extra_fields: Vec<WitnessExtraField>,
+    pub prevented_count: u64,
+    pub prevented_count_present: bool,
+    pub replay_count: u64,
+    pub active: bool,
+}
+
+pub struct WitnessCatch {
+    pub witness_id: str,
+    pub severity: str,
+    pub title: str,
+    pub target_path: str,
+    pub matched_pattern: str,
+    pub new_prevented_count: u64,
+}
+
+pub struct SpamPurgeResult {
+    pub cleaned_jsonl: str,
+    pub purged_count: u64,
+    pub kept_count: u64,
+}
+
+pub struct WitnessReplayResult {
+    pub ok: bool,
+    pub total_replayed: u64,
+    pub total_caught: u64,
+    pub catches: Vec<WitnessCatch>,
+    pub updated_witnesses: Vec<GraveyardWitness>,
+    pub updated_jsonl: str,
+}
+
+// ============================================================================
+// 1. Pure FNV-1a 64-bit Deterministic Hashing
+// ============================================================================
+
+@overflow(wrap)
+priv fn wc_fnv1a_64_step(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 0x100000001b3u64
+}
+
+priv fn wc_fnv1a_64(data: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let n = data.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        h = wc_fnv1a_64_step(h, data.byte(i))
+        continue(i + 1)
+    }
+    h
+}
+
+priv fn wc_hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn wc_u64_hex16(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    loop (shift: u64 = 60) {
+        let nib = ((v >> shift) & 0x0Fu64).to_u8()
+        out.push_byte(wc_hex_nibble(nib))
+        if shift == 0 { break }
+        continue(shift - 4)
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+priv fn wc_push_len_prefixed(mut out: std.bytes.Bytes, s: str) {
+    out.push_u64(s.len())
+    out.push_byte(58)
+    out.push_str(s)
+    out.push_byte(59)
+}
+
+priv fn wc_witness_id(
+    source: str,
+    severity: str,
+    kind: str,
+    pattern: str,
+    canonical_globs: [str],
+) -> str {
+    let scope_len: u64 = 0
+    for g in canonical_globs {
+        scope_len += g.len() + 12
+    }
+    let out = std.bytes.Bytes.with_capacity(
+        source.len() + severity.len() + kind.len() + pattern.len() + scope_len + 64,
+    )
+    wc_push_len_prefixed(mut out, source)
+    wc_push_len_prefixed(mut out, severity)
+    wc_push_len_prefixed(mut out, kind)
+    wc_push_len_prefixed(mut out, pattern)
+    out.push_u64(canonical_globs.len())
+    out.push_byte(58)
+    for g in canonical_globs {
+        wc_push_len_prefixed(mut out, g)
+    }
+    let key = out.to_str() ?? ""
+    wc_u64_hex16(wc_fnv1a_64(key))
+}
+
+// ============================================================================
+// 2. Text, Strict Field Validation & SecureMap JSON Helpers
+// ============================================================================
+
+priv fn wc_strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        let tail: view str = s[3..]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+priv fn wc_slice_owned(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() { return "" }
+    let hi = if end > s.len() { s.len() } else { end }
+    let sub: view str = s[start..hi]
+    sub.to_owned()
+}
+
+priv fn wc_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn wc_is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn wc_is_word(b: u8) -> bool {
+    wc_is_alpha(b) || wc_is_digit(b) || b == 95
+}
+
+priv fn wc_is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+priv fn wc_is_valid_kind(kind: str) -> bool {
+    kind == "substring"
+        || kind == "diff_pattern"
+        || kind == "path_regex"
+        || kind == "numeric_invariant"
+}
+
+priv fn wc_clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for s in xs {
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn wc_clone_extra_fields(xs: [WitnessExtraField]) -> Vec<WitnessExtraField> {
+    let out: Vec<WitnessExtraField> = Vec.with_capacity(xs.len())
+    for e in xs {
+        out.push(WitnessExtraField { key: e.key.clone(), raw_json: e.raw_json.clone() })
+    }
+    out
+}
+
+priv fn wc_clone_witness(w: GraveyardWitness) -> GraveyardWitness {
+    GraveyardWitness {
+        witness_id: w.witness_id.clone(),
+        schema_version: w.schema_version.clone(),
+        source: w.source.clone(),
+        severity: w.severity.clone(),
+        kind: w.kind.clone(),
+        pattern: w.pattern.clone(),
+        target_glob: w.target_glob.clone(),
+        target_globs: wc_clone_str_vec(w.target_globs.view_of()),
+        title: w.title.clone(),
+        trigger_matcher: w.trigger_matcher.clone(),
+        tags: wc_clone_str_vec(w.tags.view_of()),
+        extra_fields: wc_clone_extra_fields(w.extra_fields.view_of()),
+        prevented_count: w.prevented_count,
+        prevented_count_present: w.prevented_count_present,
+        replay_count: w.replay_count,
+        active: w.active,
+    }
+}
+
+priv fn wc_str_vec_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    loop (i: u64 = 0) {
+        if i >= a.len() { return true }
+        if a[i] != b[i] { return false }
+        continue(i + 1)
+    }
+}
+
+priv fn wc_extra_fields_eq(a: [WitnessExtraField], b: [WitnessExtraField]) -> bool {
+    if a.len() != b.len() { return false }
+    loop (i: u64 = 0) {
+        if i >= a.len() { return true }
+        if a[i].key != b[i].key || a[i].raw_json != b[i].raw_json {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn wc_witnesses_non_counter_conflict(a: GraveyardWitness, b: GraveyardWitness) -> bool {
+    a.schema_version != b.schema_version
+        || a.source != b.source
+        || a.severity != b.severity
+        || a.kind != b.kind
+        || a.pattern != b.pattern
+        || !wc_str_vec_eq(a.target_globs.view_of(), b.target_globs.view_of())
+        || a.title != b.title
+        || a.trigger_matcher != b.trigger_matcher
+        || !wc_str_vec_eq(a.tags.view_of(), b.tags.view_of())
+        || !wc_extra_fields_eq(a.extra_fields.view_of(), b.extra_fields.view_of())
+        || a.active != b.active
+}
+
+priv fn wc_witnesses_conflict(a: GraveyardWitness, b: GraveyardWitness) -> bool {
+    wc_witnesses_non_counter_conflict(a, b)
+        || a.prevented_count != b.prevented_count
+        || a.prevented_count_present != b.prevented_count_present
+        || a.replay_count != b.replay_count
+}
+
+// Strict optional string extraction preserving presence distinction:
+// absent -> .None, present string -> .Some(val), present non-string -> fails closed!
+priv fn wc_map_require_present_opt_str(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    line_no: u64,
+) -> Option<str> fails { WitnessDecodeError } {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    match v.as_str_view() {
+        .Some(sv) => .Some(sv.to_owned()),
+        .None => {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "invalid_field_type",
+                detail: "field '$key' on line $line_no must be a string",
+            }
+        }
+    }
+}
+
+// Strict optional string extraction: absent -> "", present string -> value,
+// present non-string (int/bool/null/array/object) -> fails closed!
+priv fn wc_map_require_opt_str(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    line_no: u64,
+) -> str fails { WitnessDecodeError } {
+    let .Some(v) = m.get_view_str(key) else { return "" }
+    match v.as_str_view() {
+        .Some(sv) => sv.to_owned(),
+        .None => {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "invalid_field_type",
+                detail: "field '$key' on line $line_no must be a string",
+            }
+        }
+    }
+}
+
+priv fn wc_map_require_first_str(
+    m: std.SecureMap<str, std.json.Value>,
+    keys: [str],
+    line_no: u64,
+) -> str fails { WitnessDecodeError } {
+    let found = ""
+    for k in keys {
+        let val = wc_map_require_opt_str(m, k, line_no)?
+        if found.is_empty() && !val.is_empty() {
+            found = val
+        }
+    }
+    found
+}
+
+// Strict unsigned integer extraction: returns .None if key is absent, non-number,
+// negative, float, or overflowing u64. Never coerces missing/malformed to 0.
+priv fn wc_map_get_strict_u64(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<u64> {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    if !(v is .Number { .. }) {
+        return .None
+    }
+    let raw = v.encode()
+    let parsed = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(parsed)
+}
+
+priv fn wc_map_parse_counter_u64(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    default_val: u64,
+    line_no: u64,
+) -> u64 fails { WitnessDecodeError } {
+    if m.get_view_str(key) is .None {
+        return default_val
+    }
+    let .Some(val) = wc_map_get_strict_u64(m, key) else {
+        fail WitnessDecodeError {
+            line: line_no,
+            code: "invalid_counter",
+            detail: "field '$key' on line $line_no must be an unsigned integer",
+        }
+    }
+    val
+}
+
+// Strict optional bool extraction: absent -> default_val, present bool -> value,
+// present non-bool (e.g. "false", 0, null) -> fails closed!
+priv fn wc_map_require_opt_bool(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    default_val: bool,
+    line_no: u64,
+) -> bool fails { WitnessDecodeError } {
+    let .Some(v) = m.get_view_str(key) else { return default_val }
+    match v.as_bool() {
+        .Some(b) => b,
+        .None => {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "invalid_field_type",
+                detail: "field '$key' on line $line_no must be a boolean",
+            }
+        }
+    }
+}
+
+priv fn wc_map_require_opt_str_array(
+    m: std.SecureMap<str, std.json.Value>,
+    key: str,
+    line_no: u64,
+) -> Option<Vec<str>> fails { WitnessDecodeError } {
+    let .Some(v) = m.get_view_str(key) else { return .None }
+    if !v.is_array() {
+        fail WitnessDecodeError {
+            line: line_no,
+            code: "invalid_field_type",
+            detail: "field '$key' on line $line_no must be an array of strings",
+        }
+    }
+    let out: Vec<str> = []
+    let n = v.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if v.at_view(i) is .Some(item) {
+            if item.as_str_view() is .Some(sv) {
+                out.push(sv.to_owned())
+            } else {
+                fail WitnessDecodeError {
+                    line: line_no,
+                    code: "invalid_field_type",
+                    detail: "element $i of '$key' on line $line_no must be a string",
+                }
+            }
+        }
+        continue(i + 1)
+    }
+    .Some(out)
+}
+
+priv fn wc_map_is_superseded(
+    m: std.SecureMap<str, std.json.Value>,
+    line_no: u64,
+) -> bool fails { WitnessDecodeError } {
+    let .Some(v) = m.get_view_str("superseded_by") else { return false }
+    if v is .Null {
+        return false
+    }
+    if v.as_bool() is .Some(b) {
+        return b
+    }
+    if v.as_str_view() is .Some(sv) {
+        return !sv.to_owned().trim().is_empty()
+    }
+    fail WitnessDecodeError {
+        line: line_no,
+        code: "invalid_field_type",
+        detail: "field 'superseded_by' on line $line_no must be null, bool, or string",
+    }
+}
+
+priv fn wc_normalize_slashes(s: str) -> str {
+    s.replace("\\", "/")
+}
+
+priv fn wc_push_unique_glob(mut acc: Vec<str>, raw_glob: str) {
+    let norm = wc_normalize_slashes(raw_glob.trim())
+    if norm.is_empty() {
+        return
+    }
+    for existing in acc {
+        if existing == norm {
+            return
+        }
+    }
+    acc.push(norm)
+}
+
+priv fn wc_sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    loop (i: u64 = 1) {
+        if i >= n { break }
+        let cur = xs[i].clone()
+        let j = i
+        loop {
+            if j == 0 || xs[j - 1] <= cur { break }
+            xs[j] = xs[j - 1].clone()
+            j -= 1
+        }
+        xs[j] = cur
+        continue(i + 1)
+    }
+}
+
+priv fn wc_extract_nonempty_glob_array(
+    arr: [str],
+    field_name: str,
+    line_no: u64,
+) -> Vec<str> fails { WitnessDecodeError } {
+    if arr.is_empty() {
+        fail WitnessDecodeError {
+            line: line_no,
+            code: "invalid_scope",
+            detail: "field '$field_name' on line $line_no must not be empty",
+        }
+    }
+    let acc: Vec<str> = []
+    for item in arr {
+        if item.trim().is_empty() {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "invalid_scope",
+                detail: "field '$field_name' on line $line_no contains blank glob entry",
+            }
+        }
+        wc_push_unique_glob(mut acc, item)
+    }
+    acc
+}
+
+// Authoritative array scope extraction:
+// - Validates all present scope fields strictly (rejecting non-array `target_globs`, blank entries, etc.).
+// - When `target_globs` array is present, it is authoritative (never re-split `target_glob` on `,`).
+// - Empty or blank scope arrays/strings fail closed (never silently widen to global `*`).
+// - Only defaults to `["*"]` when NO scope field is present.
+priv fn wc_extract_target_globs_strict(
+    m: std.SecureMap<str, std.json.Value>,
+    line_no: u64,
+) -> Vec<str> fails { WitnessDecodeError } {
+    let tg_arr = wc_map_require_opt_str_array(m, "target_globs", line_no)?
+    let g_arr = wc_map_require_opt_str_array(m, "globs", line_no)?
+    let og_arr = wc_map_require_opt_str_array(m, "owned_globs", line_no)?
+    let has_direct = m.get_view_str("target_glob").is_some()
+    let direct = wc_map_require_opt_str(m, "target_glob", line_no)?
+
+    let acc: Vec<str> = if tg_arr is .Some(arr) {
+        wc_extract_nonempty_glob_array(arr.view_of(), "target_globs", line_no)?
+    } else if g_arr is .Some(arr) {
+        wc_extract_nonempty_glob_array(arr.view_of(), "globs", line_no)?
+    } else if og_arr is .Some(arr) {
+        wc_extract_nonempty_glob_array(arr.view_of(), "owned_globs", line_no)?
+    } else if has_direct {
+        if direct.trim().is_empty() {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "invalid_scope",
+                detail: "field 'target_glob' on line $line_no must not be blank",
+            }
+        }
+        let single: Vec<str> = []
+        wc_push_unique_glob(mut single, direct)
+        single
+    } else {
+        ["*"]
+    }
+
+    wc_sort_strings(mut acc)
+    acc
+}
+
+priv fn wc_join_globs(globs: [str]) -> str {
+    if globs.is_empty() {
+        return "*"
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    let n = globs.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0 {
+            out.push_byte(44)
+        }
+        out.push_str(globs[i])
+        continue(i + 1)
+    }
+    out.to_str() ?? "*"
+}
+
+priv fn wc_is_known_witness_key(k: str) -> bool {
+    k == "witness_id"
+        || k == "schema_version"
+        || k == "source"
+        || k == "severity"
+        || k == "kind"
+        || k == "pattern"
+        || k == "target_glob"
+        || k == "target_globs"
+        || k == "title"
+        || k == "trigger_matcher"
+        || k == "tags"
+        || k == "prevented_count"
+        || k == "replay_count"
+        || k == "active"
+}
+
+priv fn wc_sort_extra_fields(mut xs: Vec<WitnessExtraField>) {
+    let n = xs.len()
+    loop (i: u64 = 1) {
+        if i >= n { break }
+        let cur = WitnessExtraField { key: xs[i].key.clone(), raw_json: xs[i].raw_json.clone() }
+        let j = i
+        loop {
+            if j == 0 || xs[j - 1].key <= cur.key { break }
+            xs[j] = WitnessExtraField { key: xs[j - 1].key.clone(), raw_json: xs[j - 1].raw_json.clone() }
+            j -= 1
+        }
+        xs[j] = cur
+        continue(i + 1)
+    }
+}
+
+priv fn wc_push_empty_meta_extra_fields(
+    m: std.SecureMap<str, std.json.Value>,
+    mut out: Vec<WitnessExtraField>,
+) {
+    if m.get_view_str("trigger_matcher") is .Some(v) {
+        if v.as_str_view() is .Some(sv) {
+            if sv.to_owned().is_empty() {
+                out.push(WitnessExtraField { key: "trigger_matcher", raw_json: v.encode() })
+            }
+        }
+    }
+    if m.get_view_str("tags") is .Some(v) {
+        if v.is_array() && v.len() == 0u64 {
+            out.push(WitnessExtraField { key: "tags", raw_json: v.encode() })
+        }
+    }
+}
+
+priv fn wc_extract_extra_fields(m: std.SecureMap<str, std.json.Value>) -> Vec<WitnessExtraField> {
+    let out: Vec<WitnessExtraField> = []
+    wc_push_empty_meta_extra_fields(m, mut out)
+    let keys = m.keys_view()
+    for k in keys {
+        if wc_is_known_witness_key(k) {
+            continue
+        }
+        if m.get_view_str(k) is .Some(v) {
+            out.push(WitnessExtraField { key: k.clone(), raw_json: v.encode() })
+        }
+    }
+    wc_sort_extra_fields(mut out)
+    out
+}
+
+priv fn wc_is_known_receipt_key(k: str) -> bool {
+    wc_is_known_witness_key(k)
+        || k == "id"
+        || k == "receipt_id"
+        || k == "scar_id"
+        || k == "symptom"
+        || k == "detail"
+        || k == "counterexample"
+        || k == "symptom_pattern"
+        || k == "category"
+        || k == "globs"
+        || k == "owned_globs"
+        || k == "superseded_by"
+}
+
+priv fn wc_extract_receipt_extra_fields(m: std.SecureMap<str, std.json.Value>) -> Vec<WitnessExtraField> {
+    let out: Vec<WitnessExtraField> = []
+    wc_push_empty_meta_extra_fields(m, mut out)
+    let keys = m.keys_view()
+    for k in keys {
+        if wc_is_known_receipt_key(k) {
+            continue
+        }
+        if m.get_view_str(k) is .Some(v) {
+            out.push(WitnessExtraField { key: k.clone(), raw_json: v.encode() })
+        }
+    }
+    wc_sort_extra_fields(mut out)
+    out
+}
+
+@derive(Copy)
+priv struct WcRegexTok {
+    pub is_any: bool,
+    pub lit: u32,
+    pub quant: u8, // 0 = exact 1, 1 = ?, 2 = *, 3 = +
+}
+
+priv fn wc_is_allowed_regex_escape(ch: u32) -> bool {
+    ch == 46u32 // .
+        || ch == 47u32 // /
+        || ch == 92u32 // \
+        || ch == 45u32 // -
+        || ch == 95u32 // _
+        || ch == 42u32 // *
+        || ch == 43u32 // +
+        || ch == 63u32 // ?
+        || ch == 94u32 // ^
+        || ch == 36u32 // $
+        || ch == 124u32 // |
+        || ch == 40u32 // (
+        || ch == 41u32 // )
+        || ch == 91u32 // [
+        || ch == 93u32 // ]
+        || ch == 123u32 // {
+        || ch == 125u32 // }
+}
+
+priv fn wc_split_regex_branches(pattern: str) -> Vec<str> {
+    let branches: Vec<str> = []
+    let n = pattern.len()
+    let start: u64 = 0
+    let escaped = false
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = pattern.byte(i)
+        if escaped {
+            escaped = false
+            continue(i + 1)
+        }
+        if b == 92 {
+            escaped = true
+            continue(i + 1)
+        }
+        if b == 124 {
+            branches.push(wc_slice_owned(pattern, start, i))
+            start = i + 1
+        }
+        continue(i + 1)
+    }
+    branches.push(wc_slice_owned(pattern, start, n))
+    branches
+}
+
+priv fn wc_ends_with_unescaped_dollar(b: str) -> bool {
+    let n = b.len()
+    if n == 0 || b.byte(n - 1) != 36 {
+        return false
+    }
+    let bs_count: u64 = 0
+    let idx = n - 1
+    while idx > 0 && b.byte(idx - 1) == 92 {
+        bs_count += 1
+        idx -= 1
+    }
+    (bs_count % 2) == 0
+}
+
+priv fn wc_decode_utf8_scalars(s: str) -> Vec<u32> {
+    let n = s.len()
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = s.byte(i)
+        if b0 < 0x80u8 {
+            out.push(b0.to_u32())
+            i += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1 < n {
+            let b1 = s.byte(i + 1)
+            let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+            out.push(cp)
+            i += 2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2 < n {
+            let b1 = s.byte(i + 1)
+            let b2 = s.byte(i + 2)
+            let cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((b1 & 0x3Fu8).to_u32() << 6u32)
+                | (b2 & 0x3Fu8).to_u32()
+            out.push(cp)
+            i += 3u64
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3 < n {
+            let b1 = s.byte(i + 1)
+            let b2 = s.byte(i + 2)
+            let b3 = s.byte(i + 3)
+            let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                | (b3 & 0x3Fu8).to_u32()
+            out.push(cp)
+            i += 4u64
+        } else {
+            out.push(0xFFFDu32)
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn wc_compile_regex_branch(raw_b: str, line_no: u64) -> Vec<WcRegexTok> fails { WitnessDecodeError } {
+    let b = raw_b.trim()
+    if b.is_empty() {
+        fail WitnessDecodeError {
+            line: line_no,
+            code: "invalid_matcher_syntax",
+            detail: "empty path_regex alternation branch on line $line_no",
+        }
+    }
+    let anchored_start = b.starts_with("^")
+    let anchored_end = wc_ends_with_unescaped_dollar(b)
+    let start_idx: u64 = if anchored_start { 1 } else { 0 }
+    let end_idx: u64 = if anchored_end && b.len() > start_idx { b.len() - 1 } else { b.len() }
+    let core = wc_slice_owned(b, start_idx, end_idx)
+    let exp_len = core.len()
+        + (if !anchored_start { 2u64 } else { 0u64 })
+        + (if !anchored_end { 2u64 } else { 0u64 })
+    if exp_len > 512u64 {
+        fail WitnessDecodeError {
+            line: line_no,
+            code: "unsupported_matcher_bounds",
+            detail: "expanded path_regex branch exceeds 512-byte bound on line $line_no",
+        }
+    }
+
+    let toks: Vec<WcRegexTok> = Vec.with_capacity(core.len() + 2)
+    if !anchored_start {
+        toks.push(WcRegexTok { is_any: true, lit: 0u32, quant: 2u8 })
+    }
+
+    let core_chars = wc_decode_utf8_scalars(core)
+    let cn = core_chars.len()
+    let prev_can_quant = false
+    loop (i: u64 = 0) {
+        if i >= cn { break }
+        let ch = core_chars[i]
+        if ch == 92u32 {
+            if i + 1 >= cn {
+                fail WitnessDecodeError {
+                    line: line_no,
+                    code: "invalid_matcher_syntax",
+                    detail: "trailing backslash in path_regex on line $line_no",
+                }
+            }
+            let next = core_chars[i + 1]
+            if !wc_is_allowed_regex_escape(next) {
+                fail WitnessDecodeError {
+                    line: line_no,
+                    code: "invalid_matcher_syntax",
+                    detail: "unsupported escape sequence in path_regex on line $line_no",
+                }
+            }
+            toks.push(WcRegexTok { is_any: false, lit: next, quant: 0u8 })
+            prev_can_quant = true
+            continue(i + 2)
+        }
+        if ch == 46u32 {
+            toks.push(WcRegexTok { is_any: true, lit: 0u32, quant: 0u8 })
+            prev_can_quant = true
+            continue(i + 1)
+        }
+        if ch == 42u32 || ch == 43u32 || ch == 63u32 {
+            if !prev_can_quant || toks.is_empty() {
+                fail WitnessDecodeError {
+                    line: line_no,
+                    code: "invalid_matcher_syntax",
+                    detail: "dangling or repeated quantifier in path_regex on line $line_no",
+                }
+            }
+            let last_idx = toks.len() - 1
+            let q: u8 = if ch == 63u32 { 1u8 } else if ch == 42u32 { 2u8 } else { 3u8 }
+            let prev_tok = toks[last_idx]
+            toks[last_idx] = WcRegexTok { is_any: prev_tok.is_any, lit: prev_tok.lit, quant: q }
+            prev_can_quant = false
+            continue(i + 1)
+        }
+        if ch == 91u32 || ch == 93u32 || ch == 40u32 || ch == 41u32 || ch == 123u32 || ch == 125u32 || ch == 94u32 || ch == 36u32 {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "invalid_matcher_syntax",
+                detail: "unsupported regex metacharacter in path_regex on line $line_no",
+            }
+        }
+        toks.push(WcRegexTok { is_any: false, lit: ch, quant: 0u8 })
+        prev_can_quant = true
+        continue(i + 1)
+    }
+
+    if !anchored_end {
+        toks.push(WcRegexTok { is_any: true, lit: 0u32, quant: 2u8 })
+    }
+    if toks.len() > 512u64 {
+        fail WitnessDecodeError {
+            line: line_no,
+            code: "unsupported_matcher_bounds",
+            detail: "compiled path_regex branch exceeds 512-token bound on line $line_no",
+        }
+    }
+    toks
+}
+
+priv fn wc_compile_path_regex(pattern: str, line_no: u64) -> Vec<Vec<WcRegexTok>> fails { WitnessDecodeError } {
+    if pattern.is_empty() {
+        fail WitnessDecodeError {
+            line: line_no,
+            code: "invalid_matcher_syntax",
+            detail: "empty path_regex pattern on line $line_no",
+        }
+    }
+    if pattern.len() > 512u64 {
+        fail WitnessDecodeError {
+            line: line_no,
+            code: "unsupported_matcher_bounds",
+            detail: "path_regex pattern exceeds 512-byte bound on line $line_no",
+        }
+    }
+    let branches = wc_split_regex_branches(pattern)
+    if branches.len() > 32u64 {
+        fail WitnessDecodeError {
+            line: line_no,
+            code: "unsupported_matcher_bounds",
+            detail: "path_regex exceeds 32 alternation branches on line $line_no",
+        }
+    }
+    let out: Vec<Vec<WcRegexTok>> = Vec.with_capacity(branches.len())
+    for raw_b in branches {
+        out.push(wc_compile_regex_branch(raw_b, line_no)?)
+    }
+    out
+}
+
+priv fn wc_validate_matcher_bounds(
+    kind: str,
+    pattern: str,
+    target_globs: [str],
+    line_no: u64,
+) fails { WitnessDecodeError } {
+    for g in target_globs {
+        if wc_normalize_slashes(g).len() > 512u64 {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "unsupported_matcher_bounds",
+                detail: "target glob exceeds 512-byte bound on line $line_no",
+            }
+        }
+    }
+    if kind == "path_regex" {
+        let _compiled = wc_compile_path_regex(pattern, line_no)?
+    } else if kind == "numeric_invariant" {
+        if wc_parse_numeric_invariant(pattern) is .None {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "invalid_matcher_syntax",
+                detail: "malformed numeric_invariant pattern '$pattern' on line $line_no",
+            }
+        }
+    }
+}
+
+priv fn wc_array_contains_str(m: std.SecureMap<str, std.json.Value>, key: str, target: str) -> bool {
+    let .Some(v) = m.get_view_str(key) else { return false }
+    if !v.is_array() {
+        return false
+    }
+    let n = v.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if v.at_view(i) is .Some(item) {
+            if item.as_str_view() is .Some(sv) {
+                if sv.to_owned() == target {
+                    return true
+                }
+            }
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+// ============================================================================
+// 3. JSON Serialization Helpers (Lossless Metadata Preservation)
+// ============================================================================
+
+priv fn wc_push_json_str_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: str) {
+    if !first {
+        out.push_byte(44)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    std.json.push_str(mut out, val)
+}
+
+priv fn wc_push_json_u64_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: u64) {
+    if !first {
+        out.push_byte(44)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    out.push_u64(val)
+}
+
+priv fn wc_push_json_bool_kv(mut out: std.bytes.Bytes, first: bool, key: str, val: bool) {
+    if !first {
+        out.push_byte(44)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    if val {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn wc_push_json_str_array_kv(mut out: std.bytes.Bytes, key: str, items: [str]) {
+    out.push_byte(44)
+    std.json.push_str(mut out, key)
+    out.push_str(":[")
+    let n = items.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0 {
+            out.push_byte(44)
+        }
+        std.json.push_str(mut out, items[i])
+        continue(i + 1)
+    }
+    out.push_byte(93)
+}
+
+priv fn wc_push_witness_json(mut out: std.bytes.Bytes, w: GraveyardWitness) {
+    out.push_byte(123)
+    wc_push_json_str_kv(mut out, true, "witness_id", w.witness_id)
+    wc_push_json_str_kv(mut out, false, "schema_version", w.schema_version)
+    wc_push_json_str_kv(mut out, false, "source", w.source)
+    wc_push_json_str_kv(mut out, false, "severity", w.severity)
+    wc_push_json_str_kv(mut out, false, "kind", w.kind)
+    wc_push_json_str_kv(mut out, false, "pattern", w.pattern)
+    wc_push_json_str_kv(mut out, false, "target_glob", w.target_glob)
+    wc_push_json_str_array_kv(mut out, "target_globs", w.target_globs.view_of())
+    wc_push_json_str_kv(mut out, false, "title", w.title)
+    if !w.trigger_matcher.is_empty() {
+        wc_push_json_str_kv(mut out, false, "trigger_matcher", w.trigger_matcher)
+    }
+    if !w.tags.is_empty() {
+        wc_push_json_str_array_kv(mut out, "tags", w.tags.view_of())
+    }
+    if w.prevented_count_present {
+        wc_push_json_u64_kv(mut out, false, "prevented_count", w.prevented_count)
+    }
+    wc_push_json_u64_kv(mut out, false, "replay_count", w.replay_count)
+    wc_push_json_bool_kv(mut out, false, "active", w.active)
+    for ef in w.extra_fields {
+        out.push_byte(44)
+        std.json.push_str(mut out, ef.key)
+        out.push_byte(58)
+        out.push_str(ef.raw_json)
+    }
+    out.push_byte(125)
+}
+
+// ============================================================================
+// 4. Safe Deterministic Glob, Path Regex, Diff & Numeric Invariant Matchers
+// ============================================================================
+
+priv fn wc_dp_wildcard_match(pat: str, text: str) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    if pn == 0 {
+        return tn == 0
+    }
+    if pn > 512u64 || tn > 4096u64 {
+        return false
+    }
+
+    let toks: Vec<u16> = Vec.with_capacity(pn)
+    loop (i: u64 = 0) {
+        if i >= pn { break }
+        let b = pat.byte(i)
+        if b == 42 {
+            if i + 1 < pn && pat.byte(i + 1) == 42 {
+                if i + 2 < pn && pat.byte(i + 2) == 47 {
+                    toks.push(258u16)
+                    continue(i + 3)
+                }
+                toks.push(259u16)
+                continue(i + 2)
+            }
+            toks.push(257u16)
+            continue(i + 1)
+        }
+        if b == 63 {
+            toks.push(256u16)
+            continue(i + 1)
+        }
+        toks.push(b.to_u16())
+        continue(i + 1)
+    }
+
+    let kn = toks.len()
+    let prev = Vec.filled<bool>(tn + 1, false)
+    let curr = Vec.filled<bool>(tn + 1, false)
+    prev[0] = true
+
+    loop (ki: u64 = 0) {
+        if ki >= kn { break }
+        let tok = toks[ki]
+        for j in 0u64..=tn {
+            curr[j] = false
+        }
+        if tok == 259u16 {
+            let seen = false
+            for j in 0u64..=tn {
+                if prev[j] { seen = true }
+                curr[j] = seen
+            }
+        } else if tok == 258u16 {
+            let seen_prefix = false
+            for j in 0u64..=tn {
+                if prev[j] {
+                    curr[j] = true
+                    seen_prefix = true
+                }
+                if seen_prefix && j > 0 && text.byte(j - 1) == 47 {
+                    curr[j] = true
+                }
+            }
+        } else if tok == 257u16 {
+            for j in 0u64..=tn {
+                if prev[j] {
+                    curr[j] = true
+                } else if j > 0 && curr[j - 1] && text.byte(j - 1) != 47 {
+                    curr[j] = true
+                }
+            }
+        } else if tok == 256u16 {
+            for j in 1u64..=tn {
+                if prev[j - 1] && text.byte(j - 1) != 47 {
+                    curr[j] = true
+                }
+            }
+        } else {
+            let lit = tok.to_u8()
+            for j in 1u64..=tn {
+                if prev[j - 1] && text.byte(j - 1) == lit {
+                    curr[j] = true
+                }
+            }
+        }
+        for j in 0u64..=tn {
+            prev[j] = curr[j]
+        }
+        continue(ki + 1)
+    }
+
+    prev[tn]
+}
+
+priv fn wc_glob_match(glob_pat: str, target_path: str) -> bool {
+    let trimmed = glob_pat.trim()
+    if trimmed.is_empty() || trimmed == "*" || trimmed == "**" || trimmed == "**/*" {
+        return true
+    }
+    let norm_glob = wc_normalize_slashes(trimmed)
+    let norm_path = wc_normalize_slashes(target_path)
+    wc_dp_wildcard_match(norm_glob, norm_path)
+}
+
+priv fn wc_globs_match(w: GraveyardWitness, target_path: str) -> bool {
+    if !w.target_globs.is_empty() {
+        for g in w.target_globs {
+            if wc_glob_match(g, target_path) {
+                return true
+            }
+        }
+        return false
+    }
+    wc_glob_match(w.target_glob, target_path)
+}
+
+priv fn wc_dp_regex_branch_match(toks: [WcRegexTok], text_chars: [u32]) -> bool {
+    let tn = text_chars.len()
+    if tn > 4096u64 {
+        return false
+    }
+    let kn = toks.len()
+    let prev = Vec.filled<bool>(tn + 1, false)
+    let curr = Vec.filled<bool>(tn + 1, false)
+    prev[0] = true
+
+    loop (ki: u64 = 0) {
+        if ki >= kn { break }
+        let tok = toks[ki]
+        for j in 0u64..=tn {
+            curr[j] = false
+        }
+        if tok.quant == 0u8 {
+            for j in 1u64..=tn {
+                let ch = text_chars[j - 1]
+                if prev[j - 1] && (tok.is_any || ch == tok.lit) {
+                    curr[j] = true
+                }
+            }
+        } else if tok.quant == 1u8 {
+            for j in 0u64..=tn {
+                if prev[j] {
+                    curr[j] = true
+                } else if j > 0 && prev[j - 1] && (tok.is_any || text_chars[j - 1] == tok.lit) {
+                    curr[j] = true
+                }
+            }
+        } else if tok.quant == 2u8 {
+            curr[0] = prev[0]
+            for j in 1u64..=tn {
+                if prev[j] {
+                    curr[j] = true
+                } else if curr[j - 1] && (tok.is_any || text_chars[j - 1] == tok.lit) {
+                    curr[j] = true
+                }
+            }
+        } else {
+            for j in 1u64..=tn {
+                if (prev[j - 1] || curr[j - 1]) && (tok.is_any || text_chars[j - 1] == tok.lit) {
+                    curr[j] = true
+                }
+            }
+        }
+        for j in 0u64..=tn {
+            prev[j] = curr[j]
+        }
+        continue(ki + 1)
+    }
+
+    prev[tn]
+}
+
+priv fn wc_path_regex_match(pattern: str, target_path: str) -> bool {
+    let compiled = wc_compile_path_regex(pattern, 0u64) catch {
+        WitnessDecodeError { .. } => return false
+    }
+    let norm_path = wc_normalize_slashes(target_path)
+    if norm_path.len() > 4096u64 {
+        return false
+    }
+    let text_chars = wc_decode_utf8_scalars(norm_path)
+    for branch_toks in compiled {
+        if wc_dp_regex_branch_match(branch_toks.view_of(), text_chars.view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+// Decode a single complete JSON string token, including its quotes. The JSON
+// decoder owns escape validation and UTF-16 surrogate pairing. Never rescan
+// the interior of a malformed string as a bare key.
+priv fn wc_json_key_matches(text: str, start: u64, after: u64, field_name: str) -> bool {
+    let key = std.json.Value.parse(wc_slice_owned(text, start, after)) catch {
+        std.json.Bad { .. } => return false
+    }
+    let .Some(name) = key.as_str_view() else { return false }
+    name.to_owned() == field_name
+}
+
+// Compare EVERY valid delimiter-bounded numeric value bound to `field_name` so an earlier
+// benign occurrence (`duration=0`) NEVER masks a later violation (`duration=9`), and trailing
+// units/fractions (`duration=9µs`, `duration=9/100`) NEVER earn prefix catches!
+priv fn wc_named_f64_any_matches(text: str, field_name: str, op: str, threshold: f64) -> bool {
+    let n = text.len()
+    let fn_len = field_name.len()
+    if fn_len == 0 || fn_len > n { return false }
+    loop (i: u64 = 0) {
+        if i + fn_len > n { return false }
+        let after = i + fn_len
+        if text.byte(i) == 34 {
+            // Consume the entire quoted token, including escaped quotes. Never scan a key suffix.
+            let end = i + 1
+            while end < n && text.byte(end) != 34 && text.byte(end) != 10 {
+                if text.byte(end) == 92 && end + 1 < n { end += 1 }
+                end += 1
+            }
+            if end >= n { return false }
+            after = end + 1
+            if text.byte(end) != 34 || !wc_json_key_matches(text, i, after, field_name) { continue(after) }
+        } else {
+            if text.byte(i) != field_name.byte(0) { continue(i + 1) }
+            if i > 0 {
+                let prev = text.byte(i - 1)
+                if wc_is_word(prev) || prev >= 128 || prev == 45 || prev == 46 { continue(i + 1) }
+            }
+            let j: u64 = 1
+            while j < fn_len && text.byte(i + j) == field_name.byte(j) { j += 1 }
+            if j != fn_len { continue(i + 1) }
+        }
+        let k = after
+        while k < n && wc_is_space(text.byte(k)) { k += 1 }
+        if k >= n || (text.byte(k) != 61 && text.byte(k) != 58) { continue(after) }
+        k += 1
+        while k < n && wc_is_space(text.byte(k)) { k += 1 }
+        let tok_end = k
+        while tok_end < n && !wc_is_token_delim(text.byte(tok_end)) { tok_end += 1 }
+        if tok_end > k {
+            let tok = wc_slice_owned(text, k, tok_end)
+            if wc_parse_f64_exact(tok) is .Some(val) {
+                if wc_compare_f64(val, op, threshold) { return true }
+            }
+        }
+        continue(after)
+    }
+}
+
+priv fn wc_is_token_delim(b: u8) -> bool {
+    wc_is_space(b)
+        || b == 44 // ,
+        || b == 59 // ;
+        || b == 40 // (
+        || b == 41 // )
+        || b == 91 // [
+        || b == 93 // ]
+        || b == 123 // {
+        || b == 125 // }
+        || b == 61 // =
+        || b == 58 // :
+        || b == 34 // "
+        || b == 39 // '
+}
+
+priv fn wc_parse_f64_exact(tok: str) -> Option<f64> {
+    let n = tok.len()
+    if n == 0 { return .None }
+    let b = tok.byte(0)
+    let starts_num = wc_is_digit(b)
+        || ((b == 45 || b == 43) && n > 1 && wc_is_digit(tok.byte(1)))
+    if !starts_num { return .None }
+    let end: u64 = if b == 45 || b == 43 { 1 } else { 0 }
+    loop {
+        if end >= n || !wc_is_digit(tok.byte(end)) { break }
+        end += 1
+    }
+    if end < n && tok.byte(end) == 46 && end + 1 < n && wc_is_digit(tok.byte(end + 1)) {
+        end += 1
+        loop {
+            if end >= n || !wc_is_digit(tok.byte(end)) { break }
+            end += 1
+        }
+    }
+    if end < n && (tok.byte(end) == 101 || tok.byte(end) == 69) {
+        let exp_pos = end + 1
+        if exp_pos < n && (tok.byte(exp_pos) == 43 || tok.byte(exp_pos) == 45) {
+            exp_pos += 1
+        }
+        if exp_pos >= n || !wc_is_digit(tok.byte(exp_pos)) {
+            return .None
+        }
+        end = exp_pos
+        loop {
+            if end >= n || !wc_is_digit(tok.byte(end)) { break }
+            end += 1
+        }
+    }
+    // Require FULL token consumption so `1.2.3` and `1e-3foo` are rejected completely.
+    if end != n {
+        return .None
+    }
+    let val = std.num.parse_f64(tok) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(val)
+}
+
+priv fn wc_standalone_f64_any_matches(text: str, op: str, threshold: f64) -> bool {
+    let n = text.len()
+    // Scan every delimiter-bounded numeric token without ever rescanning inside malformed tokens like `1.2.3`.
+    let idx: u64 = 0
+    while idx < n {
+        while idx < n && wc_is_token_delim(text.byte(idx)) {
+            idx += 1
+        }
+        let start = idx
+        while idx < n && !wc_is_token_delim(text.byte(idx)) {
+            idx += 1
+        }
+        if idx > start {
+            let tok = wc_slice_owned(text, start, idx)
+            if wc_parse_f64_exact(tok) is .Some(val) {
+                if wc_compare_f64(val, op, threshold) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn wc_compare_f64(observed: f64, op: str, threshold: f64) -> bool {
+    if op == ">" { return observed > threshold }
+    if op == ">=" { return observed >= threshold }
+    if op == "<" { return observed < threshold }
+    if op == "<=" { return observed <= threshold }
+    if op == "==" { return observed == threshold }
+    if op == "!=" { return observed != threshold }
+    false
+}
+
+priv struct WcNumericSpec {
+    pub field_name: str,
+    pub op: str,
+    pub threshold: f64,
+}
+
+priv fn wc_parse_numeric_invariant(pattern: str) -> Option<WcNumericSpec> {
+    let p = pattern.trim()
+    let pn = p.len()
+    if pn == 0 { return .None }
+
+    let field_name = ""
+    let op = ""
+    let rest = ""
+
+    let op_idx: u64 = 0
+    if wc_is_alpha(p.byte(0)) || p.byte(0) == 95 {
+        let end_id: u64 = 0
+        while end_id < pn && wc_is_word(p.byte(end_id)) {
+            end_id += 1
+        }
+        field_name = wc_slice_owned(p, 0, end_id)
+        op_idx = end_id
+        while op_idx < pn && wc_is_space(p.byte(op_idx)) {
+            op_idx += 1
+        }
+    }
+
+    let tail = wc_slice_owned(p, op_idx, pn)
+    if tail.starts_with(">=") {
+        op = ">="
+        rest = wc_slice_owned(tail, 2, tail.len()).trim()
+    } else if tail.starts_with("<=") {
+        op = "<="
+        rest = wc_slice_owned(tail, 2, tail.len()).trim()
+    } else if tail.starts_with("==") {
+        op = "=="
+        rest = wc_slice_owned(tail, 2, tail.len()).trim()
+    } else if tail.starts_with("!=") {
+        op = "!="
+        rest = wc_slice_owned(tail, 2, tail.len()).trim()
+    } else if tail.starts_with(">") {
+        op = ">"
+        rest = wc_slice_owned(tail, 1, tail.len()).trim()
+    } else if tail.starts_with("<") {
+        op = "<"
+        rest = wc_slice_owned(tail, 1, tail.len()).trim()
+    } else {
+        return .None
+    }
+
+    let .Some(threshold) = wc_parse_f64_exact(rest) else {
+        return .None
+    }
+    // Reject NaN/Inf overflow values (finite f64 satisfies threshold - threshold == 0.0).
+    if threshold - threshold != 0.0 {
+        return .None
+    }
+    .Some(WcNumericSpec {
+        field_name: field_name,
+        op: op,
+        threshold: threshold,
+    })
+}
+
+priv fn wc_numeric_invariant_match(pattern: str, target_content: str) -> bool {
+    let .Some(spec) = wc_parse_numeric_invariant(pattern) else {
+        return false
+    }
+
+    if !spec.field_name.is_empty() {
+        return wc_named_f64_any_matches(target_content, spec.field_name, spec.op, spec.threshold)
+    }
+    wc_standalone_f64_any_matches(target_content, spec.op, spec.threshold)
+}
+
+// Shared hunk-aware unified diff parser used by BOTH witness_compiler and falsify!
+// kind: 1 = added (`+` line body), 2 = removed (`-` line body), 3 = hunk header (`@@ ...`)
+pub struct UnifiedDiffLine {
+    pub kind: u8,
+    pub body: str,
+    pub file_path: str,
+    pub line_no: u64,
+}
+
+// Admission and matching share the same byte limit, after removing transport prefixes.
+priv fn wc_valid_path(path: str) -> bool {
+    if path.len() > 4096u64 || path.trim().is_empty() || path.starts_with("/")
+        || path.ends_with("/") || path.contains("//")
+        || (path.len() >= 2 && wc_is_alpha(path.byte(0)) && path.byte(1) == 58) {
+        return false
+    }
+    let segment: u64 = 0
+    loop (i: u64 = 0) {
+        if i == path.len() || path.byte(i) == 47 {
+            if (i == segment + 1 && path.byte(segment) == 46)
+                || (i == segment + 2 && path.byte(segment) == 46 && path.byte(segment + 1) == 46) {
+                return false
+            }
+            if i == path.len() { break }
+            segment = i + 1
+        } else if path.byte(i) == 0 {
+            return false
+        }
+        continue(i + 1)
+    }
+    true
+}
+
+// Git quotes bytes, including each UTF-8 byte separately. Decode the entire
+// byte stream before validating UTF-8 or converting backslashes to separators.
+priv fn wc_git_path(token: str) -> str {
+    if !token.starts_with("\"") {
+        if token.contains("\"") { return "" }
+        return wc_normalize_slashes(token)
+    }
+    let n = token.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 1
+    while i < n {
+        let b = token.byte(i)
+        i += 1
+        if b == 34 {
+            if i != n { return "" }
+            return wc_normalize_slashes(out.to_str() ?? "")
+        }
+        if b != 92 {
+            out.push_byte(b)
+            continue
+        }
+        if i == n { return "" }
+        let esc = token.byte(i)
+        i += 1
+        if esc >= 48 && esc <= 51 {
+            if i + 2 > n { return "" }
+            let mid = token.byte(i)
+            let low = token.byte(i + 1)
+            if mid < 48 || mid > 55 || low < 48 || low > 55 { return "" }
+            out.push_byte((esc - 48) * 64 + (mid - 48) * 8 + (low - 48))
+            i += 2
+        } else {
+            let decoded: u8 = match esc {
+                34 => 34,
+                92 => 92,
+                97 => 7,
+                98 => 8,
+                102 => 12,
+                110 => 10,
+                114 => 13,
+                116 => 9,
+                118 => 11,
+                _ => return "",
+            }
+            out.push_byte(decoded)
+        }
+    }
+    ""
+}
+
+priv fn wc_diff_header_path(line: str) -> str {
+    let tail = wc_slice_owned(line, 4, line.len())
+    let token = try {
+        let tab = tail.find("\t")?
+        wc_slice_owned(tail, 0, tab)
+    } catch {
+        NotFound { .. } => tail.clone()
+    }
+    wc_git_path(token)
+}
+
+priv fn wc_strip_prefix(path: str, prefix: str, paired: bool) -> str {
+    if paired && path.starts_with(prefix) { return wc_slice_owned(path, 2, path.len()) }
+    path.clone()
+}
+
+// The header, body and count-complete states have different grammars. In
+// particular, "+++ " inside a counted body is source, never a path.
+priv struct WcRun {
+    // One-based postimage coordinate, or a zero-based offset into
+    // hunkless_post when no absolute coordinates are available.
+    pub new_start: u64,
+    pub line_count: u64,
+    pub text: str,
+    pub missing_final_newline: bool,
+}
+
+priv struct WcHunk {
+    pub old_start: u64,
+    pub old_count: u64,
+    pub new_start: u64,
+    pub new_count: u64,
+    pub actual_old: u64,
+    pub actual_new: u64,
+    pub post_lines: Vec<str>,
+    pub runs: Vec<WcRun>,
+}
+
+priv struct FileRecord {
+    pub old_path: str,
+    pub new_path: str,
+    pub is_create: bool,
+    pub is_delete: bool,
+    pub is_rename: bool,
+    pub is_copy: bool,
+    pub has_git_header: bool,
+    pub raw_git_header: str,
+    pub has_rename_from: bool,
+    pub has_rename_to: bool,
+    pub has_copy_from: bool,
+    pub has_copy_to: bool,
+    pub has_minus_header: bool,
+    pub has_plus_header: bool,
+    pub hunks: Vec<WcHunk>,
+    pub hunkless_post: Vec<str>,
+    pub runs: Vec<WcRun>,
+    pub missing_final_newline: bool,
+    pub old_missing_final_newline: bool,
+    pub edits: Vec<UnifiedDiffLine>,
+}
+
+priv fn wc_new_file() -> FileRecord {
+    FileRecord {
+        old_path: "", new_path: "", is_create: false, is_delete: false,
+        is_rename: false, is_copy: false, has_git_header: false, raw_git_header: "",
+        has_rename_from: false, has_rename_to: false, has_copy_from: false, has_copy_to: false,
+        has_minus_header: false, has_plus_header: false, hunks: [], hunkless_post: [], runs: [],
+        missing_final_newline: false, old_missing_final_newline: false, edits: [],
+    }
+}
+
+priv fn wc_empty_hunk() -> WcHunk {
+    WcHunk {
+        old_start: 0, old_count: 0, new_start: 0, new_count: 0,
+        actual_old: 0, actual_new: 0, post_lines: [], runs: [],
+    }
+}
+
+// Resolve transport prefixes against BOTH extended paths. Metadata paths
+// are repository-relative even when the actual directory is named a/ or b/.
+priv fn wc_bind_paths(mut f: FileRecord, left: str, right: str, minus: str, plus: str) -> bool {
+    if f.has_git_header && (left.is_empty() || right.is_empty()) { return false }
+    if !minus.is_empty() && !f.is_create && minus != left { return false }
+    if !plus.is_empty() && !f.is_delete && plus != right { return false }
+    let paired = (left.starts_with("a/") || left == "/dev/null")
+        && (right.starts_with("b/") || right == "/dev/null")
+    if f.is_copy || f.is_rename {
+        if left == f.old_path && right == f.new_path { paired = false }
+    }
+    let old = wc_strip_prefix(left, "a/", paired)
+    let dest = wc_strip_prefix(right, "b/", paired)
+    if f.has_git_header {
+        if !wc_valid_path(old) || !wc_valid_path(dest) { return false }
+        if (f.is_create || f.is_delete || (!f.has_minus_header && !f.is_copy && !f.is_rename))
+            && old != dest { return false }
+    }
+    if (f.is_copy || f.is_rename) && (old != f.old_path || dest != f.new_path) { return false }
+    if (!f.is_create && !wc_valid_path(old)) || (!f.is_delete && !wc_valid_path(dest)) { return false }
+    f.old_path = if f.is_create { "/dev/null" } else { old }
+    f.new_path = if f.is_delete { "/dev/null" } else { dest }
+    true
+}
+
+priv fn wc_resolve_headers(mut f: FileRecord, minus: str, plus: str) -> bool {
+    if f.has_rename_from != f.has_rename_to || f.has_copy_from != f.has_copy_to
+        || f.has_minus_header != f.has_plus_header { return false }
+    f.is_rename = f.has_rename_from
+    f.is_copy = f.has_copy_from
+    if f.has_minus_header {
+        if (f.is_create && minus != "/dev/null") || (f.is_delete && plus != "/dev/null") { return false }
+        f.is_create = minus == "/dev/null"
+        f.is_delete = plus == "/dev/null"
+    }
+    if (f.is_create && f.is_delete) || (f.is_rename && f.is_copy)
+        || ((f.is_create || f.is_delete) && (f.is_rename || f.is_copy)) { return false }
+    if !f.has_git_header {
+        if f.has_minus_header { return wc_bind_paths(mut f, minus, plus, minus, plus) }
+        if f.is_copy || f.is_rename { return wc_valid_path(f.old_path) && wc_valid_path(f.new_path) }
+        return !f.is_delete && !f.is_create
+    }
+
+    // Delay splitting the Git tail until the entire header is known. For
+    // unquoted tokens only the expected old path length (+ optional a/)
+    // can be a separator. Equal paths without metadata split at midpoint.
+    let tail = f.raw_git_header.clone()
+    let n = tail.len()
+    let expected = if !minus.is_empty() && !f.is_create { minus.len() } else { f.old_path.len() }
+    let quoted = tail.starts_with("\"")
+    let i: u64 = 1
+    if quoted {
+        while i < n && tail.byte(i) != 34 {
+            if tail.byte(i) == 92 { i += 1 }
+            i += 1
+        }
+        i += 1
+    }
+    while i + 1 < n {
+        if tail.byte(i) == 32 && (quoted || tail.byte(i + 1) == 34
+            || (expected == 0 && i == n / 2) || i == expected || i == expected + 2) {
+            let left = wc_git_path(wc_slice_owned(tail, 0, i))
+            let right = wc_git_path(wc_slice_owned(tail, i + 1, n))
+            if wc_bind_paths(mut f, left, right, minus, plus) { return true }
+        }
+        if quoted { break }
+        i += 1
+    }
+    false
+}
+
+priv fn wc_read_headers(lines: [str], mut pos: u64, mut f: FileRecord) -> bool {
+    let minus = ""
+    let plus = ""
+    if lines[pos].starts_with("diff --git ") {
+        f.has_git_header = true
+        f.raw_git_header = wc_slice_owned(lines[pos], 11, lines[pos].len())
+        pos += 1
+    }
+    while pos < lines.len() {
+        let line = lines[pos]
+        if line.starts_with("rename from ") || line.starts_with("copy from ") {
+            if f.has_rename_from || f.has_copy_from { return false }
+            f.has_rename_from = line.starts_with("rename ")
+            f.has_copy_from = !f.has_rename_from
+            let offset: u64 = if f.has_rename_from { 12 } else { 10 }
+            f.old_path = wc_git_path(wc_slice_owned(line, offset, line.len()))
+            if !wc_valid_path(f.old_path) { return false }
+        } else if line.starts_with("rename to ") || line.starts_with("copy to ") {
+            if f.has_rename_to || f.has_copy_to { return false }
+            f.has_rename_to = line.starts_with("rename ")
+            f.has_copy_to = !f.has_rename_to
+            if f.has_rename_from != f.has_rename_to || f.has_copy_from != f.has_copy_to { return false }
+            let offset: u64 = if f.has_rename_to { 10 } else { 8 }
+            f.new_path = wc_git_path(wc_slice_owned(line, offset, line.len()))
+            if !wc_valid_path(f.new_path) { return false }
+        } else if line.starts_with("new file mode ") {
+            if f.is_create { return false }
+            f.is_create = true
+        } else if line.starts_with("deleted file mode ") {
+            if f.is_delete { return false }
+            f.is_delete = true
+        } else if line.starts_with("--- ") || line.starts_with("---\t") {
+            if pos + 1 >= lines.len() { return false }
+            let next = lines[pos + 1]
+            if !next.starts_with("+++ ") && !next.starts_with("+++\t") { return false }
+            minus = wc_diff_header_path(line)
+            plus = wc_diff_header_path(next)
+            if minus.is_empty() || plus.is_empty() { return false }
+            f.has_minus_header = true
+            f.has_plus_header = true
+            pos += 2
+            break
+        } else if !line.starts_with("index ") && !line.starts_with("similarity index ")
+            && !line.starts_with("dissimilarity index ") && !line.starts_with("old mode ")
+            && !line.starts_with("new mode ") {
+            break
+        }
+        pos += 1
+    }
+    wc_resolve_headers(mut f, minus, plus)
+}
+
+priv fn wc_parse_u64_prefix(s: str, start: u64) -> Option<(u64, u64)> {
+    let n = s.len()
+    if start >= n || !wc_is_digit(s.byte(start)) { return .None }
+    let end = start
+    while end < n && wc_is_digit(s.byte(end)) {
+        end += 1
+    }
+    let val = std.num.parse_u64(wc_slice_owned(s, start, end)) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some((val, end))
+}
+
+priv fn wc_parse_hunk(raw_line: str) -> Option<WcHunk> {
+    if !raw_line.starts_with("@@ -") { return .None }
+    let n = raw_line.len()
+    let .Some(old_start_p) = wc_parse_u64_prefix(raw_line, 4u64) else { return .None }
+    let pos = old_start_p.1
+    let old_count: u64 = 1u64
+    if pos < n && raw_line.byte(pos) == 44 {
+        let .Some(oc_p) = wc_parse_u64_prefix(raw_line, pos + 1) else { return .None }
+        old_count = oc_p.0
+        pos = oc_p.1
+    }
+    if pos + 1 >= n || raw_line.byte(pos) != 32 || raw_line.byte(pos + 1) != 43 {
+        return .None
+    }
+    let .Some(new_start_p) = wc_parse_u64_prefix(raw_line, pos + 2) else { return .None }
+    pos = new_start_p.1
+    let new_count: u64 = 1u64
+    if pos < n && raw_line.byte(pos) == 44 {
+        let .Some(nc_p) = wc_parse_u64_prefix(raw_line, pos + 1) else { return .None }
+        new_count = nc_p.0
+        pos = nc_p.1
+    }
+    if pos + 2 >= n || raw_line.byte(pos) != 32 || raw_line.byte(pos + 1) != 64 || raw_line.byte(pos + 2) != 64 {
+        return .None
+    }
+    if pos + 3 < n && raw_line.byte(pos + 3) != 32 && raw_line.byte(pos + 3) != 9 { return .None }
+    if (old_count > 0 && old_start_p.0 == 0) || (new_count > 0 && new_start_p.0 == 0)
+        || old_count > std.u64.MAX - old_start_p.0 || new_count > std.u64.MAX - new_start_p.0 {
+        return .None
+    }
+    let h = wc_empty_hunk()
+    h.old_start = old_start_p.0
+    h.old_count = old_count
+    h.new_start = new_start_p.0
+    h.new_count = new_count
+    .Some(h)
+}
+
+priv fn wc_file_boundary(line: str) -> bool {
+    line.starts_with("diff --git ") || line.starts_with("--- ") || line.starts_with("---\t")
+}
+
+priv fn wc_file_path(f: FileRecord) -> str {
+    if f.is_delete { f.old_path.clone() } else { f.new_path.clone() }
+}
+
+// Consume exactly a declared hunk or one headerless body. A newline marker
+// belongs to the preceding edit and closes only the side(s) that edit uses.
+priv fn wc_read_body(lines: [str], mut pos: u64, mut f: FileRecord, mut h: WcHunk, counted: bool) -> bool {
+    let run = std.bytes.Bytes.with_capacity(128)
+    let start: u64 = 0
+    while pos < lines.len() {
+        if counted && h.actual_old == h.old_count && h.actual_new == h.new_count { break }
+        let line = lines[pos]
+        if !counted {
+            if wc_file_boundary(line) { break }
+            if line == "+++" || line.starts_with("+++ ") || line.starts_with("+++\t") || line == "---" {
+                return false
+            }
+        }
+        let add = line.starts_with("+")
+        let remove = line.starts_with("-")
+        if !add && !remove && !line.starts_with(" ") { return false }
+        let marker = pos + 1 < lines.len() && lines[pos + 1] == "\\ No newline at end of file"
+        let body = wc_slice_owned(line, 1, line.len())
+        if !add {
+            if f.is_create || f.old_missing_final_newline || (counted && h.actual_old == h.old_count) {
+                return false
+            }
+            h.actual_old += 1
+            f.old_missing_final_newline = marker
+        }
+        if !remove {
+            if f.is_delete || f.missing_final_newline || (counted && h.actual_new == h.new_count) {
+                return false
+            }
+            if add && run.len() == 0 { start = h.new_start + h.actual_new }
+            h.actual_new += 1
+            h.post_lines.push(body.clone())
+            f.missing_final_newline = marker
+        }
+        if add || remove {
+            f.edits.push(UnifiedDiffLine {
+                kind: if add { 1u8 } else { 2u8 }, body: body.clone(),
+                file_path: wc_file_path(f), line_no: pos + 1,
+            })
+        }
+        pos += 1
+        if marker { pos += 1 }
+        if add {
+            run.push_str(body)
+            if !marker { run.push_byte(10) }
+            if marker || pos == lines.len() || !lines[pos].starts_with("+")
+                || (counted && h.actual_new == h.new_count) {
+                h.runs.push(WcRun {
+                    new_start: start, line_count: h.new_start + h.actual_new - start,
+                    text: run.to_str() ?? "", missing_final_newline: marker,
+                })
+                run = std.bytes.Bytes.with_capacity(128)
+            }
+        }
+    }
+    !counted || (h.actual_old == h.old_count && h.actual_new == h.new_count)
+}
+
+// Each iteration consumes one file section. Once a counted hunk closes,
+// only another counted hunk, a file boundary or EOF can follow it.
+priv fn wc_parse_files(diff: str) -> Vec<FileRecord> {
+    let lines = diff.lines()
+    let files: Vec<FileRecord> = []
+    let pos: u64 = 0
+    while pos < lines.len() {
+        let first = pos
+        let f = wc_new_file()
+        if !wc_read_headers(lines.view_of(), mut pos, mut f) { return [] }
+        if pos < lines.len() && lines[pos].starts_with("@@") {
+            let next_old: u64 = 0
+            let next_new: u64 = 0
+            while pos < lines.len() && lines[pos].starts_with("@@") {
+                let .Some(h) = wc_parse_hunk(lines[pos]) else { return [] }
+                if h.old_start < next_old || h.new_start < next_new
+                    || (f.is_create && h.old_count != 0) || (f.is_delete && h.new_count != 0) { return [] }
+                next_old = h.old_start + h.old_count
+                next_new = h.new_start + h.new_count
+                f.edits.push(UnifiedDiffLine {
+                    kind: 3u8, body: lines[pos].clone(), file_path: wc_file_path(f), line_no: pos + 1,
+                })
+                pos += 1
+                if !wc_read_body(lines.view_of(), mut pos, mut f, mut h, true) { return [] }
+                f.hunks.push(h)
+            }
+        } else {
+            let body = wc_empty_hunk()
+            if !wc_read_body(lines.view_of(), mut pos, mut f, mut body, false) { return [] }
+            f.hunkless_post = body.post_lines
+            f.runs = body.runs
+        }
+        if pos == first || (pos < lines.len() && !wc_file_boundary(lines[pos])) { return [] }
+        files.push(f)
+    }
+    files
+}
+
+// Compatibility projection for consumers that only need +/- lines.
+priv fn wc_edit_lines(files: [FileRecord]) -> Vec<UnifiedDiffLine> {
+    let out: Vec<UnifiedDiffLine> = []
+    for f in files {
+        for edit in f.edits {
+            out.push(UnifiedDiffLine {
+                kind: edit.kind, body: edit.body.clone(), file_path: edit.file_path.clone(), line_no: edit.line_no,
+            })
+        }
+    }
+    out
+}
+
+pub fn qg_parse_unified_diff_lines(diff_text: str) -> Vec<UnifiedDiffLine> {
+    let files = wc_parse_files(diff_text)
+    wc_edit_lines(files.view_of())
+}
+
+pub fn diff_has_file_headers(diff_text: str) -> bool {
+    let files = wc_parse_files(diff_text)
+    !files.is_empty() && wc_replay_error("", "", diff_text, files.view_of()).is_empty()
+}
+
+pub fn extract_diff_postimage_additions(diff_text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(diff_text.len())
+    let files = wc_parse_files(diff_text)
+    for f in files {
+        for run in f.runs { out.push_str(run.text) }
+        for h in f.hunks {
+            for run in h.runs { out.push_str(run.text) }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Counted hunks include context at absolute one-based postimage offsets.
+// For hunkless input search forward for whole runs, never individual lines.
+priv fn wc_post_agrees(f: FileRecord, post: [str], terminated: bool, mut next: u64) -> bool {
+    if f.is_delete { return false }
+    for h in f.hunks {
+        if h.new_count == 0 {
+            if h.new_start > post.len() || h.new_start < next { return false }
+            next = h.new_start
+            continue
+        }
+        let start = h.new_start - 1
+        if start < next || start + h.new_count > post.len() { return false }
+        next = start
+        for line in h.post_lines {
+            if post[next] != line { return false }
+            next += 1
+        }
+    }
+    // Match unlocated context in order. Each addition run is indivisible.
+    // EOF belongs to the final block, including when that block is context.
+    let i: u64 = 0
+    let r: u64 = 0
+    while i < f.hunkless_post.len() {
+        let count: u64 = 1
+        let at_eof = f.missing_final_newline && i + 1 == f.hunkless_post.len()
+        if r < f.runs.len() && f.runs[r].new_start == i {
+            count = f.runs[r].line_count
+            at_eof = f.runs[r].missing_final_newline
+            r += 1
+        }
+        loop {
+            if next + count > post.len() { return false }
+            if at_eof { next = post.len() - count }
+            let j: u64 = 0
+            while j < count && post[next + j] == f.hunkless_post[i + j] { j += 1 }
+            if j == count {
+                next += count
+                break
+            }
+            next += 1
+        }
+        i += count
+    }
+    !f.missing_final_newline || (next == post.len() && !terminated)
+}
+
+priv fn wc_replay_error(target_path: str, postimage: str, diff: str, files: [FileRecord]) -> str {
+    let target = wc_normalize_slashes(target_path)
+    if target.len() > 4096u64 { return "target_path_too_long" }
+    if !target.is_empty() && !wc_valid_path(target) { return "invalid_target_path" }
+    if diff.trim().is_empty() { return "" }
+
+    let saw_edit = false
+    let post: Vec<str> = if !target.is_empty() && !postimage.trim().is_empty() { postimage.lines() } else { [] }
+    let next: u64 = 0
+    for f in files {
+        let path = wc_file_path(f)
+        if path.is_empty() && target.is_empty() { return "missing_evidence" }
+        if f.is_rename || f.is_copy || f.is_create || f.is_delete { saw_edit = true }
+        for edit in f.edits {
+            if edit.kind != 3u8 { saw_edit = true }
+        }
+        if !target.is_empty() && (path.is_empty() || path == target) {
+            if f.is_delete && !postimage.is_empty() { return "conflicting_evidence" }
+            if !post.is_empty() && !wc_post_agrees(f, post.view_of(), postimage.ends_with("\n"), mut next) {
+                return "conflicting_evidence"
+            }
+        }
+    }
+    if saw_edit { "" } else { "missing_evidence" }
+}
+
+priv struct WcPostimage {
+    pub path: str,
+    pub content: str,
+}
+
+priv struct WcEvidence {
+    pub files: Vec<FileRecord>,
+    pub posts: Vec<WcPostimage>,
+    pub error: str,
+    pub has_evidence: bool,
+}
+
+priv fn wc_evidence(target_path: str, content: str, diff: str) -> WcEvidence {
+    let files = wc_parse_files(diff)
+    let error = wc_replay_error(target_path, content, diff, files.view_of())
+    let posts: Vec<WcPostimage> = []
+    posts.push(WcPostimage { path: target_path.clone(), content: content.clone() })
+    WcEvidence {
+        files: files, posts: posts, error: error,
+        has_evidence: !target_path.trim().is_empty() || !content.trim().is_empty() || !diff.trim().is_empty(),
+    }
+}
+
+priv fn wc_content_hit(w: GraveyardWitness, text: str) -> bool {
+    if w.kind == "substring" { return text.contains(w.pattern) }
+    w.kind == "numeric_invariant" && wc_numeric_invariant_match(w.pattern, text)
+}
+
+priv fn wc_witness_match_split(
+    w: GraveyardWitness,
+    evidence: WcEvidence,
+) -> Option<str> {
+    if w.pattern.is_empty() { return .None }
+    for post in evidence.posts {
+        if !wc_globs_match(w, post.path) { continue }
+        if w.kind == "path_regex" && !post.path.is_empty() && wc_path_regex_match(w.pattern, post.path) {
+            return .Some(post.path.clone())
+        }
+        if !post.content.trim().is_empty() && wc_content_hit(w, post.content) {
+            return .Some(post.path.clone())
+        }
+    }
+    let target_path = evidence.posts[0].path.clone()
+    for f in evidence.files {
+        if f.is_delete { continue }
+        let path = if f.new_path.is_empty() { target_path.clone() } else { f.new_path.clone() }
+        if !wc_globs_match(w, path) { continue }
+        if w.kind == "path_regex" {
+            if wc_path_regex_match(w.pattern, path) { return .Some(path) }
+        } else if w.kind == "diff_pattern" {
+            for edit in f.edits {
+                if edit.kind != 1u8 { continue }
+                if w.pattern.starts_with("+") {
+                    let with_plus = "+${edit.body}"
+                    if with_plus.contains(w.pattern) { return .Some(path) }
+                } else if edit.body.contains(w.pattern) { return .Some(path) }
+            }
+        } else {
+            for run in f.runs {
+                if wc_content_hit(w, run.text) { return .Some(path) }
+            }
+            for h in f.hunks {
+                for run in h.runs {
+                    if wc_content_hit(w, run.text) { return .Some(path) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 5. Public API (Strict Fail-Closed JSONL Decoding & Indexed Compilation)
+// ============================================================================
+
+/// Parse persisted graveyard witnesses JSONL using `std.SecureMap`.
+/// Fails closed with line-specific `WitnessDecodeError` on malformed JSONL,
+/// randomness I/O errors, wrong-typed fields, unknown kinds, invalid counters,
+/// unsupported matcher bounds, or conflicting duplicate witness IDs.
+pub fn parse_witnesses_jsonl(
+    raw_jsonl: str,
+) -> Vec<GraveyardWitness> needs { std.sys.Random } fails { WitnessDecodeError } {
+    let out: Vec<GraveyardWitness> = []
+    let seen_idx = std.SecureMap.new<str, u64>() catch {
+        std.sys.IoError { .. } => {
+            fail WitnessDecodeError {
+                line: 0u64,
+                code: "randomness_error",
+                detail: "failed to initialize witness index map",
+            }
+        }
+    }
+    let cleaned = wc_strip_utf8_bom(raw_jsonl)
+    let line_no: u64 = 0
+    for raw_line in cleaned.lines() {
+        line_no += 1
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        let m = std.json.decode_secure_map<std.json.Value>(line) catch {
+            std.json.Bad { .. } => {
+                fail WitnessDecodeError {
+                    line: line_no,
+                    code: "malformed_json",
+                    detail: "malformed JSON object on line $line_no",
+                }
+            }
+            std.sys.IoError { .. } => {
+                fail WitnessDecodeError {
+                    line: line_no,
+                    code: "randomness_error",
+                    detail: "randomness I/O error on line $line_no",
+                }
+            }
+        }
+
+        let schema_raw = wc_map_require_opt_str(m, "schema_version", line_no)?
+        let schema_version = if schema_raw.is_empty() { "1.0" } else { schema_raw }
+        let source = wc_map_require_opt_str(m, "source", line_no)?
+        let severity = wc_map_require_opt_str(m, "severity", line_no)?
+        let kind_opt = wc_map_require_present_opt_str(m, "kind", line_no)?
+        let kind = match kind_opt {
+            .Some(k) => {
+                if k.trim().is_empty() || !wc_is_valid_kind(k) {
+                    fail WitnessDecodeError {
+                        line: line_no,
+                        code: "unknown_witness_kind",
+                        detail: "unknown or blank witness kind '$k' on line $line_no",
+                    }
+                }
+                k
+            }
+            .None => "substring",
+        }
+        let pattern = wc_map_require_opt_str(m, "pattern", line_no)?
+        if pattern.is_empty() {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "missing_pattern",
+                detail: "missing required pattern on line $line_no",
+            }
+        }
+        let target_globs = wc_extract_target_globs_strict(m, line_no)?
+        wc_validate_matcher_bounds(kind, pattern, target_globs.view_of(), line_no)?
+        let target_glob = wc_join_globs(target_globs.view_of())
+        let title = wc_map_require_opt_str(m, "title", line_no)?
+        let trigger_matcher = wc_map_require_opt_str(m, "trigger_matcher", line_no)?
+        let tags = wc_map_require_opt_str_array(m, "tags", line_no)? ?? []
+        let extra_fields = wc_extract_extra_fields(m)
+        let prevented_present = m.get_view_str("prevented_count").is_some()
+        let prevented_count = wc_map_parse_counter_u64(m, "prevented_count", 0u64, line_no)?
+        let replay_count = wc_map_parse_counter_u64(m, "replay_count", 0u64, line_no)?
+        let active = wc_map_require_opt_bool(m, "active", true, line_no)?
+
+        let witness_id = wc_map_require_opt_str(m, "witness_id", line_no)?
+        if witness_id.is_empty() {
+            witness_id = wc_witness_id(source, severity, kind, pattern, target_globs.view_of())
+        }
+
+        let cand = GraveyardWitness {
+            witness_id: witness_id.clone(),
+            schema_version: schema_version,
+            source: source,
+            severity: severity,
+            kind: kind,
+            pattern: pattern,
+            target_glob: target_glob,
+            target_globs: target_globs,
+            title: title,
+            trigger_matcher: trigger_matcher,
+            tags: tags,
+            extra_fields: extra_fields,
+            prevented_count: prevented_count,
+            prevented_count_present: prevented_present,
+            replay_count: replay_count,
+            active: active,
+        }
+
+        if seen_idx.get_view_str(witness_id) is .Some(prev_i) {
+            if wc_witnesses_conflict(out[prev_i], cand) {
+                fail WitnessDecodeError {
+                    line: line_no,
+                    code: "conflicting_witness_id",
+                    detail: "conflicting duplicate witness_id '$witness_id' on line $line_no",
+                }
+            }
+            continue
+        }
+        seen_idx.insert(witness_id, out.len())
+        out.push(cand)
+    }
+    out
+}
+
+/// Compile `astra_audit` P0/P1 scar receipts into deterministic GraveyardWitness records,
+/// deduplicating by O(1) indexed FNV-1a `witness_id` (including canonical target scope)
+/// while preserving existing witness counters and rejecting conflicting duplicates.
+pub fn compile_astra_receipts_jsonl(
+    astra_jsonl: str,
+    existing_witnesses_jsonl: str,
+) -> Vec<GraveyardWitness> needs { std.sys.Random } fails { WitnessDecodeError } {
+    let existing = parse_witnesses_jsonl(existing_witnesses_jsonl)?
+    let seen_idx = std.SecureMap.new<str, u64>() catch {
+        std.sys.IoError { .. } => {
+            fail WitnessDecodeError {
+                line: 0u64,
+                code: "randomness_error",
+                detail: "failed to initialize witness index map",
+            }
+        }
+    }
+    let out: Vec<GraveyardWitness> = Vec.with_capacity(existing.len())
+    for w in existing {
+        seen_idx.insert(w.witness_id.clone(), out.len())
+        out.push(wc_clone_witness(w))
+    }
+
+    let cleaned = wc_strip_utf8_bom(astra_jsonl)
+    let line_no: u64 = 0
+    for raw_line in cleaned.lines() {
+        line_no += 1
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        let m = std.json.decode_secure_map<std.json.Value>(line) catch {
+            std.json.Bad { .. } => {
+                fail WitnessDecodeError {
+                    line: line_no,
+                    code: "malformed_json",
+                    detail: "malformed Astra receipt JSON on line $line_no",
+                }
+            }
+            std.sys.IoError { .. } => {
+                fail WitnessDecodeError {
+                    line: line_no,
+                    code: "randomness_error",
+                    detail: "randomness I/O error on Astra receipt line $line_no",
+                }
+            }
+        }
+
+        let source = wc_map_require_opt_str(m, "source", line_no)?
+        let severity = wc_map_require_opt_str(m, "severity", line_no)?
+        if source != "astra_audit" || (severity != "P0" && severity != "P1") {
+            continue
+        }
+        let active = wc_map_require_opt_bool(m, "active", true, line_no)?
+        if !active {
+            continue
+        }
+        if wc_map_is_superseded(m, line_no)? {
+            continue
+        }
+
+        let pattern = wc_map_require_first_str(m, ["pattern", "trigger_matcher", "counterexample", "symptom_pattern"], line_no)?
+        if pattern.is_empty() {
+            fail WitnessDecodeError {
+                line: line_no,
+                code: "missing_pattern",
+                detail: "eligible Astra receipt on line $line_no is missing required pattern",
+            }
+        }
+
+        let kind_opt = wc_map_require_present_opt_str(m, "kind", line_no)?
+        let cat_opt = wc_map_require_present_opt_str(m, "category", line_no)?
+        let kind = match (kind_opt, cat_opt) {
+            (.Some(k), .Some(c)) => {
+                if k.trim().is_empty() || !wc_is_valid_kind(k) || k != c {
+                    fail WitnessDecodeError {
+                        line: line_no,
+                        code: "unknown_witness_kind",
+                        detail: "invalid or conflicting kind/category on Astra receipt line $line_no",
+                    }
+                }
+                k
+            }
+            (.Some(k), .None) => {
+                if k.trim().is_empty() || !wc_is_valid_kind(k) {
+                    fail WitnessDecodeError {
+                        line: line_no,
+                        code: "unknown_witness_kind",
+                        detail: "unknown or blank witness kind '$k' on Astra receipt line $line_no",
+                    }
+                }
+                k
+            }
+            (.None, .Some(c)) => {
+                if c.trim().is_empty() || !wc_is_valid_kind(c) {
+                    fail WitnessDecodeError {
+                        line: line_no,
+                        code: "unknown_witness_kind",
+                        detail: "unknown or blank witness category '$c' on Astra receipt line $line_no",
+                    }
+                }
+                c
+            }
+            (.None, .None) => "substring",
+        }
+        let target_globs = wc_extract_target_globs_strict(m, line_no)?
+        wc_validate_matcher_bounds(kind, pattern, target_globs.view_of(), line_no)?
+        let target_glob = wc_join_globs(target_globs.view_of())
+        let id = wc_map_require_first_str(m, ["id", "receipt_id", "scar_id"], line_no)?
+        let symptom = wc_map_require_first_str(m, ["symptom", "detail"], line_no)?
+        let title_raw = wc_map_require_opt_str(m, "title", line_no)?
+        let title = if !title_raw.is_empty() {
+            title_raw
+        } else if !id.is_empty() {
+            id
+        } else {
+            symptom
+        }
+        let trigger_matcher = wc_map_require_opt_str(m, "trigger_matcher", line_no)?
+        let tags = wc_map_require_opt_str_array(m, "tags", line_no)? ?? []
+        let extra_fields = wc_extract_receipt_extra_fields(m)
+
+        let witness_id = wc_witness_id(source, severity, kind, pattern, target_globs.view_of())
+        let cand = GraveyardWitness {
+            witness_id: witness_id.clone(),
+            schema_version: "1.0",
+            source: source,
+            severity: severity,
+            kind: kind,
+            pattern: pattern,
+            target_glob: target_glob,
+            target_globs: target_globs,
+            title: title,
+            trigger_matcher: trigger_matcher,
+            tags: tags,
+            extra_fields: extra_fields,
+            prevented_count: 0,
+            prevented_count_present: true,
+            replay_count: 0,
+            active: true,
+        }
+        if seen_idx.get_view_str(witness_id) is .Some(prev_i) {
+            if wc_witnesses_non_counter_conflict(out[prev_i], cand) {
+                fail WitnessDecodeError {
+                    line: line_no,
+                    code: "conflicting_witness_id",
+                    detail: "conflicting Astra receipt for witness_id '$witness_id' on line $line_no",
+                }
+            }
+            continue
+        }
+        seen_idx.insert(witness_id, out.len())
+        out.push(cand)
+    }
+
+    out
+}
+
+/// Format witnesses as compact newline-delimited JSON objects with lossless metadata preservation.
+pub fn format_witnesses_jsonl(witnesses: [GraveyardWitness]) -> str {
+    let n = witnesses.len()
+    if n == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n * 224)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0 {
+            out.push_byte(10)
+        }
+        wc_push_witness_json(mut out, witnesses[i])
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+/// Purge zero-catch spam entries ONLY when ALL THREE hold conjunctively:
+///   1. Explicit valid `prevented_count == 0` (missing/malformed never coerced to 0)
+///   2. `source == "sleep_autophagy"`
+///   3. Literal-drift evidence (`trigger_matcher` starts with `"ssot_drift:"` or `"ssot_drift"` in `tags`)
+/// Fails closed with line-specific `WitnessDecodeError` on malformed JSONL or I/O errors.
+pub fn purge_zero_catch_spam_jsonl(
+    raw_jsonl: str,
+) -> SpamPurgeResult needs { std.sys.Random } fails { WitnessDecodeError } {
+    let cleaned = wc_strip_utf8_bom(raw_jsonl)
+    let kept_out = std.bytes.Bytes.with_capacity(cleaned.len())
+    let purged_count: u64 = 0
+    let kept_count: u64 = 0
+    let line_no: u64 = 0
+
+    for raw_line in cleaned.lines() {
+        line_no += 1
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        let m = std.json.decode_secure_map<std.json.Value>(line) catch {
+            std.json.Bad { .. } => {
+                fail WitnessDecodeError {
+                    line: line_no,
+                    code: "malformed_json",
+                    detail: "malformed JSONL row on line $line_no",
+                }
+            }
+            std.sys.IoError { .. } => {
+                fail WitnessDecodeError {
+                    line: line_no,
+                    code: "randomness_error",
+                    detail: "randomness I/O error on line $line_no",
+                }
+            }
+        }
+
+        let source = wc_map_require_opt_str(m, "source", line_no)?
+        let trigger_matcher = wc_map_require_opt_str(m, "trigger_matcher", line_no)?
+        let prevented_opt = wc_map_get_strict_u64(m, "prevented_count")
+        let has_ssot_tag = wc_array_contains_str(m, "tags", "ssot_drift")
+        let has_literal_drift = trigger_matcher.starts_with("ssot_drift:") || has_ssot_tag
+
+        let is_explicit_zero = prevented_opt == .Some(0u64)
+        let is_spam = is_explicit_zero
+            && source == "sleep_autophagy"
+            && has_literal_drift
+
+        if is_spam {
+            purged_count += 1
+        } else {
+            if kept_count > 0 {
+                kept_out.push_byte(10)
+            }
+            kept_out.push_str(line)
+            kept_count += 1
+        }
+    }
+
+    SpamPurgeResult {
+        cleaned_jsonl: kept_out.to_str() ?? "",
+        purged_count: purged_count,
+        kept_count: kept_count,
+    }
+}
+
+/// Returns true if any active witness has a counter at `u64.MAX` that would overflow on replay.
+pub fn witnesses_have_counter_overflow(witnesses: [GraveyardWitness]) -> bool {
+    for w in witnesses {
+        if w.active && (w.replay_count == std.u64.MAX || w.prevented_count == std.u64.MAX) {
+            return true
+        }
+    }
+    false
+}
+
+/// Replay active witnesses against separate postimage content and raw diff text so
+/// deleted (`-`) diff lines NEVER trigger `substring` or `numeric_invariant` catches,
+/// multi-file diff additions stay strictly bound to their per-file headers, and
+/// evidence-free calls NEVER increment active counters or pass.
+pub fn replay_witnesses_split(
+    witnesses: [GraveyardWitness],
+    target_path: str,
+    postimage_content: str,
+    diff_content: str,
+) -> WitnessReplayResult {
+    wc_replay_files(witnesses, wc_evidence(target_path, postimage_content, diff_content))
+}
+
+priv fn wc_replay_files(witnesses: [GraveyardWitness], evidence: WcEvidence) -> WitnessReplayResult {
+    let n = witnesses.len()
+    let updated: Vec<GraveyardWitness> = Vec.with_capacity(n)
+    let catches: Vec<WitnessCatch> = []
+    let invalid = !evidence.error.is_empty()
+    let has_evidence = evidence.has_evidence
+
+    let any_active = for w in witnesses {
+        if w.active {
+            break true
+        }
+    } else {
+        false
+    }
+
+    if invalid || !has_evidence {
+        for w in witnesses {
+            updated.push(wc_clone_witness(w))
+        }
+        let updated_jsonl = format_witnesses_jsonl(updated.view_of())
+        return WitnessReplayResult {
+            ok: !invalid && !any_active,
+            total_replayed: 0u64,
+            total_caught: 0u64,
+            catches: catches,
+            updated_witnesses: updated,
+            updated_jsonl: updated_jsonl,
+        }
+    }
+
+    let total_replayed: u64 = 0
+    let total_caught: u64 = 0
+
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let w = wc_clone_witness(witnesses[i])
+        if w.active {
+            if w.replay_count < std.u64.MAX {
+                w.replay_count += 1
+            }
+            total_replayed += 1
+            if wc_witness_match_split(w, evidence) is .Some(matched_path) {
+                if w.prevented_count < std.u64.MAX {
+                    w.prevented_count += 1
+                }
+                w.prevented_count_present = true
+                total_caught += 1
+                catches.push(WitnessCatch {
+                    witness_id: w.witness_id.clone(),
+                    severity: w.severity.clone(),
+                    title: w.title.clone(),
+                    target_path: matched_path,
+                    matched_pattern: w.pattern.clone(),
+                    new_prevented_count: w.prevented_count,
+                })
+            }
+        }
+        updated.push(w)
+        continue(i + 1)
+    }
+
+    let updated_jsonl = format_witnesses_jsonl(updated.view_of())
+    WitnessReplayResult {
+        ok: total_caught == 0,
+        total_replayed: total_replayed,
+        total_caught: total_caught,
+        catches: catches,
+        updated_witnesses: updated,
+        updated_jsonl: updated_jsonl,
+    }
+}
+
+/// Replay active witnesses strictly against postimage `(target_path, target_content)`.
+/// Does NOT feed raw text as unified diff (use `replay_witnesses_diff` or `replay_witnesses_split`).
+pub fn replay_witnesses(
+    witnesses: [GraveyardWitness],
+    target_path: str,
+    target_content: str,
+) -> WitnessReplayResult {
+    replay_witnesses_split(witnesses, target_path, target_content, "")
+}
+
+/// Replay active witnesses strictly against unified diff evidence `(target_path, diff_content)`.
+/// Deleted (`-`) diff lines never trigger catches; additions remain bound per-file.
+pub fn replay_witnesses_diff(
+    witnesses: [GraveyardWitness],
+    target_path: str,
+    diff_content: str,
+) -> WitnessReplayResult {
+    replay_witnesses_split(witnesses, target_path, "", diff_content)
+}
+
+/// Encode a `WitnessReplayResult` and `purged_spam_count` as valid escaped JSON.
+pub fn encode_witness_replay_json(result: WitnessReplayResult, purged_spam_count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123)
+    wc_push_json_bool_kv(mut out, true, "ok", result.ok)
+    wc_push_json_u64_kv(mut out, false, "total_replayed", result.total_replayed)
+    wc_push_json_u64_kv(mut out, false, "total_caught", result.total_caught)
+    wc_push_json_u64_kv(mut out, false, "purged_spam_count", purged_spam_count)
+    out.push_str(",\"catches\":[")
+    let cn = result.catches.len()
+    loop (i: u64 = 0) {
+        if i >= cn { break }
+        if i > 0 {
+            out.push_byte(44)
+        }
+        let c = result.catches[i]
+        out.push_byte(123)
+        wc_push_json_str_kv(mut out, true, "witness_id", c.witness_id)
+        wc_push_json_str_kv(mut out, false, "severity", c.severity)
+        wc_push_json_str_kv(mut out, false, "title", c.title)
+        wc_push_json_str_kv(mut out, false, "target_path", c.target_path)
+        wc_push_json_str_kv(mut out, false, "matched_pattern", c.matched_pattern)
+        wc_push_json_u64_kv(mut out, false, "new_prevented_count", c.new_prevented_count)
+        out.push_byte(125)
+        continue(i + 1)
+    }
+    out.push_byte(93)
+    wc_push_json_u64_kv(mut out, false, "updated_witness_count", result.updated_witnesses.len())
+    out.push_byte(125)
+    out.to_str() ?? "{\"ok\":false,\"error\":\"encode_failed\"}"
+}

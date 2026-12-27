@@ -33,6 +33,7 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SHA256SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
 _NATIVE_HASH_CHUNK_SIZE: int = 65536
 _NATIVE_HANDOFF_TIMEOUT_S: float = 2.0
+_WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 _URGENT_PRIORITIES: frozenset[str] = frozenset({"urgent", "high"})
 _URGENT_KINDS: frozenset[str] = frozenset({
@@ -831,6 +832,7 @@ def try_native_pre_tool_use_handoff(
             capture_output=True,
             shell=False,
             timeout=_NATIVE_HANDOFF_TIMEOUT_S,
+            creationflags=_WIN32_NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         _log_stderr("native hook execution failed", f"{type(exc).__name__}: {exc}")

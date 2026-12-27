@@ -481,6 +481,20 @@ def build_pre_pr_parity_steps(
             "command": [py, "-B", "scripts/check_public_hygiene.py", "--repo", str(repo_root)],
         },
         {
+            "name": "tdd_slop_guard",
+            "command": [
+                py,
+                "-B",
+                "-m",
+                "fractalpus.anti_sandbag_auditor",
+                "--tdd-slop-guard",
+                "--strict",
+                "--json",
+                "--diff-base",
+                base_ref,
+            ],
+        },
+        {
             "name": "borax_stub_audit",
             "command": [
                 py,
@@ -521,20 +535,6 @@ def build_pre_pr_parity_steps(
         {
             "name": "guard_universal_safety_self_test",
             "command": [py, "-I", "hooks/guard_universal_safety.py", "--self-test"],
-        },
-        {
-            "name": "tdd_slop_guard",
-            "command": [
-                py,
-                "-B",
-                "-m",
-                "fractalpus.anti_sandbag_auditor",
-                "--tdd-slop-guard",
-                "--strict",
-                "--json",
-                "--diff-base",
-                base_ref,
-            ],
         },
         {
             "name": "null_work_probe",
@@ -1222,6 +1222,9 @@ def run_fast_gate(
         if step["name"] == "null_work_probe" and proc.returncode != 0:
             probe_failed = True
             break
+        if pre_pr_parity and step["name"] != "pytest" and proc.returncode != 0:
+            probe_failed = True
+            break
 
     elegance_summary: dict[str, Any] | None = None
     if not probe_failed and (elegance or elegance_strict):
@@ -1518,10 +1521,11 @@ def run_self_test() -> int:
             assert pcp_test in sel["pytest_targets"], f"Missing PCP test {pcp_test}"
 
         steps = build_fast_gate_steps(tmp_root, [PCP_REGRESSION_TESTS[0]])
-        assert len(steps) == 6, f"Expected 6 steps, got {len(steps)}"
+        assert len(steps) == 7, f"Expected 7 steps, got {len(steps)}"
 
         pre_pr_steps = build_pre_pr_parity_steps(tmp_root, [PCP_REGRESSION_TESTS[0]])
-        assert len(pre_pr_steps) == 8, f"Expected 8 pre-PR parity steps, got {len(pre_pr_steps)}"
+        assert len(pre_pr_steps) == 9, f"Expected 9 pre-PR parity steps, got {len(pre_pr_steps)}"
+        assert pre_pr_steps[-1]["name"] == "pytest", "Expected pytest to run last after fast static gates"
         assert any(s["name"] == "tdd_slop_guard" for s in pre_pr_steps), "Missing tdd_slop_guard step"
 
         fallback_steps = build_fast_gate_steps(tmp_root, ["tests/test_nonexistent_deleted.py"])

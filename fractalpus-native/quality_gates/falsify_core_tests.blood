@@ -1,0 +1,566 @@
+namespace fractalpus_quality_gates
+
+// Pure native Blood tests for falsify.blood (all 4 shift-left <5s packs).
+// Strong behavioral oracles covering genuine differential mutation kills,
+// normalized hunk null-work detection, Win32 drive-prefix + NUL classification,
+// and fail-closed schema validation.
+
+priv fn test_has_code(findings: [FalsifyFinding], code: str) -> bool {
+    for f in findings {
+        if f.code == code { return true }
+    }
+    false
+}
+
+priv fn test_has_pack_code(findings: [FalsifyFinding], pack: str, code: str) -> bool {
+    for f in findings {
+        if f.pack == pack && f.code == code { return true }
+    }
+    false
+}
+
+priv fn test_has_code_target(findings: [FalsifyFinding], code: str, target: str) -> bool {
+    for f in findings {
+        if f.code == code && f.target == target { return true }
+    }
+    false
+}
+
+test "falsify: clean empty JSON object passes within budget" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let rep = evaluate_falsify_payload("{}")
+        assert rep.ok
+        assert rep.budget_ms == 5000u64
+        assert rep.elapsed_ms < 5000u64
+        assert rep.null_work_findings == 0u64
+        assert rep.win32_path_findings == 0u64
+        assert rep.numeric_findings == 0u64
+        assert rep.mutants_generated == 0u64
+        assert rep.mutants_killed == 0u64
+        assert rep.mutants_survived == 0u64
+        assert !rep.tdd_theater_detected
+        assert rep.findings.is_empty()
+
+        let raw = run_falsify_json_payload("{}")
+        let parsed = std.json.decode_secure_map<std.json.Value>(raw) catch {
+            std.json.Bad { .. } => { assert false; return }
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert parsed.get_view_str("ok") is .Some(ok_v) && (ok_v.as_bool() ?? false)
+        assert parsed.get_view_str("budget_ms") is .Some(b_v) && (b_v.as_u64() ?? 0u64) == 5000u64
+        assert parsed.get_view_str("findings") is .Some(f_v) && f_v.is_array() && f_v.len() == 0u64
+    }
+}
+
+test "falsify: malformed, empty, non-object, and invalid-schema JSON fail closed" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let cases = ["", "   ", "not json", "[1,2,3]", "\"hello\"", "42"]
+        for c in cases {
+            let out = run_falsify_json_payload(c)
+            let m = std.json.decode_secure_map<std.json.Value>(out) catch {
+                std.json.Bad { .. } => { assert false; return }
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            assert m.get_view_str("ok") is .Some(ok_v) && !(ok_v.as_bool() ?? true)
+            assert m.get_view_str("error") is .Some(err_v) && err_v.as_str_view() is .Some(esv) && esv.to_owned() == "invalid_json"
+            assert m.get_view_str("budget_ms") is .Some(b_v) && (b_v.as_u64() ?? 0u64) == 5000u64
+            let rep = evaluate_falsify_payload(c)
+            assert !rep.ok
+        }
+
+        // Fail-closed schema validation: present fields with invalid JSON types MUST fail!
+        let bad_schema = "{\"diff\":null,\"paths\":\"CON\",\"durations_ms\":[\"-1\"]}"
+        let sr = evaluate_falsify_payload(bad_schema)
+        assert !sr.ok
+        assert test_has_code_target(sr.findings.view_of(), "INVALID_SCHEMA", "diff")
+        assert test_has_code_target(sr.findings.view_of(), "INVALID_SCHEMA", "paths")
+        assert test_has_code_target(sr.findings.view_of(), "INVALID_SCHEMA", "durations_ms[0]")
+
+        // UTF-8 BOM before clean {} should still succeed.
+        let bom = std.bytes.Bytes.with_capacity(5)
+        bom.push_byte(239u8)
+        bom.push_byte(187u8)
+        bom.push_byte(191u8)
+        bom.push_str("{}")
+        let bom_str = bom.to_str() ?? "{}"
+        let bom_rep = evaluate_falsify_payload(bom_str)
+        assert bom_rep.ok
+        assert bom_rep.findings.is_empty()
+    }
+}
+
+test "falsify: null-work catches identical -/+ hunks, allows deletion-only fixes, and checks assertTrue operands" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        // 1. Identical -run() / +run() is caught as NULL_WORK_NOOP_DIFF!
+        let noop_same = """
+{"diff":"diff --git a/a.py b/a.py\\n--- a/a.py\\n+++ b/a.py\\n@@ -1,1 +1,1 @@\\n-    run()\\n+  run()\\n"}
+"""
+        let nr = evaluate_falsify_payload(noop_same)
+        assert !nr.ok
+        assert test_has_pack_code(nr.findings.view_of(), "null_work", "NULL_WORK_NOOP_DIFF")
+
+        // 2. Meaningful deletion-only fix PASSES (zero null-work findings)!
+        let del_only = """
+{"diff":"diff --git a/a.py b/a.py\\n--- a/a.py\\n+++ b/a.py\\n@@ -1 +0,0 @@\\n-buggy_call()\\n"}
+"""
+        let dr = evaluate_falsify_payload(del_only)
+        assert dr.null_work_findings == 0u64
+        assert dr.ok
+
+        // 3. Legitimate `self.assertTrue(check())` does NOT trigger tautology false positive!
+        let legit_assert = """
+{"test_code":"def test_legit(self):\\n    self.assertTrue(check())\\n"}
+"""
+        let lr = evaluate_falsify_payload(legit_assert)
+        assert lr.null_work_findings == 0u64
+
+        // 4. Genuine tautology `self.assertTrue(True)` DOES trigger!
+        let taut_assert = """
+{"test_code":"def test_taut(self):\\n    self.assertTrue(True)\\n"}
+"""
+        let tr = evaluate_falsify_payload(taut_assert)
+        assert test_has_pack_code(tr.findings.view_of(), "null_work", "NULL_WORK_SKIPPED_OR_EMPTY_TEST")
+
+        // 5. All 3 null-work codes together
+        let bad = """
+{"diff":"diff --git a/a.py b/a.py\\nindex 1..2 100644\\n--- a/a.py\\n+++ b/a.py\\n@@ -0,0 +1 @@\\n+# comment only\\n","test_code":"@pytest.mark.skip\\ndef test_empty():\\n    pass\\n","wrapper_code":"let _ = f() catch { _ => true }"}
+"""
+        let rep = evaluate_falsify_payload(bad)
+        assert !rep.ok
+        assert rep.null_work_findings >= 3u64
+        assert test_has_pack_code(rep.findings.view_of(), "null_work", "NULL_WORK_NOOP_DIFF")
+        assert test_has_pack_code(rep.findings.view_of(), "null_work", "NULL_WORK_SKIPPED_OR_EMPTY_TEST")
+        assert test_has_pack_code(rep.findings.view_of(), "null_work", "NULL_WORK_FAKE_PASS_WRAPPER")
+    }
+}
+
+test "falsify: win32 path pack catches C:CON, allows logs\\01.txt, and catches all 7 codes" {
+    let seeded = win32_adversarial_fuzz_paths()
+    assert seeded.len() >= 18u64
+
+    for p in seeded {
+        let pf = scan_win32_path(p)
+        assert !pf.is_empty()
+    }
+
+    // C:CON MUST be caught as WIN32_RESERVED_DEVICE!
+    let c_con = scan_win32_path("C:CON")
+    assert test_has_code(c_con.view_of(), "WIN32_RESERVED_DEVICE")
+
+    // Legitimate `logs\01.txt` MUST NOT trigger WIN32_NUL_BYTE!
+    let logs_01 = scan_win32_path("logs\\01.txt")
+    assert logs_01.is_empty()
+
+    // Actual NUL byte (0x00) MUST trigger WIN32_NUL_BYTE!
+    let nul_b = std.bytes.Bytes.with_capacity(8)
+    nul_b.push_str("logs")
+    nul_b.push_byte(0u8)
+    nul_b.push_str("1.txt")
+    let raw_nul = nul_b.to_str() ?? ""
+    let nul_f = scan_win32_path(raw_nul)
+    assert test_has_code(nul_f.view_of(), "WIN32_NUL_BYTE")
+
+    let all_f = run_win32_path_fuzz_pack(seeded.view_of())
+    assert test_has_code(all_f.view_of(), "WIN32_DRIVE_GLOB")
+    assert test_has_code(all_f.view_of(), "WIN32_TRAVERSAL")
+    assert test_has_code(all_f.view_of(), "WIN32_RESERVED_DEVICE")
+    assert test_has_code(all_f.view_of(), "WIN32_ADS")
+    assert test_has_code(all_f.view_of(), "WIN32_TRAILING_DOT_SPACE")
+    assert test_has_code(all_f.view_of(), "WIN32_MIXED_SEP")
+    assert test_has_code(all_f.view_of(), "WIN32_NUL_BYTE")
+
+    // Clean paths produce 0 findings
+    let clean_paths = [
+        "fractalpus-native/quality_gates/falsify.blood",
+        "src/lib/console.txt",
+        "C:\\work\\repo\\file.txt",
+        "logs\\01.txt",
+        "docs/readme.md",
+    ]
+    let clean_f = run_win32_path_fuzz_pack(clean_paths)
+    assert clean_f.is_empty()
+}
+
+test "falsify: numeric boundary pack catches all 6 codes without clamping negative savings" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let bad_vals = [
+            "NaN",
+            "Inf",
+            "-Infinity",
+            "-0.0",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "99999999999999999999999",
+        ]
+        let bad_durs = [-1.0f64]
+        let bad_ns = [-25.0f64]
+        let bad_deltas: Vec<i64> = [-9999i64, 1]
+        let nf = run_numeric_boundary_pack(bad_vals, bad_durs, bad_ns, bad_deltas)
+
+        assert test_has_code(nf.view_of(), "NUM_NAN")
+        assert test_has_code(nf.view_of(), "NUM_INF")
+        assert test_has_code(nf.view_of(), "NUM_NEG_ZERO")
+        assert test_has_code(nf.view_of(), "NUM_I64_BOUNDARY")
+        assert test_has_code(nf.view_of(), "NUM_NEG_DURATION")
+        assert test_has_code(nf.view_of(), "NUM_NEGATIVE_NET_SAVINGS")
+
+        let saw_exact_neg = false
+        for f in nf {
+            if f.code == "NUM_NEGATIVE_NET_SAVINGS" && f.detail.contains("-9998") {
+                saw_exact_neg = true
+            }
+        }
+        assert saw_exact_neg
+
+        let ok_vals = ["0", "42", "3.14159", "-7"]
+        let ok_durs = [0.0f64, 12.5, 4999.0]
+        let ok_ns = [0.0f64, 1000.0]
+        let ok_deltas: Vec<i64> = [-5i64, 20, 100]
+        let ok_nf = run_numeric_boundary_pack(ok_vals, ok_durs, ok_ns, ok_deltas)
+        assert ok_nf.is_empty()
+    }
+}
+
+test "falsify: genuine differential mutation kills distinguish strong, partial, theater, and MagicMock-mentioning tests" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        // 1. Theater test mentioning function name without real differential assertions -> 0 kills!
+        let name_ref_only = """
+{"source_code":"fn gate(x: i64, y: i64) -> bool {\\n  let a = x == y\\n  let b = x > 0 && y < 10\\n  if a && b == true {\\n    return x + 1 > 1\\n  }\\n  false\\n}\\n","test_code":"def test_theater():\\n    # mentions gate(2, 2) but never asserts it\\n    assert 2 + 2 == 4\\n"}
+"""
+        let tr = evaluate_falsify_payload(name_ref_only)
+        assert !tr.ok
+        assert tr.mutants_generated >= 3u64
+        assert tr.mutants_killed == 0u64
+        assert tr.mutants_survived == tr.mutants_generated
+        assert tr.tdd_theater_detected
+
+        // 2. Weak partial test: kills some mutants (e.g. == -> !=), but lets `&& -> ||` survive!
+        let partial_payload = """
+{"source_code":"fn gate(x: i64, y: i64) -> bool {\\n  let a = x == y\\n  let b = x > 0 && y < 10\\n  if a && b == true {\\n    return x + 1 > 1\\n  }\\n  false\\n}\\n","test_code":"def test_partial():\\n    assert gate(2, 2) == True\\n"}
+"""
+        let pr = evaluate_falsify_payload(partial_payload)
+        assert pr.mutants_generated >= 3u64
+        assert pr.mutants_killed > 0u64
+        assert pr.mutants_survived > 0u64
+        assert !pr.ok
+
+        // 3. Strong test kills ALL mutants! Even if it mentions `MagicMock` in a helper comment!
+        let strong_payload = """
+{"source_code":"fn gate(x: i64, y: i64) -> bool {\\n  let a = x == y\\n  let b = x > 0 && y < 10\\n  if a && b == true {\\n    return x + 1 > 1\\n  }\\n  false\\n}\\n","test_code":"def test_gate_real():\\n    # MagicMock not used for gate under test\\n    assert gate(2, 2) == True\\n    assert gate(0, 0) == False\\n    assert gate(2, 3) == False\\n    assert gate(12, 12) == False\\n"}
+"""
+        let rr = evaluate_falsify_payload(strong_payload)
+        assert rr.mutants_generated >= 3u64
+        assert rr.mutants_generated <= 5u64
+        assert !rr.tdd_theater_detected
+        assert rr.mutants_killed == rr.mutants_generated
+        assert rr.mutants_survived == 0u64
+        assert rr.ok
+    }
+}
+
+test "falsify: builtin self-check catches all 4 packs under 5s" {
+    provide { std.sys.Clock.Live } {
+        let rep = run_falsify_builtin_self_check()
+        assert !rep.ok
+        assert rep.elapsed_ms < 5000u64
+        assert rep.budget_ms == 5000u64
+        assert rep.null_work_findings >= 3u64
+        assert rep.win32_path_findings >= 10u64
+        assert rep.numeric_findings >= 6u64
+        assert rep.mutants_generated >= 3u64
+        assert rep.tdd_theater_detected
+        assert test_has_code(rep.findings.view_of(), "NULL_WORK_NOOP_DIFF")
+        assert test_has_code(rep.findings.view_of(), "NULL_WORK_SKIPPED_OR_EMPTY_TEST")
+        assert test_has_code(rep.findings.view_of(), "NULL_WORK_FAKE_PASS_WRAPPER")
+        assert test_has_code(rep.findings.view_of(), "MUTATION_SURVIVED_TDD_THEATER")
+    }
+}
+
+test "falsify: encode_falsify_report_json round-trips cleanly via SecureMap" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let rep = run_falsify_builtin_self_check()
+        let encoded = encode_falsify_report_json(rep)
+        let parsed = std.json.decode_secure_map<std.json.Value>(encoded) catch {
+            std.json.Bad { .. } => { assert false; return }
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert parsed.get_view_str("ok") is .Some(ok_v) && !(ok_v.as_bool() ?? true)
+        assert parsed.get_view_str("budget_ms") is .Some(b_v) && (b_v.as_u64() ?? 0u64) == 5000u64
+        assert parsed.get_view_str("tdd_theater_detected") is .Some(t_v) && (t_v.as_bool() ?? false)
+        assert parsed.get_view_str("findings") is .Some(f_v) && f_v.is_array() && f_v.len() >= 19u64
+    }
+}
+
+test "falsify: pass-2 regressions (truncated assert, alias bypass, quoted spaces, assertTrue msg)" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        // 1. Truncated compound assertions `assert gate(2) or 1` MUST NOT earn synthetic kills!
+        let trunc_payload = """
+{"source_code":"def gate(x):\\n    return x > 0 and x < 10\\n","test_code":"def test_fake():\\n    assert gate(2) or 1\\n    assert not gate(12) or 1\\n"}
+"""
+        let tr = evaluate_falsify_payload(trunc_payload)
+        assert tr.mutants_generated >= 3u64
+        assert tr.mutants_killed == 0u64
+        assert tr.mutants_survived == tr.mutants_generated
+        assert tr.tdd_theater_detected
+        assert !tr.ok
+
+        // 2. Evidence alias bypass: `{"durations_ms":[1],"duration_ms":-5}` MUST catch negative duration!
+        let alias_payload = "{\"durations_ms\":[1],\"duration_ms\":-5}"
+        let ar = evaluate_falsify_payload(alias_payload)
+        assert !ar.ok
+        assert test_has_code(ar.findings.view_of(), "NUM_NEG_DURATION")
+
+        // 3. Quoted whitespace change `'a  b'` -> `'a b'` is REAL work (NOT NULL_WORK_NOOP_DIFF)!
+        let quoted_ws = """
+{"diff":"diff --git a/s.py b/s.py\\n--- a/s.py\\n+++ b/s.py\\n@@ -1 +1 @@\\n-msg = 'a  b'\\n+msg = 'a b'\\n"}
+"""
+        let qr = evaluate_falsify_payload(quoted_ws)
+        assert qr.null_work_findings == 0u64
+        assert qr.ok
+
+        // 4. `self.assertTrue(True, "msg")` MUST trigger tautology detection!
+        let msg_taut = """
+{"test_code":"def test_msg(self):\\n    self.assertTrue(True, \\"always ok\\")\\n"}
+"""
+        let mr = evaluate_falsify_payload(msg_taut)
+        assert !mr.ok
+        assert test_has_pack_code(mr.findings.view_of(), "null_work", "NULL_WORK_SKIPPED_OR_EMPTY_TEST")
+    }
+}
+
+test "falsify: pass-3 regressions (unanchored assert bypass, ambiguous delta aliases, added ++counter)" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        // 1. Unanchored short-circuit bypass `1 or self.assertTrue(gate(2))` MUST earn 0/3 kills!
+        let unanchored = """
+{"source_code":"def gate(x):\\n    return x > 0 and x < 10\\n","test_code":"def test_bypass(self):\\n    1 or self.assertTrue(gate(2))\\n    1 or self.assertFalse(gate(12))\\n"}
+"""
+        let ur = evaluate_falsify_payload(unanchored)
+        assert ur.mutants_generated >= 3u64
+        assert ur.mutants_killed == 0u64
+        assert ur.mutants_survived == ur.mutants_generated
+        assert ur.tdd_theater_detected
+        assert !ur.ok
+
+        // 2. Unreachable `if False:` branch MUST earn 0/3 kills!
+        let dead_branch = """
+{"source_code":"def gate(x):\\n    return x > 0 and x < 10\\n","test_code":"def test_dead(self):\\n    if False:\\n        self.assertTrue(gate(2))\\n        self.assertFalse(gate(12))\\n"}
+"""
+        let dr = evaluate_falsify_payload(dead_branch)
+        assert dr.mutants_generated >= 3u64
+        assert dr.mutants_killed == 0u64
+        assert dr.tdd_theater_detected
+        assert !dr.ok
+
+        // 3. Simultaneous delta aliases `[100]` + `[-99]` MUST fail closed (ambiguous AND negative)!
+        let ambig_deltas = "{\"net_savings_deltas\":[100],\"deltas\":[-99]}"
+        let adr = evaluate_falsify_payload(ambig_deltas)
+        assert !adr.ok
+        assert test_has_pack_code(adr.findings.view_of(), "payload", "AMBIGUOUS_ALIAS_FIELDS")
+        assert test_has_code(adr.findings.view_of(), "NUM_NEGATIVE_NET_SAVINGS")
+
+        // 4. Added `++counter;` and `++ counter;` in hunk are REAL work (NOT NULL_WORK_NOOP_DIFF)!
+        let inc_diff = """
+{"diff":"diff --git a/x.c b/x.c\\n--- a/x.c\\n+++ b/x.c\\n@@ -1,1 +1,3 @@\\n int x = 0;\\n+++counter;\\n+++ counter;\\n"}
+"""
+        let idr = evaluate_falsify_payload(inc_diff)
+        assert idr.null_work_findings == 0u64
+        assert idr.ok
+    }
+}
+
+test "falsify: pass-4 regressions (compound comparison tautology, unreachable return/string, null-work tokens)" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        // P1 #8: Tautological compound assertions `== True or (True)` and `!= True or (True)` MUST earn 0/3 kills!
+        let compound_taut = """
+{"source_code":"def gate(x):\\n    return x > 0 and x < 10\\n","test_code":"def test_compound():\\n    assert gate(2) == True or (True)\\n    assert gate(12) != True or (True)\\n"}
+"""
+        let cr = evaluate_falsify_payload(compound_taut)
+        assert cr.mutants_generated >= 3u64
+        assert cr.mutants_killed == 0u64
+        assert cr.mutants_survived == cr.mutants_generated
+        assert cr.tdd_theater_detected
+        assert !cr.ok
+
+        // P1 #9a: Assertions after unconditional `return` MUST earn 0/3 kills!
+        let after_ret = """
+{"source_code":"def gate(x):\\n    return x > 0 and x < 10\\n","test_code":"def test_unreachable():\\n    return\\n    assert gate(2)\\n    assert not gate(12)\\n"}
+"""
+        let rr = evaluate_falsify_payload(after_ret)
+        assert rr.mutants_generated >= 3u64
+        assert rr.mutants_killed == 0u64
+        assert rr.mutants_survived == rr.mutants_generated
+        assert rr.tdd_theater_detected
+        assert !rr.ok
+
+        // P1 #9b: Assertions inside triple-quoted string literals MUST earn 0/3 kills!
+        let in_str = """
+{"source_code":"def gate(x):\\n    return x > 0 and x < 10\\n","test_code":"def test_docstring():\\n    doc = '''\\n    assert gate(2)\\n    assert not gate(12)\\n    '''\\n    assert len(doc) > 0\\n"}
+"""
+        let sr = evaluate_falsify_payload(in_str)
+        assert sr.mutants_generated >= 3u64
+        assert sr.mutants_killed == 0u64
+        assert sr.mutants_survived == sr.mutants_generated
+        assert sr.tdd_theater_detected
+        assert !sr.ok
+
+        // P2 #12: `assert value1 == 100` and `sys.exit(1)` MUST NOT trigger null-work false positives!
+        let clean_tokens = """
+{"test_code":"def test_real():\\n    assert value1 == 100\\n    if False:\\n        sys.exit(1)\\n"}
+"""
+        let ctr = evaluate_falsify_payload(clean_tokens)
+        assert ctr.null_work_findings == 0u64
+        assert ctr.ok
+
+        // Genuine `xit(...)` and `assert 1 == 1` MUST still be caught!
+        let real_xit = """
+{"test_code":"xit('skipped', () => { expect(1).toBe(1); })"}
+"""
+        let xr = evaluate_falsify_payload(real_xit)
+        assert test_has_pack_code(xr.findings.view_of(), "null_work", "NULL_WORK_SKIPPED_OR_EMPTY_TEST")
+
+        let real_1eq1 = """
+{"test_code":"def test_bad():\\n    assert 1 == 1\\n"}
+"""
+        let r11 = evaluate_falsify_payload(real_1eq1)
+        assert test_has_pack_code(r11.findings.view_of(), "null_work", "NULL_WORK_SKIPPED_OR_EMPTY_TEST")
+
+        // P1 #9a: `return# early` MUST terminate block so dead assertions earn 0/3 kills!
+        let ret_comment = """
+{"source_code":"def gate(x):\\n    return x > 0 and x < 10\\n","test_code":"def test_ret_comment():\\n    return# early\\n    assert gate(2)\\n    assert not gate(12)\\n"}
+"""
+        let rc_rep = evaluate_falsify_payload(ret_comment)
+        assert rc_rep.mutants_generated >= 3u64
+        assert rc_rep.mutants_killed == 0u64
+        assert rc_rep.tdd_theater_detected
+        assert !rc_rep.ok
+
+        // P1 #9b: Python floor division `//` before `"""` MUST NOT hide multiline string opening!
+        let floor_div_str = """
+{"source_code":"def gate(x):\\n    return x > 0 and x < 10\\n","test_code":"def test_floor_str():\\n    doc = (5 // 2, \\"\\"\\"\\n    assert gate(2)\\n    assert not gate(12)\\n    \\"\\"\\")\\n    assert len(doc) == 2\\n"}
+"""
+        let fd_rep = evaluate_falsify_payload(floor_div_str)
+        assert fd_rep.mutants_generated >= 3u64
+        assert fd_rep.mutants_killed == 0u64
+        assert fd_rep.tdd_theater_detected
+        assert !fd_rep.ok
+
+        // Continued operands must remain part of the same comparison on both sides.
+        let continued_arith = """
+{"test_code":"def test_arith():\\n    assert (x +\\n        1 == 1)\\n    assert (1 == 1\\n        + y)\\n    assert x + \\\\\\n        1 == 1\\n"}
+"""
+        let live = evaluate_falsify_payload(continued_arith)
+        assert live.null_work_findings == 0u64
+        assert live.ok
+
+        let paren_tautology = """
+{"test_code":"def test_bad():\\n    assert (1 ==\\n        1)\\n"}
+"""
+        let grouped = evaluate_falsify_payload(paren_tautology)
+        assert test_has_pack_code(grouped.findings.view_of(), "null_work", "NULL_WORK_SKIPPED_OR_EMPTY_TEST")
+
+        let escaped_tautology = """
+{"test_code":"def test_bad():\\n    assert 1 == \\\\\\n        1\\n"}
+"""
+        let continued = evaluate_falsify_payload(escaped_tautology)
+        assert test_has_pack_code(continued.findings.view_of(), "null_work", "NULL_WORK_SKIPPED_OR_EMPTY_TEST")
+
+        // P2 #12: Arithmetic comparison `assert x + 1 == 1` MUST NOT trigger tautology false positive!
+        let arith_cmp = """
+{"test_code":"def test_arith():\\n    assert x + 1 == 1\\n    assert 1 == 1 + y\\n"}
+"""
+        let ac_rep = evaluate_falsify_payload(arith_cmp)
+        assert ac_rep.null_work_findings == 0u64
+        assert ac_rep.ok
+    }
+}
+
+priv fn test_gate_kills(code: str, expected: u64) needs { std.sys.Clock, std.sys.Random } {
+    let payload = std.bytes.Bytes.with_capacity(256)
+    payload.push_str("{\"source_code\":\"def gate(x):\\n    return x > 0 and x < 10\\n\",\"test_code\":")
+    std.json.push_str(mut payload, code)
+    payload.push_byte(125)
+    let report = evaluate_falsify_payload(payload.to_str() ?? "")
+    assert report.mutants_generated == 3u64
+    assert report.mutants_killed == expected
+    assert report.mutants_survived == 3u64 - expected
+}
+
+test "falsify: inline suites exit only when no live branch falls through" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let tail = "\n    assert gate(2)\n    assert not gate(12)\n"
+        test_gate_kills("def test_gate():\n    if True:return# early$tail", 0u64)
+        test_gate_kills("def test_gate():\n    if True: return# early$tail", 0u64)
+        test_gate_kills("def test_gate():\n    if (1) :\treturn(0)$tail", 0u64)
+        test_gate_kills("def test_gate():\n    if False:\n        pass\n    else:return$tail", 0u64)
+        test_gate_kills("def test_gate():\n    if False:pass\n    elif True:return$tail", 0u64)
+        test_gate_kills("def test_gate(flag):\n    if flag:return\n    else:return$tail", 0u64)
+        test_gate_kills("def test_gate(xs):\n    if xs[1:2]:return\n    else:return$tail", 0u64)
+        test_gate_kills("def test_gate():\n    if True:pass\n    else:return$tail", 3u64)
+    }
+}
+
+test "falsify: mixed suites propagate exits through nested conditionals" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let tail = "\n    assert gate(2)\n    assert not gate(12)\n"
+        test_gate_kills("def test_gate():\n    if True: pass; return$tail", 0u64)
+        test_gate_kills("def test_gate(flag):\n    if flag:\n        return\n    else:return$tail", 0u64)
+        test_gate_kills("def test_gate(flag):\n    if flag: pass; raise Error()\n    else:\n        return$tail", 0u64)
+        test_gate_kills("def test_gate(x,y):\n    if x:\n        if y: return\n        else: return\n    elif y: raise Error()\n    else: pass; return$tail", 0u64)
+        test_gate_kills("def test_gate(flag):\n    if flag: pass\n    else:\n        return$tail", 3u64)
+        test_gate_kills("def test_gate():\n    if True: x = [';return', {1: ''';return'''}]; pass$tail", 3u64)
+        test_gate_kills("def test_gate():\n    if True: x = (';',\n        ''';pass'''); return$tail", 0u64)
+    }
+}
+
+test "falsify: syntax overrides leading language hints" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let fake = "def test_gate():\n    doc = \"\"\"\n    assert gate(2)\n    assert not gate(12)\n    \"\"\"\n"
+        test_gate_kills("#[metadata]\n$fake", 0u64)
+        test_gate_kills("#!/bin/sh\n$fake", 0u64)
+        let js = "function testGate() {\n    // '''\n    assertTrue(gate(2));\n    assertFalse(gate(12));\n}\n"
+        test_gate_kills("#!/usr/bin/env node\n$js", 3u64)
+        test_gate_kills("#!/usr/bin/env python3\n$js", 3u64)
+        test_gate_kills("# ordinary header\nconst sample = `\nassert gate(2)\nassert not gate(12)\n`;\n", 0u64)
+    }
+}
+
+test "falsify: Unicode identifiers and ordinary colons leave live assertions reachable" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        test_gate_kills("def test_gate() -> int:\n    returné = 1\n    x: return_val\n    d = {1: 'return'}\n    x = [1,2][1:2]\n    if True:return_value = 0\n    assert gate(2)\n    assert not gate(12)\n", 3u64)
+    }
+}
+
+test "falsify: continued floor division preserves Python strings and C-like comments remain inert" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let calls = "    assert gate(2)\n    assert not gate(12)\n"
+        test_gate_kills("def test_gate():\n    doc = (5\n           // 2, \"\"\"\n${calls}    \"\"\")\n", 0u64)
+        test_gate_kills("def test_gate():\n    doc = (5\n           // 2, '''\n${calls}    ''')\n", 0u64)
+        test_gate_kills("doc = (5\n       // 2, '''\n${calls}    ''')\n", 0u64)
+        test_gate_kills("// \"\"\"\nassert gate(2) // '''\nassert not gate(12) // comment\n", 3u64)
+        test_gate_kills("function testGate() {\n    // '''\n    assertTrue(gate(2));\n    assertFalse(gate(12));\n}\n", 3u64)
+        test_gate_kills("fn test_gate() {\n    // '''\n    assert_eq!(gate(2), true); // live\n    assert_eq!(gate(12), false);\n}\n", 3u64)
+    }
+}
+
+priv fn test_assertion_operand(code: str, tautology: bool) needs { std.sys.Clock, std.sys.Random } {
+    let payload = std.bytes.Bytes.with_capacity(code.len() + 32)
+    payload.push_str("{\"test_code\":")
+    std.json.push_str(mut payload, code)
+    payload.push_byte(125)
+    let report = evaluate_falsify_payload(payload.to_str() ?? "")
+    assert test_has_pack_code(report.findings.view_of(), "null_work", "NULL_WORK_SKIPPED_OR_EMPTY_TEST") == tautology
+    if !tautology { assert report.null_work_findings == 0u64 }
+}
+
+test "falsify: only the full assertion operand can establish a tautology" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        test_assertion_operand("assert (1 ==\n 1 and check())", false)
+        test_assertion_operand("assert(1 == 1) and check(), 'reason'", false)
+        test_assertion_operand("assert 1 == 1 \\\n and check()", false)
+        test_assertion_operand("assert (1 == 1 and\n check([1, 2], {'x': ');,'})), 'message'", false)
+        test_assertion_operand("assert check(), 'assertTrue(True); 1 == 1'", false)
+        test_assertion_operand("assert check(); assert ((1 ==\n 1)), 'message'", true)
+        test_assertion_operand("self.assertTrue(check(');,'), '1 == 1')", false)
+        test_assertion_operand("self.assertEqual('),', '),', 'message')", true)
+    }
+}

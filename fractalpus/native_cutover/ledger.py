@@ -13,6 +13,14 @@ import uuid
 SCHEMA_VERSION = "1.0"
 PROVENANCE_LIVE = "live_execution"
 
+_LEDGER_ORGAN_ID = "fractalpus.native_cutover.ledger"
+_LEDGER_SURFACE = "session_start"
+_LEDGER_EVENT = "native_cutover_ledger_summarized"
+_LEDGER_CONSUMER_ID = "native_cutover.manager_status_consumer"
+_LEDGER_ACTIVATION_MECHANISM = (
+    "fractalpus/native_cutover/manager.py:NativeCutoverManager.status"
+)
+
 DEFAULT_PYTHON_BASELINE_MS: dict[str, float] = {
     "hooks": 60.0,
     "bus_comms": 85.0,
@@ -175,6 +183,76 @@ def record_native_invocation(
     }
 
 
+def _emit_ledger_decision_effect(
+    *,
+    resolved_ledger_path: Path,
+    action: str,
+    effective: bool,
+    before: str,
+    after: str,
+    receipt_id: str,
+    records_parsed: int = 0,
+    invoked_count: int = 0,
+    effective_count: int = 0,
+    degraded_count: int = 0,
+    crashed: bool = False,
+) -> dict[str, Any] | None:
+    """Emit fail-open DecisionContractV1/DecisionEffectV1 telemetry without 'target' in detail."""
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR")
+    if env_ops:
+        eff_ops: Path | None = None
+    elif resolved_ledger_path.parent.is_dir():
+        eff_ops = resolved_ledger_path.parent
+    else:
+        return None
+
+    decision_contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _LEDGER_ORGAN_ID,
+        "identified_consumer": _LEDGER_CONSUMER_ID,
+        "activation_mechanism": _LEDGER_ACTIVATION_MECHANISM,
+        "default_on": True,
+    }
+    decision_effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _LEDGER_ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": PROVENANCE_LIVE,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    detail: dict[str, Any] = {
+        "surface": _LEDGER_SURFACE,
+        "event": _LEDGER_EVENT,
+        "action": action,
+        "records_parsed": records_parsed,
+        "invoked_count": invoked_count,
+        "effective_count": effective_count,
+        "degraded_count": degraded_count,
+    }
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        return record_organ_activation(
+            _LEDGER_ORGAN_ID,
+            phase="session_start",
+            invoked=True,
+            effective=bool(effective),
+            detail=detail,
+            ops_dir=eff_ops,
+            provenance=PROVENANCE_LIVE,
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
+        )
+    except Exception:
+        return None
+
+
 def summarize_native_ledger(
     repo_root: Path | str,
     *,
@@ -191,6 +269,14 @@ def summarize_native_ledger(
     records_parsed = 0
 
     if not resolved_ledger_path.is_file():
+        _emit_ledger_decision_effect(
+            resolved_ledger_path=resolved_ledger_path,
+            action="summarize_native_ledger",
+            effective=False,
+            before="ledger_unsummarized",
+            after="ledger_missing",
+            receipt_id="ledger_summary:missing",
+        )
         return {
             "invoked": 0,
             "effective": 0,
@@ -203,6 +289,15 @@ def summarize_native_ledger(
     try:
         raw_text = resolved_ledger_path.read_text(encoding="utf-8")
     except OSError:
+        _emit_ledger_decision_effect(
+            resolved_ledger_path=resolved_ledger_path,
+            action="summarize_native_ledger",
+            effective=False,
+            before="ledger_unsummarized",
+            after="ledger_read_error",
+            receipt_id="ledger_summary:read_error",
+            crashed=True,
+        )
         return {
             "invoked": 0,
             "effective": 0,
@@ -293,6 +388,19 @@ def summarize_native_ledger(
 
     for bucket in by_target.values():
         bucket["saved_ms"] = round(bucket["saved_ms"], 3)
+
+    _emit_ledger_decision_effect(
+        resolved_ledger_path=resolved_ledger_path,
+        action="summarize_native_ledger",
+        effective=True,
+        before="ledger_unsummarized",
+        after=f"summarized:records={records_parsed}:invoked={invoked}:effective={effective}",
+        receipt_id=f"ledger_summary:{records_parsed}:{invoked}:{effective}",
+        records_parsed=records_parsed,
+        invoked_count=invoked,
+        effective_count=effective,
+        degraded_count=degraded,
+    )
 
     return {
         "invoked": invoked,

@@ -9,6 +9,7 @@ import ast
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -65,6 +66,60 @@ _BLOOD_DEF_RE = re.compile(
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _emit_architect_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.architect.strangler_planner"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"architect:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _resolve_within_repo(repo_root: Path, raw_path: str | Path, *, label: str) -> Path:
@@ -443,6 +498,7 @@ def plan_strangler_split(
     *,
     repo_path: str | Path = ".",
     cells_dir: str | Path | None = None,
+    emit_ledger: bool = True,
 ) -> dict[str, Any]:
     """Build a non-destructive Strangler-Fig decomposition blueprint."""
     repo_root = Path(repo_path).resolve()
@@ -487,6 +543,24 @@ def plan_strangler_split(
 
     facade_exports = [sym for cell in cells for sym in cell["symbols"]]
     reg_contract = _registration_contract(language, cells_dir_rel, target_rel)
+
+    if emit_ledger:
+        _emit_architect_decision_effect(
+            action="plan_strangler_split",
+            consumer_id="architect.strangler_applier",
+            activation_mechanism="fractalpus/architect/strangler_planner.py:plan_strangler_split",
+            before=f"unplanned_file:{target_rel}",
+            after=f"strangler_plan_ready:cells={len(cells)},symbols={len(symbols)}",
+            receipt_id=f"plan:{target_rel}:{total_lines}",
+            effective=True,
+            ops_dir=repo_root / ".ops",
+            detail={
+                "target_file": target_rel,
+                "language": language,
+                "symbol_count": len(symbols),
+                "cell_count": len(cells),
+            },
+        )
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -638,12 +712,13 @@ def modularize_repo(
     top_n: int = 3,
     verify_cmd: str | None = None,
     backup_dir: str | Path | None = None,
+    emit_ledger: bool = True,
 ) -> dict[str, Any]:
     """Scan contention, plan Strangler-Fig splits, and optionally stage artifacts safely."""
     from .contention_radar import scan_contention
 
     repo_root = Path(repo_path).resolve()
-    radar = scan_contention(repo_root, top_n=max(1, top_n))
+    radar = scan_contention(repo_root, top_n=max(1, top_n), emit_ledger=(emit_ledger and not dry_run))
     top_locks = radar.get("top_locks", []) if isinstance(radar, dict) else []
     swarm_score = radar.get("swarm_parallelism_score", 0.0) if isinstance(radar, dict) else 0.0
 
@@ -661,7 +736,7 @@ def modularize_repo(
     plans: list[dict[str, Any]] = []
     for target in candidate_targets:
         try:
-            plans.append(plan_strangler_split(target, repo_path=repo_root))
+            plans.append(plan_strangler_split(target, repo_path=repo_root, emit_ledger=False))
         except (FileNotFoundError, ValueError):
             continue
 
@@ -684,6 +759,18 @@ def modularize_repo(
 
     # Fail closed on dirty git worktree, or non-git repo without explicit backup_dir.
     if is_git_repo and not git_clean:
+        if emit_ledger:
+            _emit_architect_decision_effect(
+                action="modularize_repo",
+                consumer_id="architect.cli.modularize",
+                activation_mechanism="fractalpus/architect/__main__.py:modularize",
+                before=f"repo_targets:{len(plans)}",
+                after="modularize_blocked:dirty_worktree",
+                receipt_id=f"modularize_blocked:{repo_root.name}:dirty_worktree",
+                effective=False,
+                ops_dir=repo_root / ".ops",
+                detail={"dry_run": False, "target_count": len(plans), "blocked_reason": "dirty_worktree"},
+            )
         return {
             "schema_version": SCHEMA_VERSION,
             "repo_root": str(repo_root),
@@ -700,6 +787,18 @@ def modularize_repo(
             "blocked_reason": "dirty_worktree",
         }
     if not is_git_repo and backup_dir is None:
+        if emit_ledger:
+            _emit_architect_decision_effect(
+                action="modularize_repo",
+                consumer_id="architect.cli.modularize",
+                activation_mechanism="fractalpus/architect/__main__.py:modularize",
+                before=f"repo_targets:{len(plans)}",
+                after="modularize_blocked:dirty_worktree",
+                receipt_id=f"modularize_blocked:{repo_root.name}:dirty_worktree",
+                effective=False,
+                ops_dir=repo_root / ".ops",
+                detail={"dry_run": False, "target_count": len(plans), "blocked_reason": "dirty_worktree"},
+            )
         return {
             "schema_version": SCHEMA_VERSION,
             "repo_root": str(repo_root),
@@ -788,6 +887,24 @@ def modularize_repo(
             _rollback_staged(staged_paths, manifest)
             ok = False
             blocked_reason = "verification_failed"
+
+    if emit_ledger:
+        _emit_architect_decision_effect(
+            action="modularize_repo",
+            consumer_id="architect.cli.modularize",
+            activation_mechanism="fractalpus/architect/__main__.py:modularize",
+            before=f"repo_targets:{len(plans)}",
+            after=f"staged:files={len(staged_rel)}" if ok else f"rolled_back:{blocked_reason}",
+            receipt_id=f"modularize:{repo_root.name}:{timestamp}",
+            effective=ok,
+            ops_dir=repo_root / ".ops",
+            detail={
+                "dry_run": False,
+                "target_count": len(plans),
+                "staged_count": len(staged_rel),
+                "blocked_reason": blocked_reason,
+            },
+        )
 
     return {
         "schema_version": SCHEMA_VERSION,

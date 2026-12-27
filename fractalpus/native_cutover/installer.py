@@ -63,6 +63,79 @@ _SEMVER_PATTERN = re.compile(
 )
 _SMOKE_TIMEOUT_SECONDS = 5.0
 
+_INSTALLER_ORGAN_ID = "fractalpus.native_cutover.installer"
+_INSTALLER_CONSUMER_ID = "native_cutover.manager_installer_consumer"
+_INSTALLER_ACTIVATION_MECHANISM = (
+    "fractalpus/native_cutover/manager.py:NativeCutoverManager.install_and_verify"
+)
+_INSTALLER_SURFACE = "session_start"
+_INSTALLER_EVENT = "native_cutover.installer.verified"
+
+
+def _emit_installer_telemetry(
+    *,
+    action: str,
+    version: str,
+    platform: str,
+    effective: bool,
+    before: str,
+    after: str,
+    receipt_id: str,
+    ops_dir: Path | str | None = None,
+    crashed: bool = False,
+    extra_detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Emit DecisionContractV1/DecisionEffectV1 telemetry (lazy, fail-open)."""
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+        detail: dict[str, Any] = {
+            "surface": _INSTALLER_SURFACE,
+            "event": _INSTALLER_EVENT,
+            "action": action,
+            "version": version,
+            "platform": platform,
+        }
+        if extra_detail:
+            for key, val in extra_detail.items():
+                if key == "target":
+                    continue
+                detail[key] = val
+        decision_contract: dict[str, Any] = {
+            "schema_version": "DecisionContractV1",
+            "producer_id": _INSTALLER_ORGAN_ID,
+            "identified_consumer": _INSTALLER_CONSUMER_ID,
+            "activation_mechanism": _INSTALLER_ACTIVATION_MECHANISM,
+            "default_on": True,
+        }
+        decision_effect: dict[str, Any] = {
+            "schema_version": "DecisionEffectV1",
+            "producer_id": _INSTALLER_ORGAN_ID,
+            "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+            "provenance": "live_execution",
+            "crash_count": 1 if crashed else 0,
+            "behavioral_delta": {
+                "changed": bool(effective),
+                "before": str(before),
+                "after": str(after),
+                "receipt_id": str(receipt_id),
+            },
+        }
+        return record_organ_activation(
+            _INSTALLER_ORGAN_ID,
+            phase=_INSTALLER_SURFACE,
+            invoked=True,
+            effective=bool(effective),
+            detail=detail,
+            ops_dir=eff_ops,
+            provenance="live_execution",
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
+        )
+    except Exception:
+        return None
+
 
 def validate_github_release_url(url: str) -> str:
     """Validate that ``url`` is a strict HTTPS URL on an allowlisted GitHub host."""
@@ -320,8 +393,13 @@ class InstallResult:
 class NativeBinaryInstaller:
     """Install, verify, and resolve Fractalpus native binaries atomically."""
 
-    def __init__(self, install_root: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        install_root: Path | str | None = None,
+        ops_dir: Path | str | None = None,
+    ) -> None:
         self.install_root = self.default_bin_root(install_root)
+        self.ops_dir: Path | str | None = ops_dir
 
     @classmethod
     def default_bin_root(cls, install_root: Path | str | None = None) -> Path:
@@ -358,6 +436,20 @@ class NativeBinaryInstaller:
         abi_preflight: dict[str, Any] | None = None
 
         def _fail(reason: str, *, rolled_back: bool = True) -> InstallResult:
+            _emit_installer_telemetry(
+                action="install_from_dist",
+                version=clean_version,
+                platform=resolved_platform,
+                effective=False,
+                before=f"dist:{clean_version}",
+                after=f"failed:{reason}",
+                receipt_id=f"install_fail:{clean_version}:{reason}",
+                ops_dir=self.ops_dir,
+                extra_detail={
+                    "reason": reason,
+                    "rolled_back": rolled_back,
+                },
+            )
             return InstallResult(
                 ok=False,
                 version=clean_version,
@@ -538,6 +630,21 @@ class NativeBinaryInstaller:
 
             if backup_dir is not None and backup_dir.exists():
                 shutil.rmtree(backup_dir, ignore_errors=True)
+
+            _emit_installer_telemetry(
+                action="install_from_dist",
+                version=clean_version,
+                platform=resolved_platform,
+                effective=True,
+                before=f"dist:{clean_version}",
+                after=f"installed:{clean_version}:{binary_mode}",
+                receipt_id=f"install:{clean_version}:{resolved_platform}",
+                ops_dir=self.ops_dir,
+                extra_detail={
+                    "binary_mode": binary_mode,
+                    "subjects": sorted(installed_binaries.keys()),
+                },
+            )
 
             return InstallResult(
                 ok=True,
@@ -802,6 +909,20 @@ class NativeBinaryInstaller:
                 target=target,
                 platform_name=resolved_platform,
             )
+        all_verified = bool(results) and all(vr.verified for vr in results.values())
+        _emit_installer_telemetry(
+            action="verify_installed",
+            version=clean_version,
+            platform=resolved_platform,
+            effective=all_verified,
+            before=f"installed:{clean_version}",
+            after=f"verified:{all_verified}:count={len(results)}",
+            receipt_id=f"verify:{clean_version}:{resolved_platform}",
+            ops_dir=self.ops_dir,
+            extra_detail={
+                "subjects": sorted(results.keys()),
+            },
+        )
         return results
 
     def _discover_latest_version(self) -> str | None:
@@ -876,5 +997,37 @@ class NativeBinaryInstaller:
             platform_name=resolved_platform,
         )
         if result.verified is True:
+            _emit_installer_telemetry(
+                action="resolve_verified_binary",
+                version=selected_version,
+                platform=resolved_platform,
+                effective=True,
+                before=f"installed:{selected_version}:{target}",
+                after=f"resolved_verified:{selected_version}:{target}",
+                receipt_id=f"resolve:{selected_version}:{target}:verified",
+                ops_dir=self.ops_dir,
+                extra_detail={
+                    "subject": target,
+                    "verified": True,
+                    "reason": result.reason,
+                },
+            )
             return (binary_path, result)
+        if result.tampered is True:
+            _emit_installer_telemetry(
+                action="resolve_verified_binary",
+                version=selected_version,
+                platform=resolved_platform,
+                effective=False,
+                before=f"installed:{selected_version}:{target}",
+                after=f"tampered:{selected_version}:{target}:{result.reason}",
+                receipt_id=f"resolve:{selected_version}:{target}:tampered",
+                ops_dir=self.ops_dir,
+                extra_detail={
+                    "subject": target,
+                    "verified": False,
+                    "tampered": True,
+                    "reason": result.reason,
+                },
+            )
         return (None, result)

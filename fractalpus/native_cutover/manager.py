@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import hmac
+import os
 from pathlib import Path
 import time
 from typing import Any
@@ -33,6 +34,7 @@ from fractalpus.native_cutover.installer import (
     NativeBinaryInstaller,
 )
 from fractalpus.native_cutover.ledger import (
+    PROVENANCE_LIVE,
     summarize_native_ledger,
 )
 from fractalpus.native_cutover.manifest import (
@@ -56,6 +58,12 @@ from fractalpus.native_cutover.oracle_gate import (
 
 _FALLBACK_MODES = frozenset({"native_shim", "python_fallback"})
 _NATIVE_MODES = frozenset({"native_direct", "native_shim"})
+
+_MANAGER_ORGAN_ID = "fractalpus.native_cutover.manager"
+_MANAGER_SURFACE = "session_start"
+_MANAGER_EVENT = "native_cutover.manager.session_start.default_on_cutover_verified"
+_MANAGER_CONSUMER_ID = "native_cutover.cli_and_session_consumer"
+_MANAGER_ACTIVATION_MECHANISM = "fractalpus/native_cutover/__main__.py:main"
 
 
 class NativeCutoverManager:
@@ -121,6 +129,67 @@ class NativeCutoverManager:
             return resolve_host_platform()
         except ValueError as exc:
             return f"unsupported:{exc}"
+
+    def _emit_manager_decision_effect(
+        self,
+        *,
+        action: str,
+        subject: str,
+        effective: bool,
+        before: str,
+        after: str,
+        receipt_id: str,
+        crashed: bool = False,
+        extra_detail: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Emit fail-open DecisionContractV1/DecisionEffectV1 telemetry without 'target' in detail."""
+        eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else self.ledger_path.parent
+        decision_contract = {
+            "schema_version": "DecisionContractV1",
+            "producer_id": _MANAGER_ORGAN_ID,
+            "identified_consumer": _MANAGER_CONSUMER_ID,
+            "activation_mechanism": _MANAGER_ACTIVATION_MECHANISM,
+            "default_on": True,
+        }
+        decision_effect = {
+            "schema_version": "DecisionEffectV1",
+            "producer_id": _MANAGER_ORGAN_ID,
+            "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+            "provenance": PROVENANCE_LIVE,
+            "crash_count": 1 if crashed else 0,
+            "behavioral_delta": {
+                "changed": bool(effective),
+                "before": str(before),
+                "after": str(after),
+                "receipt_id": str(receipt_id),
+            },
+        }
+        detail: dict[str, Any] = {
+            "surface": _MANAGER_SURFACE,
+            "event": _MANAGER_EVENT,
+            "action": action,
+            "subject": subject,
+        }
+        if extra_detail:
+            for k, v in extra_detail.items():
+                if k != "target":
+                    detail[k] = v
+        try:
+            from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+            return record_organ_activation(
+                _MANAGER_ORGAN_ID,
+                phase="session_start",
+                invoked=True,
+                effective=bool(effective),
+                detail=detail,
+                ops_dir=eff_ops,
+                provenance=PROVENANCE_LIVE,
+                decision_contract=decision_contract,
+                decision_effect=decision_effect,
+            )
+        except Exception:
+            return None
 
     def _rewrite_safe(
         self,
@@ -255,6 +324,15 @@ class NativeCutoverManager:
     def auto_dispatch_status(self, *, version: str | None = None) -> dict[str, Any]:
         """Report default-ON hot-path dispatch readiness across all unified domains."""
         if self.dispatcher.is_env_opted_out():
+            self._emit_manager_decision_effect(
+                action="auto_dispatch_status",
+                subject="unified",
+                effective=False,
+                before="dispatch_readiness_unknown",
+                after="ready:False:source=disabled",
+                receipt_id="auto_dispatch:disabled:False",
+                extra_detail={"reason": "env_opt_out", "default_on_enabled": False},
+            )
             return {
                 "default_on_enabled": False,
                 "verified_binary_ready": False,
@@ -267,6 +345,19 @@ class NativeCutoverManager:
             }
         exe, vr, source = self.dispatcher.resolve_verified_unified_binary(version=version)
         ready = bool(exe is not None and vr.verified)
+        self._emit_manager_decision_effect(
+            action="auto_dispatch_status",
+            subject="unified",
+            effective=ready,
+            before="dispatch_readiness_unknown",
+            after=f"ready:{ready}:source={source}",
+            receipt_id=f"auto_dispatch:{source}:{ready}",
+            extra_detail={
+                "reason": vr.reason,
+                "default_on_enabled": True,
+                "tampered": bool(vr.tampered),
+            },
+        )
         return {
             "default_on_enabled": True,
             "verified_binary_ready": ready,
@@ -298,6 +389,20 @@ class NativeCutoverManager:
             check_abi=check_abi,
         )
         if not result.ok:
+            self._emit_manager_decision_effect(
+                action="install_and_verify",
+                subject=result.binary_mode or "native",
+                effective=False,
+                before=f"install_requested:{version}",
+                after=f"install_result:{result.reason}",
+                receipt_id=f"mgr_install:{version}:{result.ok}",
+                extra_detail={
+                    "version": result.version,
+                    "platform": result.platform,
+                    "binary_mode": result.binary_mode,
+                    "verified": bool(result.verified),
+                },
+            )
             return result
 
         selected_targets = (
@@ -312,7 +417,7 @@ class NativeCutoverManager:
         )
         for target_name, vr in verifications.items():
             if not vr.verified:
-                return InstallResult(
+                final_result = InstallResult(
                     ok=False,
                     version=result.version,
                     platform=result.platform,
@@ -328,13 +433,28 @@ class NativeCutoverManager:
                     binary_mode=result.binary_mode,
                     verified=False,
                 )
+                self._emit_manager_decision_effect(
+                    action="install_and_verify",
+                    subject=target_name,
+                    effective=False,
+                    before=f"install_requested:{version}",
+                    after=f"install_result:{final_result.reason}",
+                    receipt_id=f"mgr_install:{version}:{final_result.ok}",
+                    extra_detail={
+                        "version": final_result.version,
+                        "platform": final_result.platform,
+                        "binary_mode": final_result.binary_mode,
+                        "verified": False,
+                    },
+                )
+                return final_result
 
         abi_details: dict[str, dict[str, Any]] = {}
         if check_abi:
             for target_name in selected_targets:
                 bin_path_str = result.installed_binaries.get(target_name)
                 if not bin_path_str:
-                    return InstallResult(
+                    final_result = InstallResult(
                         ok=False,
                         version=result.version,
                         platform=result.platform,
@@ -350,13 +470,28 @@ class NativeCutoverManager:
                         binary_mode=result.binary_mode,
                         verified=False,
                     )
+                    self._emit_manager_decision_effect(
+                        action="install_and_verify",
+                        subject=target_name,
+                        effective=False,
+                        before=f"install_requested:{version}",
+                        after=f"install_result:{final_result.reason}",
+                        receipt_id=f"mgr_install:{version}:{final_result.ok}",
+                        extra_detail={
+                            "version": final_result.version,
+                            "platform": final_result.platform,
+                            "binary_mode": final_result.binary_mode,
+                            "verified": False,
+                        },
+                    )
+                    return final_result
                 abi_res = check_host_abi_preflight(
                     Path(bin_path_str),
                     platform_name=result.platform,
                 )
                 abi_details[target_name] = abi_res.to_dict()
                 if not abi_res.ok:
-                    return InstallResult(
+                    final_result = InstallResult(
                         ok=False,
                         version=result.version,
                         platform=result.platform,
@@ -376,8 +511,23 @@ class NativeCutoverManager:
                         binary_mode=result.binary_mode,
                         verified=False,
                     )
+                    self._emit_manager_decision_effect(
+                        action="install_and_verify",
+                        subject=target_name,
+                        effective=False,
+                        before=f"install_requested:{version}",
+                        after=f"install_result:{final_result.reason}",
+                        receipt_id=f"mgr_install:{version}:{final_result.ok}",
+                        extra_detail={
+                            "version": final_result.version,
+                            "platform": final_result.platform,
+                            "binary_mode": final_result.binary_mode,
+                            "verified": False,
+                        },
+                    )
+                    return final_result
 
-        return InstallResult(
+        final_result = InstallResult(
             ok=True,
             version=result.version,
             platform=result.platform,
@@ -401,6 +551,21 @@ class NativeCutoverManager:
             binary_mode=result.binary_mode,
             verified=True,
         )
+        self._emit_manager_decision_effect(
+            action="install_and_verify",
+            subject=final_result.binary_mode or "native",
+            effective=True,
+            before=f"install_requested:{version}",
+            after=f"install_result:{final_result.reason}",
+            receipt_id=f"mgr_install:{version}:{final_result.ok}",
+            extra_detail={
+                "version": final_result.version,
+                "platform": final_result.platform,
+                "binary_mode": final_result.binary_mode,
+                "verified": True,
+            },
+        )
+        return final_result
 
     def evaluate_oracle(
         self,
@@ -466,6 +631,18 @@ class NativeCutoverManager:
             elapsed_ms=elapsed_ms,
             binary_sha256=binary_sha256,
             fallback_reason=reason,
+        )
+        self._emit_manager_decision_effect(
+            action="fail_closed_activate",
+            subject=target,
+            effective=False,
+            before="hooks_pre_activate",
+            after=f"fail_closed:{reason}",
+            receipt_id=f"fail_closed:{target}:{reason}",
+            extra_detail={
+                "fallback_mode": fallback_mode,
+                "trip_breaker": bool(trip_breaker),
+            },
         )
         return {
             "ok": False,
@@ -547,6 +724,23 @@ class NativeCutoverManager:
                 used_native=False,
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                 fallback_reason=fallback_reason,
+            )
+            self._emit_manager_decision_effect(
+                action="activate_default_on",
+                subject=target,
+                effective=bool(fallback_ok),
+                before="hooks_pre_activate",
+                after=(
+                    "python_fallback_clean"
+                    if fallback_ok
+                    else f"python_fallback_failed:{fallback_reason}"
+                ),
+                receipt_id=f"python_fallback:{target}:{fallback_reason}",
+                extra_detail={
+                    "mode": "python_fallback",
+                    "fallback_used": True,
+                    "reason": fallback_reason,
+                },
             )
             return {
                 "ok": fallback_ok,
@@ -1029,6 +1223,19 @@ class NativeCutoverManager:
                 binary_sha256=actual_sha256,
                 fallback_reason="config_rewrite_not_native_exec",
             )
+            self._emit_manager_decision_effect(
+                action="activate_default_on",
+                subject=target,
+                effective=True,
+                before="hooks_pre_activate",
+                after=f"activated:{mode}",
+                receipt_id=f"activate:{target}:{actual_sha256[:12]}",
+                extra_detail={
+                    "mode": mode,
+                    "fallback_used": False,
+                    "binary_sha256": actual_sha256,
+                },
+            )
             return {
                 "ok": True,
                 "activated": True,
@@ -1085,6 +1292,15 @@ class NativeCutoverManager:
             fallback_reason=reason,
         )
         if rewrite_dict is None:
+            self._emit_manager_decision_effect(
+                action="rollback_to_python",
+                subject=target,
+                effective=False,
+                before="hooks_active",
+                after=f"rollback:{mode}:hooks_json_missing",
+                receipt_id=f"rollback:{target}:hooks_json_missing",
+                extra_detail={"mode": mode, "rolled_back": False},
+            )
             return {
                 "ok": False,
                 "rolled_back": False,
@@ -1095,15 +1311,34 @@ class NativeCutoverManager:
                 "rewrite": None,
             }
         if rewrite_dict.get("ok") is False:
+            rb_reason = str(rewrite_dict.get("reason") or "rewrite_failed")
+            self._emit_manager_decision_effect(
+                action="rollback_to_python",
+                subject=target,
+                effective=False,
+                before="hooks_active",
+                after=f"rollback:{mode}:{rb_reason}",
+                receipt_id=f"rollback:{target}:{rb_reason}",
+                extra_detail={"mode": mode, "rolled_back": False},
+            )
             return {
                 "ok": False,
                 "rolled_back": False,
                 "mode": mode,
                 "target": target,
-                "reason": str(rewrite_dict.get("reason") or "rewrite_failed"),
+                "reason": rb_reason,
                 "breaker_state": breaker_state.to_dict(),
                 "rewrite": rewrite_dict,
             }
+        self._emit_manager_decision_effect(
+            action="rollback_to_python",
+            subject=target,
+            effective=True,
+            before="hooks_active",
+            after=f"rollback:{mode}:{reason}",
+            receipt_id=f"rollback:{target}:{reason}",
+            extra_detail={"mode": mode, "rolled_back": True},
+        )
         return {
             "ok": True,
             "rolled_back": True,
@@ -1179,15 +1414,34 @@ class NativeCutoverManager:
             detect_hooks_mode(hooks_json_path) if hooks_json_path is not None else None
         )
 
+        dispatch_status = self.auto_dispatch_status(version=version)
+        ledger_summary = summarize_native_ledger(self.repo_root, ledger_path=self.ledger_path)
+        self._emit_manager_decision_effect(
+            action="status",
+            subject=platform_name,
+            effective=True,
+            before="status_requested",
+            after=(
+                f"status_collected:mode={installed_info['binary_mode']}"
+                f":ready={dispatch_status['verified_binary_ready']}"
+            ),
+            receipt_id=f"status:{platform_name}:{installed_info['binary_mode']}",
+            extra_detail={
+                "binary_mode": installed_info["binary_mode"],
+                "installed_verified": bool(installed_info["verified"]),
+                "verified_binary_ready": bool(dispatch_status["verified_binary_ready"]),
+            },
+        )
+
         return {
             "schema_version": SCHEMA_VERSION,
             "repo_root": str(self.repo_root),
             "platform": platform_name,
             "install_root": str(self.install_root),
             "installed": installed_info,
-            "default_on_dispatch": self.auto_dispatch_status(version=version),
+            "default_on_dispatch": dispatch_status,
             "breaker": self.breaker.snapshot(),
             "hooks": hooks_info,
             "verdict": verdict_info,
-            "ledger": summarize_native_ledger(self.repo_root, ledger_path=self.ledger_path),
+            "ledger": ledger_summary,
         }

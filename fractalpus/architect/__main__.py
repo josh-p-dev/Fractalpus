@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+from pathlib import Path
 import sys
 from typing import Any
 
 from .contention_radar import format_scan_summary, scan_contention
+from .strangler_applier import apply_strangler_split, format_apply_summary
 from .strangler_planner import (
     format_plan_markdown,
     modularize_repo,
@@ -133,6 +136,52 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="Emit JSON output to stdout.",
+    )
+
+    apply_parser = subparsers.add_parser(
+        "apply",
+        help="Execute a safe, non-destructive Strangler-Fig cellular extraction.",
+    )
+    apply_parser.add_argument(
+        "target_file",
+        nargs="?",
+        default=None,
+        help="Target monolith file to split (defaults to top contention lock).",
+    )
+    apply_parser.add_argument(
+        "--repo",
+        default=".",
+        help="Path to the repository (default: .).",
+    )
+    apply_parser.add_argument(
+        "--cells-dir",
+        default=None,
+        help="Optional directory for extracted cell modules.",
+    )
+    apply_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview planned changes without writing files (default unless --apply).",
+    )
+    apply_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply Strangler-Fig refactoring to disk with verification & atomic rollback.",
+    )
+    apply_parser.add_argument(
+        "--verify-cmd",
+        default=None,
+        help="Optional shell-free verification command to run after apply.",
+    )
+    apply_parser.add_argument(
+        "--backup-dir",
+        default=None,
+        help="Optional backup directory for original file snapshot.",
+    )
+    apply_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON receipt to stdout.",
     )
 
     part_parser = subparsers.add_parser(
@@ -320,6 +369,61 @@ def _format_modularize_summary(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _emit_architect_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Fail-open DecisionContractV1 + DecisionEffectV1 2-event telemetry emitter."""
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:  # noqa: BLE001
+        return None
+    organ_id = "fractalpus.architect.cli"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"architect:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _emit_error(message: str, use_json: bool) -> int:
     if use_json:
         print(json.dumps({"ok": False, "error": message}, indent=2))
@@ -347,11 +451,23 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
                 max_commits=args.max_commits,
                 exclude_tests=not args.include_tests,
             )
+            ok = not isinstance(result, dict) or bool(result.get("ok", True))
+            _emit_architect_decision_effect(
+                action="scan",
+                consumer_id="fractalpus.cli:architect",
+                activation_mechanism="fractalpus.architect.__main__:main",
+                before=f"repo={repo_path}",
+                after=f"ok={ok}",
+                receipt_id=f"cli:scan:{Path(repo_path).name}",
+                effective=ok,
+                ops_dir=Path(repo_path).resolve() / ".ops",
+                detail={"command": "scan", "ok": ok},
+            )
             if use_json:
                 print(json.dumps(result, indent=2))
             else:
                 print(format_scan_summary(result))
-            return 0 if (not isinstance(result, dict) or result.get("ok", True)) else 2
+            return 0 if ok else 2
 
         if args.command == "plan":
             target_file = args.target_file
@@ -366,11 +482,23 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
                 repo_path=args.repo,
                 cells_dir=args.cells_dir,
             )
+            ok = not isinstance(result, dict) or bool(result.get("ok", True))
+            _emit_architect_decision_effect(
+                action="plan",
+                consumer_id="fractalpus.cli:architect",
+                activation_mechanism="fractalpus.architect.__main__:main",
+                before=f"target={target_file}",
+                after=f"ok={ok}",
+                receipt_id=f"cli:plan:{Path(str(target_file)).name}",
+                effective=ok,
+                ops_dir=Path(args.repo).resolve() / ".ops",
+                detail={"command": "plan", "ok": ok},
+            )
             if use_json:
                 print(json.dumps(result, indent=2))
             else:
                 print(format_plan_markdown(result))
-            return 0 if (not isinstance(result, dict) or result.get("ok", True)) else 2
+            return 0 if ok else 2
 
         if args.command == "modularize":
             dry_run = True if args.dry_run or not args.apply else False
@@ -381,12 +509,67 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
                 top_n=args.top_n,
                 verify_cmd=args.verify_cmd,
                 backup_dir=args.backup_dir,
+                emit_ledger=not dry_run,
             )
+            ok = not isinstance(result, dict) or bool(result.get("ok", True))
+            if not dry_run:
+                _emit_architect_decision_effect(
+                    action="modularize",
+                    consumer_id="fractalpus.cli:architect",
+                    activation_mechanism="fractalpus.architect.__main__:main",
+                    before=f"repo={args.repo}",
+                    after=f"ok={ok}:apply=True",
+                    receipt_id=f"cli:modularize:{Path(args.repo).name}",
+                    effective=ok,
+                    ops_dir=Path(args.repo).resolve() / ".ops",
+                    detail={"command": "modularize", "ok": ok, "dry_run": dry_run},
+                )
             if use_json:
                 print(json.dumps(result, indent=2))
             else:
                 print(_format_modularize_summary(result))
-            return 0 if (not isinstance(result, dict) or result.get("ok", True)) else 2
+            return 0 if ok else 2
+
+        if args.command == "apply":
+            dry_run = True if args.dry_run or not args.apply else False
+            target_file = args.target_file
+            if not target_file:
+                scan_result = scan_contention(
+                    repo_path=args.repo,
+                    top_n=1,
+                    emit_ledger=not dry_run,
+                )
+                top_locks = scan_result.get("top_locks") or [] if isinstance(scan_result, dict) else []
+                if not top_locks or not isinstance(top_locks[0], dict) or not top_locks[0].get("path"):
+                    return _emit_error("No contention targets found in repository.", use_json)
+                target_file = str(top_locks[0]["path"])
+            result = apply_strangler_split(
+                target_file,
+                repo_path=args.repo,
+                cells_dir=args.cells_dir,
+                dry_run=dry_run,
+                verify_cmd=args.verify_cmd,
+                backup_dir=args.backup_dir,
+                emit_ledger=not dry_run,
+            )
+            ok = not isinstance(result, dict) or bool(result.get("ok", True))
+            if not dry_run:
+                _emit_architect_decision_effect(
+                    action="apply",
+                    consumer_id="fractalpus.cli:architect",
+                    activation_mechanism="fractalpus.architect.__main__:main",
+                    before=f"target={target_file}",
+                    after=f"ok={ok}:apply=True",
+                    receipt_id=f"cli:apply:{Path(str(target_file)).name}",
+                    effective=ok,
+                    ops_dir=Path(args.repo).resolve() / ".ops",
+                    detail={"command": "apply", "ok": ok, "dry_run": dry_run},
+                )
+            if use_json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(format_apply_summary(result), end="")
+            return 0 if ok else 2
 
         if args.command == "partition":
             repo_path = args.repo if args.repo is not None else (args.target or ".")
@@ -402,11 +585,23 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
                 include_tests=bool(args.include_tests),
                 max_commits=args.max_commits,
             )
+            ok = not isinstance(result, dict) or bool(result.get("disjoint_verified", True))
+            _emit_architect_decision_effect(
+                action="partition",
+                consumer_id="fractalpus.cli:architect",
+                activation_mechanism="fractalpus.architect.__main__:main",
+                before=f"repo={repo_path}",
+                after=f"disjoint_verified={ok}",
+                receipt_id=f"cli:partition:{Path(repo_path).name}",
+                effective=ok,
+                ops_dir=Path(repo_path).resolve() / ".ops",
+                detail={"command": "partition", "disjoint_verified": ok},
+            )
             if use_json:
                 print(json.dumps(result, indent=2))
             else:
                 print(format_partition_summary(result))
-            return 0 if (not isinstance(result, dict) or result.get("disjoint_verified", True)) else 2
+            return 0 if ok else 2
 
         if args.command == "wave-compile":
             repo_path = args.repo if args.repo is not None else (args.target or ".")
@@ -428,11 +623,31 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
                 board_plan_out=args.board_plan_out,
                 bus_manifest_out=args.bus_manifest_out,
             )
+            ok = bool(result.get("ok", True))
+            if not args.no_ledger and not args.dry_run:
+                _emit_architect_decision_effect(
+                    action="wave-compile",
+                    consumer_id="fractalpus.cli:architect",
+                    activation_mechanism="fractalpus.architect.__main__:main",
+                    before=f"repo={repo_path}",
+                    after=f"ok={ok}:lanes={result.get('lane_count', 0)}",
+                    receipt_id=str(
+                        (result.get("capability_ledger_receipt") or {}).get("execution_id")
+                        or f"cli:wave-compile:{Path(repo_path).name}"
+                    ),
+                    effective=ok,
+                    ops_dir=Path(repo_path).resolve() / ".ops",
+                    detail={
+                        "command": "wave-compile",
+                        "ok": ok,
+                        "lane_count": result.get("lane_count", 0),
+                    },
+                )
             if use_json:
                 print(json.dumps(result, indent=2))
             else:
                 print(format_wave_compile_summary(result))
-            return 0 if result.get("ok", True) else 2
+            return 0 if ok else 2
 
         return _emit_error(f"Unknown command: {args.command}", use_json)
     except (FileNotFoundError, ValueError, OSError, RuntimeError) as exc:

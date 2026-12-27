@@ -34,6 +34,60 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _emit_architect_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.architect.strangler_applier"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"architect:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _split_verify_cmd(cmd: str) -> list[str]:
     """Split a verification command safely on both POSIX and Windows."""
     tokens = shlex.split(cmd, posix=(os.name != "nt"))
@@ -675,10 +729,11 @@ def apply_strangler_split(
     dry_run: bool = True,
     verify_cmd: str | None = None,
     backup_dir: str | Path | None = None,
+    emit_ledger: bool = True,
 ) -> dict[str, Any]:
     """Execute a safe, non-destructive Strangler-Fig cellular extraction."""
     repo_root = Path(repo_path).resolve()
-    plan = plan_strangler_split(target_file, repo_path=repo_root, cells_dir=cells_dir)
+    plan = plan_strangler_split(target_file, repo_path=repo_root, cells_dir=cells_dir, emit_ledger=False)
 
     target_rel = str(plan["target_file"])
     cells_dir_rel = str(plan["cells_dir"])
@@ -798,6 +853,24 @@ def apply_strangler_split(
                     created_files=created_files,
                     created_dirs=created_dirs,
                 )
+                if emit_ledger:
+                    _emit_architect_decision_effect(
+                        action="apply_strangler_split",
+                        consumer_id="architect.cli.apply",
+                        activation_mechanism="fractalpus/architect/strangler_applier.py:apply_strangler_split",
+                        before=f"monolith:{original_sha256[:12]}",
+                        after=f"rolled_back:python_verify_failed:verified={verified_rb}",
+                        receipt_id=f"apply_rollback:{target_rel}:{original_sha256[:12]}",
+                        effective=False,
+                        ops_dir=repo_root / ".ops",
+                        detail={
+                            "dry_run": False,
+                            "target_file": target_rel,
+                            "language": language,
+                            "rolled_back": True,
+                            "reason": "python_verification_failed",
+                        },
+                    )
                 return {
                     "schema_version": SCHEMA_VERSION,
                     "ok": False,
@@ -856,6 +929,24 @@ def apply_strangler_split(
                     created_files=created_files,
                     created_dirs=created_dirs,
                 )
+                if emit_ledger:
+                    _emit_architect_decision_effect(
+                        action="apply_strangler_split",
+                        consumer_id="architect.cli.apply",
+                        activation_mechanism="fractalpus/architect/strangler_applier.py:apply_strangler_split",
+                        before=f"monolith:{original_sha256[:12]}",
+                        after=f"rolled_back:verify_cmd_failed:exit={cmd_res['returncode']}",
+                        receipt_id=f"apply_rollback:{target_rel}:{original_sha256[:12]}",
+                        effective=False,
+                        ops_dir=repo_root / ".ops",
+                        detail={
+                            "dry_run": False,
+                            "target_file": target_rel,
+                            "language": language,
+                            "rolled_back": True,
+                            "reason": "verify_cmd_failed",
+                        },
+                    )
                 return {
                     "schema_version": SCHEMA_VERSION,
                     "ok": False,
@@ -878,6 +969,24 @@ def apply_strangler_split(
                 }
 
         created_rel = sorted(p.relative_to(repo_root).as_posix() for p in created_files)
+        if emit_ledger:
+            _emit_architect_decision_effect(
+                action="apply_strangler_split",
+                consumer_id="architect.cli.apply",
+                activation_mechanism="fractalpus/architect/strangler_applier.py:apply_strangler_split",
+                before=f"monolith:{original_lines}_loc",
+                after=f"split_facade:{facade_lines}_loc:created={len(created_rel)}",
+                receipt_id=f"apply:{target_rel}:{original_sha256[:12]}",
+                effective=True,
+                ops_dir=repo_root / ".ops",
+                detail={
+                    "dry_run": False,
+                    "target_file": target_rel,
+                    "language": language,
+                    "created_files": len(created_rel),
+                    "rolled_back": False,
+                },
+            )
         return {
             "schema_version": SCHEMA_VERSION,
             "ok": True,
@@ -908,6 +1017,24 @@ def apply_strangler_split(
             created_files=created_files,
             created_dirs=created_dirs,
         )
+        if emit_ledger:
+            _emit_architect_decision_effect(
+                action="apply_strangler_split",
+                consumer_id="architect.cli.apply",
+                activation_mechanism="fractalpus/architect/strangler_applier.py:apply_strangler_split",
+                before=f"monolith:{original_sha256[:12]}",
+                after=f"rolled_back:exception:{type(exc).__name__}",
+                receipt_id=f"apply_rollback:{target_rel}:{original_sha256[:12]}",
+                effective=False,
+                ops_dir=repo_root / ".ops",
+                detail={
+                    "dry_run": False,
+                    "target_file": target_rel,
+                    "language": language,
+                    "rolled_back": True,
+                    "reason": type(exc).__name__,
+                },
+            )
         return {
             "schema_version": SCHEMA_VERSION,
             "ok": False,

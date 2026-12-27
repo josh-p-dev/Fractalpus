@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import contextvars
 import json
 import math
 import os
 import random
 import tempfile
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -15,6 +17,94 @@ from typing import Any
 SCHEMA_VERSION = "1.0"
 _BREAKER_LOCK_TIMEOUT_S = 2.0
 _BREAKER_LOCK_STALE_S = 15.0
+_ORGAN_ID = "fractalpus.native_cutover.circuit_breaker"
+_SURFACE = "bus_pre_dispatch"
+_EVENT = "native_cutover.circuit_breaker.state_transition"
+_CONSUMER_ID = "native_cutover.dispatcher_breaker_consumer"
+_ACTIVATION_MECHANISM = (
+    "fractalpus/native_cutover/dispatcher.py:NativeHotPathDispatcher.dispatch"
+)
+_LEDGER_DISABLE_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_SUPPRESS_LEDGER: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "fractalpus_native_cutover_suppress_ledger", default=False
+)
+
+
+def _is_ledger_suppressed() -> bool:
+    if _SUPPRESS_LEDGER.get():
+        return True
+    return os.environ.get("FRACTALPUS_DISABLE_LEDGER", "").strip().lower() in _LEDGER_DISABLE_TRUTHY
+
+
+@contextmanager
+def suppress_native_cutover_ledger() -> Iterator[None]:
+    """Thread-safe context manager suppressing native_cutover ledger telemetry."""
+    token = _SUPPRESS_LEDGER.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_LEDGER.reset(token)
+
+
+def _emit_circuit_breaker_decision_effect(
+    *,
+    action: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if _is_ledger_suppressed():
+        return None
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _ORGAN_ID,
+        "identified_consumer": _CONSUMER_ID,
+        "activation_mechanism": _ACTIVATION_MECHANISM,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    merged_detail: dict[str, Any] = {
+        "surface": _SURFACE,
+        "event": _EVENT,
+        "action": action,
+        **(detail or {}),
+    }
+    merged_detail.pop("target", None)
+    try:
+        return record_organ_activation(
+            _ORGAN_ID,
+            phase=f"native_cutover:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail=merged_detail,
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _acquire_breaker_lock(
@@ -291,6 +381,7 @@ class NativeCircuitBreaker:
         now = self._now()
         state = targets.get(target, TargetBreakerState(target=target))
         previous_state = state.state
+        prev_failures = state.failure_count
         state.failure_count += 1
         state.last_failure_epoch = now
         state.last_failure_reason = str(reason)
@@ -307,15 +398,48 @@ class NativeCircuitBreaker:
 
         targets[target] = state
         self._persist(targets)
+        _emit_circuit_breaker_decision_effect(
+            action="record_failure",
+            before=f"{previous_state.value}:failures={prev_failures}",
+            after=f"{state.state.value}:failures={state.failure_count}",
+            receipt_id=f"cb_failure:{target}:{state.failure_count}",
+            effective=True,
+            ops_dir=self.state_path.parent,
+            detail={
+                "subject": target,
+                "previous_state": previous_state.value,
+                "new_state": state.state.value,
+                "immediate_open": bool(immediate_open),
+                "reason": str(reason),
+            },
+        )
         return state
 
     def allow_native(self, target: str) -> bool:
         lock_path = _acquire_breaker_lock(self.state_path)
         if lock_path is None:
+            _emit_circuit_breaker_decision_effect(
+                action="allow_native_lock_timeout",
+                before="allow_check",
+                after="blocked:breaker_lock_timeout",
+                receipt_id=f"cb_allow_lock_timeout:{target}",
+                effective=False,
+                ops_dir=self.state_path.parent,
+                detail={"subject": target, "reason": "breaker_lock_timeout"},
+            )
             return False
         try:
             targets, corrupt = self._load_targets()
             if corrupt:
+                _emit_circuit_breaker_decision_effect(
+                    action="allow_native_corrupt_state",
+                    before="allow_check",
+                    after="blocked:corrupt_state_file",
+                    receipt_id=f"cb_allow_corrupt:{target}",
+                    effective=False,
+                    ops_dir=self.state_path.parent,
+                    detail={"subject": target, "reason": "corrupt_state_file"},
+                )
                 return False
 
             state = targets.get(target)
@@ -333,6 +457,20 @@ class NativeCircuitBreaker:
                     state.probe_in_flight = True
                     targets[target] = state
                     self._persist(targets)
+                    _emit_circuit_breaker_decision_effect(
+                        action="open_to_half_open",
+                        before="OPEN",
+                        after="HALF_OPEN:probe_in_flight=True",
+                        receipt_id=f"cb_half_open:{target}:{int(now)}",
+                        effective=True,
+                        ops_dir=self.state_path.parent,
+                        detail={
+                            "subject": target,
+                            "previous_state": "OPEN",
+                            "new_state": "HALF_OPEN",
+                            "probe_in_flight": True,
+                        },
+                    )
                     return True
                 return False
 
@@ -341,6 +479,20 @@ class NativeCircuitBreaker:
                     state.probe_in_flight = True
                     targets[target] = state
                     self._persist(targets)
+                    _emit_circuit_breaker_decision_effect(
+                        action="half_open_probe_acquired",
+                        before="HALF_OPEN:probe_in_flight=False",
+                        after="HALF_OPEN:probe_in_flight=True",
+                        receipt_id=f"cb_probe:{target}:{int(now)}",
+                        effective=True,
+                        ops_dir=self.state_path.parent,
+                        detail={
+                            "subject": target,
+                            "previous_state": "HALF_OPEN",
+                            "new_state": "HALF_OPEN",
+                            "probe_in_flight": True,
+                        },
+                    )
                     return True
                 return False
 
@@ -356,6 +508,8 @@ class NativeCircuitBreaker:
             targets, _ = self._load_targets()
             now = self._now()
             state = targets.get(target, TargetBreakerState(target=target))
+            prev_state = state.state
+            prev_failures = state.failure_count
             state.state = CircuitState.CLOSED
             state.failure_count = 0
             state.opened_at_epoch = None
@@ -364,6 +518,19 @@ class NativeCircuitBreaker:
             state.last_success_epoch = now
             targets[target] = state
             self._persist(targets)
+            _emit_circuit_breaker_decision_effect(
+                action="record_success",
+                before=f"{prev_state.value}:failures={prev_failures}",
+                after="CLOSED:failures=0",
+                receipt_id=f"cb_success:{target}:{int(now)}",
+                effective=True,
+                ops_dir=self.state_path.parent,
+                detail={
+                    "subject": target,
+                    "previous_state": prev_state.value,
+                    "new_state": "CLOSED",
+                },
+            )
             return state
         finally:
             _release_breaker_lock(lock_path)
@@ -377,6 +544,20 @@ class NativeCircuitBreaker:
     ) -> TargetBreakerState:
         lock_path = _acquire_breaker_lock(self.state_path)
         if lock_path is None:
+            _emit_circuit_breaker_decision_effect(
+                action="record_failure_lock_timeout",
+                before="failure_pending",
+                after="OPEN:breaker_lock_timeout",
+                receipt_id=f"cb_failure_lock_timeout:{target}",
+                effective=False,
+                crashed=True,
+                ops_dir=self.state_path.parent,
+                detail={
+                    "subject": target,
+                    "reason": "breaker_lock_timeout",
+                    "immediate_open": bool(immediate_open),
+                },
+            )
             return TargetBreakerState(
                 target=target,
                 state=CircuitState.OPEN,
@@ -393,6 +574,20 @@ class NativeCircuitBreaker:
     def trip_open(self, target: str, reason: str) -> TargetBreakerState:
         lock_path = _acquire_breaker_lock(self.state_path)
         if lock_path is None:
+            _emit_circuit_breaker_decision_effect(
+                action="trip_open_lock_timeout",
+                before="trip_open_pending",
+                after="OPEN:breaker_lock_timeout",
+                receipt_id=f"cb_trip_lock_timeout:{target}",
+                effective=False,
+                crashed=True,
+                ops_dir=self.state_path.parent,
+                detail={
+                    "subject": target,
+                    "reason": "breaker_lock_timeout",
+                    "immediate_open": True,
+                },
+            )
             return TargetBreakerState(
                 target=target,
                 state=CircuitState.OPEN,
@@ -411,6 +606,15 @@ class NativeCircuitBreaker:
         try:
             if target is None:
                 self._persist({})
+                _emit_circuit_breaker_decision_effect(
+                    action="reset",
+                    before="breaker_state",
+                    after="reset:all",
+                    receipt_id="cb_reset:all",
+                    effective=True,
+                    ops_dir=self.state_path.parent,
+                    detail={"subject": "all"},
+                )
                 return
 
             targets, corrupt = self._load_targets()
@@ -418,6 +622,15 @@ class NativeCircuitBreaker:
                 targets = {}
             targets[target] = TargetBreakerState(target=target)
             self._persist(targets)
+            _emit_circuit_breaker_decision_effect(
+                action="reset",
+                before="breaker_state",
+                after=f"reset:{target}",
+                receipt_id=f"cb_reset:{target}",
+                effective=True,
+                ops_dir=self.state_path.parent,
+                detail={"subject": target},
+            )
         finally:
             _release_breaker_lock(lock_path)
 

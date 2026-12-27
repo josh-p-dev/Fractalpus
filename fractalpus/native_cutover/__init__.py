@@ -54,8 +54,36 @@ from fractalpus.native_cutover.oracle_gate import (
     TargetGateReport,
 )
 
+NATIVE_CUTOVER_SURFACE_EVENTS: dict[str, dict[str, str]] = {
+    "circuit_breaker": {
+        "surface": "bus_pre_dispatch",
+        "event": "native_cutover.circuit_breaker.state_transition",
+    },
+    "dispatcher": {
+        "surface": "bus_pre_dispatch",
+        "event": "native_hot_path_dispatch_verified",
+    },
+    "hooks_rewriter": {
+        "surface": "session_start",
+        "event": "hooks_config_rewrite_applied",
+    },
+    "installer": {
+        "surface": "session_start",
+        "event": "native_cutover.installer.verified",
+    },
+    "ledger": {
+        "surface": "session_start",
+        "event": "native_cutover_ledger_summarized",
+    },
+    "manager": {
+        "surface": "session_start",
+        "event": "native_cutover.manager.session_start.default_on_cutover_verified",
+    },
+}
+
 __all__ = (
     "SCHEMA_VERSION",
+    "NATIVE_CUTOVER_SURFACE_EVENTS",
     "NATIVE_TARGETS",
     "UNIFIED_BINARY_TARGET",
     "ALL_NATIVE_TARGETS",

@@ -6,7 +6,7 @@ import json
 import os
 import time
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -226,6 +226,64 @@ def _classify_topology_artifact(path: Path, shift_root_prefixes: Sequence[str]) 
     return "other"
 
 
+def _emit_topology_telemetry(
+    *,
+    target_ops: Path,
+    status: str,
+    artifacts_scanned: int,
+    alarms_count: int,
+    elapsed_ms: float,
+) -> None:
+    """Emit default-ON DecisionContractV1 + DecisionEffectV1 telemetry (fail-open)."""
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR")
+    if not (target_ops.is_dir() or env_ops):
+        return
+    eff_ops = None if env_ops else target_ops
+    organ_id = "fractalpus.vitals.checks_topology"
+    effective = artifacts_scanned > 0
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        record_organ_activation(
+            organ_id,
+            phase="session_start",
+            invoked=True,
+            effective=effective,
+            provenance="live_execution",
+            decision_contract={
+                "schema_version": "DecisionContractV1",
+                "producer_id": organ_id,
+                "identified_consumer": "fractalpus.vitals.runner",
+                "activation_mechanism": "session_start:run_vitals",
+                "default_on": True,
+            },
+            decision_effect={
+                "schema_version": "DecisionEffectV1",
+                "producer_id": organ_id,
+                "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+                "provenance": "live_execution",
+                "crash_count": 0,
+                "behavioral_delta": {
+                    "changed": effective,
+                    "before": "unaudited",
+                    "after": f"status={status}:artifacts={artifacts_scanned}:alarms={alarms_count}",
+                    "receipt_id": f"topology:{status}:{artifacts_scanned}:{alarms_count}",
+                },
+            },
+            detail={
+                "surface": "session_start",
+                "event": "vitals.topology_parallelism.audited",
+                "status": status,
+                "artifacts_scanned": artifacts_scanned,
+                "alarms_count": alarms_count,
+                "elapsed_ms": elapsed_ms,
+            },
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return
+
+
 def _check_topology_parallelism(
     *,
     repo_root: Path | str | None = None,
@@ -378,6 +436,13 @@ def _check_topology_parallelism(
     partial_coverage = bool(budget_hit[0])
     if artifacts_scanned == 0:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        _emit_topology_telemetry(
+            target_ops=target_ops,
+            status="no_opportunity",
+            artifacts_scanned=0,
+            alarms_count=0,
+            elapsed_ms=elapsed_ms,
+        )
         return (
             {
                 "status": "no_opportunity",
@@ -590,9 +655,9 @@ def _check_topology_parallelism(
                 intervals.append((launch_ts, completed_ts))
         if len(intervals) < 2:
             continue
-        lane_walls = [max(0.0, c - l) for l, c in intervals]
-        min_launch = min(l for l, _ in intervals)
-        max_launch = max(l for l, _ in intervals)
+        lane_walls = [max(0.0, c - launch_ts) for launch_ts, c in intervals]
+        min_launch = min(launch_ts for launch_ts, _ in intervals)
+        max_launch = max(launch_ts for launch_ts, _ in intervals)
         max_completed = max(c for _, c in intervals)
         wave_span_sec = max(0.0, max_completed - min_launch)
         launch_spread_sec = max(0.0, max_launch - min_launch)
@@ -662,6 +727,13 @@ def _check_topology_parallelism(
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     status = "alarm" if alarms else "ok"
+    _emit_topology_telemetry(
+        target_ops=target_ops,
+        status=status,
+        artifacts_scanned=artifacts_scanned,
+        alarms_count=len(alarms),
+        elapsed_ms=elapsed_ms,
+    )
     return (
         {
             "status": status,

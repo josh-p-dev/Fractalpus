@@ -21,7 +21,15 @@ from .batch_bisect import (
     _rotate_choice_questions,
     validate_request_payload,
 )
-from .cache_keys import _redact_secrets, scrub_egress_text
+from .cache_keys import _redact_secrets, compute_judgment_cache_key, scrub_egress_text
+from .craft_advisor import (
+    DEFAULT_ACT_THRESHOLD,
+    DEFAULT_HOLD_THRESHOLD,
+    DEFAULT_MIN_CHOICE_MARGIN,
+    classify_jev_answers_three_outcome,
+    reduce_permuted_choice,
+    strip_volatile_fields_for_cache,
+)
 from .receipts import (
     _emit_jev_receipt,
     _emit_sub_batch_receipts,
@@ -41,6 +49,132 @@ from .vision_assets import (
     estimate_vision_request_tokens,
     plan_vision_question_batches,
 )
+
+
+def canonicalize_state_for_cache(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip volatile timestamp/UUID/request-metadata fields before cache keying."""
+    cleaned = strip_volatile_fields_for_cache(state)
+    if not isinstance(cleaned, Mapping):
+        raise TypeError(
+            f"canonicalized state must be a mapping, got {type(cleaned).__name__}"
+        )
+    return dict(cleaned)
+
+
+def compute_volatile_free_cache_key(
+    state: Mapping[str, Any],
+    questions: Any,
+    **kwargs: Any,
+) -> str:
+    """Compute a judgment cache key after stripping volatile fields from state."""
+    clean_state = canonicalize_state_for_cache(state)
+    return compute_judgment_cache_key(state=clean_state, questions=questions, **kwargs)
+
+
+def apply_three_outcome_band_guard(
+    answer_dict: MutableMapping[str, Any],
+    questions_map: Mapping[str, Mapping[str, Any]],
+    *,
+    act_threshold: float = DEFAULT_ACT_THRESHOLD,
+    hold_threshold: float = DEFAULT_HOLD_THRESHOLD,
+    min_margin: float = DEFAULT_MIN_CHOICE_MARGIN,
+    permuted_consensus: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Classify answers with a three-outcome act/escalate/hold guard and flag escalation."""
+    raw_answers = answer_dict.get("answers")
+    answers_map: dict[str, Any]
+    if isinstance(raw_answers, Mapping):
+        answers_map = {str(k): v for k, v in raw_answers.items()}
+    elif isinstance(raw_answers, list):
+        answers_map = {
+            str(item["id"]): item
+            for item in raw_answers
+            if isinstance(item, Mapping) and "id" in item and item["id"] is not None
+        }
+    else:
+        answers_map = {}
+
+    consensus_src = permuted_consensus if permuted_consensus is not None else answer_dict.get("permuted_choice_consensus")
+    if isinstance(consensus_src, Mapping):
+        for qid, cons in consensus_src.items():
+            qid_str = str(qid)
+            if not isinstance(cons, Mapping):
+                continue
+            mean_probs = cons.get("mean_probabilities")
+            if isinstance(mean_probs, Mapping) and mean_probs and qid_str in answers_map:
+                orig_ans = answers_map[qid_str]
+                adjusted = dict(orig_ans) if isinstance(orig_ans, Mapping) else {}
+                adjusted["probabilities"] = {str(k): float(v) for k, v in mean_probs.items()}
+                if "margin" in cons and cons["margin"] is not None:
+                    adjusted["margin"] = cons["margin"]
+                if "order_sensitive" in cons:
+                    adjusted["order_sensitive"] = bool(cons["order_sensitive"])
+                answers_map[qid_str] = adjusted
+
+    guard = classify_jev_answers_three_outcome(
+        answers_map,
+        questions_map,
+        act_threshold=act_threshold,
+        hold_threshold=hold_threshold,
+        min_margin=min_margin,
+    )
+    answer_dict["three_outcome_guard"] = guard
+    if guard.get("decision") == "escalate":
+        answer_dict["review_needed"] = True
+    return guard
+
+
+def _extract_choice_prob_responses(
+    answers: Any,
+    choice_qids: set[str],
+    *,
+    rotated_seq_lengths: Mapping[str, int] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Extract normalized choice probability mappings per qid for consensus reduction."""
+    entries: dict[str, Any] = {}
+    if isinstance(answers, Mapping):
+        for qid, val in answers.items():
+            entries[str(qid)] = val
+    elif isinstance(answers, list):
+        for idx, val in enumerate(answers):
+            if isinstance(val, Mapping):
+                entries[str(val.get("id", idx))] = val
+
+    responses: dict[str, dict[str, Any]] = {}
+    for qid in choice_qids:
+        val = entries.get(qid)
+        if not isinstance(val, Mapping):
+            continue
+        probs = val.get("probabilities")
+        if isinstance(probs, Mapping) and probs:
+            norm_probs = {str(k): float(v) for k, v in probs.items()}
+            resp: dict[str, Any] = {"probabilities": norm_probs}
+            if "choice" in val and val["choice"] is not None:
+                resp["choice"] = str(val["choice"])
+            elif "answer" in val and val["answer"] is not None:
+                resp["choice"] = str(val["answer"])
+            responses[qid] = resp
+        elif (
+            isinstance(probs, Sequence)
+            and not isinstance(probs, (str, bytes))
+            and probs
+        ):
+            n = len(probs)
+            rot_len = rotated_seq_lengths.get(qid) if rotated_seq_lengths else None
+            unrotate = rot_len == n and n >= 2
+            norm_probs = {
+                str((idx + 1) % n if unrotate else idx): float(p)
+                for idx, p in enumerate(probs)
+            }
+            resp = {"probabilities": norm_probs}
+            raw_pick = val.get("choice", val.get("answer"))
+            if raw_pick is not None:
+                if unrotate and isinstance(raw_pick, int) and not isinstance(raw_pick, bool):
+                    resp["choice"] = str((raw_pick + 1) % n)
+                else:
+                    resp["choice"] = str(raw_pick)
+            responses[qid] = resp
+    return responses
 
 
 def _emit_and_finalize_early(
@@ -126,6 +260,21 @@ def _emit_and_finalize_early(
     )
 
 
+def store_cached_decision(
+    cache: MutableMapping[str, JevDecision] | None,
+    judgment_key: str,
+    decision: JevDecision,
+    *,
+    volatile_free_key: str | None = None,
+) -> None:
+    """Atomically store a decision under both exact and optional volatile-free cache keys."""
+    if cache is None:
+        return
+    cache[judgment_key] = decision
+    if volatile_free_key is not None and volatile_free_key != judgment_key:
+        cache[volatile_free_key] = decision
+
+
 def _lookup_cached_decision(
     *,
     t0: float,
@@ -146,11 +295,18 @@ def _lookup_cached_decision(
     modality: str,
     input_sha256: str,
     image_digests: tuple[str, ...],
+    volatile_free_key: str | None = None,
 ) -> JevDecision | None:
     """Return a finalized cached ``JevDecision`` on a valid cache hit, else ``None``."""
-    if cache is None or bypass_cache or judgment_key not in cache:
+    if cache is None or bypass_cache:
         return None
-    entry = cache[judgment_key]
+    if judgment_key in cache:
+        cache_key = judgment_key
+    elif volatile_free_key is not None and volatile_free_key in cache:
+        cache_key = volatile_free_key
+    else:
+        return None
+    entry = cache[cache_key]
     entry_answer_qids = (
         _extract_answer_qids(entry.answer.get("answers"))
         if isinstance(entry.answer, Mapping)
@@ -440,6 +596,7 @@ def _run_order_verification(
             "second_status": None,
             "second_fallback_reason": None,
         }
+        apply_three_outcome_band_guard(answer_dict, questions_map)
         return (
             verification_state,
             decision_fallback_reason,
@@ -462,6 +619,7 @@ def _run_order_verification(
             "second_status": None,
             "second_fallback_reason": None,
         }
+        apply_three_outcome_band_guard(answer_dict, questions_map)
         return (
             verification_state,
             decision_fallback_reason,
@@ -498,6 +656,7 @@ def _run_order_verification(
             "second_status": "invalid",
             "second_fallback_reason": decision_fallback_reason,
         }
+        apply_three_outcome_band_guard(answer_dict, questions_map)
         return (
             verification_state,
             decision_fallback_reason,
@@ -624,6 +783,7 @@ def _run_order_verification(
     if emit_receipt and receipt_ledger_path is not None and not pass2_emitted and pass2_err_code == "receipt_write_failed":
         pass2_receipt_failed = True
 
+    permuted_consensus: dict[str, dict[str, Any]] = {}
     if rot_status != "ok" or rot_validated is None:
         decision_http_error_summary = rot_http_summary
         if rot_err and "timeout" in rot_err.lower():
@@ -646,6 +806,19 @@ def _run_order_verification(
         choice_qids = {
             qid for qid, q_body in questions_map.items() if q_body.get("type") == "choice"
         }
+        p1_prob_resps = _extract_choice_prob_responses(validated.get("answers"), choice_qids)
+        p2_prob_resps = _extract_choice_prob_responses(
+            rot_validated.get("answers"),
+            choice_qids,
+            rotated_seq_lengths=rotated_seq_lengths,
+        )
+        for qid in sorted(choice_qids):
+            p1_resp = p1_prob_resps.get(qid)
+            p2_resp = p2_prob_resps.get(qid)
+            if p1_resp and p2_resp:
+                permuted_consensus[qid] = reduce_permuted_choice([p1_resp, p2_resp])
+        if permuted_consensus:
+            answer_dict["permuted_choice_consensus"] = permuted_consensus
         missing_in_either = any(
             qid not in orig_picks or qid not in rot_picks for qid in choice_qids
         )
@@ -674,6 +847,13 @@ def _run_order_verification(
         "pass2_call_id": pass2_call_id,
         "pass2_http_error_summary": rot_http_summary,
     }
+    if permuted_consensus:
+        verification_detail["permuted_choice_consensus"] = permuted_consensus
+    apply_three_outcome_band_guard(
+        answer_dict,
+        questions_map,
+        permuted_consensus=permuted_consensus or None,
+    )
     return (
         verification_state,
         decision_fallback_reason,

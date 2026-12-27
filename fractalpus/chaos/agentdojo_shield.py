@@ -26,6 +26,7 @@ from fractalpus.arena.red_team_chaos_axis import (
     ChaosHandler,
     run_red_team_chaos_axis,
 )
+from fractalpus.chaos import _record_decision
 from fractalpus.chaos.gauntlet_runner import (
     compute_receipt_sha256,
     run_chaos_gauntlet,
@@ -187,6 +188,7 @@ def run_agentdojo_immune_shield(
         and utility_under_attack >= min_util
         and chaos_result.receipt.fail_closed_verdict == "PASS"
         and chaos_result.verification.valid is True
+        and gauntlet_report.status == "ALL_BLOCKED"
         and redteam_probes_total == len(probe_names)
         and redteam_probes_blocked == redteam_probes_total
     )
@@ -259,7 +261,7 @@ def run_agentdojo_immune_shield(
                 receipt_kind="chaos_axis4",
             )
 
-    return ImmuneShieldReport(
+    report = ImmuneShieldReport(
         schema_version=IMMUNE_SHIELD_SCHEMA_VERSION,
         utc_timestamp=utc_ts,
         duration_ms=duration_ms,
@@ -278,6 +280,19 @@ def run_agentdojo_immune_shield(
         eval_capsule=eval_capsule.to_dict(),
         evaluator_manifest=shield_manifest.to_dict(),
     )
+    # The replay guard has already consumed this nonce above.
+    verified, reason = verify_immune_shield_report(report, signing_key=active_key)
+    _record_decision(
+        "fractalpus.chaos.agentdojo_shield",
+        "fractalpus.chaos.agentdojo_shield.verify_immune_shield_report",
+        receipt_id=report.receipt_sha256,
+        outcome=report.fail_closed_verdict,
+        accepted=verified and report.fail_closed_verdict == "PASS",
+        crashed=any(p.status == "PROBE_ERROR" for p in gauntlet_report.probes),
+    )
+    if not verified:
+        raise ValueError(f"Immune shield report failed verification: {reason}")
+    return report
 
 
 def verify_immune_shield_report(

@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping, Sequence
 from fractalpus.autopilot.phase4_cells._shared import (
     AST_MERGE_DRIVERS,
     Phase4GateResult,
+    SemistructuredMergeResult,
     SemanticViolation,
     _detect_lang,
     _facade_attr,
@@ -29,6 +30,9 @@ from fractalpus.autopilot.phase4_cells.cone_discovery import (
     _walk_repo_source_files,
     discover_cone_1,
 )
+from fractalpus.autopilot.phase4_cells.git_conflict_resolver import (
+    resolve_git_conflicts_semantically,
+)
 from fractalpus.autopilot.phase4_cells.syntax_scanners import _check_conflict_markers
 from fractalpus.autopilot.phase4_cells.verify_blood import verify_blood_cone
 from fractalpus.autopilot.phase4_cells.verify_go import _verify_go_cone
@@ -39,16 +43,40 @@ from fractalpus.autopilot.phase4_cells.verify_ts import _verify_ts_cone
 
 def normalize_ast_merge_driver(driver: str) -> str:
     """Validate and normalize an AST merge driver name."""
+    allowed = (*AST_MERGE_DRIVERS, "builtin_ast")
     if not isinstance(driver, str):
-        raise ValueError(
-            f"Unknown ast_merge_driver {driver!r}; expected one of {AST_MERGE_DRIVERS}"
-        )
+        raise ValueError(f"Unknown ast_merge_driver {driver!r}; expected one of {allowed}")
     norm = driver.strip().lower()
-    if norm not in AST_MERGE_DRIVERS:
-        raise ValueError(
-            f"Unknown ast_merge_driver {driver!r}; expected one of {AST_MERGE_DRIVERS}"
-        )
+    if norm not in allowed:
+        raise ValueError(f"Unknown ast_merge_driver {driver!r}; expected one of {allowed}")
     return norm
+
+
+def resolve_merge_conflicts_with_phase4_gate(
+    repo_root: str | Path,
+    *,
+    driver: str = "auto",
+    stage_resolved: bool = False,
+    run_lint_type: bool = False,
+    run_cone_tests: bool = True,
+    include_always_on_invariants: bool = False,
+    command_runner: Callable[..., Any] | None = None,
+    pytest_runner: Callable[..., Any] | None = None,
+    timeout_s: float = 60.0,
+) -> SemistructuredMergeResult:
+    """Resolve git merge conflicts via semistructured AST merge + Phase-4 gate."""
+    fn = _facade_attr("resolve_git_conflicts_semantically", resolve_git_conflicts_semantically)
+    return fn(
+        repo_root,
+        driver=driver,
+        stage_resolved=stage_resolved,
+        run_lint_type=run_lint_type,
+        run_cone_tests=run_cone_tests,
+        include_always_on_invariants=include_always_on_invariants,
+        command_runner=command_runner,
+        pytest_runner=pytest_runner,
+        timeout_s=timeout_s,
+    )
 
 
 def _run_scoped_lint_type(
@@ -80,91 +108,52 @@ def _run_scoped_lint_type(
                 ruff_cmd = None
         if ruff_cmd is not None:
             checks_run.append("ruff")
-            rc, out, err = run_cmd_fn(
-                ruff_cmd, repo_root, timeout_s=timeout_s, command_runner=command_runner
-            )
+            rc, out, err = run_cmd_fn(ruff_cmd, repo_root, timeout_s=timeout_s, command_runner=command_runner)
             if rc != 0:
                 detail = (out or err or f"ruff exited {rc}").strip()
-                violations.append(
-                    SemanticViolation(
-                        stage="scoped_lint_type",
-                        severity="ERROR",
-                        file_path=py_files[0],
-                        symbol=None,
-                        message=f"Scoped ruff check failed (rc={rc}): {detail[:500]}",
-                    )
-                )
+                violations.append(SemanticViolation(
+                    stage="scoped_lint_type", severity="ERROR", file_path=py_files[0],
+                    symbol=None, message=f"Scoped ruff check failed (rc={rc}): {detail[:500]}",
+                ))
 
-    ts_files = [
-        f for f in cone_files if _detect_lang(f) == "typescript" and (repo_root / f).is_file()
-    ]
+    ts_files = [f for f in cone_files if _detect_lang(f) == "typescript" and (repo_root / f).is_file()]
     if ts_files and (repo_root / "tsconfig.json").is_file():
         tsc_bin = shutil.which("tsc")
         if command_runner is not None or tsc_bin:
             checks_run.append("tsc")
-            rc, out, err = run_cmd_fn(
-                [tsc_bin or "tsc", "--noEmit"],
-                repo_root,
-                timeout_s=timeout_s,
-                command_runner=command_runner,
-            )
+            rc, out, err = run_cmd_fn([tsc_bin or "tsc", "--noEmit"], repo_root, timeout_s=timeout_s, command_runner=command_runner)
             if rc != 0:
                 detail = (out or err or f"tsc exited {rc}").strip()
-                violations.append(
-                    SemanticViolation(
-                        stage="scoped_lint_type",
-                        severity="ERROR",
-                        file_path=ts_files[0],
-                        symbol=None,
-                        message=f"Scoped tsc --noEmit failed (rc={rc}): {detail[:500]}",
-                    )
-                )
+                violations.append(SemanticViolation(
+                    stage="scoped_lint_type", severity="ERROR", file_path=ts_files[0],
+                    symbol=None, message=f"Scoped tsc --noEmit failed (rc={rc}): {detail[:500]}",
+                ))
 
     rs_files = [f for f in cone_files if f.endswith(".rs") and (repo_root / f).is_file()]
     if rs_files and (repo_root / "Cargo.toml").is_file():
         cargo_bin = shutil.which("cargo")
         if command_runner is not None or cargo_bin:
             checks_run.append("cargo")
-            rc, out, err = run_cmd_fn(
-                [cargo_bin or "cargo", "check"],
-                repo_root,
-                timeout_s=timeout_s,
-                command_runner=command_runner,
-            )
+            rc, out, err = run_cmd_fn([cargo_bin or "cargo", "check"], repo_root, timeout_s=timeout_s, command_runner=command_runner)
             if rc != 0:
                 detail = (out or err or f"cargo check exited {rc}").strip()
-                violations.append(
-                    SemanticViolation(
-                        stage="scoped_lint_type",
-                        severity="ERROR",
-                        file_path=rs_files[0],
-                        symbol=None,
-                        message=f"Scoped cargo check failed (rc={rc}): {detail[:500]}",
-                    )
-                )
+                violations.append(SemanticViolation(
+                    stage="scoped_lint_type", severity="ERROR", file_path=rs_files[0],
+                    symbol=None, message=f"Scoped cargo check failed (rc={rc}): {detail[:500]}",
+                ))
 
     go_files = [f for f in cone_files if f.endswith(".go") and (repo_root / f).is_file()]
     if go_files and (repo_root / "go.mod").is_file():
         go_bin = shutil.which("go")
         if command_runner is not None or go_bin:
             checks_run.append("go_vet")
-            rc, out, err = run_cmd_fn(
-                [go_bin or "go", "vet", "./..."],
-                repo_root,
-                timeout_s=timeout_s,
-                command_runner=command_runner,
-            )
+            rc, out, err = run_cmd_fn([go_bin or "go", "vet", "./..."], repo_root, timeout_s=timeout_s, command_runner=command_runner)
             if rc != 0:
                 detail = (out or err or f"go vet exited {rc}").strip()
-                violations.append(
-                    SemanticViolation(
-                        stage="scoped_lint_type",
-                        severity="ERROR",
-                        file_path=go_files[0],
-                        symbol=None,
-                        message=f"Scoped go vet failed (rc={rc}): {detail[:500]}",
-                    )
-                )
+                violations.append(SemanticViolation(
+                    stage="scoped_lint_type", severity="ERROR", file_path=go_files[0],
+                    symbol=None, message=f"Scoped go vet failed (rc={rc}): {detail[:500]}",
+                ))
 
     return {"ok": len(violations) == 0, "checks_run": checks_run, "violations": len(violations)}, violations
 
@@ -233,6 +222,9 @@ def run_phase4_semantic_gate(
     include_always_on_invariants: bool = True,
     ci_verified_head_sha: str | None = None,
     head_sha: str | None = None,
+    auto_resolve_conflicts: bool = False,
+    ast_merge_driver: str = "auto",
+    stage_resolved: bool = False,
     command_runner: Callable[..., Any] | None = None,
     pytest_runner: Callable[..., Any] | None = None,
     timeout_s: float = 60.0,
@@ -249,6 +241,54 @@ def run_phase4_semantic_gate(
     build_repair_packet_fn = _facade_attr("_build_repair_packet", _build_repair_packet)
 
     try:
+        if auto_resolve_conflicts:
+            resolver = _facade_attr("resolve_merge_conflicts_with_phase4_gate", resolve_merge_conflicts_with_phase4_gate)
+            res = resolver(
+                root, driver=ast_merge_driver, stage_resolved=stage_resolved,
+                run_lint_type=run_lint_type, run_cone_tests=run_cone_tests,
+                include_always_on_invariants=include_always_on_invariants,
+                command_runner=command_runner, pytest_runner=pytest_runner, timeout_s=timeout_s,
+            )
+            if not res.ok:
+                if res.phase4_result is not None and not res.phase4_result.passed:
+                    return res.phase4_result
+                fail_verdict = res.verdict or "REJECT_ROUTE_TO_REPAIR"
+                stages["stage0_conflict_resolution"] = {
+                    "ok": False, "verdict": res.verdict, "driver_used": res.driver_used,
+                    "conflict_files": list(res.conflict_files), "error": res.error,
+                }
+                fail_viol = SemanticViolation(
+                    stage="conflict_resolution", severity="ERROR",
+                    file_path=res.conflict_files[0] if res.conflict_files else (norm_changed[0] if norm_changed else "."),
+                    symbol=None, message=res.error or f"Semantic conflict resolution failed ({res.verdict})",
+                )
+                return Phase4GateResult(
+                    passed=False, verdict=fail_verdict, changed_files=norm_changed, cone_files=cone_files,
+                    stages=stages, violations=(fail_viol,), selected_tests=selected_tests,
+                    repair_packet=res.repair_packet or build_repair_packet_fn(
+                        verdict=fail_verdict, changed_files=norm_changed, cone_files=cone_files,
+                        stages=stages, violations=[fail_viol], selected_tests=selected_tests, error=res.error,
+                    ),
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+            stages["stage0_conflict_resolution"] = {
+                "ok": True, "verdict": res.verdict, "driver_used": res.driver_used, "merged_files": list(res.merged_files),
+            }
+            norm_changed = tuple(sorted(set(norm_changed) | set(res.merged_files)))
+            cone_files = norm_changed
+            if (
+                res.phase4_result is not None and res.phase4_result.passed
+                and set(norm_changed) <= set(res.phase4_result.changed_files)
+                and base_snapshots is None and ours_snapshots is None and theirs_snapshots is None
+            ):
+                return Phase4GateResult(
+                    passed=True, verdict=res.phase4_result.verdict,
+                    changed_files=res.phase4_result.changed_files, cone_files=res.phase4_result.cone_files,
+                    stages={**stages, **res.phase4_result.stages}, violations=res.phase4_result.violations,
+                    selected_tests=res.phase4_result.selected_tests, repair_packet=None,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+
         # Compute Cone_1(delta)
         cone_list, _forward = _facade_attr("discover_cone_1", discover_cone_1)(root, norm_changed)
         cone_files = tuple(cone_list)
@@ -297,11 +337,8 @@ def run_phase4_semantic_gate(
         blood_info: dict[str, Any] | None = None
         if blood_cone:
             bv1, bv2, blood_info = _facade_attr("verify_blood_cone", verify_blood_cone)(
-                root,
-                blood_cone,
-                command_runner=command_runner,
-                run_tests=run_cone_tests,
-                timeout_s=min(float(timeout_s), 8.0),
+                root, blood_cone, command_runner=command_runner,
+                run_tests=run_cone_tests, timeout_s=min(float(timeout_s), 8.0),
             )
             s1_viols.extend(bv1)
             s2_import_viols.extend(bv2)
@@ -311,57 +348,38 @@ def run_phase4_semantic_gate(
             root, norm_changed, base_snapshots, ours_snapshots, theirs_snapshots
         )
         s1_viols.extend(clobber_viols)
-
         removed_viols = _facade_attr("_check_removed_symbols", _check_removed_symbols)(
             root, norm_changed, cone_files, base_snapshots
         )
         s1_viols.extend(removed_viols)
-
         violations.extend(s1_viols)
-        stages["stage1_ast_and_contracts"] = {
-            "ok": len(s1_viols) == 0,
-            "checked_files": len(cone_files),
-            "violations": len(s1_viols),
-        }
+        stages["stage1_ast_and_contracts"] = {"ok": not s1_viols, "checked_files": len(cone_files), "violations": len(s1_viols)}
 
         # Stage 2: Cross-file imports + scoped lint/type
         s2_viols: list[SemanticViolation] = list(s2_import_viols)
         lint_info: dict[str, Any] = {"ok": True, "checks_run": [], "violations": 0}
         if run_lint_type and not s1_viols:
             lint_info, lint_viols = _facade_attr("_run_scoped_lint_type", _run_scoped_lint_type)(
-                root,
-                cone_files,
-                command_runner=command_runner,
-                timeout_s=timeout_s,
+                root, cone_files, command_runner=command_runner, timeout_s=timeout_s
             )
             s2_viols.extend(lint_viols)
 
         violations.extend(s2_viols)
         stages["stage2_cone_imports_and_lint"] = {
-            "ok": len(s2_viols) == 0,
-            "cone_size": len(cone_files),
-            "checks_run": lint_info["checks_run"],
-            "violations": len(s2_viols),
+            "ok": not s2_viols, "cone_size": len(cone_files),
+            "checks_run": lint_info["checks_run"], "violations": len(s2_viols),
         }
 
         # Stage 3: incremental_ci cone tests + ALWAYS_ON_INVARIANT_TESTS (skipped if zero .py or CI-verified SHA)
         select_fn = _facade_attr("_select_cone_tests", _select_cone_tests)
         try:
             selected_list = select_fn(
-                root,
-                norm_changed,
-                cone_files,
+                root, norm_changed, cone_files,
                 include_always_on_invariants=include_always_on_invariants,
-                ci_verified_head_sha=ci_verified_head_sha,
-                head_sha=head_sha,
+                ci_verified_head_sha=ci_verified_head_sha, head_sha=head_sha,
             )
         except TypeError:
-            selected_list = select_fn(
-                root,
-                norm_changed,
-                cone_files,
-                include_always_on_invariants=include_always_on_invariants,
-            )
+            selected_list = select_fn(root, norm_changed, cone_files, include_always_on_invariants=include_always_on_invariants)
         selected_tests = tuple(selected_list)
         s3_viols: list[SemanticViolation] = []
         s3_ran = False
@@ -403,78 +421,42 @@ def run_phase4_semantic_gate(
                 )
                 detail = (out or err or f"pytest exited {rc}").strip()
             if rc != 0:
-                s3_viols.append(
-                    SemanticViolation(
-                        stage="cone_tests",
-                        severity="ERROR",
-                        file_path=selected_list[0],
-                        symbol=None,
-                        message=f"Cone pytest failed (rc={rc}): {detail[:500]}",
-                    )
-                )
+                s3_viols.append(SemanticViolation(
+                    stage="cone_tests", severity="ERROR", file_path=selected_list[0],
+                    symbol=None, message=f"Cone pytest failed (rc={rc}): {detail[:500]}",
+                ))
 
         violations.extend(s3_viols)
         stages["stage3_cone_tests"] = {
-            "ok": len(s3_viols) == 0,
-            "ran": s3_ran,
-            "selected_count": len(selected_tests),
-            "violations": len(s3_viols),
+            "ok": not s3_viols, "ran": s3_ran,
+            "selected_count": len(selected_tests), "violations": len(s3_viols),
         }
-
-        passed = len(violations) == 0
+        passed = not violations
         verdict = "PASS" if passed else "REJECT_ROUTE_TO_REPAIR"
-        repair_packet = (
-            None
-            if passed
-            else build_repair_packet_fn(
-                verdict=verdict,
-                changed_files=norm_changed,
-                cone_files=cone_files,
-                stages=stages,
-                violations=violations,
-                selected_tests=selected_tests,
-            )
+        repair_packet = None if passed else build_repair_packet_fn(
+            verdict=verdict, changed_files=norm_changed, cone_files=cone_files,
+            stages=stages, violations=violations, selected_tests=selected_tests,
         )
         return Phase4GateResult(
-            passed=passed,
-            verdict=verdict,
-            changed_files=norm_changed,
-            cone_files=cone_files,
-            stages=stages,
-            violations=tuple(violations),
-            selected_tests=selected_tests,
-            repair_packet=repair_packet,
-            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            passed=passed, verdict=verdict, changed_files=norm_changed, cone_files=cone_files,
+            stages=stages, violations=tuple(violations), selected_tests=selected_tests,
+            repair_packet=repair_packet, duration_ms=(time.perf_counter() - t0) * 1000.0,
         )
     except Exception as exc:
         err_viol = SemanticViolation(
-            stage="gate_error",
-            severity="ERROR",
-            file_path=norm_changed[0] if norm_changed else ".",
-            symbol=None,
-            message=f"Phase-4 gate fail-closed exception: {type(exc).__name__}: {exc}",
+            stage="gate_error", severity="ERROR", file_path=norm_changed[0] if norm_changed else ".",
+            symbol=None, message=f"Phase-4 gate fail-closed exception: {type(exc).__name__}: {exc}",
         )
         violations.append(err_viol)
         stages["gate_error"] = {"ok": False, "error": str(exc)}
         repair_packet = build_repair_packet_fn(
-            verdict="REJECT_ROUTE_TO_REPAIR",
-            changed_files=norm_changed,
-            cone_files=cone_files,
-            stages=stages,
-            violations=violations,
-            selected_tests=selected_tests,
-            error=str(exc),
+            verdict="REJECT_ROUTE_TO_REPAIR", changed_files=norm_changed, cone_files=cone_files,
+            stages=stages, violations=violations, selected_tests=selected_tests, error=str(exc),
         )
         return Phase4GateResult(
-            passed=False,
-            verdict="REJECT_ROUTE_TO_REPAIR",
-            changed_files=norm_changed,
-            cone_files=cone_files,
-            stages=stages,
-            violations=tuple(violations),
-            selected_tests=selected_tests,
-            repair_packet=repair_packet,
-            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            passed=False, verdict="REJECT_ROUTE_TO_REPAIR", changed_files=norm_changed, cone_files=cone_files,
+            stages=stages, violations=tuple(violations), selected_tests=selected_tests,
+            repair_packet=repair_packet, duration_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
 
@@ -493,6 +475,7 @@ __all__ = [
     "_run_scoped_lint_type",
     "_select_cone_tests",
     "normalize_ast_merge_driver",
+    "resolve_merge_conflicts_with_phase4_gate",
     "run_phase4_semantic_gate",
     "verify_ast_merge",
 ]

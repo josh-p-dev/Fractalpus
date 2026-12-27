@@ -58,6 +58,60 @@ _RESEARCH_SCOUT_ROLES = frozenset({"researcher", "scout", "investigator", "archi
 _RESEARCH_SCOUT_TAGS = frozenset({"research", "scout", "research-plan", "recon", "investigator"})
 
 
+def _emit_cell_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus_cells.manifest_launch_cell"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus_cells:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _resolve_primary_repo_root(ws_root: pathlib.Path | None) -> pathlib.Path | None:
     """If `ws_root` is a linked git worktree, return the primary repository root via `--git-common-dir`."""
     ob = get_org_bus()
@@ -186,6 +240,15 @@ def _commit_reservation_record_locked(
             )
         reg["conversations"] = updated_convs
         _atomic_write_json(reg_path, reg)
+        _emit_cell_decision_effect(
+            action="commit_reservation_record_locked",
+            consumer_id="org_bus.manifest_commit_consumer",
+            activation_mechanism="scripts/org_bus.py:_commit_reservation_record_locked",
+            before=f"reserving:{slot}",
+            after=f"committed:{cid_val or slot}",
+            receipt_id=tok,
+            effective=True,
+        )
 
 
 def _scan_manifest_entries(
@@ -657,6 +720,16 @@ def _plan_manifest_launch_order_with_auction(
         for tid in ordered_ids:
             if tid not in seen_ids:
                 ranked_lanes.append(lane_by_id[tid])
+        _emit_cell_decision_effect(
+            action="plan_manifest_launch_order_with_auction",
+            consumer_id="org_bus.auction_planner_consumer",
+            activation_mechanism="scripts/org_bus.py:_plan_manifest_launch_order_with_auction",
+            before=f"unordered:{len(prepared_lanes)}",
+            after=f"auction_ranked:{len(ranked_lanes)}",
+            receipt_id=f"auction:{len(ranked_lanes)}",
+            effective=True,
+            ops_dir=ops_dir,
+        )
         return ranked_lanes, all_warnings
     except Exception as exc:
         record_degraded_organ(
@@ -750,7 +823,7 @@ def _apply_voi_scout_allocation(
             elif owned_globs and _scan_repo_targets is not None and repo_root is not None and pathlib.Path(repo_root).is_dir():
                 concrete = [g for g in owned_globs if "*" not in g and "?" not in g]
                 if concrete:
-                    scanned = _scan_repo_targets(repo_root, paths=concrete[:8])
+                    scanned = _scan_repo_targets(repo_root, paths=concrete)
 
             if scanned:
                 avg_risk = sum(t.posterior_risk_prob for t in scanned) / len(scanned)
@@ -935,5 +1008,17 @@ def _apply_voi_scout_allocation(
                 [lane["entry"] for lane in prepared_lanes if isinstance(lane.get("entry"), dict)],
                 allow_overlap=allow_overlap,
             )
+
+    if result is not None:
+        _emit_cell_decision_effect(
+            action="apply_voi_scout_allocation",
+            consumer_id="org_bus.voi_allocator_consumer",
+            activation_mechanism="scripts/org_bus.py:_apply_voi_scout_allocation",
+            before=f"scout_candidates:{result['scout_lane_count']}",
+            after=f"admitted:{result['selected_count']}:skipped:{result['skipped_count']}",
+            receipt_id=f"voi:{result['selected_count']}:{result['skipped_count']}",
+            effective=True,
+            ops_dir=ops_dir,
+        )
 
     return result

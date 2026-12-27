@@ -26,6 +26,7 @@ from fractalpus.merkle_provenance.ledger import (
     compute_merkle_root,
     hash_leaf,
     hash_node,
+    record_provenance_decision,
     scan_hard_privacy_rail,
 )
 
@@ -448,7 +449,28 @@ def verify_slsa_bundle(bundle: Mapping[str, Any]) -> VerificationResult:
     )
 
 
+VERIFY_RELEASE_EVENT = "merkle_provenance.verifier.verify_release_merkle_bundle"
+
+
 def verify_release_merkle_bundle(
+    bundle: ReleaseMerkleBundle | Mapping[str, Any],
+) -> VerificationResult:
+    """Return the preflight decision used by capsule imports and release audits."""
+    result = _verify_release_merkle_bundle(bundle)
+    # A rejection is a gate decision too. Never copy untrusted names or reasons.
+    record_provenance_decision(
+        __name__,
+        surface="pre_tool_use",
+        event=VERIFY_RELEASE_EVENT,
+        consumer="verify_release_merkle_bundle",
+        before="unchecked",
+        after="verified" if result.valid else "rejected",
+        merkle_root=result.details.get("merkle_root") if result.valid else None,
+    )
+    return result
+
+
+def _verify_release_merkle_bundle(
     bundle: ReleaseMerkleBundle | Mapping[str, Any],
 ) -> VerificationResult:
     """Verify a self-contained RFC 6962 ReleaseMerkleBundle offline.

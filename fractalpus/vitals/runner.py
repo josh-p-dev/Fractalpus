@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import os
 import time
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -96,7 +94,7 @@ def run_vitals(
     alarms.extend(topo_alarms)
     cold_day1_repo = _is_cold_day1_repo(root, ops_dir, topo_check)
 
-    config_keys_check, config_keys_alarms = _check_config_keys(jev_cfg)
+    config_keys_check, config_keys_alarms = _check_config_keys(jev_cfg, ops_dir=ops_dir)
     alarms.extend(config_keys_alarms)
 
     ephemeral_worktree = _is_ephemeral_worktree(root, ops_dir)
@@ -123,7 +121,11 @@ def run_vitals(
     cul_check, cul_alarms = _check_cul_outcomes(root, ops_dir, cul_cfg)
     alarms.extend(cul_alarms)
 
-    plugin_version_check = check_plugin_version_drift(root, plugins_dir=plugins_dir)
+    plugin_version_check = check_plugin_version_drift(
+        root,
+        plugins_dir=plugins_dir,
+        fast_local_only=fast_local_only,
+    )
     alarms.extend(plugin_version_check.get("alarms", []))
 
     compounding_hooks_check = check_compounding_hooks_unwired(root, plugins_dir=plugins_dir)
@@ -233,7 +235,7 @@ def run_vitals(
         enriched_alarms.append(alarm_copy)
     alarms = enriched_alarms
 
-    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    pre_emit_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
     report: dict[str, Any] = {
         "status": "alarm" if _has_failing_alarm(alarms) else "ok",
@@ -270,8 +272,48 @@ def run_vitals(
         "traffic_counts": observer["traffic_counts"],
         "observer": observer,
         "intervention_ledger_count": len(HUMAN_INTERVENTION_LEDGER),
-        "elapsed_ms": elapsed_ms,
+        "elapsed_ms": pre_emit_ms,
     }
     if friction_radar_report is not None:
         report["friction_radar"] = friction_radar_report
+    if ops_dir.is_dir() or os.environ.get("FRACTALPUS_OPS_DIR"):
+        try:
+            from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+            eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+            record_organ_activation(
+                "fractalpus.vitals.runner",
+                phase="session_start",
+                invoked=True,
+                effective=True,
+                provenance="live_execution",
+                ops_dir=eff_ops,
+                latency_ms=pre_emit_ms,
+                detail={
+                    "surface": "session_start",
+                    "event": "vitals.runner.completed",
+                    "fast_local_only": fast_local_only,
+                    "status": report["status"],
+                    "health_state": health_state,
+                    "elapsed_ms": pre_emit_ms,
+                },
+                decision_contract={
+                    "schema_version": "DecisionContractV1",
+                    "default_on": True,
+                    "activation_mechanism": "session_start",
+                    "producer_id": "fractalpus.vitals.runner",
+                    "consumer_id": "fractalpus.cli.vitals",
+                },
+                decision_effect={
+                    "schema_version": "DecisionEffectV1",
+                    "claimed_state": "EFFECTIVE",
+                    "behavioral_delta": (
+                        f"vitals_status={report['status']};health_state={health_state};"
+                        f"alarms={len(alarms)}"
+                    ),
+                },
+            )
+        except Exception:
+            pass
+    report["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
     return report

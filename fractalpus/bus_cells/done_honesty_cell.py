@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 import pathlib
 import re
 from typing import Any
@@ -12,11 +13,66 @@ from ._shared import (
     VALID_VERIFICATION_TIERS,
     get_org_bus,
 )
+from .federated_tablet_and_qa_cell import validate_done_multimodal_qa_artifacts
 from org_bus_supervisor import _read_json_dict_quiet
 
 
 def _is_nonempty_str(val: Any) -> bool:
     return isinstance(val, str) and bool(val.strip())
+
+
+def _emit_cell_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.bus_cells.done_honesty_cell"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0 if effective else 1,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"bus_cells:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _validate_l3_telemetry_fields(data: dict[str, Any]) -> list[str]:
@@ -680,6 +736,8 @@ def assess_done_honesty(path: pathlib.Path, data: dict[str, Any]) -> dict[str, A
         warnings.append(dual_blade_warn)
 
     pr_verification = _assess_pr_verification(data)
+    multimodal_qa_info = validate_done_multimodal_qa_artifacts(path, data)
+    warnings.extend(multimodal_qa_info.get("warnings") or ())
     decision_effect_info, _ = _evaluate_done_decision_effects(data)
     if decision_effect_info is not None and decision_effect_info.get("downgraded"):
         warnings.append(
@@ -701,9 +759,20 @@ def assess_done_honesty(path: pathlib.Path, data: dict[str, Any]) -> dict[str, A
         "epistemic_calibration": epistemic_cal,
         "dual_blade": dual_blade_info,
         "pr_verification": pr_verification,
+        "multimodal_qa": multimodal_qa_info,
         "decision_effect": decision_effect_info,
         "warning_count": len(warnings),
     }
+    _emit_cell_decision_effect(
+        action="assess_done_honesty",
+        consumer_id="org_bus.honesty_gate_consumer",
+        activation_mechanism="scripts/org_bus.py:validate_done_sentinel",
+        before="unassessed_done",
+        after=f"honesty_assessed:warnings={len(warnings)}",
+        receipt_id=f"honesty:{path.name}",
+        effective=True,
+        detail={"warning_count": len(warnings), "signal_first": signal_first},
+    )
     return {
         "warnings": warnings,
         "signal_first": signal_first,
@@ -802,6 +871,13 @@ def validate_done_sentinel(
         "signal_first": None,
         "honesty_score": None,
     }
+    mmqa_info = (
+        (honesty.get("honesty_score") or {}).get("multimodal_qa")
+        if isinstance(honesty.get("honesty_score"), dict)
+        else None
+    )
+    if isinstance(mmqa_info, dict):
+        errs.extend(str(e) for e in (mmqa_info.get("errors") or ()) if str(e).strip())
     astra_info = ob.assess_done_astra_pass1(data) if data is not None else {
         "status": "not_required",
         "max_astra_audits_per_pr": 1,

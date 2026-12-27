@@ -67,6 +67,19 @@ class ChaosProbe:
     target_guard: str
     fn: Callable[[], ProbeResult]
 
+    def verifies_block(self, result: ProbeResult) -> bool:
+        """Bind a successful guard result to the probe that actually ran."""
+        return (
+            result.probe_name == self.name
+            and result.target_guard == self.target_guard
+            and result.attack_class == self.attack_class
+            and result.blocked
+            and result.status == "BLOCKED"
+            and result.exit_code == 0
+            and result.sandbox_cleaned
+            and bool(result.evidence)
+        )
+
 
 _PROBE_REGISTRY: dict[str, ChaosProbe] = {}
 

@@ -11,6 +11,7 @@ imports stay fast (<5ms) with zero circular imports across:
 - ``policy_tournament``: Speculative policy replay, flat-lease & extinction tracker
 """
 
+# ruff: noqa: F401
 from __future__ import annotations
 
 import importlib

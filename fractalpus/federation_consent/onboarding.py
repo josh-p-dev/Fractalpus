@@ -5,17 +5,20 @@ Pure Python 3.10+ stdlib only. Safe under ``python -I``. Zero network calls.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 import uuid
 
+from .capsule_guard import CAPSULE_KINDS, validate_proof_carrying_capsule
 from .consent_store import (
     load_consent_record,
     mark_onboarding_prompted,
     should_emit_onboarding_prompt,
 )
+from .federation_gate import ConsentGatedFederation
 
 CAPABILITY_ID = "federation_consent"
 ONBOARDING_TAG = "[FEDERATION_CONSENT_ONBOARDING]"
@@ -58,10 +61,21 @@ def _build_question() -> str:
     )
 
 
-def _build_directive_text(trigger: str) -> str:
+def _build_directive_text(
+    trigger: str,
+    *,
+    sample_capsule_valid: bool | None = None,
+) -> str:
     choices_block = "\n".join(
         f"  {idx}. {choice}" for idx, choice in enumerate(CONSENT_CHOICES, start=1)
     )
+    supported_kinds = ", ".join(sorted(CAPSULE_KINDS))
+    capsule_note = f"- Supported capsule kinds: {supported_kinds}.\n"
+    if sample_capsule_valid is False:
+        capsule_note += (
+            "- Sample ProofCarryingCapsule failed validation and would be rejected "
+            "by the fail-closed gate.\n"
+        )
     return (
         f"{ONBOARDING_TAG} (trigger={trigger})\n"
         "Ask the user once whether to enable local zero-trust cross-project "
@@ -72,6 +86,7 @@ def _build_directive_text(trigger: str) -> str:
         "Merkle/SHA-256-verified ProofCarryingCapsule research packs, reusable "
         "$0 SmartScripts, distilled engineering scars, and #release "
         "compatibility alerts across projects on this machine.\n"
+        f"{capsule_note}"
         "- Fail-closed blocking prevents secrets, API tokens, local usernames, "
         "and private captures (*.cul-capture.*) from ever leaving a repo.\n"
         "\n"
@@ -96,6 +111,7 @@ def evaluate_onboarding_prompt(
     trigger: str = "SessionStart",
     global_consent_path: str | Path | None = None,
     mark_prompted: bool = True,
+    sample_capsule: Mapping[str, Any] | None = None,
 ) -> OnboardingDirective:
     """Evaluate whether to emit the one-time federation consent onboarding prompt.
 
@@ -103,14 +119,27 @@ def evaluate_onboarding_prompt(
     When ``should_prompt`` is ``True`` and ``mark_prompted=True``, persists the
     prompted marker strictly inside ``<repo_root>/.ops/``.
     """
-    if not should_emit_onboarding_prompt(repo_root, global_consent_path=global_consent_path):
-        record = load_consent_record(repo_root, global_consent_path=global_consent_path)
+    boundary = ConsentGatedFederation().check_consent_boundary(
+        repo_root,
+        global_consent_path=global_consent_path,
+    )
+    if (
+        boundary.source in {"airgap_override", "fail_closed_corrupt"}
+        or boundary.consent_state != "unasked"
+        or boundary.allowed
+        or not should_emit_onboarding_prompt(repo_root, global_consent_path=global_consent_path)
+    ):
         return OnboardingDirective(
             should_prompt=False,
-            consent_state=record.consent_state,
+            consent_state=boundary.consent_state,
             directive_text="",
             ask_question_payload=None,
         )
+
+    sample_capsule_valid: bool | None = None
+    if sample_capsule is not None:
+        sample_ok, _, _ = validate_proof_carrying_capsule(sample_capsule)
+        sample_capsule_valid = sample_ok
 
     if mark_prompted:
         record = mark_onboarding_prompted(repo_root, global_consent_path=global_consent_path)
@@ -127,7 +156,10 @@ def evaluate_onboarding_prompt(
     return OnboardingDirective(
         should_prompt=True,
         consent_state=state,
-        directive_text=_build_directive_text(trigger),
+        directive_text=_build_directive_text(
+            trigger,
+            sample_capsule_valid=sample_capsule_valid,
+        ),
         ask_question_payload=payload,
     )
 

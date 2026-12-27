@@ -397,7 +397,7 @@ def build_audit_specs(
             EphemeralMindSpec(
                 cartridge=cartridge,
                 context_slice=context_slice,
-                max_turns=1,
+                max_turns=1,  # anti-spoon-exempt: single-shot stateless ephemeral mind
                 output_schema=AUDIT_OUTPUT_SCHEMA,
                 model=model,
                 temperature=0.0,

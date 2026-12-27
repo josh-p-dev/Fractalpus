@@ -158,18 +158,100 @@ def _unique_capped(items: Sequence[str], cap: int = 8) -> list[str]:
     return out
 
 
-def _resolve_default_ops_dir(start: str | Path | None = None) -> Path:
-    base = Path(start) if start is not None else Path.cwd()
-    root = _env.find_repo_root(base)
-    return _env.resolve_ops_dir(root if root is not None else base)
+def _is_plugin_install_dir(path: Path) -> bool:
+    """Return True when ``path`` is a Fractalpus plugin install dir rather than a user repo."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    norm = resolved.as_posix().lower().rstrip("/")
+    if "/.gemini/config/plugins/fractalpus/" in norm + "/" or "/_plugin_root/" in norm + "/":
+        return True
+    is_git_checkout = (resolved / ".git").exists()
+    if not is_git_checkout:
+        if (resolved / "_plugin_root").is_dir() or (resolved / "fractalpus" / "_plugin_root").is_dir():
+            return True
+        env_plugin = os.environ.get("PLUGIN_ROOT", "").strip()
+        if env_plugin:
+            try:
+                plugin_res = Path(env_plugin).resolve()
+                if not (plugin_res / ".git").exists() and (
+                    resolved == plugin_res or plugin_res in resolved.parents
+                ):
+                    return True
+            except OSError:
+                pass
+    return False
 
 
-def _resolve_default_spool_dir(start: str | Path | None = None) -> Path:
-    return _resolve_default_ops_dir(start) / "tool_spools"
+def _resolve_workspace_root_from_payload(
+    payload: Mapping[str, Any] | None = None,
+    *,
+    start: str | Path | None = None,
+) -> Path | None:
+    """Resolve a non-plugin workspace root from payload/env/start candidates."""
+    candidates: list[Path] = []
+    if start is not None and str(start).strip():
+        candidates.append(Path(start))
+    if isinstance(payload, Mapping):
+        raw_cwd = payload.get("cwd")
+        if isinstance(raw_cwd, str) and raw_cwd.strip():
+            candidates.append(Path(raw_cwd.strip()))
+        for key in ("workspacePaths", "workspace_paths", "workspace_roots"):
+            raw_list = payload.get(key)
+            if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes)):
+                for item in raw_list:
+                    if isinstance(item, str) and item.strip():
+                        candidates.append(Path(item.strip()))
+    env_ws = os.environ.get("FRACTALPUS_WORKSPACE_ROOT", "").strip()
+    if env_ws:
+        candidates.append(Path(env_ws))
+    try:
+        candidates.append(Path.cwd())
+    except OSError:
+        pass
+
+    for cand in candidates:
+        if _is_plugin_install_dir(cand):
+            continue
+        root = _env.find_repo_root(cand)
+        if root is not None and not _is_plugin_install_dir(root):
+            return root
+        if not _is_plugin_install_dir(cand):
+            return cand
+    return None
 
 
-def _resolve_default_ledger_path(start: str | Path | None = None) -> Path:
-    return _resolve_default_ops_dir(start) / "routing_ledger.jsonl"
+def _resolve_default_ops_dir(
+    start: str | Path | None = None,
+    *,
+    payload: Mapping[str, Any] | None = None,
+) -> Path | None:
+    ws_root = _resolve_workspace_root_from_payload(payload, start=start)
+    if ws_root is None or _is_plugin_install_dir(ws_root):
+        return None
+    ops_dir = _env.resolve_ops_dir(ws_root)
+    if _is_plugin_install_dir(ops_dir) or _is_plugin_install_dir(ops_dir.parent):
+        return None
+    return ops_dir
+
+
+def _resolve_default_spool_dir(
+    start: str | Path | None = None,
+    *,
+    payload: Mapping[str, Any] | None = None,
+) -> Path | None:
+    ops_dir = _resolve_default_ops_dir(start, payload=payload)
+    return (ops_dir / "tool_spools") if ops_dir is not None else None
+
+
+def _resolve_default_ledger_path(
+    start: str | Path | None = None,
+    *,
+    payload: Mapping[str, Any] | None = None,
+) -> Path | None:
+    ops_dir = _resolve_default_ops_dir(start, payload=payload)
+    return (ops_dir / "routing_ledger.jsonl") if ops_dir is not None else None
 
 
 def write_spool(
@@ -240,9 +322,13 @@ def extract_deterministic_receipts(raw_text: str) -> dict[str, Any]:
 
 
 def _find_repo_root(start: str | Path | None = None) -> Path | None:
-    """Walk upward from ``start`` (or cwd) to locate a repo root with ``.ops`` or ``.git``."""
+    """Walk upward from ``start`` (or cwd) to locate a non-plugin repo root with ``.ops`` or ``.git``."""
     base = Path(start) if start is not None else Path.cwd()
+    if _is_plugin_install_dir(base):
+        return None
     root = _env.find_repo_root(base)
+    if root is None or _is_plugin_install_dir(root):
+        return None
     if (root / ".ops").exists() or (root / ".git").exists():
         return root
     return None
@@ -314,6 +400,18 @@ def _load_raw_jev_overlay(
             jev_raw["host_supports_output_replacement"], bool
         ):
             merged["host_supports_output_replacement"] = jev_raw["host_supports_output_replacement"]
+        if "host_replacement_acknowledged" in jev_raw and isinstance(
+            jev_raw["host_replacement_acknowledged"], bool
+        ):
+            merged["host_replacement_acknowledged"] = jev_raw["host_replacement_acknowledged"]
+        elif "host_acknowledged_replacement" in jev_raw and isinstance(
+            jev_raw["host_acknowledged_replacement"], bool
+        ):
+            merged["host_replacement_acknowledged"] = jev_raw["host_acknowledged_replacement"]
+        if "allow_unreplaced_spool_jev" in jev_raw and isinstance(
+            jev_raw["allow_unreplaced_spool_jev"], bool
+        ):
+            merged["allow_unreplaced_spool_jev"] = jev_raw["allow_unreplaced_spool_jev"]
         raw_hooks = jev_raw.get("live_hooks")
         if isinstance(raw_hooks, Mapping):
             layer_canonical: bool | None = None
@@ -415,6 +513,22 @@ def _resolve_live_filter_settings(
     else:
         host_supports_output_replacement = False
 
+    if isinstance(raw_overlay.get("host_replacement_acknowledged"), bool):
+        host_replacement_acknowledged = raw_overlay["host_replacement_acknowledged"]
+    elif isinstance(jev_cfg.get("host_replacement_acknowledged"), bool):
+        host_replacement_acknowledged = jev_cfg["host_replacement_acknowledged"]
+    elif isinstance(jev_cfg.get("host_acknowledged_replacement"), bool):
+        host_replacement_acknowledged = jev_cfg["host_acknowledged_replacement"]
+    else:
+        host_replacement_acknowledged = False
+
+    if isinstance(raw_overlay.get("allow_unreplaced_spool_jev"), bool):
+        allow_unreplaced_spool_jev = raw_overlay["allow_unreplaced_spool_jev"]
+    elif isinstance(jev_cfg.get("allow_unreplaced_spool_jev"), bool):
+        allow_unreplaced_spool_jev = jev_cfg["allow_unreplaced_spool_jev"]
+    else:
+        allow_unreplaced_spool_jev = False
+
     configured = (
         transport is not None
         or (
@@ -432,6 +546,8 @@ def _resolve_live_filter_settings(
         live, reason = False, "jev_disabled"
     elif not hook_enabled:
         live, reason = False, "hook_disabled"
+    elif not host_supports_output_replacement and not allow_unreplaced_spool_jev:
+        live, reason = False, "host_replacement_unverified"
     elif not configured:
         live, reason = False, "jev_not_configured"
     elif not w105j_ok:
@@ -485,6 +601,8 @@ def _resolve_live_filter_settings(
         "live": live,
         "hook_enabled": hook_enabled,
         "host_supports_output_replacement": host_supports_output_replacement,
+        "host_replacement_acknowledged": host_replacement_acknowledged,
+        "allow_unreplaced_spool_jev": allow_unreplaced_spool_jev,
         "budget": budget,
         "model": model,
         "caller_scope": "hook:tool_output_filter",
@@ -834,10 +952,44 @@ def filter_tool_output(
     log_ledger: bool = True,
     reason: str | None = None,
     host_supports_output_replacement: bool = False,
+    host_replacement_acknowledged: bool = False,
 ) -> dict[str, Any]:
     """Filter oversized tool output into a lossless spool + compact receipt card."""
     resolved_spool_dir = Path(spool_dir) if spool_dir is not None else _resolve_default_spool_dir()
     resolved_ledger_path = Path(ledger_path) if ledger_path is not None else _resolve_default_ledger_path()
+    if resolved_spool_dir is None or resolved_ledger_path is None:
+        return {
+            "spooled": False,
+            "host_replaced": False,
+            "jev_calls": 0,
+            "bytes_saved_verified": 0,
+            "text": raw_text,
+            "bytes": len(raw_text.encode("utf-8")),
+            "verdict": "passthrough",
+            "reason": "plugin_dir_refused",
+            "spool_bytes": len(raw_text.encode("utf-8")),
+            "threshold_bytes": threshold_bytes,
+            "live": False,
+        }
+    if (
+        _is_plugin_install_dir(resolved_spool_dir)
+        or _is_plugin_install_dir(resolved_spool_dir.parent)
+        or _is_plugin_install_dir(resolved_ledger_path)
+        or _is_plugin_install_dir(resolved_ledger_path.parent)
+    ):
+        return {
+            "spooled": False,
+            "host_replaced": False,
+            "jev_calls": 0,
+            "bytes_saved_verified": 0,
+            "text": raw_text,
+            "bytes": len(raw_text.encode("utf-8")),
+            "verdict": "passthrough",
+            "reason": "plugin_dir_refused",
+            "spool_bytes": len(raw_text.encode("utf-8")),
+            "threshold_bytes": threshold_bytes,
+            "live": False,
+        }
 
     original_bytes = len(raw_text.encode("utf-8"))
     if original_bytes <= threshold_bytes:
@@ -864,6 +1016,7 @@ def filter_tool_output(
             cached_out["dedup_skipped"] = True
             cached_out["spooled"] = True
             cached_out["jev_calls"] = 0
+            cached_out["host_replaced"] = False
             cached_out["bytes_saved_verified"] = 0
             cached_out["llm_used"] = False
             cached_out.setdefault("spool_path", str(spool_path))
@@ -873,7 +1026,6 @@ def filter_tool_output(
             cached_out.setdefault("spool_bytes", original_bytes)
             cached_out.setdefault("original_bytes", original_bytes)
             cached_out.setdefault("threshold_bytes", threshold_bytes)
-            cached_out.setdefault("host_replaced", bool(host_supports_output_replacement))
             cached_out.setdefault("live", bool(live) if live is not None else False)
             return cached_out
     except Exception as exc:
@@ -884,10 +1036,19 @@ def filter_tool_output(
 
     receipts = extract_deterministic_receipts(raw_text)
 
+    effective_live = live
+    if (
+        effective_live is None
+        and opener is None
+        and transport is None
+        and not host_supports_output_replacement
+    ):
+        effective_live = False
+
     should_record_observer = (
-        live is True
+        effective_live is True
         or (
-            live is None
+            effective_live is None
             and (
                 opener is not None
                 or (
@@ -922,7 +1083,7 @@ def filter_tool_output(
         spool_path=str(spool_path),
         receipts=receipts,
         opener=opener,
-        live=live,
+        live=effective_live,
         budget=budget,
         model=model,
         transport=transport,
@@ -967,7 +1128,7 @@ def filter_tool_output(
         failure_reasons=keep.get("failure_reasons") or (),
     )
     card_bytes = len(card.encode("utf-8"))
-    host_replaced = bool(host_supports_output_replacement)
+    host_replaced = bool(host_supports_output_replacement and host_replacement_acknowledged)
     jev_calls = 1 if keep.get("source") == "jev" else 0
     bytes_saved_verified = max(0, original_bytes - card_bytes) if host_replaced else 0
 
@@ -1091,7 +1252,8 @@ def handle_post_tool_use(
         raw_text, cwd = _extract_raw_output(payload)
         if raw_text is None:
             return None
-        repo_root = _env.find_repo_root(cwd) if cwd else None
+        ws_root = _resolve_workspace_root_from_payload(payload, start=cwd)
+        repo_root = _find_repo_root(ws_root) if ws_root is not None else None
         settings = _resolve_live_filter_settings(repo_root=repo_root)
         effective_threshold = (
             int(threshold_bytes)
@@ -1103,10 +1265,31 @@ def handle_post_tool_use(
         effective_live = False if offline else settings["live"]
         effective_reason = "offline_flag" if offline else settings["reason"]
         effective_spool_dir = (
-            Path(spool_dir) if spool_dir is not None else _resolve_default_spool_dir(cwd)
+            Path(spool_dir)
+            if spool_dir is not None
+            else _resolve_default_spool_dir(ws_root, payload=payload)
         )
         effective_ledger_path = (
-            Path(ledger_path) if ledger_path is not None else _resolve_default_ledger_path(cwd)
+            Path(ledger_path)
+            if ledger_path is not None
+            else _resolve_default_ledger_path(ws_root, payload=payload)
+        )
+        if effective_spool_dir is None or effective_ledger_path is None:
+            return None
+        if (
+            _is_plugin_install_dir(effective_spool_dir)
+            or _is_plugin_install_dir(effective_spool_dir.parent)
+            or _is_plugin_install_dir(effective_ledger_path)
+            or _is_plugin_install_dir(effective_ledger_path.parent)
+        ):
+            return None
+        payload_ack = payload.get("host_replacement_acknowledged")
+        if not isinstance(payload_ack, bool):
+            payload_ack = payload.get("host_acknowledged_replacement")
+        host_replacement_acknowledged = (
+            payload_ack
+            if isinstance(payload_ack, bool)
+            else bool(settings.get("host_replacement_acknowledged", False))
         )
         return filter_tool_output(
             raw_text,
@@ -1121,6 +1304,7 @@ def handle_post_tool_use(
             host_supports_output_replacement=bool(
                 settings.get("host_supports_output_replacement", False)
             ),
+            host_replacement_acknowledged=host_replacement_acknowledged,
         )
     except Exception as exc:
         print(

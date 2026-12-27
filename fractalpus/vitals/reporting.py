@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.vitals.common import (
     BOARD_AUDIT_CACHE_RELPATH,
     BOARD_AUDIT_CACHE_SCHEMA,
@@ -444,6 +445,7 @@ def check_board_drift(
                 check=False,
                 capture_output=True,
                 text=True,
+                **windows_silent_subprocess_kwargs(),
             )
             stdout = (proc.stdout or "").strip()
             if stdout:

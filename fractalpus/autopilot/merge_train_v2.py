@@ -15,7 +15,7 @@ import sys
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -289,7 +289,7 @@ def _default_runner(
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(cmd),
-        creationflags=_NO_WINDOW_FLAGS,
+        **windows_silent_subprocess_kwargs(),
         cwd=str(cwd) if cwd is not None else None,
         capture_output=True,
         text=True,

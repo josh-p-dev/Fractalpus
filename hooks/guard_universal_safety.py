@@ -16,8 +16,10 @@ not a kernel sandbox against indirect subprocess scripts.
 """
 from __future__ import annotations
 
+import ast
 import base64
 import binascii
+import fnmatch
 import importlib.util
 import json
 import os
@@ -26,9 +28,10 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 _HOOKS_DIR = Path(__file__).resolve().parent
+_WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 
 def _load_sibling_hook_module(name: str) -> Any:
@@ -290,7 +293,8 @@ def _check_staged_commit_hygiene(repo_dir: str, max_blob_bytes: int = _MAX_BLOB_
     try:
         names = subprocess.run(
             ["git", "-C", repo_dir, "diff", "--cached", "--name-only", "--diff-filter=ACM"],
-            capture_output=True, text=True, timeout=5, check=False,
+            capture_output=True, text=True, timeout=2, check=False,
+            creationflags=_WIN32_NO_WINDOW,
         )
         if names.returncode != 0:
             return None
@@ -298,7 +302,8 @@ def _check_staged_commit_hygiene(repo_dir: str, max_blob_bytes: int = _MAX_BLOB_
         if staged_paths:
             ls_proc = subprocess.run(
                 ["git", "-C", repo_dir, "ls-files", "-s", "--", *staged_paths],
-                capture_output=True, text=True, timeout=5, check=False,
+                capture_output=True, text=True, timeout=2, check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
             if ls_proc.returncode == 0:
                 entries: list[tuple[str, str]] = []
@@ -312,7 +317,8 @@ def _check_staged_commit_hygiene(repo_dir: str, max_blob_bytes: int = _MAX_BLOB_
                     cat_proc = subprocess.run(
                         ["git", "-C", repo_dir, "cat-file", "--batch-check=%(objectsize)"],
                         input=batch_input,
-                        capture_output=True, text=True, timeout=5, check=False,
+                        capture_output=True, text=True, timeout=2, check=False,
+                        creationflags=_WIN32_NO_WINDOW,
                     )
                     if cat_proc.returncode == 0:
                         sizes = cat_proc.stdout.splitlines()
@@ -329,7 +335,8 @@ def _check_staged_commit_hygiene(repo_dir: str, max_blob_bytes: int = _MAX_BLOB_
                                     )
         diff = subprocess.run(
             ["git", "-C", repo_dir, "diff", "--cached", "-U0"],
-            capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=5, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=2, check=False,
+            creationflags=_WIN32_NO_WINDOW,
         )
         if diff.returncode == 0:
             for line in diff.stdout.splitlines():
@@ -351,6 +358,7 @@ def _check_merged_branch_push(repo_dir: str, push_args: str) -> str | None:
             cur = subprocess.run(
                 ["git", "-C", repo_dir, "rev-parse", "--abbrev-ref", "HEAD"],
                 capture_output=True, text=True, timeout=2, check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
             if cur.returncode == 0:
                 branch = cur.stdout.strip()
@@ -360,6 +368,7 @@ def _check_merged_branch_push(repo_dir: str, push_args: str) -> str | None:
         exists = subprocess.run(
             ["git", "-C", repo_dir, "rev-parse", "--verify", "--quiet", remote_ref],
             capture_output=True, timeout=2, check=False,
+            creationflags=_WIN32_NO_WINDOW,
         )
         if exists.returncode != 0:
             return None
@@ -367,6 +376,7 @@ def _check_merged_branch_push(repo_dir: str, push_args: str) -> str | None:
             anc = subprocess.run(
                 ["git", "-C", repo_dir, "merge-base", "--is-ancestor", remote_ref, base_ref],
                 capture_output=True, timeout=2, check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
             if anc.returncode == 0:
                 return f"Branch '{branch}' is already merged into {base_ref}. Cut a fresh branch instead."
@@ -748,6 +758,28 @@ def _is_gh_pr_create_args(args: list[str]) -> bool:
     return False
 
 
+def _gh_pr_base(args: list[str]) -> str | None:
+    """Read a literal PR target, ignoring flag-like text in titles and bodies."""
+    target = None
+    tokens = iter(args)
+    for token in tokens:
+        flag, equals, value = _strip_outer_quotes(token).partition("=")
+        if flag == "--":
+            break
+        if flag in ("-B", "--base"):
+            ref = _strip_outer_quotes(value if equals else next(tokens, ""))
+            if not ref or ref.startswith("-") or target is not None:
+                raise ValueError("Missing or ambiguous PR base")
+            target = ref
+        elif not equals and flag in (
+            *_GH_VALUE_FLAGS, "-t", "--title", "-b", "--body", "-F", "--body-file",
+            "-H", "--head", "-a", "--assignee", "-l", "--label", "-m", "--milestone",
+            "-p", "--project", "-r", "--reviewer", "-T", "--template", "--recover",
+        ):
+            next(tokens, None)
+    return target
+
+
 def _has_valid_pre_pr_receipt(paths: list[Path], head_sha: str) -> bool:
     """Return True if any candidate path holds a valid passing receipt for `head_sha`."""
     for path in paths:
@@ -770,8 +802,393 @@ def _has_valid_pre_pr_receipt(paths: list[Path], head_sha: str) -> bool:
     return False
 
 
+_SCAR_SUFFIXES = {
+    "python": (".py", ".pyw", ".pyi"),
+    "rust": (".rs",),
+    "typescript": (".ts", ".tsx", ".mts", ".cts"),
+    "javascript": (".js", ".jsx", ".mjs", ".cjs"),
+    "blood": (".blood", ".bld"),
+    "shell": (".sh", ".bash", ".zsh", ".ps1", ".cmd", ".bat"),
+}
+
+_WAVE_INDEX_RE = re.compile(r"(?:rev|wave)[_-]?(\d+)", re.IGNORECASE)
+
+
+def _parse_wave_index_value(value: Any) -> int | None:
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        if value.strip().isdecimal():
+            return int(value)
+        match = _WAVE_INDEX_RE.search(value.strip())
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _resolve_current_wave_index(repo_root: Path) -> int | None:
+    mission_path = repo_root / ".ops" / "MISSION.json"
+    try:
+        data = json.loads(mission_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    active_wave = data.get("active_wave")
+    active = active_wave if isinstance(active_wave, dict) else {}
+    for key in ("wave_index", "revision", "wave"):
+        for source in (active, data):
+            idx = _parse_wave_index_value(source.get(key))
+            if idx is not None:
+                return idx
+    return None
+
+
+def _read_git_blob_stdlib(repo_root: Path, head_ref: str, rel: str) -> str | None:
+    """Read committed file content from `head_ref:rel`, returning None only if absent in `head_ref`."""
+    spec = f"{head_ref}:{rel}"
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "show", spec],
+        capture_output=True,
+        timeout=15,
+        check=False,
+        creationflags=_WIN32_NO_WINDOW,
+    )
+    if proc.returncode == 0:
+        return proc.stdout.decode("utf-8-sig", errors="replace")
+    check_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "cat-file", "-e", spec],
+        capture_output=True,
+        timeout=15,
+        check=False,
+        creationflags=_WIN32_NO_WINDOW,
+    )
+    if check_proc.returncode != 0:
+        head_proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{head_ref}^{{commit}}"],
+            capture_output=True,
+            timeout=15,
+            check=False,
+            creationflags=_WIN32_NO_WINDOW,
+        )
+        if head_proc.returncode == 0:
+            return None
+    err = (proc.stderr or check_proc.stderr or b"").decode("utf-8", errors="replace").strip()
+    raise RuntimeError(f"git show {spec} failed (rc={proc.returncode}): {err or 'unknown error'}")
+
+
+def _scar_glob_matches(path: str, pattern: str) -> bool:
+    """Match repo-relative components. Only ** may cross directory boundaries."""
+    parts = path.split("/")
+    positions = {0}
+    for token in pattern.removeprefix("./").split("/"):
+        if token == "**":
+            positions = set(range(min(positions), len(parts) + 1))
+        else:
+            positions = {
+                i + 1 for i in positions if i < len(parts) and fnmatch.fnmatchcase(parts[i], token)
+            }
+        if not positions:
+            return False
+    return len(parts) in positions
+
+
+def _scar_eager_import(node: ast.AST, module: str) -> int | None:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        return None
+    if isinstance(node, ast.Import):
+        if any(alias.name.split(".")[0] == module for alias in node.names):
+            return node.lineno
+    elif isinstance(node, ast.ImportFrom) and not node.level and (node.module or "").split(".")[0] == module:
+        return node.lineno
+    children = ast.iter_child_nodes(node)
+    if isinstance(node, ast.If) and (
+        isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING"
+        or isinstance(node.test, ast.Attribute) and node.test.attr == "TYPE_CHECKING"
+        and isinstance(node.test.value, ast.Name) and node.test.value.id == "typing"
+    ):
+        children = iter(node.orelse)
+    elif isinstance(node, ast.Try):
+        for handler in node.handlers:
+            types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+            if any(
+                (isinstance(t, ast.Name) and t.id in ("ImportError", "ModuleNotFoundError"))
+                or (isinstance(t, ast.Attribute) and t.attr == "ImportError"
+                    and isinstance(t.value, ast.Name) and t.value.id == "builtins")
+                for t in types
+            ):
+                children = iter((*node.handlers, *node.orelse, *node.finalbody))
+                break
+    for child in children:
+        line = _scar_eager_import(child, module)
+        if line is not None:
+            return line
+    return None
+
+
+def _scar_ast_line(tree: ast.Module, predicate: str) -> int | None:
+    if predicate.startswith("ast:import:"):
+        return _scar_eager_import(tree, predicate.removeprefix("ast:import:"))
+    call = re.fullmatch(r"ast:call:([\w.]+)(?::(missing_kwarg|kwarg_true):(\w+))?", predicate)
+    if not call and predicate not in ("ast:bare_except", "ast:except_pass", "ast:assert_false"):
+        raise ValueError("Unsupported scar AST predicate")
+    for node in ast.walk(tree):
+        if call and isinstance(node, ast.Call):
+            func = node.func
+            attrs = []
+            while isinstance(func, ast.Attribute):
+                attrs.append(func.attr)
+                func = func.value
+            if not isinstance(func, ast.Name) or ".".join((func.id, *reversed(attrs))) != call[1]:
+                continue
+            kwargs = {kw.arg: kw.value for kw in node.keywords}
+            value = kwargs.get(call[3])
+            # An unpacked **mapping may supply the keyword.
+            if (
+                not call[2]
+                or (call[2] == "missing_kwarg" and value is None and None not in kwargs)
+                or (call[2] == "kwarg_true" and isinstance(value, ast.Constant) and value.value is True)
+            ):
+                return node.lineno
+        elif isinstance(node, ast.ExceptHandler):
+            if predicate == "ast:bare_except" and node.type is None:
+                return node.lineno
+            if predicate == "ast:except_pass" and len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
+                return node.lineno
+        elif predicate == "ast:assert_false" and isinstance(node, ast.Assert):
+            if isinstance(node.test, ast.Constant) and node.test.value is False:
+                return node.lineno
+    return None
+
+
+def _evaluate_compiled_scar_rules_stdlib(
+    repo_root: Path, changed_files: list[str], head_ref: str = "HEAD",
+) -> str | None:
+    rules_path = repo_root / ".ops" / "rsi" / "compiled_scar_rules.json"
+    context = ".ops/rsi/compiled_scar_rules.json"
+    try:
+        try:
+            raw = rules_path.read_bytes()
+        except FileNotFoundError:
+            return None
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not isinstance(data.get("rules", []), list):
+            raise ValueError("Expected an object with a rules list")
+        if not data.get("rules"):
+            return None
+
+        current_wave_index = _resolve_current_wave_index(repo_root)
+
+        # Compile once per rule, then read and parse each applicable committed blob at most once.
+        active = []
+        for rule in data["rules"]:
+            if not isinstance(rule, dict):
+                raise ValueError("Invalid scar rule")
+            if not rule.get("active", True) or rule.get("severity") not in ("P0", "P1"):
+                continue
+            raw_created = rule.get("created_wave_index")
+            created_idx = raw_created if type(raw_created) is int else None
+            if created_idx is None or created_idx == 0:
+                parsed_wave = _parse_wave_index_value(rule.get("wave_id"))
+                if parsed_wave is not None:
+                    created_idx = parsed_wave
+            expires_after = rule.get("expires_after_waves", 5)
+            if (
+                current_wave_index is not None
+                and type(created_idx) is int
+                and type(expires_after) is int
+                and expires_after > 0
+                and (current_wave_index - created_idx >= expires_after)
+            ):
+                continue
+            context = str(rule["rule_id"])
+            globs = rule.get("affected_globs") or []
+            if not isinstance(globs, list) or not all(isinstance(g, str) for g in globs):
+                raise ValueError("Invalid affected_globs")
+            language = str(rule.get("language", "")).lower()
+            suffixes = () if language in ("", "*", "any", "all", "generic") else _SCAR_SUFFIXES.get(language)
+            if suffixes is None:
+                continue
+            pattern = rule["pattern_or_ast_predicate"]
+            if not isinstance(pattern, str) or not pattern:
+                raise ValueError("Missing scar pattern")
+            is_ast = rule.get("kind") == "ast_predicate" or pattern.startswith("ast:")
+            active.append((rule, suffixes, globs, None if is_ast else re.compile(pattern, re.MULTILINE)))
+
+        if not active:
+            return None
+
+        for rel in changed_files:
+            norm_rel = rel.replace("\\", "/")
+            while norm_rel.startswith("./"):
+                norm_rel = norm_rel[2:]
+            if norm_rel == ".ops" or norm_rel.startswith(".ops/"):
+                continue
+            source = None
+            tree = None
+            for rule, suffixes, globs, regex in active:
+                if suffixes and not norm_rel.lower().endswith(suffixes):
+                    continue
+                if regex is None and not norm_rel.lower().endswith(_SCAR_SUFFIXES["python"]):
+                    continue
+                if globs and not any(_scar_glob_matches(norm_rel, g) for g in globs):
+                    continue
+                context = f"{rule['rule_id']} in {norm_rel}"
+                if source is None:
+                    source = _read_git_blob_stdlib(repo_root, head_ref, norm_rel)
+                    if source is None:
+                        break
+                if regex is None:
+                    if tree is None:
+                        tree = ast.parse(source, filename=norm_rel)
+                    line = _scar_ast_line(tree, rule["pattern_or_ast_predicate"])
+                else:
+                    match = regex.search(source)
+                    line = source.count("\n", 0, match.start()) + 1 if match else None
+                if line is not None:
+                    return f"Blocked by compiled scar rule {context}:{line}: {rule.get('reason') or 'violation'}"
+    except (
+        OSError, ValueError, KeyError, SyntaxError, re.error,
+        RecursionError, OverflowError, RuntimeError, subprocess.SubprocessError,
+    ) as exc:
+        _log_degraded("compiled_scar_rules", exc)
+        return f"Blocked by compiled scar rule check: cannot evaluate {context} ({type(exc).__name__})."
+    return None
+
+
+_DOC_SUFFIXES = (".md", ".markdown", ".txt", ".rst", ".adoc", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".ico")
+
+
+class _PrBase(NamedTuple):
+    ref: str
+    sha: str
+    merge_sha: str
+
+
+def _resolve_pre_pr_diff_stats(
+    resolved_cwd: str, target: str | None = None, head: str = "HEAD",
+) -> tuple[list[str], int, _PrBase | None]:
+    """Distinguish a repository without a base from a failed diff."""
+    def git(*args: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            ["git", "-C", resolved_cwd, *args], capture_output=True, timeout=15,
+            check=False, creationflags=_WIN32_NO_WINDOW,
+        )
+
+    if target is not None:
+        git("check-ref-format", f"refs/heads/{target}").check_returncode()
+        candidates = (
+            (f"origin/{target}", f"refs/remotes/origin/{target}"),
+            (target, f"refs/heads/{target}"),
+        )
+    else:
+        candidates = tuple((ref, ref) for ref in ("origin/main", "main", "origin/master", "master", "HEAD~1"))
+    for base, candidate in candidates:
+        probe = git("rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}")
+        if probe.returncode == 0:
+            base_sha = probe.stdout.decode("utf-8", "replace").strip().lower()
+            break
+        if probe.returncode != 1:
+            probe.check_returncode()
+    else:
+        if target is not None:
+            raise ValueError("Unresolved PR base")
+        return [], 0, None
+
+    mb_proc = git("merge-base", base_sha, head)
+    if target is not None:
+        mb_proc.check_returncode()
+    merge_base_sha = (
+        mb_proc.stdout.decode("utf-8", "replace").strip().lower()
+        if mb_proc.returncode == 0
+        else ""
+    )
+    diff = git("diff", "--numstat", "-z", merge_base_sha or base_sha, head)
+    diff.check_returncode()
+
+    files: list[str] = []
+    code_loc = 0
+    # -z preserves arbitrary filenames. Renames have separate old and new paths.
+    fields = iter(diff.stdout.decode("utf-8", "surrogateescape").split("\0"))
+    for row in fields:
+        if not row:
+            continue
+        added, deleted, path = row.split("\t", 2)
+        if not path:
+            next(fields, None)
+            path = next(fields, "")
+            if not path:
+                raise ValueError("Incomplete Git rename")
+        files.append(path)
+        if not path.startswith("docs/") and not path.lower().endswith(_DOC_SUFFIXES):
+            code_loc += sum(int(n) for n in (added, deleted) if n != "-")
+    return files, code_loc, _PrBase(base, base_sha, merge_base_sha)
+
+
+def _has_valid_shift_left_astra_receipt(
+    paths: list[Path], head_sha: str, base: _PrBase | None, *, explicit: bool,
+) -> tuple[bool, str]:
+    detail = "missing"
+    for path in paths:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError):
+            detail = "corrupt"
+            continue
+        if not isinstance(data, dict):
+            detail = "corrupt"
+        elif str(data.get("head_sha") or "").strip().lower() != head_sha:
+            detail = "stale/wrong SHA"
+        elif (verdict := str(data.get("verdict") or "").strip().upper()) != "PASS":
+            detail = f"verdict={verdict[:32] or 'missing'}"
+        elif not any(isinstance(ts, str) and ts.strip() for ts in (data.get("timestamp_utc"), data.get("timestamp"))):
+            detail = "missing timestamp"
+        else:
+            if base:
+                rec_merge_base = str(data.get("merge_base_sha") or "").strip().lower()
+                rec_base = str(data.get("base_sha") or "").strip().lower()
+                if explicit:
+                    if data.get("base_ref") != base.ref:
+                        detail = "mismatched base_ref"
+                        continue
+                    if rec_base != base.sha:
+                        detail = "mismatched base_sha"
+                        continue
+                    if rec_merge_base != base.merge_sha:
+                        detail = "mismatched merge_base_sha"
+                        continue
+                if not rec_merge_base and not rec_base:
+                    detail = "missing base_sha"
+                    continue
+                if rec_merge_base == head_sha or (not rec_merge_base and rec_base == head_sha):
+                    detail = "empty diff base==HEAD"
+                    continue
+                if rec_merge_base:
+                    if rec_merge_base not in (base.merge_sha, base.sha):
+                        detail = "mismatched merge_base_sha"
+                        continue
+                elif rec_base not in (base.merge_sha, base.sha):
+                    detail = "mismatched base_sha"
+                    continue
+            for key in ("p0_count", "p1_count"):
+                count = data.get(key)
+                if type(count) is not int or count < 0:
+                    detail = f"invalid {key}"
+                    break
+                if count:
+                    detail = f"{key}>0 ({count})"
+                    break
+            else:
+                return True, ""
+    return False, detail
+
+
 # Reason+Expiry: prevents blind red PRs failing 7s local gates; valid while GitHub PRs are created via gh pr create.
-def _check_pre_pr_receipt_guard(text: str, cwd: str | None, rails: dict[str, Any]) -> str | None:
+def _check_pre_pr_receipt_guard(
+    text: str, cwd: str | None, rails: dict[str, Any], cfg: dict[str, Any] | None = None,
+) -> str | None:
     if not rails.get("block_unverified_pr_create", True):
         return None
     if _is_truthy_env_value(os.environ.get(_PRE_PR_BYPASS_ENV, "")):
@@ -855,15 +1272,17 @@ def _check_pre_pr_receipt_guard(text: str, cwd: str | None, rails: dict[str, Any
                 ["git", "-C", resolved_cwd, "rev-parse", "--show-toplevel"],
                 capture_output=True,
                 text=True,
-                timeout=2,
+                timeout=15,
                 check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
             head_proc = subprocess.run(
                 ["git", "-C", resolved_cwd, "rev-parse", "HEAD"],
                 capture_output=True,
                 text=True,
-                timeout=2,
+                timeout=15,
                 check=False,
+                creationflags=_WIN32_NO_WINDOW,
             )
         except Exception as exc:
             _log_degraded("pre_pr_receipt_guard", exc)
@@ -876,11 +1295,9 @@ def _check_pre_pr_receipt_guard(text: str, cwd: str | None, rails: dict[str, Any
             return None
         head_sha = raw_head.lower()
 
-        candidates: list[Path] = []
-        if top_proc.returncode == 0:
-            repo_root_str = top_proc.stdout.strip()
-            if repo_root_str:
-                candidates.append(Path(repo_root_str) / ".ops" / "pre_pr_receipts" / f"{head_sha}.json")
+        repo_root_str = top_proc.stdout.strip() if top_proc.returncode == 0 else ""
+        repo_root = Path(repo_root_str or resolved_cwd)
+        candidates = [repo_root / ".ops" / "pre_pr_receipts" / f"{head_sha}.json"]
         fallback_path = Path(resolved_cwd) / ".ops" / "pre_pr_receipts" / f"{head_sha}.json"
         if fallback_path not in candidates:
             candidates.append(fallback_path)
@@ -893,6 +1310,36 @@ def _check_pre_pr_receipt_guard(text: str, cwd: str | None, rails: dict[str, Any
                 "(or `pre-pr-verify`) first, or pass `--bypass-pre-pr-receipt` / "
                 "`FRACTALPUS_SKIP_PRE_PR_GATE=1` for emergency hotfixes."
             )
+
+        pre_pr_cfg = (cfg or {}).get("pre_pr") if isinstance(cfg, dict) else {}
+        if not isinstance(pre_pr_cfg, dict):
+            pre_pr_cfg = {}
+        require_astra = pre_pr_cfg.get("require_shift_left_astra", rails.get("require_shift_left_astra", True))
+        min_code_loc = pre_pr_cfg.get("shift_left_astra_min_code_loc", 30)
+        if type(min_code_loc) is not int or min_code_loc < 0:
+            min_code_loc = 30
+
+        try:
+            target = _gh_pr_base(rem[1:])
+            changed_files, code_loc, base = _resolve_pre_pr_diff_stats(resolved_cwd, target, head_sha)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            _log_degraded("pre_pr_diff", exc)
+            return f"Blocked: unable to verify pre-PR diff for HEAD {head_sha[:8]} ({type(exc).__name__})."
+        if changed_files:
+            violation = _evaluate_compiled_scar_rules_stdlib(repo_root, changed_files, head_ref=head_sha)
+            if violation:
+                return violation
+        if require_astra and code_loc > min_code_loc:
+            astra_candidates = [path.with_suffix(".astra.json") for path in candidates]
+            valid, detail = _has_valid_shift_left_astra_receipt(
+                astra_candidates, head_sha, base, explicit=target is not None,
+            )
+            if not valid:
+                return (
+                    f"Blocked: shift-left Astra receipt for HEAD {head_sha[:8]} is invalid ({detail}). "
+                    f"Expected .ops/pre_pr_receipts/{head_sha}.astra.json. Run "
+                    f"`python -B -m fractalpus.astra_pool.cli audit-pr --cwd . --base {base.ref} --effort high`."
+                )
 
     return None
 
@@ -1028,7 +1475,7 @@ def _evaluate_single_command(
         if err:
             return {"decision": "deny", "reason": f"Blocked: {err}"}
 
-    pr_err = _check_pre_pr_receipt_guard(text, cwd, rails)
+    pr_err = _check_pre_pr_receipt_guard(text, cwd, rails, cfg)
     if pr_err:
         return {"decision": "deny", "reason": pr_err}
 
@@ -1337,28 +1784,18 @@ def _run_self_test() -> int:
     try:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_git:
             repo = Path(tmp_git)
-            subprocess.run(["git", "-C", str(repo), "init"], capture_output=True, check=True)
-            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], capture_output=True, check=True)
-            subprocess.run(
-                ["git", "-C", str(repo), "config", "user.email", "test@example.invalid"],
-                capture_output=True,
-                check=True,
-            )
-            subprocess.run(
-                ["git", "-C", str(repo), "commit", "--allow-empty", "-m", "init"],
-                capture_output=True,
-                check=True,
-            )
-            head_sha = (
-                subprocess.run(
-                    ["git", "-C", str(repo), "rev-parse", "HEAD"],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                .stdout.strip()
-                .lower()
-            )
+
+            def fixture_git(*args: str) -> str:
+                return subprocess.run(
+                    ["git", "-C", tmp_git, *args], capture_output=True, text=True,
+                    check=True, timeout=15, creationflags=_WIN32_NO_WINDOW,
+                ).stdout.strip()
+
+            fixture_git("init", "-b", "feature")
+            fixture_git("config", "user.name", "Test")
+            fixture_git("config", "user.email", "test@example.invalid")
+            head_sha = fixture_git("commit-tree", fixture_git("write-tree"), "-m", "init")
+            fixture_git("update-ref", "HEAD", head_sha)
             receipts_dir = repo / ".ops" / "pre_pr_receipts"
             receipts_dir.mkdir(parents=True, exist_ok=True)
             head_receipt = receipts_dir / f"{head_sha}.json"
@@ -1488,6 +1925,64 @@ def _run_self_test() -> int:
                 "FAIL (pre-pr #12): valid receipt denied"
             )
             head_receipt.unlink()
+
+            # Compare against the empty main branch, keeping the local CI receipt current.
+            fixture_git("branch", "main", head_sha)
+
+            def fixture_change(name: str, content: str) -> str:
+                (repo / name).write_text(content, encoding="utf-8")
+                fixture_git("add", "--", name)
+                sha = fixture_git("commit-tree", fixture_git("write-tree"), "-p", "HEAD", "-m", name)
+                fixture_git("update-ref", "HEAD", sha)
+                (receipts_dir / f"{sha}.json").write_text(
+                    json.dumps({"head_sha": sha, "all_passed": True, "timestamp_utc": "2026-12-25T07:00:00Z"}),
+                    encoding="utf-8",
+                )
+                return sha
+
+            fixture_change("guide.md", "documentation\n" * 40)
+            assert evaluate_command("gh pr create", repo_cwd)["decision"] == "allow", "docs required Astra"
+            code_sha = fixture_change("feature.py", "x = 1\n" * 30 + "subprocess.run(cmd)\n")
+            astra_path = receipts_dir / f"{code_sha}.astra.json"
+            passing = {
+                "head_sha": code_sha, "base_sha": head_sha, "merge_base_sha": head_sha,
+                "verdict": "PASS", "p0_count": 0, "p1_count": 0,
+                "timestamp_utc": "2026-12-25T07:00:00Z",
+            }
+            for overrides, detail in (
+                (None, "missing"),
+                ({"verdict": "FAIL"}, "verdict=FAIL"),
+                ({"head_sha": wrong_sha}, "wrong SHA"),
+                ({"base_sha": "", "merge_base_sha": ""}, "missing base_sha"),
+                ({"base_sha": code_sha, "merge_base_sha": ""}, "empty diff base==HEAD"),
+                ({"base_sha": wrong_sha, "merge_base_sha": ""}, "mismatched base_sha"),
+                ({"merge_base_sha": wrong_sha}, "mismatched merge_base_sha"),
+                ({"p0_count": 1}, "p0_count>0"),
+                ({"p1_count": 1}, "p1_count>0"),
+                ({"p0_count": False}, "invalid p0_count"),
+                ({"timestamp_utc": " "}, "missing timestamp"),
+            ):
+                if overrides is not None:
+                    astra_path.write_text(json.dumps({**passing, **overrides}), encoding="utf-8")
+                result = evaluate_command("gh pr create", repo_cwd)
+                assert result["decision"] == "deny" and detail in result["reason"], (detail, result)
+                assert astra_path.name in result["reason"] and "fractalpus.astra_pool.cli audit-pr" in result["reason"]
+                total += 1
+            astra_path.write_text(json.dumps(passing), encoding="utf-8")
+            assert evaluate_command("gh pr create", repo_cwd)["decision"] == "allow", "valid Astra PASS denied"
+
+            scar_path = repo / ".ops" / "rsi" / "compiled_scar_rules.json"
+            scar_path.parent.mkdir(exist_ok=True)
+            rule = {
+                "rule_id": "TEST-01", "language": "python", "severity": "P1", "active": True,
+                "affected_globs": ["**/*.py"], "reason": "timeout required", "kind": "ast_predicate",
+                "pattern_or_ast_predicate": "ast:call:subprocess.run:missing_kwarg:timeout",
+            }
+            scar_path.write_text(json.dumps({"rules": [rule]}), encoding="utf-8")
+            result = evaluate_command("gh pr create", repo_cwd)
+            assert result["decision"] == "deny" and "TEST-01 in feature.py:31: timeout required" in result["reason"], result
+            total += 3
+            (receipts_dir / f"{code_sha}.json").unlink()
 
             # 14. Config safety_rails.block_unverified_pr_create = false without receipt -> allow
             # Per config_loader.load_config(), per-repo config lives at .ops/fractalpus.json

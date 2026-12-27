@@ -40,8 +40,7 @@ from fractalpus.comms.directory import (
 )
 from fractalpus.comms.router import send_comms_message
 from fractalpus.smartscripts.fleet_ops import get_fleet_callable_registry, get_fleet_spec, run_fleet_script
-
-_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "ShardDescriptor",
@@ -172,7 +171,7 @@ def _default_merge_runner(
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(cmd),
-        creationflags=_NO_WINDOW_FLAGS,
+        **windows_silent_subprocess_kwargs(),
         cwd=str(cwd),
         capture_output=True,
         text=True,

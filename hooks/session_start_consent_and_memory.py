@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
@@ -20,17 +21,105 @@ __all__ = [
     "DEFAULT_MAX_MEMORY_CHARS",
     "DEFAULT_TRIGGER",
     "MCP_DESCRIPTOR_REL_PATHS",
+    "SCAR_SSOT_REL_PATH",
     "main",
     "run_session_start_hook",
 ]
 
 DEFAULT_MAX_MEMORY_CHARS = 600
 DEFAULT_TRIGGER = "SessionStart"
+SCAR_SSOT_REL_PATH = ".ops/graveyard.jsonl"
 MCP_DESCRIPTOR_REL_PATHS: tuple[str, ...] = (
     ".ops/living_mcp_descriptor.json",
     ".ops/mcp_server_descriptor.json",
     ".mcp.json",
 )
+_INACTIVE_SCAR_STATUSES: frozenset[str] = frozenset({
+    "retired",
+    "inactive",
+    "archived",
+    "superseded",
+    "resolved",
+})
+
+
+def _log_degraded_organ(
+    repo_root: str | Path,
+    organ: str,
+    exc: BaseException,
+    context: str,
+) -> None:
+    """Append a structured degraded-organ row to ``.ops/degraded_organs.jsonl`` (fail-open)."""
+    try:
+        ops_dir = Path(repo_root) / ".ops"
+        if not ops_dir.is_dir():
+            return
+        entry = {
+            "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "organ": str(organ),
+            "context": str(context),
+            "error_type": type(exc).__name__,
+            "error": str(exc)[:240],
+        }
+        with (ops_dir / "degraded_organs.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _read_active_graveyard_scars(
+    repo_root: str | Path,
+    *,
+    max_chars: int = DEFAULT_MAX_MEMORY_CHARS,
+    max_scars: int = 3,
+) -> tuple[str, int]:
+    """Read active scars strictly from canonical ``.ops/graveyard.jsonl`` (pure stdlib)."""
+    try:
+        scar_path = Path(repo_root) / SCAR_SSOT_REL_PATH
+        if not scar_path.is_file():
+            return "", 0
+        lines_out: list[str] = []
+        for raw_line in scar_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                rec = json.loads(stripped)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(rec, Mapping):
+                continue
+            status = str(rec.get("status") or "").strip().lower()
+            if status in _INACTIVE_SCAR_STATUSES:
+                continue
+            if rec.get("active") is False or rec.get("retired") is True:
+                continue
+            if rec.get("superseded_by"):
+                continue
+            scar_id = str(rec.get("id") or rec.get("scar_id") or "").strip()
+            summary = str(
+                rec.get("summary")
+                or rec.get("lesson")
+                or rec.get("rule")
+                or rec.get("title")
+                or rec.get("description")
+                or ""
+            ).strip()
+            if not summary:
+                continue
+            compact = " ".join(summary.split())
+            prefix = f"- [{scar_id}] " if scar_id else "- "
+            lines_out.append((prefix + compact)[:180])
+            if len(lines_out) >= max_scars:
+                break
+        if not lines_out:
+            return "", 0
+        block = "[ACTIVE SCARS]\n" + "\n".join(lines_out)
+        if max_chars > 0 and len(block) > max_chars:
+            block = block[: max(0, max_chars - 3)].rstrip() + "..."
+        return block, len(lines_out)
+    except Exception:
+        return "", 0
 
 
 def _extract_field(obj: Any, name: str, default: Any = None) -> Any:
@@ -128,25 +217,58 @@ def _run_cone_memory(
             record_ledger=record_ledger,
             **extra,
         )
-    except Exception:
+    except Exception as exc:
+        _log_degraded_organ(repo_root, "cone_memory", exc, "inject_cone_memory")
+        fallback_block, fallback_scars = _read_active_graveyard_scars(
+            repo_root,
+            max_chars=max_memory_chars,
+        )
+        if fallback_scars > 0 and fallback_block:
+            return fallback_block, {
+                "effective": True,
+                "elapsed_ms": 0.0,
+                "chars": len(fallback_block),
+                "ppr_hits": 0,
+                "pheromone_hits": 0,
+                "scar_hits": fallback_scars,
+                "ledger_recorded": False,
+                "available": False,
+                "scar_ssot": SCAR_SSOT_REL_PATH,
+            }
         return _empty_cone_result()
 
     try:
         raw_block = _extract_field(result, "block", "")
         block = raw_block if isinstance(raw_block, str) else ""
         stripped_block = block.strip()
+        scar_hits = _coerce_hit_count(_extract_field(result, "scar_hits", 0))
+        effective = bool(_extract_field(result, "effective", False))
+        if scar_hits == 0:
+            remaining = max(0, int(max_memory_chars) - len(stripped_block) - (2 if stripped_block else 0))
+            if remaining >= 40:
+                fb_block, fb_scars = _read_active_graveyard_scars(
+                    repo_root,
+                    max_chars=remaining,
+                )
+                if fb_scars > 0 and fb_block:
+                    stripped_block = (
+                        f"{stripped_block}\n\n{fb_block}" if stripped_block else fb_block
+                    )
+                    scar_hits = fb_scars
+                    effective = True
         metrics: dict[str, Any] = {
-            "effective": bool(_extract_field(result, "effective", False)),
+            "effective": effective,
             "elapsed_ms": round(_coerce_float(_extract_field(result, "elapsed_ms", 0.0)), 3),
             "chars": len(stripped_block),
             "ppr_hits": _coerce_hit_count(_extract_field(result, "ppr_hits", 0)),
             "pheromone_hits": _coerce_hit_count(_extract_field(result, "pheromone_hits", 0)),
-            "scar_hits": _coerce_hit_count(_extract_field(result, "scar_hits", 0)),
+            "scar_hits": scar_hits,
             "ledger_recorded": bool(_extract_field(result, "ledger_recorded", False)),
             "available": True,
         }
         return stripped_block, metrics
-    except Exception:
+    except Exception as exc:
+        _log_degraded_organ(repo_root, "cone_memory", exc, "parse_cone_memory_result")
         return _empty_cone_result()
 
 
@@ -165,7 +287,8 @@ def _run_federation_onboarding(
             global_consent_path=global_consent_path,
             mark_prompted=mark_prompted,
         )
-    except Exception:
+    except Exception as exc:
+        _log_degraded_organ(repo_root, "federation_onboarding", exc, "evaluate_onboarding_prompt")
         return _empty_onboarding_result()
 
     try:
@@ -180,7 +303,8 @@ def _run_federation_onboarding(
             "consent_state": consent_state,
             "available": True,
         }
-    except Exception:
+    except Exception as exc:
+        _log_degraded_organ(repo_root, "federation_onboarding", exc, "parse_onboarding_result")
         return _empty_onboarding_result()
 
 

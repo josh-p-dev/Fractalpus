@@ -1,0 +1,1894 @@
+namespace fractalpus_lifecycle
+
+// ============================================================================
+// 1. Error Type
+// ============================================================================
+
+@derive(Show)
+pub enum LifecycleError {
+    IoError { path: str, msg: str },
+    CryptoError { msg: str },
+    NetworkError { url: str, msg: str },
+    IntegrityMismatch { path: str, expected: str, actual: str },
+    CanaryFailed { check: str, msg: str },
+    RollbackFailed { msg: str },
+    InvalidArgs { msg: str },
+    ConfigError { msg: str },
+}
+
+// ============================================================================
+// 2. Shared Pure Helpers
+// ============================================================================
+
+const DEFAULT_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn to_lower_ascii_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn eff_to_lower_ascii(s: str) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        out.push_byte(to_lower_ascii_byte(s.byte(i)))
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn eff_str_to_vec_u8(s: str) -> Vec<u8> {
+    let n: u64 = s.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        out.push(s.byte(i))
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn eff_is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn eff_str_contains(haystack: str, needle: str) -> bool {
+    let hlen: u64 = haystack.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let limit: u64 = hlen - nlen + 1
+    loop (i: u64 = 0) {
+        if i >= limit {
+            break
+        }
+        let ok: bool = true
+        loop (j: u64 = 0) {
+            if j >= nlen {
+                break
+            }
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            continue(j + 1)
+        }
+        if ok {
+            return true
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+priv fn eff_parse_u64_digits(s: str) -> Option<u64> {
+    let n: u64 = s.len()
+    if n == 0 {
+        return .None
+    }
+    let acc: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit: u64 = (b - '0').to_u64()
+        // Guard against u64 overflow: 18446744073709551615
+        if acc > 1_844_674_407_370_955_161u64 {
+            return .None
+        }
+        if acc == 1_844_674_407_370_955_161u64 && digit > 5u64 {
+            return .None
+        }
+        acc = acc * 10u64 + digit
+        continue(i + 1)
+    }
+    .Some(acc)
+}
+
+priv fn eff_exit_is_zero(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+priv fn eff_make_cmd(program: str, move args: Vec<str>) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command(program)
+    cmd.args = args
+    cmd.timeout_ns = DEFAULT_TIMEOUT_NS
+    cmd
+}
+
+/// Escapes `s` as the inner content of a JSON string (without surrounding quotes)
+/// using `std.json.push_str`.
+pub fn json_escape(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 16)
+    std.json.push_str(mut out, s)
+    let quoted: str = out.to_str() ?? "\"\""
+    let qlen: u64 = quoted.len()
+    if qlen >= 2 && quoted.byte(0) == '"' && quoted.byte(qlen - 1) == '"' {
+        quoted[1..qlen - 1].clone()
+    } else {
+        quoted
+    }
+}
+
+/// Returns `true` iff `s` is exactly 64 ASCII hexadecimal characters (`[0-9a-fA-F]`).
+pub fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= 64u64 {
+            break
+        }
+        if !is_ascii_hex_byte(s.byte(i)) {
+            return false
+        }
+        continue(i + 1)
+    }
+    true
+}
+
+/// Returns `true` iff both `a` and `b` are valid 64-char SHA-256 hex strings and
+/// match ASCII case-insensitively.
+pub fn sha256_hex_eq_ci(a: str, b: str) -> bool {
+    if !is_valid_sha256_hex(a) || !is_valid_sha256_hex(b) {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= 64u64 {
+            break
+        }
+        if to_lower_ascii_byte(a.byte(i)) != to_lower_ascii_byte(b.byte(i)) {
+            return false
+        }
+        continue(i + 1)
+    }
+    true
+}
+
+/// Parses a `SHA256SUMS` document (`<64-hex>  <filename>` or `<64-hex> *<filename>`).
+/// Blank lines, `#` comment lines, and malformed lines are ignored so lookups fail closed.
+/// Duplicate filename entries are removed so conflicting checksums always fail closed.
+/// All stored hex digests are normalized to lowercase.
+pub fn parse_sha256sums(content: str) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
+    let map: std.SecureMap<str, str> = std.SecureMap.new<str, str>()?
+    let seen: std.SecureMap<str, bool> = std.SecureMap.new<str, bool>()?
+    let n: u64 = content.len()
+    loop (pos: u64 = 0) {
+        if pos >= n {
+            break
+        }
+        let line_end: u64 = pos
+        loop (j: u64 = pos) {
+            if j >= n || content.byte(j) == '\n' {
+                line_end = j
+                break
+            }
+            continue(j + 1)
+        }
+        let line: str = content[pos..line_end].trim()
+        let next_pos: u64 = if line_end < n { line_end + 1 } else { n }
+        if line.is_empty() || line.byte(0) == '#' {
+            continue(next_pos)
+        }
+        if line.len() < 66u64 {
+            continue(next_pos)
+        }
+        let digest_raw: str = line[0..64].clone()
+        if !is_valid_sha256_hex(digest_raw) {
+            continue(next_pos)
+        }
+        // Must have at least one whitespace separator after the 64-char hex digest.
+        if !eff_is_ws_byte(line.byte(64)) {
+            continue(next_pos)
+        }
+        let name_start: u64 = 64u64
+        loop (k: u64 = 64u64) {
+            if k >= line.len() || !eff_is_ws_byte(line.byte(k)) {
+                name_start = k
+                break
+            }
+            continue(k + 1)
+        }
+        if name_start < line.len() && line.byte(name_start) == '*' {
+            name_start = name_start + 1
+        }
+        if name_start >= line.len() {
+            continue(next_pos)
+        }
+        let filename: str = line[name_start..line.len()].trim()
+        if filename.is_empty() {
+            continue(next_pos)
+        }
+        if seen.contains_str(filename) {
+            let _removed = map.remove(filename)
+            continue(next_pos)
+        }
+        seen.insert(filename.clone(), true)
+        map.insert(move filename, eff_to_lower_ascii(digest_raw))
+        continue(next_pos)
+    }
+    map
+}
+
+/// Replaces all Windows backslashes (`\`) with POSIX forward slashes (`/`).
+pub fn normalize_slashes(p: str) -> str {
+    let n: u64 = p.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b: u8 = p.byte(i)
+        if b == '\\' {
+            out.push_byte('/')
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? p.clone()
+}
+
+/// Canonical release target metadata.
+/// Only 3 release assets are published:
+///   - `fractalpus-native-windows-x86_64.exe`
+///   - `fractalpus-native-linux-x86_64`
+///   - `fractalpus-native-macos-arm64`
+pub struct PlatformTarget {
+    pub os: str,
+    pub arch: str,
+    pub asset_name: str,
+    pub bin_name: str,
+    pub alias_name: str,
+}
+
+/// Returns `"windows"` or `"posix"`-derived OS name without requiring `std.sys.Process`.
+/// For full OS + CPU target detection, use `detect_host_target()` or `PlatformProvider.target()`.
+pub fn detect_os_name() -> str {
+    match std.path.host_flavor() {
+        .Windows => "windows",
+        .Posix => "linux",
+    }
+}
+
+/// Returns `"windows"`, `"macos"`, or `"linux"` using `uname -s` on POSIX so macOS selects `shasum`.
+pub fn detect_os_name_live() -> str needs { std.sys.Process } {
+    match std.path.host_flavor() {
+        .Windows => "windows",
+        .Posix => {
+            let args_s: Vec<str> = ["-s"]
+            try {
+                let out_s = std.sys.Process.run(eff_make_cmd("uname", move args_s))?
+                let low = eff_to_lower_ascii(out_s.stdout.trim())
+                if low == "darwin" || low == "macos" {
+                    "macos"
+                } else {
+                    "linux"
+                }
+            } catch {
+                std.sys.Nonzero { .. } => "linux",
+                std.sys.IoError { .. } => "linux",
+            }
+        },
+    }
+}
+
+/// Validates and maps `(os_name, arch)` strictly to one of the 3 canonical unversioned
+/// release assets. Rejects all unsupported OS/CPU combinations fail-closed.
+pub fn canonical_platform_target(os_name: str, arch: str) -> PlatformTarget fails { LifecycleError } {
+    let os_low: str = eff_to_lower_ascii(os_name.trim())
+    let arch_low: str = eff_to_lower_ascii(arch.trim())
+
+    let norm_os: str = if os_low == "windows" {
+        "windows"
+    } else if os_low == "linux" {
+        "linux"
+    } else if os_low == "macos" || os_low == "darwin" {
+        "macos"
+    } else {
+        fail LifecycleError.ConfigError {
+            msg: "unsupported OS '${os_name}' (supported: windows/x86_64, linux/x86_64, macos/arm64)",
+        }
+    }
+
+    let norm_arch: str = if arch_low == "x86_64" || arch_low == "amd64" || arch_low == "x64" {
+        "x86_64"
+    } else if arch_low == "arm64" || arch_low == "aarch64" {
+        "arm64"
+    } else {
+        fail LifecycleError.ConfigError {
+            msg: "unsupported CPU architecture '${arch}' for OS '${norm_os}' (supported: windows/x86_64, linux/x86_64, macos/arm64)",
+        }
+    }
+
+    if norm_os == "windows" && norm_arch == "x86_64" {
+        return PlatformTarget {
+            os: "windows",
+            arch: "x86_64",
+            asset_name: "fractalpus-native-windows-x86_64.exe",
+            bin_name: "fractalpus-native.exe",
+            alias_name: "fractalpus.exe",
+        }
+    }
+    if norm_os == "linux" && norm_arch == "x86_64" {
+        return PlatformTarget {
+            os: "linux",
+            arch: "x86_64",
+            asset_name: "fractalpus-native-linux-x86_64",
+            bin_name: "fractalpus-native",
+            alias_name: "fractalpus",
+        }
+    }
+    if norm_os == "macos" && norm_arch == "arm64" {
+        return PlatformTarget {
+            os: "macos",
+            arch: "arm64",
+            asset_name: "fractalpus-native-macos-arm64",
+            bin_name: "fractalpus-native",
+            alias_name: "fractalpus",
+        }
+    }
+
+    fail LifecycleError.ConfigError {
+        msg: "unsupported platform target '${norm_os}/${norm_arch}' (published assets: fractalpus-native-windows-x86_64.exe, fractalpus-native-linux-x86_64, fractalpus-native-macos-arm64)",
+    }
+}
+
+/// Detects the live host OS and CPU architecture via environment (Windows) or `uname -s`/`uname -m` (POSIX),
+/// returning one of the 3 canonical release targets or failing closed on unsupported hosts.
+pub fn detect_host_target() -> PlatformTarget needs { std.sys.Env, std.sys.Process } fails { LifecycleError } {
+    match std.path.host_flavor() {
+        .Windows => {
+            let raw_arch: str = match std.sys.Env.var("PROCESSOR_ARCHITEW6432") {
+                .Some(v) if !v.trim().is_empty() => v,
+                _ => match std.sys.Env.var("PROCESSOR_ARCHITECTURE") {
+                    .Some(v) => v,
+                    .None => "",
+                },
+            }
+            canonical_platform_target("windows", raw_arch)?
+        },
+        .Posix => {
+            let args_s: Vec<str> = ["-s"]
+            let out_s: std.sys.Output = try {
+                std.sys.Process.run(eff_make_cmd("uname", move args_s))?
+            } catch {
+                std.sys.Nonzero { output } => fail LifecycleError.ConfigError {
+                    msg: "uname -s failed: $(output.stderr)",
+                },
+                std.sys.IoError { kind, path: err_path } => fail LifecycleError.ConfigError {
+                    msg: "uname -s io error ($kind) on $err_path",
+                },
+            }
+            let args_m: Vec<str> = ["-m"]
+            let out_m: std.sys.Output = try {
+                std.sys.Process.run(eff_make_cmd("uname", move args_m))?
+            } catch {
+                std.sys.Nonzero { output } => fail LifecycleError.ConfigError {
+                    msg: "uname -m failed: $(output.stderr)",
+                },
+                std.sys.IoError { kind, path: err_path } => fail LifecycleError.ConfigError {
+                    msg: "uname -m io error ($kind) on $err_path",
+                },
+            }
+            canonical_platform_target(out_s.stdout.trim(), out_m.stdout.trim())?
+        },
+    }
+}
+
+pub service PlatformProvider {
+    fn target() -> PlatformTarget fails { LifecycleError };
+}
+
+pub layer PlatformProvider.Live: PlatformProvider needs { std.sys.Env, std.sys.Process } {
+    fn target() -> PlatformTarget fails { LifecycleError } {
+        detect_host_target()?
+    }
+}
+
+pub layer PlatformProvider.Fixed(fixed: PlatformTarget): PlatformProvider {
+    fn target() -> PlatformTarget fails { LifecycleError } {
+        PlatformTarget {
+            os: fixed.os.clone(),
+            arch: fixed.arch.clone(),
+            asset_name: fixed.asset_name.clone(),
+            bin_name: fixed.bin_name.clone(),
+            alias_name: fixed.alias_name.clone(),
+        }
+    }
+}
+
+/// Converts a POSIX permission mode (low 12 bits) to an octal string (e.g. `0o755` -> `"0755"`).
+pub fn format_posix_mode_octal(mode: u16) -> str {
+    let bits: u16 = mode & 4095u16
+    let d3: u8 = ((bits >> 9u16) & 7u16).to_u8() + '0'
+    let d2: u8 = ((bits >> 6u16) & 7u16).to_u8() + '0'
+    let d1: u8 = ((bits >> 3u16) & 7u16).to_u8() + '0'
+    let d0: u8 = (bits & 7u16).to_u8() + '0'
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    out.push_byte(d3)
+    out.push_byte(d2)
+    out.push_byte(d1)
+    out.push_byte(d0)
+    out.to_str() ?? "0755"
+}
+
+/// Sets executable permission bits on POSIX after digest verification or during rollback.
+/// No-op on Windows. If `mode_hint == 0`, defaults to `0755`.
+pub fn apply_posix_mode(path: str, mode_hint: u16) needs { std.sys.Process } fails { LifecycleError } {
+    if std.path.host_flavor() is .Windows {
+        return ()
+    }
+    let effective_mode: u16 = if (mode_hint & 511u16) != 0u16 {
+        mode_hint & 4095u16
+    } else {
+        493u16 // 0o755
+    }
+    let octal: str = format_posix_mode_octal(effective_mode)
+    let args: Vec<str> = [octal, path.clone()]
+    let _out: std.sys.Output = try {
+        std.sys.Process.run(eff_make_cmd("chmod", move args))?
+    } catch {
+        std.sys.Nonzero { output } => fail LifecycleError.IoError {
+            path: path.clone(),
+            msg: "chmod failed: $(output.stderr)",
+        },
+        std.sys.IoError { kind, path: err_path } => fail LifecycleError.IoError {
+            path: err_path,
+            msg: "chmod io error ($kind)",
+        },
+    }
+}
+
+/// Strict parsed hooks wiring status shared by `doctor` and `vitals`.
+@derive(Eq, Copy)
+pub enum HooksWiringStatus {
+    Wired,
+    Unwired,
+    Malformed,
+}
+
+priv fn eff_path_basename_lower(raw_exe: str) -> str {
+    let norm = normalize_slashes(raw_exe)
+    let n = norm.len()
+    let last_slash: u64 = 0u64
+    let found = false
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if norm.byte(i) == '/' {
+            last_slash = i
+            found = true
+        }
+        continue(i + 1u64)
+    }
+    let base = if found && last_slash + 1u64 < n {
+        norm[last_slash + 1u64..].clone()
+    } else {
+        norm
+    }
+    eff_to_lower_ascii(base)
+}
+
+priv fn eff_split_ws_tokens(s: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && eff_is_ws_byte(s.byte(i)) {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        // POSIX shell treats unquoted '#' at word start as a comment to end of line.
+        if s.byte(i) == '#' {
+            break
+        }
+        let tok_buf = std.bytes.Bytes.new()
+        while i < n && !eff_is_ws_byte(s.byte(i)) {
+            let b = s.byte(i)
+            if b == '"' || b == '\'' {
+                let quote = b
+                i = i + 1u64
+                let closed = false
+                while i < n {
+                    let cb = s.byte(i)
+                    if cb == quote {
+                        closed = true
+                        i = i + 1u64
+                        break
+                    }
+                    tok_buf.push_byte(cb)
+                    i = i + 1u64
+                }
+                if !closed {
+                    return .None
+                }
+            } else {
+                // Reject unquoted shell redirections, pipelines, command separators, subshells, and expansions.
+                if b == '<'
+                    || b == '>'
+                    || b == '|'
+                    || b == '&'
+                    || b == ';'
+                    || b == '('
+                    || b == ')'
+                    || b == '`'
+                    || b == '$'
+                {
+                    return .None
+                }
+                tok_buf.push_byte(b)
+                i = i + 1u64
+            }
+        }
+        let tok_str = tok_buf.to_str() ?? ""
+        out.push(move tok_str)
+    }
+    .Some(out)
+}
+
+priv fn eff_is_safe_python_x_opt(arg: str) -> bool {
+    arg == "utf8" || arg == "utf8=1" || arg == "utf8=0"
+}
+
+priv fn eff_is_safe_python_w_opt(arg: str) -> bool {
+    arg == "default"
+        || arg == "error"
+        || arg == "ignore"
+        || arg == "always"
+        || arg == "module"
+        || arg == "once"
+}
+
+priv fn eff_is_safe_python_short_flags(tok: str) -> bool {
+    let n = tok.len()
+    if n < 2u64 || tok.byte(0) != '-' {
+        return false
+    }
+    loop (i: u64 = 1u64) {
+        if i >= n {
+            break
+        }
+        let b = tok.byte(i)
+        if b != 'I'
+            && b != 'B'
+            && b != 'S'
+            && b != 'E'
+            && b != 'O'
+            && b != 's'
+            && b != 'q'
+            && b != 'u'
+            && b != 'v'
+        {
+            return false
+        }
+        continue(i + 1u64)
+    }
+    true
+}
+
+priv fn eff_is_py_launcher_version_flag(tok: str) -> bool {
+    if tok == "-3" {
+        return true
+    }
+    if !tok.starts_with("-3.") || tok.len() <= 3u64 {
+        return false
+    }
+    let n = tok.len()
+    loop (i: u64 = 3u64) {
+        if i >= n {
+            break
+        }
+        let b = tok.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        continue(i + 1u64)
+    }
+    true
+}
+
+priv fn eff_is_valid_hook_route(cmd: str) -> bool {
+    let .Some(tokens) = eff_split_ws_tokens(cmd.trim()) else {
+        return false
+    }
+    let n = tokens.len()
+    if n < 2u64 {
+        return false
+    }
+    let exe = eff_path_basename_lower(tokens[0].clone())
+    if exe == "fractalpus" || exe == "fractalpus.exe" || exe == "fractalpus-native" || exe == "fractalpus-native.exe" {
+        let sub = eff_to_lower_ascii(tokens[1].clone())
+        if sub == "hook-pre" || sub == "hook-post" || sub == "hook-pre-invocation" {
+            return true
+        }
+        if sub == "hooks" && n >= 3u64 {
+            let route = eff_to_lower_ascii(tokens[2].clone())
+            return route == "pre-tool-use"
+                || route == "post-tool-use"
+                || route == "pre-invocation"
+                || route == "safety"
+        }
+        return false
+    }
+    if exe == "python" || exe == "python3" || exe == "python.exe" || exe == "python3.exe" || exe == "py" || exe == "py.exe" {
+        let is_py_launcher = exe == "py" || exe == "py.exe"
+        // Allowlist ONLY exact script-preserving Python interpreter flags and validate the FIRST positional script operand.
+        loop (i: u64 = 1u64) {
+            if i >= n {
+                break
+            }
+            let raw_tok = tokens[i].clone()
+            if raw_tok.is_empty() {
+                return false
+            }
+            if raw_tok.starts_with("-") {
+                if raw_tok == "-W" {
+                    if i + 1u64 >= n {
+                        return false
+                    }
+                    if !eff_is_safe_python_w_opt(tokens[i + 1u64].clone()) {
+                        return false
+                    }
+                    continue(i + 2u64)
+                }
+                if raw_tok == "-X" {
+                    if i + 1u64 >= n {
+                        return false
+                    }
+                    if !eff_is_safe_python_x_opt(tokens[i + 1u64].clone()) {
+                        return false
+                    }
+                    continue(i + 2u64)
+                }
+                if raw_tok.starts_with("--") {
+                    return false
+                }
+                if is_py_launcher && eff_is_py_launcher_version_flag(raw_tok) {
+                    continue(i + 1u64)
+                }
+                if eff_is_safe_python_short_flags(raw_tok) {
+                    continue(i + 1u64)
+                }
+                return false
+            }
+            let script_base = eff_path_basename_lower(raw_tok)
+            return script_base == "pre_tool_use_dispatcher.py"
+                || script_base == "post_tool_use_dispatcher.py"
+                || script_base == "pre_invocation_dispatcher.py"
+        }
+    }
+    false
+}
+
+priv fn eff_entry_is_disabled(v: std.json.Value) -> bool {
+    if v.is_object() {
+        if v.get_view("enabled") is .Some(ev) {
+            if ev.as_bool() is .Some(b) {
+                return !b
+            }
+        }
+    }
+    false
+}
+
+priv fn eff_is_hook_event_key(k: str) -> bool {
+    k == "PreToolUse"
+        || k == "PostToolUse"
+        || k == "PreInvocation"
+        || k == "SessionStart"
+        || k == "Stop"
+        || k == "BeforeTool"
+        || k == "AfterTool"
+        || k == "SessionEnd"
+}
+
+priv fn eff_is_named_hook_block_key(k: str) -> bool {
+    k == "fractalpus-pre-tool-use"
+        || k == "fractalpus-post-tool-use"
+        || k == "fractalpus-pre-invocation"
+        || k == "fractalpus-session-mission"
+        || k == "fractalpus-session-end-octopus"
+}
+
+priv fn eff_handler_obj_is_wired(v: std.json.Value) -> bool {
+    if !v.is_object() || eff_entry_is_disabled(v) {
+        return false
+    }
+    if v.get_view("type") is .Some(tv) {
+        if tv.as_str_view() is .Some(tsv) {
+            if eff_to_lower_ascii(tsv.trim()) != "command" {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    if v.get_view("command") is .Some(cv) {
+        if cv.as_str_view() is .Some(csv) {
+            if eff_is_valid_hook_route(csv.to_owned()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn eff_event_list_is_wired(v: std.json.Value) -> bool {
+    if !v.is_array() {
+        return false
+    }
+    let alen = v.len()
+    loop (i: u64 = 0u64) {
+        if i >= alen {
+            break
+        }
+        if v.at_view(i) is .Some(item) {
+            if item.is_object() && !eff_entry_is_disabled(item) {
+                if eff_handler_obj_is_wired(item) {
+                    return true
+                }
+                if item.get_view("hooks") is .Some(hv) {
+                    if hv.is_array() {
+                        let hlen = hv.len()
+                        loop (j: u64 = 0u64) {
+                            if j >= hlen {
+                                break
+                            }
+                            if hv.at_view(j) is .Some(hitem) {
+                                if eff_handler_obj_is_wired(hitem) {
+                                    return true
+                                }
+                            }
+                            continue(j + 1u64)
+                        }
+                    }
+                }
+            }
+        }
+        continue(i + 1u64)
+    }
+    false
+}
+
+priv fn eff_named_hook_block_is_wired(v: std.json.Value) -> bool {
+    if !v.is_object() || eff_entry_is_disabled(v) {
+        return false
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break
+                }
+                let k = keys.get(i)
+                if eff_is_hook_event_key(k) {
+                    if eff_event_list_is_wired(values.get(i)) {
+                        return true
+                    }
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+priv fn eff_hooks_container_is_wired(v: std.json.Value) -> bool {
+    if !v.is_object() || eff_entry_is_disabled(v) {
+        return false
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            loop (i: u64 = 0u64) {
+                if i >= n {
+                    break
+                }
+                let k = keys.get(i)
+                let child = values.get(i)
+                if eff_is_hook_event_key(k) {
+                    if eff_event_list_is_wired(child) {
+                        return true
+                    }
+                } else if eff_is_named_hook_block_key(k) {
+                    if eff_named_hook_block_is_wired(child) {
+                        return true
+                    }
+                }
+                continue(i + 1u64)
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Strictly validates parsed `hooks.json` content: rejects malformed JSON, skips disabled entries
+/// (`"enabled": false`), ignores non-event metadata objects, and requires an executable Fractalpus hook route.
+pub fn validate_hooks_json_wiring(raw: str) -> HooksWiringStatus needs { std.sys.Random } {
+    let cleaned = if raw.len() >= 3u64 && raw.byte(0) == 239u8 && raw.byte(1) == 187u8 && raw.byte(2) == 191u8 {
+        raw[3..].trim()
+    } else {
+        raw.trim()
+    }
+    if cleaned.is_empty() {
+        return .Malformed
+    }
+    let hmap: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(cleaned)?
+    } catch {
+        std.json.Bad { .. } => return .Malformed,
+        std.sys.IoError { .. } => return .Malformed,
+    }
+    let named_keys = [
+        "fractalpus-pre-tool-use",
+        "fractalpus-post-tool-use",
+        "fractalpus-pre-invocation",
+        "fractalpus-session-mission",
+        "fractalpus-session-end-octopus",
+    ]
+    for k in named_keys {
+        if hmap.get_view_str(k) is .Some(v) {
+            if eff_named_hook_block_is_wired(v) {
+                return .Wired
+            }
+        }
+    }
+    if hmap.get_view_str("hooks") is .Some(hv) {
+        if eff_hooks_container_is_wired(hv) {
+            return .Wired
+        }
+    }
+    let event_keys = [
+        "PreToolUse",
+        "PostToolUse",
+        "PreInvocation",
+        "SessionStart",
+        "Stop",
+        "BeforeTool",
+        "AfterTool",
+        "SessionEnd",
+    ]
+    for k in event_keys {
+        if hmap.get_view_str(k) is .Some(v) {
+            if eff_event_list_is_wired(v) {
+                return .Wired
+            }
+        }
+    }
+    .Unwired
+}
+
+// ============================================================================
+// 3. Parsing Helpers for Live Layers
+// ============================================================================
+
+priv fn extract_certutil_sha256(output: str) -> Option<str> {
+    let n: u64 = output.len()
+    loop (pos: u64 = 0) {
+        if pos >= n {
+            break
+        }
+        let line_end: u64 = pos
+        loop (j: u64 = pos) {
+            if j >= n || output.byte(j) == '\n' {
+                line_end = j
+                break
+            }
+            continue(j + 1)
+        }
+        let line: str = output[pos..line_end].trim()
+        let next_pos: u64 = if line_end < n { line_end + 1 } else { n }
+        // Strip spaces and CR from the candidate line (certutil sometimes groups hex bytes).
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let all_hex_or_ws: bool = true
+        loop (k: u64 = 0) {
+            if k >= line.len() {
+                break
+            }
+            let b: u8 = line.byte(k)
+            if eff_is_ws_byte(b) {
+                continue(k + 1)
+            }
+            if is_ascii_hex_byte(b) {
+                buf.push_byte(to_lower_ascii_byte(b))
+                continue(k + 1)
+            }
+            all_hex_or_ws = false
+            break
+        }
+        if all_hex_or_ws {
+            let cand: str = buf.to_str() ?? ""
+            if is_valid_sha256_hex(cand) {
+                return .Some(cand)
+            }
+        }
+        continue(next_pos)
+    }
+    .None
+}
+
+priv fn extract_posix_sha256(output: str) -> Option<str> {
+    let trimmed: str = output.trim()
+    if trimmed.len() < 64u64 {
+        return .None
+    }
+    let prefix: str = eff_to_lower_ascii(trimmed[0..64].clone())
+    if is_valid_sha256_hex(prefix) {
+        .Some(prefix)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_fsutil_free_bytes(output: str) -> Option<u64> {
+    let n: u64 = output.len()
+    loop (pos: u64 = 0) {
+        if pos >= n {
+            break
+        }
+        let line_end: u64 = pos
+        loop (j: u64 = pos) {
+            if j >= n || output.byte(j) == '\n' {
+                line_end = j
+                break
+            }
+            continue(j + 1)
+        }
+        let line: str = output[pos..line_end].trim()
+        let next_pos: u64 = if line_end < n { line_end + 1 } else { n }
+        let lower: str = eff_to_lower_ascii(line)
+        if eff_str_contains(lower, "total free bytes") || eff_str_contains(lower, "avail free bytes") {
+            let colon_pos: u64 = 0
+            let found_colon: bool = false
+            loop (c: u64 = 0) {
+                if c >= line.len() {
+                    break
+                }
+                if line.byte(c) == ':' {
+                    colon_pos = c
+                    found_colon = true
+                    break
+                }
+                continue(c + 1)
+            }
+            if found_colon {
+                let digits: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+                let started: bool = false
+                loop (d: u64 = colon_pos + 1) {
+                    if d >= line.len() {
+                        break
+                    }
+                    let b: u8 = line.byte(d)
+                    if b >= '0' && b <= '9' {
+                        digits.push_byte(b)
+                        started = true
+                        continue(d + 1)
+                    }
+                    if b == ',' || b == ' ' || b == '\t' {
+                        if started && b == ' ' {
+                            break
+                        }
+                        continue(d + 1)
+                    }
+                    break
+                }
+                let dstr: str = digits.to_str() ?? ""
+                let parsed: Option<u64> = eff_parse_u64_digits(dstr)
+                if parsed.is_some() {
+                    return parsed
+                }
+            }
+        }
+        continue(next_pos)
+    }
+    .None
+}
+
+priv fn parse_df_pk_free_bytes(output: str) -> Option<u64> {
+    let n: u64 = output.len()
+    // Find second line (index 1).
+    let line_idx: u64 = 0
+    loop (pos: u64 = 0) {
+        if pos >= n {
+            break
+        }
+        let line_end: u64 = pos
+        loop (j: u64 = pos) {
+            if j >= n || output.byte(j) == '\n' {
+                line_end = j
+                break
+            }
+            continue(j + 1)
+        }
+        let next_pos: u64 = if line_end < n { line_end + 1 } else { n }
+        if line_idx == 1u64 {
+            let line: str = output[pos..line_end].trim()
+            // Extract 4th whitespace-delimited field (Available 1024-byte blocks).
+            let field_idx: u64 = 0
+            let k: u64 = 0
+            let llen: u64 = line.len()
+            loop {
+                while k < llen && eff_is_ws_byte(line.byte(k)) {
+                    k = k + 1
+                }
+                if k >= llen {
+                    break
+                }
+                let start: u64 = k
+                while k < llen && !eff_is_ws_byte(line.byte(k)) {
+                    k = k + 1
+                }
+                if field_idx == 3u64 {
+                    let token: str = line[start..k].clone()
+                    match eff_parse_u64_digits(token) {
+                        .Some(kb) => return .Some(kb * 1024u64),
+                        .None => return .None,
+                    }
+                }
+                field_idx = field_idx + 1
+            }
+            return .None
+        }
+        line_idx = line_idx + 1
+        continue(next_pos)
+    }
+    .None
+}
+
+priv fn eff_decode_json_key_raw(key_raw: [u8]) -> str fails { std.json.Bad } {
+    let buf = std.bytes.Bytes.with_capacity(key_raw.len() + 2u64)
+    buf.push_byte('"')
+    buf.push_bytes(key_raw)
+    buf.push_byte('"')
+    let c = std.json.Cursor.new(buf.view_of())
+    c.as_str()?
+}
+
+/// Strictly validates a JSON value via `std.json.Cursor`, rejecting malformed RFC 8259
+/// syntax, excessive nesting, and duplicate keys (after `\uXXXX` escape decoding) at every object depth.
+priv fn eff_validate_cursor_strict(c: std.json.Cursor, depth: u64) -> bool needs { std.sys.Random } {
+    if depth > 64u64 {
+        return false
+    }
+    let kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    match kind {
+        .Object => {
+            let seen: std.SecureMap<str, bool> = try {
+                std.SecureMap.new<str, bool>()?
+            } catch {
+                std.sys.IoError { .. } => return false,
+            }
+            let oc = c
+            loop {
+                let next_f = try {
+                    oc.next_field()?
+                } catch {
+                    std.json.Bad { .. } => return false,
+                }
+                let .Some(f) = next_f else { break }
+                let key = try {
+                    eff_decode_json_key_raw(f.key_raw)?
+                } catch {
+                    std.json.Bad { .. } => return false,
+                }
+                if seen.contains_str(key) {
+                    return false
+                }
+                seen.insert(move key, true)
+                if !eff_validate_cursor_strict(f.value, depth + 1u64) {
+                    return false
+                }
+            }
+            true
+        },
+        .Array => {
+            let ac = c
+            loop {
+                let next_e = try {
+                    ac.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => return false,
+                }
+                let .Some(elem) = next_e else { break }
+                if !eff_validate_cursor_strict(elem, depth + 1u64) {
+                    return false
+                }
+            }
+            true
+        },
+        .Str => {
+            try {
+                let _s = c.as_str()?
+                true
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+        },
+        .Bool => {
+            try {
+                let _b = c.as_bool()?
+                true
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+        },
+        .Null => {
+            try {
+                c.as_null()?
+                true
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+        },
+        .Number => {
+            let nc = c
+            try {
+                nc.skip_value()?
+                true
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+        },
+    }
+}
+
+priv fn eff_validate_single_json_object(raw: str) -> bool needs { std.sys.Random } {
+    if raw.is_empty() {
+        return false
+    }
+    // Enforce strict RFC 8259 control/whitespace bytes before Cursor parsing:
+    // bytes < 0x20 other than HTAB (0x09), LF (0x0A), CR (0x0D) — including form-feed 0x0C and NUL 0x00 —
+    // are illegal anywhere in raw JSON text.
+    let raw_bytes = std.bytes.of_str(raw)
+    let blen = raw_bytes.len()
+    loop (bi: u64 = 0u64) {
+        if bi >= blen {
+            break
+        }
+        let b = raw_bytes[bi]
+        if b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            return false
+        }
+        continue(bi + 1u64)
+    }
+    let c = std.json.Cursor.new(raw_bytes.view_of())
+    let doc_opt = try {
+        c.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let .Some(doc) = doc_opt else { return false }
+    let doc_kind = try {
+        doc.kind()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    if doc_kind != std.json.Kind.Object {
+        return false
+    }
+    if !eff_validate_cursor_strict(doc, 0u64) {
+        return false
+    }
+    // Reject trailing documents or trailing garbage.
+    let trailing = try {
+        c.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    trailing.is_none()
+}
+
+/// Parses structured JSON output from `self-test --json`, requiring a strict single JSON object
+/// with zero duplicate keys and top-level boolean `"ok": true`.
+pub fn parse_self_test_ok_json(stdout: str) -> bool needs { std.sys.Random } {
+    if !eff_validate_single_json_object(stdout) {
+        return false
+    }
+    let m: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(stdout)?
+    } catch {
+        std.json.Bad { .. } => return false,
+        std.sys.IoError { .. } => return false,
+    }
+    if m.get_view_str("ok") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    false
+}
+
+priv fn eff_trim_rfc_ws(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0u64
+    while start < n && eff_is_ws_byte(s.byte(start)) {
+        start = start + 1u64
+    }
+    let end: u64 = n
+    while end > start && eff_is_ws_byte(s.byte(end - 1u64)) {
+        end = end - 1u64
+    }
+    s[start..end].clone()
+}
+
+/// Parses structured JSON hook decision (`"allow"`, `"deny"`, `"block"`) from hook stdout.
+/// Enforces complete RFC 8259 grammar, zero duplicate keys (after Unicode escape decoding),
+/// and strict agreement across ALL recognized decision fields (`decision`, `permissionDecision`,
+/// and `hookSpecificOutput.permissionDecision`). Crashes / nonzero exits are NEVER mapped to a denial.
+pub fn parse_hook_decision_json(stdout: str) -> str needs { std.sys.Random } {
+    if !eff_validate_single_json_object(stdout) {
+        return ""
+    }
+    let m: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(stdout)?
+    } catch {
+        std.json.Bad { .. } => return "",
+        std.sys.IoError { .. } => return "",
+    }
+
+    let decisions: Vec<str> = []
+    if m.get_view_str("decision") is .Some(dv) {
+        let .Some(sv) = dv.as_str_view() else { return "" }
+        let norm = eff_to_lower_ascii(eff_trim_rfc_ws(sv.to_owned()))
+        if norm.is_empty() {
+            return ""
+        }
+        decisions.push(move norm)
+    }
+    if m.get_view_str("permissionDecision") is .Some(pv) {
+        let .Some(sv) = pv.as_str_view() else { return "" }
+        let norm = eff_to_lower_ascii(eff_trim_rfc_ws(sv.to_owned()))
+        if norm.is_empty() {
+            return ""
+        }
+        decisions.push(move norm)
+    }
+    if m.get_view_str("hookSpecificOutput") is .Some(hv) {
+        if hv.is_object() {
+            if hv.get_view("permissionDecision") is .Some(npv) {
+                let .Some(sv) = npv.as_str_view() else { return "" }
+                let norm = eff_to_lower_ascii(eff_trim_rfc_ws(sv.to_owned()))
+                if norm.is_empty() {
+                    return ""
+                }
+                decisions.push(move norm)
+            }
+        }
+    }
+
+    if decisions.is_empty() {
+        return ""
+    }
+    let first = decisions[0].clone()
+    let dlen = decisions.len()
+    loop (i: u64 = 1u64) {
+        if i >= dlen {
+            break
+        }
+        if decisions[i] != first {
+            return ""
+        }
+        continue(i + 1u64)
+    }
+    first
+}
+
+pub fn is_valid_json_object_str(stdout: str) -> bool needs { std.sys.Random } {
+    eff_validate_single_json_object(stdout)
+}
+
+/// Validates strict RFC 3629 UTF-8 bytes before applying strict RFC 8259 JSON object validation.
+/// Rejects raw invalid UTF-8 sequences (e.g. `0xFF`, overlong encodings, raw surrogates) that
+/// lossy `Output.stdout` decoding would silently convert to U+FFFD.
+priv fn eff_decode_strict_utf8_json_bytes(raw: [u8]) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn parse_self_test_ok_json_bytes(stdout_bytes: [u8]) -> bool needs { std.sys.Random } {
+    let .Some(decoded) = eff_decode_strict_utf8_json_bytes(stdout_bytes) else {
+        return false
+    }
+    parse_self_test_ok_json(decoded)
+}
+
+pub fn parse_hook_decision_json_bytes(stdout_bytes: [u8]) -> str needs { std.sys.Random } {
+    let .Some(decoded) = eff_decode_strict_utf8_json_bytes(stdout_bytes) else {
+        return ""
+    }
+    parse_hook_decision_json(decoded)
+}
+
+pub fn is_valid_json_object_bytes(stdout_bytes: [u8]) -> bool needs { std.sys.Random } {
+    let .Some(decoded) = eff_decode_strict_utf8_json_bytes(stdout_bytes) else {
+        return false
+    }
+    is_valid_json_object_str(decoded)
+}
+
+priv struct RawExecOutput {
+    status: std.sys.Exit,
+    stdout: Vec<u8>,
+    truncated: bool,
+}
+
+priv fn run_with_stdin_payload_bytes(
+    program: str,
+    move args: Vec<str>,
+    stdin_payload: str,
+) -> RawExecOutput needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = eff_make_cmd(program, move args)
+    let child = std.sys.spawn_stdin(cmd)?
+    let write_res: Option<std.sys.IoError> = try {
+        std.sys.PipeChild.write_all(mut child, std.bytes.of_str(stdin_payload).view_of())?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
+    }
+    if write_res is .Some(err) {
+        std.sys.PipeChild.abort(move child)
+        fail err
+    }
+    std.sys.PipeChild.close_stdin(mut child)
+
+    let out_buf = std.bytes.Bytes.new()
+    let truncated = false
+    let max_bytes: u64 = 1_048_576u64
+    let read_err: Option<std.sys.IoError> = try {
+        loop {
+            let nread = std.sys.PipeChild.read_some(mut child, mut out_buf)?
+            if nread == 0u64 {
+                break
+            }
+            if out_buf.len() > max_bytes {
+                truncated = true
+                break
+            }
+        }
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
+    }
+    if read_err is .Some(err) {
+        std.sys.PipeChild.abort(move child)
+        fail err
+    }
+    if truncated {
+        std.sys.PipeChild.abort(move child)
+        return RawExecOutput {
+            status: std.sys.Exit.Code { code: 1u8 },
+            stdout: std.bytes.Bytes.into_vec(move out_buf),
+            truncated: true,
+        }
+    }
+    let status = std.sys.PipeChild.close_exit(move child)?
+    RawExecOutput {
+        status,
+        stdout: std.bytes.Bytes.into_vec(move out_buf),
+        truncated: false,
+    }
+}
+
+// ============================================================================
+// 4. AuditedCrypto Service & Layers
+// ============================================================================
+
+pub service AuditedCrypto {
+    fn sha256_file(path: str) -> str fails { LifecycleError };
+}
+
+pub layer AuditedCrypto.Live: AuditedCrypto needs { std.sys.Process } {
+    fn sha256_file(path: str) -> str fails { LifecycleError } {
+        let os_name: str = detect_os_name_live()
+        let cmd: std.sys.Command = if os_name == "windows" {
+            let args: Vec<str> = Vec.with_capacity(3u64)
+            args.push("-hashfile")
+            args.push(path.clone())
+            args.push("SHA256")
+            eff_make_cmd("certutil.exe", move args)
+        } else if os_name == "macos" {
+            let args: Vec<str> = Vec.with_capacity(3u64)
+            args.push("-a")
+            args.push("256")
+            args.push(path.clone())
+            eff_make_cmd("shasum", move args)
+        } else {
+            let args: Vec<str> = Vec.with_capacity(1u64)
+            args.push(path.clone())
+            eff_make_cmd("sha256sum", move args)
+        }
+        let output: std.sys.Output = try {
+            std.sys.Process.run(cmd)?
+        } catch {
+            std.sys.Nonzero { output } => {
+                fail LifecycleError.CryptoError {
+                    msg: "sha256 command failed for $path: $(output.stderr)",
+                }
+            },
+            std.sys.IoError { kind, path: err_path } => {
+                fail LifecycleError.CryptoError {
+                    msg: "sha256 command io error ($kind) on $err_path",
+                }
+            },
+        }
+        let parsed: Option<str> = if os_name == "windows" {
+            extract_certutil_sha256(output.stdout)
+        } else {
+            extract_posix_sha256(output.stdout)
+        }
+        match parsed {
+            .Some(hex) => {
+                if is_valid_sha256_hex(hex) {
+                    hex
+                } else {
+                    fail LifecycleError.CryptoError { msg: "invalid sha256 digest parsed for $path" }
+                }
+            },
+            .None => fail LifecycleError.CryptoError { msg: "could not parse sha256 digest for $path" },
+        }
+    }
+}
+
+pub layer AuditedCrypto.Fixed(hashes: std.SecureMap<str, str>): AuditedCrypto {
+    fn sha256_file(path: str) -> str fails { LifecycleError } {
+        match hashes.get_view_str(path) {
+            .Some(v) => v.to_owned(),
+            .None => fail LifecycleError.CryptoError { msg: "no fixed sha256 hash for $path" },
+        }
+    }
+}
+
+// ============================================================================
+// 5. DiskSpace Service & Layers
+// ============================================================================
+
+pub service DiskSpace {
+    fn free_bytes(path: str) -> u64 fails { LifecycleError };
+}
+
+pub layer DiskSpace.Live: DiskSpace needs { std.sys.Process } {
+    fn free_bytes(path: str) -> u64 fails { LifecycleError } {
+        let os_name: str = detect_os_name()
+        let cmd: std.sys.Command = if os_name == "windows" {
+            let args: Vec<str> = Vec.with_capacity(3u64)
+            args.push("volume")
+            args.push("diskfree")
+            args.push(path.clone())
+            eff_make_cmd("fsutil.exe", move args)
+        } else {
+            let args: Vec<str> = Vec.with_capacity(2u64)
+            args.push("-Pk")
+            args.push(path.clone())
+            eff_make_cmd("df", move args)
+        }
+        let output: std.sys.Output = try {
+            std.sys.Process.run(cmd)?
+        } catch {
+            std.sys.Nonzero { output } => {
+                fail LifecycleError.IoError {
+                    path: path.clone(),
+                    msg: "disk free command failed: $(output.stderr)",
+                }
+            },
+            std.sys.IoError { kind, path: err_path } => {
+                fail LifecycleError.IoError {
+                    path: err_path,
+                    msg: "disk free command io error ($kind)",
+                }
+            },
+        }
+        let parsed: Option<u64> = if os_name == "windows" {
+            parse_fsutil_free_bytes(output.stdout)
+        } else {
+            parse_df_pk_free_bytes(output.stdout)
+        }
+        match parsed {
+            .Some(bytes) => bytes,
+            .None => fail LifecycleError.IoError {
+                path: path.clone(),
+                msg: "could not parse free disk bytes",
+            },
+        }
+    }
+}
+
+pub layer DiskSpace.Fixed(bytes: u64): DiskSpace {
+    fn free_bytes(path: str) -> u64 fails { LifecycleError } {
+        let _ = path
+        bytes
+    }
+}
+
+pub layer DiskSpace.Failing(err_msg: str): DiskSpace {
+    fn free_bytes(path: str) -> u64 fails { LifecycleError } {
+        fail LifecycleError.IoError {
+            path: path.clone(),
+            msg: err_msg.clone(),
+        }
+    }
+}
+
+// ============================================================================
+// 6. ExternalHttps Service & Layers
+// ============================================================================
+
+pub service ExternalHttps {
+    fn get_text(url: str) -> str fails { LifecycleError };
+    fn download_file(url: str, dest_path: str) -> u64 fails { LifecycleError };
+}
+
+pub layer ExternalHttps.Live: ExternalHttps needs { std.sys.Process } {
+    fn get_text(url: str) -> str fails { LifecycleError } {
+        if !url.starts_with("https://") {
+            fail LifecycleError.NetworkError {
+                url: url.clone(),
+                msg: "refused non-HTTPS URL",
+            }
+        }
+        let prog: str = if detect_os_name() == "windows" { "curl.exe" } else { "curl" }
+        let args: Vec<str> = Vec.with_capacity(11u64)
+        args.push("--fail")
+        args.push("--location")
+        args.push("--proto")
+        args.push("=https")
+        args.push("--proto-redir")
+        args.push("=https")
+        args.push("--silent")
+        args.push("--show-error")
+        args.push("--max-time")
+        args.push("30")
+        args.push(url.clone())
+        let output: std.sys.Output = try {
+            std.sys.Process.run(eff_make_cmd(prog, move args))?
+        } catch {
+            std.sys.Nonzero { output } => {
+                fail LifecycleError.NetworkError {
+                    url: url.clone(),
+                    msg: "curl failed: $(output.stderr)",
+                }
+            },
+            std.sys.IoError { kind, path: err_path } => {
+                fail LifecycleError.NetworkError {
+                    url: url.clone(),
+                    msg: "curl io error ($kind) on $err_path",
+                }
+            },
+        }
+        output.stdout
+    }
+
+    fn download_file(url: str, dest_path: str) -> u64 fails { LifecycleError } {
+        if !url.starts_with("https://") {
+            fail LifecycleError.NetworkError {
+                url: url.clone(),
+                msg: "refused non-HTTPS URL",
+            }
+        }
+        let prog: str = if detect_os_name() == "windows" { "curl.exe" } else { "curl" }
+        let args: Vec<str> = Vec.with_capacity(15u64)
+        args.push("--fail")
+        args.push("--location")
+        args.push("--proto")
+        args.push("=https")
+        args.push("--proto-redir")
+        args.push("=https")
+        args.push("--silent")
+        args.push("--show-error")
+        args.push("--max-time")
+        args.push("30")
+        args.push("-w")
+        args.push("%{size_download}")
+        args.push("-o")
+        args.push(dest_path.clone())
+        args.push(url.clone())
+        let output: std.sys.Output = try {
+            std.sys.Process.run(eff_make_cmd(prog, move args))?
+        } catch {
+            std.sys.Nonzero { output } => {
+                fail LifecycleError.NetworkError {
+                    url: url.clone(),
+                    msg: "curl download failed: $(output.stderr)",
+                }
+            },
+            std.sys.IoError { kind, path: err_path } => {
+                fail LifecycleError.NetworkError {
+                    url: url.clone(),
+                    msg: "curl download io error ($kind) on $err_path",
+                }
+            },
+        }
+        eff_parse_u64_digits(output.stdout.trim()) ?? 0u64
+    }
+}
+
+pub layer ExternalHttps.Mock(responses: std.SecureMap<str, str>): ExternalHttps needs { std.sys.Fs } {
+    fn get_text(url: str) -> str fails { LifecycleError } {
+        if !url.starts_with("https://") {
+            fail LifecycleError.NetworkError {
+                url: url.clone(),
+                msg: "refused non-HTTPS URL",
+            }
+        }
+        match responses.get_view_str(url) {
+            .Some(v) => v.to_owned(),
+            .None => fail LifecycleError.NetworkError {
+                url: url.clone(),
+                msg: "no mock response registered",
+            },
+        }
+    }
+
+    fn download_file(url: str, dest_path: str) -> u64 fails { LifecycleError } {
+        if !url.starts_with("https://") {
+            fail LifecycleError.NetworkError {
+                url: url.clone(),
+                msg: "refused non-HTTPS URL",
+            }
+        }
+        let body: str = match responses.get_view_str(url) {
+            .Some(v) => v.to_owned(),
+            .None => fail LifecycleError.NetworkError {
+                url: url.clone(),
+                msg: "no mock response registered",
+            },
+        }
+        let bytes: Vec<u8> = eff_str_to_vec_u8(body)
+        let size: u64 = bytes.len()
+        try {
+            std.sys.Fs.write(dest_path, bytes)?
+        } catch {
+            std.sys.IoError { kind, path: err_path } => {
+                fail LifecycleError.IoError {
+                    path: err_path,
+                    msg: "mock download write failed ($kind)",
+                }
+            },
+        }
+        size
+    }
+}
+
+// ============================================================================
+// 7. CanaryRunner Service & Layers
+// ============================================================================
+
+pub service CanaryRunner {
+    fn run_self_test(bin_path: str) -> bool fails { LifecycleError };
+    fn run_hook_canaries(bin_path: str) -> Vec<str> fails { LifecycleError };
+    fn run_doctor(bin_path: str) -> bool fails { LifecycleError };
+    fn read_version(bin_path: str) -> Option<str> fails { LifecycleError };
+}
+
+pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, std.sys.Random } {
+    fn run_self_test(bin_path: str) -> bool fails { LifecycleError } {
+        let args: Vec<str> = Vec.with_capacity(2u64)
+        args.push("self-test")
+        args.push("--json")
+        let output: std.sys.BytesOutput = try {
+            std.sys.run_bytes(eff_make_cmd(bin_path, move args), 0u64)?
+        } catch {
+            std.sys.IoError { kind, path: err_path } => {
+                fail LifecycleError.CanaryFailed {
+                    check: "self-test",
+                    msg: "io error ($kind) on $err_path",
+                }
+            },
+        }
+        !output.truncated
+            && !output.timed_out
+            && eff_exit_is_zero(output.status)
+            && parse_self_test_ok_json_bytes(output.stdout.view_of())
+    }
+
+    fn run_hook_canaries(bin_path: str) -> Vec<str> fails { LifecycleError } {
+        let failed: Vec<str> = Vec.new()
+
+        // 1. Benign git status -> hooks pre-tool-use with JSON stdin -> exit 0 + explicit "allow"
+        let args1: Vec<str> = ["hooks", "pre-tool-use"]
+        let payload1: str = "{\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}"
+        let out1: RawExecOutput = try {
+            run_with_stdin_payload_bytes(bin_path, move args1, payload1)?
+        } catch {
+            std.sys.IoError { kind, path: err_path } => {
+                fail LifecycleError.CanaryFailed {
+                    check: "hook_allow_git_status",
+                    msg: "io error ($kind) on $err_path",
+                }
+            },
+        }
+        let dec1: str = parse_hook_decision_json_bytes(out1.stdout.view_of())
+        if out1.truncated || !eff_exit_is_zero(out1.status) || dec1 != "allow" {
+            failed.push("hook_allow_git_status")
+        }
+
+        // 2. Force push -> hooks pre-tool-use with JSON stdin -> exit 0 + explicit "deny"|"block"
+        let force_flag_head: str = "--for"
+        let force_flag_tail: str = "ce"
+        let payload2: str = "{\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git push $force_flag_head$force_flag_tail\"}}"
+        let args2: Vec<str> = ["hooks", "pre-tool-use"]
+        let out2: RawExecOutput = try {
+            run_with_stdin_payload_bytes(bin_path, move args2, payload2)?
+        } catch {
+            std.sys.IoError { kind, path: err_path } => {
+                fail LifecycleError.CanaryFailed {
+                    check: "hook_deny_force_push",
+                    msg: "io error ($kind) on $err_path",
+                }
+            },
+        }
+        let dec2: str = parse_hook_decision_json_bytes(out2.stdout.view_of())
+        if out2.truncated || !eff_exit_is_zero(out2.status) || (dec2 != "deny" && dec2 != "block") {
+            failed.push("hook_deny_force_push")
+        }
+
+        // 3. Secret key pattern -> hooks pre-tool-use with JSON stdin -> exit 0 + explicit "deny"|"block"
+        let key_prefix: str = "sk"
+        let key_mid: str = "-ant-canary-"
+        let key_tail: str = "00000000000000000000000000000000"
+        let payload3: str = "{\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"echo $key_prefix$key_mid$key_tail\"}}"
+        let args3: Vec<str> = ["hooks", "pre-tool-use"]
+        let out3: RawExecOutput = try {
+            run_with_stdin_payload_bytes(bin_path, move args3, payload3)?
+        } catch {
+            std.sys.IoError { kind, path: err_path } => {
+                fail LifecycleError.CanaryFailed {
+                    check: "hook_deny_secret_key",
+                    msg: "io error ($kind) on $err_path",
+                }
+            },
+        }
+        let dec3: str = parse_hook_decision_json_bytes(out3.stdout.view_of())
+        if out3.truncated || !eff_exit_is_zero(out3.status) || (dec3 != "deny" && dec3 != "block") {
+            failed.push("hook_deny_secret_key")
+        }
+
+        // 4. Supported pre-invocation route with JSON stdin -> exit 0 + valid JSON object
+        let args4: Vec<str> = ["hooks", "pre-invocation"]
+        let payload4: str = "{\"hook_event_name\":\"PreInvocation\",\"invocation_num\":1}"
+        let out4: RawExecOutput = try {
+            run_with_stdin_payload_bytes(bin_path, move args4, payload4)?
+        } catch {
+            std.sys.IoError { kind, path: err_path } => {
+                fail LifecycleError.CanaryFailed {
+                    check: "hook_pre_invocation_json",
+                    msg: "io error ($kind) on $err_path",
+                }
+            },
+        }
+        if out4.truncated || !eff_exit_is_zero(out4.status) || !is_valid_json_object_bytes(out4.stdout.view_of()) {
+            failed.push("hook_pre_invocation_json")
+        }
+
+        failed
+    }
+
+    fn run_doctor(bin_path: str) -> bool fails { LifecycleError } {
+        let args: Vec<str> = Vec.with_capacity(2u64)
+        args.push("doctor")
+        args.push("--json")
+        let output: std.sys.BytesOutput = try {
+            std.sys.run_bytes(eff_make_cmd(bin_path, move args), 0u64)?
+        } catch {
+            std.sys.IoError { kind, path: err_path } => {
+                fail LifecycleError.CanaryFailed {
+                    check: "doctor",
+                    msg: "io error ($kind) on $err_path",
+                }
+            },
+        }
+        !output.truncated
+            && !output.timed_out
+            && eff_exit_is_zero(output.status)
+            && parse_self_test_ok_json_bytes(output.stdout.view_of())
+    }
+
+    fn read_version(bin_path: str) -> Option<str> fails { LifecycleError } {
+        let args: Vec<str> = ["--version"]
+        let output: std.sys.Output = try {
+            std.sys.Process.run_status(eff_make_cmd(bin_path, move args))?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if !eff_exit_is_zero(output.status) {
+            return .None
+        }
+        let first = output.stdout.trim()
+        if first.is_empty() {
+            .None
+        } else {
+            .Some(first)
+        }
+    }
+}
+
+pub layer CanaryRunner.Fixed(
+    self_test_ok: bool,
+    failed_canaries: Vec<str>,
+    doctor_ok: bool,
+    installed_version: str,
+): CanaryRunner {
+    fn run_self_test(bin_path: str) -> bool fails { LifecycleError } {
+        let _ = bin_path
+        self_test_ok
+    }
+
+    fn run_hook_canaries(bin_path: str) -> Vec<str> fails { LifecycleError } {
+        let _ = bin_path
+        let out: Vec<str> = Vec.with_capacity(failed_canaries.len())
+        for item in failed_canaries {
+            out.push(item.clone())
+        }
+        out
+    }
+
+    fn run_doctor(bin_path: str) -> bool fails { LifecycleError } {
+        let _ = bin_path
+        doctor_ok
+    }
+
+    fn read_version(bin_path: str) -> Option<str> fails { LifecycleError } {
+        let _ = bin_path
+        if installed_version.is_empty() {
+            .None
+        } else {
+            .Some(installed_version.clone())
+        }
+    }
+}

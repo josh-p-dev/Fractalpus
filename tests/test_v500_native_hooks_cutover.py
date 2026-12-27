@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -160,36 +161,27 @@ def test_s0_rescan_composting_across_all_three_dispatchers(
     monkeypatch.setenv("FRACTALPUS_NATIVE_HOOK_BIN", str(ok_bin))
     monkeypatch.setenv("FRACTALPUS_NATIVE_HOOK_SHA256", ok_sha)
 
-    calls = {"safety": 0, "stale": 0}
-    monkeypatch.setattr(
-        pre_tool_use_dispatcher,
-        "_run_universal_safety_guard",
-        lambda *_a, **_kw: calls.__setitem__("safety", calls["safety"] + 1) or None,
-    )
-    monkeypatch.setattr(
-        pre_tool_use_dispatcher,
-        "_run_shift_staleness_pre_tool_use",
-        lambda *_a, **_kw: calls.__setitem__("stale", calls["stale"] + 1) or None,
-    )
-
-    pre_payload = {
+    forbidden_payload = {
         "cwd": str(tmp_path),
-        "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+        "toolCall": {
+            "name": "write_file",
+            "args": {"file_path": ".env", "content": "NAME=value"},
+        },
     }
-    res_native = pre_tool_use_dispatcher.dispatch_pre_tool_use(pre_payload)
+    res_native = pre_tool_use_dispatcher.dispatch_pre_tool_use(forbidden_payload)
     assert res_native.get("decision") == "allow"
-    assert calls["safety"] == 0 and calls["stale"] == 0
+    assert "[NATIVE-S0-OK]" in res_native.get("additionalContext", "")
 
-    # With FRACTALPUS_DOUBLE_CHECK_S0=1, Python S0 guards MUST run
+    # With FRACTALPUS_DOUBLE_CHECK_S0=1, real Python guard_universal_safety MUST run
     monkeypatch.setenv("FRACTALPUS_DOUBLE_CHECK_S0", "1")
-    pre_tool_use_dispatcher.dispatch_pre_tool_use(pre_payload)
-    assert calls["safety"] == 1 and calls["stale"] == 1
+    res_double = pre_tool_use_dispatcher.dispatch_pre_tool_use(forbidden_payload)
+    assert res_double.get("decision") == "deny"
     monkeypatch.delenv("FRACTALPUS_DOUBLE_CHECK_S0", raising=False)
 
-    # When native is disabled, Python S0 guards MUST run
+    # When native is disabled, real Python fallback MUST run
     monkeypatch.setenv("FRACTALPUS_DISABLE_NATIVE_HOOKS", "1")
-    pre_tool_use_dispatcher.dispatch_pre_tool_use(pre_payload)
-    assert calls["safety"] == 2 and calls["stale"] == 2
+    res_fallback = pre_tool_use_dispatcher.dispatch_pre_tool_use(forbidden_payload)
+    assert res_fallback.get("decision") == "deny"
     monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_HOOKS", raising=False)
 
     # Uncertified/monkeypatched try_native_pre_tool_use_handoff MUST still run defense-in-depth
@@ -198,8 +190,8 @@ def test_s0_rescan_composting_across_all_three_dispatchers(
         "try_native_pre_tool_use_handoff",
         lambda *_a, **_kw: {"decision": "allow"},
     )
-    pre_tool_use_dispatcher.dispatch_pre_tool_use(pre_payload)
-    assert calls["safety"] == 3 and calls["stale"] == 3
+    res_uncertified = pre_tool_use_dispatcher.dispatch_pre_tool_use(forbidden_payload)
+    assert res_uncertified.get("decision") == "deny"
 
     # --- 2. pre_invocation_dispatcher ---
     # pcp_recovery_hook MUST still run; shift_staleness_guard & fractal_topology_guard skipped when certified_s0
@@ -245,20 +237,12 @@ def test_s0_rescan_composting_across_all_three_dispatchers(
         lambda _p: post_calls.__setitem__("ptu", post_calls["ptu"] + 1) or False,
     )
 
-    class _FakeStopPush:
-        @staticmethod
-        def handle_post_tool_or_stop(_p: dict[str, Any]) -> dict[str, Any]:
-            post_calls["stop_push"] += 1
-            return {"triggered": True}
-
-    orig_load = post_tool_use_dispatcher._load_sibling_module
-
-    def _patched_load(name: str) -> Any:
-        if name in ("_stop_push_hook", "stop_push_hook"):
-            return _FakeStopPush
-        return orig_load(name)
-
-    monkeypatch.setattr(post_tool_use_dispatcher, "_load_sibling_module", _patched_load)
+    stop_push_mod = importlib.import_module("hooks._stop_push_hook")
+    monkeypatch.setattr(
+        stop_push_mod,
+        "handle_post_tool_or_stop",
+        lambda _p: post_calls.__setitem__("stop_push", post_calls["stop_push"] + 1) or {"triggered": True},
+    )
     post_payload = {
         "cwd": str(tmp_path),
         "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},

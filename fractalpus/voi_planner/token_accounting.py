@@ -7,7 +7,12 @@ fabricated multipliers.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import os
 import re
+from collections.abc import Iterator
+from typing import Any
 
 # cl100k_base-inspired pre-tokenization pattern (stdlib `re` compatible):
 # contractions, letter runs, up-to-3-digit numeric chunks, punctuation, newlines, whitespace.
@@ -27,6 +32,78 @@ _SUBWORD_RE = re.compile(
 
 _TIKTOKEN_ENC = None
 _TIKTOKEN_CHECKED = False
+_EMITTED_LEDGER_KEYS: set[tuple[str, str, str]] = set()
+_VOI_TELEMETRY_PROVENANCE: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "voi_telemetry_provenance",
+    default="live_execution",
+)
+
+
+def get_voi_telemetry_provenance() -> str:
+    return _VOI_TELEMETRY_PROVENANCE.get()
+
+
+@contextlib.contextmanager
+def voi_telemetry_provenance(provenance: str) -> Iterator[None]:
+    token = _VOI_TELEMETRY_PROVENANCE.set(provenance)
+    try:
+        yield
+    finally:
+        _VOI_TELEMETRY_PROVENANCE.reset(token)
+
+
+def _emit_token_accounting_decision_effect(
+    *,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    provenance: str | None = None,
+    ops_dir: os.PathLike[str] | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.voi_planner.token_accounting"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    eff_provenance = provenance or get_voi_telemetry_provenance()
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": "voi_planner.scan_repo_targets_consumer",
+        "activation_mechanism": "fractalpus.voi_planner.token_accounting:count_tokens_exact",
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": eff_provenance,
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase="voi_planner:count_tokens_exact",
+            invoked=True,
+            effective=bool(effective),
+            provenance=eff_provenance,
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": "count_tokens_exact", **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def _get_tiktoken_encoder():
@@ -101,8 +178,32 @@ def count_tokens_exact(text: str) -> tuple[int, str]:
     """
     enc = _get_tiktoken_encoder()
     if enc is not None:
-        return max(1, len(enc.encode(text))), "tiktoken_cl100k_base"
-    return _count_deterministic_bpe_proxy(text), "deterministic_bpe_proxy"
+        count, method = max(1, len(enc.encode(text))), "tiktoken_cl100k_base"
+    else:
+        count, method = _count_deterministic_bpe_proxy(text), "deterministic_bpe_proxy"
+    if text:
+        try:
+            ops_key = os.environ.get("FRACTALPUS_OPS_DIR") or os.getcwd()
+            prov = get_voi_telemetry_provenance()
+            key = (ops_key, method, prov)
+            if key not in _EMITTED_LEDGER_KEYS:
+                emitted = _emit_token_accounting_decision_effect(
+                    before="uncounted_text",
+                    after=f"counted:{method}",
+                    receipt_id=f"count:{method}:{len(text)}:{count}",
+                    effective=True,
+                    provenance=prov,
+                    detail={
+                        "method": method,
+                        "char_len": len(text),
+                        "count": count,
+                    },
+                )
+                if emitted is not None:
+                    _EMITTED_LEDGER_KEYS.add(key)
+        except Exception:
+            pass
+    return count, method
 
 
-__all__ = ["count_tokens_exact"]
+__all__ = ["count_tokens_exact", "get_voi_telemetry_provenance", "voi_telemetry_provenance"]

@@ -195,19 +195,23 @@ def test_audit_drift_receipt_earns_four_gate_live_credit(
         }
     ]
 
-    def _fake_fetch_audit_data(
-        repo: str,
-        *,
-        merged_limit: int = 100,
-        use_cursor_pagination: bool = False,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-        assert repo == "owner/repo"
-        return issues, [], merged_prs
+    def _fake_run_gh(args: list[str], **kwargs: Any) -> str:
+        assert "-R" not in args or args[args.index("-R") + 1] == "owner/repo"
+        if args[:2] == ["issue", "list"]:
+            return json.dumps(issues)
+        if args[:2] == ["pr", "list"] and "open" in args:
+            return json.dumps([])
+        if args[:2] == ["pr", "list"] and "merged" in args:
+            return json.dumps(merged_prs)
+        if args[:2] == ["api", "graphql"]:
+            return json.dumps({"data": {"repository": {}}})
+        raise AssertionError(f"Unexpected gh command: {args!r}")
 
-    monkeypatch.setattr(audit_and_pr, "_fetch_audit_data", _fake_fetch_audit_data)
+    monkeypatch.setattr(_common, "run_gh", _fake_run_gh)
+    monkeypatch.setattr(audit_and_pr, "run_gh", _fake_run_gh)
     facade = board_cells.get_facade_module()
-    if facade is not None and hasattr(facade, "_fetch_audit_data"):
-        monkeypatch.setattr(facade, "_fetch_audit_data", _fake_fetch_audit_data, raising=False)
+    if facade is not None:
+        monkeypatch.setattr(facade, "run_gh", _fake_run_gh, raising=False)
 
     rc = cli.main(["audit", "-R", "owner/repo", "--ops-dir", str(tmp_ops), "--strict", "--json"])
     assert rc == 1
@@ -395,18 +399,20 @@ def test_clean_audit_cli_dispatch_invoked_only_and_forwards_ops_dir(
     other_ops.mkdir()
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(default_ops))
 
-    def _fake_clean_fetch(
-        repo: str,
-        *,
-        merged_limit: int = 100,
-        use_cursor_pagination: bool = False,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-        return [], [], []
+    def _fake_clean_run_gh(args: list[str], **kwargs: Any) -> str:
+        if args[:2] == ["issue", "list"]:
+            return json.dumps([])
+        if args[:2] == ["pr", "list"]:
+            return json.dumps([])
+        if args[:2] == ["api", "graphql"]:
+            return json.dumps({"data": {"repository": {}}})
+        raise AssertionError(f"Unexpected gh command: {args!r}")
 
-    monkeypatch.setattr(audit_and_pr, "_fetch_audit_data", _fake_clean_fetch)
+    monkeypatch.setattr(_common, "run_gh", _fake_clean_run_gh)
+    monkeypatch.setattr(audit_and_pr, "run_gh", _fake_clean_run_gh)
     facade = board_cells.get_facade_module()
-    if facade is not None and hasattr(facade, "_fetch_audit_data"):
-        monkeypatch.setattr(facade, "_fetch_audit_data", _fake_clean_fetch, raising=False)
+    if facade is not None:
+        monkeypatch.setattr(facade, "run_gh", _fake_clean_run_gh, raising=False)
 
     rc = cli.main(["audit", "-R", "owner/repo", "--ops-dir", str(other_ops), "--json"])
     assert rc == 0

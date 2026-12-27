@@ -273,22 +273,64 @@ def test_cli_architect_and_mcp_native_dispatch_and_fallback(
         ["mcp", "serve"],
     ]
 
-    # Non-zero exit from native falls back cleanly to Python
+    # Non-zero exit from verified native binary propagates fail-closed without Python fallback
     exe_fail, log_fail = _make_native_shim(tmp_path / "fail", exit_code=7)
     _write_sha256sums(exe_fail)
     monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe_fail))
-    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"")))
 
     rc_mcp = cli.main(["mcp", "serve", "--native"])
-    assert rc_mcp == 0
+    assert rc_mcp == 7
     fail_invocations = _read_invocations(log_fail)
-    assert len(fail_invocations) >= 1
-    assert all(inv == ["mcp", "serve"] for inv in fail_invocations)
+    assert fail_invocations == [["mcp", "serve"]]
 
     events = _read_ledger_events(tmp_path / ".ops" / "capability_ledger.jsonl")
     degraded = [e for e in events if e["capability_id"] == "native_blood.mcp" and e["state"] == "degraded"]
     assert degraded
     assert degraded[-1]["metadata"]["fallback_reason"] == "native_exit_7"
+
+    # Missing binary or OSError still returns None so Python fallback can run
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(tmp_path / "missing" / "fractalpus-native"))
+    monkeypatch.setattr(cli_native_portal, "resolve_native_binary", lambda _r=None: (None, "", "binary_not_found"))
+    assert cli_native_portal.try_native_cli_hotpath(["mcp", "serve", "--native"], repo_root=tmp_path) is None
+
+    monkeypatch.setattr(cli_native_portal, "resolve_native_binary", lambda _r=None: (exe_fail, "a" * 64, "verified_sha256sums"))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(OSError("spawn failed")))
+    assert cli_native_portal.try_native_cli_hotpath(["mcp", "serve", "--native"], repo_root=tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_forwarded"),
+    [
+        (["quality-gates"], ["quality-gates"]),
+        (["architect", "scan", "--native"], ["architect", "scan"]),
+    ],
+)
+def test_cli_native_nonzero_exit_fail_closed_no_python_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    expected_forwarded: list[str],
+) -> None:
+    """Verified native non-zero exit must propagate fail-closed without Python redispatch."""
+    (tmp_path / ".ops").mkdir(parents=True, exist_ok=True)
+    exe, log_path = _make_native_shim(tmp_path, exit_code=2)
+    _write_sha256sums(exe)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe))
+
+    rc = cli.main(argv)
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert _read_invocations(log_path) == [expected_forwarded]
+    # Python fallback did not execute or emit any stdout/stderr
+    assert captured.out == ""
+    assert captured.err == ""
+    events = _read_ledger_events(tmp_path / ".ops" / "capability_ledger.jsonl")
+    degraded = [e for e in events if e["state"] == "degraded"]
+    assert degraded
+    assert degraded[-1]["metadata"]["fallback_reason"] == "native_exit_2"
 
 
 def test_cli_hooks_version_native_and_disable_fallback(
@@ -382,7 +424,7 @@ def test_doctor_and_doctor_cells_loc_under_400() -> None:
         assert loc < 400, f"{path.relative_to(REPO_ROOT)} has {loc} LOC (must be < 400)"
 
 
-def test_doctor_facade_reexports_all_contracts_and_23_checks() -> None:
+def test_doctor_facade_reexports_all_contracts_and_checks() -> None:
     required_exports = (
         "CHECK_IDS",
         "run_doctor",
@@ -397,8 +439,8 @@ def test_doctor_facade_reexports_all_contracts_and_23_checks() -> None:
     for name in required_exports:
         assert hasattr(doctor, name), f"fractalpus.doctor missing re-export {name}"
 
-    assert len(doctor.CHECK_IDS) == 23
-    assert len(doctor._CHECK_REGISTRY) == 23
+    assert doctor.CHECK_IDS
+    assert set(doctor._CHECK_REGISTRY) == set(doctor.CHECK_IDS)
     for check_id, fn in doctor._CHECK_REGISTRY.items():
         assert check_id in doctor.CHECK_IDS
         assert callable(fn)

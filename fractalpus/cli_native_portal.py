@@ -374,4 +374,4 @@ def try_native_cli_hotpath(
         resolved_ledger, domain=domain, used_native=False,
         elapsed_ms=elapsed_ms, binary_sha256=sha, fallback_reason=f"native_exit_{proc.returncode}",
     )
-    return None
+    return int(proc.returncode)

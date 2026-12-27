@@ -19,6 +19,7 @@ from .models import (
     _SKIP_DIR_NAMES,
     _is_skipped_rel_parts,
     _sha256_bytes,
+    emit_exorcist_decision_effect,
 )
 
 
@@ -406,4 +407,22 @@ def _harvest_instruction_docs(
             )
         )
     docs.sort(key=lambda d: d.path)
+    unit_count = sum(len(d.units) for d in docs)
+    emit_exorcist_decision_effect(
+        organ_id="fractalpus.exorcist_cells.harvester_docs",
+        action="harvest_instruction_docs",
+        consumer_id="exorcist.evidence_packet_consumer",
+        activation_mechanism=(
+            "fractalpus.exorcist_cells.harvester_docs:_harvest_instruction_docs"
+        ),
+        before=f"files:{len(files)}:instruction_docs=0",
+        after=f"files:{len(files)}:instruction_docs={len(docs)},units={unit_count}",
+        receipt_id=f"instruction_docs:count={len(docs)}:units={unit_count}",
+        effective=bool(docs),
+        detail={
+            "file_count": len(files),
+            "doc_count": len(docs),
+            "unit_count": unit_count,
+        },
+    )
     return tuple(docs)

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import os
-import subprocess
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -453,7 +451,7 @@ def _read_astra_ledger_counts(ops_dir: Path) -> tuple[int, int]:
     invoked = 0
     effective = 0
     now = time.time()
-    for rec in _read_jsonl_objects(ledger_path):
+    for rec in _read_jsonl_objects(ledger_path, max_tail_bytes=None):
         cap = str(rec.get("capability_id") or rec.get("organ_id") or "").strip().lower()
         if cap not in {"peer_reviewer:codex", "astra_sniper", "invoke_astra_portable"}:
             continue
@@ -521,6 +519,70 @@ def _resolve_astra_config_flags(repo_root: Path, overlay: Mapping[str, Any] | No
     return peer_sniper_enabled, codex_enabled
 
 
+def _emit_astra_coverage_telemetry(
+    *,
+    ops_dir: Path,
+    status: str,
+    receipt_count: int,
+    invoked_count: int,
+    effective_count: int,
+) -> None:
+    """Emit fail-open DecisionContractV1 + DecisionEffectV1 telemetry for Astra coverage checks."""
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR")
+    if not (ops_dir.is_dir() or env_ops):
+        return
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        organ_id = "fractalpus.vitals.checks_astra"
+        eff_ops = None if env_ops else ops_dir
+        effective = status in {"ok", "invoked_only", "alarm"}
+        record_organ_activation(
+            organ_id,
+            phase="session_start",
+            invoked=True,
+            effective=effective,
+            provenance="live_execution",
+            decision_contract={
+                "schema_version": "DecisionContractV1",
+                "producer_id": organ_id,
+                "identified_consumer": "fractalpus.vitals.runner",
+                "activation_mechanism": "session_start:run_vitals",
+                "default_on": True,
+            },
+            decision_effect={
+                "schema_version": "DecisionEffectV1",
+                "producer_id": organ_id,
+                "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+                "provenance": "live_execution",
+                "crash_count": 0,
+                "behavioral_delta": {
+                    "changed": effective,
+                    "before": "uninspected",
+                    "after": (
+                        f"status={status}:receipts={receipt_count}"
+                        f":invoked={invoked_count}:effective={effective_count}"
+                    ),
+                    "receipt_id": (
+                        f"astra_coverage:{status}:{receipt_count}"
+                        f":{invoked_count}:{effective_count}"
+                    ),
+                },
+            },
+            detail={
+                "surface": "session_start",
+                "event": "astra_coverage_inspected",
+                "status": status,
+                "receipt_count": receipt_count,
+                "invoked_count": invoked_count,
+                "effective_count": effective_count,
+            },
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        pass
+
+
 def inspect_astra_coverage(
     repo_root: Path,
     ops_dir: Path,
@@ -550,6 +612,13 @@ def inspect_astra_coverage(
     ephemeral_worktree = _is_ephemeral_worktree(repo_root, ops_dir)
 
     if not any_enabled:
+        _emit_astra_coverage_telemetry(
+            ops_dir=ops_dir,
+            status="disabled",
+            receipt_count=receipt_count,
+            invoked_count=invoked_count,
+            effective_count=effective_count,
+        )
         return (
             {
                 "status": "disabled",
@@ -591,6 +660,14 @@ def inspect_astra_coverage(
     else:
         status = "no_opportunity"
         reason = "enabled_awaiting_first_receipt"
+
+    _emit_astra_coverage_telemetry(
+        ops_dir=ops_dir,
+        status=status,
+        receipt_count=receipt_count,
+        invoked_count=invoked_count,
+        effective_count=effective_count,
+    )
 
     return (
         {

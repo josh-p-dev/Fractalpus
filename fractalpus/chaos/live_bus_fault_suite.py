@@ -51,6 +51,7 @@ from fractalpus.bus_io import (
     file_lock,
     is_not_found_error,
 )
+from fractalpus.chaos import _record_decision
 from fractalpus.chaos.gauntlet_runner import (
     run_chaos_gauntlet,
     verify_receipt_sha256,
@@ -1280,7 +1281,7 @@ class BusChaosSuite:
         total_ms = round(sum(r.recovery_ms for r in receipts), 2)
         chain_hash = _compute_chain_hash([r.to_dict() for r in receipts])
 
-        return ChaosSuiteReport(
+        report = ChaosSuiteReport(
             schema_version=SCHEMA_VERSION,
             timestamp_utc=_utc_now_iso(),
             sandbox_dir=str(base_sandbox),
@@ -1292,6 +1293,17 @@ class BusChaosSuite:
             receipts=receipts,
             chain_sha256=chain_hash,
         )
+        verified = verify_report_chain(report) and [r.scenario_id for r in receipts] == selected
+        _record_decision(
+            "fractalpus.chaos.live_bus_fault_suite",
+            "fractalpus.chaos.live_bus_fault_suite.verify_report_chain",
+            receipt_id=report.chain_sha256,
+            outcome="RECOVERED" if report.passed else "FAILED",
+            accepted=verified and report.passed and enable_recovery,
+        )
+        if not verified:
+            raise ValueError("Bus chaos scenario receipts failed verification")
+        return report
 
 
 def main(argv: list[str] | None = None) -> int:

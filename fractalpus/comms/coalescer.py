@@ -185,6 +185,61 @@ def _validate_batch_size(value: int) -> int:
     return value
 
 
+def _emit_comms_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.comms.coalescer"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    decision_contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    decision_effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"comms:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 class DigestCoalescer:
     """Lock-backed digest coalescer with idempotency tracking and blackboard mirroring."""
 
@@ -323,6 +378,17 @@ class DigestCoalescer:
         if not duplicate:
             blackboard_mirrored = self._mirror_to_stigmergic_blackboard(env, record)
 
+        _emit_comms_decision_effect(
+            action="append",
+            consumer_id="fractalpus.comms.router",
+            activation_mechanism="fractalpus/comms/coalescer.py:DigestCoalescer.append",
+            before=f"pending:{pending_count - (0 if duplicate else 1)}",
+            after=f"pending:{pending_count}",
+            receipt_id=idem_key,
+            effective=not duplicate,
+            ops_dir=self.ops_dir,
+        )
+
         return {
             "coalesced": True,
             "duplicate": duplicate,
@@ -334,7 +400,18 @@ class DigestCoalescer:
     def pending(self) -> list[dict[str, Any]]:
         with file_lock(self.lock_path, timeout_s=5.0):
             state = self._load_state_unlocked()
-            return [dict(item) for item in state["pending"]]
+            items = [dict(item) for item in state["pending"]]
+        _emit_comms_decision_effect(
+            action="pending",
+            consumer_id="fractalpus.comms.router",
+            activation_mechanism="fractalpus/comms/coalescer.py:DigestCoalescer.pending",
+            before="pending_read",
+            after=f"pending:{len(items)}",
+            receipt_id=f"pending_count:{len(items)}",
+            effective=bool(items),
+            ops_dir=self.ops_dir,
+        )
+        return items
 
     def flush(
         self,
@@ -348,21 +425,34 @@ class DigestCoalescer:
             state = self._load_state_unlocked()
             pending_items: list[dict[str, Any]] = state["pending"]
             if not pending_items:
-                return None
+                pending_items = []
+            else:
+                flushed_keys: list[str] = list(state["flushed_keys"])
+                seen = set(flushed_keys)
+                for item in pending_items:
+                    key = str(item.get("idempotency_key") or "")
+                    if key and key not in seen:
+                        flushed_keys.append(key)
+                        seen.add(key)
 
-            flushed_keys: list[str] = list(state["flushed_keys"])
-            seen = set(flushed_keys)
-            for item in pending_items:
-                key = str(item.get("idempotency_key") or "")
-                if key and key not in seen:
-                    flushed_keys.append(key)
-                    seen.add(key)
+                state["pending"] = []
+                state["flushed_keys"] = flushed_keys
+                state["last_flushed_at_utc"] = _utc_now_iso()
+                state["last_flush_reason"] = safe_reason
+                atomic_write_json(self.state_path, state)
 
-            state["pending"] = []
-            state["flushed_keys"] = flushed_keys
-            state["last_flushed_at_utc"] = _utc_now_iso()
-            state["last_flush_reason"] = safe_reason
-            atomic_write_json(self.state_path, state)
+        if not pending_items:
+            _emit_comms_decision_effect(
+                action="flush",
+                consumer_id="fractalpus.comms.router",
+                activation_mechanism="fractalpus/comms/coalescer.py:DigestCoalescer.flush",
+                before="pending:0",
+                after="pending:0",
+                receipt_id="empty_flush",
+                effective=False,
+                ops_dir=self.ops_dir,
+            )
+            return None
 
         kind_counts = Counter(str(item.get("kind") or "DIGEST") for item in pending_items)
         summary_parts: list[str] = []
@@ -385,7 +475,7 @@ class DigestCoalescer:
                 "items": pending_items,
             }
         )
-        return make_envelope(
+        flushed_env = make_envelope(
             to=target or "@l0",
             kind=EnvelopeKind.DIGEST,
             priority=EnvelopePriority.NORMAL,
@@ -394,6 +484,17 @@ class DigestCoalescer:
             sender_cid=sender_cid,
             sender_role="comms_coalescer",
         )
+        _emit_comms_decision_effect(
+            action="flush",
+            consumer_id="fractalpus.comms.router",
+            activation_mechanism="fractalpus/comms/coalescer.py:DigestCoalescer.flush",
+            before=f"pending:{len(pending_items)}",
+            after="flushed:0",
+            receipt_id=flushed_env.envelope_id,
+            effective=True,
+            ops_dir=self.ops_dir,
+        )
+        return flushed_env
 
 
 def append_digest(

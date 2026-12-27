@@ -204,10 +204,20 @@ test "staleness: red zone allowlist permits handoff and drain" {
             assert evaluate_staleness_pre_tool(rf, ef, "L0").allow
         }
 
-        let ro_tools = ["read_file", "grep_search", "find_by_name", "list_dir", "view_file", "send_message"]
+        let ro_tools = ["read_file", "grep_search", "find_by_name", "list_dir", "view_file"]
         for t in ro_tools {
             let (rt, et) = sg_test_parse_event("{\"conversationId\":\"a2\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"$t\",\"args\":{}}}")?
             assert evaluate_staleness_pre_tool(rt, et, "L0").allow
+        }
+
+        // send_message at RED is allowed ONLY for explicit shift-rotation markers
+        let (rsm_bad, esm_bad) = sg_test_parse_event("{\"conversationId\":\"a2\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"send_message\",\"args\":{\"Message\":\"Keep working on PR #123\"}}}")?
+        assert !evaluate_staleness_pre_tool(rsm_bad, esm_bad, "L0").allow
+        let (rsm_empty, esm_empty) = sg_test_parse_event("{\"conversationId\":\"a2\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"send_message\",\"args\":{}}}")?
+        assert !evaluate_staleness_pre_tool(rsm_empty, esm_empty, "L0").allow
+        for marker in ["[HANDOFF_ACK] shift 47 ready", "[L0-REBIND] new_cid=abc", "[SHIFT_HANDOFF] rotating now"] {
+            let (rsm_ok, esm_ok) = sg_test_parse_event("{\"conversationId\":\"a2\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"send_message\",\"args\":{\"Message\":\"$marker\"}}}")?
+            assert evaluate_staleness_pre_tool(rsm_ok, esm_ok, "L0").allow
         }
 
         let (rmt1, emt1) = sg_test_parse_event("{\"conversationId\":\"a3\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"manage_task\",\"args\":{\"Action\":\"list\"}}}")?
@@ -607,7 +617,7 @@ test "staleness: equal-length transcript rewrite after 8 KiB invalidates the sav
     }
 }
 
-test "staleness: Host transcript reads are capped and resume at complete records" {
+test "staleness: Host transcript reads scan multi-window past 512 KiB and resume at complete records" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("sg_transcript")?
         defer { std.r#test.TempDir.close_quiet(move td) }
@@ -620,7 +630,8 @@ test "staleness: Host transcript reads are capped and resume at complete records
         let payload = std.bytes.Bytes.with_capacity(600000)
         payload.push_str(checkpoint)
         payload.push_str(planner)
-        // Two records of ~288 KiB each. The first call must stop between them.
+        // Two records of ~288 KiB each (> 512 KiB total). A single hook call must
+        // loop across SG_READ_LIMIT windows all the way to the final complete newline.
         let padding = std.bytes.Bytes.with_capacity(300000)
         let unit = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         loop (i: u64 = 0) {
@@ -631,7 +642,6 @@ test "staleness: Host transcript reads are capped and resume at complete records
         let pad = padding.to_str() ?? ""
         let filler = "{\"text\":\"$pad\"}\n"
         payload.push_str(filler)
-        let first = topo_u64_to_str(payload.len())
         payload.push_str(filler)
         payload.push_str(user)
         let second = topo_u64_to_str(payload.len())
@@ -639,20 +649,15 @@ test "staleness: Host transcript reads are capped and resume at complete records
         let full = topo_u64_to_str(payload.len())
         std.sys.write_text(path, payload.to_str() ?? "")?
         let (r, e) = sg_test_parse_event("{\"conversationId\":\"stream\",\"artifactDirectoryPath\":\"$art\",\"level\":\"L1\"}")?
-        assert evaluate_staleness_banner(r, e) == ""
+        assert evaluate_staleness_banner(r, e).contains("[SHIFT_STALENESS_YELLOW]")
         let s1 = fs_read_text(state) ?? ""
-        assert s1.contains("\"transcript_offset\":$first,")
+        assert s1.contains("\"transcript_offset\":$second,")
         assert s1.contains("\"transcript_compactions\":1,")
         assert s1.contains("\"transcript_planner_responses\":1,")
-        assert s1.contains("\"transcript_user_inputs\":0,")
+        assert s1.contains("\"transcript_user_inputs\":1,")
+        assert s1.contains("\"transcript_latest_token_total\":15,")
+        assert s1.contains("\"transcript_has_token_total\":true")
         assert s1.contains("\"max_transcript_bytes\":$full,")
-        assert evaluate_staleness_banner(r, e) == ""
-        let s2 = fs_read_text(state) ?? ""
-        assert s2.contains("\"transcript_offset\":$second,")
-        assert s2.contains("\"transcript_user_inputs\":1,")
-        assert s2.contains("\"transcript_planner_responses\":1,")
-        assert s2.contains("\"transcript_latest_token_total\":15,")
-        assert s2.contains("\"transcript_has_token_total\":true")
 
         // Finish the partial line, repeat the old checkpoint and add one new one.
         let tail = "istant\"}\n$checkpoint$user{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":8}\n"

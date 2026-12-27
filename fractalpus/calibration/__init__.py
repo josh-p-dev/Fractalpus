@@ -15,6 +15,8 @@ from fractalpus.calibration.brier_tracker import (
     compute_colmad_weights,
     evaluate_persona,
     load_outcomes,
+    record_causal_blame_outcome,
+    sync_causal_blame_to_brier,
 )
 from fractalpus.calibration.dual_blade_scorer import (
     BladeOneResult,
@@ -48,4 +50,6 @@ __all__ = [
     "evaluate_dual_blade",
     "evaluate_persona",
     "load_outcomes",
+    "record_causal_blame_outcome",
+    "sync_causal_blame_to_brier",
 ]

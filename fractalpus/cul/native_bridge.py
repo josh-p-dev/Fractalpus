@@ -6,6 +6,8 @@ import asyncio
 from collections.abc import Callable, Iterable
 import io
 import json
+import os
+from pathlib import Path
 import struct
 import threading
 from typing import Any, BinaryIO
@@ -60,6 +62,61 @@ _DESKTOP_MATRIX_ALLOWED_OPS: frozenset[str] = frozenset(
         "active_windows",
     }
 )
+
+
+def _emit_cul_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.native_bridge"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def normalize_origin(origin: str) -> str:
@@ -146,8 +203,26 @@ def _read_exact(stream: BinaryIO, n: int) -> bytes:
 def encode_frame(payload: dict[str, Any], *, max_msg_bytes: int = MAX_MSG_BYTES) -> bytes:
     """Encode a dict payload as a 4-byte little-endian length-prefixed UTF-8 JSON frame."""
     if max_msg_bytes <= 0:
+        _emit_cul_decision_effect(
+            action="encode_frame",
+            consumer_id="cul.native_bridge_consumer",
+            activation_mechanism="native_bridge.encode_frame",
+            before="frame_payload",
+            after="rejected:invalid_max_msg_bytes",
+            receipt_id="encode_frame:rejected:invalid_max_msg_bytes",
+            effective=False,
+        )
         raise ValueError("max_msg_bytes must be > 0")
     if not isinstance(payload, dict):
+        _emit_cul_decision_effect(
+            action="encode_frame",
+            consumer_id="cul.native_bridge_consumer",
+            activation_mechanism="native_bridge.encode_frame",
+            before="frame_payload",
+            after="rejected:non_dict_payload",
+            receipt_id="encode_frame:rejected:non_dict_payload",
+            effective=False,
+        )
         raise BridgeError(
             "Frame payload must be a dict",
             details={"payload_type": type(payload).__name__},
@@ -161,49 +236,151 @@ def encode_frame(payload: dict[str, Any], *, max_msg_bytes: int = MAX_MSG_BYTES)
             allow_nan=False,
         ).encode("utf-8")
     except (TypeError, ValueError) as exc:
+        _emit_cul_decision_effect(
+            action="encode_frame",
+            consumer_id="cul.native_bridge_consumer",
+            activation_mechanism="native_bridge.encode_frame",
+            before="frame_payload",
+            after="rejected:serialization_error",
+            receipt_id="encode_frame:rejected:serialization_error",
+            effective=False,
+        )
         raise BridgeError(f"Failed to serialize frame payload: {exc}") from exc
 
     if len(body) > max_msg_bytes:
+        _emit_cul_decision_effect(
+            action="encode_frame",
+            consumer_id="cul.native_bridge_consumer",
+            activation_mechanism="native_bridge.encode_frame",
+            before="frame_payload",
+            after="rejected:frame_size_exceeded",
+            receipt_id="encode_frame:rejected:frame_size_exceeded",
+            effective=False,
+        )
         raise BridgeFrameSizeError(
             f"Encoded frame size {len(body)} exceeds max_msg_bytes {max_msg_bytes}",
             details={"size_bytes": len(body), "max_msg_bytes": max_msg_bytes},
         )
 
-    return FRAME_HEADER_STRUCT.pack(len(body)) + body
+    frame = FRAME_HEADER_STRUCT.pack(len(body)) + body
+    _emit_cul_decision_effect(
+        action="encode_frame",
+        consumer_id="cul.native_bridge_consumer",
+        activation_mechanism="native_bridge.encode_frame",
+        before="dict_payload",
+        after=f"encoded_frame:{len(frame)}B",
+        receipt_id=f"encode_frame:{len(body)}",
+        effective=True,
+        detail={"payload_bytes": len(body), "frame_bytes": len(frame)},
+    )
+    return frame
 
 
 def decode_frame(stream: BinaryIO, *, max_msg_bytes: int = MAX_MSG_BYTES) -> dict[str, Any]:
     """Decode a 4-byte little-endian length-prefixed UTF-8 JSON frame from stream."""
     if max_msg_bytes <= 0:
+        _emit_cul_decision_effect(
+            action="decode_frame",
+            consumer_id="cul.native_bridge_consumer",
+            activation_mechanism="native_bridge.decode_frame",
+            before="wire_stream",
+            after="rejected:invalid_max_msg_bytes",
+            receipt_id="decode_frame:rejected:invalid_max_msg_bytes",
+            effective=False,
+        )
         raise ValueError("max_msg_bytes must be > 0")
 
     header = _read_exact(stream, FRAME_HEADER_STRUCT.size)
     if len(header) < FRAME_HEADER_STRUCT.size:
+        _emit_cul_decision_effect(
+            action="decode_frame",
+            consumer_id="cul.native_bridge_consumer",
+            activation_mechanism="native_bridge.decode_frame",
+            before="wire_stream",
+            after="rejected:incomplete_header",
+            receipt_id="decode_frame:rejected:incomplete_header",
+            effective=False,
+        )
         raise BridgeError("Incomplete or empty frame header")
 
     length = FRAME_HEADER_STRUCT.unpack(header)[0]
     if length > max_msg_bytes:
+        _emit_cul_decision_effect(
+            action="decode_frame",
+            consumer_id="cul.native_bridge_consumer",
+            activation_mechanism="native_bridge.decode_frame",
+            before="wire_stream",
+            after="rejected:frame_size_exceeded",
+            receipt_id="decode_frame:rejected:frame_size_exceeded",
+            effective=False,
+        )
         raise BridgeFrameSizeError(
             f"Frame size {length} exceeds max_msg_bytes {max_msg_bytes}",
             details={"size_bytes": length, "max_msg_bytes": max_msg_bytes},
         )
     if length == 0:
+        _emit_cul_decision_effect(
+            action="decode_frame",
+            consumer_id="cul.native_bridge_consumer",
+            activation_mechanism="native_bridge.decode_frame",
+            before="wire_stream",
+            after="rejected:empty_payload",
+            receipt_id="decode_frame:rejected:empty_payload",
+            effective=False,
+        )
         raise BridgeError("Empty frame payload")
 
     body = _read_exact(stream, length)
     if len(body) < length:
+        _emit_cul_decision_effect(
+            action="decode_frame",
+            consumer_id="cul.native_bridge_consumer",
+            activation_mechanism="native_bridge.decode_frame",
+            before="wire_stream",
+            after="rejected:truncated_body",
+            receipt_id="decode_frame:rejected:truncated_body",
+            effective=False,
+        )
         raise BridgeError("Truncated frame body")
 
     try:
         decoded = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _emit_cul_decision_effect(
+            action="decode_frame",
+            consumer_id="cul.native_bridge_consumer",
+            activation_mechanism="native_bridge.decode_frame",
+            before="wire_stream",
+            after="rejected:invalid_json",
+            receipt_id="decode_frame:rejected:invalid_json",
+            effective=False,
+        )
         raise BridgeError(f"Invalid frame JSON: {exc}") from exc
 
     if not isinstance(decoded, dict):
+        _emit_cul_decision_effect(
+            action="decode_frame",
+            consumer_id="cul.native_bridge_consumer",
+            activation_mechanism="native_bridge.decode_frame",
+            before="wire_stream",
+            after="rejected:non_dict_payload",
+            receipt_id="decode_frame:rejected:non_dict_payload",
+            effective=False,
+        )
         raise BridgeError(
             "Decoded frame payload must be a dict",
             details={"payload_type": type(decoded).__name__},
         )
+    _emit_cul_decision_effect(
+        action="decode_frame",
+        consumer_id="cul.native_bridge_consumer",
+        activation_mechanism="native_bridge.decode_frame",
+        before=f"wire_frame:{length}B",
+        after=f"decoded_dict:{len(decoded)}_keys",
+        receipt_id=f"decode_frame:{length}",
+        effective=True,
+        detail={"payload_bytes": length, "key_count": len(decoded)},
+    )
     return decoded
 
 
@@ -321,21 +498,73 @@ class NativeBridge:
 
     def call(self, method: str, params: dict[str, Any], *, origin: str) -> dict[str, Any]:
         """Synchronously send a request frame and return the decoded response dict."""
-        outbound_frame = self._build_request_frame(method, params, origin=origin)
-        self._acquire_slot()
+        method_label = method if isinstance(method, str) and method.strip() else "invalid"
         try:
-            return self._dispatch_frame(outbound_frame)
-        finally:
-            self._release_slot()
+            outbound_frame = self._build_request_frame(method, params, origin=origin)
+            self._acquire_slot()
+            try:
+                response = self._dispatch_frame(outbound_frame)
+            finally:
+                self._release_slot()
+        except Exception as exc:
+            _emit_cul_decision_effect(
+                action="bridge_call",
+                consumer_id="cul.native_bridge_consumer",
+                activation_mechanism="native_bridge.call",
+                before=f"request:{method_label}",
+                after=f"failed:{type(exc).__name__}",
+                receipt_id="bridge_call:failed",
+                effective=False,
+                crash_count=1,
+                detail={"method": str(method_label)},
+            )
+            raise
+        _emit_cul_decision_effect(
+            action="bridge_call",
+            consumer_id="cul.native_bridge_consumer",
+            activation_mechanism="native_bridge.call",
+            before=f"request:{method_label}",
+            after="response_decoded",
+            receipt_id=f"bridge_call:{method_label}",
+            effective=True,
+            detail={"method": str(method_label)},
+        )
+        return response
 
     async def acall(self, method: str, params: dict[str, Any], *, origin: str) -> dict[str, Any]:
         """Asynchronously send a request frame and return the decoded response dict."""
-        outbound_frame = self._build_request_frame(method, params, origin=origin)
-        self._acquire_slot()
+        method_label = method if isinstance(method, str) and method.strip() else "invalid"
         try:
-            return await asyncio.to_thread(self._dispatch_frame, outbound_frame)
-        finally:
-            self._release_slot()
+            outbound_frame = self._build_request_frame(method, params, origin=origin)
+            self._acquire_slot()
+            try:
+                response = await asyncio.to_thread(self._dispatch_frame, outbound_frame)
+            finally:
+                self._release_slot()
+        except Exception as exc:
+            _emit_cul_decision_effect(
+                action="bridge_acall",
+                consumer_id="cul.native_bridge_consumer",
+                activation_mechanism="native_bridge.acall",
+                before=f"request:{method_label}",
+                after=f"failed:{type(exc).__name__}",
+                receipt_id="bridge_acall:failed",
+                effective=False,
+                crash_count=1,
+                detail={"method": str(method_label)},
+            )
+            raise
+        _emit_cul_decision_effect(
+            action="bridge_acall",
+            consumer_id="cul.native_bridge_consumer",
+            activation_mechanism="native_bridge.acall",
+            before=f"request:{method_label}",
+            after="response_decoded",
+            receipt_id=f"bridge_acall:{method_label}",
+            effective=True,
+            detail={"method": str(method_label)},
+        )
+        return response
 
     def open_desktop_matrix(self, **kwargs: Any) -> DesktopMatrix:
         """Create and return a DesktopMatrix facade instance."""
@@ -420,37 +649,63 @@ class NativeBridge:
         desktop_matrix: DesktopMatrix | None = None,
     ) -> dict[str, Any]:
         """Validate origin/op/params and dispatch an allowlisted DesktopMatrix operation."""
-        self.validate_origin(origin)
-        if (
-            not isinstance(op, str)
-            or not op
-            or op.startswith("_")
-            or op not in _DESKTOP_MATRIX_ALLOWED_OPS
-        ):
-            raise BridgeError(
-                f"Unsupported DesktopMatrix operation: {op!r}",
-                details={"op": op if isinstance(op, str) else type(op).__name__},
-            )
-        if not isinstance(params, dict):
-            raise BridgeError(
-                "Params must be a dict",
-                details={"params_type": type(params).__name__},
-            )
-
-        self._acquire_slot()
-        owns_matrix = desktop_matrix is None
-        matrix = desktop_matrix
+        op_label = op if isinstance(op, str) and op.strip() else type(op).__name__
         try:
-            if owns_matrix:
-                matrix = self.open_desktop_matrix()
-            assert matrix is not None
-            return self._dispatch_desktop_matrix_op(matrix, op, params)
-        finally:
+            self.validate_origin(origin)
+            if (
+                not isinstance(op, str)
+                or not op
+                or op.startswith("_")
+                or op not in _DESKTOP_MATRIX_ALLOWED_OPS
+            ):
+                raise BridgeError(
+                    f"Unsupported DesktopMatrix operation: {op!r}",
+                    details={"op": op if isinstance(op, str) else type(op).__name__},
+                )
+            if not isinstance(params, dict):
+                raise BridgeError(
+                    "Params must be a dict",
+                    details={"params_type": type(params).__name__},
+                )
+
+            self._acquire_slot()
+            owns_matrix = desktop_matrix is None
+            matrix = desktop_matrix
             try:
-                if owns_matrix and matrix is not None:
-                    matrix.close()
+                if owns_matrix:
+                    matrix = self.open_desktop_matrix()
+                assert matrix is not None
+                result = self._dispatch_desktop_matrix_op(matrix, op, params)
             finally:
-                self._release_slot()
+                try:
+                    if owns_matrix and matrix is not None:
+                        matrix.close()
+                finally:
+                    self._release_slot()
+        except Exception as exc:
+            _emit_cul_decision_effect(
+                action="call_desktop_matrix",
+                consumer_id="cul.native_bridge_consumer",
+                activation_mechanism="native_bridge.call_desktop_matrix",
+                before=f"request:{op_label}",
+                after=f"failed:{type(exc).__name__}",
+                receipt_id="call_desktop_matrix:failed",
+                effective=False,
+                crash_count=1,
+                detail={"method": str(op_label)},
+            )
+            raise
+        _emit_cul_decision_effect(
+            action="call_desktop_matrix",
+            consumer_id="cul.native_bridge_consumer",
+            activation_mechanism="native_bridge.call_desktop_matrix",
+            before=f"request:{op_label}",
+            after="response_decoded",
+            receipt_id=f"call_desktop_matrix:{op_label}",
+            effective=True,
+            detail={"method": str(op_label)},
+        )
+        return result
 
     def close(self) -> None:
         """Clear transport handler and stream references."""
@@ -458,6 +713,15 @@ class NativeBridge:
             self._transport_handler = None
             self._stdin_stream = None
             self._stdout_stream = None
+        _emit_cul_decision_effect(
+            action="bridge_close",
+            consumer_id="cul.native_bridge_consumer",
+            activation_mechanism="native_bridge.close",
+            before="bridge_open",
+            after="bridge_closed",
+            receipt_id="bridge_close:ok",
+            effective=True,
+        )
 
 
 __all__ = [

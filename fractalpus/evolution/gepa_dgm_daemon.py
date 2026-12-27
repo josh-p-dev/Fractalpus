@@ -35,6 +35,7 @@ from fractalpus.arena.gepa_evolve_loop import (
     GenerationOutcome,
     GepaEvolveConfig,
     HoldoutEvaluator,
+    load_rejected_patch_hashes,
     record_negative_ledger_entry,
     run_gepa_evolve_loop,
 )
@@ -64,6 +65,7 @@ from fractalpus.map_elites.archive import (
     EliteEntry,
     MapElitesArchive,
 )
+from fractalpus.map_elites.runtime import DecisionReceipt
 from fractalpus.rsi._io import (
     append_jsonl_locked,
     atomic_write_json,
@@ -271,6 +273,8 @@ class EvolutionDaemonConfig:
     contamination_threshold: float = 0.35
     eval_firewall_hook: Callable[..., Any] | None = None
     candidate_paired_samples: tuple[tuple[Mapping[str, Any], ...], ...] = ()
+    execution_id: str = ""
+    emit_ledger: bool = True
 
 
 @dataclass(frozen=True)
@@ -782,7 +786,9 @@ def _run_shadow_worktree_check(
     from fractalpus.evolution.shadow_worktree import ShadowWorktree, ShadowWorktreeError
 
     try:
-        with ShadowWorktree(repo_root, ops_dir=ops_dir) as sw:
+        with ShadowWorktree(
+            repo_root, ops_dir=ops_dir, execution_id=config.execution_id, emit_ledger=config.emit_ledger,
+        ) as sw:
             sw.apply_tier2_mutation(target_path, cand_text)
             if config.eval_firewall_hook is not None:
                 hook_res = config.eval_firewall_hook(sw.worktree_path, target_path, cand_text)
@@ -868,6 +874,12 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
         if config.ledger_path is not None
         else (ops_dir / "evolution_daemon_ledger.jsonl")
     )
+    decision = DecisionReceipt(
+        repo_root, "evolution", surface="evolution_daemon",
+        event="evolution.gepa_dgm_cycle",
+        consumer="fractalpus.arena.gepa_evolve_loop.run_gepa_evolve_loop",
+        execution_id=config.execution_id, emit_ledger=config.emit_ledger, dry_run=config.dry_run,
+    )
     state_dir.mkdir(parents=True, exist_ok=True)
     jev_receipts_path = state_dir / "jev_receipts.jsonl"
     negative_ledger_path = state_dir / "negative_ledger.jsonl"
@@ -885,7 +897,7 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
         archive = MapElitesArchive()
 
     stepping_stones = (
-        archive.sample_parents(k=min(3, len(archive)), strategy="curiosity")
+        archive.sample_parents(k=min(config.generations, len(archive)), strategy="curiosity")
         if len(archive) > 0
         else []
     )
@@ -908,6 +920,8 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
     # Subsystem 3: Signed Release-over-Release Pareto Leaderboard
     leaderboard_path = state_dir / "pareto_leaderboard.jsonl"
     leaderboard = SignedParetoLeaderboard(leaderboard_path)
+    initial_head = leaderboard.verify_chain().head_hash
+    prior_rejections = load_rejected_patch_hashes(negative_ledger_path)
     leaderboard_promotions: list[dict[str, Any]] = []
 
     # Subsystem 4: Economics (ParetoBandit + CAGE-Cal / APSM)
@@ -1417,6 +1431,22 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
         "bandit_pareto_frontier": [pt.to_dict() for pt in bandit.pareto_frontier()],
         "cage_cal_rounds": cage_cal_rounds,
     }
+
+    # Only count decisions consumed by subsequent runs. Merely appending a
+    # timestamped receipt, deferring or replaying a rejected patch earns nothing.
+    if config.emit_ledger and not config.dry_run and loop_report.integrity_ok:
+        rejected = {
+            rec.patch_sha256 for rec in receipts if rec.verdict in ("REJECT", "AUTO_REVERT")
+        }
+        blocked = (load_rejected_patch_hashes(negative_ledger_path) - prior_rejections) & rejected
+        promoted = (
+            final_chain.valid and leaderboard_promotions
+            and final_chain.head_hash == leaderboard_promotions[-1]["head_hash"]
+        )
+        decision.verify_change(
+            {"head": initial_head, "blocked": []},
+            {"head": final_chain.head_hash if promoted else initial_head, "blocked": sorted(blocked)},
+        )
 
     return EvolutionDaemonReport(
         schema_version=SCHEMA_VERSION,

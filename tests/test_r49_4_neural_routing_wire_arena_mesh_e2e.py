@@ -30,7 +30,7 @@ from fractalpus.mcp_server.octopus_mesh_tools import (
     register_octopus_mesh_tools,
 )
 from fractalpus.mcp_server.server import MCPServer
-from fractalpus.mcp_server.tools import MCPToolError, _TOOL_REGISTRY
+from fractalpus.mcp_server.tools import MCPToolError, _TOOL_REGISTRY, record_mcp_consumption_effect
 from fractalpus.octopus_mesh import (
     OctopusMeshRouter,
     WIRED_ORGANS,
@@ -720,10 +720,13 @@ def test_fail_closed_traversal_and_secret_rejection(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(("choice", "expect_write"), [("APPROVE", True), ("REJECT", False)])
 def test_all_22_wired_organs_ledger_and_mesh_status(
     registered_mcp_server: MCPServer,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    choice: str,
+    expect_write: bool,
 ) -> None:
     monkeypatch.delenv("JEV_API_KEY", raising=False)
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
@@ -781,13 +784,20 @@ def test_all_22_wired_organs_ledger_and_mesh_status(
                 "require_diverse_models": True,
             },
             "votes": [
-                {"voter_id": "v1", "model_family": "gemini", "choice": "APPROVE"},
-                {"voter_id": "v2", "model_family": "jev", "choice": "APPROVE"},
+                {"voter_id": "v1", "model_family": "gemini", "choice": choice},
+                {"voter_id": "v2", "model_family": "jev", "choice": choice},
             ],
         },
         req_id=82,
     )
-    assert env_q["isError"] is False and res_q["approved"] is True
+    assert env_q["isError"] is False and res_q["approved"] is expect_write
+    assert res_q["quorum_result"]["winner"] == choice
+    ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
+    (quorum_invocation,) = (
+        row for row in map(json.loads, ledger_path.read_text(encoding="utf-8").splitlines())
+        if row.get("tool_name") == "octopus_quorum_decide"
+    )
+    assert quorum_invocation["stage"] == "invoked"
 
     # 4) Arena eval (arena, arena_v2, frontier_arena_v2, research_swarm)
     env_a, res_a = _rpc_call_tool(
@@ -801,15 +811,44 @@ def test_all_22_wired_organs_ledger_and_mesh_status(
     assert res_a["research_swarm_result"]["mode"] == "headroom_only"
 
     # 5) Polyglot onboard (polyglot_onboard) + transfer gate (downstream_transfer_gate)
-    _init_polyglot_git_repo(tmp_path / "polyglot_all22")
+    target = _init_polyglot_git_repo(tmp_path / "polyglot_all22")
+    config_path = target / ".ops" / "fractalpus.json"
+    assert not config_path.exists()
     env_p, res_p = _rpc_call_tool(
         registered_mcp_server,
         "octopus_polyglot_onboard",
-        {"target_repo": "polyglot_all22", "options": {"apply": True}},
+        {"target_repo": "polyglot_all22", "options": {"apply": res_q["approved"]}},
         req_id=84,
     )
     assert env_p["isError"] is False and res_p["ok"] is True
-    assert Path(res_p["onboard_result"]["applied_config_path"]).is_file()
+    onboard = res_p["onboard_result"]
+    wrote_config = config_path.is_file()
+    assert wrote_config is expect_write
+    if wrote_config:
+        assert onboard["mode"] == "apply"
+        assert Path(onboard["applied_config_path"]) == config_path
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        # Preview and apply time their stack scans independently.
+        for payload in (config, onboard["ops_config"]):
+            assert payload["stack_profile"].pop("elapsed_ms") >= 0
+        assert config == onboard["ops_config"]
+        assert config["schema_version"] == 1
+        assert config["polyglot"]["languages"] == ["python", "typescript"]
+    else:
+        assert onboard["mode"] == "preview"
+        assert onboard["applied_config_path"] is None
+        assert not config_path.exists()
+
+    # A valid REJECT tally earns no downstream credit for a preview.
+    assert record_mcp_consumption_effect(
+        tmp_path,
+        "octopus_quorum_decide",
+        execution_id=quorum_invocation["execution_id"],
+        parent_event_id=quorum_invocation["event_id"],
+        consumer="octopus_polyglot_onboard",
+        behavioral_delta={"applied_config_path": onboard["applied_config_path"]},
+        verified_consumption=wrote_config,
+    ) is expect_write
 
     router = OctopusMeshRouter(repo_root=tmp_path)
     gate_res = router.transfer_gate(REPO_ROOT)
@@ -850,7 +889,6 @@ def test_all_22_wired_organs_ledger_and_mesh_status(
     assert res_lp["self_host_dogfood_result"]["downstream_defaults"]["status"] == "ok"
 
     # Verify raw .ops/capability_ledger.jsonl directly for ALL 22 wired organs
-    ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
     effective_tools = set()
     for line in ledger_path.read_text(encoding="utf-8").splitlines():
         row = json.loads(line)
@@ -860,12 +898,15 @@ def test_all_22_wired_organs_ledger_and_mesh_status(
             assert row["provenance"] == "live_execution"
             assert row["detail"]["effective"] is True
             assert row["organ_id"] == "mcp:" + row["detail"]["tool"]
+            if row["detail"]["tool"] == "octopus_quorum_decide":
+                assert row["parent_event_id"] == quorum_invocation["event_id"]
+                assert row["execution_id"] == quorum_invocation["execution_id"]
             effective_tools.add(row["detail"]["tool"])
         else:
             assert row["provenance"] == "live_execution"
             assert row["detail"]["outcome_label"] == "SOUND"
             assert row["detail"]["evidence"]
-    assert "octopus_quorum_decide" in effective_tools
+    assert ("octopus_quorum_decide" in effective_tools) is expect_write
     assert "octopus_arena_eval" not in effective_tools
     counts = _parse_ledger_stage_counts(tmp_path)
     for organ in EXPECTED_22_WIRED_ORGANS:
@@ -873,8 +914,9 @@ def test_all_22_wired_organs_ledger_and_mesh_status(
         assert counts[organ].get("invoked", 0) > 0, f"Organ {organ!r} invoked == 0"
     for organ in ("research_swarm", "arena_v2", "release_train"):
         assert counts[organ].get("effective", 0) == 0
+    assert counts["polyglot_onboard"].get("effective", 0) == int(expect_write)
     for organ in ("topology_ledger", "bridges.gh_actions_bridge", "quorum_policy",
-                  "polyglot_onboard", "live_probes", "self_host_dogfood"):
+                  "live_probes", "self_host_dogfood"):
         assert counts[organ]["effective"] == 1
 
     # Verify mesh_status(tmp_path) accurately summarizes all 22 organs

@@ -170,3 +170,160 @@ test "pack_index_map indexes all 6 fleet packs in SecureMap and resolves retire-
     assert idx.get_cloned("retire-and-prune") is .Some(rp) && rp.skill_id == "retire-and-prune"
     assert idx.get_cloned("nonexistent") is .None
 }
+
+priv fn make_valid_test_manifest() -> PackManifest {
+    let step: StepSpec = StepSpec {
+        step_index: 0u64,
+        action: "test.ok",
+        step_kind: "native_command",
+        modality: "cli",
+        command_template: "fractalpus-native status",
+        command_argv: ["fractalpus-native", "status"],
+        fs_path: "",
+        when: [],
+        repeat_for_input: "",
+        output_kind: "",
+        expected_exit_code: 0i64,
+        timeout_s: 30u64,
+        optional: false,
+    }
+    PackManifest {
+        skill_id: "test-pack",
+        workflow_name: "Test Pack",
+        stack: "fleet",
+        version: 1u64,
+        schema_version: "2.0",
+        manifest_schema_version: "2.1",
+        compiler_abi: "smartscripts.v2",
+        provenance: "test",
+        enabled: true,
+        input_schema: [],
+        preconditions: [],
+        postconditions: [],
+        steps: [step],
+        deopt_policy: DeoptPolicy {
+            degrade_after: 1u64,
+            max_consecutive_failures: 3u64,
+            rollback_to_previous: true,
+        },
+    }
+}
+
+priv fn validate_err_of(p: PackManifest) -> Option<PackValidationError> {
+    try {
+        validate_pack_manifest(p)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "validate_pack_manifest accepts all 6 fleet packs and all 5 stack packs" {
+    let ids: Vec<str> = list_fleet_pack_ids()
+    assert ids.len() == 6
+    for i in 0..ids.len() {
+        let .Some(p) = get_fleet_pack(ids[i].clone()) else {
+            assert false
+            return
+        }
+        assert validate_err_of(p) is .None
+    }
+
+    let stacks: Vec<str> = list_stack_names()
+    assert stacks.len() == 5
+    let total_stack_packs: u64 = 0u64
+    for i in 0..stacks.len() {
+        let packs: Vec<PackManifest> = get_stack_packs(stacks[i].clone())
+        assert packs.len() > 0
+        for j in 0..packs.len() {
+            total_stack_packs += 1u64
+            assert validate_err_of(packs[j].clone()) is .None
+        }
+    }
+    assert total_stack_packs == 5u64
+}
+
+test "validate_pack_manifest rejects empty and whitespace skill_id" {
+    let empty_id: PackManifest = make_valid_test_manifest()
+    empty_id.skill_id = ""
+    assert validate_err_of(empty_id) is .Some(.EmptySkillId)
+
+    let ws_id: PackManifest = make_valid_test_manifest()
+    ws_id.skill_id = "   \t\n  "
+    assert validate_err_of(ws_id) is .Some(.EmptySkillId)
+}
+
+test "validate_pack_manifest rejects empty steps" {
+    let p: PackManifest = make_valid_test_manifest()
+    p.steps = []
+    assert validate_err_of(p) is .Some(.EmptySteps)
+}
+
+test "validate_pack_manifest rejects non-contiguous step_index" {
+    // Non-zero start
+    let start_one: PackManifest = make_valid_test_manifest()
+    start_one.steps[0].step_index = 1u64
+    assert validate_err_of(start_one) is .Some(.NonContiguousStepIndex { expected: 0u64, actual: 1u64 })
+
+    // Gap at index 1
+    let gapped: PackManifest = make_valid_test_manifest()
+    let step2: StepSpec = gapped.steps[0].clone()
+    step2.step_index = 2u64
+    gapped.steps.push(step2)
+    assert validate_err_of(gapped) is .Some(.NonContiguousStepIndex { expected: 1u64, actual: 2u64 })
+}
+
+test "validate_pack_manifest rejects zero timeout_s" {
+    let p: PackManifest = make_valid_test_manifest()
+    p.steps[0].timeout_s = 0u64
+    assert validate_err_of(p) is .Some(.NonPositiveTimeout { step_index: 0u64 })
+}
+
+test "validate_pack_manifest rejects invalid deopt_policy" {
+    let zero_degrade: PackManifest = make_valid_test_manifest()
+    zero_degrade.deopt_policy.degrade_after = 0u64
+    assert validate_err_of(zero_degrade) is .Some(.InvalidDeoptPolicy {
+        degrade_after: 0u64,
+        max_consecutive_failures: 3u64,
+    })
+
+    let max_lt_degrade: PackManifest = make_valid_test_manifest()
+    max_lt_degrade.deopt_policy.degrade_after = 4u64
+    max_lt_degrade.deopt_policy.max_consecutive_failures = 2u64
+    assert validate_err_of(max_lt_degrade) is .Some(.InvalidDeoptPolicy {
+        degrade_after: 4u64,
+        max_consecutive_failures: 2u64,
+    })
+}
+
+test "validate_pack_manifest rejects shell metacharacter leaks in native_command template and argv" {
+    let bad_tpl: PackManifest = make_valid_test_manifest()
+    bad_tpl.steps[0].command_template = "fractalpus-native status && git status"
+    assert validate_err_of(bad_tpl) is .Some(.ShellMetacharLeak { step_index: 0u64, token: "&&" })
+
+    let bad_pipe: PackManifest = make_valid_test_manifest()
+    bad_pipe.steps[0].command_template = "git status | cat"
+    assert validate_err_of(bad_pipe) is .Some(.ShellMetacharLeak { step_index: 0u64, token: "|" })
+
+    let bad_argv: PackManifest = make_valid_test_manifest()
+    bad_argv.steps[0].command_argv = ["git", "status;rm"]
+    assert validate_err_of(bad_argv) is .Some(.ShellMetacharLeak { step_index: 0u64, token: ";" })
+
+    let bad_subshell: PackManifest = make_valid_test_manifest()
+    bad_subshell.steps[0].command_argv = ["git", "$(whoami)"]
+    assert validate_err_of(bad_subshell) is .Some(.ShellMetacharLeak { step_index: 0u64, token: "$(" })
+}
+
+test "validate_pack_manifest rejects python interpreter leaks in native_command steps" {
+    let bad_tpl_py: PackManifest = make_valid_test_manifest()
+    bad_tpl_py.steps[0].command_template = "python3 -m pytest"
+    assert validate_err_of(bad_tpl_py) is .Some(.PythonInterpreterLeak { step_index: 0u64, token: "python3" })
+
+    let bad_argv_py: PackManifest = make_valid_test_manifest()
+    bad_argv_py.steps[0].command_argv = ["python.exe", "-c", "print(1)"]
+    assert validate_err_of(bad_argv_py) is .Some(.PythonInterpreterLeak { step_index: 0u64, token: "python.exe" })
+
+    let bad_py_launcher: PackManifest = make_valid_test_manifest()
+    bad_py_launcher.steps[0].command_template = "py -3 script.py"
+    assert validate_err_of(bad_py_launcher) is .Some(.PythonInterpreterLeak { step_index: 0u64, token: "py -" })
+}

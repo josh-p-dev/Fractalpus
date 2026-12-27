@@ -20,7 +20,17 @@ test "schema coercion type preservation and shell metachar blocking proved exhau
     }
 }
 
-test "scar_contract unified fail-first mutation gate catches all 8 planted mutants" {
+test "effect proof capability bounds and bucket-a fail-closed propagation proved exhaustively" {
+    let sp = verify.spec<EffectProofModel, EffectProofState, EffectProofAct>(clean_effect_proof_model())
+    let explored = sp.try_explore(.{ name: "effect_proof_safety", deadlock: false })
+    if explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 5u64 && edges > 5u64
+    } else {
+        assert false
+    }
+}
+
+test "scar_contract unified fail-first mutation gate catches all 10 planted mutants" {
     let budget_leak_mutant = verify.spec<SmartScriptBudget, BudgetState, BudgetAct>(SmartScriptBudget {
         inject_budget_leak: true,
         inject_nonzero_tokens_jit: false,
@@ -79,6 +89,16 @@ test "scar_contract unified fail-first mutation gate catches all 8 planted mutan
         inject_metachar_executed: true,
     }).try_explore(.{ name: "scar_metachar_executed", deadlock: false })
 
+    let undeclared_effect_mutant = verify.spec<EffectProofModel, EffectProofState, EffectProofAct>(EffectProofModel {
+        inject_undeclared_effect: true,
+        inject_swallowed_failure: false,
+    }).try_explore(.{ name: "scar_undeclared_effect_executed", deadlock: false })
+
+    let swallowed_fail_mutant = verify.spec<EffectProofModel, EffectProofState, EffectProofAct>(EffectProofModel {
+        inject_undeclared_effect: false,
+        inject_swallowed_failure: true,
+    }).try_explore(.{ name: "scar_swallowed_bucket_a_failure", deadlock: false })
+
     verify.assert_all_break([
         verify.breaks("budget_leak", budget_leak_mutant.verdict, op: .Some("smartscript_budget"), kind: .Some(.Custom("budget_conservation_violated"))),
         verify.breaks("nonzero_tokens_jit", nonzero_tokens_mutant.verdict, op: .Some("smartscript_budget"), kind: .Some(.Custom("nonzero_tokens_jit"))),
@@ -88,5 +108,7 @@ test "scar_contract unified fail-first mutation gate catches all 8 planted mutan
         verify.breaks("str_coerced_to_int", str_to_int_mutant.verdict, op: .Some("schema_coercion"), kind: .Some(.Custom("str_coerced_to_int"))),
         verify.breaks("missing_required_accepted", missing_req_mutant.verdict, op: .Some("schema_coercion"), kind: .Some(.Custom("missing_required_accepted"))),
         verify.breaks("metachar_executed", metachar_exec_mutant.verdict, op: .Some("schema_coercion"), kind: .Some(.Custom("metachar_executed"))),
+        verify.breaks("undeclared_effect_executed", undeclared_effect_mutant.verdict, op: .Some("effect_proof"), kind: .Some(.Custom("undeclared_effect_executed"))),
+        verify.breaks("swallowed_bucket_a_failure", swallowed_fail_mutant.verdict, op: .Some("effect_proof"), kind: .Some(.Custom("swallowed_bucket_a_failure"))),
     ])
 }

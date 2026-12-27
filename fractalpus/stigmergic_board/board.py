@@ -15,9 +15,11 @@ from pathlib import Path
 import random
 import sqlite3
 import subprocess
+import threading
 import time
 from typing import Any
 import uuid
+import weakref
 
 from fractalpus.stigmergic_board.pheromone import (
     DEFAULT_DECAY_LAMBDA,
@@ -28,11 +30,40 @@ from fractalpus.stigmergic_board.pheromone import (
     VALID_PHEROMONE_KINDS,
     normalize_scope,
 )
+from fractalpus.stigmergic_board.privacy import _emit_stigmergy_decision_effect
 
+_ORGAN_ID = "fractalpus.stigmergic_board.board"
 _BOARD_SUBDIR = "fractalpus_stigmergy"
 _DB_FILENAME = "board.sqlite3"
-_BUSY_TIMEOUT_MS = 5000
-_WRITE_RETRY_ATTEMPTS = 12
+
+# SQLite lock-wait timeout (ms) and transient busy-retry parameters.
+# These are NOT concurrency, queue, or entry-count caps; both are env-governed
+# via FRACTALPUS_STIGMERGY_BUSY_TIMEOUT_MS and FRACTALPUS_STIGMERGY_WRITE_RETRIES.
+_DEFAULT_BUSY_TIMEOUT_MS = 5000
+_DEFAULT_WRITE_RETRY_ATTEMPTS = 12
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _get_busy_timeout_ms() -> int:
+    return _env_positive_int("FRACTALPUS_STIGMERGY_BUSY_TIMEOUT_MS", _DEFAULT_BUSY_TIMEOUT_MS)
+
+
+def _get_write_retry_attempts() -> int:
+    return _env_positive_int("FRACTALPUS_STIGMERGY_WRITE_RETRIES", _DEFAULT_WRITE_RETRY_ATTEMPTS)
+
+
+_BUSY_TIMEOUT_MS = _get_busy_timeout_ms()
+_WRITE_RETRY_ATTEMPTS = _get_write_retry_attempts()
 
 _SCHEMA_SQL = (
     """
@@ -184,6 +215,23 @@ def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
     return "locked" in msg or "busy" in msg
 
 
+def _close_conn_map(
+    conns: dict[int, sqlite3.Connection],
+    lock: threading.Lock,
+    timeouts: dict[int, int] | None = None,
+) -> None:
+    with lock:
+        items = list(conns.values())
+        conns.clear()
+        if timeouts is not None:
+            timeouts.clear()
+    for conn in items:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 class StigmergicBoard:
     """Cross-worktree stigmergic discovery blackboard backed by SQLite WAL."""
 
@@ -196,27 +244,84 @@ class StigmergicBoard:
         self.board_dir: Path = resolve_shared_board_dir(repo_path=repo_path, board_dir=board_dir)
         self.board_dir.mkdir(parents=True, exist_ok=True)
         self.db_path: Path = self.board_dir / _DB_FILENAME
+        self._conn_lock = threading.Lock()
+        self._thread_conns: dict[int, sqlite3.Connection] = {}
+        self._thread_timeouts: dict[int, int] = {}
+        self._finalizer = weakref.finalize(
+            self,
+            _close_conn_map,
+            self._thread_conns,
+            self._conn_lock,
+            self._thread_timeouts,
+        )
         self._init_schema()
+
+    def close(self) -> None:
+        """Close all cached per-thread SQLite connections (idempotent)."""
+        self._finalizer()
+
+    def _evict_thread_conn(self, tid: int, conn: sqlite3.Connection) -> None:
+        with self._conn_lock:
+            if self._thread_conns.get(tid) is conn:
+                self._thread_conns.pop(tid, None)
+                self._thread_timeouts.pop(tid, None)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _infer_ops_dir(self) -> Path | None:
+        if self.board_dir.name == _BOARD_SUBDIR and self.board_dir.parent.name == ".ops":
+            return self.board_dir.parent
+        return None
 
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(
-            str(self.db_path),
-            timeout=_BUSY_TIMEOUT_MS / 1000.0,
-            isolation_level=None,
-        )
-        conn.row_factory = sqlite3.Row
+        tid = threading.get_ident()
+        busy_timeout_ms = _get_busy_timeout_ms()
+        with self._conn_lock:
+            conn = self._thread_conns.get(tid)
+            cached_timeout = self._thread_timeouts.get(tid)
+
+        if conn is None:
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=busy_timeout_ms / 1000.0,
+                isolation_level=None,
+            )
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA temp_store=MEMORY")
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+            with self._conn_lock:
+                self._thread_conns[tid] = conn
+                self._thread_timeouts[tid] = busy_timeout_ms
+        elif cached_timeout != busy_timeout_ms:
+            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+            with self._conn_lock:
+                self._thread_timeouts[tid] = busy_timeout_ms
+
         try:
-            conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA temp_store=MEMORY")
             yield conn
-        finally:
-            conn.close()
+        except (sqlite3.DatabaseError, sqlite3.ProgrammingError) as exc:
+            if (isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc)) or isinstance(
+                exc, sqlite3.IntegrityError
+            ):
+                raise
+            self._evict_thread_conn(tid, conn)
+            raise
 
     def _run_write(self, fn):
+        retry_attempts = _get_write_retry_attempts()
         last_exc: Exception | None = None
-        for attempt in range(_WRITE_RETRY_ATTEMPTS):
+        for attempt in range(retry_attempts):
             try:
                 with self._connect() as conn:
                     conn.execute("BEGIN IMMEDIATE")
@@ -241,13 +346,14 @@ class StigmergicBoard:
 
     def _init_schema(self) -> None:
         # PRAGMA journal_mode=WAL cannot run inside an explicit transaction.
-        for attempt in range(_WRITE_RETRY_ATTEMPTS):
+        retry_attempts = _get_write_retry_attempts()
+        for attempt in range(retry_attempts):
             try:
                 with self._connect() as conn:
                     conn.execute("PRAGMA journal_mode=WAL")
                 break
             except sqlite3.OperationalError as exc:
-                if not _is_busy_error(exc) or attempt == _WRITE_RETRY_ATTEMPTS - 1:
+                if not _is_busy_error(exc) or attempt == retry_attempts - 1:
                     raise
                 time.sleep(min(0.05, 0.002 * (attempt + 1)) + random.uniform(0.0, 0.003))
 
@@ -314,7 +420,19 @@ class StigmergicBoard:
             )
             return pheromone
 
-        return self._run_write(_insert)
+        result = self._run_write(_insert)
+        _emit_stigmergy_decision_effect(
+            organ_id=_ORGAN_ID,
+            action="post",
+            consumer_id="fractalpus.commands.stigmergy_cmd",
+            activation_mechanism="fractalpus/stigmergic_board/board.py:StigmergicBoard.post",
+            before="unposted",
+            after=f"posted:{result.kind}",
+            receipt_id=result.pheromone_id,
+            effective=True,
+            ops_dir=self._infer_ops_dir(),
+        )
+        return result
 
     def get(self, pheromone_id: str) -> Pheromone | None:
         """Fetch a single pheromone by ID."""
@@ -323,7 +441,19 @@ class StigmergicBoard:
                 "SELECT * FROM pheromones WHERE pheromone_id = ?",
                 (str(pheromone_id),),
             ).fetchone()
-            return _row_to_pheromone(row) if row is not None else None
+            result = _row_to_pheromone(row) if row is not None else None
+        _emit_stigmergy_decision_effect(
+            organ_id=_ORGAN_ID,
+            action="get",
+            consumer_id="fractalpus.commands.stigmergy_cmd",
+            activation_mechanism="fractalpus/stigmergic_board/board.py:StigmergicBoard.get",
+            before="lookup",
+            after=f"found:{result.kind}" if result else "miss",
+            receipt_id=result.pheromone_id if result else f"get_miss:{pheromone_id}",
+            effective=result is not None,
+            ops_dir=self._infer_ops_dir(),
+        )
+        return result
 
     def reinforce(
         self,
@@ -366,7 +496,19 @@ class StigmergicBoard:
             )
             return updated
 
-        return self._run_write(_update)
+        updated = self._run_write(_update)
+        _emit_stigmergy_decision_effect(
+            organ_id=_ORGAN_ID,
+            action="reinforce",
+            consumer_id="fractalpus.commands.stigmergy_cmd",
+            activation_mechanism="fractalpus/stigmergic_board/board.py:StigmergicBoard.reinforce",
+            before="active",
+            after=f"access:{updated.access_count}" if updated else "miss",
+            receipt_id=updated.pheromone_id if updated else f"reinforce_miss:{pheromone_id}",
+            effective=updated is not None,
+            ops_dir=self._infer_ops_dir(),
+        )
+        return updated
 
     def supersede(self, pheromone_id: str, new_id: str | None = None) -> bool:
         """Mark a pheromone as superseded so it vanishes from recall immediately."""
@@ -383,7 +525,19 @@ class StigmergicBoard:
             )
             return cur.rowcount > 0
 
-        return self._run_write(_mark)
+        marked = self._run_write(_mark)
+        _emit_stigmergy_decision_effect(
+            organ_id=_ORGAN_ID,
+            action="supersede",
+            consumer_id="fractalpus.commands.stigmergy_cmd",
+            activation_mechanism="fractalpus/stigmergic_board/board.py:StigmergicBoard.supersede",
+            before="active",
+            after=f"superseded:{replacement}" if marked else "unchanged",
+            receipt_id=f"supersede:{pheromone_id}:{replacement}",
+            effective=bool(marked),
+            ops_dir=self._infer_ops_dir(),
+        )
+        return marked
 
     def recall(
         self,
@@ -440,6 +594,7 @@ class StigmergicBoard:
 
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
         hits = [item[2] for item in scored]
+        result = hits
 
         if reinforce_hits and hits:
             reinforced_hits: list[Pheromone] = []
@@ -458,9 +613,20 @@ class StigmergicBoard:
                     reinforced_hits.append(upd)
 
             self._run_write(_reinforce_batch)
-            return reinforced_hits
+            result = reinforced_hits
 
-        return hits
+        _emit_stigmergy_decision_effect(
+            organ_id=_ORGAN_ID,
+            action="recall",
+            consumer_id="fractalpus.autopilot.daemon_supervisor",
+            activation_mechanism="fractalpus/stigmergic_board/board.py:StigmergicBoard.recall",
+            before="query",
+            after=f"hits:{len(result)}",
+            receipt_id=f"recall:{len(result)}",
+            effective=bool(result),
+            ops_dir=self._infer_ops_dir(),
+        )
+        return result
 
     def sweep_expired(self, now: float | None = None) -> int:
         """Prune expired and superseded pheromones from the board."""
@@ -477,7 +643,19 @@ class StigmergicBoard:
             )
             return int(cur.rowcount)
 
-        return self._run_write(_prune)
+        removed = self._run_write(_prune)
+        _emit_stigmergy_decision_effect(
+            organ_id=_ORGAN_ID,
+            action="sweep_expired",
+            consumer_id="fractalpus.commands.stigmergy_cmd",
+            activation_mechanism="fractalpus/stigmergic_board/board.py:StigmergicBoard.sweep_expired",
+            before="unpruned",
+            after=f"removed:{removed}",
+            receipt_id=f"sweep:{removed}",
+            effective=removed > 0,
+            ops_dir=self._infer_ops_dir(),
+        )
+        return removed
 
     def export_snapshot(
         self,
@@ -499,6 +677,17 @@ class StigmergicBoard:
         tmp = target.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         os.replace(tmp, target)
+        _emit_stigmergy_decision_effect(
+            organ_id=_ORGAN_ID,
+            action="export_snapshot",
+            consumer_id="fractalpus.commands.stigmergy_cmd",
+            activation_mechanism="fractalpus/stigmergic_board/board.py:StigmergicBoard.export_snapshot",
+            before="in_db",
+            after=f"snapshot:{len(active)}",
+            receipt_id=f"snapshot:{len(active)}",
+            effective=True,
+            ops_dir=self._infer_ops_dir(),
+        )
         return target
 
     def digest_for_agent(
@@ -542,45 +731,54 @@ class StigmergicBoard:
         }
 
         api_key = os.environ.get("JEV_API_KEY", "").strip()
-        if not use_jev or not api_key or not hits:
-            return base_digest
+        if use_jev and api_key and hits:
+            try:
+                from fractalpus.jev_adapter import ask_pack
 
-        try:
-            from fractalpus.jev_adapter import ask_pack
-
-            state = {
-                "task": "stigmergic_board_digest",
-                "prefix": base_digest["prefix"],
-                "pheromones": [
-                    {
-                        "id": ph.pheromone_id,
-                        "kind": ph.kind,
-                        "scope": ph.scope,
-                        "summary": ph.summary,
-                    }
-                    for ph in hits
-                ],
-            }
-            questions = [
-                {
-                    "id": "has_blocking_hazard",
-                    "type": "noul",
-                    "instructions": "Is there an active repel hazard in this scope?",
+                state = {
+                    "task": "stigmergic_board_digest",
+                    "prefix": base_digest["prefix"],
+                    "pheromones": [
+                        {
+                            "id": ph.pheromone_id,
+                            "kind": ph.kind,
+                            "scope": ph.scope,
+                            "summary": ph.summary,
+                        }
+                        for ph in hits
+                    ],
                 }
-            ]
-            decision = ask_pack(
-                state,
-                questions,
-                model=HOSTED_JEV_MODEL_ID,
-                caller_scope="fractalpus.stigmergic_board.digest",
-            )
-            if getattr(decision, "status", None) == "ok":
-                in_tok = getattr(decision, "input_tokens", None)
-                out_tok = getattr(decision, "output_tokens", 0)
-                base_digest["digest_mode"] = "hosted_jev"
-                base_digest["estimated_cost_usd"] = estimate_hosted_jev_cost_usd(in_tok, out_tok)
-                base_digest["jev_decision"] = getattr(decision, "answers", None)
-        except Exception:
-            base_digest["digest_mode"] = "deterministic_fallback"
+                questions = [
+                    {
+                        "id": "has_blocking_hazard",
+                        "type": "noul",
+                        "instructions": "Is there an active repel hazard in this scope?",
+                    }
+                ]
+                decision = ask_pack(
+                    state,
+                    questions,
+                    model=HOSTED_JEV_MODEL_ID,
+                    caller_scope="fractalpus.stigmergic_board.digest",
+                )
+                if getattr(decision, "status", None) == "ok":
+                    in_tok = getattr(decision, "input_tokens", None)
+                    out_tok = getattr(decision, "output_tokens", 0)
+                    base_digest["digest_mode"] = "hosted_jev"
+                    base_digest["estimated_cost_usd"] = estimate_hosted_jev_cost_usd(in_tok, out_tok)
+                    base_digest["jev_decision"] = getattr(decision, "answers", None)
+            except Exception:
+                base_digest["digest_mode"] = "deterministic_fallback"
 
+        _emit_stigmergy_decision_effect(
+            organ_id=_ORGAN_ID,
+            action="digest_for_agent",
+            consumer_id="fractalpus.commands.stigmergy_cmd",
+            activation_mechanism="fractalpus/stigmergic_board/board.py:StigmergicBoard.digest_for_agent",
+            before="active_board",
+            after=f"digest:{base_digest['digest_mode']}:{len(hits)}",
+            receipt_id=f"digest:{base_digest['digest_mode']}:{len(hits)}",
+            effective=bool(hits),
+            ops_dir=self._infer_ops_dir(),
+        )
         return base_digest

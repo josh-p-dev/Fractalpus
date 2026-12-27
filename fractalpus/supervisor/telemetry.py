@@ -1,10 +1,7 @@
 """Supervisor cell: telemetry."""
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
-from typing import Callable
-from typing import Iterable
 import argparse
 import pathlib
 import tempfile
@@ -13,6 +10,7 @@ from fractalpus.supervisor.common import (
     _TELEMETRY_BOOL_KEYS,
     _TELEMETRY_INT_KEYS,
     _default_brain_roots,
+    _emit_supervisor_decision_effect,
     _is_finite_num,
     _parse_optional_bool,
     _read_json_dict_quiet,
@@ -74,6 +72,15 @@ def load_pcp_telemetry(
     """Load real observed PCP recovery telemetry for `conversation_id` (first matching JSON wins)."""
     cid = str(conversation_id or "").strip()
     if not cid:
+        _emit_supervisor_decision_effect(
+            module_name="telemetry",
+            action="load_pcp_telemetry",
+            consumer_id="supervisor.pcp_telemetry_consumer",
+            activation_mechanism="fractalpus.supervisor.telemetry:load_pcp_telemetry",
+            effective=False,
+            before={"conversation_id": ""},
+            after={"found": False, "reason": "empty_cid"},
+        )
         return {}
     safe_cid = _safe_cid(cid)
     candidates: list[pathlib.Path] = []
@@ -94,7 +101,18 @@ def load_pcp_telemetry(
         file_cid = str(data.get("conversation_id") or "").strip()
         if file_cid != cid:
             continue
-        return _extract_valid_telemetry(data)
+        result = _extract_valid_telemetry(data)
+        _emit_supervisor_decision_effect(
+            module_name="telemetry",
+            action="load_pcp_telemetry",
+            consumer_id="supervisor.pcp_telemetry_consumer",
+            activation_mechanism="fractalpus.supervisor.telemetry:load_pcp_telemetry",
+            effective=True,
+            before={"conversation_id": cid, "candidates_checked": len(candidates)},
+            after={"found": True, "source": str(path), "keys": sorted(result.keys())},
+            receipt_id=str(path),
+        )
+        return result
 
     for d in (search_dirs or []):
         if d is None:
@@ -112,7 +130,27 @@ def load_pcp_telemetry(
             if not isinstance(entry, dict):
                 continue
             if str(entry.get("conversation_id") or "").strip() == cid:
-                return _extract_valid_telemetry(entry)
+                result = _extract_valid_telemetry(entry)
+                _emit_supervisor_decision_effect(
+                    module_name="telemetry",
+                    action="load_pcp_telemetry",
+                    consumer_id="supervisor.pcp_telemetry_consumer",
+                    activation_mechanism="fractalpus.supervisor.telemetry:load_pcp_telemetry",
+                    effective=True,
+                    before={"conversation_id": cid, "search_dirs_count": len(search_dirs or [])},
+                    after={"found": True, "source": str(sidecar), "keys": sorted(result.keys())},
+                    receipt_id=str(sidecar),
+                )
+                return result
+    _emit_supervisor_decision_effect(
+        module_name="telemetry",
+        action="load_pcp_telemetry",
+        consumer_id="supervisor.pcp_telemetry_consumer",
+        activation_mechanism="fractalpus.supervisor.telemetry:load_pcp_telemetry",
+        effective=False,
+        before={"conversation_id": cid, "candidates_checked": len(candidates)},
+        after={"found": False, "reason": "not_found"},
+    )
     return {}
 
 
@@ -185,4 +223,13 @@ def _aggregate_child_telemetry(
         agg["ci_caught"] = any(bool_buckets["ci_caught"])
     if bool_buckets["ci_passed"]:
         agg["ci_passed"] = all(bool_buckets["ci_passed"])
+    _emit_supervisor_decision_effect(
+        module_name="telemetry",
+        action="aggregate_child_telemetry",
+        consumer_id="supervisor.child_telemetry_consumer",
+        activation_mechanism="fractalpus.supervisor.telemetry:_aggregate_child_telemetry",
+        effective=children_reported > 0,
+        before={"children_count": len(children)},
+        after={"children_reported": children_reported, "keys": sorted(agg.keys())},
+    )
     return agg, children_reported

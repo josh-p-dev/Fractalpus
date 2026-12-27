@@ -1,6 +1,7 @@
 """Zero-Trust Cryptographic Action-Provenance Merkle Ledger (SLSA-for-Agents)."""
 
 from fractalpus.merkle_provenance.ledger import (
+    APPEND_ENTRY_EVENT,
     EMPTY_TREE_ROOT,
     GENESIS_HASH,
     LEAF_DOMAIN_PREFIX,
@@ -29,6 +30,7 @@ from fractalpus.merkle_provenance.ledger import (
     verify_checkpoint_signature,
 )
 from fractalpus.merkle_provenance.verifier import (
+    VERIFY_RELEASE_EVENT,
     LedgerAuditResult,
     VerificationResult,
     verify_consistency_proof,
@@ -39,6 +41,7 @@ from fractalpus.merkle_provenance.verifier import (
 )
 
 __all__ = [
+    "APPEND_ENTRY_EVENT",
     "EMPTY_TREE_ROOT",
     "GENESIS_HASH",
     "LEAF_DOMAIN_PREFIX",
@@ -46,6 +49,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "SLSA_PREDICATE_TYPE",
     "VALID_ACTION_TYPES",
+    "VERIFY_RELEASE_EVENT",
     "CheckpointSignature",
     "ConsistencyProof",
     "InclusionProof",

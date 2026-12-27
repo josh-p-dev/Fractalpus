@@ -12,6 +12,8 @@ import hashlib
 import heapq
 import hmac
 import json
+import os
+from pathlib import Path
 import threading
 import time
 from typing import Any
@@ -69,6 +71,61 @@ __all__ = [
     "ChoreographyRunReport",
     "SwarmChoreographer",
 ]
+
+
+def _emit_cul_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.swarm_choreographer"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 class ChoreographyError(CulError):
@@ -343,11 +400,35 @@ class ChoreographyGraph:
             seen_deps: set[str] = set()
             for dep in node.depends_on:
                 if dep == nid:
+                    _emit_cul_decision_effect(
+                        action="graph_validate",
+                        consumer_id="fractalpus.cul.swarm_choreographer.execute_graph",
+                        activation_mechanism="choreography_graph_topo_validation",
+                        before="unvalidated_graph",
+                        after=f"cycle_error:self_dependency:{nid}",
+                        receipt_id=f"graph_validate:self_dep:{nid}",
+                        effective=False,
+                        detail={"node_id": nid, "error_type": "ChoreographyCycleError"},
+                    )
                     raise ChoreographyCycleError(
                         f"Node {nid!r} cannot depend on itself",
                         details={"node_id": nid},
                     )
                 if dep not in self._nodes:
+                    _emit_cul_decision_effect(
+                        action="graph_validate",
+                        consumer_id="fractalpus.cul.swarm_choreographer.execute_graph",
+                        activation_mechanism="choreography_graph_topo_validation",
+                        before="unvalidated_graph",
+                        after=f"cycle_error:missing_dependency:{nid}:{dep}",
+                        receipt_id=f"graph_validate:missing_dep:{nid}:{dep}",
+                        effective=False,
+                        detail={
+                            "node_id": nid,
+                            "missing_dependency": dep,
+                            "error_type": "ChoreographyCycleError",
+                        },
+                    )
                     raise ChoreographyCycleError(
                         f"Node {nid!r} depends on missing node {dep!r}",
                         details={"node_id": nid, "missing_dependency": dep},
@@ -376,6 +457,19 @@ class ChoreographyGraph:
             cycle_nodes = sorted(
                 nid for nid, deg in in_degree.items() if deg > 0
             )
+            _emit_cul_decision_effect(
+                action="graph_validate",
+                consumer_id="fractalpus.cul.swarm_choreographer.execute_graph",
+                activation_mechanism="choreography_graph_topo_validation",
+                before="unvalidated_graph",
+                after=f"cycle_error:{len(cycle_nodes)}_nodes",
+                receipt_id=f"graph_validate:cycle:{len(cycle_nodes)}",
+                effective=False,
+                detail={
+                    "cycle_nodes": cycle_nodes,
+                    "error_type": "ChoreographyCycleError",
+                },
+            )
             raise ChoreographyCycleError(
                 f"Cycle detected in choreography graph involving: {cycle_nodes}",
                 details={"cycle_nodes": cycle_nodes},
@@ -392,11 +486,38 @@ class ChoreographyGraph:
                 if node.reversibility == ReversibilityClass.IRREVERSIBLE_EXTERNAL
             )
             if irreversible:
+                _emit_cul_decision_effect(
+                    action="graph_validate",
+                    consumer_id="fractalpus.cul.swarm_choreographer.execute_graph",
+                    activation_mechanism="choreography_graph_reversibility_gate",
+                    before="topo_validated_graph",
+                    after=f"irreversible_rejected:{len(irreversible)}_nodes",
+                    receipt_id=f"graph_validate:irreversible:{len(irreversible)}",
+                    effective=False,
+                    detail={
+                        "irreversible_nodes": irreversible,
+                        "allow_irreversible": allow_irreversible,
+                        "error_type": "IrreversibleActionError",
+                    },
+                )
                 raise IrreversibleActionError(
                     "Graph contains IRREVERSIBLE_EXTERNAL nodes without "
                     f"allow_irreversible=True: {irreversible}",
                     details={"irreversible_nodes": irreversible},
                 )
+        _emit_cul_decision_effect(
+            action="graph_validate",
+            consumer_id="fractalpus.cul.swarm_choreographer.execute_graph",
+            activation_mechanism="choreography_graph_validation",
+            before="unvalidated_graph",
+            after=f"validated_topo:{len(order)}_nodes",
+            receipt_id=f"graph_validate:ok:{len(order)}",
+            effective=True,
+            detail={
+                "node_count": len(order),
+                "allow_irreversible": allow_irreversible,
+            },
+        )
         return order
 
     def topological_waves(self) -> list[list[str]]:
@@ -886,6 +1007,19 @@ class SwarmChoreographer:
         )
         with run_state.lock:
             run_state.visual_assertion_receipts.append(final_receipt)
+        _emit_cul_decision_effect(
+            action="visual_assertion",
+            consumer_id="fractalpus.cul.swarm_choreographer._execute_node",
+            activation_mechanism="visual_assertion_fail_fast",
+            before=f"{receipt.node_id}:{receipt.phase}:checking",
+            after=f"{receipt.node_id}:{receipt.phase}:failed",
+            receipt_id=f"{receipt.node_id}:{receipt.phase}",
+            effective=False,
+            detail={
+                "check_mode": receipt.check_mode,
+                "failure_reason": receipt.failure_reason,
+            },
+        )
         return VisualAssertionError(
             f"Visual {receipt.phase}-assertion failed for node {receipt.node_id!r}: "
             f"{receipt.failure_reason}",
@@ -935,6 +1069,16 @@ class SwarmChoreographer:
                 raise self._fail_visual_assertion(run_state, receipt, start_mono)
             with run_state.lock:
                 run_state.visual_assertion_receipts.append(receipt)
+            _emit_cul_decision_effect(
+                action="visual_assertion",
+                consumer_id="fractalpus.cul.swarm_choreographer._execute_node",
+                activation_mechanism="visual_assertion_evaluation",
+                before=f"{receipt.node_id}:{receipt.phase}:checking",
+                after=f"{receipt.node_id}:{receipt.phase}:passed:{receipt.check_mode}",
+                receipt_id=f"{receipt.node_id}:{receipt.phase}",
+                effective=True,
+                detail={"check_mode": receipt.check_mode},
+            )
             return receipt
 
         frame_sha256 = hashlib.sha256(frame_bytes).hexdigest()
@@ -1125,6 +1269,19 @@ class SwarmChoreographer:
                     )
                     with run_state.lock:
                         run_state.visual_assertion_receipts.append(receipt)
+                    _emit_cul_decision_effect(
+                        action="visual_assertion",
+                        consumer_id="fractalpus.cul.swarm_choreographer._execute_node",
+                        activation_mechanism="visual_assertion_evaluation",
+                        before=f"{receipt.node_id}:{receipt.phase}:checking",
+                        after=f"{receipt.node_id}:{receipt.phase}:passed:{receipt.check_mode}",
+                        receipt_id=f"{receipt.node_id}:{receipt.phase}",
+                        effective=True,
+                        detail={
+                            "check_mode": receipt.check_mode,
+                            "jev_status": receipt.jev_status,
+                        },
+                    )
                     return receipt
 
                 # Unkeyed / non-ok status -> deterministic fallback
@@ -1156,6 +1313,19 @@ class SwarmChoreographer:
                     raise self._fail_visual_assertion(run_state, receipt, start_mono)
                 with run_state.lock:
                     run_state.visual_assertion_receipts.append(receipt)
+                _emit_cul_decision_effect(
+                    action="visual_assertion",
+                    consumer_id="fractalpus.cul.swarm_choreographer._execute_node",
+                    activation_mechanism="visual_assertion_evaluation",
+                    before=f"{receipt.node_id}:{receipt.phase}:checking",
+                    after=f"{receipt.node_id}:{receipt.phase}:passed:{receipt.check_mode}",
+                    receipt_id=f"{receipt.node_id}:{receipt.phase}",
+                    effective=True,
+                    detail={
+                        "check_mode": receipt.check_mode,
+                        "jev_status": receipt.jev_status,
+                    },
+                )
                 return receipt
             except VisualAssertionError:
                 raise
@@ -1188,6 +1358,20 @@ class SwarmChoreographer:
                     ) from exc
                 with run_state.lock:
                     run_state.visual_assertion_receipts.append(receipt)
+                _emit_cul_decision_effect(
+                    action="visual_assertion",
+                    consumer_id="fractalpus.cul.swarm_choreographer._execute_node",
+                    activation_mechanism="visual_assertion_evaluation",
+                    before=f"{receipt.node_id}:{receipt.phase}:checking",
+                    after=f"{receipt.node_id}:{receipt.phase}:passed:{receipt.check_mode}",
+                    receipt_id=f"{receipt.node_id}:{receipt.phase}",
+                    effective=True,
+                    crash_count=1,
+                    detail={
+                        "check_mode": receipt.check_mode,
+                        "jev_status": receipt.jev_status,
+                    },
+                )
                 return receipt
 
         elapsed = (time.monotonic() - start_mono) * 1000.0
@@ -1206,6 +1390,16 @@ class SwarmChoreographer:
         )
         with run_state.lock:
             run_state.visual_assertion_receipts.append(receipt)
+        _emit_cul_decision_effect(
+            action="visual_assertion",
+            consumer_id="fractalpus.cul.swarm_choreographer._execute_node",
+            activation_mechanism="visual_assertion_evaluation",
+            before=f"{receipt.node_id}:{receipt.phase}:checking",
+            after=f"{receipt.node_id}:{receipt.phase}:passed:{receipt.check_mode}",
+            receipt_id=f"{receipt.node_id}:{receipt.phase}",
+            effective=True,
+            detail={"check_mode": receipt.check_mode},
+        )
         return receipt
 
     def _unwind_checkpoint(
@@ -1364,6 +1558,16 @@ class SwarmChoreographer:
 
         try:
             if run_state.abort_event.is_set():
+                _emit_cul_decision_effect(
+                    action="node_execute",
+                    consumer_id="fractalpus.cul.swarm_choreographer.execute_graph",
+                    activation_mechanism="choreography_node_execution",
+                    before=f"{node.node_id}:pending",
+                    after=f"{node.node_id}:SKIPPED_UPSTREAM_FAILED",
+                    receipt_id=f"{run_state.run_id}:{node.node_id}",
+                    effective=False,
+                    detail={"node_id": node.node_id, "status": "SKIPPED_UPSTREAM_FAILED"},
+                )
                 return NodeExecutionResult(
                     node_id=node.node_id,
                     lane_id=node.lane_id,
@@ -1658,6 +1862,20 @@ class SwarmChoreographer:
                     run_state.watchable_vd_by_node[node.node_id] = updated_vd
                     run_state.watchable_vd_events.append(updated_vd)
 
+            _emit_cul_decision_effect(
+                action="node_execute",
+                consumer_id="fractalpus.cul.swarm_choreographer.execute_graph",
+                activation_mechanism="choreography_node_execution",
+                before=f"{node.node_id}:pending",
+                after=f"{node.node_id}:COMPLETED",
+                receipt_id=f"{run_state.run_id}:{node.node_id}",
+                effective=True,
+                detail={
+                    "node_id": node.node_id,
+                    "lane_id": node.lane_id,
+                    "status": "COMPLETED",
+                },
+            )
             return NodeExecutionResult(
                 node_id=node.node_id,
                 lane_id=node.lane_id,
@@ -1683,6 +1901,22 @@ class SwarmChoreographer:
                     exc,
                     mark_prior_result_rolled_back=False,
                 )
+            _emit_cul_decision_effect(
+                action="node_execute",
+                consumer_id="fractalpus.cul.swarm_choreographer.execute_graph",
+                activation_mechanism="choreography_node_execution",
+                before=f"{node.node_id}:running",
+                after=f"{node.node_id}:FAILED:KillSwitchError",
+                receipt_id=f"{run_state.run_id}:{node.node_id}",
+                effective=False,
+                crash_count=1,
+                detail={
+                    "node_id": node.node_id,
+                    "lane_id": node.lane_id,
+                    "status": "FAILED",
+                    "error_type": type(exc).__name__,
+                },
+            )
             return NodeExecutionResult(
                 node_id=node.node_id,
                 lane_id=node.lane_id,
@@ -1743,6 +1977,23 @@ class SwarmChoreographer:
             except (OSError, TimeoutError):
                 pass
 
+            node_status = "ROLLED_BACK" if rolled_back_self else "FAILED"
+            _emit_cul_decision_effect(
+                action="node_execute",
+                consumer_id="fractalpus.cul.swarm_choreographer.execute_graph",
+                activation_mechanism="choreography_node_execution",
+                before=f"{node.node_id}:running",
+                after=f"{node.node_id}:{node_status}:VisualAssertionError",
+                receipt_id=f"{run_state.run_id}:{node.node_id}",
+                effective=False,
+                crash_count=1,
+                detail={
+                    "node_id": node.node_id,
+                    "lane_id": node.lane_id,
+                    "status": node_status,
+                    "error_type": type(exc).__name__,
+                },
+            )
             return NodeExecutionResult(
                 node_id=node.node_id,
                 lane_id=node.lane_id,
@@ -1752,7 +2003,7 @@ class SwarmChoreographer:
                     if surface_lease is not None
                     else node.surface.surface_id
                 ),
-                status="ROLLED_BACK" if rolled_back_self else "FAILED",
+                status=node_status,
                 error_type=type(exc).__name__,
                 error_message=str(exc),
                 fencing_token=fencing_token,
@@ -1808,6 +2059,22 @@ class SwarmChoreographer:
             except (OSError, TimeoutError):
                 pass
 
+            _emit_cul_decision_effect(
+                action="node_execute",
+                consumer_id="fractalpus.cul.swarm_choreographer.execute_graph",
+                activation_mechanism="choreography_node_execution",
+                before=f"{node.node_id}:running",
+                after=f"{node.node_id}:{node_status}:{type(exc).__name__}",
+                receipt_id=f"{run_state.run_id}:{node.node_id}",
+                effective=False,
+                crash_count=1,
+                detail={
+                    "node_id": node.node_id,
+                    "lane_id": node.lane_id,
+                    "status": node_status,
+                    "error_type": type(exc).__name__,
+                },
+            )
             return NodeExecutionResult(
                 node_id=node.node_id,
                 lane_id=node.lane_id,
@@ -1980,6 +2247,20 @@ class SwarmChoreographer:
                     run_state.kill_switch_exc,
                     only_completed_results=True,
                 )
+                _emit_cul_decision_effect(
+                    action="graph_execute",
+                    consumer_id="fractalpus.cul.swarm_choreographer",
+                    activation_mechanism="choreography_graph_execution",
+                    before=f"{actual_run_id}:running",
+                    after=f"{actual_run_id}:ABORTED:KillSwitchError",
+                    receipt_id=actual_run_id,
+                    effective=False,
+                    detail={
+                        "run_status": "KILL_SWITCH",
+                        "error_type": type(run_state.kill_switch_exc).__name__,
+                        "node_count": len(nodes),
+                    },
+                )
                 raise run_state.kill_switch_exc
 
             if failed_node_ids and (
@@ -2050,6 +2331,21 @@ class SwarmChoreographer:
                     run_status = "FAILED"
                     isolated_siblings = tuple(completed_nodes)
 
+                _emit_cul_decision_effect(
+                    action="graph_execute",
+                    consumer_id="fractalpus.cul.swarm_choreographer",
+                    activation_mechanism="choreography_graph_execution",
+                    before=f"{actual_run_id}:running",
+                    after=f"{actual_run_id}:{run_status}",
+                    receipt_id=actual_run_id,
+                    effective=(run_status == "COMMITTED"),
+                    detail={
+                        "run_status": run_status,
+                        "node_count": len(nodes),
+                        "completed_count": len(completed_nodes),
+                        "failed_count": len(failed_node_ids),
+                    },
+                )
                 return ChoreographyRunReport(
                     run_id=actual_run_id,
                     status=run_status,

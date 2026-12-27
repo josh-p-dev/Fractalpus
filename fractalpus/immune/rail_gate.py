@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+import os
 import posixpath
 import re
 from typing import Any
@@ -373,6 +374,63 @@ def check_path_surface_segments(target: str) -> None:
                 )
 
 
+def _emit_rail_gate_decision_effect(
+    *,
+    action: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.immune.rail_gate"
+    consumer_id = "fractalpus.immune.mutation_gate_consumer"
+    surface = "pre_tool_use"
+    event = "immune.rail_gate.immutable_rail_validation"
+    activation_mechanism = f"{surface}:{event}"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=activation_mechanism,
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"surface": surface, "event": event, "action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _rail_result(
     allowed: bool,
     exit_code: int,
@@ -459,8 +517,29 @@ def check_immutable_rails_fail_closed(
         if (config_before is not None or config_after is not None) and not checked:
             check_config_mutation(".ops/fractalpus.json", config_before, config_after)
     except ImmutableRailViolation as exc:
-        return _rail_result(False, EXIT_IMMUTABLE_RAIL, exc.violation_code, exc.target, exc.reason, raw_fallback)
-    return _rail_result(True, EXIT_OK, "", "", "all_rails_clear", checked)
+        res = _rail_result(False, EXIT_IMMUTABLE_RAIL, exc.violation_code, exc.target, exc.reason, raw_fallback)
+    else:
+        res = _rail_result(True, EXIT_OK, "", "", "all_rails_clear", checked)
+    repo_ops = Path(repo_root) / ".ops" if repo_root is not None else None
+    eff_ops = (
+        None
+        if os.environ.get("FRACTALPUS_OPS_DIR")
+        else (repo_ops if repo_ops is not None and repo_ops.is_dir() else None)
+    )
+    _emit_rail_gate_decision_effect(
+        action="check_immutable_rails_fail_closed",
+        before="unvalidated_mutation",
+        after="allowed" if res.allowed else f"blocked:{res.violation_code}",
+        receipt_id=res.receipt_sha256,
+        effective=True,
+        ops_dir=eff_ops,
+        detail={
+            "allowed": res.allowed,
+            "violation_code": res.violation_code,
+            "target_count": len(res.checked_targets),
+        },
+    )
+    return res
 
 
 def validate_targets_immutable_rails(
@@ -512,4 +591,28 @@ def validate_targets_immutable_rails(
         except Exception as exc:
             violations.append(f"Diff rail validation error: {type(exc).__name__}: {exc}")
 
-    return (len(violations) == 0, violations)
+    ok = len(violations) == 0
+    if os.environ.get("FRACTALPUS_OPS_DIR"):
+        eff_ops: Path | str | None = None
+    elif ops_dir is not None:
+        eff_ops = ops_dir
+    else:
+        repo_ops = Path(repo_root) / ".ops" if repo_root is not None else None
+        eff_ops = repo_ops if repo_ops is not None and repo_ops.is_dir() else None
+    _emit_rail_gate_decision_effect(
+        action="validate_targets_immutable_rails",
+        before="unvalidated_targets",
+        after="allowed" if ok else f"blocked:{len(violations)}",
+        receipt_id=sha256_canonical_json(
+            {"targets": targets, "allowed": ok, "violation_count": len(violations)}
+        )[:16],
+        effective=bool(targets or diff_text),
+        ops_dir=eff_ops,
+        detail={
+            "allowed": ok,
+            "violation_count": len(violations),
+            "target_count": len(targets),
+            "has_diff": bool(diff_text),
+        },
+    )
+    return (ok, violations)

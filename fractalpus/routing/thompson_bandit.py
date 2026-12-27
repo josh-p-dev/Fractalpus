@@ -18,6 +18,7 @@ import math
 from pathlib import Path
 import random
 import sqlite3
+import time
 from typing import Any
 
 from fractalpus.budget.ledger import (
@@ -543,7 +544,9 @@ class ContextualThompsonBandit:
         cost_weight: float = 1.0,
         latency_weight: float = 0.01,
         default_gears: Sequence[str] = BANDIT_GEARS,
+        ops_dir: str | Path | None = None,
     ) -> None:
+        self._ops_dir = Path(ops_dir) if ops_dir is not None else None
         self.prior_alpha = float(prior_alpha)
         self.prior_beta = float(prior_beta)
         self.min_obs_for_dominance = int(min_obs_for_dominance)
@@ -1057,7 +1060,7 @@ class ContextualThompsonBandit:
         require_verified: bool = True,
         **kwargs: Any,
     ) -> ContextualThompsonBandit:
-        bandit = cls(**kwargs)
+        bandit = cls(ops_dir=ops_dir, **kwargs)
         bandit.ingest_ops_dir(ops_dir, require_verified=require_verified)
         return bandit
 
@@ -1130,8 +1133,10 @@ class ContextualThompsonBandit:
         cfg: dict[str, Any] | None = None,
         task_spec: Mapping[str, Any] | None = None,
         feature_vector: RoutingFeatureVectorV1 | None = None,
+        emit_ledger: bool = True,
     ) -> BanditSelection:
         _ = cfg  # Reserved for future catalog-driven overrides.
+        t0 = time.perf_counter()
         clamped_u = _clamp_unit_float(epistemic_uncertainty)
         candidates = self._candidate_gears(
             min_gear=min_gear,
@@ -1293,7 +1298,7 @@ class ContextualThompsonBandit:
                     win_count += 1
             propensity = max(1e-6, min(1.0, round((win_count + 1.0) / (mc_draws + len(candidates)), 6)))
 
-        return BanditSelection(
+        selection = BanditSelection(
             context_key=ctx.as_str(),
             selected_gear=best_gear,
             posterior_mean=best_post.mean_pass_prob,
@@ -1315,6 +1320,66 @@ class ContextualThompsonBandit:
             feature_vector=rfv.to_dict(),
         )
 
+        elapsed_ms = max(0.001, round((time.perf_counter() - t0) * 1000.0, 3))
+        if emit_ledger:
+            self._record_route(selection, pre_shift_gear, task_spec, elapsed_ms=elapsed_ms)
+        return selection
+
+    def _record_route(
+        self,
+        selection: BanditSelection,
+        pre_shift_gear: str,
+        task_spec: Mapping[str, Any] | None,
+        *,
+        elapsed_ms: float = 0.001,
+    ) -> None:
+        """Record the pre-dispatch recommendation, before downstream safety clamps."""
+        if self._ops_dir is None or not Path(self._ops_dir).is_dir():
+            return
+        from fractalpus.effective_work import DECISION_CONTRACT_SCHEMA, DECISION_EFFECT_SCHEMA
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        # Both auto-transmission and gear_shifting ignore unshifted prior draws.
+        eligible = selection.has_empirical_evidence or selection.shifted_for_uncertainty
+        before = pre_shift_gear if selection.shifted_for_uncertainty else None
+        after = selection.selected_gear if eligible else None
+        spec = task_spec or {}
+        provenance = "live_execution"
+        if spec.get("dry_run"):
+            provenance = "dry_run"
+        elif spec.get("synthetic_test") or spec.get("fixture"):
+            provenance = "synthetic_test"
+
+        record_organ_activation(
+            __name__,
+            ops_dir=self._ops_dir,
+            phase="bus_pre_dispatch",
+            invoked=True,
+            effective=eligible,
+            provenance=provenance,
+            detail={
+                "surface": "bus_pre_dispatch",
+                "event": "gear_route_selected",
+                "source": selection.source,
+                "selected_gear": selection.selected_gear,
+                "feature_hash": selection.feature_hash,
+                "shifted_for_uncertainty": selection.shifted_for_uncertainty,
+                "elapsed_ms": elapsed_ms,
+            },
+            decision_contract={
+                "schema_version": DECISION_CONTRACT_SCHEMA,
+                "producer_id": __name__,
+                "identified_consumer": "fractalpus.auto_transmission.select_transmission_gear_and_model",
+                "activation_mechanism": "bus_pre_dispatch",
+                "default_on": True,
+            },
+            decision_effect={
+                "schema_version": DECISION_EFFECT_SCHEMA,
+                "producer_id": __name__,
+                "behavioral_delta": {"before": before, "after": after, "changed": before != after},
+            },
+        )
+
     def recommend_calibrated_gear(
         self,
         *,
@@ -1332,6 +1397,7 @@ class ContextualThompsonBandit:
         cfg: dict[str, Any] | None = None,
         task_spec: Mapping[str, Any] | None = None,
         feature_vector: RoutingFeatureVectorV1 | None = None,
+        emit_ledger: bool = True,
     ) -> BanditSelection:
         """Select a gear calibrated by empirical posteriors and epistemic uncertainty."""
         return self.select(
@@ -1349,6 +1415,7 @@ class ContextualThompsonBandit:
             cfg=cfg,
             task_spec=task_spec,
             feature_vector=feature_vector,
+            emit_ledger=emit_ledger,
         )
 
 

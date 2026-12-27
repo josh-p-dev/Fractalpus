@@ -8,6 +8,7 @@ based on task kind, latency budget, reasoning requirement, and privacy mode.
 from __future__ import annotations
 
 import json
+import math
 import time
 from typing import Any
 import urllib.error
@@ -20,6 +21,7 @@ __all__ = [
     "RECOMMENDED_MODEL",
     "VALID_ROUTING_MODES",
     "fetch_endpoints_snapshot",
+    "normalize_budget_policy",
     "select_provider_route",
     "why_recommended_deepseek_v41_1214",
 ]
@@ -53,8 +55,71 @@ _DEEP_REASONING_TASKS = frozenset({
     "decision_compiler",
     "root_cause_forensics",
 })
+_HYPER_SQUAD_TASKS = frozenset({
+    "hyper_squad",
+    "sovereign_sweep",
+    "high_throughput",
+})
+_UNCAPPED_BUDGET_TOKENS = frozenset({
+    "",
+    "unlimited",
+    "none",
+    "null",
+    "uncapped",
+    "inf",
+    "infinity",
+})
 
 _ENDPOINTS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def normalize_budget_policy(
+    daily_budget_usd: float | str | None = None,
+) -> dict[str, Any]:
+    """Normalize an optional daily USD budget into a canonical policy dict.
+
+    ``None`` and case-insensitive uncapped tokens (``""``, ``"unlimited"``,
+    ``"none"``, ``"null"``, ``"uncapped"``, ``"inf"``, ``"infinity"``) return
+    an uncapped policy. Positive finite numeric values (or numeric strings)
+    return a capped policy. Booleans, non-positive values, ``NaN``, numeric
+    ``Inf``, and invalid strings/types raise ``ValueError``.
+    """
+    if daily_budget_usd is None:
+        return {"daily_budget_usd": None, "uncapped": True, "mode": "unlimited"}
+
+    if isinstance(daily_budget_usd, bool):
+        raise ValueError(
+            "daily_budget_usd must be a positive finite number or uncapped token, not bool."
+        )
+
+    if isinstance(daily_budget_usd, str):
+        cleaned = daily_budget_usd.strip().lower()
+        if cleaned in _UNCAPPED_BUDGET_TOKENS:
+            return {"daily_budget_usd": None, "uncapped": True, "mode": "unlimited"}
+        try:
+            value = float(cleaned)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid daily_budget_usd string: {daily_budget_usd!r}"
+            ) from exc
+    elif isinstance(daily_budget_usd, (int, float)):
+        try:
+            value = float(daily_budget_usd)
+        except OverflowError as exc:
+            raise ValueError(
+                f"Invalid daily_budget_usd value: {daily_budget_usd!r}"
+            ) from exc
+    else:
+        raise ValueError(
+            f"Unsupported daily_budget_usd type: {type(daily_budget_usd).__name__}"
+        )
+
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(
+            f"daily_budget_usd must be a positive finite number, got {daily_budget_usd!r}."
+        )
+
+    return {"daily_budget_usd": value, "uncapped": False, "mode": "capped"}
 
 
 def select_provider_route(
@@ -65,6 +130,8 @@ def select_provider_route(
     needs_reasoning: bool = False,
     privacy_mode: str = "standard",
     model: str = RECOMMENDED_MODEL,
+    daily_budget_usd: float | str | None = None,
+    auto_provider_routing: bool = True,
 ) -> dict[str, Any]:
     """Select the optimal OpenRouter provider routing configuration.
 
@@ -75,7 +142,9 @@ def select_provider_route(
     - ``deep_reasoning``: ``auto_composer``, ``decision_compiler``,
       ``root_cause_forensics``, or ``needs_reasoning=True`` -> high reasoning
       effort with parameter enforcement.
-    - ``nitro``: ``interactive_hook``, ``pre_tool_use``, ``live_triage``, or
+    - ``nitro``: ``hyper_squad``, ``sovereign_sweep``, ``high_throughput``
+      (no ``max_price`` throttling so all 59+ healthy OpenRouter providers stay
+      eligible), plus ``interactive_hook``, ``pre_tool_use``, ``live_triage``, or
       ``latency_budget_ms <= 600`` -> throughput-sorted low-TTFT routing.
     - ``floor``: ``bulk_logs``, ``sleep_consolidation``, ``trace_mining``,
       ``batch_summarize`` -> price-sorted with strict ``max_price`` guard.
@@ -83,6 +152,8 @@ def select_provider_route(
       ``context_membrane``, ``smartscript_json``, etc. -> high-uptime balanced
       routing that blocks ``$0.90/$3.65`` Ultrafast price spikes.
     """
+    budget_policy = normalize_budget_policy(daily_budget_usd)
+    auto_routing = bool(auto_provider_routing)
     norm_task = str(task_kind or "general").strip().lower()
     norm_privacy = str(privacy_mode or "standard").strip().lower()
     base_url = OPENROUTER_BASE_URL
@@ -93,7 +164,7 @@ def select_provider_route(
             base_url = EU_OPENROUTER_BASE_URL
         provider: dict[str, Any] = {
             "data_collection": "deny",
-            "allow_fallbacks": True,
+            "allow_fallbacks": auto_routing,
         }
         reasoning: dict[str, Any] = {
             "effort": "high" if needs_reasoning else "none",
@@ -107,12 +178,23 @@ def select_provider_route(
         mode = "deep_reasoning"
         provider = {
             "require_parameters": True,
-            "allow_fallbacks": True,
+            "allow_fallbacks": auto_routing,
         }
         reasoning = {"effort": "high"}
         rationale = (
             "Deep reasoning mode with effort='high' and require_parameters=True "
             "for complex synthesis, decision compilation, or root-cause forensics."
+        )
+    elif norm_task in _HYPER_SQUAD_TASKS:
+        mode = "nitro"
+        provider = {
+            "sort": "throughput",
+            "allow_fallbacks": auto_routing,
+        }
+        reasoning = {"effort": "none"}
+        rationale = (
+            "Hyper-squad throughput-sorted nitro mode with no max_price throttling "
+            "so all 59+ healthy OpenRouter providers stay eligible."
         )
     elif norm_task in _NITRO_TASKS or (
         latency_budget_ms is not None and int(latency_budget_ms) <= 600
@@ -120,7 +202,7 @@ def select_provider_route(
         mode = "nitro"
         provider = {
             "sort": "throughput",
-            "allow_fallbacks": True,
+            "allow_fallbacks": auto_routing,
         }
         reasoning = {"effort": "none"}
         rationale = (
@@ -131,7 +213,7 @@ def select_provider_route(
         mode = "floor"
         provider = {
             "sort": "price",
-            "allow_fallbacks": True,
+            "allow_fallbacks": auto_routing,
             "max_price": {"prompt": 0.05, "completion": 0.30},
         }
         reasoning = {"effort": "none"}
@@ -142,7 +224,7 @@ def select_provider_route(
     else:
         mode = "balanced"
         provider = {
-            "allow_fallbacks": True,
+            "allow_fallbacks": auto_routing,
             "require_parameters": True,
             "max_price": {"prompt": 0.16, "completion": 0.65},
         }
@@ -163,6 +245,10 @@ def select_provider_route(
         "provider": provider,
         "reasoning": reasoning,
         "rationale": rationale,
+        "daily_budget_usd": budget_policy["daily_budget_usd"],
+        "uncapped": budget_policy["uncapped"],
+        "budget_mode": budget_policy["mode"],
+        "auto_provider_routing": auto_routing,
     }
 
 

@@ -443,15 +443,94 @@ def _parse_iso_ts(value: Any) -> float | None:
     return dt.timestamp()
 
 
+def _safe_telemetry_digest(value: Any) -> str:
+    """Return an opaque 12-hex SHA-256 digest without raising on surrogate paths."""
+    try:
+        raw = str(value).encode("utf-8", errors="surrogateescape")
+    except Exception:
+        raw = repr(value).encode("utf-8", errors="replace")
+    return hashlib.sha256(raw).hexdigest()[:12]
+
+
+def _emit_cul_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.visual_qa_runner"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": max(0, int(crash_count)),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def validate_private_capture_path(
     path: str | Path,
     *,
     repo_root: str | Path | None = None,
 ) -> Path:
     """Validate that a capture path stays outside git repos and the legacy tempdir."""
+    path_digest = _safe_telemetry_digest(path)
     try:
         resolved = _canonical_validate_private_capture_path(path, repo_root=repo_root)
     except PrivatePathViolationError as exc:
+        _emit_cul_decision_effect(
+            action="validate_private_capture_path",
+            consumer_id="fractalpus.cul.visual_qa_runner.run_visual_qa",
+            activation_mechanism="private_path_containment_gate",
+            before=f"unvalidated:{path_digest}",
+            after="rejected:private_path_violation",
+            receipt_id=f"vqa_path:{path_digest}",
+            effective=False,
+            crash_count=0,
+            detail={
+                "reason_code": "private_path_violation",
+                "path_digest": path_digest,
+            },
+        )
         raise CaptureContainmentError(str(exc)) from exc
 
     raw_path = Path(path).expanduser()
@@ -462,10 +541,39 @@ def validate_private_capture_path(
     for candidate in (logical, resolved):
         for legacy in (legacy_resolved, legacy_raw):
             if _is_same_or_relative(candidate, legacy):
+                _emit_cul_decision_effect(
+                    action="validate_private_capture_path",
+                    consumer_id="fractalpus.cul.visual_qa_runner.run_visual_qa",
+                    activation_mechanism="private_path_containment_gate",
+                    before=f"unvalidated:{path_digest}",
+                    after="rejected:legacy_tempdir",
+                    receipt_id=f"vqa_path:{path_digest}",
+                    effective=False,
+                    crash_count=0,
+                    detail={
+                        "reason_code": "legacy_tempdir",
+                        "path_digest": path_digest,
+                    },
+                )
                 raise CaptureContainmentError(
                     f"Capture path must not use legacy tempdir ({legacy}): {candidate}"
                 )
 
+    resolved_digest = _safe_telemetry_digest(resolved)
+    _emit_cul_decision_effect(
+        action="validate_private_capture_path",
+        consumer_id="fractalpus.cul.visual_qa_runner.run_visual_qa",
+        activation_mechanism="private_path_containment_gate",
+        before=f"unvalidated:{path_digest}",
+        after=f"allowed:{resolved_digest}",
+        receipt_id=f"vqa_path:{path_digest}",
+        effective=True,
+        crash_count=0,
+        detail={
+            "reason_code": "allowed",
+            "path_digest": path_digest,
+        },
+    )
     return resolved
 
 
@@ -537,9 +645,37 @@ def write_capture_metadata(
         "capture_root": str(capture_root),
     }
     meta_path = Path(str(cap_path) + ".meta.json")
-    _atomic_write_text(
-        meta_path,
-        json.dumps(meta_dict, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+    meta_receipt = (
+        f"vqa_meta:{sha256[:12]}"
+        if sha256
+        else f"vqa_meta:{hashlib.sha256(str(meta_path).encode('utf-8')).hexdigest()[:12]}"
+    )
+    try:
+        _atomic_write_text(
+            meta_path,
+            json.dumps(meta_dict, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+        )
+    except Exception as exc:
+        _emit_cul_decision_effect(
+            action="write_capture_metadata",
+            consumer_id="fractalpus.cul.visual_qa_runner.enforce_capture_ring_buffer",
+            activation_mechanism="capture_metadata_sidecar_write",
+            before=f"meta_missing:{meta_path.name}",
+            after=f"write_error:{type(exc).__name__}",
+            receipt_id=meta_receipt,
+            effective=False,
+            detail={"meta_path": str(meta_path), "error": str(exc)},
+        )
+        raise
+    _emit_cul_decision_effect(
+        action="write_capture_metadata",
+        consumer_id="fractalpus.cul.visual_qa_runner.enforce_capture_ring_buffer",
+        activation_mechanism="capture_metadata_sidecar_write",
+        before=f"meta_missing:{meta_path.name}",
+        after=f"meta_written:{meta_path.name}:{meta_dict['size_bytes']}",
+        receipt_id=meta_receipt,
+        effective=True,
+        detail={"codec": norm_codec, "size_bytes": meta_dict["size_bytes"]},
     )
     return meta_path, meta_dict
 
@@ -552,9 +688,32 @@ def enforce_capture_ring_buffer(
     now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Enforce TTL expiry and FIFO byte budget on capture images and their .meta.json sidecars."""
-    resolved_root = validate_private_capture_path(capture_root)
+    ring_receipt = f"vqa_ring:{hashlib.sha256(str(capture_root).encode('utf-8')).hexdigest()[:12]}"
+    try:
+        resolved_root = validate_private_capture_path(capture_root)
+    except CaptureContainmentError as exc:
+        _emit_cul_decision_effect(
+            action="enforce_capture_ring_buffer",
+            consumer_id="fractalpus.cul.visual_qa_runner.run_visual_qa",
+            activation_mechanism="capture_ring_buffer_ttl_fifo",
+            before=f"root={capture_root}",
+            after=f"rejected:{type(exc).__name__}",
+            receipt_id=ring_receipt,
+            effective=False,
+            detail={"error": str(exc)},
+        )
+        raise
     max_bytes_i = int(max_bytes)
     if not resolved_root.exists():
+        _emit_cul_decision_effect(
+            action="enforce_capture_ring_buffer",
+            consumer_id="fractalpus.cul.visual_qa_runner.run_visual_qa",
+            activation_mechanism="capture_ring_buffer_ttl_fifo",
+            before=f"root_missing:max_bytes={max_bytes_i}",
+            after="remaining=0:bytes=0:evicted=0",
+            receipt_id=ring_receipt,
+            effective=True,
+        )
         return {
             "capture_root": str(resolved_root),
             "evicted_expired": [],
@@ -570,7 +729,17 @@ def enforce_capture_ring_buffer(
 
     try:
         dir_entries = list(resolved_root.iterdir())
-    except OSError:
+    except OSError as exc:
+        _emit_cul_decision_effect(
+            action="enforce_capture_ring_buffer",
+            consumer_id="fractalpus.cul.visual_qa_runner.run_visual_qa",
+            activation_mechanism="capture_ring_buffer_ttl_fifo",
+            before=f"root={resolved_root}:max_bytes={max_bytes_i}",
+            after=f"iterdir_error:{type(exc).__name__}",
+            receipt_id=ring_receipt,
+            effective=False,
+            detail={"error": str(exc)},
+        )
         return {
             "capture_root": str(resolved_root),
             "evicted_expired": [],
@@ -668,6 +837,24 @@ def enforce_capture_ring_buffer(
                 kept.append(item)
         remaining = kept
 
+    _emit_cul_decision_effect(
+        action="enforce_capture_ring_buffer",
+        consumer_id="fractalpus.cul.visual_qa_runner.run_visual_qa",
+        activation_mechanism="capture_ring_buffer_ttl_fifo",
+        before=f"entries={len(entries)}:max_bytes={max_bytes_i}",
+        after=(
+            f"remaining={len(remaining)}:bytes={max(0, total_bytes)}"
+            f":evicted={len(evicted_expired) + len(evicted_fifo)}"
+        ),
+        receipt_id=ring_receipt,
+        effective=True,
+        detail={
+            "evicted_expired_count": len(evicted_expired),
+            "evicted_fifo_count": len(evicted_fifo),
+            "remaining_files": len(remaining),
+            "remaining_bytes": max(0, total_bytes),
+        },
+    )
     return {
         "capture_root": str(resolved_root),
         "evicted_expired": evicted_expired,
@@ -1354,202 +1541,242 @@ def run_visual_qa(
 ) -> dict[str, Any]:
     """Run the real v3 Visual-QA pipeline against a local file or loopback HTTP(S) target."""
     _ = cul_bin  # Reserved for compatibility with caller contract.
+    target_digest = _safe_telemetry_digest(target)
+    run_receipt_fallback = f"vqa_run:{_safe_telemetry_digest(f'{target}:{vision_mode}')}"
 
-    # 1. Fail-closed validation BEFORE launching Playwright or touching files.
-    _assert_kill_switch_clear(kill_switch_path=kill_switch_path, repo_root=repo_root)
-    if not isinstance(vision_mode, str) or vision_mode not in _VALID_VISION_MODES:
-        raise ValueError(
-            f"Unsupported vision_mode: {vision_mode!r}. Expected one of {sorted(_VALID_VISION_MODES)}."
-        )
-    navigate_url, app_origin, route_pattern, resolved_file = _validate_and_resolve_target(
-        target, repo_root=repo_root
-    )
-
-    t_start = time.perf_counter()
-    start_ns = time.time_ns()
-
-    # 2. Private capture containment & Option B codec resolution BEFORE launching Playwright.
-    effective_repo_root = (
-        repo_root
-        if (repo_root is not None and (Path(repo_root) / ".git").exists())
-        else None
-    )
-    norm_fmt = screenshot_format.strip().lower() if isinstance(screenshot_format, str) else None
-    if out_path is None:
-        capture_root = resolve_visual_qa_capture_root(repo_root=effective_repo_root)
-        codec = "png" if norm_fmt == "png" else DEFAULT_CAPTURE_CODEC
-        sha12 = hashlib.sha256(target.strip().encode("utf-8")).hexdigest()[:12]
-        screenshot_file = capture_root / f"{sha12}{'.png' if codec == 'png' else '.jpg'}"
-        validate_private_capture_path(screenshot_file, repo_root=effective_repo_root)
-    else:
-        validate_private_capture_path(out_path, repo_root=effective_repo_root)
-        out_p = Path(out_path)
-        out_suffix = out_p.suffix.lower()
-        if norm_fmt in {"jpeg", "jpg"}:
-            codec = "jpeg"
-            screenshot_file = out_p.with_suffix(".jpg")
-        elif norm_fmt == "png":
-            codec = "png"
-            screenshot_file = out_p.with_suffix(".png")
-        elif out_suffix in {".jpg", ".jpeg"}:
-            codec = "jpeg"
-            screenshot_file = out_p
-        elif out_suffix in {".json", ".png"}:
-            codec = "png"
-            screenshot_file = out_p.with_suffix(".png")
-        else:
-            codec = DEFAULT_CAPTURE_CODEC
-            screenshot_file = out_p.with_suffix(".jpg")
-        validate_private_capture_path(screenshot_file, repo_root=effective_repo_root)
-        capture_root = screenshot_file.parent
-
-    # 3. Real visual capture via Playwright headless Chromium (+ clean static fallback).
-    screenshot_path: str | None = None
-    screenshot_sha256: str | None = None
-    screenshot_meta_path: str | None = None
-    capture_backend = "playwright"
     try:
-        screenshot_path, screenshot_sha256, audit_payload = _capture_with_playwright(
-            navigate_url,
-            screenshot_file,
-            codec=codec,
-            quality=jpeg_quality,
+        # 1. Fail-closed validation BEFORE launching Playwright or touching files.
+        _assert_kill_switch_clear(kill_switch_path=kill_switch_path, repo_root=repo_root)
+        if not isinstance(vision_mode, str) or vision_mode not in _VALID_VISION_MODES:
+            raise ValueError(
+                f"Unsupported vision_mode: {vision_mode!r}. Expected one of {sorted(_VALID_VISION_MODES)}."
+            )
+        navigate_url, app_origin, route_pattern, resolved_file = _validate_and_resolve_target(
+            target, repo_root=repo_root
         )
-        meta_path, _ = write_capture_metadata(
-            screenshot_file,
-            capture_root=capture_root,
-            codec=codec,
-            quality=jpeg_quality if codec == "jpeg" else None,
-            max_ring_buffer_bytes=max_ring_buffer_bytes,
-            ttl_hours=ttl_hours,
-            sha256=screenshot_sha256,
+
+        t_start = time.perf_counter()
+        start_ns = time.time_ns()
+
+        # 2. Private capture containment & Option B codec resolution BEFORE launching Playwright.
+        effective_repo_root = (
+            repo_root
+            if (repo_root is not None and (Path(repo_root) / ".git").exists())
+            else None
         )
-        screenshot_meta_path = str(meta_path)
-        enforce_capture_ring_buffer(
-            capture_root,
-            max_bytes=max_ring_buffer_bytes,
-            ttl_hours=ttl_hours,
+        norm_fmt = screenshot_format.strip().lower() if isinstance(screenshot_format, str) else None
+        if out_path is None:
+            capture_root = resolve_visual_qa_capture_root(repo_root=effective_repo_root)
+            codec = "png" if norm_fmt == "png" else DEFAULT_CAPTURE_CODEC
+            sha12 = hashlib.sha256(target.strip().encode("utf-8")).hexdigest()[:12]
+            screenshot_file = capture_root / f"{sha12}{'.png' if codec == 'png' else '.jpg'}"
+            validate_private_capture_path(screenshot_file, repo_root=effective_repo_root)
+        else:
+            validate_private_capture_path(out_path, repo_root=effective_repo_root)
+            out_p = Path(out_path)
+            out_suffix = out_p.suffix.lower()
+            if norm_fmt in {"jpeg", "jpg"}:
+                codec = "jpeg"
+                screenshot_file = out_p.with_suffix(".jpg")
+            elif norm_fmt == "png":
+                codec = "png"
+                screenshot_file = out_p.with_suffix(".png")
+            elif out_suffix in {".jpg", ".jpeg"}:
+                codec = "jpeg"
+                screenshot_file = out_p
+            elif out_suffix in {".json", ".png"}:
+                codec = "png"
+                screenshot_file = out_p.with_suffix(".png")
+            else:
+                codec = DEFAULT_CAPTURE_CODEC
+                screenshot_file = out_p.with_suffix(".jpg")
+            validate_private_capture_path(screenshot_file, repo_root=effective_repo_root)
+            capture_root = screenshot_file.parent
+
+        # 3. Real visual capture via Playwright headless Chromium (+ clean static fallback).
+        screenshot_path: str | None = None
+        screenshot_sha256: str | None = None
+        screenshot_meta_path: str | None = None
+        capture_backend = "playwright"
+        try:
+            screenshot_path, screenshot_sha256, audit_payload = _capture_with_playwright(
+                navigate_url,
+                screenshot_file,
+                codec=codec,
+                quality=jpeg_quality,
+            )
+            meta_path, _ = write_capture_metadata(
+                screenshot_file,
+                capture_root=capture_root,
+                codec=codec,
+                quality=jpeg_quality if codec == "jpeg" else None,
+                max_ring_buffer_bytes=max_ring_buffer_bytes,
+                ttl_hours=ttl_hours,
+                sha256=screenshot_sha256,
+            )
+            screenshot_meta_path = str(meta_path)
+            enforce_capture_ring_buffer(
+                capture_root,
+                max_bytes=max_ring_buffer_bytes,
+                ttl_hours=ttl_hours,
+            )
+        except BlockedOriginError:
+            raise
+        except Exception as exc:
+            capture_backend = "static_html_fallback"
+            screenshot_path = None
+            screenshot_sha256 = None
+            screenshot_meta_path = None
+            audit_payload = _capture_static_fallback(
+                navigate_url,
+                resolved_file,
+                playwright_error=f"{type(exc).__name__}: {exc}",
+            )
+
+        defects: list[dict[str, Any]] = list(audit_payload.get("defects", []))
+        elements: list[dict[str, Any]] = list(audit_payload.get("elements", []))
+        fetch_error = audit_payload.get("fetch_error")
+        if fetch_error:
+            defects.append(
+                {
+                    "kind": "capture_error",
+                    "severity": "error",
+                    "selector": "document",
+                    "element": target,
+                    "detail": f"Failed to load target: {fetch_error}",
+                    "source": "dom_geometry",
+                }
+            )
+
+        # 4. ElementStore BM25F indexing & lookup latency measurement.
+        elements_indexed, element_store_p99_ms, zero_dollar_rate = _index_and_benchmark_elements(
+            elements,
+            db_path=db_path,
+            app_origin=app_origin,
+            route_pattern=route_pattern,
         )
-    except BlockedOriginError:
-        raise
+        if fetch_error:
+            zero_dollar_rate = 0.0
+
+        # 5. Optional Jev Vision Pyramid inspection (never crashes or discards DOM defects).
+        vision_audit, vision_defects = _run_vision_audit(vision_mode, screenshot_path)
+        defects.extend(vision_defects)
+
+        assertions = _build_assertions(defects)
+        if fetch_error:
+            assertions.append(
+                {
+                    "name": "capture_succeeded",
+                    "passed": False,
+                    "defect_count": 1,
+                    "blocking_count": 1,
+                    "detail": fetch_error,
+                }
+            )
+        else:
+            assertions.append(
+                {
+                    "name": "capture_succeeded",
+                    "passed": True,
+                    "defect_count": 0,
+                    "blocking_count": 0,
+                }
+            )
+        blocking_defects = [
+            d for d in defects if str(d.get("severity", "")).lower() in _BLOCKING_SEVERITIES
+        ]
+        ok = len(blocking_defects) == 0
+
+        dom_audit: dict[str, Any] = {
+            "capture_backend": capture_backend,
+            "viewport": audit_payload.get("viewport"),
+            "document_scroll": audit_payload.get("document_scroll"),
+            "defect_count": sum(1 for d in defects if d.get("source") != "jev_vision"),
+            "blocking_count": sum(
+                1
+                for d in defects
+                if d.get("source") != "jev_vision"
+                and str(d.get("severity", "")).lower() in _BLOCKING_SEVERITIES
+            ),
+            "elements_found": len(elements),
+        }
+        if capture_backend == "static_html_fallback":
+            dom_audit["fallback_reason"] = audit_payload.get("fallback_reason")
+            if audit_payload.get("fetch_error"):
+                dom_audit["fetch_error"] = audit_payload["fetch_error"]
+
+        trace_path_str: str | None = None
+        if trace_path is not None:
+            trace_file = Path(trace_path)
+            _write_trace(trace_file, target_label=route_pattern, ok=ok, start_ns=start_ns)
+            trace_path_str = str(trace_file)
+
+        out_path_str: str | None = str(Path(out_path)) if out_path is not None else None
+        latency_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+
+        result: dict[str, Any] = {
+            "ok": ok,
+            "target": target,
+            "vision_mode": vision_mode,
+            "capture_backend": capture_backend,
+            "screenshot_path": screenshot_path,
+            "screenshot_sha256": screenshot_sha256,
+            "screenshot_codec": codec,
+            "screenshot_meta_path": screenshot_meta_path,
+            "capture_root": str(capture_root),
+            "defects": defects,
+            "assertions": assertions,
+            "elements_indexed": elements_indexed,
+            "element_store_p99_ms": element_store_p99_ms,
+            "zero_dollar_local_resolution_rate": zero_dollar_rate,
+            "dom_audit": dom_audit,
+            "vision_audit": vision_audit,
+            "trace_path": trace_path_str,
+            "out_path": out_path_str,
+            "latency_ms": latency_ms,
+        }
+
+        if out_path is not None and Path(out_path).resolve(strict=False) != screenshot_file.resolve(strict=False):
+            _atomic_write_text(
+                Path(out_path),
+                json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            )
     except Exception as exc:
-        capture_backend = "static_html_fallback"
-        screenshot_path = None
-        screenshot_sha256 = None
-        screenshot_meta_path = None
-        audit_payload = _capture_static_fallback(
-            navigate_url,
-            resolved_file,
-            playwright_error=f"{type(exc).__name__}: {exc}",
+        _emit_cul_decision_effect(
+            action="run_visual_qa",
+            consumer_id="fractalpus.cul.visual_pr_gate",
+            activation_mechanism="visual_qa_pipeline_audit",
+            before=f"target={target_digest}:mode={vision_mode}",
+            after=f"exception:{type(exc).__name__}",
+            receipt_id=run_receipt_fallback,
+            effective=False,
+            crash_count=1,
+            detail={
+                "reason_code": "exception",
+                "error_type": type(exc).__name__,
+                "target_digest": target_digest,
+            },
         )
+        raise
 
-    defects: list[dict[str, Any]] = list(audit_payload.get("defects", []))
-    elements: list[dict[str, Any]] = list(audit_payload.get("elements", []))
-    fetch_error = audit_payload.get("fetch_error")
-    if fetch_error:
-        defects.append(
-            {
-                "kind": "capture_error",
-                "severity": "error",
-                "selector": "document",
-                "element": target,
-                "detail": f"Failed to load target: {fetch_error}",
-                "source": "dom_geometry",
-            }
-        )
-
-    # 4. ElementStore BM25F indexing & lookup latency measurement.
-    elements_indexed, element_store_p99_ms, zero_dollar_rate = _index_and_benchmark_elements(
-        elements,
-        db_path=db_path,
-        app_origin=app_origin,
-        route_pattern=route_pattern,
-    )
-    if fetch_error:
-        zero_dollar_rate = 0.0
-
-    # 5. Optional Jev Vision Pyramid inspection (never crashes or discards DOM defects).
-    vision_audit, vision_defects = _run_vision_audit(vision_mode, screenshot_path)
-    defects.extend(vision_defects)
-
-    assertions = _build_assertions(defects)
-    if fetch_error:
-        assertions.append(
-            {
-                "name": "capture_succeeded",
-                "passed": False,
-                "defect_count": 1,
-                "blocking_count": 1,
-                "detail": fetch_error,
-            }
-        )
-    else:
-        assertions.append(
-            {
-                "name": "capture_succeeded",
-                "passed": True,
-                "defect_count": 0,
-                "blocking_count": 0,
-            }
-        )
-    blocking_defects = [
-        d for d in defects if str(d.get("severity", "")).lower() in _BLOCKING_SEVERITIES
-    ]
-    ok = len(blocking_defects) == 0
-
-    dom_audit: dict[str, Any] = {
-        "capture_backend": capture_backend,
-        "viewport": audit_payload.get("viewport"),
-        "document_scroll": audit_payload.get("document_scroll"),
-        "defect_count": sum(1 for d in defects if d.get("source") != "jev_vision"),
-        "blocking_count": sum(
-            1
-            for d in defects
-            if d.get("source") != "jev_vision"
-            and str(d.get("severity", "")).lower() in _BLOCKING_SEVERITIES
+    _emit_cul_decision_effect(
+        action="run_visual_qa",
+        consumer_id="fractalpus.cul.visual_pr_gate",
+        activation_mechanism="visual_qa_pipeline_audit",
+        before=f"target={target_digest}:mode={vision_mode}",
+        after=f"ok={ok}:backend={capture_backend}:defects={len(defects)}",
+        receipt_id=(
+            f"vqa_run:{screenshot_sha256[:12]}"
+            if screenshot_sha256
+            else run_receipt_fallback
         ),
-        "elements_found": len(elements),
-    }
-    if capture_backend == "static_html_fallback":
-        dom_audit["fallback_reason"] = audit_payload.get("fallback_reason")
-        if audit_payload.get("fetch_error"):
-            dom_audit["fetch_error"] = audit_payload["fetch_error"]
-
-    trace_path_str: str | None = None
-    if trace_path is not None:
-        trace_file = Path(trace_path)
-        _write_trace(trace_file, target_label=route_pattern, ok=ok, start_ns=start_ns)
-        trace_path_str = str(trace_file)
-
-    out_path_str: str | None = str(Path(out_path)) if out_path is not None else None
-    latency_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
-
-    result: dict[str, Any] = {
-        "ok": ok,
-        "target": target,
-        "vision_mode": vision_mode,
-        "capture_backend": capture_backend,
-        "screenshot_path": screenshot_path,
-        "screenshot_sha256": screenshot_sha256,
-        "screenshot_codec": codec,
-        "screenshot_meta_path": screenshot_meta_path,
-        "capture_root": str(capture_root),
-        "defects": defects,
-        "assertions": assertions,
-        "elements_indexed": elements_indexed,
-        "element_store_p99_ms": element_store_p99_ms,
-        "zero_dollar_local_resolution_rate": zero_dollar_rate,
-        "dom_audit": dom_audit,
-        "vision_audit": vision_audit,
-        "trace_path": trace_path_str,
-        "out_path": out_path_str,
-        "latency_ms": latency_ms,
-    }
-
-    if out_path is not None and Path(out_path).resolve(strict=False) != screenshot_file.resolve(strict=False):
-        _atomic_write_text(
-            Path(out_path),
-            json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-        )
-
+        effective=bool(ok),
+        crash_count=0,
+        detail={
+            "capture_backend": capture_backend,
+            "blocking_defects": len(blocking_defects),
+            "elements_indexed": elements_indexed,
+            "target_digest": target_digest,
+        },
+    )
     return result

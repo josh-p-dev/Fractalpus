@@ -101,7 +101,17 @@ def test_isolated_cross_drive_write(tmp_path, name, content, rule):
 
 @pytest.fixture
 def stdlib(monkeypatch, tmp_path):
+    # Clear cached submodule/package attributes so prior tests in the same
+    # pytest worker cannot satisfy ``from fractalpus.octopus_reflexes import
+    # fast_reflex`` from a stale parent package binding.
+    parent = sys.modules.get("fractalpus.octopus_reflexes")
+    if parent is not None and hasattr(parent, "fast_reflex"):
+        monkeypatch.delattr(parent, "fast_reflex")
     monkeypatch.setitem(sys.modules, "fractalpus.octopus_reflexes.fast_reflex", None)
+    monkeypatch.setitem(sys.modules, "fractalpus.octopus_reflexes", None)
+    root_pkg = sys.modules.get("fractalpus")
+    if root_pkg is not None and hasattr(root_pkg, "octopus_reflexes"):
+        monkeypatch.delattr(root_pkg, "octopus_reflexes")
 
     def evaluate(tool, args):
         return guard.evaluate_pre_tool_use({

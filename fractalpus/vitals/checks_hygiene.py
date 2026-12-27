@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import ast
-import importlib
-import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -158,8 +156,9 @@ def check_plugin_version_drift(
     plugin_json_path: Path | None = None,
     wheel_version: str | None = None,
     plugins_dir: Path | str | None = None,
+    include_host_split_brain: bool | None = None,
 ) -> dict[str, Any]:
-    """Detect whether the installed Fractalpus plugin lags the wheel or repo version."""
+    """Detect plugin/wheel/repo drift plus multi-Python/MCP host split-brain."""
     root = Path(repo_root).expanduser()
     target_plugin_json = (
         Path(plugin_json_path).expanduser()
@@ -176,6 +175,31 @@ def check_plugin_version_drift(
         else None
     )
     plugin_semver = _parse_semver(plugin_ver)
+
+    run_split_brain = (
+        include_host_split_brain
+        if include_host_split_brain is not None
+        else (plugin_json_path is None and wheel_version is None)
+    )
+
+    def _attach_split_brain(payload: dict[str, Any]) -> dict[str, Any]:
+        if not run_split_brain:
+            return payload
+        sb = check_host_split_brain(
+            root,
+            plugin_json_path=target_plugin_json,
+            plugins_dir=plugins_dir,
+        )
+        payload["host_split_brain"] = sb
+        sb_alarms = sb.get("alarms") if isinstance(sb, Mapping) else None
+        if isinstance(sb_alarms, list) and sb_alarms:
+            existing_alarms = list(payload.get("alarms") or [])
+            existing_alarms.extend(sb_alarms)
+            payload["alarms"] = existing_alarms
+            if payload.get("status") == "ok":
+                payload["status"] = "advisory"
+            payload["drift_detected"] = True
+        return payload
 
     if plugin_data is None or plugin_ver is None or plugin_semver is None:
         if plugin_data is None:
@@ -218,19 +242,55 @@ def check_plugin_version_drift(
     elif repo_semver is not None:
         target_version, target_source, target_semver = repo_ver, "repo", repo_semver
 
+    wheel_lags_plugin = bool(
+        wheel_semver is not None and _compare_semver(wheel_semver, plugin_semver) < 0
+    )
+
     if target_semver is None or _compare_semver(plugin_semver, target_semver) >= 0:
-        return {
-            "status": "ok",
-            "drift_detected": False,
-            "plugin_json_path": str(target_plugin_json),
-            "plugin_version": plugin_ver,
-            "wheel_version": resolved_wheel_ver,
-            "repo_version": repo_ver,
-            "target_version": target_version,
-            "target_source": target_source,
-            "remediation": None,
-            "alarms": [],
-        }
+        if wheel_lags_plugin:
+            remediation = (
+                "Host wheel version lags installed plugin; run: "
+                "fractalpus upgrade --local-main (or reinstall across all local Python interpreters)"
+            )
+            alarm = {
+                "code": "WHEEL_VERSION_DRIFT",
+                "severity": _ADVISORY_SEVERITY,
+                "detail": (
+                    f"Running Python wheel version ({resolved_wheel_ver}) lags installed plugin "
+                    f"version ({plugin_ver}). Remediation: {remediation}"
+                ),
+                "remediation": remediation,
+            }
+            return _attach_split_brain(
+                {
+                    "status": "advisory",
+                    "drift_detected": True,
+                    "wheel_lags_plugin": True,
+                    "plugin_json_path": str(target_plugin_json),
+                    "plugin_version": plugin_ver,
+                    "wheel_version": resolved_wheel_ver,
+                    "repo_version": repo_ver,
+                    "target_version": plugin_ver,
+                    "target_source": "plugin",
+                    "remediation": remediation,
+                    "alarms": [alarm],
+                }
+            )
+        return _attach_split_brain(
+            {
+                "status": "ok",
+                "drift_detected": False,
+                "wheel_lags_plugin": False,
+                "plugin_json_path": str(target_plugin_json),
+                "plugin_version": plugin_ver,
+                "wheel_version": resolved_wheel_ver,
+                "repo_version": repo_ver,
+                "target_version": target_version,
+                "target_source": target_source,
+                "remediation": None,
+                "alarms": [],
+            }
+        )
 
     remediation = "auto-remediated by hooks/session_start.py or run: fractalpus install --mode copy --force"
     alarm = {
@@ -242,17 +302,204 @@ def check_plugin_version_drift(
         ),
         "remediation": remediation,
     }
+    return _attach_split_brain(
+        {
+            "status": "advisory",
+            "drift_detected": True,
+            "plugin_json_path": str(target_plugin_json),
+            "plugin_version": plugin_ver,
+            "wheel_version": resolved_wheel_ver,
+            "repo_version": repo_ver,
+            "target_version": target_version,
+            "target_source": target_source,
+            "remediation": remediation,
+            "alarms": [alarm],
+        }
+    )
+
+
+def _discover_local_python_interpreters() -> list[Path]:
+    """Discover local Python interpreters (current, PATH, and standard Windows/Conda installs)."""
+    candidates: list[Path] = []
+    if sys.executable:
+        candidates.append(Path(sys.executable))
+    for name in ("python", "python3"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
+    if os.name == "nt":
+        try:
+            proc = subprocess.run(
+                ["where.exe", "python"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    p = Path(line.strip())
+                    if p.is_file() and "WindowsApps" not in str(p):
+                        candidates.append(p)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        home = Path.home()
+        for rel in (
+            home / "miniconda3" / "python.exe",
+            home / "anaconda3" / "python.exe",
+            home / "AppData" / "Local" / "Programs" / "Python" / "Python311" / "python.exe",
+            home / "AppData" / "Local" / "Programs" / "Python" / "Python310" / "python.exe",
+            Path("C:/Python311/python.exe"),
+            Path("C:/Python310/python.exe"),
+        ):
+            if rel.is_file():
+                candidates.append(rel)
+
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    for p in candidates:
+        try:
+            res = p.resolve()
+        except OSError:
+            continue
+        key = str(res).lower() if os.name == "nt" else str(res)
+        if key not in seen and res.is_file():
+            seen.add(key)
+            deduped.append(res)
+    return deduped
+
+
+def _probe_python_fractalpus_version(python_exe: str) -> str | None:
+    """Return installed ``fractalpus`` version in ``python_exe``, or None if absent."""
+    try:
+        proc = subprocess.run(
+            [
+                str(python_exe),
+                "-c",
+                "import importlib.metadata as m; print(m.version('fractalpus'))",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+        if proc.returncode == 0:
+            ver = proc.stdout.strip().splitlines()[0].strip() if proc.stdout.strip() else ""
+            return ver or None
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def _resolve_mcp_server_version(repo_root: Path, explicit_mcp_version: str | None = None) -> str | None:
+    if explicit_mcp_version is not None:
+        return str(explicit_mcp_version).strip() or None
+    env_ver = os.environ.get("FRACTALPUS_MCP_VERSION", "").strip()
+    if env_ver:
+        return env_ver
+    for rel in (
+        repo_root / ".ops" / "mcp_server_status.json",
+        repo_root / ".ops" / "mcp_health.json",
+    ):
+        data = _read_json_object(rel)
+        if isinstance(data, Mapping):
+            raw = data.get("version") or data.get("server_version") or data.get("fractalpus_version")
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    return None
+
+
+def check_host_split_brain(
+    repo_root: Path,
+    *,
+    plugin_json_path: Path | None = None,
+    plugins_dir: Path | str | None = None,
+    python_interpreters: Sequence[Path | str] | None = None,
+    mcp_version: str | None = None,
+    probe_fn: Any | None = None,
+) -> dict[str, Any]:
+    """Detect multi-Python version drift (miniconda3 vs Python311/310) & stale MCP vs plugin.json."""
+    root = Path(repo_root).expanduser()
+    target_plugin_json = (
+        Path(plugin_json_path).expanduser()
+        if plugin_json_path is not None
+        else (_resolve_fractalpus_plugin_dir(plugins_dir) / "plugin.json")
+    )
+    plugin_data = _read_json_object(target_plugin_json)
+    raw_pver = plugin_data.get("version") if isinstance(plugin_data, Mapping) else None
+    plugin_ver = raw_pver.strip() if isinstance(raw_pver, str) and raw_pver.strip() else None
+    plugin_semver = _parse_semver(plugin_ver)
+    repo_ver = _resolve_repo_version(root)
+
+    interpreters = (
+        [str(p) for p in python_interpreters]
+        if python_interpreters is not None
+        else [str(p) for p in _discover_local_python_interpreters()]
+    )
+    prober = probe_fn if callable(probe_fn) else _probe_python_fractalpus_version
+    interpreter_versions: dict[str, str | None] = {}
+    for py in interpreters:
+        interpreter_versions[py] = prober(py)
+
+    installed_versions = {v for v in interpreter_versions.values() if isinstance(v, str) and v.strip()}
+    lagging_interpreters: list[str] = []
+    if plugin_semver is not None:
+        for py, ver in interpreter_versions.items():
+            v_sem = _parse_semver(ver)
+            if v_sem is not None and _compare_semver(v_sem, plugin_semver) < 0:
+                lagging_interpreters.append(f"{py}={ver}")
+
+    alarms: list[dict[str, str]] = []
+    python_drift = len(installed_versions) > 1 or bool(lagging_interpreters)
+    if python_drift:
+        remediation = "Synchronize all local Python interpreters with `fractalpus upgrade --local-main`."
+        alarms.append(
+            {
+                "code": "HOST_PYTHON_VERSION_DRIFT",
+                "severity": _ADVISORY_SEVERITY,
+                "detail": (
+                    f"Multi-Python Fractalpus version drift detected: "
+                    f"versions={sorted(installed_versions)}, plugin={plugin_ver}, "
+                    f"lagging={lagging_interpreters}. Remediation: {remediation}"
+                ),
+                "remediation": remediation,
+            }
+        )
+
+    resolved_mcp_ver = _resolve_mcp_server_version(root, mcp_version)
+    mcp_semver = _parse_semver(resolved_mcp_ver)
+    mcp_drift = bool(
+        mcp_semver is not None
+        and plugin_semver is not None
+        and _compare_semver(mcp_semver, plugin_semver) != 0
+    )
+    if mcp_drift:
+        remediation = "Recycle the stale MCP server process so its version matches plugin.json."
+        alarms.append(
+            {
+                "code": "MCP_SERVER_VERSION_DRIFT",
+                "severity": _ADVISORY_SEVERITY,
+                "detail": (
+                    f"MCP server version ({resolved_mcp_ver}) mismatches plugin.json "
+                    f"version ({plugin_ver}). Remediation: {remediation}"
+                ),
+                "remediation": remediation,
+            }
+        )
+
     return {
-        "status": "advisory",
-        "drift_detected": True,
-        "plugin_json_path": str(target_plugin_json),
+        "status": "advisory" if alarms else "ok",
+        "split_brain_detected": bool(alarms),
+        "python_drift_detected": python_drift,
+        "mcp_drift_detected": mcp_drift,
         "plugin_version": plugin_ver,
-        "wheel_version": resolved_wheel_ver,
         "repo_version": repo_ver,
-        "target_version": target_version,
-        "target_source": target_source,
-        "remediation": remediation,
-        "alarms": [alarm],
+        "mcp_version": resolved_mcp_ver,
+        "interpreter_versions": interpreter_versions,
+        "lagging_interpreters": lagging_interpreters,
+        "alarms": alarms,
     }
 
 
@@ -273,6 +520,59 @@ def _collect_enabled_hook_commands(node: Any, out: list[str]) -> None:
             _collect_enabled_hook_commands(item, out)
 
 
+def _extract_referenced_stems_from_script(
+    script_path: Path,
+    known_stems: set[str],
+) -> set[str]:
+    """Extract sibling/hook module stems referenced by a dispatcher or helper script."""
+    referenced: set[str] = set()
+    try:
+        source = script_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return referenced
+    try:
+        tree = ast.parse(source, filename=str(script_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                func_name = (
+                    func.id
+                    if isinstance(func, ast.Name)
+                    else (func.attr if isinstance(func, ast.Attribute) else "")
+                )
+                if (
+                    func_name
+                    in {
+                        "_load_sibling_module",
+                        "load_sibling_module",
+                        "try_load_sibling_module",
+                        "import_module",
+                        "spec_from_file_location",
+                    }
+                    and node.args
+                ):
+                    arg0 = node.args[0]
+                    if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                        val = arg0.value.strip()
+                        referenced.add(val.removesuffix(".py").rsplit("/", 1)[-1])
+                        referenced.add(val.rsplit(".", 1)[-1])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                for mod_part in (node.module, *(alias.name for alias in node.names)):
+                    referenced.add(mod_part.rsplit(".", 1)[-1])
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    referenced.add(alias.name.rsplit(".", 1)[-1])
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                val = node.value.strip()
+                norm_stem = val.removesuffix(".py").rsplit("/", 1)[-1].rsplit(".", 1)[-1]
+                if norm_stem in known_stems:
+                    referenced.add(norm_stem)
+    except SyntaxError:
+        for match in re.finditer(r"load_sibling_module\(\s*['\"]([A-Za-z0-9_]+)['\"]", source):
+            referenced.add(match.group(1))
+    return referenced
+
+
 def _discover_dispatcher_wired_hooks(
     target_hooks_dir: Path,
     commands: Sequence[str],
@@ -283,6 +583,7 @@ def _discover_dispatcher_wired_hooks(
     if not target_hooks_dir.is_dir() or not commands:
         return wired
     stem_to_filename = {Path(name).stem: name for name in discovered_hooks}
+    known_stems = set(stem_to_filename)
     dispatcher_files = sorted(
         entry
         for entry in target_hooks_dir.iterdir()
@@ -294,39 +595,22 @@ def _discover_dispatcher_wired_hooks(
         if any(pat.search(cmd) for cmd in commands):
             active_dispatchers.append(disp)
 
-    for disp in active_dispatchers:
-        try:
-            source = disp.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
+    queue: list[tuple[Path, int]] = [(disp, 0) for disp in active_dispatchers]
+    visited: set[Path] = set()
+    while queue:
+        script_path, depth = queue.pop(0)
+        if script_path in visited:
             continue
-        referenced_stems: set[str] = set()
-        try:
-            tree = ast.parse(source, filename=str(disp))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call):
-                    func = node.func
-                    func_name = (
-                        func.id
-                        if isinstance(func, ast.Name)
-                        else (func.attr if isinstance(func, ast.Attribute) else "")
-                    )
-                    if func_name in {"_load_sibling_module", "load_sibling_module"} and node.args:
-                        arg0 = node.args[0]
-                        if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
-                            referenced_stems.add(arg0.value.strip().removesuffix(".py"))
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    for mod_part in (node.module, *(alias.name for alias in node.names)):
-                        referenced_stems.add(mod_part.rsplit(".", 1)[-1])
-                elif isinstance(node, ast.Import):
-                    for alias in node.names:
-                        referenced_stems.add(alias.name.rsplit(".", 1)[-1])
-        except SyntaxError:
-            for match in re.finditer(r"load_sibling_module\(\s*['\"]([A-Za-z0-9_]+)['\"]", source):
-                referenced_stems.add(match.group(1))
-        for stem in referenced_stems:
+        visited.add(script_path)
+        refs = _extract_referenced_stems_from_script(script_path, known_stems)
+        for stem in refs:
             fname = stem_to_filename.get(stem)
             if fname is not None:
                 wired.add(fname)
+            if depth == 0:
+                sib = target_hooks_dir / f"{stem}.py"
+                if sib.is_file() and sib not in visited:
+                    queue.append((sib, 1))
     return wired
 
 

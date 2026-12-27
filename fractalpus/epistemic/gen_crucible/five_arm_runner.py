@@ -285,6 +285,7 @@ def _emit_epistemic_decision_effect(
     after: Any,
     receipt_id: str,
     effective: bool = True,
+    crash_count: int = 0,
     provenance: str = "live_execution",
     ops_dir: Path | str | None = None,
     detail: dict[str, Any] | None = None,
@@ -306,7 +307,7 @@ def _emit_epistemic_decision_effect(
         "producer_id": organ_id,
         "claimed_state": "EFFECTIVE" if effective else "INVOKED",
         "provenance": provenance,
-        "crash_count": 0 if effective else 1,
+        "crash_count": int(crash_count),
         "behavioral_delta": {
             "changed": bool(effective),
             "before": str(before),
@@ -586,7 +587,11 @@ class FiveArmCrucibleRunner:
     ) -> FiveArmReport:
         """Require complete, authenticated evidence before computing any contrast."""
         judge_report = self.judge_qualifier.qualify(
-            judge, judge_id, specimens=calibration_specimens, fail_closed=True
+            judge,
+            judge_id,
+            specimens=calibration_specimens,
+            fail_closed=True,
+            ops_dir=ops_dir,
         )
         gen0_errors = gen0.validate_frozen(
             expected_version=GEN0_VERSION, expected_commit_prefix=GEN0_COMMIT

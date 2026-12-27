@@ -351,6 +351,7 @@ def _emit_epistemic_decision_effect(
     receipt_id: str,
     effective: bool = True,
     provenance: str = "live_execution",
+    crash_count: int = 0,
     ops_dir: Path | str | None = None,
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
@@ -371,7 +372,7 @@ def _emit_epistemic_decision_effect(
         "producer_id": organ_id,
         "claimed_state": "EFFECTIVE" if effective else "INVOKED",
         "provenance": provenance,
-        "crash_count": 0 if effective else 1,
+        "crash_count": int(crash_count),
         "behavioral_delta": {
             "changed": bool(effective),
             "before": str(before),
@@ -402,6 +403,7 @@ def evaluate_effectiveness_gate(
     decision_changed: bool,
     independent_outcome_verified: bool,
     net_benefit: float,
+    emit_telemetry: bool = True,
 ) -> tuple[bool, str | None]:
     """Fail-closed effectiveness gate shared across epistemic modules."""
     if dry_run:
@@ -416,24 +418,25 @@ def evaluate_effectiveness_gate(
         effective, reason = False, "non_positive_net_benefit"
     else:
         effective, reason = True, None
-    _emit_epistemic_decision_effect(
-        organ_id="fractalpus.epistemic.reopen_triggers",
-        action="evaluate_effectiveness_gate",
-        consumer_id="epistemic_effectiveness_gate",
-        activation_mechanism="direct_call",
-        before="unverified_effect",
-        after="EFFECTIVE" if effective else str(reason),
-        receipt_id=f"gate:{'pass' if effective else reason}",
-        effective=bool(effective),
-        provenance="dry_run" if dry_run else "live_execution",
-        detail={
-            "dry_run": dry_run,
-            "exposed": exposed,
-            "decision_changed": decision_changed,
-            "independent_outcome_verified": independent_outcome_verified,
-            "reason": reason,
-        },
-    )
+    if emit_telemetry:
+        _emit_epistemic_decision_effect(
+            organ_id="fractalpus.epistemic.reopen_triggers",
+            action="evaluate_effectiveness_gate",
+            consumer_id="epistemic_effectiveness_gate",
+            activation_mechanism="direct_call",
+            before="unverified_effect",
+            after="EFFECTIVE" if effective else str(reason),
+            receipt_id=f"gate:{'pass' if effective else reason}",
+            effective=bool(effective),
+            provenance="dry_run" if dry_run else "live_execution",
+            detail={
+                "dry_run": dry_run,
+                "exposed": exposed,
+                "decision_changed": decision_changed,
+                "independent_outcome_verified": independent_outcome_verified,
+                "reason": reason,
+            },
+        )
     return effective, reason
 
 
@@ -1111,7 +1114,7 @@ class ReopenTriggerRegistry:
             before=f"cards={len(cards)}:lanes={len(lanes)}",
             after=f"unlocks={len(events)}",
             receipt_id=f"unlocks:{len(events)}:{emitted_iso}",
-            effective=bool(events),
+            effective=False,
             ops_dir=self.store_path.parent,
             detail={
                 "card_count": len(cards),
@@ -1275,6 +1278,7 @@ class ReopenTriggerRegistry:
                     decision_changed=decision_changed,
                     independent_outcome_verified=independent_outcome_verified,
                     net_benefit=net_benefit,
+                    emit_telemetry=False,
                 )
                 if not dry_run and probe_res is not None and (
                     not probe_res.executed or probe_res.exit_code != 0

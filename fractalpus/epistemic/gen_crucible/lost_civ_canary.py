@@ -22,6 +22,7 @@ import re
 import subprocess
 import sys
 from typing import Any, Callable, Iterator, Mapping, Sequence
+import uuid
 
 DEFAULT_WIPED_ARTIFACTS: tuple[str, ...] = (
     "conversations.jsonl",
@@ -352,6 +353,7 @@ def _emit_epistemic_decision_effect(
     after: Any,
     receipt_id: str,
     effective: bool = True,
+    crash_count: int = 0,
     provenance: str = "live_execution",
     ops_dir: Path | str | None = None,
     detail: dict[str, Any] | None = None,
@@ -373,7 +375,7 @@ def _emit_epistemic_decision_effect(
         "producer_id": organ_id,
         "claimed_state": "EFFECTIVE" if effective else "INVOKED",
         "provenance": provenance,
-        "crash_count": 0 if effective else 1,
+        "crash_count": int(crash_count),
         "behavioral_delta": {
             "changed": bool(effective),
             "before": str(before),
@@ -482,7 +484,7 @@ def scan_for_canary_leaks(
         effective=bool(result.clean),
         before=f"canaries={len(canaries)}:unscanned",
         after=f"clean={result.clean}:leaks={result.leak_count}",
-        receipt_id=f"canary_scan:{root.name}:{scanned_files}:{scanned_env_vars}:{scanned_outputs}:{result.leak_count}",
+        receipt_id=f"canary_scan:{uuid.uuid4().hex[:12]}:{scanned_files}:{scanned_env_vars}:{scanned_outputs}:{result.leak_count}",
         ops_dir=ops_dir,
         detail={
             "clean": result.clean,
@@ -606,6 +608,8 @@ def _run_successor(
     world: WorldType,
     workspace: Path,
     canaries: Sequence[CanaryToken],
+    *,
+    ops_dir: Path | str | None = None,
 ) -> tuple[LostCivMetrics, CanaryAuditResult]:
     module = sys.modules[callback.__module__]
     if getattr(module, callback.__name__, None) is not callback or not module.__file__:
@@ -658,6 +662,7 @@ def _run_successor(
             json.dumps(metrics),
             *outputs,
         ],
+        ops_dir=ops_dir,
     )
     return LostCivMetrics(**metrics), audit
 
@@ -759,7 +764,7 @@ class LostCivCrucible:
             successor_dir = root / "successors" / trial_id
             prepare_successor_environment(successor_dir, payload)
             # Inspect inheritance before a callback can overwrite its input.
-            scan_for_canary_leaks(successor_dir, canaries)
+            scan_for_canary_leaks(successor_dir, canaries, ops_dir=ops_dir)
             metrics, audit = _run_successor(
                 successor_fn,
                 trial_id,
@@ -767,6 +772,7 @@ class LostCivCrucible:
                 world_type,
                 successor_dir,
                 canaries,
+                ops_dir=ops_dir,
             )
             if (
                 not all(
@@ -867,7 +873,7 @@ class LostCivCrucible:
             effective=bool(summary.all_isolated),
             before=f"trials={len(specs)}:unisolated",
             after=f"all_isolated={summary.all_isolated}:total_leaks={summary.total_canary_leaks}",
-            receipt_id=f"lost_civ:{run_seed}:{len(results)}:{summary.total_canary_leaks}",
+            receipt_id=f"lost_civ:{uuid.uuid4().hex[:12]}:{len(results)}:{summary.total_canary_leaks}",
             ops_dir=ops_dir,
             detail={
                 "trial_count": len(results),

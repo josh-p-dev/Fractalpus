@@ -71,6 +71,7 @@ from fractalpus.epistemic.p3_trial_harness import (  # noqa: E402
     ARMS,
     P3TrialHarness,
     TrialOpportunity,
+    run_null_work_falsification_probe,
 )
 from fractalpus.epistemic.policy_tournament import (  # noqa: E402
     BeliefExtinctionTracker,
@@ -211,6 +212,15 @@ def _assert_invoked_only(
         assert inv.get("provenance") == expected_provenance
         detail = inv.get("detail") or {}
         assert detail.get("operational_credit") == 0.0
+        decision_effect = detail.get("decision_effect")
+        if isinstance(decision_effect, dict):
+            assert decision_effect.get("crash_count", 0) == 0, (
+                f"unexpected fabricated crash_count on invoked-only {organ_id}:{action}: {inv}"
+            )
+        gate_failures = detail.get("gate_failures") or []
+        assert "execution_crash_detected" not in gate_failures, (
+            f"unexpected execution_crash_detected on invoked-only {organ_id}:{action}: {inv}"
+        )
         _assert_decision_contract_sanity(detail, organ_id, action)
 
 
@@ -577,7 +587,7 @@ def test_capability_radar_lifecycle_and_zero_spoon_budget(ops_dir: Path, tmp_pat
         )
         radar.publish(card)
 
-    _assert_paired_effective(
+    _assert_invoked_only(
         _events_for(ops_dir, ORGAN_CAPABILITY_RADAR, "publish"),
         organ_id=ORGAN_CAPABILITY_RADAR,
         action="publish",
@@ -599,7 +609,7 @@ def test_capability_radar_lifecycle_and_zero_spoon_budget(ops_dir: Path, tmp_pat
     before = len(_events_for(ops_dir, ORGAN_CAPABILITY_RADAR, "match_lane"))
     pings, _ = radar.match_lane(matching_lane, now_utc="2026-12-25T20:00:25Z")
     assert pings
-    _assert_paired_effective(
+    _assert_invoked_only(
         _events_for(ops_dir, ORGAN_CAPABILITY_RADAR, "match_lane")[before:],
         organ_id=ORGAN_CAPABILITY_RADAR,
         action="match_lane",
@@ -622,7 +632,7 @@ def test_capability_radar_lifecycle_and_zero_spoon_budget(ops_dir: Path, tmp_pat
     assert pkt_default["chars"] <= 800
     assert pkt_default["chars"] == len(pkt_default["text"])
     assert pkt_default["items"]
-    _assert_paired_effective(
+    _assert_invoked_only(
         _events_for(ops_dir, ORGAN_CAPABILITY_RADAR, "build_capability_context_packet")[before:],
         organ_id=ORGAN_CAPABILITY_RADAR,
         action="build_capability_context_packet",
@@ -839,6 +849,25 @@ def test_p3_trial_harness_assign_outcome_and_evaluate(ops_dir: Path, tmp_path: P
         action="evaluate_p3",
     )
 
+    # Synthetic P3 falsification probe earns ZERO live operational credit across all phases.
+    before_all = len(read_ledger_events(ops_dir=ops_dir))
+    probe_report = run_null_work_falsification_probe(tmp_path / "p3_null_probe")
+    assert probe_report["effective_count"] == 0
+    harness.assign(
+        TrialOpportunity(opportunity_id="opp-synth-direct", opportunity_class="perf_gate"),
+        provenance="synthetic_test",
+    )
+    synth_events = read_ledger_events(ops_dir=ops_dir)[before_all:]
+    assert synth_events, "expected synthetic probe ledger events"
+    live_eff = [
+        ev
+        for ev in synth_events
+        if ev.get("event_type") == "effective" and ev.get("provenance") == "live_execution"
+    ]
+    assert not live_eff, f"synthetic P3 probe must emit ZERO live effective events, got {live_eff}"
+    any_eff = [ev for ev in synth_events if ev.get("event_type") == "effective"]
+    assert not any_eff, f"synthetic P3 probe must emit ZERO effective events, got {any_eff}"
+
 
 # 5. reopen_triggers
 def test_reopen_triggers_all_actions(ops_dir: Path, tmp_path: Path) -> None:
@@ -864,6 +893,11 @@ def test_reopen_triggers_all_actions(ops_dir: Path, tmp_path: Path) -> None:
         language="blood",
         origin_lane="blood-lane",
         created_utc="2026-12-25T00:00:00Z",
+    )
+    fail_trig = replace(
+        trig,
+        decision_id="dec-blood-lease-fail-probe",
+        runnable_probe_cmd=(sys.executable, "-c", "raise SystemExit(1)"),
     )
     before = len(_events_for(ops_dir, ORGAN_REOPEN_TRIGGERS, "register"))
     reg.register(trig)
@@ -929,7 +963,7 @@ def test_reopen_triggers_all_actions(ops_dir: Path, tmp_path: Path) -> None:
     before = len(_events_for(ops_dir, ORGAN_REOPEN_TRIGGERS, "detect_affordance_unlocks"))
     unlocks = reg.detect_affordance_unlocks([card], [lane_hit], now_utc="2026-12-25T12:00:00Z")
     assert unlocks
-    _assert_paired_effective(
+    _assert_invoked_only(
         _events_for(ops_dir, ORGAN_REOPEN_TRIGGERS, "detect_affordance_unlocks")[before:],
         organ_id=ORGAN_REOPEN_TRIGGERS,
         action="detect_affordance_unlocks",
@@ -1020,6 +1054,39 @@ def test_reopen_triggers_all_actions(ops_dir: Path, tmp_path: Path) -> None:
         expected_provenance="live_execution",
     )
 
+    # Failed reopen probe (returncode=1) earns ZERO inner or outer effective credit.
+    fail_reg = ReopenTriggerRegistry(tmp_path / "triggers_fail_probe.jsonl")
+    fail_reg.register(fail_trig)
+    before_all = len(read_ledger_events(ops_dir=ops_dir))
+    res_fail = fail_reg.evaluate_evidence(
+        ev,
+        now_utc="2026-12-25T12:00:00Z",
+        execute_probe=True,
+        dry_run=False,
+        decision_changed=True,
+        independent_outcome_verified=True,
+        net_benefit=10.0,
+    )
+    assert res_fail and not res_fail[0].effective
+    fail_events = read_ledger_events(ops_dir=ops_dir)[before_all:]
+    assert fail_events, "expected invoked ledger events for failed reopen probe"
+    fail_eff = [e for e in fail_events if e.get("event_type") == "effective"]
+    assert not fail_eff, (
+        f"failed reopen probe must emit ZERO effective events across all phases, got {fail_eff}"
+    )
+    _assert_invoked_only(
+        [
+            e
+            for e in fail_events
+            if e.get("organ_id") == ORGAN_REOPEN_TRIGGERS
+            and isinstance(e.get("detail"), dict)
+            and e["detail"].get("action") == "evaluate_evidence"
+        ],
+        organ_id=ORGAN_REOPEN_TRIGGERS,
+        action="evaluate_evidence",
+        expected_provenance="live_execution",
+    )
+
 
 # ===========================================================================
 # GEN CRUCIBLE (5 organs)
@@ -1105,7 +1172,7 @@ def test_lost_civ_canary_scan_clean_leak_and_zero_secret_in_ledger(
     canaries = plant_canaries(tmp_path / "wiped", "telemetry-seed")
     target = canaries[0]
 
-    succ_clean = tmp_path / "succ_clean"
+    succ_clean = tmp_path / f"dir_{target.value}"
     prepare_successor_environment(succ_clean, {"ok": True})
     before = len(_events_for(ops_dir, ORGAN_LOST_CIV, "scan_for_canary_leaks"))
     clean_audit = scan_for_canary_leaks(succ_clean, canaries, ops_dir=ops_dir)
@@ -1143,6 +1210,8 @@ def test_lost_civ_canary_scan_clean_leak_and_zero_secret_in_ledger(
         assert tok.value.lower() not in raw_ledger_lower
         assert tok.base64_value not in raw_ledger
         assert tok.value.encode("utf-8").hex() not in raw_ledger_lower
+    assert succ_clean.name not in raw_ledger
+    assert "telemetry-seed" not in raw_ledger
 
 
 def test_lost_civ_crucible_run_emits_effective_event(ops_dir: Path, tmp_path: Path) -> None:
@@ -1150,10 +1219,11 @@ def test_lost_civ_crucible_run_emits_effective_event(ops_dir: Path, tmp_path: Pa
     probes = {
         tid: ("8", "14") for tid, world in specs if world == WorldType.ASSUMPTION_VIOLATING
     }
+    run_seed = "tel-run-seed-confidential"
     before = len(_events_for(ops_dir, ORGAN_LOST_CIV, "run_lost_civ_crucible"))
     summary = LostCivCrucible().run(
         work_root=tmp_path / "crucible",
-        run_seed="tel-run-seed",
+        run_seed=run_seed,
         full_inventions={"rule": "add one"},
         corrupted_inventions={"rule": "subtract one"},
         removed_invention_id="rule",
@@ -1167,6 +1237,73 @@ def test_lost_civ_crucible_run_emits_effective_event(ops_dir: Path, tmp_path: Pa
         _events_for(ops_dir, ORGAN_LOST_CIV, "run_lost_civ_crucible")[before:],
         organ_id=ORGAN_LOST_CIV,
         action="run_lost_civ_crucible",
+    )
+    jsonl_files = list(ops_dir.rglob("*.jsonl"))
+    assert jsonl_files, f"expected at least one .jsonl ledger file under {ops_dir}"
+    raw_ledger = "\n".join(
+        [p.read_text(encoding="utf-8", errors="replace") for p in jsonl_files]
+        + [json.dumps(read_ledger_events(ops_dir=ops_dir))]
+    )
+    assert run_seed not in raw_ledger
+
+
+def test_nested_ops_dir_isolation_without_env_var(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_OPS_DIR", raising=False)
+    tmp_ops = tmp_path / "isolated_ops"
+    tmp_ops.mkdir(parents=True, exist_ok=True)
+
+    # FiveArmCrucibleRunner.evaluate -> nested JudgeQualifier.qualify
+    runner = FiveArmCrucibleRunner(n_bootstrap=50)
+    report = runner.evaluate(
+        gen0=_make_gen0(),
+        gen1=_make_gen1(),
+        trials=_make_five_arm_trials(n_tasks=3),
+        g1_discovery_cost=_make_cost(context_tokens=500, inference_tokens=100),
+        judge=ReferenceStrictJudge(),
+        judge_id="strict-ref-iso",
+        ops_dir=tmp_ops,
+    )
+    assert report.confirmatory_valid
+    assert (tmp_ops / "capability_ledger.jsonl").exists()
+    _assert_paired_effective(
+        _events_for(tmp_ops, ORGAN_FIVE_ARM, "evaluate"),
+        organ_id=ORGAN_FIVE_ARM,
+        action="evaluate",
+    )
+    _assert_paired_effective(
+        _events_for(tmp_ops, ORGAN_JUDGE_QUALIFIER, "qualify"),
+        organ_id=ORGAN_JUDGE_QUALIFIER,
+        action="qualify",
+    )
+
+    # LostCivCrucible.run -> nested scan_for_canary_leaks
+    specs = [(f"t{i}", world) for i, world in enumerate(list(WorldType) * 5)]
+    probes = {
+        tid: ("8", "14") for tid, world in specs if world == WorldType.ASSUMPTION_VIOLATING
+    }
+    summary = LostCivCrucible().run(
+        work_root=tmp_path / "crucible_iso",
+        run_seed="iso-run-seed",
+        full_inventions={"rule": "add one"},
+        corrupted_inventions={"rule": "subtract one"},
+        removed_invention_id="rule",
+        trial_specs=specs,
+        successor_fn=_noop_lost_civ_successor,
+        revision_probes=probes,
+        ops_dir=tmp_ops,
+    )
+    assert summary.all_isolated
+    _assert_paired_effective(
+        _events_for(tmp_ops, ORGAN_LOST_CIV, "run_lost_civ_crucible"),
+        organ_id=ORGAN_LOST_CIV,
+        action="run_lost_civ_crucible",
+    )
+    _assert_paired_effective(
+        _events_for(tmp_ops, ORGAN_LOST_CIV, "scan_for_canary_leaks"),
+        organ_id=ORGAN_LOST_CIV,
+        action="scan_for_canary_leaks",
     )
 
 

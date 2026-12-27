@@ -33,6 +33,7 @@ def _emit_epistemic_decision_effect(
     receipt_id: str,
     effective: bool = True,
     provenance: str = "live_execution",
+    crash_count: int = 0,
     ops_dir: Path | str | None = None,
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
@@ -53,7 +54,7 @@ def _emit_epistemic_decision_effect(
         "producer_id": organ_id,
         "claimed_state": "EFFECTIVE" if effective else "INVOKED",
         "provenance": provenance,
-        "crash_count": 0 if effective else 1,
+        "crash_count": int(crash_count),
         "behavioral_delta": {
             "changed": bool(effective),
             "before": str(before),
@@ -295,6 +296,7 @@ class P3TrialHarness:
         opportunity: TrialOpportunity,
         *,
         assigned_utc: str | None = None,
+        provenance: str = "live_execution",
     ) -> TrialAssignment:
         """Idempotently assign an opportunity using stratified permuted-block randomization."""
         existing = self._assignments.get(opportunity.opportunity_id)
@@ -305,6 +307,7 @@ class P3TrialHarness:
                 consumer_id=f"p3_arm:{existing.arm}",
                 activation_mechanism="direct_call",
                 effective=False,
+                provenance=provenance,
                 before=f"existing:{existing.arm}",
                 after=f"existing:{existing.arm}",
                 receipt_id=existing.opportunity_id,
@@ -348,7 +351,8 @@ class P3TrialHarness:
             action="assign",
             consumer_id=f"p3_arm:{asg.arm}",
             activation_mechanism="direct_call",
-            effective=True,
+            effective=(provenance == "live_execution"),
+            provenance=provenance,
             before="unassigned",
             after=f"assigned:{asg.arm}:block={asg.block_index}",
             receipt_id=asg.opportunity_id,
@@ -472,7 +476,12 @@ class P3TrialHarness:
         )
         return outcome
 
-    def evaluate_p3(self, min_n_per_arm: int = 10) -> P3Verdict:
+    def evaluate_p3(
+        self,
+        min_n_per_arm: int = 10,
+        *,
+        provenance: str = "live_execution",
+    ) -> P3Verdict:
         """Require real observations in every arm before either comparison.
 
         Exclude dry runs and synthetic rows entirely. Missing outcomes count as
@@ -539,7 +548,8 @@ class P3TrialHarness:
                 action="evaluate_p3",
                 consumer_id="p3_verdict_gate",
                 activation_mechanism="direct_call",
-                effective=(verdict.verdict == "CONFIRMED"),
+                effective=(verdict.verdict == "CONFIRMED" and provenance == "live_execution"),
+                provenance=provenance,
                 before=f"min_n={min_n_per_arm}:effective_total={effective_total}",
                 after=f"verdict={verdict.verdict}",
                 receipt_id=f"p3:{verdict.verdict}:{effective_total}",
@@ -593,7 +603,8 @@ class P3TrialHarness:
             action="evaluate_p3",
             consumer_id="p3_verdict_gate",
             activation_mechanism="direct_call",
-            effective=(verdict.verdict == "CONFIRMED"),
+            effective=(verdict.verdict == "CONFIRMED" and provenance == "live_execution"),
+            provenance=provenance,
             before=f"min_n={min_n_per_arm}:effective_total={effective_total}",
             after=f"verdict={verdict.verdict}",
             receipt_id=f"p3:{verdict.verdict}:{effective_total}",
@@ -681,7 +692,7 @@ def run_null_work_falsification_probe(store_dir: Path) -> dict[str, Any]:
             opportunity_class="null_work_probe",
             summary=name,
         )
-        harness.assign(opp)
+        harness.assign(opp, provenance="synthetic_test")
         out = harness.record_outcome(opp.opportunity_id, synthetic=True, **kwargs)
         if out.effective:
             effective_count += 1

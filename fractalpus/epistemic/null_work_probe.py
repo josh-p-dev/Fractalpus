@@ -385,6 +385,7 @@ def _emit_epistemic_decision_effect(
     receipt_id: str,
     effective: bool = True,
     provenance: str = "live_execution",
+    crash_count: int = 0,
     ops_dir: Path | str | None = None,
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
@@ -405,7 +406,7 @@ def _emit_epistemic_decision_effect(
         "producer_id": organ_id,
         "claimed_state": "EFFECTIVE" if effective else "INVOKED",
         "provenance": provenance,
-        "crash_count": 0 if effective else 1,
+        "crash_count": int(crash_count),
         "behavioral_delta": {
             "changed": bool(effective),
             "before": str(before),

@@ -45,8 +45,10 @@ __all__ = [
     "list_ops_pack_specs",
     "resolve_repo_slug",
     "run_ci_triage_sniper",
+    "run_humanize_briefing",
     "run_merge_train_autopilot",
     "run_ops_pack_skill",
+    "run_podcast_compile",
     "run_shift_hygiene_reaper",
 ]
 
@@ -54,6 +56,8 @@ OPS_SMARTSCRIPT_IDS: tuple[str, ...] = (
     "merge-train-autopilot",
     "ci-triage-sniper",
     "shift-hygiene-reaper",
+    "humanize-briefing",
+    "podcast-compile",
 )
 
 _DEFAULT_TIMEOUT_S = 15.0
@@ -1294,12 +1298,61 @@ def run_shift_hygiene_reaper(
     return result
 
 
+def run_humanize_briefing(
+    *,
+    text: str = "",
+    input_path: Path | str | None = None,
+    metaphor: str = "kitchen",
+    style: str = "warm_banter",
+    as_dialogue: bool = False,
+    hosts: Sequence[str] = ("Maya", "Leo"),
+    deterministic: bool = False,
+) -> dict[str, Any]:
+    """Translate an engineering briefing into plain human language or two-host dialogue ($0)."""
+    from fractalpus.humanizer.bridge import build_dialogue, translate_text
+
+    body = text
+    if not body and input_path is not None:
+        body = Path(input_path).read_text(encoding="utf-8")
+    if as_dialogue:
+        return build_dialogue(body, hosts=hosts, metaphor=metaphor, deterministic=deterministic)
+    return translate_text(body, metaphor=metaphor, style=style, deterministic=deterministic)
+
+
+def run_podcast_compile(
+    *,
+    text: str = "",
+    input_path: Path | str | None = None,
+    output_path: Path | str | None = None,
+    min_minutes: int = 45,
+    voices: Sequence[str] = ("af_heart", "am_michael"),
+    max_chunk_chars: int = 420,
+) -> dict[str, Any]:
+    """Compile a markdown script into a CueSheetV1 JSON artifact ($0)."""
+    from fractalpus.podcast.pipeline import compile_cues
+
+    body = text
+    if not body and input_path is not None:
+        body = Path(input_path).read_text(encoding="utf-8")
+    cues = compile_cues(
+        body,
+        min_minutes=min_minutes,
+        voices=voices,
+        max_chunk_chars=max_chunk_chars,
+    )
+    if output_path is not None:
+        Path(output_path).write_text(json.dumps(cues, indent=2, sort_keys=True), encoding="utf-8")
+    return cues
+
+
 def run_ops_pack_skill(skill_id: str, **kwargs: Any) -> dict[str, Any]:
     """Dispatch an ops SmartScript by ``skill_id``."""
     dispatch = {
         "merge-train-autopilot": run_merge_train_autopilot,
         "ci-triage-sniper": run_ci_triage_sniper,
         "shift-hygiene-reaper": run_shift_hygiene_reaper,
+        "humanize-briefing": run_humanize_briefing,
+        "podcast-compile": run_podcast_compile,
     }
     fn = dispatch.get(skill_id)
     if fn is None:
@@ -1310,7 +1363,7 @@ def run_ops_pack_skill(skill_id: str, **kwargs: Any) -> dict[str, Any]:
 
 
 def list_ops_pack_specs() -> list[dict[str, Any]]:
-    """Return metadata specifications for all 3 ops SmartScripts."""
+    """Return metadata specifications for all ops SmartScripts."""
     return [
         {
             "id": "merge-train-autopilot",
@@ -1339,6 +1392,26 @@ def list_ops_pack_specs() -> list[dict[str, Any]]:
                 "while protecting active L0/L1 and pinned cards, and flag stale issues."
             ),
             "mutates_when_apply": True,
+            "uses_jev": False,
+            "default_dry_run": True,
+        },
+        {
+            "id": "humanize-briefing",
+            "description": (
+                "Translate engineering jargon briefings into plain human language or "
+                "two-host dialogue using Blood-first humanizer (with stdlib fallback)."
+            ),
+            "mutates_when_apply": False,
+            "uses_jev": False,
+            "default_dry_run": True,
+        },
+        {
+            "id": "podcast-compile",
+            "description": (
+                "Compile a markdown podcast script into a CueSheetV1 JSON artifact "
+                "with Kokoro-safe sentence-boundary chunking (<=420 chars)."
+            ),
+            "mutates_when_apply": False,
             "uses_jev": False,
             "default_dry_run": True,
         },

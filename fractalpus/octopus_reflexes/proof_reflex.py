@@ -17,7 +17,7 @@ Pure Python 3.10+ standard library + internal ``fractalpus.*`` imports only.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -28,7 +28,10 @@ import time
 from typing import Any
 import uuid
 
-from fractalpus.conformal_gate import ConformalGate
+from fractalpus.conformal_gate import (
+    ConformalGate,
+    compute_conformal_interval_checked,
+)
 from fractalpus.eval_firewall import (
     EvaluatorManifest,
     scan_capsule_payload_zero_leakage,
@@ -60,8 +63,14 @@ from fractalpus.smartscripts.recorder import (
 )
 
 __all__ = [
+    "EvaluatorManifest",
     "ProofReflexResult",
+    "VerificationObligation",
     "run_pre_pr_proof_reflex",
+    "scan_capsule_payload_zero_leakage",
+    "scan_holdout_leakage",
+    "validate_verification_obligation",
+    "verify_evaluator_manifest",
     "verify_proof_capsule_bundle",
 ]
 
@@ -209,6 +218,101 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_REQUIRED_OBLIGATION_FIELDS: tuple[str, ...] = (
+    "claim", "base_sha", "head_sha", "failure_fingerprint", "reproduction_command", "oracle",
+)
+_TRIVIAL_REPRO_CMD_RE = re.compile(
+    r"^\s*(?:true|:|exit\s+0|echo\b.*|python3?\s+-c\s+[\"']?(?:pass)?[\"']?)\s*$", re.IGNORECASE
+)
+_HOLLOW_ORACLE_VALUES: frozenset[str] = frozenset({"ok", "pass", "passed", "true", "none", "n/a", "tbd", "todo"})
+
+
+@dataclass(frozen=True)
+class VerificationObligation:
+    """Block-authoritative verification obligation (T12) rejecting hollow evidence."""
+
+    claim: str
+    base_sha: str
+    head_sha: str
+    failure_fingerprint: str
+    reproduction_command: str
+    oracle: str
+    executed: bool = False
+    reproduced_on_base: bool = False
+    verified_on_head: bool = False
+    modeled_only: bool = False
+    exit_code_base: int | None = None
+    exit_code_head: int | None = None
+    golden_vectors: tuple[dict[str, Any], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "claim": self.claim, "base_sha": self.base_sha, "head_sha": self.head_sha,
+            "failure_fingerprint": self.failure_fingerprint, "reproduction_command": self.reproduction_command,
+            "oracle": self.oracle, "executed": self.executed, "reproduced_on_base": self.reproduced_on_base,
+            "verified_on_head": self.verified_on_head, "modeled_only": self.modeled_only,
+            "exit_code_base": self.exit_code_base, "exit_code_head": self.exit_code_head,
+            "golden_vectors": [dict(gv) for gv in self.golden_vectors],
+        }
+
+
+def validate_verification_obligation(raw: Any) -> tuple[bool, list[str], VerificationObligation | None]:
+    """Validate a ``VerificationObligation`` (T12), failing closed on hollow evidence."""
+    if not isinstance(raw, Mapping) or not raw:
+        return False, ["obligation_empty_or_not_mapping"], None
+    reasons: list[str] = []
+    values: dict[str, str] = {}
+    for key in _REQUIRED_OBLIGATION_FIELDS:
+        val = raw.get(key)
+        values[key] = val.strip() if isinstance(val, str) and val.strip() else ""
+        if not values[key]:
+            reasons.append(f"missing_required_field:{key}")
+    if values["base_sha"] and not _HEX_SHA_RE.match(values["base_sha"]):
+        reasons.append("invalid_base_sha")
+    if values["head_sha"] and not _HEX_SHA_RE.match(values["head_sha"]):
+        reasons.append("invalid_head_sha")
+    if values["base_sha"] and values["head_sha"] and values["base_sha"].lower() == values["head_sha"].lower():
+        reasons.append("base_and_head_sha_identical")
+    if values["reproduction_command"] and _TRIVIAL_REPRO_CMD_RE.match(values["reproduction_command"]):
+        reasons.append("trivial_reproduction_command")
+    if values["oracle"] and values["oracle"].lower() in _HOLLOW_ORACLE_VALUES:
+        reasons.append("hollow_oracle")
+    raw_modeled = raw.get("modeled_only")
+    if raw_modeled is not None and not isinstance(raw_modeled, bool):
+        reasons.append("invalid_modeled_only_type")
+    modeled_only = raw_modeled is True
+    executed = raw.get("executed") is True
+    reproduced_on_base = raw.get("reproduced_on_base") is True
+    verified_on_head = raw.get("verified_on_head") is True
+    raw_eb, raw_eh = raw.get("exit_code_base"), raw.get("exit_code_head")
+    valid_eb = isinstance(raw_eb, int) and not isinstance(raw_eb, bool)
+    valid_eh = isinstance(raw_eh, int) and not isinstance(raw_eh, bool)
+    if raw_eb is not None and not valid_eb:
+        reasons.append("invalid_exit_code_base_type")
+    if raw_eh is not None and not valid_eh:
+        reasons.append("invalid_exit_code_head_type")
+    exit_base = raw_eb if valid_eb else None
+    exit_head = raw_eh if valid_eh else None
+    if modeled_only or not executed:
+        reasons.append("unexecuted_or_modeled_evidence")
+    if not reproduced_on_base or exit_base is None or exit_base == 0:
+        reasons.append("not_reproduced_on_base")
+    if not verified_on_head or exit_head is None or exit_head != 0:
+        reasons.append("not_verified_on_head")
+    if reasons:
+        return False, reasons, None
+    raw_gvs = raw.get("golden_vectors")
+    gvs = tuple(dict(gv) for gv in raw_gvs if isinstance(gv, Mapping)) if isinstance(raw_gvs, Sequence) and not isinstance(raw_gvs, (str, bytes)) else ()
+    return True, [], VerificationObligation(
+        claim=values["claim"], base_sha=values["base_sha"], head_sha=values["head_sha"],
+        failure_fingerprint=values["failure_fingerprint"], reproduction_command=values["reproduction_command"],
+        oracle=values["oracle"], executed=executed, reproduced_on_base=reproduced_on_base,
+        verified_on_head=verified_on_head, modeled_only=modeled_only,
+        exit_code_base=exit_base, exit_code_head=exit_head, golden_vectors=gvs,
+    )
+
+
 @dataclass(frozen=True)
 class ProofReflexResult:
     """Structured result returned by :func:`run_pre_pr_proof_reflex`."""
@@ -224,6 +328,10 @@ class ProofReflexResult:
     capsule_sha256: str
     failures: list[str]
     ledger_events: list[dict[str, Any]]
+    verification_tier: str = "tier_1_blood_proof"
+    verification_obligations: dict[str, Any] = field(default_factory=dict)
+    bon_mav: dict[str, Any] | None = None
+    native_quality_gates: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -238,6 +346,10 @@ class ProofReflexResult:
             "capsule_sha256": str(self.capsule_sha256),
             "failures": list(self.failures),
             "ledger_events": list(self.ledger_events),
+            "verification_tier": self.verification_tier,
+            "verification_obligations": dict(self.verification_obligations),
+            "bon_mav": dict(self.bon_mav) if self.bon_mav is not None else None,
+            "native_quality_gates": dict(self.native_quality_gates),
         }
 
 
@@ -246,10 +358,17 @@ def _run_conformal_organ(
     scores: Sequence[float] | None,
     rel_paths: Sequence[str],
     diff_text: str | None,
+    conformal_gate: ConformalGate | None = None,
+    brier_ece: float | None = None,
+    scar_proximity: float = 0.0,
+    repo_root: Path | None = None,
+    ledger_path: Path | None = None,
+    use_native_quality_gates: bool = True,
+    holdout_ids: Sequence[str] = (),
 ) -> dict[str, Any]:
     t0 = time.perf_counter_ns()
     tier = _resolve_risk_tier(rel_paths)
-    gate = ConformalGate(alpha_target=0.10, n_min=10)
+    gate = conformal_gate if conformal_gate is not None else ConformalGate(alpha_target=0.10, n_min=10)
 
     has_invalid = False
     finite_scores: list[float] = []
@@ -260,14 +379,23 @@ def _run_conformal_organ(
             else:
                 has_invalid = True
 
-    if has_invalid:
+    if conformal_gate is not None:
+        if has_invalid:
+            eval_score = math.nan
+        elif finite_scores:
+            eval_score = finite_scores[-1]
+        else:
+            n_lines = len(_extract_added_diff_lines(diff_text))
+            eval_score = round(min(0.24, 0.05 + 0.01 * min(len(rel_paths), 10) + 0.0005 * min(n_lines, 180)), 4)
+        decision = gate.evaluate(tier, eval_score)
+    elif has_invalid:
         for base_score in _BASELINE_CALIBRATION_SCORES:
             gate.update(tier, base_score, is_error=False)
-        decision = gate.evaluate(tier, math.nan)
+        eval_score = math.nan
+        decision = gate.evaluate(tier, eval_score)
     elif scores is not None and len(finite_scores) >= gate.n_min + 1:
-        calib = finite_scores[:-1]
         eval_score = finite_scores[-1]
-        for s in calib:
+        for s in finite_scores[:-1]:
             gate.update(tier, s, is_error=(s > 0.5))
         decision = gate.evaluate(tier, eval_score)
     elif scores is not None and len(finite_scores) > 0:
@@ -278,11 +406,23 @@ def _run_conformal_organ(
     else:
         for base_score in _BASELINE_CALIBRATION_SCORES:
             gate.update(tier, base_score, is_error=False)
-        # Derive a conservative nonconformity score from diff/file count.
         n_lines = len(_extract_added_diff_lines(diff_text))
         n_files = len(rel_paths)
-        derived = min(0.24, 0.05 + 0.01 * min(n_files, 10) + 0.0005 * min(n_lines, 180))
-        decision = gate.evaluate(tier, round(derived, 4))
+        eval_score = round(min(0.24, 0.05 + 0.01 * min(n_files, 10) + 0.0005 * min(n_lines, 180)), 4)
+        decision = gate.evaluate(tier, eval_score)
+
+    calib_residuals = list(gate._get_tier(tier).scores)
+    ladder = gate.select_verification_tier(
+        tier, eval_score, brier_ece=brier_ece, scar_proximity=scar_proximity,
+    )
+    native_gate: dict[str, Any] = {}
+    if use_native_quality_gates and repo_root is not None:
+        native_gate = compute_conformal_interval_checked(
+            calib_residuals, float(decision.alpha), 0.0,
+            float(eval_score) if _is_finite_number(eval_score) else math.nan,
+            holdout_ids=holdout_ids, train_ids=rel_paths,
+            repo_root=repo_root, ledger_path=ledger_path,
+        )
 
     ms = round((time.perf_counter_ns() - t0) / 1_000_000.0, 4)
     eval_score_out: float | None = (
@@ -300,6 +440,10 @@ def _run_conformal_organ(
         "escalation_reason": decision.escalation_reason,
         "evaluated_score": eval_score_out,
         "invalid_score_seen": has_invalid,
+        "verification_tier": ladder.tier,
+        "ladder_decision": ladder.to_dict(),
+        "native_quality_gate": native_gate,
+        "_gate_obj": gate,
         "ms": ms,
         "tokens_saved_est": 120,
     }
@@ -750,6 +894,14 @@ def run_pre_pr_proof_reflex(
     capsule_out_dir: Path | str | None = None,
     ledger_path: Path | str | None = None,
     execution_id: str | None = None,
+    conformal_gate: ConformalGate | None = None,
+    brier_ece: float | None = None,
+    scar_proximity: float = 0.0,
+    verification_obligations: Sequence[Mapping[str, Any]] | None = None,
+    require_obligations: bool = False,
+    run_bon_mav: bool | None = None,
+    astra_receipt: Mapping[str, Any] | None = None,
+    use_native_quality_gates: bool = True,
 ) -> ProofReflexResult:
     """Run all 5 pre-PR proof & assurance organs and emit honest capability-ledger events."""
     t_start = time.perf_counter_ns()
@@ -766,19 +918,45 @@ def run_pre_pr_proof_reflex(
     ledger_events: list[dict[str, Any]] = []
     failures: list[str] = []
 
-    # 1. conformal_gate
+    # 1. conformal_gate (+ risk-adaptive ladder & optional native quality-gates)
+    holdout_ids = [
+        str(s["id"]) for s in (holdout_samples or ()) if isinstance(s, Mapping) and s.get("id")
+    ]
     conformal_res = _run_conformal_organ(
         scores=scores,
         rel_paths=rel_paths,
         diff_text=diff_text,
+        conformal_gate=conformal_gate,
+        brier_ece=brier_ece,
+        scar_proximity=scar_proximity,
+        repo_root=root,
+        ledger_path=resolved_ledger,
+        use_native_quality_gates=use_native_quality_gates,
+        holdout_ids=holdout_ids,
     )
+    active_gate: ConformalGate = conformal_res.pop("_gate_obj")
+    verification_tier = str(conformal_res.get("verification_tier") or "tier_1_blood_proof")
+    ladder_info = conformal_res.get("ladder_decision") or {}
+    native_gates: dict[str, Any] = {}
+    native_ch = conformal_res.get("native_quality_gate")
+    if native_ch:
+        native_gates["conformal-holdout"] = native_ch
+        ch_res = native_ch.get("result") if isinstance(native_ch, Mapping) else None
+        if isinstance(ch_res, Mapping):
+            ch_ok = ch_res.get("ok") is True
+            ch_cov = (ch_res.get("conformal") or {}).get("covered") is True
+            ch_clean = (ch_res.get("contamination") or {}).get("clean") is True
+            if not (ch_ok and ch_cov and ch_clean):
+                failures.append("native_conformal_holdout:failed")
+    if ladder_info.get("reason") == "invalid_risk_signal":
+        failures.append("conformal_gate:invalid_risk_signal")
     if not conformal_res["passed"]:
         failures.append(f"conformal_gate:{conformal_res['escalation_reason']}")
     _emit_organ_events(
         resolved_ledger,
         capability_id="conformal_gate",
         execution_id=exec_id,
-        invoked_detail={"risk_tier": conformal_res["risk_tier"], "ms": 0.0},
+        invoked_detail={"risk_tier": conformal_res["risk_tier"], "verification_tier": verification_tier, "ms": 0.0},
         effective_detail=dict(conformal_res),
         collector=ledger_events,
     )
@@ -873,6 +1051,62 @@ def run_pre_pr_proof_reflex(
         collector=ledger_events,
     )
 
+    # 4b. VerificationObligation (T12) — block-authoritative check + firewall scan
+    ob_candidates = list(verification_obligations or ()) + [
+        c["obligation"] for c in (claims or ()) if isinstance(c, Mapping) and "obligation" in c
+    ]
+    ob_failed: list[str] = ["missing_obligations"] if (require_obligations and not ob_candidates) else []
+    golden_vectors_out: list[dict[str, Any]] = []
+    for idx, raw_ob in enumerate(ob_candidates):
+        ok, ob_reasons, parsed_ob = validate_verification_obligation(raw_ob)
+        if not ok:
+            ob_failed.append(f"obligation_{idx}:{','.join(ob_reasons)}")
+        elif parsed_ob is not None:
+            golden_vectors_out.extend(dict(gv) for gv in parsed_ob.golden_vectors)
+    if ob_candidates:
+        canaries = [
+            str(s[k]).strip()
+            for s in (holdout_samples or ()) if isinstance(s, Mapping)
+            for k in ("canary_hash", "contamination_canary", "witness_solution")
+            if isinstance(s.get(k), str) and s[k].strip()
+        ]
+        ob_leak = scan_holdout_leakage({"obligations": ob_candidates, "golden_vectors": golden_vectors_out}, holdout_canaries=canaries, check_privacy=True)
+        ob_zero = scan_capsule_payload_zero_leakage({"golden_vectors": golden_vectors_out})
+        if not ob_leak.clean or not ob_zero.clean:
+            ob_failed.append("golden_vector_leakage")
+            golden_vectors_out = []
+    ob_summary = {
+        "required": bool(require_obligations), "checked": len(ob_candidates),
+        "passed": not ob_failed, "failed": ob_failed, "golden_vectors_count": len(golden_vectors_out),
+    }
+    if ob_failed:
+        failures.append(f"verification_obligation:{','.join(ob_failed)}")
+
+    # 4c. Conformal-ladder BoN-MAV & Tier-3 Astra enforcement (never downgrade mandatory escalation)
+    bon_mav_dict: dict[str, Any] | None = None
+    should_run_bon_mav = bool(ladder_info.get("run_bon_mav")) or bool(run_bon_mav)
+    if should_run_bon_mav and diff_text:
+        from fractalpus.bon_mav.verifier import verify_diff
+
+        bon_report = verify_diff(
+            diff_text, use_jev=False, conformal_gate=active_gate,
+            risk_tier=str(conformal_res["risk_tier"]), nonconformity_score=conformal_res.get("evaluated_score"),
+            brier_ece=brier_ece, scar_proximity=scar_proximity, repo_root=root,
+            ledger_path=resolved_ledger, use_native_quality_gates=use_native_quality_gates,
+        )
+        bon_mav_dict = bon_report.to_dict()
+        native_gates.update(bon_report.native_gate_results)
+        if not bon_report.approved:
+            failures.append(f"bon_mav:{bon_report.outcome}:{','.join(bon_report.vetoed_by) or bon_report.quorum_outcome}")
+        _emit_organ_events(
+            resolved_ledger, capability_id="bon_mav", execution_id=exec_id,
+            invoked_detail={"verification_tier": verification_tier, "ms": 0.0},
+            effective_detail={"approved": bon_report.approved, "outcome": bon_report.outcome, "verification_tier": bon_report.verification_tier},
+            collector=ledger_events,
+        )
+    if ladder_info.get("run_astra_1pass") and not (isinstance(astra_receipt, Mapping) and astra_receipt.get("passed") is True):
+        failures.append("conformal_gate:tier_3_astra_1pass_required")
+
     # 5. proof_carrying_capsules (mint + persist + immediate self-verify)
     t_cap = time.perf_counter_ns()
     summary_primitives = _build_capsule_summary_primitives(
@@ -888,17 +1122,28 @@ def run_pre_pr_proof_reflex(
         "holdout_gate_passed": bool(holdout_res["passed"]),
         "eval_firewall_passed": bool(firewall_res["passed"]),
         "proof_verifier_passed": bool(verifier_res["passed"]),
+        "verification_obligations_passed": bool(ob_summary["passed"]),
+        "verification_tier": verification_tier,
         "changed_file_count": len(rel_paths),
         "failure_count": len(failures),
-        "golden_vectors": [],
+        "golden_vectors": golden_vectors_out,
     }
-    leakage_digest = scan_capsule_payload_zero_leakage(
+    leakage_scan = scan_capsule_payload_zero_leakage(
         {
             "publisher_id": _PUBLISHER_ID,
             "primitives": summary_primitives,
             "proof_certificate": proof_cert,
         }
-    ).digest_sha256
+    )
+    if not leakage_scan.clean:
+        failures.append("proof_carrying_capsules:leakage_blocked")
+        proof_cert["golden_vectors"] = []
+        proof_cert["overall_pre_capsule_passed"] = False
+        proof_cert["failure_count"] = len(failures)
+        leakage_scan = scan_capsule_payload_zero_leakage(
+            {"publisher_id": _PUBLISHER_ID, "primitives": summary_primitives, "proof_certificate": proof_cert}
+        )
+    leakage_digest = leakage_scan.digest_sha256
 
     capsule = build_proof_capsule(
         publisher_id=_PUBLISHER_ID,
@@ -967,4 +1212,8 @@ def run_pre_pr_proof_reflex(
         capsule_sha256=capsule_sha256,
         failures=failures,
         ledger_events=ledger_events,
+        verification_tier=verification_tier,
+        verification_obligations=ob_summary,
+        bon_mav=bon_mav_dict,
+        native_quality_gates=native_gates,
     )

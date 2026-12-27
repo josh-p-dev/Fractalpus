@@ -35,6 +35,49 @@ DEFAULT_JEV_SCOPE_CAPS: dict[str, tuple[float, float | None]] = {
     DEFAULT_DAILY_JEV_SCOPE: (DEFAULT_DAILY_JEV_CAP_USD, DEFAULT_DAILY_JEV_WINDOW_SECONDS),
 }
 
+OPENROUTER_ENDPOINT: str = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_DEEPSEEK_V41_1214_MODEL: str = "deepseek/deepseek-v4.1-flash-1214"
+OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL: str = "deepseek/deepseek-v4.1-flash-1214:nitro"
+OPENROUTER_DEEPSEEK_V41_1214_BATCH_MODEL: str = "deepseek/deepseek-v4.1-flash-1214:batch"
+OPENROUTER_DEEPSEEK_V41_1214_ALIAS: str = "~deepseek/deepseek-flash-latest"
+OPENROUTER_DEEPSEEK_V41_1214_CONTEXT_WINDOW: int = 1048576
+OPENROUTER_DEEPSEEK_V41_1214_INPUT_USD_PER_1M: float = 0.02
+OPENROUTER_DEEPSEEK_V41_1214_OUTPUT_USD_PER_1M: float = 0.10
+DEFAULT_DOGFOOD_EMBEDDED_LLM_SCOPE: str = "dogfood_embedded_llm"
+DEFAULT_DAILY_EMBEDDED_LLM_SCOPE: str = "daily_embedded_llm"
+DEFAULT_DOGFOOD_EMBEDDED_LLM_CAP_USD: float = 0.50
+DEFAULT_DAILY_EMBEDDED_LLM_CAP_USD: float = 1.00
+DEFAULT_DAILY_EMBEDDED_LLM_WINDOW_SECONDS: float = 86400.0
+DEFAULT_EMBEDDED_LLM_SCOPE_CAPS: dict[str, tuple[float, float | None]] = {
+    DEFAULT_DOGFOOD_EMBEDDED_LLM_SCOPE: (DEFAULT_DOGFOOD_EMBEDDED_LLM_CAP_USD, None),
+    DEFAULT_DAILY_EMBEDDED_LLM_SCOPE: (
+        DEFAULT_DAILY_EMBEDDED_LLM_CAP_USD,
+        DEFAULT_DAILY_EMBEDDED_LLM_WINDOW_SECONDS,
+    ),
+}
+
+
+def estimate_openrouter_cost_usd(
+    input_tokens: int | None,
+    output_tokens: int | None = 0,
+    *,
+    model: str = OPENROUTER_DEEPSEEK_V41_1214_MODEL,
+    cache_hit: bool = False,
+) -> float | None:
+    """Estimate OpenRouter embedded LLM cost (default DeepSeek V4.1-1214 pricing)."""
+    _ = model
+    if cache_hit:
+        return 0.0
+    if input_tokens is None and output_tokens is None:
+        return None
+    in_tok = 0 if input_tokens is None else _validate_int_non_negative("input_tokens", input_tokens)
+    out_tok = 0 if output_tokens is None else _validate_int_non_negative("output_tokens", output_tokens)
+    cost = (
+        Decimal(in_tok) * Decimal(str(OPENROUTER_DEEPSEEK_V41_1214_INPUT_USD_PER_1M)) / Decimal("1000000")
+        + Decimal(out_tok) * Decimal(str(OPENROUTER_DEEPSEEK_V41_1214_OUTPUT_USD_PER_1M)) / Decimal("1000000")
+    )
+    return round(float(cost), 10)
+
 
 def estimate_hosted_jev_cost_usd(
     input_tokens: int | None,
@@ -494,6 +537,7 @@ class BudgetLedger:
                     conn.execute(stmt)
                 if self._seed_default_caps:
                     self._seed_default_scope_caps_in_conn(conn, DEFAULT_JEV_SCOPE_CAPS)
+                    self._seed_default_scope_caps_in_conn(conn, DEFAULT_EMBEDDED_LLM_SCOPE_CAPS)
                 if self._is_peer_proxy:
                     meta_rows = conn.execute(
                         "SELECT key, value FROM ledger_meta WHERE key IN ('default_cap_usd', 'window_seconds')"

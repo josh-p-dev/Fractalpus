@@ -49,6 +49,62 @@ __all__ = [
 ]
 
 
+def _step_index_or_default(step: Any, idx: int) -> int:
+    raw = getattr(step, "step_index", None)
+    if raw is None and isinstance(step, Mapping):
+        raw = step.get("step_index")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return idx
+
+
+def _load_fleet_skill_ids() -> frozenset[str]:
+    try:
+        from fractalpus.smartscripts.fleet_ops import FLEET_SKILL_IDS
+
+        return frozenset(FLEET_SKILL_IDS)
+    except Exception:
+        return frozenset()
+
+
+def _is_auto_enable_eligible_fleet_manifest(
+    skill_id: str,
+    manifest_data: Mapping[str, Any],
+    health_state: str,
+    *,
+    health: Mapping[str, Any] | None = None,
+    active: Mapping[str, Any] | None = None,
+) -> bool:
+    if skill_id not in _load_fleet_skill_ids():
+        return False
+    if health_state in ("retired", "quarantined", "invalid"):
+        return False
+    for record in (health or {}, active or {}):
+        if record.get("retired") or record.get("quarantined"):
+            return False
+    if manifest_data.get("rollback_disabled") is True:
+        return False
+    if str(manifest_data.get("rollback_reason") or "").strip():
+        return False
+    return True
+
+
+def _read_active_manifest_raw(sdir: Path, active: Mapping[str, Any]) -> dict[str, Any]:
+    raw_ver = active.get("active_version")
+    manifest_path: Path | None = None
+    if isinstance(raw_ver, int) and not isinstance(raw_ver, bool):
+        cand = sdir / f"v{raw_ver}.manifest.json"
+        if cand.is_file():
+            manifest_path = cand
+    if manifest_path is None:
+        versions = sorted(sdir.glob("v*.manifest.json"))
+        if versions:
+            manifest_path = versions[-1]
+    if manifest_path is None:
+        return {}
+    return _read_state_file(manifest_path)
+
+
 @dataclass
 class CanarySkillReport:
     """Structured outcome for a single skill evaluated by ``SmartScriptCanary``."""
@@ -60,6 +116,7 @@ class CanarySkillReport:
     new_version: int | None = None
     repaired: bool = False
     recovered: bool = False
+    auto_enabled: bool = False
     dry_run_passed: bool = False
     cli_schema_passed: bool = False
     repair_reason: str = ""
@@ -75,6 +132,7 @@ class CanarySkillReport:
             "new_version": self.new_version,
             "repaired": self.repaired,
             "recovered": self.recovered,
+            "auto_enabled": self.auto_enabled,
             "dry_run_passed": self.dry_run_passed,
             "cli_schema_passed": self.cli_schema_passed,
             "repair_reason": self.repair_reason,
@@ -129,6 +187,7 @@ def _check_step_cli_schema(
     *,
     known_subcommands: set[str],
     repo_root: Path,
+    step_index: int | None = None,
 ) -> tuple[bool, str]:
     """Validate CLI subcommand and flag/positional schema for a step."""
     ok, reason = validate_step_safety(step)
@@ -142,10 +201,11 @@ def _check_step_cli_schema(
         return False, "invalid_shell_argv"
 
     # Detect known drifted CLI invocations that require repair before passing schema check.
+    resolved_idx = _step_index_or_default(step, 0 if step_index is None else step_index)
     dummy_ctx = StepFailureContext(
         skill_id="canary-check",
         version=1,
-        failed_step_index=step.step_index,
+        failed_step_index=resolved_idx,
         failed_step=step,
         resolved_params=params,
         inputs={},
@@ -199,7 +259,8 @@ def _validate_candidate_plan_in_memory(
         cond_ok, cond_reason = _evaluate_condition(cond, pre_ctx)
         if not cond_ok:
             return False, f"precondition_failed: {cond_reason}"
-    for step in manifest.steps:
+    for idx, step in enumerate(manifest.steps):
+        step_idx = _step_index_or_default(step, idx)
         ctx: dict[str, Any] = {"inputs": effective_inputs, "outputs": {}, "steps": []}
         if step.when is not None:
             when_ok, _ = _evaluate_condition(step.when, ctx)
@@ -213,7 +274,7 @@ def _validate_candidate_plan_in_memory(
                 defer_unresolved_steps=True,
             )
         except (KeyError, IndexError) as exc:
-            return False, f"template_render_failed(step={step.step_index}): {exc}"
+            return False, f"template_render_failed(step={step_idx}): {exc}"
     return True, "ok"
 
 
@@ -365,6 +426,19 @@ class SmartScriptCanary:
                 or sid in queued
             ):
                 candidates.append(sid)
+                continue
+            if sid in _load_fleet_skill_ids():
+                try:
+                    m_raw = _read_active_manifest_raw(sdir, active)
+                except (OSError, ValueError):
+                    m_raw = {}
+                if (
+                    m_raw.get("enabled") is False
+                    and _is_auto_enable_eligible_fleet_manifest(
+                        sid, m_raw, state, health=health, active=active
+                    )
+                ):
+                    candidates.append(sid)
         return candidates
 
     def _propose_manifest_repair(
@@ -397,10 +471,11 @@ class SmartScriptCanary:
         any_changed = False
 
         for idx, step in enumerate(patched_steps):
+            step_idx = _step_index_or_default(step, idx)
             ctx = StepFailureContext(
                 skill_id=manifest.skill_id,
                 version=manifest.version,
-                failed_step_index=step.step_index,
+                failed_step_index=step_idx,
                 failed_step=step,
                 resolved_params=step.params if isinstance(step.params, dict) else {},
                 inputs={},
@@ -417,8 +492,8 @@ class SmartScriptCanary:
                 ok_safe, _ = validate_step_safety(proposal.patched_step)
                 if ok_safe:
                     patched_steps[idx] = proposal.patched_step
-                    reasons.append(f"step[{step.step_index}]: {proposal.reason}")
-                    combined_diff[f"step_{step.step_index}"] = proposal.patch_diff
+                    reasons.append(f"step[{step_idx}]: {proposal.reason}")
+                    combined_diff[f"step_{step_idx}"] = proposal.patch_diff
                     any_changed = True
 
         if not any_changed:
@@ -433,7 +508,8 @@ class SmartScriptCanary:
         manifest_path: Path,
         *,
         repaired: bool,
-    ) -> None:
+        auto_enable_fleet: bool = False,
+    ) -> bool:
         health = _read_state_file(sdir / "health.json")
         health.update(
             {
@@ -465,19 +541,52 @@ class SmartScriptCanary:
             active_data["consecutive_failures"] = 0
             _atomic_write_json(active_path, active_data)
 
+        did_enable = False
+        manifest_targets: list[Path] = []
         if manifest_path.is_file():
+            manifest_targets.append(manifest_path)
+        v1_path = sdir / "v1.manifest.json"
+        if v1_path.is_file() and v1_path != manifest_path:
+            manifest_targets.append(v1_path)
+
+        for target in manifest_targets:
             try:
-                m_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-                m_raw["degraded"] = False
-                m_raw["consecutive_failures"] = 0
-                _atomic_write_json(manifest_path, m_raw)
-            except (OSError, json.JSONDecodeError):
+                m_raw = json.loads(target.read_text(encoding="utf-8"))
+                if not isinstance(m_raw, dict):
+                    continue
+                if m_raw.get("skill_id") and str(m_raw["skill_id"]) != skill_id:
+                    continue
+                # Only update mutable operational fields that sit outside manifest_sha256.
+                changed = False
+                if m_raw.get("degraded") is not False:
+                    m_raw["degraded"] = False
+                    changed = True
+                if m_raw.get("consecutive_failures") != 0:
+                    m_raw["consecutive_failures"] = 0
+                    changed = True
+                will_enable = False
+                if (
+                    auto_enable_fleet
+                    and target == manifest_path
+                    and m_raw.get("enabled") is False
+                    and not m_raw.get("rollback_disabled")
+                    and not str(m_raw.get("rollback_reason") or "").strip()
+                ):
+                    m_raw["enabled"] = True
+                    will_enable = True
+                    changed = True
+                if changed:
+                    _atomic_write_json(target, m_raw)
+                    if will_enable:
+                        did_enable = True
+            except (OSError, ValueError, UnicodeDecodeError):
                 pass
 
         try:
             update_capability_index(self.store_dir)
         except Exception:
             pass
+        return did_enable
 
     def _reset_skill_health(
         self,
@@ -507,7 +616,7 @@ class SmartScriptCanary:
     ) -> CanarySkillReport:
         sdir = self.store.skill_dir(skill_id)
         with _health_lock(sdir):
-            prev_state, health, _ = _health_snapshot(sdir)
+            prev_state, health, active = _health_snapshot(sdir)
         if prev_state in ("retired", "quarantined", "invalid"):
             return CanarySkillReport(
                 skill_id=skill_id,
@@ -567,22 +676,29 @@ class SmartScriptCanary:
 
         # 3. Validate step safety & CLI schema on the staged candidate BEFORE acquiring lock.
         schema_errors: list[str] = []
-        for step in candidate_manifest.steps:
+        for idx, step in enumerate(candidate_manifest.steps):
+            step_idx = _step_index_or_default(step, idx)
             ok_schema, schema_msg = _check_step_cli_schema(
                 step,
                 known_subcommands=subcommands,
                 repo_root=self.repo_root,
+                step_index=step_idx,
             )
             if not ok_schema:
-                schema_errors.append(f"step[{step.step_index}]: {schema_msg}")
+                schema_errors.append(f"step[{step_idx}]: {schema_msg}")
         cli_schema_passed = len(schema_errors) == 0
+
+        auto_enable_eligible = _is_auto_enable_eligible_fleet_manifest(
+            skill_id, manifest.to_dict(), prev_state, health=health, active=active
+        )
+        needs_enable = auto_enable_eligible and (not bool(manifest.enabled))
 
         # 4. Run preview/dry-run validation & failure-specific recovery check BEFORE lock.
         probe_inputs = _build_dry_run_inputs(candidate_manifest, self.repo_root)
         runtime = SmartScriptRuntime(store_dir=self.store_dir)
         dry_run_error = ""
         live_preview_executed = False
-        if repaired:
+        if repaired or (prev_state == "healthy" and needs_enable):
             dry_run_passed, plan_err = _validate_candidate_plan_in_memory(
                 runtime, candidate_manifest, probe_inputs
             )
@@ -621,18 +737,27 @@ class SmartScriptCanary:
         elif live_preview_executed and last_failure_class != "STRUCTURAL_DRIFT":
             recovery_proven = cli_schema_passed and dry_run_passed
             recovery_error = ""
+        elif prev_state == "healthy" and needs_enable and orig_integrity_ok:
+            recovery_proven = cli_schema_passed and dry_run_passed
+            recovery_error = ""
         else:
             recovery_proven = False
             recovery_error = (
                 f"unproven_recovery_without_repair(last_failure_class={last_failure_class or 'UNKNOWN'})"
             )
 
+        used_healthy_enable_only = prev_state == "healthy" and needs_enable
         if cli_schema_passed and dry_run_passed and recovery_proven and heal:
             # 5. Acquire `_health_lock`, recheck snapshot for concurrent retirement/quarantine/drift,
             #    and only THEN mint + atomically write healthy state.
             with _health_lock(sdir):
-                cur_state, _, _ = _health_snapshot(sdir, prev_version)
-                if cur_state in ("retired", "quarantined", "stale_version", "invalid"):
+                cur_state, cur_health, cur_active = _health_snapshot(sdir, prev_version)
+                abort_states = (
+                    ("retired", "quarantined", "stale_version", "invalid", "degraded", "cooling")
+                    if used_healthy_enable_only
+                    else ("retired", "quarantined", "stale_version", "invalid")
+                )
+                if cur_state in abort_states:
                     return CanarySkillReport(
                         skill_id=skill_id,
                         previous_state=prev_state,
@@ -647,6 +772,27 @@ class SmartScriptCanary:
                         patch_diff=patch_diff,
                         error=f"aborted_concurrent_state_change: {cur_state}",
                     )
+                if used_healthy_enable_only:
+                    try:
+                        locked_m, _, locked_sp = self.store.load_manifest(skill_id, prev_version)
+                        locked_int_ok, locked_int_err = locked_m.verify_integrity(locked_sp)
+                    except (OSError, ValueError, UnicodeDecodeError) as exc:
+                        locked_int_ok, locked_int_err = False, str(exc)
+                    if not locked_int_ok:
+                        return CanarySkillReport(
+                            skill_id=skill_id,
+                            previous_state=prev_state,
+                            new_state=cur_state,
+                            previous_version=prev_version,
+                            new_version=prev_version,
+                            repaired=False,
+                            recovered=False,
+                            dry_run_passed=dry_run_passed,
+                            cli_schema_passed=cli_schema_passed,
+                            repair_reason=repair_reason,
+                            patch_diff=patch_diff,
+                            error=f"integrity_failed: {locked_int_err}",
+                        )
                 active_manifest = manifest
                 active_manifest_path = manifest_path
                 if repaired:
@@ -657,12 +803,20 @@ class SmartScriptCanary:
                         heal_reason=repair_reason or "canary_deterministic_repair",
                         heal_patch=patch_diff,
                     )
-                self._write_healthy_state_locked(
+                allow_enable = _is_auto_enable_eligible_fleet_manifest(
+                    skill_id,
+                    active_manifest.to_dict(),
+                    cur_state,
+                    health=cur_health,
+                    active=cur_active,
+                )
+                did_enable = self._write_healthy_state_locked(
                     sdir,
                     skill_id,
                     int(active_manifest.version),
                     active_manifest_path,
                     repaired=repaired,
+                    auto_enable_fleet=allow_enable,
                 )
             self._dequeue_skill(skill_id)
             return CanarySkillReport(
@@ -673,6 +827,7 @@ class SmartScriptCanary:
                 new_version=int(active_manifest.version),
                 repaired=repaired,
                 recovered=True,
+                auto_enabled=did_enable,
                 dry_run_passed=True,
                 cli_schema_passed=True,
                 repair_reason=repair_reason,

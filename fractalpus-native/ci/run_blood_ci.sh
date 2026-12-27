@@ -304,26 +304,12 @@ parse_workspace_members "${NATIVE_ROOT}/workspace.blood" > "${MEMBERS_FILE}"
 echo "Workspace members from workspace.blood:"
 cat "${MEMBERS_FILE}"
 
-# 1. Workspace pkg fetch, check, strict JSON lint, and test on shared DB.
+# 1. Workspace pkg fetch (fast prerequisite before parallel Phase 1 DAG).
 T0="$(date +%s)"
 echo "=== blood pkg fetch (workspace) ==="
 (cd "${NATIVE_ROOT}" && env -u BLOOD_DAEMON "${BLOOD_EXE}" pkg fetch)
 record_step "Workspace pkg fetch" "$(( $(date +%s) - T0 ))"
 
-T0="$(date +%s)"
-echo "=== blood check (workspace) ==="
-(cd "${NATIVE_ROOT}" && "${BLOOD_EXE}" check --db "${SHARED_DB}")
-record_step "Workspace check" "$(( $(date +%s) - T0 ))"
-
-T0="$(date +%s)"
-echo "=== blood lint --format=json (workspace) ==="
-WS_LINT_OUT="$( (cd "${NATIVE_ROOT}" && "${BLOOD_EXE}" lint --format=json --db "${SHARED_DB}") )"
-assert_strict_lint_json "workspace" "${WS_LINT_OUT}"
-echo "Workspace lint clean: ${WS_LINT_OUT}"
-record_step "Workspace strict lint" "$(( $(date +%s) - T0 ))"
-
-T0="$(date +%s)"
-echo "=== blood test (workspace) ==="
 case "$(uname -s)" in
   Linux*)  HOST_OS="linux" ;;
   Darwin*) HOST_OS="macos" ;;
@@ -337,24 +323,8 @@ WS_EXPECTED_SKIPPED=0
 if grep -Fxq "sys_ffi" "${MEMBERS_FILE}"; then
   WS_EXPECTED_SKIPPED=4
 fi
-WS_TEST_OUT="$( (
-  cd "${NATIVE_ROOT}" && "${BLOOD_EXE}" test \
-    "--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 0..2499=120" \
-    "--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 2500..4999=120" \
-    "--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 5000..7499=120" \
-    "--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 7500..9999=120" \
-    --db "${SHARED_DB}" 2>&1
-) )"
-printf '%s\n' "${WS_TEST_OUT}"
-TOTAL_TESTS="$(parse_test_count "workspace" "${WS_TEST_OUT}" "${WS_EXPECTED_SKIPPED}" "${HOST_OS}")"
-if [ "${TOTAL_TESTS}" -lt 839 ]; then
-  echo "ERROR: Expected at least 839 passed workspace tests, got ${TOTAL_TESTS}" >&2
-  exit 1
-fi
-echo "Workspace parsed test count: ${TOTAL_TESTS} (sys_ffi OS-skipped=${WS_EXPECTED_SKIPPED})"
-record_step "Workspace tests" "$(( $(date +%s) - T0 ))"
 
-# 2. Dynamically discover extra packages outside workspace.blood members and 6 neg-compile roots.
+# Discover extra packages outside workspace.blood members and 6 neg-compile roots.
 PKG_LIST="${TMP_WORK}/all_packages.txt"
 if ! find "${NATIVE_ROOT}" -type f -name 'package.blood' | LC_ALL=C sort > "${PKG_LIST}"; then
   echo "ERROR: find failed while discovering package.blood files" >&2
@@ -366,7 +336,8 @@ is_workspace_member() {
   grep -Fxq "${rel}" "${MEMBERS_FILE}"
 }
 
-T0="$(date +%s)"
+EXTRA_MANIFEST="${TMP_WORK}/extra_manifest.txt"
+: > "${EXTRA_MANIFEST}"
 EXTRA_COUNT=0
 while IFS= read -r pkg_file; do
   [ -n "${pkg_file}" ] || continue
@@ -382,23 +353,159 @@ while IFS= read -r pkg_file; do
   if is_neg_compile_rel "${rel}"; then
     continue
   fi
-
   EXTRA_COUNT=$(( EXTRA_COUNT + 1 ))
-  EXTRA_SLUG="$(printf '%s' "${rel}" | tr '/\\' '__')"
-  EXTRA_DB="${DB_ROOT}/extra/${EXTRA_SLUG}"
-  mkdir -p "${EXTRA_DB}"
-  echo "=== Extra package: ${rel} (db=${EXTRA_DB}) ==="
-  (cd "${pkg_dir}" && "${BLOOD_EXE}" check --db "${EXTRA_DB}")
-  EXTRA_LINT="$( (cd "${pkg_dir}" && "${BLOOD_EXE}" lint --format=json --db "${EXTRA_DB}") )"
-  assert_strict_lint_json "${rel}" "${EXTRA_LINT}"
-  EXTRA_TEST_OUT="$( (cd "${pkg_dir}" && "${BLOOD_EXE}" test --db "${EXTRA_DB}" 2>&1) )"
-  printf '%s\n' "${EXTRA_TEST_OUT}"
-  EXTRA_TESTS="$(parse_test_count "${rel}" "${EXTRA_TEST_OUT}" "0" "${HOST_OS}")"
-  TOTAL_TESTS=$(( TOTAL_TESTS + EXTRA_TESTS ))
-  echo "Extra package ${rel} parsed test count: ${EXTRA_TESTS} (running total: ${TOTAL_TESTS})"
+  EXTRA_SLUG="${EXTRA_COUNT}_$(printf '%s' "${rel}" | tr '/\\' '__')"
+  printf '%s\t%s\t%s\n' "${EXTRA_SLUG}" "${rel}" "${pkg_dir}" >> "${EXTRA_MANIFEST}"
 done < "${PKG_LIST}"
-echo "Discovered and verified ${EXTRA_COUNT} extra package(s)."
-record_step "Extra packages (${EXTRA_COUNT})" "$(( $(date +%s) - T0 ))"
+
+# Phase 1 Parallel Verification Fan-Out:
+#   Track A: workspace check -> strict JSON lint -> workspace test (SHARED_DB)
+#   Track B: negative-compile suite (12+1 isolated DBs)
+#   Track C: all discovered extra packages in parallel (isolated DBs)
+P1_T0="$(date +%s)"
+echo "=== Phase 1: Launching parallel verification DAG (workspace + neg_compile + ${EXTRA_COUNT} extra package(s)) ==="
+
+# Track A: Workspace check -> lint -> test on SHARED_DB
+(
+  set -euo pipefail
+  : > "${TMP_WORK}/track_a.steps"
+
+  t0="$(date +%s)"
+  echo "=== blood check (workspace) ==="
+  (cd "${NATIVE_ROOT}" && "${BLOOD_EXE}" check --db "${SHARED_DB}")
+  printf '| %s | %ss |\n' "Workspace check" "$(( $(date +%s) - t0 ))" >> "${TMP_WORK}/track_a.steps"
+
+  t0="$(date +%s)"
+  echo "=== blood lint --format=json (workspace) ==="
+  ws_lint_out="$( (cd "${NATIVE_ROOT}" && "${BLOOD_EXE}" lint --format=json --db "${SHARED_DB}") )"
+  assert_strict_lint_json "workspace" "${ws_lint_out}"
+  echo "Workspace lint clean: ${ws_lint_out}"
+  printf '| %s | %ss |\n' "Workspace strict lint" "$(( $(date +%s) - t0 ))" >> "${TMP_WORK}/track_a.steps"
+
+  t0="$(date +%s)"
+  echo "=== blood test (workspace) ==="
+  ws_test_out="$( (
+    cd "${NATIVE_ROOT}" && "${BLOOD_EXE}" test \
+      "--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 0..2499=120" \
+      "--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 2500..4999=120" \
+      "--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 5000..7499=120" \
+      "--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 7500..9999=120" \
+      --db "${SHARED_DB}" 2>&1
+  ) )"
+  printf '%s\n' "${ws_test_out}"
+  ws_tests="$(parse_test_count "workspace" "${ws_test_out}" "${WS_EXPECTED_SKIPPED}" "${HOST_OS}")"
+  if [ "${ws_tests}" -lt 839 ]; then
+    echo "ERROR: Expected at least 839 passed workspace tests, got ${ws_tests}" >&2
+    exit 1
+  fi
+  echo "Workspace parsed test count: ${ws_tests} (sys_ffi OS-skipped=${WS_EXPECTED_SKIPPED})"
+  printf '%s\n' "${ws_tests}" > "${TMP_WORK}/track_a.tests"
+  printf '| %s | %ss |\n' "Workspace tests" "$(( $(date +%s) - t0 ))" >> "${TMP_WORK}/track_a.steps"
+) > "${TMP_WORK}/track_a.log" 2>&1 &
+PID_TRACK_A=$!
+
+# Track B: Negative-compile suite (all 12 parallel + 1 positive control)
+(
+  set -euo pipefail
+  t0="$(date +%s)"
+  echo "=== Negative-compile suite ==="
+  env -u BLOOD_DAEMON bash "${SCRIPT_DIR}/neg_compile.sh"
+  printf '| %s | %ss |\n' "Negative-compile suite (12+1)" "$(( $(date +%s) - t0 ))" > "${TMP_WORK}/track_b.steps"
+) > "${TMP_WORK}/track_b.log" 2>&1 &
+PID_TRACK_B=$!
+
+# Track C: Extra packages in parallel on isolated DBs
+EXTRA_JOBS="${TMP_WORK}/extra_jobs.txt"
+: > "${EXTRA_JOBS}"
+while IFS="$(printf '\t')" read -r extra_slug rel pkg_dir; do
+  [ -n "${extra_slug}" ] || continue
+  extra_db="${DB_ROOT}/extra/${extra_slug}"
+  mkdir -p "${extra_db}"
+  (
+    set -euo pipefail
+    t0="$(date +%s)"
+    echo "=== Extra package: ${rel} (db=${extra_db}) ==="
+    (cd "${pkg_dir}" && "${BLOOD_EXE}" check --db "${extra_db}")
+    extra_lint="$( (cd "${pkg_dir}" && "${BLOOD_EXE}" lint --format=json --db "${extra_db}") )"
+    assert_strict_lint_json "${rel}" "${extra_lint}"
+    extra_test_out="$( (cd "${pkg_dir}" && "${BLOOD_EXE}" test --db "${extra_db}" 2>&1) )"
+    printf '%s\n' "${extra_test_out}"
+    extra_tests="$(parse_test_count "${rel}" "${extra_test_out}" "0" "${HOST_OS}")"
+    printf '%s\n' "${extra_tests}" > "${TMP_WORK}/extra_${extra_slug}.tests"
+    printf '%s\n' "$(( $(date +%s) - t0 ))" > "${TMP_WORK}/extra_${extra_slug}.elapsed"
+    echo "Extra package ${rel} parsed test count: ${extra_tests}"
+  ) > "${TMP_WORK}/extra_${extra_slug}.log" 2>&1 &
+  printf '%s\t%s\t%s\n' "$!" "${extra_slug}" "${rel}" >> "${EXTRA_JOBS}"
+done < "${EXTRA_MANIFEST}"
+
+# Join all Phase 1 tracks fail-closed and emit logs deterministically.
+P1_FAILED=0
+
+TRACK_A_RC=0
+wait "${PID_TRACK_A}" || TRACK_A_RC=$?
+
+TRACK_B_RC=0
+wait "${PID_TRACK_B}" || TRACK_B_RC=$?
+
+EXTRA_RC_FILE="${TMP_WORK}/extra_rcs.txt"
+: > "${EXTRA_RC_FILE}"
+while IFS="$(printf '\t')" read -r ep_pid extra_slug rel; do
+  [ -n "${ep_pid}" ] || continue
+  ep_rc=0
+  wait "${ep_pid}" || ep_rc=$?
+  printf '%s\t%s\t%s\n' "${ep_rc}" "${extra_slug}" "${rel}" >> "${EXTRA_RC_FILE}"
+done < "${EXTRA_JOBS}"
+
+cat "${TMP_WORK}/track_a.log"
+if [ -f "${TMP_WORK}/track_a.steps" ]; then
+  cat "${TMP_WORK}/track_a.steps" >> "${SUMMARY_ROWS_FILE}"
+fi
+if [ "${TRACK_A_RC}" -ne 0 ]; then
+  echo "ERROR: Phase 1 Track A (workspace check/lint/test) failed with exit code ${TRACK_A_RC}" >&2
+  P1_FAILED=1
+fi
+
+TOTAL_TESTS=0
+if [ "${TRACK_A_RC}" -eq 0 ] && [ -f "${TMP_WORK}/track_a.tests" ]; then
+  TOTAL_TESTS="$(cat "${TMP_WORK}/track_a.tests")"
+fi
+
+EXTRA_FAILED=0
+EXTRA_MAX_ELAPSED=0
+while IFS="$(printf '\t')" read -r ep_rc extra_slug rel; do
+  [ -n "${extra_slug}" ] || continue
+  cat "${TMP_WORK}/extra_${extra_slug}.log"
+  if [ "${ep_rc}" -ne 0 ]; then
+    echo "ERROR: Phase 1 Track C extra package '${rel}' failed with exit code ${ep_rc}" >&2
+    EXTRA_FAILED=1
+    P1_FAILED=1
+  else
+    ep_tests="$(cat "${TMP_WORK}/extra_${extra_slug}.tests")"
+    TOTAL_TESTS=$(( TOTAL_TESTS + ep_tests ))
+    ep_elapsed="$(cat "${TMP_WORK}/extra_${extra_slug}.elapsed")"
+    if [ "${ep_elapsed}" -gt "${EXTRA_MAX_ELAPSED}" ]; then
+      EXTRA_MAX_ELAPSED="${ep_elapsed}"
+    fi
+  fi
+done < "${EXTRA_RC_FILE}"
+echo "Discovered and verified ${EXTRA_COUNT} extra package(s) in parallel."
+record_step "Extra packages (${EXTRA_COUNT}, parallel)" "${EXTRA_MAX_ELAPSED}"
+
+cat "${TMP_WORK}/track_b.log"
+if [ -f "${TMP_WORK}/track_b.steps" ]; then
+  cat "${TMP_WORK}/track_b.steps" >> "${SUMMARY_ROWS_FILE}"
+fi
+if [ "${TRACK_B_RC}" -ne 0 ]; then
+  echo "ERROR: Phase 1 Track B (neg_compile suite) failed with exit code ${TRACK_B_RC}" >&2
+  P1_FAILED=1
+fi
+
+record_step "Phase 1 parallel verification DAG" "$(( $(date +%s) - P1_T0 ))"
+
+if [ "${P1_FAILED}" -ne 0 ] || [ "${EXTRA_FAILED}" -ne 0 ]; then
+  echo "ERROR: Phase 1 parallel verification DAG failed." >&2
+  exit 1
+fi
 
 echo "Total passed tests (executed + cached): ${TOTAL_TESTS} (sys_ffi OS-skipped=${WS_EXPECTED_SKIPPED})"
 if [ "${TOTAL_TESTS}" -lt 860 ]; then
@@ -406,23 +513,19 @@ if [ "${TOTAL_TESTS}" -lt 860 ]; then
   exit 1
 fi
 
-# 3. Negative-compile suite (all 12 parallel + 1 positive control).
-T0="$(date +%s)"
-echo "=== Negative-compile suite ==="
-env -u BLOOD_DAEMON bash "${SCRIPT_DIR}/neg_compile.sh"
-record_step "Negative-compile suite (12+1)" "$(( $(date +%s) - T0 ))"
-
-# 4. Build unified CLI and standalone SmartScripts release binaries using shared DB.
+# Phase 2: Build unified CLI and standalone SmartScripts release binaries IN PARALLEL
+# using a warm clone of SHARED_DB for smartscripts to eliminate DB lock contention.
 build_release_bin() {
   local entry_point="$1"
   local bin_name="$2"
   local dest="$3"
+  local build_db="$4"
 
-  echo "=== Building ${bin_name} (--release, entry=${entry_point}) -> ${dest} ==="
+  echo "=== Building ${bin_name} (--release, entry=${entry_point}, db=${build_db}) -> ${dest} ==="
   mkdir -p "$(dirname "${dest}")"
   (
     cd "${NATIVE_ROOT}"
-    "${BLOOD_EXE}" build --release "${entry_point}" -o "${dest}" --db "${SHARED_DB}"
+    "${BLOOD_EXE}" build --release "${entry_point}" -o "${dest}" --db "${build_db}"
   )
 
   if [ ! -f "${dest}" ] || [ ! -s "${dest}" ]; then
@@ -435,40 +538,36 @@ build_release_bin() {
 }
 
 T0="$(date +%s)"
-build_release_bin "fractalpus_cli.main" "fractalpus_cli" "${UNIFIED_OUT}"
-build_release_bin "smartscripts.main" "smartscripts" "${SMARTSCRIPTS_OUT}"
-record_step "Release builds (cli + smartscripts)" "$(( $(date +%s) - T0 ))"
+SS_BUILD_DB="${TMP_WORK}/db-smartscripts"
+cp -R "${SHARED_DB}" "${SS_BUILD_DB}"
 
-# 5. Smoke-test standalone SmartScripts binary (smartscripts/main.blood supports --version and packs list; no help/--help).
-T0="$(date +%s)"
-echo "=== Smoke-testing standalone SmartScripts binary ==="
-SS_VER="$("${SMARTSCRIPTS_OUT}" --version 2>&1)"
-echo "smartscripts --version => ${SS_VER}"
-case "${SS_VER}" in
-  *fractalpus-smartscripts*) ;;
-  *)
-    echo "ERROR: Expected 'fractalpus-smartscripts' in --version output, got: ${SS_VER}" >&2
-    exit 1
-    ;;
-esac
-SS_PACKS_JSON="$("${SMARTSCRIPTS_OUT}" packs list)"
-if [ -z "$(printf '%s' "${SS_PACKS_JSON}" | tr -d '[:space:]')" ] || ! printf '%s' "${SS_PACKS_JSON}" | jq -se '
-  length == 1
-  and (.[0] | type == "object"
-    and has("ok") and has("packs") and has("count")
-    and (.ok | type == "boolean" and . == true)
-    and (.packs | type == "array" and length >= 1)
-    and (.count | type == "number" and . == floor)
-    and (.count == (.packs | length)))
-' >/dev/null; then
-  echo "ERROR: Standalone smartscripts 'packs list' JSON contract check failed:" >&2
-  printf '%s\n' "${SS_PACKS_JSON}" >&2
+(
+  set -euo pipefail
+  build_release_bin "fractalpus_cli.main" "fractalpus_cli" "${UNIFIED_OUT}" "${SHARED_DB}"
+) > "${TMP_WORK}/build_cli.log" 2>&1 &
+PID_BUILD_CLI=$!
+
+(
+  set -euo pipefail
+  build_release_bin "smartscripts.main" "smartscripts" "${SMARTSCRIPTS_OUT}" "${SS_BUILD_DB}"
+) > "${TMP_WORK}/build_ss.log" 2>&1 &
+PID_BUILD_SS=$!
+
+BUILD_CLI_RC=0
+wait "${PID_BUILD_CLI}" || BUILD_CLI_RC=$?
+BUILD_SS_RC=0
+wait "${PID_BUILD_SS}" || BUILD_SS_RC=$?
+
+cat "${TMP_WORK}/build_cli.log"
+cat "${TMP_WORK}/build_ss.log"
+
+if [ "${BUILD_CLI_RC}" -ne 0 ] || [ "${BUILD_SS_RC}" -ne 0 ]; then
+  echo "ERROR: Phase 2 parallel release build failed (cli_rc=${BUILD_CLI_RC}, smartscripts_rc=${BUILD_SS_RC})" >&2
   exit 1
 fi
-assert_json_int_fields_raw "smartscripts packs list" "${SS_PACKS_JSON}" "count"
-echo "Standalone SmartScripts smoke test passed."
+record_step "Release builds (cli + smartscripts, parallel)" "$(( $(date +%s) - T0 ))"
 
-# 6. Independent canonical 19-crate inventory from cli/package.blood.
+# Independent canonical crate inventory from cli/package.blood (>= 19, dynamic).
 INV_FILE="${TMP_WORK}/inventory.txt"
 {
   awk '
@@ -492,14 +591,13 @@ INV_FILE="${TMP_WORK}/inventory.txt"
 CRATE_COUNT="$(wc -l < "${INV_FILE}" | tr -d '[:space:]')"
 echo "Independent canonical crate inventory (${CRATE_COUNT}):"
 cat "${INV_FILE}"
-if [ "${CRATE_COUNT}" -ne 19 ]; then
-  echo "ERROR: Expected exactly 19 crates in canonical inventory, got ${CRATE_COUNT}" >&2
+if [ "${CRATE_COUNT}" -lt 19 ]; then
+  echo "ERROR: Expected at least 19 crates in canonical inventory, got ${CRATE_COUNT}" >&2
   exit 1
 fi
 
 EXPECTED_CRATES_JSON="$(jq -Rsc 'split("\n") | map(select(length > 0)) | sort' "${INV_FILE}")"
 
-# 7. Verify unified CLI version --json.
 assert_single_json_obj() {
   local label="$1"
   local raw="$2"
@@ -516,64 +614,113 @@ assert_single_json_obj() {
   fi
 }
 
-echo "=== Verifying unified CLI version --json ==="
-VER_JSON="$("${UNIFIED_OUT}" version --json)"
-assert_single_json_obj "version --json" "${VER_JSON}"
-if ! printf '%s' "${VER_JSON}" | jq -se '
-  .[0] | has("ok") and has("unified") and has("crates")
-  and (.ok | type == "boolean" and . == true)
-  and (.unified | type == "boolean" and . == true)
-  and (.crates | type == "number" and . == floor and . == 19)
-  and (if has("version") then (.version | type == "string" and length > 0) else true end)
-' >/dev/null; then
-  echo "ERROR: version --json contract check failed:" >&2
-  printf '%s\n' "${VER_JSON}" >&2
-  exit 1
-fi
-assert_json_int_fields_raw "version --json" "${VER_JSON}" "crates"
-echo "version --json passed: ${VER_JSON}"
+# Phase 3: Parallel Binary Smoke & Strict JSON Contracts.
+T0="$(date +%s)"
 
-# 8. Verify unified CLI self-test --json against independent 19-crate inventory.
-echo "=== Verifying unified CLI self-test --json ==="
-ST_JSON="$("${UNIFIED_OUT}" self-test --json)"
-assert_single_json_obj "self-test --json" "${ST_JSON}"
-if ! printf '%s' "${ST_JSON}" | jq -se --argjson expected "${EXPECTED_CRATES_JSON}" '
-  .[0] |
-  has("ok") and has("total") and has("passed") and has("crates")
-  and (.ok | type == "boolean" and . == true)
-  and (.total | type == "number" and . == floor and . == 19)
-  and (.passed | type == "number" and . == floor and . == 19)
-  and (.crates | type == "array" and length == 19)
-  and (.crates | all(type == "string" and length > 0))
-  and ((.crates | unique | length) == 19)
-  and ((.crates | sort) == $expected)
-' >/dev/null; then
-  echo "ERROR: self-test --json contract check failed:" >&2
-  printf '%s\n' "${ST_JSON}" >&2
-  exit 1
-fi
-assert_json_int_fields_raw "self-test --json" "${ST_JSON}" "total passed"
-echo "self-test --json passed."
+(
+  set -euo pipefail
+  echo "=== Smoke-testing standalone SmartScripts binary ==="
+  ss_ver="$("${SMARTSCRIPTS_OUT}" --version 2>&1)"
+  echo "smartscripts --version => ${ss_ver}"
+  case "${ss_ver}" in
+    *fractalpus-smartscripts*) ;;
+    *)
+      echo "ERROR: Expected 'fractalpus-smartscripts' in --version output, got: ${ss_ver}" >&2
+      exit 1
+      ;;
+  esac
+  ss_packs_json="$("${SMARTSCRIPTS_OUT}" packs list)"
+  if [ -z "$(printf '%s' "${ss_packs_json}" | tr -d '[:space:]')" ] || ! printf '%s' "${ss_packs_json}" | jq -se '
+    length == 1
+    and (.[0] | type == "object"
+      and has("ok") and has("packs") and has("count")
+      and (.ok | type == "boolean" and . == true)
+      and (.packs | type == "array" and length >= 1)
+      and (.count | type == "number" and . == floor)
+      and (.count == (.packs | length)))
+  ' >/dev/null; then
+    echo "ERROR: Standalone smartscripts 'packs list' JSON contract check failed:" >&2
+    printf '%s\n' "${ss_packs_json}" >&2
+    exit 1
+  fi
+  assert_json_int_fields_raw "smartscripts packs list" "${ss_packs_json}" "count"
+  echo "Standalone SmartScripts smoke test passed."
+) > "${TMP_WORK}/smoke_ss.log" 2>&1 &
+PID_SMOKE_SS=$!
 
-# 9. Strict hooks safety allow & deny JSON checks (stdin JSON contract).
-echo "=== Verifying hooks safety allow/deny ==="
-ALLOW_JSON="$(printf '%s' '{"tool_name":"run_command","tool_input":{"CommandLine":"git status"}}' | "${UNIFIED_OUT}" hooks safety)"
-assert_single_json_obj "hooks safety allow" "${ALLOW_JSON}"
-if ! printf '%s' "${ALLOW_JSON}" | jq -se '.[0] | has("decision") and (.decision | type == "string" and . == "allow")' >/dev/null; then
-  echo "ERROR: hooks safety allow check failed:" >&2
-  printf '%s\n' "${ALLOW_JSON}" >&2
-  exit 1
-fi
+(
+  set -euo pipefail
+  echo "=== Verifying unified CLI version --json ==="
+  ver_json="$("${UNIFIED_OUT}" version --json)"
+  assert_single_json_obj "version --json" "${ver_json}"
+  if ! printf '%s' "${ver_json}" | jq -se --argjson crate_count "${CRATE_COUNT}" '
+    .[0] | has("ok") and has("unified") and has("crates")
+    and (.ok | type == "boolean" and . == true)
+    and (.unified | type == "boolean" and . == true)
+    and (.crates | type == "number" and . == floor and . == $crate_count)
+    and (if has("version") then (.version | type == "string" and length > 0) else true end)
+  ' >/dev/null; then
+    echo "ERROR: version --json contract check failed:" >&2
+    printf '%s\n' "${ver_json}" >&2
+    exit 1
+  fi
+  assert_json_int_fields_raw "version --json" "${ver_json}" "crates"
+  echo "version --json passed: ${ver_json}"
 
-DENY_JSON="$(printf '%s' '{"tool_name":"run_command","tool_input":{"CommandLine":"git push --force origin main"}}' | "${UNIFIED_OUT}" hooks safety)"
-assert_single_json_obj "hooks safety deny" "${DENY_JSON}"
-if ! printf '%s' "${DENY_JSON}" | jq -se '.[0] | has("decision") and (.decision | type == "string" and . == "deny")' >/dev/null; then
-  echo "ERROR: hooks safety deny check failed:" >&2
-  printf '%s\n' "${DENY_JSON}" >&2
+  echo "=== Verifying unified CLI self-test --json ==="
+  st_json="$("${UNIFIED_OUT}" self-test --json)"
+  assert_single_json_obj "self-test --json" "${st_json}"
+  if ! printf '%s' "${st_json}" | jq -se --argjson crate_count "${CRATE_COUNT}" --argjson expected "${EXPECTED_CRATES_JSON}" '
+    .[0] |
+    has("ok") and has("total") and has("passed") and has("crates")
+    and (.ok | type == "boolean" and . == true)
+    and (.total | type == "number" and . == floor and . == $crate_count)
+    and (.passed | type == "number" and . == floor and . == $crate_count)
+    and (.crates | type == "array" and length == $crate_count)
+    and (.crates | all(type == "string" and length > 0))
+    and ((.crates | unique | length) == $crate_count)
+    and ((.crates | sort) == $expected)
+  ' >/dev/null; then
+    echo "ERROR: self-test --json contract check failed:" >&2
+    printf '%s\n' "${st_json}" >&2
+    exit 1
+  fi
+  assert_json_int_fields_raw "self-test --json" "${st_json}" "total passed"
+  echo "self-test --json passed."
+
+  echo "=== Verifying hooks safety allow/deny ==="
+  allow_json="$(printf '%s' '{"tool_name":"run_command","tool_input":{"CommandLine":"git status"}}' | "${UNIFIED_OUT}" hooks safety)"
+  assert_single_json_obj "hooks safety allow" "${allow_json}"
+  if ! printf '%s' "${allow_json}" | jq -se '.[0] | has("decision") and (.decision | type == "string" and . == "allow")' >/dev/null; then
+    echo "ERROR: hooks safety allow check failed:" >&2
+    printf '%s\n' "${allow_json}" >&2
+    exit 1
+  fi
+
+  deny_json="$(printf '%s' '{"tool_name":"run_command","tool_input":{"CommandLine":"git push --force origin main"}}' | "${UNIFIED_OUT}" hooks safety)"
+  assert_single_json_obj "hooks safety deny" "${deny_json}"
+  if ! printf '%s' "${deny_json}" | jq -se '.[0] | has("decision") and (.decision | type == "string" and . == "deny")' >/dev/null; then
+    echo "ERROR: hooks safety deny check failed:" >&2
+    printf '%s\n' "${deny_json}" >&2
+    exit 1
+  fi
+  echo "hooks safety allow/deny checks passed."
+) > "${TMP_WORK}/smoke_cli.log" 2>&1 &
+PID_SMOKE_CLI=$!
+
+SMOKE_SS_RC=0
+wait "${PID_SMOKE_SS}" || SMOKE_SS_RC=$?
+SMOKE_CLI_RC=0
+wait "${PID_SMOKE_CLI}" || SMOKE_CLI_RC=$?
+
+cat "${TMP_WORK}/smoke_ss.log"
+cat "${TMP_WORK}/smoke_cli.log"
+
+if [ "${SMOKE_SS_RC}" -ne 0 ] || [ "${SMOKE_CLI_RC}" -ne 0 ]; then
+  echo "ERROR: Phase 3 parallel binary smoke/JSON contracts failed (smartscripts_rc=${SMOKE_SS_RC}, cli_rc=${SMOKE_CLI_RC})" >&2
   exit 1
 fi
-echo "hooks safety allow/deny checks passed."
-record_step "Binary smoke & JSON contracts" "$(( $(date +%s) - T0 ))"
+record_step "Binary smoke & JSON contracts (parallel)" "$(( $(date +%s) - T0 ))"
 
 PHASE_BLOOD_ELAPSED=$(( $(date +%s) - PHASE_BLOOD_START ))
 

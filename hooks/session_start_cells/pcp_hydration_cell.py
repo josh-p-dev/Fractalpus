@@ -30,10 +30,15 @@ def _load_script_module(module_name: str):
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load {module_name} from {path}")
     mod = importlib.util.module_from_spec(spec)
-    scripts_dir_str = str(_SCRIPTS_DIR)
-    if scripts_dir_str not in sys.path:
-        sys.path.insert(0, scripts_dir_str)
-    spec.loader.exec_module(mod)
+    inserted = module_name not in sys.modules
+    if inserted:
+        sys.modules[module_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        if inserted:
+            sys.modules.pop(module_name, None)
+        raise
     return mod
 
 

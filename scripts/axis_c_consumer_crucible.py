@@ -26,6 +26,7 @@ Pure Python 3.10+ standard library only. Cross-OS (Windows/Linux/macOS).
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -1821,9 +1822,23 @@ def run_part_a_split_brain_rescue(source_dir: Path) -> dict[str, Any]:
         (prev_shadow / "plugin.json").write_text('{"version":"3.9.4"}\n', encoding="utf-8")
         (live_plugin / "ORG_CONFIG.json").write_text('{"legacy":true}\n', encoding="utf-8")
 
-        if str(source_dir) not in sys.path:
-            sys.path.insert(0, str(source_dir))
-        from fractalpus.plugin_recovery import evict_shadow_plugin_dirs
+        recovery_path = source_dir / "fractalpus" / "plugin_recovery.py"
+        if recovery_path.is_file():
+            spec = importlib.util.spec_from_file_location(
+                "fractalpus_plugin_recovery_crucible", recovery_path
+            )
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Cannot load plugin_recovery from {recovery_path}")
+            recovery_mod = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = recovery_mod
+            try:
+                spec.loader.exec_module(recovery_mod)
+            except Exception:
+                sys.modules.pop(spec.name, None)
+                raise
+            evict_shadow_plugin_dirs = recovery_mod.evict_shadow_plugin_dirs
+        else:
+            from fractalpus.plugin_recovery import evict_shadow_plugin_dirs
 
         evicted = evict_shadow_plugin_dirs(plugins_dir)
         remaining_shadows = sorted(

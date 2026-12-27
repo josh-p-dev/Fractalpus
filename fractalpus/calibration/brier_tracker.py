@@ -13,12 +13,15 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
-from typing import Any
+import time
+from typing import Any, Iterator
 
 from fractalpus.evolve_calibration import brier_score, ece_10bin
 from fractalpus.storage_io import locked_append_jsonl
@@ -47,6 +50,8 @@ __all__ = [
     "evaluate_persona",
     "load_outcomes",
     "main",
+    "record_causal_blame_outcome",
+    "sync_causal_blame_to_brier",
 ]
 
 
@@ -872,6 +877,160 @@ def assess_epistemic_uncertainty(
         rationale=rationale,
         persona=persona,
     )
+
+
+@contextmanager
+def _sync_lock(outcomes_path: Path, timeout: float = 10.0) -> Iterator[None]:
+    lock_path = outcomes_path.parent / f".{outcomes_path.name}.sync.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    fh = open(lock_path, "a+b")
+    locked = False
+    try:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"\0")
+            fh.flush()
+        while True:
+            try:
+                fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except (OSError, BlockingIOError):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out locking {outcomes_path}")
+                time.sleep(0.01)
+        yield
+    finally:
+        if locked:
+            try:
+                fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+
+
+def record_causal_blame_outcome(
+    blame_record: Mapping[str, Any],
+    *,
+    outcomes_path: Path | str = DEFAULT_OUTCOMES_PATH,
+    default_predicted_prob: float | None = None,
+) -> CalibrationOutcome | None:
+    """Ingest a verified ``CausalBlameRecordV1`` into the Brier calibration store.
+
+    Refuses bare administrative retirements and unforecasted records (no explicit
+    ``predicted_prob`` or ``default_predicted_prob``) so Brier calibration never
+    fabricates pseudo-forecasts.
+    """
+    if not isinstance(blame_record, Mapping):
+        return None
+    if blame_record.get("outcome_verified") is not True or blame_record.get("retirement_only") is True:
+        return None
+
+    raw_prob = blame_record.get("predicted_prob")
+    if raw_prob is None:
+        raw_prob = default_predicted_prob
+    if raw_prob is None or isinstance(raw_prob, bool):
+        return None
+    try:
+        fprob = float(raw_prob)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fprob) or not (0.0 <= fprob <= 1.0):
+        return None
+    predicted_prob = fprob
+
+    persona = str(blame_record.get("persona") or "").strip()
+    if not persona:
+        role = str(blame_record.get("role") or "worker").strip() or "worker"
+        gear = str(blame_record.get("active_gear") or "unknown").strip() or "unknown"
+        persona = f"{role}:{gear}"
+
+    consumption_failed = bool(
+        blame_record.get("decision_effect_enforced") is True
+        and blame_record.get("rolled_back") is not True
+        and float(blame_record.get("operational_credit") or 0.0) <= 0.0
+    )
+    verifier_verdict = str(blame_record.get("verifier_verdict") or "").strip().upper()
+    actual_defect = bool(
+        blame_record.get("actual_defect") is True
+        or blame_record.get("rolled_back") is True
+        or blame_record.get("verified_pass") is False
+        or consumption_failed
+        or verifier_verdict == "FAIL"
+    )
+    if verifier_verdict == "FAIL":
+        verdict = "block"
+    elif verifier_verdict == "PASS":
+        verdict = "pass"
+    else:
+        verdict = "block" if predicted_prob >= DEFAULT_THRESHOLD else "pass"
+
+    raw_ts = str(blame_record.get("recorded_utc") or "").strip()
+    try:
+        timestamp_utc = _validate_timestamp_utc(raw_ts)
+    except ValueError:
+        timestamp_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    raw_pr = blame_record.get("pr_number")
+    pr_number = raw_pr if isinstance(raw_pr, int) and not isinstance(raw_pr, bool) else None
+    blame_id = str(blame_record.get("blame_id") or "").strip()
+    sig = str(blame_record.get("failure_signature") or "").strip()
+    evidence_ref = f"causal_blame:{blame_id}" if blame_id else (sig or None)
+
+    outcome = CalibrationOutcome(
+        persona=persona,
+        predicted_prob=predicted_prob,
+        actual_defect=actual_defect,
+        verdict=verdict,
+        timestamp_utc=timestamp_utc,
+        pr_number=pr_number,
+        evidence_ref=evidence_ref,
+    )
+    append_outcome(outcome, outcomes_path=outcomes_path)
+    return outcome
+
+
+def sync_causal_blame_to_brier(
+    ops_dir: Path | str,
+    *,
+    outcomes_path: Path | str | None = None,
+) -> int:
+    """Atomically and idempotently ingest unrecorded verified causal blame records."""
+    from fractalpus.causal_replay import load_causal_blame_records
+
+    ops_path = Path(ops_dir)
+    target = Path(outcomes_path) if outcomes_path is not None else (ops_path / "calibration_outcomes.jsonl")
+    appended = 0
+    with _sync_lock(target):
+        existing, _ = load_outcomes(target)
+        seen_refs = {o.evidence_ref for o in existing if o.evidence_ref}
+        for rec in load_causal_blame_records(ops_path):
+            blame_id = str(rec.get("blame_id") or "").strip()
+            ref = f"causal_blame:{blame_id}" if blame_id else ""
+            if ref and ref in seen_refs:
+                continue
+            if record_causal_blame_outcome(rec, outcomes_path=target) is not None:
+                if ref:
+                    seen_refs.add(ref)
+                appended += 1
+    return appended
 
 
 def _run_demo_check() -> dict[str, Any]:

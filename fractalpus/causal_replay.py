@@ -12,6 +12,7 @@ import hashlib
 import itertools
 import json
 import math
+from pathlib import Path
 import random
 import re
 import sys
@@ -3163,6 +3164,268 @@ def _run_self_test() -> int:
     assert "<PRIVATE_REPO>" in rsi_ev_json
     assert rsi_ev["report_sha256"] == dirty_syn.report_sha256
     return 0
+
+
+CAUSAL_BLAME_LEDGER_FILENAME = "causal_blame.jsonl"
+CAUSAL_BLAME_SCHEMA_VERSION = "CausalBlameRecordV1"
+_LINE_NUM_RE = re.compile(r":\d+\b|\bline\s+\d+\b", re.IGNORECASE)
+_HEX_ADDR_RE = re.compile(r"\b0x[0-9a-f]+\b", re.IGNORECASE)
+
+
+def _normalize_signature_fragment(text: str) -> str:
+    cleaned = sanitize_text(text)
+    cleaned = _LINE_NUM_RE.sub("", cleaned)
+    cleaned = _HEX_ADDR_RE.sub("<HEX>", cleaned)
+    return " ".join(cleaned.lower().split())[:160]
+
+
+def compute_failure_signature(
+    *,
+    failure_category: str,
+    failure_source: str,
+    error_signals: Sequence[Mapping[str, Any]] = (),
+    command: str | None = None,
+) -> str:
+    """Compute a stable SHA-256 failure signature resilient to line/path churn."""
+    sig_parts: list[str] = []
+    has_specific_signal = False
+    for sig in error_signals[:3]:
+        if isinstance(sig, Mapping):
+            kind = _normalize_signature_fragment(str(sig.get("kind", "")))
+            summary = _normalize_signature_fragment(str(sig.get("summary", "")))
+            if kind or summary:
+                sig_parts.append(f"{kind}:{summary}")
+                if kind and kind != "exit_code":
+                    has_specific_signal = True
+    if not has_specific_signal and command:
+        sig_parts.append(f"cmd:{_normalize_signature_fragment(command)}")
+    canonical = json.dumps(
+        {
+            "category": _normalize_signature_fragment(failure_category),
+            "source": _normalize_signature_fragment(failure_source),
+            "signals": sorted(set(sig_parts)),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return f"sig-{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:16]}"
+
+
+def _or_blame_mechanism(parent_values: dict[str, Any], _noise: dict[str, Any]) -> float:
+    return 1.0 if any(bool(v) and float(v) > 0.0 for v in parent_values.values()) else 0.0
+
+
+def build_retire_causal_blame_record(
+    *,
+    conversation_id: str,
+    wave_id: str = "",
+    role: str = "coordinator",
+    level: str = "L2",
+    model: str = "",
+    active_gear: str = "unknown",
+    pr_number: int | None = None,
+    candidate_sha: str = "",
+    outcome_verified: bool = False,
+    retirement_only: bool = False,
+    verified_pass: bool = False,
+    rolled_back: bool = False,
+    merged: bool = False,
+    ci_passed: bool | None = None,
+    first_pass_ci: bool | None = None,
+    independent_verifier_passed: bool | None = None,
+    verifier_verdict: str = "",
+    operational_credit: float = 0.0,
+    decision_effect_state: str = "",
+    decision_effect_enforced: bool = False,
+    predicted_prob: float | None = None,
+    failure_source: str = "retire",
+    failure_category: str = "",
+    error_signals: Sequence[Mapping[str, Any]] = (),
+    blame_id: str | None = None,
+) -> dict[str, Any]:
+    """Attribute causal blame over a retired worker's ExecutionDAG using CausalSCM."""
+    consumption_failed = bool(
+        decision_effect_enforced and not rolled_back and float(operational_credit) <= 0.0
+    )
+    verifier_failed = verifier_verdict.upper() == "FAIL" or independent_verifier_passed is False
+    ci_failed = bool(outcome_verified and (ci_passed is False or first_pass_ci is False))
+    worker_failed = bool(outcome_verified and not verified_pass)
+    is_defect = bool(
+        rolled_back or verifier_failed or consumption_failed or (outcome_verified and not verified_pass)
+    )
+    defect_val = 1.0 if is_defect else 0.0
+
+    # Active causal factors (1.0 = defect factor present, 0.0 = healthy).
+    nodes: dict[str, CausalNode] = {
+        "worker_execution": CausalNode(
+            node_id="worker_execution",
+            value=1.0 if (worker_failed and not (rolled_back or verifier_failed or consumption_failed)) else 0.0,
+            metadata={"kind": "worker", "label": f"{role}:{active_gear}"},
+        ),
+        "ci_verification": CausalNode(
+            node_id="ci_verification",
+            value=1.0 if ci_failed else 0.0,
+            metadata={"kind": "ci", "label": "ci_verification"},
+        ),
+        "independent_verifier": CausalNode(
+            node_id="independent_verifier",
+            value=1.0 if verifier_failed else 0.0,
+            metadata={"kind": "verifier", "label": verifier_verdict or "independent_verifier"},
+        ),
+        "downstream_consumption": CausalNode(
+            node_id="downstream_consumption",
+            value=1.0 if consumption_failed else 0.0,
+            metadata={"kind": "decision_effect", "label": decision_effect_state or "operational_credit"},
+        ),
+        "rollback_event": CausalNode(
+            node_id="rollback_event",
+            value=1.0 if rolled_back else 0.0,
+            metadata={"kind": "rollback", "label": "rollback_event"},
+        ),
+    }
+    outcome_parents = tuple(nodes.keys())
+    nodes["outcome"] = CausalNode(
+        node_id="outcome",
+        parents=outcome_parents,
+        mechanism=_or_blame_mechanism,
+        value=defect_val,
+        metadata={"kind": "outcome", "label": "verified_defect"},
+    )
+    rec_digest = hashlib.sha256(
+        f"{conversation_id}:{wave_id}:{pr_number}:{candidate_sha}:{defect_val}:{consumption_failed}:{rolled_back}".encode("utf-8")
+    ).hexdigest()[:16]
+    resolved_blame_id = blame_id or f"blame-{rec_digest}"
+    dag = ExecutionDAG(nodes=nodes, trace_id=resolved_blame_id)
+    scores = CausalSCM.attribute_causal_blame(
+        dag,
+        outcome_node="outcome",
+        baseline_values={p: 0.0 for p in outcome_parents},
+        failure_predicate=lambda v: float(v) > 0.0,
+    )
+    root_causes = [s.node_id for s in scores if s.is_root_cause]
+    cf = CausalSCM.counterfactual_replay(
+        dag,
+        do={nid: 0.0 for nid in root_causes},
+        outcome_node="outcome",
+    )
+    cf_reproduced = bool(
+        is_defect
+        and isinstance(cf.get("counterfactual_outcome"), (int, float))
+        and float(cf["counterfactual_outcome"]) < defect_val
+    )
+    if not failure_category:
+        if rolled_back:
+            failure_category = "rollback"
+        elif consumption_failed:
+            failure_category = "unconsumed_decision_effect"
+        elif verifier_failed:
+            failure_category = "verifier_rejection"
+        elif ci_failed:
+            failure_category = "ci_failure"
+        else:
+            failure_category = "verified_outcome" if outcome_verified else "retirement_only"
+    failure_sig = compute_failure_signature(
+        failure_category=failure_category,
+        failure_source=failure_source,
+        error_signals=error_signals,
+    )
+    primary = scores[0] if scores and scores[0].responsibility > 0.0 else None
+    score_dicts = [
+        {
+            "node_id": s.node_id,
+            "responsibility": round(float(s.responsibility), 6),
+            "shapley_value": round(float(s.shapley_value), 6),
+            "interventional_delta": round(float(s.interventional_delta), 6),
+            "is_root_cause": bool(s.is_root_cause),
+        }
+        for s in scores
+    ]
+    return {
+        "schema_version": CAUSAL_BLAME_SCHEMA_VERSION,
+        "blame_id": resolved_blame_id,
+        "recorded_utc": _utc_now_iso(),
+        "source": sanitize_text(failure_source),
+        "conversation_id": sanitize_text(conversation_id),
+        "wave_id": sanitize_text(wave_id),
+        "role": sanitize_text(role),
+        "level": sanitize_text(level),
+        "model": sanitize_text(model),
+        "active_gear": sanitize_text(active_gear),
+        "pr_number": pr_number,
+        "candidate_sha": sanitize_text(candidate_sha),
+        "failure_category": sanitize_text(failure_category),
+        "failure_signature": failure_sig,
+        "outcome_verified": bool(outcome_verified),
+        "retirement_only": bool(retirement_only),
+        "verified_pass": bool(verified_pass and not consumption_failed and not rolled_back),
+        "rolled_back": bool(rolled_back),
+        "merged": bool(merged),
+        "verifier_verdict": sanitize_text(verifier_verdict),
+        "operational_credit": round(float(operational_credit), 6),
+        "decision_effect_state": sanitize_text(decision_effect_state),
+        "decision_effect_enforced": bool(decision_effect_enforced),
+        "predicted_prob": float(predicted_prob) if predicted_prob is not None else None,
+        "actual_defect": is_defect,
+        "blame_scores": score_dicts,
+        "root_causes": root_causes,
+        "primary_blame_node": primary.node_id if primary is not None else "",
+        "primary_blame_responsibility": round(float(primary.responsibility), 6) if primary is not None else 0.0,
+        "counterfactual_reproduced": cf_reproduced,
+        "counterfactual_delta": cf.get("delta"),
+    }
+
+
+def append_causal_blame_record(
+    ops_dir: Path | str,
+    record: Mapping[str, Any],
+    *,
+    ledger_path: Path | str | None = None,
+) -> Path:
+    """Append a sanitized causal blame record to ``causal_blame.jsonl``."""
+    target = Path(ledger_path) if ledger_path is not None else (Path(ops_dir) / CAUSAL_BLAME_LEDGER_FILENAME)
+    sanitized = _sanitize_value(dict(record))
+    try:
+        from fractalpus.storage_io import locked_append_jsonl
+    except ImportError:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(sanitized, sort_keys=True, ensure_ascii=False) + "\n")
+    else:
+        locked_append_jsonl(target, sanitized)
+    return target
+
+
+def load_causal_blame_records(
+    ops_dir: Path | str,
+    *,
+    failure_signature: str | None = None,
+    conversation_id: str | None = None,
+    source: str | None = None,
+    ledger_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Load causal blame records from ``causal_blame.jsonl`` skipping corrupt lines."""
+    target = Path(ledger_path) if ledger_path is not None else (Path(ops_dir) / CAUSAL_BLAME_LEDGER_FILENAME)
+    if not target.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for raw_line in target.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if failure_signature is not None and row.get("failure_signature") != failure_signature:
+            continue
+        if conversation_id is not None and row.get("conversation_id") != conversation_id:
+            continue
+        if source is not None and row.get("source") != source:
+            continue
+        out.append(row)
+    return out
 
 
 def main(argv: Sequence[str] | None = None) -> int:

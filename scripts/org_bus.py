@@ -83,14 +83,15 @@ def _bootstrap_org_bus_cells() -> tuple[Any, Any]:
     # cells resolve their own checkout or wheel roots from a namespace package.
     root = _THIS_DIR.parent
     pkg_dir = root.parent if root.name == "_plugin_root" else root / "fractalpus"
-    if "fractalpus" not in sys.modules and pkg_dir.is_dir() and (
-        sys.modules.get("fractalpus._paths", True) is None or not (pkg_dir / "_paths.py").is_file()
-    ):
-        from importlib.machinery import ModuleSpec
+    if "fractalpus" not in sys.modules and pkg_dir.is_dir():
+        try:
+            importlib.import_module("fractalpus._paths")
+        except (ImportError, ModuleNotFoundError):
+            from importlib.machinery import ModuleSpec
 
-        spec = ModuleSpec("fractalpus", loader=None, is_package=True)
-        spec.submodule_search_locations = [str(pkg_dir)]
-        sys.modules.setdefault("fractalpus", importlib.util.module_from_spec(spec))
+            spec = ModuleSpec("fractalpus", loader=None, is_package=True)
+            spec.submodule_search_locations = [str(pkg_dir)]
+            sys.modules.setdefault("fractalpus", importlib.util.module_from_spec(spec))
 
     bus_init = _THIS_DIR.parent / "fractalpus" / "bus" / "__init__.py"
     if bus_init.is_file():

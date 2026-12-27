@@ -46,6 +46,61 @@ __all__ = [
 ]
 
 
+def _emit_cul_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.native_probe"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _wave_tablet_specs(*, qa_passed: bool = True) -> list[dict[str, Any]]:
     return [
         {
@@ -125,48 +180,84 @@ def mint_and_verify_wave_tablets(
     qa_passed: bool = True,
 ) -> dict[str, Any]:
     """Mint, sign, hygiene-scan, export, reload, and verify Wave 17/18 federated tablets."""
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    secret = signing_secret if signing_secret is not None else secrets.token_bytes(32)
-    keyring = PublisherKeyring()
-    keyring.add_key(key_id, secret)
+    try:
+        out_dir = Path(output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        secret = signing_secret if signing_secret is not None else secrets.token_bytes(32)
+        keyring = PublisherKeyring()
+        keyring.add_key(key_id, secret)
 
-    registry = FederatedRegistry(keyring=keyring, require_signature=True)
-    results: list[dict[str, Any]] = []
-    verified_count = 0
+        registry = FederatedRegistry(keyring=keyring, require_signature=True)
+        results: list[dict[str, Any]] = []
+        verified_count = 0
 
-    for spec in _wave_tablet_specs(qa_passed=qa_passed):
-        bundle = FederatedBundle.create(
-            artifact_type=spec["artifact_type"],
-            publisher_id="fractalpus-w18-qa",
-            reason=spec["reason"],
-            expiry_utc=spec["expiry_utc"],
-            scope_tags=spec["scope_tags"],
-            payload=spec["payload"],
+        for spec in _wave_tablet_specs(qa_passed=qa_passed):
+            bundle = FederatedBundle.create(
+                artifact_type=spec["artifact_type"],
+                publisher_id="fractalpus-w18-qa",
+                reason=spec["reason"],
+                expiry_utc=spec["expiry_utc"],
+                scope_tags=spec["scope_tags"],
+                payload=spec["payload"],
+            )
+            signed = keyring.sign_bundle(bundle, key_id)
+            hygiene_violations = scan_bundle_hygiene(signed.to_dict())
+            dest = out_dir / spec["filename"]
+            export_bundle(signed, dest, keyring=keyring, key_id=key_id)
+            reloaded = FederatedBundle.from_dict(json.loads(dest.read_text(encoding="utf-8")))
+            verify_bundle_integrity(reloaded, keyring=keyring, require_signature=True)
+            reload_violations = scan_bundle_hygiene(reloaded.to_dict())
+            registry.import_bundle(reloaded)
+            ok = not hygiene_violations and not reload_violations
+            if ok:
+                verified_count += 1
+            results.append(
+                {
+                    "tablet": spec["filename"].removesuffix(".json"),
+                    "artifact_type": reloaded.artifact_type,
+                    "bundle_id": reloaded.bundle_id,
+                    "path": str(dest),
+                    "hygiene_violations": len(hygiene_violations) + len(reload_violations),
+                    "verified": ok,
+                }
+            )
+
+        all_verified = verified_count == len(results) and len(results) >= 3
+    except Exception as exc:
+        _emit_cul_decision_effect(
+            action="mint_and_verify_wave_tablets",
+            consumer_id="cul.native_probe_consumer",
+            activation_mechanism="native_probe.mint_and_verify_wave_tablets",
+            before="unminted_tablets",
+            after=f"failed:{type(exc).__name__}",
+            receipt_id="wave_tablets:failed",
+            effective=False,
+            crash_count=1,
         )
-        signed = keyring.sign_bundle(bundle, key_id)
-        hygiene_violations = scan_bundle_hygiene(signed.to_dict())
-        dest = out_dir / spec["filename"]
-        export_bundle(signed, dest, keyring=keyring, key_id=key_id)
-        reloaded = FederatedBundle.from_dict(json.loads(dest.read_text(encoding="utf-8")))
-        verify_bundle_integrity(reloaded, keyring=keyring, require_signature=True)
-        reload_violations = scan_bundle_hygiene(reloaded.to_dict())
-        registry.import_bundle(reloaded)
-        ok = not hygiene_violations and not reload_violations
-        if ok:
-            verified_count += 1
-        results.append(
-            {
-                "tablet": spec["filename"].removesuffix(".json"),
-                "artifact_type": reloaded.artifact_type,
-                "bundle_id": reloaded.bundle_id,
-                "path": str(dest),
-                "hygiene_violations": len(hygiene_violations) + len(reload_violations),
-                "verified": ok,
-            }
-        )
+        raise
 
-    all_verified = verified_count == len(results) and len(results) >= 3
+    if all_verified:
+        _emit_cul_decision_effect(
+            action="mint_and_verify_wave_tablets",
+            consumer_id="cul.native_probe_consumer",
+            activation_mechanism="native_probe.mint_and_verify_wave_tablets",
+            before="unminted_tablets",
+            after=f"verified_tablets:{verified_count}",
+            receipt_id=f"wave_tablets:{verified_count}",
+            effective=True,
+            detail={"signed_bundles_verified": verified_count},
+        )
+    else:
+        _emit_cul_decision_effect(
+            action="mint_and_verify_wave_tablets",
+            consumer_id="cul.native_probe_consumer",
+            activation_mechanism="native_probe.mint_and_verify_wave_tablets",
+            before="unminted_tablets",
+            after=f"incomplete_tablets:{verified_count}",
+            receipt_id=f"wave_tablets:incomplete:{verified_count}",
+            effective=False,
+            detail={"signed_bundles_verified": verified_count},
+        )
     return {
         "signed_bundles_verified": verified_count,
         "tablets": results,
@@ -259,30 +350,82 @@ def probe_rust_dxgi_cul(
     repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Probe the Rust DXGI ``cul_cli`` binary with ``status`` and ``capture`` subcommands."""
+
+    def _finish(res: dict[str, Any]) -> dict[str, Any]:
+        screenshot_ok = True
+        if "screenshot_exists" in res:
+            capture_bytes = res.get("capture_bytes")
+            screenshot_ok = (
+                bool(res.get("screenshot_exists"))
+                and bool(res.get("screenshot_fresh"))
+                and isinstance(capture_bytes, int)
+                and capture_bytes > 0
+            )
+        is_effective = (
+            bool(res.get("available"))
+            and bool(res.get("status_ok"))
+            and bool(res.get("capture_ok"))
+            and screenshot_ok
+            and not bool(res.get("abstained"))
+            and res.get("kill_switch_engaged") is not True
+        )
+        if is_effective:
+            _emit_cul_decision_effect(
+                action="probe_rust_dxgi_cul",
+                consumer_id="cul.native_probe_consumer",
+                activation_mechanism="native_probe.probe_rust_dxgi_cul",
+                before="dxgi_probe_pending",
+                after="dxgi_capture_verified",
+                receipt_id=f"dxgi_probe:{res.get('capture_backend') or 'ok'}",
+                effective=True,
+                detail={"capture_hwnd_mode": res.get("capture_hwnd_mode")},
+            )
+        else:
+            reason = res.get("reason") or "unavailable"
+            _emit_cul_decision_effect(
+                action="probe_rust_dxgi_cul",
+                consumer_id="cul.native_probe_consumer",
+                activation_mechanism="native_probe.probe_rust_dxgi_cul",
+                before="dxgi_probe_pending",
+                after=f"degraded:{reason}",
+                receipt_id=f"dxgi_probe:degraded:{reason}",
+                effective=False,
+                detail={
+                    "available": bool(res.get("available")),
+                    "abstained": bool(res.get("abstained")),
+                    "reason": res.get("reason"),
+                },
+            )
+        return res
+
     if skip_cul_bin:
-        return {
-            "available": False,
-            "reason": "skipped_by_flag",
-            "status_exit_code": None,
-            "capture_exit_code": None,
-            "capture_bytes": None,
-            "capture_dimensions": None,
-            "capture_latency_ms": None,
-            "abstained": True,
-        }
+        return _finish(
+            {
+                "available": False,
+                "reason": "skipped_by_flag",
+                "status_exit_code": None,
+                "capture_exit_code": None,
+                "capture_bytes": None,
+                "capture_dimensions": None,
+                "capture_latency_ms": None,
+                "abstained": True,
+            }
+        )
 
     bin_path = resolve_cul_cli_binary(cul_bin_path, repo_root=repo_root)
     if bin_path is None:
-        return {
-            "available": False,
-            "reason": "cul_cli_not_found",
-            "status_exit_code": None,
-            "capture_exit_code": None,
-            "capture_bytes": None,
-            "capture_dimensions": None,
-            "capture_latency_ms": None,
-            "abstained": True,
-        }
+        return _finish(
+            {
+                "available": False,
+                "reason": "cul_cli_not_found",
+                "status_exit_code": None,
+                "capture_exit_code": None,
+                "capture_bytes": None,
+                "capture_dimensions": None,
+                "capture_latency_ms": None,
+                "abstained": True,
+            }
+        )
 
     target_hwnd = hwnd.strip() if (hwnd and hwnd.strip()) else "owned-demo"
     capture_hwnd_mode = "hwnd" if (hwnd and hwnd.strip() and hwnd.strip().isdigit()) else "owned-demo"
@@ -333,7 +476,7 @@ def probe_rust_dxgi_cul(
             if result["kill_switch_engaged"] is True:
                 result["abstained"] = True
                 result["reason"] = "kill_switch_engaged"
-                return result
+                return _finish(result)
         elif status_proc.returncode != 0:
             reasons.append(f"status_exit_{status_proc.returncode}")
         else:
@@ -342,17 +485,17 @@ def probe_rust_dxgi_cul(
         result["abstained"] = True
         reasons.append("status_timeout")
         result["reason"] = ",".join(reasons)
-        return result
+        return _finish(result)
     except OSError as exc:
         result["abstained"] = True
         reasons.append(f"status_os_error:{type(exc).__name__}")
         result["reason"] = ",".join(reasons)
-        return result
+        return _finish(result)
 
     if not result["status_ok"]:
         result["abstained"] = True
         result["reason"] = ",".join(reasons) if reasons else "status_failed"
-        return result
+        return _finish(result)
 
     shot_path_obj: Path | None = None
     pre_mtime_ns: int | None = None
@@ -416,7 +559,10 @@ def probe_rust_dxgi_cul(
             st_after = shot_path_obj.stat()
             result["capture_bytes"] = st_after.st_size
             result["screenshot_exists"] = True
-            if pre_mtime_ns is not None and st_after.st_mtime_ns == pre_mtime_ns and st_after.st_size == pre_size:
+            if st_after.st_size <= 0:
+                result["screenshot_fresh"] = False
+                reasons.append("screenshot_empty")
+            elif pre_mtime_ns is not None and st_after.st_mtime_ns == pre_mtime_ns and st_after.st_size == pre_size:
                 result["screenshot_fresh"] = False
                 reasons.append("stale_screenshot")
             else:
@@ -430,18 +576,52 @@ def probe_rust_dxgi_cul(
         result["abstained"] = True
     if reasons:
         result["reason"] = ",".join(reasons)
-    return result
+    return _finish(result)
 
 
 def probe_native_bridge_roundtrip(origin: str = "http://127.0.0.1") -> dict[str, Any]:
     """Run an in-memory length-prefixed NativeBridge loopback round-trip check."""
-    normalized = normalize_origin(origin)
-    bridge = NativeBridge(allowed_origins=(normalized,))
-    validated = bridge.validate_origin(origin)
-    payload = {"type": "ping", "origin": validated, "seq": 1}
-    frame = encode_frame(payload)
-    decoded = decode_frame(io.BytesIO(frame))
-    passed = decoded == payload
+    try:
+        normalized = normalize_origin(origin)
+        bridge = NativeBridge(allowed_origins=(normalized,))
+        validated = bridge.validate_origin(origin)
+        payload = {"type": "ping", "origin": validated, "seq": 1}
+        frame = encode_frame(payload)
+        decoded = decode_frame(io.BytesIO(frame))
+        passed = decoded == payload
+    except Exception as exc:
+        _emit_cul_decision_effect(
+            action="probe_native_bridge_roundtrip",
+            consumer_id="cul.native_probe_consumer",
+            activation_mechanism="native_probe.probe_native_bridge_roundtrip",
+            before="roundtrip_pending",
+            after=f"failed:{type(exc).__name__}",
+            receipt_id="bridge_roundtrip:failed",
+            effective=False,
+            crash_count=1,
+        )
+        raise
+
+    if passed:
+        _emit_cul_decision_effect(
+            action="probe_native_bridge_roundtrip",
+            consumer_id="cul.native_probe_consumer",
+            activation_mechanism="native_probe.probe_native_bridge_roundtrip",
+            before="roundtrip_pending",
+            after=f"roundtrip_passed:{len(frame)}B",
+            receipt_id=f"bridge_roundtrip:{len(frame)}",
+            effective=True,
+        )
+    else:
+        _emit_cul_decision_effect(
+            action="probe_native_bridge_roundtrip",
+            consumer_id="cul.native_probe_consumer",
+            activation_mechanism="native_probe.probe_native_bridge_roundtrip",
+            before="roundtrip_pending",
+            after="roundtrip_mismatch",
+            receipt_id="bridge_roundtrip:mismatch",
+            effective=False,
+        )
     return {
         "passed": passed,
         "protocol": "length_prefixed_native_messaging",
@@ -466,47 +646,94 @@ def run_pr_verify_qa(
     """Run VisualPrGate verification on baseline/candidate frames, optionally probing DXGI."""
     from fractalpus.cul.visual_pr_gate import VisualPrGate, _assert_kill_switch_clear
 
-    gate = VisualPrGate(config=config)
-    _assert_kill_switch_clear(gate.config.kill_switch_path)
-    dxgi_probe: dict[str, Any] | None = None
     mode = "headless_ci"
-    if cul_bin_path is not None or hwnd is not None:
-        mode = "live_dxgi"
-        dxgi_probe = probe_rust_dxgi_cul(
-            cul_bin_path=str(cul_bin_path) if cul_bin_path is not None else None,
-            hwnd=hwnd,
-            timeout=timeout,
-            screenshot_path=str(screenshot_path) if screenshot_path is not None else None,
-        )
-        if (
-            not dxgi_probe.get("capture_ok")
-            or dxgi_probe.get("kill_switch_engaged") is True
-            or dxgi_probe.get("abstained") is True
-        ):
-            return {
-                "passed": False,
-                "verdict": "FAIL",
-                "mode": mode,
-                "reason": dxgi_probe.get("reason") or "dxgi_capture_failed",
-                "dxgi_probe": dxgi_probe,
-                "receipt": {
+    try:
+        gate = VisualPrGate(config=config)
+        _assert_kill_switch_clear(gate.config.kill_switch_path)
+        dxgi_probe: dict[str, Any] | None = None
+        if cul_bin_path is not None or hwnd is not None:
+            mode = "live_dxgi"
+            dxgi_probe = probe_rust_dxgi_cul(
+                cul_bin_path=str(cul_bin_path) if cul_bin_path is not None else None,
+                hwnd=hwnd,
+                timeout=timeout,
+                screenshot_path=str(screenshot_path) if screenshot_path is not None else None,
+            )
+            if (
+                not dxgi_probe.get("capture_ok")
+                or dxgi_probe.get("kill_switch_engaged") is True
+                or dxgi_probe.get("abstained") is True
+            ):
+                _emit_cul_decision_effect(
+                    action="run_pr_verify_qa",
+                    consumer_id="cul.native_probe_consumer",
+                    activation_mechanism="native_probe.run_pr_verify_qa",
+                    before=f"pr_verify:{mode}:pending",
+                    after=f"pr_verify:{mode}:FAIL",
+                    receipt_id=f"pr_verify:{mode}:fail",
+                    effective=False,
+                    detail={"mode": mode, "verdict": "FAIL"},
+                )
+                return {
+                    "passed": False,
                     "verdict": "FAIL",
                     "mode": mode,
-                    "tier0_passed": False,
-                    "tier0_findings": [f"dxgi_capture_failed:{dxgi_probe.get('reason', 'capture_failed')}"],
-                    "kill_switch_clear": dxgi_probe.get("kill_switch_engaged") is not True,
-                    "zero_stealth_verified": False,
+                    "reason": dxgi_probe.get("reason") or "dxgi_capture_failed",
                     "dxgi_probe": dxgi_probe,
-                },
-            }
+                    "receipt": {
+                        "verdict": "FAIL",
+                        "mode": mode,
+                        "tier0_passed": False,
+                        "tier0_findings": [f"dxgi_capture_failed:{dxgi_probe.get('reason', 'capture_failed')}"],
+                        "kill_switch_clear": dxgi_probe.get("kill_switch_engaged") is not True,
+                        "zero_stealth_verified": False,
+                        "dxgi_probe": dxgi_probe,
+                    },
+                }
 
-    receipt = gate.verify_pair(
-        baseline,
-        candidate,
-        mode=mode,
-        target_label=target_label,
-        dxgi_probe=dxgi_probe,
-    )
+        receipt = gate.verify_pair(
+            baseline,
+            candidate,
+            mode=mode,
+            target_label=target_label,
+            dxgi_probe=dxgi_probe,
+        )
+    except Exception:
+        _emit_cul_decision_effect(
+            action="run_pr_verify_qa",
+            consumer_id="cul.native_probe_consumer",
+            activation_mechanism="native_probe.run_pr_verify_qa",
+            before=f"pr_verify:{mode}:pending",
+            after=f"pr_verify:{mode}:FAIL",
+            receipt_id=f"pr_verify:{mode}:fail",
+            effective=False,
+            crash_count=1,
+            detail={"mode": mode, "verdict": "FAIL"},
+        )
+        raise
+
+    if receipt.verdict == "PASS":
+        _emit_cul_decision_effect(
+            action="run_pr_verify_qa",
+            consumer_id="cul.native_probe_consumer",
+            activation_mechanism="native_probe.run_pr_verify_qa",
+            before=f"pr_verify:{mode}:pending",
+            after=f"pr_verify:{mode}:PASS",
+            receipt_id=f"pr_verify:{mode}:{target_label}",
+            effective=True,
+            detail={"mode": mode, "verdict": "PASS"},
+        )
+    else:
+        _emit_cul_decision_effect(
+            action="run_pr_verify_qa",
+            consumer_id="cul.native_probe_consumer",
+            activation_mechanism="native_probe.run_pr_verify_qa",
+            before=f"pr_verify:{mode}:pending",
+            after=f"pr_verify:{mode}:FAIL",
+            receipt_id=f"pr_verify:{mode}:fail",
+            effective=False,
+            detail={"mode": mode, "verdict": str(receipt.verdict)},
+        )
     out: dict[str, Any] = {
         "passed": receipt.verdict == "PASS",
         "verdict": receipt.verdict,

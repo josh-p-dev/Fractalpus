@@ -108,6 +108,61 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _emit_comms_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.comms.directory"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"comms:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _find_repo_root(start: str | Path | None = None) -> Path:
     if _hook_find_repo_root is not None:
         return _hook_find_repo_root(start)
@@ -538,6 +593,16 @@ def register_entry(
 
         directory["updated_at_utc"] = now
         _atomic_write_json(dir_path, directory)
+    _emit_comms_decision_effect(
+        action="register_entry",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/directory.py:register_entry",
+        before="unregistered_or_prior",
+        after=f"registered:{clean_cid}",
+        receipt_id=f"{clean_key}:{clean_cid}",
+        effective=True,
+        ops_dir=ops_dir,
+    )
     return entry
 
 
@@ -570,6 +635,16 @@ def unregister_entry(
         if removed:
             directory["updated_at_utc"] = _utc_now_iso()
             _atomic_write_json(dir_path, directory)
+    _emit_comms_decision_effect(
+        action="unregister_entry",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/directory.py:unregister_entry",
+        before="registered",
+        after=f"removed:{len(removed)}",
+        receipt_id=target,
+        effective=bool(removed),
+        ops_dir=ops_dir,
+    )
     return {"removed": removed, "count": len(removed)}
 
 
@@ -596,6 +671,16 @@ def subscribe_topic(
         directory["topics"][norm_topic] = subs
         directory["updated_at_utc"] = _utc_now_iso()
         _atomic_write_json(dir_path, directory)
+    _emit_comms_decision_effect(
+        action="subscribe_topic",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/directory.py:subscribe_topic",
+        before="unsubscribed_or_existing",
+        after=f"subscribers:{len(subs)}",
+        receipt_id=f"{norm_topic}:{clean_sub}",
+        effective=True,
+        ops_dir=ops_dir,
+    )
     return {"topic": norm_topic, "subscribers": list(subs)}
 
 
@@ -609,16 +694,29 @@ def unsubscribe_topic(
     norm_topic = _normalize_topic(topic)
     clean_sub = str(subscriber).strip()
     dir_path = _directory_path(ops_dir)
+    removed_sub = False
     with _file_lock(_directory_lock_path(ops_dir)):
         directory = load_directory(ops_dir)
         subs = directory["topics"].get(norm_topic)
         if isinstance(subs, list):
-            subs = [s for s in subs if s != clean_sub]
+            new_subs = [s for s in subs if s != clean_sub]
+            removed_sub = len(new_subs) != len(subs)
+            subs = new_subs
             directory["topics"][norm_topic] = subs
             directory["updated_at_utc"] = _utc_now_iso()
             _atomic_write_json(dir_path, directory)
         else:
             subs = []
+    _emit_comms_decision_effect(
+        action="unsubscribe_topic",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/directory.py:unsubscribe_topic",
+        before="subscribed" if removed_sub else "unsubscribed",
+        after=f"subscribers:{len(subs)}",
+        receipt_id=f"{norm_topic}:{clean_sub}",
+        effective=removed_sub,
+        ops_dir=ops_dir,
+    )
     return {"topic": norm_topic, "subscribers": list(subs)}
 
 
@@ -944,6 +1042,16 @@ def rebind_logical_role(
     result = dict(entry)
     result["rotation_seq"] = rotation_seq
     result["migrated_count"] = migrated_count
+    _emit_comms_decision_effect(
+        action="rebind_logical_role",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/directory.py:rebind_logical_role",
+        before=prior_cid or "unbound",
+        after=clean_new_cid,
+        receipt_id=f"{clean_key}:rot:{rotation_seq}",
+        effective=True,
+        ops_dir=ops_dir,
+    )
     return result
 
 
@@ -1320,6 +1428,16 @@ def resolve_address(
         if cid and cid not in seen_cids:
             seen_cids.add(cid)
             deduped.append(item)
+    _emit_comms_decision_effect(
+        action="resolve_address",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/directory.py:resolve_address",
+        before="unresolved",
+        after=f"resolved:{len(deduped)}",
+        receipt_id=f"{raw_addr}:{len(deduped)}",
+        effective=bool(deduped),
+        ops_dir=ops_dir,
+    )
     return deduped
 
 
@@ -1386,6 +1504,8 @@ def spool_to_inbox(
     inbox_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = _inbox_lock_file(clean_recipient, ops_dir)
 
+    dup_result: dict[str, Any] | None = None
+    seq = 0
     with _file_lock(lock_path):
         cursor = _normalize_cursor(_read_json_file(cursor_path, default=None), clean_recipient)
         existing = _read_jsonl_records(inbox_path)
@@ -1405,7 +1525,7 @@ def spool_to_inbox(
                 matched_seq = item_seq
 
         if in_acked or matched_seq is not None:
-            return {
+            dup_result = {
                 "spooled": False,
                 "duplicate": True,
                 "already_acked": bool(in_acked),
@@ -1414,33 +1534,56 @@ def spool_to_inbox(
                 "idempotency_key": idem_key,
                 "inbox_path": str(inbox_path),
             }
+        else:
+            seq = max(int(cursor["last_seq"]), max_existing_seq) + 1
+            now = _utc_now_iso()
+            record: dict[str, Any] = {
+                "seq": seq,
+                "recipient_key": clean_recipient,
+                "idempotency_key": idem_key,
+                "reason": redact_secret_text(str(reason), max_len=240),
+                "spooled_at_utc": now,
+                "envelope": env_dict,
+            }
+            if clean_logical:
+                record["logical_key"] = clean_logical
 
-        seq = max(int(cursor["last_seq"]), max_existing_seq) + 1
-        now = _utc_now_iso()
-        record: dict[str, Any] = {
-            "seq": seq,
-            "recipient_key": clean_recipient,
-            "idempotency_key": idem_key,
-            "reason": redact_secret_text(str(reason), max_len=240),
-            "spooled_at_utc": now,
-            "envelope": env_dict,
-        }
-        if clean_logical:
-            record["logical_key"] = clean_logical
+            line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+            with open(inbox_path, "ab") as fh:
+                fh.write(line)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
 
-        line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
-        with open(inbox_path, "ab") as fh:
-            fh.write(line)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
+            cursor["last_seq"] = seq
+            cursor["updated_at_utc"] = now
+            _atomic_write_json(cursor_path, cursor)
 
-        cursor["last_seq"] = seq
-        cursor["updated_at_utc"] = now
-        _atomic_write_json(cursor_path, cursor)
+    if dup_result is not None:
+        _emit_comms_decision_effect(
+            action="spool_to_inbox",
+            consumer_id="fractalpus.comms.router",
+            activation_mechanism="fractalpus/comms/directory.py:spool_to_inbox",
+            before="not_spooled",
+            after="duplicate",
+            receipt_id=idem_key or f"{clean_recipient}:{dup_result['seq']}",
+            effective=False,
+            ops_dir=ops_dir,
+        )
+        return dup_result
 
+    _emit_comms_decision_effect(
+        action="spool_to_inbox",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/directory.py:spool_to_inbox",
+        before="not_spooled",
+        after=f"spooled:seq:{seq}",
+        receipt_id=idem_key or f"{clean_recipient}:{seq}",
+        effective=True,
+        ops_dir=ops_dir,
+    )
     return {
         "spooled": True,
         "duplicate": False,
@@ -1552,6 +1695,16 @@ def drain_inbox(
     if ack and len(keys) > 1 and all_drained_idems:
         _merge_acked_keys_into_cursor(keys[0], all_drained_idems, ops_dir=ops_dir)
 
+    _emit_comms_decision_effect(
+        action="drain_inbox",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/directory.py:drain_inbox",
+        before="spooled",
+        after=f"drained:{len(drained)}",
+        receipt_id=f"drain:{len(drained)}",
+        effective=bool(drained),
+        ops_dir=ops_dir,
+    )
     return drained
 
 
@@ -1627,6 +1780,16 @@ def drain_urgent_inbox(
     if ack and len(keys) > 1 and all_drained_idems:
         _merge_acked_keys_into_cursor(keys[0], all_drained_idems, ops_dir=ops_dir)
 
+    _emit_comms_decision_effect(
+        action="drain_urgent_inbox",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/directory.py:drain_urgent_inbox",
+        before="spooled",
+        after=f"drained_urgent:{len(drained)}",
+        receipt_id=f"drain_urgent:{len(drained)}",
+        effective=bool(drained),
+        ops_dir=ops_dir,
+    )
     return drained
 
 
@@ -1760,6 +1923,16 @@ def drain_inbox_for_session_start(
             rendered_parts.append(_render_fallback_envelope_text(env_data))
 
     rendered_summary = "\n---\n".join(rendered_parts)
+    _emit_comms_decision_effect(
+        action="drain_inbox_for_session_start",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/directory.py:drain_inbox_for_session_start",
+        before="session_start_pending",
+        after=f"drained:{len(envelopes)}",
+        receipt_id=f"session_start:{clean_cid}:{len(envelopes)}",
+        effective=bool(envelopes),
+        ops_dir=ops_dir,
+    )
     return {
         "drained_count": len(envelopes),
         "envelopes": envelopes,

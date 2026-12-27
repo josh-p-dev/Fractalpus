@@ -59,6 +59,61 @@ DEFAULT_CDP_PORTS: tuple[int, ...] = (9222, 9223, 9224, 9229)
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
+def _emit_cul_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crash_count: int = 0,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.cul.real_browser_bridge"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": int(crash_count),
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"cul:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 @dataclass(frozen=True)
 class DiscoveredCDPEndpoint:
     """Validated local loopback CDP endpoint metadata."""
@@ -368,7 +423,18 @@ def discover_local_cdp_endpoints(
                 protocol_version=existing.protocol_version or endpoint.protocol_version,
             )
 
-    return list(endpoints_by_key.values())
+    result = list(endpoints_by_key.values())
+    _emit_cul_decision_effect(
+        action="discover_local_cdp_endpoints",
+        consumer_id="fractalpus.cul.real_browser_bridge.attach_user_browser",
+        activation_mechanism="cdp_endpoint_discovery",
+        before=f"probing:{len(candidate_ports)}_ports",
+        after=f"discovered:{len(result)}_endpoints",
+        receipt_id=f"discover:{len(candidate_ports)}:{len(result)}",
+        effective=bool(result),
+        detail={"count": len(result)},
+    )
+    return result
 
 
 def generate_user_cdp_launch_hint(
@@ -620,49 +686,86 @@ class UserBrowserSession:
         timeout: float = 15.0,
     ) -> SwarmTabHandle:
         """Open a swarm-owned tab isolated from the user's tabs and windows."""
-        channel = await self._ensure_channel(timeout=timeout)
-        is_first_tab = self._swarm_window_id is None and not self.swarm_tabs
-        tab_session: CDPTabSession = await channel.create_tab(
-            url=url,
-            origin=origin,
-            background=background,
-            new_window=is_first_tab,
-            timeout=timeout,
-        )
-        if tab_session.target_id in self.initial_user_target_ids:
-            raise BridgeError(
-                f"Refusing to adopt pre-existing user target {tab_session.target_id!r} as a swarm tab",
-                details={"target_id": tab_session.target_id},
-            )
-
-        window_id = self._swarm_window_id
-        if is_first_tab:
-            window_id = await self._isolate_swarm_window(
-                channel,
-                tab_session.target_id,
+        refusal_emitted = False
+        try:
+            channel = await self._ensure_channel(timeout=timeout)
+            is_first_tab = self._swarm_window_id is None and not self.swarm_tabs
+            tab_session: CDPTabSession = await channel.create_tab(
+                url=url,
+                origin=origin,
                 background=background,
+                new_window=is_first_tab,
                 timeout=timeout,
             )
-            if window_id is not None:
-                self._swarm_window_id = window_id
+            if tab_session.target_id in self.initial_user_target_ids:
+                _emit_cul_decision_effect(
+                    action="open_swarm_tab",
+                    consumer_id="fractalpus.cul.web_swarm",
+                    activation_mechanism="swarm_tab_open",
+                    before="tab_open:requested",
+                    after="tab_open:refused_user_target",
+                    receipt_id=f"open_tab:refused:{tab_session.target_id}",
+                    effective=False,
+                    detail={"target_id": tab_session.target_id, "reason": "user_target_protected"},
+                )
+                refusal_emitted = True
+                raise BridgeError(
+                    f"Refusing to adopt pre-existing user target {tab_session.target_id!r} as a swarm tab",
+                    details={"target_id": tab_session.target_id},
+                )
 
-        resolved_origin = tab_session.origin or (
-            _normalize_origin(origin)
-            if origin
-            else ("" if url.strip().lower() == "about:blank" else _normalize_origin(url))
+            window_id = self._swarm_window_id
+            if is_first_tab:
+                window_id = await self._isolate_swarm_window(
+                    channel,
+                    tab_session.target_id,
+                    background=background,
+                    timeout=timeout,
+                )
+                if window_id is not None:
+                    self._swarm_window_id = window_id
+
+            resolved_origin = tab_session.origin or (
+                _normalize_origin(origin)
+                if origin
+                else ("" if url.strip().lower() == "about:blank" else _normalize_origin(url))
+            )
+            handle = SwarmTabHandle(
+                target_id=tab_session.target_id,
+                session_id=tab_session.session_id,
+                url=tab_session.url or url,
+                origin=resolved_origin,
+                tab_group_name=self.tab_group_name,
+                tab_group_color=self.tab_group_color,
+                window_id=window_id,
+                managed_by_swarm=True,
+            )
+            self.swarm_target_ids.add(handle.target_id)
+            self.swarm_tabs[handle.target_id] = handle
+        except Exception as exc:
+            if not refusal_emitted:
+                _emit_cul_decision_effect(
+                    action="open_swarm_tab",
+                    consumer_id="fractalpus.cul.web_swarm",
+                    activation_mechanism="swarm_tab_open",
+                    before="tab_open:requested",
+                    after=f"tab_open:error:{type(exc).__name__}",
+                    receipt_id=f"open_tab:error:{type(exc).__name__}",
+                    effective=False,
+                    crash_count=1,
+                    detail={"error_type": type(exc).__name__},
+                )
+            raise
+        _emit_cul_decision_effect(
+            action="open_swarm_tab",
+            consumer_id="fractalpus.cul.web_swarm",
+            activation_mechanism="swarm_tab_open",
+            before="tab_open:requested",
+            after=f"tab_open:{handle.target_id}",
+            receipt_id=f"open_tab:{handle.target_id}",
+            effective=True,
+            detail={"target_id": handle.target_id, "window_id": window_id},
         )
-        handle = SwarmTabHandle(
-            target_id=tab_session.target_id,
-            session_id=tab_session.session_id,
-            url=tab_session.url or url,
-            origin=resolved_origin,
-            tab_group_name=self.tab_group_name,
-            tab_group_color=self.tab_group_color,
-            window_id=window_id,
-            managed_by_swarm=True,
-        )
-        self.swarm_target_ids.add(handle.target_id)
-        self.swarm_tabs[handle.target_id] = handle
         return handle
 
     async def close_swarm_tabs(
@@ -676,35 +779,68 @@ class UserBrowserSession:
         Any target ID listed in *preserve_target_ids* is left open and retained in
         :attr:`swarm_target_ids` and :attr:`swarm_tabs`.
         """
-        preserved = {
-            tid_clean
-            for tid in preserve_target_ids
-            if (tid_clean := str(tid).strip())
-        }
-        safe_target_ids = sorted(self.swarm_target_ids - self.initial_user_target_ids - preserved)
-        closed_ids: list[str] = []
-        for target_id in safe_target_ids:
-            handle = self.swarm_tabs.pop(target_id, None)
-            if self._channel is not None:
-                try:
-                    if handle is not None:
-                        await self._channel.close_tab(handle.session_id, timeout=timeout)
-                    else:
-                        await self._channel._send_browser_command(
-                            "Target.closeTarget",
-                            {"targetId": target_id},
-                            timeout=timeout,
+        try:
+            preserved = {
+                tid_clean
+                for tid in preserve_target_ids
+                if (tid_clean := str(tid).strip())
+            }
+            safe_target_ids = sorted(self.swarm_target_ids - self.initial_user_target_ids - preserved)
+            closed_ids: list[str] = []
+            failed_ids: list[str] = []
+            for target_id in safe_target_ids:
+                handle = self.swarm_tabs.get(target_id)
+                if self._channel is not None:
+                    try:
+                        if handle is not None:
+                            await self._channel.close_tab(handle.session_id, timeout=timeout)
+                        else:
+                            await self._channel._send_browser_command(
+                                "Target.closeTarget",
+                                {"targetId": target_id},
+                                timeout=timeout,
+                            )
+                    except Exception as exc:
+                        failed_ids.append(target_id)
+                        logger.debug(
+                            "Best-effort close for swarm target %s failed: %s",
+                            target_id,
+                            redact_cdp_tokens(str(exc)),
                         )
-                except Exception as exc:
-                    logger.debug(
-                        "Best-effort close for swarm target %s failed: %s",
-                        target_id,
-                        redact_cdp_tokens(str(exc)),
-                    )
-            self.swarm_target_ids.discard(target_id)
-            closed_ids.append(target_id)
-        if not (self.swarm_target_ids - self.initial_user_target_ids):
-            self._swarm_window_id = None
+                        continue
+                self.swarm_tabs.pop(target_id, None)
+                self.swarm_target_ids.discard(target_id)
+                closed_ids.append(target_id)
+            if not (self.swarm_target_ids - self.initial_user_target_ids):
+                self._swarm_window_id = None
+        except Exception as exc:
+            _emit_cul_decision_effect(
+                action="close_swarm_tabs",
+                consumer_id="fractalpus.cul.web_swarm",
+                activation_mechanism="swarm_tab_close",
+                before=f"tabs_open:{len(self.swarm_target_ids)}",
+                after=f"tabs_close:error:{type(exc).__name__}",
+                receipt_id=f"close_tabs:error:{type(exc).__name__}",
+                effective=False,
+                crash_count=1,
+                detail={"error_type": type(exc).__name__},
+            )
+            raise
+        close_effective = bool(closed_ids) and not failed_ids
+        _emit_cul_decision_effect(
+            action="close_swarm_tabs",
+            consumer_id="fractalpus.cul.web_swarm",
+            activation_mechanism="swarm_tab_close",
+            before=f"tabs_targeted:{len(safe_target_ids)}",
+            after=f"tabs_closed:{len(closed_ids)}",
+            receipt_id=f"close_tabs:{len(closed_ids)}",
+            effective=close_effective,
+            detail={
+                "closed_count": len(closed_ids),
+                "failed_count": len(failed_ids),
+                "preserved_count": len(preserved),
+            },
+        )
         return closed_ids
 
     async def close(self, *, timeout: float = 5.0) -> None:
@@ -763,6 +899,16 @@ def attach_user_browser(
     the Chrome 159 live-profile privacy rail.
     """
     if not allow_live_browser_attach:
+        _emit_cul_decision_effect(
+            action="attach_user_browser",
+            consumer_id="fractalpus.cul.web_swarm",
+            activation_mechanism="attach_user_browser",
+            before="attach:requested",
+            after="attach:denied_opt_in_required",
+            receipt_id="attach:opt_in_required",
+            effective=False,
+            detail={"reason": "LIVE_BROWSER_ATTACH_OPT_IN_REQUIRED"},
+        )
         raise PermissionDeniedError(
             "Live browser profile attach requires explicit allow_live_browser_attach=True / --allow-live-browser-attach opt-in",
             code="LIVE_BROWSER_ATTACH_OPT_IN_REQUIRED",
@@ -772,17 +918,41 @@ def attach_user_browser(
     hint_port = port if port is not None else 9222
 
     if cdp_url is not None:
-        normalized_http, parsed_port, _ = _validate_loopback_http_endpoint(cdp_url)
-        hint_port = parsed_port
-        endpoint = _probe_cdp_http_endpoint(
-            normalized_http,
-            port=parsed_port,
-            source="explicit_url",
-            timeout=timeout,
-            raise_on_blocked_ws=True,
-        )
+        try:
+            normalized_http, parsed_port, _ = _validate_loopback_http_endpoint(cdp_url)
+            hint_port = parsed_port
+            endpoint = _probe_cdp_http_endpoint(
+                normalized_http,
+                port=parsed_port,
+                source="explicit_url",
+                timeout=timeout,
+                raise_on_blocked_ws=True,
+            )
+        except BlockedOriginError:
+            _emit_cul_decision_effect(
+                action="attach_user_browser",
+                consumer_id="fractalpus.cul.web_swarm",
+                activation_mechanism="attach_user_browser",
+                before="attach:explicit_cdp_url",
+                after="attach:blocked_origin",
+                receipt_id=f"attach:blocked:{hint_port}",
+                effective=False,
+                crash_count=1,
+                detail={"reason": "BlockedOriginError"},
+            )
+            raise
         if endpoint is None:
             hint = generate_user_cdp_launch_hint(port=hint_port)
+            _emit_cul_decision_effect(
+                action="attach_user_browser",
+                consumer_id="fractalpus.cul.web_swarm",
+                activation_mechanism="attach_user_browser",
+                before="attach:explicit_cdp_url",
+                after="attach:no_endpoint",
+                receipt_id=f"attach:no_endpoint:{hint_port}",
+                effective=False,
+                detail={"port": hint_port, "reason": "no_endpoint"},
+            )
             raise BridgeError(
                 f"No live CDP endpoint reachable at {normalized_http}. "
                 f"Start your browser with:\n  {hint}",
@@ -799,6 +969,16 @@ def attach_user_browser(
             discovered = discover_local_cdp_endpoints(timeout=timeout)
         if not discovered:
             hint = generate_user_cdp_launch_hint(port=hint_port)
+            _emit_cul_decision_effect(
+                action="attach_user_browser",
+                consumer_id="fractalpus.cul.web_swarm",
+                activation_mechanism="attach_user_browser",
+                before="attach:auto_discover",
+                after="attach:no_endpoint",
+                receipt_id=f"attach:no_endpoint:{hint_port}",
+                effective=False,
+                detail={"port": hint_port, "reason": "no_endpoint"},
+            )
             raise BridgeError(
                 f"No live local CDP browser endpoint found. "
                 f"Start your browser with:\n  {hint}",
@@ -809,11 +989,32 @@ def attach_user_browser(
     try:
         raw_targets = _http_get_json(f"{endpoint.http_url}/json/list", timeout=timeout)
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+        _emit_cul_decision_effect(
+            action="attach_user_browser",
+            consumer_id="fractalpus.cul.web_swarm",
+            activation_mechanism="attach_user_browser",
+            before="attach:snapshot_tabs",
+            after="attach:json_list_failed",
+            receipt_id=f"attach:json_list_failed:{endpoint.port}",
+            effective=False,
+            crash_count=1,
+            detail={"port": endpoint.port, "reason": "json_list_failed"},
+        )
         raise BridgeError(
             f"Connected to {endpoint.http_url} but failed to snapshot user tabs from /json/list: {redact_cdp_tokens(str(exc))}",
             details={"http_url": endpoint.http_url},
         ) from exc
     if not isinstance(raw_targets, list):
+        _emit_cul_decision_effect(
+            action="attach_user_browser",
+            consumer_id="fractalpus.cul.web_swarm",
+            activation_mechanism="attach_user_browser",
+            before="attach:snapshot_tabs",
+            after="attach:invalid_json_list",
+            receipt_id=f"attach:invalid_json_list:{endpoint.port}",
+            effective=False,
+            detail={"port": endpoint.port, "reason": "invalid_json_list"},
+        )
         raise BridgeError(
             f"Unexpected /json/list response from {endpoint.http_url}",
             details={"http_url": endpoint.http_url},
@@ -823,7 +1024,7 @@ def attach_user_browser(
         for item in raw_targets
         if isinstance(item, dict) and (tid_clean := str(item.get("id") or "").strip())
     )
-    return UserBrowserSession(
+    session = UserBrowserSession(
         endpoint=endpoint,
         initial_user_target_ids=initial_user_target_ids,
         tab_group_name=tab_group_name,
@@ -833,6 +1034,21 @@ def attach_user_browser(
         allow_public_https=allow_public_https,
         timeout=max(timeout, 10.0),
     )
+    _emit_cul_decision_effect(
+        action="attach_user_browser",
+        consumer_id="fractalpus.cul.web_swarm",
+        activation_mechanism="attach_user_browser",
+        before="attach:requested",
+        after=f"attached:{endpoint.browser_name}:{endpoint.port}",
+        receipt_id=f"attach:{endpoint.port}:{len(initial_user_target_ids)}",
+        effective=True,
+        detail={
+            "browser_name": endpoint.browser_name,
+            "port": endpoint.port,
+            "user_tabs_preserved": len(initial_user_target_ids),
+        },
+    )
+    return session
 
 
 def default_swarm_profile_dir(platform: str | None = None) -> Path:
@@ -1008,6 +1224,16 @@ class PersistentSwarmBrowser:
             if self._proc.poll() is not None:
                 with self._stderr_lock:
                     tail = "".join(self._stderr_lines[-20:])
+                _emit_cul_decision_effect(
+                    action="persistent_browser_start",
+                    consumer_id="fractalpus.cul.web_swarm",
+                    activation_mechanism="persistent_browser_start",
+                    before="browser_start:launching",
+                    after=f"browser_start:exited_{self._proc.returncode}",
+                    receipt_id=f"start:exited:{self.pid}",
+                    effective=False,
+                    detail={"returncode": self._proc.returncode, "reason": "early_exit"},
+                )
                 raise BridgeError(
                     f"Persistent swarm browser exited early with code {self._proc.returncode}: {tail.strip()}"
                 )
@@ -1027,8 +1253,29 @@ class PersistentSwarmBrowser:
                                 version,
                                 fallback=self.browser_name,
                             )
+                            _emit_cul_decision_effect(
+                                action="persistent_browser_start",
+                                consumer_id="fractalpus.cul.web_swarm",
+                                activation_mechanism="persistent_browser_start",
+                                before="browser_start:launching",
+                                after=f"browser_start:cdp_ready:{self.port}",
+                                receipt_id=f"start:{self.pid}:{self.port}",
+                                effective=True,
+                                detail={"port": self.port, "browser_name": self.browser_name},
+                            )
                             return
                 except BlockedOriginError:
+                    _emit_cul_decision_effect(
+                        action="persistent_browser_start",
+                        consumer_id="fractalpus.cul.web_swarm",
+                        activation_mechanism="persistent_browser_start",
+                        before="browser_start:ws_validate",
+                        after="browser_start:blocked_origin",
+                        receipt_id=f"start:blocked:{self.pid}",
+                        effective=False,
+                        crash_count=1,
+                        detail={"reason": "BlockedOriginError"},
+                    )
                     raise
                 except (
                     urllib.error.URLError,
@@ -1040,6 +1287,16 @@ class PersistentSwarmBrowser:
                     last_error = str(exc)
             time.sleep(0.05)
 
+        _emit_cul_decision_effect(
+            action="persistent_browser_start",
+            consumer_id="fractalpus.cul.web_swarm",
+            activation_mechanism="persistent_browser_start",
+            before="browser_start:waiting_cdp",
+            after="browser_start:timeout",
+            receipt_id=f"start:timeout:{self.pid}",
+            effective=False,
+            detail={"timeout_s": self._startup_timeout, "reason": "startup_timeout"},
+        )
         raise BridgeError(
             f"Persistent swarm browser did not expose CDP endpoint within {self._startup_timeout}s"
             + (f" ({last_error})" if last_error else "")
@@ -1062,12 +1319,44 @@ class PersistentSwarmBrowser:
         try:
             data = _http_get_json(f"{self.http_url}/json/new?{encoded}", method="PUT", timeout=5.0)
         except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+            _emit_cul_decision_effect(
+                action="persistent_browser_new_target",
+                consumer_id="fractalpus.cul.web_swarm",
+                activation_mechanism="persistent_browser_new_target",
+                before="new_target:requested",
+                after=f"new_target:error:{type(exc).__name__}",
+                receipt_id=f"new_target:error:{self.port}",
+                effective=False,
+                crash_count=1,
+                detail={"error_type": type(exc).__name__},
+            )
             raise BridgeError(
                 f"Failed to create target via {self.http_url}/json/new: {exc}",
                 details={"http_url": self.http_url, "url": url},
             ) from exc
         if not isinstance(data, dict):
+            _emit_cul_decision_effect(
+                action="persistent_browser_new_target",
+                consumer_id="fractalpus.cul.web_swarm",
+                activation_mechanism="persistent_browser_new_target",
+                before="new_target:requested",
+                after="new_target:invalid_response",
+                receipt_id=f"new_target:invalid:{self.port}",
+                effective=False,
+                detail={"reason": "invalid_response"},
+            )
             raise BridgeError(f"Unexpected /json/new response: {data!r}")
+        tid = str(data.get("id") or "")
+        _emit_cul_decision_effect(
+            action="persistent_browser_new_target",
+            consumer_id="fractalpus.cul.web_swarm",
+            activation_mechanism="persistent_browser_new_target",
+            before="new_target:requested",
+            after=f"new_target:created:{tid or 'unknown'}",
+            receipt_id=f"new_target:{tid or self.port}",
+            effective=True,
+            detail={"target_id": tid},
+        )
         return data
 
     def info(self) -> BridgeAttachResult:
@@ -1130,7 +1419,27 @@ class PersistentSwarmBrowser:
                 logger.debug("Failed releasing ProfileDirectoryLock: %s", redact_cdp_tokens(str(exc)))
             self._profile_lock = None
         if errors:
+            _emit_cul_decision_effect(
+                action="persistent_browser_close",
+                consumer_id="fractalpus.cul.web_swarm",
+                activation_mechanism="persistent_browser_close",
+                before=f"browser_close:pid_{self.pid}",
+                after=f"browser_close:errors_{len(errors)}",
+                receipt_id=f"close:error:{self.pid}",
+                effective=False,
+                detail={"error_count": len(errors)},
+            )
             raise BridgeError("; ".join(errors))
+        _emit_cul_decision_effect(
+            action="persistent_browser_close",
+            consumer_id="fractalpus.cul.web_swarm",
+            activation_mechanism="persistent_browser_close",
+            before=f"browser_close:pid_{self.pid}",
+            after="browser_close:closed_clean",
+            receipt_id=f"close:ok:{self.pid}",
+            effective=True,
+            detail={"pid": self.pid},
+        )
 
     def __enter__(self) -> PersistentSwarmBrowser:
         return self
@@ -1161,60 +1470,26 @@ def acquire_real_browser(
     probed or attached without explicit ``allow_live_browser_attach=True`` opt-in.
     """
     normalized_mode = (mode or "").strip().lower()
-    if normalized_mode in ("attach", "attach_user"):
-        if not allow_live_browser_attach:
-            raise PermissionDeniedError(
-                "Live browser profile attach requires explicit allow_live_browser_attach=True / --allow-live-browser-attach opt-in",
-                code="LIVE_BROWSER_ATTACH_OPT_IN_REQUIRED",
-                details={"code": "LIVE_BROWSER_ATTACH_OPT_IN_REQUIRED", "mode": normalized_mode},
-            )
-        return attach_user_browser(
-            port=port,
-            cdp_url=cdp_url,
-            allowlist=allowlist,
-            allowed_origins=allowed_origins,
-            allow_public_https=allow_public_https,
-            allow_live_browser_attach=True,
-            timeout=timeout,
-        )
-    if normalized_mode in ("persistent_profile", "persistent", "profile"):
-        return PersistentSwarmBrowser(
-            profile_dir=profile_dir,
-            executable=executable,
-            visible=visible,
-            offscreen=offscreen,
-            disk_cache_size_bytes=disk_cache_size_bytes,
-            startup_timeout=timeout,
-        )
-    if normalized_mode == "auto":
-        if not allow_live_browser_attach:
-            return PersistentSwarmBrowser(
-                profile_dir=profile_dir,
-                executable=executable,
-                visible=visible,
-                offscreen=offscreen,
-                disk_cache_size_bytes=disk_cache_size_bytes,
-                startup_timeout=timeout,
-            )
-        probe_timeout = min(timeout, 2.0) if timeout > 0 else 2.0
-        try:
-            return attach_user_browser(
+    try:
+        session: UserBrowserSession | PersistentSwarmBrowser
+        if normalized_mode in ("attach", "attach_user"):
+            if not allow_live_browser_attach:
+                raise PermissionDeniedError(
+                    "Live browser profile attach requires explicit allow_live_browser_attach=True / --allow-live-browser-attach opt-in",
+                    code="LIVE_BROWSER_ATTACH_OPT_IN_REQUIRED",
+                    details={"code": "LIVE_BROWSER_ATTACH_OPT_IN_REQUIRED", "mode": normalized_mode},
+                )
+            session = attach_user_browser(
                 port=port,
                 cdp_url=cdp_url,
                 allowlist=allowlist,
                 allowed_origins=allowed_origins,
                 allow_public_https=allow_public_https,
                 allow_live_browser_attach=True,
-                timeout=probe_timeout,
+                timeout=timeout,
             )
-        except BlockedOriginError:
-            raise
-        except BridgeError as exc:
-            logger.debug(
-                "No attachable local user browser found (%s); falling back to persistent profile",
-                redact_cdp_tokens(str(exc)),
-            )
-            return PersistentSwarmBrowser(
+        elif normalized_mode in ("persistent_profile", "persistent", "profile"):
+            session = PersistentSwarmBrowser(
                 profile_dir=profile_dir,
                 executable=executable,
                 visible=visible,
@@ -1222,9 +1497,71 @@ def acquire_real_browser(
                 disk_cache_size_bytes=disk_cache_size_bytes,
                 startup_timeout=timeout,
             )
-    raise ValueError(
-        f"Unsupported real browser mode {mode!r}; expected 'persistent_profile', 'persistent', 'profile', 'attach', 'attach_user', or 'auto'"
+        elif normalized_mode == "auto":
+            if not allow_live_browser_attach:
+                session = PersistentSwarmBrowser(
+                    profile_dir=profile_dir,
+                    executable=executable,
+                    visible=visible,
+                    offscreen=offscreen,
+                    disk_cache_size_bytes=disk_cache_size_bytes,
+                    startup_timeout=timeout,
+                )
+            else:
+                probe_timeout = min(timeout, 2.0) if timeout > 0 else 2.0
+                try:
+                    session = attach_user_browser(
+                        port=port,
+                        cdp_url=cdp_url,
+                        allowlist=allowlist,
+                        allowed_origins=allowed_origins,
+                        allow_public_https=allow_public_https,
+                        allow_live_browser_attach=True,
+                        timeout=probe_timeout,
+                    )
+                except BlockedOriginError:
+                    raise
+                except BridgeError as exc:
+                    logger.debug(
+                        "No attachable local user browser found (%s); falling back to persistent profile",
+                        redact_cdp_tokens(str(exc)),
+                    )
+                    session = PersistentSwarmBrowser(
+                        profile_dir=profile_dir,
+                        executable=executable,
+                        visible=visible,
+                        offscreen=offscreen,
+                        disk_cache_size_bytes=disk_cache_size_bytes,
+                        startup_timeout=timeout,
+                    )
+        else:
+            raise ValueError(
+                f"Unsupported real browser mode {mode!r}; expected 'persistent_profile', 'persistent', 'profile', 'attach', 'attach_user', or 'auto'"
+            )
+    except (PermissionDeniedError, BlockedOriginError, BridgeError, ValueError) as exc:
+        _emit_cul_decision_effect(
+            action="acquire_real_browser",
+            consumer_id="fractalpus.cul.web_swarm",
+            activation_mechanism="acquire_real_browser",
+            before=f"acquire:mode_{normalized_mode or 'empty'}",
+            after=f"acquire:error:{type(exc).__name__}",
+            receipt_id=f"acquire:error:{normalized_mode or 'empty'}:{type(exc).__name__}",
+            effective=False,
+            crash_count=1,
+            detail={"mode": normalized_mode, "error_type": type(exc).__name__},
+        )
+        raise
+    _emit_cul_decision_effect(
+        action="acquire_real_browser",
+        consumer_id="fractalpus.cul.web_swarm",
+        activation_mechanism="acquire_real_browser",
+        before=f"acquire:mode_{normalized_mode}",
+        after=f"acquire:ready:{type(session).__name__}",
+        receipt_id=f"acquire:ok:{normalized_mode}:{type(session).__name__}",
+        effective=True,
+        detail={"mode": normalized_mode, "result_type": type(session).__name__},
     )
+    return session
 
 
 __all__ = [

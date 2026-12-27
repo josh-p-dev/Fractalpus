@@ -253,41 +253,128 @@ def _extract_retry_after(exc: BaseException) -> float | None:
     return None
 
 
-def classify_error(
+_ORGAN_ID = "fractalpus.infra.resilience"
+_CONSUMER_ID = "fractalpus.bus_cells.cs_transport_cell"
+
+
+def _emit_resilience_decision_effect(
+    *,
+    action: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    consumer_id: str = _CONSUMER_ID,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Emit fail-open DecisionContractV1 + DecisionEffectV1 telemetry via lazy import."""
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": _ORGAN_ID,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": _ORGAN_ID,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            _ORGAN_ID,
+            phase=f"infra:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=None,
+        )
+    except Exception:
+        return None
+
+
+def _classify_error_core(
     exc: BaseException | None = None,
     *,
     status_code: int | None = None,
-) -> ErrorClass:
-    """Classify an exception and/or HTTP status code into an :class:`ErrorClass`."""
+) -> tuple[ErrorClass, int | None]:
+    """Pure classification logic returning ``(ErrorClass, resolved_status_code)``."""
     code: int | None = status_code if _is_int(status_code) else None
     if code is None and exc is not None:
         code = _extract_status_code(exc)
 
     if code is not None:
         if code == 429:
-            return ErrorClass.RATE_LIMIT
+            return ErrorClass.RATE_LIMIT, code
         if code in (401, 402, 403):
-            return ErrorClass.PERMANENT
+            return ErrorClass.PERMANENT, code
         if code == 408 or 500 <= code < 600:
-            return ErrorClass.TRANSIENT
+            return ErrorClass.TRANSIENT, code
 
     if exc is None:
-        return ErrorClass.TRANSIENT
+        return ErrorClass.TRANSIENT, code
 
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
-        return ErrorClass.TRANSIENT
+        return ErrorClass.TRANSIENT, code
 
     text = f"{type(exc).__name__} {exc}".lower()
 
     # Check rate-limit signals (including literal 429) before permanent phrases
     # so transient throttling is never misclassified as permanent.
     if _RATE_LIMIT_RE.search(text) or any(phrase in text for phrase in _RATE_LIMIT_PHRASES):
-        return ErrorClass.RATE_LIMIT
+        return ErrorClass.RATE_LIMIT, code
 
     if any(phrase in text for phrase in _PERMANENT_PHRASES):
-        return ErrorClass.PERMANENT
+        return ErrorClass.PERMANENT, code
 
-    return ErrorClass.TRANSIENT
+    return ErrorClass.TRANSIENT, code
+
+
+def classify_error(
+    exc: BaseException | None = None,
+    *,
+    status_code: int | None = None,
+) -> ErrorClass:
+    """Classify an exception and/or HTTP status code into an :class:`ErrorClass`."""
+    result, code = _classify_error_core(exc, status_code=status_code)
+    _emit_resilience_decision_effect(
+        action="classify_error",
+        activation_mechanism="fractalpus.bus_cells.cs_transport_cell:call_cs",
+        before="unclassified_error",
+        after=f"classified:{result.value}",
+        receipt_id=f"classify:{result.value}:{code if code is not None else 'none'}",
+        effective=True,
+        detail={"error_class": result.value, "status_code": code},
+    )
+    return result
+
+
+def _invoke_classifier(
+    classifier: Callable[[BaseException], ErrorClass],
+    exc: BaseException,
+) -> ErrorClass:
+    """Invoke ``classifier`` without double-emitting when using default ``classify_error``."""
+    if classifier is classify_error:
+        result, _ = _classify_error_core(exc)
+        return result
+    return classifier(exc)
 
 
 @dataclass(frozen=True)
@@ -414,6 +501,7 @@ class CircuitRegistry:
         if base <= 0.0 or cap <= 0.0:
             raw = 0.0
         else:
+            # IEEE-754 binary64 exponent overflow guard for math.ldexp (max exponent 1023).
             exponent = min(max(0, streak - 1), 1023)
             try:
                 raw = min(cap, math.ldexp(base, exponent))
@@ -431,10 +519,20 @@ class CircuitRegistry:
         """Create or update a circuit's config and return its bound handle."""
         with self._lock:
             entry = self._entries.get(name)
+            existed = entry is not None
             if entry is None:
                 self._entries[name] = _CircuitEntry(config=config)
             else:
                 entry.config = config
+        _emit_resilience_decision_effect(
+            action="register_circuit",
+            activation_mechanism="fractalpus.infra.resilience:CircuitRegistry.register",
+            before="existing" if existed else "unregistered",
+            after=f"registered:{name}",
+            receipt_id=f"register:{name}",
+            effective=True,
+            detail={"circuit": name},
+        )
         return CircuitBreaker(self, name)
 
     def get(self, name: str, config: CircuitConfig | None = None) -> CircuitBreaker:
@@ -445,111 +543,153 @@ class CircuitRegistry:
 
     def acquire(self, name: str, *, key: str | None = None) -> CallPermit:
         """Acquire permission to execute a call, or raise :class:`CircuitOpenError`."""
-        with self._lock:
-            entry = self._get_or_create_entry_locked(name)
-            now = self._clock()
+        permit: CallPermit | None = None
+        open_error: CircuitOpenError | None = None
+        prev_state = CircuitState.CLOSED
+        try:
+            with self._lock:
+                entry = self._get_or_create_entry_locked(name)
+                prev_state = entry.state
+                now = self._clock()
 
-            if entry.permanently_failed:
-                raise CircuitOpenError(
-                    name=name,
-                    state=entry.state,
-                    key=key,
-                    retry_after_s=0.0,
-                    permanently_failed=True,
-                    reason="circuit permanently failed",
-                )
-
-            if entry.rate_limit_cooldown_until > 0.0:
-                if now < entry.rate_limit_cooldown_until:
+                if entry.permanently_failed:
                     raise CircuitOpenError(
                         name=name,
                         state=entry.state,
                         key=key,
-                        retry_after_s=entry.rate_limit_cooldown_until - now,
-                        permanently_failed=False,
-                        reason="circuit rate-limited",
+                        retry_after_s=0.0,
+                        permanently_failed=True,
+                        reason="circuit permanently failed",
                     )
-                entry.rate_limit_cooldown_until = 0.0
 
-            key_rl_gen = 0
-            if key is not None:
-                key_state = entry.keys.get(key)
-                if key_state is not None:
-                    key_rl_gen = key_state.rate_limit_generation
-                    if key_state.permanently_failed:
+                if entry.rate_limit_cooldown_until > 0.0:
+                    if now < entry.rate_limit_cooldown_until:
                         raise CircuitOpenError(
                             name=name,
                             state=entry.state,
                             key=key,
-                            retry_after_s=0.0,
-                            permanently_failed=True,
-                            reason="key permanently failed",
+                            retry_after_s=entry.rate_limit_cooldown_until - now,
+                            permanently_failed=False,
+                            reason="circuit rate-limited",
                         )
-                    if key_state.cooldown_until > 0.0:
-                        if now < key_state.cooldown_until:
+                    entry.rate_limit_cooldown_until = 0.0
+
+                key_rl_gen = 0
+                if key is not None:
+                    key_state = entry.keys.get(key)
+                    if key_state is not None:
+                        key_rl_gen = key_state.rate_limit_generation
+                        if key_state.permanently_failed:
                             raise CircuitOpenError(
                                 name=name,
                                 state=entry.state,
                                 key=key,
-                                retry_after_s=key_state.cooldown_until - now,
-                                permanently_failed=False,
-                                reason="key rate-limited",
+                                retry_after_s=0.0,
+                                permanently_failed=True,
+                                reason="key permanently failed",
                             )
-                        key_state.cooldown_until = 0.0
+                        if key_state.cooldown_until > 0.0:
+                            if now < key_state.cooldown_until:
+                                raise CircuitOpenError(
+                                    name=name,
+                                    state=entry.state,
+                                    key=key,
+                                    retry_after_s=key_state.cooldown_until - now,
+                                    permanently_failed=False,
+                                    reason="key rate-limited",
+                                )
+                            key_state.cooldown_until = 0.0
 
-            if entry.state is CircuitState.OPEN:
-                deadline = entry.opened_at + float(entry.config.timeout_s)
-                if now >= deadline:
-                    entry.state = CircuitState.HALF_OPEN
-                    entry.half_open_in_flight = 0
-                    entry.half_open_successes = 0
-                    entry.in_flight_probe_ids.clear()
-                    entry.half_open_epoch += 1
+                if entry.state is CircuitState.OPEN:
+                    deadline = entry.opened_at + float(entry.config.timeout_s)
+                    if now >= deadline:
+                        entry.state = CircuitState.HALF_OPEN
+                        entry.half_open_in_flight = 0
+                        entry.half_open_successes = 0
+                        entry.in_flight_probe_ids.clear()
+                        entry.half_open_epoch += 1
+                    else:
+                        raise CircuitOpenError(
+                            name=name,
+                            state=CircuitState.OPEN,
+                            key=key,
+                            retry_after_s=max(0.0, deadline - now),
+                            permanently_failed=False,
+                            reason="circuit open",
+                        )
+
+                if entry.state is CircuitState.HALF_OPEN:
+                    if entry.half_open_in_flight >= entry.config.half_open_max_calls:
+                        raise CircuitOpenError(
+                            name=name,
+                            state=CircuitState.HALF_OPEN,
+                            key=key,
+                            retry_after_s=0.0,
+                            permanently_failed=False,
+                            reason="half-open probe limit reached",
+                        )
+                    probe_id = entry.next_probe_id
+                    entry.next_probe_id += 1
+                    entry.in_flight_probe_ids.add(probe_id)
+                    entry.half_open_in_flight += 1
+                    permit = CallPermit(
+                        name=name,
+                        key=key,
+                        state_at_acquire=CircuitState.HALF_OPEN,
+                        is_half_open_probe=True,
+                        _probe_id=probe_id,
+                        _epoch=entry.half_open_epoch,
+                        _circuit_rl_gen=entry.rate_limit_generation,
+                        _key_rl_gen=key_rl_gen,
+                    )
                 else:
-                    raise CircuitOpenError(
+                    permit = CallPermit(
                         name=name,
-                        state=CircuitState.OPEN,
                         key=key,
-                        retry_after_s=max(0.0, deadline - now),
-                        permanently_failed=False,
-                        reason="circuit open",
+                        state_at_acquire=CircuitState.CLOSED,
+                        is_half_open_probe=False,
+                        _probe_id=None,
+                        _epoch=entry.half_open_epoch,
+                        _circuit_rl_gen=entry.rate_limit_generation,
+                        _key_rl_gen=key_rl_gen,
                     )
+        except CircuitOpenError as exc:
+            open_error = exc
 
-            if entry.state is CircuitState.HALF_OPEN:
-                if entry.half_open_in_flight >= entry.config.half_open_max_calls:
-                    raise CircuitOpenError(
-                        name=name,
-                        state=CircuitState.HALF_OPEN,
-                        key=key,
-                        retry_after_s=0.0,
-                        permanently_failed=False,
-                        reason="half-open probe limit reached",
-                    )
-                probe_id = entry.next_probe_id
-                entry.next_probe_id += 1
-                entry.in_flight_probe_ids.add(probe_id)
-                entry.half_open_in_flight += 1
-                return CallPermit(
-                    name=name,
-                    key=key,
-                    state_at_acquire=CircuitState.HALF_OPEN,
-                    is_half_open_probe=True,
-                    _probe_id=probe_id,
-                    _epoch=entry.half_open_epoch,
-                    _circuit_rl_gen=entry.rate_limit_generation,
-                    _key_rl_gen=key_rl_gen,
-                )
-
-            return CallPermit(
-                name=name,
-                key=key,
-                state_at_acquire=CircuitState.CLOSED,
-                is_half_open_probe=False,
-                _probe_id=None,
-                _epoch=entry.half_open_epoch,
-                _circuit_rl_gen=entry.rate_limit_generation,
-                _key_rl_gen=key_rl_gen,
+        if open_error is not None:
+            _emit_resilience_decision_effect(
+                action="acquire_permit",
+                activation_mechanism="fractalpus.bus_cells.cs_transport_cell:call_cs",
+                before=open_error.state.value,
+                after=f"denied:{open_error.reason}",
+                receipt_id=f"denied:{name}:{open_error.state.value}",
+                effective=False,
+                detail={
+                    "circuit": name,
+                    "key": key,
+                    "state": open_error.state.value,
+                    "permanently_failed": open_error.permanently_failed,
+                    "reason": open_error.reason,
+                },
             )
+            raise open_error
+
+        assert permit is not None
+        _emit_resilience_decision_effect(
+            action="acquire_permit",
+            activation_mechanism="fractalpus.bus_cells.cs_transport_cell:call_cs",
+            before=prev_state.value,
+            after=f"permit:{permit.state_at_acquire.value}",
+            receipt_id=f"permit:{name}:{permit.state_at_acquire.value}",
+            effective=True,
+            detail={
+                "circuit": name,
+                "key": key,
+                "state": permit.state_at_acquire.value,
+                "transitioned": prev_state is not permit.state_at_acquire,
+            },
+        )
+        return permit
 
     def record_success(
         self,
@@ -561,35 +701,70 @@ class CircuitRegistry:
         """Record a successful call outcome and release any half-open probe slot."""
         with self._lock:
             entry = self._get_or_create_entry_locked(name)
-            if not self._validate_and_consume_permit_locked(entry, name, key, permit):
-                return
-            entry.consecutive_failures = 0
+            prev_state = entry.state
+            consumed = self._validate_and_consume_permit_locked(entry, name, key, permit)
+            changed = False
+            if consumed:
+                if entry.consecutive_failures > 0:
+                    entry.consecutive_failures = 0
+                    changed = True
 
-            if key is not None:
-                key_state = entry.keys.get(key)
-                if key_state is not None and (
-                    permit is None or permit._key_rl_gen == key_state.rate_limit_generation
-                ):
-                    key_state.rate_limit_streak = 0
-                    key_state.cooldown_until = 0.0
-            else:
-                if permit is None or permit._circuit_rl_gen == entry.rate_limit_generation:
-                    entry.rate_limit_streak = 0
-                    entry.rate_limit_cooldown_until = 0.0
+                if key is not None:
+                    key_state = entry.keys.get(key)
+                    if key_state is not None and (
+                        permit is None or permit._key_rl_gen == key_state.rate_limit_generation
+                    ):
+                        if key_state.rate_limit_streak > 0 or key_state.cooldown_until > 0.0:
+                            changed = True
+                        key_state.rate_limit_streak = 0
+                        key_state.cooldown_until = 0.0
+                else:
+                    if permit is None or permit._circuit_rl_gen == entry.rate_limit_generation:
+                        if entry.rate_limit_streak > 0 or entry.rate_limit_cooldown_until > 0.0:
+                            changed = True
+                        entry.rate_limit_streak = 0
+                        entry.rate_limit_cooldown_until = 0.0
 
-            if entry.state is CircuitState.HALF_OPEN:
-                matching = permit is None or (
-                    permit.is_half_open_probe and permit._epoch == entry.half_open_epoch
-                )
-                if matching:
-                    entry.half_open_successes += 1
-                    if entry.half_open_successes >= entry.config.success_threshold:
-                        entry.state = CircuitState.CLOSED
-                        entry.opened_at = 0.0
-                        entry.half_open_in_flight = 0
-                        entry.half_open_successes = 0
-                        entry.in_flight_probe_ids.clear()
-                        entry.half_open_epoch += 1
+                if entry.state is CircuitState.HALF_OPEN:
+                    matching = permit is None or (
+                        permit.is_half_open_probe and permit._epoch == entry.half_open_epoch
+                    )
+                    if matching:
+                        changed = True
+                        entry.half_open_successes += 1
+                        if entry.half_open_successes >= entry.config.success_threshold:
+                            entry.state = CircuitState.CLOSED
+                            entry.opened_at = 0.0
+                            entry.half_open_in_flight = 0
+                            entry.half_open_successes = 0
+                            entry.in_flight_probe_ids.clear()
+                            entry.half_open_epoch += 1
+            new_state = entry.state
+
+        if consumed:
+            _emit_resilience_decision_effect(
+                action="record_success",
+                activation_mechanism="fractalpus.bus_cells.cs_transport_cell:call_cs",
+                before=prev_state.value,
+                after=f"state:{new_state.value}",
+                receipt_id=f"success:{name}:{new_state.value}",
+                effective=changed,
+                detail={
+                    "circuit": name,
+                    "key": key,
+                    "transitioned": prev_state is not new_state,
+                },
+            )
+        else:
+            _emit_resilience_decision_effect(
+                action="record_success",
+                activation_mechanism="fractalpus.bus_cells.cs_transport_cell:call_cs",
+                before=prev_state.value,
+                after="ignored_stale_permit",
+                receipt_id=f"success_ignored:{name}",
+                effective=False,
+                detail={"circuit": name, "key": key},
+            )
 
     def record_failure(
         self,
@@ -603,59 +778,90 @@ class CircuitRegistry:
         """Record a failed call outcome according to ``error_class``."""
         with self._lock:
             entry = self._get_or_create_entry_locked(name)
-            if not self._validate_and_consume_permit_locked(entry, name, key, permit):
-                return
-            now = self._clock()
+            prev_state = entry.state
+            consumed = self._validate_and_consume_permit_locked(entry, name, key, permit)
+            is_perm = False
+            if consumed:
+                now = self._clock()
 
-            if error_class is ErrorClass.TRANSIENT:
-                entry.consecutive_failures += 1
-                should_open = False
-                if entry.state is CircuitState.HALF_OPEN:
-                    should_open = permit is None or (
-                        permit.is_half_open_probe and permit._epoch == entry.half_open_epoch
-                    )
-                elif entry.state is CircuitState.CLOSED:
-                    should_open = entry.consecutive_failures >= entry.config.failure_threshold
+                if error_class is ErrorClass.TRANSIENT:
+                    entry.consecutive_failures += 1
+                    should_open = False
+                    if entry.state is CircuitState.HALF_OPEN:
+                        should_open = permit is None or (
+                            permit.is_half_open_probe and permit._epoch == entry.half_open_epoch
+                        )
+                    elif entry.state is CircuitState.CLOSED:
+                        should_open = entry.consecutive_failures >= entry.config.failure_threshold
 
-                if should_open:
-                    entry.state = CircuitState.OPEN
-                    entry.opened_at = now
-                    entry.half_open_in_flight = 0
-                    entry.half_open_successes = 0
-                    entry.in_flight_probe_ids.clear()
-                    entry.half_open_epoch += 1
+                    if should_open:
+                        entry.state = CircuitState.OPEN
+                        entry.opened_at = now
+                        entry.half_open_in_flight = 0
+                        entry.half_open_successes = 0
+                        entry.in_flight_probe_ids.clear()
+                        entry.half_open_epoch += 1
 
-            elif error_class is ErrorClass.RATE_LIMIT:
-                if key is not None:
-                    key_state = entry.keys.get(key)
-                    if key_state is None:
-                        key_state = _KeyState()
-                        entry.keys[key] = key_state
-                    key_state.rate_limit_streak += 1
-                    key_state.rate_limit_generation += 1
-                    delay = self._compute_rate_limit_delay(
-                        entry.config, key_state.rate_limit_streak, retry_after_s
-                    )
-                    key_state.cooldown_until = max(key_state.cooldown_until, now + delay)
-                else:
-                    entry.rate_limit_streak += 1
-                    entry.rate_limit_generation += 1
-                    delay = self._compute_rate_limit_delay(
-                        entry.config, entry.rate_limit_streak, retry_after_s
-                    )
-                    entry.rate_limit_cooldown_until = max(
-                        entry.rate_limit_cooldown_until, now + delay
-                    )
+                elif error_class is ErrorClass.RATE_LIMIT:
+                    if key is not None:
+                        key_state = entry.keys.get(key)
+                        if key_state is None:
+                            key_state = _KeyState()
+                            entry.keys[key] = key_state
+                        key_state.rate_limit_streak += 1
+                        key_state.rate_limit_generation += 1
+                        delay = self._compute_rate_limit_delay(
+                            entry.config, key_state.rate_limit_streak, retry_after_s
+                        )
+                        key_state.cooldown_until = max(key_state.cooldown_until, now + delay)
+                    else:
+                        entry.rate_limit_streak += 1
+                        entry.rate_limit_generation += 1
+                        delay = self._compute_rate_limit_delay(
+                            entry.config, entry.rate_limit_streak, retry_after_s
+                        )
+                        entry.rate_limit_cooldown_until = max(
+                            entry.rate_limit_cooldown_until, now + delay
+                        )
 
-            elif error_class is ErrorClass.PERMANENT:
-                if key is not None:
-                    key_state = entry.keys.get(key)
-                    if key_state is None:
-                        key_state = _KeyState()
-                        entry.keys[key] = key_state
-                    key_state.permanently_failed = True
-                else:
-                    entry.permanently_failed = True
+                elif error_class is ErrorClass.PERMANENT:
+                    is_perm = True
+                    if key is not None:
+                        key_state = entry.keys.get(key)
+                        if key_state is None:
+                            key_state = _KeyState()
+                            entry.keys[key] = key_state
+                        key_state.permanently_failed = True
+                    else:
+                        entry.permanently_failed = True
+            new_state = entry.state
+
+        if consumed:
+            _emit_resilience_decision_effect(
+                action="record_failure",
+                activation_mechanism="fractalpus.bus_cells.cs_transport_cell:call_cs",
+                before=prev_state.value,
+                after=f"state:{new_state.value}:{error_class.value}",
+                receipt_id=f"failure:{name}:{error_class.value}:{new_state.value}",
+                effective=True,
+                detail={
+                    "circuit": name,
+                    "key": key,
+                    "error_class": error_class.value,
+                    "transitioned": prev_state is not new_state,
+                    "permanently_failed": is_perm,
+                },
+            )
+        else:
+            _emit_resilience_decision_effect(
+                action="record_failure",
+                activation_mechanism="fractalpus.bus_cells.cs_transport_cell:call_cs",
+                before=prev_state.value,
+                after="ignored_stale_permit",
+                receipt_id=f"failure_ignored:{name}",
+                effective=False,
+                detail={"circuit": name, "key": key},
+            )
 
     def release_without_outcome(self, permit: CallPermit) -> None:
         """Release a half-open probe slot without recording success or failure."""
@@ -723,23 +929,55 @@ class CircuitRegistry:
         """Reset either a single ``key`` or the entire circuit back to ``CLOSED``."""
         with self._lock:
             entry = self._entries.get(name)
-            if entry is None:
-                return
-            if key is not None:
-                entry.keys.pop(key, None)
-            else:
-                entry.state = CircuitState.CLOSED
-                entry.consecutive_failures = 0
-                entry.opened_at = 0.0
-                entry.half_open_in_flight = 0
-                entry.half_open_successes = 0
-                entry.in_flight_probe_ids.clear()
-                entry.half_open_epoch += 1
-                entry.permanently_failed = False
-                entry.rate_limit_streak = 0
-                entry.rate_limit_cooldown_until = 0.0
-                entry.rate_limit_generation = 0
-                entry.keys.clear()
+            prev_state = entry.state if entry is not None else None
+            changed = False
+            if entry is not None:
+                if key is not None:
+                    changed = entry.keys.pop(key, None) is not None
+                else:
+                    changed = (
+                        entry.state is not CircuitState.CLOSED
+                        or entry.consecutive_failures > 0
+                        or entry.permanently_failed
+                        or entry.rate_limit_streak > 0
+                        or entry.rate_limit_cooldown_until > 0.0
+                        or entry.half_open_in_flight > 0
+                        or entry.half_open_successes > 0
+                        or bool(entry.in_flight_probe_ids)
+                        or bool(entry.keys)
+                    )
+                    entry.state = CircuitState.CLOSED
+                    entry.consecutive_failures = 0
+                    entry.opened_at = 0.0
+                    entry.half_open_in_flight = 0
+                    entry.half_open_successes = 0
+                    entry.in_flight_probe_ids.clear()
+                    entry.half_open_epoch += 1
+                    entry.permanently_failed = False
+                    entry.rate_limit_streak = 0
+                    entry.rate_limit_cooldown_until = 0.0
+                    entry.rate_limit_generation = 0
+                    entry.keys.clear()
+        if prev_state is not None:
+            _emit_resilience_decision_effect(
+                action="reset_circuit",
+                activation_mechanism="fractalpus.infra.resilience:CircuitRegistry.reset",
+                before=prev_state.value,
+                after="reset:key" if key is not None else "reset:closed",
+                receipt_id=f"reset:{name}",
+                effective=changed,
+                detail={"circuit": name, "key": key},
+            )
+        else:
+            _emit_resilience_decision_effect(
+                action="reset_circuit",
+                activation_mechanism="fractalpus.infra.resilience:CircuitRegistry.reset",
+                before="absent",
+                after="noop",
+                receipt_id=f"reset_noop:{name}",
+                effective=False,
+                detail={"circuit": name, "key": key},
+            )
 
     def call(
         self,
@@ -758,7 +996,7 @@ class CircuitRegistry:
             except Exception as exc:
                 self.record_failure(
                     name,
-                    classifier(exc),
+                    _invoke_classifier(classifier, exc),
                     key=key,
                     retry_after_s=_extract_retry_after(exc),
                     permit=permit,
@@ -789,7 +1027,7 @@ class CircuitRegistry:
             except Exception as exc:
                 self.record_failure(
                     name,
-                    classifier(exc),
+                    _invoke_classifier(classifier, exc),
                     key=key,
                     retry_after_s=_extract_retry_after(exc),
                     permit=permit,
@@ -819,7 +1057,7 @@ class CircuitRegistry:
             except Exception as exc:
                 self.record_failure(
                     name,
-                    classifier(exc),
+                    _invoke_classifier(classifier, exc),
                     key=key,
                     retry_after_s=_extract_retry_after(exc),
                     permit=permit,
@@ -849,7 +1087,7 @@ class CircuitRegistry:
             except Exception as exc:
                 self.record_failure(
                     name,
-                    classifier(exc),
+                    _invoke_classifier(classifier, exc),
                     key=key,
                     retry_after_s=_extract_retry_after(exc),
                     permit=permit,

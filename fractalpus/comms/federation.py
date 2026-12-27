@@ -80,6 +80,61 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _emit_comms_decision_effect(
+    *,
+    action: str,
+    consumer_id: str,
+    activation_mechanism: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.comms.federation"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    decision_contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    decision_effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"comms:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=decision_contract,
+            decision_effect=decision_effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
+
+
 def _read_json_file(path: str | Path, default: Any = None) -> Any:
     try:
         target = Path(path)
@@ -582,6 +637,16 @@ def register_federated_repo(
         mesh["repos"][node.repo_id] = node_dict
         mesh["updated_at_utc"] = node_dict["updated_at_utc"]
         _atomic_write_json(mesh_file, mesh)
+    _emit_comms_decision_effect(
+        action="register_federated_repo",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/federation.py:register_federated_repo",
+        before="unregistered_or_prior",
+        after=f"registered:{node.repo_id}",
+        receipt_id=node.repo_id,
+        effective=True,
+        ops_dir=ops_dir,
+    )
     return node_dict
 
 
@@ -600,6 +665,16 @@ def unregister_federated_repo(
             mesh["repos"].pop(clean_id, None)
             mesh["updated_at_utc"] = _utc_now_iso()
             _atomic_write_json(mesh_file, mesh)
+    _emit_comms_decision_effect(
+        action="unregister_federated_repo",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/federation.py:unregister_federated_repo",
+        before="registered",
+        after="unregistered" if removed else "absent",
+        receipt_id=clean_id,
+        effective=bool(removed),
+        ops_dir=ops_dir,
+    )
     return {"repo_id": clean_id, "removed": removed}
 
 
@@ -629,6 +704,16 @@ def subscribe_repo_topic(
         mesh["repos"][clean_id] = entry
         mesh["updated_at_utc"] = now
         _atomic_write_json(mesh_file, mesh)
+    _emit_comms_decision_effect(
+        action="subscribe_repo_topic",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/federation.py:subscribe_repo_topic",
+        before="unsubscribed_or_existing",
+        after=f"subscribed:{normalized_topic}",
+        receipt_id=f"{clean_id}:{normalized_topic}",
+        effective=True,
+        ops_dir=ops_dir,
+    )
     return {
         "repo_id": clean_id,
         "topic": normalized_topic,
@@ -773,6 +858,21 @@ def send_via_mcp_stdio(
     timer: threading.Timer | None = None
     stderr_thread: threading.Thread | None = None
 
+    def _emit_mcp(res: dict[str, Any]) -> dict[str, Any]:
+        ok = bool(res.get("ok"))
+        _emit_comms_decision_effect(
+            action="send_via_mcp_stdio",
+            consumer_id="fractalpus.comms.router",
+            activation_mechanism="fractalpus/comms/federation.py:send_via_mcp_stdio",
+            before="mcp_call_pending",
+            after="mcp_ok" if ok else "mcp_error",
+            receipt_id=clean_tool,
+            effective=ok,
+            crashed=not ok,
+            ops_dir=None,
+        )
+        return res
+
     def _fail(
         error_msg: str,
         *,
@@ -792,7 +892,7 @@ def send_via_mcp_stdio(
         full_err = error_msg
         if stderr_text:
             full_err = f"{error_msg}; stderr={stderr_text}"
-        return {
+        return _emit_mcp({
             "ok": False,
             "tool_name": clean_tool,
             "result": result_val,
@@ -801,7 +901,7 @@ def send_via_mcp_stdio(
             "initialize_response": init_resp,
             "framing": framing,
             "error": redact_secret_text(full_err, max_len=1000),
-        }
+        })
 
     def _on_timeout() -> None:
         timed_out.set()
@@ -925,7 +1025,7 @@ def send_via_mcp_stdio(
                 is_error=True,
                 result_val=parsed_result,
             )
-        return {
+        return _emit_mcp({
             "ok": True,
             "tool_name": clean_tool,
             "result": parsed_result,
@@ -934,7 +1034,7 @@ def send_via_mcp_stdio(
             "initialize_response": init_resp,
             "framing": framing,
             "error": None,
-        }
+        })
     except (OSError, BrokenPipeError, ValueError) as exc:
         if timed_out.is_set():
             return _fail(
@@ -1255,6 +1355,17 @@ def publish_federated_event(
         "idempotency_key": det_idem_key,
     }
     _append_jsonl_locked(_events_path(ops_dir), receipt)
+    _emit_comms_decision_effect(
+        action="publish_federated_event",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/federation.py:publish_federated_event",
+        before="event_received",
+        after=f"matched:{len(matched_nodes)}:ok:{overall_ok}",
+        receipt_id=det_idem_key,
+        effective=bool(overall_ok and matched_nodes) or bool(serialized_triggers),
+        crashed=not bool(overall_ok),
+        ops_dir=ops_dir,
+    )
 
     return {
         "ok": overall_ok,
@@ -1312,6 +1423,16 @@ def get_federation_status(
             if isinstance(rec, dict):
                 recent_events.append(rec)
 
+    _emit_comms_decision_effect(
+        action="get_federation_status",
+        consumer_id="fractalpus.comms.router",
+        activation_mechanism="fractalpus/comms/federation.py:get_federation_status",
+        before="status_read",
+        after=f"repos:{len(repos)}:events:{len(recent_events)}",
+        receipt_id=f"status:{len(repos)}:{len(recent_events)}",
+        effective=bool(repos or recent_events),
+        ops_dir=ops_dir,
+    )
     return {
         "schema_version": mesh["schema_version"],
         "updated_at_utc": mesh["updated_at_utc"],

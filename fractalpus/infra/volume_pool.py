@@ -69,6 +69,60 @@ __all__ = [
 ]
 
 
+def _emit_volume_pool_decision_effect(
+    *,
+    action: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Emit default-ON DecisionContractV1 + DecisionEffectV1 telemetry (fail-open)."""
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.infra.volume_pool"
+    consumer_id = "fractalpus.bus.worktree_pool"
+    activation_mechanism = "fractalpus.bus.worktree_pool:resolve_worktree_pool_plan"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": activation_mechanism,
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"infra:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"action": action, **(detail or {})},
+            ops_dir=None,
+        )
+    except Exception:
+        return None
+
+
 @dataclass(frozen=True)
 class VolumeInfo:
     """Metadata and free-space snapshot for a single local volume."""
@@ -402,6 +456,14 @@ def discover_local_volumes(
         )
 
     discovered.sort(key=lambda vol: vol.free_bytes, reverse=True)
+    _emit_volume_pool_decision_effect(
+        action="discover_local_volumes",
+        before=f"platform:{plat}",
+        after=f"discovered:{len(discovered)}",
+        receipt_id=f"volumes:{plat}:{len(discovered)}",
+        effective=bool(discovered),
+        detail={"platform": plat, "volume_count": len(discovered)},
+    )
     return discovered
 
 
@@ -452,6 +514,7 @@ def select_best_volume(
     repo_volume_str = repo_vol.root if repo_vol is not None else ""
     repo_free_gb = repo_vol.free_gb if repo_vol is not None else None
 
+    result: dict[str, Any]
     if override_raw:
         override_vol = _find_best_matching_volume(override_raw, sorted_vols, is_windows=is_windows)
         spilled_over = bool(
@@ -459,7 +522,7 @@ def select_best_volume(
             and override_vol is not None
             and _match_key(override_vol.root, is_windows) != _match_key(repo_vol.root, is_windows)
         )
-        return {
+        result = {
             "schema_version": SCHEMA_VERSION,
             "selected_volume": override_vol.root if override_vol is not None else override_raw,
             "selected_writable_base": override_raw,
@@ -472,89 +535,107 @@ def select_best_volume(
             "source": "env_override",
             "volumes": vol_dicts,
         }
-
-    candidates = [v for v in sorted_vols if v.is_local_fixed and v.is_writable]
-    if not candidates:
-        fallback_base = str(default_pool_root if default_pool_root is not None else repo_root)
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "selected_volume": repo_volume_str or fallback_base,
-            "selected_writable_base": fallback_base,
-            "selected_free_gb": repo_free_gb,
-            "repo_volume": repo_volume_str,
-            "repo_free_gb": repo_free_gb,
-            "headroom_gb": effective_headroom_gb,
-            "spilled_over": False,
-            "reason": "no_volumes_discovered",
-            "source": "primary",
-            "volumes": vol_dicts,
-        }
-
-    primary_vol = _find_best_matching_volume(default_pool_root, candidates, is_windows=is_windows)
-    if primary_vol is None:
-        primary_vol = _find_best_matching_volume(repo_root, candidates, is_windows=is_windows)
-
-    best_vol = candidates[0]
-    if primary_vol is None:
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "selected_volume": best_vol.root,
-            "selected_writable_base": best_vol.writable_base,
-            "selected_free_gb": best_vol.free_gb,
-            "repo_volume": repo_volume_str,
-            "repo_free_gb": repo_free_gb,
-            "headroom_gb": effective_headroom_gb,
-            "spilled_over": False,
-            "reason": "primary_unknown_fallback",
-            "source": "auto_spillover",
-            "volumes": vol_dicts,
-        }
-
-    if primary_vol.free_gb < effective_headroom_gb:
-        if (
-            best_vol.free_gb > primary_vol.free_gb
-            and _match_key(best_vol.root, is_windows) != _match_key(primary_vol.root, is_windows)
-        ):
-            return {
+    else:
+        candidates = [v for v in sorted_vols if v.is_local_fixed and v.is_writable]
+        if not candidates:
+            fallback_base = str(default_pool_root if default_pool_root is not None else repo_root)
+            result = {
                 "schema_version": SCHEMA_VERSION,
-                "selected_volume": best_vol.root,
-                "selected_writable_base": best_vol.writable_base,
-                "selected_free_gb": best_vol.free_gb,
+                "selected_volume": repo_volume_str or fallback_base,
+                "selected_writable_base": fallback_base,
+                "selected_free_gb": repo_free_gb,
                 "repo_volume": repo_volume_str,
                 "repo_free_gb": repo_free_gb,
                 "headroom_gb": effective_headroom_gb,
-                "spilled_over": True,
-                "reason": "headroom_spillover",
-                "source": "auto_spillover",
+                "spilled_over": False,
+                "reason": "no_volumes_discovered",
+                "source": "primary",
                 "volumes": vol_dicts,
             }
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "selected_volume": primary_vol.root,
-            "selected_writable_base": primary_vol.writable_base,
-            "selected_free_gb": primary_vol.free_gb,
-            "repo_volume": repo_volume_str,
-            "repo_free_gb": repo_free_gb,
-            "headroom_gb": effective_headroom_gb,
-            "spilled_over": False,
-            "reason": "primary_low_no_alternative",
-            "source": "primary",
-            "volumes": vol_dicts,
-        }
+        else:
+            primary_vol = _find_best_matching_volume(default_pool_root, candidates, is_windows=is_windows)
+            if primary_vol is None:
+                primary_vol = _find_best_matching_volume(repo_root, candidates, is_windows=is_windows)
 
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "selected_volume": primary_vol.root,
-        "selected_writable_base": primary_vol.writable_base,
-        "selected_free_gb": primary_vol.free_gb,
-        "repo_volume": repo_volume_str,
-        "repo_free_gb": repo_free_gb,
-        "headroom_gb": effective_headroom_gb,
-        "spilled_over": False,
-        "reason": "primary_healthy",
-        "source": "primary",
-        "volumes": vol_dicts,
-    }
+            best_vol = candidates[0]
+            if primary_vol is None:
+                result = {
+                    "schema_version": SCHEMA_VERSION,
+                    "selected_volume": best_vol.root,
+                    "selected_writable_base": best_vol.writable_base,
+                    "selected_free_gb": best_vol.free_gb,
+                    "repo_volume": repo_volume_str,
+                    "repo_free_gb": repo_free_gb,
+                    "headroom_gb": effective_headroom_gb,
+                    "spilled_over": False,
+                    "reason": "primary_unknown_fallback",
+                    "source": "auto_spillover",
+                    "volumes": vol_dicts,
+                }
+            elif primary_vol.free_gb < effective_headroom_gb:
+                if (
+                    best_vol.free_gb > primary_vol.free_gb
+                    and _match_key(best_vol.root, is_windows) != _match_key(primary_vol.root, is_windows)
+                ):
+                    result = {
+                        "schema_version": SCHEMA_VERSION,
+                        "selected_volume": best_vol.root,
+                        "selected_writable_base": best_vol.writable_base,
+                        "selected_free_gb": best_vol.free_gb,
+                        "repo_volume": repo_volume_str,
+                        "repo_free_gb": repo_free_gb,
+                        "headroom_gb": effective_headroom_gb,
+                        "spilled_over": True,
+                        "reason": "headroom_spillover",
+                        "source": "auto_spillover",
+                        "volumes": vol_dicts,
+                    }
+                else:
+                    result = {
+                        "schema_version": SCHEMA_VERSION,
+                        "selected_volume": primary_vol.root,
+                        "selected_writable_base": primary_vol.writable_base,
+                        "selected_free_gb": primary_vol.free_gb,
+                        "repo_volume": repo_volume_str,
+                        "repo_free_gb": repo_free_gb,
+                        "headroom_gb": effective_headroom_gb,
+                        "spilled_over": False,
+                        "reason": "primary_low_no_alternative",
+                        "source": "primary",
+                        "volumes": vol_dicts,
+                    }
+            else:
+                result = {
+                    "schema_version": SCHEMA_VERSION,
+                    "selected_volume": primary_vol.root,
+                    "selected_writable_base": primary_vol.writable_base,
+                    "selected_free_gb": primary_vol.free_gb,
+                    "repo_volume": repo_volume_str,
+                    "repo_free_gb": repo_free_gb,
+                    "headroom_gb": effective_headroom_gb,
+                    "spilled_over": False,
+                    "reason": "primary_healthy",
+                    "source": "primary",
+                    "volumes": vol_dicts,
+                }
+
+    _emit_volume_pool_decision_effect(
+        action="select_best_volume",
+        before=f"repo_vol:{repo_volume_str or 'unknown'}",
+        after=f"selected:{result['selected_volume']}:{result['reason']}",
+        receipt_id=f"select_volume:{result['reason']}:{result['spilled_over']}",
+        effective=(
+            result["reason"] != "no_volumes_discovered"
+            and bool(result["selected_volume"])
+        ),
+        detail={
+            "reason": result["reason"],
+            "source": result["source"],
+            "spilled_over": bool(result["spilled_over"]),
+            "headroom_gb": effective_headroom_gb,
+        },
+    )
+    return result
 
 
 def _sanitize_slug(raw: str, *, fallback: str) -> str:
@@ -652,6 +733,14 @@ def build_pool_paths(
         f"export {key}={_bash_quote(val)}" for key, val in env_vars.items()
     )
 
+    _emit_volume_pool_decision_effect(
+        action="build_pool_paths",
+        before=f"base:{base_str}",
+        after=f"pool:{worktree_path}",
+        receipt_id=f"pool_paths:{repo_slug}:{safe_worker_id}",
+        effective=True,
+        detail={"repo_slug": repo_slug, "worker_id": safe_worker_id},
+    )
     return {
         "worktree_root": worktree_root,
         "worktree_path": worktree_path,

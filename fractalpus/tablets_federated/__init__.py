@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from .capsule_runner import (
+    CAPSULE_TRANSPLANT_CAPABILITY_ID,
+    CapsuleTransplantReceipt,
+    GeniusCapsuleRunner,
+    PortalRunOutcome,
+    VerifierProbeOutcome,
+    transplant_and_verify,
+)
 from .curated_packs import (
     CURATED_DEFAULT_CREATED_UTC,
     CURATED_DEFAULT_EXPIRY_UTC,
@@ -18,6 +26,21 @@ from .federation_bridge import (
     check_tablet_federation_consent,
     export_signed_tablet,
     import_signed_tablets,
+)
+from .genius_capsule import (
+    DEFAULT_GENIUS_CAPSULES_SUBDIR,
+    GENIUS_CAPSULE_EXPORT_CAPABILITY_ID,
+    GENIUS_CAPSULE_IMPORT_CAPABILITY_ID,
+    GENIUS_CAPSULE_KIND,
+    GENIUS_CAPSULE_SCHEMA_VERSION,
+    VALID_VERIFIER_KINDS,
+    GeniusCapsuleV1,
+    GeniusSquadCartridgeSpec,
+    GeniusVerifierSpec,
+    build_genius_capsule,
+    export_genius_capsule,
+    import_genius_capsules,
+    verify_genius_capsule,
 )
 from .schema import (
     CANONICAL_PROVENANCES,
@@ -109,4 +132,25 @@ __all__ = [
     "build_all_curated_tablets",
     "get_curated_tablet",
     "list_curated_packs",
+    # genius_capsule
+    "DEFAULT_GENIUS_CAPSULES_SUBDIR",
+    "GENIUS_CAPSULE_EXPORT_CAPABILITY_ID",
+    "GENIUS_CAPSULE_IMPORT_CAPABILITY_ID",
+    "GENIUS_CAPSULE_KIND",
+    "GENIUS_CAPSULE_SCHEMA_VERSION",
+    "VALID_VERIFIER_KINDS",
+    "GeniusCapsuleV1",
+    "GeniusSquadCartridgeSpec",
+    "GeniusVerifierSpec",
+    "build_genius_capsule",
+    "export_genius_capsule",
+    "import_genius_capsules",
+    "verify_genius_capsule",
+    # capsule_runner
+    "CAPSULE_TRANSPLANT_CAPABILITY_ID",
+    "CapsuleTransplantReceipt",
+    "GeniusCapsuleRunner",
+    "PortalRunOutcome",
+    "VerifierProbeOutcome",
+    "transplant_and_verify",
 ]

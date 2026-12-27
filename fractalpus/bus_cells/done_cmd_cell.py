@@ -3,8 +3,10 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 import pathlib
 import sys
+import tempfile
 from typing import Any
 
 from ._shared import get_org_bus
@@ -115,6 +117,19 @@ def cmd_done(args: argparse.Namespace) -> int:
     deliv_sha = ""
     if deliv_raw:
         dp = pathlib.Path(deliv_raw)
+        try:
+            if os.path.normcase(str(dp.resolve())) == os.path.normcase(str(out_path.resolve())):
+                report = {
+                    "valid": False,
+                    "file": str(out_path),
+                    "kind": "done",
+                    "errors": ["coincident_output_and_deliverable_path"],
+                    "warnings": [],
+                }
+                print(json.dumps(report, indent=2), flush=True)
+                return 1
+        except OSError:
+            pass
         if dp.is_file():
             deliv_sha = hashlib.sha256(dp.read_bytes()).hexdigest()
 
@@ -162,18 +177,50 @@ def cmd_done(args: argparse.Namespace) -> int:
     if commit_sha:
         payload["commit_sha"] = commit_sha
 
+    tmp_path: pathlib.Path | None = None
     with ob._manifest_file_lock(out_path.with_suffix(".lock")):
-        ob._atomic_write_json(out_path, payload)
-        if shift_card_path is not None and shift_card_path.is_file():
-            sc = ob._read_json_dict_quiet(shift_card_path) or {}
-            sc["status"] = canonical_status
-            if normalized_from is not None:
-                sc["status_normalized_from"] = normalized_from
-            sc["done_sentinel"] = str(out_path)
-            sc["completed_utc"] = completed_utc
-            ob._atomic_write_json(shift_card_path, sc)
-
-    report = ob.validate_done_sentinel(out_path, expected_cid=cid, expected_slot=slot, strict=True)
+        try:
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(out_path.parent),
+                prefix=f".{out_path.name}.",
+                suffix=".tmp",
+            )
+            tmp_path = pathlib.Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            report = ob.validate_done_sentinel(
+                tmp_path,
+                expected_cid=cid,
+                expected_slot=slot,
+                strict=True,
+            )
+            report["file"] = str(out_path)
+            if not report.get("valid"):
+                if normalized_from is not None:
+                    report.setdefault("warnings", []).append(
+                        f"status {normalized_from!r} normalized to {canonical_status!r}"
+                    )
+                print(json.dumps(report, indent=2), flush=True)
+                return 1
+            os.replace(tmp_path, out_path)
+            tmp_path = None
+            if shift_card_path is not None and shift_card_path.is_file():
+                sc = ob._read_json_dict_quiet(shift_card_path) or {}
+                sc["status"] = canonical_status
+                if normalized_from is not None:
+                    sc["status_normalized_from"] = normalized_from
+                sc["done_sentinel"] = str(out_path)
+                sc["completed_utc"] = completed_utc
+                ob._atomic_write_json(shift_card_path, sc)
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
     if normalized_from is not None:
         report.setdefault("warnings", []).append(
             f"status {normalized_from!r} normalized to {canonical_status!r}"

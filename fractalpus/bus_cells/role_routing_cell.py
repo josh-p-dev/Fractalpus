@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
+import math
 import pathlib
 import re
 import time
@@ -60,6 +62,162 @@ except Exception as _exc:
     _ParetoBandit = None  # type: ignore[assignment]
     _TradeoffVector = None  # type: ignore[assignment]
     _parse_tradeoff_vector = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.jev_features import (
+        compute_action_propensity as _compute_action_propensity,
+        extract_routing_feature_vector as _extract_routing_feature_vector,
+    )
+except Exception as _exc:
+    record_degraded_organ("jev_features", _exc, context="role_routing_cell.import", emit_stderr=False)
+    _compute_action_propensity = None  # type: ignore[assignment]
+    _extract_routing_feature_vector = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.native_cutover.dispatcher import (
+        NativeHotPathDispatcher as _NativeHotPathDispatcher,
+    )
+except Exception as _exc:
+    record_degraded_organ("native_cutover.dispatcher", _exc, context="role_routing_cell.import", emit_stderr=False)
+    _NativeHotPathDispatcher = None  # type: ignore[assignment]
+
+_VALID_WIRE_MESH_GEARS: frozenset[str] = frozenset({"eco", "cruise", "high", "overdrive"})
+_TIER_TO_WIRE_MESH: dict[str, str] = {
+    "l0": "L0",
+    "l1": "L1",
+    "l2": "L2",
+    "l3": "L3",
+    "worker": "L4",
+}
+
+
+def _clamp_propensity(raw: Any, *, default: float = 1.0) -> float:
+    """Return finite action propensity strictly bounded in ``(0.0, 1.0]``."""
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return max(1e-6, min(1.0, round(float(default), 6)))
+    if not math.isfinite(val) or val <= 0.0:
+        return 1e-6
+    return max(1e-6, min(1.0, round(val, 6)))
+
+
+def _estimate_subsystems_count(owned_globs: list[str] | None) -> int:
+    """Estimate distinct subsystem count from owned globs."""
+    if not owned_globs:
+        return 1
+    roots: set[str] = set()
+    for raw in owned_globs:
+        parts = [p for p in str(raw or "").replace("\\", "/").strip().split("/") if p and p != "."]
+        if len(parts) >= 2:
+            roots.add(f"{parts[0]}/{parts[1]}")
+        elif parts:
+            roots.add(parts[0])
+    return max(1, len(roots))
+
+
+def _dispatch_wire_mesh_route(
+    *,
+    norm_lvl: str,
+    gear: str,
+    model: str,
+    owned_globs: list[str] | None,
+    risk_high: bool,
+    shared_contracts: bool,
+    allow_l0: bool,
+    cfg: dict[str, Any],
+    cwd: pathlib.Path | None,
+    validate_fn: Any,
+    pass_model_hint: bool = False,
+    emit_ledger: bool = True,
+) -> dict[str, Any]:
+    """Dispatch routing through verified ``fractalpus-native wire-mesh`` with fail-closed Python fallback."""
+    eff_gear = gear.strip().lower() if isinstance(gear, str) else "cruise"
+    if eff_gear not in _VALID_WIRE_MESH_GEARS:
+        eff_gear = "cruise"
+    mesh_tier = _TIER_TO_WIRE_MESH.get(norm_lvl, "L2")
+    n_files = max(1, len(owned_globs)) if owned_globs else 1
+    n_subsystems = _estimate_subsystems_count(owned_globs)
+    effective_sniper_max = resolve_sniper_max_files(cwd=cwd, cfg=cfg)
+    has_explicit_globs = bool(owned_globs)
+    is_isolated_single = (
+        (has_explicit_globs or norm_lvl not in {"l0", "l1"})
+        and n_subsystems <= 1
+        and not shared_contracts
+        and not risk_high
+        and n_files <= effective_sniper_max
+    )
+    if is_isolated_single:
+        py_topo = "SingleAgent" if n_files <= 2 else "TwoTierLean"
+    else:
+        py_topo = "Heterogeneous4Tier"
+
+    def _py_fallback(reason: str) -> dict[str, Any]:
+        return {
+            "topology": py_topo,
+            "selected_model": model,
+            "tier": mesh_tier,
+            "gear": eff_gear,
+            "engine": "python",
+            "fallback_reason": reason,
+            "binary_sha256": "",
+        }
+
+    # Rev 64: L0 locks gemini-4-carbon-high; never let an older native binary reject or override L0.
+    if allow_l0 and model.strip().lower() in _L0_CARBON_MODEL_EQUIVALENTS:
+        return _py_fallback("l0_rev64_carbon_tier_pin")
+
+    if not emit_ledger:
+        return _py_fallback("read_only_probe")
+
+    if _NativeHotPathDispatcher is None:
+        return _py_fallback("native_dispatcher_unavailable")
+
+    argv = [
+        "route",
+        "--tier", mesh_tier,
+        "--gear", eff_gear,
+        "--files", str(n_files),
+        "--subsystems", str(n_subsystems),
+    ]
+    if pass_model_hint and model:
+        argv.extend(["--model", model])
+    if shared_contracts:
+        argv.append("--shared-contracts")
+    if risk_high:
+        argv.append("--risk-high")
+
+    repo_root = pathlib.Path(cwd) if cwd is not None else pathlib.Path.cwd()
+    try:
+        dispatcher = _NativeHotPathDispatcher(repo_root=repo_root, timeout_s=2.0)
+        res = dispatcher.dispatch(
+            "wire-mesh",
+            argv,
+            fallback_fn=lambda: _py_fallback("native_circuit_or_unavailable"),
+            parse_json=True,
+        )
+    except Exception as exc:
+        return _py_fallback(f"dispatch_error:{type(exc).__name__}")
+
+    if not res.used_native or not isinstance(res.value, dict):
+        return _py_fallback(str(res.reason or "python_fallback"))
+
+    native_val = dict(res.value)
+    cand_model = str(native_val.get("selected_model") or "").strip()
+    if cand_model:
+        try:
+            resolved_cand = config_loader.resolve_model_alias(cand_model, cfg)
+            validate_fn(resolved_cand, allow_l0=allow_l0, cwd=cwd)
+            native_val["selected_model"] = resolved_cand
+        except Exception:
+            return _py_fallback("native_model_failed_policy_validation")
+    else:
+        native_val["selected_model"] = model
+
+    native_val["engine"] = "native"
+    native_val["fallback_reason"] = None
+    native_val["binary_sha256"] = str(res.binary_sha256 or "")
+    return native_val
 
 
 def _resolve_pareto_tradeoff_vector(cfg: dict[str, Any] | None) -> Any:
@@ -431,7 +589,7 @@ def route_model_for_role(
                 "auto_transmission",
                 exc,
                 context=f"route_model_for_role:{norm_lvl}/{norm_role}",
-                ops_dir=(cwd / ".ops") if cwd is not None else None,
+                ops_dir=(cwd / ".ops") if (cwd is not None and emit_ledger) else None,
             )
             auto_tx_model = ""
 
@@ -493,7 +651,115 @@ def route_model_for_role(
 
     _validate_child(model, allow_l0=allow_l0, cwd=cwd)
 
+    ctx_dict = task_context if isinstance(task_context, dict) else {}
+    routing_task: dict[str, Any] = {
+        **ctx_dict,
+        "title": title or str(ctx_dict.get("title") or ""),
+        "description": brief_text or str(ctx_dict.get("description") or ""),
+        "tier": norm_lvl,
+        "role": norm_role,
+        "retries": retry_count,
+    }
+    if owned_globs:
+        routing_task["owned_globs"] = list(owned_globs)
+        routing_task.setdefault("file_count", len(owned_globs))
+    rfv_dict: dict[str, Any] | None = None
+    feature_hash = ""
+    risk_high = False
+    shared_contracts = bool(ctx_dict.get("shared_contracts"))
+    if _extract_routing_feature_vector is not None:
+        try:
+            rfv = _extract_routing_feature_vector(routing_task)
+            rfv_dict = rfv.to_dict()
+            feature_hash = rfv.feature_hash()
+            risk_high = rfv.risk_tier in ("R2", "R3")
+            shared_contracts = shared_contracts or rfv.has_cycle
+        except Exception as exc:
+            record_degraded_organ("jev_features", exc, context="extract_routing_feature_vector", emit_stderr=False)
+
+    eff_gear = (
+        str(tx_dict.get("selected_gear") or tx_dict.get("gear") or "")
+        if isinstance(tx_dict, dict)
+        else ""
+    ) or (
+        str(gear_info.get("gear") or "")
+        if isinstance(gear_info, dict)
+        else ""
+    ) or str(requested_gear or "cruise")
+
     if not is_explicit_pin:
+        mesh_res = _dispatch_wire_mesh_route(
+            norm_lvl=norm_lvl,
+            gear=eff_gear,
+            model=model,
+            owned_globs=owned_globs,
+            risk_high=risk_high,
+            shared_contracts=shared_contracts,
+            allow_l0=allow_l0,
+            cfg=cfg,
+            cwd=cwd,
+            validate_fn=_validate_child,
+            pass_model_hint=(norm_lvl == "l0" or norm_role in norm_overrides),
+            emit_ledger=bool(emit_ledger),
+        )
+        engine = str(mesh_res.get("engine") or "python")
+        mesh_fallback_reason = mesh_res.get("fallback_reason")
+        mesh_topology = str(mesh_res.get("topology") or "")
+        mesh_sha = str(mesh_res.get("binary_sha256") or "")
+        # Only allow native wire-mesh to update model when auto-selected, policy-valid,
+        # inside the active gear's tier_range, and above the L1 tier floor.
+        cand_mesh_model = str(mesh_res.get("selected_model") or "").strip()
+        if engine == "native" and cand_mesh_model and norm_lvl != "l0" and norm_role not in norm_overrides:
+            try:
+                resolved_mesh_model = config_loader.resolve_model_alias(cand_mesh_model, cfg)
+                _validate_child(resolved_mesh_model, allow_l0=allow_l0, cwd=cwd)
+                raw_tx_tier_range = tx_dict.get("tier_range") if isinstance(tx_dict, dict) else None
+                tier_range_allowed: set[str] = set()
+                if isinstance(raw_tx_tier_range, (list, tuple)):
+                    for raw_rm in raw_tx_tier_range:
+                        rm_str = str(raw_rm or "").strip()
+                        if rm_str:
+                            tier_range_allowed.add(
+                                config_loader.resolve_model_alias(rm_str, cfg).strip().lower()
+                            )
+                in_tier_range = (not tier_range_allowed) or (
+                    resolved_mesh_model.strip().lower() in tier_range_allowed
+                )
+                l1_floor_ok = not (
+                    norm_lvl == "l1"
+                    and eff_gear.strip().lower() != "eco"
+                    and (
+                        "helium" in resolved_mesh_model.lower()
+                        or resolved_mesh_model.lower().endswith("-low")
+                    )
+                )
+                if in_tier_range and l1_floor_ok:
+                    model = resolved_mesh_model
+                else:
+                    engine = "python"
+                    mesh_fallback_reason = "native_model_below_tier_floor"
+            except Exception:
+                engine = "python"
+                mesh_fallback_reason = "native_model_rejected_post_dispatch"
+    else:
+        mesh_res = {
+            "topology": "ExplicitPin",
+            "selected_model": model,
+            "tier": _TIER_TO_WIRE_MESH.get(norm_lvl, "L2"),
+            "gear": eff_gear,
+            "engine": "python",
+            "fallback_reason": "explicit_pin",
+            "binary_sha256": "",
+        }
+        engine = "python"
+        mesh_fallback_reason = "explicit_pin"
+        mesh_topology = "ExplicitPin"
+        mesh_sha = ""
+
+    propensity = 1.0
+    if not is_explicit_pin:
+        if isinstance(tx_dict, dict) and tx_dict.get("propensity") is not None:
+            propensity = _clamp_propensity(tx_dict.get("propensity"))
         pareto_candidates: list[str] = []
         raw_tier_range = tx_dict.get("tier_range") if isinstance(tx_dict, dict) else None
         if isinstance(raw_tier_range, (list, tuple)):
@@ -506,12 +772,50 @@ def route_model_for_role(
             allow_l0=allow_l0,
             cwd=cwd,
             validate_fn=_validate_child,
-            ops_dir=(cwd / ".ops") if cwd is not None else None,
+            ops_dir=(cwd / ".ops") if (cwd is not None and emit_ledger) else None,
         )
         if pareto_summary is not None:
             if not isinstance(_LAST_DISPATCH_POLICY, dict):
                 _LAST_DISPATCH_POLICY = {}
             _LAST_DISPATCH_POLICY = {**_LAST_DISPATCH_POLICY, "pareto_bandit": pareto_summary}
+            if (
+                propensity == 1.0
+                and len(pareto_candidates) > 1
+                and _compute_action_propensity is not None
+            ):
+                arm_scores = {
+                    str(c): float(pareto_summary.get("score", 0.5)) if c == pareto_summary.get("selected_arm") else 0.0
+                    for c in pareto_candidates
+                }
+                propensity = _clamp_propensity(_compute_action_propensity(arm_scores, model))
+
+    selection_receipt: dict[str, Any] = {
+        "schema_version": "1.0",
+        "level": norm_lvl,
+        "role": norm_role,
+        "model": model,
+        "gear": eff_gear,
+        "propensity": _clamp_propensity(propensity),
+        "overlay_id": "",
+        "feature_hash": feature_hash,
+        "feature_vector_schema": "1.0" if rfv_dict is not None else "",
+        "engine": "native" if engine == "native" else "python",
+        "topology": mesh_topology,
+        "fallback_reason": mesh_fallback_reason,
+        "binary_sha256": mesh_sha,
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    if not isinstance(_LAST_DISPATCH_POLICY, dict):
+        _LAST_DISPATCH_POLICY = {}
+    _LAST_DISPATCH_POLICY = {
+        **_LAST_DISPATCH_POLICY,
+        "wire_mesh": mesh_res,
+        "routing_engine": selection_receipt["engine"],
+        "propensity": selection_receipt["propensity"],
+        "feature_hash": feature_hash,
+        "feature_vector": rfv_dict,
+        "selection_receipt": selection_receipt,
+    }
 
     return model
 

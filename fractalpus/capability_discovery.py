@@ -1777,6 +1777,11 @@ def build_action_time_capability_index(
                 manifest = _read_json_safe(entry / f"v{ver_num}.manifest.json")
 
             has_active = bool(active)
+            rollback_disabled = bool(
+                active.get("rollback_disabled")
+                or manifest.get("rollback_disabled")
+                or health.get("rollback_disabled")
+            )
             health_state = str(
                 health.get("health_state")
                 or active.get("health_state")
@@ -1792,7 +1797,10 @@ def build_action_time_capability_index(
                 or health_state in {"degraded", "quarantined", "retired"}
             )
             enabled = bool(active.get("enabled", manifest.get("enabled", has_active)))
-            if health_state in {"quarantined", "retired"}:
+            if rollback_disabled:
+                enabled = False
+                status = "rollback_disabled"
+            elif health_state in {"quarantined", "retired", "cooling"}:
                 enabled = False
                 status = health_state
             else:
@@ -1803,6 +1811,8 @@ def build_action_time_capability_index(
                     "active_version": active_version,
                     "enabled": enabled,
                     "degraded": degraded,
+                    "rollback_disabled": rollback_disabled,
+                    "health_state": health_state or status,
                     "status": status,
                 }
             )
@@ -2159,12 +2169,22 @@ def build_action_time_capability_index(
             "and root-cause forensics decision boundaries."
         )
 
+    context_packet = _assemble_capability_context_packet(
+        smartscripts=smartscripts,
+        capabilities=capabilities,
+        ranked_capabilities=ranked_capabilities,
+        active_peer_reviewers=active_peer_reviewers,
+        has_task_context=bool(ctx_tokens),
+        max_items=max_hints,
+        max_chars=CAPABILITY_CONTEXT_PACKET_MAX_CHARS,
+    )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {
         "schema_version": "1.0",
         "elapsed_ms": elapsed_ms,
         "hints": hints,
         "prompt_block": prompt_block,
+        "context_packet": context_packet,
         "ledger_events_emitted": ledger_events_emitted,
         "smartscripts": smartscripts,
         "capabilities": capabilities,
@@ -2174,3 +2194,154 @@ def build_action_time_capability_index(
         "ranked_capabilities": ranked_capabilities,
         "relevant_capabilities": ranked_capabilities,
     }
+
+
+CAPABILITY_CONTEXT_PACKET_MAX_CHARS = 800
+_UNHEALTHY_CAP_STATUSES: frozenset[str] = frozenset(
+    {
+        "degraded",
+        "disabled",
+        "quarantined",
+        "retired",
+        "unavailable",
+        "error",
+        "cooling",
+        "rollback_disabled",
+    }
+)
+
+
+def _assemble_capability_context_packet(
+    *,
+    smartscripts: Sequence[Mapping[str, Any]],
+    capabilities: Mapping[str, bool],
+    ranked_capabilities: Sequence[Mapping[str, Any]],
+    active_peer_reviewers: Sequence[str],
+    has_task_context: bool,
+    decision_boundary: str = "",
+    radar_pings: Sequence[Mapping[str, Any]] | None = None,
+    max_items: int = 6,
+    max_chars: int = CAPABILITY_CONTEXT_PACKET_MAX_CHARS,
+) -> dict[str, Any]:
+    """Emit a compact <=800-char packet of only healthy, applicable capabilities."""
+    cap_chars = min(max(1, int(max_chars)), CAPABILITY_CONTEXT_PACKET_MAX_CHARS)
+    items: list[dict[str, str]] = []
+    excluded_unhealthy = 0
+    seen_ids: set[str] = set()
+
+    def _add(cid: str, kind: str, hint: str) -> None:
+        key = f"{kind}:{cid}"
+        if key in seen_ids or len(items) >= max_items:
+            return
+        seen_ids.add(key)
+        items.append({"id": cid, "kind": kind, "hint": hint})
+
+    for provider in active_peer_reviewers:
+        _add(str(provider), "peer", f"peer:{provider}")
+
+    for ping in radar_pings or ():
+        st = str(ping.get("status") or "healthy").strip().lower()
+        if st in _UNHEALTHY_CAP_STATUSES:
+            excluded_unhealthy += 1
+            continue
+        cid = str(ping.get("capability_id") or "").strip()
+        cmd = str(ping.get("runnable_command") or "").strip()
+        if cid:
+            _add(cid, "radar", cmd or cid)
+
+    if has_task_context:
+        for rc in ranked_capabilities:
+            st = str(rc.get("status") or "").strip().lower()
+            if st in _UNHEALTHY_CAP_STATUSES:
+                excluded_unhealthy += 1
+                continue
+            if not rc.get("match_reasons"):
+                continue
+            cid = str(rc.get("capability_id") or "").strip()
+            kind = str(rc.get("kind") or "capability").strip()
+            if cid:
+                _add(cid, kind, f"{kind}:{cid}")
+    else:
+        for s in smartscripts:
+            st = str(s.get("status") or "").strip().lower()
+            hs = str(s.get("health_state") or "").strip().lower()
+            if (
+                s.get("degraded")
+                or s.get("rollback_disabled")
+                or not s.get("enabled", True)
+                or st in _UNHEALTHY_CAP_STATUSES
+                or hs in _UNHEALTHY_CAP_STATUSES
+            ):
+                excluded_unhealthy += 1
+                continue
+            sid = str(s.get("skill_id") or "").strip()
+            if sid:
+                _add(sid, "smartscript", f"smartscript:{sid}")
+        for cap_name in sorted(capabilities):
+            if not capabilities[cap_name]:
+                excluded_unhealthy += 1
+                continue
+            _add(str(cap_name), "tool", str(cap_name))
+
+    if not items:
+        return {
+            "schema": "CapabilityContextPacket.v1",
+            "decision_boundary": str(decision_boundary or ""),
+            "items": [],
+            "excluded_unhealthy": excluded_unhealthy,
+            "text": "",
+            "chars": 0,
+        }
+
+    header = f"[CapCtx:{decision_boundary}]" if decision_boundary else "[CapCtx]"
+    lines = [header]
+    for it in items:
+        line = f"- {it['kind']}:{it['id']} -> {it['hint']}"
+        if len("\n".join((*lines, line))) > cap_chars:
+            break
+        lines.append(line)
+    text = "\n".join(lines)[:cap_chars]
+    return {
+        "schema": "CapabilityContextPacket.v1",
+        "decision_boundary": str(decision_boundary or ""),
+        "items": items[: max(0, len(lines) - 1)],
+        "excluded_unhealthy": excluded_unhealthy,
+        "text": text,
+        "chars": len(text),
+    }
+
+
+def build_capability_context_packet(
+    repo_root: str | Path,
+    *,
+    task_context: str | dict[str, Any] | None = None,
+    decision_boundary: str = "",
+    radar_pings: Sequence[Mapping[str, Any]] | None = None,
+    max_items: int = 6,
+    max_chars: int = CAPABILITY_CONTEXT_PACKET_MAX_CHARS,
+) -> dict[str, Any]:
+    """Build a standalone <=800-char ``CapabilityContextPacket.v1`` for a decision boundary."""
+    idx = build_action_time_capability_index(
+        repo_root,
+        task_context=task_context,
+        max_hints=max(max_items * 2, 6),
+    )
+    active_peers = [
+        str(h["id"]).split(":", 1)[1]
+        for h in (idx.get("hints") or [])
+        if isinstance(h, Mapping)
+        and h.get("kind") == "peer_reviewer"
+        and str(h.get("id") or "").startswith("peer_reviewer:")
+    ]
+    ctx_tokens, _ = _extract_context_tokens(task_context)
+    return _assemble_capability_context_packet(
+        smartscripts=idx.get("smartscripts") or (),
+        capabilities=idx.get("capabilities") or {},
+        ranked_capabilities=idx.get("ranked_capabilities") or (),
+        active_peer_reviewers=active_peers,
+        has_task_context=bool(ctx_tokens),
+        decision_boundary=decision_boundary,
+        radar_pings=radar_pings,
+        max_items=max_items,
+        max_chars=max_chars,
+    )

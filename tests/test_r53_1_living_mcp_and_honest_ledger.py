@@ -209,9 +209,9 @@ def test_mcp_null_work_falsification_probe_ledger(tmp_path: Path) -> None:
     res_dry = call_tool("wave_compile", {"mode": "guards", "dry_run": True}, repo_root=repo)
     assert res_dry["dry_run"] is True and res_dry["effective"] == 0
 
-    # Unavailable optional organ -> effective MUST NOT be emitted.
+    # Wired optional organ on empty store -> available=True, effective MUST NOT be emitted.
     res_opt = call_tool("reopen_radar", {}, repo_root=repo)
-    assert res_opt["available"] is False and res_opt["effective"] == 0
+    assert res_opt["available"] is True and res_opt["effective"] == 0
 
     # Error call -> effective MUST NOT be emitted.
     with pytest.raises(MCPToolError):
@@ -226,7 +226,7 @@ def test_mcp_null_work_falsification_probe_ledger(tmp_path: Path) -> None:
     effective_rows = [r for r in rows if r.get("stage") == "effective"]
     assert effective_rows == [], f"Null-work probe failed; unexpected effective rows: {effective_rows}"
 
-    # Real non-null call -> records both invoked and effective.
+    # Real non-null call -> records invoked ONLY (T9: effective requires verified consumption).
     res_real = call_tool("wave_compile", {"mode": "guards", "dry_run": False}, repo_root=repo)
     assert res_real["count"] >= 1
     rows_after = _read_jsonl(ledger_path)
@@ -234,7 +234,7 @@ def test_mcp_null_work_falsification_probe_ledger(tmp_path: Path) -> None:
         r for r in rows_after
         if r.get("capability_id") == "mcp:wave_compile" and r.get("stage") == "effective"
     ]
-    assert len(wave_eff) == 1
+    assert wave_eff == []
 
 
 # ---------------------------------------------------------------------------
@@ -260,7 +260,7 @@ def test_wave_compile_rejects_invalid_ownership(tmp_path: Path, tasks: list[Any]
 
     valid = call_tool("wave_compile", {"tasks": [{"files": ["src/*.py"]}]}, repo_root=repo)
     assert valid["disjoint"] is True and valid["effective"] == 1
-    assert [row["stage"] for row in _read_jsonl(ledger)] == ["invoked", "invoked", "effective"]
+    assert [row["stage"] for row in _read_jsonl(ledger)] == ["invoked", "invoked"]
 
 
 def test_unavailable_organ_is_mcp_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

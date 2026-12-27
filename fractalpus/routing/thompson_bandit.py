@@ -27,6 +27,10 @@ from fractalpus.budget.ledger import (
     TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
     estimate_hosted_jev_cost_usd,
 )
+from fractalpus.jev_features import (
+    RoutingFeatureVectorV1,
+    extract_routing_feature_vector,
+)
 
 BANDIT_GEARS: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
 
@@ -272,6 +276,9 @@ class BanditSelection:
     resolved_backoff_key: str
     epistemic_uncertainty: float | None = None
     shifted_for_uncertainty: bool = False
+    propensity: float = 1.0
+    feature_hash: str = ""
+    feature_vector: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -295,6 +302,9 @@ class BanditSelection:
                 else None
             ),
             "shifted_for_uncertainty": bool(self.shifted_for_uncertainty),
+            "propensity": max(1e-6, min(1.0, round(float(self.propensity), 6))),
+            "feature_hash": self.feature_hash,
+            "feature_vector": dict(self.feature_vector) if self.feature_vector is not None else None,
         }
 
 
@@ -1118,6 +1128,8 @@ class ContextualThompsonBandit:
         latency_weight: float | None = None,
         gear_order: Sequence[str] | None = None,
         cfg: dict[str, Any] | None = None,
+        task_spec: Mapping[str, Any] | None = None,
+        feature_vector: RoutingFeatureVectorV1 | None = None,
     ) -> BanditSelection:
         _ = cfg  # Reserved for future catalog-driven overrides.
         clamped_u = _clamp_unit_float(epistemic_uncertainty)
@@ -1181,46 +1193,48 @@ class ContextualThompsonBandit:
                 best_gear = gear
                 best_sampled_p = p_hat
 
-        pre_shift_gear = best_gear
-        shifted_for_uncertainty = False
-
-        if clamped_u is not None:
-            cur_idx = candidates.index(best_gear)
+        def _apply_uncertainty_shift(chosen_g: str) -> str:
+            if clamped_u is None:
+                return chosen_g
+            cur_i = candidates.index(chosen_g)
             if clamped_u >= 0.45:
-                step = 2 if clamped_u >= 0.75 else 1
-                target_idx = min(len(candidates) - 1, cur_idx + step)
+                st = 2 if clamped_u >= 0.75 else 1
+                tgt = min(len(candidates) - 1, cur_i + st)
                 if (
                     has_empirical
-                    and posteriors[best_gear].mean_pass_prob < 0.60
-                    and target_idx < len(candidates) - 1
+                    and posteriors[chosen_g].mean_pass_prob < 0.60
+                    and tgt < len(candidates) - 1
                 ):
-                    stronger = [
+                    stronger_g = [
                         i
-                        for i in range(cur_idx + 1, len(candidates))
+                        for i in range(cur_i + 1, len(candidates))
                         if posteriors[candidates[i]].mean_pass_prob >= 0.60
                     ]
-                    if stronger:
-                        target_idx = max(target_idx, stronger[0])
-                best_gear = candidates[target_idx]
-                shifted_for_uncertainty = best_gear != pre_shift_gear
-            elif clamped_u < 0.30 and has_empirical:
-                best_cost_cur, _ = self._est_cost_latency(posteriors[best_gear])
-                qualifying: list[tuple[float, int, str]] = []
-                for g in frontier:
-                    if g == best_gear:
+                    if stronger_g:
+                        tgt = max(tgt, stronger_g[0])
+                return candidates[tgt]
+            if clamped_u < 0.30 and has_empirical:
+                best_cost_c, _ = self._est_cost_latency(posteriors[chosen_g])
+                qual: list[tuple[float, int, str]] = []
+                for g_cand in frontier:
+                    if g_cand == chosen_g:
                         continue
-                    g_idx = candidates.index(g)
-                    if g_idx >= cur_idx:
+                    g_i = candidates.index(g_cand)
+                    if g_i >= cur_i:
                         continue
-                    gp = posteriors[g]
+                    gp = posteriors[g_cand]
                     if gp.observations >= 2 and gp.mean_pass_prob >= 0.75:
                         g_cost, _ = self._est_cost_latency(gp)
-                        if g_cost < best_cost_cur:
-                            qualifying.append((g_cost, g_idx, g))
-                if qualifying:
-                    qualifying.sort(key=lambda item: (item[0], item[1]))
-                    best_gear = qualifying[0][2]
-                shifted_for_uncertainty = best_gear != pre_shift_gear
+                        if g_cost < best_cost_c:
+                            qual.append((g_cost, g_i, g_cand))
+                if qual:
+                    qual.sort(key=lambda item: (item[0], item[1]))
+                    return qual[0][2]
+            return chosen_g
+
+        pre_shift_gear = best_gear
+        best_gear = _apply_uncertainty_shift(best_gear)
+        shifted_for_uncertainty = best_gear != pre_shift_gear
 
         best_post = posteriors[best_gear]
         best_est_cost, best_est_lat = self._est_cost_latency(best_post)
@@ -1235,6 +1249,50 @@ class ContextualThompsonBandit:
                     + self.utility_floor
                 )
                 best_sampled_p, best_utility = p_hat, utility
+                sampled_by_gear[best_gear] = (best_sampled_p, best_utility)
+
+        if feature_vector is not None:
+            rfv = feature_vector
+        elif isinstance(task_spec, Mapping):
+            rfv = extract_routing_feature_vector(dict(task_spec))
+        else:
+            rfv = extract_routing_feature_vector(
+                {
+                    "complexity": complexity_bucket,
+                    "tier": level,
+                    "role": role,
+                    "repo_stack": repo_stack,
+                }
+            )
+
+        # Estimate exact policy propensity pi(a|x) through the same uncertainty shift
+        # using an isolated RNG so the action draw above stays unaffected.
+        if len(candidates) == 1:
+            propensity = 1.0
+        else:
+            mc_draws = 64
+            mc_rng = random.Random(f"propensity|{ctx.as_str()}|{clamped_u}|{rfv.feature_hash()}")
+            win_count = 0
+            for _ in range(mc_draws):
+                draw_best = frontier[0]
+                draw_u = -1.0
+                for g_mc in frontier:
+                    p_mc = posteriors[g_mc]
+                    ph_mc = mc_rng.betavariate(p_mc.alpha, p_mc.beta)
+                    ec_mc, el_mc = self._est_cost_latency(p_mc)
+                    dn_mc = (
+                        cost_w * max(ec_mc, self.cost_floor)
+                        + lat_w * max(el_mc, self.latency_floor)
+                        + self.utility_floor
+                    )
+                    u_mc = ph_mc / dn_mc
+                    if u_mc > draw_u:
+                        draw_u = u_mc
+                        draw_best = g_mc
+                if _apply_uncertainty_shift(draw_best) == best_gear:
+                    win_count += 1
+            propensity = max(1e-6, min(1.0, round((win_count + 1.0) / (mc_draws + len(candidates)), 6)))
+
         return BanditSelection(
             context_key=ctx.as_str(),
             selected_gear=best_gear,
@@ -1252,6 +1310,9 @@ class ContextualThompsonBandit:
             resolved_backoff_key=resolved_key.as_str() if has_empirical else "prior",
             epistemic_uncertainty=clamped_u,
             shifted_for_uncertainty=shifted_for_uncertainty,
+            propensity=propensity,
+            feature_hash=rfv.feature_hash(),
+            feature_vector=rfv.to_dict(),
         )
 
     def recommend_calibrated_gear(
@@ -1269,6 +1330,8 @@ class ContextualThompsonBandit:
         latency_weight: float | None = None,
         gear_order: Sequence[str] | None = None,
         cfg: dict[str, Any] | None = None,
+        task_spec: Mapping[str, Any] | None = None,
+        feature_vector: RoutingFeatureVectorV1 | None = None,
     ) -> BanditSelection:
         """Select a gear calibrated by empirical posteriors and epistemic uncertainty."""
         return self.select(
@@ -1284,6 +1347,8 @@ class ContextualThompsonBandit:
             latency_weight=latency_weight,
             gear_order=gear_order,
             cfg=cfg,
+            task_spec=task_spec,
+            feature_vector=feature_vector,
         )
 
 

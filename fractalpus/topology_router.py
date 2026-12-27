@@ -17,6 +17,9 @@ from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
+from fractalpus.jev_features import (
+    extract_routing_feature_vector,
+)
 from fractalpus.routing_economy import DiscountedLinUCB
 
 try:
@@ -118,6 +121,9 @@ class TopologyDecision:
     fallback_reason: str | None
     features: dict[str, float]
     economy_decision: dict[str, Any] | None = None
+    propensity: float = 1.0
+    feature_hash: str = ""
+    feature_vector: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize decision to a JSON-compatible dictionary."""
@@ -267,6 +273,7 @@ class LinUCBBandit:
             "alpha": self.alpha,
             "l2_reg": self.l2_reg,
             "arms": list(self.arms),
+            "feature_schema": "rfv_v1",
             "A": {arm: [row[:] for row in self._kernel._A[arm]] for arm in self.arms if arm in self._kernel._A},
             "b": {arm: self._kernel._b[arm][:] for arm in self.arms if arm in self._kernel._b},
             "pulls": dict(self.pulls),
@@ -583,6 +590,8 @@ def route_topology(
             ]
 
     density_penalty = _compute_density_penalty(features, dag_metrics)
+    rfv = extract_routing_feature_vector(task)
+    vec = rfv.to_topology_vec()
     bandit = _resolve_bandit(bandit_state)
     raw_scores = bandit.score(vec)
 
@@ -629,6 +638,8 @@ def route_topology(
     second_score = modulated_scores[sorted_arms[1]] if len(sorted_arms) > 1 else 0.0
     margin = max(0.0, modulated_scores[best_arm] - second_score)
     confidence = round(1.0 / (1.0 + math.exp(-3.0 * margin)), 6)
+    # route_topology selects deterministically via argmax over modulated scores.
+    propensity = 1.0
 
     economy_decision: dict[str, Any] | None = None
     if use_economy or economy is not None:
@@ -651,6 +662,9 @@ def route_topology(
         fallback_reason=fallback_reason,
         features=features,
         economy_decision=economy_decision,
+        propensity=propensity,
+        feature_hash=rfv.feature_hash(),
+        feature_vector=rfv.to_dict(),
     )
 
 
@@ -665,9 +679,8 @@ def update_bandit(
     """Update LinUCB bandit with observed reward and optionally persist to state_path."""
     bandit = _resolve_bandit(bandit_state)
     task = _task_to_dict(task_spec)
-    _, dag_metrics = classify_dag_shape(task)
-    _, vec = _extract_features(task, dag_metrics)
-    bandit.update(chosen_arm, vec, reward)
+    rfv = extract_routing_feature_vector(task)
+    bandit.update(chosen_arm, rfv.to_topology_vec(), reward)
     if state_path is not None:
         bandit.save(state_path)
     return bandit

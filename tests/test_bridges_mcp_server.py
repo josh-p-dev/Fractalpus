@@ -133,7 +133,7 @@ def test_mcp_stdio_handshake_and_real_organs_e2e(framing: str, monkeypatch: pyte
     init_res = responses[0]["result"]
     assert init_res["serverInfo"]["name"] == "fractalpus"
     assert init_res["serverInfo"]["version"] == fractalpus.__version__
-    assert init_res["capabilities"]["tools"]["listChanged"] is False
+    assert init_res["capabilities"]["tools"]["listChanged"] is True
 
     assert responses[1]["result"] == {}
 

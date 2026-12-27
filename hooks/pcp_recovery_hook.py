@@ -1962,14 +1962,33 @@ def _build_and_record_capability_hints(
                 recorded.append(exec_id)
                 state["recorded_capability_execution_ids"] = recorded[-32:]
 
+        packet_fn = getattr(_cap_disc, "build_capability_context_packet", None)
+        ctx_packet = index.get("context_packet")
+        if isinstance(ctx_packet, dict) and ctx_packet.get("schema") == "CapabilityContextPacket.v1":
+            # Honor valid empty packets (zero applicable capabilities -> emit nothing).
+            return str(ctx_packet.get("text") or "").strip()[:800]
+        if callable(packet_fn):
+            try:
+                built = packet_fn(
+                    ws_root,
+                    task_context=task_context,
+                    decision_boundary="pcp_recovery",
+                    max_chars=800,
+                )
+                if isinstance(built, dict) and built.get("schema") == "CapabilityContextPacket.v1":
+                    return str(built.get("text") or "").strip()[:800]
+            except Exception as exc:
+                _warn_degraded("capability_hints.packet", exc)
+
         hints = [
             str(h).strip()
             for h in (index.get("decision_hints") or [])
-            if isinstance(h, str) and h.strip()
+            if isinstance(h, str) and h.strip() and not h.strip().lower().startswith("degraded ")
         ]
         if not hints:
             return ""
-        return "## Situational Capability Hints\n" + "\n".join(f"- {h}" for h in hints[:4])
+        body = "## Situational Capability Hints\n" + "\n".join(f"- {h}" for h in hints[:4])
+        return body[:800]
     except Exception as exc:
         _warn_degraded("capability_hints", exc)
         return ""

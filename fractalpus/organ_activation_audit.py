@@ -26,10 +26,13 @@ from typing import Any, Mapping, Sequence
 from .effective_work import (
     STATUS_ACTIVE_EFFECTIVE,
     STATUS_ACTIVE_LOW_EFFECT,
+    STATUS_INTEGRATION_GAP,
+    STATUS_STAGED_DEPENDENCY,
     STATUS_UNREALIZED_POTENTIAL,
     classify_organ_utilization,
     is_live_event,
     observed_savings,
+    upsert_integration_backlog,
 )
 from .organ_probes import (
     discover_organ_probes,  # noqa: F401
@@ -445,6 +448,7 @@ def summarize_organ_effective_work(
         entry["utilization_state"] = util["status"]
         entry["recommended_action"] = util["recommended_action"]
         entry["compost_eligible"] = False
+        entry["operational_credit"] = 0.0 if entry["invoked"] == 0 else (1.0 if passed else 0.0)
         entry["diagnostic_checks"] = list(util["diagnostic_checks"])
         if util["status"] == STATUS_UNREALIZED_POTENTIAL:
             unrealized_potential_organs.append(oid)
@@ -587,6 +591,7 @@ def run_organ_activation_audit(
     organ_ids: Sequence[str] | None = None,
     config_override: dict[str, Any] | None = None,
     shipped_config_override: dict[str, Any] | None = None,
+    persist_backlog: bool | None = None,
 ) -> dict[str, Any]:
     """Run the Runtime Organ-Wiring & Live-Activation Audit."""
     t0 = time.perf_counter()
@@ -754,6 +759,54 @@ def run_organ_activation_audit(
     exit_code = 0 if ok else 1
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
+    backlog_path_str: str | None = None
+    backlog_count = 0
+    ops_dir = root / ".ops"
+    should_persist_backlog = persist_backlog is True or (persist_backlog is None and ops_dir.is_dir())
+    if should_persist_backlog:
+        backlog_entries: list[dict[str, Any]] = []
+        for o in organs:
+            oid = o["id"]
+            if o.get("verdict") == "OPTIONAL_UNMERGED":
+                backlog_entries.append(
+                    {
+                        "organ_id": oid,
+                        "kind": "staged_dependency",
+                        "classification": STATUS_STAGED_DEPENDENCY,
+                        "gap_type": STATUS_STAGED_DEPENDENCY,
+                        "recommended_action": "wire_when_merged",
+                        "reason": str(o.get("reason") or "Optional staged dependency not yet merged."),
+                    }
+                )
+            elif o.get("utilization_state") == STATUS_UNREALIZED_POTENTIAL:
+                stats = gate_per_organ.get(oid, {})
+                backlog_entries.append(
+                    {
+                        "organ_id": oid,
+                        "kind": "organ",
+                        "classification": STATUS_UNREALIZED_POTENTIAL,
+                        "gap_type": STATUS_INTEGRATION_GAP,
+                        "recommended_action": str(stats.get("recommended_action") or "diagnose_and_integrate"),
+                        "diagnostic_checks": list(stats.get("diagnostic_checks") or []),
+                        "reason": str(o.get("reason") or "invoked == 0 (UNREALIZED_POTENTIAL)"),
+                    }
+                )
+        try:
+            backlog_res = upsert_integration_backlog(
+                ops_dir,
+                backlog_entries,
+                source="organ_activation_audit",
+                resolve_active_ids=[
+                    oid
+                    for oid in effective_work_summary["active_effective_organs"]
+                    if gate_per_organ.get(oid, {}).get("invoked", 0) > 0
+                ],
+            )
+            backlog_path_str = backlog_res["path"]
+            backlog_count = int(backlog_res.get("entry_count", 0))
+        except Exception:
+            pass
+
     return {
         "schema_version": SCHEMA_VERSION,
         "command": "fractalpus.organ_activation_audit",
@@ -764,6 +817,8 @@ def run_organ_activation_audit(
         "strict_live": bool(strict_live),
         "exit_code": exit_code,
         "elapsed_ms": elapsed_ms,
+        "integration_backlog_path": backlog_path_str,
+        "integration_backlog_count": backlog_count,
         "summary": {
             "total": len(organs),
             "active_live": counts["active_live"],

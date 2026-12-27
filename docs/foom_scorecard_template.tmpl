@@ -3,48 +3,819 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
-<title>Rev-56 · FOOM receipts</title>
+<title>Fractalpus · FOOM Receipts &amp; 5-Arm Crucible Scorecard</title>
 <style>
+html{
+  --bg:#090f19;
+  --surface:#121e30;
+  --surface-elevated:#192a40;
+  --surface-hover:#1f334d;
+  --border:#283952;
+  --border-strong:#3b5273;
+  --text:#e7eef9;
+  --muted:#acbed5;
+  --mint:#5ae6c1;
+  --mint-dim:rgba(90,230,193,.14);
+  --amber:#ffd184;
+  --amber-dim:rgba(255,209,132,.14);
+  --coral:#ff7b89;
+  --coral-dim:rgba(255,123,137,.14);
+  --slate:#839abb;
+  --slate-dim:rgba(131,154,187,.16);
+  --radius:14px;
+  --radius-sm:8px;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+}
 *{box-sizing:border-box}
-body{background:#090f19;color:#e7eef9;margin:auto;padding:4vw;max-width:1210px;font:16px/1.5 system-ui;overflow-wrap:anywhere}
-header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #324159}
-pre{font:12px/1 monospace;color:#5ae6c1;white-space:pre-wrap}
-h1{font-size:clamp(36px,6vw,80px);line-height:1;margin:.25em 0;letter-spacing:-.05em}
-p,small,li{color:#acbed5}
-section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:12px;margin:16px 0 36px}
-article{background:#121e30;border:1px solid #283952;border-radius:14px;padding:18px}
-h3{font-size:15px;margin:0}
-strong{display:block;color:#5ae6c1;font:600 23px/1.3 monospace;margin:14px 0}
-.pending strong{color:#ffd184;font-size:17px}
-svg,small,code{display:block;margin-top:10px}
-svg{width:100%}
-button,code{background:#192a40;border:1px solid #476080;border-radius:7px;padding:8px;color:inherit}
+html{scroll-behavior:smooth}
+body{
+  background:
+    radial-gradient(960px 420px at 12% -6%,rgba(90,230,193,.08),transparent 65%),
+    radial-gradient(820px 360px at 90% 4%,rgba(131,154,187,.09),transparent 60%),
+    var(--bg);
+  color:var(--text);
+  margin:0 auto;
+  padding:clamp(20px,4vw,44px) clamp(16px,3.5vw,36px) 64px;
+  max-width:1280px;
+  font:15px/1.55 var(--sans);
+  overflow-wrap:anywhere;
+}
+main{display:block}
+header{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:24px;
+  padding-bottom:20px;
+  border-bottom:1px solid var(--border);
+}
+.eyebrow{
+  font:600 11px/1.2 var(--mono);
+  letter-spacing:.14em;
+  text-transform:uppercase;
+  color:var(--mint);
+}
+h1{
+  font-size:clamp(34px,5.6vw,68px);
+  line-height:1.02;
+  margin:.18em 0 0;
+  letter-spacing:-.045em;
+  font-weight:750;
+}
+h2{
+  font-size:clamp(20px,2.4vw,26px);
+  line-height:1.25;
+  letter-spacing:-.02em;
+  margin:40px 0 12px;
+  padding-bottom:8px;
+  border-bottom:1px solid var(--border);
+}
+h3{
+  font-size:15px;
+  line-height:1.35;
+  margin:0 0 8px;
+  color:var(--text);
+}
+h4{
+  font-size:13px;
+  line-height:1.35;
+  letter-spacing:.03em;
+  text-transform:uppercase;
+  color:var(--muted);
+  margin:22px 0 8px;
+}
+header pre{
+  margin:0;
+  padding:10px 14px;
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius-sm);
+  font:12px/1.05 var(--mono);
+  color:var(--mint);
+  white-space:pre;
+  flex-shrink:0;
+}
+p,small,li{color:var(--muted)}
+.scope-line{
+  margin:14px 0 6px;
+  padding:10px 14px;
+  background:rgba(18,30,48,.75);
+  border:1px solid var(--border);
+  border-left:3px solid var(--mint);
+  border-radius:var(--radius-sm);
+  font:12.5px/1.5 var(--mono);
+  color:var(--muted);
+}
+.legend-note{
+  font-size:13px;
+  margin:10px 0 14px;
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:14px;
+}
+.swatch{
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  color:var(--muted);
+}
+.swatch::before{
+  content:"";
+  width:12px;
+  height:5px;
+  border-radius:99px;
+  background:var(--swatch,var(--slate));
+}
+.swatch-slate{--swatch:var(--slate)}
+.swatch-mint{--swatch:var(--mint)}
+.swatch-amber{--swatch:var(--amber)}
+.swatch-coral{--swatch:var(--coral)}
+
+/* Controls & Buttons */
+nav[aria-label="Filter measures"]{
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+  margin:14px 0 6px;
+}
 button,summary{cursor:pointer}
-button[aria-pressed=true]{background:#5ae6c1;color:#090f19}
-li{margin-bottom:12px}
+button{
+  background:var(--surface-elevated);
+  border:1px solid var(--border-strong);
+  border-radius:var(--radius-sm);
+  padding:7px 12px;
+  font:500 13px/1.2 var(--sans);
+  color:var(--text);
+  transition:background .15s ease,border-color .15s ease,color .15s ease;
+}
+button:hover{
+  background:var(--surface-hover);
+  border-color:var(--slate);
+}
+button:focus-visible,summary:focus-visible{
+  outline:2px solid var(--mint);
+  outline-offset:2px;
+}
+button[aria-pressed=true]{
+  background:var(--mint);
+  border-color:var(--mint);
+  color:var(--bg);
+  font-weight:650;
+}
+
+/* Executive Scoreboard Cards */
+#scoreboard-cards{
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,285px),1fr));
+  gap:12px;
+  margin:14px 0 36px;
+}
+#scoreboard-cards article{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  padding:16px 18px;
+  display:flex;
+  flex-direction:column;
+  justify-content:space-between;
+  transition:border-color .15s ease,transform .15s ease;
+}
+#scoreboard-cards article:hover{
+  border-color:var(--border-strong);
+}
+#scoreboard-cards article.reported{
+  border-top:2px solid rgba(90,230,193,.65);
+}
+#scoreboard-cards article.pending{
+  border-top:2px solid rgba(255,209,132,.65);
+}
+#scoreboard-cards h3{
+  font-size:13.5px;
+  font-weight:600;
+  color:var(--text);
+  margin:0;
+}
+#scoreboard-cards strong{
+  display:block;
+  color:var(--mint);
+  font:650 20px/1.3 var(--mono);
+  font-variant-numeric:tabular-nums;
+  margin:12px 0 10px;
+}
+#scoreboard-cards .pending strong{
+  color:var(--amber);
+  font-size:15.5px;
+}
+#scoreboard-cards svg{
+  display:block;
+  width:100%;
+  height:auto;
+  margin-top:6px;
+}
+#scoreboard-cards small{
+  display:block;
+  margin-top:10px;
+  font-size:12px;
+  line-height:1.4;
+  color:var(--muted);
+}
+
+/* Crucible Section & Reusable Classes */
+.crucible-section{
+  display:block;
+  margin:24px 0 28px;
+}
+.split-banner{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  padding:14px 18px;
+  margin:14px 0 18px;
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+}
+.split-banner p{
+  margin:0;
+  font-size:13.5px;
+}
+.badge{
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  padding:3px 9px;
+  border-radius:999px;
+  font:600 11px/1.25 var(--mono);
+  letter-spacing:.03em;
+  text-transform:uppercase;
+  white-space:nowrap;
+  border:1px solid transparent;
+}
+.badge-train{
+  background:var(--mint-dim);
+  color:var(--mint);
+  border-color:rgba(90,230,193,.42);
+}
+.badge-holdout{
+  background:var(--slate-dim);
+  color:var(--text);
+  border-color:rgba(131,154,187,.45);
+}
+.badge-pending{
+  background:var(--amber-dim);
+  color:var(--amber);
+  border-color:rgba(255,209,132,.42);
+}
+.badge-pass{
+  background:var(--mint-dim);
+  color:var(--mint);
+  border-color:rgba(90,230,193,.45);
+}
+.badge-fail{
+  background:var(--coral-dim);
+  color:var(--coral);
+  border-color:rgba(255,123,137,.45);
+}
+
+/* Inline SVG Chart Grid */
+.chart-grid{
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));
+  gap:14px;
+  margin:16px 0 22px;
+}
+.chart-card{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  padding:16px 18px;
+  min-width:0;
+}
+.chart-card h3,.chart-card h4{
+  margin:0 0 8px;
+  font-size:14px;
+  text-transform:none;
+  letter-spacing:0;
+  color:var(--text);
+}
+.chart-card p,.chart-card small{
+  font-size:12.5px;
+  margin:4px 0 10px;
+}
+.chart-card svg{
+  display:block;
+  width:100%;
+  height:auto;
+  max-width:100%;
+}
+
+/* Data Tables */
+.table-wrap{
+  width:100%;
+  overflow-x:auto;
+  margin:10px 0 22px;
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  -webkit-overflow-scrolling:touch;
+}
+.data-table{
+  width:100%;
+  border-collapse:collapse;
+  font-size:13px;
+  line-height:1.4;
+  min-width:600px;
+}
+.data-table thead th{
+  background:var(--surface-elevated);
+  color:var(--text);
+  font:600 11.5px/1.3 var(--mono);
+  letter-spacing:.04em;
+  text-transform:uppercase;
+  text-align:left;
+  padding:10px 12px;
+  border-bottom:1px solid var(--border-strong);
+  white-space:nowrap;
+}
+.data-table tbody td,.data-table tbody th{
+  padding:10px 12px;
+  border-bottom:1px solid var(--border);
+  color:var(--text);
+  vertical-align:top;
+}
+.data-table tbody tr:last-child td,.data-table tbody tr:last-child th{
+  border-bottom:none;
+}
+.data-table tbody tr:hover{
+  background:rgba(25,42,64,.55);
+}
+.data-table .num,.num{
+  font-family:var(--mono);
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap;
+}
+.muted{color:var(--muted)}
+.row-highlight{
+  background:rgba(90,230,193,.09) !important;
+  box-shadow:inset 3px 0 0 var(--mint);
+}
+.row-dim{
+  opacity:.4;
+}
+.col-highlight{
+  background:rgba(90,230,193,.09) !important;
+  box-shadow:inset 0 2px 0 var(--mint);
+}
+.col-dim{
+  opacity:.38;
+}
+
+/* Interactive Cluster Matrix Panel */
+.crucible-panel{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  padding:18px;
+  margin:18px 0 36px;
+}
+.crucible-panel > h3{
+  font-size:16px;
+  margin:0 0 12px;
+  color:var(--text);
+}
+.crucible-controls{
+  display:flex;
+  flex-direction:column;
+  gap:10px;
+  padding:12px 14px;
+  background:var(--bg);
+  border:1px solid var(--border);
+  border-radius:var(--radius-sm);
+  margin-bottom:12px;
+}
+.filter-group{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:6px;
+}
+.filter-label{
+  min-width:62px;
+  font:600 11px/1.2 var(--mono);
+  letter-spacing:.08em;
+  text-transform:uppercase;
+  color:var(--muted);
+}
+.filter-group button{
+  padding:5px 10px;
+  font-size:12px;
+}
+.cluster-summary{
+  font:500 12.5px/1.45 var(--mono);
+  color:var(--mint);
+  margin:8px 0 12px;
+}
+.crucible-panel .table-wrap{
+  margin:0;
+  background:var(--bg);
+}
+.matrix-cell{
+  display:flex;
+  flex-direction:column;
+  align-items:flex-start;
+  gap:4px;
+}
+.cell-meta{
+  font:11px/1.25 var(--mono);
+  font-variant-numeric:tabular-nums;
+  color:var(--muted);
+  white-space:nowrap;
+}
+.empty-state{
+  padding:20px 16px;
+  text-align:center;
+  color:var(--muted);
+  font-size:13.5px;
+}
+.empty-state strong{
+  display:inline-block;
+  color:var(--amber);
+  font:600 12.5px/1.35 var(--mono);
+  margin:0 4px;
+}
+.empty-badges{
+  display:flex;
+  flex-wrap:wrap;
+  justify-content:center;
+  gap:8px;
+  margin-bottom:10px;
+}
+
+/* History & Reproduce Details */
+.history-list{
+  margin:14px 0 28px;
+  padding-left:22px;
+}
+.history-list li{
+  margin-bottom:12px;
+  padding:10px 14px;
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-left:3px solid var(--amber);
+  border-radius:var(--radius-sm);
+  color:var(--muted);
+}
+details{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  padding:14px 18px;
+  margin-top:18px;
+}
+summary{
+  font-weight:600;
+  color:var(--text);
+  list-style-position:inside;
+}
+details p{
+  font-size:13.5px;
+  margin:12px 0;
+}
+details code{
+  display:block;
+  margin-top:8px;
+  background:var(--surface-elevated);
+  border:1px solid var(--border-strong);
+  border-radius:var(--radius-sm);
+  padding:9px 12px;
+  font:12.5px/1.4 var(--mono);
+  color:var(--mint);
+  overflow-x:auto;
+}
+#raw{
+  margin:14px 0 0;
+  padding:14px;
+  background:var(--bg);
+  border:1px solid var(--border);
+  border-radius:var(--radius-sm);
+  font:12px/1.45 var(--mono);
+  color:var(--muted);
+  white-space:pre-wrap;
+  word-break:break-word;
+  max-height:460px;
+  overflow:auto;
+}
+@media (max-width:720px){
+  header{
+    flex-direction:column;
+    align-items:flex-start;
+  }
+  header pre{
+    font-size:10.5px;
+    max-width:100%;
+    overflow-x:auto;
+  }
+  .filter-label{
+    min-width:100%;
+    margin-bottom:2px;
+  }
+  .crucible-panel{
+    padding:14px 12px;
+  }
+  .data-table{
+    min-width:520px;
+    font-size:12.5px;
+  }
+}
 </style>
-<header><div>FRACTALPUS / REV-56<h1>FOOM receipts</h1></div><pre>{{art}}</pre></header>
-<p>{{scope}}</p>
+<main>
+<header>
+  <div>
+    <div class="eyebrow">FRACTALPUS / REV-56+</div>
+    <h1>FOOM receipts</h1>
+  </div>
+  <pre aria-label="Fractalpus FOOM ASCII emblem">{{art}}</pre>
+</header>
+<p class="scope-line">{{scope}}</p>
+
 <h2>{{title}}</h2>
 <nav aria-label="Filter measures">
-<button data-filter="all" aria-pressed="true">All</button>
-<button data-filter="reported" aria-pressed="false">Reported</button>
-<button data-filter="pending" aria-pressed="false">Pending</button>
+  <button type="button" data-filter="all" aria-pressed="true">All</button>
+  <button type="button" data-filter="reported" aria-pressed="false">Reported</button>
+  <button type="button" data-filter="pending" aria-pressed="false">Pending</button>
 </nav>
-<p>Bars compare before (slate) with after (mint) within each card.</p>
-<section>{{cards}}</section>
-<h2>{{history}}</h2><ol>{{corrections}}</ol>
+<p class="legend-note">
+  <span class="swatch swatch-slate">Before / baseline</span>
+  <span class="swatch swatch-mint">After / pass threshold</span>
+  <span class="swatch swatch-amber">Pending / unmeasured</span>
+  <span class="swatch swatch-coral">Fail / falsified</span>
+</p>
+<section id="scoreboard-cards">{{cards}}</section>
+
+{{crucible_section}}
+
+<div class="crucible-panel" id="interactive-crucible">
+  <h3>Interactive Cluster Matrix</h3>
+  <div class="crucible-controls" role="group" aria-label="Filter Scientific Crucible">
+    <div class="filter-group" role="group" aria-label="Filter by pillar">
+      <span class="filter-label">Pillar</span>
+      <button type="button" data-crucible-pillar="all" aria-pressed="true">All Pillars</button>
+      <button type="button" data-crucible-pillar="unfamiliar_oss" aria-pressed="false">A: Unfamiliar OSS</button>
+      <button type="button" data-crucible-pillar="hidden_mechanism_world" aria-pressed="false">B: Hidden-Mechanism</button>
+      <button type="button" data-crucible-pillar="astra_counterexample_trap" aria-pressed="false">C: Astra Traps</button>
+    </div>
+    <div class="filter-group" role="group" aria-label="Filter by arm">
+      <span class="filter-label">Arm</span>
+      <button type="button" data-crucible-arm="all" aria-pressed="true">All Arms</button>
+      <button type="button" data-crucible-arm="A" aria-pressed="false">Arm A</button>
+      <button type="button" data-crucible-arm="B" aria-pressed="false">Arm B</button>
+      <button type="button" data-crucible-arm="C" aria-pressed="false">Arm C</button>
+      <button type="button" data-crucible-arm="D" aria-pressed="false">Arm D</button>
+      <button type="button" data-crucible-arm="E" aria-pressed="false">Arm E</button>
+    </div>
+    <div class="filter-group" role="group" aria-label="Filter by split">
+      <span class="filter-label">Split</span>
+      <button type="button" data-crucible-split="all" aria-pressed="true">All Splits</button>
+      <button type="button" data-crucible-split="train" aria-pressed="false">Train &middot; Live</button>
+      <button type="button" data-crucible-split="holdout" aria-pressed="false">Holdout &middot; Sealed</button>
+    </div>
+  </div>
+  <p id="cluster-summary" class="cluster-summary" aria-live="polite"></p>
+  <div class="table-wrap" id="cluster-matrix"></div>
+</div>
+
+<h2>{{history}}</h2>
+<ol class="history-list">{{corrections}}</ol>
+
 <details><summary>Reproduce and inspect the public JSON</summary><p>{{note}}</p>{{commands}}<pre id="raw"></pre></details>
+</main>
 <script type="application/json" id="receipt">{{payload}}</script>
 <script>
-const buttons = document.querySelectorAll('button');
-for (const button of buttons) button.onclick = () => {
-  const filter = button.dataset.filter;
-  for (const b of buttons) b.setAttribute('aria-pressed', String(b === button));
-  for (const card of document.querySelectorAll('article'))
-    card.hidden = filter !== 'all' && !card.classList.contains(filter);
-};
-document.getElementById('raw').textContent = JSON.stringify(
-  JSON.parse(document.getElementById('receipt').textContent), null, 2);
+(() => {
+  const measureButtons = document.querySelectorAll('button[data-filter]');
+  const measureCards = document.querySelectorAll('#scoreboard-cards article');
+  for (const button of measureButtons) {
+    button.addEventListener('click', () => {
+      const filter = button.dataset.filter;
+      for (const b of measureButtons) b.setAttribute('aria-pressed', String(b === button));
+      for (const card of measureCards) {
+        card.hidden = filter !== 'all' && !card.classList.contains(filter);
+      }
+    });
+  }
+
+  let receipt = {};
+  const receiptEl = document.getElementById('receipt');
+  const rawEl = document.getElementById('raw');
+  try {
+    receipt = JSON.parse(receiptEl ? receiptEl.textContent : '{}') || {};
+    if (rawEl) rawEl.textContent = JSON.stringify(receipt, null, 2);
+  } catch (_err) {
+    if (rawEl) rawEl.textContent = 'Unable to parse embedded receipt JSON.';
+  }
+
+  const ARMS = ['A', 'B', 'C', 'D', 'E'];
+  const PILLAR_LABELS = {
+    unfamiliar_oss: 'A: Unfamiliar OSS',
+    hidden_mechanism_world: 'B: Hidden-Mechanism',
+    astra_counterexample_trap: 'C: Astra Traps'
+  };
+  const SPLIT_LABELS = {
+    train: 'Train',
+    holdout: 'Holdout'
+  };
+  const state = {pillar: 'all', arm: 'all', split: 'all'};
+
+  const matrixEl = document.getElementById('cluster-matrix');
+  const summaryEl = document.getElementById('cluster-summary');
+  const pillarBtns = document.querySelectorAll('button[data-crucible-pillar]');
+  const armBtns = document.querySelectorAll('button[data-crucible-arm]');
+  const splitBtns = document.querySelectorAll('button[data-crucible-split]');
+
+  const el = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  };
+
+  const formatLatency = (ms) => {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return null;
+    return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
+  };
+
+  const formatUsd = (usd) => {
+    if (typeof usd !== 'number' || !Number.isFinite(usd) || usd < 0) return null;
+    if (usd === 0) return '$0';
+    return usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(3)}`;
+  };
+
+  const formatMetrics = (cell) => {
+    if (!cell || typeof cell !== 'object') return '';
+    const parts = [];
+    const lat = formatLatency(cell.latency_ms);
+    if (lat) parts.push(lat);
+    const usd = formatUsd(cell.usd);
+    if (usd) parts.push(usd);
+    else if (typeof cell.tokens === 'number' && Number.isFinite(cell.tokens) && cell.tokens >= 0) {
+      parts.push(`${Math.round(cell.tokens)} tok`);
+    }
+    return parts.join(' \u00b7 ');
+  };
+
+  const applySummaryHighlights = () => {
+    for (const row of document.querySelectorAll('tr[data-pillar]')) {
+      if (matrixEl && matrixEl.contains(row)) continue;
+      const match = state.pillar === 'all' || row.dataset.pillar === state.pillar;
+      row.classList.toggle('row-highlight', state.pillar !== 'all' && match);
+      row.classList.toggle('row-dim', state.pillar !== 'all' && !match);
+    }
+    for (const row of document.querySelectorAll('tr[data-arm]')) {
+      if (matrixEl && matrixEl.contains(row)) continue;
+      const match = state.arm === 'all' || row.dataset.arm === state.arm;
+      row.classList.toggle('row-highlight', state.arm !== 'all' && match);
+      row.classList.toggle('row-dim', state.arm !== 'all' && !match);
+    }
+  };
+
+  const renderEmptyState = (message, showSplitBadges) => {
+    matrixEl.replaceChildren();
+    const wrap = el('div', 'empty-state');
+    if (showSplitBadges) {
+      const badges = el('div', 'empty-badges');
+      badges.appendChild(el('span', 'badge badge-pending', 'Train (Live-Verified Exploratory): PENDING / NOT YET MEASURED'));
+      badges.appendChild(el('span', 'badge badge-holdout', 'Holdout (12-Cluster Cryptographically Sealed \u2014 Ready)'));
+      wrap.appendChild(badges);
+    }
+    wrap.appendChild(el('p', 'muted', message));
+    matrixEl.appendChild(wrap);
+  };
+
+  const describeFilters = () => {
+    const active = [];
+    if (state.pillar !== 'all') active.push(`pillar=${PILLAR_LABELS[state.pillar] || state.pillar}`);
+    if (state.arm !== 'all') active.push(`arm=Arm ${state.arm}`);
+    if (state.split !== 'all') active.push(`split=${SPLIT_LABELS[state.split] || state.split}`);
+    return active.length ? `Active filters: ${active.join(', ')}` : 'Active filters: none (showing all)';
+  };
+
+  const renderMatrix = () => {
+    applySummaryHighlights();
+    if (!matrixEl || !summaryEl) return;
+    const live = receipt && typeof receipt.live_crucible === 'object' ? receipt.live_crucible : null;
+    const clusters = live && Array.isArray(live.clusters) ? live.clusters : [];
+
+    if (!live || clusters.length === 0) {
+      summaryEl.textContent = `0 clusters measured \u00b7 ${describeFilters()}`;
+      renderEmptyState(
+        'Train (Live-Verified Exploratory): PENDING / NOT YET MEASURED \u00b7 Holdout (12-Cluster Cryptographically Sealed \u2014 Ready). Supply --live-crucible-json to populate per-cluster cells.',
+        true
+      );
+      return;
+    }
+
+    const filtered = clusters.filter((c) => {
+      if (!c || typeof c !== 'object') return false;
+      const p = String(c.pillar || '').toLowerCase();
+      const s = String(c.split || live.mode || '').toLowerCase();
+      if (state.pillar !== 'all' && p !== state.pillar) return false;
+      if (state.split !== 'all' && s !== state.split) return false;
+      return true;
+    });
+
+    summaryEl.textContent = `Showing ${filtered.length} of ${clusters.length} clusters \u00b7 ${describeFilters()}`;
+
+    if (filtered.length === 0) {
+      renderEmptyState(
+        'No measured clusters match the active Pillar and Split filters. Reset filters to inspect available clusters.',
+        false
+      );
+      return;
+    }
+
+    const table = el('table', 'data-table');
+    const thead = el('thead');
+    const headRow = el('tr');
+    for (const label of ['Cluster', 'Split', 'Pillar']) {
+      headRow.appendChild(el('th', '', label));
+    }
+    for (const arm of ARMS) {
+      const th = el('th', '', `Arm ${arm}`);
+      th.dataset.armCol = arm;
+      if (state.arm !== 'all') {
+        th.classList.add(state.arm === arm ? 'col-highlight' : 'col-dim');
+      }
+      headRow.appendChild(th);
+    }
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    const tbody = el('tbody');
+    for (const cluster of filtered) {
+      const tr = el('tr');
+      const pillarKey = String(cluster.pillar || '');
+      const splitKey = String(cluster.split || live.mode || 'unknown').toLowerCase();
+      tr.dataset.pillar = pillarKey;
+      tr.dataset.split = splitKey;
+
+      tr.appendChild(el('td', 'num', cluster.id || 'cluster'));
+
+      const splitTd = el('td');
+      const splitClass = splitKey === 'train'
+        ? 'badge badge-train'
+        : splitKey === 'holdout'
+          ? 'badge badge-holdout'
+          : 'badge badge-pending';
+      splitTd.appendChild(el('span', splitClass, SPLIT_LABELS[splitKey] || splitKey));
+      tr.appendChild(splitTd);
+
+      tr.appendChild(el('td', 'muted', PILLAR_LABELS[pillarKey] || pillarKey || 'unspecified'));
+
+      const armMap = cluster.arms && typeof cluster.arms === 'object' ? cluster.arms : {};
+      for (const arm of ARMS) {
+        const td = el('td');
+        td.dataset.armCol = arm;
+        if (state.arm !== 'all') {
+          td.classList.add(state.arm === arm ? 'col-highlight' : 'col-dim');
+        }
+        const cell = armMap[arm];
+        if (!cell || typeof cell !== 'object' || typeof cell.passed !== 'boolean') {
+          td.appendChild(el('span', 'badge badge-pending', 'PENDING'));
+        } else {
+          const box = el('div', 'matrix-cell');
+          box.appendChild(
+            el('span', cell.passed ? 'badge badge-pass' : 'badge badge-fail', cell.passed ? 'PASS' : 'FAIL')
+          );
+          const meta = formatMetrics(cell);
+          if (meta) box.appendChild(el('span', 'cell-meta', meta));
+          td.appendChild(box);
+        }
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    matrixEl.replaceChildren(table);
+  };
+
+  const bindGroup = (buttons, key, attr) => {
+    for (const button of buttons) {
+      button.addEventListener('click', () => {
+        state[key] = button.dataset[attr];
+        for (const b of buttons) b.setAttribute('aria-pressed', String(b === button));
+        renderMatrix();
+      });
+    }
+  };
+
+  bindGroup(pillarBtns, 'pillar', 'cruciblePillar');
+  bindGroup(armBtns, 'arm', 'crucibleArm');
+  bindGroup(splitBtns, 'split', 'crucibleSplit');
+  renderMatrix();
+})();
 </script>
 </html>

@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -1073,12 +1074,38 @@ def test_cli_shift_rotate_real_bus_comms_two_active_l0_cards_and_relative_repo_r
             }),
             encoding="utf-8",
         )
+        # Divergent-state children (Astra P1 #5a):
+        # 1) card-retired-only: card is retired, manifest entry is unmarked active -> veto MUST prevent reparenting in manifest!
+        # 2) manifest-retired-only: card is unmarked active, manifest entry is retired -> veto MUST prevent reparenting in card!
+        (shifts_dir / "card-retired-only.json").write_text(
+            json.dumps({
+                "conversation_id": "card-retired-only",
+                "parent_conversation_id": old_cid,
+                "active": False,
+                "retired": True,
+                "status": "retired",
+                "level": "L1",
+            }),
+            encoding="utf-8",
+        )
+        (shifts_dir / "manifest-retired-only.json").write_text(
+            json.dumps({
+                "conversation_id": "manifest-retired-only",
+                "parent_conversation_id": old_cid,
+                "active": True,
+                "status": "active",
+                "level": "L1",
+            }),
+            encoding="utf-8",
+        )
         (shifts_dir / "manifest.json").write_text(
             json.dumps({
                 "parent_conversation_id": old_cid,
                 "conversations": [
                     {"conversation_id": "child-l1", "parent_conversation_id": old_cid, "active": True, "status": "active"},
                     {"conversation_id": "retired-child", "parent_conversation_id": old_cid, "retired": True, "status": "retired"},
+                    {"conversation_id": "card-retired-only", "parent_conversation_id": old_cid, "active": True, "status": "active"},
+                    {"conversation_id": "manifest-retired-only", "parent_conversation_id": old_cid, "retired": True, "status": "retired"},
                     {"conversation_id": new_cid, "parent_conversation_id": old_cid, "active": True, "status": "active"},
                     {"conversation_id": old_cid, "active": True, "status": "active"},
                 ],
@@ -1194,6 +1221,7 @@ def test_cli_shift_rotate_real_bus_comms_two_active_l0_cards_and_relative_repo_r
         env["FRACTALPUS_TEST_BUS_EXE"] = str(bus_exe)
         ledger_path = tmp_path / "shift_rotate.ledger.jsonl"
 
+        before_utc = datetime.now(timezone.utc)
         run_res = subprocess.run(
             [
                 str(built_cli.exe_path),
@@ -1215,6 +1243,7 @@ def test_cli_shift_rotate_real_bus_comms_two_active_l0_cards_and_relative_repo_r
             text=True,
             timeout=120,
         )
+        after_utc = datetime.now(timezone.utc)
         assert run_res.returncode == 0, (
             f"live shift-rotate with real bus_comms failed (rc={run_res.returncode}):\n"
             f"STDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
@@ -1232,7 +1261,7 @@ def test_cli_shift_rotate_real_bus_comms_two_active_l0_cards_and_relative_repo_r
         assert bus_dir["entries"]["@l0"]["conversation_id"] == new_cid
         assert old_cid in bus_dir["entries"]["@l0"].get("previous_cids", [])
 
-        # Active child rebound; retired child and successor untouched.
+        # Active child rebound; retired child, both divergent-state retired children, and successor untouched.
         child_card = json.loads((shifts_dir / "child-l1.json").read_text(encoding="utf-8"))
         assert child_card["parent_conversation_id"] == new_cid
         assert child_card["previous_parent_conversation_id"] == old_cid
@@ -1240,29 +1269,43 @@ def test_cli_shift_rotate_real_bus_comms_two_active_l0_cards_and_relative_repo_r
         retired_child = json.loads((shifts_dir / "retired-child.json").read_text(encoding="utf-8"))
         assert retired_child["parent_conversation_id"] == old_cid
 
+        card_retired_only = json.loads((shifts_dir / "card-retired-only.json").read_text(encoding="utf-8"))
+        assert card_retired_only["parent_conversation_id"] == old_cid
+
+        manifest_retired_only = json.loads((shifts_dir / "manifest-retired-only.json").read_text(encoding="utf-8"))
+        assert manifest_retired_only["parent_conversation_id"] == old_cid
+
         succ_card = json.loads((shifts_dir / f"{new_cid}.json").read_text(encoding="utf-8"))
         assert succ_card["parent_conversation_id"] == old_cid
 
-        # Predecessor card archived with real RFC-3339 UTC timestamp parseable by shift_compactor.
+        # Predecessor card archived with real CURRENT wall-clock RFC-3339 UTC timestamp (never epoch/stale).
         pred_card = json.loads((shifts_dir / f"{old_cid}.json").read_text(encoding="utf-8"))
         assert pred_card["retired"] is True
         assert pred_card["archived"] is True
         assert pred_card["active"] is False
         assert pred_card["status"] == "retired"
         assert pred_card["successor_cid"] == new_cid
-        assert pred_card["retired_utc"] != "archived-native"
-        assert _parse_utc_timestamp(pred_card["retired_utc"]) is not None
-        assert _parse_utc_timestamp(pred_card["archived_utc"]) is not None
+        assert pred_card["retired_utc"] not in ("archived-native", "1970-01-01T00:00:00Z")
+        ret_dt = _parse_utc_timestamp(pred_card["retired_utc"])
+        arc_dt = _parse_utc_timestamp(pred_card["archived_utc"])
+        assert ret_dt is not None and arc_dt is not None
+        lo_utc = before_utc - timedelta(minutes=2)
+        hi_utc = after_utc + timedelta(minutes=2)
+        assert lo_utc <= ret_dt <= hi_utc, f"retired_utc {ret_dt} outside [{lo_utc}, {hi_utc}]"
+        assert lo_utc <= arc_dt <= hi_utc, f"archived_utc {arc_dt} outside [{lo_utc}, {hi_utc}]"
 
-        # Shift manifest updated cleanly without self-parenting successor or rebinding retired child.
+        # Shift manifest updated cleanly without self-parenting successor or rebinding retired/divergent children.
         manifest_data = json.loads((shifts_dir / "manifest.json").read_text(encoding="utf-8"))
         assert manifest_data["parent_conversation_id"] == new_cid
         by_cid = {c["conversation_id"]: c for c in manifest_data["conversations"]}
         assert by_cid["child-l1"]["parent_conversation_id"] == new_cid
         assert by_cid["retired-child"]["parent_conversation_id"] == old_cid
+        assert by_cid["card-retired-only"]["parent_conversation_id"] == old_cid
+        assert by_cid["manifest-retired-only"]["parent_conversation_id"] == old_cid
         assert by_cid[new_cid]["parent_conversation_id"] == old_cid
         assert by_cid[old_cid]["retired"] is True
-        assert _parse_utc_timestamp(by_cid[old_cid]["retired_utc"]) is not None
+        m_ret_dt = _parse_utc_timestamp(by_cid[old_cid]["retired_utc"])
+        assert m_ret_dt is not None and lo_utc <= m_ret_dt <= hi_utc
     finally:
         for db_dir, db_file in ((bus_comms_dir, bus_db), (tmp_path / "shim_pkg", tmp_path / "shim_e2e.db")):
             if db_dir.is_dir() and db_file.exists():

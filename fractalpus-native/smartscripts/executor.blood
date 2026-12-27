@@ -1015,7 +1015,7 @@ priv fn record_issue_relation_edge(mut edges: std.SecureMap<str, Vec<u64>>, issu
     }
 }
 
-priv fn collect_issue_relation_edges(issue: std.json.Value, issue_num: u64, mut edges: std.SecureMap<str, Vec<u64>>) {
+priv fn collect_issue_relation_edges(issue: std.json.Value, issue_num: u64, mut edges: std.SecureMap<str, Vec<u64>>) fails { ExecError } {
     let body = obj_str_field(issue, "body")
     if !body.is_empty() {
         for rel in parse_cycle_relation_markers(body) {
@@ -1023,6 +1023,21 @@ priv fn collect_issue_relation_edges(issue: std.json.Value, issue_num: u64, mut 
         }
     }
     if issue.get_view("comments") is .Some(raw_comments) {
+        let total_count_opt: Option<u64> = .None
+        if raw_comments.is_object() {
+            if raw_comments.get_view("pageInfo") is .Some(page_info) {
+                if page_info.is_object() {
+                    if page_info.get_view("hasNextPage") is .Some(hnp) {
+                        if hnp.as_bool() is .Some(true) {
+                            fail .StepFailed("live board audit truncated: issue #${issue_num} comments pageInfo.hasNextPage=true; provide paginated audit_json_path")
+                        }
+                    }
+                }
+            }
+            if raw_comments.get_view("totalCount") is .Some(tc) {
+                total_count_opt = parse_opt_pos_u64_json(tc)
+            }
+        }
         let comment_arr_opt: Option<std.json.Value> = if raw_comments.is_array() {
             .Some(raw_comments.to_owned())
         } else if raw_comments.is_object() {
@@ -1034,6 +1049,14 @@ priv fn collect_issue_relation_edges(issue: std.json.Value, issue_num: u64, mut 
             .None
         }
         if comment_arr_opt is .Some(c_arr) {
+            if c_arr.len() >= 100u64 {
+                fail .StepFailed("live board audit truncated: issue #${issue_num} returned ${c_arr.len()} comments (gh cap=100); provide paginated audit_json_path")
+            }
+            if total_count_opt is .Some(tc_u) {
+                if c_arr.len() < tc_u {
+                    fail .StepFailed("live board audit truncated: issue #${issue_num} returned ${c_arr.len()} of ${tc_u} comments; provide paginated audit_json_path")
+                }
+            }
             for j in 0..c_arr.len() {
                 if c_arr.at_view(j) is .Some(c_item) {
                     let c_text: str = if c_item.as_str_view() is .Some(sv) {
@@ -1348,7 +1371,9 @@ priv fn is_retired_or_terminal_card_map(card: std.SecureMap<str, std.json.Value>
 
 priv fn is_manifest_filename_exec(name: str) -> bool {
     let low = exec_ascii_lower(name.trim())
-    low == "manifest.json" || low.ends_with("_manifest.json")
+    low == "manifest.json"
+        || low.ends_with("_manifest.json")
+        || (low.starts_with("manifest") && low.ends_with(".json"))
 }
 
 priv fn is_non_card_json_filename(name: str) -> bool {
@@ -1408,88 +1433,33 @@ priv fn parse_json_str_val(s: str) -> std.json.Value {
     std.json.Value.Str { value: s.clone() }
 }
 
-priv fn read_directory_updated_utc(target_path: str, inputs: std.SecureMap<str, TypedValue>) -> str needs { std.sys.Fs, std.sys.Random } {
-    let candidates: Vec<str> = []
-    if inputs.get_view_str("repo_root") is .Some(tv) {
-        let root = typed_value_to_str(tv).trim()
-        if !root.is_empty() {
-            candidates.push(std.path.join(std.path.join(root, ".ops"), "bus_directory.json"))
-        }
+priv fn current_utc_rfc3339() -> str needs { std.sys.Clock } fails { ExecError } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0i64 {
+        fail .StepFailed("wall clock returned non-positive timestamp (${ts.ns}ns); refusing epoch archival timestamp")
     }
-    let shifts_dir_opt: Option<str> = (try { std.path.parent(target_path)? }).ok()
-    if shifts_dir_opt is .Some(shifts_dir) {
-        let ops_dir_opt: Option<str> = (try { std.path.parent(shifts_dir)? }).ok()
-        if ops_dir_opt is .Some(ops_dir) {
-            candidates.push(std.path.join(ops_dir, "bus_directory.json"))
-        }
+    let dt = std.time.utc(ts)
+    let formatted = std.time.format_civil(dt, "%Y-%m-%dT%H:%M:%SZ")
+    if !is_rfc3339_utc_timestamp(formatted) || formatted == "1970-01-01T00:00:00Z" {
+        fail .StepFailed("wall clock produced invalid archival timestamp '${formatted}'")
     }
-    for cand in candidates {
-        let exists = std.sys.Fs.exists(cand) catch {
-            std.sys.IoError { .. } => false,
-        }
-        if !exists {
-            continue
-        }
-        let raw_opt: Option<str> = (try { std.sys.Fs.read_text(cand)? }).ok()
-        if raw_opt is .Some(raw) {
-            let cleaned = strip_utf8_bom_exec(raw).trim()
-            let parsed_opt: Option<std.SecureMap<str, std.json.Value>> = (try {
-                std.json.decode_secure_map<std.json.Value>(cleaned)?
-            }).ok()
-            if parsed_opt is .Some(dir_map) {
-                let ts = map_str_field(dir_map, "updated_at_utc").trim()
-                if is_rfc3339_utc_timestamp(ts) {
-                    return ts
-                }
-            }
-        }
-    }
-    ""
+    formatted
 }
 
-priv fn resolve_live_archive_timestamp(
-    target_path: str,
-    inputs: std.SecureMap<str, TypedValue>,
-    cond_values: std.SecureMap<str, str>,
-) -> str needs { std.sys.Fs, std.sys.Random } {
-    let dir_ts = read_directory_updated_utc(target_path, inputs)
-    if is_rfc3339_utc_timestamp(dir_ts) {
-        return dir_ts
-    }
-    if lookup_condition_value(cond_values, "outputs.lifecycle_timestamp_utc") is .Some(ctx_ts) {
-        let clean = ctx_ts.trim()
-        if is_rfc3339_utc_timestamp(clean) {
-            return clean
-        }
-    }
-    ""
+priv fn is_real_archive_timestamp(raw: str) -> bool {
+    let s = raw.trim()
+    is_rfc3339_utc_timestamp(s) && s != "1970-01-01T00:00:00Z"
 }
 
-priv fn pick_card_archive_timestamp(card: std.SecureMap<str, std.json.Value>, live_ts: str) -> str {
-    if is_rfc3339_utc_timestamp(live_ts) {
-        return live_ts.trim()
-    }
-    let upd = map_str_field(card, "updated_utc").trim()
-    if is_rfc3339_utc_timestamp(upd) {
-        return upd
-    }
-    let created = map_str_field(card, "created_utc").trim()
-    if is_rfc3339_utc_timestamp(created) {
-        return created
-    }
-    "1970-01-01T00:00:00Z"
-}
-
-priv fn archive_card_map(mut card: std.SecureMap<str, std.json.Value>, successor_cid: str, live_ts: str) {
-    let archive_ts = pick_card_archive_timestamp(card, live_ts)
+priv fn archive_card_map(mut card: std.SecureMap<str, std.json.Value>, successor_cid: str, archive_ts: str) {
     card.insert("retired", std.json.Value.Bool { value: true })
     card.insert("archived", std.json.Value.Bool { value: true })
     card.insert("active", std.json.Value.Bool { value: false })
     card.insert("status", parse_json_str_val("retired"))
-    if !is_rfc3339_utc_timestamp(map_str_field(card, "archived_utc")) {
+    if !is_real_archive_timestamp(map_str_field(card, "archived_utc")) {
         card.insert("archived_utc", parse_json_str_val(archive_ts))
     }
-    if !is_rfc3339_utc_timestamp(map_str_field(card, "retired_utc")) {
+    if !is_real_archive_timestamp(map_str_field(card, "retired_utc")) {
         card.insert("retired_utc", parse_json_str_val(archive_ts))
     }
     if !successor_cid.is_empty() {
@@ -1502,7 +1472,8 @@ priv fn update_manifest_conversations(
     target_cid: str,
     new_parent_cid: str,
     archive_mode: bool,
-    live_ts: str,
+    archive_ts: str,
+    retired_cids: std.SecureMap<str, bool>,
 ) -> u64 needs { std.sys.Fs, std.sys.Random } fails { ExecError } {
     let raw = std.sys.Fs.read_text(manifest_path) catch {
         std.sys.IoError { .. } => fail .StepFailed("failed to read shift manifest '${manifest_path}'"),
@@ -1520,7 +1491,8 @@ priv fn update_manifest_conversations(
     if !archive_mode && !new_parent_cid.is_empty() {
         let top_parent = map_str_field(root, "parent_conversation_id").trim()
         let top_cid = map_str_field(root, "conversation_id").trim()
-        if top_parent == target_cid && top_cid != target_cid && top_cid != new_parent_cid && !is_retired_or_terminal_card_map(root) {
+        let top_vetoed = !top_cid.is_empty() && retired_cids.contains_str(top_cid)
+        if top_parent == target_cid && top_cid != target_cid && top_cid != new_parent_cid && !is_retired_or_terminal_card_map(root) && !top_vetoed {
             root.insert("previous_parent_conversation_id", parse_json_str_val(target_cid))
             root.insert("parent_conversation_id", parse_json_str_val(new_parent_cid))
             dirty = true
@@ -1542,13 +1514,14 @@ priv fn update_manifest_conversations(
                         let ecid = map_str_field(emap, "conversation_id").trim()
                         if archive_mode {
                             if ecid == target_cid {
-                                archive_card_map(mut emap, new_parent_cid, live_ts)
+                                archive_card_map(mut emap, new_parent_cid, archive_ts)
                                 updated_count += 1u64
                                 dirty = true
                             }
                         } else {
                             let eparent = map_str_field(emap, "parent_conversation_id").trim()
-                            if eparent == target_cid && ecid != target_cid && ecid != new_parent_cid && !is_retired_or_terminal_card_map(emap) {
+                            let entry_vetoed = !ecid.is_empty() && retired_cids.contains_str(ecid)
+                            if eparent == target_cid && ecid != target_cid && ecid != new_parent_cid && !is_retired_or_terminal_card_map(emap) && !entry_vetoed {
                                 emap.insert("previous_parent_conversation_id", parse_json_str_val(target_cid))
                                 emap.insert("parent_conversation_id", parse_json_str_val(new_parent_cid))
                                 updated_count += 1u64
@@ -1581,13 +1554,62 @@ priv fn update_manifest_conversations(
     updated_count
 }
 
+priv fn collect_retired_cids_in_shifts_dir(
+    shifts_dir: str,
+    names: Vec<str>,
+) -> std.SecureMap<str, bool> needs { std.sys.Fs, std.sys.Random } fails { ExecError } {
+    let retired_cids = new_secure_bool_map()?
+    for fname in names {
+        if is_non_card_json_filename(fname) {
+            continue
+        }
+        let fpath = std.path.join(shifts_dir, fname)
+        let raw = std.sys.Fs.read_text(fpath) catch {
+            std.sys.IoError { .. } => fail .StepFailed("failed to read shift file '${fpath}'"),
+            std.Malformed { .. } => fail .StepFailed("invalid UTF-8 in shift file '${fpath}'"),
+        }
+        let cleaned = strip_utf8_bom_exec(raw).trim()
+        let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
+            std.json.Bad { .. } => fail .StepFailed("invalid JSON in shift file '${fpath}'"),
+            std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        }
+        if is_manifest_filename_exec(fname) {
+            let top_cid = map_str_field(root, "conversation_id").trim()
+            if !top_cid.is_empty() && is_retired_or_terminal_card_map(root) {
+                retired_cids.insert(move top_cid, true)
+            }
+            if root.get_view_str("conversations") is .Some(conv_arr) {
+                if conv_arr.is_array() {
+                    for i in 0..conv_arr.len() {
+                        if conv_arr.at_view(i) is .Some(entry) {
+                            if entry.is_object() {
+                                let emap = json_val_to_secure_map(entry)?
+                                let ecid = map_str_field(emap, "conversation_id").trim()
+                                if !ecid.is_empty() && is_retired_or_terminal_card_map(emap) {
+                                    retired_cids.insert(move ecid, true)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let cid = map_str_field(root, "conversation_id").trim()
+            if !cid.is_empty() && is_retired_or_terminal_card_map(root) {
+                retired_cids.insert(move cid, true)
+            }
+        }
+    }
+    retired_cids
+}
+
 priv fn execute_fs_lifecycle_step(
     step: StepSpec,
     target_path: str,
     inputs: std.SecureMap<str, TypedValue>,
     mut outputs: std.SecureMap<str, str>,
     mut cond_values: std.SecureMap<str, str>,
-) needs { std.sys.Fs, std.sys.Random } fails { ExecError } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { ExecError } {
     let kind = step.output_kind.trim()
     if kind == "archive_lane_card" || kind == "archive_predecessor_card" {
         let target_cid: str = if kind == "archive_predecessor_card" {
@@ -1613,7 +1635,7 @@ priv fn execute_fs_lifecycle_step(
             ""
         }
 
-        let live_ts = resolve_live_archive_timestamp(target_path, inputs, cond_values)
+        let archive_ts = current_utc_rfc3339()?
         let archived_count: u64 = 0u64
         let card_exists = std.sys.Fs.exists(target_path) catch {
             std.sys.IoError { .. } => fail .StepFailed("failed to stat shift card '${target_path}'"),
@@ -1628,7 +1650,7 @@ priv fn execute_fs_lifecycle_step(
                 std.json.Bad { .. } => fail .StepFailed("invalid JSON in shift card '${target_path}'"),
                 std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
             }
-            archive_card_map(mut card_map, successor_cid, live_ts)
+            archive_card_map(mut card_map, successor_cid, archive_ts)
             let updated_json = encode_secure_json_obj(card_map)
             std.sys.write_text(target_path, updated_json) catch {
                 std.sys.IoError { .. } => fail .StepFailed("failed to archive shift card '${target_path}'"),
@@ -1653,9 +1675,10 @@ priv fn execute_fs_lifecycle_step(
                         }
                     }
                     names.sort()
+                    let empty_retired = new_secure_bool_map()?
                     for fname in names {
                         let mpath = std.path.join(shifts_dir, fname)
-                        let _ = update_manifest_conversations(mpath, target_cid, successor_cid, true, live_ts)?
+                        let _ = update_manifest_conversations(mpath, target_cid, successor_cid, true, archive_ts, empty_retired)?
                     }
                 }
             }
@@ -1693,13 +1716,19 @@ priv fn execute_fs_lifecycle_step(
                 }
             }
             names.sort()
+
+            // Pass 1: Union all retired/terminal conversation IDs across ALL cards and manifest*.json files
+            // so retirement in any copy vetoes reparenting in every other copy (cross-copy retirement veto).
+            let retired_cids = collect_retired_cids_in_shifts_dir(target_path, names)?
+
+            // Pass 2: Rebind active non-vetoed children in both manifests and individual shift cards.
             for fname in names {
                 if is_non_card_json_filename(fname) {
                     continue
                 }
                 let fpath = std.path.join(target_path, fname)
                 if is_manifest_filename_exec(fname) {
-                    let _ = update_manifest_conversations(fpath, old_cid, new_cid, false, "")?
+                    let _ = update_manifest_conversations(fpath, old_cid, new_cid, false, "", retired_cids)?
                     continue
                 }
                 let raw = std.sys.Fs.read_text(fpath) catch {
@@ -1713,7 +1742,8 @@ priv fn execute_fs_lifecycle_step(
                 }
                 let cid = map_str_field(card_map, "conversation_id").trim()
                 let parent_cid = map_str_field(card_map, "parent_conversation_id").trim()
-                if parent_cid == old_cid && cid != old_cid && cid != new_cid && !is_retired_or_terminal_card_map(card_map) {
+                let vetoed = !cid.is_empty() && retired_cids.contains_str(cid)
+                if parent_cid == old_cid && cid != old_cid && cid != new_cid && !is_retired_or_terminal_card_map(card_map) && !vetoed {
                     card_map.insert("previous_parent_conversation_id", parse_json_str_val(old_cid))
                     card_map.insert("parent_conversation_id", parse_json_str_val(new_cid))
                     let out_json = encode_secure_json_obj(card_map)
@@ -1980,7 +2010,7 @@ priv fn apply_step_output_kind(
                     fail .StepFailed("issue at index ${i} missing 'number' field")
                 }
                 let num = parse_pos_u64_json(num_v, "issues[${i}].number")?
-                collect_issue_relation_edges(issue, num, mut relation_edges)
+                collect_issue_relation_edges(issue, num, mut relation_edges)?
 
                 let state_raw = obj_str_field(issue, "state").trim()
                 let state_low = if state_raw.is_empty() { "open" } else { exec_ascii_lower(state_raw) }
@@ -2263,13 +2293,6 @@ priv fn apply_step_output_kind(
         if bound_cid != expected_cid {
             fail .StepFailed("directory rebind returned conversation_id '${bound_cid}', expected '${expected_cid}'")
         }
-        let rebound_ts = map_str_field(root, "rebound_at_utc").trim()
-        let updated_ts = map_str_field(root, "updated_at_utc").trim()
-        if is_rfc3339_utc_timestamp(rebound_ts) {
-            record_output(mut outputs, mut cond_values, "lifecycle_timestamp_utc", rebound_ts)
-        } else if is_rfc3339_utc_timestamp(updated_ts) {
-            record_output(mut outputs, mut cond_values, "lifecycle_timestamp_utc", updated_ts)
-        }
         record_output(mut outputs, mut cond_values, "rebind_verified", "true")
         return
     }
@@ -2287,57 +2310,58 @@ priv fn apply_step_output_kind(
             .Some(tv) => typed_value_to_str(tv).trim(),
             .None => "@l0",
         }
+        let exact_role_key = role_key.trim()
         let cleaned = strip_utf8_bom_exec(payload).trim()
         if cleaned.is_empty() {
-            fail .StepFailed("empty JSON response from directory load confirming role '${role_key}'")
+            fail .StepFailed("empty JSON response from directory load confirming role '${exact_role_key}'")
         }
         let root = std.json.decode_secure_map<std.json.Value>(cleaned) catch {
-            std.json.Bad { .. } => fail .StepFailed("invalid JSON from directory load confirming role '${role_key}'"),
+            std.json.Bad { .. } => fail .StepFailed("invalid JSON from directory load confirming role '${exact_role_key}'"),
             std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
         }
-        let root_ts = map_str_field(root, "updated_at_utc").trim()
-        if is_rfc3339_utc_timestamp(root_ts) {
-            record_output(mut outputs, mut cond_values, "lifecycle_timestamp_utc", root_ts)
-        }
         let .Some(entries_v) = root.get_view_str("entries") else {
-            fail .StepFailed("directory load response missing 'entries' object for role '${role_key}'")
+            fail .StepFailed("directory load response missing 'entries' object for role '${exact_role_key}'")
         }
         if !entries_v.is_object() {
-            fail .StepFailed("directory load 'entries' is not an object for role '${role_key}'")
+            fail .StepFailed("directory load 'entries' is not an object for role '${exact_role_key}'")
         }
         let entries_map = json_val_to_secure_map(entries_v)?
-        let role_low = exec_ascii_lower(role_key.trim())
-        let matched_entry_opt: Option<std.SecureMap<str, std.json.Value>> = .None
-        let ekeys = entries_map.keys()
-        for k in ekeys {
-            if exec_ascii_lower(k.trim()) == role_low {
-                if entries_map.get_view_str(k) is .Some(ev) {
-                    if ev.is_object() {
-                        matched_entry_opt = .Some(json_val_to_secure_map(ev)?)
-                        break
-                    }
-                }
-            }
+        let .Some(exact_ev) = entries_map.get_view_str(exact_role_key) else {
+            fail .StepFailed("directory missing exact role binding entry for '${exact_role_key}'")
         }
-        let .Some(role_entry) = matched_entry_opt else {
-            fail .StepFailed("directory missing role binding entry for '${role_key}'")
+        if !exact_ev.is_object() {
+            fail .StepFailed("directory role binding entry for '${exact_role_key}' is not an object")
         }
+        let role_entry = json_val_to_secure_map(exact_ev)?
         let bound_cid = map_str_field(role_entry, "conversation_id").trim()
         if bound_cid.is_empty() {
-            fail .StepFailed("directory entry for '${role_key}' has empty conversation_id")
+            fail .StepFailed("directory entry for '${exact_role_key}' has empty conversation_id")
         }
         if bound_cid == old_cid {
-            fail .StepFailed("stale role ownership: directory '${role_key}' still points to predecessor '${old_cid}'")
+            fail .StepFailed("stale role ownership: directory '${exact_role_key}' still points to predecessor '${old_cid}'")
         }
         if bound_cid != expected_cid {
-            fail .StepFailed("directory '${role_key}' points to '${bound_cid}', expected successor '${expected_cid}'")
+            fail .StepFailed("directory '${exact_role_key}' points to '${bound_cid}', expected successor '${expected_cid}'")
         }
-        let entry_ts = map_str_field(role_entry, "updated_at_utc").trim()
-        let entry_rebound_ts = map_str_field(role_entry, "rebound_at_utc").trim()
-        if is_rfc3339_utc_timestamp(entry_ts) {
-            record_output(mut outputs, mut cond_values, "lifecycle_timestamp_utc", entry_ts)
-        } else if is_rfc3339_utc_timestamp(entry_rebound_ts) {
-            record_output(mut outputs, mut cond_values, "lifecycle_timestamp_utc", entry_rebound_ts)
+        let role_low = exec_ascii_lower(exact_role_key)
+        let ekeys = entries_map.keys()
+        ekeys.sort()
+        for k in ekeys {
+            if k == exact_role_key {
+                continue
+            }
+            if exec_ascii_lower(k.trim()) == role_low {
+                let conflict_cid: str = match entries_map.get_view_str(k) {
+                    .Some(ev) if ev.is_object() => {
+                        let emap = json_val_to_secure_map(ev)?
+                        map_str_field(emap, "conversation_id").trim()
+                    },
+                    _ => "",
+                }
+                if conflict_cid != expected_cid {
+                    fail .StepFailed("conflicting case-variant directory role key '${k}' points to '${conflict_cid}', expected '${expected_cid}' for '${exact_role_key}'")
+                }
+            }
         }
         record_output(mut outputs, mut cond_values, "role_owner_verified", "true")
         return
@@ -2427,6 +2451,31 @@ priv fn resolve_fs_step_path(
     resolve_repo_scoped_path(trimmed, inputs)?
 }
 
+priv fn format_effect_error_brief(err: EffectError) -> str {
+    match err {
+        .ProcessFailed(m) => "process_failed: ${m}",
+        .FsFailed(m) => "fs_failed: ${m}",
+        .LedgerFailed(m) => "ledger_failed: ${m}",
+    }
+}
+
+priv fn record_partial_link_failure(
+    epic_url: str,
+    linked_urls: Vec<str>,
+    sub_url: str,
+    item_title: str,
+    reason: str,
+    mut outputs: std.SecureMap<str, str>,
+    mut cond_values_mut: std.SecureMap<str, str>,
+) -> ExecError {
+    record_output(mut outputs, mut cond_values_mut, "created_sub_issues", std.json.encode(linked_urls))
+    record_output(mut outputs, mut cond_values_mut, "sub_issue_count", "${linked_urls.len()}")
+    record_output(mut outputs, mut cond_values_mut, "unlinked_sub_issue_url", sub_url)
+    ExecError.StepFailed(
+        "partial epic creation failure: epic=${epic_url}, linked=${linked_urls.len()}, unlinked_sub_issue=${sub_url}, failed_at='${item_title}' (${reason})"
+    )
+}
+
 priv fn link_created_sub_issue(
     step: StepSpec,
     item_title: str,
@@ -2446,7 +2495,17 @@ priv fn link_created_sub_issue(
     }
 
     let sub_url = create_stdout.trim()
-    let sub_number = parse_issue_number_from_url(sub_url, "step ${step.step_index} sub-issue '${item_title}'")?
+    let sub_number = parse_issue_number_from_url(sub_url, "step ${step.step_index} sub-issue '${item_title}'") catch {
+        _ => fail record_partial_link_failure(
+            epic_url,
+            linked_urls,
+            sub_url,
+            item_title,
+            "invalid sub-issue URL",
+            mut outputs,
+            mut cond_values_mut,
+        ),
+    }
 
     // Step A: Fetch sub-issue numeric database ID for GitHub Sub-Issues REST API.
     let id_args: Vec<str> = ["api"]
@@ -2457,31 +2516,70 @@ priv fn link_created_sub_issue(
     id_args.push("repos/${owner_repo}/issues/${sub_number}")
 
     let id_out = SmartProcess.run_argv("gh", id_args) catch {
-        e => fail .EffectErr(e),
+        e => fail record_partial_link_failure(
+            epic_url,
+            linked_urls,
+            sub_url,
+            item_title,
+            "id lookup effect error: ${format_effect_error_brief(e)}",
+            mut outputs,
+            mut cond_values_mut,
+        ),
     }
     if id_out.exit_code != 0 {
-        record_output(mut outputs, mut cond_values_mut, "created_sub_issues", std.json.encode(linked_urls))
-        record_output(mut outputs, mut cond_values_mut, "sub_issue_count", "${linked_urls.len()}")
-        record_output(mut outputs, mut cond_values_mut, "unlinked_sub_issue_url", sub_url)
-        fail .StepFailed("partial epic creation failure: epic=${epic_url}, linked=${linked_urls.len()}, unlinked_sub_issue=${sub_url}, failed_at='${item_title}' (id lookup exited ${id_out.exit_code})")
+        fail record_partial_link_failure(
+            epic_url,
+            linked_urls,
+            sub_url,
+            item_title,
+            "id lookup exited ${id_out.exit_code}",
+            mut outputs,
+            mut cond_values_mut,
+        )
     }
     let cleaned_id = strip_utf8_bom_exec(id_out.stdout).trim()
     let id_obj = std.json.decode_secure_map<std.json.Value>(cleaned_id) catch {
-        std.json.Bad { .. } => {
-            record_output(mut outputs, mut cond_values_mut, "created_sub_issues", std.json.encode(linked_urls))
-            record_output(mut outputs, mut cond_values_mut, "sub_issue_count", "${linked_urls.len()}")
-            record_output(mut outputs, mut cond_values_mut, "unlinked_sub_issue_url", sub_url)
-            fail .StepFailed("partial epic creation failure: epic=${epic_url}, linked=${linked_urls.len()}, unlinked_sub_issue=${sub_url}, failed_at='${item_title}' (invalid JSON from issue id lookup)")
-        },
-        std.sys.IoError { .. } => fail .StepFailed("failed to initialize SecureMap RNG"),
+        std.json.Bad { .. } => fail record_partial_link_failure(
+            epic_url,
+            linked_urls,
+            sub_url,
+            item_title,
+            "invalid JSON from issue id lookup",
+            mut outputs,
+            mut cond_values_mut,
+        ),
+        std.sys.IoError { .. } => fail record_partial_link_failure(
+            epic_url,
+            linked_urls,
+            sub_url,
+            item_title,
+            "failed to initialize SecureMap RNG during issue id lookup",
+            mut outputs,
+            mut cond_values_mut,
+        ),
     }
     let .Some(db_id_v) = id_obj.get_view_str("id") else {
-        record_output(mut outputs, mut cond_values_mut, "created_sub_issues", std.json.encode(linked_urls))
-        record_output(mut outputs, mut cond_values_mut, "sub_issue_count", "${linked_urls.len()}")
-        record_output(mut outputs, mut cond_values_mut, "unlinked_sub_issue_url", sub_url)
-        fail .StepFailed("partial epic creation failure: epic=${epic_url}, linked=${linked_urls.len()}, unlinked_sub_issue=${sub_url}, failed_at='${item_title}' (missing numeric id)")
+        fail record_partial_link_failure(
+            epic_url,
+            linked_urls,
+            sub_url,
+            item_title,
+            "missing numeric id",
+            mut outputs,
+            mut cond_values_mut,
+        )
     }
-    let sub_db_id = parse_pos_u64_json(db_id_v, "sub_issue.id")?
+    let sub_db_id = parse_pos_u64_json(db_id_v, "sub_issue.id") catch {
+        _ => fail record_partial_link_failure(
+            epic_url,
+            linked_urls,
+            sub_url,
+            item_title,
+            "invalid numeric sub-issue id",
+            mut outputs,
+            mut cond_values_mut,
+        ),
+    }
 
     // Step B: Link sub-issue to parent epic via native GitHub Sub-Issues API.
     let link_args: Vec<str> = ["api"]
@@ -2496,19 +2594,32 @@ priv fn link_created_sub_issue(
     link_args.push("sub_issue_id=${sub_db_id}")
 
     let link_out = SmartProcess.run_argv("gh", link_args) catch {
-        e => fail .EffectErr(e),
+        e => fail record_partial_link_failure(
+            epic_url,
+            linked_urls,
+            sub_url,
+            item_title,
+            "sub-issue link effect error: ${format_effect_error_brief(e)}",
+            mut outputs,
+            mut cond_values_mut,
+        ),
     }
     if link_out.exit_code != 0 {
-        record_output(mut outputs, mut cond_values_mut, "created_sub_issues", std.json.encode(linked_urls))
-        record_output(mut outputs, mut cond_values_mut, "sub_issue_count", "${linked_urls.len()}")
-        record_output(mut outputs, mut cond_values_mut, "unlinked_sub_issue_url", sub_url)
-        fail .StepFailed("partial epic creation failure: epic=${epic_url}, linked=${linked_urls.len()}, unlinked_sub_issue=${sub_url}, failed_at='${item_title}' (sub-issue link exited ${link_out.exit_code})")
+        fail record_partial_link_failure(
+            epic_url,
+            linked_urls,
+            sub_url,
+            item_title,
+            "sub-issue link exited ${link_out.exit_code}",
+            mut outputs,
+            mut cond_values_mut,
+        )
     }
 
     (sub_url, 2u64)
 }
 
-pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str, TypedValue>, dry_run: bool) -> ExecutionResult needs { SmartProcess, SmartFs, SmartLedger, std.sys.Fs, std.sys.Random } fails { ExecError } {
+pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str, TypedValue>, dry_run: bool) -> ExecutionResult needs { SmartProcess, SmartFs, SmartLedger, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { ExecError } {
     if !manifest.enabled {
         fail .Disabled("smartscript '${manifest.skill_id}' is disabled")
     }
@@ -2626,7 +2737,21 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
                     }
                     let (program, argv) = expand_native_command_argv(step, inputs, cond_values, .Some(clean_item.clone()))?
                     let step_out = SmartProcess.run_argv(program, argv) catch {
-                        e => fail .EffectErr(e),
+                        e => {
+                            if per_item_link {
+                                let epic_url = lookup_condition_value(cond_values, "outputs.epic_url") ?? ""
+                                fail record_partial_link_failure(
+                                    epic_url,
+                                    linked_urls,
+                                    "",
+                                    clean_item,
+                                    "create effect error: ${format_effect_error_brief(e)}",
+                                    mut outputs,
+                                    mut cond_values,
+                                )
+                            }
+                            fail .EffectErr(e)
+                        },
                     }
                     steps_executed += 1
                     last_stdout = step_out.stdout.clone()

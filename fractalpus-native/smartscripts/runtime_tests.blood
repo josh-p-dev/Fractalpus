@@ -487,7 +487,7 @@ test "manifest: parses real ci-unblock and retire-and-prune JSON formats" {
 }
 
 test "execute_manifest: dry_run skips SmartProcess and records ledger entry" {
-    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs } {
         let manifest = parse_manifest_json(make_ci_unblock_json())?
         let inputs = parse_input_pairs(["repo_root=/repo", "run_id=51884702668", "dry_run=true"], manifest.input_schema)?
 
@@ -532,7 +532,7 @@ test "execute_manifest: dry_run skips SmartProcess and records ledger entry" {
 }
 
 test "execute_manifest: live in-memory execution runs argv steps and records ledger" {
-    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs } {
         let manifest = parse_manifest_json(make_retire_and_prune_json())?
         let inputs = parse_input_pairs(["repo_root=/repo", "lane_id=lane-2a", "dry_run=false"], manifest.input_schema)?
 
@@ -586,7 +586,7 @@ test "execute_manifest: live in-memory execution runs argv steps and records led
 }
 
 test "execute_manifest: optional mismatches latch the first failure and revoke ledger savings" {
-    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs } {
         let manifest = parse_manifest_json("""
         {
           "skill_id": "optional-mismatches",
@@ -624,7 +624,7 @@ test "execute_manifest: optional mismatches latch the first failure and revoke l
 }
 
 test "execute_manifest: precondition failure and disabled manifest fail closed" {
-    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs } {
         let manifest = parse_manifest_json(make_ci_unblock_json())?
         let empty_inputs = parse_input_pairs(["repo_root=   ", "run_id=51884702668"], manifest.input_schema)?
 
@@ -664,7 +664,7 @@ test "execute_manifest: precondition failure and disabled manifest fail closed" 
 }
 
 test "execute_manifest: fs_read step uses SmartFs.MemWith" {
-    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs } {
         let fs_params = std.SecureMap.new<str, str>()?
         fs_params.insert("path", "{{repo_root}}/status.txt")
         let manifest = SmartScriptManifest {
@@ -707,7 +707,7 @@ test "execute_manifest: fs_read step uses SmartFs.MemWith" {
 }
 
 test "execute_manifest: empty steps null-work records zero executed and zero tokens_saved" {
-    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs } {
         let manifest = SmartScriptManifest {
             skill_id: "null-work-empty",
             workflow_name: "Empty Steps Null Work",
@@ -754,7 +754,7 @@ test "execute_manifest: empty steps null-work records zero executed and zero tok
 // =========================================================================
 
 test "fleet pack e2e [1/6]: retire-and-prune validates DONE.json, unregisters, archives shift card, and cleans worktree" {
-    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs } {
         let manifest = load_real_fleet_pack_manifest("retire-and-prune")?
 
         // (A) Invalid/non-terminal DONE.json MUST fail BEFORE unregister is ever called.
@@ -851,7 +851,7 @@ test "fleet pack e2e [1/6]: retire-and-prune validates DONE.json, unregisters, a
 }
 
 test "fleet pack e2e [2/6]: pre-pr-verify executes requested pytest_targets scoped to repo_root and skips when empty or skipped" {
-    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs } {
         let manifest = load_real_fleet_pack_manifest("pre-pr-verify")?
 
         // (A) When pytest_targets is supplied with skip_pytest=false, pytest MUST execute scoped to repo_root!
@@ -933,7 +933,7 @@ test "fleet pack e2e [2/6]: pre-pr-verify executes requested pytest_targets scop
 }
 
 test "fleet pack e2e [3/6]: ci-unblock scopes gh commands via repo_root origin and classifies logs" {
-    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs } {
         let manifest = load_real_fleet_pack_manifest("ci-unblock")?
 
         // (A) Omitting both run_id and log_path fails closed at precondition.
@@ -1008,7 +1008,7 @@ test "fleet pack e2e [3/6]: ci-unblock scopes gh commands via repo_root origin a
 }
 
 test "fleet pack e2e [4/6]: merge-closeout scopes gh to repo_root origin, pins headRefOid, and archives lane card" {
-    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs } {
         let manifest = load_real_fleet_pack_manifest("merge-closeout")?
 
         // (A) Omitted pr_number (0) fails closed at precondition.
@@ -1078,10 +1078,10 @@ test "fleet pack e2e [4/6]: merge-closeout scopes gh to repo_root origin, pins h
         })
         assert bad_head_calls == 2
 
-        // (D) Full happy path scopes all gh calls to github.com/org-b/repo-b, pins merge commit, and archives lane card with real UTC timestamp!
+        // (D) Full happy path scopes all gh calls to github.com/org-b/repo-b, pins merge commit, and archives lane card with real current UTC timestamp (ignoring stale directory timestamp)!
         std.sys.Fs.make_dir_all("/repo-b/.ops/shifts")?
-        std.sys.write_text("/repo-b/.ops/bus_directory.json", "{\"schema_version\":\"1.0\",\"updated_at_utc\":\"2026-12-26T18:00:00Z\",\"entries\":{},\"topics\":{}}")?
-        std.sys.write_text("/repo-b/.ops/shifts/lane-s3.json", "{\"conversation_id\":\"lane-s3\",\"active\":true,\"status\":\"active\"}")?
+        std.sys.write_text("/repo-b/.ops/bus_directory.json", "{\"schema_version\":\"1.0\",\"updated_at_utc\":\"2020-01-02T03:04:05Z\",\"entries\":{},\"topics\":{}}")?
+        std.sys.write_text("/repo-b/.ops/shifts/lane-s3.json", "{\"conversation_id\":\"lane-s3\",\"active\":true,\"status\":\"active\",\"updated_utc\":\"2020-01-02T03:00:00Z\"}")?
         let ok_inputs = parse_input_pairs(
             [
                 "repo_root=/repo-b",
@@ -1130,8 +1130,21 @@ test "fleet pack e2e [4/6]: merge-closeout scopes gh to repo_root origin, pins h
         let archived = std.sys.Fs.read_text("/repo-b/.ops/shifts/lane-s3.json")?
         assert archived.contains("\"retired\":true")
         assert archived.contains("\"status\":\"retired\"")
-        assert archived.contains("\"retired_utc\":\"2026-12-26T18:00:00Z\"")
         assert !archived.contains("archived-native")
+        assert !archived.contains("1970-01-01T00:00:00Z")
+        assert !archived.contains("\"retired_utc\":\"2020-01-02T03:04:05Z\"")
+        assert !archived.contains("\"retired_utc\":\"2020-01-02T03:00:00Z\"")
+        let archived_val = std.json.Value.parse(archived) catch {
+            std.json.Bad { .. } => { assert false; return },
+        }
+        let ret_ts_str = obj_str_field(archived_val, "retired_utc")
+        let arc_ts_str = obj_str_field(archived_val, "archived_utc")
+        assert is_real_archive_timestamp(ret_ts_str)
+        assert is_real_archive_timestamp(arc_ts_str)
+        let parsed_ret = std.time.parse_rfc3339(ret_ts_str)?
+        let now_wall = std.sys.Clock.wall()
+        let delta_ns: i64 = if now_wall.ns >= parsed_ret.ns { now_wall.ns - parsed_ret.ns } else { parsed_ret.ns - now_wall.ns }
+        assert delta_ns < 120_000_000_000i64
 
         let calls = std.sync.Shared.with_mutex<MemProcessState, Vec<str>>(ok_check, { mut st: MemProcessState =>
             st.calls.clone()
@@ -1151,7 +1164,7 @@ test "fleet pack e2e [4/6]: merge-closeout scopes gh to repo_root origin, pins h
 }
 
 test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial failure, and runs genuine live board audit" {
-    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs } {
         let manifest = load_real_fleet_pack_manifest("seed-epic-tree")?
 
         // (A) Happy path: creates epic, creates AND links 2 sub-issues via gh api, and runs live gh board audit.
@@ -1190,7 +1203,7 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
             ExecOutput { exit_code: 0, stdout: "{\"id\":9002,\"number\":2602}", stderr: "" },
         )
         ps.with_response(
-            "gh issue list -R github.com/org/proj --state open --limit 1000 --json number,title,body,comments,labels,state",
+            "gh issue list -R github.com/org/proj --state all --limit 1000 --json number,title,body,comments,labels,state",
             ExecOutput {
                 exit_code: 0,
                 stdout: "[{\"number\":2600,\"title\":\"Stage 3 Native\",\"body\":\"\",\"comments\":[],\"state\":\"OPEN\",\"labels\":[{\"name\":\"status:ready\"}]}]",
@@ -1232,7 +1245,7 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
         assert calls[5] == "gh issue create -R github.com/org/proj --title Add e2e tests --body Sub-issue of https://github.com/org/proj/issues/2600"
         assert calls[6] == "gh api --hostname github.com repos/org/proj/issues/2602"
         assert calls[7] == "gh api --hostname github.com repos/org/proj/issues/2600/sub_issues --method POST -F sub_issue_id=9002"
-        assert calls[8] == "gh issue list -R github.com/org/proj --state open --limit 1000 --json number,title,body,comments,labels,state"
+        assert calls[8] == "gh issue list -R github.com/org/proj --state all --limit 1000 --json number,title,body,comments,labels,state"
         assert calls[9] == "gh pr list -R github.com/org/proj --state merged --limit 1000 --json number,title,body,closingIssuesReferences"
 
         // (B) Partial epic creation regression (Astra P2 #8):
@@ -1291,7 +1304,153 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
         // Stopped immediately on Child 2 link failure: never created Child 3 or ran board audit!
         assert p_calls.len() == 8
 
-        // (C) Genuine live board audit fails closed on status_conflict P0, relation_cycle P0, PR body closing ref P0, and truncation (Astra P1 #3)!
+        // (B2) Partial-link diagnostics on invalid numeric `id` AND `EffectErr` paths (Astra P2 #8)!
+        let bad_id_ps = MemProcessState.new()
+        bad_id_ps.with_response(
+            "git -C /repo remote get-url origin",
+            ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj.git\n", stderr: "" },
+        )
+        bad_id_ps.with_response(
+            "gh issue create -R github.com/org/proj --title Stage 3 Native --body Epic: Stage 3 Native",
+            ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2610\n", stderr: "" },
+        )
+        bad_id_ps.with_response(
+            "gh issue create -R github.com/org/proj --title Child 1 --body Sub-issue of https://github.com/org/proj/issues/2610",
+            ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2611\n", stderr: "" },
+        )
+        bad_id_ps.with_response(
+            "gh api --hostname github.com repos/org/proj/issues/2611",
+            ExecOutput { exit_code: 0, stdout: "{\"id\":9101,\"number\":2611}", stderr: "" },
+        )
+        bad_id_ps.with_response(
+            "gh issue create -R github.com/org/proj --title Child 2 --body Sub-issue of https://github.com/org/proj/issues/2610",
+            ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2612\n", stderr: "" },
+        )
+        bad_id_ps.with_response(
+            "gh api --hostname github.com repos/org/proj/issues/2612",
+            ExecOutput { exit_code: 0, stdout: "{\"id\":\"not-a-number\",\"number\":2612}", stderr: "" },
+        )
+        let bad_id_res = provide {
+            SmartProcess.MemWith(bad_id_ps),
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(manifest, partial_inputs, false)
+        }
+        if bad_id_res is .Err(.StepFailed(msg)) {
+            assert msg.contains("partial epic creation failure:")
+            assert msg.contains("epic=https://github.com/org/proj/issues/2610")
+            assert msg.contains("linked=1")
+            assert msg.contains("unlinked_sub_issue=https://github.com/org/proj/issues/2612")
+            assert msg.contains("failed_at='Child 2'")
+        } else {
+            assert false
+        }
+
+        // Direct unit check on link_created_sub_issue confirming outputs + wrapped StepFailed on invalid `id` AND `EffectErr`!
+        let unit_cond = std.SecureMap.new<str, str>()?
+        unit_cond.insert("outputs.epic_url", "https://github.com/org/proj/issues/2610")
+        unit_cond.insert("outputs.epic_number", "2610")
+        unit_cond.insert("outputs.repo_owner_name", "org/proj")
+        unit_cond.insert("outputs.repo_host", "github.com")
+        let linked_so_far: Vec<str> = ["https://github.com/org/proj/issues/2611"]
+
+        let bad_id_out = std.SecureMap.new<str, str>()?
+        let bad_id_cond_mut = unit_cond.clone()
+        let unit_bad_id_ps = MemProcessState.new()
+        unit_bad_id_ps.with_response(
+            "gh api --hostname github.com repos/org/proj/issues/2612",
+            ExecOutput { exit_code: 0, stdout: "{\"id\":0,\"number\":2612}", stderr: "" },
+        )
+        let unit_bad_id_res = provide { SmartProcess.MemWith(unit_bad_id_ps) } {
+            try link_created_sub_issue(
+                manifest.steps[2],
+                "Child 2",
+                "https://github.com/org/proj/issues/2612\n",
+                unit_cond,
+                linked_so_far,
+                mut bad_id_out,
+                mut bad_id_cond_mut,
+            )
+        }
+        if unit_bad_id_res is .Err(.StepFailed(msg)) {
+            assert msg.contains("partial epic creation failure:")
+            assert msg.contains("unlinked_sub_issue=https://github.com/org/proj/issues/2612")
+            assert msg.contains("failed_at='Child 2'")
+        } else {
+            assert false
+        }
+        assert bad_id_out.get_view_str("sub_issue_count") is .Some("1")
+        assert bad_id_out.get_view_str("unlinked_sub_issue_url") is .Some("https://github.com/org/proj/issues/2612")
+        assert bad_id_out.get_view_str("created_sub_issues") is .Some(cs) && cs.contains("2611")
+
+        // EffectErr on Step A (id lookup) and Step B (sub_issues POST) MUST record partial diagnostics & wrap error!
+        let eff_id_out = std.SecureMap.new<str, str>()?
+        let eff_id_cond_mut = unit_cond.clone()
+        let eff_id_res = provide {
+            SmartProcess.FailOnCommand(
+                MemProcessState.new(),
+                "gh api --hostname github.com repos/org/proj/issues/2612",
+            )
+        } {
+            try link_created_sub_issue(
+                manifest.steps[2],
+                "Child 2",
+                "https://github.com/org/proj/issues/2612\n",
+                unit_cond,
+                linked_so_far,
+                mut eff_id_out,
+                mut eff_id_cond_mut,
+            )
+        }
+        if eff_id_res is .Err(.StepFailed(msg)) {
+            assert msg.contains("partial epic creation failure:")
+            assert msg.contains("epic=https://github.com/org/proj/issues/2610")
+            assert msg.contains("linked=1")
+            assert msg.contains("unlinked_sub_issue=https://github.com/org/proj/issues/2612")
+            assert msg.contains("failed_at='Child 2'")
+        } else {
+            assert false
+        }
+        assert eff_id_out.get_view_str("sub_issue_count") is .Some("1")
+        assert eff_id_out.get_view_str("unlinked_sub_issue_url") is .Some("https://github.com/org/proj/issues/2612")
+
+        let eff_link_ps = MemProcessState.new()
+        eff_link_ps.with_response(
+            "gh api --hostname github.com repos/org/proj/issues/2612",
+            ExecOutput { exit_code: 0, stdout: "{\"id\":9102,\"number\":2612}", stderr: "" },
+        )
+        let eff_link_out = std.SecureMap.new<str, str>()?
+        let eff_link_cond_mut = unit_cond.clone()
+        let eff_link_res = provide {
+            SmartProcess.FailOnCommand(
+                eff_link_ps,
+                "gh api --hostname github.com repos/org/proj/issues/2610/sub_issues --method POST -F sub_issue_id=9102",
+            )
+        } {
+            try link_created_sub_issue(
+                manifest.steps[2],
+                "Child 2",
+                "https://github.com/org/proj/issues/2612\n",
+                unit_cond,
+                linked_so_far,
+                mut eff_link_out,
+                mut eff_link_cond_mut,
+            )
+        }
+        if eff_link_res is .Err(.StepFailed(msg)) {
+            assert msg.contains("partial epic creation failure:")
+            assert msg.contains("epic=https://github.com/org/proj/issues/2610")
+            assert msg.contains("linked=1")
+            assert msg.contains("unlinked_sub_issue=https://github.com/org/proj/issues/2612")
+            assert msg.contains("failed_at='Child 2'")
+        } else {
+            assert false
+        }
+        assert eff_link_out.get_view_str("sub_issue_count") is .Some("1")
+        assert eff_link_out.get_view_str("unlinked_sub_issue_url") is .Some("https://github.com/org/proj/issues/2612")
+
+        // (C) Scripted board audit fails closed on status_conflict P0, open+closed relation_cycle P0, PR body closing ref P0, and issue/comment truncation (Astra P1 #3)!
         let conflict_inputs = parse_input_pairs(
             ["repo_root=/repo", "epic_title=Audit Check"],
             manifest.input_schema,
@@ -1306,7 +1465,7 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
             ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2620\n", stderr: "" },
         )
         conflict_ps.with_response(
-            "gh issue list -R github.com/org/proj --state open --limit 1000 --json number,title,body,comments,labels,state",
+            "gh issue list -R github.com/org/proj --state all --limit 1000 --json number,title,body,comments,labels,state",
             ExecOutput {
                 exit_code: 0,
                 stdout: "[{\"number\":2620,\"title\":\"Conflict\",\"body\":\"\",\"comments\":[],\"state\":\"OPEN\",\"labels\":[{\"name\":\"status:ready\"},{\"name\":\"status:in-progress\"}]}]",
@@ -1326,7 +1485,7 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
         }
         assert conflict_res is .Err(.StepFailed(_))
 
-        // Reciprocal depends_on markers in issue body/comments MUST produce relation_cycle P0 and fail closed!
+        // Reciprocal depends_on markers across MIXED OPEN + CLOSED issues MUST produce relation_cycle P0 and fail closed!
         let cycle_ps = MemProcessState.new()
         cycle_ps.with_response(
             "git -C /repo remote get-url origin",
@@ -1337,10 +1496,10 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
             ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2622\n", stderr: "" },
         )
         cycle_ps.with_response(
-            "gh issue list -R github.com/org/proj --state open --limit 1000 --json number,title,body,comments,labels,state",
+            "gh issue list -R github.com/org/proj --state all --limit 1000 --json number,title,body,comments,labels,state",
             ExecOutput {
                 exit_code: 0,
-                stdout: "[{\"number\":10,\"title\":\"A\",\"body\":\"<!-- fractalpus:relation kind=depends_on target=#11 -->\",\"comments\":[],\"state\":\"OPEN\",\"labels\":[{\"name\":\"status:ready\"}]},{\"number\":11,\"title\":\"B\",\"body\":\"\",\"comments\":[{\"body\":\"<!-- fractalpus:relation kind=depends_on target=#10 -->\"}],\"state\":\"OPEN\",\"labels\":[{\"name\":\"status:ready\"}]}]",
+                stdout: "[{\"number\":10,\"title\":\"A\",\"body\":\"<!-- fractalpus:relation kind=depends_on target=#11 -->\",\"comments\":[],\"state\":\"OPEN\",\"labels\":[{\"name\":\"status:ready\"}]},{\"number\":11,\"title\":\"B\",\"body\":\"\",\"comments\":[{\"body\":\"<!-- fractalpus:relation kind=depends_on target=#10 -->\"}],\"state\":\"CLOSED\",\"labels\":[]}]",
                 stderr: "",
             },
         )
@@ -1357,6 +1516,74 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
         }
         assert cycle_res is .Err(.StepFailed(_))
 
+        // 100-comment truncation (gh CLI nested cap=100) AND pageInfo.hasNextPage=true MUST fail closed!
+        let c100_buf = std.bytes.Bytes.new()
+        c100_buf.push_str("[{\"number\":2624,\"title\":\"Busy\",\"body\":\"\",\"state\":\"OPEN\",\"labels\":[],\"comments\":[")
+        for cidx in 0u64..100u64 {
+            if cidx > 0u64 {
+                c100_buf.push_byte(',')
+            }
+            c100_buf.push_str("{\"body\":\"note ${cidx}\"}")
+        }
+        c100_buf.push_str("]}]")
+        let c100_json = c100_buf.to_str() ?? "[]"
+        let c100_ps = MemProcessState.new()
+        c100_ps.with_response(
+            "git -C /repo remote get-url origin",
+            ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj.git\n", stderr: "" },
+        )
+        c100_ps.with_response(
+            "gh issue create -R github.com/org/proj --title Audit Check --body Epic: Audit Check",
+            ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2624\n", stderr: "" },
+        )
+        c100_ps.with_response(
+            "gh issue list -R github.com/org/proj --state all --limit 1000 --json number,title,body,comments,labels,state",
+            ExecOutput { exit_code: 0, stdout: c100_json, stderr: "" },
+        )
+        let c100_res = provide {
+            SmartProcess.MemWith(c100_ps),
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(manifest, conflict_inputs, false)
+        }
+        if c100_res is .Err(.StepFailed(msg)) {
+            assert msg.contains("truncated")
+            assert msg.contains("comments")
+        } else {
+            assert false
+        }
+
+        let page_ps = MemProcessState.new()
+        page_ps.with_response(
+            "git -C /repo remote get-url origin",
+            ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj.git\n", stderr: "" },
+        )
+        page_ps.with_response(
+            "gh issue create -R github.com/org/proj --title Audit Check --body Epic: Audit Check",
+            ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2625\n", stderr: "" },
+        )
+        page_ps.with_response(
+            "gh issue list -R github.com/org/proj --state all --limit 1000 --json number,title,body,comments,labels,state",
+            ExecOutput {
+                exit_code: 0,
+                stdout: "[{\"number\":2625,\"title\":\"Paged\",\"body\":\"\",\"state\":\"OPEN\",\"labels\":[],\"comments\":{\"nodes\":[{\"body\":\"hi\"}],\"pageInfo\":{\"hasNextPage\":true}}}]",
+                stderr: "",
+            },
+        )
+        let page_res = provide {
+            SmartProcess.MemWith(page_ps),
+            SmartFs.Mem,
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(manifest, conflict_inputs, false)
+        }
+        if page_res is .Err(.StepFailed(msg)) {
+            assert msg.contains("hasNextPage")
+        } else {
+            assert false
+        }
+
         // Merged PR referencing an open issue via PR body `Closes #2621` (even when closingIssuesReferences is empty) MUST fail closed as P0!
         let unclosed_ps = MemProcessState.new()
         unclosed_ps.with_response(
@@ -1368,7 +1595,7 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
             ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2621\n", stderr: "" },
         )
         unclosed_ps.with_response(
-            "gh issue list -R github.com/org/proj --state open --limit 1000 --json number,title,body,comments,labels,state",
+            "gh issue list -R github.com/org/proj --state all --limit 1000 --json number,title,body,comments,labels,state",
             ExecOutput {
                 exit_code: 0,
                 stdout: "[{\"number\":2621,\"title\":\"Still Open\",\"body\":\"\",\"comments\":[],\"state\":\"OPEN\",\"labels\":[{\"name\":\"status:in-review\"}]}]",
@@ -1413,7 +1640,7 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
             ExecOutput { exit_code: 0, stdout: "https://github.com/org/proj/issues/2623\n", stderr: "" },
         )
         trunc_ps.with_response(
-            "gh issue list -R github.com/org/proj --state open --limit 1000 --json number,title,body,comments,labels,state",
+            "gh issue list -R github.com/org/proj --state all --limit 1000 --json number,title,body,comments,labels,state",
             ExecOutput { exit_code: 0, stdout: trunc_json, stderr: "" },
         )
         let trunc_res = provide {
@@ -1428,7 +1655,7 @@ test "fleet pack e2e [5/6]: seed-epic-tree links sub-issues, handles partial fai
 }
 
 test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and stale role, rebinds child cards, and archives predecessor" {
-    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs } {
         let manifest = load_real_fleet_pack_manifest("shift-rotate")?
         let ok_inputs = parse_input_pairs(
             ["repo_root=/repo", "old_shift_id=shift-35", "new_shift_id=shift-36"],
@@ -1470,15 +1697,15 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
         }
         assert retired_res is .Err(.StepFailed(_))
 
-        // Install active successor card, active predecessor card, active child card, retired child card, and shift manifest
-        // (manifest includes successor with parent_conversation_id=shift-35 + retired child + active child + predecessor!).
+        // Install active successor card, active predecessor card, active child card, retired child card,
+        // PLUS divergent-state children (Astra P1 #5a: card-retired-only + manifest-retired-only), and shift manifest!
         std.sys.write_text(
             "/repo/.ops/shifts/shift-36.json",
             "{\"conversation_id\":\"shift-36\",\"parent_conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\",\"level\":\"L0\"}",
         )?
         std.sys.write_text(
             "/repo/.ops/shifts/shift-35.json",
-            "{\"conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\",\"level\":\"L0\",\"updated_utc\":\"2026-12-26T17:00:00Z\"}",
+            "{\"conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\",\"level\":\"L0\",\"updated_utc\":\"2020-01-02T03:04:05Z\"}",
         )?
         std.sys.write_text(
             "/repo/.ops/shifts/child-l1.json",
@@ -1489,8 +1716,16 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
             "{\"conversation_id\":\"retired-child\",\"parent_conversation_id\":\"shift-35\",\"active\":false,\"retired\":true,\"status\":\"retired\"}",
         )?
         std.sys.write_text(
+            "/repo/.ops/shifts/card-retired-only.json",
+            "{\"conversation_id\":\"card-retired-only\",\"parent_conversation_id\":\"shift-35\",\"active\":false,\"retired\":true,\"status\":\"retired\"}",
+        )?
+        std.sys.write_text(
+            "/repo/.ops/shifts/manifest-retired-only.json",
+            "{\"conversation_id\":\"manifest-retired-only\",\"parent_conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\"}",
+        )?
+        std.sys.write_text(
             "/repo/.ops/shifts/manifest.json",
-            "{\"parent_conversation_id\":\"shift-35\",\"conversations\":[{\"conversation_id\":\"child-l1\",\"parent_conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\"},{\"conversation_id\":\"retired-child\",\"parent_conversation_id\":\"shift-35\",\"retired\":true,\"status\":\"retired\"},{\"conversation_id\":\"shift-36\",\"parent_conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\"},{\"conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\"}]}",
+            "{\"parent_conversation_id\":\"shift-35\",\"conversations\":[{\"conversation_id\":\"child-l1\",\"parent_conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\"},{\"conversation_id\":\"retired-child\",\"parent_conversation_id\":\"shift-35\",\"retired\":true,\"status\":\"retired\"},{\"conversation_id\":\"card-retired-only\",\"parent_conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\"},{\"conversation_id\":\"manifest-retired-only\",\"parent_conversation_id\":\"shift-35\",\"retired\":true,\"status\":\"retired\"},{\"conversation_id\":\"shift-36\",\"parent_conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\"},{\"conversation_id\":\"shift-35\",\"active\":true,\"status\":\"active\"}]}",
         )?
 
         // (C) Empty resolve [] OR raw_uuid passthrough MUST fail BEFORE rebind (Astra P1 #4)!
@@ -1582,8 +1817,56 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
         assert untouched_manifest.contains("\"parent_conversation_id\":\"shift-35\"")
         assert !untouched_manifest.contains("previous_parent_conversation_id")
 
+        // (D2) Exact role-key + case-variant conflict regressions (Astra P1 #4a):
+        // Distinct `@L0` + `@l0` entries where either exact `@l0` OR case-variant `@L0` points to != shift-36 MUST fail closed!
+        let case_payloads: Vec<str> = [
+            "{\"schema_version\":\"1.0\",\"updated_at_utc\":\"2020-01-02T03:05:00Z\",\"entries\":{\"@L0\":{\"role_key\":\"@L0\",\"conversation_id\":\"shift-36\"},\"@l0\":{\"role_key\":\"@l0\",\"conversation_id\":\"shift-35\"}},\"topics\":{}}",
+            "{\"schema_version\":\"1.0\",\"updated_at_utc\":\"2020-01-02T03:05:00Z\",\"entries\":{\"@l0\":{\"role_key\":\"@l0\",\"conversation_id\":\"shift-36\"},\"@L0\":{\"role_key\":\"@L0\",\"conversation_id\":\"shift-35\"}},\"topics\":{}}",
+            "{\"schema_version\":\"1.0\",\"updated_at_utc\":\"2020-01-02T03:05:00Z\",\"entries\":{\"@L0\":{\"role_key\":\"@L0\",\"conversation_id\":\"shift-36\"}},\"topics\":{}}",
+        ]
+        for bad_dir_json in case_payloads {
+            let cv_ps = MemProcessState.new()
+            cv_ps.with_response(
+                "fractalpus-native bus-comms directory resolve --ops-dir /repo/.ops --shifts-dir /repo/.ops/shifts --address shift-36",
+                ExecOutput {
+                    exit_code: 0,
+                    stdout: "[{\"conversation_id\":\"shift-36\",\"source\":\"shift_card\"}]",
+                    stderr: "",
+                },
+            )
+            cv_ps.with_response(
+                "fractalpus-native bus-comms directory rebind --ops-dir /repo/.ops --role-key @l0 --new-cid shift-36 --old-cid shift-35",
+                ExecOutput {
+                    exit_code: 0,
+                    stdout: "{\"role_key\":\"@l0\",\"conversation_id\":\"shift-36\"}",
+                    stderr: "",
+                },
+            )
+            cv_ps.with_response(
+                "fractalpus-native bus-comms directory load --ops-dir /repo/.ops",
+                ExecOutput {
+                    exit_code: 0,
+                    stdout: bad_dir_json.clone(),
+                    stderr: "",
+                },
+            )
+            let cv_res = provide {
+                SmartProcess.MemWith(cv_ps),
+                SmartFs.Host,
+                SmartLedger.Mem,
+            } {
+                try execute_manifest(manifest, ok_inputs, false)
+            }
+            assert cv_res is .Err(.StepFailed(_))
+        }
+        // Child card and manifest MUST still be completely unmutated after case-variant rejections!
+        let still_untouched = std.sys.Fs.read_text("/repo/.ops/shifts/child-l1.json")?
+        assert still_untouched.contains("\"parent_conversation_id\":\"shift-35\"")
+        assert !still_untouched.contains("shift-36")
+
         // (E) Happy path with BOTH active L0 cards on disk: confirms exact directory role owner BEFORE child rebind,
-        // skips retired child + prevents successor self-parenting in manifest, unregisters & archives shift-35 with real RFC-3339 UTC!
+        // skips retired child + divergent-state retired children + prevents successor self-parenting in manifest,
+        // unregisters & archives shift-35 with real current wall-clock RFC-3339 UTC!
         let ok_ps = MemProcessState.new()
         ok_ps.with_response(
             "fractalpus-native bus-comms directory resolve --ops-dir /repo/.ops --shifts-dir /repo/.ops/shifts --address shift-36",
@@ -1597,7 +1880,7 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
             "fractalpus-native bus-comms directory rebind --ops-dir /repo/.ops --role-key @l0 --new-cid shift-36 --old-cid shift-35",
             ExecOutput {
                 exit_code: 0,
-                stdout: "{\"role_key\":\"@l0\",\"conversation_id\":\"shift-36\",\"rebound_at_utc\":\"2026-12-26T18:45:00Z\",\"updated_at_utc\":\"2026-12-26T18:45:00Z\"}",
+                stdout: "{\"role_key\":\"@l0\",\"conversation_id\":\"shift-36\",\"rebound_at_utc\":\"2020-01-02T03:05:00Z\",\"updated_at_utc\":\"2020-01-02T03:05:00Z\"}",
                 stderr: "",
             },
         )
@@ -1605,7 +1888,7 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
             "fractalpus-native bus-comms directory load --ops-dir /repo/.ops",
             ExecOutput {
                 exit_code: 0,
-                stdout: "{\"schema_version\":\"1.0\",\"updated_at_utc\":\"2026-12-26T18:45:00Z\",\"entries\":{\"@l0\":{\"role_key\":\"@l0\",\"conversation_id\":\"shift-36\",\"updated_at_utc\":\"2026-12-26T18:45:00Z\"}},\"topics\":{}}",
+                stdout: "{\"schema_version\":\"1.0\",\"updated_at_utc\":\"2020-01-02T03:05:00Z\",\"entries\":{\"@l0\":{\"role_key\":\"@l0\",\"conversation_id\":\"shift-36\",\"updated_at_utc\":\"2020-01-02T03:05:00Z\"}},\"topics\":{}}",
                 stderr: "",
             },
         )
@@ -1624,7 +1907,7 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
         assert res.outputs.get_view_str("successor_card_active") is .Some("true")
         assert res.outputs.get_view_str("successor_resolved") is .Some("true")
         assert res.outputs.get_view_str("role_owner_verified") is .Some("true")
-        // Only the 1 active child (child-l1) is rebound; retired-child and shift-36 are untouched!
+        // Only the 1 active child (child-l1) is rebound; retired-child, card-retired-only, manifest-retired-only, and shift-36 are untouched!
         assert res.outputs.get_view_str("rebound_children_count") is .Some("1")
         assert res.outputs.get_view_str("archived_cards_count") is .Some("1")
 
@@ -1632,10 +1915,16 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
         assert updated_child.contains("\"parent_conversation_id\":\"shift-36\"")
         assert updated_child.contains("\"previous_parent_conversation_id\":\"shift-35\"")
 
-        // Retired child card MUST NOT be rebound (Astra P1 #5a)!
+        // Retired child card AND both divergent-state children MUST NOT be rebound (Astra P1 #5a)!
         let kept_retired_child = std.sys.Fs.read_text("/repo/.ops/shifts/retired-child.json")?
         assert kept_retired_child.contains("\"parent_conversation_id\":\"shift-35\"")
         assert !kept_retired_child.contains("\"parent_conversation_id\":\"shift-36\"")
+        let kept_card_retired_only = std.sys.Fs.read_text("/repo/.ops/shifts/card-retired-only.json")?
+        assert kept_card_retired_only.contains("\"parent_conversation_id\":\"shift-35\"")
+        assert !kept_card_retired_only.contains("\"parent_conversation_id\":\"shift-36\"")
+        let kept_manifest_retired_only = std.sys.Fs.read_text("/repo/.ops/shifts/manifest-retired-only.json")?
+        assert kept_manifest_retired_only.contains("\"parent_conversation_id\":\"shift-35\"")
+        assert !kept_manifest_retired_only.contains("\"parent_conversation_id\":\"shift-36\"")
 
         // Successor card MUST NOT become its own parent!
         let kept_successor = std.sys.Fs.read_text("/repo/.ops/shifts/shift-36.json")?
@@ -1648,16 +1937,29 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
         assert archived_pred.contains("\"active\":false")
         assert archived_pred.contains("\"status\":\"retired\"")
         assert archived_pred.contains("\"successor_cid\":\"shift-36\"")
-        assert archived_pred.contains("\"retired_utc\":\"2026-12-26T18:45:00Z\"")
-        assert archived_pred.contains("\"archived_utc\":\"2026-12-26T18:45:00Z\"")
         assert !archived_pred.contains("archived-native")
+        assert !archived_pred.contains("1970-01-01T00:00:00Z")
+        assert !archived_pred.contains("\"retired_utc\":\"2020-01-02T03:04:05Z\"")
+        assert !archived_pred.contains("\"retired_utc\":\"2020-01-02T03:05:00Z\"")
+        let pred_val = std.json.Value.parse(archived_pred) catch {
+            std.json.Bad { .. } => { assert false; return },
+        }
+        let pred_ret_ts = obj_str_field(pred_val, "retired_utc")
+        let pred_arc_ts = obj_str_field(pred_val, "archived_utc")
+        assert is_real_archive_timestamp(pred_ret_ts)
+        assert is_real_archive_timestamp(pred_arc_ts)
+        let parsed_pred_ts = std.time.parse_rfc3339(pred_ret_ts)?
+        let now_ts = std.sys.Clock.wall()
+        let pred_delta_ns: i64 = if now_ts.ns >= parsed_pred_ts.ns { now_ts.ns - parsed_pred_ts.ns } else { parsed_pred_ts.ns - now_ts.ns }
+        assert pred_delta_ns < 120_000_000_000i64
 
-        // Verify manifest: active child rebound, predecessor retired with RFC-3339 UTC,
-        // successor NOT self-parented, retired child NOT rebound!
+        // Verify manifest: active child rebound, predecessor retired with real current RFC-3339 UTC,
+        // successor NOT self-parented, retired child AND both divergent-state children NOT rebound!
         let updated_manifest = std.sys.Fs.read_text("/repo/.ops/shifts/manifest.json")?
         assert updated_manifest.contains("\"parent_conversation_id\":\"shift-36\"")
         assert updated_manifest.contains("\"retired\":true")
         assert !updated_manifest.contains("archived-native")
+        assert !updated_manifest.contains("1970-01-01T00:00:00Z")
         let manifest_val = std.json.Value.parse(updated_manifest) catch {
             std.json.Bad { .. } => { assert false; return },
         }
@@ -1674,7 +1976,7 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
                 }
                 if ecid == "child-l1" {
                     assert epar == "shift-36"
-                } else if ecid == "retired-child" {
+                } else if ecid == "retired-child" || ecid == "card-retired-only" || ecid == "manifest-retired-only" {
                     assert epar == "shift-35"
                 } else if ecid == "shift-36" {
                     assert epar == "shift-35"
@@ -1691,11 +1993,12 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
         assert calls[2] == "fractalpus-native bus-comms directory load --ops-dir /repo/.ops"
         assert calls[3] == "fractalpus-native bus-comms directory unregister --ops-dir /repo/.ops --target shift-35"
 
-        // (F) Relative repo_root regression (Astra P1 #6): repo_root="work" MUST NOT double-join to work/work/.ops!
+        // (F) Relative repo_root regression (Astra P1 #6) + real current UTC (Astra P2 #5b):
+        // repo_root="work" MUST NOT double-join to work/work/.ops AND MUST NOT copy stale updated_utc!
         std.sys.Fs.make_dir_all("work/.ops/shifts")?
         std.sys.Fs.make_dir_all("work/.ops/runs")?
         std.sys.write_text("work/.ops/runs/DONE.json", "{\"status\":\"completed\",\"conversation_id\":\"lane-rel\"}")?
-        std.sys.write_text("work/.ops/shifts/lane-rel.json", "{\"conversation_id\":\"lane-rel\",\"active\":true,\"status\":\"active\",\"updated_utc\":\"2026-12-26T19:00:00Z\"}")?
+        std.sys.write_text("work/.ops/shifts/lane-rel.json", "{\"conversation_id\":\"lane-rel\",\"active\":true,\"status\":\"active\",\"updated_utc\":\"2020-01-02T03:04:05Z\"}")?
         let rp_manifest = load_real_fleet_pack_manifest("retire-and-prune")?
         let rel_inputs = parse_input_pairs(
             ["repo_root=work", "lane_id=lane-rel", "done_json_path=.ops/runs/DONE.json"],
@@ -1713,13 +2016,65 @@ test "fleet pack e2e [6/6]: shift-rotate rejects missing/raw_uuid successor and 
         assert rel_res.outputs.get_view_str("archived_card_path") is .Some("work/.ops/shifts/lane-rel.json")
         let rel_card = std.sys.Fs.read_text("work/.ops/shifts/lane-rel.json")?
         assert rel_card.contains("\"retired\":true")
-        assert rel_card.contains("\"retired_utc\":\"2026-12-26T19:00:00Z\"")
         assert !rel_card.contains("archived-native")
+        assert !rel_card.contains("1970-01-01T00:00:00Z")
+        assert !rel_card.contains("\"retired_utc\":\"2020-01-02T03:04:05Z\"")
+        let rel_val = std.json.Value.parse(rel_card) catch {
+            std.json.Bad { .. } => { assert false; return },
+        }
+        let rel_ts = obj_str_field(rel_val, "retired_utc")
+        assert is_real_archive_timestamp(rel_ts)
+        let parsed_rel_ts = std.time.parse_rfc3339(rel_ts)?
+        let rel_now = std.sys.Clock.wall()
+        let rel_delta_ns: i64 = if rel_now.ns >= parsed_rel_ts.ns { rel_now.ns - parsed_rel_ts.ns } else { parsed_rel_ts.ns - rel_now.ns }
+        assert rel_delta_ns < 120_000_000_000i64
+
+        // (G) Epoch wall clock (Clock.Fixed -> 0ns) MUST fail closed instead of substituting 1970-01-01T00:00:00Z!
+        std.sys.write_text("work/.ops/shifts/lane-epoch.json", "{\"conversation_id\":\"lane-epoch\",\"active\":true,\"status\":\"active\"}")?
+        std.sys.write_text("work/.ops/runs/DONE-epoch.json", "{\"status\":\"completed\",\"conversation_id\":\"lane-epoch\"}")?
+        let epoch_inputs = parse_input_pairs(
+            ["repo_root=work", "lane_id=lane-epoch", "done_json_path=.ops/runs/DONE-epoch.json"],
+            rp_manifest.input_schema,
+        )?
+        let epoch_res = provide {
+            std.sys.Clock.Fixed,
+            SmartProcess.Mem,
+            SmartFs.Host,
+            SmartLedger.Mem,
+        } {
+            try execute_manifest(rp_manifest, epoch_inputs, false)
+        }
+        assert epoch_res is .Err(.StepFailed(_))
+    }
+}
+
+priv fn test_format_argv_key(program: str, args: Vec<str>) -> str {
+    let out: str = program.clone()
+    for i: u64 in 0..args.len() {
+        out.push(" ")
+        out.push(args[i])
+    }
+    out
+}
+
+priv layer SmartProcess.FailOnCommand(init: MemProcessState, fail_cmd: str): SmartProcess {
+    fn run_argv(program: str, args: Vec<str>) -> ExecOutput fails { EffectError } {
+        let key: str = test_format_argv_key(program, args)
+        if key == fail_cmd {
+            fail .ProcessFailed("injected process failure for ${key}")
+        }
+        match init.responses.get_cloned_str(key) {
+            .Some(out) => out,
+            .None => match init.responses.get_cloned_str(program) {
+                .Some(out) => out,
+                .None => init.default_output.clone(),
+            },
+        }
     }
 }
 
 test "fleet pack e2e security: injection, forbidden paths, missing command_argv, and shell launchers fail closed" {
-    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs } {
         let rp = load_real_fleet_pack_manifest("retire-and-prune")?
         let evil_inputs = parse_input_pairs(
             ["repo_root=/repo;whoami", "lane_id=lane-1", "done_json_path=DONE.json"],
@@ -1786,7 +2141,7 @@ test "fleet pack e2e security: injection, forbidden paths, missing command_argv,
 }
 
 test "fleet packs e2e input-only dry_run: dry_run=true input with dry_run_flag=false executes ZERO live commands across all 6 packs" {
-    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs } {
         let cases: Vec<(str, Vec<str>)> = [
             ("pre-pr-verify", ["repo_root=/repo", "pytest_targets=[\"tests/a.py\"]", "dry_run=true"]),
             ("ci-unblock", ["repo_root=/repo", "run_id=51884702668", "dry_run=true"]),

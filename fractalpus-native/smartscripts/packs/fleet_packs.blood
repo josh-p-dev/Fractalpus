@@ -711,7 +711,7 @@ priv fn build_seed_epic_tree() -> PackManifest {
                 "-R",
                 "{{outputs.repo_slug}}",
                 "--state",
-                "open",
+                "all",
                 "--limit",
                 "1000",
                 "--json",

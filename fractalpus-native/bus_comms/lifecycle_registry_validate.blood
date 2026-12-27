@@ -516,7 +516,7 @@ priv fn is_valid_iso_utc(raw: str) -> bool {
     tz == "Z" || tz == "z" || tz == "+00:00" || tz == "-00:00"
 }
 
-pub fn validate_done_json_full(
+priv fn validate_done_json_full(
     raw_json: str,
     kind: str,
     expected_cid: str,

@@ -382,7 +382,7 @@ priv fn trim_right_ws(s: str) -> str {
     }
 }
 
-pub fn normalize_code_horizontal_ws(
+priv fn normalize_code_horizontal_ws(
     s: str,
     preserve_indent: bool,
     syntax: DiffCommentSyntax,

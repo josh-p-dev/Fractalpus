@@ -1,0 +1,318 @@
+"""Environment and version/manifest parity checks for ``fractalpus doctor``.
+
+Pure Python 3.10+ stdlib only (``python -I`` safe, zero external dependencies).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+from typing import Any
+
+from ._common import (
+    SCHEMA_VERSION,
+    _atomic_write_json,
+    _make_check,
+    _read_json,
+    _resolve_attr,
+    _resolve_ops_dir,
+    _sha256_file,
+    _utc_now,
+)
+
+_PYPROJECT_VER_RE = re.compile(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']')
+_PYPROJECT_NAME_RE = re.compile(r'(?m)^\s*name\s*=\s*["\']([^"\']+)["\']')
+
+
+def _check_parity_release_semver(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "parity.release_semver"
+    versions: dict[str, str] = {}
+
+    pyproject = repo_root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            m = _PYPROJECT_VER_RE.search(pyproject.read_text(encoding="utf-8"))
+            if m:
+                versions["pyproject.toml"] = m.group(1).strip()
+        except OSError:
+            pass
+
+    for rel in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "plugin.json"):
+        p = repo_root / rel
+        if p.is_file():
+            data, err = _read_json(p)
+            if not err and isinstance(data, dict) and isinstance(data.get("version"), str):
+                versions[rel] = data["version"].strip()
+
+    if len(versions) <= 1:
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="ok",
+            symptom="Release SemVer parity skipped/ok (<=1 manifest found).",
+            evidence={"versions": versions},
+        )
+
+    unique = set(versions.values())
+    if len(unique) == 1:
+        ver = next(iter(unique))
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="ok",
+            symptom=f"Release SemVer matches across {len(versions)} manifest(s) ({ver}).",
+            evidence={"versions": versions},
+        )
+
+    return _make_check(
+        cid,
+        severity="ERROR",
+        status="error",
+        fixable=False,
+        symptom=f"Release SemVer mismatch: {versions}",
+        root_cause="Version bump was not applied consistently across all release manifests.",
+        evidence={"versions": versions},
+        remediation="Align version strings across all manifests (or run scripts/check_release_parity.py).",
+    )
+
+
+def _check_parity_live_runtime_plugin(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "parity.live_runtime_plugin"
+    plugins_dir: Path | None = ctx.get("plugins_dir")
+    targets = ["fractalpus.config.json", "hooks.json"]
+    if plugins_dir is None or not plugins_dir.is_dir():
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="ok",
+            symptom="No external plugins_dir specified; skipping 3-way runtime parity check.",
+            evidence={"plugins_dir": str(plugins_dir) if plugins_dir else None},
+        )
+
+    sha256_file = _resolve_attr("_sha256_file", _sha256_file)
+    mismatches: dict[str, dict[str, str]] = {}
+    for rel in targets:
+        repo_f = repo_root / rel
+        plug_f = plugins_dir / rel
+        if repo_f.is_file() and plug_f.is_file():
+            h_repo = sha256_file(repo_f)
+            h_plug = sha256_file(plug_f)
+            if h_repo != h_plug:
+                mismatches[rel] = {"repo": h_repo[:12], "plugin": h_plug[:12]}
+
+    if not mismatches:
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="ok",
+            symptom="Repo and plugin directory SHA-256 parity matches.",
+            evidence={"plugins_dir": str(plugins_dir)},
+        )
+
+    return _make_check(
+        cid,
+        severity="ERROR",
+        status="error",
+        fixable=False,
+        symptom=f"SHA-256 drift detected in {len(mismatches)} file(s): {', '.join(mismatches)}.",
+        root_cause="Installed plugin copy differs from repository checkout.",
+        evidence={"mismatches": mismatches, "plugins_dir": str(plugins_dir)},
+        remediation="fractalpus upgrade",
+    )
+
+
+def _check_parity_plugin_root_order(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "parity.plugin_root_order"
+    resolved_paths: str | None = None
+    resolved_loader: str | None = None
+    try:
+        from fractalpus import _paths
+
+        resolved_paths = str(_paths.get_plugin_root())
+    except Exception:
+        pass
+    try:
+        loader_path = repo_root / "scripts" / "config_loader.py"
+        if loader_path.is_file():
+            resolved_loader = str(repo_root)
+    except Exception:
+        pass
+
+    if resolved_paths and resolved_loader:
+        try:
+            same = Path(resolved_paths).resolve() == Path(resolved_loader).resolve()
+        except OSError:
+            same = resolved_paths == resolved_loader
+        if not same:
+            return _make_check(
+                cid,
+                severity="WARN",
+                status="warn",
+                fixable=False,
+                symptom="Plugin root resolution differs from repo scripts/config_loader location.",
+                root_cause="Multiple Fractalpus installations or FRACTALPUS_ROOT override active.",
+                evidence={"_paths_root": resolved_paths, "repo_root": resolved_loader},
+                remediation="Verify FRACTALPUS_ROOT / PLUGIN_ROOT env vars point to the intended checkout.",
+            )
+
+    return _make_check(
+        cid,
+        severity="WARN",
+        status="ok",
+        symptom="Plugin root resolution order is consistent.",
+        evidence={"_paths_root": resolved_paths, "repo_root": resolved_loader},
+    )
+
+
+def _detect_repo_version(repo_root: Path) -> tuple[str | None, str | None]:
+    pyproject = repo_root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            text = pyproject.read_text(encoding="utf-8")
+            name_m = _PYPROJECT_NAME_RE.search(text)
+            if name_m is not None and name_m.group(1).strip().lower() == "fractalpus":
+                m = _PYPROJECT_VER_RE.search(text)
+                if m:
+                    return m.group(1).strip(), "pyproject.toml"
+        except OSError:
+            pass
+    for rel in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "plugin.json"):
+        p = repo_root / rel
+        if p.is_file():
+            data, err = _read_json(p)
+            if not err and isinstance(data, dict) and isinstance(data.get("version"), str):
+                ver = data["version"].strip()
+                if ver:
+                    return ver, rel
+    return None, None
+
+
+def _check_parity_ops_lock_json(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "parity.ops_lock_json"
+    resolve_ops_dir = _resolve_attr("_resolve_ops_dir", _resolve_ops_dir)
+    ops_dir = resolve_ops_dir(repo_root, filename="fractalpus.lock.json")
+    lock_path = ops_dir / "fractalpus.lock.json"
+
+    if not ops_dir.is_dir():
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="ok",
+            symptom="No .ops/ directory present; skipping .ops/fractalpus.lock.json parity check.",
+            evidence={"ops_exists": False, "lock_path": str(lock_path)},
+        )
+
+    detect_repo_version = _resolve_attr("_detect_repo_version", _detect_repo_version)
+    expected_version, version_source = detect_repo_version(repo_root)
+    version_keys = ("installed_version", "version", "fractalpus_version", "plugin_version")
+    issue: str | None = None
+    data: Any = None
+    err: str | None = None
+    mismatches: dict[str, str] = {}
+
+    if not lock_path.is_file():
+        issue = "missing"
+    else:
+        data, err = _read_json(lock_path)
+        if err or not isinstance(data, dict):
+            issue = "malformed"
+        elif expected_version is not None:
+            present_versions = {
+                k: data[k].strip()
+                for k in version_keys
+                if isinstance(data.get(k), str) and data[k].strip()
+            }
+            if not present_versions:
+                issue = "missing_version"
+            else:
+                mismatches = {k: v for k, v in present_versions.items() if v != expected_version}
+                if mismatches:
+                    issue = "version_drift"
+
+    if issue is None:
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="ok",
+            symptom=(
+                f".ops/fractalpus.lock.json matches {version_source} ({expected_version})."
+                if expected_version
+                else ".ops/fractalpus.lock.json is valid JSON (no repo manifest version found to compare)."
+            ),
+            evidence={
+                "lock_path": str(lock_path),
+                "expected_version": expected_version,
+                "version_source": version_source,
+            },
+        )
+
+    if ctx["apply_fix"]:
+        repaired: dict[str, Any] = dict(data) if isinstance(data, dict) else {}
+        if not isinstance(repaired.get("schema_version"), str) or not repaired["schema_version"].strip():
+            repaired["schema_version"] = SCHEMA_VERSION
+        if expected_version is not None:
+            updated_any = False
+            for k in version_keys:
+                if k in repaired and isinstance(repaired[k], str):
+                    repaired[k] = expected_version
+                    updated_any = True
+            if not updated_any or "installed_version" not in repaired:
+                repaired["installed_version"] = expected_version
+        utc_now = _resolve_attr("_utc_now", _utc_now)
+        repaired["updated_at"] = utc_now().isoformat().replace("+00:00", "Z")
+        _atomic_write_json(lock_path, repaired)
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="fixed",
+            fixable=True,
+            fixed=True,
+            symptom=f"Repaired .ops/fractalpus.lock.json ({issue}) -> {expected_version or 'valid JSON'}.",
+            root_cause=f".ops/fractalpus.lock.json had issue: {issue}.",
+            evidence={
+                "lock_path": str(lock_path),
+                "issue": issue,
+                "expected_version": expected_version,
+                "version_source": version_source,
+                "mismatches": mismatches,
+            },
+        )
+
+    if issue == "missing":
+        symptom = ".ops/fractalpus.lock.json is missing."
+        root_cause = "Repository .ops/ directory exists without a synced fractalpus.lock.json."
+    elif issue == "malformed":
+        symptom = f".ops/fractalpus.lock.json is malformed JSON ({err or 'expected JSON object'})."
+        root_cause = "Lockfile could not be parsed as a valid JSON object."
+    elif issue == "missing_version":
+        symptom = f".ops/fractalpus.lock.json has no version metadata (expected {expected_version} from {version_source})."
+        root_cause = "Lockfile does not record installed_version/version matching the repo manifest."
+    else:
+        symptom = f".ops/fractalpus.lock.json version drift: {mismatches} != {expected_version} ({version_source})."
+        root_cause = "Lockfile version does not match the repository manifest SemVer."
+
+    return _make_check(
+        cid,
+        severity="WARN",
+        status="warn",
+        fixable=True,
+        symptom=symptom,
+        root_cause=root_cause,
+        evidence={
+            "lock_path": str(lock_path),
+            "issue": issue,
+            "expected_version": expected_version,
+            "version_source": version_source,
+            "mismatches": mismatches,
+            "parse_error": err,
+        },
+        remediation="fractalpus doctor --fix --check parity.ops_lock_json (or run fractalpus upgrade).",
+    )
+
+
+CELL_CHECKS = {
+    "parity.release_semver": _check_parity_release_semver,
+    "parity.live_runtime_plugin": _check_parity_live_runtime_plugin,
+    "parity.plugin_root_order": _check_parity_plugin_root_order,
+    "parity.ops_lock_json": _check_parity_ops_lock_json,
+}

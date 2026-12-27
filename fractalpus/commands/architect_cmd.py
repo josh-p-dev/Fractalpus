@@ -28,6 +28,13 @@ def _dispatch_architect(forwarded: list[str]) -> int:
         print(_UNIFIED_HELP, end="")
         return 0
 
+    if forwarded[0] in ("scan", "cones"):
+        from fractalpus.cli_native_portal import try_native_cli_hotpath
+
+        native_rc = try_native_cli_hotpath(["architect", *forwarded])
+        if native_rc is not None:
+            return int(native_rc)
+
     cli = get_cli_module()
     subcmd = forwarded[0]
 

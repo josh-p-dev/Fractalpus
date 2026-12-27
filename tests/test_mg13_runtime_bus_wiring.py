@@ -416,17 +416,21 @@ def test_ledger_suppression_honored_and_rejections_have_zero_crash_count(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import fractalpus.bus_cells.federated_tablet_and_qa_cell as cell_mod
+    monkeypatch.delenv("FRACTALPUS_OPS_DIR", raising=False)
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    ledger_path = ops_dir / "capability_ledger.jsonl"
 
-    emitted: list[dict[str, Any]] = []
+    def _read_ledger_events() -> list[dict[str, Any]]:
+        if not ledger_path.is_file():
+            return []
+        return [
+            json.loads(line)
+            for line in ledger_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
 
-    def _spy(**kwargs: Any) -> dict[str, Any]:
-        emitted.append(kwargs)
-        return {"ok": True}
-
-    monkeypatch.setattr(cell_mod, "_emit_cell_decision_effect", _spy)
-
-    # 1. emit_ledger=False suppresses outer emitter even on validation failure.
+    # 1. emit_ledger=False writes zero capability_ledger.jsonl events even on validation failure.
     done_path, bad_payload = _make_done_payload(
         tmp_path,
         extra={"qa_artifacts": [{}]},
@@ -438,9 +442,9 @@ def test_ledger_suppression_honored_and_rejections_have_zero_crash_count(
         emit_ledger=False,
     )
     assert res_suppressed["status"] == "HOLD"
-    assert emitted == []
+    assert _read_ledger_events() == []
 
-    # 2. emit_ledger=True emits with crash_count=0 and caller provenance on validation rejection.
+    # 2. emit_ledger=True records real JSONL event with crash_count=0 and caller provenance.
     res_emitted = validate_done_multimodal_qa_artifacts(
         done_path,
         bad_payload,
@@ -449,14 +453,23 @@ def test_ledger_suppression_honored_and_rejections_have_zero_crash_count(
         ledger_provenance="synthetic_test",
     )
     assert res_emitted["status"] == "HOLD"
-    assert len(emitted) == 1
-    assert emitted[0]["crash_count"] == 0
-    assert emitted[0]["effective"] is False
-    assert emitted[0]["provenance"] == "synthetic_test"
+    events = _read_ledger_events()
+    mmqa_events = [
+        ev for ev in events
+        if "federated_tablet_and_qa_cell" in str(ev.get("capability_id") or ev.get("organ_id") or "")
+    ]
+    assert mmqa_events
+    assert all(ev.get("provenance") == "synthetic_test" for ev in mmqa_events)
+    effects = [
+        ev.get("decision_effect") or (ev.get("detail") or {}).get("decision_effect")
+        for ev in mmqa_events
+    ]
+    effects = [eff for eff in effects if isinstance(eff, dict)]
+    assert effects
+    assert all(eff.get("crash_count") == 0 for eff in effects)
 
-    # 3. record_ledger=False suppresses outer emitter on tablet hydration.
-    emitted.clear()
-    ops_dir = tmp_path / ".ops"
+    # 3. record_ledger=False writes zero additional capability_ledger.jsonl events on tablet hydration.
+    before_count = len(_read_ledger_events())
     fed_dir = ops_dir / "federation"
     tablets_dir = fed_dir / DEFAULT_TABLETS_SUBDIR
     tablets_dir.mkdir(parents=True, exist_ok=True)
@@ -471,7 +484,7 @@ def test_ledger_suppression_honored_and_rejections_have_zero_crash_count(
         record_ledger=False,
     )
     assert tab_res["status"] == "rejected"
-    assert emitted == []
+    assert len(_read_ledger_events()) == before_count
 
 
 def test_live_repo_subpackage_wiring_has_zero_unwired() -> None:

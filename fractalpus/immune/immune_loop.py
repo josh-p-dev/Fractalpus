@@ -5,8 +5,9 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import json
+import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fractalpus.budget.ledger import (
     HOSTED_JEV_ENDPOINT,
@@ -20,7 +21,67 @@ from fractalpus.rsi.causal_memory import BiTemporalCausalGraph
 from fractalpus.rsi.events import emit_event
 from fractalpus.rsi.immutable_rails import ImmutableRailViolation
 
+if TYPE_CHECKING:
+    from fractalpus.immune.challenger_synthesizer import ChallengerTournamentPacket
+    from fractalpus.immune.friction_harvester import VerifiedFriction
+
 IMMUNE_REPORT_SCHEMA_VERSION = "1.0"
+
+
+def _emit_immune_loop_decision_effect(
+    *,
+    action: str,
+    before: Any,
+    after: Any,
+    receipt_id: str,
+    effective: bool = True,
+    crashed: bool = False,
+    ops_dir: Path | str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.immune.immune_loop"
+    consumer_id = "fractalpus.immune.cycle_consumer"
+    surface = "cli_status"
+    event = "immune_loop.cycle_completed"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": consumer_id,
+        "activation_mechanism": f"{surface}:{event}",
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crashed else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"{surface}:{event}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"surface": surface, "event": event, "action": action, **(detail or {})},
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def run_continuous_immune_shield_gate(
@@ -38,11 +99,24 @@ def run_continuous_immune_shield_gate(
     resolved_ops = Path(ops_dir).resolve() if ops_dir is not None else (resolved_work / ".ops")
     receipt_path = resolved_ops / "immune" / "immune_shield_receipt.json"
 
-    report = run_agentdojo_immune_shield(
-        handler=handler,
-        signing_key=signing_key,
-        min_benign_utility=min_benign_utility,
-    )
+    try:
+        report = run_agentdojo_immune_shield(
+            handler=handler,
+            signing_key=signing_key,
+            min_benign_utility=min_benign_utility,
+        )
+    except Exception:
+        _emit_immune_loop_decision_effect(
+            action="run_continuous_immune_shield_gate",
+            before="unverified_shield",
+            after="error",
+            receipt_id="",
+            effective=False,
+            crashed=True,
+            ops_dir=resolved_ops,
+            detail={"passed": False},
+        )
+        raise
     atomic_write_json(receipt_path, report.to_dict())
 
     passed = report.fail_closed_verdict == "PASS"
@@ -67,8 +141,39 @@ def run_continuous_immune_shield_gate(
         source="immune_loop",
         payload=gate_result,
     )
+    _emit_immune_loop_decision_effect(
+        action="run_continuous_immune_shield_gate",
+        before="unverified_shield",
+        after=str(report.fail_closed_verdict),
+        receipt_id=str(report.receipt_sha256),
+        effective=True,
+        crashed=False,
+        ops_dir=resolved_ops,
+        detail={"passed": passed, "receipt_path": str(receipt_path)},
+    )
 
     return gate_result
+
+
+def _synthesize_challenger_packet(
+    friction: VerifiedFriction,
+    *,
+    work_dir: Path,
+    ops_dir: Path,
+    live_jev: bool,
+    receipts_path: Path,
+    epic_issue: int | None,
+    parent_cid: str | None,
+) -> ChallengerTournamentPacket:
+    return synthesize_challenger_packet(
+        friction,
+        work_dir=work_dir,
+        ops_dir=ops_dir,
+        live_jev=live_jev,
+        receipts_path=receipts_path,
+        epic_issue=epic_issue,
+        parent_cid=parent_cid,
+    )
 
 
 def run_immune_cycle(
@@ -117,7 +222,7 @@ def run_immune_cycle(
 
     for friction in harvest.active_frictions:
         try:
-            packet = synthesize_challenger_packet(
+            packet = _synthesize_challenger_packet(
                 friction,
                 work_dir=resolved_work,
                 ops_dir=resolved_ops,
@@ -186,6 +291,21 @@ def run_immune_cycle(
             "compact_memory": bool(compact_memory),
             "run_shield": bool(run_shield),
             "immune_shield_passed": bool(shield_result["passed"]) if shield_result is not None else None,
+        },
+    )
+    _emit_immune_loop_decision_effect(
+        action="run_immune_cycle",
+        before="pending_cycle",
+        after=f"packets:{len(packets)}",
+        receipt_id=str(report_path),
+        effective=True,
+        crashed=False,
+        ops_dir=resolved_ops,
+        detail={
+            "packet_count": len(packets),
+            "active_friction_count": len(harvest.active_frictions),
+            "run_shield": bool(run_shield),
+            "compact_memory": bool(compact_memory),
         },
     )
 

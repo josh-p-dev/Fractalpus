@@ -26,6 +26,10 @@ from fractalpus.causal_replay import (
     load_causal_blame_records,
     sanitize_text,
 )
+from fractalpus.octopus_reflexes.ledger import (
+    build_decision_contract,
+    evaluate_decision_effect,
+)
 from fractalpus.octopus_reflexes.paths import repo_path
 from fractalpus.smartscripts.recorder import (
     PROVENANCE_LIVE,
@@ -37,9 +41,8 @@ __all__ = [
     "run_failure_immune_reflex",
 ]
 
-_MAX_FILE_NODES = 3
-_MAX_TRACE_NODES = 2
-_MAX_SIGNAL_NODES = 2
+_IMMUNE_CONSUMER_ID = "octopus_reflexes.immune_reflex.consumer"
+_IMMUNE_ACTIVATION_MECHANISM = "post_failure:fractalpus.octopus_reflexes.immune_reflex"
 
 _EXCEPTION_RE = re.compile(
     r"\b("
@@ -262,12 +265,19 @@ def _build_execution_dag(
     changed_files: Sequence[str],
     trace_events: Sequence[Mapping[str, Any]],
     error_signals: Sequence[Mapping[str, str]],
+    max_file_nodes: int = 3,
+    max_trace_nodes: int = 2,
+    max_signal_nodes: int = 2,
 ) -> ExecutionDAG:
     """Build a deterministic ExecutionDAG with propagating causal mechanisms."""
+    file_limit = max(0, int(max_file_nodes))
+    trace_limit = max(0, int(max_trace_nodes))
+    signal_limit = max(0, int(max_signal_nodes))
+
     nodes: dict[str, CausalNode] = {}
     root_input_ids: list[str] = []
 
-    for idx, rel_path in enumerate(changed_files[:_MAX_FILE_NODES]):
+    for idx, rel_path in enumerate(changed_files[:file_limit]):
         nid = f"change_{idx}"
         nodes[nid] = CausalNode(
             node_id=nid,
@@ -282,7 +292,7 @@ def _build_execution_dag(
         (idx, ev) for idx, ev in enumerate(trace_events) if _is_trace_event_failure(ev)
     ]
     trace_node_ids: list[str] = []
-    for slot, (orig_idx, ev) in enumerate(failing_traces[:_MAX_TRACE_NODES]):
+    for slot, (orig_idx, ev) in enumerate(failing_traces[:trace_limit]):
         nid = f"trace_{slot}"
         parents = tuple(root_input_ids)
         nodes[nid] = CausalNode(
@@ -301,7 +311,7 @@ def _build_execution_dag(
 
     signal_parents = tuple(root_input_ids + trace_node_ids)
     signal_node_ids: list[str] = []
-    for idx, sig in enumerate(error_signals[:_MAX_SIGNAL_NODES]):
+    for idx, sig in enumerate(error_signals[:signal_limit]):
         nid = f"signal_{idx}"
         nodes[nid] = CausalNode(
             node_id=nid,
@@ -575,6 +585,9 @@ def run_failure_immune_reflex(
     ledger_path: Path | str | None = None,
     blame_ledger_path: Path | str | None = None,
     execution_id: str | None = None,
+    max_file_nodes: int = 3,
+    max_trace_nodes: int = 2,
+    max_signal_nodes: int = 2,
 ) -> ImmuneReflexResult:
     """Capture, sanitize, causally analyze, bundle, and ledger-log a failure."""
     start_ns = time.perf_counter_ns()
@@ -624,6 +637,9 @@ def run_failure_immune_reflex(
         changed_files=sanitized_files,
         trace_events=sanitized_traces,
         error_signals=error_signals,
+        max_file_nodes=max_file_nodes,
+        max_trace_nodes=max_trace_nodes,
+        max_signal_nodes=max_signal_nodes,
     )
     topo_order = dag.topological_order()
     blame_scores = CausalSCM.attribute_causal_blame(
@@ -781,14 +797,13 @@ def run_failure_immune_reflex(
 
     elapsed_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000.0, 3)
     tokens_saved_est = max(
-        250,
-        min(
-            8000,
+        0,
+        (
             len(sanitized_stdout)
             + len(sanitized_stderr)
-            + len(sanitized_files) * 120
-            + len(sanitized_traces) * 80,
-        ),
+            + sum(len(f) for f in sanitized_files)
+        )
+        // 4,
     )
 
     exec_id = (
@@ -797,6 +812,38 @@ def run_failure_immune_reflex(
         else f"{replay_id}-{uuid.uuid4().hex[:8]}"
     )
 
+    decision_contract = build_decision_contract(
+        organ="causal_replay",
+        consumer_id=_IMMUNE_CONSUMER_ID,
+        activation_mechanism=_IMMUNE_ACTIVATION_MECHANISM,
+        default_on=True,
+        provenance=PROVENANCE_LIVE,
+    )
+
+    invoked_detail: dict[str, Any] = {
+        "replay_id": replay_id,
+        "failure_source": sanitized_source,
+        "failure_category": failure_category,
+        "exit_code": int(exit_code),
+        "ms": elapsed_ms,
+        "identified_consumer": _IMMUNE_CONSUMER_ID,
+        "activation_mechanism": _IMMUNE_ACTIVATION_MECHANISM,
+        "default_on": True,
+        "decision_contract": decision_contract,
+    }
+    inv_effect = evaluate_decision_effect(
+        organ="causal_replay",
+        state="invoked",
+        execution_id=exec_id,
+        decision_contract=decision_contract,
+        behavioral_delta={"changed": False},
+        detail=invoked_detail,
+        provenance=PROVENANCE_LIVE,
+    )
+    invoked_detail["decision_effect"] = inv_effect
+    invoked_detail["decision_effect_state"] = "INVOKED"
+    invoked_detail["operational_credit"] = 0.0
+
     invoked_event = emit_capability_ledger_event(
         ledger_target,
         capability_id="causal_replay",
@@ -804,14 +851,45 @@ def run_failure_immune_reflex(
         kind="octopus_reflex",
         execution_id=exec_id,
         provenance=PROVENANCE_LIVE,
-        detail={
-            "replay_id": replay_id,
-            "failure_source": sanitized_source,
-            "failure_category": failure_category,
-            "exit_code": int(exit_code),
-            "ms": elapsed_ms,
-        },
+        detail=invoked_detail,
     )
+
+    behavioral_delta: dict[str, Any] = {
+        "changed": True,
+        "receipt_id": f"{exec_id}:causal_replay:{replay_id}",
+        "bundle_sha256": bundle_sha256,
+        "reproduced": reproduced,
+        "provenance": PROVENANCE_LIVE,
+    }
+    # Gate 3: omit exit_code/crashed/error_type/crash_reason from effective_detail
+    # because the analyzed failure's non-zero exit_code is not an organ crash.
+    effective_detail: dict[str, Any] = {
+        "replay_id": replay_id,
+        "bundle_sha256": bundle_sha256,
+        "reproduced": reproduced,
+        "root_causes": root_causes,
+        "ms": elapsed_ms,
+        "tokens_saved_est": tokens_saved_est,
+        "identified_consumer": _IMMUNE_CONSUMER_ID,
+        "activation_mechanism": _IMMUNE_ACTIVATION_MECHANISM,
+        "default_on": True,
+        "behavioral_delta": behavioral_delta,
+        "decision_contract": decision_contract,
+    }
+    eff_effect = evaluate_decision_effect(
+        organ="causal_replay",
+        state="effective",
+        execution_id=exec_id,
+        decision_contract=decision_contract,
+        behavioral_delta=behavioral_delta,
+        detail=effective_detail,
+        provenance=PROVENANCE_LIVE,
+    )
+    eff_state = eff_effect["effective_state"]
+    effective_detail["decision_effect"] = eff_effect
+    effective_detail["decision_effect_state"] = eff_state
+    effective_detail["operational_credit"] = 1.0 if eff_state == "EFFECTIVE" else 0.0
+
     effective_event = emit_capability_ledger_event(
         ledger_target,
         capability_id="causal_replay",
@@ -820,14 +898,7 @@ def run_failure_immune_reflex(
         execution_id=exec_id,
         parent_event_id=invoked_event["event_id"],
         provenance=PROVENANCE_LIVE,
-        detail={
-            "replay_id": replay_id,
-            "bundle_sha256": bundle_sha256,
-            "reproduced": reproduced,
-            "root_causes": root_causes,
-            "ms": elapsed_ms,
-            "tokens_saved_est": tokens_saved_est,
-        },
+        detail=effective_detail,
     )
 
     return ImmuneReflexResult(

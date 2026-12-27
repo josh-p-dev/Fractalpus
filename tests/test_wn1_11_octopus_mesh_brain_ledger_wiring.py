@@ -752,16 +752,47 @@ def test_brain_ledger_preserves_legacy_provenance_and_records_decision_effect(
         provenance="live",
     )
     assert legacy_ev["provenance"] == "live"
+    legacy_meta_keys = (
+        "decision_contract",
+        "decision_effect",
+        "decision_effect_state",
+        "operational_credit",
+    )
+    assert all(k not in (legacy_ev.get("detail") or {}) for k in legacy_meta_keys)
 
+    # Legacy provenance="live" (also the default on record_organ_result) preserves
+    # "live" without injecting conflicting canonical DecisionEffectV1 metadata,
+    # keeping parity with autophagy/runtime.py.
+    legacy_count = record_organ_result(
+        tmp_path,
+        capability_id="cognitive_profiler",
+        effective=True,
+        execution_id="exec-brain-ledger-legacy",
+        provenance="live",
+    )
+    assert legacy_count >= 1
+    legacy_events = [
+        ev
+        for ev in brain_read_ledger_events(tmp_path)
+        if ev.get("capability_id") == "cognitive_profiler"
+        and ev.get("execution_id") == "exec-brain-ledger-legacy"
+    ]
+    assert [ev["stage"] for ev in legacy_events] == ["invoked", "effective"]
+    assert all(ev["provenance"] == "live" for ev in legacy_events)
+    for ev in legacy_events:
+        detail = ev.get("detail") or {}
+        assert all(k not in detail for k in legacy_meta_keys)
+
+    # Canonical provenance="live_execution" emits inline DecisionContractV1 + DecisionEffectV1.
     count = record_organ_result(
         tmp_path,
         capability_id="cognitive_profiler",
         effective=True,
         execution_id="exec-brain-ledger-ok",
+        provenance="live_execution",
     )
     assert count >= 1
 
-    # Raw organ rows preserve legacy "live" while inline DecisionEffectV1 stays canonical.
     cap_events = [
         ev
         for ev in brain_read_ledger_events(tmp_path)
@@ -769,7 +800,7 @@ def test_brain_ledger_preserves_legacy_provenance_and_records_decision_effect(
         and ev.get("execution_id") == "exec-brain-ledger-ok"
     ]
     assert [ev["stage"] for ev in cap_events] == ["invoked", "effective"]
-    assert all(ev["provenance"] == "live" for ev in cap_events)
+    assert all(ev["provenance"] == "live_execution" for ev in cap_events)
     eff_detail = cap_events[-1]["detail"]
     assert eff_detail["decision_contract"]["schema_version"] == "DecisionContractV1"
     assert eff_detail["decision_effect"]["schema_version"] == "DecisionEffectV1"

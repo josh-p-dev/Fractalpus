@@ -40,6 +40,12 @@ VALID_ORGAN_STATES: tuple[str, ...] = (
     "effective",
 )
 
+_CANONICAL_PROVENANCES: tuple[str, ...] = (
+    "live_execution",
+    "dry_run",
+    "synthetic_test",
+)
+
 _LEDGER_REL_PATH = Path(".ops") / "capability_ledger.jsonl"
 _LOCK_RETRY_ATTEMPTS = 200
 _LOCK_RETRY_SLEEP_S = 0.01
@@ -59,7 +65,7 @@ def _canonicalize_provenance(provenance: Any) -> str:
         cand = provenance.strip()
         if cand == "live":
             return "live_execution"
-        if cand in ("live_execution", "dry_run", "synthetic_test"):
+        if cand in _CANONICAL_PROVENANCES:
             return cand
     try:
         from fractalpus.octopus_ledger.emitter import normalize_provenance
@@ -423,7 +429,6 @@ def record_organ_result(
     # A generated ID links the two ledger events only.
     receipt_id = (execution_id or "").strip()
     exec_id = receipt_id or uuid.uuid4().hex
-    canon_prov = _canonicalize_provenance(provenance)
     resolved_wave = _resolve_active_wave_id(repo_root, wave_id, detail)
     invoked = emit_organ_event(
         repo_root,
@@ -442,21 +447,22 @@ def record_organ_result(
         if benefit:
             detail = {**(detail or {}), **benefit}
     eff_detail: dict[str, Any] = {**(detail or {})}
-    try:
-        decision_meta = _build_verified_decision_metadata(
-            organ_id=capability_id,
-            consumer_id="octopus_brain.cycle_ledger_consumer",
-            activation_mechanism="session_start:self_tooling_cycle_completed",
-            before=f"recording:{capability_id}",
-            after=f"recorded:{capability_id}:effective",
-            receipt_id=exec_id,
-            provenance=canon_prov,
-            effective=True,
-            crashed=False,
-        )
-        eff_detail.update(decision_meta)
-    except Exception:
-        pass
+    if provenance in _CANONICAL_PROVENANCES:
+        try:
+            decision_meta = _build_verified_decision_metadata(
+                organ_id=capability_id,
+                consumer_id="octopus_brain.cycle_ledger_consumer",
+                activation_mechanism="session_start:self_tooling_cycle_completed",
+                before=f"recording:{capability_id}",
+                after=f"recorded:{capability_id}:effective",
+                receipt_id=exec_id,
+                provenance=provenance,
+                effective=True,
+                crashed=False,
+            )
+            eff_detail.update(decision_meta)
+        except Exception:
+            pass
     emit_organ_event(
         repo_root,
         capability_id=capability_id,

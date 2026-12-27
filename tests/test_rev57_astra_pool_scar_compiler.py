@@ -1886,8 +1886,32 @@ subprocess.run(["git", "status"])
     assert not rules_out.exists() or not json.loads(rules_out.read_text(encoding="utf-8")).get("rules")
 
 
+def _load_scar_harvester():
+    cached = sys.modules.get("scripts.scar_harvester")
+    if cached is not None and hasattr(cached, "harvester_main"):
+        return cached
+    import importlib.util
+
+    script_path = REPO_ROOT / "scripts" / "scar_harvester.py"
+    spec = importlib.util.spec_from_file_location("scripts.scar_harvester", script_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load scripts.scar_harvester from {script_path}")
+    prev = sys.modules.get("scripts.scar_harvester")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["scripts.scar_harvester"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        if prev is None:
+            sys.modules.pop("scripts.scar_harvester", None)
+        else:
+            sys.modules["scripts.scar_harvester"] = prev
+        raise
+    return mod
+
+
 def _compile_harvested_receipt(tmp_path: Path, verdict: str, scope: str) -> list[dict]:
-    from scripts.scar_harvester import harvester_main
+    harvester_main = _load_scar_harvester().harvester_main
 
     receipt = tmp_path / "astra_pr7.md"
     receipt.write_text(
@@ -1917,7 +1941,7 @@ def test_scar_harvester_explicit_pass_beats_would_fail(tmp_path: Path) -> None:
     "../fractalpus/example.py", "D:/other tree/fractalpus/example.py", "sibling",
 ])
 def test_scar_harvester_rejects_external_scope_before_sanitizing(tmp_path: Path, scope: str) -> None:
-    from scripts.scar_harvester import compile_rules_from_records
+    compile_rules_from_records = _load_scar_harvester().compile_rules_from_records
 
     if scope == "sibling":
         scope = (tmp_path.parent / "other/fractalpus/example.py").as_posix()
@@ -1935,7 +1959,7 @@ def test_scar_harvester_rejects_external_scope_before_sanitizing(tmp_path: Path,
 
 
 def test_scar_harvester_merge_rechecks_previously_stripped_scope(tmp_path: Path) -> None:
-    from scripts.scar_harvester import harvester_main
+    harvester_main = _load_scar_harvester().harvester_main
 
     scars = tmp_path / "scars.jsonl"
     scars.write_text(json.dumps({

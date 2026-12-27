@@ -730,12 +730,32 @@ def harvest_dirs(
 
 def _scar_compiler():
     """Load the shared scope parser and compiler, including direct scripts/ invocations."""
-    root = str(Path(__file__).resolve().parents[1])
-    if root not in sys.path:
-        sys.path.insert(0, root)
-    from fractalpus.rsi import scar_compiler
+    try:
+        from fractalpus.rsi import scar_compiler
 
-    return scar_compiler
+        return scar_compiler
+    except ImportError:
+        cached = sys.modules.get("fractalpus.rsi.scar_compiler")
+        if cached is not None and hasattr(cached, "compile_scars_from_findings"):
+            return cached
+        import importlib.util
+
+        compiler_path = Path(__file__).resolve().parents[1] / "fractalpus" / "rsi" / "scar_compiler.py"
+        spec = importlib.util.spec_from_file_location("fractalpus.rsi.scar_compiler", compiler_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load fractalpus.rsi.scar_compiler from {compiler_path}")
+        prev = sys.modules.get("fractalpus.rsi.scar_compiler")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["fractalpus.rsi.scar_compiler"] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            if prev is None:
+                sys.modules.pop("fractalpus.rsi.scar_compiler", None)
+            else:
+                sys.modules["fractalpus.rsi.scar_compiler"] = prev
+            raise
+        return mod
 
 
 def compile_rules_from_records(

@@ -1149,16 +1149,20 @@ def test_p1_17_rebind_then_same_cid_register_preserves_rotation_grace_at_899s(
     now = 1_800_000_000.0
 
     # Rebind happens at now - 899s.
-    monkeypatch.setattr(comms_dir, "_utc_now_iso", lambda: _iso(now - 899.0))
+    rebind_ts = _iso(now - 899.0)
     comms_dir.rebind_logical_role(
         "l1/main",
         "cid-rebound-new",
         old_cid="cid-rebound-old",
         ops_dir=ops_dir,
     )
+    dir_path = ops_dir / "bus_directory.json"
+    dir_data = json.loads(dir_path.read_text(encoding="utf-8"))
+    dir_data["entries"]["l1/main"]["rebound_at_utc"] = rebind_ts
+    dir_data["entries"]["l1/main"]["updated_at_utc"] = rebind_ts
+    dir_path.write_text(json.dumps(dir_data), encoding="utf-8")
 
-    # Same-CID metadata refresh happens later (at now - 10s).
-    monkeypatch.setattr(comms_dir, "_utc_now_iso", lambda: _iso(now - 10.0))
+    # Same-CID metadata refresh happens later (at wall-clock time).
     refreshed = comms_dir.register_entry(
         "l1/main",
         "cid-rebound-new",
@@ -1167,7 +1171,8 @@ def test_p1_17_rebind_then_same_cid_register_preserves_rotation_grace_at_899s(
         level="L1",
         ops_dir=ops_dir,
     )
-    assert refreshed["rebound_at_utc"] == _iso(now - 899.0)
+    assert refreshed["rebound_at_utc"] == rebind_ts
+    assert refreshed["updated_at_utc"] != rebind_ts
 
     monkeypatch.setattr(reap_orphans.time, "time", lambda: now)
     _write_json(

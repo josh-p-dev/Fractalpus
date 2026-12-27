@@ -979,6 +979,7 @@ test "f1 p2-7 bulk expiry aggregate overflow leaves db untouched" {
     }
 }
 
+@derive(Copy)
 priv struct _F1StallClientResult {
     got_port: u16,
     saw_ci_started: bool,

@@ -428,7 +428,7 @@ pub fn is_safe_no_symlink_path(path: str) -> bool needs { std.sys.Fs } {
             .None => (),
         }
         let next_opt: Option<str> = try {
-            Option.Some(std.path.parent(cur)?)
+            Option.Some(std.path.parent_in(std.path.host_flavor(), cur)?)
         } catch {
             std.NotFound { .. } => Option.None,
         }
@@ -602,10 +602,20 @@ priv fn read_existing_regular_nofollow(dir_path: str, path: str, expected_dir_id
     }
 }
 
+priv fn host_parent_or_dot(path: str) -> str {
+    let p = (std.path.parent_in(std.path.host_flavor(), path) ?? "").clone()
+    if p == "" { "." } else { p }
+}
+
+priv fn host_join(dir: str, leaf: str) -> str {
+    std.path.join_in(std.path.host_flavor(), dir, leaf)
+}
+
 priv fn sibling_lock_sentinel_path(target_path: str) -> str {
-    let parent = std.path.parent(target_path) ?? "."
-    let leaf = std.path.file_name_view(target_path) ?? target_path
-    std.path.join(parent, ".$leaf.lock")
+    let parent = host_parent_or_dot(target_path)
+    let raw_leaf = host_leaf_name(target_path)
+    let leaf = if raw_leaf == "" { target_path.clone() } else { raw_leaf }
+    host_join(parent, ".$leaf.lock")
 }
 
 priv fn open_unique_temp_nofollow(
@@ -617,7 +627,7 @@ priv fn open_unique_temp_nofollow(
     mut out_path: str,
 ) -> Option<std.os.Fd> needs { std.sys.Fs } {
     if attempt >= 8u64 { return .None }
-    let cand = std.path.join(dir_path, ".${leaf}.tmp-${pid}-${nonce + attempt}")
+    let cand = host_join(dir_path, ".${leaf}.tmp-${pid}-${nonce + attempt}")
     if !ensure_no_symlink_ancestors(dir_path, cand) { return .None }
     match try std.sys.Fs.open(cand, .CreateNew) {
         .Ok(fd) => {
@@ -654,7 +664,7 @@ priv fn write_confined_atomic(
     bytes: [u8],
 ) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     if !ensure_no_symlink_ancestors(dir_path, target_path) { return false }
-    let leaf = std.path.file_name_view(target_path) ?? ""
+    let leaf = host_leaf_name(target_path)
     if leaf == "" { return false }
     let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
     let tmp_path = ""
@@ -837,8 +847,8 @@ pub fn is_valid_cid_slug(s: str) -> bool {
 priv fn load_bus_directory_rebounds(shifts_dir: str) -> Vec<BusDirEntry> needs { std.sys.Fs, std.sys.Random } {
     let out: Vec<BusDirEntry> = Vec.new()
     if shifts_dir == "" { return out }
-    let parent_dir = std.path.parent(shifts_dir) ?? "."
-    let bus_path = std.path.join(parent_dir, "bus_directory.json")
+    let parent_dir = host_parent_or_dot(shifts_dir)
+    let bus_path = host_join(parent_dir, "bus_directory.json")
     let text = match safe_read_text_file(parent_dir, bus_path) {
         .Some(t) => t,
         .None => return out,
@@ -1492,7 +1502,7 @@ priv fn lock_delivery_state(path: str) -> std.sys.Fs.Lock needs { std.sys.Fs } f
     if !is_safe_no_symlink_path(sentinel_path) || !is_safe_no_symlink_path(path) {
         fail std.sys.IoError { kind: .Other { code: 0i32 }, path: path.clone() }
     }
-    let parent = std.path.parent(path) ?? "."
+    let parent = host_parent_or_dot(path)
     if parent != "" { std.sys.Fs.make_dir_all(parent)? }
     // P1 #8: Pass `path` directly so `try_lock_path` computes `<parent>/.<leaf>.lock` once.
     let candidate = std.sys.Fs.try_lock_path(path, .Exclusive)?
@@ -1559,7 +1569,7 @@ priv fn save_delivery_state(state_file: str, state: std.SecureMap<str, i64>) nee
         }
     }
     json.push("}")
-    let parent = std.path.parent(state_file) ?? "."
+    let parent = host_parent_or_dot(state_file)
     let dir_id = match dir_file_id_safe(parent) {
         .Some(id) => id,
         .None => fail std.sys.IoError { kind: .Invalid, path: parent },

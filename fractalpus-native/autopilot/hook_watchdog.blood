@@ -1443,7 +1443,7 @@ priv fn attempt_rollback_and_alert(
     }
 }
 
-pub fn run_hook_watchdog_tick(cfg: WatchdogConfig, now_sec: i64) -> WatchdogReceipt needs { HookCanaryRunner, std.sys.Fs, std.sys.Process } fails { AutopilotError } {
+pub fn run_hook_watchdog_tick(cfg: WatchdogConfig, now_sec: i64) -> WatchdogReceipt needs { HookCanaryRunner, std.sys.Fs } fails { AutopilotError } {
     // Primary path: invoke native `fractalpus-native hooks isolation-canary --strict --json`.
     // Spawn failures and timeouts are HARD unhealthy failures — NEVER fall back on them.
     let iso_res = try {

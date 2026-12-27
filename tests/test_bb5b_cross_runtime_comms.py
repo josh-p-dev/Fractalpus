@@ -5,8 +5,6 @@ import json
 import pathlib
 import threading
 
-import pytest
-
 from fractalpus.comms import directory as comms_dir
 from fractalpus.comms.envelope import CommsEnvelopeV1, EnvelopeKind
 
@@ -161,13 +159,15 @@ def test_p1_8_canonical_inbox_lock_sentinel_and_concurrent_spool_drain(
 
 def test_p1_17_register_entry_same_cid_preserves_rebound_at_utc_but_new_cid_does_not(
     tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ops_dir = tmp_path / ".ops"
-    monkeypatch.setattr(comms_dir, "_utc_now_iso", lambda: "2026-12-26T10:00:00Z")
     comms_dir.rebind_logical_role("l1/main", "cid-new", old_cid="cid-old", ops_dir=ops_dir)
+    dir_path = ops_dir / "bus_directory.json"
+    dir_data = json.loads(dir_path.read_text(encoding="utf-8"))
+    dir_data["entries"]["l1/main"]["rebound_at_utc"] = "2026-12-26T10:00:00Z"
+    dir_data["entries"]["l1/main"]["updated_at_utc"] = "2026-12-26T10:00:00Z"
+    dir_path.write_text(json.dumps(dir_data), encoding="utf-8")
 
-    monkeypatch.setattr(comms_dir, "_utc_now_iso", lambda: "2026-12-26T10:05:00Z")
     same_refresh = comms_dir.register_entry(
         "l1/main",
         "cid-new",
@@ -177,6 +177,7 @@ def test_p1_17_register_entry_same_cid_preserves_rebound_at_utc_but_new_cid_does
         ops_dir=ops_dir,
     )
     assert same_refresh["rebound_at_utc"] == "2026-12-26T10:00:00Z"
+    assert same_refresh["updated_at_utc"] != "2026-12-26T10:00:00Z"
 
     # Registering a brand-new CID does not carry forward the prior CID's rebound_at_utc.
     different_cid = comms_dir.register_entry(

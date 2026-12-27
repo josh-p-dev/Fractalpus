@@ -567,17 +567,30 @@ test "guards_extended: pr_verify_gate validates each PR command independently ac
         ev_bad_repo.workspace_paths = ["/p1/repo"]
         assert gxt_eval("{}", ev_bad_repo, "L3").rule == "pr_verify_gate_receipt"
 
-        // Base-only block_unverified_merge:true inherits into linked worktree wt2 (even with committed false default).
+        // Base-only block_unverified_merge:true inherits into linked worktree wt2 BOTH via `cd`
+        // AND when invoked directly inside `/p1/wt2` (even with committed false default).
         std.sys.write_text("/p1/wt2/fractalpus.config.json", "{\"pr_verify_gate\":{\"block_unverified_merge\":false}}")?
         std.sys.write_text("/p1/repo/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"block_unverified_merge\":true}}")?
         let ev_mix = gxt_make_cwd_cmd("/p1/repo", "run_command", "cd ../wt1 && gh pr create --fill && cd ../wt2 && gh pr merge 42 --squash")
         ev_mix.workspace_paths = ["/p1/repo"]
         assert gxt_eval("{}", ev_mix, "L3").rule == "pr_verify_gate_merge_missing"
+        let ev_direct_wt2 = gxt_make_cwd_cmd("/p1/wt2", "run_command", "gh pr merge 42 --squash")
+        ev_direct_wt2.workspace_paths = ["/p1/wt2"]
+        assert gxt_eval("{}", ev_direct_wt2, "L3").rule == "pr_verify_gate_merge_missing"
 
-        // Once wt2 also has a passing receipt, both chained creates and create+merge pass.
+        // Mandatory merge verification MUST reject `--match-head-commit` conflicting with wt1's verified SHA.
+        let ev_mhc_bad = gxt_make_cwd_cmd("/p1/repo", "run_command", "cd ../wt1 && gh pr merge 42 --match-head-commit $wt2_sha --squash")
+        ev_mhc_bad.workspace_paths = ["/p1/repo"]
+        assert gxt_eval("{}", ev_mhc_bad, "L3").rule == "pr_verify_gate_merge"
+        let ev_mhc_ok = gxt_make_cwd_cmd("/p1/repo", "run_command", "cd ../wt1 && gh pr merge 42 --match-head-commit $wt1_sha --squash")
+        ev_mhc_ok.workspace_paths = ["/p1/repo"]
+        assert gxt_eval("{}", ev_mhc_ok, "L3").allow
+
+        // Once wt2 also has a passing receipt, both chained creates, create+merge, and direct wt2 merge pass.
         std.sys.write_text("/p1/wt2/.ops/pre_pr_receipts/$wt2_sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$wt2_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
         assert gxt_eval("{}", ev_two, "L3").allow
         assert gxt_eval("{}", ev_mix, "L3").allow
+        assert gxt_eval("{}", ev_direct_wt2, "L3").allow
     }
 }
 
@@ -639,6 +652,23 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
             ev.workspace_paths = ["/p2/repo"]
             assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_create_missing"
         }
+
+        // Commented-out `cd ../wt1` MUST NOT select wt1's receipt (both line and block comments).
+        let comment_cd_cmds = [
+            "# optional setup; cd ../wt1\ngh pr create --fill",
+            "echo ok # ; cd ../wt1\ngh pr create --fill",
+            "<# ; cd ../wt1 #>\ngh pr create --fill",
+        ]
+        for cmd in comment_cd_cmds {
+            let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
+            ev.workspace_paths = ["/p2/repo"]
+            assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_create_missing"
+        }
+
+        // Attached `env -uLC_NUMERIC` value MUST NOT consume `gh` as a value-taking `-C` flag.
+        let ev_env_u = gxt_make_cwd_cmd("/p2/repo", "run_command", "env -uLC_NUMERIC gh pr create --fill")
+        ev_env_u.workspace_paths = ["/p2/repo"]
+        assert gxt_eval("{}", ev_env_u, "L3").rule == "pr_verify_gate_create_missing"
 
         // Invocation-local directory overrides (`env -C`, `env --chdir`, `sudo -D`) MUST fail closed.
         let wrapper_dir_cmds = [
@@ -708,19 +738,29 @@ test "guards_extended: pr_verify_gate resolves explicit --head SHA and verifies 
         let wt1_receipt = "/p3/wt1/.ops/pre_pr_receipts/$wt1_sha.json"
         std.sys.write_text(wt1_receipt, "{\"schema_version\":\"1.0\",\"head_sha\":\"$wt1_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
 
-        // Explicit --head targeting unverified branch MUST NOT pass using wt1's receipt (including -eH / -dH clusters).
-        let head_unverified_cmds = [
+        // Explicit --head/-H on `gh pr create` cannot verify live remote head freshness offline
+        // and MUST fail closed across direct, short-cluster, and multiline continuation forms.
+        let head_denied_cmds = [
             "cd ../wt1 && gh pr create --head feat/unverified --fill",
             "cd ../wt1 && gh pr create -H feat/unverified --fill",
             "cd ../wt1 && gh pr create --head=feat/unverified --fill",
             "cd ../wt1 && gh pr create -Hfeat/unverified --fill",
             "cd ../wt1 && gh pr create -dH feat/unverified --fill",
             "cd ../wt1 && gh pr create -eH feat/unverified --fill",
+            "cd ../wt1 && gh pr create \\\n  --head feat/unverified --fill",
+            "cd ../wt1 && gh pr create `\n  --head feat/unverified --fill",
+            "cd ../wt1 && gh pr create --head feat/wt1 --fill",
+            "cd ../wt1 && gh pr create --head org:feat/wt1 --fill",
+            "cd ../wt1 && gh pr create --head feat/local_only --fill",
+            "cd ../wt1 && gh pr create --head feat/does-not-exist --fill",
+            "cd ../wt1 && gh pr create --head evil:feat/wt1 --fill",
+            "cd ../wt1 && gh pr create --head feat/wt1 --head feat/unverified --fill",
+            "cd ../wt1 && gh pr create --head --fill",
         ]
-        for cmd in head_unverified_cmds {
+        for cmd in head_denied_cmds {
             let ev = gxt_make_cwd_cmd("/p3/repo", "run_command", cmd)
             ev.workspace_paths = ["/p3/repo"]
-            assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_create_missing"
+            assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_head"
         }
 
         // Editor-mode -eR cluster targeting wrong repo MUST fail closed.
@@ -728,57 +768,17 @@ test "guards_extended: pr_verify_gate resolves explicit --head SHA and verifies 
         ev_er_bad.workspace_paths = ["/p3/repo"]
         assert gxt_eval("{}", ev_er_bad, "L3").rule == "pr_verify_gate_receipt"
 
-        // Local-only branch with NO origin/<branch> remote-tracking ref MUST fail closed.
-        let ev_local_only = gxt_make_cwd_cmd("/p3/repo", "run_command", "cd ../wt1 && gh pr create --head feat/local_only --fill")
-        ev_local_only.workspace_paths = ["/p3/repo"]
-        assert gxt_eval("{}", ev_local_only, "L3").rule == "pr_verify_gate_head"
-
-        // Unresolvable, malformed, duplicate, or foreign-owner --head fails closed.
-        let bad_head_cmds = [
-            "cd ../wt1 && gh pr create --head feat/does-not-exist --fill",
-            "cd ../wt1 && gh pr create --head evil:feat/wt1 --fill",
-            "cd ../wt1 && gh pr create --head feat/wt1 --head feat/unverified --fill",
-            "cd ../wt1 && gh pr create --head --fill",
-        ]
-        for cmd in bad_head_cmds {
-            let ev = gxt_make_cwd_cmd("/p3/repo", "run_command", cmd)
-            ev.workspace_paths = ["/p3/repo"]
-            assert gxt_eval("{}", ev, "L3").rule == "pr_verify_gate_head"
-        }
-
-        // Explicit --head targeting main/master is blocked even from a feature worktree.
+        // Explicit --head targeting main/master is blocked with main_branch rule.
         let ev_head_main = gxt_make_cwd_cmd("/p3/repo", "run_command", "cd ../wt1 && gh pr create --head main --fill")
         ev_head_main.workspace_paths = ["/p3/repo"]
         assert gxt_eval("{}", ev_head_main, "L3").rule == "pr_verify_gate_main_branch"
 
-        // Explicit --head targeting verified branch (including owner:branch and direct from main via worktree lookup) passes.
-        let ev_head_ok = gxt_make_cwd_cmd("/p3/repo", "run_command", "gh pr create --head feat/wt1 --fill")
-        ev_head_ok.workspace_paths = ["/p3/repo"]
-        assert gxt_eval("{}", ev_head_ok, "L3").allow
-        let ev_owner_ok = gxt_make_cwd_cmd("/p3/repo", "run_command", "cd ../wt1 && gh pr create --head org:feat/wt1 --fill")
-        ev_owner_ok.workspace_paths = ["/p3/repo"]
-        assert gxt_eval("{}", ev_owner_ok, "L3").allow
-
-        // Divergent local vs origin/<branch> ref MUST fail closed (gh pr create --head skips pushing).
-        std.sys.Fs.make_dir_all("/p3/repo/.git/refs/remotes/origin/feat")?
-        std.sys.write_text("/p3/repo/.git/refs/remotes/origin/feat/wt1", "$unv_sha\n")?
-        assert gxt_eval("{}", ev_head_ok, "L3").rule == "pr_verify_gate_head"
-        assert gxt_eval("{}", ev_owner_ok, "L3").rule == "pr_verify_gate_head"
-        // Matching origin/<branch> SHA passes again.
-        std.sys.write_text("/p3/repo/.git/refs/remotes/origin/feat/wt1", "$wt1_sha\n")?
-        assert gxt_eval("{}", ev_head_ok, "L3").allow
-        assert gxt_eval("{}", ev_owner_ok, "L3").allow
-
-        // Local filesystem origin MUST fail closed for owner:branch even when github.repo matches.
-        std.sys.write_text("/p3/repo/.git/config", "[remote \"origin\"]\n\turl = /mirror/project.git\n")?
-        let ev_local_origin = gxt_make_cwd_cmd("/p3/repo", "run_command", "cd ../wt1 && gh pr create -R org/project --head org:feat/wt1 --fill")
-        ev_local_origin.workspace_paths = ["/p3/repo"]
-        assert gxt_eval("{}", ev_local_origin, "L3").rule == "pr_verify_gate_head"
-        std.sys.write_text("/p3/repo/.git/config", "[remote \"origin\"]\n\turl = https://github.com/org/project.git\n")?
-
-        // Removing wt1's receipt blocks --head feat/wt1 from main.
+        // Checking out verified wt1 and omitting --head passes cleanly, and fails if receipt is removed.
+        let ev_wt1_ok = gxt_make_cwd_cmd("/p3/repo", "run_command", "cd ../wt1 && gh pr create --fill")
+        ev_wt1_ok.workspace_paths = ["/p3/repo"]
+        assert gxt_eval("{}", ev_wt1_ok, "L3").allow
         std.sys.Fs.remove(wt1_receipt)?
-        assert gxt_eval("{}", ev_head_ok, "L3").rule == "pr_verify_gate_create_missing"
+        assert gxt_eval("{}", ev_wt1_ok, "L3").rule == "pr_verify_gate_create_missing"
     }
 }
 

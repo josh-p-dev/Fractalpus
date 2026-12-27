@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from fractalpus import commands as fp_commands
 from fractalpus.jev_cells import perturbation_scoreboard_v2 as psb
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -668,3 +669,56 @@ def test_cli_audit_repo_discovers_intelligent_gates() -> None:
     assert payload["schema_version"] == "LegibleNetScoreboardV2"
     assert payload["passed"] is True
     assert payload["repo_sweep"]["total_gates"] > 0
+
+
+def test_live_commands_entrypoint_dispatches_perturbation_audit_and_scoreboard(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    spec = fp_commands.get_command_spec("perturbation")
+    assert spec is not None
+    assert spec.name == "perturbation"
+    assert spec.passthrough is True
+    assert spec.dispatch is not None
+
+    clean_file = tmp_path / "clean_live.json"
+    clean_file.write_text(json.dumps(_clean_pack()), encoding="utf-8")
+
+    audit_rc = fp_commands.dispatch_passthrough(
+        "perturbation",
+        ["audit", "--input", str(clean_file), "--json"],
+    )
+    assert audit_rc == 0
+    audit_payload = json.loads(capsys.readouterr().out)
+    assert audit_payload["schema_version"] == "LegibleNetScoreboardV2"
+    assert audit_payload["passed"] is True
+    assert audit_payload["ss09"]["passed"] is True
+    assert audit_payload["ss10"]["passed"] is True
+    assert audit_payload["ss11"]["passed"] is True
+    assert audit_payload["decision_contract"]["schema_version"] == "DecisionContractV1"
+    assert audit_payload["decision_effect"]["schema_version"] == "DecisionEffectV1"
+
+    cosmetic = _clean_pack()
+    cosmetic["always_pass"] = True
+    cosmetic_file = tmp_path / "cosmetic_live.json"
+    cosmetic_file.write_text(json.dumps(cosmetic), encoding="utf-8")
+
+    bad_rc = fp_commands.dispatch_passthrough(
+        "perturbation",
+        ["audit", "--input", str(cosmetic_file), "--json"],
+    )
+    assert bad_rc == 1
+    bad_payload = json.loads(capsys.readouterr().out)
+    assert bad_payload["passed"] is False
+    assert bad_payload["ss09"]["passed"] is False
+
+    sb_rc = fp_commands.dispatch_passthrough(
+        "perturbation",
+        ["scoreboard", "--input", str(clean_file), "--json"],
+    )
+    assert sb_rc == 0
+    sb_payload = json.loads(capsys.readouterr().out)
+    assert sb_payload["schema_version"] == "LegibleNetScoreboardV2"
+    assert sb_payload["passed"] is True
+    assert sb_payload["decision_contract"]["default_on"] is True
+    assert sb_payload["decision_effect"]["crash_count"] == 0

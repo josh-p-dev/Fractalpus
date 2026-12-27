@@ -13,6 +13,8 @@ ONLY when an explicit ``ops_dir`` is supplied.
 
 from __future__ import annotations
 
+# wiring-exempt: reason="Staged WN2-03 (#2157) library organ; external live wiring deferred to follow-on integration lane outside disjoint 4-file slice" expiry=2027-01-15
+
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass

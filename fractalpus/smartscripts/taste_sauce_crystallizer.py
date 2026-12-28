@@ -327,10 +327,41 @@ def _extract_io_vectors(row: Mapping[str, Any], steps: Sequence[Mapping[str, Any
         sources: list[Mapping[str, Any]] = [s for s in steps if isinstance(s, Mapping)]
         if not sources:
             sources = [row]
-        input_keys = ("tool_name", "signature", "command_skeleton", "argv_template", "cwd_rel", "fingerprint", "metadata")
+        output_derived_keys = frozenset(
+            {
+                "fingerprint",
+                "stdout_sha256",
+                "stderr_sha256",
+                "exit_code",
+                "status",
+                "duration_ms",
+                "outcome",
+                "stdout",
+                "stderr",
+            }
+        )
+        input_keys = ("tool_name", "signature", "command_skeleton", "argv_template", "cwd_rel", "metadata")
         output_keys = ("status", "exit_code", "duration_ms", "fingerprint")
         for src in sources:
-            obs_input = {k: src[k] for k in input_keys if k in src and src[k] is not None}
+            event_type = str(src.get("event_type") or "").strip().lower()
+            if event_type.startswith("pre"):
+                continue
+            raw_status = str(src.get("status") or "").strip().lower()
+            has_real_exit_code = src.get("exit_code") is not None
+            has_real_status = raw_status not in {"", "unknown", "none", "pending"}
+            if not (has_real_exit_code or has_real_status):
+                continue
+            obs_input = {
+                k: src[k]
+                for k in input_keys
+                if k in src and k not in output_derived_keys and src[k] is not None
+            }
+            if isinstance(obs_input.get("metadata"), Mapping):
+                obs_input["metadata"] = {
+                    mk: mv
+                    for mk, mv in obs_input["metadata"].items()
+                    if str(mk) not in output_derived_keys
+                }
             obs_output = {k: src[k] for k in output_keys if k in src and src[k] is not None}
             if obs_input and obs_output:
                 vectors.append(
@@ -676,6 +707,16 @@ def _is_hosted_jev_configured() -> bool:
     return False
 
 
+_DETERMINISM_SCORE_CRITERIA: tuple[str, ...] = (
+    "0: unsafe, destructive, or requires full frontier agentic reasoning",
+    "1: low confidence; ambiguous or significant side-effects",
+    "2: moderate confidence; bounded judgment or partial nondeterminism",
+    "3: high confidence; mostly deterministic with clear schema/contract",
+    "4: very high confidence; pure, idempotent, and fully deterministic",
+)
+_DETERMINISM_SCORE_MAX: float = float(len(_DETERMINISM_SCORE_CRITERIA) - 1)
+
+
 def _build_jev_partition_questions(step_summary: str) -> list[dict[str, Any]]:
     return validate_wire_questions(
         [
@@ -694,13 +735,7 @@ def _build_jev_partition_questions(step_summary: str) -> list[dict[str, Any]]:
                 "id": "determinism_score",
                 "type": "score",
                 "instructions": f"Score confidence that this step can safely execute at its assigned rung without frontier escalation: {step_summary}",
-                "criteria": [
-                    "0: unsafe, destructive, or requires full frontier agentic reasoning",
-                    "1: low confidence; ambiguous or significant side-effects",
-                    "2: moderate confidence; bounded judgment or partial nondeterminism",
-                    "3: high confidence; mostly deterministic with clear schema/contract",
-                    "4: very high confidence; pure, idempotent, and fully deterministic",
-                ],
+                "criteria": list(_DETERMINISM_SCORE_CRITERIA),
             },
             {
                 "id": "safety_veto",
@@ -763,8 +798,10 @@ def _extract_jev_fields(answer: Any) -> tuple[str | None, float | None, bool, bo
             v = det_entry.get(key)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 raw_val = float(v)
-                if key == "score" and (is_ordinal_rubric or raw_val > 1.0):
-                    raw_val = raw_val / 4.0
+                if key == "score":
+                    # Structured ordinal score responses follow the 0..(N-1) rubric
+                    # regardless of whether a probabilities map is present.
+                    raw_val = raw_val / _DETERMINISM_SCORE_MAX
                 break
         if raw_val is None and isinstance(probs, Mapping) and probs:
             total_p = 0.0
@@ -780,7 +817,7 @@ def _extract_jev_fields(answer: Any) -> tuple[str | None, float | None, bool, bo
             if total_p > 0.0:
                 raw_val = expected / total_p
                 if is_ordinal_rubric or raw_val > 1.0:
-                    raw_val = raw_val / 4.0
+                    raw_val = raw_val / _DETERMINISM_SCORE_MAX
         if raw_val is not None:
             confidence = max(0.0, min(1.0, raw_val))
 

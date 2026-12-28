@@ -25,7 +25,20 @@ _VALID_SOURCES = frozenset({"astra", "graveyard"})
 _VALID_SEVERITIES = frozenset({"P0", "P1", "P2"})
 _VALID_KINDS = frozenset({"ast", "regex"})
 _INACTIVE_LIFECYCLE_STATES = frozenset(
-    {"inactive", "retired", "expired", "superseded", "archived", "resolved", "closed"}
+    {
+        "inactive",
+        "retired",
+        "expired",
+        "superseded",
+        "quarantined",
+        "hardened_by_test",
+        "archived",
+        "resolved",
+        "closed",
+    }
+)
+_LIFECYCLE_EVENTS = frozenset(
+    {"hit", "prevented", "harden", "supersede", "quarantine", "expire"}
 )
 
 _SEVERITY_ALIASES: dict[str, str] = {
@@ -653,6 +666,12 @@ def compile_graveyard_scars(
             sources_loaded=(),
         )
 
+    # Pass 1: parse JSONL and materialize append-only lifecycle events (matches scar_store.py).
+    scars_by_id: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    anonymous_records: list[dict[str, Any]] = []
+    pending_events: list[dict[str, Any]] = []
+
     for raw_line in raw_lines:
         line = raw_line.strip()
         if not line:
@@ -666,17 +685,111 @@ def compile_graveyard_scars(
             malformed_skipped += 1
             continue
 
+        event = str(record.get("event") or "").strip().lower()
+        if event in _LIFECYCLE_EVENTS:
+            pending_events.append(record)
+            continue
+
         nested = record.get("antibody_rule")
         if nested is not None and not isinstance(nested, dict):
             malformed_skipped += 1
             continue
 
-        merged: dict[str, Any] = dict(record)
+        merged_rec: dict[str, Any] = dict(record)
         if isinstance(nested, dict):
-            merged.update(nested)
+            merged_rec.update(nested)
 
+        rec_id = str(
+            merged_rec.get("rule_id")
+            or merged_rec.get("scar_id")
+            or merged_rec.get("id")
+            or ""
+        ).strip()
+        if rec_id:
+            if rec_id not in scars_by_id:
+                order.append(rec_id)
+            scars_by_id[rec_id] = merged_rec
+            inline_supersedes = str(merged_rec.get("supersedes") or "").strip()
+            if inline_supersedes:
+                inv_at = (
+                    str(
+                        merged_rec.get("valid_from")
+                        or merged_rec.get("created_utc")
+                        or ""
+                    ).strip()
+                    or None
+                )
+                pending_events.append(
+                    {
+                        "event": "supersede",
+                        "target_id": inline_supersedes,
+                        "superseded_by": rec_id,
+                        "invalid_at": inv_at,
+                    }
+                )
+        else:
+            anonymous_records.append(merged_rec)
+
+    for ev in pending_events:
+        event = str(ev.get("event") or "").strip().lower()
+        target_id = str(
+            ev.get("target_id") or ev.get("scar_id") or ev.get("rule_id") or ""
+        ).strip()
+        target = scars_by_id.get(target_id)
+        if target is None:
+            continue
+        if event == "supersede":
+            sup_by = str(ev.get("superseded_by") or "").strip()
+            inv_at = str(ev.get("invalid_at") or "").strip() or None
+            if sup_by:
+                target["superseded_by"] = sup_by
+                if inv_at:
+                    target["invalid_at"] = inv_at
+                    target["valid_to"] = inv_at
+                target["status"] = "superseded"
+                target["antibody_state"] = "superseded"
+        elif event == "quarantine":
+            target["quarantined"] = True
+            target["status"] = "quarantined"
+            target["antibody_state"] = "expired"
+            q_reason = str(ev.get("reason") or "").strip()
+            if q_reason:
+                target["quarantine_reason"] = q_reason
+            q_utc = str(
+                ev.get("quarantined_utc") or ev.get("created_utc") or ""
+            ).strip()
+            if q_utc:
+                target["quarantined_utc"] = q_utc
+        elif event == "expire":
+            exp_cond = str(
+                ev.get("expiry_condition") or ev.get("reason") or "expired"
+            ).strip()
+            vt = str(ev.get("valid_to") or ev.get("created_utc") or "").strip() or None
+            target["antibody_state"] = "expired"
+            target["status"] = "expired"
+            target["expiry_condition"] = exp_cond
+            if vt:
+                target["valid_to"] = vt
+                target["expires_utc"] = vt
+        elif event == "harden":
+            repro = str(ev.get("repro_test_path") or "").strip()
+            if repro:
+                target["repro_test_path"] = repro
+            target["antibody_state"] = "hardened_by_test"
+            target["status"] = "hardened_by_test"
+        elif event == "hit":
+            target["hit_count"] = int(target.get("hit_count") or 0) + 1
+        elif event == "prevented":
+            target["prevented_count"] = int(target.get("prevented_count") or 0) + 1
+            target["firing_count"] = int(target.get("firing_count") or 0) + 1
+            if ev.get("override") is True:
+                target["override_count"] = int(target.get("override_count") or 0) + 1
+
+    materialized_records = [scars_by_id[sid] for sid in order] + anonymous_records
+
+    for merged in materialized_records:
         # Lifecycle & expiry filtering (0 false inclusion of dead/superseded scars)
-        if merged.get("active") is False:
+        if merged.get("active") is False or merged.get("quarantined") is True:
             continue
 
         status_raw = merged.get("status")
@@ -816,14 +929,14 @@ def compile_graveyard_scars(
                 and not trigger_matcher.strip().startswith("cement_test:")
                 else ""
             )
+            # Exclude positive remediation fields (antibody_advice, do_instead) so
+            # recommended fixes (e.g. "Use import pathlib") never become forbidden rules.
             combined_text = "\n".join(
                 str(part).strip()
                 for part in (
                     tm_text,
                     merged.get("title") or "",
                     merged.get("reason") or "",
-                    merged.get("antibody_advice") or "",
-                    merged.get("do_instead") or "",
                     merged.get("symptom") or "",
                 )
                 if part and str(part).strip()

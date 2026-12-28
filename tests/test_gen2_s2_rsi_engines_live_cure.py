@@ -122,7 +122,7 @@ def test_gepa_rerun_skips_identical_proposal_as_duplicate(
     second = run_gepa_evolve_loop(cfg)
     assert second.integrity_ok is True
     assert second.duplicate_skipped_count > 0
-    assert second.outcomes[0].verdict == "DUPLICATE_SKIPPED"
+    assert second.outcomes[0].verdict == "DUPLICATE_REJECTED_SKIP"
     assert second.outcomes[0].evaluated is False
 
 
@@ -171,12 +171,87 @@ def test_gepa_colliding_proposal_id_distinct_patch_disambiguated_and_deduped(
     assert {n.candidate_id for n in nodes} == {"prop-collide", second_id}
     assert {n.patch_sha256 for n in nodes} == {prop_a.patch_sha256, prop_b.patch_sha256}
 
-    # Re-running the colliding distinct patch skips cleanly as DUPLICATE_SKIPPED.
+    # Re-running the colliding distinct patch skips cleanly as DUPLICATE_REJECTED_SKIP.
     rerun = run_gepa_evolve_loop(cfg)
     assert rerun.integrity_ok is True
     assert rerun.duplicate_skipped_count == 2
-    assert all(o.verdict == "DUPLICATE_SKIPPED" for o in rerun.outcomes)
+    assert all(o.verdict == "DUPLICATE_REJECTED_SKIP" for o in rerun.outcomes)
     assert all(o.evaluated is False for o in rerun.outcomes)
+
+
+def test_gepa_rerun_different_proposal_id_same_content_skips_as_duplicate_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work_dir = tmp_path / "gepa_content_dedup"
+    after_text = "guidance: identical patch content across distinct proposal ids\n"
+    prop_1 = _make_stub_proposal(proposal_id="prop-run1", after_text=after_text)
+    prop_2 = _make_stub_proposal(proposal_id="prop-run2", after_text=after_text)
+
+    cfg = GepaEvolveConfig(
+        work_dir=work_dir,
+        repo_root=tmp_path,
+        generations=1,
+        no_jev=True,
+        dry_run=True,
+        target_path="pcp/roles/builder.md",
+        candidate_after_texts=(after_text,),
+    )
+
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", lambda *a, **kw: prop_1)
+    first = run_gepa_evolve_loop(cfg)
+    assert first.integrity_ok is True
+    assert first.outcomes[0].evaluated is True
+    size_after_first = len(ParetoArchive(work_dir).nodes())
+
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", lambda *a, **kw: prop_2)
+    second = run_gepa_evolve_loop(cfg)
+    assert second.integrity_ok is True
+    assert second.duplicate_skipped_count == 1
+    assert second.outcomes[0].verdict == "DUPLICATE_REJECTED_SKIP"
+    assert second.outcomes[0].evaluated is False
+    assert len(ParetoArchive(work_dir).nodes()) == size_after_first
+
+
+def test_gepa_concurrent_writer_duplicate_candidate_id_handled_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work_dir = tmp_path / "gepa_race"
+    after_text = "guidance: concurrent insert patch\n"
+    prop = _make_stub_proposal(proposal_id="prop-race", after_text=after_text)
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", lambda *a, **kw: prop)
+
+    real_add_node = ParetoArchive.add_node
+    calls = {"count": 0}
+
+    def _racing_add_node(self: ParetoArchive, *args: Any, **kwargs: Any) -> Any:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            rival_kwargs = dict(kwargs)
+            rival_kwargs["patch_sha256"] = sha256_bytes(b"rival concurrent writer patch")
+            rival_kwargs["rationale"] = "inserted by concurrent writer"
+            real_add_node(self, *args, **rival_kwargs)
+            raise ValueError("Duplicate candidate_id in archive: 'prop-race'")
+        return real_add_node(self, *args, **kwargs)
+
+    monkeypatch.setattr(ParetoArchive, "add_node", _racing_add_node)
+
+    cfg = GepaEvolveConfig(
+        work_dir=work_dir,
+        repo_root=tmp_path,
+        generations=1,
+        no_jev=True,
+        dry_run=True,
+        target_path="pcp/roles/builder.md",
+        candidate_after_texts=(after_text,),
+    )
+    report = run_gepa_evolve_loop(cfg)
+    assert report.integrity_ok is True
+    assert report.generations_completed == 1
+    assert calls["count"] >= 2
+    assert report.outcomes[0].evaluated is True
+    assert report.outcomes[0].candidate_id.startswith("prop-race-g0-")
+    ok, errors = ParetoArchive(work_dir).verify_archive_integrity()
+    assert ok is True, f"archive integrity errors: {errors}"
 
 
 # ---------------------------------------------------------------------------
@@ -259,6 +334,32 @@ def test_extract_jev_fields_unwraps_nested_answers_and_keeps_flat_compat() -> No
     assert uncertain3 is False
 
 
+def test_extract_jev_fields_ordinal_score_without_probabilities_and_legacy_float() -> None:
+    ordinal_only = {
+        "answers": {
+            "rung_choice": {"choice": RUNG_2_EMBEDDED_DEEPSEEK_S2},
+            "determinism_score": {"score": 1},
+            "safety_veto": {"noul": 0.1},
+        }
+    }
+    rung, conf, veto, uncertain = _extract_jev_fields(ordinal_only)
+    assert rung == RUNG_2_EMBEDDED_DEEPSEEK_S2
+    assert conf == pytest.approx(0.25)
+    assert veto is False
+    assert uncertain is False
+
+    legacy_flat = {
+        "rung_choice": RUNG_0_BLOOD_DETERMINISTIC,
+        "determinism_score": 0.93,
+        "safety_veto": False,
+    }
+    rung_leg, conf_leg, veto_leg, uncertain_leg = _extract_jev_fields(legacy_flat)
+    assert rung_leg == RUNG_0_BLOOD_DETERMINISTIC
+    assert conf_leg == pytest.approx(0.93)
+    assert veto_leg is False
+    assert uncertain_leg is False
+
+
 def test_extract_io_vectors_v2_and_fail_closed_equivalence() -> None:
     v2_row = {
         "command_skeleton": "pytest tests/unit",
@@ -269,6 +370,7 @@ def test_extract_io_vectors_v2_and_fail_closed_equivalence() -> None:
         "status": "ok",
         "exit_code": 0,
         "fingerprint": "fp-abc123",
+        "metadata": {"trace_kind": "shell", "stdout_sha256": "deadbeef", "exit_code": 0},
     }
     vectors = _extract_io_vectors(v2_row, [v2_row])
     assert len(vectors) == 1
@@ -276,10 +378,30 @@ def test_extract_io_vectors_v2_and_fail_closed_equivalence() -> None:
     assert vec["source"] == "observed_trace_v2"
     assert vec["input"]["command_skeleton"] == "pytest tests/unit"
     assert vec["input"]["tool_name"] == "run_command"
+    for forbidden_key in ("fingerprint", "stdout_sha256", "stderr_sha256", "exit_code", "status", "duration_ms", "outcome"):
+        assert forbidden_key not in vec["input"]
+        assert forbidden_key not in vec["input"].get("metadata", {})
     assert vec["output"]["status"] == "ok"
     assert vec["output"]["exit_code"] == 0
     assert vec["output"]["fingerprint"] == "fp-abc123"
     assert "candidate_output" not in vec
+
+    # PreToolUse and outcome-free records must be rejected.
+    pre_row = {
+        "event_type": "PreToolUse",
+        "tool_name": "run_command",
+        "command_skeleton": "pytest tests/unit",
+        "status": "ok",
+        "exit_code": 0,
+    }
+    outcome_free = {
+        "tool_name": "run_command",
+        "command_skeleton": "pytest tests/unit",
+        "status": "pending",
+        "exit_code": None,
+    }
+    assert _extract_io_vectors(pre_row, [pre_row]) == []
+    assert _extract_io_vectors(outcome_free, [outcome_free]) == []
 
     ver = verify_portal_equivalence(recorded_io_vectors=vectors)
     assert ver.auto_promoted is False
@@ -463,3 +585,58 @@ def test_verify_falsify_compile_graveyard_json_contract(
         "decision_effect",
     ):
         assert compat_key in payload
+
+
+def test_compile_graveyard_scars_lifecycle_events_and_advice_import_no_fp(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    graveyard = tmp_path / ".ops" / "graveyard.jsonl"
+    graveyard.parent.mkdir(parents=True, exist_ok=True)
+
+    rows = [
+        {
+            "scar_id": "scar-to-expire",
+            "trigger_matcher": "ssot_drift:https://exp.example/v1",
+            "tags": ["ssot_drift", "url"],
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+        {
+            "scar_id": "scar-to-quarantine",
+            "trigger_matcher": "ssot_drift:https://quar.example/v1",
+            "tags": ["ssot_drift", "url"],
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+        {
+            "scar_id": "scar-to-supersede",
+            "trigger_matcher": "ssot_drift:https://sup.example/v1",
+            "tags": ["ssot_drift", "url"],
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+        {
+            "scar_id": "scar-replacement",
+            "trigger_matcher": "ssot_drift:https://active.example/v2",
+            "tags": ["ssot_drift", "url"],
+            "created_at": "2026-05-15T00:00:00Z",
+        },
+        {
+            "scar_id": "scar-advice-pathlib",
+            "title": "Use cross-platform paths",
+            "reason": "Avoid string path concatenation",
+            "antibody_advice": "Use import pathlib to fix this.",
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+        {"event": "expire", "target_id": "scar-to-expire", "valid_to": "2026-05-20T00:00:00Z"},
+        {"event": "quarantine", "target_id": "scar-to-quarantine", "reason": "noisy rule"},
+        {"event": "supersede", "target_id": "scar-to-supersede", "superseded_by": "scar-replacement"},
+    ]
+    graveyard.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    compiled = compile_graveyard_scars(graveyard, now=now)
+    active_ids = {r.rule_id for r in compiled.active_rules}
+    assert active_ids == {"scar-replacement"}
+
+    sample_py = tmp_path / "uses_pathlib.py"
+    sample_py.write_text("import pathlib\nP = pathlib.Path('.')\n", encoding="utf-8")
+    eval_res = evaluate_antibodies([sample_py], compiled.active_rules, repo_root=tmp_path, now=now)
+    assert eval_res["findings"] == []

@@ -506,8 +506,14 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
     receipt_ledger_path = work_dir / "jev_receipts.jsonl"
 
     archive = ParetoArchive(work_dir, max_archive_size=config.max_archive_size)
+    existing_nodes = archive.nodes()
     existing_archive_hashes: dict[str, str] = {
-        node.candidate_id: node.patch_sha256 for node in archive.nodes()
+        node.candidate_id: node.patch_sha256 for node in existing_nodes
+    }
+    existing_archive_content_keys: dict[tuple[str, str, str], str] = {
+        (node.artifact_kind, node.target_path, node.patch_sha256): node.candidate_id
+        for node in existing_nodes
+        if node.patch_sha256
     }
     rejected_hashes = load_rejected_patch_hashes(negative_ledger_path)
 
@@ -609,38 +615,45 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
             outcomes.append(_make_outcome("DUPLICATE_SKIPPED", evaluated=False))
             continue
 
-        effective_candidate_id = proposal.proposal_id
-        if effective_candidate_id in existing_archive_hashes:
-            if existing_archive_hashes[effective_candidate_id] == proposal.patch_sha256:
-                duplicate_skipped_count += 1
-                outcomes.append(
-                    _make_outcome(
-                        "DUPLICATE_SKIPPED",
-                        evaluated=False,
-                        candidate_id=effective_candidate_id,
-                    )
+        def _resolve_candidate_id(
+            cand_id: str,
+            patch_sha256: str,
+            content_key: tuple[str, str, str],
+            generation_idx: int,
+        ) -> tuple[str | None, str]:
+            """Return (resolved_id, skip_id). resolved_id is None if duplicate."""
+            if patch_sha256 and content_key in existing_archive_content_keys:
+                return None, existing_archive_content_keys[content_key]
+            if cand_id in existing_archive_hashes:
+                if existing_archive_hashes[cand_id] == patch_sha256:
+                    return None, cand_id
+                disambiguated = f"{cand_id}-g{generation_idx}-{patch_sha256[:8]}"
+                suffix_idx = 1
+                while disambiguated in existing_archive_hashes:
+                    if existing_archive_hashes[disambiguated] == patch_sha256:
+                        return None, disambiguated
+                    disambiguated = f"{cand_id}-g{generation_idx}-{patch_sha256[:8]}-{suffix_idx}"
+                    suffix_idx += 1
+                return disambiguated, ""
+            return cand_id, ""
+
+        content_key = (proposal.artifact_kind, proposal.target_path, proposal.patch_sha256)
+        effective_candidate_id, dup_id = _resolve_candidate_id(
+            proposal.proposal_id,
+            proposal.patch_sha256,
+            content_key,
+            gen,
+        )
+        if effective_candidate_id is None:
+            duplicate_skipped_count += 1
+            outcomes.append(
+                _make_outcome(
+                    "DUPLICATE_REJECTED_SKIP",
+                    evaluated=False,
+                    candidate_id=dup_id,
                 )
-                continue
-            disambiguated = f"{proposal.proposal_id}-g{gen}-{proposal.patch_sha256[:8]}"
-            suffix_idx = 1
-            skip_disambiguated = False
-            while disambiguated in existing_archive_hashes:
-                if existing_archive_hashes[disambiguated] == proposal.patch_sha256:
-                    duplicate_skipped_count += 1
-                    outcomes.append(
-                        _make_outcome(
-                            "DUPLICATE_SKIPPED",
-                            evaluated=False,
-                            candidate_id=disambiguated,
-                        )
-                    )
-                    skip_disambiguated = True
-                    break
-                disambiguated = f"{proposal.proposal_id}-g{gen}-{proposal.patch_sha256[:8]}-{suffix_idx}"
-                suffix_idx += 1
-            if skip_disambiguated:
-                continue
-            effective_candidate_id = disambiguated
+            )
+            continue
 
         cand_receipt = evaluate_candidate_on_holdout(
             proposal, generation=gen, base_receipt=baseline_receipt,
@@ -652,6 +665,60 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
         e_value = None if raw_e_value is None else float(raw_e_value)
         pareto_metrics = receipt_to_pareto_metrics(cand_receipt, char_budget_delta=proposal.char_budget_delta)
         node_meta = {"e_value": e_value, "verdict": verdict, "receipt_sha256": cand_receipt.receipt_sha256}
+
+        if verdict == "AUTO_REVERT":
+            node_status = "auto_reverted"
+        elif verdict == "PROMOTE":
+            node_status = "promoted"
+        else:
+            node_status = "archived_frontier"
+
+        inserted = False
+        while not inserted:
+            try:
+                archive.add_node(
+                    candidate_id=effective_candidate_id, parent_id=parent_id, artifact_kind=proposal.artifact_kind,
+                    target_path=proposal.target_path, patch_sha256=proposal.patch_sha256, metrics=pareto_metrics,
+                    status=node_status, jev_call_id=refl.call_id, rationale=proposal.rationale,
+                    generation=gen, metadata=node_meta,
+                )
+                inserted = True
+            except ValueError as exc:
+                if "Duplicate candidate_id in archive" not in str(exc):
+                    raise
+                refreshed_nodes = archive.nodes()
+                existing_archive_hashes = {
+                    node.candidate_id: node.patch_sha256 for node in refreshed_nodes
+                }
+                existing_archive_content_keys = {
+                    (node.artifact_kind, node.target_path, node.patch_sha256): node.candidate_id
+                    for node in refreshed_nodes
+                    if node.patch_sha256
+                }
+                resolved_id, dup_id = _resolve_candidate_id(
+                    proposal.proposal_id,
+                    proposal.patch_sha256,
+                    content_key,
+                    gen,
+                )
+                if resolved_id is None:
+                    duplicate_skipped_count += 1
+                    outcomes.append(
+                        _make_outcome(
+                            "DUPLICATE_REJECTED_SKIP",
+                            evaluated=False,
+                            candidate_id=dup_id,
+                        )
+                    )
+                    break
+                effective_candidate_id = resolved_id
+
+        if not inserted:
+            continue
+
+        existing_archive_hashes[effective_candidate_id] = proposal.patch_sha256
+        if proposal.patch_sha256:
+            existing_archive_content_keys[content_key] = effective_candidate_id
 
         if verdict == "AUTO_REVERT":
             auto_reverted_count += 1
@@ -668,21 +735,10 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
                 "critical_regressions": comparison.get("critical_regressions", []),
                 "axis_deltas": comparison.get("axis_deltas", {}),
             })
-            node_status = "auto_reverted"
         elif verdict == "PROMOTE":
             promoted_count += 1
             baseline_receipt = cand_receipt
-            node_status = "promoted"
-        else:
-            node_status = "archived_frontier"
 
-        archive.add_node(
-            candidate_id=effective_candidate_id, parent_id=parent_id, artifact_kind=proposal.artifact_kind,
-            target_path=proposal.target_path, patch_sha256=proposal.patch_sha256, metrics=pareto_metrics,
-            status=node_status, jev_call_id=refl.call_id, rationale=proposal.rationale,
-            generation=gen, metadata=node_meta,
-        )
-        existing_archive_hashes[effective_candidate_id] = proposal.patch_sha256
         outcomes.append(
             _make_outcome(
                 verdict,

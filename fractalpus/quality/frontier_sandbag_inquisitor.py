@@ -635,8 +635,8 @@ def _extract_noul_probs(answer: Any) -> dict[str, float]:
                         cannot_tell = max(cannot_tell, unk_val)
                 for neg_key in ("no", "false"):
                     p_no = _coerce_unit_prob(norm_dist.get(neg_key))
-                    if p_no is not None and cannot_tell <= p_no and cannot_tell < 0.5:
-                        extracted = max(0.0, min(1.0, 1.0 - p_no - cannot_tell))
+                    if p_no is not None and cannot_tell < 0.5:
+                        extracted = max(0.0, min(1.0, round(1.0 - p_no - cannot_tell, 12)))
                         break
                 if extracted is not None:
                     break
@@ -649,7 +649,7 @@ def _extract_noul_probs(answer: Any) -> dict[str, float]:
                 if ans_norm in {"yes", "true"}:
                     extracted = conf
                 elif ans_norm in {"no", "false"}:
-                    extracted = max(0.0, min(1.0, 1.0 - conf))
+                    extracted = max(0.0, min(1.0, round(1.0 - conf, 12)))
 
         if extracted is not None:
             probs[nid] = extracted

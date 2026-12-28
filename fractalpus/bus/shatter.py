@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import shlex
+import subprocess
 import sys
 import tempfile
 from typing import Any, Mapping, Sequence
@@ -703,10 +705,27 @@ def _normalize_path_token(raw: str) -> str:
     return norm.rstrip("/") if norm not in ("", "/") else norm
 
 
-def _normalize_lane_specs(items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _normalize_lane_specs(items: Sequence[Any]) -> list[dict[str, Any]]:
     normalized: list[dict[str, Any]] = []
     for idx, raw in enumerate(items, start=1):
         if not isinstance(raw, Mapping):
+            normalized.append(
+                {
+                    "slot": f"slice-{idx}",
+                    "owned_globs": [],
+                    "files": [],
+                    "dependencies": [],
+                    "role": "",
+                    "pr_number": None,
+                    "_invalid_errors": [
+                        {
+                            "type": "invalid_lane_spec",
+                            "index": idx,
+                            "detail": f"Expected mapping, got {type(raw).__name__}",
+                        }
+                    ],
+                }
+            )
             continue
         slot = ""
         for key in ("slice_id", "slot", "lane_id", "id"):
@@ -716,32 +735,91 @@ def _normalize_lane_specs(items: Sequence[Mapping[str, Any]]) -> list[dict[str, 
                 break
         if not slot:
             slot = f"slice-{idx}"
-        owned_globs = [_normalize_path_token(g) for g in (raw.get("owned_globs") or ()) if str(g or "").strip()]
-        files = [_normalize_path_token(f) for f in (raw.get("files") or ()) if str(f or "").strip()]
+        invalid_errors: list[dict[str, Any]] = []
+        owned_globs: list[str] = []
+        for g in raw.get("owned_globs") or ():
+            raw_str = str(g or "").strip()
+            if not raw_str:
+                continue
+            norm_g = _normalize_path_token(raw_str)
+            if not norm_g:
+                invalid_errors.append({"type": "invalid_path", "path": raw_str, "slot": slot})
+            else:
+                owned_globs.append(norm_g)
+        files: list[str] = []
+        for f in raw.get("files") or ():
+            raw_str = str(f or "").strip()
+            if not raw_str:
+                continue
+            norm_f = _normalize_path_token(raw_str)
+            if not norm_f:
+                invalid_errors.append({"type": "invalid_path", "path": raw_str, "slot": slot})
+            else:
+                files.append(norm_f)
         raw_deps = raw.get("dependencies") if raw.get("dependencies") is not None else raw.get("depends_on")
         dependencies = [str(d).strip() for d in (raw_deps or ()) if str(d or "").strip()]
         pr_raw = raw.get("pr_number") if raw.get("pr_number") is not None else raw.get("pr")
-        normalized.append(
-            {
-                "slot": slot,
-                "owned_globs": owned_globs if owned_globs else list(files),
-                "files": files,
-                "dependencies": dependencies,
-                "role": str(raw.get("role") or "").strip(),
-                "pr_number": pr_raw,
-            }
-        )
+        entry: dict[str, Any] = {
+            "slot": slot,
+            "owned_globs": owned_globs if owned_globs else list(files),
+            "files": files,
+            "dependencies": dependencies,
+            "role": str(raw.get("role") or "").strip(),
+            "pr_number": pr_raw,
+        }
+        if invalid_errors:
+            entry["_invalid_errors"] = invalid_errors
+        normalized.append(entry)
     return normalized
 
 
-def _path_matches_glob(path: str, pattern: str) -> bool:
-    return fnmatch.fnmatchcase(path, pattern) or (
-        pattern.endswith("/**") and path.startswith(pattern[:-2])
-    )
+def _format_cmd_display(argv: Sequence[str]) -> str:
+    if os.name == "nt":
+        return subprocess.list2cmdline(list(argv))
+    return shlex.join(argv)
+
+
+def _norm_wt_path(path_str: str) -> str:
+    return os.path.normcase(os.path.normpath(path_str)).casefold()
+
+
+def _list_registered_worktrees(repo_root: Path) -> set[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return set()
+    if proc.returncode != 0:
+        return set()
+    registered: set[str] = set()
+    for line in proc.stdout.splitlines():
+        if line.startswith("worktree "):
+            wt = line[len("worktree "):].strip()
+            if wt:
+                registered.add(_norm_wt_path(wt))
+    return registered
+
+
+def _local_branch_exists(repo_root: Path, branch: str) -> bool:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    return proc.returncode == 0
 
 
 def _collect_cross_lane_overlaps(normalized_lanes: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     from fractalpus.architect.wave_partitioner import _verify_all_lanes_disjoint
+    from fractalpus.specialization._helpers import _globs_overlap
 
     overlaps: list[dict[str, Any]] = []
     seen_slots: set[str] = set()
@@ -751,6 +829,10 @@ def _collect_cross_lane_overlaps(normalized_lanes: Sequence[Mapping[str, Any]]) 
     for lane in normalized_lanes:
         slot = str(lane.get("slot") or "")
         all_slots.add(slot)
+        for inv_err in lane.get("_invalid_errors") or ():
+            overlaps.append(dict(inv_err))
+        if any(e.get("type") == "invalid_lane_spec" for e in (lane.get("_invalid_errors") or ())):
+            continue
         folded_slot = slot.casefold()
         if folded_slot in seen_slots:
             duplicate_slots.add(slot)
@@ -759,18 +841,21 @@ def _collect_cross_lane_overlaps(normalized_lanes: Sequence[Mapping[str, Any]]) 
         lane_files = list(lane.get("files") or ())
         lane_globs = list(lane.get("owned_globs") or ())
         if not lane_files and not lane_globs:
-            overlaps.append({"type": "empty_ownership", "slot": slot})
+            if not lane.get("_invalid_errors"):
+                overlaps.append({"type": "empty_ownership", "slot": slot})
         for fpath in lane_files + lane_globs:
             f_str = str(fpath)
             if (
-                f_str == ".."
+                not f_str
+                or f_str == ".."
                 or f_str.startswith("../")
                 or f_str.startswith("/")
                 or bool(_WIN_DRIVE_RE.match(f_str))
             ):
                 overlaps.append({"type": "invalid_path", "path": f_str, "slot": slot})
         for fpath in lane_files:
-            file_owners.setdefault(str(fpath), set()).add(slot)
+            key = str(fpath).casefold()
+            file_owners.setdefault(key, set()).add(slot)
     for slot in sorted(duplicate_slots):
         overlaps.append({"type": "duplicate_slot", "slot": slot})
     for fpath in sorted(file_owners):
@@ -778,22 +863,43 @@ def _collect_cross_lane_overlaps(normalized_lanes: Sequence[Mapping[str, Any]]) 
         if len(owners) > 1:
             overlaps.append({"type": "file_overlap", "path": fpath, "lanes": owners})
 
-    for lane in normalized_lanes:
+    for i, lane in enumerate(normalized_lanes):
+        if any(e.get("type") == "invalid_lane_spec" for e in (lane.get("_invalid_errors") or ())):
+            continue
         slot = str(lane.get("slot") or "")
-        for fpath in lane.get("files") or ():
-            f_str = str(fpath)
-            for other in normalized_lanes:
-                other_slot = str(other.get("slot") or "")
-                if other_slot == slot:
-                    continue
-                for pat in other.get("owned_globs") or ():
-                    p_str = str(pat)
-                    if _path_matches_glob(f_str, p_str):
+        lane_items = [
+            str(x)
+            for x in list(lane.get("files") or ()) + list(lane.get("owned_globs") or ())
+            if str(x)
+        ]
+        lane_files_set = {str(x).casefold() for x in (lane.get("files") or ()) if str(x)}
+        for other in normalized_lanes[i + 1:]:
+            if any(e.get("type") == "invalid_lane_spec" for e in (other.get("_invalid_errors") or ())):
+                continue
+            other_slot = str(other.get("slot") or "")
+            if other_slot == slot:
+                continue
+            other_items = [
+                str(x)
+                for x in list(other.get("files") or ()) + list(other.get("owned_globs") or ())
+                if str(x)
+            ]
+            other_files_set = {str(x).casefold() for x in (other.get("files") or ()) if str(x)}
+            for a_str in lane_items:
+                for b_str in other_items:
+                    if a_str.casefold() in lane_files_set and b_str.casefold() in other_files_set and a_str.casefold() == b_str.casefold():
+                        continue
+                    try:
+                        collides = _globs_overlap(a_str, b_str)
+                    except ValueError as exc:
+                        overlaps.append({"type": "invalid_path", "path": a_str, "detail": str(exc), "slot": slot})
+                        continue
+                    if collides:
                         overlaps.append(
                             {
                                 "type": "file_glob_overlap",
-                                "path": f_str,
-                                "glob": p_str,
+                                "path": a_str,
+                                "glob": b_str,
                                 "lanes": sorted({slot, other_slot}),
                             }
                         )
@@ -816,9 +922,17 @@ def _collect_cross_lane_overlaps(normalized_lanes: Sequence[Mapping[str, Any]]) 
             overlaps.append({"type": "cyclic_dependency", "detail": str(exc)})
 
     named_globs = [
-        (str(lane.get("slot") or ""), [str(g) for g in (lane.get("owned_globs") or ())])
+        (
+            str(lane.get("slot") or ""),
+            list(
+                dict.fromkeys(
+                    [str(g) for g in (lane.get("files") or ()) if str(g)]
+                    + [str(g) for g in (lane.get("owned_globs") or ()) if str(g)]
+                )
+            ),
+        )
         for lane in normalized_lanes
-        if lane.get("owned_globs")
+        if (lane.get("files") or lane.get("owned_globs"))
     ]
     if named_globs:
         try:
@@ -1085,21 +1199,30 @@ def plan_collision_free_worktree_handoff(
         wt_base = resolved_wt_root.rstrip("/")
         repo_posix = root.as_posix()
         seen_wt_paths: set[str] = set()
+        registered_worktrees = _list_registered_worktrees(root)
+        wt_collision_found = False
         for item in norm_slices:
             slot = item["slot"]
             branch = f"{branch_prefix}/{resolved_wave_id}-{slot}"
             wt_path = f"{wt_base}/{resolved_wave_id}-{slot}"
-            norm_wt_path = os.path.normcase(os.path.normpath(wt_path)).casefold()
+            norm_wt_path = _norm_wt_path(wt_path)
             if norm_wt_path in seen_wt_paths:
                 overlaps.append({"type": "worktree_path_collision", "slot": slot, "worktree_path": wt_path})
-                worktrees.clear()
-                cleanup_commands.clear()
-                train_handoff["ready"] = False
-                error = f"Worktree path collision detected ({len(overlaps)})"
-                break
+                wt_collision_found = True
+                continue
             seen_wt_paths.add(norm_wt_path)
-            create_cmd = f"git -C {repo_posix} worktree add -b {branch} {wt_path}"
-            cleanup_cmd = f"git -C {repo_posix} worktree remove {wt_path}"
+            if Path(wt_path).exists() or norm_wt_path in registered_worktrees:
+                overlaps.append({"type": "existing_worktree", "slot": slot, "path": wt_path})
+                wt_collision_found = True
+                continue
+            if _local_branch_exists(root, branch):
+                overlaps.append({"type": "existing_branch", "slot": slot, "branch": branch})
+                wt_collision_found = True
+                continue
+            create_argv = ["git", "-C", repo_posix, "worktree", "add", "-b", branch, wt_path]
+            cleanup_argv = ["git", "-C", repo_posix, "worktree", "remove", wt_path]
+            create_cmd = _format_cmd_display(create_argv)
+            cleanup_cmd = _format_cmd_display(cleanup_argv)
             worktrees.append(
                 {
                     "slot": slot,
@@ -1108,11 +1231,18 @@ def plan_collision_free_worktree_handoff(
                     "owned_globs": list(item["owned_globs"]),
                     "files": list(item["files"]),
                     "dependencies": list(item["dependencies"]),
+                    "create_argv": create_argv,
+                    "cleanup_argv": cleanup_argv,
                     "create_command": create_cmd,
                     "cleanup_command": cleanup_cmd,
                 }
             )
             cleanup_commands.append(cleanup_cmd)
+        if wt_collision_found:
+            worktrees.clear()
+            cleanup_commands.clear()
+            train_handoff["ready"] = False
+            error = f"Worktree or branch collision detected ({len(overlaps)})"
 
     collision_free = len(overlaps) == 0 and bool(plan_ok)
     if not plan_ok:

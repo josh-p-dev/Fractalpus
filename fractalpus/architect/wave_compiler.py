@@ -1434,6 +1434,8 @@ def _write_wave_artifacts(
     output_dir: str | Path | None,
     board_plan_out: str | Path | None,
     bus_manifest_out: str | Path | None,
+    *,
+    suppress_manifest: bool = False,
 ) -> None:
     """Finish all requested JSON writes before the compiler can claim credit."""
     written = report["written_artifacts"]
@@ -1442,6 +1444,8 @@ def _write_wave_artifacts(
         ("board_apply_plan", board_plan_out),
         ("bus_launch_manifest", bus_manifest_out),
     ):
+        if key == "bus_launch_manifest" and suppress_manifest:
+            continue
         if out is not None:
             written[key] = _atomic_write_json(out / f"{key}.json", report[key])
         if extra is not None:
@@ -1840,7 +1844,9 @@ def compile_parallel_wave(
             if members:
                 distinct_roots = {uf.find(m) for m in members}
                 if len(distinct_roots) == 1:
-                    uf.union(rel, sorted(members)[0])
+                    target_member = sorted(members)[0]
+                    if not _would_merge_create_cycle(uf.find(rel), uf.find(target_member)):
+                        uf.union(rel, target_member)
             else:
                 siblings = non_barrel_by_dir.get(parent)
                 if siblings:
@@ -1972,19 +1978,21 @@ def compile_parallel_wave(
             stack.extend(micro_deps.get(cur, ()))
         return False
 
+    def _is_cross_lane_barrel(path: str) -> bool:
+        base = posixpath.basename(path).lower()
+        if base not in BARREL_BASENAMES:
+            return False
+        if base == "__init__.py" and posixpath.dirname(path) in ("", "."):
+            return False
+        return True
+
     for src, tgt in sorted(directed_imports):
         src_slot = file_to_micro_slot.get(src)
         tgt_slot = file_to_micro_slot.get(tgt)
         if not src_slot or not tgt_slot or src_slot == tgt_slot:
             continue
-        src_is_barrel = (
-            posixpath.basename(src).lower() in BARREL_BASENAMES
-            and posixpath.dirname(src) not in ("", ".")
-        )
-        tgt_is_barrel = (
-            posixpath.basename(tgt).lower() in BARREL_BASENAMES
-            and posixpath.dirname(tgt) not in ("", ".")
-        )
+        src_is_barrel = _is_cross_lane_barrel(src)
+        tgt_is_barrel = _is_cross_lane_barrel(tgt)
         if src_is_barrel or tgt_is_barrel:
             if not _would_create_cycle(src_slot, tgt_slot):
                 micro_deps[src_slot].add(tgt_slot)
@@ -2109,7 +2117,9 @@ def compile_parallel_wave(
 
     cone_succeeded = "error" not in stage2_cone_audit
     has_unserialized_barrel_edges = bool(unserialized_barrel_edges)
+    safe_for_parallel = stage2_cone_audit.get("safe_for_parallel_dispatch") is not False
     publishable = cone_succeeded and not has_unserialized_barrel_edges
+    manifest_publishable = publishable and safe_for_parallel
 
     # A standalone bus consumer reads the brief from disk, even if it also
     # receives inline markdown. Keep worker output separate for each launch.
@@ -2233,7 +2243,15 @@ def compile_parallel_wave(
 
     if not dry_run:
         if publishable:
-            _write_wave_artifacts(report, output_dir, board_plan_out, bus_manifest_out)
+            if not manifest_publishable:
+                written_artifacts["bus_launch_manifest_suppressed"] = True
+            _write_wave_artifacts(
+                report,
+                output_dir,
+                board_plan_out,
+                bus_manifest_out,
+                suppress_manifest=not manifest_publishable,
+            )
         if should_emit:
             eff_ok = bool(files and all_lanes and publishable and ledger_receipt.get("invoked_event_id"))
             if eff_ok:

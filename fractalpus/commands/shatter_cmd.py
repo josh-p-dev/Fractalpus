@@ -288,26 +288,26 @@ def run_dispatch(
         else (root / (manifest_out or DEFAULT_MANIFEST_RELPATH)).resolve()
     )
 
-    report = shatter_wave(
+    preview_report = shatter_wave(
         root,
         epic_issue=epic_issue,
         scope=scope or None,
-        out_manifest=target_manifest if execute else manifest_out,
+        out_manifest=None,
         parent_cid=parent_cid,
         granularity=granularity,
         epic_description=goal,
         wave_id=wave_id,
         include_tests=include_tests,
-        dry_run=not execute,
-        emit_ledger=emit_ledger and execute,
+        dry_run=True,
+        emit_ledger=False,
     )
     plan = build_shatter_slice_plan(
-        report,
+        preview_report,
         goal=goal,
         manifest_path=str(target_manifest),
     )
-    compiler_ok = bool(report.get("ok", True) and report.get("disjoint_verified", True))
-    compiler_err = str(report.get("error") or "wave compiler rejected plan") if not compiler_ok else ""
+    compiler_ok = bool(preview_report.get("ok", True) and preview_report.get("disjoint_verified", True))
+    compiler_err = str(preview_report.get("error") or "wave compiler rejected plan") if not compiler_ok else ""
     reflex = evaluate_autonomic_shatter_reflex(
         root,
         goal=goal,
@@ -319,7 +319,29 @@ def run_dispatch(
         dry_run=not execute,
         emit_ledger=bool(emit_ledger and execute),
     )
-    plan_ok = bool(compiler_ok and plan["slices"])
+    should_publish = bool(execute and compiler_ok and reflex.get("decision") == "act")
+    report = preview_report
+    if should_publish:
+        report = shatter_wave(
+            root,
+            epic_issue=epic_issue,
+            scope=scope or None,
+            out_manifest=target_manifest,
+            parent_cid=parent_cid,
+            granularity=granularity,
+            epic_description=goal,
+            wave_id=wave_id,
+            include_tests=include_tests,
+            dry_run=False,
+            emit_ledger=emit_ledger,
+        )
+        plan = build_shatter_slice_plan(
+            report,
+            goal=goal,
+            manifest_path=str(target_manifest),
+        )
+        compiler_ok = bool(report.get("ok", True) and report.get("disjoint_verified", True))
+    plan_ok = bool(compiler_ok and plan["slices"] and reflex.get("decision") == "act")
     worktree_handoff = plan_collision_free_worktree_handoff(
         root,
         slices=plan["slices"],
@@ -336,7 +358,7 @@ def run_dispatch(
     launch_returncode: int | None = None
     launch_stdout = ""
     launch_stderr = ""
-    if execute and plan["ok"] and reflex.get("decision") == "act":
+    if should_publish and plan["ok"] and reflex.get("decision") == "act":
         target_plan = _resolve_plan_path(root, None)
         plan["plan_path"] = str(target_plan)
         _atomic_write_json(target_plan, plan)
@@ -509,10 +531,12 @@ def run_handoff(
             }
     slices = data.get("slices") if isinstance(data.get("slices"), list) else []
     rejection_reasons: list[str] = []
-    if data.get("ok") is False:
-        rejection_reasons.append("plan ok is False")
-    if data.get("disjoint_verified") is False:
-        rejection_reasons.append("plan disjoint_verified is False")
+    if data.get("ok") is not True:
+        rejection_reasons.append("plan ok is not True")
+    if data.get("disjoint_verified") is not True:
+        rejection_reasons.append("plan disjoint_verified is not True")
+    if int(data.get("overlap_count") or 0) != 0:
+        rejection_reasons.append(f"plan overlap_count is {int(data.get('overlap_count') or 0)}")
     if not slices:
         rejection_reasons.append("plan has no slices")
     if rejection_reasons:
@@ -520,6 +544,7 @@ def run_handoff(
             "schema_version": SHATTER_HANDOFF_SCHEMA,
             "action": "handoff",
             "ok": False,
+            "disjoint_verified": False,
             "collision_free": False,
             "repo_root": str(data.get("repo_root") or root),
             "plan_path": str(target),

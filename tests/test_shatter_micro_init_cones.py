@@ -804,3 +804,219 @@ def test_p2_11_run_handoff_rejects_mismatched_repo_root(tmp_path: Path) -> None:
     assert handoff["ok"] is False
     assert handoff["collision_free"] is False
     assert "repo_root" in str(handoff.get("error") or "")
+
+
+def test_r3_p1_1_mixed_starstar_glob_and_case_variant_collides(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    lanes = [
+        {"slot": "lane-a", "files": [], "owned_globs": ["pkg/**/*.py"]},
+        {"slot": "lane-b", "files": ["pkg/x.py"], "owned_globs": ["tests/**"]},
+    ]
+    reflex = evaluate_autonomic_shatter_reflex(
+        repo, lanes=lanes, dry_run=True, emit_ledger=False
+    )
+    assert reflex["decision"] == "hold"
+    assert reflex["ok"] is False
+
+    handoff = plan_collision_free_worktree_handoff(
+        repo, lanes=lanes, wave_id="w-r3-p11", worktree_root=tmp_path / "wt", pr_numbers=["41"], dry_run=True, emit_ledger=False
+    )
+    assert handoff["ok"] is False
+    assert handoff["collision_free"] is False
+    assert handoff["train_handoff"]["ready"] is False
+
+    case_lanes = [
+        {"slot": "lane-a", "files": [], "owned_globs": ["pkg/**/*.py"]},
+        {"slot": "lane-b", "files": ["Pkg/X.py"], "owned_globs": ["tests/**"]},
+    ]
+    case_handoff = plan_collision_free_worktree_handoff(
+        repo, lanes=case_lanes, wave_id="w-r3-p11c", worktree_root=tmp_path / "wt", pr_numbers=["41"], dry_run=True, emit_ledger=False
+    )
+    assert case_handoff["ok"] is False
+    assert case_handoff["collision_free"] is False
+    assert case_handoff["train_handoff"]["ready"] is False
+
+
+def test_r3_p1_2_escalated_dispatch_preserves_sentinel_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _write_file(repo / "pkg_only/solo.py", "X = 1\n")
+    sentinel = tmp_path / "sentinel_manifest.json"
+    sentinel_text = '{"sentinel": "keep-me"}\n'
+    sentinel.write_text(sentinel_text, encoding="utf-8")
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(tmp_path / "ops"))
+
+    disp = run_dispatch(
+        repo,
+        scope=["pkg_only/solo.py"],
+        granularity="micro",
+        manifest_out=sentinel,
+        execute=True,
+        emit_ledger=False,
+        worktree_root=tmp_path / "wt",
+        pr_numbers=["41"],
+    )
+    assert disp["reflex"]["decision"] == "escalate"
+    assert disp["dispatched"] is False
+    assert disp["train_handoff"]["ready"] is False
+    assert sentinel.read_text(encoding="utf-8") == sentinel_text
+
+
+def test_r3_p1_3_unverified_or_overlapping_saved_plan_fails_closed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    unverified_plan = repo / "unverified.json"
+    unverified_plan.write_text(json.dumps({"slices": [{"files": ["example.py"]}]}), encoding="utf-8")
+    res1 = run_handoff(
+        repo,
+        plan_path=unverified_plan,
+        worktree_root=tmp_path / "wt",
+        pr_numbers=["41"],
+        dry_run=True,
+        emit_ledger=False,
+    )
+    assert res1["ok"] is False
+    assert res1["disjoint_verified"] is False
+    assert res1["train_handoff"]["ready"] is False
+
+    overlap_plan = repo / "overlap.json"
+    overlap_plan.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "disjoint_verified": True,
+                "overlap_count": 1,
+                "slices": [{"slice_id": "s1", "files": ["example.py"], "owned_globs": ["example.py"]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res2 = run_handoff(
+        repo,
+        plan_path=overlap_plan,
+        worktree_root=tmp_path / "wt",
+        pr_numbers=["41"],
+        dry_run=True,
+        emit_ledger=False,
+    )
+    assert res2["ok"] is False
+    assert res2["train_handoff"]["ready"] is False
+
+
+def test_r3_p1_4_root_ts_barrel_cycle_detected(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _write_file(repo / "index.ts", "import { b } from './b';\nexport const a = b;\n")
+    _write_file(repo / "b.ts", "import { a } from './index';\nexport const b = a;\n")
+
+    compiled = compile_parallel_wave(
+        repo,
+        target_files=["index.ts", "b.ts"],
+        granularity="micro",
+        dry_run=True,
+        emit_ledger=False,
+    )
+    assert compiled["ok"] is False
+    assert compiled["disjoint_verified"] is False
+    assert compiled["stage2_cone_audit"]["safe_for_parallel_dispatch"] is False
+
+
+def test_r3_p1_5_unsafe_sequential_dag_suppresses_manifest_write(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _write_file(repo / "a/index.ts", "import { b } from '../b/index';\nexport const a = b;\n")
+    _write_file(repo / "b/index.ts", "export const b = 1;\n")
+
+    out_dir = tmp_path / "out"
+    manifest_out = out_dir / "manifest.json"
+    compiled = compile_parallel_wave(
+        repo,
+        target_files=["a/index.ts", "b/index.ts"],
+        granularity="micro",
+        dry_run=False,
+        emit_ledger=False,
+        output_dir=out_dir,
+        bus_manifest_out=manifest_out,
+    )
+    assert compiled["stage2_cone_audit"]["safe_for_parallel_dispatch"] is False
+    assert compiled["execution_dag"]["dependencies"]
+    assert not manifest_out.exists()
+    assert not (out_dir / "bus_launch_manifest.json").exists()
+
+
+def test_r3_p1_6_existing_worktree_dir_fails_collision_check(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    wt_root = tmp_path / "wt"
+    existing_dir = wt_root / "w-r3-p16-lane-a"
+    existing_dir.mkdir(parents=True)
+
+    handoff = plan_collision_free_worktree_handoff(
+        repo,
+        lanes=[{"slot": "lane-a", "files": ["pkg/a.py"], "owned_globs": ["pkg/a.py"]}],
+        wave_id="w-r3-p16",
+        worktree_root=wt_root,
+        pr_numbers=["41"],
+        dry_run=True,
+        emit_ledger=False,
+    )
+    assert handoff["ok"] is False
+    assert handoff["collision_free"] is False
+    assert handoff["train_handoff"]["ready"] is False
+    assert any(o.get("type") == "existing_worktree" for o in handoff["overlaps"])
+
+
+def test_r3_p2_7_single_cluster_barrel_fold_skips_artificial_cycle(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _write_file(repo / "a/index.ts", "import { b } from '../b/index';\nimport { leaf } from './leaf';\nexport const a = b + leaf;\n")
+    _write_file(repo / "b/index.ts", "import { leaf } from '../a/leaf';\nexport const b = leaf;\n")
+    _write_file(repo / "a/leaf.ts", "export const leaf = 1;\n")
+
+    compiled = compile_parallel_wave(
+        repo,
+        target_files=["a/index.ts", "b/index.ts", "a/leaf.ts"],
+        granularity="micro",
+        dry_run=True,
+        emit_ledger=False,
+    )
+    assert compiled["ok"] is True
+    _assert_acyclic(compiled["micro_lanes"])
+
+
+def test_r3_p2_9_malformed_ownership_and_non_dict_slice_fail_closed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    lanes = [
+        {"slot": "bad-dot", "files": ["."], "owned_globs": []},
+        "not-a-dict",
+        {"slot": "good", "files": ["pkg/a.py"], "owned_globs": ["pkg/a.py"]},
+    ]
+    reflex = evaluate_autonomic_shatter_reflex(
+        repo, lanes=lanes, dry_run=True, emit_ledger=False  # type: ignore[arg-type]
+    )
+    assert reflex["decision"] == "hold"
+    assert reflex["ok"] is False
+    assert any(o.get("type") == "invalid_path" for o in reflex["overlaps"])
+    assert any(o.get("type") == "invalid_lane_spec" for o in reflex["overlaps"])
+
+
+def test_r3_p2_10_worktree_commands_emit_argv_and_quote_spaces(tmp_path: Path) -> None:
+    repo = tmp_path / "My Repo"
+    repo.mkdir()
+    wt_root = tmp_path / "My Trees"
+    handoff = plan_collision_free_worktree_handoff(
+        repo,
+        lanes=[{"slot": "lane-a", "files": ["pkg/a.py"], "owned_globs": ["pkg/a.py"]}],
+        wave_id="w-r3-p210",
+        worktree_root=wt_root,
+        dry_run=True,
+        emit_ledger=False,
+    )
+    assert handoff["ok"] is True
+    wt = handoff["worktrees"][0]
+    assert isinstance(wt["create_argv"], list)
+    assert isinstance(wt["cleanup_argv"], list)
+    assert repo.as_posix() in wt["create_argv"]
+    assert f'"{repo.as_posix()}"' in wt["create_command"] or f"'{repo.as_posix()}'" in wt["create_command"]
+    assert f'"{wt["worktree_path"]}"' in wt["cleanup_command"] or f"'{wt['worktree_path']}'" in wt["cleanup_command"]

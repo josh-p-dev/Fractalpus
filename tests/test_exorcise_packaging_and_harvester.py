@@ -1,26 +1,76 @@
 """Behavioral tests for R2 exorcise fixes:
-1. 100% of skills/*/SKILL.md are packaged in pyproject.toml [tool.setuptools.data-files].
-2. fractalpus.exorcist_cells skips `.worktrees` and does not count pytest `monkeypatch`
-   env-isolation (setenv/delenv/chdir) as a mock.
-3. Sniper max-files defaults in bus_cells._shared and frontier.wave_planner match
-   canonical topology.sniper_max_files (20).
+1. 100% of skills/*/SKILL.md (plus nested Blood assets) are packaged in
+   pyproject.toml [tool.setuptools.data-files], including on Python 3.10.
+2. fractalpus.exorcist_cells skips `.worktrees`, excludes pytest `monkeypatch`
+   env-isolation (setenv/delenv/chdir), and still counts dependency replacement
+   (`monkeypatch.setattr`/`setitem`) as mock references.
+3. Sniper max-files defaults in bus_cells._shared and frontier.wave_planner
+   follow the active plugin root (via `get_plugin_root`), never freeze ambient
+   overrides at import time, and keep planner-to-bus parity.
 """
 from __future__ import annotations
 
+import fnmatch
+import importlib
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
+import sys
+
+import pytest
 
 try:
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
-    tomllib = None  # type: ignore[assignment]
+    try:
+        import tomli as tomllib  # type: ignore[no-redef,import-not-found]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
 
 from fractalpus.bus_cells import _shared as bus_shared
+from fractalpus.bus_cells import role_routing_cell
 from fractalpus.exorcist_cells import harvest_repo_evidence, models as exorcist_models
 from fractalpus.frontier import wave_planner
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _parse_data_files_fallback(text: str) -> dict[str, list[str]]:
+    """Python 3.10 stdlib fallback parser supporting single- and multi-element arrays."""
+    in_section = False
+    out: dict[str, list[str]] = {}
+    pending_key: str | None = None
+    pending_buf: list[str] = []
+
+    for raw_line in text.splitlines():
+        # Strip line comments outside quotes simply by stopping at '#' when not inside quotes
+        stripped = raw_line.strip()
+        if pending_key is not None:
+            pending_buf.append(stripped)
+            if "]" in stripped:
+                joined = " ".join(pending_buf)
+                out[pending_key] = re.findall(r'"([^"]+)"', joined)
+                pending_key = None
+                pending_buf = []
+            continue
+        if stripped.startswith("["):
+            in_section = stripped == "[tool.setuptools.data-files]"
+            continue
+        if not in_section or not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        m_key = re.match(r'^"([^"]+)"\s*=\s*(\[.*)$', stripped)
+        if not m_key:
+            continue
+        key, rest = m_key.group(1), m_key.group(2)
+        if "]" in rest:
+            array_part = rest.split("]", 1)[0]
+            out[key] = re.findall(r'"([^"]+)"', array_part)
+        else:
+            pending_key = key
+            pending_buf = [rest]
+    return out
 
 
 def _load_pyproject_data_files() -> dict[str, list[str]]:
@@ -28,20 +78,17 @@ def _load_pyproject_data_files() -> dict[str, list[str]]:
     if tomllib is not None:
         parsed = tomllib.loads(text)
         return dict(parsed["tool"]["setuptools"]["data-files"])
-    # Python 3.10 fallback parser for [tool.setuptools.data-files]
-    in_section = False
-    out: dict[str, list[str]] = {}
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("["):
-            in_section = stripped == "[tool.setuptools.data-files]"
-            continue
-        if not in_section or "=" not in stripped:
-            continue
-        m = re.match(r'^"([^"]+)"\s*=\s*\["([^"]+)"\]$', stripped)
-        if m:
-            out[m.group(1)] = [m.group(2)]
-    return out
+    return _parse_data_files_fallback(text)
+
+
+def test_python310_toml_fallback_parses_multi_element_arrays() -> None:
+    text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    parsed_fallback = _parse_data_files_fallback(text)
+    if tomllib is not None:
+        parsed_stdlib = dict(tomllib.loads(text)["tool"]["setuptools"]["data-files"])
+        assert parsed_fallback == parsed_stdlib
+    assert "skills/blood/*.md" in parsed_fallback["share/fractalpus/skills/blood"]
+    assert "skills/blood/LICENSE.MIT" in parsed_fallback["share/fractalpus/skills/blood"]
 
 
 def test_pyproject_packages_all_skill_directories() -> None:
@@ -63,6 +110,33 @@ def test_pyproject_packages_all_skill_directories() -> None:
     for name in skill_dirs:
         key = f"share/fractalpus/skills/{name}"
         assert f"skills/{name}/*.md" in data_files[key]
+
+    # Assert exact Blood nested asset destinations and cover every file on disk.
+    expected_blood_mappings = {
+        "share/fractalpus/skills/blood": ["skills/blood/*.md", "skills/blood/LICENSE.MIT"],
+        "share/fractalpus/skills/blood/examples": ["skills/blood/examples/*.blood"],
+        "share/fractalpus/skills/blood/examples/cli": ["skills/blood/examples/cli/*.blood"],
+        "share/fractalpus/skills/blood/references": ["skills/blood/references/*.md"],
+    }
+    for dest, expected_patterns in expected_blood_mappings.items():
+        assert dest in data_files, f"Missing destination mapping: {dest}"
+        for pattern in expected_patterns:
+            assert pattern in data_files[dest], f"Missing {pattern} in {dest}"
+
+    blood_files = sorted(
+        p.relative_to(REPO_ROOT).as_posix()
+        for p in (REPO_ROOT / "skills" / "blood").rglob("*")
+        if p.is_file()
+    )
+    assert blood_files
+    uncovered = []
+    for rel in blood_files:
+        parent_rel = Path(rel).parent.as_posix()
+        dest = f"share/fractalpus/{parent_rel}"
+        patterns = data_files.get(dest, [])
+        if not any(fnmatch.fnmatchcase(rel, pat) for pat in patterns):
+            uncovered.append((rel, dest))
+    assert uncovered == [], f"Blood assets missing from data-files: {uncovered}"
 
 
 def test_exorcist_skips_worktrees_directory(tmp_path: Path) -> None:
@@ -104,6 +178,26 @@ def test_exorcist_monkeypatch_env_isolation_not_counted_as_mock(tmp_path: Path) 
     assert ratios[0]["mock_reference_count"] == 0
 
 
+def test_exorcist_monkeypatch_setattr_and_setitem_counted_as_mock(tmp_path: Path) -> None:
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_dep_replacement.py").write_text(
+        "def test_dep_replacement(monkeypatch, mod, cache, tmp_path):\n"
+        "    monkeypatch.setenv('FRACTALPUS_MODE', 'test')\n"
+        "    monkeypatch.delenv('FRACTALPUS_UNUSED', raising=False)\n"
+        "    monkeypatch.chdir(tmp_path)\n"
+        "    monkeypatch.setattr(mod, 'run', lambda *a, **kw: 0)\n"
+        "    monkeypatch.setitem(cache, 'k', 'v')\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+
+    packet = harvest_repo_evidence(tmp_path)
+    ratios = packet.structural_inventory.test_file_ratios
+    assert len(ratios) == 1
+    assert ratios[0]["mock_reference_count"] == 2
+
+
 def test_sniper_max_files_matches_canonical_config(tmp_path: Path) -> None:
     canonical_cfg = json.loads(
         (REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8")
@@ -114,3 +208,94 @@ def test_sniper_max_files_matches_canonical_config(tmp_path: Path) -> None:
     assert bus_shared.MAX_SNIPER_FILES == canonical_max
     assert wave_planner.SNIPER_MAX_FILES_DEFAULT == canonical_max
     assert wave_planner._resolve_sniper_max_files(tmp_path, None) == canonical_max
+
+
+def test_wave_planner_uses_active_plugin_root_and_matches_bus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alt_plugin = tmp_path / "alt_plugin"
+    alt_plugin.mkdir()
+    (alt_plugin / "fractalpus.config.json").write_text(
+        json.dumps({"topology": {"sniper_max_files": 10}}),
+        encoding="utf-8",
+    )
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    eleven_files = [f"fractalpus/mod_{i}.py" for i in range(11)]
+
+    monkeypatch.setenv("FRACTALPUS_ROOT", str(alt_plugin))
+    monkeypatch.delenv("PLUGIN_ROOT", raising=False)
+    monkeypatch.delenv("FRACTALPUS_CONFIG", raising=False)
+
+    assert wave_planner._load_canonical_sniper_max_files_default() == 10
+    assert wave_planner._resolve_sniper_max_files(repo_dir, None) == 10
+
+    plan = wave_planner.plan_wave(
+        repo_dir,
+        [{"task_id": "t1", "title": "11 files", "files": eleven_files}],
+    )
+    assert len(plan.lanes) == 1
+    assert plan.lanes[0].topology_route == "strict_4_tier"
+
+    with pytest.raises(ValueError, match="<=10"):
+        role_routing_cell.validate_sniper_scope(eleven_files, cwd=repo_dir)
+
+    # Module import itself must also honor the active plugin root.
+    reloaded = importlib.reload(wave_planner)
+    try:
+        assert reloaded.SNIPER_MAX_FILES_DEFAULT == 10
+    finally:
+        monkeypatch.undo()
+        importlib.reload(wave_planner)
+
+
+def test_wave_planner_raises_on_invalid_plugin_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad_plugin = tmp_path / "bad_plugin"
+    bad_plugin.mkdir()
+    (bad_plugin / "fractalpus.config.json").write_text("{not-json", encoding="utf-8")
+    monkeypatch.setenv("FRACTALPUS_ROOT", str(bad_plugin))
+    with pytest.raises(json.JSONDecodeError):
+        wave_planner._load_canonical_sniper_max_files_default()
+
+    empty_plugin = tmp_path / "empty_plugin"
+    empty_plugin.mkdir()
+    (empty_plugin / "fractalpus.config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("FRACTALPUS_ROOT", str(empty_plugin))
+    with pytest.raises(ValueError, match="sniper_max_files"):
+        wave_planner._load_canonical_sniper_max_files_default()
+
+
+def test_bus_defaults_ignore_ambient_config_override_at_import(tmp_path: Path) -> None:
+    override_cfg = tmp_path / "ambient_override.json"
+    override_cfg.write_text(
+        json.dumps({"topology": {"sniper_max_files": 50}}),
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env["FRACTALPUS_CONFIG"] = str(override_cfg)
+    env.pop("FRACTALPUS_ROOT", None)
+    env.pop("PLUGIN_ROOT", None)
+
+    code = (
+        "import os\n"
+        "from fractalpus.bus_cells import _shared, role_routing_cell\n"
+        "assert _shared.DEFAULT_SNIPER_MAX_FILES == 20, _shared.DEFAULT_SNIPER_MAX_FILES\n"
+        "assert _shared.MAX_SNIPER_FILES == 20, _shared.MAX_SNIPER_FILES\n"
+        "assert role_routing_cell.resolve_sniper_max_files() == 50\n"
+        "del os.environ['FRACTALPUS_CONFIG']\n"
+        "assert role_routing_cell.resolve_sniper_max_files(cfg={}) == 20\n"
+        "assert role_routing_cell.resolve_sniper_max_files() == 20\n"
+        "print('ISOLATION_OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    assert "ISOLATION_OK" in proc.stdout

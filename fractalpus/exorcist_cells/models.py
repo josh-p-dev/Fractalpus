@@ -164,9 +164,12 @@ _TOML_KV_NUM_RE = re.compile(
     r"""^\s*(["']?)([A-Za-z0-9_.-]+)\1\s*=\s*(-?\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?)\s*(?:#(.*))?$"""
 )
 
-# NOTE: pytest's `monkeypatch` fixture is intentionally excluded here because
-# `monkeypatch.setenv`/`delenv`/`chdir` is standard environment isolation rather
-# than test-double mocking; counting it inflates false TDD_THEATER mock ratios.
+# NOTE: pytest's bare `monkeypatch` identifier is excluded so environment
+# isolation (`monkeypatch.setenv`/`delenv`/`chdir`) does not inflate mock ratios.
+# Dependency-replacement attributes (`monkeypatch.setattr`/`setitem`) are tracked
+# separately via `_MONKEYPATCH_MOCK_ATTRS` in `harvester_config._is_mock_reference_node`.
+_MONKEYPATCH_MOCK_ATTRS: frozenset[str] = frozenset({"setattr", "setitem"})
+
 _MOCK_IDENTIFIERS: frozenset[str] = frozenset(
     {
         "mock",

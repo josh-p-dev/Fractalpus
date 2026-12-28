@@ -395,17 +395,30 @@ _PCP_ENGINE_ROLE_FALLBACKS: dict[str, str] = {
     "mutation_verifier": "skeptic",
     "blood_worker": "builder",
 }
+def _extract_sniper_max_files(cfg: Any) -> int | None:
+    if not isinstance(cfg, dict):
+        return None
+    for section_name in ("topology", "adaptive_topology"):
+        section = cfg.get(section_name)
+        if not isinstance(section, dict):
+            continue
+        val = section.get("sniper_max_files")
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+            return int(val)
+    return None
+
+
 def _canonical_sniper_max_files() -> int:
-    for cfg in (
-        config_loader.load_config() if hasattr(config_loader, "load_config") else None,
-        getattr(config_loader, "_FALLBACK_DEFAULTS", None),
-    ):
-        if isinstance(cfg, dict):
-            topo = cfg.get("topology")
-            if isinstance(topo, dict):
-                val = topo.get("sniper_max_files")
-                if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
-                    return int(val)
+    plugin_defaults: dict[str, Any] | None = None
+    if hasattr(config_loader, "resolve_plugin_root") and hasattr(config_loader, "_read_json_dict"):
+        plugin_cfg_path = config_loader.resolve_plugin_root() / "fractalpus.config.json"
+        loaded = config_loader._read_json_dict(plugin_cfg_path)
+        if isinstance(loaded, dict):
+            plugin_defaults = loaded
+    for cfg in (plugin_defaults, getattr(config_loader, "_FALLBACK_DEFAULTS", None)):
+        val = _extract_sniper_max_files(cfg)
+        if val is not None:
+            return val
     return 20
 
 

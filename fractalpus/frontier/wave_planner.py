@@ -34,27 +34,25 @@ SCHEMA_VERSION = "fractalpus.frontier.wave_plan.v1"
 
 
 def _load_canonical_sniper_max_files_default() -> int:
-    try:
-        from fractalpus._paths import resolve_plugin_root
+    from fractalpus._paths import get_plugin_root
 
-        cfg_path = resolve_plugin_root() / "fractalpus.config.json"
-    except Exception:
-        cfg_path = Path(__file__).resolve().parent.parent.parent / "fractalpus.config.json"
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError):
-        return 20
-    if isinstance(data, dict):
-        for section in ("topology", "adaptive_topology"):
-            sec = data.get(section)
-            if (
-                isinstance(sec, dict)
-                and isinstance(sec.get("sniper_max_files"), int)
-                and not isinstance(sec.get("sniper_max_files"), bool)
-                and sec["sniper_max_files"] >= 1
-            ):
-                return int(sec["sniper_max_files"])
-    return 20
+    cfg_path = get_plugin_root() / "fractalpus.config.json"
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {cfg_path}, got {type(data).__name__}")
+    for section in ("topology", "adaptive_topology"):
+        sec = data.get(section)
+        if (
+            isinstance(sec, dict)
+            and isinstance(sec.get("sniper_max_files"), int)
+            and not isinstance(sec.get("sniper_max_files"), bool)
+            and sec["sniper_max_files"] >= 1
+        ):
+            return int(sec["sniper_max_files"])
+    raise ValueError(
+        f"Missing or invalid positive integer sniper_max_files in {cfg_path} "
+        "(expected under 'topology' or 'adaptive_topology')."
+    )
 
 
 SNIPER_MAX_FILES_DEFAULT = _load_canonical_sniper_max_files_default()
@@ -1763,7 +1761,7 @@ def _resolve_sniper_max_files(repo_root: Path, explicit: int | None) -> int:
                 and sec["sniper_max_files"] >= 1
             ):
                 return int(sec["sniper_max_files"])
-    return SNIPER_MAX_FILES_DEFAULT
+    return _load_canonical_sniper_max_files_default()
 
 
 def _collect_repo_files(repo_root: Path) -> list[str]:

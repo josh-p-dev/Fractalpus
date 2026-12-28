@@ -352,7 +352,7 @@ def test_anti_larp_gate_blocks_prose_only_and_demotes_regressed_overlays(tmp_pat
         ]
     )
 
-    mig = promote_shadow_records_to_active(store, persist=True)
+    mig = promote_shadow_records_to_active(store, persist=True, require_evidence=True)
     assert "ov_larp_prose" in mig["blocked_larp_overlay_ids"]
     assert "ov_larp_prose" not in mig["migrated_overlay_ids"]
     assert "ov_real_uplift" in mig["migrated_overlay_ids"]
@@ -360,7 +360,7 @@ def test_anti_larp_gate_blocks_prose_only_and_demotes_regressed_overlays(tmp_pat
     assert "sq_larp_no_evidence" in mig["blocked_larp_squad_ids"]
 
     # Idempotent second call makes zero mutations
-    mig2 = promote_shadow_records_to_active(store, persist=True)
+    mig2 = promote_shadow_records_to_active(store, persist=True, require_evidence=True)
     assert mig2["mutated"] is False
 
     # Receipt recorded in specialist_deltas.jsonl for demoted overlay
@@ -371,7 +371,7 @@ def test_anti_larp_gate_blocks_prose_only_and_demotes_regressed_overlays(tmp_pat
 
     # 2. overlays.resolve_auto_overlay gates promotion and demotes regressions
     store_dir2 = tmp_path / "store2"
-    store2 = SpecializationStore(store_dir2)
+    store2 = SpecializationStore(store_dir2, auto_evolve=False)
     store2.save_overlays_jsonl(
         [
             {

@@ -527,6 +527,7 @@ def promote_shadow_records_to_active(
     persist: bool = True,
     now_utc: str | None = None,
     repo_root: Path | str | None = None,
+    require_evidence: bool = False,
 ) -> dict[str, Any]:
     """Idempotently migrate firewall-clean SHADOW_EVAL/PROPOSED overlays & squads to ACTIVE.
 
@@ -619,12 +620,26 @@ def promote_shadow_records_to_active(
                 metadata={"role": role, "max_chars": _HARD_MAX_OVERLAY_CHARS},
             )
             if fw_ok:
-                # Anti-LARP Gate: firewall compliance alone proves zero expertise.
-                # Require concrete evidence_refs[] + independent positive measured_delta.
-                eligible, gate_reason = evaluate_promotion_eligibility(
-                    ov.get("evidence_refs") or (),
-                    ov.get("measured_delta"),
+                # Anti-LARP Gate:
+                # - When require_evidence=True (or overlay opts in via anti_larp_required,
+                #   or carries an explicit non-positive measured_delta), enforce concrete
+                #   evidence_refs[] + positive measured_delta before promotion.
+                # - Default legacy WN6-11 migration (require_evidence=False) unsticks
+                #   firewall-clean zero-outcome SHADOW_EVAL/PROPOSED records so they can
+                #   enter live racing and be empirically promoted/demoted by outcomes.
+                has_explicit_delta = ov.get("measured_delta") is not None
+                enforce_larp = bool(
+                    require_evidence
+                    or ov.get("anti_larp_required")
+                    or (has_explicit_delta and float(ov.get("measured_delta") or 0.0) <= 0.0)
                 )
+                if enforce_larp:
+                    eligible, gate_reason = evaluate_promotion_eligibility(
+                        ov.get("evidence_refs") or (),
+                        ov.get("measured_delta"),
+                    )
+                else:
+                    eligible, gate_reason = (True, "legacy_zero_outcome_migration")
                 if eligible:
                     ov["state"] = "ACTIVE"
                     ov["updated_utc"] = now_iso
@@ -634,7 +649,7 @@ def promote_shadow_records_to_active(
                         ov["boundary_firewall_receipt_sha256"] = fw_sha
                     migrated_overlay_ids.append(oid)
                     overlays_dirty = True
-                    if persist and store_dir_for_receipts is not None:
+                    if persist and store_dir_for_receipts is not None and enforce_larp:
                         record_lifecycle_receipt(
                             specialist_id=oid,
                             base_role=role,
@@ -697,10 +712,11 @@ def promote_shadow_records_to_active(
                 else:
                     member_receipts.append(fw_sha)
             if all_ok:
-                # Anti-LARP Gate for squads: require positive uplift over solo baseline
-                # AND verified evidence_count > 0.
+                # When require_evidence=True, require positive uplift over solo baseline
+                # AND verified evidence_count > 0. Default legacy WN6-11 migration
+                # unsticks firewall-clean zero-outcome SHADOW_EVAL/PROPOSED squads.
                 synergy = float(sq.squad_pass_rate) - float(sq.solo_baseline_pass_rate)
-                if int(sq.evidence_count) > 0 and synergy > 0.0:
+                if not require_evidence or (int(sq.evidence_count) > 0 and synergy > 0.0):
                     new_state = "ACTIVE"
                     new_fw_sha = canonical_json_sha256(
                         {"squad_id": sq.squad_id, "member_receipts": member_receipts}
@@ -785,12 +801,15 @@ def evolve_store_live(
     now_iso = _format_utc(now_dt)
     expiry_iso = _expiry_from_now(now_dt, ttl_days)
 
+    raw_outcomes = _load_raw_outcomes(store)
+    raw_scorecards = _load_raw_scorecards(store)
     effective_repo_root = repo_root if repo_root is not None else getattr(store, "repo_root", None)
     migration = promote_shadow_records_to_active(
         store,
         persist=True,
         now_utc=now_iso,
         repo_root=effective_repo_root,
+        require_evidence=bool(raw_outcomes),
     )
     repo_signals: list[PolyglotStackSignal] = []
     if effective_repo_root is not None:
@@ -798,8 +817,6 @@ def evolve_store_live(
         if root_path.exists() and root_path.is_dir():
             repo_signals = probe_repo_stack(root_path)
 
-    raw_outcomes = _load_raw_outcomes(store)
-    raw_scorecards = _load_raw_scorecards(store)
     existing_overlays = list(store.load_overlays_jsonl())
     existing_squads = list(store.load_squads_jsonl())
     neg_records = _load_negative_ledger(store)

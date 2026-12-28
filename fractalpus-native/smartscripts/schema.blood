@@ -125,13 +125,41 @@ pub fn decode_list_items(raw: str) -> Vec<str> {
     parse_list_items(raw, "list") ?? []
 }
 
+priv fn contains_nul_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_non_finite_float_literal(trimmed: str) -> bool {
+    let low = ascii_lower_str(trimmed)
+    low == "nan"
+        || low == "+nan"
+        || low == "-nan"
+        || low == "inf"
+        || low == "+inf"
+        || low == "-inf"
+        || low == "infinity"
+        || low == "+infinity"
+        || low == "-infinity"
+}
+
 pub fn coerce_value(raw: str, param: InputParam) -> TypedValue fails { SchemaError } {
     let ptype = ascii_lower_str(param.param_type.trim())
     let val: TypedValue = if ptype == "str" || ptype == "string" {
         // CRITICAL: Never coerce numeric-looking strings (e.g. run_id=51884702668, pr=0042).
+        if contains_nul_byte(raw) {
+            fail .TypeMismatch("param '${param.name}' contains embedded NUL byte")
+        }
         .Str(raw.clone())
     } else if ptype == "int" || ptype == "i64" || ptype == "integer" {
         let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            fail .TypeMismatch("param '${param.name}' expected int, got empty string")
+        }
         let parsed = std.num.parse_i64(trimmed) catch {
             std.Malformed { .. } => fail .TypeMismatch("param '${param.name}' expected int, got '${raw}'"),
             std.Overflow { .. } => fail .TypeMismatch("param '${param.name}' int overflow: '${raw}'"),
@@ -139,8 +167,14 @@ pub fn coerce_value(raw: str, param: InputParam) -> TypedValue fails { SchemaErr
         .Int(parsed)
     } else if ptype == "float" || ptype == "f64" || ptype == "number" {
         let trimmed = raw.trim()
+        if trimmed.is_empty() || is_non_finite_float_literal(trimmed) {
+            fail .TypeMismatch("param '${param.name}' expected finite float, got '${raw}'")
+        }
         let parsed = std.num.parse_f64(trimmed) catch {
             std.Malformed { .. } => fail .TypeMismatch("param '${param.name}' expected float, got '${raw}'"),
+        }
+        if parsed != parsed {
+            fail .TypeMismatch("param '${param.name}' expected finite float, got '${raw}'")
         }
         .Float(parsed)
     } else if ptype == "bool" || ptype == "boolean" {
@@ -152,6 +186,24 @@ pub fn coerce_value(raw: str, param: InputParam) -> TypedValue fails { SchemaErr
         } else {
             fail .TypeMismatch("param '${param.name}' expected bool, got '${raw}'")
         }
+    } else if ptype == "json" || ptype == "json_object" || ptype == "object" {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            fail .TypeMismatch("param '${param.name}' expected json, got empty string")
+        }
+        let parsed = std.json.Value.parse(trimmed) catch {
+            std.json.Bad { .. } => fail .TypeMismatch("param '${param.name}' expected valid json, got '${raw}'"),
+        }
+        .Str(parsed.encode())
+    } else if ptype == "path" || ptype == "filepath" || ptype == "file_path" {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || contains_nul_byte(trimmed) {
+            fail .TypeMismatch("param '${param.name}' expected valid path, got '${raw}'")
+        }
+        check_bucket_a_path(trimmed) catch {
+            _ => fail .TypeMismatch("param '${param.name}' rejected unsafe or forbidden path '${raw}'"),
+        }
+        .Str(trimmed.clone())
     } else if ptype == "list" || ptype == "array" {
         let items = parse_list_items(raw, param.name)?
         if !param.allowed_values.is_empty() {

@@ -218,6 +218,11 @@ pub fn check_bucket_a_safe(value: str) fails { ExecError } {
     if value.contains("\r") {
         fail .ShellInjection("rejected carriage return control character in '${value}'")
     }
+    for i in 0..value.len() {
+        if value.byte(i) == 0u8 {
+            fail .ShellInjection("rejected NUL byte in '${value}'")
+        }
+    }
 
     // Reject forbidden credential/secret path patterns (case-insensitive, '/' normalized).
     let low = exec_ascii_lower_norm_slash(value)
@@ -230,11 +235,20 @@ pub fn check_bucket_a_safe(value: str) fails { ExecError } {
     if low.contains("id_ed25519") {
         fail .ForbiddenPath("rejected forbidden path pattern 'id_ed25519' in '${value}'")
     }
+    if low.contains("id_ecdsa") {
+        fail .ForbiddenPath("rejected forbidden path pattern 'id_ecdsa' in '${value}'")
+    }
+    if low.contains("id_dsa") {
+        fail .ForbiddenPath("rejected forbidden path pattern 'id_dsa' in '${value}'")
+    }
     if low.contains(".aws/credentials") {
         fail .ForbiddenPath("rejected forbidden path pattern '.aws/credentials' in '${value}'")
     }
     if low.contains(".ssh/") {
         fail .ForbiddenPath("rejected forbidden path pattern '.ssh/' in '${value}'")
+    }
+    if low.contains(".gnupg/") {
+        fail .ForbiddenPath("rejected forbidden path pattern '.gnupg/' in '${value}'")
     }
     if low.contains(".npmrc") {
         fail .ForbiddenPath("rejected forbidden path pattern '.npmrc' in '${value}'")
@@ -247,6 +261,169 @@ pub fn check_bucket_a_safe(value: str) fails { ExecError } {
     }
     if low.contains("credentials.json") {
         fail .ForbiddenPath("rejected forbidden path pattern 'credentials.json' in '${value}'")
+    }
+
+    let segments = low.split("/")
+    for seg in segments {
+        let s = seg.trim()
+        if s == "keystore" {
+            fail .ForbiddenPath("rejected forbidden keystore path segment in '${value}'")
+        }
+        if s.ends_with(".pem") || s.ends_with(".key") || s.ends_with(".p12") || s.ends_with(".pfx") {
+            fail .ForbiddenPath("rejected forbidden private key/cert pattern in '${value}'")
+        }
+    }
+}
+
+pub fn check_bucket_a_path(path: str) fails { ExecError } {
+    if path.trim().is_empty() {
+        fail .ForbiddenPath("rejected empty path")
+    }
+    check_no_path_traversal(path)?
+    check_bucket_a_safe(path)?
+}
+
+priv fn program_basename_lower(program: str) -> str {
+    let norm = exec_ascii_lower_norm_slash(program.trim())
+    let parts = norm.split("/")
+    let base: str = norm.clone()
+    for p in parts {
+        if !p.is_empty() {
+            base = p.clone()
+        }
+    }
+    if base.ends_with(".exe") && base.len() > 4 {
+        let stripped: view str = base[..base.len() - 4]
+        return stripped.to_owned()
+    }
+    base
+}
+
+priv fn short_flag_contains(arg: str, ch: u8) -> bool {
+    if arg.len() < 2 || !arg.starts_with("-") || arg.starts_with("--") {
+        return false
+    }
+    for i in 1..arg.len() {
+        if arg.byte(i) == ch {
+            return true
+        }
+    }
+    false
+}
+
+pub fn check_bucket_a_argv(program: str, args: Vec<str>) fails { ExecError } {
+    let trimmed_prog = program.trim()
+    if trimmed_prog.is_empty() {
+        fail .ForbiddenPath("rejected empty program")
+    }
+    for i in 0..program.len() {
+        let b = program.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0u8 {
+            fail .ShellInjection("rejected whitespace or control byte in program '${program}'")
+        }
+    }
+    if is_forbidden_shell_launcher(trimmed_prog) {
+        fail .ShellInjection("rejected forbidden shell launcher '${program}'")
+    }
+    check_bucket_a_safe(program)?
+
+    for arg in args {
+        check_bucket_a_safe(arg)?
+        if arg == "--no-verify" {
+            fail .ForbiddenPath("rejected --no-verify flag")
+        }
+    }
+
+    let base = program_basename_lower(trimmed_prog)
+    if base == "rm" {
+        let has_r = false
+        let has_f = false
+        for arg in args {
+            if arg == "--recursive" || short_flag_contains(arg, 'r') || short_flag_contains(arg, 'R') {
+                has_r = true
+            }
+            if arg == "--force" || short_flag_contains(arg, 'f') {
+                has_f = true
+            }
+        }
+        if has_r && has_f {
+            fail .ForbiddenPath("rejected destructive rm -rf command")
+        }
+    } else if base == "rmdir" || base == "rd" {
+        for arg in args {
+            if exec_ascii_lower(arg) == "/s" {
+                fail .ForbiddenPath("rejected destructive rmdir /s command")
+            }
+        }
+    } else if base == "del" {
+        let has_f = false
+        let has_s = false
+        for arg in args {
+            let low = exec_ascii_lower(arg)
+            if low == "/f" {
+                has_f = true
+            }
+            if low == "/s" {
+                has_s = true
+            }
+        }
+        if has_f && has_s {
+            fail .ForbiddenPath("rejected destructive del /f /s command")
+        }
+    } else if base == "remove-item" || base == "ri" {
+        let has_rec = false
+        let has_force = false
+        for arg in args {
+            let low = exec_ascii_lower(arg)
+            if low == "-recurse" {
+                has_rec = true
+            }
+            if low == "-force" {
+                has_force = true
+            }
+        }
+        if has_rec && has_force {
+            fail .ForbiddenPath("rejected destructive Remove-Item -Recurse -Force command")
+        }
+    } else if base == "git" {
+        let subcmd: str = ""
+        let subcmd_idx: u64 = 0
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "-C" || a == "-c" || a == "--git-dir" || a == "--work-tree" {
+                i += 2
+                continue
+            }
+            if !a.starts_with("-") {
+                subcmd = exec_ascii_lower(a)
+                subcmd_idx = i
+                break
+            }
+            i += 1
+        }
+        if subcmd == "commit" {
+            for j in (subcmd_idx + 1)..args.len() {
+                let a = args[j]
+                if a == "-n" || short_flag_contains(a, 'n') {
+                    fail .ForbiddenPath("rejected git commit -n (--no-verify)")
+                }
+            }
+        } else if subcmd == "push" {
+            for j in (subcmd_idx + 1)..args.len() {
+                let a = args[j]
+                if a == "--force"
+                    || a == "-f"
+                    || a == "--force-with-lease"
+                    || a.starts_with("--force-with-lease=")
+                    || a == "--force-if-includes"
+                    || short_flag_contains(a, 'f')
+                    || a.starts_with("+")
+                {
+                    fail .ForbiddenPath("rejected git force-push argument '${a}'")
+                }
+            }
+        }
     }
 }
 

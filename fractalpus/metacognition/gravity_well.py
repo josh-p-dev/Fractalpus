@@ -597,10 +597,16 @@ def evaluate_impulse_hook(
                 raw_sha = event.get("current_base_sha") or event.get("merge_base_sha") or event.get("base_sha")
                 eff_sha = str(raw_sha).strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
             eff_targets = list(target_paths)
-            if not eff_targets and isinstance(event, Mapping):
-                raw_targets = event.get("target_paths")
-                if isinstance(raw_targets, (list, tuple)):
-                    eff_targets = [str(t) for t in raw_targets if isinstance(t, str) and t.strip()]
+            if isinstance(event, Mapping):
+                if not eff_targets:
+                    raw_targets = event.get("target_paths")
+                    if isinstance(raw_targets, (list, tuple)):
+                        eff_targets = [str(t) for t in raw_targets if isinstance(t, str) and t.strip()]
+                proposed = event.get("proposed_action")
+                if isinstance(proposed, Mapping):
+                    prop_target = str(proposed.get("target") or "").strip()
+                    if prop_target and prop_target not in eff_targets:
+                        eff_targets.append(prop_target)
 
             vres = verify_plan_contract(
                 effective_contract,

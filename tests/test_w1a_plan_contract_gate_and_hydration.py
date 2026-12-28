@@ -445,3 +445,195 @@ def test_session_start_autonomic_hydration_read_only_under_20ms(tmp_path: Path) 
     assert "consent=granted" in digest
     assert "specialist_deltas=1/2" in digest
     assert "reopen_radar=1/2" in digest
+
+
+@pytest.mark.parametrize(
+    "rel_path",
+    [
+        "hooks/guards/new_gate.py",
+        "bus/launch.py",
+        ".github/workflows/ci.yml",
+    ],
+)
+def test_p1_1_architectural_edits_require_tier2_contract(tmp_path: Path, rel_path: str) -> None:
+    ws = _setup_ws(tmp_path)
+    deny = plan_contract_gate.evaluate_pre_tool_use(
+        {
+            "cwd": str(ws),
+            "conversationId": "55555555-5555-5555-5555-555555555555",
+            "toolName": "edit_file",
+            "toolInput": {"Path": str(ws / rel_path)},
+        }
+    )
+    assert deny is not None and deny["decision"] == "deny", f"Expected Tier-2 deny for {rel_path}"
+    assert plan_contract_gate.REASON_CONTRACT_MISSING in deny["reason"]
+
+
+def test_p1_2_contract_work_id_mismatch_denied(tmp_path: Path) -> None:
+    ws = _setup_ws(tmp_path)
+    contracts_dir = ws / ".ops" / "plan_contracts"
+    contracts_dir.mkdir(parents=True, exist_ok=True)
+    base_sha = "e" * 40
+    contract = _make_sealed_contract(
+        work_id="other-work",
+        repo="josh-p-dev/Fractalpus",
+        base_sha=base_sha,
+        owned_globs=["src/pkg/**"],
+    )
+    contract.save_atomic(contracts_dir / "contract_other.json")
+    deny = plan_contract_gate.evaluate_pre_tool_use(
+        {
+            "cwd": str(ws),
+            "work_id": "expected-work",
+            "wave_kind": "multi_lane",
+            "repo": "josh-p-dev/Fractalpus",
+            "merge_base_sha": base_sha,
+            "toolName": "edit_file",
+            "toolInput": {"Path": str(ws / "src" / "pkg" / "mod.py")},
+        }
+    )
+    assert deny is not None and deny["decision"] == "deny"
+    assert plan_contract_gate.REASON_CONTRACT_WORK_ID_MISMATCH in deny["reason"]
+
+
+def test_p1_4_nested_cwd_walks_up_to_repo_root(tmp_path: Path) -> None:
+    ws = _setup_ws(tmp_path)
+    nested = ws / "src" / "sub" / "deep"
+    nested.mkdir(parents=True, exist_ok=True)
+    deny = plan_contract_gate.evaluate_pre_tool_use(
+        {
+            "cwd": str(nested),
+            "conversationId": "66666666-6666-6666-6666-666666666666",
+            "toolName": "edit_file",
+            "toolInput": {"Path": str(ws / "hooks" / "guards" / "new_gate.py")},
+        }
+    )
+    assert deny is not None and deny["decision"] == "deny"
+    assert plan_contract_gate.REASON_CONTRACT_MISSING in deny["reason"]
+
+
+def test_p1_5_shift_card_without_wave_kind_defaults_multi_lane(tmp_path: Path) -> None:
+    ws = _setup_ws(tmp_path)
+    shifts_dir = ws / ".ops" / "shifts"
+    shifts_dir.mkdir(parents=True, exist_ok=True)
+    cid = "77777777-7777-7777-7777-777777777777"
+    (shifts_dir / f"{cid}.json").write_text(
+        json.dumps({"level": "L2", "parent_cid": "parent-123", "epic": 3401}),
+        encoding="utf-8",
+    )
+    deny = plan_contract_gate.evaluate_pre_tool_use(
+        {
+            "cwd": str(ws),
+            "conversationId": cid,
+            "toolName": "edit_file",
+            "toolInput": {"Path": str(ws / "src" / "a.py")},
+        }
+    )
+    assert deny is not None and deny["decision"] == "deny"
+    assert plan_contract_gate.REASON_CONTRACT_MISSING in deny["reason"]
+
+
+def test_p1_6_new_package_latch_persists_after_dir_creation(tmp_path: Path) -> None:
+    ws = _setup_ws(tmp_path)
+    contracts_dir = ws / ".ops" / "plan_contracts"
+    contracts_dir.mkdir(parents=True, exist_ok=True)
+    cid = "88888888-8888-8888-8888-888888888888"
+    base_sha = "f" * 40
+    contract = _make_sealed_contract(
+        work_id="new-pkg-work",
+        repo="josh-p-dev/Fractalpus",
+        base_sha=base_sha,
+        owned_globs=["fractalpus/new_org/**"],
+    )
+    contract.save_atomic(contracts_dir / "contract_new_org.json")
+
+    # Initial edit with valid contract latches tier2_required=True in ledger
+    ok = plan_contract_gate.evaluate_pre_tool_use(
+        {
+            "cwd": str(ws),
+            "conversationId": cid,
+            "work_id": "new-pkg-work",
+            "repo": "josh-p-dev/Fractalpus",
+            "merge_base_sha": base_sha,
+            "toolName": "write_file",
+            "toolInput": {"Path": str(ws / "fractalpus" / "new_org" / "__init__.py")},
+        }
+    )
+    assert ok is None
+
+    # Create the package directory and remove the contract; subsequent edit MUST stay Tier 2!
+    (ws / "fractalpus" / "new_org").mkdir(parents=True, exist_ok=True)
+    (contracts_dir / "contract_new_org.json").unlink()
+    deny = plan_contract_gate.evaluate_pre_tool_use(
+        {
+            "cwd": str(ws),
+            "conversationId": cid,
+            "work_id": "new-pkg-work",
+            "toolName": "edit_file",
+            "toolInput": {"Path": str(ws / "fractalpus" / "new_org" / "core.py")},
+        }
+    )
+    assert deny is not None and deny["decision"] == "deny"
+    assert plan_contract_gate.REASON_CONTRACT_MISSING in deny["reason"]
+
+
+def test_p1_7_apply_patch_raw_input_and_move_destination(tmp_path: Path) -> None:
+    ws = _setup_ws(tmp_path)
+    patch = (
+        "*** Begin Patch\n"
+        "*** Update File: src/a.py\n"
+        "*** Move to: .ops/plan_contracts/forged.json\n"
+        "@@\n+x = 1\n"
+        "*** End Patch\n"
+    )
+    deny = plan_contract_gate.evaluate_pre_tool_use(
+        {
+            "cwd": str(ws),
+            "toolName": "apply_patch",
+            "raw_input": patch,
+        }
+    )
+    assert deny is not None and deny["decision"] == "deny"
+    assert plan_contract_gate.REASON_PLAN_CONTRACT_PROTECTED in deny["reason"]
+
+
+def test_p2_8_gravity_well_verifies_proposed_action_target(tmp_path: Path) -> None:
+    cpath = tmp_path / "contract.json"
+    contract = _make_sealed_contract(
+        repo="josh-p-dev/Fractalpus",
+        base_sha="a" * 40,
+        owned_globs=["src/allowed/**"],
+    )
+    contract.save_atomic(cpath)
+    res = evaluate_impulse_hook(
+        {"proposed_action": {"kind": "edit", "target": "src/forbidden/secret.py"}},
+        repo_root=tmp_path,
+        contract_path=cpath,
+        repo="josh-p-dev/Fractalpus",
+        current_base_sha="a" * 40,
+    )
+    assert res["allowed"] is False
+    assert res["decision"] == "act"
+    assert res["s1_verdict"] == "FAIL"
+    assert res["reason"] == "scope_violation"
+
+
+def test_p2_9_session_start_nested_radar_and_specialist_latest_revision(tmp_path: Path) -> None:
+    ws = _setup_ws(tmp_path)
+    (ws / ".ops" / "specialization").mkdir(parents=True, exist_ok=True)
+    # Specialist promoted at rev 1, demoted at rev 2 -> latest active count must be 0/1
+    (ws / ".ops" / "specialization" / "specialist_deltas.jsonl").write_text(
+        json.dumps({"specialist_id": "sp-1", "revision": 1, "status": "ACTIVE"}) + "\n"
+        + json.dumps({"specialist_id": "sp-1", "revision": 2, "status": "DEMOTED"}) + "\n",
+        encoding="utf-8",
+    )
+    # Nested reopen_radar producer format + non-hypothesis receipt row ignored
+    (ws / ".ops" / "reopen_radar.jsonl").write_text(
+        json.dumps({"event": "hypothesis", "record": {"hypothesis_id": "h1", "status": "reopened_for_trial"}}) + "\n"
+        + json.dumps({"event": "hypothesis", "record": {"hypothesis_id": "h2", "status": "dormant"}}) + "\n"
+        + json.dumps({"event": "receipt", "record": {"receipt_id": "r1", "status": "open"}}) + "\n",
+        encoding="utf-8",
+    )
+    digest = session_start.read_autonomic_hydration_digest(ws, budget_ms=20.0)
+    assert "specialist_deltas=0/1" in digest, digest
+    assert "reopen_radar=1/2" in digest, digest

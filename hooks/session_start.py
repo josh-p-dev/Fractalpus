@@ -110,42 +110,82 @@ build_rsi_scorecard_banner = _pcp_cell.build_rsi_scorecard_banner
 _VITALS_BANNER_CACHE: tuple[Path, float, str] | None = None
 
 
-def _count_jsonl_active_tail(path: Path, *, max_bytes: int = 16384, status_key: str = "status") -> tuple[int, int]:
-    """Read tail of a JSONL receipt file in pure stdlib; returns ``(total_lines, active_count)``."""
+def _read_jsonl_tail_rows(path: Path, *, max_bytes: int = 32768) -> list[dict[str, Any]]:
+    """Read tail JSON object rows from a JSONL file in pure stdlib."""
     try:
         st = path.stat()
     except OSError:
-        return (0, 0)
+        return []
     if st.st_size <= 0:
-        return (0, 0)
+        return []
     try:
         with path.open("rb") as fh:
             if st.st_size > max_bytes:
                 fh.seek(st.st_size - max_bytes)
                 raw = fh.read().decode("utf-8", errors="ignore")
-                # Drop partial first line when seeking mid-file.
                 nl = raw.find("\n")
                 raw = raw[nl + 1 :] if nl != -1 else ""
             else:
                 raw = fh.read().decode("utf-8-sig", errors="ignore")
     except OSError:
-        return (0, 0)
-    total = 0
-    active = 0
+        return []
+    rows: list[dict[str, Any]] = []
     for line in raw.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
-        total += 1
         try:
             obj = json.loads(stripped)
         except (json.JSONDecodeError, ValueError):
             continue
         if isinstance(obj, dict):
-            st_val = str(obj.get(status_key) or "").strip().upper()
-            if st_val in {"ACTIVE", "REOPENED_FOR_TRIAL", "OPEN"}:
-                active += 1
+            rows.append(obj)
+    return rows
+
+
+def _count_specialist_deltas(path: Path, *, max_bytes: int = 65536) -> tuple[int, int]:
+    """Count ``(total_latest, active_latest)`` resolving latest revision per specialist_id."""
+    latest: dict[str, tuple[int, str]] = {}
+    anonymous_total = 0
+    anonymous_active = 0
+    for obj in _read_jsonl_tail_rows(path, max_bytes=max_bytes):
+        st_val = str(obj.get("status") or "").strip().upper()
+        sid = str(obj.get("specialist_id") or "").strip()
+        if not sid:
+            anonymous_total += 1
+            if st_val == "ACTIVE":
+                anonymous_active += 1
+            continue
+        raw_rev = obj.get("revision")
+        rev = int(raw_rev) if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else 0
+        prev = latest.get(sid)
+        if prev is None or rev >= prev[0]:
+            latest[sid] = (rev, st_val)
+    total = len(latest) + anonymous_total
+    active = sum(1 for _, st_val in latest.values() if st_val == "ACTIVE") + anonymous_active
     return (total, active)
+
+
+def _count_reopen_radar(path: Path, *, max_bytes: int = 32768) -> tuple[int, int]:
+    """Count ``(total_hypotheses, reopened_hypotheses)`` supporting nested and flat records."""
+    total = 0
+    reopened = 0
+    for obj in _read_jsonl_tail_rows(path, max_bytes=max_bytes):
+        event_kind = str(obj.get("event") or "").strip().lower()
+        rec = obj.get("record")
+        if event_kind == "hypothesis" and isinstance(rec, dict):
+            target = rec
+        elif event_kind in {"receipt", "alert"}:
+            continue
+        else:
+            target = obj
+        st_val = str(target.get("status") or "").strip().lower()
+        if not st_val:
+            continue
+        total += 1
+        if st_val in {"reopened_for_trial", "open"}:
+            reopened += 1
+    return (total, reopened)
 
 
 def read_autonomic_hydration_digest(ws_root: Path, *, budget_ms: float = 20.0) -> str:
@@ -191,17 +231,15 @@ def read_autonomic_hydration_digest(ws_root: Path, *, budget_ms: float = 20.0) -
         except (OSError, json.JSONDecodeError, ValueError):
             pass
 
-    # 3. .ops/specialization/specialist_deltas.jsonl
+    # 3. .ops/specialization/specialist_deltas.jsonl (latest revision per specialist_id)
     if time.perf_counter() < deadline:
-        total, active = _count_jsonl_active_tail(
-            ops_dir / "specialization" / "specialist_deltas.jsonl", status_key="status"
-        )
+        total, active = _count_specialist_deltas(ops_dir / "specialization" / "specialist_deltas.jsonl")
         if total > 0:
             parts.append(f"specialist_deltas={active}/{total}")
 
-    # 4. .ops/reopen_radar.jsonl
+    # 4. .ops/reopen_radar.jsonl (nested event/record + flat legacy format)
     if time.perf_counter() < deadline:
-        total, reopened = _count_jsonl_active_tail(ops_dir / "reopen_radar.jsonl", status_key="status")
+        total, reopened = _count_reopen_radar(ops_dir / "reopen_radar.jsonl")
         if total > 0:
             parts.append(f"reopen_radar={reopened}/{total}")
 

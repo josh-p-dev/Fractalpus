@@ -891,10 +891,81 @@ priv fn ge_is_new_package_rel(rel: str, cwd: str) -> bool needs { std.sys.Fs } {
     parts.len() == 3 && (last == "__init__.py" || last == "cargo.toml" || last == "package.blood")
 }
 
-pub fn ge_check_plan_contract_gate(
-    root: std.SecureMap<str, std.json.Value>,
-    event: HookEvent,
-) -> PolicyDecision needs { std.sys.Fs } {
+priv fn ge_is_architectural_rel(rel: str) -> bool {
+    let low = ascii_lower(ge_trim(rel))
+    if low == "ci.yml" || low == ".github/workflows/ci.yml" || low.ends_with("/ci.yml") {
+        return true
+    }
+    low.starts_with("hooks/")
+        || low.starts_with("bus/")
+        || low.starts_with("autopilot/")
+        || low.starts_with("fractalpus/bus/")
+        || low.starts_with("fractalpus/autopilot/")
+        || low.starts_with("fractalpus/hooks/")
+}
+
+priv fn ge_contract_covers_targets(
+    cm: std.SecureMap<str, std.json.Value>,
+    targets: Vec<str>,
+    expected_work_id: str,
+) -> bool {
+    if ge_trim(map_get_str(cm, "schema_version")) != "PlanContractV1" {
+        return false
+    }
+    let wid = ge_trim(map_get_str(cm, "work_id"))
+    if wid.is_empty() {
+        return false
+    }
+    if !expected_work_id.is_empty() && wid != expected_work_id {
+        return false
+    }
+    if ge_trim(map_get_str(cm, "repo")).is_empty() || ge_trim(map_get_str(cm, "base_sha")).is_empty() {
+        return false
+    }
+    if cm.get_view_str("approval_receipt") is .Some(rv) {
+        if !rv.is_object() {
+            return false
+        }
+        if ge_val_get_key_ci(rv, "a2_skeptic_verdict", "a2_skeptic_verdict") is .Some(vv) {
+            if vv.as_str_view() is .Some(sv) {
+                if ge_trim(sv.to_owned()) != "SEALED" {
+                    return false
+                }
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+    } else {
+        return false
+    }
+    let globs: Vec<str> = []
+    if cm.get_view_str("owned_globs") is .Some(gv) {
+        if gv.is_array() {
+            for g in extract_str_list_from_val(gv) {
+                let ng = ascii_lower(ge_trim(g.replace("\\", "/")))
+                if !ng.is_empty() {
+                    globs.push(move ng)
+                }
+            }
+        }
+    }
+    if globs.is_empty() {
+        return false
+    }
+    for t in targets {
+        let matched = for g in globs {
+            if ge_sniper_matches(g, t) { break true }
+        } else { false }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ge_check_plan_protected_writes(event: HookEvent) -> PolicyDecision {
     let tool = ascii_lower(ge_trim(event.tool_name))
     if topo_is_shell_tool(tool) {
         return ge_check_shell_plan_protected_write(event.command_line)
@@ -902,7 +973,6 @@ pub fn ge_check_plan_contract_gate(
     if !topo_is_direct_edit_tool(tool) {
         return allow_decision()
     }
-    let non_exempt: Vec<str> = []
     for fp in event.file_paths {
         let rel = ge_normalize_plan_rel(fp, event.cwd)
         let prot = ge_classify_protected_plan_path(rel)
@@ -912,6 +982,25 @@ pub fn ge_check_plan_contract_gate(
                 "[PLAN-CONTRACT-GATE] [$prot] Direct agent write to protected path '$rel' is DENIED.",
             )
         }
+    }
+    allow_decision()
+}
+
+pub fn ge_check_plan_contract_gate(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
+    let prot_res = ge_check_plan_protected_writes(event)
+    if !prot_res.allow {
+        return prot_res
+    }
+    let tool = ascii_lower(ge_trim(event.tool_name))
+    if !topo_is_direct_edit_tool(tool) {
+        return allow_decision()
+    }
+    let non_exempt: Vec<str> = []
+    for fp in event.file_paths {
+        let rel = ge_normalize_plan_rel(fp, event.cwd)
         if !rel.is_empty() && !ge_is_plan_bootstrap_exempt(rel) {
             non_exempt.push(move rel)
         }
@@ -926,7 +1015,7 @@ pub fn ge_check_plan_contract_gate(
     let needs_tier2 = !wave_kind.is_empty() && wave_kind != "single_lane"
     if !needs_tier2 {
         for rel in non_exempt {
-            if ge_is_new_package_rel(rel, event.cwd) {
+            if ge_is_new_package_rel(rel, event.cwd) || ge_is_architectural_rel(rel) {
                 needs_tier2 = true
                 break
             }
@@ -935,9 +1024,8 @@ pub fn ge_check_plan_contract_gate(
     if !needs_tier2 {
         return allow_decision()
     }
-    // Fail-closed Tier-2 check: require .ops/plan_contracts directory present.
-    // Full SHA-256 + merge-base + glob parity is enforced by Python plan_contract_gate.py
-    // before every allow return in pre_tool_use_dispatcher.py.
+    // Fail-closed Tier-2 check: scan .ops/plan_contracts/*.json and verify schema,
+    // SEALED verdict, optional work_id binding, and owned_globs coverage.
     let contracts_dir = join_path(event.cwd, ".ops/plan_contracts")
     if fs_presence(contracts_dir) != .Present {
         return deny_decision(
@@ -945,7 +1033,36 @@ pub fn ge_check_plan_contract_gate(
             "[PLAN-CONTRACT-GATE] [tier2_contract_missing] Tier-2 edit requires a sealed PlanContractV1 in .ops/plan_contracts/.",
         )
     }
-    allow_decision()
+    let expected_work_id = ge_trim(map_get_str(root, "work_id"))
+    let entries = try {
+        std.sys.Fs.list(contracts_dir)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+    let found_any = false
+    for ent in entries {
+        let fname = ent.name.clone()
+        if !fname.ends_with(".json") || fname.starts_with("scope_") {
+            continue
+        }
+        found_any = true
+        let fpath = join_path(contracts_dir, fname)
+        if ge_read_json_file_map(fpath) is .Some(cm) {
+            if ge_contract_covers_targets(cm, non_exempt, expected_work_id) {
+                return allow_decision()
+            }
+        }
+    }
+    if !found_any {
+        return deny_decision(
+            "tier2_contract_missing",
+            "[PLAN-CONTRACT-GATE] [tier2_contract_missing] No sealed PlanContractV1 files found in .ops/plan_contracts/.",
+        )
+    }
+    deny_decision(
+        "tier2_contract_invalid",
+        "[PLAN-CONTRACT-GATE] [tier2_contract_invalid] No valid sealed PlanContractV1 matches this Tier-2 edit.",
+    )
 }
 
 // ============================================================================
@@ -971,10 +1088,10 @@ priv fn evaluate_extended_with_safety(
     if !sup.allow {
         return sup
     }
-    // 1.5 PlanContractV1 trust boundaries & Tier-2 parity gate (NEVER bypassed by CoS or readonly!)
-    let pc = ge_check_plan_contract_gate(root, event)
-    if !pc.allow {
-        return pc
+    // 1.5 PlanContractV1 trust-boundary protection (NEVER bypassed by CoS or readonly!)
+    let pc_prot = ge_check_plan_protected_writes(event)
+    if !pc_prot.allow {
+        return pc_prot
     }
     // 2. Schedule guard (Rev-55 hard block polling timers)
     let sched = ge_check_schedule_guard(root, event, level)
@@ -996,6 +1113,11 @@ priv fn evaluate_extended_with_safety(
     let topo = ge_check_l2_delegation_and_topology(root, event, level, role)
     if !topo.allow {
         return topo
+    }
+    // 5.5 PlanContractV1 Tier-2 contract gate (runs after topology/sniper guards)
+    let pc = ge_check_plan_contract_gate(root, event)
+    if !pc.allow {
+        return pc
     }
     // 6. Narrowed SmartScript ad-hoc guard
     let ss = ge_check_smartscript_adhoc_guard(root, event)

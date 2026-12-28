@@ -43,10 +43,26 @@ REASON_SCOPE_LEDGER_SEQ_GAP = "scope_ledger_seq_gap"
 REASON_CONTRACT_MISSING = "tier2_contract_missing"
 REASON_CONTRACT_INVALID = "tier2_contract_invalid"
 REASON_CONTRACT_EXPIRED = "tier2_contract_expired"
+REASON_CONTRACT_WORK_ID_MISMATCH = "tier2_contract_work_id_mismatch"
 REASON_CONTRACT_REPO_MISMATCH = "tier2_contract_repo_mismatch"
 REASON_CONTRACT_BASE_SHA_DRIFT = "tier2_contract_base_sha_drift"
 REASON_CONTRACT_SCOPE_VIOLATION = "tier2_contract_scope_violation"
 REASON_GATE_ERROR = "plan_contract_gate_error"
+
+ARCHITECTURAL_PREFIXES: tuple[str, ...] = (
+    "hooks/",
+    "bus/",
+    "autopilot/",
+    "fractalpus/bus/",
+    "fractalpus/autopilot/",
+    "fractalpus/hooks/",
+)
+ARCHITECTURAL_PATHS: frozenset[str] = frozenset(
+    {
+        "ci.yml",
+        ".github/workflows/ci.yml",
+    }
+)
 
 REQUIRED_CONTRACT_FIELDS: tuple[str, ...] = (
     "schema_version",
@@ -142,7 +158,7 @@ _SHELL_MUTATION_RE = re.compile(
     re.IGNORECASE,
 )
 _PATCH_HEADER_RE = re.compile(
-    r"^(?:\*\*\* (?:Update|Add|Delete) File: |diff --git a/\S+ b/|(?:\+\+\+|---) [ab]/)(.+?)\s*$"
+    r"^(?:\*\*\* (?:Update|Add|Delete) File:\s*|\*\*\* Move to:\s*|rename (?:to|from)\s+|diff --git a/\S+ b/|(?:\+\+\+|---)(?:\s+[ab]/|\s+))(.+?)\s*$"
 )
 _BOOTSTRAP_BASENAMES: frozenset[str] = frozenset({"implementation_plan.md", "plan.md", "done.json"})
 _HOOK_ENVELOPE_CACHE: dict[str, Any] = {}
@@ -534,6 +550,7 @@ def validate_plan_contract_dict(data: Mapping[str, Any]) -> tuple[str, ...]:
 def verify_contract_file(
     contract_path: Path,
     *,
+    expected_work_id: str | None = None,
     repo: str | None = None,
     current_base_sha: str | None = None,
     target_paths: Sequence[str] = (),
@@ -560,6 +577,13 @@ def verify_contract_file(
 
     if now_dt >= expiry_dt:
         return (False, REASON_CONTRACT_EXPIRED, f"{contract_path.name}: expired at {raw['expiry']}")
+
+    if expected_work_id is not None and str(raw["work_id"]).strip() != str(expected_work_id).strip():
+        return (
+            False,
+            REASON_CONTRACT_WORK_ID_MISMATCH,
+            f"{contract_path.name}: expected work_id '{expected_work_id}', got '{raw['work_id']}'",
+        )
 
     if repo is not None:
         exp_repo = str(raw["repo"]).strip().replace("\\", "/").rstrip("/").lower()
@@ -621,6 +645,13 @@ def _is_bootstrap_exempt_path(norm_rel_path: str) -> bool:
     return False
 
 
+def _is_architectural_path(norm_rel_path: str) -> bool:
+    low = norm_rel_path.lower().strip("/")
+    if low in ARCHITECTURAL_PATHS or low.endswith("/ci.yml"):
+        return True
+    return any(low.startswith(prefix) for prefix in ARCHITECTURAL_PREFIXES)
+
+
 def _is_new_package_path(norm_rel_path: str, ws_root: Path | None) -> bool:
     parts = [pt for pt in norm_rel_path.split("/") if pt]
     if len(parts) >= 3 and parts[0].lower() in {"fractalpus", "fractalpus-native"}:
@@ -675,15 +706,26 @@ def _extract_target_paths(tool_name: str, tool_input: Mapping[str, Any], payload
             for item in files:
                 _add(item)
         if tool_name == "apply_patch":
-            for key in ("patch", "diff", "diff_text", "input"):
-                raw = tool_input.get(key)
-                if isinstance(raw, str):
-                    for line in raw.splitlines():
-                        m = _PATCH_HEADER_RE.match(line.strip())
-                        if m:
-                            path_tok = m.group(1).strip()
-                            if path_tok != "/dev/null":
-                                _add(path_tok)
+            for container in (tool_input, payload):
+                if not isinstance(container, Mapping):
+                    continue
+                for key in ("patch", "diff", "diff_text", "input", "raw_input", "rawInput"):
+                    raw = container.get(key)
+                    if isinstance(raw, str):
+                        for line in raw.splitlines():
+                            m = _PATCH_HEADER_RE.match(line.strip())
+                            if m:
+                                path_tok = m.group(1).strip().split("\t", 1)[0].strip()
+                                if path_tok and path_tok != "/dev/null":
+                                    _add(path_tok)
+            raw_tc = payload.get("toolCall") if isinstance(payload, Mapping) else None
+            if isinstance(raw_tc, Mapping) and isinstance(raw_tc.get("args"), str):
+                for line in raw_tc["args"].splitlines():
+                    m = _PATCH_HEADER_RE.match(line.strip())
+                    if m:
+                        path_tok = m.group(1).strip().split("\t", 1)[0].strip()
+                        if path_tok and path_tok != "/dev/null":
+                            _add(path_tok)
 
     if not targets and isinstance(payload, Mapping):
         for key in ("Path", "path", "TargetFile", "file_path"):
@@ -736,8 +778,37 @@ def _resolve_workspace_root(payload: Mapping[str, Any], event: Any | None) -> Pa
     for raw in candidates:
         p = Path(raw)
         if p.exists():
-            return p
+            try:
+                env = _load_hook_envelope()
+                return env.find_repo_root(p)
+            except Exception:
+                return p
     return Path(candidates[0]) if candidates else None
+
+
+def _resolve_shared_ledger_dir(ws_root: Path) -> Path:
+    """Share scope ledger across linked git worktrees belonging to the same repository."""
+    dot_git = ws_root / ".git"
+    if dot_git.is_file():
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "--git-common-dir"],
+                cwd=str(ws_root),
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+                creationflags=_WIN32_NO_WINDOW,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                common_raw = Path(proc.stdout.strip())
+                common_dir = common_raw if common_raw.is_absolute() else (ws_root / common_raw).resolve()
+                common_ops = common_dir.parent / ".ops"
+                if common_ops.is_dir():
+                    return common_ops / "scope_ledgers"
+        except Exception:
+            pass
+    return ws_root / DEFAULT_SCOPE_LEDGERS_REL_DIR
 
 
 def _resolve_wave_key(payload: Mapping[str, Any], ws_root: Path | None) -> str:
@@ -791,9 +862,38 @@ def _resolve_wave_kind(payload: Mapping[str, Any], ws_root: Path | None) -> str:
                     wk = card.get("wave_kind")
                     if isinstance(wk, str) and wk.strip():
                         return wk.strip().lower()
+                    # Conservative fail-closed default for bus-launched multi-lane shift cards
+                    # written without an explicit wave_kind (e.g. launch.py / pcp_engine.py).
+                    if card.get("sniper") is True or str(card.get("role") or "").strip().lower() == "sniper":
+                        return "single_lane"
+                    if card.get("parent_cid") or card.get("parent_conversation_id") or card.get("epic"):
+                        return "multi_lane"
+                    lvl = str(card.get("level") or "").strip().upper()
+                    if lvl in {"L0", "L1", "L2"}:
+                        return "multi_lane"
     except Exception:
         pass
     return "single_lane"
+
+
+def _resolve_expected_work_id(payload: Mapping[str, Any], ws_root: Path | None) -> str | None:
+    raw = payload.get("work_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    try:
+        env = _load_hook_envelope()
+        identity = env.resolve_canonical_identity(dict(payload), allow_session_binding=True)
+        if identity.status == "ok" and identity.cid and ws_root is not None:
+            shift_path = ws_root / ".ops" / "shifts" / f"{_safe_key(identity.cid)}.json"
+            if shift_path.is_file():
+                card = json.loads(shift_path.read_text(encoding="utf-8-sig"))
+                if isinstance(card, Mapping):
+                    wid = card.get("work_id")
+                    if isinstance(wid, str) and wid.strip():
+                        return wid.strip()
+    except Exception:
+        pass
+    return None
 
 
 def _resolve_repo_id(payload: Mapping[str, Any], ws_root: Path | None) -> str | None:
@@ -1020,6 +1120,7 @@ def _format_deny(harness: Any, reason_code: str, detail: str) -> dict[str, Any]:
 def _verify_any_contract(
     contracts_dir: Path,
     *,
+    expected_work_id: str | None = None,
     repo: str | None,
     current_base_sha: str | None,
     target_paths: Sequence[str],
@@ -1035,7 +1136,8 @@ def _verify_any_contract(
         return (False, REASON_CONTRACT_MISSING, "no sealed PlanContractV1 files in .ops/plan_contracts/")
 
     priority = {
-        REASON_CONTRACT_SCOPE_VIOLATION: 5,
+        REASON_CONTRACT_SCOPE_VIOLATION: 6,
+        REASON_CONTRACT_WORK_ID_MISMATCH: 5,
         REASON_CONTRACT_BASE_SHA_DRIFT: 4,
         REASON_CONTRACT_REPO_MISMATCH: 3,
         REASON_CONTRACT_EXPIRED: 2,
@@ -1045,6 +1147,7 @@ def _verify_any_contract(
     for cpath in contract_files:
         ok, code, detail = verify_contract_file(
             cpath,
+            expected_work_id=expected_work_id,
             repo=repo,
             current_base_sha=current_base_sha,
             target_paths=target_paths,
@@ -1145,7 +1248,7 @@ def evaluate_pre_tool_use(
         return None
 
     # 4. Append-only monotonic scope ledger accounting (hook-side-effect only).
-    ledger_dir = ws_root / DEFAULT_SCOPE_LEDGERS_REL_DIR
+    ledger_dir = _resolve_shared_ledger_dir(ws_root)
     ledger_path = ledger_dir / f"{wave_key}.json"
     lock_path = ledger_dir / f"{wave_key}.lock"
 
@@ -1183,14 +1286,27 @@ def evaluate_pre_tool_use(
             cumulative_files = sorted(existing_files)
             wave_kind = _resolve_wave_kind(payload, ws_root)
             has_new_pkg = any(_is_new_package_path(t, ws_root) for t in non_exempt)
+            has_arch = any(_is_architectural_path(t) for t in cumulative_files)
             modules = {_module_key(t) for t in cumulative_files}
 
-            requires_tier2 = (
-                len(cumulative_files) > FAST_PATH_MAX_CUMULATIVE_FILES
-                or has_new_pkg
-                or wave_kind != "single_lane"
-                or len(modules) > 1
-            )
+            # Monotonic latch: once a wave triggers Tier 2 (e.g. creating a new package),
+            # subsequent edits after the directory exists NEVER revert to Tier 1.
+            prev_tier2 = bool(ledger.get("tier2_required", False))
+            tier2_reasons: list[str] = [
+                str(r) for r in (ledger.get("tier2_reasons") or []) if isinstance(r, str) and r.strip()
+            ]
+            if len(cumulative_files) > FAST_PATH_MAX_CUMULATIVE_FILES and "file_count_gt_5" not in tier2_reasons:
+                tier2_reasons.append("file_count_gt_5")
+            if has_new_pkg and "new_package" not in tier2_reasons:
+                tier2_reasons.append("new_package")
+            if has_arch and "architectural_path" not in tier2_reasons:
+                tier2_reasons.append("architectural_path")
+            if wave_kind != "single_lane" and "wave_kind_multi_lane" not in tier2_reasons:
+                tier2_reasons.append("wave_kind_multi_lane")
+            if len(modules) > 1 and "multi_module" not in tier2_reasons:
+                tier2_reasons.append("multi_module")
+
+            requires_tier2 = prev_tier2 or bool(tier2_reasons)
 
             if not requires_tier2:
                 _atomic_write_json(
@@ -1201,11 +1317,14 @@ def evaluate_pre_tool_use(
                         "next_seq": next_seq,
                         "entries": new_entries,
                         "canonical_files": cumulative_files,
+                        "tier2_required": False,
+                        "tier2_reasons": [],
                     },
                 )
                 return None
 
             # Tier-2: fail-closed unless valid, non-expired PlanContractV1 matches.
+            expected_work_id = _resolve_expected_work_id(payload, ws_root)
             repo = _resolve_repo_id(payload, ws_root)
             merge_base_sha = _resolve_merge_base_sha(payload, ws_root)
             if merge_base_sha is None and (ws_root / ".git").exists():
@@ -1217,6 +1336,7 @@ def evaluate_pre_tool_use(
 
             c_ok, c_reason, c_detail = _verify_any_contract(
                 ws_root / DEFAULT_CONTRACTS_REL_DIR,
+                expected_work_id=expected_work_id,
                 repo=repo,
                 current_base_sha=merge_base_sha,
                 target_paths=cumulative_files,
@@ -1233,6 +1353,8 @@ def evaluate_pre_tool_use(
                     "next_seq": next_seq,
                     "entries": new_entries,
                     "canonical_files": cumulative_files,
+                    "tier2_required": True,
+                    "tier2_reasons": tier2_reasons,
                 },
             )
             return None
@@ -1245,6 +1367,8 @@ def evaluate_pre_tool_use(
 
 
 __all__ = [
+    "ARCHITECTURAL_PATHS",
+    "ARCHITECTURAL_PREFIXES",
     "DEFAULT_CONTRACTS_REL_DIR",
     "DEFAULT_SCOPE_LEDGERS_REL_DIR",
     "FAST_PATH_MAX_CUMULATIVE_FILES",
@@ -1255,6 +1379,7 @@ __all__ = [
     "REASON_CONTRACT_MISSING",
     "REASON_CONTRACT_REPO_MISMATCH",
     "REASON_CONTRACT_SCOPE_VIOLATION",
+    "REASON_CONTRACT_WORK_ID_MISMATCH",
     "REASON_GATE_ERROR",
     "REASON_GRAVITY_WELL_LOG_PROTECTED",
     "REASON_PLAN_CONTRACT_PROTECTED",

@@ -67,6 +67,7 @@ class CommandSpec:
     passthrough: bool = False
     dispatch: Callable[[list[str]], int] | None = None
     priority: int = 100
+    tier: str = ""
 
 
 _REGISTRY_LOCK = threading.Lock()
@@ -96,6 +97,7 @@ def _coerce_spec(raw: CommandSpec | dict[str, Any]) -> CommandSpec:
             passthrough=bool(raw.get("passthrough", False)),
             dispatch=raw.get("dispatch"),
             priority=int(raw.get("priority", 100)),
+            tier=str(raw.get("tier", "")),
         )
     raise TypeError(f"Unsupported COMMAND_SPEC type: {type(raw).__name__}")
 
@@ -138,6 +140,7 @@ def register_command(
     passthrough: bool = False,
     dispatch: Callable[[list[str]], int] | None = None,
     priority: int = 100,
+    tier: str = "",
 ) -> Any:
     """Register a :class:`CommandSpec` directly or decorate a handler/dispatch function."""
     if isinstance(spec_or_name, CommandSpec):
@@ -158,6 +161,7 @@ def register_command(
             passthrough=passthrough,
             dispatch=dispatch if dispatch is not None else (fn if passthrough else None),
             priority=priority,
+            tier=tier,
         )
         _register_into_active(spec)
         setattr(fn, "__command_spec__", spec)
@@ -475,6 +479,13 @@ def get_all_cli_commands() -> list[dict[str, Any]]:
     return _get_all()
 
 
+def get_lab_cli_commands() -> list[dict[str, Any]]:
+    """Return structured metadata for all lab-tier CLI commands."""
+    from fractalpus.commands.domain_router import get_lab_cli_commands as _get_lab
+
+    return _get_lab()
+
+
 __all__ = [
     "CommandSpec",
     "discover_commands",
@@ -483,6 +494,7 @@ __all__ = [
     "get_command_registry",
     "get_command_spec",
     "get_discovery_errors",
+    "get_lab_cli_commands",
     "get_primary_cli_domains",
     "register_all_commands",
     "register_command",

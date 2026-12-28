@@ -1981,7 +1981,11 @@ def main(argv: list[str] | None = None) -> int:
     if callable(is_root_help_request) and callable(format_root_help):
         is_help, show_all = is_root_help_request(effective_argv)
         if is_help:
-            sys.stdout.write(format_root_help(show_all=show_all))
+            try:
+                sys.stdout.write(format_root_help(show_all=show_all))
+                sys.stdout.flush()
+            except BrokenPipeError:
+                return 0
             return 0
 
     if callable(resolve_domain_argv):

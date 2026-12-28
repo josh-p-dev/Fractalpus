@@ -1143,7 +1143,9 @@ def run_live_probes(
         key=lambda s: (_lpt_rank.get(s.id, 100), -s.budget_ms),
     )
     workers = max(1, min(int(max_workers), len(selected) or 1))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    timed_out_any = False
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
         future_map = {
             pool.submit(
                 _execute_single_probe,
@@ -1155,18 +1157,34 @@ def run_live_probes(
             ): spec
             for spec in dispatch_order
         }
-        for fut in as_completed(future_map):
-            spec = future_map[fut]
-            try:
-                results_by_id[spec.id] = fut.result()
-            except Exception as exc:
-                results_by_id[spec.id] = _make_result(
-                    spec,
-                    "FAILED",
-                    0.0,
-                    failure_code=spec.failure_code,
-                    remediation=f"{spec.remediation} ({type(exc).__name__})",
-                )
+        hard_timeout_s = max(0.5, (max(1, int(global_budget_ms)) / 1000.0) + 1.0)
+        try:
+            for fut in as_completed(future_map, timeout=hard_timeout_s):
+                spec = future_map[fut]
+                try:
+                    results_by_id[spec.id] = fut.result()
+                except Exception as exc:
+                    results_by_id[spec.id] = _make_result(
+                        spec,
+                        "FAILED",
+                        0.0,
+                        failure_code=spec.failure_code,
+                        remediation=f"{spec.remediation} ({type(exc).__name__})",
+                    )
+        except TimeoutError:
+            timed_out_any = True
+            elapsed_ms = round((time.monotonic() - wall_start) * 1000.0, 2)
+            for fut, spec in future_map.items():
+                if spec.id not in results_by_id:
+                    results_by_id[spec.id] = _make_result(
+                        spec,
+                        "TIMED_OUT",
+                        elapsed_ms,
+                        failure_code=spec.failure_code,
+                        remediation=f"{spec.remediation} (exceeded hard timeout {hard_timeout_s:.1f}s)",
+                    )
+    finally:
+        pool.shutdown(wait=not timed_out_any, cancel_futures=timed_out_any)
 
     ordered_results = [results_by_id[spec.id] for spec in selected]
     summary: dict[str, int] = {level: 0 for level in HONESTY_LEVELS}

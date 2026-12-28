@@ -632,7 +632,13 @@ def run_organ_activation_audit(
             )
         )
 
-    organs = [_run_probe(rec) for rec in records]
+    from concurrent.futures import ThreadPoolExecutor
+
+    if len(records) > 1:
+        with ThreadPoolExecutor(max_workers=None) as pool:
+            organs = list(pool.map(_run_probe, records))
+    else:
+        organs = [_run_probe(rec) for rec in records]
 
     # Read-only EffectiveWorkGate evaluation
     selected_organ_ids = [rec["id"] for rec in records]

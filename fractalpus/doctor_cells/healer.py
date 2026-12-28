@@ -123,12 +123,34 @@ def run_doctor(
         result["duration_ms"] = round((time.perf_counter() - ct0) * 1000.0, 3)
         return result
 
+    per_check_timeout_s = float(os.environ.get("FRACTALPUS_DOCTOR_CHECK_TIMEOUT_S", "15.0"))
+
     try:
         if not apply_fix and len(selected_ids) > 1:
-            max_workers = max(1, min(len(selected_ids), max(1, (os.cpu_count() or 4) * 2)))
             executor_cls = _resolve_attr("ThreadPoolExecutor", ThreadPoolExecutor)
-            with executor_cls(max_workers=max_workers) as pool:
-                checks = list(pool.map(_run_one, selected_ids))
+            pool = executor_cls(max_workers=None)
+            timed_out_any = False
+            try:
+                futs = [(cid, pool.submit(_run_one, cid)) for cid in selected_ids]
+                checks = []
+                for cid, fut in futs:
+                    try:
+                        checks.append(fut.result(timeout=per_check_timeout_s))
+                    except TimeoutError:
+                        timed_out_any = True
+                        checks.append(
+                            _make_check(
+                                cid,
+                                severity="WARN",
+                                status="warn",
+                                symptom=f"Check {cid} timed out after {per_check_timeout_s:.1f}s.",
+                                root_cause="Diagnostic check exceeded per-check wall-clock timeout.",
+                                evidence={"timeout_s": per_check_timeout_s, "timed_out": True},
+                                remediation=f"Run `fractalpus doctor --check {cid}` to inspect.",
+                            )
+                        )
+            finally:
+                pool.shutdown(wait=not timed_out_any, cancel_futures=timed_out_any)
         else:
             checks = [_run_one(cid) for cid in selected_ids]
     finally:

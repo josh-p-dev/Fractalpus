@@ -27,6 +27,11 @@ def _check_shifts_orphaned_cards(repo_root: Path, ctx: dict[str, Any]) -> dict[s
 
     orphaned: list[str] = []
     for path in sorted(shifts_dir.glob("*.json")):
+        low = path.name.lower()
+        if path.name.startswith(".") or any(
+            bad in low for bad in (".staleness", ".lock", ".tmp", ".bak", ".backup", "~")
+        ):
+            continue
         data, err = _read_json(path)
         if err or not isinstance(data, dict):
             continue

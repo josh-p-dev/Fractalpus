@@ -36,6 +36,8 @@ ALIGNMENT_VERDICTS: tuple[str, ...] = (
     "ALIGNED",
     "VIOLATION",
     "ESCALATE_TO_CURIOUS_S2",
+    "ESCALATE_TO_S2B",
+    "INTELLIGENCE_UNAVAILABLE",
 )
 
 
@@ -300,10 +302,12 @@ class SmartScript:
     ) -> str:
         """Run fast System-1 constituent alignment & anti-flattening check.
 
-        Returns one of ``"ALIGNED"``, ``"VIOLATION"``, or
-        ``"ESCALATE_TO_CURIOUS_S2"``. Uses ``HOSTED_JEV_MODEL_ID`` via
-        :meth:`run_s1` and falls back cleanly to ``"ESCALATE_TO_CURIOUS_S2"``
-        if the hosted API is unavailable offline.
+        Returns one of the canonical 5-state :data:`ALIGNMENT_VERDICTS`:
+        ``"ALIGNED"``, ``"VIOLATION"``, ``"ESCALATE_TO_CURIOUS_S2"``,
+        ``"ESCALATE_TO_S2B"``, or ``"INTELLIGENCE_UNAVAILABLE"``. Uses
+        ``HOSTED_JEV_MODEL_ID`` via :meth:`run_s1` and emits
+        ``"INTELLIGENCE_UNAVAILABLE"`` (never coerced to ``"ALIGNED"``) when
+        the hosted API is unavailable or unconfigured.
         """
         active_ctx = self._resolve_ctx(ctx)
         doc = dict(doctrine) if doctrine is not None else self.load_doctrine()
@@ -322,13 +326,13 @@ class SmartScript:
                 "options": list(ALIGNMENT_VERDICTS),
                 "prompt": (
                     "Evaluate constituent doctrine alignment and check for "
-                    "known flattening modes. Return ALIGNED, VIOLATION, or "
-                    "ESCALATE_TO_CURIOUS_S2."
+                    "known flattening modes. Return one of: ALIGNED, VIOLATION, "
+                    "ESCALATE_TO_CURIOUS_S2, ESCALATE_TO_S2B, INTELLIGENCE_UNAVAILABLE."
                 ),
             },
         )
-        verdict = "ESCALATE_TO_CURIOUS_S2"
-        source = "offline_fallback"
+        verdict = "INTELLIGENCE_UNAVAILABLE"
+        source = "intelligence_unavailable"
         try:
             from fractalpus.smartscripts.jev_s1_adapter import HOSTED_JEV_MODEL_ID
 
@@ -341,17 +345,23 @@ class SmartScript:
                 ctx=active_ctx,
             )
             source = "hosted_jev"
+            raw_status: Any = None
             raw_verdict: Any = None
             tri_state: Any = None
             if isinstance(decision, Mapping):
+                raw_status = decision.get("status")
                 raw_verdict = decision.get("verdict") or decision.get("answer")
                 tri_state = decision.get("tri_state")
             else:
+                raw_status = getattr(decision, "status", None)
                 raw_verdict = getattr(decision, "answer", None)
                 tri_state = getattr(decision, "tri_state", None)
             if isinstance(raw_verdict, Mapping):
                 raw_verdict = raw_verdict.get("alignment_verdict") or raw_verdict.get("choice")
-            if isinstance(raw_verdict, str) and raw_verdict.upper() in ALIGNMENT_VERDICTS:
+            if raw_status is not None and str(raw_status).strip().lower() != "ok":
+                verdict = "INTELLIGENCE_UNAVAILABLE"
+                source = "intelligence_unavailable"
+            elif isinstance(raw_verdict, str) and raw_verdict.upper() in ALIGNMENT_VERDICTS:
                 verdict = raw_verdict.upper()
             elif tri_state == "act":
                 verdict = "ALIGNED"
@@ -360,8 +370,8 @@ class SmartScript:
             else:
                 verdict = "ESCALATE_TO_CURIOUS_S2"
         except Exception:
-            verdict = "ESCALATE_TO_CURIOUS_S2"
-            source = "offline_fallback"
+            verdict = "INTELLIGENCE_UNAVAILABLE"
+            source = "intelligence_unavailable"
 
         telemetry = active_ctx.setdefault("telemetry", {})
         telemetry["alignment"] = {

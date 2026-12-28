@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,11 @@ from fractalpus.intel.openrouter_client import (
     OpenRouterClient,
     _redact_messages,
     select_provider_route,
+)
+from fractalpus.quality.deliverable_qa_gate import (
+    validate_deliverable_qa_receipt,
+    verify_deliverable_qa,
+    write_deliverable_qa_receipt,
 )
 
 __all__ = [
@@ -258,6 +264,14 @@ class InvestigativeHumanizeReceipt:
     estimated_cost_usd: float
     audience_profile: dict[str, Any]
     dossier: dict[str, Any]
+    ok: bool = True
+    deliverable_qa_ok: bool = True
+    deliverable_qa_status: str = "pass"
+    deliverable_qa_errors: tuple[str, ...] | list[str] = ()
+    offending_spans: tuple[dict[str, Any], ...] | list[dict[str, Any]] = ()
+    deliverable_qa_receipt: dict[str, Any] | None = None
+    blocked: bool = False
+    error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -273,6 +287,18 @@ class InvestigativeHumanizeReceipt:
             "estimated_cost_usd": round(self.estimated_cost_usd, 6),
             "audience_profile": dict(self.audience_profile),
             "dossier": dict(self.dossier),
+            "ok": bool(self.ok),
+            "deliverable_qa_ok": bool(self.deliverable_qa_ok),
+            "deliverable_qa_status": self.deliverable_qa_status,
+            "deliverable_qa_errors": list(self.deliverable_qa_errors),
+            "offending_spans": list(self.offending_spans),
+            "deliverable_qa_receipt": (
+                dict(self.deliverable_qa_receipt)
+                if isinstance(self.deliverable_qa_receipt, Mapping)
+                else self.deliverable_qa_receipt
+            ),
+            "blocked": bool(self.blocked),
+            "error": self.error,
         }
 
 
@@ -993,6 +1019,8 @@ def investigate_and_humanize(
     api_key: str | None = None,
     max_rounds: int = 4,
     deterministic: bool = False,
+    output_path: Path | str | None = None,
+    qa_receipt_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run all 5 portals of the Sovereign Investigative Humanizer pipeline."""
     # Portal 1: S0 claim anchoring
@@ -1045,4 +1073,61 @@ def investigate_and_humanize(
         engine=engine,
         estimated_cost_usd=total_cost,
     )
-    return receipt.to_dict()
+
+    # Fail-closed post-composition Deliverable QA emission gate
+    prose_sha256 = hashlib.sha256(receipt.prose.encode("utf-8")).hexdigest()
+    allowed_evidence = "\n".join(
+        [
+            *[str(f) for f in dossier.facts_verified],
+            str(dossier.why_it_matters or ""),
+        ]
+    ).strip() or None
+    qa_receipt = verify_deliverable_qa(
+        kind="investigative_brief",
+        artifact_path=Path(repo_root) / "investigative_brief.md",
+        content_text=receipt.prose,
+        source_text=source_text,
+        repo_root=repo_root,
+        allowed_evidence_text=allowed_evidence,
+        attested_sha256=prose_sha256,
+        reviewer="investigative_engine_qa_gate",
+        author="investigative_engine",
+        deterministic_only=True,
+    )
+    qa_ok, qa_errors = validate_deliverable_qa_receipt(
+        qa_receipt,
+        expected_content_sha256=prose_sha256,
+        expected_kind="investigative_brief",
+    )
+    merged_qa_errors = list(dict.fromkeys([*qa_receipt.errors, *qa_errors]))
+    qa_dict = qa_receipt.to_dict()
+    offending_spans = list(
+        (qa_dict.get("checks") or {}).get("factual_grounding", {}).get("offending_spans") or []
+    )
+
+    if qa_receipt_path is not None:
+        write_deliverable_qa_receipt(qa_receipt, qa_receipt_path)
+
+    if qa_ok and output_path is not None:
+        out_p = Path(output_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(receipt.prose, encoding="utf-8")
+
+    result = receipt.to_dict()
+    result.update(
+        {
+            "ok": qa_ok,
+            "deliverable_qa_ok": qa_ok,
+            "deliverable_qa_status": "pass" if qa_ok else "fail",
+            "deliverable_qa_errors": merged_qa_errors,
+            "offending_spans": offending_spans,
+            "deliverable_qa_receipt": qa_dict,
+            "blocked": not qa_ok,
+            "error": (
+                f"deliverable_qa_blocked: {', '.join(merged_qa_errors)}"
+                if not qa_ok
+                else None
+            ),
+        }
+    )
+    return result

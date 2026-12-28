@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -13,6 +14,11 @@ from fractalpus.humanizer.anti_slop_prose_gate import audit_prose_slop
 from fractalpus.humanizer.bridge import (
     get_metaphor_pack,
     score_text,
+)
+from fractalpus.quality.deliverable_qa_gate import (
+    validate_deliverable_qa_receipt,
+    verify_deliverable_qa,
+    write_deliverable_qa_receipt,
 )
 from fractalpus.smartscripts.humanizer_portal_pack import (
     run_investigative_humanizer_portal,
@@ -41,6 +47,112 @@ def _emit(payload: dict[str, Any], *, as_json: bool, plain_key: str | None = Non
         print(str(payload[plain_key]))
 
 
+def _write_qa_receipt_if_requested(
+    qa_receipt: Any,
+    qa_receipt_out: str | None,
+) -> None:
+    if not qa_receipt_out:
+        return
+    out_path = Path(qa_receipt_out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if qa_receipt is None:
+        return
+    if hasattr(qa_receipt, "receipt_sha256") and hasattr(qa_receipt, "to_dict"):
+        write_deliverable_qa_receipt(qa_receipt, out_path)
+    elif isinstance(qa_receipt, dict):
+        out_path.write_text(
+            json.dumps(qa_receipt, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+
+def _emit_qa_blocked(
+    result: dict[str, Any],
+    qa_errors: list[str] | tuple[str, ...],
+    offending_spans: list[dict[str, Any]],
+    qa_receipt_dict: dict[str, Any] | None,
+    *,
+    as_json: bool,
+) -> int:
+    err_list = list(qa_errors)
+    payload = dict(result)
+    payload.update(
+        {
+            "ok": False,
+            "blocked": True,
+            "deliverable_qa_ok": False,
+            "deliverable_qa_status": "fail",
+            "deliverable_qa_errors": err_list,
+            "offending_spans": list(offending_spans),
+            "deliverable_qa_receipt": qa_receipt_dict,
+            "error": f"deliverable_qa_blocked: {', '.join(err_list)}",
+        }
+    )
+    rendered = json.dumps(payload, indent=2, sort_keys=True)
+    if as_json:
+        print(rendered)
+    else:
+        print(rendered, file=sys.stderr)
+    return 1
+
+
+def _write_output_if_requested(content: str, output_path: str | None) -> None:
+    if not output_path:
+        return
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(content, encoding="utf-8")
+
+
+def _gate_humanizer_report(
+    result: dict[str, Any],
+    *,
+    emitted_text: str,
+    source_text: str,
+    output_path: str | None,
+    qa_receipt_out: str | None,
+    as_json: bool,
+    plain_key: str,
+) -> int:
+    out_sha256 = hashlib.sha256(emitted_text.encode("utf-8")).hexdigest()
+    qa_receipt = verify_deliverable_qa(
+        kind="humanizer_report",
+        artifact_path=Path(output_path) if output_path else Path("humanizer_report.md"),
+        content_text=emitted_text,
+        source_text=source_text,
+        attested_sha256=out_sha256,
+        reviewer="humanizer_cmd_qa_gate",
+        author="humanizer_cmd",
+        deterministic_only=True,
+    )
+    qa_ok, qa_errors = validate_deliverable_qa_receipt(
+        qa_receipt,
+        expected_content_sha256=out_sha256,
+        expected_kind="humanizer_report",
+    )
+    merged_qa_errors = list(dict.fromkeys([*qa_receipt.errors, *qa_errors]))
+    _write_qa_receipt_if_requested(qa_receipt, qa_receipt_out)
+    qa_dict = qa_receipt.to_dict()
+    offending_spans = list(
+        (qa_dict.get("checks") or {}).get("factual_grounding", {}).get("offending_spans") or []
+    )
+    result.update(
+        {
+            "ok": qa_ok,
+            "deliverable_qa_ok": qa_ok,
+            "deliverable_qa_status": qa_receipt.status,
+            "deliverable_qa_errors": merged_qa_errors,
+            "offending_spans": offending_spans,
+            "deliverable_qa_receipt": qa_dict,
+        }
+    )
+    if not qa_ok:
+        return _emit_qa_blocked(result, merged_qa_errors, offending_spans, qa_dict, as_json=as_json)
+    _write_output_if_requested(emitted_text, output_path)
+    _emit(result, as_json=as_json, plain_key=plain_key)
+    return 0
+
+
 def cmd_humanizer(args: argparse.Namespace) -> int:
     subcmd = getattr(args, "humanizer_cmd", None) or "score"
     as_json = bool(getattr(args, "json", False))
@@ -61,8 +173,15 @@ def cmd_humanizer(args: argparse.Namespace) -> int:
             as_dialogue=False,
             deterministic=bool(getattr(args, "deterministic", False)),
         )
-        _emit(result, as_json=as_json, plain_key="translated_text")
-        return 0
+        return _gate_humanizer_report(
+            result,
+            emitted_text=str(result.get("translated_text") or ""),
+            source_text=text,
+            output_path=getattr(args, "output", None),
+            qa_receipt_out=getattr(args, "qa_receipt_out", None),
+            as_json=as_json,
+            plain_key="translated_text",
+        )
 
     if subcmd == "metaphor":
         result = get_metaphor_pack(
@@ -84,11 +203,20 @@ def cmd_humanizer(args: argparse.Namespace) -> int:
             as_dialogue=True,
             deterministic=bool(getattr(args, "deterministic", False)),
         )
-        _emit(result, as_json=as_json, plain_key="markdown")
-        return 0
+        return _gate_humanizer_report(
+            result,
+            emitted_text=str(result.get("markdown") or ""),
+            source_text=text,
+            output_path=getattr(args, "output", None),
+            qa_receipt_out=getattr(args, "qa_receipt_out", None),
+            as_json=as_json,
+            plain_key="markdown",
+        )
 
     if subcmd == "investigate":
         text = _read_input_text(args, allow_implicit_stdin=False)
+        output_path = getattr(args, "output", None)
+        qa_receipt_out = getattr(args, "qa_receipt_out", None)
         result = run_investigative_humanizer_portal(
             topic=str(getattr(args, "topic", "") or "engineering update"),
             source_text=text,
@@ -97,6 +225,39 @@ def cmd_humanizer(args: argparse.Namespace) -> int:
             audience=str(getattr(args, "audience", "exhausted_founder") or "exhausted_founder"),
             deterministic=bool(getattr(args, "deterministic", False)),
         )
+        prose = str(result.get("prose") or "")
+        prose_sha256 = hashlib.sha256(prose.encode("utf-8")).hexdigest()
+        qa_receipt = result.get("deliverable_qa_receipt")
+        qa_ok, qa_errors = validate_deliverable_qa_receipt(
+            qa_receipt,
+            expected_content_sha256=prose_sha256,
+            expected_kind="investigative_brief",
+        )
+        if isinstance(qa_receipt, dict):
+            _write_qa_receipt_if_requested(qa_receipt, qa_receipt_out)
+        elif qa_receipt_out:
+            _write_qa_receipt_if_requested(
+                {"ok": False, "status": "fail", "errors": list(qa_errors)},
+                qa_receipt_out,
+            )
+        qa_dict = qa_receipt if isinstance(qa_receipt, dict) else None
+        raw_receipt_errors = qa_dict.get("errors") if qa_dict else None
+        merged_qa_errors = list(
+            dict.fromkeys(
+                [
+                    *(raw_receipt_errors if isinstance(raw_receipt_errors, list) else []),
+                    *qa_errors,
+                ]
+            )
+        )
+        offending_spans = list(
+            ((qa_dict or {}).get("checks") or {}).get("factual_grounding", {}).get("offending_spans")
+            or result.get("offending_spans")
+            or []
+        )
+        if not qa_ok:
+            return _emit_qa_blocked(result, merged_qa_errors, offending_spans, qa_dict, as_json=as_json)
+        _write_output_if_requested(prose, output_path)
         _emit(result, as_json=as_json, plain_key="prose")
         return 0
 
@@ -144,6 +305,8 @@ def register_parser(
         help="Voice style for translated output.",
     )
     p_trans.add_argument("--deterministic", action="store_true", help="Force Blood S0 / deterministic stdlib only.")
+    p_trans.add_argument("--output", default=None, help="Optional path to write gated translated text.")
+    p_trans.add_argument("--qa-receipt-out", dest="qa_receipt_out", default=None, help="Optional path to write DeliverableQAReceiptV1 JSON.")
     p_trans.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_trans.set_defaults(func=cmd_humanizer)
 
@@ -169,6 +332,8 @@ def register_parser(
         help="Metaphor pack to use.",
     )
     p_dial.add_argument("--deterministic", action="store_true", help="Force Blood S0 / deterministic stdlib only.")
+    p_dial.add_argument("--output", default=None, help="Optional path to write gated dialogue markdown.")
+    p_dial.add_argument("--qa-receipt-out", dest="qa_receipt_out", default=None, help="Optional path to write DeliverableQAReceiptV1 JSON.")
     p_dial.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_dial.set_defaults(func=cmd_humanizer)
 
@@ -193,6 +358,8 @@ def register_parser(
         help="Target audience fatigue profile.",
     )
     p_inv.add_argument("--deterministic", action="store_true", help="Force Blood S0 / deterministic stdlib only.")
+    p_inv.add_argument("--output", default=None, help="Optional path to write gated investigative prose.")
+    p_inv.add_argument("--qa-receipt-out", dest="qa_receipt_out", default=None, help="Optional path to write DeliverableQAReceiptV1 JSON.")
     p_inv.add_argument("--json", action="store_true", help="Emit full InvestigativeHumanizeReceipt JSON.")
     p_inv.set_defaults(func=cmd_humanizer)
 

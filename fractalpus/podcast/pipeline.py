@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from array import array
 from collections.abc import Mapping, Sequence
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -15,6 +16,12 @@ from typing import Any
 import wave
 
 from fractalpus.podcast.kokoro_driver import discover_kokoro_runtime, run_kokoro_batch
+from fractalpus.quality.deliverable_qa_gate import (
+    load_and_validate_deliverable_qa_receipt,
+    validate_deliverable_qa_receipt,
+    verify_deliverable_qa,
+    write_deliverable_qa_receipt,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _NATIVE_TIMEOUT_S = 15.0
@@ -994,12 +1001,99 @@ def render_episode(
     output_format: str = "mp3",
     python_exe: str | None = None,
     workers: int = 3,
+    qa_receipt: Mapping[str, Any] | Any = None,
+    qa_receipt_path: Path | str | None = None,
+    source_text: str | None = None,
+    source_path: Path | str | None = None,
+    max_receipt_age_seconds: float | None = 3600.0,
+    deterministic_qa: bool = True,
 ) -> dict[str, Any]:
     """Compile cues, synthesize via Kokoro GPU driver, loudness-master, and fail-closed verify."""
     src = Path(script_path)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     voice_list = [v.strip() for v in voices if v and v.strip()] or ["af_heart", "am_michael"]
+
+    script_sha256 = hashlib.sha256(src.read_bytes()).hexdigest()
+    qa_receipt_out_path = out / "deliverable_qa_receipt.json"
+    if qa_receipt is not None or qa_receipt_path is not None:
+        if qa_receipt is not None:
+            qa_ok, qa_errors = validate_deliverable_qa_receipt(
+                qa_receipt,
+                expected_content_sha256=script_sha256,
+                expected_kind="podcast_episode",
+                max_age_seconds=max_receipt_age_seconds,
+            )
+            qa_receipt_dict: dict[str, Any] | None = (
+                qa_receipt.to_dict()
+                if hasattr(qa_receipt, "to_dict")
+                else (dict(qa_receipt) if isinstance(qa_receipt, Mapping) else {"raw": repr(qa_receipt)})
+            )
+        else:
+            qa_ok, qa_errors, loaded = load_and_validate_deliverable_qa_receipt(
+                qa_receipt_path,
+                expected_content_sha256=script_sha256,
+                expected_kind="podcast_episode",
+                max_age_seconds=max_receipt_age_seconds,
+            )
+            qa_receipt_dict = loaded
+        if not qa_ok:
+            blocked_receipt = {
+                "ok": False,
+                "error": f"deliverable_qa_pre_render_blocked: {', '.join(qa_errors)}",
+                "deliverable_qa_errors": list(qa_errors),
+                "deliverable_qa_receipt": qa_receipt_dict,
+                "deliverable_qa_receipt_path": (
+                    str(qa_receipt_path) if qa_receipt_path is not None else str(qa_receipt_out_path)
+                ),
+                "script_path": str(src),
+                "out_dir": str(out),
+            }
+            (out / "podcast_receipt.json").write_text(
+                json.dumps(blocked_receipt, indent=2, sort_keys=True),
+                encoding="utf-8",
+            )
+            return blocked_receipt
+    else:
+        effective_source_text = source_text
+        if effective_source_text is None and source_path is None:
+            sibling_briefing = src.parent / "source_briefing.md"
+            if sibling_briefing.is_file():
+                effective_source_text = sibling_briefing.read_text(encoding="utf-8")
+        generated_receipt = verify_deliverable_qa(
+            kind="podcast_episode",
+            artifact_path=src,
+            source_text=effective_source_text,
+            source_path=source_path,
+            attested_sha256=script_sha256,
+            reviewer="podcast_pipeline_pre_render",
+            author="podcast_pipeline",
+            pre_render=True,
+            deterministic_only=deterministic_qa,
+        )
+        write_deliverable_qa_receipt(generated_receipt, qa_receipt_out_path)
+        qa_ok, qa_errors = validate_deliverable_qa_receipt(
+            generated_receipt,
+            expected_content_sha256=script_sha256,
+            expected_kind="podcast_episode",
+            max_age_seconds=max_receipt_age_seconds,
+        )
+        qa_receipt_dict = generated_receipt.to_dict()
+        if not qa_ok:
+            blocked_receipt = {
+                "ok": False,
+                "error": f"deliverable_qa_pre_render_blocked: {', '.join(qa_errors)}",
+                "deliverable_qa_errors": list(qa_errors),
+                "deliverable_qa_receipt": qa_receipt_dict,
+                "deliverable_qa_receipt_path": str(qa_receipt_out_path),
+                "script_path": str(src),
+                "out_dir": str(out),
+            }
+            (out / "podcast_receipt.json").write_text(
+                json.dumps(blocked_receipt, indent=2, sort_keys=True),
+                encoding="utf-8",
+            )
+            return blocked_receipt
 
     markdown_text = src.read_text(encoding="utf-8")
     cue_sheet = compile_cues(
@@ -1111,6 +1205,10 @@ def render_episode(
         "script_path": str(src),
         "out_dir": str(out),
         "cue_sheet_path": str(cue_path),
+        "deliverable_qa_receipt_path": (
+            str(qa_receipt_path) if qa_receipt_path is not None else str(qa_receipt_out_path)
+        ),
+        "deliverable_qa_receipt": qa_receipt_dict,
         "podcast_wav": str(podcast_wav) if podcast_wav.is_file() else None,
         "podcast_mp3": str(podcast_mp3) if podcast_mp3.is_file() else None,
         "mastering_engine": mastering_engine,

@@ -43,6 +43,7 @@ from fractalpus.humanizer.investigative_engine import (
 )
 from fractalpus.podcast.pipeline import plan_episode, render_episode
 from fractalpus.quality.deliverable_qa_gate import (
+    validate_deliverable_qa_receipt,
     verify_deliverable_qa,
     write_deliverable_qa_receipt,
 )
@@ -1196,6 +1197,8 @@ def _invoke_render_episode(
     wpm: int,
     speed: float,
     workers: int,
+    qa_receipt: Any = None,
+    source_text: str | None = None,
 ) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "min_minutes": min_minutes,
@@ -1206,6 +1209,10 @@ def _invoke_render_episode(
     params = inspect.signature(render_episode).parameters
     if "workers" in params:
         kwargs["workers"] = workers
+    if "qa_receipt" in params and qa_receipt is not None:
+        kwargs["qa_receipt"] = qa_receipt
+    if "source_text" in params and source_text is not None:
+        kwargs["source_text"] = source_text
     return render_episode(script_path, out_dir, **kwargs)
 
 
@@ -1499,13 +1506,15 @@ def produce_longform_podcast(
         reviewer="deliverable_qa_pre_render",
         author="longform_podcast_portal",
         deterministic_only=bool(deterministic or jev_fn is None),
+        pre_render=True,
     )
     write_deliverable_qa_receipt(pre_render_qa_receipt, deliverable_qa_receipt_path)
-    _pre_render_ignorable = {"MISSING_PODCAST_AUDIO_ARTIFACT", "MISSING_SYNTH_MANIFEST"}
-    pre_render_qa_errors = [
-        err for err in pre_render_qa_receipt.errors if err not in _pre_render_ignorable
-    ]
-    pre_render_qa_failed = len(pre_render_qa_errors) > 0
+    pre_render_qa_ok, pre_render_qa_errors = validate_deliverable_qa_receipt(
+        pre_render_qa_receipt,
+        expected_content_sha256=script_sha256,
+        expected_kind="podcast_episode",
+    )
+    pre_render_qa_failed = not pre_render_qa_ok
 
     # REV-79 #2: Multi-voice host separation pre-render check (prevents single-voice 'af_heart' leak)
     distinct_configured_voices = list(dict.fromkeys(voice_list))
@@ -1551,18 +1560,31 @@ def produce_longform_podcast(
         )
     elif render:
         try:
-            _renderer = render_fn if render_fn is not None else _invoke_render_episode
-            render_receipt = dict(
-                _renderer(
-                    script_path,
-                    out,
-                    min_minutes=min_minutes,
-                    voices=voice_list,
-                    wpm=wpm,
-                    speed=speed,
-                    workers=workers,
+            render_kwargs: dict[str, Any] = {
+                "min_minutes": min_minutes,
+                "voices": voice_list,
+                "wpm": wpm,
+                "speed": speed,
+                "workers": workers,
+            }
+            if render_fn is None:
+                render_receipt = dict(
+                    _invoke_render_episode(
+                        script_path,
+                        out,
+                        **render_kwargs,
+                        qa_receipt=pre_render_qa_receipt,
+                        source_text=source_text if source_text.strip() else None,
+                    )
                 )
-            )
+            else:
+                fn_params = inspect.signature(render_fn).parameters
+                accepts_qa_receipt = "qa_receipt" in fn_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in fn_params.values()
+                )
+                if accepts_qa_receipt:
+                    render_kwargs["qa_receipt"] = pre_render_qa_receipt
+                render_receipt = dict(render_fn(script_path, out, **render_kwargs))
             # Verify multi-voice separation in emitted render_receipt
             raw_vc = (
                 render_receipt.get("voice_counts")
@@ -1646,6 +1668,7 @@ def produce_longform_podcast(
         "podcast_receipt_path": str(podcast_receipt_path),
         "deliverable_qa_receipt_path": str(deliverable_qa_receipt_path),
         "deliverable_qa_receipt": pre_render_qa_receipt.to_dict(),
+        "deliverable_qa_pre_render_ok": pre_render_qa_ok,
         "deliverable_qa_pre_render_errors": pre_render_qa_errors,
         "chapters": len(outline),
         "word_count": _count_words(script),

@@ -83,6 +83,13 @@ for _cell_stem in [
             continue
         globals().setdefault(_sym_name, _sym_val)
 
+from fractalpus.auditor_cells.cap_eradication_gate import (  # noqa: E402
+    CAP_ERADICATION_DETECTOR as CAP_ERADICATION_DETECTOR,
+    CapEradicationFinding as CapEradicationFinding,
+    CapEradicationReport as CapEradicationReport,
+    format_cap_diagnostics as format_cap_diagnostics,
+    scan_cap_eradication as scan_cap_eradication,
+)
 from fractalpus.quality.frontier_sandbag_inquisitor import (  # noqa: E402
     SEVEN_NOUL_PACK as SEVEN_NOUL_PACK,
     FrontierInquisitionResult as FrontierInquisitionResult,
@@ -165,12 +172,28 @@ def _build_parser() -> Any:
         action="store_true",
         help="Disable 1-pass Frontier gpt-6.3-astra escalation.",
     )
+    parser.add_argument(
+        "--cap-eradication-gate",
+        action="store_true",
+        dest="cap_eradication_gate",
+        help="Run the fail-closed residual artificial-cap & silent-truncation gate on Python and Blood sources.",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.cap_eradication_gate:
+        report = scan_cap_eradication(
+            args.repo,
+            target_paths=args.targets,
+        )
+        if args.json:
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            print(format_cap_diagnostics(report))
+        return 0 if report.passed else 1
     if (
         args.consequential_gate
         or args.tdd_slop_guard

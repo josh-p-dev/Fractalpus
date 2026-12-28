@@ -523,6 +523,12 @@ def test_wave_planner_routes_multi_subsystem_lane_to_strict_4_tier() -> None:
     )
     assert route_wild == "strict_4_tier"
 
+    recursive_wild = ["src/**"] + [f"src/new{i}.py" for i in range(10)]
+    route_rec, _reason_rec, _sub_count_rec = wave_planner.classify_lane_topology(
+        recursive_wild, sniper_max_files=20
+    )
+    assert route_rec == "strict_4_tier"
+
     single_sub_wild = [f"src/api/new{i}.py" for i in range(5)]
     route_single, _reason_single, sub_count_single = wave_planner.classify_lane_topology(
         single_sub_wild, sniper_max_files=20

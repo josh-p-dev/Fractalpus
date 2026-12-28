@@ -1556,7 +1556,7 @@ def classify_lane_topology(
                 unresolved_subsystem_glob = True
             subsystems.add(f"{parts[0]}/{parts[1]}")
         elif len(parts) == 2:
-            if _has_glob_meta(parts[0]):
+            if _has_glob_meta(parts[0]) or "**" in parts[1] or parts[1] == "*":
                 unresolved_subsystem_glob = True
             subsystems.add(parts[0])
         elif parts:

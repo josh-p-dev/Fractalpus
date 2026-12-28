@@ -18,12 +18,6 @@ _WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.nam
 _IMPULSE_GH_PR_CREATE_RE = re.compile(r"\bgh\s+pr\s+create\b", re.IGNORECASE)
 
 
-def reset_impulse_gate_state(session_id: str | None = None) -> None:
-    """No-op compatibility hook: PlanContractV1 scope ledgers are append-only and hook-owned."""
-    _ = session_id
-    return None
-
-
 def impulse_gate_decision(
     tool_name: str,
     tool_input: dict[str, Any],

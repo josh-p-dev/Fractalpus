@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 from ._context import _hook_envelope
-from ._topology import _normalize_level
 
 
 def _build_pre_invocation_pulse(
@@ -228,26 +227,6 @@ def build_guard_message(
         f"  {cmd}\n"
         f"{gh_plan}\n"
         f"{why}"
-    )
-
-
-def build_compact_preinvocation_reminder(
-    level: str,
-    *,
-    state_changed: bool = False,
-    escalation_level: str = "",
-    detail: str = "",
-) -> str:
-    """Return a concise 1-line PreInvocation reminder on normal turns; expand only on change/escalation."""
-    lvl = _normalize_level(level)
-    esc = str(escalation_level or "").strip().lower()
-    if not state_changed and esc not in {"whisper", "yell", "block"}:
-        return f"[FRACTAL {lvl}] Batch parallel calls; stay inside owned_globs; verify with primary receipts."
-    extra = f" {detail.strip()}" if detail and detail.strip() else ""
-    tag = f"ESCALATE:{esc.upper()}" if esc in {"whisper", "yell", "block"} else "STATE-CHANGE"
-    return (
-        f"[FRACTAL {lvl} | {tag}] Review the prior signal before continuing.{extra}\n"
-        "Next action: fix the root cause on the exact failing line and re-run the targeted test."
     )
 
 

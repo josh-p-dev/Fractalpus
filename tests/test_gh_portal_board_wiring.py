@@ -1328,3 +1328,205 @@ def test_duplicate_rejection_redacts_secrets_in_best_match_title(
     assert out["blocked_by"] == "dedup_gate"
     assert "[REDACTED_SECRET]" in out["dedup"]["best_match"]["title"]
 
+
+def test_board_cells_plan_epic_dry_run_emits_valid_json() -> None:
+    """P1 #1: python -B -m fractalpus.board_cells plan-epic --dry-run --prompt test exits 0 with JSON."""
+    import json
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "fractalpus.board_cells", "plan-epic", "--dry-run", "--prompt", "test"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    payload = json.loads(proc.stdout)
+    assert payload.get("schema_version") == "MegaEpicPlanV1"
+    assert isinstance(payload.get("sub_issues"), list) and len(payload["sub_issues"]) >= 1
+
+
+def test_dry_run_file_issue_and_mint_epic_skip_hosted_jev(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Any,
+) -> None:
+    """P1 #2: dry_run=True on file-issue and mint-epic must make zero hosted Jev calls."""
+    import argparse
+    import json
+    from fractalpus.board import gh_portal
+    from fractalpus.commands import gh_portal_cmd
+
+    jev_calls: list[Any] = []
+
+    def fail_if_called(*args: Any, **kwargs: Any) -> Any:
+        jev_calls.append((args, kwargs))
+        raise AssertionError("hosted Jev must NOT be called during dry_run=True")
+
+    monkeypatch.setattr(gh_portal, "_default_jev_ask_pack", fail_if_called)
+
+    # Direct scoring API with dry_run=True
+    direct_res = gh_portal.score_atomicity_and_priority_jev(
+        "Unpublished draft title",
+        "unpublished notes",
+        dry_run=True,
+    )
+    assert direct_res.gear_used == "S0_dry_run"
+    assert jev_calls == []
+
+    # file-issue --dry-run
+    file_args = argparse.Namespace(
+        title="Unpublished draft title",
+        body="unpublished notes",
+        input=None,
+        label=[],
+        repo="o/r",
+        epic=None,
+        dry_run=True,
+        json=True,
+        force=False,
+        allow_non_atomic=False,
+        no_dedup=False,
+        allow_duplicate=False,
+    )
+    rc_file = gh_portal_cmd._cmd_file_issue(file_args)
+    assert rc_file == 0
+    file_out = json.loads(capsys.readouterr().out)
+    assert file_out["ok"] is True
+    assert file_out["quality"]["gear_used"] == "S0_dry_run"
+    assert jev_calls == []
+
+    # mint-epic --dry-run
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(
+        json.dumps(
+            {
+                "schema_version": "MegaEpicPlanV1",
+                "epic_title": "Draft epic",
+                "epic_body": "unpublished notes",
+                "labels": ["type:mega-epic", "level:L0", "status:ready"],
+                "sub_issues": [
+                    {
+                        "title": "Draft sub-issue",
+                        "body": "unpublished notes with acceptance criteria",
+                        "labels": ["type:feature", "priority:P2", "status:ready"],
+                        "priority": "p2",
+                        "disjoint_files": ["foo.py"],
+                        "gear_tag": "S0",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    mint_args = argparse.Namespace(
+        input=str(plan_file),
+        repo="o/r",
+        dry_run=True,
+        force=False,
+        allow_non_atomic=False,
+        json=True,
+    )
+    rc_mint = gh_portal_cmd._cmd_mint_epic(mint_args)
+    assert rc_mint == 0
+    mint_out = json.loads(capsys.readouterr().out)
+    assert mint_out["ok"] is True
+    assert jev_calls == []
+
+
+def test_file_issue_preserves_redaction_receipts(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """P2: Double scrubbing must preserve initial redaction receipts in issue.redactions."""
+    import argparse
+    import json
+    from fractalpus.commands import gh_portal_cmd
+
+    synthetic_secret = "ghp_" + "B" * 36
+    args = argparse.Namespace(
+        title="Fix webhook retry",
+        body=f"Observed leak {synthetic_secret} in log. Acceptance criteria: scrubbed.",
+        input=None,
+        label=[],
+        repo="o/r",
+        epic=None,
+        dry_run=True,
+        json=True,
+        force=False,
+        allow_non_atomic=False,
+        no_dedup=False,
+        allow_duplicate=False,
+    )
+    rc = gh_portal_cmd._cmd_file_issue(args)
+    assert rc == 0
+    raw = capsys.readouterr().out
+    assert synthetic_secret not in raw
+    out = json.loads(raw)
+    assert out["issue"]["redactions"]
+    assert "github_ghp" in out["issue"]["redactions"]
+
+
+def test_score_atomicity_parses_jev_answer_and_falls_back_on_zero_probs() -> None:
+    """P2: Valid Jev {'answer': 'p2'} responses produce p2, not p0; all-zero falls back locally."""
+    from fractalpus.board import gh_portal
+
+    res_answer = gh_portal.score_atomicity_and_priority_jev(
+        "Routine hygiene task",
+        "Acceptance criteria: lint passes.",
+        jev_fn=lambda _s, _q: {
+            "priority_perm_0": {"answer": "p2"},
+            "priority_perm_1": {"answer": "p2"},
+            "priority_perm_2": {"answer": "p2"},
+            "is_atomic": 0.9,
+        },
+    )
+    assert res_answer.priority == "p2"
+    assert res_answer.priority_probabilities["p2"] == 1.0
+
+    res_zero = gh_portal.score_atomicity_and_priority_jev(
+        "Routine docs tweak",
+        "Acceptance criteria: typo fixed.",
+        jev_fn=lambda _s, _q: {
+            "priority_perm_0": {"probabilities": {"p0": 0.0, "p1": 0.0, "p2": 0.0}},
+            "priority_perm_1": {"probabilities": {"p0": 0.0, "p1": 0.0, "p2": 0.0}},
+            "priority_perm_2": {"probabilities": {"p0": 0.0, "p1": 0.0, "p2": 0.0}},
+            "is_atomic": 0.9,
+        },
+    )
+    assert res_zero.priority == "p2"
+
+
+def test_score_atomicity_ignores_arbitrary_prose_file_counts() -> None:
+    """P2: Prose quantities like 'allow selection of up to 100 files' must not cap atomicity at 0.25."""
+    from fractalpus.board import gh_portal
+
+    res = gh_portal.score_atomicity_and_priority_jev(
+        "Add file picker limit test",
+        "Edit only foo.py. Add tests to allow selection of up to 100 files.",
+        jev_fn=lambda _s, _q: {
+            "priority_perm_0": {"answer": "p2"},
+            "priority_perm_1": {"answer": "p2"},
+            "priority_perm_2": {"answer": "p2"},
+            "is_atomic": 0.99,
+        },
+    )
+    assert res.atomicity_probability == 0.99
+    assert res.is_atomic is True
+    assert res.split_recommended is False
+
+    # Explicit large change scope must still cap atomicity.
+    res_bloated = gh_portal.score_atomicity_and_priority_jev(
+        "Massive refactor",
+        "Refactor across 35 files in core modules.",
+        jev_fn=lambda _s, _q: {
+            "priority_perm_0": {"answer": "p1"},
+            "priority_perm_1": {"answer": "p1"},
+            "priority_perm_2": {"answer": "p1"},
+            "is_atomic": 0.99,
+        },
+    )
+    assert res_bloated.atomicity_probability == 0.25
+    assert res_bloated.is_atomic is False
+    assert res_bloated.split_recommended is True
+

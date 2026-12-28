@@ -106,7 +106,12 @@ _SUBSYSTEM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (name, re.compile(rf"\b{re.escape(name)}\b")) for name in _SUBSYSTEM_KEYWORDS
 )
 
-_EXPLICIT_FILE_COUNT_RE: re.Pattern[str] = re.compile(r"\b(\d+)\+?\s+files?\b", re.IGNORECASE)
+_EXPLICIT_FILE_COUNT_RE: re.Pattern[str] = re.compile(
+    r"\b(?:edit|edits|editing|modify|modifies|modifying|change|changes|changing|"
+    r"touch|touches|touching|update|updates|updating|refactor|refactors|refactoring|"
+    r"across|affect|affects|affecting|spanning|scope\s*:)\s+(?:~|about|around|over|at\s+least|up\s+to)?\s*(\d+)\+?\s+files?\b",
+    re.IGNORECASE,
+)
 _URL_RE: re.Pattern[str] = re.compile(r"https?://\S+", re.IGNORECASE)
 _FILE_PATH_RE: re.Pattern[str] = re.compile(r"[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,8}")
 _KNOWN_CODE_EXTENSIONS: frozenset[str] = frozenset(
@@ -866,7 +871,7 @@ def _extract_choice_probs(entry: Any, options: Sequence[str]) -> dict[str, float
                     out[opt] = max(0.0, min(1.0, float(val)))
             if sum(out.values()) > 0:
                 return out
-        choice = entry.get("choice") or entry.get("value")
+        choice = entry.get("choice") or entry.get("answer") or entry.get("value")
         if isinstance(choice, str) and choice.lower() in out:
             out[choice.lower()] = 1.0
             return out
@@ -1058,12 +1063,60 @@ def build_split_recommendation(
     }
 
 
+def _infer_priority_local(title: str, body: str) -> str:
+    combined = f"{title}\n{body}".lower()
+    if any(k in combined for k in ("p0", "critical", "blocker", "security", "outage", "data loss")):
+        return "p0"
+    if any(k in combined for k in ("p1", "bug", "regression", "broken", "urgent")):
+        return "p1"
+    return "p2"
+
+
+def _score_atomicity_and_priority_local(
+    title: str,
+    body: str,
+    *,
+    bloat_signals: Sequence[str],
+    gear_used: str,
+    error: str | None = None,
+) -> AtomicityPriorityResult:
+    combined = f"{title}\n{body}".lower()
+    prio = _infer_priority_local(title, body)
+    has_ac = any(k in combined for k in ("acceptance", "verify", "test", "criteria", "- [ ]"))
+    is_bloated = len(bloat_signals) >= 3 or "file_count>20" in bloat_signals
+    atom_prob = 0.25 if is_bloated else (0.85 if has_ac else 0.7)
+    is_atomic = atom_prob >= 0.5
+    split_recommended = not is_atomic
+    split_recommendation = (
+        build_split_recommendation(
+            title,
+            body,
+            atomicity_probability=atom_prob,
+            priority=prio,
+            detected_subsystems=bloat_signals,
+        )
+        if split_recommended
+        else None
+    )
+    return AtomicityPriorityResult(
+        priority=prio,
+        priority_probabilities={p: (1.0 if p == prio else 0.0) for p in _PRIORITY_CHOICES},
+        is_atomic=is_atomic,
+        atomicity_probability=atom_prob,
+        gear_used=gear_used,
+        error=error,
+        split_recommended=split_recommended,
+        split_recommendation=split_recommendation,
+    )
+
+
 def score_atomicity_and_priority_jev(
     title: str,
     body: str,
     *,
     disjoint_files: Sequence[str] | None = None,
     jev_fn: Callable[[dict[str, Any], list[dict[str, Any]]], Any] | None = None,
+    dry_run: bool = False,
 ) -> AtomicityPriorityResult:
     """Single-request cyclic-permuted ``Choice`` priority + ``Noul`` atomicity (fail-open)."""
     scrubbed = scrub_issue_payload(title, body)
@@ -1071,6 +1124,13 @@ def score_atomicity_and_priority_jev(
     file_count = len(disjoint_files) if disjoint_files is not None else 0
     if file_count > 20 and "file_count>20" not in bloat_signals:
         bloat_signals.append("file_count>20")
+    if dry_run:
+        return _score_atomicity_and_priority_local(
+            scrubbed.title,
+            scrubbed.body,
+            bloat_signals=bloat_signals,
+            gear_used="S0_dry_run",
+        )
     state: dict[str, Any] = {
         "task": "gh_portal_atomicity_priority",
         "title": scrubbed.title,
@@ -1120,7 +1180,11 @@ def score_atomicity_and_priority_jev(
             for opt, val in probs.items():
                 agg[opt] += val
         avg_probs = {opt: round(val / len(_PRIORITY_PERMUTATIONS), 4) for opt, val in agg.items()}
-        best_priority = max(_PRIORITY_CHOICES, key=lambda p: avg_probs[p])
+        if sum(avg_probs.values()) <= 0.0:
+            best_priority = _infer_priority_local(scrubbed.title, scrubbed.body)
+            avg_probs = {p: (1.0 if p == best_priority else 0.0) for p in _PRIORITY_CHOICES}
+        else:
+            best_priority = max(_PRIORITY_CHOICES, key=lambda p: avg_probs[p])
         atom_prob = round(_extract_noul_prob(answers.get("is_atomic")), 4)
         if file_count > 20 or "file_count>20" in bloat_signals:
             atom_prob = min(atom_prob, 0.25)
@@ -1148,43 +1212,12 @@ def score_atomicity_and_priority_jev(
         )
     except Exception as exc:
         # Fail-open deterministic S0 heuristic
-        combined = f"{scrubbed.title}\n{scrubbed.body}".lower()
-        if any(k in combined for k in ("p0", "critical", "blocker", "security", "outage", "data loss")):
-            prio = "p0"
-        elif any(k in combined for k in ("p1", "bug", "regression", "broken", "urgent")):
-            prio = "p1"
-        else:
-            prio = "p2"
-        has_ac = any(
-            k in combined for k in ("acceptance", "verify", "test", "criteria", "- [ ]")
-        )
-        is_bloated = len(bloat_signals) >= 3 or "file_count>20" in bloat_signals
-        if is_bloated:
-            atom_prob = 0.25
-        else:
-            atom_prob = 0.85 if has_ac else 0.7
-        is_atomic = atom_prob >= 0.5
-        split_recommended = not is_atomic
-        split_recommendation = (
-            build_split_recommendation(
-                scrubbed.title,
-                scrubbed.body,
-                atomicity_probability=atom_prob,
-                priority=prio,
-                detected_subsystems=bloat_signals,
-            )
-            if split_recommended
-            else None
-        )
-        return AtomicityPriorityResult(
-            priority=prio,
-            priority_probabilities={p: (1.0 if p == prio else 0.0) for p in _PRIORITY_CHOICES},
-            is_atomic=is_atomic,
-            atomicity_probability=atom_prob,
+        return _score_atomicity_and_priority_local(
+            scrubbed.title,
+            scrubbed.body,
+            bloat_signals=bloat_signals,
             gear_used="S0_fallback",
             error=f"{type(exc).__name__}: {exc}",
-            split_recommended=split_recommended,
-            split_recommendation=split_recommendation,
         )
 
 

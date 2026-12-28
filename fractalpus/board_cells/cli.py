@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import json
+import pathlib
 import sys
+from typing import Any
 
 from . import _common
 from ._common import _facade_attr
@@ -23,27 +27,248 @@ from .wave_plan import cmd_apply_plan
 __all__ = ["_build_parser", "cmd_plan_epic", "main"]
 
 
-def cmd_plan_epic(args: argparse.Namespace) -> int:
-    """Delegate ``plan-epic`` to the ``scripts.gh_board`` facade (import-order independent)."""
-    handler = _facade_attr("cmd_plan_epic", None)
-    if handler is not None and handler is not cmd_plan_epic:
-        return handler(args)
-    import importlib
+def _scrub_mega_epic_plan(plan: Any, gh_portal: Any) -> Any:
+    """Scrub secrets and local home paths across epic and sub-issue fields."""
+    epic_title = getattr(plan, "epic_title", None)
+    epic_body = getattr(plan, "epic_body", None)
+    if isinstance(epic_title, str) and isinstance(epic_body, str):
+        scrubbed_epic = gh_portal.scrub_issue_payload(epic_title, epic_body)
+        clean_epic_title = scrubbed_epic.title
+        clean_epic_body = scrubbed_epic.body
+    else:
+        clean_epic_title = (
+            gh_portal.scrub_issue_payload(epic_title, "").title
+            if isinstance(epic_title, str)
+            else epic_title
+        )
+        clean_epic_body = (
+            gh_portal.scrub_issue_payload("", epic_body).body
+            if isinstance(epic_body, str)
+            else epic_body
+        )
+
+    raw_subs = getattr(plan, "sub_issues", ()) or ()
+    scrubbed_subs: list[Any] = []
+    if isinstance(raw_subs, (list, tuple)):
+        for sub in raw_subs:
+            sub_title = getattr(sub, "title", None)
+            sub_body = getattr(sub, "body", None)
+            if isinstance(sub_title, str) and isinstance(sub_body, str):
+                scrubbed_sub = gh_portal.scrub_issue_payload(sub_title, sub_body)
+                clean_sub_title = scrubbed_sub.title
+                clean_sub_body = scrubbed_sub.body
+            else:
+                clean_sub_title = (
+                    gh_portal.scrub_issue_payload(sub_title, "").title
+                    if isinstance(sub_title, str)
+                    else sub_title
+                )
+                clean_sub_body = (
+                    gh_portal.scrub_issue_payload("", sub_body).body
+                    if isinstance(sub_body, str)
+                    else sub_body
+                )
+            if dataclasses.is_dataclass(sub) and not isinstance(sub, type):
+                scrubbed_subs.append(
+                    dataclasses.replace(sub, title=clean_sub_title, body=clean_sub_body)
+                )
+            else:
+                try:
+                    sub.title = clean_sub_title
+                    sub.body = clean_sub_body
+                except Exception:
+                    pass
+                scrubbed_subs.append(sub)
+
+    if dataclasses.is_dataclass(plan) and not isinstance(plan, type):
+        replace_kwargs: dict[str, Any] = {
+            "epic_title": clean_epic_title,
+            "epic_body": clean_epic_body,
+        }
+        if isinstance(raw_subs, (list, tuple)):
+            replace_kwargs["sub_issues"] = tuple(scrubbed_subs)
+        return dataclasses.replace(plan, **replace_kwargs)
 
     try:
-        mod = importlib.import_module("scripts.gh_board")
-    except ModuleNotFoundError:
-        import importlib.util
-        import pathlib
+        plan.epic_title = clean_epic_title
+        plan.epic_body = clean_epic_body
+        if isinstance(raw_subs, (list, tuple)):
+            plan.sub_issues = tuple(scrubbed_subs)
+    except Exception:
+        pass
+    return plan
 
-        script_path = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "gh_board.py"
-        spec = importlib.util.spec_from_file_location("scripts.gh_board", str(script_path))
-        if spec is None or spec.loader is None:
-            raise RuntimeError(f"Unable to load scripts/gh_board.py from {script_path}")
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules.setdefault("scripts.gh_board", mod)
-        spec.loader.exec_module(mod)
-    return mod.cmd_plan_epic(args)
+
+def cmd_plan_epic(args: argparse.Namespace) -> int:
+    """Plan (and optionally mint) a Mega-Epic via ``fractalpus.board.gh_portal``."""
+    from fractalpus.board import gh_portal
+
+    prompt = getattr(args, "prompt", None)
+    input_ref = getattr(args, "input", None)
+    if prompt is not None:
+        raw_intent = str(prompt)
+    elif input_ref == "-":
+        raw_intent = sys.stdin.read()
+    elif input_ref:
+        raw_intent = pathlib.Path(str(input_ref)).read_text(encoding="utf-8")
+    else:
+        raw_intent = ""
+
+    if not raw_intent.strip():
+        print(json.dumps({"ok": False, "error": "empty_intent"}))
+        return 2
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    repo = (getattr(args, "repo", "") or "").strip()
+    existing: list[Any] = []
+    if repo and not dry_run:
+        try:
+            existing = gh_portal.gh_list_open_issues(repo)
+        except Exception:
+            existing = []
+
+    plan = gh_portal.plan_mega_epic(raw_intent, existing_issues=existing)
+    plan = _scrub_mega_epic_plan(plan, gh_portal)
+    errors = gh_portal.validate_mega_epic_plan(plan)
+    if errors:
+        clean_errors = [gh_portal.scrub_issue_payload(str(err), "").title for err in errors]
+        print(json.dumps({"ok": False, "validation_errors": clean_errors}, indent=2, sort_keys=True))
+        return 2
+
+    if bool(getattr(args, "mint", False)) and not dry_run:
+        bypass_atomicity = bool(
+            getattr(args, "force", False) or getattr(args, "allow_non_atomic", False)
+        )
+        atomicity_blocked: list[dict[str, Any]] = []
+        for idx, sub_issue in enumerate(getattr(plan, "sub_issues", []) or []):
+            quality = gh_portal.score_atomicity_and_priority_jev(
+                sub_issue.title,
+                sub_issue.body,
+                disjoint_files=getattr(sub_issue, "disjoint_files", None),
+                dry_run=dry_run,
+            )
+            if quality.split_recommended:
+                atomicity_blocked.append(
+                    {
+                        "index": idx,
+                        "title": sub_issue.title,
+                        "split_recommendation": quality.split_recommendation,
+                    }
+                )
+        if atomicity_blocked and not bypass_atomicity:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "blocked_by": "atomicity_gate",
+                        "atomicity_blocked": atomicity_blocked,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 2
+
+        effective_repo = (repo or "").strip()
+        if not effective_repo:
+            try:
+                effective_repo = str(_common.resolve_repo("") or "").strip()
+            except Exception as exc:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "error": "repo_resolution_failed",
+                            "detail": gh_portal.scrub_issue_payload(str(exc), "").title,
+                            "plan": plan.to_dict(),
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                )
+                return 1
+        if not effective_repo:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "repo_resolution_failed",
+                        "detail": "could not resolve target GitHub repository; pass --repo owner/name",
+                        "plan": plan.to_dict(),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 1
+        epic_res = gh_portal.gh_create_issue(
+            plan.epic_title,
+            plan.epic_body,
+            labels=plan.labels,
+            repo=effective_repo,
+            dry_run=False,
+        )
+        epic_num = epic_res.get("number")
+        if not (epic_res.get("ok") and isinstance(epic_num, int) and epic_num > 0):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "parent_epic_creation_failed",
+                        "epic": epic_res,
+                        "sub_issues": [],
+                        "plan": plan.to_dict(),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 1
+
+        sub_results: list[dict[str, Any]] = []
+        all_ok = True
+        for sub_issue in getattr(plan, "sub_issues", []) or []:
+            sub_res = gh_portal.gh_create_issue(
+                sub_issue.title,
+                sub_issue.body,
+                labels=getattr(sub_issue, "labels", ()),
+                repo=effective_repo or None,
+                dry_run=False,
+            )
+            sub_num = sub_res.get("number")
+            sub_valid = bool(sub_res.get("ok")) and isinstance(sub_num, int) and sub_num > 0
+            if not sub_valid:
+                all_ok = False
+            link_res = None
+            if sub_valid:
+                link_res = gh_portal.gh_link_sub_issue(
+                    epic_num,
+                    sub_num,
+                    repo=effective_repo or None,
+                    dry_run=False,
+                )
+                if not link_res.get("ok"):
+                    all_ok = False
+            sub_results.append({
+                "issue": sub_res,
+                "link": link_res,
+            })
+        print(
+            json.dumps(
+                {
+                    "ok": all_ok,
+                    "epic": epic_res,
+                    "sub_issues": sub_results,
+                    "plan": plan.to_dict(),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0 if all_ok else 1
+
+    print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
+    return 0
 
 
 def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:

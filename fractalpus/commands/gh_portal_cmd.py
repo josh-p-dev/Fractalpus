@@ -93,7 +93,11 @@ def _cmd_file_issue(args: argparse.Namespace) -> int:
     body = _read_text_input(args.body, args.input)
     labels = [x.strip() for x in (args.label or []) if x.strip()]
     scrubbed = scrub_issue_payload(args.title, body)
-    quality = score_atomicity_and_priority_jev(scrubbed.title, scrubbed.body)
+    quality = score_atomicity_and_priority_jev(
+        scrubbed.title,
+        scrubbed.body,
+        dry_run=bool(args.dry_run),
+    )
     bypass_atomicity = bool(getattr(args, "force", False) or getattr(args, "allow_non_atomic", False))
     bypass_dedup = bool(
         getattr(args, "force", False)
@@ -153,6 +157,11 @@ def _cmd_file_issue(args: argparse.Namespace) -> int:
         repo=effective_repo,
         dry_run=args.dry_run,
     )
+    if scrubbed.redactions:
+        merged_redactions = list(
+            dict.fromkeys([*scrubbed.redactions, *(created.get("redactions") or ())])
+        )
+        created = {**created, "redactions": merged_redactions}
     link_result: dict[str, Any] | None = None
     overall_ok = bool(created.get("ok"))
     if args.epic is not None:
@@ -216,6 +225,7 @@ def _cmd_mint_epic(args: argparse.Namespace) -> int:
             scrubbed_sub.title,
             scrubbed_sub.body,
             disjoint_files=sub.get("disjoint_files"),
+            dry_run=bool(args.dry_run),
         )
         if quality.split_recommended:
             atomicity_blocked.append(

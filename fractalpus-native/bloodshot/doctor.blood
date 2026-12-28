@@ -74,7 +74,7 @@ priv fn doc_find_in_path_env(names: [str], is_win: bool) -> str needs { std.sys.
         let d = dirs[di].trim()
         if d.is_empty() { continue }
         for ni in 0u64..names.len() {
-            let cand = std.path.join(d, names[ni])
+            let cand = bs_path_join(d, names[ni], is_win)
             if fs_exists(cand) {
                 return cand
             }
@@ -92,20 +92,24 @@ pub fn run_doctor_checks(repo: str, bloodshot_dir_override: str) -> DoctorReport
     let platform = doc_detect_platform()
     let is_win = platform == "windows"
     let bs_dir = if !bloodshot_dir_override.is_empty() {
-        bloodshot_dir_override.clone()
+        bs_path_norm(bloodshot_dir_override, is_win)
     } else {
-        std.path.join(std.path.join(repo, "vendor"), "bloodshot")
+        bs_path_join(bs_path_join(repo, "vendor", is_win), "bloodshot", is_win)
     }
     let checks: Vec<DoctorCheck> = []
 
     // 1. Blood binary discovery (never invoke `blood doctor` on Windows!)
     let blood_candidates: Vec<str> = []
-    if std.sys.Env.var("BLOOD_BIN") is .Some(v) { blood_candidates.push(v) }
-    if std.sys.Env.var("FRACTALPUS_BLOOD_BIN") is .Some(v) { blood_candidates.push(v) }
+    if std.sys.Env.var("BLOOD_BIN") is .Some(v) {
+        if !v.is_empty() { blood_candidates.push(bs_path_norm(v, is_win)) }
+    }
+    if std.sys.Env.var("FRACTALPUS_BLOOD_BIN") is .Some(v) {
+        if !v.is_empty() { blood_candidates.push(bs_path_norm(v, is_win)) }
+    }
     if is_win {
-        blood_candidates.push(std.path.join(bs_dir, "target/win/bin/blood.exe"))
+        blood_candidates.push(bs_path_join(bs_dir, "target/win/bin/blood.exe", true))
         if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
-            blood_candidates.push(std.path.join(la, "Programs/Blood/bin/blood.exe"))
+            blood_candidates.push(bs_path_join(la, "Programs/Blood/bin/blood.exe", true))
         }
     }
     let found_blood = doc_first_existing(blood_candidates.view_of())
@@ -114,6 +118,7 @@ pub fn run_doctor_checks(repo: str, bloodshot_dir_override: str) -> DoctorReport
         found_blood = doc_find_in_path_env(names.view_of(), is_win)
     }
     if !found_blood.is_empty() {
+        found_blood = bs_path_norm(found_blood, is_win)
         doc_push(mut checks, "blood_bin", "pass", "Blood compiler", "Found Blood binary (blood doctor skipped on Windows)", found_blood)
     } else {
         doc_push(mut checks, "blood_bin", "fail", "Blood compiler", "blood binary not found (set BLOOD_BIN or install Blood 0.0.23)", "")
@@ -121,24 +126,27 @@ pub fn run_doctor_checks(repo: str, bloodshot_dir_override: str) -> DoctorReport
 
     // 2. Blood std-store discovery: check BOTH share/blood/std-store AND std-store!
     let store_candidates: Vec<str> = []
-    if std.sys.Env.var("BLOOD_STD_STORE") is .Some(v) { store_candidates.push(v) }
+    if std.sys.Env.var("BLOOD_STD_STORE") is .Some(v) {
+        if !v.is_empty() { store_candidates.push(bs_path_norm(v, is_win)) }
+    }
     if !found_blood.is_empty() {
-        if runner_parent_opt(found_blood) is .Some(bin_dir) {
-            if runner_parent_opt(bin_dir) is .Some(prefix) {
-                store_candidates.push(std.path.join(prefix, "share/blood/std-store"))
-                store_candidates.push(std.path.join(prefix, "std-store"))
+        if runner_parent_opt_in(found_blood, is_win) is .Some(bin_dir) {
+            if runner_parent_opt_in(bin_dir, is_win) is .Some(prefix) {
+                store_candidates.push(bs_path_join(prefix, "share/blood/std-store", is_win))
+                store_candidates.push(bs_path_join(prefix, "std-store", is_win))
             }
-            store_candidates.push(std.path.join(bin_dir, "std-store"))
+            store_candidates.push(bs_path_join(bin_dir, "std-store", is_win))
         }
     }
     if is_win {
         if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
-            store_candidates.push(std.path.join(la, "Programs/Blood/share/blood/std-store"))
-            store_candidates.push(std.path.join(la, "Programs/Blood/std-store"))
+            store_candidates.push(bs_path_join(la, "Programs/Blood/share/blood/std-store", true))
+            store_candidates.push(bs_path_join(la, "Programs/Blood/std-store", true))
         }
     }
     let found_store = doc_first_existing(store_candidates.view_of())
     if !found_store.is_empty() {
+        found_store = bs_path_norm(found_store, is_win)
         doc_push(mut checks, "blood_std_store", "pass", "Blood std-store", "Resolved std-store (probed share/blood/std-store and std-store)", found_store)
     } else {
         doc_push(mut checks, "blood_std_store", "fail", "Blood std-store", "std-store not found under share/blood/std-store or std-store", "")
@@ -146,24 +154,26 @@ pub fn run_doctor_checks(repo: str, bloodshot_dir_override: str) -> DoctorReport
 
     // 3. LLVM toolchain & Git Bash
     let llvm_bin = if is_win { "C:\\Program Files\\LLVM\\bin" } else { "" }
-    let clang_cands: Vec<str> = if is_win { [std.path.join(llvm_bin, "clang.exe")] } else { [] }
+    let clang_cands: Vec<str> = if is_win { [bs_path_join(llvm_bin, "clang.exe", true)] } else { [] }
     let found_clang = doc_first_existing(clang_cands.view_of())
     if found_clang.is_empty() {
         let clang_names: Vec<str> = if is_win { ["clang.exe", "clang"] } else { ["clang"] }
         found_clang = doc_find_in_path_env(clang_names.view_of(), is_win)
     }
     if !found_clang.is_empty() {
+        found_clang = bs_path_norm(found_clang, is_win)
         doc_push(mut checks, "clang", "pass", "Clang compiler", "Clang found", found_clang)
     } else {
         doc_push(mut checks, "clang", "fail", "Clang compiler", "clang not found on PATH or LLVM bin", "")
     }
 
     let lld_name = if is_win { "lld-link.exe" } else { "ld.lld" }
-    let found_lld = if is_win { doc_first_existing([std.path.join(llvm_bin, "lld-link.exe")]) } else { "" }
+    let found_lld = if is_win { doc_first_existing([bs_path_join(llvm_bin, "lld-link.exe", true)]) } else { "" }
     if found_lld.is_empty() {
         found_lld = doc_find_in_path_env([lld_name.clone()], is_win)
     }
     if !found_lld.is_empty() {
+        found_lld = bs_path_norm(found_lld, is_win)
         doc_push(mut checks, "lld", "pass", "LLD linker", "Linker found", found_lld)
     } else {
         doc_push(mut checks, "lld", "warn", "LLD linker", "$lld_name not found on PATH or LLVM bin", "")
@@ -171,13 +181,25 @@ pub fn run_doctor_checks(repo: str, bloodshot_dir_override: str) -> DoctorReport
 
     if is_win {
         let bash_cands: Vec<str> = []
-        if std.sys.Env.var("BLOOD_BASH") is .Some(v) { bash_cands.push(v) }
+        if std.sys.Env.var("BLOOD_BASH") is .Some(v) {
+            if !v.is_empty() { bash_cands.push(bs_path_norm(v, true)) }
+        }
         if std.sys.Env.var("ProgramFiles") is .Some(pf) {
-            bash_cands.push(std.path.join(pf, "Git/bin/bash.exe"))
+            bash_cands.push(bs_path_join(pf, "Git\\bin\\bash.exe", true))
+        }
+        if std.sys.Env.var("ProgramFiles(x86)") is .Some(pf86) {
+            bash_cands.push(bs_path_join(pf86, "Git\\bin\\bash.exe", true))
+        }
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+            bash_cands.push(bs_path_join(la, "Programs\\Git\\bin\\bash.exe", true))
         }
         bash_cands.push("C:\\Program Files\\Git\\bin\\bash.exe")
         let found_bash = doc_first_existing(bash_cands.view_of())
+        if found_bash.is_empty() {
+            found_bash = doc_find_in_path_env(["bash.exe"], true)
+        }
         if !found_bash.is_empty() {
+            found_bash = bs_path_norm(found_bash, true)
             doc_push(mut checks, "git_bash", "pass", "Git Bash", "Git Bash found (required for vendor/bloodshot/scripts/measure)", found_bash)
         } else {
             doc_push(mut checks, "git_bash", "fail", "Git Bash", "Git Bash not found (required for Bloodshot scripts/measure on Windows)", "")
@@ -199,9 +221,9 @@ pub fn run_doctor_checks(repo: str, bloodshot_dir_override: str) -> DoctorReport
     }
 
     // 4. Bloodshot checkout checks
-    let bs_script = std.path.join(bs_dir, "scripts/bloodshot")
-    let bs_measure = std.path.join(bs_dir, "scripts/measure")
-    let bs_abi = std.path.join(bs_dir, "pkg/abi/package.blood")
+    let bs_script = bs_path_join(bs_dir, "scripts/bloodshot", is_win)
+    let bs_measure = bs_path_join(bs_dir, "scripts/measure", is_win)
+    let bs_abi = bs_path_join(bs_dir, "pkg/abi/package.blood", is_win)
 
     if fs_exists(bs_script) {
         let raw_bytes = doc_read_text_opt(bs_script) ?? ""
@@ -227,12 +249,12 @@ pub fn run_doctor_checks(repo: str, bloodshot_dir_override: str) -> DoctorReport
     }
 
     if is_win {
-        let win_env = std.path.join(bs_dir, "target/win/env.ps1")
-        let win_env_sh = std.path.join(bs_dir, "target/win/env.sh")
-        let wgpu_dll = std.path.join(bs_dir, "target/win/bin/wgpu_native.dll")
-        let zlib_lib = std.path.join(bs_dir, "target/win/lib/zlib.lib")
-        let ffmpeg_exe = std.path.join(bs_dir, "target/win/bin/ffmpeg.exe")
-        let ffprobe_exe = std.path.join(bs_dir, "target/win/bin/ffprobe.exe")
+        let win_env = bs_path_join(bs_dir, "target/win/env.ps1", true)
+        let win_env_sh = bs_path_join(bs_dir, "target/win/env.sh", true)
+        let wgpu_dll = bs_path_join(bs_dir, "target/win/bin/wgpu_native.dll", true)
+        let zlib_lib = bs_path_join(bs_dir, "target/win/lib/zlib.lib", true)
+        let ffmpeg_exe = bs_path_join(bs_dir, "target/win/bin/ffmpeg.exe", true)
+        let ffprobe_exe = bs_path_join(bs_dir, "target/win/bin/ffprobe.exe", true)
 
         if fs_exists(win_env) {
             doc_push(mut checks, "win_env_ps1", "pass", "target/win/env.ps1", "Windows PowerShell env script present", win_env)

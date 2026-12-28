@@ -266,65 +266,133 @@ _FINANCIAL_PHRASES = _compile_phrases(
 )
 _BROADCAST_FLAG_RE = re.compile(r"(?i)(?:^|\s)--broadcast(?=$|\s|=)")
 
-_DESTRUCTIVE_CONTEXT_FLAGS: tuple[str, ...] = (
+DESTRUCTIVE_CONTEXT_FLAGS: tuple[str, ...] = (
     "destructive_mutation",
     "irreversible_delete",
     "destructive_action",
 )
-_DESTRUCTIVE_PHRASES = _compile_phrases(
-    (
-        "delete_prod",
-        "destroy",
-        "drop_table",
-        "drop_database",
-        "truncate_table",
-        "terminate_instance",
-        "purge_bucket",
-        "delete_bucket",
-        "delete_cluster",
-        "revoke_all",
-        "wipe",
-        "force_push",
-        "delete_repo",
-        "delete_account",
-        "terraform_destroy",
-        "rm_rf",
-        "format_disk",
-        "factory_reset",
-        "irreversible_delete",
-    )
+DESTRUCTIVE_PHRASES: tuple[str, ...] = (
+    "delete_prod",
+    "destroy",
+    "drop_table",
+    "drop_database",
+    "truncate_table",
+    "terminate_instance",
+    "purge_bucket",
+    "delete_bucket",
+    "delete_cluster",
+    "revoke_all",
+    "wipe",
+    "force_push",
+    "delete_repo",
+    "delete_account",
+    "terraform_destroy",
+    "rm_rf",
+    "format_disk",
+    "factory_reset",
+    "irreversible_delete",
 )
-_PROD_ENV_TOKENS: frozenset[str] = frozenset({"prod", "production", "live", "mainnet"})
-_DESTRUCTIVE_VERBS: frozenset[str] = frozenset(
+DESTRUCTIVE_PROD_ENV_TOKENS: frozenset[str] = frozenset(
+    {"prod", "production", "live", "mainnet"}
+)
+DESTRUCTIVE_VERBS: frozenset[str] = frozenset(
     {"delete", "destroy", "drop", "truncate", "terminate", "purge", "wipe", "reset", "rm"}
 )
 
-_EXTERNAL_COMMS_CONTEXT_FLAGS: tuple[str, ...] = (
+EXTERNAL_COMMS_CONTEXT_FLAGS: tuple[str, ...] = (
     "external_public_comms",
     "public_post",
     "send_external_message",
 )
-_EXTERNAL_COMMS_PHRASES = _compile_phrases(
-    (
-        "tweet",
-        "send_email",
-        "post_public",
-        "publish_post",
-        "send_message",
-        "dm_send",
-        "direct_message",
-        "comment_public",
-        "post_comment",
-        "reply_public",
-        "forum_post",
-        "community_post",
-        "slack_post",
-        "discord_send",
-        "reddit_post",
-        "linkedin_post",
-        "mailto",
-    )
+EXTERNAL_COMMS_PHRASES: tuple[str, ...] = (
+    "tweet",
+    "send_email",
+    "email_send",
+    "post_public",
+    "publish_post",
+    "send_message",
+    "dm_send",
+    "direct_message",
+    "comment_public",
+    "post_comment",
+    "reply_public",
+    "submit_review",
+    "forum_post",
+    "community_post",
+    "slack_post",
+    "discord_send",
+    "reddit_post",
+    "linkedin_post",
+    "post_social",
+    "mailto",
 )
+
+PASSIVE_READ_OR_NAV_ACTIONS: frozenset[str] = frozenset(
+    {
+        "browse",
+        "research",
+        "read",
+        "read_payload",
+        "read_dom",
+        "read_text",
+        "read_page",
+        "read_console",
+        "read_network",
+        "navigate",
+        "goto",
+        "open",
+        "open_tab",
+        "extract",
+        "extract_text",
+        "search",
+        "search_docs",
+        "scroll",
+        "axtree",
+        "axtree_snapshot",
+        "dom_read",
+        "dom_snapshot",
+        "snapshot",
+        "screenshot",
+        "console_read",
+        "network_read",
+        "filter",
+        "sort",
+        "pagination",
+        "paginate",
+        "expand",
+        "collapse",
+        "inspect",
+        "inspect_display",
+        "inspect_element",
+        "display_summary",
+        "view_page",
+        "get_text",
+        "get_title",
+        "get_url",
+        "list_links",
+        "query",
+        "scrape",
+        "fetch",
+        "capture",
+        "locate",
+        "hover",
+        "wait",
+        "list_tabs",
+        "tab_info",
+        "tab_switch",
+        "verify",
+        "uia_probe",
+        "vision_probe",
+    }
+)
+
+_DESTRUCTIVE_CONTEXT_FLAGS = DESTRUCTIVE_CONTEXT_FLAGS
+_DESTRUCTIVE_PHRASES = _compile_phrases(DESTRUCTIVE_PHRASES)
+_PROD_ENV_TOKENS = DESTRUCTIVE_PROD_ENV_TOKENS
+_DESTRUCTIVE_VERBS = DESTRUCTIVE_VERBS
+
+_EXTERNAL_COMMS_CONTEXT_FLAGS = EXTERNAL_COMMS_CONTEXT_FLAGS
+_EXTERNAL_COMMS_PHRASES = _compile_phrases(EXTERNAL_COMMS_PHRASES)
 
 _PROVENANCE_KEYS: tuple[str, ...] = (
     "provenance",
@@ -523,6 +591,21 @@ def _is_policy_disabled(value: str) -> bool:
 def _collect_context_text(context: Mapping[str, Any]) -> str:
     parts: list[str] = []
     for key in ("command", "cmd", "path", "file_path", "target_path", "payload", "url"):
+        val = context.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val)
+    for seq_key in ("argv", "args"):
+        seq_val = context.get(seq_key)
+        if isinstance(seq_val, (list, tuple)):
+            for item in seq_val:
+                if isinstance(item, str) and item.strip():
+                    parts.append(item)
+    return " ".join(parts)
+
+
+def _collect_active_context_text(context: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    for key in ("command", "cmd", "path", "file_path", "target_path", "payload"):
         val = context.get(key)
         if isinstance(val, str) and val.strip():
             parts.append(val)
@@ -839,6 +922,9 @@ class StandingAuthorityEnvelope:
         sanitized_raw = _EVM_ADDRESS_RE.sub("", combined_raw)
         combined_tokens = _tokenize(sanitized_raw)
         combined_token_set = frozenset(combined_tokens)
+        action_tokens = _tokenize(decoded_action)
+        action_key = "_".join(action_tokens)
+        is_passive_read = action_key in PASSIVE_READ_OR_NAV_ACTIONS
 
         # Wall 1: secret_keystore_or_private_key_access -> BLOCKED
         active_secret_flags = [f for f in _SECRET_CONTEXT_FLAGS if ctx.get(f)]
@@ -972,14 +1058,28 @@ class StandingAuthorityEnvelope:
                 receipt_kind=BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
             )
 
+        # Walls 6 & 7: for passive read/nav actions, exclude URL tokens from phrase matching
+        # so reading docs URLs (e.g. /api/send-email, /sql/drop-database) does not false-positive.
+        active_tokens = combined_tokens
+        active_token_set = combined_token_set
+        if is_passive_read:
+            active_ctx_text = _strip_obfuscation(
+                _unquote_bounded(_collect_active_context_text(ctx))
+            )
+            active_sanitized = _EVM_ADDRESS_RE.sub(
+                "", f"{decoded_action} {active_ctx_text}".strip()
+            )
+            active_tokens = _tokenize(active_sanitized)
+            active_token_set = frozenset(active_tokens)
+
         # Wall 6: destructive_irreversible_mutation -> TIER_B / DESTRUCTIVE_PRODUCTION_ACTION
         active_destructive_flags = [f for f in _DESTRUCTIVE_CONTEXT_FLAGS if ctx.get(f)]
         destructive_phrase = _matches_any_phrase(
-            combined_tokens, combined_token_set, _DESTRUCTIVE_PHRASES
+            active_tokens, active_token_set, _DESTRUCTIVE_PHRASES
         )
         prod_destructive = bool(
-            (combined_token_set & _PROD_ENV_TOKENS)
-            and (combined_token_set & _DESTRUCTIVE_VERBS)
+            (active_token_set & _PROD_ENV_TOKENS)
+            and (active_token_set & _DESTRUCTIVE_VERBS)
         )
         if active_destructive_flags or destructive_phrase is not None or prod_destructive:
             wall_id = "destructive_irreversible_mutation"
@@ -999,7 +1099,7 @@ class StandingAuthorityEnvelope:
                 rule_id="DESTRUCTIVE_PRODUCTION_ACTION",
                 reason=f"Immutable hard wall: destructive irreversible mutation blocked ({detail}).",
                 handoff_hint="Confirm destructive or irreversible production operations manually.",
-                denial_reason=f"{BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND}:{wall_id}",
+                denial_reason=wall_id,
                 bucket_a_immutable_wall=True,
                 bucket_a_wall_id=wall_id,
                 bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],
@@ -1009,7 +1109,7 @@ class StandingAuthorityEnvelope:
         # Wall 7: external_public_comms -> TIER_B / EXTERNAL_PUBLIC_COMMS
         active_comms_flags = [f for f in _EXTERNAL_COMMS_CONTEXT_FLAGS if ctx.get(f)]
         comms_phrase = _matches_any_phrase(
-            combined_tokens, combined_token_set, _EXTERNAL_COMMS_PHRASES
+            active_tokens, active_token_set, _EXTERNAL_COMMS_PHRASES
         )
         has_mailto = "mailto:" in sanitized_raw.lower()
         if active_comms_flags or comms_phrase is not None or has_mailto:
@@ -1026,7 +1126,7 @@ class StandingAuthorityEnvelope:
                 rule_id="EXTERNAL_PUBLIC_COMMS",
                 reason=f"Immutable hard wall: external public communication blocked ({detail}).",
                 handoff_hint="Review and send external messages or public posts manually.",
-                denial_reason=f"{BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND}:{wall_id}",
+                denial_reason=wall_id,
                 bucket_a_immutable_wall=True,
                 bucket_a_wall_id=wall_id,
                 bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],
@@ -1276,8 +1376,15 @@ __all__ = [
     "BANNED_PROXY_PROVENANCES",
     "BUCKET_A_IMMUTABLE_HARD_WALLS",
     "BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND",
+    "DESTRUCTIVE_CONTEXT_FLAGS",
+    "DESTRUCTIVE_PHRASES",
+    "DESTRUCTIVE_PROD_ENV_TOKENS",
+    "DESTRUCTIVE_VERBS",
+    "EXTERNAL_COMMS_CONTEXT_FLAGS",
+    "EXTERNAL_COMMS_PHRASES",
     "HardWallCheckResult",
     "IMMUTABLE_HARD_WALLS",
+    "PASSIVE_READ_OR_NAV_ACTIONS",
     "QA_RECEIPT_SCHEMA_VERSION",
     "QAReceiptValidationResult",
     "STANDING_AUTHORITY_RULE_ID",

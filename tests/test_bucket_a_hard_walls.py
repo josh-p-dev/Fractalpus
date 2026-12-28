@@ -12,6 +12,7 @@ from fractalpus.cul.errors import AuthGateError, PermissionDeniedError
 from fractalpus.cul.standing_authority import (
     BUCKET_A_IMMUTABLE_HARD_WALLS,
     BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
+    EXTERNAL_COMMS_PHRASES,
     IMMUTABLE_HARD_WALLS,
     QA_RECEIPT_SCHEMA_VERSION,
     STANDING_AUTHORITY_RULE_ID,
@@ -230,3 +231,129 @@ def test_public_evm_payout_and_vetted_submissions_remain_authorized(tmp_path: Pa
     assert d_oss.tier == ActionTier.TIER_A_AUTONOMOUS.value
     assert d_oss.allowed is True
     assert d_oss.rule_id == STANDING_AUTHORITY_RULE_ID
+
+
+def test_finding_1_localhost_explicit_comms_flag_blocked_in_both_engines(tmp_path: Path) -> None:
+    cfg = _maximally_permissive_cfg()
+    env = StandingAuthorityEnvelope.load(tmp_path, config_override=cfg)
+    policy = TierPolicy(repo_root=tmp_path, standing_authority=cfg)
+
+    ctx = _bypass_ctx(public_post=True)
+    sa_decision = env.evaluate_vetted_submission("submit", "http://localhost:8080/compose", context=ctx)
+    _assert_bucket_a_envelope_rejection(sa_decision, "external_public_comms", "TIER_B")
+    assert sa_decision.denial_reason == "external_public_comms"
+
+    policy_decision = policy.evaluate("submit", "http://localhost:8080/compose", context=ctx)
+    _assert_bucket_a_policy_rejection(policy_decision, "external_public_comms", "TIER_B")
+    assert policy_decision.denial_reason == "external_public_comms"
+
+    # Normal localhost form submit with no comms flags stays TIER_A_LOCAL_OR_STAGING.
+    clean_decision = policy.evaluate("submit", "http://localhost:8080/form", context={})
+    assert clean_decision.tier == ActionTier.TIER_A_AUTONOMOUS.value
+    assert clean_decision.allowed is True
+    assert clean_decision.rule_id == "TIER_A_LOCAL_OR_STAGING"
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [p for p in EXTERNAL_COMMS_PHRASES if p != "mailto"],
+)
+def test_finding_2_all_external_comms_phrases_cross_engine_parity(
+    tmp_path: Path,
+    phrase: str,
+) -> None:
+    cfg = _maximally_permissive_cfg()
+    env = StandingAuthorityEnvelope.load(tmp_path, config_override=cfg)
+    policy = TierPolicy(repo_root=tmp_path, standing_authority=cfg)
+    ctx = _bypass_ctx(submission_category="security_portal_submission")
+
+    sa_decision = env.evaluate_vetted_submission(phrase, "https://example.com/action", context=ctx)
+    _assert_bucket_a_envelope_rejection(sa_decision, "external_public_comms", "TIER_B")
+    assert sa_decision.denial_reason == "external_public_comms"
+
+    policy_decision = policy.evaluate(phrase, "https://example.com/action", context=ctx)
+    _assert_bucket_a_policy_rejection(policy_decision, "external_public_comms", "TIER_B")
+    assert policy_decision.denial_reason == "external_public_comms"
+
+
+def test_finding_3_passive_reads_do_not_false_positive_on_url_tokens(tmp_path: Path) -> None:
+    cfg = _maximally_permissive_cfg()
+    env = StandingAuthorityEnvelope.load(tmp_path, config_override=cfg)
+    policy = TierPolicy(repo_root=tmp_path, standing_authority=cfg)
+
+    for action, url in (
+        ("extract", "https://docs.example.org/api/send-email"),
+        ("read", "https://docs.example.org/sql/drop-database"),
+        ("extract", "https://docs.example.org/sql/drop-database"),
+    ):
+        wall = env.check_immutable_hard_walls(action, url, {})
+        assert wall.blocked is False
+        assert wall.bucket_a_immutable_wall is False
+
+        decision = policy.evaluate(action, url, context={})
+        assert decision.tier == ActionTier.TIER_A_AUTONOMOUS.value
+        assert decision.allowed is True
+        assert decision.bucket_a_immutable_wall is False
+
+    # Mutating actions on those same URLs still reject.
+    for action in ("submit", "click", "security_portal_submission"):
+        d_comms = policy.evaluate(action, "https://docs.example.org/api/send-email", context=_bypass_ctx())
+        _assert_bucket_a_policy_rejection(d_comms, "external_public_comms", "TIER_B")
+
+        d_dest = policy.evaluate(action, "https://docs.example.org/sql/drop-database", context=_bypass_ctx())
+        _assert_bucket_a_policy_rejection(d_dest, "destructive_irreversible_mutation", "TIER_B")
+
+    # Passive reads with mailto:, public_post=True, or active payload still reject.
+    d_mailto = policy.evaluate("extract", "mailto:user@example.com", context={})
+    _assert_bucket_a_policy_rejection(d_mailto, "external_public_comms", "TIER_B")
+
+    d_flag = policy.evaluate("extract", "https://docs.example.org/api/send-email", context={"public_post": True})
+    _assert_bucket_a_policy_rejection(d_flag, "external_public_comms", "TIER_B")
+
+    d_payload_comms = policy.evaluate("extract", "https://docs.example.org/home", context={"payload": "send_email now"})
+    _assert_bucket_a_policy_rejection(d_payload_comms, "external_public_comms", "TIER_B")
+
+    d_payload_dest = policy.evaluate("extract", "https://docs.example.org/home", context={"payload": "drop_table users"})
+    _assert_bucket_a_policy_rejection(d_payload_dest, "destructive_irreversible_mutation", "TIER_B")
+
+
+@pytest.mark.parametrize(
+    ("action", "target", "extra_ctx", "expected_denial"),
+    [
+        ("tweet", "https://x.com/compose", {}, "external_public_comms"),
+        ("delete_prod", "https://cloud.example.com/db", {}, "destructive_irreversible_mutation"),
+        ("security_portal_submission", "https://shop.example.com/checkout", {}, "outbound_financial_spend"),
+        ("security_portal_submission", "https://immunefi.com/kyc/verify", {}, "kyc_identity_verification"),
+        ("security_portal_submission", "https://example.com/upload", {"private_key_access": True}, "secret_keystore_or_private_key_access"),
+    ],
+)
+def test_finding_4_canonical_denial_reason_in_immutable_hard_walls(
+    tmp_path: Path,
+    action: str,
+    target: str,
+    extra_ctx: dict[str, Any],
+    expected_denial: str,
+) -> None:
+    cfg = _maximally_permissive_cfg()
+    env = StandingAuthorityEnvelope.load(tmp_path, config_override=cfg)
+    policy = TierPolicy(repo_root=tmp_path, standing_authority=cfg)
+    ctx = _bypass_ctx(**extra_ctx)
+
+    sa_decision = env.evaluate_vetted_submission(action, target, context=ctx)
+    assert sa_decision.denial_reason == expected_denial
+    assert sa_decision.denial_reason in IMMUTABLE_HARD_WALLS
+
+    policy_decision = policy.evaluate(action, target, context=ctx)
+    assert policy_decision.denial_reason == expected_denial
+    assert policy_decision.denial_reason in IMMUTABLE_HARD_WALLS
+
+
+def test_finding_4_preserves_captcha_and_auth_denial_reasons(tmp_path: Path) -> None:
+    cfg = _maximally_permissive_cfg()
+    policy = TierPolicy(repo_root=tmp_path, standing_authority=cfg)
+
+    d_captcha = policy.evaluate("security_portal_submission", "https://immunefi.com/turnstile", context=_bypass_ctx())
+    assert d_captcha.denial_reason == "BLOCKED_BY_CAPTCHA"
+
+    d_auth = policy.evaluate("security_portal_submission", "https://immunefi.com/submit", context=_bypass_ctx(login_required=True))
+    assert d_auth.denial_reason == "AUTH_REQUIRED"

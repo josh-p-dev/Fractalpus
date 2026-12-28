@@ -26,6 +26,12 @@ from fractalpus.cul.errors import (
 from fractalpus.cul.standing_authority import (
     BUCKET_A_IMMUTABLE_HARD_WALLS,
     BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
+    DESTRUCTIVE_PHRASES,
+    DESTRUCTIVE_PROD_ENV_TOKENS,
+    DESTRUCTIVE_VERBS,
+    EXTERNAL_COMMS_CONTEXT_FLAGS,
+    EXTERNAL_COMMS_PHRASES,
+    PASSIVE_READ_OR_NAV_ACTIONS,
     StandingAuthorityEnvelope,
     _strip_obfuscation,
 )
@@ -1072,39 +1078,12 @@ _ACCOUNT_SECURITY_PHRASES = _compile_phrases(
     )
 )
 
-_DESTRUCTIVE_PROD_PHRASES = _compile_phrases(
-    (
-        "delete_prod",
-        "destroy",
-        "drop_table",
-        "terminate_instance",
-        "purge_bucket",
-        "revoke_all",
-        "wipe",
-        "force_push",
-        "delete_repo",
-        "delete_account",
-    )
-)
+_DESTRUCTIVE_PROD_PHRASES = _compile_phrases(DESTRUCTIVE_PHRASES)
 
-_PROD_ENV_TOKENS = frozenset({"prod", "production"})
-_DESTRUCTIVE_VERBS = frozenset({"delete", "destroy", "drop", "purge", "terminate", "wipe"})
+_PROD_ENV_TOKENS = DESTRUCTIVE_PROD_ENV_TOKENS
+_DESTRUCTIVE_VERBS = DESTRUCTIVE_VERBS
 
-_EXTERNAL_COMMS_PHRASES = _compile_phrases(
-    (
-        "send_email",
-        "email_send",
-        "post_public",
-        "publish_post",
-        "tweet",
-        "send_message",
-        "dm_send",
-        "comment_public",
-        "submit_review",
-        "slack_post",
-        "discord_send",
-    )
-)
+_EXTERNAL_COMMS_PHRASES = _compile_phrases(EXTERNAL_COMMS_PHRASES)
 
 _CANONICAL_DESKTOP_TIERS = frozenset(
     {"isolated_hdesk", "watchable_os_desktop", "foreground_copilot"}
@@ -1205,64 +1184,7 @@ _DESKTOP_ACTIONS = frozenset(
     }
 )
 
-_BROWSER_READ_OR_NAV_ACTIONS = frozenset(
-    {
-        "browse",
-        "research",
-        "read",
-        "read_payload",
-        "read_dom",
-        "read_text",
-        "read_page",
-        "read_console",
-        "read_network",
-        "navigate",
-        "goto",
-        "open",
-        "open_tab",
-        "extract",
-        "extract_text",
-        "search",
-        "search_docs",
-        "scroll",
-        "axtree",
-        "axtree_snapshot",
-        "dom_read",
-        "dom_snapshot",
-        "snapshot",
-        "screenshot",
-        "console_read",
-        "network_read",
-        "filter",
-        "sort",
-        "pagination",
-        "paginate",
-        "expand",
-        "collapse",
-        "inspect",
-        "inspect_display",
-        "inspect_element",
-        "display_summary",
-        "view_page",
-        "get_text",
-        "get_title",
-        "get_url",
-        "list_links",
-        "query",
-        "scrape",
-        "fetch",
-        "capture",
-        "locate",
-        "hover",
-        "wait",
-        "list_tabs",
-        "tab_info",
-        "tab_switch",
-        "verify",
-        "uia_probe",
-        "vision_probe",
-    }
-)
+_BROWSER_READ_OR_NAV_ACTIONS = PASSIVE_READ_OR_NAV_ACTIONS
 
 _LOCAL_SAFE_UI_ACTIONS = frozenset(
     {
@@ -1870,12 +1792,21 @@ class TierPolicy:
             )
 
         # 5. Destructive cloud / production deletes (Bucket-A immutable hard wall).
-        destructive_match = _matches_any_phrase(
-            combined_tokens, combined_token_set, _DESTRUCTIVE_PROD_PHRASES
+        is_passive_read = action_key in PASSIVE_READ_OR_NAV_ACTIONS
+        destructive_match = (
+            None
+            if is_passive_read
+            else _matches_any_phrase(
+                combined_tokens, combined_token_set, _DESTRUCTIVE_PROD_PHRASES
+            )
         )
-        prod_destructive = bool(
-            (combined_token_set & _PROD_ENV_TOKENS)
-            and (combined_token_set & _DESTRUCTIVE_VERBS)
+        prod_destructive = (
+            False
+            if is_passive_read
+            else bool(
+                (combined_token_set & _PROD_ENV_TOKENS)
+                and (combined_token_set & _DESTRUCTIVE_VERBS)
+            )
         )
         if destructive_match is not None or prod_destructive or (
             hard_wall.blocked and hard_wall.wall_id == "destructive_irreversible_mutation"
@@ -1899,7 +1830,7 @@ class TierPolicy:
                     scope_isolated=True,
                     kill_switch_engaged=False,
                     handoff_hint="Confirm destructive or production operations manually.",
-                    denial_reason=f"{BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND}:{wall_id}",
+                    denial_reason=wall_id,
                     bucket_a_immutable_wall=True,
                     bucket_a_wall_id=wall_id,
                     bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],
@@ -1907,12 +1838,13 @@ class TierPolicy:
                 )
             )
 
-        # 6. External public posts / comms (non-local only; NEVER bypassed on staging.*).
+        # 6. External public posts / comms (Bucket-A immutable hard wall; NEVER bypassed on localhost or staging.*).
+        active_comms_flags = [flag for flag in EXTERNAL_COMMS_CONTEXT_FLAGS if ctx.get(flag)]
         comms_match = _matches_any_phrase(
             action_tokens, action_token_set, _EXTERNAL_COMMS_PHRASES
         )
         hard_wall_comms = hard_wall.blocked and hard_wall.wall_id == "external_public_comms"
-        if (comms_match is not None or hard_wall_comms) and not is_strict_local:
+        if active_comms_flags or comms_match is not None or hard_wall_comms:
             wall_id = "external_public_comms"
             return self._record_decision(
                 PolicyDecision(
@@ -1920,9 +1852,13 @@ class TierPolicy:
                     allowed=False,
                     requires_human_handoff=True,
                     reason=(
-                        f"External public communication detected (matched '{comms_match}')."
-                        if comms_match is not None
-                        else hard_wall.reason
+                        f"External public communication detected (context flags {','.join(active_comms_flags)})."
+                        if active_comms_flags
+                        else (
+                            f"External public communication detected (matched '{comms_match}')."
+                            if comms_match is not None
+                            else hard_wall.reason
+                        )
                     ),
                     rule_id="EXTERNAL_PUBLIC_COMMS",
                     action=action_str,
@@ -1931,7 +1867,7 @@ class TierPolicy:
                     scope_isolated=True,
                     kill_switch_engaged=False,
                     handoff_hint="Review and send external messages or public posts manually.",
-                    denial_reason=f"{BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND}:{wall_id}",
+                    denial_reason=wall_id,
                     bucket_a_immutable_wall=True,
                     bucket_a_wall_id=wall_id,
                     bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],

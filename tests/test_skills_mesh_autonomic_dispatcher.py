@@ -305,3 +305,68 @@ def test_fail_open_isolates_handler_evaluator_and_sink_errors() -> None:
     assert eval_receipt.jev_verdict.status == "error_fallback"
     assert eval_receipt.status == "held"
     assert any("jev_evaluator_error" in err for err in eval_receipt.errors)
+
+
+def test_unified_sibling_integration_cycle_envelope_router_portals(tmp_path: Path) -> None:
+    """Exercise live AutonomicDispatcher integration with all sibling mesh organs."""
+    from fractalpus.skills_mesh.artifact_handoff import build_envelope
+
+    skill_dir = tmp_path / "skills" / "demo-skill"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: demo-skill\n"
+        "description: Demo capability producing IntentGapBundleV1.\n"
+        "autonomic_hooks:\n"
+        "  - SessionStart\n"
+        "produces:\n"
+        "  - IntentGapBundleV1\n"
+        "---\n\n# Demo\n",
+        encoding="utf-8",
+    )
+
+    rule = ReflexRule(skill_name="demo-skill", boundaries=("SessionStart",), priority=5)
+    dispatcher = AutonomicDispatcher(
+        repo_root=tmp_path,
+        rules=[rule],
+        handlers={"demo-skill": lambda b, e, r: "ran"},
+    )
+
+    # 1. Valid envelope passes; invalid envelope fails closed.
+    valid_env = build_envelope(
+        "IntentGapBundleV1",
+        producer="demo-skill",
+        payload={"repo_root": str(tmp_path), "intent_summary": "demo intent summary", "gaps": []},
+    )
+    ok_receipt = dispatcher.dispatch("SessionStart", {"event_type": "boot", "envelope": valid_env})
+    assert ok_receipt.status == "ok"
+
+    bad_env = {"schema_type": "IntentGapBundleV1", "schema_version": "1.0", "payload": {}}
+    bad_receipt = dispatcher.dispatch("SessionStart", {"event_type": "boot", "envelope": bad_env})
+    assert bad_receipt.status == "invalid_envelope"
+    assert any("envelope_invalid:" in err for err in bad_receipt.errors)
+
+    # 2. Causal visited_chain cycle is suppressed by ReflexArbitrator.
+    cycle_receipt = dispatcher.dispatch(
+        "SessionStart",
+        {
+            "event_type": "boot",
+            "root": "root-1",
+            "envelope_id": "env-1",
+            "visited_chain": [("root-1", "demo-skill", "env-1")],
+        },
+    )
+    assert cycle_receipt.status == "suppressed"
+    assert any("blocked_cycle" in err for err in cycle_receipt.errors)
+
+    # 3. Portal projection discovers demo-skill dynamically without circular imports.
+    portals, _edges = dispatcher.discover_mesh_portals()
+    assert any(getattr(p, "id", "") == "skill:demo-skill" for p in portals)
+
+    # 4. recover_intent_bridge helper returns a receipt fail-open.
+    bridge_receipt = dispatcher.run_recover_intent_bridge(live_jev=False, probe_git=False)
+    assert Path(bridge_receipt.repo_root).resolve() == tmp_path.resolve()
+
+    # 5. route_followup invokes skill_router cleanly.
+    route_receipt = dispatcher.route_followup(ok_receipt, emitted_artifacts=("IntentGapBundleV1",))
+    assert route_receipt.schema_version == "SkillRoutingReceiptV1"

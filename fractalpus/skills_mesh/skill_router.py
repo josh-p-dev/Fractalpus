@@ -300,6 +300,10 @@ def normalize_skill_graph(
     """
     nodes: dict[str, SkillNode] = {}
     raw_skills = raw.get("skills")
+    if raw_skills is None:
+        raw_skills = raw.get("nodes")
+    if raw_skills is None:
+        raw_skills = raw.get("capabilities")
     if isinstance(raw_skills, Mapping):
         for key, val in raw_skills.items():
             if isinstance(val, Mapping):

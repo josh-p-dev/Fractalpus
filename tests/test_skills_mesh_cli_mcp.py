@@ -334,3 +334,44 @@ def test_graceful_integration_with_sibling_modules(
     res_doc = call_skills_mesh_tool("skills_mesh", {"action": "doctor"}, repo_root=tmp_path)
     assert res_doc["sibling_modules"]["manifest_indexer"] is True
     assert res_doc["sibling_modules"]["skill_router"] is True
+
+
+def test_mcp_tool_auto_registered_via_live_tools_entrypoint(tmp_path: Path) -> None:
+    """Verify skills_mesh is lazily registered and callable via ``fractalpus.mcp_server.tools``."""
+    from fractalpus.mcp_server import tools as mcp_tools
+
+    _seed_sample_mesh(tmp_path)
+    tool_names = {entry["name"] for entry in mcp_tools.list_tools()}
+    assert "skills_mesh" in tool_names
+
+    listed = mcp_tools.call_tool("skills_mesh", {"action": "list"}, repo_root=tmp_path)
+    assert listed["schema_version"] == "SkillsMeshListV1"
+    assert {"alpha-intent", "beta-planner", "gamma-runner"}.issubset(
+        {s["name"] for s in listed["skills"]}
+    )
+
+    routed = mcp_tools.call_tool(
+        "skills_mesh",
+        {"action": "route", "query": "brownfield archaeology intent", "top_k": 3},
+        repo_root=tmp_path,
+    )
+    assert routed["schema_version"] == "SkillsMeshRouteV1"
+    assert routed["selected"] == "alpha-intent"
+
+    graph = mcp_tools.call_tool(
+        "skills_mesh", {"action": "graph", "format": "json"}, repo_root=tmp_path
+    )
+    assert graph["schema_version"] == "SkillsMeshGraphV1"
+    assert graph["portal_count"] >= 3
+    assert len(graph["portal_edges"]) >= 2
+
+    verified = mcp_tools.call_tool("skills_mesh", {"action": "verify"}, repo_root=tmp_path)
+    assert verified["ok"] is True
+    assert verified["sibling_checks"]["artifact_handoff"]["available"] is True
+    assert verified["sibling_checks"]["reflex_arbitrator"]["available"] is True
+    assert verified["sibling_checks"]["autonomic_dispatcher"]["available"] is True
+
+    doctor = mcp_tools.call_tool("skills_mesh", {"action": "doctor"}, repo_root=tmp_path)
+    assert doctor["schema_version"] == "SkillsMeshDoctorV1"
+    assert all(doctor["sibling_modules"].values())
+    assert doctor["portal_count"] >= 3

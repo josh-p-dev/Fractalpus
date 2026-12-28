@@ -39,8 +39,36 @@ _FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_\-]*):\s*(.*)$")
 
 
 def _try_import_sibling(module_name: str) -> Any | None:
-    """Lazily import ``fractalpus.skills_mesh.<module_name>`` or return ``None``."""
+    """Lazily import ``fractalpus.skills_mesh.<module_name>`` via explicit imports."""
     try:
+        if module_name == "manifest_indexer":
+            from fractalpus.skills_mesh import manifest_indexer
+
+            return manifest_indexer
+        if module_name == "autonomic_dispatcher":
+            from fractalpus.skills_mesh import autonomic_dispatcher
+
+            return autonomic_dispatcher
+        if module_name == "reflex_arbitrator":
+            from fractalpus.skills_mesh import reflex_arbitrator
+
+            return reflex_arbitrator
+        if module_name == "skill_router":
+            from fractalpus.skills_mesh import skill_router
+
+            return skill_router
+        if module_name == "artifact_handoff":
+            from fractalpus.skills_mesh import artifact_handoff
+
+            return artifact_handoff
+        if module_name == "recover_intent_bridge":
+            from fractalpus.skills_mesh import recover_intent_bridge
+
+            return recover_intent_bridge
+        if module_name == "skill_portals":
+            from fractalpus.skills_mesh import skill_portals
+
+            return skill_portals
         return importlib.import_module(f"fractalpus.skills_mesh.{module_name}")
     except (ImportError, ModuleNotFoundError):
         return None
@@ -172,7 +200,7 @@ def _normalize_skill_entry(raw: dict[str, Any], *, fallback_name: str = "") -> d
     return {
         "name": name,
         "description": description,
-        "path": str(raw.get("path") or raw.get("skill_md") or "").strip(),
+        "path": str(raw.get("path") or raw.get("source_path") or raw.get("skill_md") or "").strip(),
         "autonomic_hooks": _coerce_str_list(raw.get("autonomic_hooks") or raw.get("hooks")),
         "produces": _coerce_str_list(raw.get("produces")),
         "consumes": _coerce_str_list(raw.get("consumes")),
@@ -294,6 +322,8 @@ def _extract_skills_list_from_payload(payload: Any) -> list[dict[str, Any]]:
                 {"name": k, **v} if isinstance(v, dict) else {"name": k}
                 for k, v in payload["skills"].items()
             ]
+        elif isinstance(payload.get("nodes"), list):
+            raw_skills = payload["nodes"]
         elif isinstance(payload.get("capabilities"), list):
             raw_skills = payload["capabilities"]
     elif isinstance(payload, list):
@@ -309,6 +339,37 @@ def _extract_skills_list_from_payload(payload: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _normalize_edges_from_payload(
+    raw_edges: Any,
+    skills: list[dict[str, Any]],
+) -> list[dict[str, str]]:
+    """Normalize either ``{from, to, kind, envelope}`` or ``{from_capability, to_capability, artifact_type}`` edges."""
+    if not isinstance(raw_edges, list):
+        return _derive_edges(skills)
+    normalized: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    for edge in raw_edges:
+        if not isinstance(edge, dict):
+            continue
+        src = str(edge.get("from") or edge.get("from_capability") or "").strip()
+        dst = str(edge.get("to") or edge.get("to_capability") or "").strip()
+        if not src or not dst:
+            continue
+        env = str(edge.get("envelope") or edge.get("artifact_type") or "").strip()
+        kind = str(edge.get("kind") or ("envelope" if env else "depends_on")).strip()
+        key = (src, dst, kind, env)
+        if key not in seen:
+            seen.add(key)
+            normalized.append({"from": src, "to": dst, "kind": kind, "envelope": env})
+    for dep_edge in _derive_edges(skills):
+        key = (dep_edge["from"], dep_edge["to"], dep_edge["kind"], dep_edge["envelope"])
+        if key not in seen:
+            seen.add(key)
+            normalized.append(dep_edge)
+    normalized.sort(key=lambda e: (e["from"], e["to"], e["kind"], e["envelope"]))
+    return normalized
+
+
 def _try_load_via_manifest_indexer(
     repo_root: Path,
     *,
@@ -318,12 +379,14 @@ def _try_load_via_manifest_indexer(
     mod = _try_import_sibling("manifest_indexer")
     if mod is None:
         return None
-    fn_names = (
+
+    # Support legacy/test-injected load_skills_index hooks first when present.
+    legacy_fn_names = (
         ("build_skills_index", "build_index", "index_skills")
         if rebuild
         else ("load_skills_index", "load_index", "read_skills_index", "build_skills_index", "index_skills")
     )
-    for fn_name in fn_names:
+    for fn_name in legacy_fn_names:
         fn = getattr(mod, fn_name, None)
         if not callable(fn):
             continue
@@ -346,8 +409,33 @@ def _try_load_via_manifest_indexer(
             continue
         skills = _extract_skills_list_from_payload(payload)
         raw_edges = payload.get("edges") if isinstance(payload, dict) else None
-        edges = raw_edges if isinstance(raw_edges, list) else _derive_edges(skills)
+        edges = _normalize_edges_from_payload(raw_edges, skills)
         return skills, edges, f"manifest_indexer.{fn_name}"
+
+    # Native manifest_indexer API: load_skills_mesh_index / build_skills_mesh_index.
+    if not rebuild:
+        load_fn = getattr(mod, "load_skills_mesh_index", None)
+        if callable(load_fn):
+            try:
+                payload = load_fn(repo_root, index_path=index_path)
+            except Exception:
+                payload = None
+            if isinstance(payload, dict):
+                skills = _extract_skills_list_from_payload(payload)
+                edges = _normalize_edges_from_payload(payload.get("edges"), skills)
+                return skills, edges, "index_file"
+
+    build_fn = getattr(mod, "build_skills_mesh_index", None)
+    if callable(build_fn):
+        try:
+            payload = build_fn(repo_root)
+        except Exception:
+            payload = None
+        if isinstance(payload, dict):
+            skills = _extract_skills_list_from_payload(payload)
+            if skills or rebuild:
+                edges = _normalize_edges_from_payload(payload.get("edges"), skills)
+                return skills, edges, "manifest_indexer.build_skills_mesh_index"
     return None
 
 
@@ -416,6 +504,58 @@ def _try_route_via_sibling(
                 continue
             except Exception:
                 return None
+
+    route_next_fn = getattr(mod, "route_next_skill", None)
+    if callable(route_next_fn):
+        try:
+            q_tokens = sorted(_tokenize(query))
+            graph_nodes = [
+                {
+                    "name": s["name"],
+                    "description": s.get("description", ""),
+                    "produces": s.get("produces", []),
+                    "consumes": s.get("consumes", []),
+                    "autonomic_hooks": s.get("autonomic_hooks", []),
+                    "signals": sorted(
+                        set(s.get("triggers", []))
+                        | _tokenize(s["name"])
+                        | _tokenize(" ".join(s.get("triggers", [])))
+                        | _tokenize(s.get("description", ""))
+                    ),
+                }
+                for s in skills
+                if s.get("name")
+            ]
+            receipt = route_next_fn(
+                graph={"nodes": graph_nodes, "edges": []},
+                repo_root=repo_root,
+                hook_event=hook or None,
+                repo_signals=q_tokens,
+                enable_jev=False,
+                emit_receipt=False,
+            )
+            raw_cands = getattr(receipt, "candidates", []) or []
+            candidates = [
+                {
+                    "name": str(c.get("skill") or ""),
+                    "score": round(float(c.get("final_score", c.get("s0_score", 0.0))), 4),
+                    "reasons": [str(c.get("reason") or "skill_router_s0")],
+                }
+                for c in raw_cands[:top_k]
+                if isinstance(c, dict) and c.get("skill")
+            ]
+            selected = getattr(receipt, "selected_skill", None)
+            if selected or candidates:
+                return {
+                    "source": "skill_router.route_next_skill",
+                    "result": {
+                        "selected": selected,
+                        "candidates": candidates,
+                        "tie_breaker_source": getattr(receipt, "tie_breaker_source", None),
+                    },
+                }
+        except Exception:
+            return None
     return None
 
 
@@ -594,6 +734,24 @@ def run_graph(
         if s.get("name")
     ]
     connected = {e["from"] for e in edges} | {e["to"] for e in edges}
+    portals_data: list[dict[str, Any]] = []
+    portal_edges: list[dict[str, Any]] = []
+    portal_mod = _try_import_sibling("skill_portals")
+    if portal_mod is not None:
+        proj_fn = getattr(portal_mod, "project_capability_portals", None)
+        edge_fn = getattr(portal_mod, "discover_skill_portal_edges", None)
+        if callable(proj_fn):
+            try:
+                portals = proj_fn(repo_root=root, index_path=index_path)
+                portals_data = [
+                    p.to_dict() if hasattr(p, "to_dict") else dict(p)
+                    for p in portals
+                ]
+                if callable(edge_fn):
+                    portal_edges = edge_fn(portals)
+            except Exception as exc:
+                load_errors.append(f"skill_portals projection error: {exc}")
+
     payload: dict[str, Any] = {
         "schema_version": "SkillsMeshGraphV1",
         "repo_root": str(root),
@@ -605,6 +763,9 @@ def run_graph(
         "nodes": nodes,
         "edges": edges,
         "cycles": cycles,
+        "portal_count": len(portals_data),
+        "portals": portals_data,
+        "portal_edges": portal_edges,
         "warnings": load_errors,
     }
     if format_name == "mermaid":
@@ -655,9 +816,43 @@ def run_verify(
             warnings.append(msg)
 
     sibling_checks: dict[str, dict[str, Any]] = {}
-    for mod_name in ("manifest_indexer", "artifact_handoff", "reflex_arbitrator"):
+    for mod_name in ("manifest_indexer", "artifact_handoff", "reflex_arbitrator", "autonomic_dispatcher"):
         mod = _try_import_sibling(mod_name)
-        sibling_checks[mod_name] = {"available": mod is not None}
+        info: dict[str, Any] = {"available": mod is not None}
+        if mod is not None and mod_name == "artifact_handoff":
+            list_schemas = getattr(mod, "list_envelope_schemas", None)
+            if callable(list_schemas):
+                try:
+                    info["registered_schemas"] = len(list_schemas())
+                except Exception as exc:
+                    info["error"] = str(exc)
+        if mod is not None and mod_name == "reflex_arbitrator":
+            arb_cls = getattr(mod, "ReflexArbitrator", None)
+            cand_cls = getattr(mod, "ReflexCandidate", None)
+            if callable(arb_cls) and callable(cand_cls):
+                try:
+                    arb = arb_cls()
+                    candidates = [
+                        cand_cls(
+                            root="verify",
+                            capability_name=s["name"],
+                            envelope_id=f"verify:{s['name']}",
+                            event_surface="verify",
+                            payload={"name": s["name"]},
+                        )
+                        for s in skills
+                        if s.get("name")
+                    ]
+                    res = arb.arbitrate(candidates)
+                    info["accepted_count"] = len(res.accepted)
+                    info["suppressed_count"] = len(res.suppressed)
+                except Exception as exc:
+                    info["error"] = str(exc)
+        if mod is not None and mod_name == "autonomic_dispatcher":
+            boundaries = getattr(mod, "LIFECYCLE_BOUNDARIES", None)
+            if boundaries is not None:
+                info["boundary_count"] = len(boundaries)
+        sibling_checks[mod_name] = info
 
     if strict and warnings:
         ok = len(errors) == 0 and len(warnings) == 0
@@ -709,6 +904,29 @@ def run_doctor(
     }
     skills, edges, source, load_errors = _load_mesh(root, index_path=index_path)
 
+    repo_signals_summary: dict[str, Any] | None = None
+    bridge_mod = _try_import_sibling("recover_intent_bridge")
+    if bridge_mod is not None:
+        detect_fn = getattr(bridge_mod, "detect_repo_signals", None)
+        if callable(detect_fn):
+            try:
+                sig_report = detect_fn(root, probe_git=False)
+                repo_signals_summary = (
+                    sig_report.to_dict() if hasattr(sig_report, "to_dict") else {"repo_kind": getattr(sig_report, "repo_kind", None)}
+                )
+            except Exception as exc:
+                load_errors.append(f"recover_intent_bridge signal probe error: {exc}")
+
+    portal_count = 0
+    portal_mod = _try_import_sibling("skill_portals")
+    if portal_mod is not None:
+        proj_fn = getattr(portal_mod, "project_capability_portals", None)
+        if callable(proj_fn):
+            try:
+                portal_count = len(proj_fn(repo_root=root, index_path=index_path))
+            except Exception as exc:
+                load_errors.append(f"skill_portals projection error: {exc}")
+
     missing_siblings = [name for name, ok in sibling_modules.items() if not ok]
     recommendations: list[str] = []
     if not index_exists:
@@ -741,6 +959,8 @@ def run_doctor(
         "skills_dirs": skills_dirs,
         "skill_count": len(skills),
         "edge_count": len(edges),
+        "portal_count": portal_count,
+        "repo_signals": repo_signals_summary,
         "sibling_modules": sibling_modules,
         "warnings": load_errors,
         "recommendations": recommendations,

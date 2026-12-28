@@ -34,7 +34,12 @@ SCHEMA_VERSION = "fractalpus.frontier.wave_plan.v1"
 
 
 def _load_canonical_sniper_max_files_default() -> int:
-    cfg_path = Path(__file__).resolve().parent.parent.parent / "fractalpus.config.json"
+    try:
+        from fractalpus._paths import resolve_plugin_root
+
+        cfg_path = resolve_plugin_root() / "fractalpus.config.json"
+    except Exception:
+        cfg_path = Path(__file__).resolve().parent.parent.parent / "fractalpus.config.json"
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, ValueError):

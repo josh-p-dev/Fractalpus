@@ -396,13 +396,16 @@ _PCP_ENGINE_ROLE_FALLBACKS: dict[str, str] = {
     "blood_worker": "builder",
 }
 def _canonical_sniper_max_files() -> int:
-    default_cfg = getattr(config_loader, "DEFAULT_CONFIG", None)
-    if isinstance(default_cfg, dict):
-        topo = default_cfg.get("topology")
-        if isinstance(topo, dict):
-            val = topo.get("sniper_max_files")
-            if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
-                return int(val)
+    for cfg in (
+        config_loader.load_config() if hasattr(config_loader, "load_config") else None,
+        getattr(config_loader, "_FALLBACK_DEFAULTS", None),
+    ):
+        if isinstance(cfg, dict):
+            topo = cfg.get("topology")
+            if isinstance(topo, dict):
+                val = topo.get("sniper_max_files")
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+                    return int(val)
     return 20
 
 

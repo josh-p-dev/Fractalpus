@@ -566,6 +566,40 @@ def validate_trace_v1(ndjson_text: str | bytes) -> dict[str, Any]:
 
 
 _VALID_CUL_TRAJ_SURFACES: frozenset[str] = frozenset({"browser", "desktop", "cli"})
+_TRAJ_SENSITIVE_FIELD_KEYS: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+        "authorization",
+        "client_secret",
+        "private_key",
+        "bearer",
+        "cookie",
+        "set_cookie",
+        "session_token",
+        "cvv",
+        "cvc",
+        "card_number",
+        "pin",
+        "ssn",
+    }
+)
+_REDACTED_SENTINELS: frozenset[str] = frozenset(
+    {
+        "<REDACTED>",
+        "<REDACTED_BYTES>",
+        "<REDACTED_IMAGE_DATA_URI>",
+        "<REDACTED_PRIVATE_CAPTURE>",
+    }
+)
 _TRAJ_PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("unredacted_data_image_uri", re.compile(r"data\s*:\s*image/", re.IGNORECASE)),
     ("unredacted_private_capture_path", re.compile(r"\.cul-capture\.", re.IGNORECASE)),
@@ -576,6 +610,31 @@ _TRAJ_PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("unredacted_mac_user_path", re.compile(r"(?<![A-Za-z0-9_.-])/Users/[^/\s'\"]+")),
     ("unredacted_linux_home_path", re.compile(r"(?<![A-Za-z0-9_.-])/home/[^/\s'\"]+")),
 )
+
+
+def _find_unredacted_sensitive_fields(value: Any, path: str = "$") -> list[str]:
+    violations: list[str] = []
+    if isinstance(value, Mapping):
+        for raw_k, raw_v in value.items():
+            key = str(raw_k)
+            norm = key.strip().lower().replace("-", "_")
+            child_path = f"{path}.{key}"
+            if norm in _TRAJ_SENSITIVE_FIELD_KEYS:
+                if raw_v is None:
+                    continue
+                if isinstance(raw_v, str):
+                    if raw_v and raw_v not in _REDACTED_SENTINELS:
+                        violations.append(child_path)
+                elif isinstance(raw_v, (Mapping, list, tuple)):
+                    violations.extend(_find_unredacted_sensitive_fields(raw_v, child_path))
+                else:
+                    violations.append(child_path)
+            else:
+                violations.extend(_find_unredacted_sensitive_fields(raw_v, child_path))
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            violations.extend(_find_unredacted_sensitive_fields(item, f"{path}[{idx}]"))
+    return violations
 
 
 def validate_cul_trajectory_record(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -637,6 +696,9 @@ def validate_cul_trajectory_record(record: Mapping[str, Any]) -> dict[str, Any]:
         for label, pattern in _TRAJ_PRIVACY_PATTERNS:
             if pattern.search(serialized):
                 errors.append(f"privacy violation: {label}")
+
+    for field_path in _find_unredacted_sensitive_fields(record):
+        errors.append(f"privacy violation: unredacted_sensitive_field:{field_path}")
 
     return {
         "valid": len(errors) == 0,

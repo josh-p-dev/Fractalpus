@@ -143,6 +143,8 @@ _SENSITIVE_FIELD_KEYS: frozenset[str] = frozenset(
         "cvv",
         "cvc",
         "card_number",
+        "pin",
+        "ssn",
     }
 )
 
@@ -223,6 +225,8 @@ def redact_sensitive_payload(value: Any, *, redact_all_strings: bool = False) ->
         if redact_all_strings and value:
             return "<REDACTED>"
         return _redact_string(value)
+    if redact_all_strings and isinstance(value, (bool, int, float)):
+        return "<REDACTED>"
     if isinstance(value, Mapping):
         cleaned: dict[str, Any] = {}
         for raw_k, raw_v in value.items():
@@ -231,12 +235,14 @@ def redact_sensitive_payload(value: Any, *, redact_all_strings: bool = False) ->
             if key_lower in _RAW_IMAGE_KEYS:
                 continue
             if _is_sensitive_field(key_lower):
-                if isinstance(raw_v, str) and raw_v:
-                    cleaned[key] = "<REDACTED>"
-                elif isinstance(raw_v, (bytes, bytearray)):
-                    cleaned[key] = "<REDACTED>"
-                else:
+                if raw_v is None:
+                    cleaned[key] = None
+                elif isinstance(raw_v, str):
+                    cleaned[key] = "<REDACTED>" if raw_v else ""
+                elif isinstance(raw_v, (Mapping, list, tuple)):
                     cleaned[key] = redact_sensitive_payload(raw_v, redact_all_strings=True)
+                else:
+                    cleaned[key] = "<REDACTED>"
             else:
                 cleaned[key] = redact_sensitive_payload(raw_v, redact_all_strings=redact_all_strings)
         return cleaned
@@ -397,15 +403,7 @@ def build_cul_trajectory_record(
     if supplied_id:
         tid = supplied_id
     else:
-        tid = _derive_cul_record_id(
-            {
-                "surface": surface_norm,
-                "workflow_name": wf_name,
-                "action_sequence": norm_steps,
-                "dom_or_ax_anchors": safe_anchors,
-                "timestamp_utc": ts,
-            }
-        )
+        tid = f"cul-{uuid.uuid4().hex[:16]}"
 
     record: dict[str, Any] = {
         "schema_version": "cul_trajectory.v1",
@@ -436,7 +434,7 @@ def append_cul_outcome_record(path: Path | str, record: Mapping[str, Any]) -> di
         redacted = {}
     rid = str(redacted.get("trajectory_id") or redacted.get("record_id") or "").strip()
     if not rid:
-        rid = _derive_cul_record_id(redacted)
+        rid = f"cul-{uuid.uuid4().hex[:16]}"
     redacted["trajectory_id"] = rid
     redacted["record_id"] = rid
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -567,14 +565,46 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
 
     raw_steps = record.get("steps")
     if isinstance(raw_steps, list) and raw_steps and record.get("trajectory_id"):
+        raw_verified = record.get("verified", False)
+        if type(raw_verified) is not bool:
+            return None
+        if "outcome_verified" in record and type(record.get("outcome_verified")) is not bool:
+            return None
         try:
             redacted = redact_sensitive_payload(dict(record))
+            raw_meta = redacted.get("metadata")
+            meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+            tier_str = str(redacted.get("tier") or meta.get("tier") or "").strip().upper()
+            bucket_str = str(meta.get("bucket") or redacted.get("bucket") or "").strip().upper()
+            if (
+                tier_str in _TIER_B_QUARANTINE_VALUES
+                or bucket_str == "A"
+                or meta.get("tier_b_quarantined") is True
+            ):
+                meta["tier_b_quarantined"] = True
+                meta.setdefault("tier_b_reason", "tier_b_or_bucket_a_excluded")
+            if tier_str:
+                meta.setdefault("tier", tier_str)
+            if bucket_str:
+                meta.setdefault("bucket", bucket_str)
+            redacted["metadata"] = meta
+            redacted["verified"] = raw_verified
             return ActionTrajectory.from_dict(redacted)
         except Exception:
             return None
 
     action_seq = record.get("action_sequence")
     if not (isinstance(action_seq, list) and action_seq and record.get("surface")):
+        return None
+
+    raw_outcome_verified = record.get("outcome_verified")
+    if type(raw_outcome_verified) is not bool:
+        return None
+
+    from fractalpus.cul.trace_validator import validate_cul_trajectory_record
+
+    validation = validate_cul_trajectory_record(record)
+    if not validation.get("valid"):
         return None
 
     raw_surface = str(record.get("surface") or "").strip().lower()
@@ -661,7 +691,10 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
     provenance = str(record.get("provenance") or "live_execution")
     inputs = redact_sensitive_payload(dict(record.get("inputs") or {})) if isinstance(record.get("inputs"), Mapping) else {}
     outputs = redact_sensitive_payload(dict(record.get("outputs") or {})) if isinstance(record.get("outputs"), Mapping) else {}
-    latency_ms = float(record.get("latency_ms") or 0.0)
+    try:
+        latency_ms = float(record.get("latency_ms") or 0.0)
+    except (TypeError, ValueError):
+        return None
     ts = str(record.get("timestamp_utc") or _utc_now_iso())
 
     try:
@@ -671,7 +704,7 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
             steps=steps,
             inputs=inputs,
             outputs=outputs,
-            verified=bool(record.get("outcome_verified", False)),
+            verified=raw_outcome_verified,
             provenance=provenance,
             source_tier=source_tier,
             total_latency_ms=latency_ms,
@@ -1789,44 +1822,74 @@ class CerebellumDistillerDaemon:
         except OSError:
             return 0, 0, total_ingested
 
-        new_offset = offset + len(chunk)
+        last_nl = chunk.rfind(b"\n")
+        if last_nl == -1:
+            return 0, 0, total_ingested
+        complete_chunk = chunk[: last_nl + 1]
         existing_recorder_ids: set[str] = {
             t.trajectory_id for t in self.recorder.load_trajectories()
         }
 
         new_ingested = 0
         duplicates_skipped = 0
-        for raw_line in chunk.decode("utf-8", errors="replace").splitlines():
-            stripped = raw_line.strip()
+        malformed_skipped = 0
+        committed_offset = offset
+        cursor = offset
+        for raw_line_bytes in complete_chunk.splitlines(keepends=True):
+            line_end = cursor + len(raw_line_bytes)
+            stripped = raw_line_bytes.decode("utf-8", errors="replace").strip()
             if not stripped:
+                committed_offset = line_end
+                cursor = line_end
                 continue
             try:
                 payload = json.loads(stripped)
             except Exception:
+                malformed_skipped += 1
+                committed_offset = line_end
+                cursor = line_end
                 continue
             if not isinstance(payload, Mapping):
+                malformed_skipped += 1
+                committed_offset = line_end
+                cursor = line_end
                 continue
-            traj = outcome_record_to_trajectory(payload)
+            try:
+                traj = outcome_record_to_trajectory(payload)
+            except Exception:
+                malformed_skipped += 1
+                committed_offset = line_end
+                cursor = line_end
+                continue
             if traj is None:
+                malformed_skipped += 1
+                committed_offset = line_end
+                cursor = line_end
                 continue
             rec_id = str(payload.get("trajectory_id") or payload.get("record_id") or traj.trajectory_id).strip()
-            if rec_id in seen_ids:
+            if rec_id in seen_ids and traj.trajectory_id in existing_recorder_ids:
                 duplicates_skipped += 1
+                committed_offset = line_end
+                cursor = line_end
                 continue
-            seen_ids.add(rec_id)
-            new_ingested += 1
             if traj.trajectory_id not in existing_recorder_ids:
                 try:
                     self.recorder.record_trajectory(traj)
                     existing_recorder_ids.add(traj.trajectory_id)
                 except Exception:
-                    continue
+                    break
+            seen_ids.add(rec_id)
+            new_ingested += 1
+            committed_offset = line_end
+            cursor = line_end
 
         updated_total = total_ingested + new_ingested
         with self._lock:
-            self._state["outcomes_cursor_offset"] = new_offset
+            self._state["outcomes_cursor_offset"] = committed_offset
             self._state["seen_outcome_record_ids"] = sorted(seen_ids)
             self._state["ingested_trajectories"] = updated_total
+            prev_malformed = int(self._state.get("outcomes_malformed_count", 0) or 0)
+            self._state["outcomes_malformed_count"] = prev_malformed + malformed_skipped
         return new_ingested, duplicates_skipped, updated_total
 
     def run_distillation_cycle(self) -> DistillationCycleReport:
@@ -2053,6 +2116,7 @@ class CerebellumDistillerDaemon:
                 "trajectories_log": str(self.recorder.log_path),
                 "outcomes_log_path": str(self.outcomes_log_path),
                 "ingested_trajectories": int(self._state.get("ingested_trajectories", 0) or 0),
+                "outcomes_malformed_count": int(self._state.get("outcomes_malformed_count", 0) or 0),
                 "daemon_state_path": str(self.state_path),
                 "cycle_count": int(self._state.get("cycle_count", 0)),
                 "playbooks_count": len(playbooks),

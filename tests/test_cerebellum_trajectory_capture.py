@@ -24,6 +24,8 @@ from fractalpus.cul.cerebellum_daemon import (
     CerebellumDistillerDaemon,
     append_cul_outcome_record,
     build_cul_trajectory_record,
+    outcome_record_to_trajectory,
+    redact_sensitive_payload,
 )
 from fractalpus.cul.ghost_hands import GhostHands, GhostHandsConfig
 from fractalpus.cul.tier_policy import SignedLoopbackGrant, TierPolicy
@@ -351,3 +353,578 @@ def test_trace_validator_rejects_missing_fields_and_unredacted_privacy_leaks() -
         "outcome_verified": True,
     }
     assert validate_cul_trajectory_record(leaked_home)["valid"] is False
+
+
+# ---------------------------------------------------------------------------
+# Astra Regression Tests: 9 P1 + 3 P2 fixes
+# ---------------------------------------------------------------------------
+
+
+def test_p1_01_strict_bool_verification_rejects_non_bools_and_tracks_malformed(
+    tmp_path: Path,
+) -> None:
+    """P1 #1: string 'false'/'true' and int 1 rejected for outcome_verified / verified."""
+    for bad_val in ("false", "true", 1, 0, "1", None):
+        rec = {
+            "trajectory_id": f"strict-bool-{bad_val!r}",
+            "surface": "browser",
+            "action_sequence": [{"action": "click", "params": {}, "succeeded": True}],
+            "dom_or_ax_anchors": [],
+            "outcome_verified": bad_val,
+        }
+        assert validate_cul_trajectory_record(rec)["valid"] is False
+        assert outcome_record_to_trajectory(rec) is None
+
+        legacy_rec = {
+            "record_id": f"legacy-bool-{bad_val!r}",
+            "surface": "browser",
+            "workflow_name": "legacy.bool",
+            "steps": [{"action": "click", "params": {}, "succeeded": True}],
+            "verified": bad_val,
+        }
+        assert outcome_record_to_trajectory(legacy_rec) is None
+
+    # Failed outcomes never compile into verified playbooks.
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    for idx in range(2):
+        append_cul_outcome_record(
+            outcomes_path,
+            build_cul_trajectory_record(
+                surface="browser",
+                workflow_name="failed.flow",
+                trajectory_id=f"fail-{idx}",
+                action_sequence=[{"action": "click", "params": {}, "succeeded": False}],
+                dom_or_ax_anchors=[],
+                outcome_verified=False,
+            ),
+        )
+    # Also write raw malformed rows with non-bool outcome_verified.
+    with outcomes_path.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "trajectory_id": "bad-str-bool",
+                    "surface": "browser",
+                    "action_sequence": [{"action": "click"}],
+                    "dom_or_ax_anchors": [],
+                    "outcome_verified": "true",
+                }
+            )
+            + "\n"
+        )
+        fh.write(
+            json.dumps(
+                {
+                    "trajectory_id": "bad-int-bool",
+                    "surface": "browser",
+                    "action_sequence": [{"action": "click"}],
+                    "dom_or_ax_anchors": [],
+                    "outcome_verified": 1,
+                }
+            )
+            + "\n"
+        )
+
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=2,
+    )
+    report = daemon.run_distillation_cycle()
+    assert report.playbooks_compiled == []
+    assert daemon.store.count() == 0
+    assert daemon.status()["outcomes_malformed_count"] >= 2
+
+
+def test_p1_02_legacy_steps_tier_b_quarantine(tmp_path: Path) -> None:
+    """P1 #2: legacy steps records with Tier-B indicators are quarantined like action_sequence."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+
+    legacy_records = [
+        {
+            "record_id": "leg-tier-b",
+            "surface": "browser",
+            "workflow_name": "legacy.pay",
+            "tier": "TIER_B_HUMAN_CONFIRM",
+            "steps": [{"action": "click", "params": {"url": "https://shop.local/pay"}, "succeeded": True}],
+            "verified": True,
+        },
+        {
+            "record_id": "leg-bucket-a",
+            "surface": "desktop",
+            "workflow_name": "legacy.vault",
+            "metadata": {"bucket": "A"},
+            "steps": [{"action": "click", "params": {"target": "Vault"}, "succeeded": True}],
+            "verified": True,
+        },
+        {
+            "record_id": "leg-quarantined-meta",
+            "surface": "browser",
+            "workflow_name": "legacy.q",
+            "metadata": {"tier_b_quarantined": True},
+            "steps": [{"action": "click", "params": {"url": "https://shop.local/q"}, "succeeded": True}],
+            "verified": True,
+        },
+    ]
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    outcomes_path.write_text(
+        "\n".join(json.dumps(r) for r in legacy_records) + "\n",
+        encoding="utf-8",
+    )
+
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=1,
+    )
+    report = daemon.run_distillation_cycle()
+    assert report.playbooks_compiled == []
+    assert daemon.store.count() == 0
+    assert report.new_outcomes_ingested == 0
+    assert all(outcome_record_to_trajectory(r) is None for r in legacy_records)
+
+
+def test_p1_03_ghost_hands_single_canonical_enriched_record(
+    loopback_server: tuple[str, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #3: GhostHands browse_swarm emits ONE record preserving metadata.is_local_or_staging & anchors."""
+    base_url, _port = loopback_server
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    def _loopback_transport(tab: dict[str, Any]) -> dict[str, Any]:
+        url = str(tab.get("url") or tab.get("target") or "")
+        with urllib.request.urlopen(url, timeout=5.0) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return {"status": "ok", "status_code": int(resp.status), "content": body}
+
+    gh = GhostHands(
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+    )
+    gh_res = gh.browse_swarm(
+        [f"{base_url}/flow-a"],
+        action="browse",
+        context={"is_local_or_staging": True},
+        transport=_loopback_transport,
+    )
+    assert gh_res["ok"] is True
+
+    records = _read_jsonl(outcomes_path)
+    assert len(records) == 1
+    rec = records[0]
+    tids = [r.get("trajectory_id") for r in records]
+    assert len(tids) == len(set(tids))
+    assert rec.get("metadata", {}).get("is_local_or_staging") is True
+    assert isinstance(rec.get("dom_or_ax_anchors"), (list, dict))
+    assert validate_cul_trajectory_record(rec)["valid"] is True
+
+
+def test_p1_04_failed_recorder_write_leaves_cursor_and_id_uncommitted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #4: OSError during record_trajectory keeps cursor before failed line and retries cleanly."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+
+    rec = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="retry.write",
+        trajectory_id="retry-id-001",
+        action_sequence=[{"action": "click", "params": {"url": "https://example.local"}, "succeeded": True}],
+        dom_or_ax_anchors=[{"url_pattern": "https://example.local"}],
+        outcome_verified=True,
+    )
+    append_cul_outcome_record(outcomes_path, rec)
+
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=2,
+    )
+
+    real_record = daemon.recorder.record_trajectory
+
+    def _failing_record(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(daemon.recorder, "record_trajectory", _failing_record)
+    daemon.run_distillation_cycle()
+
+    st_fail = daemon.status()
+    assert st_fail["ingested_trajectories"] == 0
+    state_disk = json.loads((cerebellum_dir / DAEMON_STATE_FILENAME).read_text(encoding="utf-8"))
+    assert state_disk.get("outcomes_cursor_offset", 0) == 0
+    assert "retry-id-001" not in state_disk.get("seen_outcome_record_ids", [])
+
+    # Next cycle succeeds once write stops failing.
+    monkeypatch.setattr(daemon.recorder, "record_trajectory", real_record)
+    report2 = daemon.run_distillation_cycle()
+    assert report2.new_outcomes_ingested == 1
+    assert report2.ingested_trajectories == 1
+    state_disk_after = json.loads((cerebellum_dir / DAEMON_STATE_FILENAME).read_text(encoding="utf-8"))
+    assert state_disk_after.get("outcomes_cursor_offset", 0) > 0
+
+
+def test_p1_05_malformed_latency_row_isolated_valid_row_ingested(tmp_path: Path) -> None:
+    """P1 #5: malformed row (latency_ms='N/A') is skipped and counted; next valid row ingests."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    bad_row = {
+        "trajectory_id": "bad-latency-1",
+        "surface": "browser",
+        "action_sequence": [{"action": "click", "params": {}, "succeeded": True}],
+        "dom_or_ax_anchors": [],
+        "outcome_verified": True,
+        "latency_ms": "N/A",
+    }
+    good_row = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="valid.after.bad",
+        trajectory_id="good-after-bad-1",
+        action_sequence=[{"action": "click", "params": {"url": "https://example.local"}, "succeeded": True}],
+        dom_or_ax_anchors=[{"url_pattern": "https://example.local"}],
+        outcome_verified=True,
+    )
+    outcomes_path.write_text(
+        json.dumps(bad_row) + "\n" + json.dumps(good_row) + "\n",
+        encoding="utf-8",
+    )
+
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=2,
+    )
+    report = daemon.run_distillation_cycle()
+    assert report.new_outcomes_ingested == 1
+    assert report.ingested_trajectories == 1
+    assert daemon.status()["outcomes_malformed_count"] >= 1
+
+
+def test_p1_06_browser_escalation_not_certified_verified(
+    loopback_server: tuple[str, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #6: BrowserExecutor result with metadata.requires_tier2=True does not log outcome_verified=True."""
+    base_url, port = loopback_server
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    class _SpaShellTransport(LoopbackHttpTransport):
+        async def action(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "status": TAB_STATUS_COMPLETED,
+                "status_code": 200,
+                "content": "<html><body><div id='root'></div></body></html>",
+                "metadata": {"requires_tier2": True, "reason": "empty_spa_shell"},
+            }
+
+        async def fetch(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "status": TAB_STATUS_COMPLETED,
+                "status_code": 200,
+                "content": "<html><body><div id='root'></div></body></html>",
+                "metadata": {"requires_tier2": True, "reason": "empty_spa_shell"},
+            }
+
+    async def _run() -> Any:
+        grant = SignedLoopbackGrant.mint("127.0.0.1", port)
+        executor = BrowserExecutor(
+            transport=_SpaShellTransport(loopback_grant=grant),
+            config=BrowserExecutorConfig(ops_dir=ops_dir, allow_loopback=True, loopback_grant=grant),
+        )
+        try:
+            return await executor.execute_task(
+                BrowserTask(
+                    url=f"{base_url}/spa",
+                    action="extract",
+                    selector="#root",
+                    context={"is_local_or_staging": True},
+                )
+            )
+        finally:
+            await executor.close()
+
+    res = asyncio.run(_run())
+    assert res.status == TAB_STATUS_COMPLETED
+
+    records = _read_jsonl(outcomes_path)
+    assert all(r.get("outcome_verified") is not True for r in records)
+
+
+def test_p1_07_browser_text_entry_actions_excluded(
+    loopback_server: tuple[str, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #7: BrowserExecutor fill/type actions (case-insensitive) are excluded and task.value never logged."""
+    base_url, port = loopback_server
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    secret_val = "SuperPrivateFormInput98765"
+
+    class _OkTransport(LoopbackHttpTransport):
+        async def action(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {"status": TAB_STATUS_COMPLETED, "status_code": 200, "content": "ok"}
+
+    async def _run() -> None:
+        for action in ("fill", "FILL", "type", "Type"):
+            grant = SignedLoopbackGrant.mint("127.0.0.1", port)
+            executor = BrowserExecutor(
+                transport=_OkTransport(loopback_grant=grant),
+                config=BrowserExecutorConfig(ops_dir=ops_dir, allow_loopback=True, loopback_grant=grant),
+            )
+            try:
+                await executor.execute_task(
+                    BrowserTask(
+                        url=f"{base_url}/form",
+                        action=action,
+                        selector="#input",
+                        value=secret_val,
+                        context={"is_local_or_staging": True},
+                    )
+                )
+            finally:
+                await executor.close()
+
+    asyncio.run(_run())
+    records = _read_jsonl(outcomes_path)
+    assert records == []
+    if outcomes_path.exists():
+        assert secret_val not in outcomes_path.read_text(encoding="utf-8")
+
+
+def test_p1_08_preparation_only_backends_not_verified(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #8: preparation-only dispatch (local_dispatch / cdp_manager) emits outcome_verified=False."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    gh = GhostHands(
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+    )
+    # Force preparation-only local_dispatch paths by disabling dynamic live-backend loading.
+    monkeypatch.setattr("fractalpus.cul.ghost_hands._load_sibling_module", lambda _name: None)
+    gh.hybrid_dispatcher = None
+    gh.cdp_manager = None
+    gh.desktop_matrix = None
+    gh.native_bridge = None
+
+    gh.browse_swarm(
+        ["http://127.0.0.1:12345/prep"],
+        action="browse",
+        context={"is_local_or_staging": True},
+    )
+
+    gh.desktop_do(
+        "PrepWindow",
+        [{"action": "click", "name": "OkButton"}],
+    )
+
+    records = _read_jsonl(outcomes_path)
+    assert len(records) >= 1
+    assert all(r.get("outcome_verified") is not True for r in records), f"Unexpected records: {records}"
+    traj_records = [r for r in records if "action_sequence" in r]
+    assert len(traj_records) == 2, f"Expected browser+desktop local_dispatch trajectories, got: {records}"
+    assert all(r.get("outcome_verified") is False for r in traj_records), f"Unexpected traj records: {traj_records}"
+
+
+def test_p1_09_numeric_and_scalar_sensitive_fields_redacted_and_rejected(
+    tmp_path: Path,
+) -> None:
+    """P1 #9: redact_sensitive_payload redacts int/float/bool/str/bytes; validator rejects unredacted."""
+    payload = {
+        "cvv": 123,
+        "pin": 4321,
+        "ssn": 123456789,
+        "card_number": 4111222233334444,
+        "password": "secret-password",
+        "token": b"raw-token-bytes",
+        "secret": True,
+        "api_key": 3.14159,
+    }
+    redacted = redact_sensitive_payload(payload)
+    for k in payload:
+        assert redacted[k] == "<REDACTED>", f"Key {k!r} was not redacted: {redacted[k]!r}"
+
+    # Validator rejects unredacted numeric/scalar sensitive fields.
+    for key, val in (
+        ("cvv", 123),
+        ("pin", 4321),
+        ("ssn", 123456789),
+        ("card_number", 4111222233334444),
+        ("secret", True),
+        ("api_key", 3.14),
+        ("token", b"raw-tok"),
+    ):
+        bad_rec = {
+            "trajectory_id": f"unred-{key}",
+            "surface": "browser",
+            "action_sequence": [{"action": "click", "params": {key: val}}],
+            "dom_or_ax_anchors": [],
+            "outcome_verified": True,
+        }
+        verdict = validate_cul_trajectory_record(bad_rec)
+        assert verdict["valid"] is False, f"Validator failed to reject {key}={val!r}"
+
+    # Serialized JSONL output via append_cul_outcome_record must not leak values.
+    outcomes_path = tmp_path / ".ops" / "cul_outcomes.jsonl"
+    rec = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="redact.scalars",
+        trajectory_id="redact-scalars-1",
+        action_sequence=[{"action": "click", "params": dict(payload), "succeeded": True}],
+        dom_or_ax_anchors=[],
+        outcome_verified=True,
+    )
+    persisted = append_cul_outcome_record(outcomes_path, rec)
+    raw_text = outcomes_path.read_text(encoding="utf-8")
+    for leak in ("4321", "123456789", "4111222233334444", "secret-password", "raw-token-bytes", "3.14159"):
+        assert leak not in raw_text, f"Leaked scalar sensitive value: {leak!r}"
+    assert validate_cul_trajectory_record(persisted)["valid"] is True
+
+
+def test_p2_10_partial_jsonl_write_not_skipped(tmp_path: Path) -> None:
+    """P2 #10: partial line without trailing newline is not skipped; ingested once completed."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    rec1 = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="partial.flow",
+        trajectory_id="partial-1",
+        action_sequence=[{"action": "click", "params": {"url": "https://example.local/1"}, "succeeded": True}],
+        dom_or_ax_anchors=[{"url_pattern": "https://example.local/1"}],
+        outcome_verified=True,
+    )
+    rec2 = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="partial.flow",
+        trajectory_id="partial-2",
+        action_sequence=[{"action": "click", "params": {"url": "https://example.local/2"}, "succeeded": True}],
+        dom_or_ax_anchors=[{"url_pattern": "https://example.local/2"}],
+        outcome_verified=True,
+    )
+    line1 = json.dumps(rec1) + "\n"
+    line2 = json.dumps(rec2)
+    split_at = len(line2) // 2
+
+    outcomes_path.write_bytes((line1 + line2[:split_at]).encode("utf-8"))
+
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=2,
+    )
+    r1 = daemon.run_distillation_cycle()
+    assert r1.new_outcomes_ingested == 1
+    assert r1.ingested_trajectories == 1
+    state_disk = json.loads((cerebellum_dir / DAEMON_STATE_FILENAME).read_text(encoding="utf-8"))
+    assert state_disk["outcomes_cursor_offset"] == len(line1.encode("utf-8"))
+
+    with outcomes_path.open("ab") as fh:
+        fh.write((line2[split_at:] + "\n").encode("utf-8"))
+
+    r2 = daemon.run_distillation_cycle()
+    assert r2.new_outcomes_ingested == 1
+    assert r2.ingested_trajectories == 2
+
+
+def test_p2_11_same_second_executions_have_distinct_ids_and_explicit_id_retained(
+    tmp_path: Path,
+) -> None:
+    """P2 #11: independent same-second calls generate distinct cul-<16 hex> IDs; explicit ID kept."""
+    r1 = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="dup.check",
+        action_sequence=[{"action": "click", "params": {}, "succeeded": True}],
+        dom_or_ax_anchors=[],
+        outcome_verified=True,
+    )
+    r2 = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="dup.check",
+        action_sequence=[{"action": "click", "params": {}, "succeeded": True}],
+        dom_or_ax_anchors=[],
+        outcome_verified=True,
+    )
+    id1, id2 = r1["trajectory_id"], r2["trajectory_id"]
+    assert id1 != id2
+    assert id1.startswith("cul-") and len(id1) == 20
+    assert id2.startswith("cul-") and len(id2) == 20
+
+    outcomes_path = tmp_path / ".ops" / "cul_outcomes.jsonl"
+    explicit = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="dup.check",
+        trajectory_id="explicit-retry-id",
+        action_sequence=[{"action": "click", "params": {}, "succeeded": True}],
+        dom_or_ax_anchors=[],
+        outcome_verified=True,
+    )
+    persisted = append_cul_outcome_record(outcomes_path, explicit)
+    assert persisted["trajectory_id"] == "explicit-retry-id"
+
+
+def test_p2_12_fully_paused_ghost_hands_emits_no_invalid_v1_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2 #12: fully paused Tier-B GhostHands writes only a receipt dict, no invalid v1 trajectory."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    gh = GhostHands(
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+    )
+    res = gh.browse_swarm(
+        ["https://stripe.com/pay/checkout"],
+        action="purchase",
+        context={"tier_b_reason": "payment"},
+    )
+    assert res["executed_count"] == 0
+    assert res.get("backend_used") == "policy_paused"
+
+    records = _read_jsonl(outcomes_path)
+    for rec in records:
+        assert "action_sequence" not in rec
+
+    # Validator still rejects empty action_sequence v1 records.
+    empty_v1 = {
+        "trajectory_id": "empty-v1",
+        "surface": "browser",
+        "action_sequence": [],
+        "dom_or_ax_anchors": [],
+        "outcome_verified": True,
+    }
+    assert validate_cul_trajectory_record(empty_v1)["valid"] is False

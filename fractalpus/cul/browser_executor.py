@@ -824,6 +824,11 @@ class BrowserExecutor:
         """Emit a redacted browser trajectory record for verified completed tasks."""
         if result.status != TAB_STATUS_COMPLETED:
             return
+        if result.metadata.get("requires_tier2"):
+            return
+        action_name = (task.action or "extract").strip().lower()
+        if action_name in {"fill", "type"}:
+            return
         try:
             from fractalpus.cul.cerebellum_daemon import (
                 append_cul_outcome_record,
@@ -1009,10 +1014,17 @@ class BrowserExecutor:
                 self.backoff.record_success(origin)
             break
 
-        if payload.get("requires_tier2") is not None:
-            result.metadata["requires_tier2"] = bool(payload.get("requires_tier2"))
-        if payload.get("escalation_reason") is not None:
-            result.metadata["escalation_reason"] = str(payload.get("escalation_reason"))
+        payload_meta = payload.get("metadata") if isinstance(payload.get("metadata"), Mapping) else {}
+        req_tier2 = payload.get("requires_tier2")
+        if req_tier2 is None and "requires_tier2" in payload_meta:
+            req_tier2 = payload_meta.get("requires_tier2")
+        if req_tier2 is not None:
+            result.metadata["requires_tier2"] = bool(req_tier2)
+        esc_reason = payload.get("escalation_reason")
+        if esc_reason is None and "escalation_reason" in payload_meta:
+            esc_reason = payload_meta.get("escalation_reason")
+        if esc_reason is not None:
+            result.metadata["escalation_reason"] = str(esc_reason)
 
         raw_body = str(payload.get("body", "") or "")
         title, text = extract_title_and_text(raw_body)

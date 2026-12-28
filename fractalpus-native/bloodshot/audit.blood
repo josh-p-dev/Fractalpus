@@ -479,8 +479,12 @@ pub fn audit_path(target_path: str, target_mode: str) -> AuditReport needs { std
 
     if target_path.ends_with(".blood") || target_path.ends_with(".sh") || target_path.ends_with("scripts/bloodshot") || target_path.ends_with("scripts\\bloodshot") {
         let content = std.sys.Fs.read_text(target_path) catch {
-            _ => {
+            std.sys.IoError { .. } => {
                 audit_push(mut findings, "BS000", "error", target_path, 0u64, "Failed to read file", "Verify file permissions and UTF-8 encoding")
+                return audit_build_report(target_mode, target_path, 0u64, findings)
+            }
+            std.Malformed { .. } => {
+                audit_push(mut findings, "BS000", "error", target_path, 0u64, "Failed to decode file as UTF-8", "Verify file permissions and UTF-8 encoding")
                 return audit_build_report(target_mode, target_path, 0u64, findings)
             }
         }
@@ -490,11 +494,15 @@ pub fn audit_path(target_path: str, target_mode: str) -> AuditReport needs { std
     }
 
     let entries = std.sys.Fs.list(target_path) catch {
-        _ => {
+        std.sys.IoError { .. } => {
             // Maybe a file without .blood extension
             let content = std.sys.Fs.read_text(target_path) catch {
-                _ => {
+                std.sys.IoError { .. } => {
                     audit_push(mut findings, "BS000", "error", target_path, 0u64, "Failed to list directory or read file", "Pass a valid .blood file or film directory")
+                    return audit_build_report(target_mode, target_path, 0u64, findings)
+                }
+                std.Malformed { .. } => {
+                    audit_push(mut findings, "BS000", "error", target_path, 0u64, "Failed to decode file as UTF-8", "Pass a valid UTF-8 .blood file or film directory")
                     return audit_build_report(target_mode, target_path, 0u64, findings)
                 }
             }
@@ -523,7 +531,14 @@ pub fn audit_path(target_path: str, target_mode: str) -> AuditReport needs { std
             )
         } else if name.ends_with(".blood") || name.ends_with(".sh") {
             let content = std.sys.Fs.read_text(child) catch {
-                _ => continue
+                std.sys.IoError { .. } => {
+                    audit_push(mut findings, "BS000", "error", child, 0u64, "Failed to read file", "Verify file permissions and UTF-8 encoding")
+                    continue
+                }
+                std.Malformed { .. } => {
+                    audit_push(mut findings, "BS000", "error", child, 0u64, "Failed to decode file as UTF-8", "Verify file permissions and UTF-8 encoding")
+                    continue
+                }
             }
             files_scanned = files_scanned + 1u64
             audit_source_text(child, content, target_mode, mut findings)

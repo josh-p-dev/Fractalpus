@@ -65,7 +65,7 @@ priv fn runner_has_flag(args: [str], flag: str) -> bool needs {} {
     false
 }
 
-pub fn build_run_plan(
+priv fn build_run_plan(
     subcommand: str,
     repo: str,
     bs_dir_override: str,
@@ -219,14 +219,19 @@ priv fn runner_find_blood_bin(bs_dir: str, is_win: bool) -> str needs { std.sys.
     doc_find_in_path_env(names.view_of(), is_win)
 }
 
+priv fn runner_parent_opt(path: str) -> Option<str> needs {} {
+    match try std.path.parent(path) {
+        .Ok(p) => .Some(p),
+        .Err(_) => .None,
+    }
+}
+
 priv fn runner_find_blood_std_store(found_blood: str, is_win: bool) -> str needs { std.sys.Env, std.sys.Fs } {
     let cands: Vec<str> = []
     if std.sys.Env.var("BLOOD_STD_STORE") is .Some(v) { cands.push(v) }
     if !found_blood.is_empty() {
-        let bin_dir = std.path.parent(found_blood) catch { NotFound { .. } => "" }
-        if !bin_dir.is_empty() {
-            let prefix = std.path.parent(bin_dir) catch { NotFound { .. } => "" }
-            if !prefix.is_empty() {
+        if runner_parent_opt(found_blood) is .Some(bin_dir) {
+            if runner_parent_opt(bin_dir) is .Some(prefix) {
                 cands.push(std.path.join(prefix, "share/blood/std-store"))
                 cands.push(std.path.join(prefix, "std-store"))
             }
@@ -292,14 +297,12 @@ pub fn runner_build_process_env(
         }
     }
     if !found_blood.is_empty() {
-        let bp = std.path.parent(found_blood) catch { NotFound { .. } => "" }
-        if !bp.is_empty() {
+        if runner_parent_opt(found_blood) is .Some(bp) {
             prepend.push(bp)
         }
     }
     if !found_clang.is_empty() {
-        let cp = std.path.parent(found_clang) catch { NotFound { .. } => "" }
-        if !cp.is_empty() {
+        if runner_parent_opt(found_clang) is .Some(cp) {
             prepend.push(cp)
         }
     }

@@ -156,7 +156,7 @@ test "sync deletes stale synced files and guards traversal names" {
         let root = ".ops/tmp/test_sync_stale"
         let films = "$root/films"
         let bs = "$root/vendor/bloodshot"
-        let _ = std.sys.Fs.remove_tree(root) catch { _ => () }
+        let _ = try std.sys.Fs.remove_tree(root)
         std.sys.Fs.make_dir_all(films) catch { _ => assert(false) }
         std.sys.write_text("$films/alpha.blood", "namespace bloodshot.alpha\r\npub fn main() -> u8 { 0u8 }\r\n") catch { _ => assert(false) }
 
@@ -173,6 +173,6 @@ test "sync deletes stale synced files and guards traversal names" {
         assert(s2.removed_count == 1u64)
         assert(!fs_exists(synced_file))
 
-        let _ = std.sys.Fs.remove_tree(root) catch { _ => () }
+        let _ = try std.sys.Fs.remove_tree(root)
     }
 }

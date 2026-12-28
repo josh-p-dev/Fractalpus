@@ -115,7 +115,7 @@ priv fn smoke_humanizer() -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn smoke_bloodshot() -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn smoke_bloodshot() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
     provide { std.sys.Stdio.Capture } {
         let code = fractalpus_bloodshot.run_cli_args(["--version"])
         code == 0u8

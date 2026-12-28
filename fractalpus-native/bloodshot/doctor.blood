@@ -83,6 +83,11 @@ priv fn doc_find_in_path_env(names: [str], is_win: bool) -> str needs { std.sys.
     ""
 }
 
+priv fn doc_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let x: Option<str> = try std.sys.Fs.read_text(path)
+    x
+}
+
 pub fn run_doctor_checks(repo: str, bloodshot_dir_override: str) -> DoctorReport needs { std.sys.Env, std.sys.Fs } {
     let platform = doc_detect_platform()
     let is_win = platform == "windows"
@@ -118,10 +123,8 @@ pub fn run_doctor_checks(repo: str, bloodshot_dir_override: str) -> DoctorReport
     let store_candidates: Vec<str> = []
     if std.sys.Env.var("BLOOD_STD_STORE") is .Some(v) { store_candidates.push(v) }
     if !found_blood.is_empty() {
-        let bin_dir = std.path.parent(found_blood) catch { NotFound { .. } => "" }
-        if !bin_dir.is_empty() {
-            let prefix = std.path.parent(bin_dir) catch { NotFound { .. } => "" }
-            if !prefix.is_empty() {
+        if runner_parent_opt(found_blood) is .Some(bin_dir) {
+            if runner_parent_opt(bin_dir) is .Some(prefix) {
                 store_candidates.push(std.path.join(prefix, "share/blood/std-store"))
                 store_candidates.push(std.path.join(prefix, "std-store"))
             }
@@ -201,7 +204,7 @@ pub fn run_doctor_checks(repo: str, bloodshot_dir_override: str) -> DoctorReport
     let bs_abi = std.path.join(bs_dir, "pkg/abi/package.blood")
 
     if fs_exists(bs_script) {
-        let raw_bytes = std.sys.Fs.read_text(bs_script) catch { _ => "" }
+        let raw_bytes = doc_read_text_opt(bs_script) ?? ""
         if raw_bytes.contains("\r") {
             doc_push(mut checks, "bloodshot_lf", "fail", "scripts/bloodshot LF", "CRLF detected in scripts/bloodshot (breaks Git Bash)", bs_script)
         } else {
@@ -261,7 +264,7 @@ pub fn run_doctor_checks(repo: str, bloodshot_dir_override: str) -> DoctorReport
     // 5. Submodule exclude check
     let exclude_path = std.path.join(repo, ".git/modules/vendor/bloodshot/info/exclude")
     if fs_exists(exclude_path) {
-        let excl = std.sys.Fs.read_text(exclude_path) catch { _ => "" }
+        let excl = doc_read_text_opt(exclude_path) ?? ""
         if excl.contains("src/examples/studies/") {
             doc_push(mut checks, "submodule_exclude", "pass", "Submodule exclude", "src/examples/studies/ excluded in submodule info/exclude", exclude_path)
         } else {
@@ -274,7 +277,7 @@ pub fn run_doctor_checks(repo: str, bloodshot_dir_override: str) -> DoctorReport
     // 6. Media/reference privacy .gitignore hygiene
     let gi_path = std.path.join(repo, ".gitignore")
     if fs_exists(gi_path) {
-        let gi = std.sys.Fs.read_text(gi_path) catch { _ => "" }
+        let gi = doc_read_text_opt(gi_path) ?? ""
         let missing_gi: Vec<str> = []
         if !gi.contains("renders/") { missing_gi.push("renders/") }
         if !gi.contains("*.mp4") { missing_gi.push("*.mp4") }
@@ -294,13 +297,19 @@ pub fn run_doctor_checks(repo: str, bloodshot_dir_override: str) -> DoctorReport
     // 7. Quick flat-layout check on <repo>/films/ if present
     let films_dir = std.path.join(repo, "films")
     if fs_exists(films_dir) {
-        let entries = std.sys.Fs.list(films_dir) catch { _ => [] }
+        let entries = match try std.sys.Fs.list(films_dir) {
+            .Ok(xs) => xs,
+            .Err(_) => [],
+        }
         let nested_found: bool = false
         for i in 0u64..entries.len() {
             let ent = entries[i]
             if ent.kind is .Dir && !ent.name.starts_with(".") {
                 let sub_path = std.path.join(films_dir, ent.name)
-                let sub_entries = std.sys.Fs.list(sub_path) catch { _ => [] }
+                let sub_entries = match try std.sys.Fs.list(sub_path) {
+                    .Ok(xs) => xs,
+                    .Err(_) => [],
+                }
                 for j in 0u64..sub_entries.len() {
                     if sub_entries[j].kind is .Dir && !sub_entries[j].name.starts_with(".") {
                         nested_found = true

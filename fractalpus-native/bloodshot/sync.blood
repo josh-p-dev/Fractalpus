@@ -24,8 +24,14 @@ priv fn sync_load_previous_entries(manifest_path: str) -> Vec<str> needs { std.s
     if !fs_exists(manifest_path) {
         return out
     }
-    let raw = std.sys.Fs.read_text(manifest_path) catch { _ => return out }
-    let root = std.json.decode_secure_map<std.json.Value>(raw) catch { _ => return out }
+    let raw = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { .. } => return out
+        std.Malformed { .. } => return out
+    }
+    let root = std.json.decode_secure_map<std.json.Value>(raw) catch {
+        std.json.Bad { .. } => return out
+        std.sys.IoError { .. } => return out
+    }
     let .Some(entries_val) = root.get_view_str("entries") else { return out }
     if !entries_val.is_array() {
         return out
@@ -54,7 +60,7 @@ priv fn sync_write_manifest(manifest_path: str, entries: Vec<str>) -> bool needs
     if body.is_empty() {
         return false
     }
-    std.sys.write_text(manifest_path, body) catch { _ => return false }
+    std.sys.write_text(manifest_path, body) catch { std.sys.IoError { .. } => return false }
     true
 }
 
@@ -82,7 +88,10 @@ priv fn sync_check_exclude(repo: str) -> bool needs { std.sys.Fs } {
     if !fs_exists(exclude_path) {
         return false
     }
-    let text = std.sys.Fs.read_text(exclude_path) catch { _ => return false }
+    let text = std.sys.Fs.read_text(exclude_path) catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
     text.contains("src/examples/studies/")
 }
 
@@ -125,7 +134,7 @@ pub fn run_sync(
     }
 
     let entries = std.sys.Fs.list(films_dir) catch {
-        _ => {
+        std.sys.IoError { .. } => {
             errors.push("Failed to list $films_dir")
             return SyncReport {
                 ok: false,
@@ -157,7 +166,7 @@ pub fn run_sync(
             if !fs_exists(main_blood) {
                 continue
             }
-            let sub_entries = std.sys.Fs.list(film_dir) catch { _ => [] }
+            let sub_entries = std.sys.Fs.list(film_dir) catch { std.sys.IoError { .. } => [] }
             for j in 0u64..sub_entries.len() {
                 let sub = sub_entries[j]
                 if sub.kind is .Dir && !sub.name.starts_with(".") {
@@ -185,7 +194,7 @@ pub fn run_sync(
 
     if !dry_run && !fs_exists(studies_dir) {
         std.sys.Fs.make_dir_all(studies_dir) catch {
-            _ => {
+            std.sys.IoError { .. } => {
                 errors.push("Failed to create studies dir: $studies_dir")
                 return SyncReport {
                     ok: false,
@@ -216,8 +225,12 @@ pub fn run_sync(
             let src = std.path.join(films_dir, name)
             let dst = std.path.join(studies_dir, name)
             let raw = std.sys.Fs.read_text(src) catch {
-                _ => {
+                std.sys.IoError { .. } => {
                     errors.push("Failed to read $src")
+                    continue
+                }
+                std.Malformed { .. } => {
+                    errors.push("Failed to decode UTF-8 in $src")
                     continue
                 }
             }
@@ -227,7 +240,7 @@ pub fn run_sync(
             let normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
             if !dry_run {
                 std.sys.write_text(dst, normalized) catch {
-                    _ => {
+                    std.sys.IoError { .. } => {
                         errors.push("Failed to write $dst")
                         continue
                     }
@@ -243,26 +256,35 @@ pub fn run_sync(
             let dst_dir = std.path.join(studies_dir, name)
             if !dry_run && !fs_exists(dst_dir) {
                 std.sys.Fs.make_dir_all(dst_dir) catch {
-                    _ => {
+                    std.sys.IoError { .. } => {
                         errors.push("Failed to create $dst_dir")
                         continue
                     }
                 }
             }
-            let sub_entries = std.sys.Fs.list(film_dir) catch { _ => [] }
+            let sub_entries = std.sys.Fs.list(film_dir) catch { std.sys.IoError { .. } => [] }
             for j in 0u64..sub_entries.len() {
                 let sub = sub_entries[j]
                 if !(sub.kind is .Dir) && sub.name.ends_with(".blood") {
                     let src = std.path.join(film_dir, sub.name)
                     let dst = std.path.join(dst_dir, sub.name)
-                    let raw = std.sys.Fs.read_text(src) catch { _ => continue }
+                    let raw = std.sys.Fs.read_text(src) catch {
+                        std.sys.IoError { .. } => {
+                            errors.push("Failed to read $src")
+                            continue
+                        }
+                        std.Malformed { .. } => {
+                            errors.push("Failed to decode UTF-8 in $src")
+                            continue
+                        }
+                    }
                     if raw.contains("\r") {
                         crlf_norm = crlf_norm + 1u64
                     }
                     let normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
                     if !dry_run {
                         std.sys.write_text(dst, normalized) catch {
-                            _ => errors.push("Failed to write $dst")
+                            std.sys.IoError { .. } => errors.push("Failed to write $dst")
                         }
                     }
                 }

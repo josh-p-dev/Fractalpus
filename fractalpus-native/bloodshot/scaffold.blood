@@ -152,12 +152,10 @@ pub fn execute_scaffold(
     }
     for i in 0u64..plan.files.len() {
         let f = plan.files[i].clone()
-        let parent_res = std.path.parent(f.path) catch {
-            NotFound { .. } => ""
-        }
-        if !parent_res.is_empty() && !fs_exists(parent_res) {
+        let parent_opt = runner_parent_opt(f.path)
+        if parent_opt is .Some(parent_res) && !parent_res.is_empty() && !fs_exists(parent_res) {
             std.sys.Fs.make_dir_all(parent_res) catch {
-                _ => {
+                std.sys.IoError { .. } => {
                     return ScaffoldReport {
                         ok: false,
                         name: plan.name,
@@ -172,7 +170,7 @@ pub fn execute_scaffold(
             }
         }
         std.sys.write_text(f.path, f.content) catch {
-            _ => {
+            std.sys.IoError { .. } => {
                 return ScaffoldReport {
                     ok: false,
                     name: plan.name,

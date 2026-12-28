@@ -72,6 +72,15 @@ from fractalpus.specialization.domain_synthesis import (
 )
 from fractalpus.specialization.firewall import _check_overlay_boundary_firewall
 from fractalpus.specialization.jev_scorer import score_candidates_with_hosted_jev
+from fractalpus.specialization.live_persona_oracle import (
+    DEFAULT_SEEDED_FLAW_CASES,
+    ORACLE_SCHEMA_VERSION,
+    PersonaArmSpec,
+    SeededFlawCase,
+    compute_table2_reliability,
+    default_four_arms,
+    run_persona_oracle_probe,
+)
 from fractalpus.specialization.models import (
     AutoOverlayResolutionV1,
     BanditArmStateV1,
@@ -117,6 +126,7 @@ __all__ = [
     "ContextualSpecializationBandit",
     "DEFAULT_ABSTAIN_THRESHOLD",
     "DEFAULT_BASELINE_COST_USD",
+    "DEFAULT_SEEDED_FLAW_CASES",
     "DEFAULT_STORE_DIR",
     "JEV_HOSTED_MODEL_ID",
     "JEV_HOSTED_PROFILE",
@@ -130,11 +140,14 @@ __all__ = [
     "JEV_VISION_LATENCY_P95_MS",
     "LeakageError",
     "MAX_RATIONALE_CHARS",
+    "ORACLE_SCHEMA_VERSION",
+    "PersonaArmSpec",
     "RankedSpecializationComboV1",
     "RoleOutcomeEventV1",
     "RoleScorecardV1",
     "SelectionCandidateV1",
     "SelectionReceiptV1",
+    "SeededFlawCase",
     "SpecialistArchetypeV1",
     "SpecializationStore",
     "SquadBlueprintV1",
@@ -146,7 +159,9 @@ __all__ = [
     "compute_brier_score",
     "compute_dylan_importance",
     "compute_ece_10bin",
+    "compute_table2_reliability",
     "default_cold_start_priors",
+    "default_four_arms",
     "discover_repo_domains",
     "estimate_jev_hosted_cost_usd",
     "evolve_and_select_squad",
@@ -163,6 +178,7 @@ __all__ = [
     "rank_role_overlay_tier_combos",
     "resolve_auto_overlay",
     "resolve_shared_specialization_dir",
+    "run_persona_oracle_probe",
     "score_candidates_with_hosted_jev",
     "select_specialist",
     "validate_all_registered_squads",

@@ -1615,10 +1615,15 @@ def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
                 )
             )
         lines.extend(["", "</details>"])
-    lines.extend([
-        "",
-        f"Full CLI inventory ({cli_count} commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).",
-    ])
+    root_path = Path(facts["repo_root"]) if facts.get("repo_root") else None
+    if root_path is None or (root_path / "docs" / "CAPABILITIES-AND-ROADMAP.md").is_file():
+        inv_line = (
+            f"Full CLI inventory ({cli_count} commands): see [`llms.txt`](llms.txt) "
+            "and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md)."
+        )
+    else:
+        inv_line = f"Full CLI inventory ({cli_count} commands): see [`llms.txt`](llms.txt)."
+    lines.extend(["", inv_line])
     return "\n".join(lines)
 
 

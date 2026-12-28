@@ -409,7 +409,8 @@ def classify_org_health(
                 "Assess the overall operational health of the Fractalpus autonomous "
                 "organization represented by this snapshot. Distinguish routine healthy "
                 "progress from drift_warning (early regressions, repeated retries, stale "
-                "lanes, or creeping defects) and critical_org_failure (systemic breakage, "
+                "lanes, PR CI latency/fanout bloat signaled by proprioception_ci_latency_gate, "
+                "or creeping defects) and critical_org_failure (systemic breakage, "
                 "widespread failures, runaway loops, or broken verification). Do not rely "
                 "on arbitrary file-count thresholds; judge semantically from the evidence."
             ),

@@ -224,7 +224,7 @@ def test_empty_repo_resilience(tmp_path: Path) -> None:
     assert isinstance(snap, ProprioceptionSnapshot)
     assert snap.repo_root == str(tmp_path)
     assert snap.timestamp_utc == "2026-12-28T19:00:00Z"
-    assert len(snap.signals) == 6
+    assert len(snap.signals) == 7
     assert snap.latencies == []
     assert snap.human_correction_candidates == []
     assert snap.founder_interventions_per_shift == 0
@@ -244,6 +244,7 @@ def test_all_six_probes_with_realistic_ops(tmp_path: Path) -> None:
         "tool_amnesia_friction",
         "continuous_latency_telemetry",
         "human_correction_escaped_detection",
+        "proprioception_ci_latency_gate",
     }
     assert set(smap.keys()) == expected_probes
 
@@ -425,3 +426,79 @@ def test_models_to_dict_json_round_trip() -> None:
         encoded = json.dumps(dumped)
         decoded = json.loads(encoded)
         assert decoded == dumped
+
+
+def test_external_shifts_dir_discovery_and_dedup(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "repo"
+    ops = repo / ".ops"
+    ext_ops = tmp_path / "ext_ops"
+
+    # Local shift card (completed / older)
+    _write_json(
+        ops / "shifts" / "dup.json",
+        {"conversation_id": "dup-cid-1", "tier": "L1", "status": "completed"},
+    )
+    # External shift card with same cid (active -> wins dedup)
+    _write_json(
+        ext_ops / "shifts" / "dup.json",
+        {"conversation_id": "dup-cid-1", "tier": "L1", "status": "active"},
+    )
+    # External-only shift card
+    _write_json(
+        ext_ops / "shifts" / "ext-only.json",
+        {"conversation_id": "ext-cid-2", "tier": "L2", "status": "active"},
+    )
+
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ext_ops))
+    monkeypatch.delenv("FRACTALPUS_SHIFTS_DIR", raising=False)
+
+    snap = collect_proprioception_snapshot(repo, now_utc=FIXED_NOW)
+    assert snap.raw_counts["shift_cards"] == 2
+    assert snap.raw_counts["active_shifts"] == 2
+
+
+def test_ci_latency_gate_probe_healthy_and_bloated(tmp_path: Path) -> None:
+    # 1. Healthy: 1 PR workflow with 2 jobs and 35s median duration.
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "pr-gate.yml").write_text(
+        "name: PR Gate\n"
+        "on:\n"
+        "  pull_request:\n"
+        "jobs:\n"
+        "  lint:\n"
+        "    runs-on: ubuntu-latest\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n",
+        encoding="utf-8",
+    )
+    _write_json(
+        tmp_path / ".ops" / "ci_latency_cache.json",
+        {"checks": [{"name": "lint", "duration_s": 20.0}, {"name": "test", "duration_s": 50.0}]},
+    )
+    snap_ok = collect_proprioception_snapshot(tmp_path, now_utc=FIXED_NOW)
+    sig_ok = _signal_map(snap_ok)["proprioception_ci_latency_gate"]
+    assert sig_ok.severity_hint == "info"
+    assert sig_ok.metrics["pr_job_count"] == 2
+    assert sig_ok.metrics["median_pr_gate_s"] == 35.0
+    assert sig_ok.metrics["breaches"] == []
+
+    # 2. Bloated: add a 3rd PR job + slow median >60s -> high alert.
+    (wf_dir / "extra.yml").write_text(
+        "name: Extra\n"
+        "on: [push, pull_request]\n"
+        "jobs:\n"
+        "  slow:\n"
+        "    runs-on: ubuntu-latest\n",
+        encoding="utf-8",
+    )
+    _write_json(
+        tmp_path / ".ops" / "ci_latency_cache.json",
+        {"durations_s": [80.0, 95.0, 120.0]},
+    )
+    snap_bad = collect_proprioception_snapshot(tmp_path, now_utc=FIXED_NOW)
+    sig_bad = _signal_map(snap_bad)["proprioception_ci_latency_gate"]
+    assert sig_bad.severity_hint == "high"
+    assert sig_bad.metrics["pr_job_count"] == 3
+    assert sig_bad.metrics["median_pr_gate_s"] == 95.0
+    assert len(sig_bad.metrics["breaches"]) == 2

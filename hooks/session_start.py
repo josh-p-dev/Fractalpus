@@ -250,14 +250,35 @@ def read_autonomic_hydration_digest(ws_root: Path, *, budget_ms: float = 20.0) -
     return f"[AUTONOMIC-HYDRATION {elapsed_ms:.1f}ms] " + " | ".join(parts)
 
 
+def _read_cached_vitals_banner(ws_root: Path) -> str:
+    """Read a cached org-vitals banner strictly from `.ops/` JSON (<2ms, pure stdlib)."""
+    ops_dir = Path(ws_root) / ".ops"
+    for name in ("org_vitals_cache.json", "vitals_cache.json"):
+        path = ops_dir / name
+        try:
+            if not path.is_file():
+                continue
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        banner = raw.get("banner")
+        if isinstance(banner, str) and banner.strip():
+            return banner.strip()[:320]
+        summary = raw.get("summary")
+        if isinstance(summary, str) and summary.strip():
+            return f"[VITALS CACHE] {summary.strip()}"[:320]
+    return ""
+
+
 def _session_vitals_banner(ws_root: Path) -> str:
-    """Reuse only the advisory banner across back-to-back starts in the same workspace."""
+    """Cache-only advisory vitals banner (<2ms, zero live scans/subprocesses inside SessionStart)."""
     global _VITALS_BANNER_CACHE
     cached = _VITALS_BANNER_CACHE
     if cached is not None and cached[0] == ws_root and time.monotonic() < cached[1]:
         return cached[2]
-    report = org_vitals.run_vitals(repo_root=ws_root, fast_local_only=True)
-    banner = org_vitals.format_vitals_banner(report)
+    banner = _read_cached_vitals_banner(ws_root)
     _VITALS_BANNER_CACHE = (ws_root, time.monotonic() + 2.0, banner)
     return banner
 
@@ -410,13 +431,12 @@ def _build_session_injection_with_pending(
             _record_degraded_organ("session_auto_upgrade", exc, context="session_start", ops_dir=ops_dir)
     compounding_heartbeat = build_compounding_heartbeat() if is_coordinator else ""
     if is_coordinator:
-        if org_vitals is not None:
-            try:
-                vitals_banner = _session_vitals_banner(ws_root)
-                if vitals_banner:
-                    header_bits.append(vitals_banner)
-            except Exception as exc:  # noqa: BLE001
-                _record_degraded_organ("org_vitals", exc, context="run_vitals", ops_dir=ops_dir)
+        try:
+            vitals_banner = _session_vitals_banner(ws_root)
+            if vitals_banner:
+                header_bits.append(vitals_banner)
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("org_vitals", exc, context="cached_banner", ops_dir=ops_dir)
         astra_banner = build_astra_pass1_banner(ws_root)
         if astra_banner:
             header_bits.append(astra_banner)
@@ -572,19 +592,19 @@ def _build_session_injection_with_pending(
             "keep coordinators razor-thin (<30 steps/wave) via `chief_of_staff` (`/ops-delegate`); "
             "capture wave lessons in `/rsi-loop`."
         )
-        portfolio_digest = build_strategic_portfolio_digest(ws_root, cfg=cfg)
+        portfolio_digest = build_strategic_portfolio_digest(ws_root, cfg=cfg, allow_live_refresh=False)
         if portfolio_digest:
             header_bits.append(portfolio_digest)
         header_bits.append(_AUTONOMIC_REFLEX)
         header_bits.append(compounding_heartbeat)
         header_bits.append(build_triad_readiness_hint())
 
-        ghost_hands_hint = build_ghost_hands_readiness_hint(ws_root)
+        ghost_hands_hint = build_ghost_hands_readiness_hint(ws_root, cache_only=True)
         if ghost_hands_hint:
             header_bits.append(ghost_hands_hint)
 
         t_pr0 = time.perf_counter()
-        pareto_hint = build_pareto_radar_hint(ws_root)
+        pareto_hint = build_pareto_radar_hint(ws_root, cache_only=True)
         if _pcp_cell._PARETO_LAST_INVOKED:
             ledger_batch.extend(_make_session_ledger_records(
                 "pareto_radar", effective=bool(pareto_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
@@ -599,7 +619,7 @@ def _build_session_injection_with_pending(
             header_bits.append(autopilot_hint)
 
         t_ep0 = time.perf_counter()
-        epistemic_hint = build_epistemic_turn0_hint(ws_root, budget_ms=10.0, scan_tablets=True)
+        epistemic_hint = build_epistemic_turn0_hint(ws_root, budget_ms=10.0, scan_tablets=False)
         if os.environ.get("FRACTALPUS_DISABLE_EPISTEMIC_HINT") != "1":
             ledger_batch.extend(_make_session_ledger_records(
                 "epistemic", effective=bool(epistemic_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
@@ -643,7 +663,7 @@ def _build_session_injection_with_pending(
 
     if is_coordinator:
         t_pc0 = time.perf_counter()
-        portal_reflex_hint = build_portal_skill_reflex_hint(ws_root, task_context=body)
+        portal_reflex_hint = build_portal_skill_reflex_hint(ws_root, task_context=body, cache_only=True)
         if _pcp_cell._PORTAL_COMPOSER_MOD is not None:
             ledger_batch.extend(_make_session_ledger_records(
                 "portal_composer", effective=bool(portal_reflex_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
@@ -653,7 +673,7 @@ def _build_session_injection_with_pending(
             header_bits.append(portal_reflex_hint)
 
         t_hr0 = time.perf_counter()
-        hipporag_hint = build_hipporag_preflight_hint(ws_root, task_context=body, budget_ms=15.0)
+        hipporag_hint = build_hipporag_preflight_hint(ws_root, task_context=body, budget_ms=15.0, cache_only=True)
         if _pcp_cell._HIPPORAG_LAST_INVOKED:
             ledger_batch.extend(_make_session_ledger_records(
                 "hipporag_scars", effective=bool(hipporag_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
@@ -745,7 +765,7 @@ def _build_session_injection_with_pending(
 
     # E7 Comms v2 inbox auto-drain (fail-open, bounded to <=2000 chars)
     cid_val = str(safe_id or cid or "").strip()
-    if cid_val and ops_dir.is_dir():
+    if cid_val and ops_dir.is_dir() and "fractalpus.comms" in sys.modules:
         try:
             from fractalpus.comms import drain_inbox_for_session_start
 
@@ -841,17 +861,26 @@ def _build_session_injection_with_pending(
         except Exception as exc:  # noqa: BLE001
             _record_degraded_organ("org_vitals", exc, context="format_compact_hint", ops_dir=ops_dir)
 
-        # Action-time capability & SmartScript index (fail-soft if unavailable)
+        # Action-time capability & SmartScript index (cache-only on cold SessionStart)
         try:
-            from fractalpus import capability_discovery as _cap_discovery
-
-            try:
-                _cap_index = _cap_discovery.build_action_time_capability_index(
-                    ws_root,
-                    task_context=body,
-                )
-            except TypeError:
-                _cap_index = _cap_discovery.build_action_time_capability_index(ws_root)
+            _cap_cache = ops_dir / "capability_index_cache.json"
+            _cap_index: dict[str, Any] | None = None
+            if _cap_cache.is_file():
+                try:
+                    _raw_cap = json.loads(_cap_cache.read_text(encoding="utf-8-sig"))
+                    if isinstance(_raw_cap, dict):
+                        _cap_index = _raw_cap
+                except (OSError, json.JSONDecodeError, ValueError):
+                    _cap_index = None
+            elif "fractalpus.capability_discovery" in sys.modules:
+                _cap_discovery = sys.modules["fractalpus.capability_discovery"]
+                try:
+                    _cap_index = _cap_discovery.build_action_time_capability_index(
+                        ws_root,
+                        task_context=body,
+                    )
+                except TypeError:
+                    _cap_index = _cap_discovery.build_action_time_capability_index(ws_root)
 
             if isinstance(_cap_index, dict):
                 _prompt_block = str(_cap_index.get("prompt_block") or "").strip()
@@ -898,7 +927,12 @@ def _build_session_injection_with_pending(
 
         # Codex registers hooks/session_start_consent_and_memory.py directly in .codex/hooks.json;
         # avoid double-dispatching recall, context, and ledger receipts on Codex.
-        if harness != "codex":
+        # On cold SessionStart, keep latency <200ms (pure-stdlib read_autonomic_hydration_digest
+        # already surfaces consent_state.json); run heavy recall only if opted in or preloaded.
+        if harness != "codex" and (
+            os.environ.get("FRACTALPUS_ENABLE_LIVE_CONSENT_MEMORY") == "1"
+            or "hooks.session_start_consent_and_memory" in sys.modules
+        ):
             try:
                 _cm_ctx = _dispatch_optional_consent_and_memory(
                     ws_root,
@@ -1029,6 +1063,8 @@ def _dispatch_skills_mesh_session_start(
             "brownfield-detect",
         )
     ):
+        return ""
+    if "fractalpus.skills_mesh.autonomic_dispatcher" not in sys.modules:
         return ""
     try:
         from fractalpus.skills_mesh import autonomic_dispatcher  # noqa: PLC0415

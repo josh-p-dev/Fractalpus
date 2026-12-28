@@ -1,0 +1,179 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "ci_failure_triage",
+  "name": "CI Failure Triage (3-Gear Composable SmartScript)",
+  "description": "3-Gear CI failure triage DAG replacing semantic classification regex monoliths with deterministic S0 fact/anchor/fingerprint extraction, calibrated hosted Jev S1 failure-family classification, and curiosity-driven OpenRouter S2 root-cause synthesis with full architectural neighborhood context.",
+  "metadata": {
+    "extends": "base-3gear-core",
+    "agentic_engine": "fractalpus.smartscripts.agentic_engine.SmartScriptAgenticEngine",
+    "issue": "#3746",
+    "epic": "#3742",
+    "portfolio_mega_epic": "#3713",
+    "entrypoint": "scripts/ci_failure_triage.py",
+    "axiom": "Regex is dead, long live Regex: keep exact lexical S0 parsing/anchoring/fingerprinting; move semantic CI classification to S1 and root-cause synthesis to S2."
+  },
+  "inputs": {
+    "raw_text": {
+      "type": "string",
+      "required": true,
+      "description": "Raw CI failure log text or JSON failure report."
+    },
+    "check_name": {
+      "type": "string",
+      "required": false,
+      "default": "",
+      "description": "Optional failing CI check or workflow name."
+    },
+    "mode": {
+      "type": "string",
+      "required": false,
+      "default": "auto",
+      "enum": ["auto", "live", "offline"],
+      "description": "Execution mode: auto fires real S0+S1+S2 when API keys are present; live requires keys; offline runs deterministic S0 only."
+    },
+    "repo_root": {
+      "type": "string",
+      "required": false,
+      "default": ".",
+      "description": "Repository root for architectural context collection and read-only S2 exploration tools."
+    },
+    "max_exploration_turns": {
+      "type": "integer",
+      "required": false,
+      "default": null,
+      "description": "Optional turn budget override for S2 curiosity-driven exploration (defaults to env FRACTALPUS_S2_MAX_EXPLORATION_TURNS or 5)."
+    }
+  },
+  "nodes": [
+    {
+      "id": "s0_extract_facts",
+      "gear": "S0",
+      "kind": "deterministic_python",
+      "depends_on": [],
+      "output_key": "s0_facts",
+      "description": "Extract exact deterministic formal invariants ONLY: failing pytest nodeids, section headers, E-lines, error headers, traceback & path:line anchors, normalized SHA-256 fingerprint, and candidate repo file paths.",
+      "invariants": [
+        "No semantic classification regexes.",
+        "Preserve exact traceback & path:line anchors.",
+        "Preserve deterministic SHA-256 fingerprint normalization."
+      ]
+    },
+    {
+      "id": "s1_jev_classify",
+      "gear": "S1",
+      "kind": "jev_s1",
+      "depends_on": ["s0_extract_facts"],
+      "output_key": "s1_verdict",
+      "model_ssot": "scripts.config_loader.MODEL_SLUG_JEV_1_16_0",
+      "description": "Calibrated hosted Jev S1 choice + score CI failure-family classifier replacing brittle semantic classification regexes (<180ms, zero output cost).",
+      "questions": [
+        {
+          "id": "family_id",
+          "type": "choice",
+          "criteria": [
+            "oss_shield_hit",
+            "bare_scripts_import",
+            "sys_path_mutation",
+            "missing_wheel_package",
+            "stale_worktree_lock",
+            "lint_hygiene",
+            "timeout_flake",
+            "test_regression",
+            "module_not_found",
+            "unknown"
+          ]
+        },
+        {
+          "id": "failure_class",
+          "type": "choice",
+          "criteria": [
+            "oss_shield_pi001",
+            "module_not_found",
+            "sys_path_mutation",
+            "lint_hygiene",
+            "timeout_flake",
+            "test_regression",
+            "unknown"
+          ]
+        },
+        {
+          "id": "confidence_score",
+          "type": "score",
+          "range": [0, 4]
+        }
+      ],
+      "receipt_fields": ["jev_call_id", "jev_model", "confidence"]
+    },
+    {
+      "id": "s2_openrouter_synthesize",
+      "gear": "S2",
+      "kind": "embedded_s2",
+      "depends_on": ["s0_extract_facts", "s1_jev_classify"],
+      "output_key": "s2_synthesis",
+      "model_ssot": "fractalpus.intel.openrouter_client.OPENROUTER_DEEPSEEK_V41_1214_MODEL:floor",
+      "cache_policy": "sha256_disk_cache",
+      "context_policy": "full_architectural_neighborhood",
+      "engine_delegation": {
+        "preferred": "fractalpus.smartscripts.agentic_engine.SmartScriptAgenticEngine",
+        "fallback": "thin_adapter_shim"
+      },
+      "readonly_tools": [
+        {
+          "name": "read_file",
+          "description": "Read a non-secret file inside repo_root (optional start_line/end_line)."
+        },
+        {
+          "name": "search_code",
+          "description": "Search across fractalpus/, scripts/, and tests/ for references or patterns."
+        },
+        {
+          "name": "list_files",
+          "description": "List non-secret files under a directory inside repo_root."
+        },
+        {
+          "name": "git_log",
+          "description": "Inspect recent git commit one-liners for the repository or a specific file."
+        }
+      ],
+      "description": "Crisp root-cause compression and actionable fix prescription with full cross-file neighborhood context and curiosity-driven multi-turn read-only exploration.",
+      "receipt_fields": [
+        "openrouter_model",
+        "s2_cache_hit",
+        "s2_exploration_turns",
+        "s2_tool_calls",
+        "s2_context_chars",
+        "s2_context_files"
+      ]
+    },
+    {
+      "id": "s0_build_report",
+      "gear": "S0",
+      "kind": "deterministic_python",
+      "depends_on": ["s0_extract_facts", "s1_jev_classify", "s2_openrouter_synthesize"],
+      "output_key": "triage_report",
+      "description": "Assemble canonical classify_failure / classify_failure_family / triage_pr_failure JSON report and sniper brief with full verifiable S0+S1+S2 receipts."
+    }
+  ],
+  "outputs": {
+    "triage_report": "$s0_build_report.triage_report"
+  },
+  "safety_rails": {
+    "path_jail": "repo_root",
+    "forbidden_path_tokens": [
+      ".env",
+      "credentials",
+      "secrets.json",
+      "secret",
+      ".pem",
+      ".key",
+      ".pfx",
+      ".p12",
+      "id_rsa",
+      "id_ed25519",
+      ".ops/captures",
+      "captures/"
+    ],
+    "no_invented_caps": true,
+    "honest_receipts": true
+  }
+}

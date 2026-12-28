@@ -4,6 +4,11 @@ description: >-
   Closed-loop operational RSI across waves/shifts: Observe MAST-tagged
   friction, Diagnose (Programs vs Intelligence), Patch with Reason+Expiry,
   and Verify compounding ROI.
+autonomic_hooks: ["post_wave", "on_retire", "friction_harvest"]
+produces: ["IntentGapBundleV1", "MicroMindBlueprintV1"]
+consumes: ["TruthCheckReceiptV1", "TrialBriefV1"]
+triggers: ["rsi-loop", "friction", "mast", "compounding-roi"]
+cli_verb: "fractalpus rsi"
 ---
 
 # `/rsi-loop` — Closed-Loop Compounding Operational RSI

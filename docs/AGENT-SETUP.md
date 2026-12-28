@@ -132,7 +132,7 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus `topology.sniper_max_files: 20` — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `149` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `30` bundled skills · `78` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
+> - **Verified Surface Parity:** `151` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `30` bundled skills · `78` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Latest Highlights (`v5.3.7` from `CHANGELOG.md`):**
 >   - **P0 Downstream Auto-Gate Unblock (`#3668-A` `#3674`, `#3668-B` `#3672`):** Made Codex/Astra, pre-PR receipt, and plan-contract gates opt-in for downstream repos, with graceful Astra skip when `codex` is not…
 >   - **P4-A Gen-2 README & Living Docs SSOT (`#3611` `#3689`):** Updated repository README and living-doc headers/references to Gen-2 architecture and current CLI/role/skill counts.
@@ -145,9 +145,9 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 
 ---
 
-## 4. Native CLI Reference (All 149 Top-Level Commands — v5.3.7)
+## 4. Native CLI Reference (All 151 Top-Level Commands — v5.3.7)
 
-Fractalpus `v5.3.7` exposes **149 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v5.3.7` exposes **151 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 
@@ -275,6 +275,10 @@ Key nested v3 surfaces:
 | `fractalpus merkle` | `[args...]` | SLSA-for-Agents Merkle provenance ledger and receipt verifier |
 | `fractalpus neuro-pbt` | `[args...]` | Neuro-PBT population-based training and evolution runner |
 | `fractalpus podcast` | `probe-tts\|plan\|compile-cues\|render\|verify` | Composable Kokoro-82M GPU podcast cue compiler, renderer, and fail-closed verifier |
+| `fractalpus bloodshot` | `audit\|sync\|verify\|render` | Author, audit, sync, verify, and render portable Bloodshot 3D/2D films (WGSL/MetalRT) |
+| `fractalpus doctrine` | `list\|check\|export` | Inspect and verify the executable doctrine registry |
+| `fractalpus lab` | `run\|status` | Run and inspect Fractalpus lab experiments |
+| `fractalpus proprioception` | `snapshot\|watch` | Inspect live fleet proprioception and telemetry |
 | `fractalpus stigmergic-board` | `[args...]` | Stigmergic Blackboard coordination and pheromone board |
 | `fractalpus supervisor-daemon` | `[args...]` | `120s/240s` Heartbeat Supervisor daemon for non-freezing swarms |
 | `fractalpus verify-falsify` | `[--diff-base <ref>] [--compile-graveyard] [--json]` | Shift-left counterfactual verification & executable Astra-to-graveyard antibody compiler |
@@ -435,7 +439,7 @@ L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> 
 
 - **Core Orchestration & Tiers:** `init-org`, `setup-keys`, `upgrade`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `ops-delegate`
 - **Planning, Board & Recovery:** `research-plan`, `gh-board`, `gh-portal`, `jev`, `pcp`, `shatter`, `shift-handoff`, `rsi-loop`
-- **Computer Use, Native & Adversarial QA:** `cul`, `blood`, `astra-sniper`, `borax-party`, `exorcise`, `peer-reviewer`, `recover-intent`
+- **Computer Use, Native & Adversarial QA:** `cul`, `blood`, `bloodshot`, `astra-sniper`, `borax-party`, `exorcise`, `peer-reviewer`, `recover-intent`
 - **Composable Media & Humanization:** `auto-composer`, `compose-now`, `humanizer`, `hunt-smartscripts`, `podcast`
 
 ### RSI Ethos

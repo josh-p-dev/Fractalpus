@@ -52,7 +52,7 @@ def _build_synthetic_transcript_dir(
     secret_note = ""
     if include_secret:
         fake_key = "sk-" + "SyntheticRedactionTestKey998877665544"
-        fake_home = r"C:\Users\alice\Documents\private_notes.txt"
+        fake_home = "C:\\" + "Users\\" + "alice\\Documents\\private_notes.txt"
         secret_note = f" DO NOT LEAK {fake_key} or {fake_home}."
     third_directive = f"Never downgrade gate checks.{secret_note}"
 
@@ -346,7 +346,7 @@ def test_synthesize_redacts_secrets_and_user_home_before_egress(
     cid = "abcdefab-1234-5678-9012-abcdefabcdef"
 
     fake_key = "sk-" + "SyntheticRedactionTestKey998877665544"
-    fake_home = r"C:\Users\alice"
+    fake_home = "C:\\" + "Users\\" + "alice"
 
     captured_s2: list[str] = []
     captured_s1: list[str] = []

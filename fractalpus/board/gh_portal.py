@@ -1026,11 +1026,16 @@ def score_atomicity_and_priority_jev(
         "body": scrubbed.body[:2000],
         "disjoint_file_count": file_count,
     }
+    priority_criteria = {
+        "p0": "Critical blocker, outage, security issue, or data loss",
+        "p1": "Important bug, regression, or high-leverage work",
+        "p2": "Normal priority feature, hygiene, or backlog item",
+    }
     questions: list[dict[str, Any]] = [
         {
             "id": f"priority_perm_{idx}",
             "type": "choice",
-            "options": list(perm),
+            "criteria": {opt: priority_criteria[opt] for opt in perm},
             "instructions": (
                 "Select the appropriate priority (p0=critical/blocker, p1=important, p2=normal/backlog) "
                 "for this GitHub issue."

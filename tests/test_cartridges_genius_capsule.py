@@ -395,3 +395,55 @@ def test_cli_export_and_import_genius_smoke(tmp_path: Path) -> None:
     assert imp_json["squads_added"] == 1
     assert imp_json["tablets_added"] == 2
     assert imp_json["smartscripts_added"] == 1
+
+
+def test_cli_main_direct_export_and_import_genius(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fractalpus.cartridges.__main__ import main
+
+    repo_a = tmp_path / "repo_a"
+    repo_b = tmp_path / "repo_b"
+    _populate_synthetic_repo(repo_a, consent_state="granted")
+    _set_consent(repo_b, "granted")
+    out_file = tmp_path / f"direct-cli{GENIUS_CAPSULE_FILE_SUFFIX}"
+
+    rc_exp = main(
+        [
+            "export-genius",
+            "--repo",
+            str(repo_a),
+            "--out",
+            str(out_file),
+            "--name",
+            "direct-cli-capsule",
+            "--json",
+        ]
+    )
+    assert rc_exp == 0
+    assert out_file.is_file()
+    exp_payload = json.loads(capsys.readouterr().out)
+    assert exp_payload["ok"] is True
+    assert exp_payload["squads_count"] == 1
+    assert exp_payload["arrival_tablets_count"] == 2
+    assert exp_payload["smartscripts_count"] == 1
+
+    rc_imp = main(
+        [
+            "import-genius",
+            str(out_file),
+            "--repo",
+            str(repo_b),
+            "--strategy",
+            "union",
+            "--json",
+        ]
+    )
+    assert rc_imp == 0
+    imp_payload = json.loads(capsys.readouterr().out)
+    assert imp_payload["ok"] is True
+    assert imp_payload["squads_added"] == 1
+    assert imp_payload["tablets_added"] == 2
+    assert imp_payload["smartscripts_added"] == 1
+    assert (repo_b / ".ops" / "specialization" / "squads.jsonl").is_file()
+    assert (repo_b / ".ops" / "smartscripts" / "imported_templates.json").is_file()

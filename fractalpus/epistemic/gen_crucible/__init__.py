@@ -1,5 +1,12 @@
 """Backward-compatible re-export shim for benchmarks.epistemic.gen_crucible."""
 
+from . import (
+    five_arm_runner,
+    judge_qualifier,
+    lost_civ_canary,
+    niche_archive,
+    step8_ablation,
+)
 from benchmarks.epistemic.gen_crucible import (
     GEN0_COMMIT,
     GEN0_FULL_COMMIT,
@@ -108,4 +115,9 @@ __all__ = [
     "plant_canaries",
     "prepare_successor_environment",
     "scan_for_canary_leaks",
+    "five_arm_runner",
+    "judge_qualifier",
+    "lost_civ_canary",
+    "niche_archive",
+    "step8_ablation",
 ]

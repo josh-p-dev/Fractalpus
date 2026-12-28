@@ -282,23 +282,22 @@ def _handle_export_genius(args: argparse.Namespace) -> int:
             signing_key=signing_key,
             key_id=str(getattr(args, "key_id", None) or "default"),
         )
+        if args.json:
+            _print_json(report.to_dict())
+        elif report.ok:
+            print(
+                f"exported genius capsule '{report.capsule_id}' to {report.capsule_path} "
+                f"[merkle={report.merkle_root}, squads={report.squads_count}, "
+                f"tablets={report.arrival_tablets_count}, smartscripts={report.smartscripts_count}]"
+            )
+        else:
+            print(
+                f"export-genius blocked ({report.consent_state}): {report.blocked_reason}",
+                file=sys.stderr,
+            )
+        return 0 if report.ok else 1
     except Exception as exc:
         return _emit_error(exc, as_json=args.json)
-
-    if args.json:
-        _print_json(report.to_dict())
-    elif report.ok:
-        print(
-            f"exported genius capsule '{report.capsule_id}' to {report.capsule_path} "
-            f"[merkle={report.merkle_root}, squads={report.squads_count}, "
-            f"tablets={report.arrival_tablets_count}, smartscripts={report.smartscripts_count}]"
-        )
-    else:
-        print(
-            f"export-genius blocked ({report.consent_state}): {report.blocked_reason}",
-            file=sys.stderr,
-        )
-    return 0 if report.ok else 1
 
 
 def _handle_import_genius(args: argparse.Namespace) -> int:
@@ -312,24 +311,23 @@ def _handle_import_genius(args: argparse.Namespace) -> int:
             signing_key=signing_key,
             require_signature=bool(getattr(args, "require_signature", False)),
         )
+        if args.json:
+            _print_json(report.to_dict())
+        elif report.ok:
+            print(
+                f"imported genius capsule '{report.capsule_id}' into {report.target_repo_root} "
+                f"[squads=+{report.squads_added}/~{report.squads_updated}/={report.squads_skipped}, "
+                f"tablets=+{report.tablets_added}/~{report.tablets_updated}/={report.tablets_skipped}, "
+                f"smartscripts=+{report.smartscripts_added}/~{report.smartscripts_updated}/={report.smartscripts_skipped}]"
+            )
+        else:
+            print(
+                f"import-genius blocked ({report.consent_state}): {report.blocked_reason}",
+                file=sys.stderr,
+            )
+        return 0 if report.ok else 1
     except Exception as exc:
         return _emit_error(exc, as_json=args.json)
-
-    if args.json:
-        _print_json(report.to_dict())
-    elif report.ok:
-        print(
-            f"imported genius capsule '{report.capsule_id}' into {report.target_repo_root} "
-            f"[squads=+{report.squads_added}/~{report.squads_updated}/={report.squads_skipped}, "
-            f"tablets=+{report.tablets_added}/~{report.tablets_updated}/={report.tablets_skipped}, "
-            f"smartscripts=+{report.smartscripts_added}/~{report.smartscripts_updated}/={report.smartscripts_skipped}]"
-        )
-    else:
-        print(
-            f"import-genius blocked ({report.consent_state}): {report.blocked_reason}",
-            file=sys.stderr,
-        )
-    return 0 if report.ok else 1
 
 
 def build_parser() -> argparse.ArgumentParser:

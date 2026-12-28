@@ -343,15 +343,26 @@ def _parse_single_rule_mapping(
         all_dicts = all(isinstance(h, Mapping) for h in autonomic_hooks)
         if all_dicts:
             for hook in autonomic_hooks:
-                hook_boundaries = _normalize_boundaries(
+                raw_hook_ref = (
                     hook.get("boundaries")
                     or hook.get("boundary")
                     or hook.get("hook")
                     or hook.get("events")
                     or hook.get("event")
                 )
+                hook_boundaries = _normalize_boundaries(raw_hook_ref)
                 if not hook_boundaries:
                     continue
+                hook_event_types = _as_str_tuple(
+                    hook.get("event_types") or hook.get("event_type")
+                )
+                if not hook_event_types:
+                    inferred_phases: list[str] = []
+                    for tok in _as_str_tuple(raw_hook_ref):
+                        pinfo = _PHASE_BOUNDARY_MAP.get(tok.strip().casefold().replace("-", "_"))
+                        if pinfo is not None and pinfo[1] not in inferred_phases:
+                            inferred_phases.append(pinfo[1])
+                    hook_event_types = tuple(inferred_phases)
                 hook_priority_raw = hook.get("priority", priority_int)
                 try:
                     hook_priority = int(hook_priority_raw)
@@ -363,9 +374,7 @@ def _parse_single_rule_mapping(
                         skill_name=skill_name,
                         boundaries=hook_boundaries,
                         patterns=_as_str_tuple(hook.get("patterns") or hook.get("pattern")),
-                        event_types=_as_str_tuple(
-                            hook.get("event_types") or hook.get("event_type")
-                        ),
+                        event_types=hook_event_types,
                         conditions=dict(hook_cond) if isinstance(hook_cond, Mapping) else {},
                         priority=hook_priority,
                         requires_jev=bool(hook.get("requires_jev", base_requires_jev)),
@@ -384,9 +393,12 @@ def _parse_single_rule_mapping(
 
     if isinstance(autonomic_hooks, Mapping):
         for hook_key, hook_val in autonomic_hooks.items():
-            canonical = normalize_boundary(str(hook_key))
+            key_str = str(hook_key)
+            canonical = normalize_boundary(key_str)
             if canonical is None:
                 continue
+            key_phase_info = _PHASE_BOUNDARY_MAP.get(key_str.strip().casefold().replace("-", "_"))
+            default_key_events = (key_phase_info[1],) if key_phase_info is not None else ()
             if isinstance(hook_val, Mapping):
                 hook_cond = hook_val.get("conditions")
                 hook_priority_raw = hook_val.get("priority", priority_int)
@@ -394,6 +406,9 @@ def _parse_single_rule_mapping(
                     hook_priority = int(hook_priority_raw)
                 except (TypeError, ValueError):
                     hook_priority = priority_int
+                explicit_val_events = _as_str_tuple(
+                    hook_val.get("event_types") or hook_val.get("event_type")
+                )
                 rules.append(
                     ReflexRule(
                         skill_name=skill_name,
@@ -401,9 +416,7 @@ def _parse_single_rule_mapping(
                         patterns=_as_str_tuple(
                             hook_val.get("patterns") or hook_val.get("pattern")
                         ),
-                        event_types=_as_str_tuple(
-                            hook_val.get("event_types") or hook_val.get("event_type")
-                        ),
+                        event_types=explicit_val_events or default_key_events,
                         conditions=dict(hook_cond) if isinstance(hook_cond, Mapping) else {},
                         priority=hook_priority,
                         requires_jev=bool(hook_val.get("requires_jev", base_requires_jev)),
@@ -423,6 +436,7 @@ def _parse_single_rule_mapping(
                     ReflexRule(
                         skill_name=skill_name,
                         boundaries=(canonical,),
+                        event_types=default_key_events,
                         priority=priority_int,
                         requires_jev=base_requires_jev,
                         jev_instructions=base_jev_instructions,
@@ -1231,9 +1245,53 @@ class AutonomicDispatcher:
     ) -> DispatchReceipt:
         """Dispatch a lifecycle event through S0 filters, Jev gates, and handlers."""
         started = time.perf_counter()
-        payload: Mapping[str, Any] = event if isinstance(event, Mapping) else {}
-        event_type = str(payload.get("event_type") or "")
+        payload_in: Mapping[str, Any] = event if isinstance(event, Mapping) else {}
+        event_type = str(payload_in.get("event_type") or "")
         errors: list[str] = []
+
+        # Preserve phase semantics when the caller invokes a phase alias
+        # directly (e.g. dispatch("wave_plan", ...)).
+        incoming_phase_info = _PHASE_BOUNDARY_MAP.get(
+            str(boundary).strip().casefold().replace("-", "_")
+        )
+        if incoming_phase_info is not None:
+            canon_b, required_phase = incoming_phase_info
+            if event_type:
+                norm_evt = event_type.strip().casefold().replace("-", "_")
+                evt_phase_info = _PHASE_BOUNDARY_MAP.get(norm_evt)
+                if (
+                    evt_phase_info is not None
+                    and evt_phase_info[0] == canon_b
+                    and evt_phase_info[1] != required_phase
+                ):
+                    errors.append(
+                        f"conflicting_phase_event_type:{boundary}:{event_type}"
+                    )
+                    receipt = DispatchReceipt(
+                        boundary=canon_b,
+                        event_type=event_type,
+                        matched_skills=(),
+                        s0_results=(),
+                        jev_verdict=JevGateVerdict(
+                            outcome="hold",
+                            model=HOSTED_JEV_MODEL_ID,
+                            status="skipped_phase_conflict",
+                            reason=errors[0],
+                        ),
+                        handler_outcomes=(),
+                        status="error",
+                        errors=tuple(errors),
+                        latency_ms=(time.perf_counter() - started) * 1000.0,
+                        timestamp_utc=_utc_now_iso(),
+                    )
+                    self._emit_receipt(receipt)
+                    return receipt
+                payload: Mapping[str, Any] = payload_in
+            else:
+                event_type = required_phase
+                payload = {**payload_in, "event_type": required_phase}
+        else:
+            payload = payload_in
 
         canonical_boundary = normalize_boundary(boundary)
         if canonical_boundary is None:

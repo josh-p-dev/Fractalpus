@@ -862,7 +862,8 @@ def sync_skills_surface(
 
         results: list[SkillSyncResult] = []
         errors: list[str] = []
-        written_backups: list[tuple[Path, bytes]] = []
+        # Each entry: (path, original_bytes, published_bytes)
+        written_backups: list[tuple[Path, bytes, bytes]] = []
         write_failed = False
 
         # Capture original bytes for rollback if a later target write fails.
@@ -886,7 +887,11 @@ def sync_skills_surface(
                 errors.append(f"{res.target_path}: {res.error}")
                 write_failed = True
             elif not check_only and res.changed and agent_target in originals:
-                written_backups.append((agent_target, originals[agent_target]))
+                try:
+                    published_bytes = agent_target.read_bytes()
+                    written_backups.append((agent_target, originals[agent_target], published_bytes))
+                except OSError:
+                    pass
 
         if resolved_plugin is not None and not (write_failed and not check_only):
             res = sync_plugin_manifest(
@@ -900,15 +905,25 @@ def sync_skills_surface(
                 errors.append(f"{res.target_path}: {res.error}")
                 write_failed = True
             elif not check_only and res.changed and resolved_plugin in originals:
-                written_backups.append((resolved_plugin, originals[resolved_plugin]))
-
-        # Roll back previously updated files if a subsequent target failed to write.
-        if not check_only and write_failed and written_backups:
-            for backup_path, backup_bytes in reversed(written_backups):
                 try:
-                    _atomic_write_text(backup_path, backup_bytes.decode("utf-8"))
-                except (OSError, UnicodeDecodeError, RuntimeError):
+                    published_bytes = resolved_plugin.read_bytes()
+                    written_backups.append((resolved_plugin, originals[resolved_plugin], published_bytes))
+                except OSError:
                     pass
+
+        # Roll back previously updated files only if unchanged since publication,
+        # so concurrent edits are never silently erased.
+        if not check_only and write_failed and written_backups:
+            for backup_path, backup_bytes, published_bytes in reversed(written_backups):
+                try:
+                    with _target_write_lock(backup_path):
+                        _atomic_write_text(
+                            backup_path,
+                            backup_bytes.decode("utf-8"),
+                            expected_bytes=published_bytes,
+                        )
+                except (OSError, UnicodeDecodeError, RuntimeError) as exc:
+                    errors.append(f"{backup_path}: rollback conflict: {exc}")
 
         drifted = any(item.changed for item in results)
         ok = not errors and all(item.ok for item in results)

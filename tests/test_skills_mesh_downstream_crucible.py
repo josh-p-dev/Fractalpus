@@ -1123,3 +1123,54 @@ class TestShippedManifestCompatibility:
         assert summary_off.jev_distribution["total"] == 0
         stuck_names = {entry["capability"] for entry in summary_off.stuck_capabilities}
         assert session_skill in stuck_names
+
+    def test_phase_alias_dispatch_and_structured_hooks_preserve_phase(
+        self, tmp_path: Path
+    ) -> None:
+        isolated = self._copy_bundled_skills(tmp_path)
+        index = manifest_indexer.build_skills_mesh_index(isolated)
+        rules, errors = autonomic_dispatcher.parse_index_payload(index)
+        assert errors == []
+        fired: list[str] = []
+        disp = autonomic_dispatcher.AutonomicDispatcher(
+            repo_root=isolated,
+            rules=rules,
+            handlers={
+                r.skill_name: (lambda b, e, rule: fired.append(rule.skill_name))
+                for r in rules
+            },
+            jev_evaluator=lambda b, e, rs: {"outcome": "act", "model": HOSTED_JEV_MODEL_ID},
+        )
+        # Direct phase alias dispatch("wave_plan", {}) must match shatter and NOT hunt-smartscripts.
+        r_plan = disp.dispatch("wave_plan", {})
+        assert r_plan.status == "ok"
+        assert "shatter" in fired
+        assert "hunt-smartscripts" not in fired
+        # Conflicting phase event_type must fail cleanly without running opposite-phase handlers.
+        fired.clear()
+        r_conflict = disp.dispatch("wave_plan", {"event_type": "post_wave"})
+        assert r_conflict.status == "error"
+        assert fired == []
+        # Structured dict/list hook forms must also preserve post_wave phase restriction.
+        struct_rules, struct_errs = autonomic_dispatcher.parse_index_payload(
+            {
+                "nodes": [
+                    {"name": "dict-post", "autonomic_hooks": {"post_wave": True}},
+                    {"name": "list-post", "autonomic_hooks": [{"boundary": "post_wave"}]},
+                ]
+            }
+        )
+        assert struct_errs == []
+        fired_struct: list[str] = []
+        struct_disp = autonomic_dispatcher.AutonomicDispatcher(
+            rules=struct_rules,
+            handlers={
+                "dict-post": lambda b, e, r: fired_struct.append("dict-post"),
+                "list-post": lambda b, e, r: fired_struct.append("list-post"),
+            },
+            jev_evaluator=lambda b, e, rs: {"outcome": "act", "model": HOSTED_JEV_MODEL_ID},
+        )
+        struct_disp.dispatch("wave_plan", {})
+        assert fired_struct == []
+        struct_disp.dispatch("post_wave", {})
+        assert set(fired_struct) == {"dict-post", "list-post"}

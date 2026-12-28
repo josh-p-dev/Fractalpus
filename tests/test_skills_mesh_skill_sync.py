@@ -458,6 +458,37 @@ def test_rollback_restores_agents_when_plugin_replace_fails(
     assert plugin_path.read_bytes() == plugin_before
 
 
+def test_rollback_refuses_to_overwrite_concurrent_edit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import os
+
+    repo = _make_synthetic_repo(tmp_path, skills=("alpha", "beta"))
+    agents_path = repo / "rules" / "AGENTS.md"
+    plugin_path = repo / "plugin.json"
+    plugin_data = _sample_plugin_payload()
+    plugin_data["skills"] = ["stale"]
+    plugin_path.write_text(json.dumps(plugin_data, indent=2) + "\n", encoding="utf-8")
+
+    real_replace = os.replace
+    concurrent_note = "\n<!-- concurrent user edit -->\n"
+
+    def _edit_then_fail(src: str, dst: str) -> None:
+        if Path(dst).resolve() == plugin_path.resolve():
+            agents_path.write_text(
+                agents_path.read_text(encoding="utf-8") + concurrent_note,
+                encoding="utf-8",
+            )
+            raise PermissionError("simulated plugin lock")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _edit_then_fail)
+    report = sync_skills_surface(repo)
+    assert report.ok is False
+    assert concurrent_note in agents_path.read_text(encoding="utf-8")
+    assert any("rollback conflict" in err.lower() for err in report.errors)
+
+
 def test_check_mode_and_default_apply_agree_and_missing_repo_fails(
     tmp_path: Path,
 ) -> None:

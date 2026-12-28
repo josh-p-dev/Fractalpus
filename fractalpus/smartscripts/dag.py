@@ -4,9 +4,9 @@ Provides:
 - Canonical DAG schema (``PLAN_SCHEMA_VERSION = "smartscript.v2"``) with
   deterministic round-trip serialization and SHA-256 canonical hashing.
 - Cycle detection and topological ordering via ``graphlib.TopologicalSorter``.
-- Seven active Day-1 node kinds (``det``, ``jev_s1``, ``escalate_s2``, ``call``,
-  ``seq``, ``parallel``, ``branch``) and two optional stub kinds (``map``,
-  ``try_fallback``).
+- Nine active node kinds (``det``, ``jev_s1``, ``embedded_s2``, ``agentic_explore``,
+  ``escalate_s2``, ``call``, ``seq``, ``parallel``, ``branch``) and two optional
+  stub kinds (``map``, ``try_fallback``).
 - Static safety invariants:
   - G9: fail-closed ban on clock/timer triggers for ``jev_s1`` nodes.
   - G8: deterministic safe-direction reducer (``revise > hold > escalate > proceed``)
@@ -39,7 +39,17 @@ from typing import Any
 PLAN_SCHEMA_VERSION = "smartscript.v2"
 
 ACTIVE_NODE_KINDS: frozenset[str] = frozenset(
-    {"det", "jev_s1", "embedded_s2", "escalate_s2", "call", "seq", "parallel", "branch"}
+    {
+        "det",
+        "jev_s1",
+        "embedded_s2",
+        "agentic_explore",
+        "escalate_s2",
+        "call",
+        "seq",
+        "parallel",
+        "branch",
+    }
 )
 NODE_KIND_ALIASES: dict[str, str] = {"llm_s2": "embedded_s2"}
 OPTIONAL_NODE_KINDS: frozenset[str] = frozenset({"map", "try_fallback"})
@@ -590,6 +600,72 @@ class DagNode:
                         f"allowed={sorted(ALLOWED_EMBEDDED_S2_FALLBACK_KINDS)}"
                     )
             _check_g9_no_timer_triggers(self.id, spec, node_kind="embedded_s2")
+        elif self.kind == "agentic_explore":
+            goal = spec.get("goal")
+            prompt = spec.get("prompt")
+            has_goal = (
+                (isinstance(goal, str) and bool(goal.strip()))
+                or (isinstance(prompt, str) and bool(prompt.strip()))
+            )
+            if not has_goal:
+                raise DagValidationError(
+                    f"agentic_explore node '{self.id}' requires a non-empty 'goal' or 'prompt'"
+                )
+            if "initial_files" in spec and spec["initial_files"] is not None:
+                init_files = spec["initial_files"]
+                if (
+                    isinstance(init_files, (str, bytes))
+                    or not isinstance(init_files, Sequence)
+                    or not all(isinstance(p, str) for p in init_files)
+                ):
+                    raise DagValidationError(
+                        f"agentic_explore node '{self.id}': 'initial_files' must be a sequence of strings"
+                    )
+            if "toolset" in spec and spec["toolset"] is not None:
+                toolset = spec["toolset"]
+                valid_toolset = (
+                    isinstance(toolset, (str, Mapping))
+                    or (isinstance(toolset, Sequence) and not isinstance(toolset, bytes))
+                    or callable(toolset)
+                )
+                if not valid_toolset:
+                    raise DagValidationError(
+                        f"agentic_explore node '{self.id}': 'toolset' must be a str, mapping, sequence, or callable"
+                    )
+            for flag in ("jev_pre_gate", "jev_final_check"):
+                if flag in spec and spec[flag] is not None and not isinstance(spec[flag], bool):
+                    raise DagValidationError(
+                        f"agentic_explore node '{self.id}': '{flag}' must be a bool"
+                    )
+            if "output_schema" in spec and spec["output_schema"] is not None:
+                out_schema = spec["output_schema"]
+                if isinstance(out_schema, str):
+                    if out_schema not in ALLOWED_EMBEDDED_S2_OUTPUT_MODES:
+                        raise DagValidationError(
+                            f"agentic_explore node '{self.id}': invalid output_schema {out_schema!r}; "
+                            f"expected one of {sorted(ALLOWED_EMBEDDED_S2_OUTPUT_MODES)} or a dict"
+                        )
+                elif not isinstance(out_schema, Mapping):
+                    raise DagValidationError(
+                        f"agentic_explore node '{self.id}': 'output_schema' must be 'text', 'json_object', or a dict"
+                    )
+            if "system_prompt" in spec and spec["system_prompt"] is not None:
+                if not isinstance(spec["system_prompt"], str):
+                    raise DagValidationError(
+                        f"agentic_explore node '{self.id}': 'system_prompt' must be a string"
+                    )
+            if "model" in spec and spec["model"] is not None:
+                if not isinstance(spec["model"], str) or not spec["model"].strip():
+                    raise DagValidationError(
+                        f"agentic_explore node '{self.id}': 'model' must be a non-empty string"
+                    )
+            if "max_tokens" in spec and spec["max_tokens"] is not None:
+                mt = spec["max_tokens"]
+                if isinstance(mt, bool) or not isinstance(mt, int) or mt < 1:
+                    raise DagValidationError(
+                        f"agentic_explore node '{self.id}': 'max_tokens' must be a positive int"
+                    )
+            _check_g9_no_timer_triggers(self.id, spec, node_kind="agentic_explore")
         elif self.kind == "escalate_s2":
             spec.setdefault("tier", "peer_sniper")
             spec.setdefault("ordering", "size_before_cost")
@@ -685,6 +761,8 @@ class DagPlan:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DagPlan:
+        if "extends" in data or "mixins" in data:
+            data = _maybe_resolve_inheritance(data)
         version = data.get("schema_version")
         if version != PLAN_SCHEMA_VERSION:
             raise DagValidationError(
@@ -771,9 +849,24 @@ def list_lift_adapters() -> tuple[str, ...]:
     return tuple(sorted(_LIFT_ADAPTERS.keys()))
 
 
+def _maybe_resolve_inheritance(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Lazily resolve ``extends``/``mixins`` inheritance only when present."""
+    if "extends" not in raw and "mixins" not in raw:
+        return dict(raw)
+    from fractalpus.smartscripts.mixins import resolve_smartscript_inheritance
+
+    return dict(
+        resolve_smartscript_inheritance(
+            raw,
+            search_dirs=raw.get("search_dirs"),
+            registry=raw.get("registry"),
+        )
+    )
+
+
 def lift_plan(raw: Mapping[str, Any]) -> DagPlan:
     """Lift a raw plan dict into ``smartscript.v2`` without mutating ``raw``."""
-    snapshot = copy.deepcopy(dict(raw))
+    snapshot = _maybe_resolve_inheritance(copy.deepcopy(dict(raw)))
     version = str(
         snapshot.get("schema_version")
         or ("step_list" if "steps" in snapshot else PLAN_SCHEMA_VERSION)

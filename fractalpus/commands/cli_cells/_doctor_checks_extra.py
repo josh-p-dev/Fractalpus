@@ -431,10 +431,61 @@ def _run_doctor_extra_checks(
     eff_cfg_for_checks: dict[str, Any] | None,
     add_check: AddCheckFn,
 ) -> tuple[dict[str, list[str]], dict[str, dict[str, str]]]:
-    """Run second-half doctor checks and return ``(repo_toolchains, accelerators)``."""
-    repo_toolchains = _check_repo_toolchains(repo_dir, eff_cfg_for_checks, add_check)
-    accelerators = _check_accelerators(plugin_root, add_check)
-    _check_wheel_plugin_parity(plugin_root, plugins_dir, add_check)
-    _check_vitals_and_hygiene(repo_dir, add_check)
-    _check_peer_reviewers(repo_dir, plugin_root, add_check)
+    """Run second-half doctor checks concurrently with daemon-thread per-check timeouts."""
+    import threading
+    import time
+
+    timeout_s = float(os.environ.get("FRACTALPUS_DOCTOR_EXTRA_TIMEOUT_S", "4.0"))
+    buckets: dict[str, list[tuple[str, str, str]]] = {
+        "repo_toolchains": [],
+        "accelerators": [],
+        "wheel_plugin_parity": [],
+        "vitals_hygiene": [],
+        "peer_reviewers": [],
+    }
+
+    def _rec(key: str) -> AddCheckFn:
+        def _fn(name: str, status: str, detail: str) -> None:
+            buckets[key].append((name, status, detail))
+
+        return _fn
+
+    results: dict[str, Any] = {}
+    errors: dict[str, Exception] = {}
+
+    def _wrap(key: str, fn: Any, *args: Any) -> None:
+        try:
+            results[key] = fn(*args)
+        except Exception as exc:  # noqa: BLE001
+            errors[key] = exc
+
+    specs = (
+        ("repo_toolchains", "repo_toolchains", _check_repo_toolchains, (repo_dir, eff_cfg_for_checks, _rec("repo_toolchains"))),
+        ("accelerators", "accelerators", _check_accelerators, (plugin_root, _rec("accelerators"))),
+        ("wheel_plugin_parity", "wheel_plugin_parity", _check_wheel_plugin_parity, (plugin_root, plugins_dir, _rec("wheel_plugin_parity"))),
+        ("vitals_hygiene", "vitals", _check_vitals_and_hygiene, (repo_dir, _rec("vitals_hygiene"))),
+        ("peer_reviewers", "peer_reviewers", _check_peer_reviewers, (repo_dir, plugin_root, _rec("peer_reviewers"))),
+    )
+    threads: list[tuple[str, str, threading.Thread]] = []
+    for key, fallback_name, fn, fn_args in specs:
+        t = threading.Thread(target=_wrap, args=(key, fn, *fn_args), daemon=True)
+        t.start()
+        threads.append((key, fallback_name, t))
+
+    deadline = time.monotonic() + timeout_s
+    for key, fallback_name, t in threads:
+        rem = max(0.0, deadline - time.monotonic())
+        t.join(timeout=rem)
+        if t.is_alive():
+            if not buckets[key]:
+                buckets[key].append((fallback_name, "WARN", f"timed out after {timeout_s:.1f}s (advisory)"))
+        elif key in errors and not buckets[key]:
+            exc = errors[key]
+            buckets[key].append((fallback_name, "WARN", f"check error ({type(exc).__name__}: {exc})"))
+
+    repo_toolchains = results.get("repo_toolchains") if isinstance(results.get("repo_toolchains"), dict) else {"detected": [], "found": [], "missing": []}
+    accelerators = results.get("accelerators") if isinstance(results.get("accelerators"), dict) else {}
+    for key in ("repo_toolchains", "accelerators", "wheel_plugin_parity", "vitals_hygiene", "peer_reviewers"):
+        for name, status, detail in buckets[key]:
+            add_check(name, status, detail)
     return repo_toolchains, accelerators

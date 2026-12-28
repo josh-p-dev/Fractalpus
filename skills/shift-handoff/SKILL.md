@@ -22,7 +22,7 @@ Thresholds live exclusively in `fractalpus.config.json` under `shift_budgets.*` 
 - **Autonomic Continuity (`models.*` & `gears.*` SSOT):** **L0** rotates onto `models.l0` preserving `/goal` continuity; `L1..L3` and workers resolve from `models.*` / `gears.*` in `fractalpus.config.json`. Shift N+1 automatically resumes full-organism reflexes (intent recovery, SmartScript composition, Jev S1 tuning, live BAI evolution, `reopen_radar`, blind-witness QA, `<180s` self-upgrade) without waiting for the human to invoke slash commands or copy-paste a boot prompt.
 
 ## 2. Lossless Transfer Packet (`SHIFT_HANDOFF.md` + `SHIFT_HANDOFF.json` + `ShiftCapsuleV1`)
-Write BOTH `<shift_dir>/SHIFT_HANDOFF.md` and `SHIFT_HANDOFF.json` plus a SHA-256 verified **`ShiftCapsuleV1`** (`fractalpus/shift_capsule.py` / `fractalpus handoff-compress`, 5-gate freshness proof) hydrated with C5 Arrival Tablets (`fractalpus epistemic` / `fractalpus genius-capsule`) and bi-temporal cone memory (`fractalpus memory query`):
+Every rotating shift (`L0`/`L1`/`L2`/`L3`) **MUST** generate `<shift_dir>/SHIFT_HANDOFF.md` and `SHIFT_HANDOFF.json` via the **3-Gear Full-Session Lossless Handoff & Behavioral Self-Improvement SmartScript** (`fractalpus.consolidation.full_session_handoff_organ.synthesize_lossless_shift_handoff`, invoked automatically by `fractalpus bus launch-one --handoff-from-cid <outgoing_cid>`, with graceful fallback to `lossless_handoff_compressor`) instead of hand-writing lossy summaries. There are **zero 60-line handoff truncation cliffs**, and **verbatim Founder directives are preserved intact**. Pair with a SHA-256 verified **`ShiftCapsuleV1`** (`fractalpus/shift_capsule.py` / `fractalpus handoff-compress`, 5-gate freshness proof) hydrated with C5 Arrival Tablets (`fractalpus epistemic` / `fractalpus genius-capsule`) and bi-temporal cone memory (`fractalpus memory query`):
 1. **Intent (Verbatim):** Exact human directive, `/goal` state, Standing Authority constraints, and Bucket-A invariants.
 2. **Receipts:** File paths, SHAs/PRs, exit codes, Honesty Ladder rung (`unit_verified` != `live_verified`), `DeliverableQAReceiptV1` / `DecisionEffectV1` pointers, and unverified items.
 3. **Active Work:** Exact numeric PIDs, ports/GPUs, branches/worktrees, child CIDs (`fractalpus bus status --manifest <m> --tree`), manifests, lights-out `fractalpus autopilot` status (`heartbeat`, `release_train`, `ci_triage`), live GitHub Board health from `.ops/board_audit_cache.json` (`stale_in_progress`, `starved_mega_epics`, `total_findings`, cache age/freshness), and `0` zombie `/swarm` workers. **Do NOT propagate manual multi-CoS merge-babysitter farms across shifts; `fractalpus autopilot` is the default merge/release/rescue engine.**
@@ -37,12 +37,13 @@ Write BOTH `<shift_dir>/SHIFT_HANDOFF.md` and `SHIFT_HANDOFF.json` plus a SHA-25
    ```
    Push reactively via `send_message` / `fractalpus bus send` (logical `@parent` / `@l0` via `fractalpus bus directory`; durable `.ops/bus_inbox/` via `fractalpus bus inbox`; `hooks/stop_push_hook.py`) with path, trigger (`yellow`/`red`/`phase_boundary`), and top 3 tensions. **ZERO polling background tasks or `schedule(DurationSeconds=...)` polling timers** (singleton `fractalpus autopilot` / `supervisor-daemon` rescues stalls).
 2. **Parent Audits:** Verify raw receipts, verbatim intent, unsanitized tensions, `ShiftCapsuleV1` freshness, and `fractalpus bus status --manifest <m> --tree`.
-3. **Spawn Shift N+1 (Auto-Pin Active `L0`/`L1`):**
+3. **Spawn Shift N+1 (Auto-Pin Active `L0`/`L1` & Full-Session Handoff):**
    ```bash
    fractalpus bus rotate-shift --archive --no-recursive
-   # or explicit tier spawn:
-   fractalpus bus launch-one --level <L0|L1|L2|L3> --role <role> --auto-role-layer
+   # or explicit tier spawn with 3-Gear lossless full-session handoff:
+   fractalpus bus launch-one --level <L0|L1|L2|L3> --role <role> --auto-role-layer --handoff-from-cid <outgoing_cid>
    ```
+   Passing `--handoff-from-cid <outgoing_cid>` runs `fractalpus.consolidation.full_session_handoff_organ.synthesize_lossless_shift_handoff` (graceful fallback to `lossless_handoff_compressor`) so Shift N+1 receives full `SHIFT_HANDOFF.{md,json}` with zero 60-line truncation cliffs and verbatim Founder directives intact.
    Rotation defaults to **non-recursive** (`recursive=False` / `--no-recursive`) so active children keep running uninterrupted; recursive retirement runs ONLY when `--recursive` is explicitly passed or via `fractalpus bus close-wave`. `L0` spawns on `models.l0` with `/goal` continuity; `L0`/`L1` auto-pin (`annotations.pinned = true`); `L2`/`L3` remain unpinned; hard `L4+` ceiling. Dynamic `pcp/roles/*.md` + active `E+ A- C+ N- O+` / `C+` specialist overlays hydrate automatically (live `ACTIVE` BAI, zero `SHADOW_EVAL`). Move #1 is Cold-Start Audit.
 4. **Ack, Live `bus rebind` & Logical Directory Transfer:** Shift N+1 sends `[HANDOFF_ACK]` (or `[HANDOFF_DISCREPANCY]`), then rebind live manifests and transfer logical `@l0` / lights-out `autopilot` directory bindings (`fractalpus bus directory`):
    ```bash

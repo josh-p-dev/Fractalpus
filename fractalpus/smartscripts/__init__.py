@@ -7,6 +7,8 @@ from typing import Any
 
 _SUBMODULES: frozenset[str] = frozenset(
     {
+        "agentic_engine",
+        "base",
         "breakers",
         "cerebellum_compiler",
         "compiler",
@@ -17,6 +19,7 @@ _SUBMODULES: frozenset[str] = frozenset(
         "healer",
         "jev_s1_adapter",
         "miner",
+        "mixins",
         "ops_pack",
         "recorder",
         "runtime",
@@ -241,6 +244,24 @@ _SYMBOL_TO_SUBMODULE: dict[str, str] = {
     "demote_gui_trajectory": "cerebellum_compiler",
     "CerebellumAutoCompiler": "cerebellum_compiler",
     "CerebellumDagRunner": "cerebellum_compiler",
+    # agentic_engine
+    "SmartScriptAgenticEngine": "agentic_engine",
+    "Toolset": "agentic_engine",
+    "ToolSpec": "agentic_engine",
+    "AgenticEngineHooks": "agentic_engine",
+    "AgenticEngineReceipt": "agentic_engine",
+    "default_curiosity_toolset": "agentic_engine",
+    "scoped_actuation_toolset": "agentic_engine",
+    # base
+    "SmartScript": "base",
+    "SmartScriptRunReceipt": "base",
+    # mixins
+    "resolve_smartscript_inheritance": "mixins",
+    "InheritanceCycleError": "mixins",
+    "TemplateNotFoundError": "mixins",
+    "DoctrineGroundedMixin": "mixins",
+    "AirgapSafeMixin": "mixins",
+    "CuriousS2Mixin": "mixins",
 }
 
 __all__ = [

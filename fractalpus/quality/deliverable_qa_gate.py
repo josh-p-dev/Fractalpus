@@ -93,8 +93,8 @@ _REPO_PATH_RE = re.compile(
 )
 _NUMERIC_CLAIM_RE = re.compile(
     r"(?:\$\d+(?:,\d{3})*(?:\.\d+)?(?:\s*[kKmMbB])?\b"
-    r"|\b\d+(?:\.\d+)?%"
-    r"|\b\d+(?:\.\d+)?\s*(?:ms|s|sec|min|hr|hrs|GB|MB|KB)\b"
+    r"|\b\d+(?:,\d{3})*(?:\.\d+)?\s*%"
+    r"|\b\d+(?:,\d{3})*(?:\.\d+)?\s*(?:ms|s|sec|min|hr|hrs|GB|MB|KB)\b"
     r"|\b\d+/\d+\b"
     r"|(?<!\w)#\d+\b"
     r"|\bv\d+\.\d+(?:\.\d+)?\b)"
@@ -285,6 +285,22 @@ def validate_deliverable_qa_receipt(
             or effective_status != "pass"
         ):
             errors.append("QA_RECEIPT_FAILED")
+        else:
+            checks_val = data.get("checks")
+            if not isinstance(checks_val, Mapping) or not checks_val:
+                errors.append("QA_RECEIPT_CHECKS_MISSING")
+            else:
+                cr = checks_val.get("content_readback")
+                if not isinstance(cr, Mapping) or cr.get("ok") is not True:
+                    errors.append("QA_RECEIPT_CHECKS_FAILED")
+                if expected_source_sha256 is not None:
+                    fg = checks_val.get("factual_grounding")
+                    if not isinstance(fg, Mapping) or fg.get("ok") is not True:
+                        errors.append("QA_RECEIPT_GROUNDING_MISSING")
+                for chk in checks_val.values():
+                    if isinstance(chk, Mapping) and chk.get("ok") is False:
+                        errors.append("QA_RECEIPT_CHECKS_FAILED")
+                        break
 
     if max_age_seconds is not None:
         raw_ts = data.get("timestamp_utc")
@@ -783,7 +799,7 @@ def _metric_token_supported(
         (tok_unit_norm, evidence_unit_norm),
     ):
         pat = re.compile(
-            rf"(?<![\w$]){re.escape(candidate)}(?![\w%]|\.\d)",
+            rf"(?<![\w$.,]){re.escape(candidate)}(?![\w%]|\.\d)",
             re.IGNORECASE,
         )
         if pat.search(haystack):
@@ -1261,8 +1277,10 @@ def verify_deliverable_qa(
     checks["content_readback"] = readback_detail
     all_errors.extend(readback_errors)
 
-    # Resolve source text for Check 2 and Check 4
-    effective_source_text = source_text
+    # Resolve source text for Check 2 and Check 4 (treat blank inline source_text as absent)
+    effective_source_text = (
+        source_text if (source_text is not None and source_text.strip()) else None
+    )
     if source_path is not None:
         sp = Path(source_path)
         if not sp.is_file():

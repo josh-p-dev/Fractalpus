@@ -1458,6 +1458,8 @@ def produce_longform_podcast(
     podcast_receipt_path = out / "podcast_receipt.json"
     deliverable_qa_pre_render_receipt_path = out / "deliverable_qa_pre_render_receipt.json"
     deliverable_qa_receipt_path = out / "deliverable_qa_receipt.json"
+    # Invalidate any stale final approval from a previous run in a reused out_dir
+    deliverable_qa_receipt_path.unlink(missing_ok=True)
 
     script_path.write_text(script, encoding="utf-8")
     if source_text.strip():
@@ -1629,11 +1631,18 @@ def produce_longform_podcast(
         )
 
     final_qa_receipt_path_str = (
-        str(deliverable_qa_receipt_path) if deliverable_qa_receipt_path.is_file() else None
+        str(deliverable_qa_receipt_path)
+        if (render and ok and deliverable_qa_receipt_path.is_file())
+        else None
     )
     final_qa_receipt_dict = (
         render_receipt.get("deliverable_qa_receipt")
-        if isinstance(render_receipt, Mapping) and render_receipt.get("deliverable_qa_receipt")
+        if (
+            render
+            and ok
+            and isinstance(render_receipt, Mapping)
+            and isinstance(render_receipt.get("deliverable_qa_receipt"), Mapping)
+        )
         else None
     )
 

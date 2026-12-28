@@ -75,19 +75,18 @@ def _emit_qa_blocked(
     as_json: bool,
 ) -> int:
     err_list = list(qa_errors)
-    payload = dict(result)
-    payload.update(
-        {
-            "ok": False,
-            "blocked": True,
-            "deliverable_qa_ok": False,
-            "deliverable_qa_status": "fail",
-            "deliverable_qa_errors": err_list,
-            "offending_spans": list(offending_spans),
-            "deliverable_qa_receipt": qa_receipt_dict,
-            "error": f"deliverable_qa_blocked: {', '.join(err_list)}",
-        }
-    )
+    # Build rejection payload from an explicit diagnostic allowlist so rejected
+    # prose/translation/dialogue never leaks through CLI stdout or stderr.
+    payload: dict[str, Any] = {
+        "ok": False,
+        "blocked": True,
+        "deliverable_qa_ok": False,
+        "deliverable_qa_status": "fail",
+        "deliverable_qa_errors": err_list,
+        "offending_spans": list(offending_spans),
+        "deliverable_qa_receipt": qa_receipt_dict,
+        "error": f"deliverable_qa_blocked: {', '.join(err_list)}",
+    }
     rendered = json.dumps(payload, indent=2, sort_keys=True)
     if as_json:
         print(rendered)
@@ -120,6 +119,7 @@ def _gate_humanizer_report(
         artifact_path=Path(output_path) if output_path else Path("humanizer_report.md"),
         content_text=emitted_text,
         source_text=source_text,
+        repo_root=Path.cwd(),
         attested_sha256=out_sha256,
         reviewer="humanizer_cmd_qa_gate",
         author="humanizer_cmd",

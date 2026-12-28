@@ -1022,9 +1022,14 @@ def render_episode(
 
     pre_render_qa_receipt_out_path = out / "deliverable_qa_pre_render_receipt.json"
     final_qa_receipt_out_path = out / "deliverable_qa_receipt.json"
+    # Invalidate any stale final approval from a previous run in a reused out_dir
+    final_qa_receipt_out_path.unlink(missing_ok=True)
 
     # Resolve source grounding fail-closed before validating any receipt
-    effective_source_text = source_text
+    # Treat blank inline source_text as absent so available source files are not suppressed.
+    effective_source_text = (
+        source_text if (source_text is not None and source_text.strip()) else None
+    )
     if source_path is not None:
         sp = Path(source_path)
         if not sp.is_file():
@@ -1271,16 +1276,21 @@ def render_episode(
         max_age_seconds=max_receipt_age_seconds,
     )
     final_qa_written = False
+    final_qa_receipt_dict: dict[str, Any] | None = None
     if verification["ok"] and post_render_qa_ok:
         write_deliverable_qa_receipt(post_render_qa_receipt, final_qa_receipt_out_path)
         final_qa_written = True
-    elif not post_render_qa_ok:
-        reasons = list(verification.get("reasons") or [])
-        for err in post_render_qa_errors:
-            if err not in reasons:
-                reasons.append(err)
-        verification["reasons"] = reasons
-        verification["ok"] = False
+        final_qa_receipt_dict = post_render_qa_receipt.to_dict()
+    else:
+        final_qa_receipt_out_path.unlink(missing_ok=True)
+        if not post_render_qa_ok:
+            reasons = list(verification.get("reasons") or [])
+            for err in post_render_qa_errors:
+                if err not in reasons:
+                    reasons.append(err)
+            verification["reasons"] = reasons
+            verification["ok"] = False
+            final_qa_receipt_dict = post_render_qa_receipt.to_dict()
 
     receipt = {
         "ok": verification["ok"],
@@ -1296,7 +1306,7 @@ def render_episode(
         "deliverable_qa_receipt_path": (
             str(final_qa_receipt_out_path) if final_qa_written else None
         ),
-        "deliverable_qa_receipt": post_render_qa_receipt.to_dict(),
+        "deliverable_qa_receipt": final_qa_receipt_dict,
         "podcast_wav": str(podcast_wav) if podcast_wav.is_file() else None,
         "podcast_mp3": str(podcast_mp3) if podcast_mp3.is_file() else None,
         "mastering_engine": mastering_engine,

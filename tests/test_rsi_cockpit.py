@@ -222,11 +222,12 @@ def test_delta_auditor_real_git_repo_cadence_and_loc(tmp_path: Path) -> None:
     snapshot = delta_auditor.collect_live_snapshot(repo_root=repo, allow_network=False)
     history = delta_auditor.collect_wave_history(repo_root=repo, limit=10)
 
-    assert isinstance(snapshot, dict)
+    snap_dict = snapshot.to_dict() if hasattr(snapshot, "to_dict") else snapshot
+    assert isinstance(snap_dict, dict)
     assert isinstance(history, list)
     assert len(history) >= 1
 
-    metrics = snapshot.get("metrics", snapshot)
+    metrics = snap_dict.get("metrics", snap_dict)
     assert "release_cadence_minutes" in metrics
     assert "net_loc_delta" in metrics
 
@@ -265,7 +266,8 @@ def test_delta_auditor_ops_files_and_shifts_dir(tmp_path: Path) -> None:
         shifts_dir=shifts_dir,
         allow_network=False,
     )
-    metrics = snapshot.get("metrics", snapshot)
+    snap_dict = snapshot.to_dict() if hasattr(snapshot, "to_dict") else snapshot
+    metrics = snap_dict.get("metrics", snap_dict)
 
     autopilot = metrics.get("autopilot_status")
     autopilot_val = autopilot.get("value") if isinstance(autopilot, dict) else autopilot
@@ -288,15 +290,16 @@ def test_delta_auditor_missing_sources_are_honestly_unavailable(tmp_path: Path) 
     empty_dir = tmp_path / "empty_repo"
     empty_dir.mkdir()
 
-    def failing_runner(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("command failed")
+    def failing_runner(*_args: Any, **_kwargs: Any) -> tuple[int, str, str]:
+        return (1, "", "command failed")
 
     snapshot = delta_auditor.collect_live_snapshot(
         repo_root=empty_dir,
         run_cmd=failing_runner,
         allow_network=False,
     )
-    metrics = snapshot.get("metrics", snapshot)
+    snap_dict = snapshot.to_dict() if hasattr(snapshot, "to_dict") else snapshot
+    metrics = snap_dict.get("metrics", snap_dict)
 
     unavailable_found = False
     for name in CANONICAL_METRICS:
@@ -323,7 +326,9 @@ def test_compounding_index_detects_regression_alarms() -> None:
         }
     }
     alarms = ci.detect_regressions(snapshot)
-    alarm_metrics = {a.get("metric") for a in alarms if isinstance(a, dict)}
+    alarm_metrics = {
+        a.get("metric") if isinstance(a, dict) else getattr(a, "metric", None) for a in alarms
+    }
 
     assert "pr_ci_p95_seconds" in alarm_metrics
     assert "release_cadence_minutes" in alarm_metrics
@@ -382,11 +387,10 @@ def test_compounding_index_jsonl_roundtrip_and_delta_direction(tmp_path: Path) -
     loaded = ci.load_wave_deltas_jsonl(jsonl_path)
 
     assert len(loaded) == 1
-    deltas = loaded[0].get("metric_deltas", {})
-    if "release_cadence_minutes" in deltas:
-        assert deltas["release_cadence_minutes"].get("direction") == "improved"
-    if "pr_ci_p95_seconds" in deltas:
-        assert deltas["pr_ci_p95_seconds"].get("direction") == "regressed"
+    first = loaded[0].to_dict() if hasattr(loaded[0], "to_dict") else loaded[0]
+    deltas = first.get("metric_deltas", {})
+    assert deltas["release_cadence_minutes"].get("direction") == "improved"
+    assert deltas["pr_ci_p95_seconds"].get("direction") == "regressed"
 
 
 # ---------------------------------------------------------------------------
@@ -515,6 +519,7 @@ def test_run_live_cockpit_end_to_end(tmp_path: Path) -> None:
     result = rr.run_live_cockpit(repo, allow_network=False)
 
     assert result is not None
+    assert result["verified"] is True
     # Locate generated artifacts anywhere inside tmp_repo
     found_html = list(repo.rglob("rsi_cockpit_live.html"))
     found_md = list(repo.rglob("rsi_cockpit_live.md"))
@@ -526,4 +531,5 @@ def test_run_live_cockpit_end_to_end(tmp_path: Path) -> None:
 
     records = ci.load_wave_deltas_jsonl(found_jsonl[0])
     assert len(records) >= 1
-    assert ci.verify_receipt(records[-1]) is True
+    key_path = repo / ".ops" / "rsi" / ".hmac_key"
+    assert ci.verify_receipt(records[-1], key_path=key_path) is True

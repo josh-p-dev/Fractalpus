@@ -851,6 +851,53 @@ def _record_active_bai_and_specialist_memory_on_retire(
             out["specialist_memory_recorded"] = mem_rcpt is not None
         except Exception as exc:
             _log_degraded_hook("specialist_memory", exc, ops_dir=target_ops)
+
+    # 3. Live personality_chemistry trait evolution -> <ops_dir>/specialization/personas.jsonl (state='ACTIVE')
+    out["persona_evolved"] = False
+    try:
+        from fractalpus.squads.personality_chemistry import (
+            evolve_persona_from_signal,
+            get_squad_chemistry,
+            load_personas_from_jsonl,
+        )
+
+        personas_path = target_ops / "specialization" / "personas.jsonl"
+        eff_squad = str(squad_id or "").strip() or (
+            f"{role_val}-squad" if role_val else "polyglot-swe-squad"
+        )
+        chem = get_squad_chemistry(eff_squad)
+        base_persona = next(
+            (m for m in chem.members if m.callsign == chem.synthesizer_callsign),
+            chem.members[0],
+        )
+        if personas_path.is_file():
+            try:
+                existing = load_personas_from_jsonl(store_path=personas_path)
+                for prev in reversed(existing):
+                    if prev.persona_id == base_persona.persona_id:
+                        base_persona = prev
+                        break
+            except Exception:
+                pass
+        outcome_passed = five_state == "VERIFIED_PASS"
+        feedback_summary = (
+            f"retire {five_state} for {task_family or 'general'} "
+            f"(role={role_val or 'builder'}, gear={gear_val or 'active'})"
+        )
+        evolved = evolve_persona_from_signal(
+            base_persona,
+            signal_kind=f"retire_{five_state.lower()}",
+            feedback_summary=feedback_summary,
+            outcome_passed=outcome_passed,
+            store_path=personas_path,
+        )
+        out["persona_evolved"] = True
+        out["persona_id"] = evolved.persona_id
+        out["persona_generation"] = evolved.generation
+        out["persona_state"] = evolved.state
+        out["personas_path"] = str(personas_path)
+    except Exception as exc:
+        _log_degraded_hook("personality_chemistry.retire_evolve", exc, ops_dir=target_ops)
     return out
 
 

@@ -479,6 +479,9 @@ def _bind_pre_dispatch_context(
     bridge_result: Any = None,
     specialist_memory_projection: str = "",
     selected_overlay_ids: list[str] | tuple[str, ...] = (),
+    squad_id: str = "",
+    hat_ids: list[str] | tuple[str, ...] = (),
+    specialist_id: str = "",
 ) -> tuple[str, dict[str, Any], Any, str]:
     """Bind specialist overlay, AST cones, ShiftCapsuleV1, memory cone digest & bridge BEFORE RPC send.
 
@@ -634,6 +637,47 @@ def _bind_pre_dispatch_context(
     if mem_proj:
         sections.append(f"### Specialist Memory (WHY/HOW)\n{mem_proj}")
         meta["specialist_memory_injected"] = True
+
+    # 6b. Squad personality chemistry overlay (Makino-Sakai E+ A- C+ N- O+; fail-open)
+    eff_squad_id = str(squad_id or "").strip()
+    if eff_squad_id or selected_overlay_ids:
+        try:
+            from fractalpus.specialization.selector import resolve_squad_chemistry_overlay
+
+            chem_info = resolve_squad_chemistry_overlay(
+                eff_squad_id,
+                overlay_ids=selected_overlay_ids,
+                role=role,
+                task_text=prompt_text[:500],
+                hat_ids=hat_ids,
+                specialist_id=specialist_id,
+                owned_globs=owned_globs,
+                ops_dir=ops_dir,
+                raise_on_error=True,
+            )
+            chem_text = str(chem_info.get("overlay_text") or "").strip()
+            if chem_text:
+                sections.append(f"### Squad Chemistry Overlay\n{chem_text}")
+                meta["squad_chemistry_injected"] = True
+                meta["squad_chemistry_id"] = str(chem_info.get("squad_id") or eff_squad_id)
+                meta["squad_chemistry_synthesizer"] = str(chem_info.get("synthesizer_callsign") or "")
+                meta["squad_chemistry_sha256"] = hashlib.sha256(chem_text.encode("utf-8")).hexdigest()[:16]
+        except Exception as chem_exc:
+            meta["squad_chemistry_error"] = f"{type(chem_exc).__name__}: {chem_exc}"
+            try:
+                from fractalpus.bus_cells import _deps as _bus_deps
+
+                recorder = getattr(_bus_deps, "record_degraded_organ", None)
+                if callable(recorder):
+                    try:
+                        recorder("personality_chemistry.launch_overlay", chem_exc, ops_dir=ops_dir)
+                    except TypeError:
+                        recorder(
+                            "personality_chemistry.launch_overlay",
+                            f"{type(chem_exc).__name__}: {chem_exc}",
+                        )
+            except Exception:
+                pass
 
     bound_prompt = prompt_text
     if sections:
@@ -1866,6 +1910,9 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 bridge_result=bridge_result,
                 specialist_memory_projection=str(pre_spec_info.get("specialist_memory_projection") or ""),
                 selected_overlay_ids=list(pre_spec_info.get("overlay_ids") or ()),
+                squad_id=str(pre_spec_info.get("squad_id") or entry.get("squad_id") or ""),
+                hat_ids=list(pre_spec_info.get("hat_ids") or entry.get("hat_ids") or ()),
+                specialist_id=str(pre_spec_info.get("specialist_id") or entry.get("specialist_id") or ""),
             )
             _lane_explicit_goal = entry.get("goal_directive")
             if _lane_explicit_goal is None:
@@ -2705,6 +2752,9 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     bridge_result=bridge_result,
                     specialist_memory_projection=str(pre_spec_one.get("specialist_memory_projection") or ""),
                     selected_overlay_ids=list(pre_spec_one.get("overlay_ids") or ()),
+                    squad_id=str(pre_spec_one.get("squad_id") or getattr(args, "squad_id", "") or ""),
+                    hat_ids=list(pre_spec_one.get("hat_ids") or getattr(args, "hat_ids", ()) or ()),
+                    specialist_id=str(pre_spec_one.get("specialist_id") or getattr(args, "specialist_id", "") or ""),
                 )
             )
             if norm_bus_lvl == "l0":

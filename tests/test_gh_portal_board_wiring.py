@@ -1299,7 +1299,13 @@ def test_duplicate_rejection_redacts_secrets_in_best_match_title(
             }
         ],
     )
-    monkeypatch.setattr(gh_portal, "_default_jev_ask_pack", jev_unavailable)
+    monkeypatch.setattr(
+        gh_portal_cmd,
+        "screen_duplicates_jev",
+        lambda title, body, cands, **_kw: gh_portal.screen_duplicates_jev(
+            title, body, cands, jev_fn=jev_unavailable
+        ),
+    )
     args = argparse.Namespace(
         title=leaky_title,
         body="Acceptance criteria: retry succeeds",

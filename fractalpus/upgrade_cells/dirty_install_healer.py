@@ -537,34 +537,30 @@ def recycle_mcp_pids(
             "failed_pids": [],
         }
 
-    # Always revalidate exact PID + command line + creation time right before killing.
+    # Always revalidate exact PID + command line + creation time immediately
+    # before each termination so a PID reused mid-loop is never killed.
     lister = process_lister if process_lister is not None else _default_list_mcp_processes
-    live_by_pid: dict[int, tuple[str, str]] = {}
-    try:
-        for proc in lister() or []:
-            if not isinstance(proc, dict):
-                continue
-            lp_id, lp_cmd, lp_start = _extract_process_fields(proc)
-            if lp_id is not None and lp_id > 0:
-                live_by_pid[lp_id] = (
-                    str(lp_cmd or "").strip(),
-                    str(lp_start or "").strip(),
-                )
-    except Exception as exc:
-        return {
-            "ok": False,
-            "dry_run": False,
-            "candidate_pids": numeric_pids,
-            "recycled_pids": [],
-            "failed_pids": numeric_pids,
-            "error": str(exc) or type(exc).__name__,
-        }
-
     killer = process_killer if process_killer is not None else _default_kill_pid
     recycled: list[int] = []
     failed: list[int] = []
     skipped_changed: list[int] = []
+    list_error = ""
     for pid, expected_cmd, expected_start in entries:
+        live_by_pid: dict[int, tuple[str, str]] = {}
+        try:
+            for proc in lister() or []:
+                if not isinstance(proc, dict):
+                    continue
+                lp_id, lp_cmd, lp_start = _extract_process_fields(proc)
+                if lp_id is not None and lp_id > 0:
+                    live_by_pid[lp_id] = (
+                        str(lp_cmd or "").strip(),
+                        str(lp_start or "").strip(),
+                    )
+        except Exception as exc:
+            list_error = str(exc) or type(exc).__name__
+            failed.append(pid)
+            continue
         live_info = live_by_pid.get(pid)
         if live_info is None:
             skipped_changed.append(pid)
@@ -587,7 +583,7 @@ def recycle_mcp_pids(
             recycled.append(pid)
         else:
             failed.append(pid)
-    return {
+    result: dict[str, Any] = {
         "ok": len(failed) == 0,
         "dry_run": False,
         "candidate_pids": numeric_pids,
@@ -595,21 +591,31 @@ def recycle_mcp_pids(
         "failed_pids": failed,
         "skipped_changed_pids": skipped_changed,
     }
+    if list_error:
+        result["error"] = list_error
+    return result
 
 
 def _has_surviving_importable_code(sp_dir: Path, surviving_entries: list[Path]) -> bool:
     """Return True if surviving importable ``fractalpus`` code exists in ``sp_dir``."""
+    import zipfile
+
     if (sp_dir / "fractalpus" / "__init__.py").is_file():
         return True
     for entry in surviving_entries:
         try:
-            if not entry.is_dir(follow_symlinks=False):
+            if entry.is_symlink() or entry.suffix.lower() != ".egg":
                 continue
-            if (entry / "fractalpus" / "__init__.py").is_file():
-                return True
-            meta = entry / "METADATA"
-            if meta.is_file() and meta.stat().st_size > 0:
-                return True
+            if entry.is_dir():
+                if (entry / "fractalpus" / "__init__.py").is_file():
+                    return True
+            elif entry.is_file():
+                try:
+                    with zipfile.ZipFile(entry) as zf:
+                        if "fractalpus/__init__.py" in zf.namelist():
+                            return True
+                except (zipfile.BadZipFile, OSError):
+                    continue
         except OSError:
             continue
     return False
@@ -638,7 +644,7 @@ def scan_site_packages_conflicts(
         matched_dists: list[tuple[Path, str]] = []
         for entry in entries:
             name = entry.name
-            if _PIP_DEBRIS_RE.match(name) and entry.is_dir(follow_symlinks=False):
+            if _PIP_DEBRIS_RE.match(name) and entry.is_dir() and not entry.is_symlink():
                 debris.append(
                     {
                         "name": name,
@@ -935,6 +941,7 @@ def repair_hooks_json(
 
     try:
         _write_json_atomic(hooks_path, new_data)
+        repaired_bytes = hooks_path.read_bytes()
     except OSError as exc:
         return {
             "ok": False,
@@ -971,14 +978,19 @@ def repair_hooks_json(
 
     canary_ok = bool(canary_result.get("ok", False))
     restored = False
+    rollback_skipped = False
     if not canary_ok:
         try:
-            _write_bytes_atomic(hooks_path, original_bytes)
-            restored = True
+            current_bytes = hooks_path.read_bytes()
+            if current_bytes == repaired_bytes:
+                _write_bytes_atomic(hooks_path, original_bytes)
+                restored = True
+            else:
+                rollback_skipped = True
         except OSError:
             restored = False
 
-    return {
+    out: dict[str, Any] = {
         "ok": canary_ok,
         "present": True,
         "path": str(hooks_path),
@@ -989,6 +1001,9 @@ def repair_hooks_json(
         "repairs": repairs,
         "canary": canary_result,
     }
+    if rollback_skipped:
+        out["rollback_skipped_concurrent_modification"] = True
+    return out
 
 
 @contextlib.contextmanager

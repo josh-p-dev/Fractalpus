@@ -907,7 +907,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 repo_root=resolved_repo,
                 plugins_dir=resolved_plugins,
                 home_dir=resolved_home,
-                auto_recycle_stale_mcp=not dry_run,
+                auto_recycle_stale_mcp=False,
                 evict_shadows=not dry_run,
             )
             report["live_release_gate"] = gate
@@ -1407,7 +1407,7 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     p_upgrade.add_argument(
         "--home-dir",
         default=None,
-        help="Home directory override for --heal (defaults to current user home).",
+        help="Home directory override for --heal/--local-main (defaults to current user home).",
     )
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)

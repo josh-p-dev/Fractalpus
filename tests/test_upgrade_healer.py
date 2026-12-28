@@ -54,6 +54,9 @@ def test_split_brain_and_debris_dry_run_vs_apply(tmp_path: Path) -> None:
     repo, plugins = _make_temp_repo(tmp_path, version="9.9.9")
     sp = tmp_path / "site-packages"
     sp.mkdir()
+    pkg_dir = sp / "fractalpus"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
 
     current_dist = sp / "fractalpus-9.9.9.dist-info"
     stale_egg = sp / "fractalpus-0.1.0.egg"
@@ -143,6 +146,9 @@ def test_winerror_32_retry_and_pid_recycle_recovery(tmp_path: Path) -> None:
     repo, plugins = _make_temp_repo(tmp_path, version="9.9.9")
     sp = tmp_path / "site-packages"
     sp.mkdir()
+    pkg_dir = sp / "fractalpus"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
     debris = sp / "~ractalpus-0.1.0.dist-info"
     debris.mkdir()
 
@@ -1160,3 +1166,91 @@ def test_pass2_finding_12_env_parity_classifies_missing_lockfile_as_missing(
     monkeypatch.setattr(env_parity, "_read_json", lambda _p: (None, "missing"))
     chk = env_parity._check_parity_ops_lock_json(repo, {"apply_fix": False})
     assert chk["evidence"]["issue"] == "missing"
+
+
+def test_final_fix_nonempty_metadata_alone_does_not_authorize_egg_deletion(
+    tmp_path: Path,
+) -> None:
+    sp = tmp_path / "site-packages"
+    sp.mkdir()
+    metadata_only_dist = sp / "fractalpus-9.9.9.dist-info"
+    metadata_only_dist.mkdir()
+    (metadata_only_dist / "METADATA").write_text(
+        "Name: fractalpus\nVersion: 9.9.9\n", encoding="utf-8"
+    )
+    stale_code_egg = sp / "fractalpus-0.1.0.egg"
+    stale_code_egg.mkdir()
+    egg_pkg = stale_code_egg / "fractalpus"
+    egg_pkg.mkdir()
+    (egg_pkg / "__init__.py").write_text("", encoding="utf-8")
+
+    scan = scan_site_packages_conflicts(
+        site_packages_dirs=[sp],
+        authoritative_version="9.9.9",
+    )
+    assert scan["conflicts"] == []
+    assert stale_code_egg.exists()
+
+
+def test_final_fix_per_pid_revalidation_aborts_pid_reused_mid_loop() -> None:
+    proc_a = {
+        "pid": 8801,
+        "command_line": "python -m fractalpus mcp serve",
+        "started_utc": "2026-06-01T11:00:00Z",
+    }
+    proc_b = {
+        "pid": 8802,
+        "command_line": "python -m fractalpus mcp serve",
+        "started_utc": "2026-06-01T11:00:00Z",
+    }
+    proc_b_reused = {
+        "pid": 8802,
+        "command_line": "python unrelated_worker.py",
+        "started_utc": "2026-06-01T12:30:00Z",
+    }
+    list_calls = {"n": 0}
+
+    def fake_lister() -> list[dict[str, Any]]:
+        list_calls["n"] += 1
+        if list_calls["n"] == 1:
+            return [proc_a, proc_b]
+        return [proc_a, proc_b_reused]
+
+    killed: list[int] = []
+    res = recycle_mcp_pids(
+        [proc_a, proc_b],
+        dry_run=False,
+        process_lister=fake_lister,
+        process_killer=lambda pid: killed.append(pid) or True,
+    )
+    assert killed == [8801]
+    assert res["recycled_pids"] == [8801]
+    assert res["skipped_changed_pids"] == [8802]
+
+
+def test_final_fix_hooks_rollback_skips_when_concurrently_modified(
+    tmp_path: Path,
+) -> None:
+    plugins_dir = tmp_path / "plugins"
+    plugin_root = plugins_dir / "fractalpus"
+    plugin_root.mkdir(parents=True)
+    hooks_path = plugin_root / "hooks.json"
+    hooks_path.write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"command": "python hook.py"}]}}),
+        encoding="utf-8",
+    )
+    concurrent_payload = '{"hooks": {"PreToolUse": [{"command": "concurrent"}]}}\n'
+
+    def failing_canary_after_concurrent_write(_plugin_root: Path) -> dict[str, Any]:
+        hooks_path.write_text(concurrent_payload, encoding="utf-8")
+        return {"ok": False, "error": "canary_failed"}
+
+    res = repair_hooks_json(
+        plugins_dir,
+        dry_run=False,
+        hook_canary_runner=failing_canary_after_concurrent_write,
+    )
+    assert res["ok"] is False
+    assert res["restored"] is False
+    assert res.get("rollback_skipped_concurrent_modification") is True
+    assert hooks_path.read_text(encoding="utf-8") == concurrent_payload

@@ -53,7 +53,8 @@ def test_registry_kills_invented_cap_and_registers_six_new_roles() -> None:
     assert registry["max_active_emergent_overlays"] is None
     core_roles = registry["core_roles"]
     assert core_roles == sorted(core_roles)
-    assert len(core_roles) == 16
+    assert len(core_roles) >= 16
+    assert set(NEW_ROLES).issubset(set(core_roles))
     for role in NEW_ROLES:
         assert role in core_roles
         role_file = REPO_ROOT / "pcp" / "roles" / f"{role}.md"

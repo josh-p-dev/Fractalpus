@@ -14,9 +14,13 @@ import inspect
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import time
 from typing import Any
+
+from fractalpus.autopilot.proprioception.probes import collect_proprioception_snapshot
+from fractalpus.autopilot.proprioception.reflexes import apply_reflexes
 
 SUBSYSTEM_NAME = "proprioception"
 LATEST_REL_PATH = ".ops/proprioception_latest.json"
@@ -101,18 +105,44 @@ def _persist_latest(repo_root: Path, payload: Mapping[str, Any]) -> str | None:
 
 
 def _resolve_dependencies() -> tuple[dict[str, Callable[..., Any]], list[str]]:
-    """Lazily import proprioception dependency modules and resolve entrypoints."""
+    """Resolve proprioception dependencies, honoring monkeypatched sys.modules entries."""
     resolved: dict[str, Callable[..., Any]] = {}
     missing: list[str] = []
 
+    static_defaults: dict[str, Callable[..., Any]] = {
+        "fractalpus.autopilot.proprioception.probes": collect_proprioception_snapshot,
+        "fractalpus.autopilot.proprioception.reflexes": apply_reflexes,
+    }
+
     for module_name, entrypoints in _DEPENDENCY_SPECS:
+        in_sys_modules = module_name in sys.modules
+        mod_entry = sys.modules.get(module_name) if in_sys_modules else None
+
+        if in_sys_modules and mod_entry is None:
+            missing.append(module_name)
+            continue
+
+        if mod_entry is not None and module_name in static_defaults:
+            chosen: Callable[..., Any] | None = None
+            for attr in entrypoints:
+                candidate = getattr(mod_entry, attr, None)
+                if callable(candidate):
+                    chosen = candidate
+                    break
+            resolved[module_name] = chosen if chosen is not None else static_defaults[module_name]
+            continue
+
+        if module_name in static_defaults:
+            resolved[module_name] = static_defaults[module_name]
+            continue
+
         try:
             module = importlib.import_module(module_name)
         except (ImportError, ModuleNotFoundError):
             missing.append(module_name)
             continue
 
-        chosen: Callable[..., Any] | None = None
+        chosen = None
         for attr in entrypoints:
             candidate = getattr(module, attr, None)
             if callable(candidate):

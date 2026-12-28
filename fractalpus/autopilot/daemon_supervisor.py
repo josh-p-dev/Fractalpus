@@ -7,6 +7,7 @@ atomic heartbeat status file (``.ops/autopilot_daemon.json``).
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import dataclasses
 from dataclasses import dataclass, field
@@ -103,6 +104,15 @@ def _terminate_process_tree(proc: Any) -> bool:
                     check=False,
                     **windows_silent_subprocess_kwargs(),
                 )
+            except Exception:
+                pass
+        elif os.name != "nt" and isinstance(pid, int) and pid > 0:
+            try:
+                pgid = os.getpgid(pid)
+                os.killpg(pgid, signal.SIGTERM)
+                time.sleep(0.1)
+                if callable(poll_fn) and poll_fn() is None:
+                    os.killpg(pgid, signal.SIGKILL)
             except Exception:
                 pass
         if callable(poll_fn) and poll_fn() is None:
@@ -496,6 +506,7 @@ class AutopilotDaemonSupervisor:
         self._stop_requested: bool = False
         self._hook_watchdog: threading.Thread | None = None
         self._next_hook_check = 0.0
+        atexit.register(self._terminate_all_in_flight_processes)
 
     def check_and_heal_plugin_hooks(
         self, installed_plugin_dir: Path | str | None = None
@@ -796,6 +807,9 @@ class AutopilotDaemonSupervisor:
         cwd: Path | None = None,
     ) -> dict[str, Any]:
         """Run a lock-acquiring subsystem command in a killable child subprocess."""
+        extra_kwargs: dict[str, Any] = dict(windows_silent_subprocess_kwargs())
+        if os.name != "nt":
+            extra_kwargs["start_new_session"] = True
         proc = subprocess.Popen(
             list(cmd),
             cwd=str(cwd or self.repo_dir),
@@ -804,7 +818,7 @@ class AutopilotDaemonSupervisor:
             text=True,
             encoding="utf-8",
             errors="replace",
-            **windows_silent_subprocess_kwargs(),
+            **extra_kwargs,
         )
         state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
         if isinstance(state, dict):
@@ -1209,6 +1223,31 @@ class AutopilotDaemonSupervisor:
                 "shifts_dir": str(self.shifts_dir),
                 "subsystem": name,
             }
+            state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
+            if (
+                name in SUBPROCESS_ISOLATED_SUBSYSTEMS
+                and not dry_run
+                and isinstance(state, dict)
+            ):
+                code = (
+                    "import importlib, json, sys; from pathlib import Path; "
+                    "mod = importlib.import_module(sys.argv[1]); "
+                    "fn = getattr(mod, sys.argv[2]); "
+                    "res = fn(Path(sys.argv[3]), json.loads(sys.argv[4])); "
+                    "print(json.dumps(res if isinstance(res, dict) else {'status': 'ok', 'result': res}))"
+                )
+                return self._run_killable_subprocess(
+                    [
+                        sys.executable,
+                        "-c",
+                        code,
+                        run_fn.__module__,
+                        run_fn.__name__,
+                        str(self.repo_dir),
+                        json.dumps(context),
+                    ],
+                    cwd=self.repo_dir,
+                )
             res = run_fn(self.repo_dir, context)
             return res if isinstance(res, dict) else {"status": "ok", "result": res}
 

@@ -314,6 +314,11 @@ def release_train_lock(
                         fcntl.flock(lock, fcntl.LOCK_UN)
                 except OSError:
                     pass
+    if acquired:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -765,7 +770,7 @@ class ReleaseTrainController:
         self.worktree_path = None
 
     def _recover_abandoned_release_branch(self) -> None:
-        """Remove an abandoned local release branch/worktree if the tag is absent on origin."""
+        """Remove an abandoned automated release branch/worktree only when origin confirms tag absence."""
         branch_ref = f"refs/heads/{self.release_branch}"
         has_local = self._run_cmd(
             ["git", "show-ref", "--verify", "--quiet", branch_ref],
@@ -777,8 +782,11 @@ class ReleaseTrainController:
             ["git", "ls-remote", "--tags", "origin", f"refs/tags/{self.tag}"],
             cwd=self.repo_root,
         )
-        if remote_tag.returncode == 0 and remote_tag.stdout.strip():
+        # Fail-closed: require a successful remote query confirming the tag does not exist.
+        if remote_tag.returncode != 0 or remote_tag.stdout.strip():
             return
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        expected_prefix = f"fractalpus-rel-{self.config.version}-"
         wt_list = self._run_cmd(
             ["git", "worktree", "list", "--porcelain"],
             cwd=self.repo_root,
@@ -789,11 +797,18 @@ class ReleaseTrainController:
                 if line.startswith("worktree "):
                     current_wt = line[len("worktree ") :].strip()
                 elif line.strip() == f"branch {branch_ref}" and current_wt:
-                    if Path(current_wt).resolve() != self.repo_root.resolve():
-                        self._run_cmd(
-                            ["git", "worktree", "remove", "--force", current_wt],
-                            cwd=self.repo_root,
-                        )
+                    wt_path = Path(current_wt).resolve()
+                    is_managed_temp = (
+                        wt_path.parent == temp_root
+                        and wt_path.name.startswith(expected_prefix)
+                    )
+                    if not is_managed_temp:
+                        # Never delete a developer's own worktree.
+                        return
+                    self._run_cmd(
+                        ["git", "worktree", "remove", "--force", current_wt],
+                        cwd=self.repo_root,
+                    )
                     current_wt = None
                 elif not line.strip():
                     current_wt = None

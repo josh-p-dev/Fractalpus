@@ -186,8 +186,13 @@ def test_supervisor_common_atomic_write_text_retries_windows_winerror_32_and_per
     assert target.read_text(encoding="utf-8") == '{"ok": true}\n'
 
 
-def test_release_train_recovers_abandoned_local_branch_and_dirty_worktree(tmp_path: Path) -> None:
-    """cut_branch recovers an abandoned local release/vX.Y.Z branch + dirty worktree when tag is absent on origin."""
+def test_release_train_preserves_user_worktree_and_recovers_only_managed_temp_worktree(
+    tmp_path: Path,
+) -> None:
+    """_recover_abandoned_release_branch fails closed without origin and never deletes developer worktrees."""
+    bare_origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(bare_origin)], check=True, capture_output=True)
+
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
@@ -196,23 +201,46 @@ def test_release_train_recovers_abandoned_local_branch_and_dirty_worktree(tmp_pa
     (repo / "README.md").write_text("hello\n", encoding="utf-8")
     subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "remote", "add", "origin", str(bare_origin)], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=repo, check=True, capture_output=True)
 
-    # Simulate an abandoned release/v9.9.9 branch with a dirty attached worktree.
-    abandoned_wt = tmp_path / "abandoned-wt"
+    # 1. A developer's own dirty worktree on release/v9.9.9 must NEVER be deleted.
+    user_wt = tmp_path / "my-user-worktree"
     subprocess.run(
-        ["git", "worktree", "add", "-b", "release/v9.9.9", str(abandoned_wt), "HEAD"],
+        ["git", "worktree", "add", "-b", "release/v9.9.9", str(user_wt), "HEAD"],
         cwd=repo,
         check=True,
         capture_output=True,
     )
-    (abandoned_wt / "README.md").write_text("dirty\n", encoding="utf-8")
+    (user_wt / "README.md").write_text("unsaved user work\n", encoding="utf-8")
 
     cfg = ReleaseTrainConfig(version="9.9.9", base_ref="HEAD", repo_root=repo, dry_run=False)
     train = ReleaseTrainController(cfg)
+    train._recover_abandoned_release_branch()
+    assert user_wt.is_dir()
+    assert (user_wt / "README.md").read_text(encoding="utf-8") == "unsaved user work\n"
+
+    # Clean up user worktree so we can test managed temp worktree recovery.
+    subprocess.run(["git", "worktree", "remove", "--force", str(user_wt)], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "branch", "-D", "release/v9.9.9"], cwd=repo, check=True, capture_output=True)
+
+    # 2. A managed temp worktree (fractalpus-rel-9.9.9-*) IS recovered when origin confirms tag absence.
+    import tempfile
+
+    managed_wt = Path(tempfile.mkdtemp(prefix="fractalpus-rel-9.9.9-"))
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "release/v9.9.9", str(managed_wt), "HEAD"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    (managed_wt / "README.md").write_text("aborted release\n", encoding="utf-8")
+
     try:
         sha = train.cut_branch()
         assert sha
         assert train.worktree_path is not None and train.worktree_path.is_dir()
+        assert not managed_wt.exists()
     finally:
         train._cleanup_worktree()
         train._rollback_refs()

@@ -6,7 +6,7 @@ Pure Python 3.10+ stdlib module with zero external dependencies and zero invente
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 from typing import Any
@@ -246,6 +246,10 @@ class PersonaPromptCompiler:
         regime: str = "divergent",
         craft_lens: str = "",
         role: str = "",
+        hat_ids: Sequence[str] = (),
+        why: Sequence[str] = (),
+        how: Sequence[str] = (),
+        specialist_memory: str = "",
     ) -> str:
         vec = (
             pole_code
@@ -272,9 +276,29 @@ class PersonaPromptCompiler:
         if norm_role == "oss_diplomat":
             lines.append(_OSS_DIPLOMAT_GUARD)
 
+        cleaned_hats = tuple(dict.fromkeys(str(h).strip() for h in hat_ids if str(h).strip()))
+        if cleaned_hats:
+            lines.append(
+                f"Hats (additive, never wipe identity or expand tool/authority permissions): "
+                f"{', '.join(cleaned_hats)}."
+            )
+
         cleaned_lens = str(craft_lens or "").strip()
         if cleaned_lens:
             lines.append(cleaned_lens)
+
+        cleaned_mem = str(specialist_memory or "").strip()
+        if cleaned_mem:
+            lines.append(cleaned_mem)
+
+        for item in why:
+            s = " ".join(str(item or "").split()).strip()
+            if s:
+                lines.append(f"- WHY: {s}")
+        for item in how:
+            s = " ".join(str(item or "").split()).strip()
+            if s:
+                lines.append(f"- HOW: {s}")
 
         return "\n".join(lines)
 
@@ -286,14 +310,22 @@ def compile_persona_prompt(
     regime: str = "divergent",
     craft_lens: str = "",
     role: str = "",
+    hat_ids: Sequence[str] = (),
+    why: Sequence[str] = (),
+    how: Sequence[str] = (),
+    specialist_memory: str = "",
 ) -> str:
-    """Compile a PersonaLLM prompt with positional seat & regime guard (zero 400-char guillotine)."""
+    """Compile a PersonaLLM prompt with positional seat, regime guard, additive hats & WHY/HOW."""
     return PersonaPromptCompiler.compile(
         pole_code,
         seat=seat,
         regime=regime,
         craft_lens=craft_lens,
         role=role,
+        hat_ids=hat_ids,
+        why=why,
+        how=how,
+        specialist_memory=specialist_memory,
     )
 
 

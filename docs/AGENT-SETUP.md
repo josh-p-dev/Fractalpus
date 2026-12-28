@@ -132,7 +132,7 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus `topology.sniper_max_files: 20` — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `151` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `30` bundled skills · `78` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
+> - **Verified Surface Parity:** `152` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `30` bundled skills · `78` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Latest Highlights (`v5.3.7` from `CHANGELOG.md`):**
 >   - **P0 Downstream Auto-Gate Unblock (`#3668-A` `#3674`, `#3668-B` `#3672`):** Made Codex/Astra, pre-PR receipt, and plan-contract gates opt-in for downstream repos, with graceful Astra skip when `codex` is not…
 >   - **P4-A Gen-2 README & Living Docs SSOT (`#3611` `#3689`):** Updated repository README and living-doc headers/references to Gen-2 architecture and current CLI/role/skill counts.
@@ -145,9 +145,9 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 
 ---
 
-## 4. Native CLI Reference (All 151 Top-Level Commands — v5.3.7)
+## 4. Native CLI Reference (All 152 Top-Level Commands — v5.3.7)
 
-Fractalpus `v5.3.7` exposes **151 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v5.3.7` exposes **152 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 
@@ -184,6 +184,7 @@ Key nested v3 surfaces:
 | `fractalpus blackboard` | `[--state-dir <dir>] [--json]` | Inspect `StigmergicBlackboard` and `CausalGraveyard` state |
 | `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | Jira-grade GitHub Epics, native Sub-Issues, status transitions, self-healing drift audit, and wave plan application |
 | `fractalpus consent-onboarding` | `[options]` | Universal consent-first onboarding discovery CLI |
+| `fractalpus do` | `"<intent>" [--path P ...] [--dry-run] [--no-auto-compose] [--escape-reason R] [--json]` \| `stage --status\|--promote\|--demote` | Thin cellular S0/S1/S2 intent router with HMAC-signed `do.receipt.v1` receipts, circuit-breaker pin rollback, and `<100ms` stage demotion |
 | `fractalpus gh-portal` | `plan`, `screen`, `file-issue`, `mint-epic` | Composable 3-gear GitHub Issues & Mega-Epics organ (Blood S0 scrubber/validator + Jev S1 dedup/atomicity + DeepSeek S2 planner) |
 | `fractalpus hunt-smartscripts` | `scan\|synthesize\|tune-jev\|reflex-check` | Autonomic repo-specific SmartScript hunter, gravity-well composition reflex, and Jev 1.16.0 empirical tuner |
 | `fractalpus intervention-credit` | `[options]` | SS-31 intervention-aware credit attribution CLI |

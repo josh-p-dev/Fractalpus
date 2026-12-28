@@ -8,6 +8,8 @@ refresh after an Antigravity host restart.
 
 from __future__ import annotations
 
+import threading
+
 from ._shared import (
     _atomic_write_json,
     _manifest_file_lock,
@@ -18,6 +20,31 @@ from ._shared import (
     time,
     timezone,
 )
+
+_PUBLISH_CACHE_TTL_S = 30.0
+_PUBLISHED_CACHE_LOCK = threading.Lock()
+_PUBLISHED_ENDPOINT_CACHE: dict[str, tuple[str, str, float]] = {}
+
+
+def clear_published_endpoint_cache() -> None:
+    """Clear the in-process published endpoint memoization cache (used by tests)."""
+    with _PUBLISHED_CACHE_LOCK:
+        _PUBLISHED_ENDPOINT_CACHE.clear()
+
+
+def _ep_cache_key(ep_path: pathlib.Path) -> str:
+    return os.path.normcase(os.path.abspath(str(ep_path)))
+
+
+def _endpoint_matches_on_disk(ep_path: pathlib.Path, addr: str, csrf: str) -> bool:
+    if not ep_path.is_file():
+        return False
+    existing = json.loads(ep_path.read_text(encoding="utf-8-sig"))
+    return (
+        isinstance(existing, dict)
+        and str(existing.get("address") or "").strip() == addr
+        and str(existing.get("token") or "").strip() == csrf
+    )
 
 
 def _cs_endpoint_path(ops_dir: pathlib.Path | str | None = None) -> pathlib.Path:
@@ -46,31 +73,44 @@ def publish_cs_endpoint(
     if os.environ.get("PYTEST_CURRENT_TEST") and ops_dir is None and not os.environ.get("FRACTALPUS_CS_ENDPOINT_FILE"):
         return False
     ep_path = _cs_endpoint_path(ops_dir)
+    cache_key = _ep_cache_key(ep_path)
+    now_mono = time.monotonic()
+    with _PUBLISHED_CACHE_LOCK:
+        cached = _PUBLISHED_ENDPOINT_CACHE.get(cache_key)
+        if cached is not None and cached[0] == addr and cached[1] == csrf and (now_mono - cached[2]) < _PUBLISH_CACHE_TTL_S:
+            return False
     if ops_dir is None and not os.environ.get("FRACTALPUS_CS_ENDPOINT_FILE") and not ep_path.parent.is_dir():
         return False
     try:
-        if ep_path.is_file():
-            existing = json.loads(ep_path.read_text(encoding="utf-8-sig"))
-            if (
-                isinstance(existing, dict)
-                and str(existing.get("address") or "").strip() == addr
-                and str(existing.get("token") or "").strip() == csrf
-            ):
-                return False
+        if _endpoint_matches_on_disk(ep_path, addr, csrf):
+            with _PUBLISHED_CACHE_LOCK:
+                _PUBLISHED_ENDPOINT_CACHE[cache_key] = (addr, csrf, time.monotonic())
+            return False
         ep_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "address": addr,
-            "token": csrf,
-            "updated_epoch": time.time(),
-            "updated_utc": datetime.now(timezone.utc).isoformat(),
-        }
         with _manifest_file_lock(ep_path.with_suffix(".lock")):
+            check_mono = time.monotonic()
+            with _PUBLISHED_CACHE_LOCK:
+                cached = _PUBLISHED_ENDPOINT_CACHE.get(cache_key)
+                if cached is not None and cached[0] == addr and cached[1] == csrf and (check_mono - cached[2]) < _PUBLISH_CACHE_TTL_S:
+                    return False
+            if _endpoint_matches_on_disk(ep_path, addr, csrf):
+                with _PUBLISHED_CACHE_LOCK:
+                    _PUBLISHED_ENDPOINT_CACHE[cache_key] = (addr, csrf, time.monotonic())
+                return False
+            payload = {
+                "address": addr,
+                "token": csrf,
+                "updated_epoch": time.time(),
+                "updated_utc": datetime.now(timezone.utc).isoformat(),
+            }
             _atomic_write_json(ep_path, payload)
         if os.name != "nt":
             try:
                 os.chmod(ep_path, 0o600)
             except OSError:
                 pass
+        with _PUBLISHED_CACHE_LOCK:
+            _PUBLISHED_ENDPOINT_CACHE[cache_key] = (addr, csrf, time.monotonic())
         return True
     except Exception:
         return False

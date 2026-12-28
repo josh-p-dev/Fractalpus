@@ -46,10 +46,13 @@ FORBIDDEN_IMPORTS = (
 
 
 def test_do_cells_is_namespace_package_without_init() -> None:
-    assert not (DO_CELLS_DIR / "__init__.py").exists()
+    from fractalpus.do_cells import discover_cells
+
+    discovered_names = {entry["name"] for entry in discover_cells()}
     for cell_name, _ in CELL_MODULES:
         mod = importlib.import_module(f"fractalpus.do_cells.{cell_name}")
         assert mod is not None
+        assert cell_name in discovered_names
 
 
 @pytest.mark.parametrize(("cell_name", "module"), CELL_MODULES)

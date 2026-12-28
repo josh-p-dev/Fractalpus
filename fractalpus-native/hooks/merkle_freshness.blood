@@ -1,0 +1,531 @@
+namespace fractalpus_hooks
+
+// Pure-Blood deterministic FIPS-180-4 SHA-256 & Merkle context freshness gate (GEN3-FM-08).
+// Hazard Guard #4: untrusted JSON parsed strictly via `std.SecureMap` (`parse_json_object_secure`).
+// Hazard Guard #5: zero unaudited `std.crypto` / `pkg/merkle`.
+// Hazard Guard #6: zero `std.Unsafe`.
+
+@overflow(wrap)
+priv fn mk_u32_add(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+priv fn mk_rotr(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32 - n))
+}
+
+priv fn mk_bit_not(x: u32) -> u32 {
+    x ^ 0xffffffff
+}
+
+priv fn mk_sha256_k() -> Vec<u32> {
+    [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ]
+}
+
+priv fn mk_hex_nibble(v: u32) -> u8 {
+    let n = v & 0xf
+    if n < 10 {
+        (48 + n).to_u8()
+    } else {
+        (87 + n).to_u8()
+    }
+}
+
+priv fn mk_push_u32_hex(mut out: std.bytes.Bytes, x: u32) {
+    out.push_byte(mk_hex_nibble(x >> 28))
+    out.push_byte(mk_hex_nibble(x >> 24))
+    out.push_byte(mk_hex_nibble(x >> 20))
+    out.push_byte(mk_hex_nibble(x >> 16))
+    out.push_byte(mk_hex_nibble(x >> 12))
+    out.push_byte(mk_hex_nibble(x >> 8))
+    out.push_byte(mk_hex_nibble(x >> 4))
+    out.push_byte(mk_hex_nibble(x))
+}
+
+priv fn mk_read_u32_be(buf: [u8], off: u64) -> u32 {
+    let b0 = buf[off].to_u32()
+    let b1 = buf[off + 1].to_u32()
+    let b2 = buf[off + 2].to_u32()
+    let b3 = buf[off + 3].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+/// Pure-Blood FIPS-180-4 SHA-256 returning 64-char lowercase hex digest.
+priv fn mk_sha256_bytes_with_k(data: [u8], k: [u32]) -> str {
+    let orig_len = data.len()
+    let bit_len: u64 = orig_len * 8
+    let padded = std.bytes.Bytes.with_capacity(orig_len + 72)
+    padded.push_bytes(data)
+    padded.push_byte(0x80)
+    while (padded.len() % 64) != 56 {
+        padded.push_byte(0)
+    }
+    padded.push_u64_be(bit_len)
+
+    let pv = padded.view_of()
+    let total_len = pv.len()
+
+    let h0: u32 = 0x6a09e667
+    let h1: u32 = 0xbb67ae85
+    let h2: u32 = 0x3c6ef372
+    let h3: u32 = 0xa54ff53a
+    let h4: u32 = 0x510e527f
+    let h5: u32 = 0x9b05688c
+    let h6: u32 = 0x1f83d9ab
+    let h7: u32 = 0x5be0cd19
+
+    let w = Vec.filled<u32>(64, 0)
+
+    loop (off: u64 = 0) {
+        if off >= total_len {
+            break
+        }
+        loop (i: u64 = 0) {
+            if i >= 16 {
+                break
+            }
+            w[i] = mk_read_u32_be(pv, off + (i * 4))
+            continue(i + 1)
+        }
+        loop (i: u64 = 16) {
+            if i >= 64 {
+                break
+            }
+            let wm15 = w[i - 15]
+            let wm2 = w[i - 2]
+            let s0 = mk_rotr(wm15, 7) ^ mk_rotr(wm15, 18) ^ (wm15 >> 3)
+            let s1 = mk_rotr(wm2, 17) ^ mk_rotr(wm2, 19) ^ (wm2 >> 10)
+            w[i] = mk_u32_add(mk_u32_add(w[i - 16], s0), mk_u32_add(w[i - 7], s1))
+            continue(i + 1)
+        }
+
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let h = h7
+
+        loop (i: u64 = 0) {
+            if i >= 64 {
+                break
+            }
+            let s1 = mk_rotr(e, 6) ^ mk_rotr(e, 11) ^ mk_rotr(e, 25)
+            let ch = (e & f) ^ (mk_bit_not(e) & g)
+            let temp1 = mk_u32_add(
+                mk_u32_add(h, s1),
+                mk_u32_add(ch, mk_u32_add(k[i], w[i])),
+            )
+            let s0 = mk_rotr(a, 2) ^ mk_rotr(a, 13) ^ mk_rotr(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = mk_u32_add(s0, maj)
+
+            h = g
+            g = f
+            f = e
+            e = mk_u32_add(d, temp1)
+            d = c
+            c = b
+            b = a
+            a = mk_u32_add(temp1, temp2)
+            continue(i + 1)
+        }
+
+        h0 = mk_u32_add(h0, a)
+        h1 = mk_u32_add(h1, b)
+        h2 = mk_u32_add(h2, c)
+        h3 = mk_u32_add(h3, d)
+        h4 = mk_u32_add(h4, e)
+        h5 = mk_u32_add(h5, f)
+        h6 = mk_u32_add(h6, g)
+        h7 = mk_u32_add(h7, h)
+        continue(off + 64)
+    }
+
+    let hex = std.bytes.Bytes.with_capacity(64)
+    mk_push_u32_hex(mut hex, h0)
+    mk_push_u32_hex(mut hex, h1)
+    mk_push_u32_hex(mut hex, h2)
+    mk_push_u32_hex(mut hex, h3)
+    mk_push_u32_hex(mut hex, h4)
+    mk_push_u32_hex(mut hex, h5)
+    mk_push_u32_hex(mut hex, h6)
+    mk_push_u32_hex(mut hex, h7)
+    hex.to_str() ?? ""
+}
+
+priv fn mk_sha256_bytes(data: [u8]) -> str {
+    let k = mk_sha256_k()
+    mk_sha256_bytes_with_k(data, k.view_of())
+}
+
+priv fn mk_sha256_str(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    mk_sha256_bytes(raw.view_of())
+}
+
+priv fn mk_sha256_str_with_k(s: str, k: [u32]) -> str {
+    let raw = std.bytes.of_str(s)
+    mk_sha256_bytes_with_k(raw.view_of(), k)
+}
+
+priv fn mk_norm_path(p: str) -> str {
+    p.replace("\\", "/")
+}
+
+priv fn mk_cmp_str(a: str, b: str) -> Ordering {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return .Less
+        }
+        if ba > bb {
+            return .Greater
+        }
+        continue(i + 1)
+    }
+    if na < nb {
+        .Less
+    } else if na > nb {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv struct MkFileSpec {
+    raw_path: str,
+    norm_path: str,
+    expected_sha: str,
+}
+
+priv struct MkLeaf {
+    norm_path: str,
+    actual_sha: str,
+}
+
+priv fn mk_compute_root_with_k(mut leaves: Vec<MkLeaf>, k: [u32]) -> str {
+    if leaves.is_empty() {
+        return mk_sha256_str_with_k("", k)
+    }
+    leaves.sort_by { a, b => mk_cmp_str(a.norm_path, b.norm_path) }
+    let level: Vec<str> = []
+    for leaf in leaves {
+        let h = mk_sha256_str_with_k("${leaf.norm_path}:${leaf.actual_sha}", k)
+        level.push(move h)
+    }
+    while level.len() > 1 {
+        let next_level: Vec<str> = []
+        let n = level.len()
+        loop (i: u64 = 0) {
+            if i >= n {
+                break
+            }
+            let left = level[i].clone()
+            let right = if (i + 1) < n { level[i + 1].clone() } else { left.clone() }
+            let parent = mk_sha256_str_with_k("$left:$right", k)
+            next_level.push(move parent)
+            continue(i + 2)
+        }
+        level = next_level
+    }
+    level[0].clone()
+}
+
+priv fn mk_json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn mk_json_str_array(mut items: Vec<str>) -> str {
+    items.sort_by { a, b => mk_cmp_str(a, b) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91)
+    let n = items.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if i > 0 {
+            out.push_byte(44)
+        }
+        out.push_byte(34)
+        out.push_str(mk_json_escape(items[i]))
+        out.push_byte(34)
+        continue(i + 1)
+    }
+    out.push_byte(93)
+    out.to_str() ?? "[]"
+}
+
+priv fn mk_emit_result(
+    fresh: bool,
+    code: str,
+    mut stale_paths: Vec<str>,
+    mut missing_paths: Vec<str>,
+    computed_root: str,
+) -> u8 needs { std.sys.Stdio } {
+    let fresh_s = if fresh { "true" } else { "false" }
+    let stale_json = mk_json_str_array(mut stale_paths)
+    let missing_json = mk_json_str_array(mut missing_paths)
+    let root_esc = mk_json_escape(computed_root)
+    let code_esc = mk_json_escape(code)
+    let line = "{\"fresh\":$fresh_s,\"code\":\"$code_esc\",\"stale_paths\":$stale_json,\"missing_paths\":$missing_json,\"computed_merkle_root\":\"$root_esc\"}"
+    let _ok = write_json_line(line)
+    if fresh { 0 } else { 1 }
+}
+
+priv fn mk_emit_error(code: str) -> u8 needs { std.sys.Stdio } {
+    let empty_stale: Vec<str> = []
+    let empty_missing: Vec<str> = []
+    mk_emit_result(false, code, mut empty_stale, mut empty_missing, "")
+}
+
+priv fn mk_extract_file_specs(root: std.SecureMap<str, std.json.Value>) -> Vec<MkFileSpec> {
+    let specs: Vec<MkFileSpec> = []
+    let .Some(files_v) = root.get_view_str("files") else { return specs }
+    if files_v.is_array() {
+        let n = files_v.len()
+        loop (i: u64 = 0) {
+            if i >= n {
+                break
+            }
+            if files_v.at_view(i) is .Some(item) {
+                if item.is_object() {
+                    let raw_p = val_get_str(item, "path").trim()
+                    if !raw_p.is_empty() {
+                        let exp = ascii_lower(val_get_str(item, "sha256").trim())
+                        specs.push(MkFileSpec {
+                            raw_path: raw_p.clone(),
+                            norm_path: mk_norm_path(raw_p),
+                            expected_sha: exp,
+                        })
+                    }
+                }
+            }
+            continue(i + 1)
+        }
+    } else if files_v.is_object() {
+        match files_v {
+            .Object { keys, values } => {
+                let n = keys.len()
+                loop (i: u64 = 0) {
+                    if i >= n {
+                        break
+                    }
+                    let raw_p = keys.get(i).trim()
+                    if !raw_p.is_empty() {
+                        let v = values.get(i)
+                        let exp = match v.as_str_view() {
+                            .Some(sv) => ascii_lower(sv.to_owned().trim()),
+                            .None => "",
+                        }
+                        specs.push(MkFileSpec {
+                            raw_path: raw_p.clone(),
+                            norm_path: mk_norm_path(raw_p),
+                            expected_sha: exp,
+                        })
+                    }
+                    continue(i + 1)
+                }
+            }
+            _ => {}
+        }
+    }
+    specs
+}
+
+priv fn mk_read_input_json(args: [str]) -> Option<str> needs { std.sys.Stdio } {
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let arg = args[i]
+        if arg == "--input-json" {
+            if (i + 1) < n {
+                return .Some(args[i + 1].clone())
+            }
+            return .None
+        }
+        if arg.starts_with("--input-json=") {
+            let tail: view str = arg[13..]
+            return .Some(tail.to_owned())
+        }
+        continue(i + 1)
+    }
+    read_stdin_text()
+}
+
+priv fn mk_parse_iters(args: [str]) -> u64 {
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let arg = args[i]
+        if arg == "--iters" && (i + 1) < n {
+            let parsed = std.num.parse_u64(args[i + 1].trim()) ?? 0
+            if parsed > 0 {
+                return parsed
+            }
+        }
+        if arg.starts_with("--iters=") {
+            let tail: view str = arg[8..]
+            let parsed = std.num.parse_u64(tail.trim()) ?? 0
+            if parsed > 0 {
+                return parsed
+            }
+        }
+        continue(i + 1)
+    }
+    200
+}
+
+priv fn mk_percentile_us(sorted_us: [u64], pct: u64) -> u64 {
+    let n = sorted_us.len()
+    if n == 0 {
+        return 0
+    }
+    let idx = ((n - 1) * pct) / 100
+    sorted_us[idx]
+}
+
+priv fn mk_run_bench(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let iters = mk_parse_iters(args)
+    let k = mk_sha256_k()
+    let kv = k.view_of()
+    let samples_us: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let total_ns: u64 = 0
+    let last_root = ""
+
+    loop (i: u64 = 0) {
+        if i >= iters {
+            break
+        }
+        let t0 = std.sys.Clock.now()
+        let leaves: Vec<MkLeaf> = [
+            MkLeaf { norm_path: "a/alpha.blood", actual_sha: mk_sha256_str_with_k("alpha-payload-$i", kv) },
+            MkLeaf { norm_path: "b/beta.blood", actual_sha: mk_sha256_str_with_k("beta-payload-$i", kv) },
+            MkLeaf { norm_path: "c/gamma.blood", actual_sha: mk_sha256_str_with_k("gamma-payload-$i", kv) },
+        ]
+        last_root = mk_compute_root_with_k(mut leaves, kv)
+        let t1 = std.sys.Clock.now()
+        let dt_ns: u64 = if t1 >= t0 { t1 - t0 } else { 0 }
+        total_ns += dt_ns
+        samples_us.push(dt_ns / 1000)
+        continue(i + 1)
+    }
+
+    samples_us.sort()
+    let total_us = total_ns / 1000
+    let avg_us = if iters > 0 { total_us / iters } else { 0 }
+    let sv = samples_us.view_of()
+    let p50_us = mk_percentile_us(sv, 50)
+    let p95_us = mk_percentile_us(sv, 95)
+    let p99_us = mk_percentile_us(sv, 99)
+    let root_esc = mk_json_escape(last_root)
+    let line = "{\"ok\":true,\"iters\":$iters,\"total_us\":$total_us,\"avg_us\":$avg_us,\"p50_us\":$p50_us,\"p95_us\":$p95_us,\"p99_us\":$p99_us,\"last_root\":\"$root_esc\"}"
+    let _ok = write_json_line(line)
+    0
+}
+
+priv fn mk_run_verify(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    let .Some(raw_json) = mk_read_input_json(args) else {
+        return mk_emit_error("CONTEXT_STALE")
+    }
+    let root = try {
+        parse_json_object_secure(raw_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            return mk_emit_error("CONTEXT_STALE")
+        }
+        std.sys.IoError { .. } => {
+            return mk_emit_error("CONTEXT_STALE")
+        }
+    }
+
+    let _git_head = map_get_str(root, "git_head_sha").trim()
+    let expected_root = ascii_lower(map_get_str(root, "expected_merkle_root").trim())
+    let specs = mk_extract_file_specs(root)
+
+    let k = mk_sha256_k()
+    let kv = k.view_of()
+    let stale_paths: Vec<str> = []
+    let missing_paths: Vec<str> = []
+    let leaves: Vec<MkLeaf> = []
+
+    for spec in specs {
+        let bytes_opt: Option<Vec<u8>> = try {
+            let b = std.sys.Fs.read(spec.raw_path)?
+            .Some(b)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(file_bytes) = bytes_opt else {
+            missing_paths.push(spec.norm_path.clone())
+            continue
+        }
+        let actual_sha = mk_sha256_bytes_with_k(file_bytes.view_of(), kv)
+        if !spec.expected_sha.is_empty() && actual_sha != spec.expected_sha {
+            stale_paths.push(spec.norm_path.clone())
+        }
+        leaves.push(MkLeaf {
+            norm_path: spec.norm_path.clone(),
+            actual_sha: actual_sha,
+        })
+    }
+
+    let computed_root = mk_compute_root_with_k(mut leaves, kv)
+    let root_mismatch = !expected_root.is_empty() && expected_root != computed_root
+    let is_fresh = missing_paths.is_empty() && stale_paths.is_empty() && !root_mismatch
+    let code = if is_fresh { "OK" } else { "CONTEXT_STALE" }
+    mk_emit_result(is_fresh, code, mut stale_paths, mut missing_paths, computed_root)
+}
+
+/// Public CLI handler for `merkle-check`, where `args` is the slice AFTER `"merkle-check"`.
+pub fn run_merkle_check_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !args.is_empty() && args[0] == "bench" {
+        return mk_run_bench(args[1..])
+    }
+    mk_run_verify(args)
+}

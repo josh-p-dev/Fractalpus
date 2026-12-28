@@ -1,0 +1,14 @@
+{
+  "schema_version": "smartscript.v2.1",
+  "id": "verify-slice",
+  "uri": "depot://verify/slice",
+  "nozzle_module": "fractalpus.smartscripts.nozzles.verify_slice",
+  "description": "Run diff-scoped pytest, ruff, and anti_theater_guard in parallel with HMAC-signed do.receipt.v1 output.",
+  "mutates_when_apply": false,
+  "uses_jev": false,
+  "default_dry_run": false,
+  "maturity": {
+    "stage": 1,
+    "provenance": "s0_deterministic"
+  }
+}

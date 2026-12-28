@@ -11,6 +11,7 @@ from fractalpus.skills_mesh.skill_portals import (
     project_capability_portals,
     project_portal_dicts,
 )
+from fractalpus.smartscripts import auto_composer
 from fractalpus.smartscripts.auto_composer import PORTAL_CATALOG_KINDS, PortalNode
 
 
@@ -199,3 +200,90 @@ def test_real_repo_skills_project_cleanly_without_circular_imports() -> None:
     for edge in edges:
         assert edge["source"] != edge["target"]
         assert edge["port_types"]
+
+
+def test_discover_portal_catalog_dynamically_includes_skill_frontmatter(tmp_path: Path) -> None:
+    _write_skill(
+        tmp_path / "skills",
+        "delta-auditor",
+        """
+        name: delta-auditor
+        description: Audits diffs and emits structured risk reports.
+        consumes: [PatchBundleV1]
+        produces: [RiskReportV1]
+        cli_verb: fractalpus delta-auditor run
+        """,
+    )
+
+    catalog = auto_composer.discover_portal_catalog(tmp_path)
+    by_id = {node.id: node for node in catalog}
+
+    assert "skill:delta-auditor" in by_id
+    node = by_id["skill:delta-auditor"]
+    assert isinstance(node, PortalNode)
+    assert node.kind == "cli"
+    assert node.inputs == ("PatchBundleV1",)
+    assert node.outputs == ("RiskReportV1",)
+    assert node.command == "fractalpus delta-auditor run"
+
+
+def test_discover_portal_catalog_does_not_clobber_core_nodes_on_id_collision(tmp_path: Path) -> None:
+    index_dir = tmp_path / ".ops" / "smartscripts"
+    index_dir.mkdir(parents=True, exist_ok=True)
+    (index_dir / "capability_index.json").write_text(
+        json.dumps(
+            {
+                "scripts": [
+                    {
+                        "id": "skill:colliding-cap",
+                        "description": "Core SmartScript wins on collision.",
+                        "command": "fractalpus smartscripts run colliding-cap",
+                        "health_state": "healthy",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    _write_skill(
+        tmp_path / "skills",
+        "colliding-cap",
+        """
+        name: colliding-cap
+        description: Skill projection must not overwrite core node.
+        consumes: [OtherIn]
+        produces: [OtherOut]
+        """,
+    )
+
+    catalog = auto_composer.discover_portal_catalog(tmp_path)
+    matching = [node for node in catalog if node.id == "skill:colliding-cap"]
+    assert len(matching) == 1
+    assert matching[0].description == "Core SmartScript wins on collision."
+    assert matching[0].command == "fractalpus smartscripts run colliding-cap"
+
+
+def test_discover_portal_catalog_fails_open_on_malformed_skill_files(tmp_path: Path) -> None:
+    bad_skill_dir = tmp_path / "skills" / "broken-skill"
+    bad_skill_dir.mkdir(parents=True, exist_ok=True)
+    (bad_skill_dir / "SKILL.md").write_bytes(b"\xff\xfe---\nnot: [valid\n---\n")
+
+    bad_index = tmp_path / ".ops" / "skills_mesh_index.json"
+    bad_index.parent.mkdir(parents=True, exist_ok=True)
+    bad_index.write_text("{corrupt json", encoding="utf-8")
+
+    catalog = auto_composer.discover_portal_catalog(tmp_path)
+    by_id = {node.id: node for node in catalog}
+    assert "portal:embedded_s2" in by_id
+    assert "portal:jev_s1" in by_id
+
+
+def test_discover_portal_catalog_live_repo_exposes_skill_portals() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    catalog = auto_composer.discover_portal_catalog(repo_root)
+    skill_nodes = [node for node in catalog if node.id.startswith("skill:")]
+
+    assert skill_nodes, "Expected discover_portal_catalog(repo_root) to expose live skill:* nodes"
+    assert all(isinstance(node, PortalNode) for node in skill_nodes)
+    assert all(node.kind in PORTAL_CATALOG_KINDS for node in skill_nodes)

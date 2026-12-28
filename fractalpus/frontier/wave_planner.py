@@ -31,7 +31,28 @@ import time
 from typing import Any, Mapping, Sequence
 
 SCHEMA_VERSION = "fractalpus.frontier.wave_plan.v1"
-SNIPER_MAX_FILES_DEFAULT = 10
+
+
+def _load_canonical_sniper_max_files_default() -> int:
+    cfg_path = Path(__file__).resolve().parent.parent.parent / "fractalpus.config.json"
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return 20
+    if isinstance(data, dict):
+        for section in ("topology", "adaptive_topology"):
+            sec = data.get(section)
+            if (
+                isinstance(sec, dict)
+                and isinstance(sec.get("sniper_max_files"), int)
+                and not isinstance(sec.get("sniper_max_files"), bool)
+                and sec["sniper_max_files"] >= 1
+            ):
+                return int(sec["sniper_max_files"])
+    return 20
+
+
+SNIPER_MAX_FILES_DEFAULT = _load_canonical_sniper_max_files_default()
 
 _IGNORED_WALK_DIRS: frozenset[str] = frozenset(
     {
@@ -1730,7 +1751,12 @@ def _resolve_sniper_max_files(repo_root: Path, explicit: int | None) -> int:
             continue
         for section in ("topology", "adaptive_topology"):
             sec = data.get(section)
-            if isinstance(sec, dict) and isinstance(sec.get("sniper_max_files"), int) and sec["sniper_max_files"] >= 1:
+            if (
+                isinstance(sec, dict)
+                and isinstance(sec.get("sniper_max_files"), int)
+                and not isinstance(sec.get("sniper_max_files"), bool)
+                and sec["sniper_max_files"] >= 1
+            ):
                 return int(sec["sniper_max_files"])
     return SNIPER_MAX_FILES_DEFAULT
 

@@ -395,7 +395,18 @@ _PCP_ENGINE_ROLE_FALLBACKS: dict[str, str] = {
     "mutation_verifier": "skeptic",
     "blood_worker": "builder",
 }
-DEFAULT_SNIPER_MAX_FILES = 10
+def _canonical_sniper_max_files() -> int:
+    default_cfg = getattr(config_loader, "DEFAULT_CONFIG", None)
+    if isinstance(default_cfg, dict):
+        topo = default_cfg.get("topology")
+        if isinstance(topo, dict):
+            val = topo.get("sniper_max_files")
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+                return int(val)
+    return 20
+
+
+DEFAULT_SNIPER_MAX_FILES = _canonical_sniper_max_files()
 MAX_SNIPER_FILES = DEFAULT_SNIPER_MAX_FILES
 RESERVATION_TTL_SECONDS = 120
 

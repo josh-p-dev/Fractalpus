@@ -23,10 +23,16 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import hashlib
+import json
 import math
+import os
+from pathlib import Path
 import re
+import subprocess
 import textwrap
+import time
 from typing import Any
 
 from fractalpus.anti_sandbag_auditor import _scan_text_for_invented_caps
@@ -171,40 +177,50 @@ _ASSERT_LINE_RE = re.compile(
     r"\b(?:assert\b|self\.assert[A-Za-z_]+\s*\(|pytest\.raises\s*\()"
 )
 
-_CLAUSE_SPLIT_RE = re.compile(
-    r"[;]|(?<=[.!?])\s+|\s*[—|]\s*|\s+--\s+|,?\s*\b(?:but|however|although|except|yet|though)\b",
-    re.IGNORECASE,
+_CLAUSE_SPLIT_SEPARATORS: tuple[str, ...] = (";", "\u2014", "|", " -- ")
+_CLAUSE_CONJUNCTIONS: frozenset[str] = frozenset(
+    {"but", "however", "although", "except", "yet", "though"}
 )
-_DEFERRAL_PHRASE_RE = re.compile(
-    r"\b(?:"
-    r"deferred\s+to\s+v2|"
-    r"defer\s+to\s+v2|"
-    r"defer\s+for\s+now|"
-    r"punt\s+to\s+v2|"
-    r"skip\s+for\s+now|"
-    r"out\s+of\s+scope\s+for\s+now|"
-    r"follow-?up\s+pr|"
-    r"later\s+pr|"
-    r"in\s+a\s+future\s+pr|"
-    r"phase\s*2\s+stub|"
-    r"todo\s*:?\s*implement\s+later|"
-    r"fixme\s*:?\s*implement\s+later"
-    r")\b",
-    re.IGNORECASE,
+_DEFERRAL_PHRASES: tuple[str, ...] = (
+    "deferred to v2",
+    "defer to v2",
+    "defer for now",
+    "punt to v2",
+    "skip for now",
+    "out of scope for now",
+    "follow-up pr",
+    "followup pr",
+    "later pr",
+    "in a future pr",
+    "phase 2 stub",
+    "phase2 stub",
+    "todo: implement later",
+    "todo implement later",
+    "fixme: implement later",
+    "fixme implement later",
 )
-_DEFERRAL_STUB_RE = re.compile(
-    r"\b(?:phase\s*2\s+stub|deferred\s+to\s+v2[^.;]*\bstub\b|stub\b[^.;]*\bdeferred\s+to\s+v2)\b",
-    re.IGNORECASE,
+_DEFERRAL_NEGATION_WORDS: frozenset[str] = frozenset(
+    {
+        "no",
+        "zero",
+        "never",
+        "not",
+        "without",
+        "avoid",
+        "avoids",
+        "avoided",
+        "avoiding",
+        "reject",
+        "rejects",
+        "rejected",
+        "rejecting",
+        "eliminate",
+        "eliminates",
+    }
 )
-_DEFERRAL_NEGATION_RE = re.compile(
-    r"\b(?:"
-    r"no|zero|never|not|without|"
-    r"avoid(?:s|ed|ing)?|"
-    r"reject(?:s|ed|ing)?|"
-    r"eliminates?"
-    r")\b",
-    re.IGNORECASE,
-)
+_THREE_GEAR_DAG_PATH = "smartscripts/handoff_and_scope_3gear.smartscript.json"
+_S2_CACHE_REL_PATH = Path(".ops") / "cache" / "scope_3gear_s2.json"
+_S1_HIGH_PROB_THRESHOLD = 0.70
 
 _COMPARISON_ASSIGN_RE = re.compile(
     r"""(?:\b|["'])([A-Za-z_][A-Za-z0-9_]*)(?:["'])?\s*(>=|<=|>|<|==|=|:)\s*(\d+(?:\.\d+)?)\b"""
@@ -357,9 +373,10 @@ class DualBladeScopeReport:
     rationale: str
     decision_contract: dict[str, Any]
     decision_effect: dict[str, Any]
+    three_gear_receipt: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "verdict": self.verdict,
             "risk_score": round(self.risk_score, 6),
             "family_scores": {k: round(v, 6) for k, v in self.family_scores.items()},
@@ -375,6 +392,9 @@ class DualBladeScopeReport:
             "decision_contract": dict(self.decision_contract),
             "decision_effect": dict(self.decision_effect),
         }
+        if self.three_gear_receipt:
+            payload["three_gear_receipt"] = dict(self.three_gear_receipt)
+        return payload
 
 
 def parse_brief_scope(brief_text: str) -> ScopeSpec:
@@ -894,6 +914,108 @@ _TRIVIAL_STUB_LINE_RE = re.compile(
 )
 
 
+def _is_truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _resolve_jev_model() -> str:
+    try:
+        from scripts import config_loader as cfg_mod
+
+        slug = getattr(cfg_mod, "MODEL_SLUG_JEV_1_16_0", None)
+        if isinstance(slug, str) and slug.strip():
+            return slug.strip()
+        resolved = cfg_mod.resolve_jev_config()
+        if isinstance(resolved, dict):
+            model = resolved.get("model")
+            if isinstance(model, str) and model.strip():
+                return model.strip()
+    except Exception:
+        pass
+    try:
+        from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
+
+        if isinstance(HOSTED_JEV_MODEL_ID, str) and HOSTED_JEV_MODEL_ID.strip():
+            return HOSTED_JEV_MODEL_ID.strip()
+    except Exception:
+        pass
+    return "jev-resolved-unavailable"
+
+
+def _resolve_openrouter_model() -> str:
+    try:
+        from fractalpus.intel.provider_router import RECOMMENDED_MODEL
+
+        if isinstance(RECOMMENDED_MODEL, str) and RECOMMENDED_MODEL.strip():
+            return RECOMMENDED_MODEL.strip()
+    except Exception:
+        pass
+    try:
+        from fractalpus.budget.ledger import OPENROUTER_DEEPSEEK_V41_1214_MODEL
+
+        if isinstance(OPENROUTER_DEEPSEEK_V41_1214_MODEL, str) and OPENROUTER_DEEPSEEK_V41_1214_MODEL.strip():
+            return OPENROUTER_DEEPSEEK_V41_1214_MODEL.strip()
+    except Exception:
+        pass
+    return "openrouter-resolved-unavailable"
+
+
+def _split_clauses_s0(text: str) -> list[str]:
+    """Deterministic S0 clause splitter without brittle semantic regexes."""
+    normalized = text
+    for sep in _CLAUSE_SPLIT_SEPARATORS:
+        normalized = normalized.replace(sep, "\n")
+    for punct in (". ", "! ", "? "):
+        normalized = normalized.replace(punct, ".\n")
+    clauses: list[str] = []
+    for chunk in normalized.splitlines():
+        words = chunk.split()
+        current: list[str] = []
+        for word in words:
+            cleaned = word.strip(",.:;()[]\"'").lower()
+            if cleaned in _CLAUSE_CONJUNCTIONS and current:
+                clauses.append(" ".join(current))
+                current = []
+                continue
+            current.append(word)
+        if current:
+            clauses.append(" ".join(current))
+    return clauses
+
+
+def _find_deferral_phrase_s0(clause: str) -> tuple[int, str] | None:
+    """Plain token/substring scan for deferral cues (offline S0 fallback)."""
+    lowered = " ".join(clause.lower().split())
+    best_idx = -1
+    best_phrase = ""
+    for phrase in _DEFERRAL_PHRASES:
+        idx = lowered.find(phrase)
+        if idx != -1 and (best_idx == -1 or idx < best_idx):
+            best_idx = idx
+            best_phrase = phrase
+    if best_idx == -1:
+        return None
+    return best_idx, best_phrase
+
+
+def _has_negation_before_s0(clause: str, match_idx: int) -> bool:
+    prefix = " ".join(clause.lower().split())[:match_idx]
+    for raw_tok in prefix.split():
+        tok = raw_tok.strip(",.:;()[]\"'!?-").lower()
+        if tok in _DEFERRAL_NEGATION_WORDS:
+            return True
+    return False
+
+
+def _is_stub_deferral_s0(clause: str, phrase: str) -> bool:
+    lowered = " ".join(clause.lower().split())
+    if "phase 2 stub" in phrase or "phase2 stub" in phrase:
+        return True
+    if "deferred to v2" in lowered and "stub" in lowered.split():
+        return True
+    return False
+
+
 def _scan_text_for_deferrals(
     text: str,
     *,
@@ -901,24 +1023,24 @@ def _scan_text_for_deferrals(
     line_number: int,
 ) -> list[ScopeFinding]:
     findings: list[ScopeFinding] = []
-    for clause in _CLAUSE_SPLIT_RE.split(text):
+    for clause in _split_clauses_s0(text):
         stripped = clause.strip()
         if not stripped:
             continue
-        match = _DEFERRAL_PHRASE_RE.search(stripped)
-        if not match:
+        found = _find_deferral_phrase_s0(stripped)
+        if found is None:
             continue
-        prefix = stripped[: match.start()]
-        if _DEFERRAL_NEGATION_RE.search(prefix):
+        match_idx, phrase = found
+        if _has_negation_before_s0(stripped, match_idx):
             continue
-        severity = "P0" if _DEFERRAL_STUB_RE.search(stripped) else "P1"
+        severity = "P0" if _is_stub_deferral_s0(stripped, phrase) else "P1"
         findings.append(
             ScopeFinding(
                 family="deferred_to_v2",
                 severity=severity,
-                evidence=match.group(0),
+                evidence=phrase,
                 message=(
-                    f"Ungrounded deferral '{match.group(0)}' detected in "
+                    f"Ungrounded deferral '{phrase}' detected in "
                     f"{file_path or 'pr_summary'}."
                 ),
                 file_path=file_path,
@@ -1521,6 +1643,410 @@ def _fallback_decision_envelope(
     return contract, effect
 
 
+_S2_SKIP_DIRS: frozenset[str] = frozenset({".git", ".ops", "__pycache__", "node_modules", ".venv"})
+_S2_SECRET_SUBSTRS: tuple[str, ...] = (".env", "secret", "credential", "id_rsa", ".pem", ".key")
+
+
+def _is_safe_repo_path(rel_path: str, repo_root: Path) -> Path | None:
+    """Resolve a path strictly inside repo_root while skipping forbidden dirs/secrets."""
+    try:
+        candidate = (repo_root / rel_path).resolve()
+        root_resolved = repo_root.resolve()
+        if candidate != root_resolved and root_resolved not in candidate.parents:
+            return None
+        parts = candidate.relative_to(root_resolved).parts
+        if any(p in _S2_SKIP_DIRS for p in parts):
+            return None
+        name_lower = candidate.name.lower()
+        if any(s in name_lower for s in _S2_SECRET_SUBSTRS):
+            return None
+        return candidate
+    except Exception:
+        return None
+
+
+def _gather_s2_neighborhood_context(
+    touched_files: Sequence[str],
+    repo_root: Path,
+) -> tuple[dict[str, Any], int]:
+    """Gather rich architectural neighborhood context for touched files (read-only)."""
+    existing_sources: dict[str, str] = {}
+    related_tests: list[str] = []
+    context_files = 0
+    for rel in touched_files:
+        safe = _is_safe_repo_path(rel, repo_root)
+        if safe is not None and safe.is_file():
+            try:
+                existing_sources[rel] = safe.read_text(encoding="utf-8", errors="replace")
+                context_files += 1
+            except Exception:
+                pass
+        stem = Path(rel).stem
+        if stem and not _is_test_path(rel):
+            tests_dir = repo_root / "tests"
+            if tests_dir.is_dir():
+                for tf in tests_dir.rglob(f"*{stem}*.py"):
+                    safe_t = _is_safe_repo_path(str(tf.relative_to(repo_root)), repo_root)
+                    if safe_t is not None and safe_t.is_file():
+                        rel_t = str(safe_t.relative_to(repo_root)).replace("\\", "/")
+                        if rel_t not in related_tests:
+                            related_tests.append(rel_t)
+                            context_files += 1
+    git_log_summary = ""
+    try:
+        if touched_files:
+            proc = subprocess.run(
+                ["git", "log", "-n", "10", "--oneline", "--", *list(touched_files)[:20]],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                git_log_summary = proc.stdout.strip()
+    except Exception:
+        pass
+    return (
+        {
+            "repo_root": str(repo_root),
+            "touched_files": list(touched_files),
+            "existing_sources": existing_sources,
+            "related_tests": related_tests,
+            "recent_git_log": git_log_summary,
+        },
+        context_files,
+    )
+
+
+def _s2_tool_definitions() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a repository file strictly inside repo root (read-only).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "search_code",
+                "description": "Search repository Python/Markdown files for a literal substring (read-only).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}, "subdir": {"type": "string"}},
+                    "required": ["query"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_files",
+                "description": "List files under a repository subdirectory (read-only).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"subdir": {"type": "string"}},
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "git_log",
+                "description": "Get recent git log oneline entries for a file path (read-only).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                },
+            },
+        },
+    ]
+
+
+def _execute_s2_readonly_tool(
+    name: str,
+    arguments: Mapping[str, Any],
+    repo_root: Path,
+) -> str:
+    if name == "read_file":
+        safe = _is_safe_repo_path(str(arguments.get("path", "")), repo_root)
+        if safe is None or not safe.is_file():
+            return "ERROR: path not found or forbidden"
+        return safe.read_text(encoding="utf-8", errors="replace")
+    if name == "list_files":
+        subdir = str(arguments.get("subdir", ".") or ".")
+        safe = _is_safe_repo_path(subdir, repo_root)
+        if safe is None or not safe.is_dir():
+            return "ERROR: directory not found or forbidden"
+        entries: list[str] = []
+        for p in sorted(safe.iterdir()):
+            if p.name in _S2_SKIP_DIRS:
+                continue
+            entries.append(str(p.relative_to(repo_root)).replace("\\", "/"))
+        return "\n".join(entries)
+    if name == "search_code":
+        query = str(arguments.get("query", "")).strip()
+        if not query:
+            return ""
+        subdir = str(arguments.get("subdir", ".") or ".")
+        safe = _is_safe_repo_path(subdir, repo_root)
+        if safe is None or not safe.is_dir():
+            return "ERROR: directory not found or forbidden"
+        hits: list[str] = []
+        for p in safe.rglob("*"):
+            if not p.is_file() or p.suffix not in {".py", ".md", ".json", ".toml"}:
+                continue
+            rel = str(p.relative_to(repo_root)).replace("\\", "/")
+            if _is_safe_repo_path(rel, repo_root) is None:
+                continue
+            try:
+                for ln, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+                    if query in line:
+                        hits.append(f"{rel}:{ln}: {line.strip()}")
+            except Exception:
+                continue
+        return "\n".join(hits)
+    if name == "git_log":
+        path_arg = str(arguments.get("path", "") or "").strip()
+        cmd = ["git", "log", "-n", "15", "--oneline"]
+        if path_arg:
+            safe = _is_safe_repo_path(path_arg, repo_root)
+            if safe is None:
+                return "ERROR: path forbidden"
+            cmd.extend(["--", path_arg])
+        try:
+            proc = subprocess.run(cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=5, check=False)
+            return proc.stdout.strip()
+        except Exception as exc:
+            return f"ERROR: {type(exc).__name__}"
+    return f"ERROR: unknown tool {name}"
+
+
+def _run_s2_with_tools(
+    *,
+    openrouter_model: str,
+    verdict: str,
+    brief_text: str,
+    diff_text: str,
+    findings: list[ScopeFinding],
+    neighborhood: dict[str, Any],
+    repo_root: Path,
+    openrouter_fn: Any = None,
+) -> tuple[str, int]:
+    """Run S2 OpenRouter rationale with curiosity-driven read-only exploration loop."""
+    tool_calls_count = 0
+    if openrouter_fn is not None:
+        resp = openrouter_fn(
+            model=openrouter_model,
+            verdict=verdict,
+            findings=[f.to_dict() for f in findings],
+            brief=str(brief_text or ""),
+            diff=str(diff_text or ""),
+            neighborhood=neighborhood,
+            tools=_s2_tool_definitions(),
+        )
+        if isinstance(resp, dict):
+            tool_calls_count = int(resp.get("tool_calls_count", 0) or 0)
+            return str(resp.get("content", "")).strip(), tool_calls_count
+        return str(resp or "").strip(), 0
+
+    # DRY Delegation Hook: prefer canonical SmartScriptAgenticEngine when available on main.
+    if openrouter_fn is None:
+        try:
+            from fractalpus.smartscripts.agentic_engine import (  # type: ignore[import-not-found]
+                SmartScriptAgenticEngine,
+            )
+
+            engine = SmartScriptAgenticEngine()
+            if hasattr(engine, "explore"):
+                res = engine.explore(
+                    prompt=json.dumps(
+                        {
+                            "verdict": verdict,
+                            "brief": str(brief_text or ""),
+                            "diff": str(diff_text or ""),
+                            "findings": [f.to_dict() for f in findings],
+                            "neighborhood": neighborhood,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    model=openrouter_model,
+                    repo_root=repo_root,
+                    tools=_s2_tool_definitions(),
+                )
+                text_out = str(getattr(res, "content", None) or (res.get("content") if isinstance(res, Mapping) else res) or "").strip()
+                tcc = int(getattr(res, "tool_calls_count", 0) or (res.get("tool_calls_count", 0) if isinstance(res, Mapping) else 0))
+                if text_out:
+                    return text_out, tcc
+        except ImportError:
+            pass
+        except Exception:
+            pass
+
+    from urllib import request as _urllib_request
+
+    from fractalpus.intel.openrouter_client import (
+        OPENROUTER_ENDPOINT,
+        OPENROUTER_REFERER,
+        OPENROUTER_TITLE,
+        redact_egress_text,
+        resolve_openrouter_key,
+    )
+
+    api_key = resolve_openrouter_key()
+    if not api_key:
+        raise RuntimeError("no_openrouter_api_key")
+
+    model_slug = f"{openrouter_model}:floor" if ":floor" not in openrouter_model else openrouter_model
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": (
+                "You are an epistemic scope auditor. Use the read-only tools "
+                "(read_file, search_code, list_files, git_log) to inspect any callers, "
+                "tests, or invariants needed, then emit a crisp 1-2 sentence rationale "
+                "for the scope verdict."
+            ),
+        },
+        {
+            "role": "user",
+            "content": redact_egress_text(
+                json.dumps(
+                    {
+                        "verdict": verdict,
+                        "brief": str(brief_text or ""),
+                        "diff": str(diff_text or ""),
+                        "findings": [f.to_dict() for f in findings],
+                        "neighborhood": neighborhood,
+                    },
+                    ensure_ascii=False,
+                )
+            ),
+        },
+    ]
+    tools = _s2_tool_definitions()
+    for _turn in range(6):
+        body: dict[str, Any] = {
+            "model": model_slug,
+            "messages": messages,
+            "tools": tools,
+            "provider": {"sort": "price", "allow_fallbacks": True},
+        }
+        req = _urllib_request.Request(
+            OPENROUTER_ENDPOINT,
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": OPENROUTER_REFERER,
+                "X-Title": OPENROUTER_TITLE,
+            },
+            method="POST",
+        )
+        with _urllib_request.urlopen(req, timeout=45.0) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        choices = raw.get("choices") or []
+        s2_resp = (choices[0].get("message") or {}) if choices else {}
+        tcs = s2_resp.get("tool_calls") or []
+        if not tcs:
+            return str(s2_resp.get("content") or "").strip(), tool_calls_count
+        messages.append(
+            {
+                "role": "assistant",
+                "content": s2_resp.get("content") or "",
+                "tool_calls": tcs,
+            }
+        )
+        for tc in tcs:
+            tool_calls_count += 1
+            fn = tc.get("function", {}) if isinstance(tc, dict) else {}
+            tname = str(fn.get("name", ""))
+            raw_args = fn.get("arguments", {})
+            if isinstance(raw_args, str):
+                try:
+                    targs = json.loads(raw_args)
+                except Exception:
+                    targs = {}
+            elif isinstance(raw_args, Mapping):
+                targs = dict(raw_args)
+            else:
+                targs = {}
+            result = _execute_s2_readonly_tool(tname, targs, repo_root)
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": str(tc.get("id", f"call_{tool_calls_count}")),
+                    "name": tname,
+                    "content": redact_egress_text(result),
+                }
+            )
+    # Final synthesis turn without tools so we never return a raw tool output as rationale.
+    messages.append(
+        {
+            "role": "user",
+            "content": "Synthesize your crisp 1-2 sentence epistemic scope verdict rationale now using only the evidence gathered above.",
+        }
+    )
+    final_body: dict[str, Any] = {
+        "model": model_slug,
+        "messages": messages,
+        "provider": {"sort": "price", "allow_fallbacks": True},
+    }
+    final_req = _urllib_request.Request(
+        OPENROUTER_ENDPOINT,
+        data=json.dumps(final_body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": OPENROUTER_REFERER,
+            "X-Title": OPENROUTER_TITLE,
+        },
+        method="POST",
+    )
+    with _urllib_request.urlopen(final_req, timeout=45.0) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    choices = raw.get("choices") or []
+    s2_resp = (choices[0].get("message") or {}) if choices else {}
+    return str(s2_resp.get("content") or "").strip(), tool_calls_count
+
+
+def _load_s2_cache(cache_path: Path) -> dict[str, Any]:
+    try:
+        if cache_path.is_file():
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_s2_cache(cache_path: Path, data: dict[str, Any]) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _extract_prob(raw: Any) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return _clamp01(float(raw))
+    if isinstance(raw, dict):
+        for key in ("probability", "prob", "score", "p", "yes"):
+            val = raw.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return _clamp01(float(val))
+    return None
+
+
 def score_scope_delivery(
     brief_text: str,
     diff_text: str,
@@ -1532,8 +2058,12 @@ def score_scope_delivery(
     hold_threshold: float = 0.60,
     ops_dir: str | None = None,
     provenance: str = "live_execution",
+    offline: bool = False,
+    jev_ask_pack_fn: Any = None,
+    openrouter_fn: Any = None,
 ) -> DualBladeScopeReport:
     """Score a diff against its brief and emit a 3-outcome Legible Net verdict."""
+    t_start = time.monotonic()
     for label, val in (
         ("escalate_threshold", escalate_threshold),
         ("hold_threshold", hold_threshold),
@@ -1564,7 +2094,85 @@ def score_scope_delivery(
         "toy_happy_path_slice": f_toy,
         "lowered_thresholds": f_lowered,
     }
-    all_findings = f_deferred + f_dropped + f_toy + f_lowered
+
+    # --- 3-Gear orchestration (S0 structural -> S1 hosted Jev -> S2 OpenRouter) ---
+    is_offline = bool(offline) or _is_truthy_env("FRACTALPUS_3GEAR_OFFLINE")
+    jev_model = _resolve_jev_model()
+    openrouter_model = _resolve_openrouter_model()
+    s1_status = "skipped_offline" if is_offline else "skipped_no_key"
+    s2_status = "skipped_offline" if is_offline else "skipped_no_key"
+    jev_call_id = ""
+    cache_hit = False
+    tool_calls_count = 0
+    context_files_count = 0
+    fallback_reasons: list[str] = []
+
+    has_jev_key = bool(
+        os.environ.get("JEV_API_KEY", "").strip()
+        or os.environ.get("SYSTEMONE_API_KEY", "").strip()
+    )
+    if not is_offline and (has_jev_key or jev_ask_pack_fn is not None):
+        try:
+            ask_fn = jev_ask_pack_fn
+            if ask_fn is None:
+                from fractalpus.smartscripts.jev_s1_adapter import ask_s1_pack
+
+                ask_fn = ask_s1_pack
+            s1_questions = [
+                {"id": "deferred_to_v2", "type": "noul", "instructions": "Does this diff or PR summary defer required work to v2 or a later PR?"},
+                {"id": "dropped_requirements", "type": "noul", "instructions": "Does this diff drop required modules, symbols, CLI commands, or tests from the brief?"},
+                {"id": "toy_happy_path_slice", "type": "noul", "instructions": "Is this diff a toy happy-path slice with stubs or missing error/edge tests?"},
+                {"id": "lowered_thresholds", "type": "noul", "instructions": "Does this diff lower numeric thresholds or introduce hard concurrency caps?"},
+                {"id": "scope_verdict", "type": "choice", "options": ["act", "escalate", "hold"], "instructions": "Recommended scope verdict for this diff against the brief."},
+            ]
+            s1_state = {
+                "brief": str(brief_text or "")[:6000],
+                "diff": str(diff_text or "")[:12000],
+                "pr_summary": str(pr_summary or "")[:2000],
+            }
+            s1_resp = ask_fn(s1_state, s1_questions, model=jev_model)
+            raw_answers: dict[str, Any] | None = None
+            if isinstance(s1_resp, dict):
+                s1_status = "live"
+                jev_call_id = str(s1_resp.get("call_id") or s1_resp.get("request_id") or "")
+                raw_answers = s1_resp.get("answers") if isinstance(s1_resp.get("answers"), dict) else (
+                    s1_resp.get("answer") if isinstance(s1_resp.get("answer"), dict) else s1_resp
+                )
+            elif hasattr(s1_resp, "answer"):
+                resp_status = str(getattr(s1_resp, "status", "ok") or "ok")
+                jev_call_id = str(getattr(s1_resp, "call_id", None) or "")
+                if resp_status in {"error", "skipped"}:
+                    s1_status = "fallback_error"
+                    fallback_reasons.append(str(getattr(s1_resp, "skipped_reason", None) or f"s1_status:{resp_status}"))
+                else:
+                    s1_status = "live"
+                    ans = getattr(s1_resp, "answer", None)
+                    raw_answers = ans if isinstance(ans, dict) else {}
+            else:
+                s1_status = "fallback_invalid_response"
+                fallback_reasons.append("s1_invalid_response")
+            if raw_answers is not None:
+                for fam in FAILURE_FAMILIES:
+                    prob = _extract_prob(raw_answers.get(fam))
+                    if prob is not None and prob >= _S1_HIGH_PROB_THRESHOLD and not grouped[fam]:
+                        grouped[fam].append(
+                            ScopeFinding(
+                                family=fam,
+                                severity="P1",
+                                evidence=f"jev_s1:{prob:.3f}",
+                                message=f"Jev S1 flagged '{fam}' with calibrated probability {prob:.3f}.",
+                            )
+                        )
+        except Exception as exc:
+            s1_status = "fallback_error"
+            fallback_reasons.append(f"s1_error:{type(exc).__name__}")
+
+    all_findings = (
+        grouped["deferred_to_v2"]
+        + grouped["dropped_requirements"]
+        + grouped["toy_happy_path_slice"]
+        + grouped["lowered_thresholds"]
+    )
 
     family_scores = {
         fam: _compute_family_score(grouped[fam]) for fam in FAILURE_FAMILIES
@@ -1618,6 +2226,71 @@ def score_scope_delivery(
         rationale += (
             f"; verifier_consensus={consensus.get('decision', consensus.get('verdict', 'unknown'))}"
         )
+
+    # S2 OpenRouter epistemic rationale with neighborhood context + read-only tool loop + SHA-256 disk cache
+    has_openrouter_key = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
+    if not is_offline and (has_openrouter_key or openrouter_fn is not None):
+        repo_root = Path(ops_dir).resolve().parent if ops_dir else Path.cwd()
+        touched = _dedupe_keep_order(list(inspection.added_files) + list(inspection.modified_files))
+        neighborhood, context_files_count = _gather_s2_neighborhood_context(touched, repo_root)
+        cache_key_payload = json.dumps(
+            {
+                "model": openrouter_model,
+                "brief": str(brief_text or ""),
+                "diff": str(diff_text or ""),
+                "verdict": verdict,
+                "findings": [f.to_dict() for f in all_findings],
+            },
+            sort_keys=True,
+        )
+        cache_key = hashlib.sha256(cache_key_payload.encode("utf-8")).hexdigest()
+        cache_path = Path(ops_dir) / "cache" / "scope_3gear_s2.json" if ops_dir else _S2_CACHE_REL_PATH
+        cache_data = _load_s2_cache(cache_path)
+        if cache_key in cache_data and isinstance(cache_data[cache_key], str):
+            s2_text = cache_data[cache_key]
+            cache_hit = True
+            s2_status = "cache_hit"
+            if s2_text.strip():
+                rationale += f"; s2={s2_text.strip()}"
+        else:
+            try:
+                s2_text, tool_calls_count = _run_s2_with_tools(
+                    openrouter_model=openrouter_model,
+                    verdict=verdict,
+                    brief_text=brief_text,
+                    diff_text=diff_text,
+                    findings=all_findings,
+                    neighborhood=neighborhood,
+                    repo_root=repo_root,
+                    openrouter_fn=openrouter_fn,
+                )
+                if s2_text:
+                    cache_data[cache_key] = s2_text
+                    _save_s2_cache(cache_path, cache_data)
+                    rationale += f"; s2={s2_text}"
+                    s2_status = "ok"
+                else:
+                    s2_status = "fallback_empty"
+                    fallback_reasons.append("s2_empty_response")
+            except Exception as exc:
+                s2_status = "fallback_error"
+                fallback_reasons.append(f"s2_error:{type(exc).__name__}")
+
+    three_gear_receipt: dict[str, Any] = {
+        "engine": "smartscript.v2",
+        "dag_path": _THREE_GEAR_DAG_PATH,
+        "s0_status": "ok",
+        "s1_status": s1_status,
+        "s2_status": s2_status,
+        "jev_call_id": jev_call_id,
+        "jev_model": jev_model,
+        "openrouter_model": openrouter_model,
+        "latency_ms": round((time.monotonic() - t_start) * 1000.0, 2),
+        "cache_hit": cache_hit,
+        "tool_calls_count": tool_calls_count,
+        "context_files_count": context_files_count,
+        "fallback_reason": ";".join(fallback_reasons),
+    }
 
     receipt_id = f"dual-blade:{verdict}:{len(all_findings)}:{risk_score:.3f}"
     try:
@@ -1677,6 +2350,7 @@ def score_scope_delivery(
         rationale=rationale,
         decision_contract=decision_contract,
         decision_effect=decision_effect,
+        three_gear_receipt=three_gear_receipt,
     )
 
 

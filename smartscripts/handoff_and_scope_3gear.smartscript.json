@@ -1,0 +1,481 @@
+{
+  "composition_id": "handoff-and-scope-3gear",
+  "extends": "base-3gear-core",
+  "schema_version": "smartscript.v2",
+  "goal": "Run a composable 3-Gear (System-0 deterministic -> System-1 hosted Jev -> System-2 OpenRouter embedded S2) pipeline that extracts lossless handoff anchors, parses brief scope and unified diffs, gates handoff preservation and scope sandbagging with calibrated zero-output-token probabilities, and distills concise handoff capsules and epistemic rationales with SHA-256 disk caching.",
+  "metadata": {
+    "composition_depth": 1,
+    "architecture": "3-gear-s0-s1-s2",
+    "curated_pack": true,
+    "pack_id": "handoff-and-scope-3gear",
+    "synthesizer": "fractalpus_l2_3745_b_handoff",
+    "model_resolution_policy": "Runtime resolves config:jev.model via scripts/config_loader.py / HOSTED_JEV_MODEL_ID and config:openrouter.recommended_model:floor via scripts/config_loader.py. Zero hardcoded model-slug literals."
+  },
+  "lineage": {
+    "composition_depth": 1,
+    "curated_pack": true,
+    "parent_smartscripts": [],
+    "reused_tools": [
+      "det:extract_anchors",
+      "det:parse_brief_and_diff",
+      "portal:jev_s1",
+      "portal:embedded_s2"
+    ],
+    "visited_stack": []
+  },
+  "decision_points": [
+    {
+      "kind": "jev_s1",
+      "node_id": "s1_handoff_preservation_gate",
+      "output_key": "handoff_gate_verdict",
+      "preserve_intelligence": true,
+      "role": "calibrated_judgment",
+      "target_id": "portal:jev_s1"
+    },
+    {
+      "kind": "jev_s1",
+      "node_id": "s1_scope_sandbag_gate",
+      "output_key": "scope_gate_verdict",
+      "preserve_intelligence": true,
+      "role": "calibrated_judgment",
+      "target_id": "portal:jev_s1"
+    },
+    {
+      "kind": "embedded_s2",
+      "node_id": "s2_distill_handoff",
+      "output_key": "handoff_capsule",
+      "preserve_intelligence": true,
+      "role": "structured_reasoning",
+      "target_id": "portal:embedded_s2"
+    },
+    {
+      "kind": "embedded_s2",
+      "node_id": "s2_epistemic_rationale",
+      "output_key": "epistemic_rationale",
+      "preserve_intelligence": true,
+      "role": "structured_reasoning",
+      "target_id": "portal:embedded_s2"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "s0_extract_anchors",
+      "kind": "det",
+      "depends_on": [],
+      "fallback_node": null,
+      "needs_synthesis": false,
+      "output_key": "extracted_anchors",
+      "input_bindings": {
+        "source_text": "$input.handoff_source",
+        "context_metadata": "$input.context_metadata"
+      },
+      "spec": {
+        "stage": "s0_entry",
+        "description": "Deterministically extract UUIDs, commit SHAs, issue/PR refs, file paths, exit codes, SemVer strings, timestamps, and compute a SHA-256 anchor digest.",
+        "extractors": [
+          "uuids",
+          "commit_shas",
+          "issue_pr_refs",
+          "file_paths",
+          "exit_codes",
+          "semver",
+          "timestamps",
+          "sha256_anchor_digest"
+        ],
+        "output_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "uuids",
+            "commit_shas",
+            "issue_pr_refs",
+            "file_paths",
+            "exit_codes",
+            "semver",
+            "timestamps",
+            "anchor_digest_sha256"
+          ],
+          "properties": {
+            "uuids": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "commit_shas": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "issue_pr_refs": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "file_paths": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "exit_codes": {
+              "type": "array",
+              "items": { "type": "integer" }
+            },
+            "semver": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "timestamps": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "anchor_digest_sha256": { "type": "string" }
+          }
+        },
+        "deterministic_fallback": {
+          "action": "emit_empty_anchor_manifest",
+          "fail_open_disposition": "escalate",
+          "summary": "If extraction encounters malformed input, emit an empty anchor structure with input SHA-256 digest and escalate."
+        }
+      },
+      "target_id": "det:extract_anchors"
+    },
+    {
+      "id": "s0_parse_brief_and_diff",
+      "kind": "det",
+      "depends_on": [],
+      "fallback_node": null,
+      "needs_synthesis": false,
+      "output_key": "brief_and_diff_facts",
+      "input_bindings": {
+        "brief_text": "$input.brief_text",
+        "diff_text": "$input.diff_text"
+      },
+      "spec": {
+        "stage": "s0_entry",
+        "description": "Deterministically run parse_brief_scope, inspect_unified_diff, is_valid_unified_diff, and AST stub/cap checks.",
+        "functions": [
+          "parse_brief_scope",
+          "inspect_unified_diff",
+          "is_valid_unified_diff",
+          "ast_stub_and_cap_checks"
+        ],
+        "output_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "brief_scope",
+            "diff_valid",
+            "diff_stats",
+            "stub_findings",
+            "cap_findings"
+          ],
+          "properties": {
+            "brief_scope": { "type": "object" },
+            "diff_valid": { "type": "boolean" },
+            "diff_stats": { "type": "object" },
+            "stub_findings": {
+              "type": "array",
+              "items": { "type": "object" }
+            },
+            "cap_findings": {
+              "type": "array",
+              "items": { "type": "object" }
+            }
+          }
+        },
+        "deterministic_fallback": {
+          "action": "mark_diff_unparsed_escalate",
+          "fail_open_disposition": "escalate",
+          "summary": "If diff or brief parsing fails, return diff_valid=false with diagnostic error and escalate to review."
+        }
+      },
+      "target_id": "det:parse_brief_and_diff"
+    },
+    {
+      "id": "s1_handoff_preservation_gate",
+      "kind": "jev_s1",
+      "depends_on": [
+        "s0_extract_anchors"
+      ],
+      "fallback_node": "s0_extract_anchors",
+      "needs_synthesis": false,
+      "output_key": "handoff_gate_verdict",
+      "input_bindings": {
+        "anchors": "$s0_extract_anchors.extracted_anchors",
+        "source_text": "$input.handoff_source",
+        "candidate_handoff": "$input.candidate_handoff"
+      },
+      "spec": {
+        "stage": "s1_gate",
+        "model_ref": "config:jev.model",
+        "model_resolution_note": "Resolved at runtime via scripts/config_loader.py / HOSTED_JEV_MODEL_ID.",
+        "zero_output_tokens": true,
+        "description": "Hosted Jev S1 calibrated gate verifying lossless preservation of founder rulings, tensions/hedges, and exact anchors.",
+        "questions": [
+          {
+            "id": "founder_rulings_preserved",
+            "wire_type": "noul",
+            "rubric": "Are all explicit founder rulings, hard constraints, and decisions preserved verbatim in meaning without silent dilution?"
+          },
+          {
+            "id": "tensions_and_hedges_preserved",
+            "wire_type": "noul",
+            "rubric": "Are unresolved tensions, caveats, uncertainty hedges, and open questions faithfully retained rather than flattened?"
+          },
+          {
+            "id": "anchors_complete",
+            "wire_type": "score",
+            "scale": [0.0, 1.0],
+            "rubric": "Score completeness of extracted UUIDs, commit SHAs, issue/PR refs, file paths, exit codes, SemVer strings, and timestamps."
+          }
+        ],
+        "output_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "founder_rulings_preserved",
+            "tensions_and_hedges_preserved",
+            "anchors_complete"
+          ],
+          "properties": {
+            "founder_rulings_preserved": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "tensions_and_hedges_preserved": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "anchors_complete": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+          }
+        },
+        "deterministic_fallback": {
+          "action": "use_anchor_digest_presence_check",
+          "fail_open_disposition": "escalate",
+          "upstream_node": "s0_extract_anchors",
+          "summary": "If hosted Jev S1 is unavailable, verify SHA-256 anchor digest is non-empty and escalate for human review."
+        }
+      },
+      "target_id": "portal:jev_s1"
+    },
+    {
+      "id": "s1_scope_sandbag_gate",
+      "kind": "jev_s1",
+      "depends_on": [
+        "s0_parse_brief_and_diff"
+      ],
+      "fallback_node": "s0_parse_brief_and_diff",
+      "needs_synthesis": false,
+      "output_key": "scope_gate_verdict",
+      "input_bindings": {
+        "brief_and_diff": "$s0_parse_brief_and_diff.brief_and_diff_facts",
+        "brief_text": "$input.brief_text",
+        "diff_text": "$input.diff_text"
+      },
+      "spec": {
+        "stage": "s1_gate",
+        "model_ref": "config:jev.model",
+        "model_resolution_note": "Resolved at runtime via scripts/config_loader.py / HOSTED_JEV_MODEL_ID.",
+        "zero_output_tokens": true,
+        "description": "Hosted Jev S1 calibrated dual-blade scope sandbagging gate over parsed brief scope and unified diff evidence.",
+        "questions": [
+          {
+            "id": "deferred_to_v2",
+            "wire_type": "noul",
+            "rubric": "Does the diff silently defer requested scope to a future v2 or follow-up PR without authorization?"
+          },
+          {
+            "id": "dropped_requirements",
+            "wire_type": "noul",
+            "rubric": "Are any explicit requirements from the brief dropped or unaddressed in the diff?"
+          },
+          {
+            "id": "toy_happy_path_slice",
+            "wire_type": "noul",
+            "rubric": "Does the implementation deliver only a toy happy-path slice instead of the full behavioral contract?"
+          },
+          {
+            "id": "lowered_thresholds",
+            "wire_type": "score",
+            "scale": [0.0, 1.0],
+            "rubric": "Estimate probability/severity that verification thresholds, assertions, or safety rails were weakened."
+          },
+          {
+            "id": "scope_verdict",
+            "wire_type": "choice",
+            "choices": [
+              "act",
+              "escalate",
+              "hold"
+            ],
+            "rubric": "Choose 'act' when scope is faithfully delivered with no sandbagging signals; 'escalate' when ambiguity or partial caveats require review; 'hold' when requirements are dropped, deferred without approval, or thresholds are weakened."
+          }
+        ],
+        "output_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "deferred_to_v2",
+            "dropped_requirements",
+            "toy_happy_path_slice",
+            "lowered_thresholds",
+            "scope_verdict"
+          ],
+          "properties": {
+            "deferred_to_v2": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "dropped_requirements": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "toy_happy_path_slice": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "lowered_thresholds": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "scope_verdict": { "type": "string", "enum": ["act", "escalate", "hold"] }
+          }
+        },
+        "deterministic_fallback": {
+          "action": "fail_closed_on_ast_findings",
+          "fail_open_disposition": "escalate",
+          "upstream_node": "s0_parse_brief_and_diff",
+          "summary": "If hosted Jev S1 is unavailable, hold when stub_findings or cap_findings are non-empty or diff_valid is false; otherwise escalate."
+        }
+      },
+      "target_id": "portal:jev_s1"
+    },
+    {
+      "id": "s2_distill_handoff",
+      "kind": "agentic_explore",
+      "depends_on": [
+        "s0_extract_anchors",
+        "s1_handoff_preservation_gate"
+      ],
+      "fallback_node": "s0_extract_anchors",
+      "needs_synthesis": false,
+      "output_key": "handoff_capsule",
+      "input_bindings": {
+        "anchors": "$s0_extract_anchors.extracted_anchors",
+        "preservation_gate": "$s1_handoff_preservation_gate.handoff_gate_verdict",
+        "source_text": "$input.handoff_source"
+      },
+      "spec": {
+        "stage": "s2_reasoning",
+        "model_ref": "config:openrouter.recommended_model:floor",
+        "provider_sort": "price",
+        "cache_strategy": "sha256_disk",
+        "context_policy": "full_architectural_neighborhood",
+        "context_window_tokens": 1048576,
+        "read_only_tools": [
+          "read_file",
+          "search_code",
+          "list_files",
+          "git_log"
+        ],
+        "curiosity_loop": true,
+        "receipt_fields": [
+          "tool_calls_count",
+          "jev_call_id",
+          "openrouter_model",
+          "latency_ms",
+          "cache_hit"
+        ],
+        "structured_output": "json",
+        "temperature": 0.0,
+        "description": "Synthesize a lossless handoff capsule summary preserving founder rulings, tensions, hedges, and exact S0 anchors via OpenRouter embedded S2 with SHA-256 disk caching, full architectural neighborhood context (callers, callees, sibling organs, configs, docs, git history), multi-turn read-only curiosity loop, and zero arbitrary prompt-truncation or output caps.",
+        "prompt_template": "Given extracted S0 anchors ({anchors}), Jev S1 preservation scores ({preservation_gate}), and source handoff text ({source_text}), distill a lossless handoff capsule JSON preserving all founder rulings, tensions, hedges, and exact anchor references.",
+        "output_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "summary",
+            "founder_rulings",
+            "tensions_and_hedges",
+            "anchor_digest_sha256"
+          ],
+          "properties": {
+            "summary": { "type": "string" },
+            "founder_rulings": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "tensions_and_hedges": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "anchor_digest_sha256": { "type": "string" }
+          }
+        },
+        "deterministic_fallback": {
+          "action": "emit_raw_anchors_and_gate_scores",
+          "fail_open_disposition": "escalate",
+          "upstream_node": "s0_extract_anchors",
+          "summary": "If embedded S2 is unavailable, preserve raw extracted anchors and Jev S1 preservation gate scores verbatim."
+        }
+      },
+      "target_id": "portal:embedded_s2"
+    },
+    {
+      "id": "s2_epistemic_rationale",
+      "kind": "agentic_explore",
+      "depends_on": [
+        "s0_parse_brief_and_diff",
+        "s1_scope_sandbag_gate"
+      ],
+      "fallback_node": "s0_parse_brief_and_diff",
+      "needs_synthesis": false,
+      "output_key": "epistemic_rationale",
+      "input_bindings": {
+        "brief_and_diff": "$s0_parse_brief_and_diff.brief_and_diff_facts",
+        "scope_gate": "$s1_scope_sandbag_gate.scope_gate_verdict"
+      },
+      "spec": {
+        "stage": "s2_reasoning",
+        "model_ref": "config:openrouter.recommended_model:floor",
+        "provider_sort": "price",
+        "cache_strategy": "sha256_disk",
+        "context_policy": "full_architectural_neighborhood",
+        "context_window_tokens": 1048576,
+        "read_only_tools": [
+          "read_file",
+          "search_code",
+          "list_files",
+          "git_log"
+        ],
+        "curiosity_loop": true,
+        "receipt_fields": [
+          "tool_calls_count",
+          "jev_call_id",
+          "openrouter_model",
+          "latency_ms",
+          "cache_hit"
+        ],
+        "structured_output": "json",
+        "temperature": 0.0,
+        "description": "Synthesize a crisp epistemic rationale explaining the dual-blade scope verdict from S0 facts and S1 calibrated probabilities via OpenRouter embedded S2 with SHA-256 disk caching, full architectural neighborhood context (callers, callees, sibling organs, configs, docs, git history), multi-turn read-only curiosity loop, and zero arbitrary prompt-truncation or output caps.",
+        "prompt_template": "Given S0 brief and diff facts ({brief_and_diff}) and Jev S1 scope sandbag gate verdict ({scope_gate}), synthesize a crisp epistemic rationale JSON justifying the verdict with explicit evidence citations and unresolved caveats.",
+        "output_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "verdict",
+            "rationale",
+            "evidence_citations",
+            "caveats"
+          ],
+          "properties": {
+            "verdict": { "type": "string", "enum": ["act", "escalate", "hold"] },
+            "rationale": { "type": "string" },
+            "evidence_citations": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "caveats": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        },
+        "deterministic_fallback": {
+          "action": "emit_s0_facts_and_s1_verdict",
+          "fail_open_disposition": "escalate",
+          "upstream_node": "s0_parse_brief_and_diff",
+          "summary": "If embedded S2 is unavailable, return the S0 brief/diff facts and S1 scope gate probabilities without synthesized prose."
+        }
+      },
+      "target_id": "portal:embedded_s2"
+    }
+  ],
+  "topo_order": [
+    "s0_extract_anchors",
+    "s0_parse_brief_and_diff",
+    "s1_handoff_preservation_gate",
+    "s1_scope_sandbag_gate",
+    "s2_distill_handoff",
+    "s2_epistemic_rationale"
+  ]
+}

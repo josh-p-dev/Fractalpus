@@ -382,10 +382,22 @@ def _check_topology_parallelism(
     node_by_id: dict[str, dict[str, Any]] = {}
     retired_node_ids: set[str] = set()
     children_by_parent: dict[str, set[str]] = {}
+    all_children_by_parent: dict[str, set[str]] = {}
+    all_parents_by_child: dict[str, set[str]] = {}
     manifest_items: list[tuple[Path, dict[str, Any]]] = []
 
     def _register_node(rec: Mapping[str, Any], source_path: Path) -> None:
         node_id = _record_cid(rec) or _record_slot(rec)
+        if node_id:
+            parent_all = str(
+                rec.get("parent_cid") or rec.get("parent_conversation_id") or ""
+            ).strip()
+            if parent_all:
+                all_children_by_parent.setdefault(parent_all, set()).add(node_id)
+                all_parents_by_child.setdefault(node_id, set()).add(parent_all)
+            for cref in _extract_child_refs(rec):
+                all_children_by_parent.setdefault(node_id, set()).add(cref)
+                all_parents_by_child.setdefault(cref, set()).add(node_id)
         if _is_retired_record(rec):
             if node_id:
                 retired_node_ids.add(node_id)
@@ -530,6 +542,18 @@ def _check_topology_parallelism(
         level = _normalize_level(rec.get("level") or rec.get("tier"))
         if level not in _TOPO_COORDINATOR_TIERS:
             continue
+        # Track wave-wide fan-out width including cleanly retired siblings so
+        # retiring completed parallel siblings never fires a false alarm.
+        all_direct_children = all_children_by_parent.get(node_id, set())
+        if len(all_direct_children) != 1:
+            continue
+        # Exempt a 1-child L2 whose parent L1 already fanned out >=2 parallel L2s
+        # (e.g. strict l2_enforce_mode requiring L2 -> 1 L3 for a single-lane task).
+        if level == "L2" and any(
+            len(all_children_by_parent.get(pid, set())) >= 2
+            for pid in all_parents_by_child.get(node_id, set())
+        ):
+            continue
         direct_children = {
             c for c in children_by_parent.get(node_id, set()) if c not in retired_node_ids
         }
@@ -554,6 +578,7 @@ def _check_topology_parallelism(
             ):
                 break
             cur_level = _normalize_level(cur_rec.get("level") or cur_rec.get("tier"))
+            cur_all_children = all_children_by_parent.get(cur_id, set())
             cur_children = {
                 c for c in children_by_parent.get(cur_id, set()) if c not in retired_node_ids
             }
@@ -561,7 +586,11 @@ def _check_topology_parallelism(
             terminal_children = cur_children
             chain_ids.append(cur_id)
             chain_tiers.append(cur_level or "?")
-            if len(cur_children) == 1 and cur_level in _TOPO_COORDINATOR_TIERS:
+            if (
+                len(cur_all_children) == 1
+                and len(cur_children) == 1
+                and cur_level in _TOPO_COORDINATOR_TIERS
+            ):
                 widths.append(1)
                 cur_id = next(iter(cur_children))
             else:

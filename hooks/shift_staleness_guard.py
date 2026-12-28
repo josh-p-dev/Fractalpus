@@ -228,11 +228,193 @@ def _load_thresholds(cwd: str | None, level: str | None = None) -> dict[str, flo
     return thresholds
 
 
+_CID_PAYLOAD_KEYS: tuple[str, ...] = (
+    "conversationId",
+    "conversation_id",
+    "cascadeId",
+    "cascade_id",
+    "trajectoryId",
+    "trajectory_id",
+    "sessionId",
+    "session_id",
+    "composer_id",
+    "chatId",
+    "chat_id",
+    "threadId",
+    "thread_id",
+)
+
+_CID_ENV_VARS: tuple[str, ...] = (
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "FRACTALPUS_CONVERSATION_ID",
+    "CLAUDE_SESSION_ID",
+    "CODEX_SESSION_ID",
+)
+
+_BRAIN_CID_RE = re.compile(
+    r"[/\\]brain[/\\]([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:[/\\]|$)"
+)
+
+_INACTIVE_SHIFT_STATUSES: frozenset[str] = frozenset(
+    {"done", "retired", "archived", "completed", "closed"}
+)
+
+
+def _resolve_brain_dir() -> Path:
+    override = os.environ.get("FRACTALPUS_BRAIN_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".gemini" / "antigravity" / "brain"
+
+
+def _extract_explicit_conv_id(payload: dict[str, Any]) -> str:
+    """Extract CID from any known payload key, nested metadata, brain path, or env var."""
+    for key in _CID_PAYLOAD_KEYS:
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for container_key in ("metadata", "context", "conversation", "session"):
+        sub = payload.get(container_key)
+        if isinstance(sub, dict):
+            for key in _CID_PAYLOAD_KEYS + ("id",):
+                val = sub.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    for path_key in ("artifactDirectoryPath", "artifact_dir", "transcriptPath", "transcript_path"):
+        pval = payload.get(path_key)
+        if isinstance(pval, str) and pval.strip():
+            m = _BRAIN_CID_RE.search(pval)
+            if m:
+                return m.group(1)
+    for env_key in _CID_ENV_VARS:
+        ev = os.environ.get(env_key, "").strip()
+        if ev:
+            return ev
+    return ""
+
+
+def _discover_active_conv_id_from_shifts(payload: dict[str, Any]) -> str:
+    """Fallback when Antigravity omits CID/transcript: match most-recently-active shift card transcript for cwd."""
+    brain_dir = _resolve_brain_dir()
+    if not brain_dir.is_dir():
+        return ""
+    cwd_candidates: list[Path] = []
+    raw_cwd = payload.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        cwd_candidates.append(Path(raw_cwd.strip()))
+    for ws_key in ("workspacePaths", "workspace_paths"):
+        vals = payload.get(ws_key)
+        if isinstance(vals, list):
+            for item in vals:
+                if isinstance(item, str) and item.strip():
+                    cwd_candidates.append(Path(item.strip()))
+    if not cwd_candidates:
+        return ""
+
+    shift_dirs: list[Path] = []
+    norm_cwds: set[str] = set()
+    for c in cwd_candidates:
+        try:
+            resolved_c = c.resolve()
+        except OSError:
+            resolved_c = c
+        norm_cwds.add(os.path.normcase(str(resolved_c)))
+        sd = resolved_c / ".ops" / "shifts"
+        if sd.is_dir() and sd not in shift_dirs:
+            shift_dirs.append(sd)
+        # Also check primary repo .ops/shifts when cwd is a sibling git worktree
+        git_marker = resolved_c / ".git"
+        if git_marker.is_file():
+            try:
+                gtxt = git_marker.read_text(encoding="utf-8", errors="ignore").strip()
+                if gtxt.lower().startswith("gitdir:"):
+                    gd = Path(gtxt.split(":", 1)[1].strip())
+                    if not gd.is_absolute():
+                        gd = (resolved_c / gd).resolve()
+                    # <main_repo>/.git/worktrees/<wt_name> -> <main_repo>
+                    if gd.parent.name.lower() == "worktrees" and gd.parent.parent.name.lower() == ".git":
+                        main_sd = gd.parent.parent.parent / ".ops" / "shifts"
+                        if main_sd.is_dir() and main_sd not in shift_dirs:
+                            shift_dirs.append(main_sd)
+            except OSError:
+                pass
+
+    if not shift_dirs:
+        return ""
+
+    best_exact_cid = ""
+    best_exact_mtime = -1.0
+    best_any_cid = ""
+    best_any_mtime = -1.0
+
+    for sd in shift_dirs:
+        try:
+            entries = list(sd.glob("*.json"))
+        except OSError:
+            continue
+        for card_path in entries:
+            try:
+                card = json.loads(card_path.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if not isinstance(card, dict):
+                continue
+            status = str(card.get("status") or "").strip().lower()
+            if (
+                status in _INACTIVE_SHIFT_STATUSES
+                or bool(card.get("retired"))
+                or bool(card.get("archived"))
+                or bool(card.get("done"))
+                or card.get("active") is False
+            ):
+                continue
+            cid = str(card.get("cid") or card.get("conversation_id") or "").strip()
+            if not cid:
+                continue
+            tr_cand = brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            try:
+                if not tr_cand.is_file():
+                    continue
+                mtime = tr_cand.stat().st_mtime
+            except OSError:
+                continue
+            card_wt_matched = False
+            for wk in ("worktree", "workspace_root", "repo_root", "cwd"):
+                raw_w = card.get(wk)
+                if isinstance(raw_w, str) and raw_w.strip():
+                    try:
+                        nw = os.path.normcase(str(Path(raw_w.strip()).resolve()))
+                    except OSError:
+                        nw = os.path.normcase(raw_w.strip())
+                    if nw in norm_cwds:
+                        card_wt_matched = True
+                        break
+            if card_wt_matched and mtime > best_exact_mtime:
+                best_exact_mtime = mtime
+                best_exact_cid = cid
+            elif mtime > best_any_mtime:
+                best_any_mtime = mtime
+                best_any_cid = cid
+
+    return best_exact_cid or best_any_cid
+
+
+def _resolve_conv_id(payload: dict[str, Any]) -> str:
+    """Resolve conversation/session identifier consistently across hook handlers."""
+    explicit = _extract_explicit_conv_id(payload)
+    if explicit:
+        return explicit
+    discovered = _discover_active_conv_id_from_shifts(payload)
+    if discovered:
+        return discovered
+    return "default"
+
+
 def _find_transcript_path(payload: dict[str, Any]) -> str | None:
     p = payload.get("transcriptPath") or payload.get("transcript_path")
     if isinstance(p, str) and p.strip() and Path(p).is_file():
         return p
-    art = payload.get("artifactDirectoryPath")
+    art = payload.get("artifactDirectoryPath") or payload.get("artifact_dir")
     if isinstance(art, str) and art.strip():
         art_path = Path(art)
         candidates = [
@@ -243,9 +425,9 @@ def _find_transcript_path(payload: dict[str, Any]) -> str | None:
         for c in candidates:
             if c.is_file():
                 return str(c)
-    cid = str(payload.get("conversationId") or payload.get("session_id") or payload.get("conversation_id") or "").strip()
-    if cid:
-        c = Path.home() / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    cid = _resolve_conv_id(payload)
+    if cid and cid != "default":
+        c = _resolve_brain_dir() / cid / ".system_generated" / "logs" / "transcript.jsonl"
         try:
             if c.is_file():
                 return str(c)
@@ -254,22 +436,19 @@ def _find_transcript_path(payload: dict[str, Any]) -> str | None:
     return p if isinstance(p, str) and p.strip() else None
 
 
-def _resolve_conv_id(payload: dict[str, Any]) -> str:
-    """Resolve conversation/session identifier consistently across hook handlers."""
-    cid = str(
-        payload.get("conversationId")
-        or payload.get("session_id")
-        or payload.get("conversation_id")
-        or ""
-    ).strip()
-    return cid or "default"
-
-
 def _state_path(payload: dict[str, Any]) -> Path:
-    art = payload.get("artifactDirectoryPath")
+    art = payload.get("artifactDirectoryPath") or payload.get("artifact_dir")
     if isinstance(art, str) and art.strip():
         return Path(art) / "scratch" / ".fractalpus_shift_state.json"
-    safe = _hook_envelope.safe_cid(_resolve_conv_id(payload))
+    cid = _resolve_conv_id(payload)
+    if cid and cid != "default":
+        brain_cid_dir = _resolve_brain_dir() / cid
+        try:
+            if brain_cid_dir.is_dir():
+                return brain_cid_dir / "scratch" / ".fractalpus_shift_state.json"
+        except OSError:
+            pass
+    safe = _hook_envelope.safe_cid(cid)
     return Path(tempfile.gettempdir()) / f"fractalpus_shift_state_{safe}.json"
 
 

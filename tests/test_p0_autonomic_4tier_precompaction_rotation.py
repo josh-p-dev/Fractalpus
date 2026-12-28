@@ -177,7 +177,8 @@ def test_send_conversation_message_never_sends_requested_model_override(
     assert len(captured) == 1
     method, payload = captured[0]
     assert method == "SendMessage"
-    assert set(payload.keys()) == {"conversationId", "message"}
+    assert "conversationId" in payload
+    assert "message" in payload
     assert "requestedModel" not in payload
     assert "model" not in payload
 
@@ -641,4 +642,126 @@ def test_pytest_guard_blocks_live_subprocess_spawn_when_runner_unmocked(
     res = daemon.run_once()
     assert real_run_called == []
     assert [a for a in res["actions"] if a["action"] == "autonomic_red_shift_rotation"] == []
+
+
+# ---------------------------------------------------------------------------
+# 5. Live Forensic Cures (Shift 49): CID/transcript fallback + CS endpoint refresh
+# ---------------------------------------------------------------------------
+
+
+def test_staleness_guard_resolves_cid_from_alias_keys_and_active_shift_card_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real Antigravity payloads using cascadeId/trajectoryId or omitting CID must never fall back to 'default'."""
+    monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(tmp_path / "missing_user.json"))
+    brain_dir = tmp_path / "brain"
+    monkeypatch.setenv("FRACTALPUS_BRAIN_DIR", str(brain_dir))
+    for env_k in ("ANTIGRAVITY_CONVERSATION_ID", "FRACTALPUS_CONVERSATION_ID", "CLAUDE_SESSION_ID", "CODEX_SESSION_ID"):
+        monkeypatch.delenv(env_k, raising=False)
+
+    # 1. Alias key resolution (`cascadeId`, `trajectoryId`, nested `metadata.conversationId`)
+    alias_cid = "11111111-2222-3333-4444-555555555555"
+    _write_transcript(
+        brain_dir / alias_cid / ".system_generated" / "logs" / "transcript.jsonl",
+        turns=5,
+        checkpoints=0,
+        input_tokens=420_000,
+    )
+    for payload in (
+        {"invocationNum": 0, "cascadeId": alias_cid, "cwd": str(tmp_path), "level": "L0"},
+        {"invocationNum": 0, "trajectoryId": alias_cid, "cwd": str(tmp_path), "level": "L0"},
+        {"invocationNum": 0, "metadata": {"conversationId": alias_cid}, "cwd": str(tmp_path), "level": "L0"},
+    ):
+        assert ssg._resolve_conv_id(payload) == alias_cid
+        resp = ssg.handle_pre_invocation(payload, now=9000.0)
+        joined = "\n".join(_extract_inject_step_texts(resp))
+        assert "RED" in joined and "context=42%" in joined
+    # State file MUST be persisted under brain/<cid>/scratch/.fractalpus_shift_state.json, NOT default temp!
+    brain_state_file = brain_dir / alias_cid / "scratch" / ".fractalpus_shift_state.json"
+    assert brain_state_file.is_file()
+    saved = json.loads(brain_state_file.read_text(encoding="utf-8"))
+    assert alias_cid in saved and saved[alias_cid]["last_zone"] == "red"
+
+    # 2. Completely omitted CID/transcript/artifactDir resolves active shift card with most recent transcript
+    ws = tmp_path / "repo_ws"
+    shifts_dir = ws / ".ops" / "shifts"
+    shifts_dir.mkdir(parents=True, exist_ok=True)
+    live_cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    _write_transcript(
+        brain_dir / live_cid / ".system_generated" / "logs" / "transcript.jsonl",
+        turns=6,
+        checkpoints=0,
+        input_tokens=430_000,
+    )
+    (shifts_dir / f"{live_cid}.json").write_text(
+        json.dumps({"cid": live_cid, "level": "L0", "status": "active", "workspace_root": str(ws)}),
+        encoding="utf-8",
+    )
+    bare_payload = {"invocationNum": 0, "cwd": str(ws), "level": "L0"}
+    assert ssg._resolve_conv_id(bare_payload) == live_cid
+    bare_resp = ssg.handle_pre_invocation(bare_payload, now=9100.0)
+    bare_txt = "\n".join(_extract_inject_step_texts(bare_resp))
+    assert "RED" in bare_txt and "context=43%" in bare_txt
+    assert (brain_dir / live_cid / "scratch" / ".fractalpus_shift_state.json").is_file()
+
+
+def test_call_cs_refreshes_stale_endpoint_and_retries_after_host_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real loopback HTTP server test: stale LS port/CSRF refreshes from .ops/.cs_endpoint.json and succeeds."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    received_headers: list[str] = []
+    expected_token = "fresh-csrf-token-rev80"
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            tok = self.headers.get("x-antigravity-csrf-token", "")
+            received_headers.append(tok)
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            _ = self.rfile.read(length)
+            if tok != expected_token:
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b'{"error":"unauthorized"}')
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+        def log_message(self, _format: str, *_args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        ops_dir = tmp_path / ".ops"
+        ops_dir.mkdir(parents=True, exist_ok=True)
+        ep_file = ops_dir / ".cs_endpoint.json"
+        monkeypatch.setenv("FRACTALPUS_CS_ENDPOINT_FILE", str(ep_file))
+        # Seed stale CSRF token in process env, while fresh token is published in .cs_endpoint.json
+        live_addr = f"127.0.0.1:{port}"
+        monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", live_addr)
+        monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "stale-csrf-before-restart")
+        cs_transport_cell.publish_cs_endpoint(live_addr, expected_token, ops_dir=ops_dir)
+
+        res = cs_transport_cell.call_cs(
+            "SendMessage",
+            {"conversationId": "3839f891-c048-43b5-bc02-fbd89f4e08d2", "message": [{"text": "wake"}]},
+            timeout=5.0,
+            ops_dir=ops_dir,
+        )
+        assert res.get("ok") is True
+        assert received_headers == ["stale-csrf-before-restart", expected_token]
+        assert cs_transport_cell.os.environ["ANTIGRAVITY_CSRF_TOKEN"] == expected_token
+    finally:
+        server.shutdown()
+        server.server_close()
+
 

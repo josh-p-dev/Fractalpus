@@ -865,7 +865,10 @@ def build_dry_role_prompt(
 
     level_path = root / "pcp" / "levels" / f"{norm_lvl}.md"
     if level_path.is_file():
-        lvl_txt = level_path.read_text(encoding="utf-8-sig").strip()
+        lvl_txt = config_loader.render_template_vars(
+            level_path.read_text(encoding="utf-8-sig").strip(),
+            cwd=root,
+        )
         if lvl_txt:
             parts.append(lvl_txt)
     else:
@@ -876,7 +879,10 @@ def build_dry_role_prompt(
 
     role_path = root / "pcp" / "roles" / f"{norm_role}.md"
     if role_path.is_file():
-        role_txt = role_path.read_text(encoding="utf-8-sig").strip()
+        role_txt = config_loader.render_template_vars(
+            role_path.read_text(encoding="utf-8-sig").strip(),
+            cwd=root,
+        )
         if role_txt:
             parts.append(role_txt)
     else:

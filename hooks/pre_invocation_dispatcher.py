@@ -293,6 +293,36 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
     # 5. Durable file-inbox URGENT/HIGH drain (<5ms no-op fast path; fail-open).
     # On Antigravity, strict PreInvocationHookResult delivers `injectSteps` intact on
     # every model invocation (whereas PreToolUse/PostToolUse drop additionalContext).
+    # Also publish fresh live ANTIGRAVITY_LS_ADDRESS + CSRF to private `.ops/.cs_endpoint.json`
+    # (when changed) so long-running daemons recover seamlessly after host restarts.
+    try:
+        ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        ls_csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+        if ls_addr and ls_csrf and not os.environ.get("PYTEST_CURRENT_TEST"):
+            raw_cwd = payload.get("cwd") or (
+                payload.get("workspacePaths")[0]
+                if isinstance(payload.get("workspacePaths"), list) and payload.get("workspacePaths")
+                else ""
+            )
+            if isinstance(raw_cwd, str) and raw_cwd.strip():
+                ep_ops = Path(raw_cwd.strip()) / ".ops"
+                if ep_ops.is_dir():
+                    ep_file = ep_ops / ".cs_endpoint.json"
+                    existing_ep = env.read_json_file(ep_file, default=None)
+                    if not (
+                        isinstance(existing_ep, dict)
+                        and str(existing_ep.get("address") or "").strip() == ls_addr
+                        and str(existing_ep.get("token") or "").strip() == ls_csrf
+                    ):
+                        env.atomic_write_json(ep_file, {"address": ls_addr, "token": ls_csrf})
+                        if os.name != "nt":
+                            try:
+                                os.chmod(ep_file, 0o600)
+                            except OSError:
+                                pass
+    except Exception:
+        pass
+
     try:
         pre_tool_mod = _load_sibling_module("pre_tool_use_dispatcher")
         pre_inv_event = env.parse_hook_event(payload, default_event=env.EventType.PRE_INVOCATION)

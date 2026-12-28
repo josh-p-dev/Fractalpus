@@ -361,6 +361,16 @@ class _RotationMixin:
             "idempotency_key": env_id,
         }
         try:
+            from fractalpus.bus_cells.cs_transport_cell import load_fresh_cs_endpoint
+
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                f_addr, f_csrf = load_fresh_cs_endpoint(ops_dir=ops_dir)
+                if f_addr and f_csrf:
+                    os.environ["ANTIGRAVITY_LS_ADDRESS"] = f_addr
+                    os.environ["ANTIGRAVITY_CSRF_TOKEN"] = f_csrf
+        except Exception:
+            pass
+        try:
             from fractalpus.comms.router import send_comms_message
 
             res = send_comms_message(

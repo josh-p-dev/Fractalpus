@@ -18,11 +18,13 @@ without touching live host conversations or production state.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+import contextlib
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -33,11 +35,13 @@ import tempfile
 import threading
 import time
 from typing import Any
+from unittest import mock
 import urllib.error
 import urllib.request
 
 from fractalpus.autopilot.ci_triage_v2 import (
     CITriageSniperV2,
+    FAILURE_FAMILIES,
     classify_failure,
     extract_run_and_job_ids,
 )
@@ -772,6 +776,49 @@ def _run_stalled_worker_heartbeat_rescue(
     ).with_hash()
 
 
+def _validate_bus_launch_argv(cmd: list[str]) -> tuple[int, dict[str, Any], str]:
+    """Validate a built ``fractalpus bus launch*`` argv against the real argparse parser."""
+    if len(cmd) < 3 or cmd[:2] != ["fractalpus", "bus"]:
+        return 2, {}, f"Unexpected bus launch command prefix: {cmd[:3]!r}"
+
+    from fractalpus.bus.launch import register_launch_commands
+
+    parser = argparse.ArgumentParser(prog="fractalpus bus")
+    subparsers = parser.add_subparsers(dest="cmd", required=True)
+    register_launch_commands(subparsers)
+
+    stderr_buf = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(stderr_buf):
+            ns = parser.parse_args(cmd[2:])
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) and exc.code != 0 else 2
+        return code, {}, stderr_buf.getvalue().strip() or f"argparse exited with {code}"
+
+    brief_path = Path(str(getattr(ns, "brief_file", "") or ""))
+    sniper_files = list(getattr(ns, "sniper_file", []) or [])
+    if not getattr(ns, "slot", "").strip():
+        return 2, {}, "Missing required --slot value"
+    if not getattr(ns, "title", "").strip():
+        return 2, {}, "Missing required --title value"
+    if not brief_path.is_file():
+        return 2, {}, f"--brief-file does not exist on disk: {brief_path}"
+    if not sniper_files:
+        return 2, {}, "Missing required --sniper-file entries"
+
+    parsed = {
+        "cmd": getattr(ns, "cmd", ""),
+        "slot": ns.slot,
+        "title": ns.title,
+        "brief_file": str(brief_path),
+        "repo_root": getattr(ns, "repo_root", ""),
+        "sniper": bool(getattr(ns, "sniper", False)),
+        "sniper_files": sniper_files,
+        "no_gh_issue": bool(getattr(ns, "no_gh_issue", False)),
+    }
+    return 0, parsed, ""
+
+
 def _run_simulated_ci_failure_auto_triage(
     sandbox_dir: Path, *, enable_recovery: bool = True
 ) -> ChaosScenarioReceipt:
@@ -817,8 +864,11 @@ def _run_simulated_ci_failure_auto_triage(
         }
     ]
     captured_snipers: list[list[str]] = []
+    parsed_launches: list[dict[str, Any]] = []
+    parser_errors: list[str] = []
+    jev_schema_checks: list[dict[str, Any]] = []
 
-    def _mock_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    def _validating_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["gh", "pr", "list"]:
             return subprocess.CompletedProcess(
                 args=cmd, returncode=0, stdout=json.dumps(sample_prs), stderr=""
@@ -832,22 +882,106 @@ def _run_simulated_ci_failure_auto_triage(
             )
         if cmd[:4] == ["git", "-C", str(sandbox_dir.resolve()), "worktree"]:
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
-        if cmd[:3] == ["fractalpus", "bus", "launch-sniper"]:
+        if cmd[:2] == ["fractalpus", "bus"]:
             captured_snipers.append(list(cmd))
-            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="launched", stderr="")
+            rc, parsed_meta, err = _validate_bus_launch_argv(cmd)
+            if rc == 0:
+                parsed_launches.append(parsed_meta)
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout=json.dumps(parsed_meta), stderr=""
+                )
+            parser_errors.append(err)
+            return subprocess.CompletedProcess(args=cmd, returncode=rc, stdout="", stderr=err)
         return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    from fractalpus import jev_adapter
+    from fractalpus.jev_cells.batch_bisect import (
+        _build_systemone_payload,
+        _normalize_questions_map,
+        validate_request_payload,
+    )
+    from fractalpus.jev_cells.transport_retry import JevDecision
+
+    def _schema_validating_ask_pack(
+        state: Mapping[str, Any],
+        questions: Any,
+        *,
+        model: str = jev_adapter.DEFAULT_MODEL,
+        **kwargs: Any,
+    ) -> JevDecision:
+        qmap = _normalize_questions_map(list(questions))
+        payload = _build_systemone_payload(model, state, qmap)
+        validate_request_payload(payload)
+        family_q = payload.get("questions", {}).get("family", {})
+        criteria = family_q.get("criteria")
+        criteria_valid = (
+            family_q.get("type") == "choice"
+            and isinstance(criteria, Mapping)
+            and set(FAILURE_FAMILIES).issubset(set(criteria.keys()))
+            and all(isinstance(v, str) and bool(v.strip()) for v in criteria.values())
+        )
+        jev_schema_checks.append(
+            {
+                "criteria_valid": criteria_valid,
+                "has_criteria": "criteria" in family_q,
+                "question_type": family_q.get("type"),
+                "criteria_keys": sorted(criteria.keys()) if isinstance(criteria, Mapping) else [],
+            }
+        )
+        if not criteria_valid:
+            return JevDecision(
+                status="invalid",
+                answer=None,
+                requested_model=model,
+                answered_model=None,
+                state_digest="chaos-invalid",
+                latency_ms=1,
+                attempts=1,
+                input_tokens=0,
+                fallback_reason="http_422_missing_choice_criteria",
+            )
+        # Override deterministic 'isolated_test_failure' with 'infra_flake' to prove
+        # decision.answer (singular) is consumed and actually changes triage behavior.
+        return JevDecision(
+            status="ok",
+            answer={
+                "model": model,
+                "answers": {
+                    "family": {
+                        "choice": "infra_flake",
+                        "probabilities": {
+                            "infra_flake": 0.93,
+                            "isolated_test_failure": 0.07,
+                        },
+                    }
+                },
+            },
+            requested_model=model,
+            answered_model=model,
+            state_digest="chaos-valid",
+            latency_ms=2,
+            attempts=1,
+            input_tokens=42,
+            fallback_reason=None,
+            call_id="chaos-jev-ci-triage-001",
+            output_tokens=8,
+        )
 
     sniper = CITriageSniperV2(
         repo_root=sandbox_dir,
         state_path=ops_dir / "ci_triage_state.json",
         events_path=ops_dir / "ci_triage_events.jsonl",
         dry_run=not enable_recovery,
-        use_jev=False,
-        subprocess_runner=_mock_runner,
+        use_jev=True,
+        subprocess_runner=_validating_runner,
     )
 
-    first_run = sniper.run_once()
-    second_run = sniper.run_once()
+    with (
+        mock.patch.dict(os.environ, {"JEV_API_KEY": "chaos-schema-probe-key"}, clear=False),
+        mock.patch.object(jev_adapter, "ask_pack", side_effect=_schema_validating_ask_pack),
+    ):
+        first_run = sniper.run_once()
+        second_run = sniper.run_once()
 
     first_actions = first_run.get("actions", [])
     second_actions = second_run.get("actions", [])
@@ -859,9 +993,27 @@ def _run_simulated_ci_failure_auto_triage(
     )
     ids_ok = run_id == "987654321" and job_id == "123456789"
     sniper_dispatched = len(captured_snipers) == 1
+    argv_parser_valid = len(parsed_launches) == 1 and not parser_errors
+    jev_criteria_valid = bool(jev_schema_checks) and all(
+        c["criteria_valid"] for c in jev_schema_checks
+    )
+    jev_answer_consumed = (
+        len(first_actions) == 1
+        and first_actions[0].get("used_jev") is True
+        and first_actions[0].get("family") == "infra_flake"
+    )
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    recovered = bool(enable_recovery and families_ok and ids_ok and deduped and sniper_dispatched)
+    recovered = bool(
+        enable_recovery
+        and families_ok
+        and ids_ok
+        and deduped
+        and sniper_dispatched
+        and argv_parser_valid
+        and jev_criteria_valid
+        and jev_answer_consumed
+    )
 
     invariants: list[str] = []
     if families_ok:
@@ -870,20 +1022,25 @@ def _run_simulated_ci_failure_auto_triage(
         invariants.append("github_run_and_job_ids_extracted")
     if deduped and sniper_dispatched:
         invariants.append("one_hop_triage_sniper_deduped_per_sha")
+    if argv_parser_valid:
+        invariants.append("bus_launch_argv_parser_validated")
+    if jev_criteria_valid and jev_answer_consumed:
+        invariants.append("jev_choice_criteria_and_answer_verified")
 
     return ChaosScenarioReceipt(
         scenario_id="simulated_ci_failure_auto_triage",
         fault_type="ci_check_failure",
         injected_fault="Simulated failing PR #4242 pytest/lint/conflict checks in isolated state",
         recovery_action=(
-            "Classified failure families and synthesized exactly 1 deduped 1-hop triage sniper packet"
+            "Validated Jev choice criteria + decision.answer override and parsed real "
+            "bus launch-sniper argv with 1-hop SHA dedupe"
             if recovered
-            else "Failed to classify or deduplicate CI triage sniper dispatch"
+            else "Failed Jev schema, bus launch-sniper argparse, or CI triage dedupe validation"
         ),
         recovered=recovered,
         recovery_ms=elapsed_ms,
         invariants_preserved=invariants,
-        evidence_class="real_ci_triage_v2_engine",
+        evidence_class="real_ci_triage_v2_engine_and_bus_parser",
         details={
             "run_id": run_id,
             "job_id": job_id,
@@ -895,6 +1052,11 @@ def _run_simulated_ci_failure_auto_triage(
             "first_run_actions": len(first_actions),
             "second_run_actions": len(second_actions),
             "sniper_dispatched": sniper_dispatched,
+            "argv_parser_valid": argv_parser_valid,
+            "parsed_launch": parsed_launches[0] if parsed_launches else None,
+            "parser_errors": parser_errors,
+            "jev_criteria_valid": jev_criteria_valid,
+            "jev_answer_consumed": jev_answer_consumed,
         },
     ).with_hash()
 

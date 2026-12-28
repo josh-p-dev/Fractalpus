@@ -5,27 +5,26 @@ test "lexicon has at least 35 engineering jargon terms" {
     assert(lex.len() >= 35u64)
 }
 
-test "score_text detects jargon and computes density and clarity" {
-    let sample = "Our hermetic telemetry daemon enforces fail-closed attestation and idempotent reconciliation."
+test "score_text detects jargon terms and factual counts without clarity scoring" {
+    let sample = "Our hermetic telemetry daemon enforces fail-closed attestation, idempotent reconciliation, and parity."
     let report = score_text(sample)
     assert(report.ok)
-    assert(report.jargon_count == 7u64)
-    assert(report.word_count >= 10u64)
+    assert(report.jargon_count == 8u64)
+    assert(report.word_count >= 11u64)
     assert(report.jargon_density > 0.0)
-    assert(report.human_clarity_score < 100.0)
-    assert(report.flagged_terms.len() == 7u64)
-    assert(report.plain_replacements.len() == 7u64)
+    assert(report.flagged_terms.len() == 8u64)
+    assert(report.plain_replacements.len() == 8u64)
 }
 
-test "translate_text reduces jargon count and raises clarity" {
-    let sample = "The stigmergic orchestration substrate uses deterministic serialization and conformal provenance."
+test "translate_text replaces jargon terms including fixed parity spelling" {
+    let sample = "The stigmergic orchestration substrate uses deterministic serialization, conformal provenance, and parity."
     let report = translate_text(sample, "kitchen", "executive_plain")
     assert(report.ok)
-    assert(report.original_jargon_count >= 6u64)
+    assert(report.original_jargon_count >= 7u64)
     assert(report.translated_jargon_count == 0u64)
-    assert(report.clarity_after > report.clarity_before)
     assert(std.text.contains(report.translated_text, "trail-guided"))
     assert(std.text.contains(report.translated_text, "team coordination"))
+    assert(std.text.contains(report.translated_text, "matching results"))
 }
 
 test "metaphor frames cover all 12 core subsystems across all 3 metaphors" {

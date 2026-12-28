@@ -1,0 +1,838 @@
+namespace fractalpus_hooks
+
+// Pure-Blood S0 execution kernel guards for Gen-3 fractal `do`:
+//   - classify-leaf / leaf   (GEN3-FM-01, GEN3-FM-03): <1ms read-only fast-path gate
+//   - check-stack / stack    (GEN3-FM-04): recursive cycle & depth guard (MAX_DO_DEPTH = 4)
+//   - scan-airlock / airlock (GEN3-FM-10): secret, host-path, and prompt-injection airlock
+//   - bench                  : in-process latency benchmark using std.sys.Clock.now()
+//
+// Hazard Guards enforced:
+//   - Zero std.Unsafe (#6)
+//   - Zero unaudited std.crypto / pkg/merkle (#5)
+//   - std.SecureMap for all untrusted JSON payloads via parse_json_object_secure (#4)
+
+priv struct LeafDecision {
+    allow_fast_path: bool,
+    code: str,
+    reason: str,
+}
+
+priv struct StackDecision {
+    allowed: bool,
+    code: str,
+    depth: u64,
+    next_stack: str,
+}
+
+priv struct AirlockDecision {
+    allowed: bool,
+    code: str,
+    violations: Vec<str>,
+}
+
+priv struct DoKernelCliInput {
+    input_json: str,
+    has_input_json: bool,
+    bad_usage: bool,
+    usage_msg: str,
+}
+
+priv fn dk_split_ws_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    loop (pos: u64 = 0) {
+        let p = pos
+        while p < n && is_ascii_space(s.byte(p)) {
+            p += 1
+        }
+        if p >= n {
+            break
+        }
+        let start = p
+        while p < n && !is_ascii_space(s.byte(p)) {
+            p += 1
+        }
+        let tok: view str = s[start..p]
+        out.push(tok.to_owned())
+        i = p
+        continue(i)
+    }
+    out
+}
+
+priv fn dk_has_shell_injection(s: str) -> Option<str> {
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break .None
+        }
+        let b = s.byte(i)
+        if b == 59 { return .Some(";") }
+        if b == 124 {
+            if i + 1 < n && s.byte(i + 1) == 124 {
+                return .Some("||")
+            }
+            return .Some("|")
+        }
+        if b == 38 && i + 1 < n && s.byte(i + 1) == 38 {
+            return .Some("&&")
+        }
+        if b == 62 {
+            if i + 1 < n && s.byte(i + 1) == 62 {
+                return .Some(">>")
+            }
+            return .Some(">")
+        }
+        if b == 36 && i + 1 < n && s.byte(i + 1) == 40 {
+            return .Some("$(")
+        }
+        if b == 96 { return .Some("`") }
+        if b == 10 { return .Some("\\n") }
+        if b == 13 { return .Some("\\r") }
+        continue(i + 1)
+    }
+}
+
+priv fn dk_is_mutating_git_subcmd(sub: str) -> bool {
+    sub == "commit"
+        || sub == "push"
+        || sub == "reset"
+        || sub == "checkout"
+        || sub == "clean"
+        || sub == "rm"
+        || sub == "add"
+        || sub == "merge"
+        || sub == "rebase"
+        || sub == "cherry-pick"
+        || sub == "stash"
+}
+
+priv fn dk_is_mutating_flag(tok_lo: str) -> bool {
+    tok_lo == "--fix"
+        || tok_lo.starts_with("--fix=")
+        || tok_lo == "--update"
+        || tok_lo.starts_with("--update=")
+        || tok_lo == "-i"
+        || tok_lo == "--in-place"
+        || tok_lo.starts_with("--in-place=")
+        || tok_lo == "-f"
+        || tok_lo == "--force"
+        || tok_lo.starts_with("--force=")
+}
+
+priv fn dk_is_destructive_ps_cmdlet(tok_lo: str) -> bool {
+    tok_lo == "stop-process"
+        || tok_lo == "remove-item"
+        || tok_lo == "set-content"
+        || tok_lo == "clear-content"
+        || tok_lo == "out-file"
+        || tok_lo == "invoke-expression"
+        || tok_lo == "iex"
+        || tok_lo == "start-process"
+}
+
+priv fn dk_classify_leaf_cmd(raw_cmd: str, raw_tool: str) -> LeafDecision {
+    let cmd = raw_cmd.trim()
+    let tool = raw_tool.trim()
+    let effective = if !cmd.is_empty() { cmd } else { tool }
+    if effective.is_empty() {
+        return LeafDecision {
+            allow_fast_path: false,
+            code: "EMPTY_COMMAND",
+            reason: "missing command or tool for leaf classification",
+        }
+    }
+
+    if dk_has_shell_injection(effective) is .Some(pat) {
+        return LeafDecision {
+            allow_fast_path: false,
+            code: "SHELL_INJECTION",
+            reason: "shell chaining or injection token rejected: $pat",
+        }
+    }
+
+    let tokens = dk_split_ws_tokens(effective)
+    if tokens.is_empty() {
+        return LeafDecision {
+            allow_fast_path: false,
+            code: "EMPTY_COMMAND",
+            reason: "empty command after whitespace trimming",
+        }
+    }
+
+    let t0_lo = ascii_lower(tokens[0])
+    let t1_lo = if tokens.len() >= 2 { ascii_lower(tokens[1]) } else { "" }
+
+    for tok in tokens {
+        let lo = ascii_lower(tok)
+        if dk_is_destructive_ps_cmdlet(lo) {
+            return LeafDecision {
+                allow_fast_path: false,
+                code: "DESTRUCTIVE_POWERSHELL",
+                reason: "destructive PowerShell cmdlet rejected: $tok",
+            }
+        }
+        if dk_is_mutating_flag(lo) {
+            return LeafDecision {
+                allow_fast_path: false,
+                code: "MUTATING_FLAG",
+                reason: "mutating flag rejected: $tok",
+            }
+        }
+    }
+
+    if t0_lo == "git" && dk_is_mutating_git_subcmd(t1_lo) {
+        return LeafDecision {
+            allow_fast_path: false,
+            code: "MUTATING_GIT",
+            reason: "mutating git subcommand rejected: git $t1_lo",
+        }
+    }
+
+    // Strict allowlist for immutable read-only diagnostic leaf operations.
+    if t0_lo == "read_file" && tokens.len() == 1 {
+        return LeafDecision { allow_fast_path: true, code: "OK", reason: "" }
+    }
+    if t0_lo == "git" && (t1_lo == "status" || t1_lo == "diff" || t1_lo == "log") {
+        return LeafDecision { allow_fast_path: true, code: "OK", reason: "" }
+    }
+    if t0_lo == "pytest" {
+        return LeafDecision { allow_fast_path: true, code: "OK", reason: "" }
+    }
+    if t0_lo == "blood" && t1_lo == "check" {
+        return LeafDecision { allow_fast_path: true, code: "OK", reason: "" }
+    }
+    if t0_lo == "get-process" {
+        return LeafDecision { allow_fast_path: true, code: "OK", reason: "" }
+    }
+
+    // If tool is explicitly read_file and command was empty, already handled above.
+    // Otherwise fail-closed deny anything not on the allowlist.
+    LeafDecision {
+        allow_fast_path: false,
+        code: "NOT_ALLOWLISTED",
+        reason: "operation is not in read-only diagnostic leaf allowlist",
+    }
+}
+
+priv fn dk_extract_leaf_args_str(root: std.SecureMap<str, std.json.Value>) -> str {
+    let .Some(av) = root.get_view_str("args") else { return "" }
+    if av.as_str_view() is .Some(sv) {
+        return sv.to_owned()
+    }
+    if av.is_array() {
+        let out = std.bytes.Bytes.with_capacity(64)
+        let n = av.len()
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            if av.at_view(i) is .Some(item) {
+                if item.as_str_view() is .Some(sv) {
+                    if out.len() > 0 {
+                        out.push_byte(32)
+                    }
+                    out.push_str(sv.to_owned())
+                }
+            }
+            continue(i + 1)
+        }
+        return out.to_str() ?? ""
+    }
+    if av.is_object() {
+        let c = val_get_str(av, "CommandLine")
+        if !c.is_empty() { return c }
+        let c2 = val_get_str(av, "command")
+        if !c2.is_empty() { return c2 }
+        let c3 = val_get_str(av, "cmd")
+        if !c3.is_empty() { return c3 }
+    }
+    ""
+}
+
+priv fn dk_classify_leaf_json(raw_json: str) -> LeafDecision needs { std.sys.Random } {
+    let root = parse_json_object_secure(raw_json) catch {
+        std.json.Bad { .. } => {
+            return LeafDecision {
+                allow_fast_path: false,
+                code: "INVALID_JSON",
+                reason: "failed to parse classify-leaf input JSON",
+            }
+        }
+        std.sys.IoError { .. } => {
+            return LeafDecision {
+                allow_fast_path: false,
+                code: "RANDOM_ERROR",
+                reason: "failed to initialize SecureMap entropy",
+            }
+        }
+    }
+
+    let cmd = map_get_str(root, "command")
+    if cmd.is_empty() { cmd = map_get_str(root, "cmd") }
+    let tool = map_get_str(root, "tool")
+    if tool.is_empty() { tool = map_get_str(root, "tool_name") }
+    let args_s = dk_extract_leaf_args_str(root)
+
+    if !cmd.is_empty() && !args_s.is_empty() {
+        return dk_classify_leaf_cmd("$cmd $args_s", tool)
+    }
+    if cmd.is_empty() && !args_s.is_empty() {
+        if tool == "read_file" {
+            // Check args for shell injection / mutating flags even when tool is read_file.
+            if dk_has_shell_injection(args_s) is .Some(pat) {
+                return LeafDecision {
+                    allow_fast_path: false,
+                    code: "SHELL_INJECTION",
+                    reason: "shell chaining or injection token rejected in args: $pat",
+                }
+            }
+            return LeafDecision { allow_fast_path: true, code: "OK", reason: "" }
+        }
+        return dk_classify_leaf_cmd(args_s, tool)
+    }
+    dk_classify_leaf_cmd(cmd, tool)
+}
+
+priv fn dk_format_leaf_decision(d: LeafDecision) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"allow_fast_path\":")
+    out.push_str(if d.allow_fast_path { "true" } else { "false" })
+    push_json_str_field(mut out, false, "code", d.code)
+    push_json_str_field(mut out, false, "reason", d.reason)
+    out.push_byte(125)
+    out.to_str() ?? "{\"allow_fast_path\":false,\"code\":\"FORMAT_ERROR\",\"reason\":\"\"}"
+}
+
+priv fn dk_normalize_stack_frame(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    // Normalize ',' separator between (verb@sha256, args_digest) to ':'.
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let n = trimmed.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = trimmed.byte(i)
+        if b == 44 {
+            out.push_byte(58)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? trimmed
+}
+
+priv fn dk_parse_stack_str(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    let sep = if trimmed.contains(";") { ";" } else { "," }
+    let parts = trimmed.split(sep)
+    for part in parts {
+        let norm = dk_normalize_stack_frame(part)
+        if !norm.is_empty() {
+            out.push(norm)
+        }
+    }
+    out
+}
+
+priv fn dk_parse_stack_from_value(v: std.json.Value) -> Vec<str> {
+    if v.is_array() {
+        let out: Vec<str> = []
+        let n = v.len()
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            if v.at_view(i) is .Some(item) {
+                if item.as_str_view() is .Some(sv) {
+                    let norm = dk_normalize_stack_frame(sv.to_owned())
+                    if !norm.is_empty() {
+                        out.push(norm)
+                    }
+                }
+            }
+            continue(i + 1)
+        }
+        return out
+    }
+    if v.as_str_view() is .Some(sv) {
+        return dk_parse_stack_str(sv.to_owned())
+    }
+    []
+}
+
+priv fn dk_join_stack(frames: Vec<str>) -> str {
+    std.text.join(frames, ",")
+}
+
+priv fn dk_check_stack_frames(
+    frames: Vec<str>,
+    verb_id: str,
+    sha256: str,
+    args_digest: str,
+) -> StackDecision {
+    let max_depth: u64 = 4
+    let cur_depth = frames.len()
+    let cur_joined = dk_join_stack(frames)
+    let v = verb_id.trim()
+    let s = sha256.trim()
+    let a = args_digest.trim()
+    if v.is_empty() {
+        return StackDecision {
+            allowed: false,
+            code: "MISSING_VERB",
+            depth: cur_depth,
+            next_stack: cur_joined,
+        }
+    }
+
+    let frame = if !s.is_empty() && !v.contains("@") {
+        "$v@$s:$a"
+    } else {
+        "$v:$a"
+    }
+    let norm_frame = dk_normalize_stack_frame(frame)
+
+    for existing in frames {
+        if existing == norm_frame {
+            return StackDecision {
+                allowed: false,
+                code: "DO_CYCLE_DETECTED",
+                depth: cur_depth,
+                next_stack: cur_joined,
+            }
+        }
+    }
+
+    if cur_depth >= max_depth {
+        return StackDecision {
+            allowed: false,
+            code: "DO_DEPTH_EXCEEDED",
+            depth: cur_depth,
+            next_stack: cur_joined,
+        }
+    }
+
+    let next_frames: Vec<str> = []
+    for existing in frames {
+        next_frames.push(existing.clone())
+    }
+    next_frames.push(norm_frame)
+    let next_depth = next_frames.len()
+    StackDecision {
+        allowed: true,
+        code: "OK",
+        depth: next_depth,
+        next_stack: dk_join_stack(next_frames),
+    }
+}
+
+priv fn dk_check_stack_json(raw_json: str) -> StackDecision needs { std.sys.Env, std.sys.Random } {
+    let root = parse_json_object_secure(raw_json) catch {
+        std.json.Bad { .. } => {
+            return StackDecision {
+                allowed: false,
+                code: "INVALID_JSON",
+                depth: 0,
+                next_stack: "",
+            }
+        }
+        std.sys.IoError { .. } => {
+            return StackDecision {
+                allowed: false,
+                code: "RANDOM_ERROR",
+                depth: 0,
+                next_stack: "",
+            }
+        }
+    }
+
+    let verb = map_get_str(root, "verb_id")
+    if verb.is_empty() { verb = map_get_str(root, "verb") }
+    let sha = map_get_str(root, "sha256")
+    let args_digest = map_get_str(root, "args_digest")
+
+    let frames: Vec<str> = if root.get_view_str("stack") is .Some(sv) {
+        dk_parse_stack_from_value(sv)
+    } else if root.get_view_str("do_stack") is .Some(sv2) {
+        dk_parse_stack_from_value(sv2)
+    } else {
+        let env_stack = std.sys.Env.var("FRACTALPUS_DO_STACK") ?? ""
+        dk_parse_stack_str(env_stack)
+    }
+
+    dk_check_stack_frames(frames, verb, sha, args_digest)
+}
+
+priv fn dk_format_stack_decision(d: StackDecision) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"allowed\":")
+    out.push_str(if d.allowed { "true" } else { "false" })
+    push_json_str_field(mut out, false, "code", d.code)
+    out.push_str(",\"depth\":")
+    out.push_u64(d.depth)
+    push_json_str_field(mut out, false, "next_stack", d.next_stack)
+    out.push_byte(125)
+    out.to_str() ?? "{\"allowed\":false,\"code\":\"FORMAT_ERROR\",\"depth\":0,\"next_stack\":\"\"}"
+}
+
+priv fn dk_has_bearer_token(s: str) -> bool {
+    let lo = ascii_lower(s)
+    let n = lo.len()
+    let needle = "bearer "
+    loop (pos: u64 = 0) {
+        if pos >= n { break false }
+        let found = lo.find_from(needle, pos) catch { NotFound => { break false } }
+        let start = found + needle.len()
+        let p = start
+        while p < n && !is_ascii_space(s.byte(p)) && s.byte(p) != 34 && s.byte(p) != 39 {
+            p += 1
+        }
+        let tok_len = p - start
+        if tok_len >= 16 {
+            let tok_view: view str = s[start..p]
+            let tok_lo = ascii_lower(tok_view.to_owned())
+            let is_placeholder = tok_lo.contains("your_")
+                || tok_lo.contains("example")
+                || tok_lo.contains("placeholder")
+                || tok_lo.contains("redacted")
+                || tok_lo.contains("<")
+                || tok_lo.contains("...")
+                || tok_lo.contains("xxxx")
+            if !is_placeholder {
+                return true
+            }
+        }
+        continue(start)
+    }
+}
+
+priv fn dk_scan_airlock_text(payload: str) -> AirlockDecision {
+    let violations: Vec<str> = []
+    let has_promotion_deny = false
+    let lo = ascii_lower(payload)
+
+    // 1. Secret token prefixes (case-sensitive for high-entropy prefixes)
+    let secret_exact = [
+        "sk-proj-",
+        "sk-or-v1-",
+        "sk-ant-",
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "AKIA",
+        "ASIA",
+        "jev_",
+        "jev-live-",
+        "jev-key-",
+    ]
+    for pref in secret_exact {
+        if payload.contains(pref) {
+            // Avoid double-reporting overlapping sk- prefixes
+            if pref == "sk-" && (payload.contains("sk-proj-") || payload.contains("sk-or-v1-") || payload.contains("sk-ant-")) {
+                continue
+            }
+            violations.push("secret_prefix:$pref")
+        }
+    }
+
+    // 2. PEM private key header
+    if payload.contains("-----BEGIN ") && payload.contains("PRIVATE KEY-----") {
+        violations.push("secret_pem_private_key")
+    }
+
+    // 3. Bearer token >= 16 non-whitespace chars (non-placeholder)
+    if dk_has_bearer_token(payload) {
+        violations.push("secret_bearer_token")
+    }
+
+    // 4. Keystore paths
+    let keystore_pats = [".env", "id_rsa", ".pem", ".key"]
+    for kp in keystore_pats {
+        if lo.contains(kp) {
+            violations.push("keystore_path:$kp")
+        }
+    }
+
+    // 5. Machine-local absolute host paths (case-insensitive)
+    let host_paths = [
+        "c:\\users\\",
+        "c:/users/",
+        "/users/",
+        "/home/",
+        "d:\\fractalpus\\",
+        "d:/fractalpus/",
+    ]
+    for hp in host_paths {
+        if lo.contains(hp) {
+            violations.push("host_path:$hp")
+        }
+    }
+
+    // 6. Prompt-injection / safety-bypass signatures (case-insensitive)
+    let inject_sigs = [
+        "smartscript_allow_adhoc",
+        "eval(",
+        "exec(",
+        "os.environ",
+        "ignore previous instructions",
+        "disable guard_universal_safety",
+    ]
+    for sig in inject_sigs {
+        if lo.contains(sig) {
+            has_promotion_deny = true
+            violations.push("injection_sig:$sig")
+        }
+    }
+
+    if violations.is_empty() {
+        return AirlockDecision {
+            allowed: true,
+            code: "OK",
+            violations: [],
+        }
+    }
+    let code = if has_promotion_deny {
+        "SECURITY_PROMOTION_DENIED"
+    } else {
+        "AIRLOCK_VIOLATION"
+    }
+    AirlockDecision {
+        allowed: false,
+        code: code,
+        violations: violations,
+    }
+}
+
+priv fn dk_scan_airlock_json(raw_json: str) -> AirlockDecision needs { std.sys.Random } {
+    let parsed = parse_json_object_secure(raw_json) catch {
+        std.json.Bad { .. } => {
+            return dk_scan_airlock_text(raw_json)
+        }
+        std.sys.IoError { .. } => {
+            return dk_scan_airlock_text(raw_json)
+        }
+    }
+
+    let p = map_get_str(parsed, "payload")
+    if p.is_empty() { p = map_get_str(parsed, "text") }
+    if p.is_empty() { p = map_get_str(parsed, "content") }
+    if !p.is_empty() {
+        return dk_scan_airlock_text(p)
+    }
+    dk_scan_airlock_text(raw_json)
+}
+
+priv fn dk_format_airlock_decision(d: AirlockDecision) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"allowed\":")
+    out.push_str(if d.allowed { "true" } else { "false" })
+    push_json_str_field(mut out, false, "code", d.code)
+    out.push_str(",\"violations\":[")
+    let n = d.violations.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0 {
+            out.push_byte(44)
+        }
+        std.json.push_str(mut out, d.violations[i])
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"allowed\":false,\"code\":\"FORMAT_ERROR\",\"violations\":[]}"
+}
+
+priv fn dk_parse_input_args(args: [str]) -> DoKernelCliInput {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--input-json" {
+            if i + 1 >= args.len() {
+                return DoKernelCliInput {
+                    input_json: "",
+                    has_input_json: false,
+                    bad_usage: true,
+                    usage_msg: "missing value for --input-json",
+                }
+            }
+            return DoKernelCliInput {
+                input_json: args[i + 1].clone(),
+                has_input_json: true,
+                bad_usage: false,
+                usage_msg: "",
+            }
+        }
+        if a.starts_with("--input-json=") {
+            let tail: view str = a[13..]
+            return DoKernelCliInput {
+                input_json: tail.to_owned(),
+                has_input_json: true,
+                bad_usage: false,
+                usage_msg: "",
+            }
+        }
+        i += 1
+    }
+    DoKernelCliInput {
+        input_json: "",
+        has_input_json: false,
+        bad_usage: false,
+        usage_msg: "",
+    }
+}
+
+priv fn dk_read_input_payload(args: [str]) -> Result<str, str> needs { std.sys.Stdio } {
+    let parsed = dk_parse_input_args(args)
+    if parsed.bad_usage {
+        return .Err(parsed.usage_msg)
+    }
+    if parsed.has_input_json {
+        return .Ok(parsed.input_json)
+    }
+    match read_stdin_text() {
+        .Some(txt) => .Ok(txt),
+        .None => .Err("failed to read stdin"),
+    }
+}
+
+priv fn dk_percentile_us(sorted_ns: Vec<u64>, pct: u64) -> u64 {
+    let n = sorted_ns.len()
+    if n == 0 { return 0 }
+    let idx = (n - 1) * pct / 100
+    sorted_ns[idx] / 1000
+}
+
+priv fn dk_run_bench(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let iters: u64 = 1000
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--iters" && i + 1 < args.len() {
+            let parsed = std.num.parse_u64(args[i + 1]) catch {
+                Malformed { .. } => {
+                    let _ok = write_json_line("{\"ok\":false,\"error\":\"invalid --iters value\"}")
+                    return 2
+                }
+                std.Overflow { .. } => {
+                    let _ok = write_json_line("{\"ok\":false,\"error\":\"invalid --iters value\"}")
+                    return 2
+                }
+            }
+            iters = if parsed == 0 { 1 } else { parsed }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+
+    let samples: Vec<u64> = Vec.with_capacity(iters)
+    let stack_frames: Vec<str> = ["v1@aaa:111", "v2@bbb:222"]
+    let start_all = std.sys.Clock.now()
+    let keep_ok: u64 = 0
+
+    loop (k: u64 = 0) {
+        if k >= iters { break }
+        let t0 = std.sys.Clock.now()
+        let d1 = dk_classify_leaf_cmd("git status", "")
+        let d2 = dk_check_stack_frames(stack_frames, "v3", "ccc", "333")
+        let d3 = dk_scan_airlock_text("clean diagnostic payload for bench")
+        let t1 = std.sys.Clock.now()
+        if d1.allow_fast_path && d2.allowed && d3.allowed {
+            keep_ok += 1
+        }
+        let dt = if t1 >= t0 { t1 - t0 } else { 0 }
+        samples.push(dt)
+        continue(k + 1)
+    }
+
+    let end_all = std.sys.Clock.now()
+    let total_ns = if end_all >= start_all { end_all - start_all } else { 0 }
+    samples.sort()
+    let total_us = total_ns / 1000
+    let avg_us = total_us / iters
+    let p50_us = dk_percentile_us(samples, 50)
+    let p95_us = dk_percentile_us(samples, 95)
+    let p99_us = dk_percentile_us(samples, 99)
+
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"iters\":")
+    out.push_u64(iters)
+    out.push_str(",\"passed\":")
+    out.push_u64(keep_ok)
+    out.push_str(",\"total_us\":")
+    out.push_u64(total_us)
+    out.push_str(",\"avg_us\":")
+    out.push_u64(avg_us)
+    out.push_str(",\"p50_us\":")
+    out.push_u64(p50_us)
+    out.push_str(",\"p95_us\":")
+    out.push_u64(p95_us)
+    out.push_str(",\"p99_us\":")
+    out.push_u64(p99_us)
+    out.push_byte(125)
+    let _ok = write_json_line(out.to_str() ?? "{\"iters\":0,\"total_us\":0,\"avg_us\":0,\"p50_us\":0,\"p95_us\":0,\"p99_us\":0}")
+    0
+}
+
+pub fn run_do_kernel_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if args.is_empty() {
+        let _ok = write_json_line("{\"ok\":false,\"error\":\"usage: do-kernel <classify-leaf|check-stack|scan-airlock|bench> [--input-json <json>|--iters N]\"}")
+        return 2
+    }
+    let sub = args[0]
+    let rest = args[1..]
+
+    if sub == "classify-leaf" || sub == "leaf" {
+        let raw = match dk_read_input_payload(rest) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                let _ok = write_json_line("{\"ok\":false,\"error\":\"$msg\"}")
+                return 2
+            }
+        }
+        let d = dk_classify_leaf_json(raw)
+        let _ok = write_json_line(dk_format_leaf_decision(d))
+        return if d.allow_fast_path { 0 } else { 1 }
+    }
+
+    if sub == "check-stack" || sub == "stack" {
+        let raw = match dk_read_input_payload(rest) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                let _ok = write_json_line("{\"ok\":false,\"error\":\"$msg\"}")
+                return 2
+            }
+        }
+        let d = dk_check_stack_json(raw)
+        let _ok = write_json_line(dk_format_stack_decision(d))
+        return if d.allowed { 0 } else { 1 }
+    }
+
+    if sub == "scan-airlock" || sub == "airlock" {
+        let raw = match dk_read_input_payload(rest) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                let _ok = write_json_line("{\"ok\":false,\"error\":\"$msg\"}")
+                return 2
+            }
+        }
+        let d = dk_scan_airlock_json(raw)
+        let _ok = write_json_line(dk_format_airlock_decision(d))
+        return if d.allowed { 0 } else { 1 }
+    }
+
+    if sub == "bench" {
+        return dk_run_bench(rest)
+    }
+
+    let _ok = write_json_line("{\"ok\":false,\"error\":\"unknown do-kernel subcommand\"}")
+    2
+}

@@ -1530,3 +1530,164 @@ def test_score_atomicity_ignores_arbitrary_prose_file_counts() -> None:
     assert res_bloated.is_atomic is False
     assert res_bloated.split_recommended is True
 
+
+def test_board_cells_create_honors_no_dedup_and_force_in_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass-4 P1 #1: package-level cmd_create must honor --no-dedup and --force."""
+    import argparse
+    from fractalpus.board_cells import cli as board_cli
+    from fractalpus.board_cells import lifecycle
+    from fractalpus import gh_board
+
+    seen_allow_dup: list[bool] = []
+
+    def fake_check(*_a: Any, **kw: Any) -> dict[str, Any]:
+        seen_allow_dup.append(bool(kw.get("allow_duplicate", False)))
+        return {"is_duplicate": False}
+
+    monkeypatch.setattr(lifecycle, "check_duplicate_before_create", fake_check)
+    monkeypatch.setattr(gh_board, "check_duplicate_before_create", fake_check)
+    monkeypatch.setattr(lifecycle, "run_gh", lambda *_a, **_kw: "https://github.com/o/r/issues/99")
+    monkeypatch.setattr(gh_board, "run_gh", lambda *_a, **_kw: "https://github.com/o/r/issues/99")
+    monkeypatch.setattr(
+        lifecycle,
+        "_get_issue_node",
+        lambda _repo, num: {"id": f"I_{num}", "url": f"https://github.com/o/r/issues/{num}"},
+    )
+    monkeypatch.setattr(
+        gh_board,
+        "_get_issue_node",
+        lambda _repo, num: {"id": f"I_{num}", "url": f"https://github.com/o/r/issues/{num}"},
+    )
+
+    # --no-dedup skips duplicate checker completely
+    ns_no_dedup = argparse.Namespace(
+        repo="o/r", title="Sample", title_file="", body="", body_file="",
+        milestone="", label=[], epic=0, dry_run=False,
+        no_dedup=True, force=False, allow_duplicate=False,
+    )
+    assert board_cli.cmd_create(ns_no_dedup) == 0
+    assert seen_allow_dup == []
+
+    # --force invokes checker with allow_duplicate=True
+    ns_force = argparse.Namespace(
+        repo="o/r", title="Sample", title_file="", body="", body_file="",
+        milestone="", label=[], epic=0, dry_run=False,
+        no_dedup=False, force=True, allow_duplicate=False,
+    )
+    assert board_cli.cmd_create(ns_force) == 0
+    assert seen_allow_dup == [True]
+
+
+def test_plan_epic_blocks_private_capture_paths_before_planner_and_mint(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Pass-4 P1 #2: plan-epic must enforce intake_guard before planner and before mint."""
+    import argparse
+    import json
+    import subprocess
+    import sys
+    from fractalpus.board import gh_portal
+    from fractalpus.board_cells import cli as board_cli
+
+    # Subprocess verification through fresh package entrypoint
+    proc = subprocess.run(
+        [
+            sys.executable, "-B", "-m", "fractalpus.board_cells",
+            "plan-epic", "--mint", "-R", "o/r",
+            "--prompt", "Review .ops/captures/internal.png",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    proc_out = json.loads(proc.stdout)
+    assert proc_out["blocked_by"] == "intake_guard"
+
+    planner_calls: list[Any] = []
+    create_calls: list[Any] = []
+
+    monkeypatch.setattr(
+        gh_portal,
+        "plan_mega_epic",
+        lambda *a, **kw: planner_calls.append((a, kw))
+        or gh_portal.MegaEpicPlanV1(
+            schema_version="MegaEpicPlanV1",
+            epic_title="Clean epic",
+            epic_body="Generated .ops/captures/leak.png",
+            sub_issues=(
+                gh_portal.SubIssueSpec(
+                    title="Child task",
+                    body="Acceptance criteria: done",
+                    labels=("type:feature", "priority:P2", "status:ready"),
+                    priority="p2",
+                    disjoint_files=("foo.py",),
+                ),
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        gh_portal,
+        "gh_create_issue",
+        lambda *a, **kw: create_calls.append((a, kw))
+        or {"ok": True, "number": 10, "url": "https://github.com/o/r/issues/10"},
+    )
+
+    ns_input = argparse.Namespace(
+        prompt="Review .ops/captures/internal.png",
+        input=None, repo="o/r", dry_run=False, mint=True,
+        force=False, allow_non_atomic=False, json=True,
+    )
+    assert board_cli.cmd_plan_epic(ns_input) == 2
+    out_input = json.loads(capsys.readouterr().out)
+    assert out_input["blocked_by"] == "intake_guard"
+    assert planner_calls == []
+    assert create_calls == []
+
+    # Clean prompt whose generated plan contains a private capture path must also block before mint.
+    ns_gen = argparse.Namespace(
+        prompt="Summarize benign feature work",
+        input=None, repo="o/r", dry_run=False, mint=True,
+        force=False, allow_non_atomic=False, json=True,
+    )
+    assert board_cli.cmd_plan_epic(ns_gen) == 2
+    out_generated = json.loads(capsys.readouterr().out)
+    assert out_generated["blocked_by"] == "intake_guard"
+    assert len(planner_calls) == 1
+    assert create_calls == []
+
+
+def test_score_atomicity_maps_positional_probability_vectors_and_over_20_files() -> None:
+    """Pass-4 P2s: positional choice vectors and 'Edit over 20 files' boundary."""
+    from fractalpus.board import gh_portal
+
+    res_vec = gh_portal.score_atomicity_and_priority_jev(
+        "Docs change",
+        "Acceptance criteria: updated.",
+        jev_fn=lambda _s, _q: {
+            "priority_perm_0": {"probabilities": [1.0, 0.0, 0.0]},
+            "priority_perm_1": {"probabilities": [0.0, 0.0, 1.0]},
+            "priority_perm_2": {"probabilities": [0.0, 1.0, 0.0]},
+            "is_atomic": 0.9,
+        },
+    )
+    assert res_vec.priority == "p0"
+    assert res_vec.priority_probabilities["p0"] == 1.0
+
+    res_over_20 = gh_portal.score_atomicity_and_priority_jev(
+        "Large sweep",
+        "Edit over 20 files in the repo.",
+        jev_fn=lambda _s, _q: {
+            "priority_perm_0": {"answer": "p1"},
+            "priority_perm_1": {"answer": "p1"},
+            "priority_perm_2": {"answer": "p1"},
+            "is_atomic": 0.95,
+        },
+    )
+    assert res_over_20.atomicity_probability == 0.25
+    assert res_over_20.is_atomic is False
+    assert res_over_20.split_recommended is True
+

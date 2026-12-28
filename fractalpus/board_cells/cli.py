@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextvars
 import dataclasses
 import json
 import pathlib
@@ -12,11 +13,12 @@ from . import _common
 from ._common import _facade_attr
 from .audit_and_pr import VALID_CLOSING_KEYWORDS, cmd_audit, cmd_pr_closes
 from .drift_helpers import cmd_board
+from .intake_guard import IntakeGuardError, guard_outgoing_payload
 from .lifecycle import (
     cmd_bootstrap,
     cmd_close,
     cmd_comment,
-    cmd_create,
+    cmd_create as _BASE_CMD_CREATE,
     cmd_transition,
 )
 from .project_roadmap import cmd_milestone, cmd_project_sync, cmd_roadmap_export
@@ -24,7 +26,51 @@ from .relations_and_leases import VALID_RELATION_KINDS, cmd_relate
 from .subissues import cmd_link
 from .wave_plan import cmd_apply_plan
 
-__all__ = ["_build_parser", "cmd_plan_epic", "main"]
+__all__ = ["_build_parser", "cmd_create", "cmd_plan_epic", "main"]
+
+_NO_DEDUP_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "fractalpus_board_cli_no_dedup", default=False
+)
+
+
+def _wrap_dedup_guard(fn: Any) -> Any:
+    """Wrap a dedup guard so ``--no-dedup`` is scoped via ContextVar (concurrency-safe)."""
+    if getattr(fn, "_fractalpus_contextvar_dedup_wrapper", False):
+        return fn
+
+    def _guarded_check_duplicate(*args: Any, **kwargs: Any) -> Any:
+        if _NO_DEDUP_ACTIVE.get():
+            return {"is_duplicate": False, "bypassed": True, "gear_used": "S0_skipped"}
+        return fn(*args, **kwargs)
+
+    _guarded_check_duplicate._fractalpus_contextvar_dedup_wrapper = True  # type: ignore[attr-defined]
+    _guarded_check_duplicate.__wrapped__ = fn  # type: ignore[attr-defined]
+    return _guarded_check_duplicate
+
+
+def cmd_create(args: argparse.Namespace) -> int:
+    """Create issue honoring ``--force`` and ``--no-dedup`` in all import orders."""
+    if getattr(args, "force", False):
+        args.allow_duplicate = True
+    if not getattr(args, "no_dedup", False):
+        return _BASE_CMD_CREATE(args)
+    _lifecycle = sys.modules.get("fractalpus.board_cells.lifecycle")
+    if _lifecycle is not None and hasattr(_lifecycle, "check_duplicate_before_create"):
+        _lifecycle.check_duplicate_before_create = _wrap_dedup_guard(
+            _lifecycle.check_duplicate_before_create
+        )
+    facade_check = _facade_attr("check_duplicate_before_create", None)
+    if callable(facade_check):
+        wrapped = _wrap_dedup_guard(facade_check)
+        for mod_name in ("fractalpus.gh_board", "scripts.gh_board", "gh_board"):
+            mod = sys.modules.get(mod_name)
+            if mod is not None and hasattr(mod, "check_duplicate_before_create"):
+                setattr(mod, "check_duplicate_before_create", wrapped)
+    token = _NO_DEDUP_ACTIVE.set(True)
+    try:
+        return _BASE_CMD_CREATE(args)
+    finally:
+        _NO_DEDUP_ACTIVE.reset(token)
 
 
 def _scrub_mega_epic_plan(plan: Any, gh_portal: Any) -> Any:
@@ -118,6 +164,28 @@ def cmd_plan_epic(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": "empty_intent"}))
         return 2
 
+    try:
+        guard_outgoing_payload(
+            title="",
+            body=raw_intent,
+            action="plan-epic",
+            block_on_violation=True,
+        )
+    except IntakeGuardError as exc:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "blocked_by": "intake_guard",
+                    "violations": list(exc.violations),
+                    "error": str(exc),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+
     dry_run = bool(getattr(args, "dry_run", False))
     repo = (getattr(args, "repo", "") or "").strip()
     existing: list[Any] = []
@@ -129,6 +197,34 @@ def cmd_plan_epic(args: argparse.Namespace) -> int:
 
     plan = gh_portal.plan_mega_epic(raw_intent, existing_issues=existing)
     plan = _scrub_mega_epic_plan(plan, gh_portal)
+    try:
+        guard_outgoing_payload(
+            title=str(getattr(plan, "epic_title", "") or ""),
+            body=str(getattr(plan, "epic_body", "") or ""),
+            action="plan-epic",
+            block_on_violation=True,
+        )
+        for sub_issue in getattr(plan, "sub_issues", []) or []:
+            guard_outgoing_payload(
+                title=str(getattr(sub_issue, "title", "") or ""),
+                body=str(getattr(sub_issue, "body", "") or ""),
+                action="plan-epic",
+                block_on_violation=True,
+            )
+    except IntakeGuardError as exc:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "blocked_by": "intake_guard",
+                    "violations": list(exc.violations),
+                    "error": str(exc),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
     errors = gh_portal.validate_mega_epic_plan(plan)
     if errors:
         clean_errors = [gh_portal.scrub_issue_payload(str(err), "").title for err in errors]
@@ -533,7 +629,11 @@ def main(argv: list[str] | None = None) -> int:
     if not func:
         ap.print_help()
         return 2
-    handler = _facade_attr(func.__name__, func)
+    handler = (
+        func
+        if func in (cmd_create, cmd_plan_epic)
+        else _facade_attr(func.__name__, func)
+    )
     rc = handler(args)
     emit_fn = getattr(_common, "emit_board_decision_receipt", None)
     if callable(emit_fn):

@@ -109,7 +109,7 @@ _SUBSYSTEM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 _EXPLICIT_FILE_COUNT_RE: re.Pattern[str] = re.compile(
     r"\b(?:edit|edits|editing|modify|modifies|modifying|change|changes|changing|"
     r"touch|touches|touching|update|updates|updating|refactor|refactors|refactoring|"
-    r"across|affect|affects|affecting|spanning|scope\s*:)\s+(?:~|about|around|over|at\s+least|up\s+to)?\s*(\d+)\+?\s+files?\b",
+    r"across|affect|affects|affecting|spanning|scope\s*:)\s+(?P<qual>~|about|around|over|more\s+than|at\s+least|up\s+to)?\s*(?P<count>\d+)(?P<plus>\+)?\s+files?\b",
     re.IGNORECASE,
 )
 _URL_RE: re.Pattern[str] = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -871,10 +871,24 @@ def _extract_choice_probs(entry: Any, options: Sequence[str]) -> dict[str, float
                     out[opt] = max(0.0, min(1.0, float(val)))
             if sum(out.values()) > 0:
                 return out
+        elif isinstance(probs, Sequence) and not isinstance(probs, (str, bytes, bytearray)):
+            if len(probs) == len(options):
+                for opt, val in zip(options, probs):
+                    if isinstance(val, (int, float)):
+                        out[opt] = max(0.0, min(1.0, float(val)))
+                if sum(out.values()) > 0:
+                    return out
         choice = entry.get("choice") or entry.get("answer") or entry.get("value")
         if isinstance(choice, str) and choice.lower() in out:
             out[choice.lower()] = 1.0
             return out
+    elif isinstance(entry, Sequence) and not isinstance(entry, (str, bytes, bytearray)):
+        if len(entry) == len(options):
+            for opt, val in zip(options, entry):
+                if isinstance(val, (int, float)):
+                    out[opt] = max(0.0, min(1.0, float(val)))
+            if sum(out.values()) > 0:
+                return out
     elif isinstance(entry, str) and entry.lower() in out:
         out[entry.lower()] = 1.0
         return out
@@ -1005,8 +1019,16 @@ def _detect_bloat_signals(title: str, body: str) -> list[str]:
         name for name, pattern in _SUBSYSTEM_PATTERNS if pattern.search(lowered)
     ]
 
+    def _match_exceeds_file_limit(match: re.Match[str]) -> bool:
+        count = int(match.group("count"))
+        qual = (match.group("qual") or "").strip().lower()
+        plus = match.group("plus") or ""
+        if plus or qual in {"over", "more than"} or qual.startswith("more "):
+            return count >= 20
+        return count > 20
+
     has_large_file_count = any(
-        int(match.group(1)) > 20 for match in _EXPLICIT_FILE_COUNT_RE.finditer(lowered)
+        _match_exceeds_file_limit(match) for match in _EXPLICIT_FILE_COUNT_RE.finditer(lowered)
     )
     if not has_large_file_count:
         distinct_files: set[str] = set()

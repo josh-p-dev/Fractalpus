@@ -510,6 +510,26 @@ def _try_delegate_agentic_engine(
     runner = getattr(engine, "run", engine)
     if not callable(runner):
         return None
+    import inspect
+
+    try:
+        sig = inspect.signature(runner)
+    except (TypeError, ValueError):
+        return None
+    required_kwargs = (
+        "repo_root",
+        "facts",
+        "doc_texts",
+        "findings",
+        "exploration_tools",
+        "max_exploration_turns",
+        "client",
+    )
+    accepts_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    if not accepts_var_kw and any(k not in sig.parameters for k in required_kwargs):
+        return None
     delegated = runner(
         repo_root=repo_root,
         facts=facts,

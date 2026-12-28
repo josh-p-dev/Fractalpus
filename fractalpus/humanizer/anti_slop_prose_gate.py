@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import math
 import re
 from typing import Any
@@ -10,6 +11,7 @@ __all__ = [
     "METAPHOR_FAMILIES",
     "ProseSlopAuditor",
     "audit_prose_slop",
+    "audit_source_grounding",
     "repair_slop_deterministic",
 ]
 
@@ -166,6 +168,27 @@ _LEAK_CHECKS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("hex_sha", _HEX_SHA_RE),
 )
 
+_TREE_SIM_PR_ISSUE_RE = re.compile(
+    r"\b(?:PR|pull\s+request|issue|ticket)\s*#?\d{2,6}\b",
+    re.IGNORECASE,
+)
+_TREE_SIM_CLI_FLAG_RE = re.compile(r"(?<!\w)--[a-z][a-z0-9-]{1,}\b")
+_TREE_SIM_ENV_VAR_RE = re.compile(
+    r"(?:\$PATH\b|%PATH%|\b(?:PYTHONPATH|LD_LIBRARY_PATH|DYLD_LIBRARY_PATH|CONDA_PREFIX|VIRTUAL_ENV)\b"
+    r"|\b(?:on|in)\s+PATH\b|\bPATH\s+(?:variable|env(?:ironment)?)\b)"
+)
+_TREE_SIM_PKG_PATH_RE = re.compile(
+    r"(?:/opt/homebrew(?:/[^\s\"'`]+)*|/usr/local/bin(?:/[^\s\"'`]+)*"
+    r"|\bsite-packages\b|\bnode_modules\b|\b(?:miniforge3|miniconda3)/envs(?:/[^\s\"'`]+)*)"
+)
+
+_TREE_SIMULATOR_CHECKS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("raw_pr_issue_ref", _TREE_SIM_PR_ISSUE_RE),
+    ("cli_flag", _TREE_SIM_CLI_FLAG_RE),
+    ("env_var", _TREE_SIM_ENV_VAR_RE),
+    ("pkg_manager_path", _TREE_SIM_PKG_PATH_RE),
+)
+
 _REPAIR_CONTRAST_THAT_IS_RE = re.compile(
     r"\b(that's|that is|it's|it is)\s+not\b[^.!?\n]{1,80}[,;\u2014-]+\s*(?:that's|that is|it's|it is)\s+",
     re.IGNORECASE,
@@ -219,6 +242,7 @@ def audit_prose_slop(
     sycophant_count = 0
     metaphor_repetition_count = 0
     leaked_artifact_count = 0
+    tree_simulator_minutiae_count = 0
 
     current_chapter = "Chapter 1"
     current_chapter_idx = 0
@@ -319,6 +343,25 @@ def audit_prose_slop(
                     }
                 )
 
+        seen_tree_spans: set[tuple[str, str]] = set()
+        for tree_name, pattern in _TREE_SIMULATOR_CHECKS:
+            for match in pattern.finditer(raw_line):
+                matched_text = match.group(0)
+                dedupe_key = (tree_name, matched_text)
+                if dedupe_key in seen_tree_spans:
+                    continue
+                seen_tree_spans.add(dedupe_key)
+                tree_simulator_minutiae_count += 1
+                findings.append(
+                    {
+                        "kind": "tree_simulator_minutiae",
+                        "line_number": line_no,
+                        "chapter": current_chapter,
+                        "snippet": _snippet(raw_line),
+                        "detail": f"Tree-simulator minutiae ({tree_name}): {matched_text!r}",
+                    }
+                )
+
     chapter_count = (current_chapter_idx + 1) if content.strip() else 0
     buckets = max(1, math.ceil(word_count / 3000))
     allowed_contrast = 0 if strict_zero else buckets * max_contrast_per_3k
@@ -333,9 +376,17 @@ def audit_prose_slop(
         reasons.append(f"metaphor_repetition_count={metaphor_repetition_count} exceeds max=0")
     if leaked_artifact_count > 0:
         reasons.append(f"leaked_artifact_count={leaked_artifact_count} exceeds max=0")
+    if tree_simulator_minutiae_count > 0:
+        reasons.append(
+            f"tree_simulator_minutiae_count={tree_simulator_minutiae_count} exceeds max=0"
+        )
 
     total_slop_findings = (
-        contrast_count + sycophant_count + metaphor_repetition_count + leaked_artifact_count
+        contrast_count
+        + sycophant_count
+        + metaphor_repetition_count
+        + leaked_artifact_count
+        + tree_simulator_minutiae_count
     )
     return {
         "ok": len(reasons) == 0,
@@ -345,6 +396,7 @@ def audit_prose_slop(
         "sycophant_opener_count": sycophant_count,
         "metaphor_repetition_count": metaphor_repetition_count,
         "leaked_artifact_count": leaked_artifact_count,
+        "tree_simulator_minutiae_count": tree_simulator_minutiae_count,
         "total_slop_findings": total_slop_findings,
         "findings": findings,
         "reasons": reasons,
@@ -410,6 +462,14 @@ def _strip_retired_metaphor_terms(line: str, retired_metaphors: set[str]) -> str
     return out
 
 
+def _repair_line_tree_simulator(line: str) -> str:
+    out = _TREE_SIM_PR_ISSUE_RE.sub("", line)
+    out = _TREE_SIM_CLI_FLAG_RE.sub("", out)
+    out = _TREE_SIM_ENV_VAR_RE.sub("the environment", out)
+    out = _TREE_SIM_PKG_PATH_RE.sub("the local environment", out)
+    return out
+
+
 def repair_slop_deterministic(
     text: str,
     *,
@@ -427,6 +487,7 @@ def repair_slop_deterministic(
         if in_fence:
             continue
         line = _repair_line_artifacts(raw_line)
+        line = _repair_line_tree_simulator(line)
         line = _repair_line_sycophant(line)
         line = _repair_line_contrast(line)
         if retired_metaphors:
@@ -477,3 +538,480 @@ class ProseSlopAuditor:
         retired_metaphors: set[str] | None = None,
     ) -> str:
         return repair_slop_deterministic(text, retired_metaphors=retired_metaphors)
+
+
+_TIMELINE_CLAIM_RE = re.compile(
+    r"(?:"
+    r"\bfor\s+(?:weeks|months|years)\b"
+    r"|\bsix\s+months(?:\s+out)?\b"
+    r"|\bcrunch\s+weeks?\b"
+    r"|\bevery\s+(?:week|month|year)\b"
+    r"|\b(?:several|many|multiple|a\s+few|\d+|two|three|four|five|six|seven|eight|nine|ten)\s+(?:weeks|months|years)\b"
+    r"|\bover\s+(?:the\s+past\s+)?(?:weeks|months|years)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_CURRENCY_UNIT_WORDS = r"(?:USD|dollars?|bucks|cents|EUR|GBP|euros?|pounds?)"
+_NUM_WITH_OPT_SUFFIX = r"(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(K|M|B|thousand|million|billion)?\b"
+
+_SOURCE_CURRENCY_PREFIX_RE = re.compile(
+    rf"\$\s*{_NUM_WITH_OPT_SUFFIX}",
+    re.IGNORECASE,
+)
+_SOURCE_CURRENCY_SUFFIX_RE = re.compile(
+    rf"\b{_NUM_WITH_OPT_SUFFIX}\s*{_CURRENCY_UNIT_WORDS}\b",
+    re.IGNORECASE,
+)
+_SOURCE_CURRENCY_RANGE_RE = re.compile(
+    rf"\b(\d{{1,3}}(?:,\d{{3}})+|\d+(?:\.\d+)?)\s*(K|M|B|thousand|million|billion)?\b"
+    rf"\s*(?:to|-|\u2013|\u2014)\s*\$?\s*"
+    rf"(\d{{1,3}}(?:,\d{{3}})+|\d+(?:\.\d+)?)\s*(K|M|B|thousand|million|billion)?\b"
+    rf"\s*{_CURRENCY_UNIT_WORDS}\b",
+    re.IGNORECASE,
+)
+_GENERIC_NUMBER_RE = re.compile(
+    r"(?P<prefix>\$\s*)?(?P<num>\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)"
+    r"(?P<suffix>\s*(?:K|M|B|thousand|million|billion)\b)?",
+    re.IGNORECASE,
+)
+_TRAILING_CURRENCY_RE = re.compile(
+    rf"^\s*{_CURRENCY_UNIT_WORDS}\b",
+    re.IGNORECASE,
+)
+_TRAILING_CURRENCY_RANGE_RE = re.compile(
+    rf"^\s*(?:to|-|\u2013|\u2014)\s*\$?\s*"
+    rf"(?:\d{{1,3}}(?:,\d{{3}})+|\d+(?:\.\d+)?)\s*(?:K|M|B|thousand|million|billion)?\b"
+    rf"\s*{_CURRENCY_UNIT_WORDS}\b",
+    re.IGNORECASE,
+)
+_TRAILING_NON_CURRENCY_WORD_RE = re.compile(r"^\s+[A-Za-z]")
+
+_ANCHOR_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "this",
+        "that",
+        "these",
+        "those",
+        "with",
+        "from",
+        "into",
+        "over",
+        "under",
+        "about",
+        "after",
+        "before",
+        "when",
+        "where",
+        "what",
+        "which",
+        "while",
+        "whose",
+        "chapter",
+        "section",
+        "overview",
+        "summary",
+        "introduction",
+        "conclusion",
+        "background",
+        "details",
+        "notes",
+        "note",
+        "also",
+        "each",
+        "both",
+        "more",
+        "most",
+        "some",
+        "many",
+        "such",
+        "here",
+        "there",
+        "then",
+        "they",
+        "their",
+        "them",
+        "your",
+        "ours",
+        "maya",
+        "leo",
+        "host",
+        "hosts",
+        "episode",
+        "briefing",
+        "source",
+        "system",
+        "systems",
+    }
+)
+
+_ANCHOR_EXCLUDED_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "path",
+        "pythonpath",
+        "ld_library_path",
+        "dyld_library_path",
+        "conda_prefix",
+        "virtual_env",
+    }
+)
+
+_ANCHOR_CODE_RE = re.compile(
+    r"(?:"
+    r"\$\d{1,3}(?:,\d{3})+(?:\.\d+)?|\$\d+(?:\.\d+)?[KMBkmb]?"
+    r"|\bv\d+\.\d+(?:\.\d+)?\b"
+    r"|\b[A-Z]{2,}[A-Z0-9]*-\d+[A-Za-z0-9-]*\b"
+    r"|\b[A-Z]{2,5}\s+\d{3,5}\b"
+    r"|\b\d+(?:\.\d+)?\s*(?:ms|s|Hz|kHz|MHz|GHz|GB|MB|TB|%|x)\b"
+    r"|\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b"
+    r"|\b[A-Z]{3,}\b"
+    r"|\b[A-Z][a-z]{3,}\b"
+    r")"
+)
+
+
+def _parse_magnitude(num_str: str, suffix: str | None) -> float | None:
+    try:
+        base = float(num_str.replace(",", ""))
+    except ValueError:
+        return None
+    if not suffix:
+        return base
+    s = suffix.strip().lower()
+    if s in {"k", "thousand"}:
+        return base * 1_000.0
+    if s in {"m", "million"}:
+        return base * 1_000_000.0
+    if s in {"b", "billion"}:
+        return base * 1_000_000_000.0
+    return base
+
+
+def _extract_source_only_currency_values(source_text: str) -> list[float]:
+    currency_spans: list[tuple[int, int]] = []
+    currency_vals: list[float] = []
+
+    def _record(val: float | None, span: tuple[int, int]) -> None:
+        currency_spans.append(span)
+        if val is not None and val >= 100.0:
+            currency_vals.append(val)
+
+    for m in _SOURCE_CURRENCY_PREFIX_RE.finditer(source_text):
+        _record(_parse_magnitude(m.group(1), m.group(2)), m.span())
+    for m in _SOURCE_CURRENCY_SUFFIX_RE.finditer(source_text):
+        _record(_parse_magnitude(m.group(1), m.group(2)), m.span())
+    for m in _SOURCE_CURRENCY_RANGE_RE.finditer(source_text):
+        _record(_parse_magnitude(m.group(1), m.group(2)), m.span())
+        _record(_parse_magnitude(m.group(3), m.group(4)), m.span())
+
+    if not currency_vals:
+        return []
+
+    non_currency_vals: list[float] = []
+    for m in _GENERIC_NUMBER_RE.finditer(source_text):
+        if m.group("prefix"):
+            continue
+        start, end = m.span()
+        if any(cs <= start and end <= ce for cs, ce in currency_spans):
+            continue
+        val = _parse_magnitude(m.group("num"), m.group("suffix"))
+        if val is not None:
+            non_currency_vals.append(val)
+
+    source_only: list[float] = []
+    for cv in currency_vals:
+        if any(math.isclose(cv, ncv, rel_tol=1e-6, abs_tol=1e-6) for ncv in non_currency_vals):
+            continue
+        if not any(math.isclose(cv, existing, rel_tol=1e-6, abs_tol=1e-6) for existing in source_only):
+            source_only.append(cv)
+    return source_only
+
+
+def _extract_source_anchors(text: str, title: str = "") -> list[str]:
+    combined = f"{title}\n{text}" if title else text
+    anchors: list[str] = []
+    seen_lower: set[str] = set()
+    for m in _ANCHOR_CODE_RE.finditer(combined):
+        token = re.sub(r"\s+", " ", m.group(0)).strip()
+        if not token:
+            continue
+        low = token.lower()
+        if low in _ANCHOR_STOPWORDS or low in _ANCHOR_EXCLUDED_ENV_VARS:
+            continue
+        if low in seen_lower:
+            continue
+        seen_lower.add(low)
+        anchors.append(token)
+        if len(anchors) >= 15:
+            break
+    return anchors
+
+
+def _anchor_matches_text(anchor: str, haystack: str) -> bool:
+    if not anchor or not haystack:
+        return False
+    low_hay = haystack.lower()
+    low_anc = anchor.lower()
+    if low_anc in low_hay:
+        return True
+
+    # Hyphen/space normalization (e.g., EIP-1967 <-> EIP 1967)
+    norm_anc = re.sub(r"[-_]+", " ", low_anc)
+    norm_hay = re.sub(r"[-_]+", " ", low_hay)
+    if norm_anc in norm_hay:
+        return True
+
+    # Issue/PR numbers (#3048 -> 3048)
+    if low_anc.startswith("#") and low_anc[1:].isdigit():
+        if re.search(rf"\b{re.escape(low_anc[1:])}\b", low_hay):
+            return True
+
+    # Version numbers (v5.2.0 -> version 5.2 / 5.2.0 / 5.2)
+    ver_m = re.match(r"^v(\d+\.\d+)(?:\.0)?$", low_anc)
+    if ver_m:
+        short_ver = ver_m.group(1)
+        if short_ver in low_hay:
+            return True
+
+    # Currency equivalents ($58,000 <-> $58K / 58,000 / 58K / 58 thousand)
+    cur_m = re.match(r"^\$(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)([kmb])?$", low_anc)
+    if cur_m:
+        val = _parse_magnitude(cur_m.group(1), cur_m.group(2))
+        if val is not None:
+            for nm in _GENERIC_NUMBER_RE.finditer(haystack):
+                cand = _parse_magnitude(nm.group("num"), nm.group("suffix"))
+                if cand is not None and math.isclose(val, cand, rel_tol=1e-6, abs_tol=1e-6):
+                    return True
+
+    # Unit spacing (12ms <-> 12 ms)
+    unit_m = re.match(r"^(\d+(?:\.\d+)?)\s*([a-z%]+)$", low_anc)
+    if unit_m:
+        if re.search(
+            rf"\b{re.escape(unit_m.group(1))}\s*{re.escape(unit_m.group(2))}\b",
+            low_hay,
+        ):
+            return True
+
+    return False
+
+
+def _split_script_chapters(script: str) -> list[tuple[str, str]]:
+    blocks: list[tuple[str, str]] = []
+    cur_title = ""
+    cur_lines: list[str] = []
+    for raw_line in (script or "").splitlines():
+        m = _CHAPTER_HEADING_RE.match(raw_line.strip())
+        if m:
+            if cur_title or cur_lines:
+                blocks.append((cur_title, "\n".join(cur_lines)))
+            cur_title = m.group(1).strip()
+            cur_lines = []
+        else:
+            cur_lines.append(raw_line)
+    if cur_title or cur_lines:
+        blocks.append((cur_title, "\n".join(cur_lines)))
+    return blocks
+
+
+def audit_source_grounding(
+    script: str,
+    source_text: str,
+    *,
+    outline: Sequence[Mapping[str, Any]] | None = None,
+    min_anchor_recall: float = 0.50,
+) -> dict[str, Any]:
+    """Fail-closed S0 factual grounding audit against source_text."""
+    src = source_text or ""
+    if not src.strip():
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "no_source_text",
+            "ungrounded_timeline_count": 0,
+            "currency_unit_distortion_count": 0,
+            "source_anchor_recall": 1.0,
+            "min_anchor_recall": float(min_anchor_recall),
+            "chapter_recalls": [],
+            "jev_grounding_checked": False,
+            "jev_invents_unsupported_facts_or_timelines": None,
+            "findings": [],
+            "reasons": [],
+        }
+
+    content = script or ""
+    lines = content.splitlines()
+    findings: list[dict[str, Any]] = []
+    reasons: list[str] = []
+
+    has_week_in_source = bool(re.search(r"\bweeks?\b", src, re.IGNORECASE))
+    has_month_in_source = bool(re.search(r"\bmonths?\b", src, re.IGNORECASE))
+    has_year_in_source = bool(re.search(r"\byears?\b", src, re.IGNORECASE))
+    has_crunch_in_source = bool(re.search(r"\bcrunch\b", src, re.IGNORECASE))
+
+    source_only_currency_vals = _extract_source_only_currency_values(src)
+
+    ungrounded_timeline_count = 0
+    currency_unit_distortion_count = 0
+    current_chapter = "Chapter 1"
+
+    for line_no, raw_line in enumerate(lines, start=1):
+        heading_match = _CHAPTER_HEADING_RE.match(raw_line.strip())
+        if heading_match:
+            current_chapter = heading_match.group(1).strip()
+
+        # 1. Ungrounded timeline/duration claims
+        seen_timeline_spans: set[tuple[int, int]] = set()
+        for m in _TIMELINE_CLAIM_RE.finditer(raw_line):
+            span = m.span()
+            if span in seen_timeline_spans:
+                continue
+            seen_timeline_spans.add(span)
+            phrase = m.group(0)
+            low_phrase = phrase.lower()
+            ungrounded = False
+            if "crunch" in low_phrase:
+                ungrounded = (not has_crunch_in_source) or (not has_week_in_source)
+            elif "week" in low_phrase:
+                ungrounded = not has_week_in_source
+            elif "month" in low_phrase:
+                ungrounded = not has_month_in_source
+            elif "year" in low_phrase:
+                ungrounded = not has_year_in_source
+            if ungrounded:
+                ungrounded_timeline_count += 1
+                findings.append(
+                    {
+                        "kind": "ungrounded_timeline_claim",
+                        "line_number": line_no,
+                        "chapter": current_chapter,
+                        "snippet": _snippet(raw_line),
+                        "detail": f"Ungrounded timeline/duration phrase {phrase!r} not present in source_text.",
+                    }
+                )
+
+        # 2. Currency-to-count unit distortion
+        if source_only_currency_vals:
+            for m in _GENERIC_NUMBER_RE.finditer(raw_line):
+                if m.group("prefix"):
+                    continue
+                val = _parse_magnitude(m.group("num"), m.group("suffix"))
+                if val is None:
+                    continue
+                if not any(
+                    math.isclose(val, cv, rel_tol=1e-6, abs_tol=1e-6)
+                    for cv in source_only_currency_vals
+                ):
+                    continue
+                trailing = raw_line[m.end() :]
+                if _TRAILING_CURRENCY_RE.match(trailing):
+                    continue
+                if _TRAILING_CURRENCY_RANGE_RE.match(trailing):
+                    continue
+                if _TRAILING_NON_CURRENCY_WORD_RE.match(trailing):
+                    currency_unit_distortion_count += 1
+                    findings.append(
+                        {
+                            "kind": "currency_unit_distortion",
+                            "line_number": line_no,
+                            "chapter": current_chapter,
+                            "snippet": _snippet(raw_line),
+                            "detail": (
+                                f"Currency magnitude {m.group(0)!r} from source_text used without "
+                                f"currency unit before non-currency noun."
+                            ),
+                        }
+                    )
+
+    # 3. Source anchor/entity recall
+    chapter_recalls: list[dict[str, Any]] = []
+    total_expected = 0
+    total_matched = 0
+    amnesia_chapters: list[str] = []
+
+    source_outline = [
+        ch
+        for ch in (outline or [])
+        if isinstance(ch, Mapping) and str(ch.get("source_section") or "").strip()
+    ]
+    if source_outline:
+        script_blocks = _split_script_chapters(content)
+        for idx, ch in enumerate(source_outline):
+            ch_title = str(ch.get("title") or f"Chapter {idx + 1}")
+            ch_source = str(ch.get("source_section") or "")
+            anchors = _extract_source_anchors(ch_source, ch_title)
+            if idx < len(script_blocks):
+                haystack = script_blocks[idx][1]
+            else:
+                haystack = content
+            matched = sum(1 for a in anchors if _anchor_matches_text(a, haystack))
+            expected = len(anchors)
+            total_expected += expected
+            total_matched += matched
+            ch_recall = (matched / expected) if expected > 0 else 1.0
+            chapter_recalls.append(
+                {
+                    "chapter": ch_title,
+                    "expected": expected,
+                    "matched": matched,
+                    "recall": round(ch_recall, 4),
+                }
+            )
+            if expected >= 2 and matched == 0:
+                amnesia_chapters.append(ch_title)
+                findings.append(
+                    {
+                        "kind": "low_source_anchor_recall",
+                        "line_number": 1,
+                        "chapter": ch_title,
+                        "snippet": ch_title,
+                        "detail": f"Chapter '{ch_title}' matched 0/{expected} source anchors (total chapter amnesia).",
+                    }
+                )
+    else:
+        anchors = _extract_source_anchors(src)
+        total_expected = len(anchors)
+        total_matched = sum(1 for a in anchors if _anchor_matches_text(a, content))
+
+    source_anchor_recall = (total_matched / total_expected) if total_expected > 0 else 1.0
+
+    if ungrounded_timeline_count > 0:
+        reasons.append(f"ungrounded_timeline_count={ungrounded_timeline_count} exceeds max=0")
+    if currency_unit_distortion_count > 0:
+        reasons.append(
+            f"currency_unit_distortion_count={currency_unit_distortion_count} exceeds max=0"
+        )
+    if source_anchor_recall < float(min_anchor_recall):
+        reasons.append(
+            f"low_source_anchor_recall={source_anchor_recall:.4f} < min={float(min_anchor_recall):.4f}"
+        )
+        findings.append(
+            {
+                "kind": "low_source_anchor_recall",
+                "line_number": 1,
+                "chapter": "Overall",
+                "snippet": f"recall={source_anchor_recall:.4f}",
+                "detail": (
+                    f"Aggregate source anchor recall {total_matched}/{total_expected} "
+                    f"({source_anchor_recall:.2%}) is below minimum {float(min_anchor_recall):.2%}."
+                ),
+            }
+        )
+    elif amnesia_chapters:
+        reasons.append(
+            f"low_source_anchor_recall: zero anchors matched in chapter(s): {', '.join(amnesia_chapters)}"
+        )
+
+    return {
+        "ok": len(reasons) == 0,
+        "skipped": False,
+        "ungrounded_timeline_count": ungrounded_timeline_count,
+        "currency_unit_distortion_count": currency_unit_distortion_count,
+        "source_anchor_recall": round(source_anchor_recall, 4),
+        "min_anchor_recall": float(min_anchor_recall),
+        "chapter_recalls": chapter_recalls,
+        "jev_grounding_checked": False,
+        "jev_invents_unsupported_facts_or_timelines": None,
+        "findings": findings,
+        "reasons": reasons,
+    }

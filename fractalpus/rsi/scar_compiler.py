@@ -204,8 +204,17 @@ _REMEDIATION_CLAUSE_RE = re.compile(
 
 
 def _strip_remediation_clauses(text: str) -> str:
-    """Truncate fix/remediation sections so positive recommendations are not extracted as bad code."""
-    return _REMEDIATION_CLAUSE_RE.sub("", text).rstrip()
+    """Truncate fix/remediation sections while keeping fenced and inline code opaque."""
+    stashed: list[str] = []
+
+    def _stash(match: re.Match[str]) -> str:
+        stashed.append(match[0])
+        return f"\x01{len(stashed) - 1}\x01"
+
+    masked = _FENCE.sub(_stash, text)
+    masked = _INLINE.sub(_stash, masked)
+    stripped = _REMEDIATION_CLAUSE_RE.sub("", masked).rstrip()
+    return re.sub(r"\x01(\d+)\x01", lambda m: stashed[int(m[1])], stripped)
 
 
 def _has_self_package_import_inversion(
@@ -217,7 +226,6 @@ def _has_self_package_import_inversion(
     pkg = pattern.removeprefix("ast:import:").split(":", 1)[0].strip()
     if not pkg:
         return False
-    probe = f"{pkg}/__init__.py"
     for glob in affected_globs:
         norm = str(glob).replace("\\", "/").lstrip("./")
         if (
@@ -225,7 +233,8 @@ def _has_self_package_import_inversion(
             or norm.startswith(pkg + "/")
             or f"/{pkg}/" in norm
             or norm.endswith("/" + pkg)
-            or fnmatchcase(probe, norm)
+            or norm == "**"
+            or norm.startswith("**/")
         ):
             return True
     return False
@@ -290,12 +299,17 @@ def parse_astra_findings(
         paths = _paths("\n".join([raw, *scope_lines]))
         full = re.sub(r"\x00(\d+)\x00", lambda m: fences[int(m[1])], raw)
         example, language = _example(full)
+        reason_text = (
+            "\n".join([full.strip(), *scope_lines]).strip()
+            if scope_lines and not paths
+            else full.strip()
+        )
         item = dict(
             source_pr=source_pr,
             verdict=verdict,
             severity=severity,
             title=title,
-            reason=full.strip(),
+            reason=reason_text,
             counterexample=example,
             affected_paths=paths,
         )

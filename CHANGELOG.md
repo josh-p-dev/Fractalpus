@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.2.0] - 2026-12-27
+
+Minor release **Fractalpus v5.2.0 — "Apple Silicon Native, Bulletproof Hooks & Wave N+5/N+6 Autonomy"**.
+
+> **Release Note:** Tags `v5.1.0` and `v5.1.1` never published GitHub Releases (concurrent CLI subcommand merges drifted `check_public_hygiene.py`). **`v5.2.0` is the first published post-`v5.0.0` release**, consolidating all cumulative `v5.0.0 -> v5.2.0` upgrades under a single verified release.
+
+### Why Upgrade to v5.2.0
+- **Apple Silicon macOS Kokoro TTS Discovery (`PR #3045` / `#3035`):** Discovers `mlx_audio`, PyTorch MPS, ONNX, Homebrew / miniforge / `uv` Python environments, and `espeak-ng` on `PATH` cleanly on Apple Silicon macOS.
+- **Strict `hooks.json` Protojson & Pre-Compaction Shift Rotation Cure (`PR #3043` / `#3034`):** Enforces strict Antigravity protojson schema compliance across `hooks.json` and dispatchers so safety guards and pre-compaction shift rotation stay reliably active.
+- **Live-LLM 2-Stage `#368-v2` `Gen_4` FOOM Runner & `<=4KB` Slim-Membrane Bus (`PR #3038` / `#3028`):** Ships the live 2-stage `#368-v2` `Gen_4` FOOM runner and active `<=4KB` slim-membrane bus pipeline.
+- **4-Rung Taste-the-Sauce Crystallizer & Jev `1.16` Semantic Boundary Portal Compiler (`PR #3049` / `#3040`):** Ships `WN6-04` autonomic crystallization and Jev `1.16.0` semantic boundary portal compilation.
+- **Wave N+5 Pillar-4 Autophagy & SmartScripts Bench (`PR #3027`, `PR #3036`):** Ships `fractalpus prompt-audit` Pillar-4-safe autophagy & prompt-retirement auditor (`PR #3027`) and `fractalpus smartscript-bench` `SCAR_CONTRACT` mutant checker & native-vs-Python parity bench (`PR #3036`).
+
+### Added, Changed & Fixed (Since v5.1.1)
+- **Apple Silicon Kokoro TTS Discovery (`PR #3045` `d76afeb0`, `#3035`):** Added Apple Silicon macOS discovery for `mlx_audio`, PyTorch MPS, ONNX, Homebrew/miniforge/`uv` environments, and `espeak-ng`.
+- **Strict Protojson `hooks.json` Cure (`PR #3043` `33542164`, `#3034`):** Enforced strict Antigravity protojson schema compliance across `hooks.json` and dispatchers.
+- **Gen_4 `#368-v2` Runner & `<=4KB` Slim Membrane (`PR #3038` `78d5fa3a`, `#3028`):** Wired the live 2-stage `#368-v2` `Gen_4` FOOM runner and active `<=4KB` slim-membrane bus pipeline.
+- **4-Rung Taste-the-Sauce Crystallizer & Jev `1.16` Portal Compiler (`PR #3049` `32850ac7`, `#3040`):** Shipped `WN6-04` autonomic crystallization and Jev `1.16.0` semantic boundary portal compilation.
+- **`smartscript-bench` & `prompt-audit` CLI Portals (`PR #3036` `4aa8e881`, `PR #3027` `8b4610c5`):** Added `fractalpus smartscript-bench` (`SCAR_CONTRACT` mutant checker & native-vs-Python parity bench) and `fractalpus prompt-audit` (Pillar-4-safe autophagy & prompt-retirement auditor).
+- **Living Docs & Release Parity Sync:** Regenerated all living documentation headers, badges, wheel URLs, and command tables for `v5.2.0`.
+
 ## [5.1.1] - 2026-12-27
 
 Immutable append-only SemVer patch release **Fractalpus v5.1.1 — "Downstream Velocity, Honest Holdout & Autonomous Fleet"**.

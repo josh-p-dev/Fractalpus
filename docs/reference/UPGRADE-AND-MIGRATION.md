@@ -1,17 +1,18 @@
-# Upgrade & Migration Guide (`v5.0.x -> v5.1.1` — "Downstream Velocity, Honest Holdout & Autonomous Fleet")
+# Upgrade & Migration Guide (`v5.0.x -> v5.2.0` — "Apple Silicon Native, Bulletproof Hooks & Wave N+5/N+6 Autonomy")
 
-> **Single Source of Truth** for upgrading to **`v5.1.1`** ("Downstream Velocity, Honest Holdout & Autonomous Fleet") or rescuing downstream Fractalpus installations stuck on **`v3.5`–`v4.0.0`** while preserving your `.ops/` mission state, model tiers, and local overrides.
+> **Single Source of Truth** for upgrading to **`v5.2.0`** ("Apple Silicon Native, Bulletproof Hooks & Wave N+5/N+6 Autonomy") or rescuing downstream Fractalpus installations stuck on **`v3.5`–`v4.0.0`** while preserving your `.ops/` mission state, model tiers, and local overrides.
 
 ---
 
-## Why Upgrade to `v5.1.1` ("Downstream Velocity, Honest Holdout & Autonomous Fleet")
+## Why Upgrade to `v5.2.0` ("Apple Silicon Native, Bulletproof Hooks & Wave N+5/N+6 Autonomy")
 
-`v5.1.1` ships downstream P0 velocity fixes, Wave N+5 native supervisor/compiler/wire-mesh CLI portals (`autopilot-verify`, `daemon-watchdog`, `smartscript-compile`, `wire-mesh`), the complete 12-lane Wave N+2 autonomy stack, Wave N+3/N+4 coordination & work-market upgrades, and the honest Single Blind `#368` Holdout Dossier while preserving full backwards-compatible `.ops/` state and universal `v3.5`–`v4.0.0` split-brain healing:
+`v5.2.0` is the first published post-`v5.0.0` release, consolidating macOS Apple Silicon Kokoro TTS discovery, strict `hooks.json` protojson compliance, Wave N+5/N+6 autonomy (`prompt-audit`, `smartscript-bench`, `gen4`, 4-Rung Taste-the-Sauce Crystallizer & Jev `1.16` portal compiler), downstream P0 velocity fixes, the complete 12-lane Wave N+2 autonomy stack, Wave N+3/N+4 coordination & work-market upgrades, and the honest Single Blind `#368` Holdout Dossier while preserving full backwards-compatible `.ops/` state and universal `v3.5`–`v4.0.0` split-brain healing:
 
-- **Zero-Friction Downstream Key Setup & Capability Playbook (`PR #3026`, `PR #3015`):** Fixes `fractalpus keys verify --provider jev` `HTTP 404` (`/v1/models` + `/v1/systemone`), adds `fractalpus keys set --both`, elevates OpenRouter (`deepseek/deepseek-v4.1-flash-1214`) + Jev (`jev-1.16.0`) during Day-0 onboarding, and ships the `v5.1.x` capability playbook.
+- **Apple Silicon macOS Kokoro TTS Discovery & Strict `hooks.json` Protojson Cure (`PR #3045`, `PR #3043`):** Discovers `mlx_audio`, PyTorch MPS, ONNX, Homebrew/miniforge/`uv` environments, and `espeak-ng` cleanly on Apple Silicon macOS, and enforces strict Antigravity protojson schema compliance across `hooks.json` so safety guards and pre-compaction shift rotation stay reliably active.
+- **Zero-Friction Downstream Key Setup & Capability Playbook (`PR #3026`, `PR #3015`):** Fixes `fractalpus keys verify --provider jev` `HTTP 404` (`/v1/models` + `/v1/systemone`), adds `fractalpus keys set --both`, elevates OpenRouter (`deepseek/deepseek-v4.1-flash-1214`) + Jev (`jev-1.16.0`) during Day-0 onboarding, and ships the capability playbook.
 - **First-Class `'Orchestrator (Carbon)'` L0 Routing & Headless Windows Hygiene (`PR #3006`, `PR #3005`, `PR #3008`, `PR #3013`):** Adds `'Orchestrator (Carbon)'` L0 routing, excludes `v*` tags from `ci.yml`, adds a pure-Python podcast mastering fallback, ships a Windows headless spawn helper, and cures background disk/CPU hemorrhage.
-- **12-Lane Wave N+2 Autonomy + Wave N+3/N+4 Work-Market & Honest `#368` Holdout Dossier (`PR #2985`–`PR #3024`):** Delivers AST 3-way auto-merging, Louvain auto-strangler, Conformal PID v2, Letta/FadeMem/MemoRAG, Cross-Platform Ghost Hands, flat `#1396` work-market & HEAD-SHA merge-train portal, and the sealed confirmatory `#368` holdout receipt (`PR #2997`, `verdict: "FALSIFIED"`).
-- **Quick `v5.1.1` Upgrade Commands:**
+- **Wave N+2..N+6 Autonomy, `Gen_4` Slim-Membrane & Honest `#368` Holdout Dossier (`PR #2985`–`PR #3049`):** Delivers AST 3-way auto-merging, Louvain auto-strangler, Conformal PID v2, Letta/FadeMem/MemoRAG, Cross-Platform Ghost Hands, flat `#1396` work-market & HEAD-SHA merge-train portal, `Gen_4` `#368-v2` & `<=4KB` slim membrane (`PR #3038`), 4-Rung Taste-the-Sauce Crystallizer (`PR #3049`), and the sealed confirmatory `#368` holdout receipt (`PR #2997`, `verdict: "FALSIFIED"`).
+- **Quick `v5.2.0` Upgrade Commands:**
   ```powershell
   # Option A — Native-First Zero-Python Installer (Windows PowerShell; supports -NativeOnly)
   & .\install.ps1 -NativeOnly
@@ -20,13 +21,13 @@
   # Option B — Native-First Zero-Python Installer (macOS / Linux; supports --native-only)
   bash ./install.sh --native-only
 
-  # Option C — Pinned v5.1.1 Python Wheel (zero external dependencies)
-  pip install --upgrade --force-reinstall https://github.com/josh-p-dev/Fractalpus/releases/download/v5.1.1/fractalpus-5.1.1-py3-none-any.whl
+  # Option C — Pinned v5.2.0 Python Wheel (zero external dependencies)
+  pip install --upgrade --force-reinstall https://github.com/josh-p-dev/Fractalpus/releases/download/v5.2.0/fractalpus-5.2.0-py3-none-any.whl
 
   # Option D — CLI upgrade from GitHub Releases
   fractalpus upgrade --from-github
   ```
-- **Verify `v5.1.1` (including Windows multi-interpreter setups):**
+- **Verify `v5.2.0` (including Windows multi-interpreter & macOS Apple Silicon setups):**
   ```bash
   # Windows: where.exe python   |   POSIX: which -a python3 python
   fractalpus --version
@@ -79,9 +80,9 @@ bash ./install.sh --targets native --rescue
 
 ## Step 2: Standard GitHub / Wheel Upgrade
 
-Install the pinned `v5.1.1` wheel directly (zero external dependencies):
+Install the pinned `v5.2.0` wheel directly (zero external dependencies):
 ```bash
-pip install --upgrade --force-reinstall https://github.com/josh-p-dev/Fractalpus/releases/download/v5.1.1/fractalpus-5.1.1-py3-none-any.whl
+pip install --upgrade --force-reinstall https://github.com/josh-p-dev/Fractalpus/releases/download/v5.2.0/fractalpus-5.2.0-py3-none-any.whl
 ```
 
 Or use the CLI directly (including fleet upgrades and `--local-main` self-upgrade):

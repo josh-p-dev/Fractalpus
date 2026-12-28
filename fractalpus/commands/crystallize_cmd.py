@@ -130,7 +130,7 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument(
         "--promote",
         action="store_true",
-        help="Mark verified portals (e_value >= threshold, 100% canonical eq) as promoted.",
+        help="Mark verified portals (e_value >= threshold, full canonical equivalence) as promoted.",
     )
     p.set_defaults(func=cmd_crystallize)
     return p

@@ -2219,10 +2219,14 @@ def _run_post_retire_hooks(
             eff_task_family = attribution["semantic_task_family"]
             eff_overlay_ids = list(attribution["overlay_ids"])
             eff_squad_id = attribution["squad_id"]
-            if evidence["outcome_verified"]:
+            if evidence["outcome_verified"] and target_ops.exists():
                 try:
+                    from fractalpus.bus_cells.routing_telemetry_cell import _replace_role_outcome
                     from fractalpus.specialization.models import RoleOutcomeEventV1
-                    from fractalpus.specialization.store import SpecializationStore
+                    from fractalpus.specialization.store import (
+                        SpecializationStore,
+                        validate_attributed_role_outcome,
+                    )
 
                     spec_store = SpecializationStore(
                         target_ops / "specialization",
@@ -2239,8 +2243,8 @@ def _run_post_retire_hooks(
                         overlay_ids=attribution["overlay_ids"],
                         prompt_sha256=str(card.get("prompt_sha256") or ""),
                         task_family=eff_task_family,
-                        verified_pass=bool(evidence["verified_pass"]),
-                        first_pass_merge=bool(evidence["first_pass_merge"]),
+                        verified_pass=bool(evidence["verified_pass"]) and not evidence["rolled_back"],
+                        first_pass_merge=bool(evidence["first_pass_merge"]) and not evidence["rolled_back"],
                         ci_passed=bool(evidence["ci_passed"]),
                         independent_verifier_passed=bool(evidence["independent_verifier_passed"]),
                         token_cost_usd=usd_val,
@@ -2253,7 +2257,21 @@ def _run_post_retire_hooks(
                         squad_id=eff_squad_id,
                         semantic_task_family=eff_task_family,
                     )
-                    spec_store.ingest_attributed_outcome_event(outcome_event)
+                    validate_attributed_role_outcome(outcome_event)
+                    _replace_role_outcome(
+                        spec_store,
+                        outcome_event,
+                        {
+                            "outcome_verified": True,
+                            "pr_number": evidence["pr_number"],
+                            "candidate_sha": str(evidence["candidate_sha"] or "").strip(),
+                            "wave_id": str(resolved_wave_id or ""),
+                            "verifier_verdict": str(evidence["verifier_verdict"] or "").strip().upper(),
+                            "rolled_back": bool(evidence["rolled_back"]),
+                            "verified_non_pr_outcome": evidence["verified_non_pr_outcome"] is True,
+                            "active_gear": str(gear_val or "").strip().lower(),
+                        },
+                    )
                     result["role_outcomes_emitted"] += 1
                 except ValueError as exc:
                     _log_degraded_hook("role_outcome_laundering_rejected", exc, ops_dir=target_ops)

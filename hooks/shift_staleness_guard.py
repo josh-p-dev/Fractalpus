@@ -77,10 +77,10 @@ pcp_engine = _with_config_fallback(_hook_envelope.load_script_module, "pcp_engin
 
 
 _EXTRA_BUDGET_DEFAULTS: dict[str, float] = {
-    "yellow_turns": 38.0,
-    "red_turns": 50.0,
-    "yellow_steps": 200.0,
-    "red_steps": 270.0,
+    "yellow_turns": 150.0,
+    "red_turns": 175.0,
+    "yellow_steps": 900.0,
+    "red_steps": 1050.0,
     "yellow_context_pct": 0.32,
     "red_context_pct": 0.40,
     "context_window_tokens": 1_000_000.0,

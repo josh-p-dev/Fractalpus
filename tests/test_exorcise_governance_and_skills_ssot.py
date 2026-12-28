@@ -248,19 +248,21 @@ def test_run_peer_review_propagates_astra_skip_meta_and_skips_ledger(
 ) -> None:
     """When invoke_astra_portable writes skipped meta_json and returns 0, run_peer_review propagates skip and writes no ledger entry."""
 
-    class _FakeAstraMod:
-        @staticmethod
-        def main(argv: list[str]) -> int:
-            meta_idx = argv.index("--meta-json")
-            meta_path = Path(argv[meta_idx + 1])
-            meta_path.write_text(
-                json.dumps({"skipped": True, "status": "skipped", "reason": "effort_router_skip"}),
-                encoding="utf-8",
-            )
-            return 0
+    from scripts import _sibling_loader
+
+    astra_mod = _sibling_loader.load_sibling_module("invoke_astra_portable")
+
+    def _fake_main(argv: list[str]) -> int:
+        meta_idx = argv.index("--meta-json")
+        meta_path = Path(argv[meta_idx + 1])
+        meta_path.write_text(
+            json.dumps({"skipped": True, "status": "skipped", "reason": "effort_router_skip"}),
+            encoding="utf-8",
+        )
+        return 0
 
     monkeypatch.setattr(peer_reviewer, "detect_peer_reviewers", lambda cwd=None: _fake_enabled_detection())
-    monkeypatch.setattr(peer_reviewer, "_get_astra_portable", lambda: _FakeAstraMod())
+    monkeypatch.setattr(astra_mod, "main", _fake_main)
 
     res = peer_reviewer.run_peer_review(
         tmp_path,

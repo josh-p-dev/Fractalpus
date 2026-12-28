@@ -401,10 +401,11 @@ def _parse_sniper_max_files_int(val: Any) -> int | None:
     if isinstance(val, int):
         return val if val >= 1 else None
     if isinstance(val, str):
-        stripped = val.strip()
-        if stripped.isdigit():
-            parsed = int(stripped)
-            return parsed if parsed >= 1 else None
+        try:
+            parsed = int(val.strip())
+        except ValueError:
+            return None
+        return parsed if parsed >= 1 else None
     return None
 
 

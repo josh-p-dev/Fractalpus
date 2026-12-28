@@ -46,11 +46,12 @@ def _extract_sniper_max_files(data: Any) -> int | None:
         if isinstance(raw, int) and raw >= 1:
             return int(raw)
         if isinstance(raw, str):
-            s = raw.strip()
-            if s.isdigit():
-                val = int(s)
-                if val >= 1:
-                    return val
+            try:
+                val = int(raw.strip())
+            except ValueError:
+                continue
+            if val >= 1:
+                return val
     return None
 
 
@@ -1765,7 +1766,10 @@ def build_bus_manifest(
 def _resolve_sniper_max_files(repo_root: Path, explicit: int | None) -> int:
     if explicit is not None and explicit >= 1:
         return int(explicit)
-    from fractalpus.bus_cells._shared import resolve_sniper_max_files_shared
+    from fractalpus.bus_cells._shared import (
+        DEFAULT_SNIPER_MAX_FILES,
+        resolve_sniper_max_files_shared,
+    )
 
     layer_cap = resolve_sniper_max_files_shared(
         cwd=repo_root,
@@ -1773,8 +1777,9 @@ def _resolve_sniper_max_files(repo_root: Path, explicit: int | None) -> int:
         strict_plugin_default=True,
     )
     # Never emit a 1-hop_sniper manifest that exceeds what the bus validator
-    # (`role_routing_cell.resolve_sniper_max_files` -> `config_loader.load_config`)
-    # will currently accept under conflicting `topology` vs `adaptive_topology` layers.
+    # (`role_routing_cell.resolve_sniper_max_files` -> `config_loader.load_config`
+    # with fallback to `DEFAULT_SNIPER_MAX_FILES`) will currently accept under
+    # conflicting or invalid `topology` / `adaptive_topology` layers.
     try:
         from scripts import config_loader
     except ImportError:
@@ -1782,9 +1787,9 @@ def _resolve_sniper_max_files(repo_root: Path, explicit: int | None) -> int:
 
         config_loader = load_plugin_script("config_loader")
     bus_cap = _extract_sniper_max_files(config_loader.load_config(str(repo_root)))
-    if bus_cap is not None:
-        return min(layer_cap, bus_cap)
-    return layer_cap
+    if bus_cap is None:
+        bus_cap = DEFAULT_SNIPER_MAX_FILES
+    return min(layer_cap, bus_cap)
 
 
 def _collect_repo_files(repo_root: Path) -> list[str]:

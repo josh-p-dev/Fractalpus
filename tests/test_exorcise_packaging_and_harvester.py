@@ -199,7 +199,11 @@ def test_exorcist_monkeypatch_setattr_and_setitem_counted_as_mock(tmp_path: Path
     assert ratios[0]["mock_reference_count"] == 2
 
 
-def test_sniper_max_files_matches_canonical_config(tmp_path: Path) -> None:
+def test_sniper_max_files_matches_canonical_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for env_key in ("FRACTALPUS_CONFIG", "FRACTALPUS_USER_CONFIG", "FRACTALPUS_ROOT", "PLUGIN_ROOT"):
+        monkeypatch.delenv(env_key, raising=False)
     canonical_cfg = json.loads(
         (REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8")
     )
@@ -307,16 +311,51 @@ def test_wave_planner_honors_repo_adaptive_topology_and_string_limits(
     )
     assert wave_planner._resolve_sniper_max_files(repo_root_cfg, None) == 5
 
-    # Numeric string parity with role_routing_cell._parse_positive_int
-    str_override = tmp_path / "str_override.json"
-    str_override.write_text(
-        json.dumps({"topology": {"sniper_max_files": "10"}}),
+    # Numeric string parity (including signed "+10") with role_routing_cell._parse_positive_int
+    for raw_cap in ("10", "+10"):
+        str_override = tmp_path / "str_override.json"
+        str_override.write_text(
+            json.dumps({"topology": {"sniper_max_files": raw_cap}}),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("FRACTALPUS_CONFIG", str(str_override))
+        assert wave_planner._resolve_sniper_max_files(tmp_path, None) == 10
+        plan_signed = wave_planner.plan_wave(
+            tmp_path,
+            [{"task_id": "ts", "title": "11 files", "files": eleven_files}],
+        )
+        assert plan_signed.lanes[0].topology_route == "strict_4_tier"
+        with pytest.raises(ValueError, match="<=10"):
+            org_bus.validate_sniper_scope(eleven_files, cwd=tmp_path)
+
+    # Invalid higher-priority overrides (0) fall back to bus default (20), not user cap (30).
+    user_cfg = tmp_path / "user_cfg.json"
+    user_cfg.write_text(
+        json.dumps({"topology": {"sniper_max_files": 30}}),
         encoding="utf-8",
     )
-    monkeypatch.setenv("FRACTALPUS_CONFIG", str(str_override))
-    assert wave_planner._resolve_sniper_max_files(tmp_path, None) == 10
-    with pytest.raises(ValueError, match="<=10"):
-        org_bus.validate_sniper_scope(eleven_files, cwd=tmp_path)
+    zero_override = tmp_path / "zero_override.json"
+    zero_override.write_text(
+        json.dumps(
+            {
+                "topology": {"sniper_max_files": 0},
+                "adaptive_topology": {"sniper_max_files": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(user_cfg))
+    monkeypatch.setenv("FRACTALPUS_CONFIG", str(zero_override))
+    twenty_one_files = [f"fractalpus/mod_{i}.py" for i in range(21)]
+    assert wave_planner._resolve_sniper_max_files(tmp_path, None) == 20
+    plan_zero = wave_planner.plan_wave(
+        tmp_path,
+        [{"task_id": "tz", "title": "21 files", "files": twenty_one_files}],
+    )
+    assert plan_zero.lanes[0].topology_route == "strict_4_tier"
+    with pytest.raises(ValueError, match="<=20"):
+        org_bus.validate_sniper_scope(twenty_one_files, cwd=tmp_path)
+    monkeypatch.delenv("FRACTALPUS_USER_CONFIG", raising=False)
 
     # Conflicting layer parity: FRACTALPUS_CONFIG adaptive_topology=25 vs stock topology=20.
     # Planner MUST never emit a 1-hop_sniper manifest that the bus validator rejects (20).

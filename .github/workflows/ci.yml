@@ -230,6 +230,7 @@ jobs:
       - name: Run docs-only fast static checks
         if: needs.classify-risk.outputs.ci_path == 'docs_only'
         run: |
+          # policy-override: reason=whole-repo hygiene audit runs in schedule/workflow_dispatch step per P0 #3622 expiry=2027-01-31
           python -B scripts/sync_living_docs.py --check
 
       - name: Run fast PR static gates

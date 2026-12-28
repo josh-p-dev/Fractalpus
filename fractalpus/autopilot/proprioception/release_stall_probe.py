@@ -1,8 +1,9 @@
 """System-0 proprioception probe: ``main_ci_red_release_stall``.
 
 Detects when ``main`` CI is red (``release_train.ci_status.conclusion == "failure"``)
-while unreleased user-facing commits have been waiting >= 30 minutes, with
-deduplication on ``(head_sha, next_version)`` so repeated polls do not re-alert.
+while unreleased user-facing commits have been waiting >= 5 minutes, firing a
+P0 alert routed straight to ``@l0`` with deduplication on ``(head_sha, next_version)``
+so repeated polls do not re-alert.
 """
 
 from __future__ import annotations
@@ -15,7 +16,9 @@ from typing import Any, Mapping
 from .models import ProbeSignal
 
 PROBE_NAME = "main_ci_red_release_stall"
-DEFAULT_STALL_THRESHOLD_MINUTES = 30.0
+DEFAULT_STALL_THRESHOLD_MINUTES = 5.0
+DEFAULT_ALERT_TARGET = "@l0"
+DEFAULT_ALERT_PRIORITY = "P0"
 STATE_FILE_CANDIDATES: tuple[str, ...] = (
     "release_train_subsystem_state.json",
     "release_train_state.json",
@@ -86,7 +89,7 @@ def probe_main_ci_red_release_stall(
     Args:
         ops_dir: Path to the repository ``.ops`` directory (read-only).
         state: Optional explicit release-train state mapping (bypasses disk read).
-        threshold_minutes: Minimum ``oldest_user_facing_age_minutes`` to alert (default 30).
+        threshold_minutes: Minimum ``oldest_user_facing_age_minutes`` to alert (default 5).
         dedup_set: Optional injectable dedup set of ``(head_sha, next_version)`` pairs.
             Defaults to the module-level ledger.
     """
@@ -194,9 +197,12 @@ def probe_main_ci_red_release_stall(
         f"oldest_user_facing_age_minutes={age_minutes:.1f}>={threshold_minutes}"
     )
     metrics["alert_fired"] = True
+    metrics["priority"] = DEFAULT_ALERT_PRIORITY
+    metrics["alert_target"] = DEFAULT_ALERT_TARGET
     metrics["breaches"] = [breach]
     evidence = [
         breach,
+        f"priority={DEFAULT_ALERT_PRIORITY}, alert_target={DEFAULT_ALERT_TARGET}",
         f"head_sha={head_sha or 'unknown'}, next_version={next_version or 'unknown'}",
     ]
     if source:
@@ -206,7 +212,7 @@ def probe_main_ci_red_release_stall(
         probe=PROBE_NAME,
         severity_hint="high",
         summary=(
-            f"Release train stalled on red main CI: "
+            f"[{DEFAULT_ALERT_PRIORITY} -> {DEFAULT_ALERT_TARGET}] Release train stalled on red main CI: "
             f"head_sha={head_sha or 'unknown'}, next_version={next_version or 'unknown'}, "
             f"oldest_user_facing_age_minutes={age_minutes:.1f}"
         ),

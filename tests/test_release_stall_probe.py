@@ -48,22 +48,26 @@ def _red_state(
     }
 
 
-def test_fires_at_30_plus_minutes_red_ci(tmp_path: Path) -> None:
+def test_fires_at_5_plus_minutes_red_ci(tmp_path: Path) -> None:
     ops = tmp_path / ".ops"
     sha = "1" * 40
     _write_json(
         ops / "release_train_subsystem_state.json",
-        _red_state(head_sha=sha, next_version="2.0.1", age_minutes=30.0),
+        _red_state(head_sha=sha, next_version="2.0.1", age_minutes=5.0),
     )
 
     sig = probe_main_ci_red_release_stall(ops)
     assert sig.probe == PROBE_NAME
     assert sig.severity_hint == "high"
     assert sig.metrics["alert_fired"] is True
+    assert sig.metrics["priority"] == "P0"
+    assert sig.metrics["alert_target"] == "@l0"
+    assert "[P0 -> @l0]" in sig.summary
     assert sig.metrics["deduplicated"] is False
     assert sig.metrics["head_sha"] == sha
     assert sig.metrics["next_version"] == "2.0.1"
-    assert sig.metrics["oldest_user_facing_age_minutes"] == 30.0
+    assert sig.metrics["oldest_user_facing_age_minutes"] == 5.0
+    assert sig.metrics["threshold_minutes"] == 5.0
     assert sig.metrics["ci_conclusion"] == "failure"
     assert sig.metrics["source"] == "release_train_subsystem_state.json"
     assert len(sig.metrics["breaches"]) == 1
@@ -83,11 +87,11 @@ def test_stays_silent_on_green_ci(tmp_path: Path) -> None:
     assert sig.metrics["breaches"] == []
 
 
-def test_stays_silent_below_30_minutes(tmp_path: Path) -> None:
+def test_stays_silent_below_5_minutes(tmp_path: Path) -> None:
     ops = tmp_path / ".ops"
     _write_json(
         ops / "release_train_subsystem_state.json",
-        _red_state(age_minutes=29.9, conclusion="failure"),
+        _red_state(age_minutes=4.9, conclusion="failure"),
     )
 
     sig = probe_main_ci_red_release_stall(ops)

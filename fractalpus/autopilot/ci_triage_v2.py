@@ -10,6 +10,7 @@ a focused 1-hop ``ci-triage-sniper`` on the PR's existing worktree.
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import json
 import math
@@ -555,6 +556,21 @@ def _sanitize_sniper_files(
     return cleaned or ["README.md"]
 
 
+def resolve_live_l0_cid(repo_root: Path | str) -> str:
+    """Resolve the active ``@l0`` conversation_id from ``.ops/bus_directory.json`` (fail-open)."""
+    dir_path = Path(repo_root).resolve() / ".ops" / "bus_directory.json"
+    data = _read_json(dir_path, {})
+    if not isinstance(data, dict):
+        return ""
+    entries = data.get("entries")
+    if not isinstance(entries, dict):
+        return ""
+    l0_entry = entries.get("@l0")
+    if not isinstance(l0_entry, dict):
+        return ""
+    return str(l0_entry.get("conversation_id") or "").strip()
+
+
 def build_ci_triage_sniper_cmd(
     *,
     pr_number: Any,
@@ -808,26 +824,58 @@ class CITriageSniperV2:
             cwd=str(self.repo_root),
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=10,
             check=False,
         )
 
-    def _find_worktree_for_branch(
-        self, branch_name: str, *, expected_head_sha: str = ""
-    ) -> str | None:
+    def _is_default_runner(self) -> bool:
+        return (
+            getattr(self.subprocess_runner, "__func__", None)
+            is getattr(type(self), "_default_run_cmd", None)
+        )
+
+    def _launch_sniper_cmd(self, cmd: list[str]) -> int:
+        """Dispatch sniper command; detached/non-blocking for default runner, sync for test runners."""
+        if self._is_default_runner():
+            try:
+                subprocess.Popen(
+                    cmd,
+                    cwd=str(self.repo_root),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    **windows_silent_subprocess_kwargs(),
+                )
+                return 0
+            except Exception:
+                return 1
         assert self.subprocess_runner is not None
-        if not branch_name:
-            return None
+        return self.subprocess_runner(cmd).returncode
+
+    def _list_worktree_porcelain(self) -> str:
+        assert self.subprocess_runner is not None
         proc = self.subprocess_runner(
             ["git", "-C", str(self.repo_root), "worktree", "list", "--porcelain"]
         )
-        if proc.returncode != 0:
+        return proc.stdout if proc.returncode == 0 else ""
+
+    def _find_worktree_for_branch(
+        self,
+        branch_name: str,
+        *,
+        expected_head_sha: str = "",
+        porcelain_output: str | None = None,
+    ) -> str | None:
+        if not branch_name:
+            return None
+        raw = porcelain_output if porcelain_output is not None else self._list_worktree_porcelain()
+        if not raw:
             return None
         current_wt: str | None = None
         current_head: str = ""
         target_ref = f"refs/heads/{branch_name}"
         want_sha = expected_head_sha.strip().lower()
-        for line in proc.stdout.splitlines():
+        for line in raw.splitlines():
             if line.startswith("worktree "):
                 current_wt = line.split(" ", 1)[1].strip()
                 current_head = ""
@@ -1042,7 +1090,12 @@ class CITriageSniperV2:
         prs = self._fetch_open_prs()
         actions: list[dict[str, Any]] = []
         open_pr_map: dict[str, dict[str, Any]] = {}
+        live_l0_cid = resolve_live_l0_cid(self.repo_root)
+        worktree_porcelain_cache: str | None = None
 
+        # Pre-collect failing PRs that need log fetches so we can parallelize `gh run view`.
+        failing_candidates: list[tuple[dict[str, Any], dict[str, Any], str, str, str, bool]] = []
+        log_keys_to_fetch: dict[tuple[str | None, str | None], None] = {}
         for pr in prs:
             pr_number = pr.get("number")
             head_sha = str(pr.get("headRefOid") or "").strip()
@@ -1067,14 +1120,48 @@ class CITriageSniperV2:
                 continue
 
             first_fail = failing_checks[0]
+            dedupe_key = f"{pr_number}:{head_sha}"
+            already_dispatched = (
+                dedupe_key in dispatched
+                and _is_accepted_dispatch_entry(dispatched.get(dedupe_key))
+            )
+            failing_candidates.append(
+                (pr, first_fail, pr_key, head_sha, branch, already_dispatched)
+            )
+            if not already_dispatched or pr_key not in open_incidents:
+                details_url = str(first_fail.get("detailsUrl") or first_fail.get("targetUrl") or "")
+                run_id, job_id = extract_run_and_job_ids(details_url)
+                if run_id:
+                    log_keys_to_fetch[(run_id, job_id)] = None
+
+        fetched_logs: dict[tuple[str | None, str | None], str] = {}
+        if len(log_keys_to_fetch) == 1:
+            key = next(iter(log_keys_to_fetch))
+            fetched_logs[key] = self._fetch_failed_log(key[0], key[1])
+        elif len(log_keys_to_fetch) > 1:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=len(log_keys_to_fetch)
+            ) as pool:
+                fut_map = {
+                    pool.submit(self._fetch_failed_log, k[0], k[1]): k
+                    for k in log_keys_to_fetch
+                }
+                for fut, key in fut_map.items():
+                    try:
+                        fetched_logs[key] = fut.result()
+                    except Exception:
+                        fetched_logs[key] = ""
+
+        for pr, first_fail, pr_key, head_sha, branch, already_dispatched in failing_candidates:
+            pr_number = pr.get("number")
             check_name = str(first_fail.get("name") or first_fail.get("context") or "ci-check")
             dedupe_key = f"{pr_number}:{head_sha}"
 
-            if dedupe_key in dispatched and _is_accepted_dispatch_entry(dispatched.get(dedupe_key)):
+            if already_dispatched:
                 if pr_key not in open_incidents:
                     details_url = str(first_fail.get("detailsUrl") or first_fail.get("targetUrl") or "")
                     run_id, job_id = extract_run_and_job_ids(details_url)
-                    log_snippet = self._fetch_failed_log(run_id, job_id)
+                    log_snippet = fetched_logs.get((run_id, job_id), "") if run_id else ""
                     classification = classify_failure(
                         log_snippet,
                         check_name=check_name,
@@ -1093,7 +1180,7 @@ class CITriageSniperV2:
 
             details_url = str(first_fail.get("detailsUrl") or first_fail.get("targetUrl") or "")
             run_id, job_id = extract_run_and_job_ids(details_url)
-            log_snippet = self._fetch_failed_log(run_id, job_id)
+            log_snippet = fetched_logs.get((run_id, job_id), "") if run_id else ""
             classification = classify_failure(
                 log_snippet,
                 check_name=check_name,
@@ -1110,7 +1197,13 @@ class CITriageSniperV2:
                     "check_name": check_name,
                 }
 
-            worktree = self._find_worktree_for_branch(branch, expected_head_sha=head_sha)
+            if worktree_porcelain_cache is None:
+                worktree_porcelain_cache = self._list_worktree_porcelain()
+            worktree = self._find_worktree_for_branch(
+                branch,
+                expected_head_sha=head_sha,
+                porcelain_output=worktree_porcelain_cache,
+            )
             sniper_max_files = resolve_sniper_max_files(self.repo_root)
             changed_files = self._extract_pr_changed_files(pr)
             suspect_files, truncated_count = extract_suspect_files(
@@ -1146,6 +1239,7 @@ class CITriageSniperV2:
                 worktree=worktree,
                 suspect_files=suspect_files,
                 sniper_max_files=sniper_max_files,
+                parent_cid=live_l0_cid,
                 changed_files=changed_files,
             )
 
@@ -1158,7 +1252,7 @@ class CITriageSniperV2:
                     brief_json_path=brief_json_path,
                     payload=brief_payload,
                 )
-                rc = self.subprocess_runner(cmd).returncode
+                rc = self._launch_sniper_cmd(cmd)
                 launch_accepted = rc == 0
                 if launch_accepted:
                     comms_receipts = self._emit_comms_alerts(

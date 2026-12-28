@@ -97,7 +97,7 @@ class HeartbeatSupervisorDaemon(_SweepMixin, _RescueMixin, _RotationMixin):
             cwd=str(self.repo_root),
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=10,
             check=False,
         )
 

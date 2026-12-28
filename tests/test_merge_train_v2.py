@@ -291,3 +291,123 @@ def test_autopilot_cli_cell_registers_subcommands(tmp_path: Path) -> None:
     assert extract_linked_issues("Closes #2122 and fixes #2119") == [2122, 2119]
     with pytest.raises(ValueError):
         normalize_release_version("not-a-semver")
+
+
+def test_pr_eval_worktree_teardown_retries_transient_lock_and_prunes_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr("fractalpus.autopilot.merge_train_v2.time.sleep", lambda _s: None)
+
+    # Case 1: Transient Windows lock fails twice then succeeds on 3rd attempt (no prune needed)
+    calls_retry: list[list[str]] = []
+    rm_attempts = 0
+
+    def runner_transient(
+        cmd: Sequence[str], *, cwd: Path | str | None = None, timeout: float = 60.0
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal rm_attempts
+        cmd_list = list(cmd)
+        calls_retry.append(cmd_list)
+        if cmd_list[:3] == ["git", "worktree", "add"]:
+            Path(cmd_list[4]).mkdir(parents=True, exist_ok=True)
+            return _ok()
+        if cmd_list[:3] == ["git", "worktree", "remove"]:
+            rm_attempts += 1
+            if rm_attempts < 3:
+                return subprocess.CompletedProcess(
+                    args=cmd_list, returncode=1, stdout="", stderr="Permission denied"
+                )
+            return _ok()
+        return _ok()
+
+    daemon_retry = MergeTrainDaemonV2(repo_dir=tmp_path, dry_run=False, runner=runner_transient)
+    ev = evaluate_pr_eligibility({**_make_pr(3691), "headRefOid": "abc1234"})
+    assert daemon_retry._evaluate_pr_in_isolated_worktree(ev, eval_fn=lambda p: p.exists()) is True
+    assert rm_attempts == 3
+    assert not any(c[:3] == ["git", "worktree", "prune"] for c in calls_retry)
+
+    # Case 2: All 3 remove attempts fail -> falls back to rmtree + git worktree prune
+    calls_fallback: list[list[str]] = []
+
+    def runner_persistent_fail(
+        cmd: Sequence[str], *, cwd: Path | str | None = None, timeout: float = 60.0
+    ) -> subprocess.CompletedProcess[str]:
+        cmd_list = list(cmd)
+        calls_fallback.append(cmd_list)
+        if cmd_list[:3] == ["git", "worktree", "add"]:
+            Path(cmd_list[4]).mkdir(parents=True, exist_ok=True)
+            return _ok()
+        if cmd_list[:3] == ["git", "worktree", "remove"]:
+            return subprocess.CompletedProcess(
+                args=cmd_list, returncode=1, stdout="", stderr="Device or resource busy"
+            )
+        return _ok()
+
+    daemon_fallback = MergeTrainDaemonV2(
+        repo_dir=tmp_path, dry_run=False, runner=runner_persistent_fail
+    )
+    assert daemon_fallback._evaluate_pr_in_isolated_worktree(ev, eval_fn=lambda p: p.exists()) is True
+    remove_cmds = [c for c in calls_fallback if c[:3] == ["git", "worktree", "remove"]]
+    prune_cmds = [c for c in calls_fallback if c[:3] == ["git", "worktree", "prune"]]
+    assert len(remove_cmds) == 3
+    assert len(prune_cmds) == 1
+
+
+def test_reap_stale_pr_eval_worktrees_cleans_closed_and_expired_without_touching_active_or_main(
+    tmp_path: Path,
+) -> None:
+    import os
+    import time
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test Bot")
+    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "init")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    # External worktree outside pr_eval_worktrees must never be touched
+    external_wt = tmp_path / "external-wt"
+    _git(repo, "worktree", "add", "--detach", str(external_wt), head_sha)
+
+    wt_parent = repo / ".ops" / "autopilot" / "pr_eval_worktrees"
+    wt_parent.mkdir(parents=True, exist_ok=True)
+
+    closed_wt = wt_parent / "pr-3630-closed"
+    expired_wt = wt_parent / "pr-3700-expired"
+    active_wt = wt_parent / "pr-3700-active"
+    for wt in (closed_wt, expired_wt, active_wt):
+        _git(repo, "worktree", "add", "--detach", str(wt), head_sha)
+
+    # Age expired_wt past TTL
+    old_ts = time.time() - 7200.0
+    os.utime(expired_wt, (old_ts, old_ts))
+
+    daemon = MergeTrainDaemonV2(repo_dir=repo, dry_run=False)
+    reaped = daemon._reap_stale_pr_eval_worktrees(open_pr_numbers={3700}, max_age_seconds=1800.0)
+
+    reaped_resolved = {Path(p).resolve() for p in reaped}
+    assert closed_wt.resolve() in reaped_resolved
+    assert expired_wt.resolve() in reaped_resolved
+    assert active_wt.resolve() not in reaped_resolved
+    assert external_wt.resolve() not in reaped_resolved
+
+    assert not closed_wt.exists()
+    assert not expired_wt.exists()
+    assert active_wt.exists()
+    assert external_wt.exists()
+
+    porcelain = _git(repo, "worktree", "list", "--porcelain")
+    assert "pr-3630-closed" not in porcelain
+    assert "pr-3700-expired" not in porcelain
+    assert "pr-3700-active" in porcelain
+    assert "external-wt" in porcelain
+
+    # Clean up remaining test worktrees
+    _git(repo, "worktree", "remove", "--force", str(active_wt))
+    _git(repo, "worktree", "remove", "--force", str(external_wt))
+

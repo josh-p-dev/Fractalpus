@@ -137,9 +137,9 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 - `fractalpus prior-art-gate` (`<paths...> [--repo-root] [--verify-paths] [--require-citations] [--json]`) — verify research/plan prior-art citations include primary-source receipts.
 - `fractalpus persona-race` (`[--live] [--repo-root] [--min-effective-n] [--min-catch-rate] [--json]`) — 4-arm divergent synthesis, mandatory placebo control, and 20-case seeded-flaw anti-sycophancy oracle.
 
-## 28 Bundled Skills (`skills/*/SKILL.md`)
+## 29 Bundled Skills (`skills/*/SKILL.md`)
 
-`astra-sniper`, `auto-composer`, `blood`, `borax-party`, `chief-of-staff`, `compose-now`, `cul`, `exorcise`, `gh-board`, `gh-portal`, `humanizer`, `hunt-smartscripts`, `init-org`, `jev`, `l0`, `l1`, `l2`, `l3`, `ops-delegate` (`/ops-delegate`), `pcp`, `peer-reviewer`, `podcast`, `recover-intent`, `research-plan`, `rsi-loop`, `setup-keys`, `shift-handoff`, `upgrade`.
+`astra-sniper`, `auto-composer`, `blood`, `borax-party`, `chief-of-staff`, `compose-now`, `cul`, `exorcise`, `gh-board`, `gh-portal`, `humanizer`, `hunt-smartscripts`, `init-org`, `jev`, `l0`, `l1`, `l2`, `l3`, `ops-delegate` (`/ops-delegate`), `pcp`, `peer-reviewer`, `podcast`, `recover-intent`, `research-plan`, `rsi-loop`, `setup-keys`, `shatter`, `shift-handoff`, `upgrade`.
 
 ## 5x16 DRY PCP Matrix (`scripts/pcp_engine.py`)
 
@@ -151,7 +151,7 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x16 (80-pair) with `mutation_
 <!-- FRACTALPUS:AUTOGEN:START -->
 ## Live `v5.3.1` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v5.3.1` · `137` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `28` bundled skills · `78` scripts · `19` native Blood crates (`fractalpus-native/`) · `10` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v5.3.1` · `139` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `29` bundled skills · `78` scripts · `19` native Blood crates (`fractalpus-native/`) · `10` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Rev 40 QualityMaxx Model Defaults:** L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `topology.sniper_max_files: 20`.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.

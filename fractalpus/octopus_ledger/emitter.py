@@ -32,6 +32,7 @@ from fractalpus.effective_work import (
     normalize_effectiveness_state,
     normalize_execution_mode,
     rotate_ledger_if_needed,
+    should_coalesce_plumbing_row,
     should_suppress_plumbing_event,
 )
 
@@ -661,16 +662,15 @@ def record_organ_activation(
     else:
         _validate_event_type(event_type)
 
-    if should_suppress_plumbing_event(
-        phase,
-        event_type,
-        detail=detail,
-        decision_effect=decision_effect,
-    ):
-        return None
-
     try:
         path = resolve_ledger_path(ops_dir=ops_dir)
+        if should_suppress_plumbing_event(
+            phase,
+            event_type,
+            detail=detail,
+            decision_effect=decision_effect,
+        ) and should_coalesce_plumbing_row(path, organ_id, phase):
+            return None
         record = _build_record(
             organ_id=organ_id,
             event_type=event_type,

@@ -19,6 +19,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 from typing import Any, Iterator, Mapping
 
@@ -81,13 +82,12 @@ HIGH_FREQ_PLUMBING_PHASES: frozenset[str] = frozenset(
 _SUPPRESSIBLE_PLUMBING_STATES: frozenset[str] = frozenset(
     {
         "invoked",
-        "effective",
         "executed",
-        "delivered",
-        "consumed",
-        "outcome_verified",
     }
 )
+_PLUMBING_DEDUP_LOCK = threading.Lock()
+_PLUMBING_SEEN_KEYS: set[tuple[str, str, str]] = set()
+_PLUMBING_SEEN_MAX_KEYS = 4096
 _FAILURE_AFTER_PREFIXES: tuple[str, ...] = (
     "denied:",
     "error",
@@ -171,8 +171,8 @@ def should_suppress_plumbing_event(
     if any(src.get("error") or src.get("reason") for src in containers):
         # Allow benign plumbing detail without error/reason; preserve denied/error reasons.
         return False
-    if norm_phase == "infra:record_success" and det.get("transitioned") is True:
-        # Circuit breaker state recovery (e.g. HALF_OPEN -> CLOSED) is meaningful telemetry.
+    if any(src.get("transitioned") is True or src.get("changed") is True for src in containers):
+        # State transitions (e.g. CLOSED -> HALF_OPEN -> CLOSED) are meaningful telemetry.
         return False
 
     state_val = str(det.get("state") or "").strip().lower()
@@ -181,6 +181,8 @@ def should_suppress_plumbing_event(
 
     bd = de.get("behavioral_delta")
     if isinstance(bd, Mapping):
+        if bd.get("changed") is True:
+            return False
         after_val = str(bd.get("after") or "").strip().lower()
         if any(after_val.startswith(prefix) for prefix in _FAILURE_AFTER_PREFIXES):
             return False
@@ -190,6 +192,33 @@ def should_suppress_plumbing_event(
         return False
 
     return True
+
+
+def should_coalesce_plumbing_row(
+    ledger_path: Path | str,
+    organ_id: str,
+    phase: str,
+) -> bool:
+    """Return True if a steady-state plumbing row was already emitted once for this key.
+
+    Emits the 1st row per ``(ledger_path, organ_id, phase)`` so wiring/activation
+    audits observe live proof, and suppresses all subsequent identical steady-state
+    repeats to prevent multi-megabyte RPC plumbing bloat.
+    """
+    key = (os.fspath(ledger_path), str(organ_id or ""), str(phase or ""))
+    with _PLUMBING_DEDUP_LOCK:
+        if key in _PLUMBING_SEEN_KEYS:
+            return True
+        if len(_PLUMBING_SEEN_KEYS) >= _PLUMBING_SEEN_MAX_KEYS:
+            _PLUMBING_SEEN_KEYS.clear()
+        _PLUMBING_SEEN_KEYS.add(key)
+        return False
+
+
+def reset_plumbing_dedup_cache() -> None:
+    """Clear the in-process steady-state plumbing coalescing cache (for tests)."""
+    with _PLUMBING_DEDUP_LOCK:
+        _PLUMBING_SEEN_KEYS.clear()
 
 
 def rotate_ledger_if_needed(

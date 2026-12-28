@@ -11,6 +11,7 @@ from fractalpus.effective_work import (
     LEDGER_PREV_FILENAME,
     MAX_LEDGER_BYTES,
     anchor_ops_dir,
+    reset_plumbing_dedup_cache,
     rotate_ledger_if_needed,
     should_suppress_plumbing_event,
     upsert_integration_backlog,
@@ -62,13 +63,49 @@ def test_resolve_ledger_path_never_creates_nested_ops(
     assert resolve_ledger_path() == (repo / ".ops" / LEDGER_FILENAME).resolve()
 
 
-def test_high_frequency_plumbing_successes_are_suppressed_while_failures_log(
+def test_high_frequency_plumbing_successes_coalesce_after_first_while_failures_log(
     tmp_path: Path,
 ) -> None:
+    reset_plumbing_dedup_cache()
     ops_dir = tmp_path / "repo" / ".ops"
     ops_dir.mkdir(parents=True)
 
-    # 1. Successful high-frequency RPC/permit plumbing -> suppressed
+    # 1. First steady-state row per (ledger_path, organ_id, phase) IS emitted for live proof
+    assert (
+        record_organ_activation(
+            "infra.resilience",
+            phase="infra:acquire_permit",
+            invoked=True,
+            effective=False,
+            detail={"circuit": "cs", "state": "closed", "plumbing": True},
+            ops_dir=ops_dir,
+        )
+        is not None
+    )
+    assert (
+        record_organ_activation(
+            "infra.resilience",
+            phase="infra:record_success",
+            invoked=True,
+            effective=False,
+            detail={"circuit": "cs", "transitioned": False},
+            ops_dir=ops_dir,
+        )
+        is not None
+    )
+    assert (
+        record_organ_activation(
+            "bus_cells.cs_transport_cell",
+            phase="bus_cells:call_cs",
+            invoked=True,
+            effective=False,
+            detail={"method": "Ping", "plumbing": True},
+            ops_dir=ops_dir,
+        )
+        is not None
+    )
+
+    # 2. Subsequent identical steady-state repeats are coalesced/suppressed!
     assert (
         record_organ_activation(
             "infra.resilience",
@@ -96,17 +133,24 @@ def test_high_frequency_plumbing_successes_are_suppressed_while_failures_log(
             "bus_cells.cs_transport_cell",
             phase="bus_cells:call_cs",
             invoked=True,
-            effective=True,
-            detail={"method": "SendMessage"},
+            effective=False,
+            detail={"method": "Ping", "plumbing": True},
             ops_dir=ops_dir,
         )
         is None
     )
 
-    ledger = ops_dir / LEDGER_FILENAME
-    assert not ledger.exists()
+    # 3. effective=True / changed=True / transitioned=True / denied / failure MUST always log
+    eff_rpc = record_organ_activation(
+        "bus_cells.cs_transport_cell",
+        phase="bus_cells:call_cs",
+        invoked=True,
+        effective=True,
+        detail={"method": "SendMessage"},
+        ops_dir=ops_dir,
+    )
+    assert eff_rpc is not None
 
-    # 2. Denied permit / circuit breaker open -> MUST be logged
     denied = record_organ_activation(
         "infra.resilience",
         phase="infra:acquire_permit",
@@ -120,7 +164,6 @@ def test_high_frequency_plumbing_successes_are_suppressed_while_failures_log(
     )
     assert denied is not None
 
-    # 3. Circuit breaker recovery transition (HALF_OPEN -> CLOSED) -> MUST be logged
     recovered = record_organ_activation(
         "infra.resilience",
         phase="infra:record_success",
@@ -131,7 +174,6 @@ def test_high_frequency_plumbing_successes_are_suppressed_while_failures_log(
     )
     assert recovered is not None
 
-    # 4. Failed call_cs RPC -> MUST be logged
     failed_rpc = record_organ_activation(
         "bus_cells.cs_transport_cell",
         phase="bus_cells:call_cs",
@@ -142,7 +184,7 @@ def test_high_frequency_plumbing_successes_are_suppressed_while_failures_log(
     )
     assert failed_rpc is not None
 
-    # 5. Non-plumbing organs -> MUST always log
+    # 4. Non-plumbing organs -> MUST always log every call
     normal = record_organ_activation(
         "smartscripts.router",
         phase="runtime",
@@ -152,23 +194,35 @@ def test_high_frequency_plumbing_successes_are_suppressed_while_failures_log(
     )
     assert normal is not None
 
+    ledger = ops_dir / LEDGER_FILENAME
     lines = [
         json.loads(line)
         for line in ledger.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert len(lines) >= 4
     phases = [row["phase"] for row in lines]
-    assert "infra:acquire_permit" in phases
-    assert "infra:record_success" in phases
-    assert "bus_cells:call_cs" in phases
+    # First 3 steady-state + eff_rpc + denied + recovered + failed_rpc + normal (never the 3 repeats)
+    assert phases.count("infra:acquire_permit") == 2
+    assert phases.count("infra:record_success") >= 2
+    assert phases.count("bus_cells:call_cs") >= 3
     assert "runtime" in phases
 
 
-def test_should_suppress_plumbing_event_preserves_failure_signals() -> None:
+def test_should_suppress_plumbing_event_preserves_failure_and_effective_signals() -> None:
     assert should_suppress_plumbing_event("infra:acquire_permit", "invoked", detail={"state": "closed"})
-    assert should_suppress_plumbing_event("infra:record_success", "effective", detail={"transitioned": False})
-    assert should_suppress_plumbing_event("bus_cells:call_cs", "effective", detail={"method": "Ping"})
+    assert should_suppress_plumbing_event("infra:record_success", "invoked", detail={"transitioned": False})
+    assert should_suppress_plumbing_event("bus_cells:call_cs", "invoked", detail={"method": "Ping"})
+
+    # Never suppress effective/outcome_verified or transitioned/changed rows
+    assert not should_suppress_plumbing_event("infra:record_success", "effective", detail={"transitioned": False})
+    assert not should_suppress_plumbing_event("bus_cells:call_cs", "effective", detail={"method": "SendMessage"})
+    assert not should_suppress_plumbing_event("infra:acquire_permit", "invoked", detail={"transitioned": True})
+    assert not should_suppress_plumbing_event("infra:acquire_permit", "invoked", detail={"changed": True})
+    assert not should_suppress_plumbing_event(
+        "infra:acquire_permit",
+        "invoked",
+        decision_effect={"behavioral_delta": {"changed": True, "after": "permit:half_open"}},
+    )
 
     assert not should_suppress_plumbing_event(
         "infra:acquire_permit", "invoked", detail={"state": "open"}

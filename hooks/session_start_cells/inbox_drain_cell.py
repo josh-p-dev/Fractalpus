@@ -11,10 +11,8 @@ import importlib.util
 import json
 import os
 import re
-import shutil
 import sys
 import tempfile
-import threading
 import time
 import types
 from datetime import datetime, timezone
@@ -302,11 +300,9 @@ def _record_degraded_organ(
             pass
 
 
-try:
-    org_vitals = _load_script_module("org_vitals")
-except Exception as _exc:  # noqa: BLE001
-    _record_degraded_organ("org_vitals", _exc, context="module_load")
-    org_vitals = None  # type: ignore[assignment]
+# Avoid eagerly importing scripts/org_vitals.py during cold SessionStart;
+# SessionStart reads cached vitals JSON in <2ms via pure stdlib.
+org_vitals = sys.modules.get("org_vitals")
 
 def _commit_pending_inbox_writes(pending_writes: list[tuple[Path, dict[str, Any]]]) -> None:
     """Atomically persist deferred durable bus inbox status updates."""

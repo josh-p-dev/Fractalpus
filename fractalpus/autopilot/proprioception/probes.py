@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -144,36 +145,87 @@ def _parse_shift_md(path: Path) -> dict[str, Any]:
     return data
 
 
-def _load_shift_cards(ops_dir: Path) -> list[dict[str, Any]]:
-    shifts_dir = ops_dir / "shifts"
-    if not shifts_dir.is_dir():
+def _resolve_shift_dirs(ops_dir: Path, repo_root: Path | None = None) -> list[Path]:
+    """Return deduplicated shift directories: local ``.ops/shifts`` plus active external ops shifts dir."""
+    candidates: list[Path] = [ops_dir / "shifts"]
+
+    # Explicit environment overrides (repo-agnostic, zero hardcoded machine-local paths).
+    env_shifts = os.environ.get("FRACTALPUS_SHIFTS_DIR", "").strip()
+    if env_shifts:
+        candidates.append(Path(env_shifts))
+
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_ops:
+        env_ops_path = Path(env_ops)
+        candidates.append(env_ops_path / "shifts")
+
+    # Config-based resolver via scripts.pcp_engine.resolve_shifts_dir when available.
+    if repo_root is not None:
+        try:
+            from scripts import pcp_engine  # noqa: PLC0415
+
+            resolved = pcp_engine.resolve_shifts_dir(repo_root)
+            if resolved is not None:
+                candidates.append(Path(resolved))
+        except Exception:  # noqa: BLE001
+            pass
+
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for path in candidates:
+        try:
+            key = str(path.resolve()).lower()
+        except OSError:
+            key = str(path).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if path.is_dir():
+            unique.append(path)
+    return unique
+
+
+def _load_shift_cards(ops_dir: Path, repo_root: Path | None = None) -> list[dict[str, Any]]:
+    shift_dirs = _resolve_shift_dirs(ops_dir, repo_root=repo_root)
+    if not shift_dirs:
         return []
 
-    cards: list[dict[str, Any]] = []
-    try:
-        entries = sorted(shifts_dir.iterdir(), key=lambda p: p.name)
-    except OSError:
-        return []
+    deduped: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+    for shifts_dir in shift_dirs:
+        try:
+            entries = sorted(shifts_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
 
-    for entry in entries[:_MAX_SHIFT_FILES]:
-        if entry.is_dir():
-            continue
-        suffix = entry.suffix.lower()
-        card: dict[str, Any] | None = None
-        if suffix == ".json":
-            obj = _read_json_safe(entry)
-            if isinstance(obj, dict):
-                card = dict(obj)
-        elif suffix == ".md":
-            parsed = _parse_shift_md(entry)
-            if parsed:
-                card = parsed
-        if card is None:
-            continue
-        card.setdefault("conversation_id", card.get("cid") or card.get("shift_id") or entry.stem)
-        card["_source_file"] = entry.name
-        cards.append(card)
-    return cards
+        for entry in entries[:_MAX_SHIFT_FILES]:
+            if entry.is_dir():
+                continue
+            suffix = entry.suffix.lower()
+            card: dict[str, Any] | None = None
+            if suffix == ".json":
+                obj = _read_json_safe(entry)
+                if isinstance(obj, dict):
+                    card = dict(obj)
+            elif suffix == ".md":
+                parsed = _parse_shift_md(entry)
+                if parsed:
+                    card = parsed
+            if card is None:
+                continue
+            cid = str(card.get("conversation_id") or card.get("cid") or card.get("shift_id") or entry.stem)
+            card.setdefault("conversation_id", cid)
+            card["_source_file"] = entry.name
+            card["_source_dir"] = str(shifts_dir.name)
+            try:
+                mtime_ns = entry.stat().st_mtime_ns
+            except OSError:
+                mtime_ns = 0
+            rank = (1 if _is_active_shift(card) else 0, mtime_ns)
+            prev = deduped.get(cid)
+            if prev is None or rank >= prev[0]:
+                deduped[cid] = (rank, card)
+
+    return [card for _, card in deduped.values()]
 
 
 def _is_active_shift(card: dict[str, Any]) -> bool:
@@ -787,6 +839,177 @@ def _probe_human_correction_escaped_detection(
     return signal, candidates, founder_interventions
 
 
+# ---------------------------------------------------------------------------
+# Probe 7: proprioception_ci_latency_gate
+# ---------------------------------------------------------------------------
+_RE_WORKFLOW_ON_INLINE = re.compile(r"(?m)^on:\s*\[([^\]]*)\]")
+_RE_WORKFLOW_PR_KEY = re.compile(r"(?m)^\s{2}pull_request(?:_target)?\s*:")
+_RE_WORKFLOW_ON_SCALAR = re.compile(r"(?m)^on:\s*pull_request(?:_target)?\s*$")
+_RE_YAML_JOBS_HEADER = re.compile(r"(?m)^jobs:\s*(?:#.*)?$")
+_RE_YAML_JOB_KEY = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$")
+
+
+def _extract_pr_workflow_jobs(workflow_path: Path) -> list[str]:
+    """Return job names defined in a workflow file if it triggers on ``pull_request``."""
+    try:
+        text = workflow_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+
+    triggers_pr = False
+    if _RE_WORKFLOW_ON_SCALAR.search(text):
+        triggers_pr = True
+    else:
+        inline_match = _RE_WORKFLOW_ON_INLINE.search(text)
+        if inline_match:
+            items = [tok.strip().strip("'\"").lower() for tok in inline_match.group(1).split(",")]
+            if "pull_request" in items or "pull_request_target" in items:
+                triggers_pr = True
+        elif re.search(r"(?m)^on:\s*(?:#.*)?$", text):
+            # Look inside the `on:` block up to the next top-level key.
+            on_match = re.search(r"(?m)^on:\s*(?:#.*)?$", text)
+            if on_match:
+                rest = text[on_match.end() :]
+                block_lines: list[str] = []
+                for line in rest.splitlines():
+                    if line and not line[0].isspace() and not line.startswith("#"):
+                        break
+                    block_lines.append(line)
+                block = "\n".join(block_lines)
+                if _RE_WORKFLOW_PR_KEY.search(block) or re.search(
+                    r"(?m)^\s{2}-\s*pull_request(?:_target)?\s*$", block
+                ):
+                    triggers_pr = True
+
+    if not triggers_pr:
+        return []
+
+    jobs_match = _RE_YAML_JOBS_HEADER.search(text)
+    if jobs_match is None:
+        return []
+
+    job_names: list[str] = []
+    for line in text[jobs_match.end() :].splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line[0].isspace():
+            break
+        jm = _RE_YAML_JOB_KEY.match(line)
+        if jm:
+            job_names.append(jm.group(1))
+    return job_names
+
+
+def _read_ci_latency_cache(ops_dir: Path) -> tuple[float | None, float | None, str]:
+    """Read cached PR gate durations (median_s, max_s, source) offline (<2ms)."""
+    for rel in ("ci_latency_cache.json", "ci_checks_cache.json", "pr_ci_latency.json"):
+        path = ops_dir / rel
+        obj = _read_json_safe(path)
+        if not isinstance(obj, dict):
+            continue
+        median_s = _as_float(obj.get("median_pr_gate_s"))
+        max_s = _as_float(obj.get("max_pr_gate_s"))
+        durations: list[float] = []
+        raw_durs = obj.get("durations_s")
+        if isinstance(raw_durs, list):
+            for val in raw_durs:
+                f = _as_float(val)
+                if f is not None and f >= 0.0:
+                    durations.append(f)
+        checks = obj.get("checks") or obj.get("pr_checks")
+        if isinstance(checks, list):
+            for item in checks:
+                if not isinstance(item, dict):
+                    continue
+                ds = _as_float(item.get("duration_s"))
+                if ds is None:
+                    dm = _as_float(item.get("duration_ms"))
+                    if dm is not None:
+                        ds = dm / 1000.0
+                if ds is not None and ds >= 0.0:
+                    durations.append(ds)
+        if durations:
+            durations.sort()
+            if median_s is None:
+                median_s = _percentile(durations, 50.0)
+            if max_s is None:
+                max_s = round(durations[-1], 2)
+        if median_s is not None or max_s is not None:
+            return median_s, max_s, rel
+    return None, None, ""
+
+
+def _probe_ci_latency_gate(repo_root: Path, ops_dir: Path) -> ProbeSignal:
+    """Self-detector for PR CI fanout bloat (>2 PR jobs) or latency bloat (median >60s)."""
+    wf_dir = repo_root / ".github" / "workflows"
+    pr_workflow_count = 0
+    pr_job_names: list[str] = []
+    if wf_dir.is_dir():
+        try:
+            wf_files = sorted(
+                p for p in wf_dir.iterdir() if p.is_file() and p.suffix.lower() in (".yml", ".yaml")
+            )
+        except OSError:
+            wf_files = []
+        for wf in wf_files[:100]:
+            jobs = _extract_pr_workflow_jobs(wf)
+            if jobs:
+                pr_workflow_count += 1
+                for jname in jobs:
+                    pr_job_names.append(f"{wf.stem}:{jname}")
+
+    pr_job_count = len(pr_job_names)
+    median_s, max_s, cache_source = _read_ci_latency_cache(ops_dir)
+
+    breaches: list[str] = []
+    if pr_job_count > 2:
+        breaches.append(f"pr_job_count={pr_job_count}>2")
+    if median_s is not None and median_s > 60.0:
+        breaches.append(f"median_pr_gate_s={median_s}>60.0")
+
+    severity = "info"
+    if len(breaches) >= 2 or pr_job_count > 5 or (median_s is not None and median_s > 180.0):
+        severity = "high"
+    elif breaches:
+        severity = "warn"
+
+    evidence: list[str] = [
+        f"pr_workflows={pr_workflow_count}, pr_jobs={pr_job_count}",
+    ]
+    if pr_job_names:
+        evidence.append(f"jobs={', '.join(pr_job_names[:10])}")
+    if median_s is not None:
+        evidence.append(
+            f"median_pr_gate_s={median_s}, max_pr_gate_s={max_s}, source={cache_source}"
+        )
+    if breaches:
+        evidence.append(f"breaches={'; '.join(breaches)}")
+
+    summary = (
+        f"PR CI gate bloat detected ({'; '.join(breaches)})"
+        if breaches
+        else f"PR CI gate healthy (pr_jobs={pr_job_count}"
+        + (f", median={median_s}s" if median_s is not None else "")
+        + ")"
+    )
+    return ProbeSignal(
+        probe="proprioception_ci_latency_gate",
+        severity_hint=severity,
+        summary=summary,
+        metrics={
+            "pr_workflow_count": pr_workflow_count,
+            "pr_job_count": pr_job_count,
+            "pr_job_names": pr_job_names[:20],
+            "median_pr_gate_s": median_s,
+            "max_pr_gate_s": max_s,
+            "cache_source": cache_source or None,
+            "breaches": breaches,
+        },
+        evidence=evidence,
+        affected_cids=[],
+    )
+
+
 def collect_proprioception_snapshot(
     repo_root: Path,
     now_utc: datetime | None = None,
@@ -797,7 +1020,7 @@ def collect_proprioception_snapshot(
     ops_dir = root / ".ops"
     now = now_utc if now_utc is not None else _utc_now()
 
-    shifts = _load_shift_cards(ops_dir)
+    shifts = _load_shift_cards(ops_dir, repo_root=root)
     telemetry = _load_telemetry_records(ops_dir)
 
     sig_role = _probe_role_inversion_ceremony_thrash(shifts, telemetry, now)
@@ -808,13 +1031,22 @@ def collect_proprioception_snapshot(
     sig_human, human_candidates, founder_interventions = _probe_human_correction_escaped_detection(
         ops_dir, shifts
     )
+    sig_ci_latency = _probe_ci_latency_gate(root, ops_dir)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return ProprioceptionSnapshot(
         timestamp_utc=_iso_utc(now),
         repo_root=str(root),
         elapsed_ms=elapsed_ms,
-        signals=[sig_role, sig_org, sig_board, sig_friction, sig_latency, sig_human],
+        signals=[
+            sig_role,
+            sig_org,
+            sig_board,
+            sig_friction,
+            sig_latency,
+            sig_human,
+            sig_ci_latency,
+        ],
         latencies=latencies,
         human_correction_candidates=human_candidates,
         founder_interventions_per_shift=founder_interventions,
@@ -824,5 +1056,6 @@ def collect_proprioception_snapshot(
             "telemetry_records": len(telemetry),
             "human_candidates": len(human_candidates),
             "latency_operations": len(latencies),
+            "ci_latency_pr_jobs": sig_ci_latency.metrics["pr_job_count"],
         },
     )

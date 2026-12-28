@@ -132,7 +132,7 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus `topology.sniper_max_files: 20` — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `153` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `30` bundled skills · `80` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
+> - **Verified Surface Parity:** `154` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `30` bundled skills · `80` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Latest Highlights (`v5.4.0` from `CHANGELOG.md`):**
 >   - **Fast 1-Job PR CI & Hygiene Parity (`#3836`, `#3864`, `#3894`, `#3896`, `#3899`):** Single-job PR CI, wheel smoke with bundled `smartscripts/packs`, lazy catalog loading, `borax_stub_audit = 0`, and full…
 >   - **Gen-3 Bus Fast-Spawn & Self-Cleaning Leases (`#3887`, `#3875`, `#3890`):** Added persistent local bus `fast-spawn` pool, self-cleaning lease cascade lifecycle with atomic shift-card archival, and…
@@ -145,9 +145,9 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 
 ---
 
-## 4. Native CLI Reference (All 153 Top-Level Commands — v5.4.0)
+## 4. Native CLI Reference (All 154 Top-Level Commands — v5.4.0)
 
-Fractalpus `v5.4.0` exposes **153 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v5.4.0` exposes **154 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 

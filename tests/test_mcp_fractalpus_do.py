@@ -110,6 +110,9 @@ def test_fractalpus_do_fail_closed_when_router_unavailable(
 ) -> None:
     """When `fractalpus.do_router` is absent, both direct call and JSON-RPC fail closed."""
     repo = _make_repo(tmp_path)
+    import fractalpus
+
+    monkeypatch.delattr(fractalpus, "do_router", raising=False)
     monkeypatch.setitem(sys.modules, "fractalpus.do_router", None)
 
     direct = call_tool("fractalpus_do", {"intent": "status check"}, repo_root=repo)
@@ -146,7 +149,7 @@ def test_fractalpus_do_delegation_contract_and_subset_signature(
     target.write_text("x = 1\n", encoding="utf-8")
 
     captured: dict[str, Any] = {}
-    fake_mod = types.ModuleType("fractalpus.do_router")
+    import fractalpus.do_router as real_do_router
 
     def fake_dispatch_do(
         *,
@@ -169,8 +172,7 @@ def test_fractalpus_do_delegation_contract_and_subset_signature(
         )
         return {"ok": True, "status": "routed", "handler": "demo"}
 
-    fake_mod.dispatch_do = fake_dispatch_do  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "fractalpus.do_router", fake_mod)
+    monkeypatch.setattr(real_do_router, "dispatch_do", fake_dispatch_do)
 
     out = call_tool(
         "fractalpus_do",
@@ -193,15 +195,13 @@ def test_fractalpus_do_delegation_contract_and_subset_signature(
     assert captured["escape_valve_reason"] == "test_lease"
 
     subset_captured: dict[str, Any] = {}
-    subset_mod = types.ModuleType("fractalpus.do_router")
 
     def subset_dispatch_do(intent: str, repo_root: Path) -> dict[str, Any]:
         subset_captured["intent"] = intent
         subset_captured["repo_root"] = repo_root
         return {"ok": True, "status": "subset_routed"}
 
-    subset_mod.dispatch_do = subset_dispatch_do  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "fractalpus.do_router", subset_mod)
+    monkeypatch.setattr(real_do_router, "dispatch_do", subset_dispatch_do)
 
     subset_out = call_tool("fractalpus_do", {"intent": "minimal"}, repo_root=repo)
     assert subset_out == {"ok": True, "status": "subset_routed"}
@@ -300,9 +300,13 @@ def test_cross_harness_stdio_framing_and_pre_tool_use_parity(
 ) -> None:
     """`MCPServer` serves `fractalpus_do` over both stdio framings; PreToolUse sanitizer keeps parity."""
     repo = _make_repo(tmp_path)
-    fake_mod = types.ModuleType("fractalpus.do_router")
-    fake_mod.dispatch_do = lambda intent, repo_root: {"ok": True, "routed_intent": intent}  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "fractalpus.do_router", fake_mod)
+    import fractalpus.do_router as real_do_router
+
+    monkeypatch.setattr(
+        real_do_router,
+        "dispatch_do",
+        lambda intent, repo_root: {"ok": True, "routed_intent": intent},
+    )
 
     req = {
         "jsonrpc": "2.0",

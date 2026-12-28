@@ -742,8 +742,7 @@ class SlimMembraneBusPipeline:
                 "bytes_saved": int(cm_proj.bytes_saved),
                 "included_shards": len(cm_proj.included_shard_ids),
             }
-            if cm_proj.projected_text.strip() and _utf8_len(cm_proj.projected_text) <= self.max_bytes:
-                prepared_brief = cm_proj.projected_text
+            # Preserve DALA-exempt and lossless-anchor output in prepared_brief.
         except Exception as cm_exc:
             consumer_membrane_summary = {"error": f"{type(cm_exc).__name__}: {cm_exc}"}
         final_truncated = False

@@ -86,8 +86,10 @@ def _enforce_plan_contract_gate(
       - RED shift handoff.
     """
     from fractalpus.planner_council.contract import (
+        FAST_PATH_MAX_CUMULATIVE_FILES,
         default_contract_path,
-        requires_plan_contract,
+        is_new_package_or_organ,
+        normalize_repo_path,
         verify_plan_contract,
     )
 
@@ -99,14 +101,12 @@ def _enforce_plan_contract_gate(
     if is_red_handoff:
         return {"ok": True, "skipped": True, "reason": "red_shift_handoff"}
 
+    norm_paths = sorted({normalize_repo_path(p) for p in (*target_paths, *planned_globs) if str(p).strip()})
     is_multi_lane = int(lane_count) > 1
-    needs_contract = requires_plan_contract(
-        target_paths,
-        planned_globs,
-        is_multi_lane=is_multi_lane,
-        touches_architecture=bool(touches_architecture),
-        repo_root=repo_root,
-    )
+    exceeds_file_threshold = len(norm_paths) > FAST_PATH_MAX_CUMULATIVE_FILES
+    has_repo_tree = (repo_root / "fractalpus").is_dir() or (repo_root / ".git").exists()
+    has_new_organ = any(is_new_package_or_organ(p, repo_root=repo_root) for p in norm_paths) if has_repo_tree else False
+    needs_contract = is_multi_lane or exceeds_file_threshold or has_new_organ or bool(touches_architecture)
     if not needs_contract:
         return {"ok": True, "skipped": True, "reason": "fast_path_within_threshold"}
 

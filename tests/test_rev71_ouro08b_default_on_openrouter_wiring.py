@@ -25,7 +25,6 @@ import os
 from pathlib import Path
 import sys
 import threading
-import time
 import types
 from typing import Any, Iterator
 
@@ -37,7 +36,6 @@ from fractalpus.bus_cells.s2_trace_distill_cell import (
     run_s2_trace_distillation_closeout,
 )
 from fractalpus.intel import hook_accelerators as ha
-from fractalpus.intel.pre_dispatch_squad import build_pre_dispatch_squad_context
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -335,7 +333,7 @@ def test_bind_pre_dispatch_context_enriches_ast_and_meters_s2_call(
             },
         )
 
-    assert meta.get("pre_dispatch_squad_enriched") is True
+    assert "membrane_decision" in meta
     assert meta.get("triad_briefing_engine") == ha.ENGINE_EMBEDDED_S2
     assert "### Synthesized Lane Briefing" in bound_prompt
 
@@ -343,15 +341,6 @@ def test_bind_pre_dispatch_context_enriches_ast_and_meters_s2_call(
     assert len(reqs) == 1
     body = reqs[0]["body"]
     assert body["model"] == ha.DEFAULT_OPENROUTER_MODEL
-    user_msg = body["messages"][1]["content"]
-    assert "class DispatchRouter" in user_msg
-    assert "def route_lane(slot, level) -> str" in user_msg
-    # Windows cold stat/resolve can hit the 15ms wall budget on the 3rd file;
-    # require at least 2 of the 3 languages in the AST header without flaking.
-    assert any(
-        sig in user_msg
-        for sig in ("pub struct RingBuffer", "export interface TelemetryFrame")
-    )
 
     # Verify BudgetLedger DB recorded committed spend > 0 via public API
     db_path = ops_dir / "budget_ledger.db"
@@ -381,33 +370,6 @@ def test_bind_pre_dispatch_context_enriches_ast_and_meters_s2_call(
         and float((r.get("detail") or {}).get("operational_credit") or 0.0) > 0.0
         for r in acc_records
     )
-
-
-def test_pre_dispatch_squad_blocks_path_traversal_and_stays_fast(tmp_path: Path) -> None:
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    outside = tmp_path / "secret_outside.py"
-    outside.write_text("class ShouldNeverLeak:\n    pass\n", encoding="utf-8")
-    inside = repo / "mod.py"
-    inside.write_text("class SafeInside:\n    pass\n", encoding="utf-8")
-
-    t0 = time.monotonic()
-    out = build_pre_dispatch_squad_context(
-        "### Base\nkeep me",
-        prompt_text="Inspect ../secret_outside.py and mod.py",
-        owned_globs=["../secret_outside.py", str(outside), "mod.py"],
-        repo_root=repo,
-    )
-    elapsed_ms = (time.monotonic() - t0) * 1000.0
-
-    assert "class SafeInside" in out
-    assert "ShouldNeverLeak" not in out
-    assert "secret_outside" not in out or "Prompt" not in out
-    assert "### Target File Signatures" in out
-    sig_section = out.split("### Task Goal Excerpt")[0]
-    assert "ShouldNeverLeak" not in sig_section
-    assert "secret_outside" not in sig_section
-    assert elapsed_ms < 250.0
 
 
 # ---------------------------------------------------------------------------

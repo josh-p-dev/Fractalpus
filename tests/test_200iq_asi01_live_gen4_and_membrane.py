@@ -839,14 +839,14 @@ def test_membrane_pipeline_enforces_4096_utf8_bytes_on_huge_multibyte_input() ->
 
     assert isinstance(res, SlimBriefPipelineResult)
     encoded = res.prepared_brief.encode("utf-8")
-    assert len(encoded) <= MAX_MEMBRANE_BYTES == 4096
+    assert len(encoded) <= MAX_MEMBRANE_BYTES == 16384
     assert res.after_bytes == len(encoded)
     assert res.before_bytes > res.after_bytes
     assert res.bytes_saved == res.before_bytes - res.after_bytes
     assert encoded.decode("utf-8") == res.prepared_brief
 
 
-@pytest.mark.parametrize("bad_max", [0, 63, 4097, 8192, True, False])
+@pytest.mark.parametrize("bad_max", [0, 63, 16385, 32768, True, False])
 def test_membrane_pipeline_validates_max_bytes_bounds(bad_max: Any) -> None:
     with pytest.raises((ValueError, TypeError)):
         SlimMembraneBusPipeline(max_bytes=bad_max)
@@ -964,7 +964,7 @@ def test_membrane_pipeline_handles_budget_overflow_without_crashing() -> None:
 
 def test_membrane_pipeline_validates_max_scars_and_malformed_board_entries() -> None:
     with pytest.raises(ValueError):
-        SlimMembraneBusPipeline(max_scars=4)
+        SlimMembraneBusPipeline(max_scars=13)
 
     with pytest.raises(ValueError):
         prepare_slim_worker_brief(

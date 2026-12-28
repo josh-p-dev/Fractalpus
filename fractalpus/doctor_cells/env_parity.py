@@ -23,6 +23,13 @@ from ._common import (
 _PYPROJECT_VER_RE = re.compile(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']')
 _PYPROJECT_NAME_RE = re.compile(r'(?m)^\s*name\s*=\s*["\']([^"\']+)["\']')
 
+LOCKFILE_VERSION_KEYS: tuple[str, ...] = (
+    "installed_version",
+    "version",
+    "fractalpus_version",
+    "plugin_version",
+)
+
 
 def _check_parity_release_semver(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
     cid = "parity.release_semver"
@@ -204,30 +211,47 @@ def _check_parity_ops_lock_json(repo_root: Path, ctx: dict[str, Any]) -> dict[st
 
     detect_repo_version = _resolve_attr("_detect_repo_version", _detect_repo_version)
     expected_version, version_source = detect_repo_version(repo_root)
-    version_keys = ("installed_version", "version", "fractalpus_version", "plugin_version")
+    version_keys = LOCKFILE_VERSION_KEYS
     issue: str | None = None
     data: Any = None
     err: str | None = None
     mismatches: dict[str, str] = {}
 
-    if not lock_path.is_file():
+    try:
+        is_file = lock_path.is_file()
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) or getattr(exc, "winerror", None) == 3:
+            is_file = False
+        else:
+            raise
+
+    if not is_file:
         issue = "missing"
     else:
-        data, err = _read_json(lock_path)
-        if err or not isinstance(data, dict):
-            issue = "malformed"
-        elif expected_version is not None:
-            present_versions = {
-                k: data[k].strip()
-                for k in version_keys
-                if isinstance(data.get(k), str) and data[k].strip()
-            }
-            if not present_versions:
-                issue = "missing_version"
+        try:
+            data, err = _read_json(lock_path)
+        except OSError as exc:
+            if isinstance(exc, FileNotFoundError) or getattr(exc, "winerror", None) == 3:
+                issue = "missing"
             else:
-                mismatches = {k: v for k, v in present_versions.items() if v != expected_version}
-                if mismatches:
-                    issue = "version_drift"
+                raise
+        else:
+            if err == "missing":
+                issue = "missing"
+            elif err or not isinstance(data, dict):
+                issue = "malformed"
+            elif expected_version is not None:
+                present_versions = {
+                    k: data[k].strip()
+                    for k in version_keys
+                    if isinstance(data.get(k), str) and data[k].strip()
+                }
+                if not present_versions:
+                    issue = "missing_version"
+                else:
+                    mismatches = {k: v for k, v in present_versions.items() if v != expected_version}
+                    if mismatches:
+                        issue = "version_drift"
 
     if issue is None:
         return _make_check(
@@ -259,7 +283,9 @@ def _check_parity_ops_lock_json(repo_root: Path, ctx: dict[str, Any]) -> dict[st
             if not updated_any or "installed_version" not in repaired:
                 repaired["installed_version"] = expected_version
         utc_now = _resolve_attr("_utc_now", _utc_now)
-        repaired["updated_at"] = utc_now().isoformat().replace("+00:00", "Z")
+        now_iso = utc_now().isoformat().replace("+00:00", "Z")
+        repaired["updated_at"] = now_iso
+        repaired["updated_utc"] = now_iso
         _atomic_write_json(lock_path, repaired)
         return _make_check(
             cid,

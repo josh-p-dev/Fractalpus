@@ -1112,7 +1112,7 @@ def _call_openrouter_deepseek(
     active_client = client or OpenRouterClient(
         endpoint=OPENROUTER_API_URL,
         default_model=DEEPSEEK_OPENROUTER_MODEL,
-        cache_enabled=True,
+        cache_enabled=OPENROUTER_API_URL.startswith("https://openrouter.ai/"),
         daily_budget_usd=None,
         auto_provider_routing=True,
         fail_open=False,

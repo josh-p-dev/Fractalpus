@@ -180,6 +180,88 @@ def _is_antigravity_brain_artifact_path(target: Path) -> bool:
     return False
 
 
+def _is_antigravity_brain_plan_path(target: Path) -> bool:
+    """Return True if resolved `target` is inside `<...>/.gemini/antigravity/brain/<cid>/...` outside `scratch/`."""
+    posix = _strip_extended_length_prefix(target.as_posix())
+    parts = [seg for seg in posix.split("/") if seg]
+    low_parts = [seg.lower() for seg in parts]
+    for idx in range(len(low_parts) - 3):
+        if (
+            low_parts[idx] == ".gemini"
+            and low_parts[idx + 1] == "antigravity"
+            and low_parts[idx + 2] == "brain"
+        ):
+            cid = parts[idx + 3]
+            if cid in ("", ".", "..") or len(parts) <= idx + 4:
+                continue
+            if low_parts[idx + 4] == "scratch":
+                return False
+            return True
+    return False
+
+
+def _is_in_safe_repo_ops_plans(resolved: Path, ws_root: Path) -> bool:
+    """Return True iff `resolved` lies canonically inside a non-symlinked `<ws_root>/.ops/plans/`."""
+    try:
+        canon_ws = ws_root.resolve(strict=False)
+    except (OSError, ValueError):
+        return False
+    ops_dir = canon_ws / ".ops"
+    plans_dir = ops_dir / "plans"
+    if ops_dir.is_symlink() or plans_dir.is_symlink():
+        return False
+    try:
+        ops_resolved = ops_dir.resolve(strict=False)
+        plans_resolved = plans_dir.resolve(strict=False)
+    except (OSError, ValueError):
+        return False
+    if os.path.normcase(os.path.normpath(str(ops_resolved))) != os.path.normcase(
+        os.path.normpath(str(ops_dir))
+    ):
+        return False
+    if os.path.normcase(os.path.normpath(str(plans_resolved))) != os.path.normcase(
+        os.path.normpath(str(plans_dir))
+    ):
+        return False
+    if _norm_path_key(resolved) == _norm_path_key(plans_resolved):
+        return False
+    return _path_is_within(resolved, plans_resolved)
+
+
+def _is_allowed_l0_plan_artifact(
+    path_str: str,
+    ws_root: Path | None,
+    *,
+    level: str,
+) -> bool:
+    """Allow L0 coordinators to write `.md` plan artifacts under brain/<cid>/ (non-scratch) or `.ops/plans/`."""
+    if str(level or "").strip().upper() != "L0":
+        return False
+    resolved = _resolve_target_path(path_str, ws_root)
+    if resolved is None or resolved.suffix.lower() != ".md":
+        return False
+    if ws_root is not None and _path_is_within(resolved, ws_root):
+        return _is_in_safe_repo_ops_plans(resolved, ws_root)
+    if _is_antigravity_brain_plan_path(resolved):
+        return True
+    return False
+
+
+def _is_l0_restricted_plan_non_md(
+    path_str: str,
+    ws_root: Path | None,
+) -> bool:
+    """Return True if `path_str` is a non-`.md` file inside `brain/<cid>/` or `<ws_root>/.ops/plans/`."""
+    resolved = _resolve_target_path(path_str, ws_root)
+    if resolved is None or resolved.suffix.lower() == ".md":
+        return False
+    if _is_antigravity_brain_artifact_path(resolved):
+        return True
+    if ws_root is not None and _is_in_safe_repo_ops_plans(resolved, ws_root):
+        return True
+    return False
+
+
 def is_allowed_coordinator_path(
     path_str: str,
     allowed_globs: list[str],

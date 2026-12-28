@@ -83,13 +83,22 @@ priv fn topo_is_coordinator_allowed_path(path: str) -> bool {
     if norm.is_empty() {
         return true
     }
+    let base = topo_path_basename_from_norm(norm)
+    let has_traversal = norm.contains("/../") || norm.starts_with("../")
+    if norm.starts_with(".ops/plans/") || norm.contains("/.ops/plans/") {
+        return base.ends_with(".md") && !has_traversal
+    }
+    if norm.starts_with(".gemini/antigravity/brain/")
+        || norm.contains("/.gemini/antigravity/brain/")
+    {
+        return base.ends_with(".md") && !norm.contains("/scratch/") && !has_traversal
+    }
     if norm.starts_with(".ops/") || norm.contains("/.ops/") {
         return true
     }
     if norm.starts_with("briefs/") || norm.contains("/briefs/") {
         return true
     }
-    let base = topo_path_basename_from_norm(norm)
     if base == "shift_handoff.md"
         || base == "shift_handoff.json"
         || base == "deliverable.md"

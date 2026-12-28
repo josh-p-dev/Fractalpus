@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -32,15 +31,11 @@ def test_ghost_hands_run_web_tab_uses_unlimited_max_tabs(
         def __init__(self, **kwargs: object) -> None:
             self.kwargs = kwargs
 
-    fake_ws = SimpleNamespace(
-        WebSwarmOrchestrator=_FakeOrchestrator,
-        TabTaskSpec=_FakeSpec,
-    )
-    monkeypatch.setattr(
-        gh_mod,
-        "_load_sibling_module",
-        lambda name: fake_ws if name == "fractalpus.cul.web_swarm" else None,
-    )
+    monkeypatch.setattr(ws_mod, "WebSwarmOrchestrator", _FakeOrchestrator)
+    monkeypatch.setattr(ws_mod, "TabTaskSpec", _FakeSpec)
+    for attr in ("run_swarm_tab", "browse_tab", "execute_tab", "WebSwarm"):
+        if hasattr(ws_mod, attr):
+            monkeypatch.setattr(ws_mod, attr, None)
 
     gh = gh_mod.GhostHands(gh_mod.GhostHandsConfig(repo_root=tmp_path))
     backend, result = gh._run_web_tab(
@@ -113,12 +108,16 @@ def test_visual_qa_runner_dethrottled_budget_and_indexing(
     assert vqa_mod._MAX_LOOKUP_PROBES == 100
 
     # Verify HTML fallback parser indexes > 250 elements without truncating at old gag.
-    html = "<html><body>" + "".join(
-        f'<button id="b{i}">Btn {i}</button>' for i in range(400)
-    ) + "</body></html>"
+    button_count = 400
+    html = (
+        "<html><body>"
+        + "".join(f'<button id="b{i}">Btn {i}</button>' for i in range(button_count))
+        + "</body></html>"
+    )
     parser = vqa_mod._StaticHtmlFallbackParser(base_file=None)
     parser.feed(html)
-    assert len(parser.elements) == 400
+    assert len(parser.elements) == button_count
+    assert len(parser.elements) > 250
 
     captured_budgets: list[vqa_mod.VisionSearchBudget] = []
 
@@ -144,7 +143,6 @@ def test_visual_qa_runner_dethrottled_budget_and_indexing(
                 tiles_inspected=1,
             )
 
-    monkeypatch.setattr(vqa_mod, "_resolve_default_ask_pack", lambda: MagicMock())
     monkeypatch.setattr(vqa_mod, "JevVisualPyramid", _FakePyramid)
 
     dummy_shot = tmp_path / "shot.png"

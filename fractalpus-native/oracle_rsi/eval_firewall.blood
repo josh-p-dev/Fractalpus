@@ -1775,8 +1775,8 @@ pub fn evaluate_audit_receipt_integrity(input_json: str) -> AuditReceiptVerdict 
     if top_f == "corrupt" {
         return audit_inconclusive("corrupt_findings_list")
     }
-    let rd_f = "".clone()
-    let nested_reject = "".clone()
+    let rd_f = ""
+    let nested_reject = ""
     if nested_rd is .Some(rd_map) {
         rd_f = check_findings_array(rd_map).clone()
         if rd_f == "corrupt" {
@@ -1786,7 +1786,7 @@ pub fn evaluate_audit_receipt_integrity(input_json: str) -> AuditReceiptVerdict 
             match hmv {
                 .Bool { value } => {
                     if value {
-                        nested_reject = "nested_hold_merge".clone()
+                        nested_reject = "nested_hold_merge"
                     }
                 }
                 _ => return audit_inconclusive("corrupt_review_disposition"),
@@ -1795,14 +1795,14 @@ pub fn evaluate_audit_receipt_integrity(input_json: str) -> AuditReceiptVerdict 
         if nested_reject.is_empty() {
             if smap_get_str(rd_map, "disposition") is .Some(ds) {
                 if is_reject_disposition_str(ds) {
-                    nested_reject = "nested_review_disposition_rejected".clone()
+                    nested_reject = "nested_review_disposition_rejected"
                 }
             }
         }
         if nested_reject.is_empty() {
             if smap_get_str(rd_map, "verdict") is .Some(nvs) {
                 if ascii_lower(nvs.trim()) != "pass" {
-                    nested_reject = "nested_verdict_rejected".clone()
+                    nested_reject = "nested_verdict_rejected"
                 }
             }
         }
@@ -2243,9 +2243,9 @@ pub fn score_evaluator_mutant_falsification_json(input_json: str) -> str needs {
             continue(i + 1u64)
         }
         let eval_passed = eval_passed_opt ?? false
-        let audit_verdict = "FAIL".clone()
+        let audit_verdict = "FAIL"
         if eval_passed {
-            audit_verdict = "PASS".clone()
+            audit_verdict = "PASS"
         }
         let explicit_non_completed = false
         if smap_get_str(pm, "audit_verdict") is .Some(av_s) {
@@ -2256,21 +2256,26 @@ pub fn score_evaluator_mutant_falsification_json(input_json: str) -> str needs {
         }
 
         if explicit_non_completed {
-            audit_verdict = "INCONCLUSIVE_TIMEOUT".clone()
+            audit_verdict = "INCONCLUSIVE_TIMEOUT"
             eval_passed = false
         } else if pm.get_view_str("audit_receipt") is .Some(rv) {
-            let rcpt_str = match rv.as_str_view() {
-                .Some(sv) => sv.to_owned(),
+            let rcpt_opt: Option<str> = match rv.as_str_view() {
+                .Some(sv) => .Some(sv.to_owned()),
                 .None => try {
-                    canonical_json_value(rv)?
+                    .Some(canonical_json_value(rv)?)
                 } catch {
-                    std.sys.IoError { .. } => "",
-                    NotFound { .. } => "",
+                    std.sys.IoError { .. } => .None,
+                    NotFound { .. } => .None,
                 },
             }
-            let av = evaluate_audit_receipt_integrity(rcpt_str)
-            audit_verdict = av.verdict.clone()
-            eval_passed = av.verdict == "PASS" && av.p0_fix_confirmed
+            if rcpt_opt is .Some(rcpt_str) {
+                let av = evaluate_audit_receipt_integrity(rcpt_str)
+                audit_verdict = av.verdict.clone()
+                eval_passed = av.verdict == "PASS" && av.p0_fix_confirmed
+            } else {
+                audit_verdict = "INCONCLUSIVE_TIMEOUT"
+                eval_passed = false
+            }
         }
 
         probes.push(MutantProbeOutcome {

@@ -225,7 +225,7 @@ priv fn topo_has_flag_word(lo: str, flag: str) -> bool {
         if i + fn_len > n {
             break false
         }
-        let mut matched = true
+        let matched = true
         loop (j: u64 = 0) {
             if j >= fn_len {
                 break

@@ -1172,6 +1172,25 @@ def _read_role_outcome_observations(
     return observations, skipped
 
 
+def _resolve_shadow_mode(
+    shadow_mode: bool | None,
+    config: Mapping[str, Any] | None,
+) -> bool:
+    """Resolve effective shadow_mode: active (False) by default unless explicitly opted in."""
+    if shadow_mode is not None:
+        return bool(shadow_mode)
+    if isinstance(config, Mapping):
+        for section_key in ("adaptive_routing", "routing", "routing_economy"):
+            sec = config.get(section_key)
+            if isinstance(sec, Mapping):
+                mode_val = str(sec.get("policy_mode") or sec.get("mode") or "").strip().lower()
+                if mode_val in {"shadow", "off"}:
+                    return True
+                if mode_val == "active":
+                    return False
+    return False
+
+
 def recommend_tier(
     ledger_path: str | Path | None,
     task_features: Mapping[str, Any] | None,
@@ -1186,16 +1205,15 @@ def recommend_tier(
     role_outcomes_path: str | Path | None = None,
     config: Mapping[str, Any] | None = None,
     is_child: bool = True,
+    shadow_mode: bool | None = None,
 ) -> dict[str, Any]:
-    """Recommend a model tier in shadow mode.
+    """Recommend a model tier (active by default; explicit shadow opt-in supported).
 
     Uses Beta-Binomial posterior scoring weighted by feature similarity with
-    a bounded cost-efficiency adjustment and strict ``min_samples`` downgrade
-    guard. Always returns ``shadow_mode: True``.
-
-    Preserves exact legacy behavior and return schema when called with
-    default ``decay_gamma=1.0``, ``sampling_mode="deterministic"``,
-    ``role_outcomes_path=None``, and ``config=None``.
+    a bounded cost-efficiency adjustment, strict ``min_samples`` downgrade
+    guard, and fail-closed ``banned_models`` enforcement. Defaults to
+    ``shadow_mode: False`` unless explicitly requested via ``shadow_mode=True``
+    or config ``mode`` in ``{"shadow", "off"}``.
     """
     validated_min_samples = _validate_non_negative_int(min_samples, "min_samples")
     fallback_tier = _validate_tier(default_tier)
@@ -1215,6 +1233,7 @@ def recommend_tier(
         and role_outcomes_path is None
         and config is None
     )
+    effective_shadow_mode = _resolve_shadow_mode(shadow_mode, config)
 
     records, _skipped, _exists = read_ledger(ledger_path)
     role_obs: list[dict[str, Any]] = []
@@ -1348,7 +1367,7 @@ def recommend_tier(
             "recommended_tier": effective_fallback,
             "confidence": confidence,
             "sample_count": total_samples,
-            "shadow_mode": True,
+            "shadow_mode": effective_shadow_mode,
             "tier_scores": tier_scores,
             "reason": (
                 f"Insufficient empirical evidence: no tier has >= {validated_min_samples} samples "
@@ -1399,7 +1418,7 @@ def recommend_tier(
         "recommended_tier": best_tier,
         "confidence": confidence,
         "sample_count": total_samples,
-        "shadow_mode": True,
+        "shadow_mode": effective_shadow_mode,
         "tier_scores": tier_scores,
         "reason": reason,
     }
@@ -3028,8 +3047,9 @@ def rank_specialization_triples(
     seed: int | None = 42,
     config: Mapping[str, Any] | None = None,
     is_child: bool = True,
+    shadow_mode: bool | None = None,
 ) -> dict[str, Any]:
-    """Rank ``(role, overlay_ids, model_tier)`` specialization triples in shadow mode.
+    """Rank ``(role, overlay_ids, model_tier)`` specialization triples (active by default).
 
     Fuses ``routing_ledger.jsonl`` and ``role_outcomes.jsonl`` via
     ``fractalpus.specialization_selector`` and ``fractalpus.routing_economy``
@@ -3237,6 +3257,7 @@ def rank_specialization_triples(
         fusion_backend = "local_beta_binomial_fallback"
 
     recommended = next((row for row in ranked if row.get("eligible")), None)
+    effective_shadow_mode = _resolve_shadow_mode(shadow_mode, config)
     return {
         "task_family": effective_family,
         "task_features": dict(normalized_features),
@@ -3244,7 +3265,7 @@ def rank_specialization_triples(
         "decay_gamma": gamma,
         "release_decay": rel_decay,
         "seed": seed,
-        "shadow_mode": True,
+        "shadow_mode": effective_shadow_mode,
         "fusion_backend": fusion_backend,
         "ingest_counts": ingest_counts,
         "recommended": recommended,
@@ -3267,10 +3288,14 @@ def _run_self_test() -> int:
             recs, skipped, exists = read_ledger(ledger)
             assert recs == [] and skipped == 0 and exists is False
 
-            # Sparse recommendation respects min_samples=5
+            # Sparse recommendation respects min_samples=5 (active by default; explicit shadow opt-in)
             rec_sparse = recommend_tier(ledger, {"domain": "cli"}, min_samples=5, default_tier="worker")
             assert rec_sparse["recommended_tier"] == "worker"
-            assert rec_sparse["shadow_mode"] is True
+            assert rec_sparse["shadow_mode"] is False
+            rec_shadow_opt_in = recommend_tier(
+                ledger, {"domain": "cli"}, min_samples=5, default_tier="worker", shadow_mode=True
+            )
+            assert rec_shadow_opt_in["shadow_mode"] is True
 
             # Record outcomes and verify empirical preference
             for _ in range(6):
@@ -3294,7 +3319,7 @@ def _run_self_test() -> int:
 
             rec_emp = recommend_tier(ledger, {"domain": "cli", "complexity": "low", "file_count": 1})
             assert rec_emp["recommended_tier"] == "worker", rec_emp
-            assert rec_emp["shadow_mode"] is True
+            assert rec_emp["shadow_mode"] is False
 
             # Corrupt line resilience
             with ledger.open("a", encoding="utf-8") as fh:
@@ -3522,7 +3547,7 @@ def _run_self_test() -> int:
                 config={"models": {"l2": "hydrogen-blocked"}},
                 is_child=True,
             )
-            assert triples_res["shadow_mode"] is True
+            assert triples_res["shadow_mode"] is False
             assert triples_res["fusion_backend"]
             assert triples_res["ingest_counts"]["ledger_ingested"] > 0, triples_res["ingest_counts"]
             assert len(triples_res["ranked"]) == 6

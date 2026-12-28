@@ -20,17 +20,17 @@ import tempfile
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
-logger = logging.getLogger(__name__)
-
-LAST_CONTEXT_FALLBACK_REASON: str | None = None
-CONTEXT_FALLBACK_COUNT: int = 0
-
 from fractalpus.budget.ledger import (
-    HOSTED_JEV_PRICING_BASIS,
+    HOSTED_JEV_PRICING_BASIS as HOSTED_JEV_PRICING_BASIS,
     TYPESAFE_STD_2027_INPUT_USD_PER_1M,
     TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
     estimate_hosted_jev_cost_usd,
 )
+
+logger = logging.getLogger(__name__)
+
+LAST_CONTEXT_FALLBACK_REASON: str | None = None
+CONTEXT_FALLBACK_COUNT: int = 0
 
 JEV_HOSTED_MODEL_ID: str = "jev-1.16.0"
 JEV_PRICING_PROFILE_NAME: str = "TypeSafe Std 2027"
@@ -1455,7 +1455,7 @@ class RoutingEconomy:
         self,
         arms: Sequence[ArmSpec] | None = None,
         total_budget: float = 100.0,
-        mode: str = "shadow",
+        mode: str = "active",
         state_path: str | Path | None = None,
         banned_substrings: Sequence[str] | None = None,
     ) -> None:
@@ -1508,7 +1508,7 @@ class RoutingEconomy:
             if risk_eligible:
                 allowed = risk_eligible
         lam = self.dual.effective_lambda(risk=risk)
-        shadow = self.mode == "shadow"
+        shadow = str(self.mode).strip().lower() in {"shadow", "off"}
 
         if not allowed:
             return RoutingDecision(
@@ -2003,7 +2003,7 @@ class RoutingDecisionReceiptV1:
     schema_version: str = "1.0"
     receipt_id: str = ""
     policy_version: str = ""
-    policy_mode: str = "shadow"
+    policy_mode: str = "active"
     conversation_id: str = ""
     budget_reservation_id: str = ""
     input_features: dict[str, Any] = field(default_factory=dict)

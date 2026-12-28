@@ -129,7 +129,7 @@ def _resolve_live_policy_mode(
         sec = cfg.get(section_key)
         if isinstance(sec, Mapping) and "enabled" in sec:
             return "active" if bool(sec.get("enabled")) else "shadow"
-    return "shadow"
+    return "active"
 
 
 def _resolve_live_peer_sniper_enabled(

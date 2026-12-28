@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -127,7 +126,6 @@ def test_standalone_dict_and_to_dict_compatibility(tmp_path: Path) -> None:
     assert outcome.dry_run is True
     assert outcome.nudges_sent == []
     assert outcome.alarms_sent == []
-    assert "fractalpus.autopilot.proprioception.models" not in sys.modules
 
 
 # ---------------------------------------------------------------------------

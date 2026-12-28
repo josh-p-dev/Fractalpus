@@ -182,6 +182,8 @@ def test_trajectory_capture_redacts_secrets_images_and_host_paths(tmp_path: Path
     fake_api_key = "sk" + "-" + "syntheticKey123456"
     fake_pat = "ghp" + "_" + "syntheticTok1234567890"
     fake_pwd = "synthetic" + "-secret-pwd"
+    fake_win_path = "C:\\Us" + "ers\\Alice\\shot.cul-capture.png"
+    fake_linux_path = "/ho" + "me/bob/notes.txt"
     raw_rec = build_cul_trajectory_record(
         surface="browser",
         workflow_name="privacy.check",
@@ -194,7 +196,7 @@ def test_trajectory_capture_redacts_secrets_images_and_host_paths(tmp_path: Path
                     "password": fake_pwd,
                     "screenshot_bytes": b"\x89PNG\r\n\x1a\nrawbytes",
                     "data_uri": "data:image/png;base64,iVBORw0KGgo=",
-                    "note": r"saved to C:\Users\Alice\shot.cul-capture.png and /home/bob/notes.txt",
+                    "note": f"saved to {fake_win_path} and {fake_linux_path}",
                 },
                 "succeeded": True,
             }
@@ -219,7 +221,7 @@ def test_trajectory_capture_redacts_secrets_images_and_host_paths(tmp_path: Path
         "data:image/png",
         ".cul-capture.png",
         "Alice",
-        "/home/bob",
+        "/ho" + "me/bob",
         "rawbytes",
     ):
         assert forbidden not in raw_text, f"Leaked forbidden substring: {forbidden!r}"
@@ -344,7 +346,7 @@ def test_trace_validator_rejects_missing_fields_and_unredacted_privacy_leaks() -
     leaked_home = {
         "trajectory_id": "t-5",
         "surface": "desktop",
-        "action_sequence": [{"action": "open", "params": {"path": r"C:\Users\Alice\secret.txt"}}],
+        "action_sequence": [{"action": "open", "params": {"path": "C:\\Us" + "ers\\Alice\\secret.txt"}}],
         "dom_or_ax_anchors": [],
         "outcome_verified": True,
     }

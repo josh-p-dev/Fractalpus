@@ -119,6 +119,34 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _NEUTRALIZED_TOKEN = "[NEUTRALIZED_DIRECTIVE]"
 
+DEPOT_CONTEXT_DESCEND_URI = "depot://context/descend"
+_DEFAULT_DEPOT_FIELDS: tuple[str, ...] = (
+    "file_cone_node",
+    "active_scar",
+    "axiom",
+    "plan_excerpt",
+)
+
+try:
+    from smartscript_depot.context.contracts import (
+        ContextBudget as _DepotContextBudget,
+        ContextGrant as _DepotContextGrant,
+        ContextNeed as _DepotContextNeed,
+        narrow_need as _depot_narrow_need,
+    )
+    from smartscript_depot.context.descend import (
+        ContextDescendEngine as _DepotContextDescendEngine,
+    )
+
+    _HAS_SMARTSCRIPT_DEPOT_CONTEXT = True
+except ImportError:
+    _DepotContextBudget = None  # type: ignore[assignment,misc]
+    _DepotContextGrant = None  # type: ignore[assignment,misc]
+    _DepotContextNeed = None  # type: ignore[assignment,misc]
+    _depot_narrow_need = None  # type: ignore[assignment,misc]
+    _DepotContextDescendEngine = None  # type: ignore[assignment,misc]
+    _HAS_SMARTSCRIPT_DEPOT_CONTEXT = False
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1252,3 +1280,300 @@ def build_cone_context(
         )
 
     return result
+
+
+def is_depot_context_available() -> bool:
+    """Return True when ``smartscript_depot.context`` is importable."""
+    return bool(_HAS_SMARTSCRIPT_DEPOT_CONTEXT)
+
+
+def _normalize_depot_need_args(need: ContextNeedV1) -> dict[str, Any]:
+    slot = (str(need.slot or "repo_cone").strip() or "repo_cone")[:80]
+    mode = need.mode if need.mode in VALID_MODES else "optional"
+    purpose = (str(need.purpose or "task_execution").strip() or "task_execution")[:140]
+    decision_raw = str(need.decision or "").strip() or slot
+    decision = decision_raw[:420]
+    scopes = _dedup_tuple(need.scopes)[:20] or ("ast_cone",)
+    fields = _dedup_tuple(need.fields)[:20] or _DEFAULT_DEPOT_FIELDS
+    may_influence = _dedup_tuple(need.may_influence)[:12] or ("local_ranking",)
+    processing = (
+        need.processing if need.processing in VALID_PROCESSING else "local_only"
+    )
+    max_nodes = max(1, int(need.max_nodes))
+    max_depth = max(0, int(need.max_depth))
+    max_model_calls = max(0, int(need.max_model_calls))
+    max_tokens = max(1, int(need.max_bytes) // 4)
+    deadline_ms = max(1, int(round(float(need.deadline_ms))))
+    return {
+        "slot": slot,
+        "mode": mode,
+        "purpose": purpose,
+        "decision": decision,
+        "scopes": scopes,
+        "fields": fields,
+        "may_influence": may_influence,
+        "processing": processing,
+        "max_nodes": max_nodes,
+        "max_depth": max_depth,
+        "max_model_calls": max_model_calls,
+        "max_tokens": max_tokens,
+        "deadline_ms": deadline_ms,
+    }
+
+
+def to_depot_context_need(need: ContextNeedV1) -> Any:
+    """Convert ``ContextNeedV1`` to ``smartscript_depot.context.contracts.ContextNeed``.
+
+    Returns a plain ``context.need.v1`` dict when ``smartscript_depot`` is absent.
+    """
+    args = _normalize_depot_need_args(need)
+    if not _HAS_SMARTSCRIPT_DEPOT_CONTEXT or _DepotContextNeed is None:
+        return {
+            "kind": "context.need.v1",
+            "slot": args["slot"],
+            "mode": args["mode"],
+            "purpose": args["purpose"],
+            "decision": args["decision"],
+            "scopes": list(args["scopes"]),
+            "fields": list(args["fields"]),
+            "may_influence": list(args["may_influence"]),
+            "processing": args["processing"],
+            "budget": {
+                "max_nodes": args["max_nodes"],
+                "max_depth": args["max_depth"],
+                "max_model_calls": args["max_model_calls"],
+                "max_tokens": args["max_tokens"],
+                "deadline_ms": args["deadline_ms"],
+            },
+        }
+    budget = _DepotContextBudget(
+        max_nodes=args["max_nodes"],
+        max_depth=args["max_depth"],
+        max_model_calls=args["max_model_calls"],
+        max_tokens=args["max_tokens"],
+        deadline_ms=args["deadline_ms"],
+    )
+    return _DepotContextNeed(
+        slot=args["slot"],
+        mode=args["mode"],
+        purpose=args["purpose"],
+        decision=args["decision"],
+        scopes=args["scopes"],
+        fields=args["fields"],
+        may_influence=args["may_influence"],
+        processing=args["processing"],
+        budget=budget,
+    )
+
+
+def to_depot_context_grant(
+    grant: HostGrantV1,
+    *,
+    allowed_fields: Sequence[str] | None = None,
+    approved_destinations: Sequence[str] = (),
+) -> Any:
+    """Convert ``HostGrantV1`` to ``smartscript_depot.context.contracts.ContextGrant``.
+
+    Returns a plain dict when ``smartscript_depot`` is absent.
+    """
+    eff_fields = frozenset(_dedup_tuple(allowed_fields or _DEFAULT_DEPOT_FIELDS))
+    eff_scopes = frozenset(_dedup_tuple(grant.allowed_scopes))
+    eff_influences = frozenset(_dedup_tuple(grant.allowed_may_influence))
+    eff_processing = frozenset(
+        p for p in grant.allowed_processing if p in VALID_PROCESSING
+    ) or frozenset({"local_only"})
+    eff_destinations = frozenset(_dedup_tuple(approved_destinations))
+    max_nodes = max(1, int(grant.max_nodes))
+    max_depth = max(0, int(grant.max_depth))
+    max_model_calls = max(0, int(grant.max_model_calls))
+    max_tokens = max(1, int(grant.max_bytes) // 4)
+    deadline_ms = max(1, int(round(float(grant.deadline_ms))))
+
+    if not _HAS_SMARTSCRIPT_DEPOT_CONTEXT or _DepotContextGrant is None:
+        return {
+            "app_id": str(grant.app_id),
+            "person_id": str(grant.person_id),
+            "allowed_scopes": sorted(eff_scopes),
+            "allowed_fields": sorted(eff_fields),
+            "allowed_influences": sorted(eff_influences),
+            "allowed_processing": sorted(eff_processing),
+            "approved_destinations": sorted(eff_destinations),
+            "max_budget": {
+                "max_nodes": max_nodes,
+                "max_depth": max_depth,
+                "max_model_calls": max_model_calls,
+                "max_tokens": max_tokens,
+                "deadline_ms": deadline_ms,
+            },
+        }
+    max_budget = _DepotContextBudget(
+        max_nodes=max_nodes,
+        max_depth=max_depth,
+        max_model_calls=max_model_calls,
+        max_tokens=max_tokens,
+        deadline_ms=deadline_ms,
+    )
+    return _DepotContextGrant(
+        app_id=str(grant.app_id),
+        person_id=str(grant.person_id),
+        allowed_scopes=eff_scopes,
+        allowed_fields=eff_fields,
+        allowed_influences=eff_influences,
+        allowed_processing=eff_processing,
+        max_budget=max_budget,
+        approved_destinations=eff_destinations,
+    )
+
+
+def depot_slice_to_cone_slice(
+    depot_slice: Any,
+    *,
+    slot: str,
+    receipt: Any = None,
+    max_bytes: int = 2048,
+    repo_root: str = "",
+) -> ContextSliceV1:
+    """Map a ``smartscript_depot`` ``ContextSlice`` (+ optional receipt) to ``ContextSliceV1``."""
+    raw_signals = getattr(depot_slice, "signals", ()) or ()
+    cone_signals: list[ContextSignalV1] = []
+    injection_hits = 0
+    for idx, sig in enumerate(raw_signals):
+        raw_val = str(getattr(sig, "value", ""))
+        clean_val, hits = _neutralize_injections(raw_val)
+        injection_hits += hits
+        qual = str(getattr(sig, "qualifier", "") or "")
+        scope = str(getattr(sig, "scope", "") or "depot")
+        field_name = str(getattr(sig, "field", "") or "signal")
+        source_ref = str(getattr(sig, "source_ref", "") or "")
+        basis = str(getattr(sig, "basis", "") or "observed")
+        as_of = str(getattr(sig, "as_of", "") or "")
+        cone_signals.append(
+            ContextSignalV1(
+                signal_id=f"depot:{scope}:{field_name}:{idx}",
+                scope=scope,
+                field=field_name,
+                value=clean_val,
+                basis=basis,
+                source_ref=source_ref,
+                as_of=as_of,
+                qualifier=qual,
+                authority="untrusted_evidence",
+                score=float(getattr(sig, "score", 0.0) or 0.0),
+            )
+        )
+
+    status = str(getattr(depot_slice, "status", "empty"))
+    if status not in VALID_STATUSES:
+        status = "empty"
+    stop_reason = str(getattr(depot_slice, "stop_reason", status))
+    may_influence = tuple(getattr(depot_slice, "may_influence", ()) or ())
+    processing = str(getattr(depot_slice, "processing", "local_only"))
+    revision = str(getattr(depot_slice, "revision", "v1"))
+
+    merkle_root = str(getattr(receipt, "merkle_root", "") or "") if receipt else ""
+    nodes_visited = int(getattr(receipt, "nodes_visited", 0) or 0) if receipt else 0
+    model_calls = int(getattr(receipt, "model_calls", 0) or 0) if receipt else 0
+    elapsed_ms = float(getattr(receipt, "elapsed_ms", 0.0) or 0.0) if receipt else 0.0
+    cache_hit = bool(getattr(receipt, "cache_hit", False)) if receipt else False
+
+    if cone_signals and status in {"ready", "partial"}:
+        rendered_text, rendered_bytes = _render_fenced_slice(
+            slot=slot,
+            merkle_root=merkle_root,
+            signals=cone_signals,
+            max_bytes=max(64, int(max_bytes)),
+        )
+    else:
+        rendered_text = ""
+        rendered_bytes = 0
+
+    return ContextSliceV1(
+        status=status,
+        stop_reason=stop_reason,
+        signals=tuple(cone_signals) if status in {"ready", "partial"} else (),
+        rendered_text=rendered_text,
+        merkle=None,
+        merkle_root=merkle_root,
+        may_influence=may_influence,
+        processing=processing,
+        revision=revision,
+        read_count=nodes_visited,
+        nodes_visited=nodes_visited,
+        model_calls=model_calls,
+        elapsed_ms=elapsed_ms,
+        cache_hit=cache_hit,
+        rendered_bytes=rendered_bytes,
+        injection_neutralized_count=injection_hits,
+        repo_root=str(repo_root),
+    )
+
+
+def resolve_depot_context_descend(
+    uri: str,
+    need: ContextNeedV1,
+    *,
+    grant: HostGrantV1 | None = None,
+    taste_store: Any = None,
+    nav_store: Any = None,
+    nav_grant: Any = None,
+    judge: Any = None,
+    turn_overrides: dict[str, Any] | None = None,
+    cache: ConeContextCache | None = None,
+    enable_jev: bool = True,
+    jev_scorer: Callable[..., Mapping[str, Any] | float] | None = None,
+) -> ContextSliceV1:
+    """Resolve ``depot://context/descend`` via ``smartscript_depot`` or local cone engine."""
+    if str(uri).strip() != DEPOT_CONTEXT_DESCEND_URI:
+        raise ValueError(
+            f"Unsupported depot URI {uri!r}; expected {DEPOT_CONTEXT_DESCEND_URI!r}"
+        )
+
+    eff_grant = grant or HostGrantV1(app_id=need.app_id, person_id=need.person_id)
+
+    if _HAS_SMARTSCRIPT_DEPOT_CONTEXT and taste_store is not None:
+        engine = _DepotContextDescendEngine(
+            taste_store=taste_store,
+            nav_store=nav_store,
+            nav_grant=nav_grant,
+            judge=judge,
+        )
+        depot_need = to_depot_context_need(need)
+        depot_grant = to_depot_context_grant(eff_grant)
+        res = engine.resolve_with_receipt(
+            depot_need,
+            depot_grant,
+            turn_overrides=turn_overrides,
+        )
+        return depot_slice_to_cone_slice(
+            res.slice,
+            slot=need.slot,
+            receipt=res.receipt,
+            max_bytes=min(int(need.max_bytes), int(eff_grant.max_bytes)),
+            repo_root=str(need.repo_root),
+        )
+
+    if _HAS_SMARTSCRIPT_DEPOT_CONTEXT and _depot_narrow_need is not None:
+        try:
+            depot_need = to_depot_context_need(need)
+            depot_grant = to_depot_context_grant(eff_grant)
+            _depot_narrow_need(depot_need, depot_grant)
+        except Exception as exc:
+            return ContextSliceV1(
+                status="denied",
+                stop_reason=str(exc) or "denied",
+                signals=(),
+                rendered_text="",
+                may_influence=(),
+                processing="local_only",
+                revision=need.index_revision,
+                read_count=0,
+                repo_root=str(need.repo_root),
+            )
+
+    return build_cone_context(
+        need,
+        grant=eff_grant,
+        cache=cache,
+        enable_jev=enable_jev,
+        jev_scorer=jev_scorer,
+    )

@@ -25,10 +25,15 @@ import uuid
 from fractalpus.effective_work import (
     EFFECTIVENESS_STATES,
     EXECUTION_MODES,
+    MAX_LEDGER_BYTES,
+    anchor_ops_dir,
     evaluate_decision_effect_gates,
     is_plumbing_receipt,
     normalize_effectiveness_state,
     normalize_execution_mode,
+    rotate_ledger_if_needed,
+    should_coalesce_plumbing_row,
+    should_suppress_plumbing_event,
 )
 
 LEDGER_FILENAME = "capability_ledger.jsonl"
@@ -538,20 +543,22 @@ def resolve_ledger_path(
     ops_dir: str | Path | None = None,
     repo_root: str | Path | None = None,
 ) -> Path:
-    """Resolve the path to capability_ledger.jsonl."""
+    """Resolve the path to capability_ledger.jsonl anchored to outermost .ops or git root."""
     if ops_dir is not None:
-        return Path(ops_dir) / LEDGER_FILENAME
+        return anchor_ops_dir(ops_dir) / LEDGER_FILENAME
     if repo_root is not None:
-        return Path(repo_root) / ".ops" / LEDGER_FILENAME
+        return anchor_ops_dir(Path(repo_root) / ".ops") / LEDGER_FILENAME
     env_ops_dir = os.environ.get("FRACTALPUS_OPS_DIR")
     if env_ops_dir:
-        return Path(env_ops_dir) / LEDGER_FILENAME
-    return Path.cwd() / ".ops" / LEDGER_FILENAME
+        return anchor_ops_dir(env_ops_dir) / LEDGER_FILENAME
+    return anchor_ops_dir(Path.cwd() / ".ops") / LEDGER_FILENAME
 
 
 def _atomic_append_records(path: Path, records: list[dict[str, Any]]) -> bool:
     """Append one or more JSONL records in a single native write.
 
+    Rotates to capability_ledger.prev.jsonl when size reaches MAX_LEDGER_BYTES (5 MiB).
+    Always writes UTF-8 with LF-only (`\\n`) line endings (zero CRLF on Windows).
     Returns True on success, False on any IO/permission/OS error (fail-open).
     """
     try:
@@ -563,6 +570,7 @@ def _atomic_append_records(path: Path, records: list[dict[str, Any]]) -> bool:
         ).encode("utf-8")
         path_str = os.fspath(path)
         with _WRITE_LOCK, _ledger_lock(path_str):
+            rotate_ledger_if_needed(path, max_bytes=MAX_LEDGER_BYTES)
             if os.name == "nt":
                 return _win32_atomic_append(path_str, payload)
             fd = os.open(path_str, _APPEND_FLAGS, 0o644)
@@ -656,6 +664,13 @@ def record_organ_activation(
 
     try:
         path = resolve_ledger_path(ops_dir=ops_dir)
+        if should_suppress_plumbing_event(
+            phase,
+            event_type,
+            detail=detail,
+            decision_effect=decision_effect,
+        ) and should_coalesce_plumbing_row(path, organ_id, phase):
+            return None
         record = _build_record(
             organ_id=organ_id,
             event_type=event_type,

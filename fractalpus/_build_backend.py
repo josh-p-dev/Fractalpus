@@ -87,6 +87,7 @@ ROOT_DIRS: tuple[str, ...] = (
     "templates",
     "examples",
     "assets",
+    "smartscripts",
 )
 CORE_DOCS: tuple[str, ...] = (
     "docs/AGENT-SETUP.md",

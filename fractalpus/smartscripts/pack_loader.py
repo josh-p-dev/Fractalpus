@@ -8,9 +8,11 @@ installed wheel's ``share/fractalpus/smartscripts/packs`` data directory.
 from __future__ import annotations
 
 import copy
+import importlib.metadata
 import json
 import site
 import sys
+import sysconfig
 from pathlib import Path
 from typing import Any
 
@@ -29,19 +31,48 @@ _CACHE: dict[Path, dict[str, Any]] = {}
 
 
 def _candidate_packs_dirs() -> tuple[Path, ...]:
-    repo_candidate = Path(__file__).resolve().parents[2] / "smartscripts" / "packs"
-    candidates = [
-        repo_candidate,
-        Path(sys.prefix) / "share" / "fractalpus" / "smartscripts" / "packs",
-        Path(sys.base_prefix) / "share" / "fractalpus" / "smartscripts" / "packs",
-    ]
+    candidates: list[Path] = []
+
+    try:
+        data_path = sysconfig.get_path("data")
+    except Exception:
+        data_path = None
+    if data_path:
+        candidates.append(Path(data_path) / "share" / "fractalpus" / "smartscripts" / "packs")
+
+    try:
+        dist_path = importlib.metadata.distribution("fractalpus").locate_file(
+            "share/fractalpus/smartscripts/packs"
+        )
+        candidates.append(Path(str(dist_path)))
+    except Exception:
+        pass
+
+    # Bundled wheel fallback inside fractalpus/_plugin_root/smartscripts/packs.
+    candidates.append(Path(__file__).resolve().parents[1] / "_plugin_root" / "smartscripts" / "packs")
+
+    # Repo checkout and Python prefix fallbacks.
+    candidates.extend(
+        [
+            Path(__file__).resolve().parents[2] / "smartscripts" / "packs",
+            Path(sys.prefix) / "share" / "fractalpus" / "smartscripts" / "packs",
+            Path(sys.base_prefix) / "share" / "fractalpus" / "smartscripts" / "packs",
+        ]
+    )
     try:
         userbase = site.getuserbase()
     except Exception:
         userbase = ""
     if userbase:
         candidates.append(Path(userbase) / "share" / "fractalpus" / "smartscripts" / "packs")
-    return tuple(candidates)
+
+    deduped: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if candidate not in seen:
+            seen.add(candidate)
+            deduped.append(candidate)
+    return tuple(deduped)
 
 
 def get_packs_dir() -> Path:

@@ -20,10 +20,6 @@ from fractalpus.quality.deliverable_qa_gate import (
     verify_deliverable_qa,
     write_deliverable_qa_receipt,
 )
-from fractalpus.smartscripts.humanizer_portal_pack import (
-    run_investigative_humanizer_portal,
-)
-from fractalpus.smartscripts.ops_pack import run_ops_pack_skill
 
 
 def _read_input_text(args: argparse.Namespace, *, allow_implicit_stdin: bool = True) -> str:
@@ -164,6 +160,8 @@ def cmd_humanizer(args: argparse.Namespace) -> int:
         return 0
 
     if subcmd == "translate":
+        from fractalpus.smartscripts.ops_pack import run_ops_pack_skill
+
         text = _read_input_text(args)
         result = run_ops_pack_skill(
             "humanize-briefing",
@@ -192,6 +190,8 @@ def cmd_humanizer(args: argparse.Namespace) -> int:
         return 0
 
     if subcmd == "dialogue":
+        from fractalpus.smartscripts.ops_pack import run_ops_pack_skill
+
         text = _read_input_text(args)
         raw_hosts = str(getattr(args, "hosts", "Maya,Leo") or "Maya,Leo")
         hosts = tuple(h.strip() for h in raw_hosts.split(",") if h.strip()) or ("Maya", "Leo")
@@ -214,6 +214,10 @@ def cmd_humanizer(args: argparse.Namespace) -> int:
         )
 
     if subcmd == "investigate":
+        from fractalpus.smartscripts.humanizer_portal_pack import (
+            run_investigative_humanizer_portal,
+        )
+
         text = _read_input_text(args, allow_implicit_stdin=False)
         output_path = getattr(args, "output", None)
         qa_receipt_out = getattr(args, "qa_receipt_out", None)

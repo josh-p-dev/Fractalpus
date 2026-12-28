@@ -2187,19 +2187,27 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
     return catalog
 
 
-_CATALOG: dict[str, FleetScriptSpec] = _build_catalog()
+_CATALOG: dict[str, FleetScriptSpec] | None = None
+
+
+def _get_catalog() -> dict[str, FleetScriptSpec]:
+    global _CATALOG
+    if _CATALOG is None:
+        _CATALOG = _build_catalog()
+    return _CATALOG
 
 
 def get_fleet_catalog() -> dict[str, FleetScriptSpec]:
     """Return a copy of the 6-skill Fleet-Ops catalog."""
-    return dict(_CATALOG)
+    return dict(_get_catalog())
 
 
 def get_fleet_spec(skill_id: str) -> FleetScriptSpec:
     """Return the ``FleetScriptSpec`` for ``skill_id`` or raise ``KeyError``."""
-    if skill_id not in _CATALOG:
+    catalog = _get_catalog()
+    if skill_id not in catalog:
         raise KeyError(f"Unknown fleet skill_id: {skill_id!r}")
-    return _CATALOG[skill_id]
+    return catalog[skill_id]
 
 
 def _build_fleet_manifest_with_timestamp(
@@ -2551,7 +2559,7 @@ def build_fleet_repair_callback(
 ) -> RepairStrategy:
     """Return a deterministic 0-token ``RepairStrategy`` for drifted flags, timeouts, and retries."""
     merged_hints: dict[str, str] = {}
-    for spec in _CATALOG.values():
+    for spec in _get_catalog().values():
         merged_hints.update(spec.default_flag_hints)
     if flag_hints:
         merged_hints.update(flag_hints)

@@ -814,6 +814,28 @@ def audit_philosophy_diff(
     return violations
 
 
+def run_determinism_collapse_audit(
+    repo_root: Path | str = ".",
+    *,
+    scan_paths: Sequence[str] | None = None,
+    mode: str = "auto",
+    s1_client: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    s2_client: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    max_candidates: int | None = None,
+) -> Any:
+    """Lazy wrapper delegating to ``determinism_collapse_auditor.audit_determinism_collapse``."""
+    from .determinism_collapse_auditor import audit_determinism_collapse
+
+    return audit_determinism_collapse(
+        repo_root=repo_root,
+        scan_paths=scan_paths,
+        mode=mode,
+        s1_client=s1_client,
+        s2_client=s2_client,
+        max_candidates=max_candidates,
+    )
+
+
 def audit_philosophy_violations(
     repo_root: Path | str = ".",
     *,
@@ -821,6 +843,7 @@ def audit_philosophy_violations(
     mode: str = "auto",
     s1_client: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     s2_client: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    include_determinism_collapse: bool = False,
 ) -> PhilosophyAuditReportV1:
     """Run the Programs-vs-Intelligence Philosophy & Contradiction Auditor on ``repo_root``."""
     norm_mode = str(mode or "auto").strip().lower()
@@ -950,6 +973,20 @@ def audit_philosophy_violations(
     for v in final_violations:
         counts[v.kind] = counts.get(v.kind, 0) + 1
 
+    receipts: dict[str, Any] = {
+        "mode": norm_mode,
+        "jev_s1_invoked": s1_invoked,
+        "s2_openrouter_invoked": s2_invoked,
+        "fallback_reasons": list(dict.fromkeys(fallback_reasons)),
+    }
+    if include_determinism_collapse:
+        det_report = run_determinism_collapse_audit(
+            repo_root=root,
+            scan_paths=scan_paths,
+            mode=norm_mode,
+        )
+        receipts["determinism_collapse_report"] = det_report.to_dict()
+
     return PhilosophyAuditReportV1(
         schema_version=SCHEMA_VERSION,
         generated_at=_utc_now_iso(),
@@ -958,12 +995,7 @@ def audit_philosophy_violations(
         files_scanned=len(py_files) + constitution_files_count,
         violations=tuple(final_violations),
         counts_by_kind=counts,
-        receipts={
-            "mode": norm_mode,
-            "jev_s1_invoked": s1_invoked,
-            "s2_openrouter_invoked": s2_invoked,
-            "fallback_reasons": list(dict.fromkeys(fallback_reasons)),
-        },
+        receipts=receipts,
     )
 
 
@@ -976,4 +1008,5 @@ __all__ = [
     "VIOLATION_KINDS",
     "audit_philosophy_diff",
     "audit_philosophy_violations",
+    "run_determinism_collapse_audit",
 ]

@@ -270,6 +270,53 @@ def test_wave_planner_honors_runtime_fractalpus_config_override(
         org_bus.validate_sniper_scope(eleven_files, cwd=repo_dir)
 
 
+def test_wave_planner_honors_repo_adaptive_topology_and_string_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_CONFIG", raising=False)
+    monkeypatch.delenv("FRACTALPUS_ROOT", raising=False)
+    monkeypatch.delenv("PLUGIN_ROOT", raising=False)
+
+    repo_legacy = tmp_path / "repo_legacy"
+    (repo_legacy / ".ops").mkdir(parents=True)
+    (repo_legacy / ".ops" / "fractalpus.json").write_text(
+        json.dumps({"adaptive_topology": {"sniper_max_files": 10}}),
+        encoding="utf-8",
+    )
+    eleven_files = [f"fractalpus/mod_{i}.py" for i in range(11)]
+    assert wave_planner._resolve_sniper_max_files(repo_legacy, None) == 10
+    plan = wave_planner.plan_wave(
+        repo_legacy,
+        [{"task_id": "t1", "title": "11 files", "files": eleven_files}],
+    )
+    assert plan.lanes[0].topology_route == "strict_4_tier"
+    plan_ten = wave_planner.plan_wave(
+        repo_legacy,
+        [{"task_id": "t10", "title": "10 files", "files": eleven_files[:10]}],
+    )
+    assert plan_ten.lanes[0].topology_route == "1-hop_sniper"
+
+    # Repo-root fractalpus.config.json compatibility
+    repo_root_cfg = tmp_path / "repo_root_cfg"
+    repo_root_cfg.mkdir()
+    (repo_root_cfg / "fractalpus.config.json").write_text(
+        json.dumps({"topology": {"sniper_max_files": 5}}),
+        encoding="utf-8",
+    )
+    assert wave_planner._resolve_sniper_max_files(repo_root_cfg, None) == 5
+
+    # Numeric string parity with role_routing_cell._parse_positive_int
+    str_override = tmp_path / "str_override.json"
+    str_override.write_text(
+        json.dumps({"topology": {"sniper_max_files": "10"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FRACTALPUS_CONFIG", str(str_override))
+    assert wave_planner._resolve_sniper_max_files(tmp_path, None) == 10
+    with pytest.raises(ValueError, match="<=10"):
+        org_bus.validate_sniper_scope(eleven_files, cwd=tmp_path)
+
+
 def test_wave_planner_import_tolerates_bom_and_empty_plugin_config(
     tmp_path: Path,
 ) -> None:

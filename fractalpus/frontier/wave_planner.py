@@ -38,13 +38,19 @@ def _extract_sniper_max_files(data: Any) -> int | None:
         return None
     for section in ("topology", "adaptive_topology"):
         sec = data.get(section)
-        if (
-            isinstance(sec, dict)
-            and isinstance(sec.get("sniper_max_files"), int)
-            and not isinstance(sec.get("sniper_max_files"), bool)
-            and sec["sniper_max_files"] >= 1
-        ):
-            return int(sec["sniper_max_files"])
+        if not isinstance(sec, dict):
+            continue
+        raw = sec.get("sniper_max_files")
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, int) and raw >= 1:
+            return int(raw)
+        if isinstance(raw, str):
+            s = raw.strip()
+            if s.isdigit():
+                val = int(s)
+                if val >= 1:
+                    return val
     return None
 
 
@@ -1765,10 +1771,46 @@ def _resolve_sniper_max_files(repo_root: Path, explicit: int | None) -> int:
         from fractalpus._paths import load_plugin_script
 
         config_loader = load_plugin_script("config_loader")
-    merged_cfg = config_loader.load_config(str(repo_root))
-    val = _extract_sniper_max_files(merged_cfg)
+
+    def _read_layer_val(path: Path) -> int | None:
+        return _extract_sniper_max_files(config_loader._read_json_dict(path))
+
+    # Inspect each layer independently (highest -> lowest) so a lower layer's
+    # `topology.sniper_max_files` default never shadows a higher layer's
+    # documented `adaptive_topology.sniper_max_files` override.
+    explicit_cfg = os.environ.get("FRACTALPUS_CONFIG", "").strip()
+    if explicit_cfg:
+        val = _read_layer_val(Path(explicit_cfg))
+        if val is not None:
+            return val
+
+    repo_candidates: list[Path] = [repo_root]
+    detected_repo = config_loader.find_repo_root(repo_root)
+    if detected_repo is not None and detected_repo != repo_root:
+        repo_candidates.append(detected_repo)
+    if (
+        detected_repo is not None
+        and not os.environ.get("FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT", "").strip()
+    ):
+        primary = config_loader.resolve_primary_repo_root(detected_repo)
+        if primary is not None and primary not in repo_candidates:
+            repo_candidates.append(primary)
+
+    for cur_root in repo_candidates:
+        for fname in ("fractalpus.local.json", "fractalpus.json", "ORG_CONFIG.json"):
+            val = _read_layer_val(cur_root / ".ops" / fname)
+            if val is not None:
+                return val
+
+    for ucfg_path in reversed(config_loader._default_user_config_paths()):
+        val = _read_layer_val(ucfg_path)
+        if val is not None:
+            return val
+
+    val = _read_layer_val(repo_root / "fractalpus.config.json")
     if val is not None:
         return val
+
     return _load_canonical_sniper_max_files_default()
 
 

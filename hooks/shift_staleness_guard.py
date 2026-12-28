@@ -103,7 +103,7 @@ _ALLOWED_FILE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|[/\\])CURRENT\.md$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])MISSION\.json$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])bus_directory\.json$", re.IGNORECASE),
-    re.compile(r"(?:^|[/\\])SHIFT_HANDOFF\.(?:md|json|txt)$", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])[^/\\]*SHIFT_HANDOFF\.(?:md|json|txt)$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])HANDOFF_ACK\.json$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])brief\.md$", re.IGNORECASE),
     re.compile(r"(?:^|[/\\])[^/\\]+_brief\.md$", re.IGNORECASE),
@@ -177,8 +177,86 @@ def _update_entry_telemetry(
     entry["last_reasons"] = list(reasons)
 
 
+def _iter_ops_dirs(payload: dict[str, Any]) -> list[Path]:
+    """Return candidate `.ops` directories walking upward from cwd/workspacePaths and linked worktree roots."""
+    cwd_candidates: list[Path] = []
+    raw_cwd = payload.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        cwd_candidates.append(Path(raw_cwd.strip()))
+    for ws_key in ("workspacePaths", "workspace_paths"):
+        vals = payload.get(ws_key)
+        if isinstance(vals, list):
+            for item in vals:
+                if isinstance(item, str) and item.strip():
+                    cwd_candidates.append(Path(item.strip()))
+    if not cwd_candidates:
+        return []
+
+    ops_dirs: list[Path] = []
+    for c in cwd_candidates:
+        try:
+            resolved_c = c.resolve()
+        except OSError:
+            resolved_c = c
+        # Walk upward so subdirectories inside a repo/worktree still resolve repo `.ops`.
+        for anc in (resolved_c, *resolved_c.parents):
+            od = anc / ".ops"
+            if od.is_dir() and od not in ops_dirs:
+                ops_dirs.append(od)
+            git_marker = anc / ".git"
+            if git_marker.is_file():
+                try:
+                    gtxt = git_marker.read_text(encoding="utf-8", errors="ignore").strip()
+                    if gtxt.lower().startswith("gitdir:"):
+                        gd = Path(gtxt.split(":", 1)[1].strip())
+                        if not gd.is_absolute():
+                            gd = (anc / gd).resolve()
+                        if gd.parent.name.lower() == "worktrees" and gd.parent.parent.name.lower() == ".git":
+                            main_od = gd.parent.parent.parent / ".ops"
+                            if main_od.is_dir() and main_od not in ops_dirs:
+                                ops_dirs.append(main_od)
+                except OSError:
+                    pass
+            if (anc / ".git").exists() or od.is_dir():
+                break
+    return ops_dirs
+
+
+def _resolve_level_from_bus_directory(payload: dict[str, Any], conv_id: str) -> str | None:
+    """Resolve conversation tier by matching `conversation_id` (case-insensitive) in `.ops/bus_directory.json`."""
+    target_cid = conv_id.strip().lower()
+    if not target_cid or target_cid in ("default", "unknown"):
+        return None
+    for od in _iter_ops_dirs(payload):
+        bd_path = od / "bus_directory.json"
+        if not bd_path.is_file():
+            continue
+        try:
+            raw = json.loads(bd_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        entries = raw.get("entries")
+        if isinstance(entries, dict):
+            candidates = entries.values()
+        elif isinstance(entries, list):
+            candidates = entries
+        else:
+            continue
+        for entry in candidates:
+            if not isinstance(entry, dict):
+                continue
+            entry_cid = str(entry.get("conversation_id") or entry.get("cid") or "").strip().lower()
+            if entry_cid and entry_cid == target_cid:
+                norm = config_loader.normalize_shift_budget_level(entry.get("level"))
+                if norm is not None:
+                    return norm
+    return None
+
+
 def _resolve_conversation_level(payload: dict[str, Any]) -> str:
-    """Resolve current conversation tier via explicit payload level, PCP shift card, or interactive_defaults.level."""
+    """Resolve current conversation tier via explicit payload level, PCP shift card, bus_directory.json, or interactive_defaults.level."""
     explicit_level = payload.get("level")
     if explicit_level is not None:
         norm = config_loader.normalize_shift_budget_level(explicit_level)
@@ -205,6 +283,9 @@ def _resolve_conversation_level(payload: dict[str, Any]) -> str:
                 return norm
     except Exception:
         pass
+    dir_level = _resolve_level_from_bus_directory(payload, conv_id)
+    if dir_level is not None:
+        return dir_level
     try:
         raw_cfg = _with_config_fallback(config_loader.load_config, cwd)
         idef = raw_cfg.get("interactive_defaults") if isinstance(raw_cfg, dict) else None
@@ -282,46 +363,9 @@ def _is_managed_session(payload: dict[str, Any]) -> bool:
     """Return True for managed shifts (`FRACTALPUS_MANAGED_SHIFT` or active `.ops/shifts/*.json`)."""
     if os.environ.get("FRACTALPUS_MANAGED_SHIFT", "").strip().lower() in _TRUTHY_ENV_VALUES:
         return True
-    cwd_candidates: list[Path] = []
-    raw_cwd = payload.get("cwd")
-    if isinstance(raw_cwd, str) and raw_cwd.strip():
-        cwd_candidates.append(Path(raw_cwd.strip()))
-    for ws_key in ("workspacePaths", "workspace_paths"):
-        vals = payload.get(ws_key)
-        if isinstance(vals, list):
-            for item in vals:
-                if isinstance(item, str) and item.strip():
-                    cwd_candidates.append(Path(item.strip()))
-    if not cwd_candidates:
+    shift_dirs = [od / "shifts" for od in _iter_ops_dirs(payload) if (od / "shifts").is_dir()]
+    if not shift_dirs:
         return False
-
-    shift_dirs: list[Path] = []
-    for c in cwd_candidates:
-        try:
-            resolved_c = c.resolve()
-        except OSError:
-            resolved_c = c
-        # Walk upward so subdirectories inside a repo/worktree still detect managed shifts.
-        for anc in (resolved_c, *resolved_c.parents):
-            sd = anc / ".ops" / "shifts"
-            if sd.is_dir() and sd not in shift_dirs:
-                shift_dirs.append(sd)
-            git_marker = anc / ".git"
-            if git_marker.is_file():
-                try:
-                    gtxt = git_marker.read_text(encoding="utf-8", errors="ignore").strip()
-                    if gtxt.lower().startswith("gitdir:"):
-                        gd = Path(gtxt.split(":", 1)[1].strip())
-                        if not gd.is_absolute():
-                            gd = (anc / gd).resolve()
-                        if gd.parent.name.lower() == "worktrees" and gd.parent.parent.name.lower() == ".git":
-                            main_sd = gd.parent.parent.parent / ".ops" / "shifts"
-                            if main_sd.is_dir() and main_sd not in shift_dirs:
-                                shift_dirs.append(main_sd)
-                except OSError:
-                    pass
-            if (anc / ".git").exists() or (anc / ".ops").is_dir():
-                break
 
     for sd in shift_dirs:
         try:
@@ -398,12 +442,20 @@ def _state_path(payload: dict[str, Any], *, cid: str | None = None) -> Path | No
     return Path(tempfile.gettempdir()) / f"fractalpus_shift_state_{safe}.json"
 
 
-def _atomic_write(path: Path, data: dict[str, Any]) -> None:
+def _atomic_write(path: Path, data: dict[str, Any], *, retries: int = 5) -> None:
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(data, indent=2) + "\n")
-        os.replace(tmp, path)
+        for attempt in range(retries):
+            try:
+                os.replace(tmp, path)
+                return
+            except OSError as exc:
+                is_transient = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+                if not is_transient or attempt + 1 >= retries:
+                    raise
+                time.sleep(0.01 * (2 ** attempt))
     finally:
         Path(tmp).unlink(missing_ok=True)
 

@@ -635,19 +635,21 @@ def _extract_noul_probs(answer: Any) -> dict[str, float]:
                         break
                 if extracted is not None:
                     break
-                for neg_key in ("no", "false"):
-                    p_no = _coerce_unit_prob(norm_dist.get(neg_key))
-                    if p_no is not None:
-                        other_mass = 0.0
-                        for k, v in norm_dist.items():
-                            if k in ("yes", "true", "no", "false"):
-                                continue
-                            ov = _coerce_unit_prob(v)
-                            if ov is not None:
-                                other_mass += ov
-                        extracted = max(0.0, min(1.0, round(1.0 - p_no - other_mass, 12)))
-                        break
-                if extracted is not None:
+                neg_vals = [
+                    v
+                    for k in ("no", "false")
+                    if (v := _coerce_unit_prob(norm_dist.get(k))) is not None
+                ]
+                if neg_vals:
+                    neg_mass = sum(neg_vals)
+                    other_mass = 0.0
+                    for k, v in norm_dist.items():
+                        if k in ("yes", "true", "no", "false"):
+                            continue
+                        ov = _coerce_unit_prob(v)
+                        if ov is not None:
+                            other_mass += ov
+                    extracted = max(0.0, min(1.0, round(1.0 - neg_mass - other_mass, 12)))
                     break
 
         if extracted is None:
@@ -754,11 +756,12 @@ def run_jev_seven_noul_pack(
                 getattr(decision_obj, "answered_model", None) or model_name or None
             )
 
-        verdict = (
-            classify_seven_noul_verdict(probs)
-            if len(probs) == len(SEVEN_NOUL_PACK)
-            else "hold"
-        )
+        if len(probs) == len(SEVEN_NOUL_PACK):
+            verdict = classify_seven_noul_verdict(probs)
+        else:
+            verdict = "hold"
+            if status == "ok":
+                status = "incomplete_noul_pack"
         receipts.append(
             JevSevenNoulReceipt(
                 dossier_ref=ref,

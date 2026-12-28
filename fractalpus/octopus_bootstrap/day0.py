@@ -920,16 +920,45 @@ def _append_ledger_record(ledger_path: Path, record: dict[str, Any]) -> None:
         fh.flush()
 
 
+def _did_organ_do_real_work(capability_id: str, detail: dict[str, Any]) -> bool:
+    """Return True iff the Day-0 organ performed real effective work."""
+    if detail.get("no_work") is True or detail.get("effective") is False:
+        return False
+    if capability_id == "smartscripts_seed":
+        seeded = detail.get("seeded")
+        if isinstance(seeded, (list, tuple, set)):
+            return bool(seeded)
+    return True
+
+
 def _emit_ledger_receipts(
     root: Path,
     execution_id: str,
     organ_events: list[tuple[str, str, float, dict[str, Any]]],
 ) -> int:
-    """Append structured ``available``, ``enabled``, ``invoked``, and ``effective`` receipts."""
+    """Append structured ledger receipts reflecting whether each organ did real work."""
     ledger_path = root / ".ops" / "capability_ledger.jsonl"
     written = 0
+    _state_to_effectiveness = {
+        "available": "attempted",
+        "enabled": "attempted",
+        "invoked": "executed",
+        "effective": "outcome_verified",
+    }
     for capability_id, kind, latency_ms, detail in organ_events:
-        for state in ("available", "enabled", "invoked", "effective"):
+        did_work = _did_organ_do_real_work(capability_id, detail)
+        if did_work:
+            states = ("available", "enabled", "invoked", "effective")
+            record_detail = dict(detail)
+        else:
+            states = ("available", "enabled")
+            record_detail = {
+                **detail,
+                "effective": False,
+                "operational_credit": 0.0,
+                "no_work_emitted": True,
+            }
+        for state in states:
             record: dict[str, Any] = {
                 "schema_version": SCHEMA_VERSION,
                 "timestamp_utc": _utc_now_iso(),
@@ -942,7 +971,10 @@ def _emit_ledger_receipts(
                 "stage": state,
                 "latency_ms": round(float(latency_ms), 3),
                 "provenance": "live_execution",
-                "detail": dict(detail),
+                "execution_mode": "live",
+                "effectiveness_state": _state_to_effectiveness[state] if did_work else "attempted",
+                "operational_credit": 1.0 if (did_work and state == "effective") else 0.0,
+                "detail": dict(record_detail),
             }
             _append_ledger_record(ledger_path, record)
             written += 1

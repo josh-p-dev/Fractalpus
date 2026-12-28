@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import sys
-from typing import Any
 
 import pytest
 
@@ -15,8 +14,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from fractalpus.hook_isolation_canary import audit_hooks_pure_stdlib
-from hooks import (
+from fractalpus.hook_isolation_canary import audit_hooks_pure_stdlib  # noqa: E402
+from hooks import (  # noqa: E402
     native_cutover,
     post_tool_use_dispatcher,
     pre_invocation_dispatcher,
@@ -59,6 +58,15 @@ def _stage_fake_native(
 
 def test_hooks_json_structure_and_all_five_phases() -> None:
     data = json.loads(HOOKS_JSON_PATH.read_text(encoding="utf-8"))
+    allowed_section_keys = {
+        "enabled",
+        "SessionStart",
+        "PreToolUse",
+        "PostToolUse",
+        "PreInvocation",
+        "PostInvocation",
+        "Stop",
+    }
     expected = {
         "fractalpus-session-mission": ("SessionStart", "session-start"),
         "fractalpus-pre-invocation": ("PreInvocation", "pre-invocation"),
@@ -66,13 +74,35 @@ def test_hooks_json_structure_and_all_five_phases() -> None:
         "fractalpus-post-tool-use": ("PostToolUse", "post-tool-use"),
         "fractalpus-session-end-octopus": ("Stop", "stop"),
     }
+    for section_name, sec in data.items():
+        assert isinstance(sec, dict), f"Section {section_name!r} must be a JSON object"
+        unknown_keys = set(sec.keys()) - allowed_section_keys
+        assert not unknown_keys, (
+            f"hooks.json section {section_name!r} contains non-protojson keys: {sorted(unknown_keys)}"
+        )
+        assert "nativeCutover" not in sec and "nativePhase" not in sec
     for section_name, (event_key, phase) in expected.items():
         assert section_name in data, f"Missing section {section_name}"
         sec = data[section_name]
         assert sec.get("enabled") is True
-        assert sec.get("nativeCutover") == "auto"
-        assert sec.get("nativePhase") == phase
+        assert native_cutover.resolve_section_native_phase(section_name, sec) == phase
+        assert native_cutover.resolve_section_native_cutover(section_name, sec) == "auto"
         assert isinstance(sec.get(event_key), list) and len(sec[event_key]) >= 1
+
+    # Plan Mode coverage: exit_plan_mode & manage_task matchers must be wired in PreToolUse
+    pre_tool_matchers = {
+        entry.get("matcher")
+        for entry in data["fractalpus-pre-tool-use"]["PreToolUse"]
+        if isinstance(entry, dict)
+    }
+    assert {"exit_plan_mode", "manage_task"}.issubset(pre_tool_matchers), (
+        f"Missing Plan Mode PreToolUse matchers: {pre_tool_matchers}"
+    )
+
+    # Backward compatibility: callers passing legacy dicts with nativePhase/nativeCutover still resolve cleanly
+    legacy_sec = {"enabled": True, "nativeCutover": "direct", "nativePhase": "pre-tool-use"}
+    assert native_cutover.resolve_section_native_phase("custom-legacy", legacy_sec) == "pre-tool-use"
+    assert native_cutover.resolve_section_native_cutover("custom-legacy", legacy_sec) == "direct"
 
 
 def test_three_layer_anti_brick_shield(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -170,7 +200,18 @@ def test_s0_rescan_composting_across_all_three_dispatchers(
     }
     res_native = pre_tool_use_dispatcher.dispatch_pre_tool_use(benign_payload)
     assert res_native.get("decision") == "allow"
-    assert "[NATIVE-S0-OK]" in res_native.get("additionalContext", "")
+    assert set(res_native.keys()).issubset({"decision", "reason", "permissionOverrides", "overwrite"})
+
+    codex_benign_payload = {
+        "hook_event_name": "PreToolUse",
+        "codex": True,
+        "cwd": str(tmp_path),
+        "tool_name": "Write",
+        "tool_input": {"file_path": "README.md", "content": "NAME=value"},
+    }
+    res_native_codex = pre_tool_use_dispatcher.dispatch_pre_tool_use(codex_benign_payload)
+    assert res_native_codex.get("decision") == "allow"
+    assert "[NATIVE-S0-OK]" in res_native_codex.get("additionalContext", "")
 
     # Bucket A must deny .env writes even when certified native S0 allows them.
     forbidden_payload = {
@@ -227,8 +268,15 @@ def test_s0_rescan_composting_across_all_three_dispatchers(
     )
     inv_payload = {"cwd": str(tmp_path), "conversationId": "conv-s0-compost"}
     inv_res = pre_invocation_dispatcher.dispatch_pre_invocation(inv_payload)
-    assert "[NATIVE-S0-OK]" in inv_res.get("additionalContext", "")
-    assert "PCP_KEPT" in inv_res.get("systemMessage", "")
+    assert set(inv_res.keys()).issubset({"injectSteps", "terminationBehavior"})
+    inv_step_texts = [
+        step.get("systemMessage", {}).get("systemMessage", "")
+        for step in inv_res.get("injectSteps", [])
+        if isinstance(step, dict)
+    ]
+    inv_joined = "\n".join(inv_step_texts)
+    assert "[NATIVE-S0-OK]" in inv_joined
+    assert "PCP_KEPT" in inv_joined
     assert pre_inv_calls["pcp"] == 1
     assert pre_inv_calls["stale"] == 0 and pre_inv_calls["topo"] == 0
 
@@ -330,3 +378,147 @@ def test_build_direct_native_hooks_json_preserves_custom_user_callbacks(tmp_path
 
 def test_audit_hooks_pure_stdlib_zero_violations() -> None:
     assert audit_hooks_pure_stdlib(REPO_ROOT / "hooks") == []
+
+
+def test_antigravity_strict_protojson_stdout_pre_invocation_and_pre_tool_use(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Strict Antigravity protojson schema enforcement for PreInvocation & PreToolUse stdout."""
+    import subprocess
+
+    monkeypatch.setenv("FRACTALPUS_DISABLE_NATIVE_HOOKS", "1")
+    allowed_pre_inv = {"injectSteps", "terminationBehavior"}
+    allowed_pre_tool = {"decision", "reason", "permissionOverrides", "overwrite"}
+
+    # 1. PreInvocation (Antigravity): folds systemMessage & additionalContext (deduped) into injectSteps,
+    #    and emits ONLY injectSteps + terminationBehavior.
+    pcp_mod = pre_invocation_dispatcher._load_sibling_module("pcp_recovery_hook")
+    stale_mod = pre_invocation_dispatcher._load_sibling_module("shift_staleness_guard")
+    topo_mod = pre_invocation_dispatcher._load_sibling_module("fractal_topology_guard")
+    monkeypatch.setattr(
+        pcp_mod,
+        "handle_pre_invocation",
+        lambda _p: {
+            "injectSteps": [{"systemMessage": {"systemMessage": "STEP_ONLY"}}],
+            "terminationBehavior": "",
+            "systemMessage": "STEP_ONLY",
+            "additionalContext": "AC_UNIQUE",
+        },
+    )
+    monkeypatch.setattr(
+        stale_mod,
+        "handle_pre_invocation",
+        lambda _p: {"systemMessage": "SM_UNIQUE", "additionalContext": "SM_UNIQUE"},
+    )
+    monkeypatch.setattr(topo_mod, "handle_payload", lambda _p: {})
+
+    ag_inv = pre_invocation_dispatcher.dispatch_pre_invocation(
+        {"cwd": str(tmp_path), "conversationId": "ag-proto-1"},
+        allow_native=False,
+    )
+    assert set(ag_inv.keys()) <= allowed_pre_inv
+    assert "systemMessage" not in ag_inv and "additionalContext" not in ag_inv
+    step_texts = [
+        s["systemMessage"]["systemMessage"]
+        for s in ag_inv["injectSteps"]
+        if isinstance(s, dict) and isinstance(s.get("systemMessage"), dict)
+    ]
+    assert step_texts == ["STEP_ONLY", "SM_UNIQUE", "AC_UNIQUE"]
+
+    # Codex/Claude PreInvocation retains hookSpecificOutput/systemMessage/additionalContext
+    cx_inv = pre_invocation_dispatcher.dispatch_pre_invocation(
+        {"hook_event_name": "PreInvocation", "codex": True, "cwd": str(tmp_path), "session_id": "cx-1"},
+        allow_native=False,
+    )
+    assert "hookSpecificOutput" in cx_inv and "systemMessage" in cx_inv and "additionalContext" in cx_inv
+
+    # 2. PreToolUse (Antigravity): ONLY decision, reason, permissionOverrides, overwrite on stdout
+    #    (both allow and deny; deny preserves reason).
+    ok_bin, ok_sha = _stage_fake_native(
+        tmp_path / "noisy_native",
+        "import json\n"
+        "print(json.dumps({"
+        "'decision': 'allow', 'additionalContext': 'NOISE', 'systemMessage': 'NOISE', "
+        "'hookSpecificOutput': {'additionalContext': 'NOISE'}, 'symbolGuard': {'ok': True}"
+        "}))\n",
+    )
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env.update(
+        FRACTALPUS_NATIVE_HOOK_BIN=str(ok_bin),
+        FRACTALPUS_NATIVE_HOOK_SHA256=ok_sha,
+        FRACTALPUS_OPS_DIR=str(tmp_path / ".ops"),
+    )
+    env.pop("FRACTALPUS_DISABLE_NATIVE_HOOKS", None)
+
+    ag_allow_proc = subprocess.run(
+        [sys.executable, "-B", str(REPO_ROOT / "hooks" / "pre_tool_use_dispatcher.py")],
+        input=json.dumps({
+            "cwd": str(tmp_path),
+            "conversationId": "ag-proto-ptu-1",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+        }).encode("utf-8"),
+        capture_output=True,
+        cwd=str(tmp_path),
+        env=env,
+        timeout=10,
+        check=True,
+    )
+    ag_allow_out = json.loads(ag_allow_proc.stdout.decode("utf-8"))
+    assert ag_allow_out.get("decision") == "allow"
+    assert set(ag_allow_out.keys()) <= allowed_pre_tool
+    for forbidden in ("additionalContext", "systemMessage", "hookSpecificOutput", "symbolGuard"):
+        assert forbidden not in ag_allow_out
+
+    # Antigravity deny preserves message in `reason` and emits no unknown top-level keys
+    ag_deny_proc = subprocess.run(
+        [sys.executable, "-B", str(REPO_ROOT / "hooks" / "pre_tool_use_dispatcher.py")],
+        input=json.dumps({
+            "cwd": str(tmp_path),
+            "conversationId": "ag-proto-ptu-2",
+            "toolCall": {"name": "write_file", "args": {"file_path": ".env", "content": "K=V"}},
+        }).encode("utf-8"),
+        capture_output=True,
+        cwd=str(tmp_path),
+        env=env,
+        timeout=10,
+        check=True,
+    )
+    ag_deny_out = json.loads(ag_deny_proc.stdout.decode("utf-8"))
+    assert ag_deny_out.get("decision") == "deny"
+    assert str(ag_deny_out.get("reason") or "").strip() != ""
+    assert set(ag_deny_out.keys()) <= allowed_pre_tool
+
+    # Codex PreToolUse preserves additionalContext/systemMessage/hookSpecificOutput/symbolGuard
+    cx_allow_proc = subprocess.run(
+        [sys.executable, "-B", str(REPO_ROOT / "hooks" / "pre_tool_use_dispatcher.py")],
+        input=json.dumps({
+            "hook_event_name": "PreToolUse",
+            "codex": True,
+            "cwd": str(tmp_path),
+            "session_id": "cx-proto-ptu-1",
+            "tool_name": "Bash",
+            "tool_input": {"command": "git status"},
+        }).encode("utf-8"),
+        capture_output=True,
+        cwd=str(tmp_path),
+        env=env,
+        timeout=10,
+        check=True,
+    )
+    cx_allow_out = json.loads(cx_allow_proc.stdout.decode("utf-8"))
+    assert cx_allow_out.get("decision") == "allow"
+    assert cx_allow_out.get("additionalContext") == "NOISE"
+    assert cx_allow_out.get("systemMessage") == "NOISE"
+    assert isinstance(cx_allow_out.get("hookSpecificOutput"), dict)
+    assert isinstance(cx_allow_out.get("symbolGuard"), dict)
+
+    # build_direct_native_hooks_json strips legacy nativeCutover/nativePhase keys if given a legacy template
+    legacy_tpl = json.loads(HOOKS_JSON_PATH.read_text(encoding="utf-8"))
+    legacy_tpl["fractalpus-pre-tool-use"]["nativeCutover"] = "auto"
+    legacy_tpl["fractalpus-pre-tool-use"]["nativePhase"] = "pre-tool-use"
+    legacy_path = tmp_path / "legacy_hooks.json"
+    legacy_path.write_text(json.dumps(legacy_tpl, indent=2), encoding="utf-8")
+    rewritten = native_cutover.build_direct_native_hooks_json("/opt/bin/fractalpus-native", template_path=legacy_path)
+    for sec in rewritten.values():
+        assert "nativeCutover" not in sec and "nativePhase" not in sec

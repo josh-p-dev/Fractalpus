@@ -184,7 +184,7 @@ def _check_overlay_boundary_firewall(
     """
     meta_dict: dict[str, Any] = dict(metadata) if isinstance(metadata, Mapping) else {}
     inst_text = instructions if isinstance(instructions, str) else str(instructions)
-    raw_max_chars = meta_dict.get("max_chars", 800)
+    raw_max_chars = meta_dict.get("max_chars", 4096)
     if isinstance(raw_max_chars, bool) or not isinstance(raw_max_chars, int):
         max_chars_val: Any = raw_max_chars
     else:

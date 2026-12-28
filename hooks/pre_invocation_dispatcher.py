@@ -321,15 +321,38 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
             resp["additionalContext"] = combined_ac
         return resp
 
-    resp = {}
-    if inject_steps:
-        resp["injectSteps"] = inject_steps
-        resp["terminationBehavior"] = termination_behavior[0] if termination_behavior else ""
-    if merged_sm:
-        resp["systemMessage"] = merged_sm
-    if merged_ac:
-        resp["additionalContext"] = merged_ac
-    return resp
+    # Antigravity strict protojson PreInvocationHookResult:
+    # ONLY `injectSteps` and `terminationBehavior` are allowed at top level.
+    # Fold any systemMessage / additionalContext (deduplicated) into injectSteps.
+    seen_step_texts: set[str] = set()
+    for step in inject_steps:
+        if isinstance(step, dict):
+            sm_obj = step.get("systemMessage")
+            if isinstance(sm_obj, dict):
+                txt = sm_obj.get("systemMessage")
+                if isinstance(txt, str) and txt.strip():
+                    seen_step_texts.add(txt.strip())
+
+    unseen_sm = [m for m in system_messages if m not in seen_step_texts]
+    folded_sm = "\n\n".join(unseen_sm).strip()
+    if folded_sm and folded_sm not in seen_step_texts:
+        inject_steps.append({"systemMessage": {"systemMessage": folded_sm}})
+        seen_step_texts.add(folded_sm)
+        seen_step_texts.update(unseen_sm)
+
+    unseen_ac = [a for a in additional_contexts if a not in seen_step_texts]
+    folded_ac = "\n\n".join(unseen_ac).strip()
+    if folded_ac and folded_ac not in seen_step_texts:
+        inject_steps.append({"systemMessage": {"systemMessage": folded_ac}})
+        seen_step_texts.add(folded_ac)
+        seen_step_texts.update(unseen_ac)
+
+    if not inject_steps:
+        return {}
+    return {
+        "injectSteps": inject_steps,
+        "terminationBehavior": termination_behavior[0] if termination_behavior else "",
+    }
 
 
 def _read_stdin_raw() -> str:

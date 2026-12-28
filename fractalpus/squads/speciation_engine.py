@@ -1050,7 +1050,7 @@ class SpeciationEngine:
         builder_globs: Sequence[str] = (),
         parent_squad_sha256: str = "",
         reason: str = "speciated_from_telemetry",
-        state: str = "SHADOW_EVAL",
+        state: str = "ACTIVE",
         version: str = "1.0",
         config: Mapping[str, Any] | None = None,
     ) -> SquadBlueprintV1:
@@ -1104,17 +1104,27 @@ class SpeciationEngine:
             )
         ]
 
+        banned_lower = tuple(
+            str(b).strip().lower() for b in banned_substrings if str(b).strip()
+        )
+
+        def _describe_glob_for_prompt(glob_pat: str) -> str:
+            if "*" not in glob_pat.replace("/**", "") and "?" not in glob_pat:
+                desc = glob_pat.replace("/**", " directory")
+            elif "/" in glob_pat and Path(glob_pat.rstrip("/")).parent.as_posix() != ".":
+                desc = f"{Path(glob_pat.rstrip('/')).parent.as_posix()} files"
+            else:
+                desc = "assigned files"
+            desc_lower = desc.lower()
+            if any(b in desc_lower for b in banned_lower):
+                parent = Path(glob_pat.rstrip("/")).parent.as_posix()
+                if parent and parent != "." and not any(b in parent.lower() for b in banned_lower):
+                    return f"{parent} directory"
+                return "assigned files"
+            return desc
+
         for suffix, globs in builder_slices:
-            globs_desc = ", ".join(
-                g.replace("/**", " directory")
-                if ("*" not in g.replace("/**", "") and "?" not in g)
-                else (
-                    f"{Path(g.rstrip('/')).parent.as_posix()} files"
-                    if "/" in g and Path(g.rstrip("/")).parent.as_posix() != "."
-                    else "assigned files"
-                )
-                for g in globs
-            )
+            globs_desc = ", ".join(dict.fromkeys(_describe_glob_for_prompt(g) for g in globs))
             members_list.append(
                 SquadMemberV1(
                     slot_suffix=suffix,
@@ -1342,7 +1352,7 @@ class SpeciationEngine:
                 builder_globs=child_globs,
                 parent_squad_sha256=squad.blueprint_sha256,
                 reason=f"split_from_{squad.squad_id}_spread_{round(spread, 3)}",
-                state="SHADOW_EVAL",
+                state="ACTIVE",
                 version="1.0",
                 config=config,
             )
@@ -1509,7 +1519,7 @@ class SpeciationEngine:
                 task_families=(fam,),
                 domain_files=dom_files,
                 reason="birthed_from_repo_telemetry",
-                state="SHADOW_EVAL",
+                state="ACTIVE",
                 config=config,
             )
             squads_by_id[norm_id] = new_squad
@@ -1548,7 +1558,7 @@ class SpeciationEngine:
                 task_families=(fam,),
                 domain_files=(),
                 reason="birthed_from_outcome_task_family",
-                state="SHADOW_EVAL",
+                state="ACTIVE",
                 config=config,
             )
             squads_by_id[fam_squad_id] = new_squad
@@ -1574,7 +1584,7 @@ class SpeciationEngine:
             )
             fitness_by_id[sid] = fit
             if squad.state != "RETIRED" and fit.promote_eligible:
-                if squad.state != "ACTIVE":
+                if squad.state != "ACTIVE" or squad.evidence_count < min_evidence:
                     promoted_ids.append(sid)
                     actions.append(
                         SpeciationAction(

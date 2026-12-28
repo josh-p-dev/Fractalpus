@@ -193,6 +193,45 @@ _TELEMETRY_TOOLS: frozenset[str] = frozenset({
 })
 
 
+_ANTIGRAVITY_PRE_TOOL_USE_ALLOWED_KEYS: frozenset[str] = frozenset({
+    "decision",
+    "reason",
+    "permissionOverrides",
+    "overwrite",
+})
+
+
+def _sanitize_pre_tool_use_response(resp: Any, harness: Any) -> dict[str, Any]:
+    """Enforce strict Antigravity protojson PreToolUseHookResult keys for non-Codex/Claude harnesses."""
+    if not isinstance(resp, dict) or not resp:
+        return {}
+    env = _get_envelope()
+    if harness in (env.Harness.CODEX, env.Harness.CLAUDE_CODE):
+        return resp
+    sanitized: dict[str, Any] = {
+        k: v for k, v in resp.items() if k in _ANTIGRAVITY_PRE_TOOL_USE_ALLOWED_KEYS
+    }
+    if _is_deny_response(resp):
+        sanitized["decision"] = "deny"
+        if not str(sanitized.get("reason") or "").strip():
+            hso = resp.get("hookSpecificOutput")
+            fallback_reason = ""
+            if isinstance(hso, dict):
+                fallback_reason = str(
+                    hso.get("permissionDecisionReason")
+                    or hso.get("reason")
+                    or hso.get("additionalContext")
+                    or ""
+                ).strip()
+            if not fallback_reason:
+                fallback_reason = str(
+                    resp.get("systemMessage") or resp.get("additionalContext") or ""
+                ).strip()
+            if fallback_reason:
+                sanitized["reason"] = fallback_reason
+    return sanitized
+
+
 def _is_deny_response(resp: Any) -> bool:
     if not isinstance(resp, dict):
         return False
@@ -1201,23 +1240,23 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                 certified_s0 = id(native_resp) in _VERIFIED_NATIVE_RESP_IDS
                 _VERIFIED_NATIVE_RESP_IDS.discard(id(native_resp))
                 if _is_deny_response(native_resp):
-                    return native_resp
+                    return _sanitize_pre_tool_use_response(native_resp, event.harness)
                 if safety_deny is not None:
-                    return safety_deny
+                    return _sanitize_pre_tool_use_response(safety_deny, event.harness)
                 if not certified_s0 or _get_native_cutover().is_double_check_s0_enabled():
                     stale_deny = _run_shift_staleness_pre_tool_use(payload)
                     if stale_deny is not None:
-                        return stale_deny
+                        return _sanitize_pre_tool_use_response(stale_deny, event.harness)
                 auto_res = _run_post_native_autonomic_guards(payload, event, include_smartscript=True)
                 if _is_deny_response(auto_res):
-                    return auto_res
+                    return _sanitize_pre_tool_use_response(auto_res, event.harness)
                 if auto_res is not None:
                     _merge_advisory_into_response(native_resp, auto_res, event=event)
                 if not _response_has_inbox_marker(native_resp):
                     urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
                     if urgent_inbox_ctx:
                         _merge_inbox_context_into_response(native_resp, urgent_inbox_ctx, event=event)
-                return native_resp
+                return _sanitize_pre_tool_use_response(native_resp, event.harness)
         else:
             resolve_verified_native_hook_binary(payload, event=event)
 
@@ -1229,12 +1268,12 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
 
     # 1. guard_universal_safety (fail-closed)
     if safety_deny is not None:
-        return safety_deny
+        return _sanitize_pre_tool_use_response(safety_deny, event.harness)
 
     # 1.5 shift_staleness_guard (RED-zone auto-rotation hard gate, short-circuit on deny)
     stale_deny = _run_shift_staleness_pre_tool_use(payload)
     if stale_deny is not None:
-        return stale_deny
+        return _sanitize_pre_tool_use_response(stale_deny, event.harness)
 
     # 2. fractal_topology_guard (fail-closed)
     smartscript_ran_in_topology = False
@@ -1244,7 +1283,7 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
             guard_payload = _patch_guard_view(payload) if tool_lower == "apply_patch" else payload
             topo_res = topo_mod.handle_payload(guard_payload)
             if _is_deny_response(topo_res):
-                return topo_res
+                return _sanitize_pre_tool_use_response(topo_res, event.harness)
             _collect_advisories(topo_res, additional_contexts, system_messages, extras)
             ws_root = topo_mod._resolve_workspace_root(guard_payload)
             if (
@@ -1256,11 +1295,14 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
         except Exception as exc:
             detail = _redact_single_line(f"{type(exc).__name__}: {exc}")
             _log_stderr("fractal_topology_guard failed (fail-closed)", detail)
-            return env.format_hook_response(
-                decision="deny",
-                reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: fractal_topology_guard error ({detail}).",
-                harness=event.harness,
-                event_type=env.EventType.PRE_TOOL_USE,
+            return _sanitize_pre_tool_use_response(
+                env.format_hook_response(
+                    decision="deny",
+                    reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: fractal_topology_guard error ({detail}).",
+                    harness=event.harness,
+                    event_type=env.EventType.PRE_TOOL_USE,
+                ),
+                event.harness,
             )
 
     # 2.5 post-native autonomic anti-bypass guards (single-shot; smartscript skipped only if topology ran it)
@@ -1270,7 +1312,7 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
         include_smartscript=(not smartscript_ran_in_topology),
     )
     if _is_deny_response(auto_res):
-        return auto_res
+        return _sanitize_pre_tool_use_response(auto_res, event.harness)
     if auto_res is not None:
         _collect_advisories(auto_res, additional_contexts, system_messages, extras)
 
@@ -1280,7 +1322,7 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
             sym_mod = _load_sibling_module("symbol_guard_hook")
             sym_res = sym_mod.handle_payload(payload, event_override="pre")
             if _is_deny_response(sym_res):
-                return sym_res
+                return _sanitize_pre_tool_use_response(sym_res, event.harness)
             _collect_advisories(sym_res, additional_contexts, system_messages, extras)
         except Exception as exc:
             _log_stderr("symbol_guard_hook degraded", f"{type(exc).__name__}: {exc}")
@@ -1317,7 +1359,7 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
     )
     if extras:
         resp.update(extras)
-    return resp
+    return _sanitize_pre_tool_use_response(resp, event.harness)
 
 
 def _read_stdin_raw() -> str:

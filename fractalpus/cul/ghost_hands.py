@@ -774,7 +774,7 @@ class GhostHands:
                 gh2_mode = to_gh2_browser_mode(mode)
                 orch_inst = orch_cls(
                     browser_mode=gh2_mode,
-                    max_tabs=1,
+                    max_tabs=None,
                 )
                 spec_kwargs: dict[str, Any] = {
                     "tab_id": str(tab.get("tab_id") or f"tab-{idx}"),
@@ -2692,7 +2692,7 @@ class GhostHands:
                     tab_spec["query"] = str(goal_spec["query"])
                 bs_res = self.browse_swarm(
                     [tab_spec],
-                    max_tabs=1,
+                    max_tabs=goal_spec.get("max_tabs"),
                     mode=str(goal_spec.get("mode") or self.config.default_browser_mode),
                     action=action,
                     context=ctx,

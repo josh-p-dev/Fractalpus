@@ -13,17 +13,26 @@ from typing import Any
 
 import pytest
 
+from fractalpus.graveyard_cells._constants import VALID_GRAVEYARD_TRUST_TIERS
 from fractalpus.memory_cone_injector import (
+    CANONICAL_UNVERIFIED_TRUST_TIER,
     CAPABILITY_ID,
     CONE_HEADER,
     MAX_CONE_INJECTION_CHARS,
     TARGET_LATENCY_MS,
+    UNVERIFIED_TRUST_TIERS,
     ConeInjectionResult,
+    ScarTrustTier,
     extract_owned_globs,
     inject_cone_memory,
+    is_unverified_trust_tier,
     main,
+    normalize_scar_trust_tier,
+    rerank_scars_with_jev,
+    resolve_cone_injection_max_chars,
 )
 from fractalpus.pheromones import PheromoneBlackboard
+from fractalpus.rsi import scar_compiler
 from fractalpus.stigmergic_board import StigmergicBoard
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -57,7 +66,8 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def test_public_contract_constants() -> None:
-    assert MAX_CONE_INJECTION_CHARS == 600
+    assert isinstance(MAX_CONE_INJECTION_CHARS, int) and MAX_CONE_INJECTION_CHARS >= 8192
+    assert resolve_cone_injection_max_chars() == MAX_CONE_INJECTION_CHARS
     assert TARGET_LATENCY_MS == 10.0
     assert CONE_HEADER == "[Cone Memory & Pheromones]"
     assert CAPABILITY_ID == "memory_cone_injector"
@@ -81,6 +91,9 @@ def test_public_contract_constants() -> None:
     assert as_dict["cache_hit"] is True
     assert as_dict["ledger_recorded"] is True
     assert as_dict["effective"] is True
+    assert as_dict["max_chars_effective"] == MAX_CONE_INJECTION_CHARS
+    assert as_dict["jev_rerank_used"] is False
+    assert as_dict["jev_fallback_reason"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -256,7 +269,6 @@ def test_cone_isolation_priority_and_no_sqlite_creation(tmp_path: Path) -> None:
         ops_dir=ops_dir,
         board_dir=board_dir,
         record_ledger=False,
-        max_chars=600,
     )
 
     assert res.effective is True
@@ -384,7 +396,7 @@ def test_bitemporal_as_of_point_in_time_recall(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Strict <= 600 Char Cap & Word-Boundary Truncation
+# 3. Behavioral Config-Driven Char Budget & Word-Boundary Truncation
 # ---------------------------------------------------------------------------
 
 
@@ -442,7 +454,9 @@ def test_strict_char_cap_and_word_boundary_truncation(tmp_path: Path) -> None:
         record_ledger=False,
     )
     assert res_default.block.startswith(CONE_HEADER)
+    assert len(res_default.block) > 600
     assert len(res_default.block) <= MAX_CONE_INJECTION_CHARS
+    assert res_default.max_chars_effective == MAX_CONE_INJECTION_CHARS
 
     # Verify word-boundary truncation: no partial "architectureToken" slice right before "..."
     for line in res_default.block.splitlines():
@@ -465,6 +479,7 @@ def test_strict_char_cap_and_word_boundary_truncation(tmp_path: Path) -> None:
     )
     assert res_custom.block.startswith(CONE_HEADER)
     assert len(res_custom.block) <= 240
+    assert res_custom.max_chars_effective == 240
 
 
 # ---------------------------------------------------------------------------
@@ -871,3 +886,434 @@ def test_cli_json_benchmark_and_isolated_import(
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == CAPABILITY_ID
+
+
+# ---------------------------------------------------------------------------
+# 9. Unified Scar Trust Vocabulary & Compiler Alignment
+# ---------------------------------------------------------------------------
+
+
+def test_unified_scar_trust_vocabulary_and_compiler_alignment(tmp_path: Path) -> None:
+    assert CANONICAL_UNVERIFIED_TRUST_TIER == ScarTrustTier.UNVERIFIED_NOTE.value
+    assert CANONICAL_UNVERIFIED_TRUST_TIER in VALID_GRAVEYARD_TRUST_TIERS
+    assert UNVERIFIED_TRUST_TIERS == frozenset({"unverified_note", "unverified"})
+
+    assert normalize_scar_trust_tier(None) == ""
+    assert normalize_scar_trust_tier("  UNVERIFIED ") == CANONICAL_UNVERIFIED_TRUST_TIER
+    assert normalize_scar_trust_tier(" UnVerified_Note\t") == CANONICAL_UNVERIFIED_TRUST_TIER
+    assert normalize_scar_trust_tier("  RECEIPT_VERIFIED ") == ScarTrustTier.RECEIPT_VERIFIED.value
+    assert is_unverified_trust_tier("unverified") is True
+    assert is_unverified_trust_tier("unverified_note") is True
+    assert is_unverified_trust_tier(" UNVERIFIED ") is True
+    assert is_unverified_trust_tier("receipt_verified") is False
+    assert is_unverified_trust_tier(None) is False
+
+    repo = tmp_path / "repo"
+    ops_dir = repo / ".ops"
+    repo.mkdir()
+
+    emitted = scar_compiler._graveyard_event(
+        {
+            "severity": "P1",
+            "title": "SCAR_COMPILER_EMITTED must be blocked by cone injector",
+            "reason": "unverified finding",
+            "paths": ["alpha/core.py"],
+        },
+        rejection="astra_catch",
+        wave="w1-04",
+        pr="3092",
+        expires=5,
+        now="2026-01-01T00:00:00Z",
+        repo_root=repo,
+    )
+    assert emitted["trust_tier"] == CANONICAL_UNVERIFIED_TRUST_TIER
+    assert emitted["trust_tier"] in VALID_GRAVEYARD_TRUST_TIERS
+    assert emitted["receipt_verified"] is False
+    emitted_for_graveyard = {
+        **emitted,
+        "summary": "SCAR_COMPILER_EMITTED must be blocked by cone injector",
+        "t_valid": "2026-01-01T00:00:00Z",
+    }
+
+    _write_jsonl(
+        ops_dir / "graveyard.jsonl",
+        [
+            emitted_for_graveyard,
+            {
+                "record_id": "scar-legacy-unverified",
+                "kind": "causal_scar",
+                "summary": "BLOCK_LEGACY_UNVERIFIED",
+                "t_valid": "2026-01-01T00:00:00Z",
+                "status": "active",
+                "trust_tier": "unverified",
+                "owned_globs": ["alpha/**"],
+            },
+            {
+                "record_id": "scar-canonical-unverified",
+                "kind": "causal_scar",
+                "summary": "BLOCK_CANONICAL_UNVERIFIED",
+                "t_valid": "2026-01-01T00:00:00Z",
+                "status": "active",
+                "trust_tier": "unverified_note",
+                "owned_globs": ["alpha/**"],
+            },
+            {
+                "record_id": "scar-mixed-case-ws",
+                "kind": "causal_scar",
+                "summary": "BLOCK_MIXED_CASE_WS",
+                "t_valid": "2026-01-01T00:00:00Z",
+                "status": "active",
+                "trust_tier": "  UnVerified_Note\t",
+                "owned_globs": ["alpha/**"],
+            },
+            {
+                "record_id": "scar-receipt-false",
+                "kind": "causal_scar",
+                "summary": "BLOCK_RECEIPT_FALSE",
+                "t_valid": "2026-01-01T00:00:00Z",
+                "status": "active",
+                "trust_tier": "receipt_verified",
+                "receipt_verified": False,
+                "owned_globs": ["alpha/**"],
+            },
+            {
+                "record_id": "scar-verified-ok",
+                "kind": "causal_scar",
+                "summary": "ALLOW_RECEIPT_VERIFIED",
+                "t_valid": "2026-01-01T00:00:00Z",
+                "status": "active",
+                "trust_tier": "receipt_verified",
+                "receipt_verified": True,
+                "owned_globs": ["alpha/**"],
+            },
+            {
+                "record_id": "scar-absent-tier-ok",
+                "kind": "causal_scar",
+                "summary": "ALLOW_ABSENT_TIER",
+                "t_valid": "2026-01-01T00:00:00Z",
+                "status": "active",
+                "owned_globs": ["alpha/**"],
+            },
+        ],
+    )
+
+    res = inject_cone_memory(
+        repo,
+        owned_globs=["alpha/**"],
+        ops_dir=ops_dir,
+        record_ledger=False,
+        top_k=10,
+    )
+    summaries = " ".join([res.block] + [h.get("summary", "") for h in res.scar_hits])
+    assert "ALLOW_RECEIPT_VERIFIED" in summaries
+    assert "ALLOW_ABSENT_TIER" in summaries
+    for blocked in (
+        "SCAR_COMPILER_EMITTED",
+        "BLOCK_LEGACY_UNVERIFIED",
+        "BLOCK_CANONICAL_UNVERIFIED",
+        "BLOCK_MIXED_CASE_WS",
+        "BLOCK_RECEIPT_FALSE",
+    ):
+        assert blocked not in summaries, f"Unverified scar leaked: {blocked}"
+
+
+# ---------------------------------------------------------------------------
+# 10. Config-Driven Cone Injection Budget
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("budget", [4000, 6144, 8192, 12000])
+def test_config_driven_cone_injection_budget_values(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    budget: int,
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_CONE_INJECTION_MAX_CHARS", raising=False)
+    repo = tmp_path / "repo"
+    ops_dir = repo / ".ops"
+    repo.mkdir()
+    _write_json(ops_dir / "fractalpus.json", {"memory": {"max_cone_injection_chars": budget}})
+    _write_jsonl(
+        ops_dir / "research" / "prior_art_pyramid.jsonl",
+        [
+            {
+                "record_id": "p1",
+                "kind": "claim",
+                "summary": "ALPHA_BUDGET_CHECK",
+                "t_valid": "2026-01-01T00:00:00Z",
+                "globs": ["alpha/**"],
+            }
+        ],
+    )
+
+    assert resolve_cone_injection_max_chars(repo, ops_dir=ops_dir) == budget
+    res = inject_cone_memory(repo, owned_globs=["alpha/**"], ops_dir=ops_dir, record_ledger=False)
+    assert res.max_chars_effective == budget
+
+
+def test_config_driven_budget_precedence_and_invalid_fallbacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_CONE_INJECTION_MAX_CHARS", raising=False)
+    repo = tmp_path / "repo"
+    ops_dir = repo / ".ops"
+    repo.mkdir()
+
+    # Alternate config keys
+    assert resolve_cone_injection_max_chars(config={"memory_cone_injector": {"max_chars": 5000}}) == 5000
+    assert resolve_cone_injection_max_chars(config={"max_cone_injection_chars": 7000}) == 7000
+    assert resolve_cone_injection_max_chars(config={"cone_injection_max_chars": 9000}) == 9000
+
+    # Invalid values fall back cleanly
+    for bad in (True, False, 0, -1, "bad", ""):
+        assert (
+            resolve_cone_injection_max_chars(config={"memory": {"max_cone_injection_chars": bad}})
+            == MAX_CONE_INJECTION_CHARS
+        )
+        monkeypatch.setenv("FRACTALPUS_CONE_INJECTION_MAX_CHARS", str(bad))
+        assert resolve_cone_injection_max_chars() == MAX_CONE_INJECTION_CHARS
+    monkeypatch.delenv("FRACTALPUS_CONE_INJECTION_MAX_CHARS", raising=False)
+
+    # Project config -> local override -> env var precedence
+    _write_json(ops_dir / "fractalpus.json", {"memory": {"max_cone_injection_chars": 4000}})
+    assert resolve_cone_injection_max_chars(repo, ops_dir=ops_dir) == 4000
+
+    _write_json(ops_dir / "fractalpus.local.json", {"memory": {"max_cone_injection_chars": 6144}})
+    assert resolve_cone_injection_max_chars(repo, ops_dir=ops_dir) == 6144
+
+    # CLI resolves from config when --max-chars is omitted
+    _write_jsonl(
+        ops_dir / "research" / "prior_art_pyramid.jsonl",
+        [
+            {
+                "record_id": "cli-b1",
+                "kind": "claim",
+                "summary": "CLI_BUDGET_CLAIM",
+                "t_valid": "2026-01-01T00:00:00Z",
+                "globs": ["alpha/**"],
+            }
+        ],
+    )
+    assert main(["--repo", str(repo), "--glob", "alpha/**", "--no-ledger", "--json"]) == 0
+    cli_payload = json.loads(capsys.readouterr().out)
+    assert cli_payload["max_chars_effective"] == 6144
+
+    # Env var overrides local & project config
+    monkeypatch.setenv("FRACTALPUS_CONE_INJECTION_MAX_CHARS", "12000")
+    assert resolve_cone_injection_max_chars(repo, ops_dir=ops_dir) == 12000
+
+    # Explicit max_chars still overrides env/config in inject_cone_memory
+    res_override = inject_cone_memory(
+        repo,
+        owned_globs=["alpha/**"],
+        ops_dir=ops_dir,
+        max_chars=500,
+        record_ledger=False,
+    )
+    assert res_override.max_chars_effective == 500
+
+
+# ---------------------------------------------------------------------------
+# 11. Optional S1 Jev Relevance Ranking & Cross-Cone Scar Promotion
+# ---------------------------------------------------------------------------
+
+
+def test_optional_jev_scar_rerank_fail_open_and_cross_cone_promotion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("JEV_API_KEY", raising=False)
+    monkeypatch.delenv("SYSTEMONE_API_KEY", raising=False)
+
+    repo = tmp_path / "repo"
+    ops_dir = repo / ".ops"
+    repo.mkdir()
+
+    _write_jsonl(
+        ops_dir / "graveyard.jsonl",
+        [
+            {
+                "record_id": "scar-alpha-1",
+                "kind": "causal_scar",
+                "summary": "ALPHA_SCAR_ONE baseline first",
+                "t_valid": "2026-01-01T00:00:00Z",
+                "status": "active",
+                "trust_tier": "receipt_verified",
+                "owned_globs": ["alpha/**"],
+            },
+            {
+                "record_id": "scar-alpha-2",
+                "kind": "causal_scar",
+                "summary": "ALPHA_SCAR_TWO should jump first with jev",
+                "t_valid": "2026-01-01T00:00:00Z",
+                "status": "active",
+                "trust_tier": "receipt_verified",
+                "owned_globs": ["alpha/**"],
+            },
+            {
+                "record_id": "scar-beta-valid",
+                "kind": "causal_scar",
+                "summary": "BETA_CROSS_CONE_VALID shared deadlock scar",
+                "t_valid": "2026-01-01T00:00:00Z",
+                "status": "active",
+                "trust_tier": "receipt_verified",
+                "owned_globs": ["beta/**"],
+            },
+            {
+                "record_id": "scar-beta-unverified",
+                "kind": "causal_scar",
+                "summary": "BETA_CROSS_CONE_UNVERIFIED must stay blocked",
+                "t_valid": "2026-01-01T00:00:00Z",
+                "status": "active",
+                "trust_tier": "unverified",
+                "owned_globs": ["beta/**"],
+            },
+            {
+                "record_id": "scar-beta-retired",
+                "kind": "causal_scar",
+                "summary": "BETA_CROSS_CONE_RETIRED must stay blocked",
+                "t_valid": "2026-01-01T00:00:00Z",
+                "status": "retired",
+                "trust_tier": "receipt_verified",
+                "owned_globs": ["beta/**"],
+            },
+            {
+                "record_id": "scar-beta-revoked",
+                "kind": "causal_scar",
+                "summary": "BETA_CROSS_CONE_REVOKED must stay blocked",
+                "t_valid": "2026-01-01T00:00:00Z",
+                "status": "active",
+                "revoked": True,
+                "trust_tier": "receipt_verified",
+                "owned_globs": ["beta/**"],
+            },
+            {
+                "record_id": "scar-beta-receipt-false",
+                "kind": "causal_scar",
+                "summary": "BETA_CROSS_CONE_RECEIPT_FALSE must stay blocked",
+                "t_valid": "2026-01-01T00:00:00Z",
+                "status": "active",
+                "trust_tier": "receipt_verified",
+                "receipt_verified": False,
+                "owned_globs": ["beta/**"],
+            },
+        ],
+    )
+
+    # Default: strict cone isolation, zero Jev call
+    res_default = inject_cone_memory(
+        repo,
+        owned_globs=["alpha/**"],
+        ops_dir=ops_dir,
+        record_ledger=False,
+    )
+    assert res_default.jev_rerank_used is False
+    assert res_default.jev_fallback_reason is None
+    assert "BETA_CROSS_CONE_VALID" not in res_default.block
+
+    # Missing API key: fail-open without raising or leaking cross-cone scars
+    res_missing_key = inject_cone_memory(
+        repo,
+        owned_globs=["alpha/**"],
+        ops_dir=ops_dir,
+        record_ledger=False,
+        enable_jev_rerank=True,
+        include_cross_cone_scars=True,
+    )
+    assert res_missing_key.jev_rerank_used is False
+    assert res_missing_key.jev_fallback_reason == "missing_api_key"
+    assert "ALPHA_SCAR_ONE" in res_missing_key.block
+    assert "BETA_CROSS_CONE_VALID" not in res_missing_key.block
+
+    # Fail-open on TimeoutError / RuntimeError / malformed / non-ok status
+    sample_cands = [
+        {"record_id": "scar-a", "summary": "A", "score": 0.9},
+        {"record_id": "scar-b", "summary": "B", "score": 0.4},
+    ]
+    _, used, reason = rerank_scars_with_jev(
+        "q", sample_cands, jev_fn=lambda _s, _q: (_ for _ in ()).throw(TimeoutError("slow"))
+    )
+    assert used is False and reason == "TimeoutError"
+
+    _, used, reason = rerank_scars_with_jev(
+        "q", sample_cands, jev_fn=lambda _s, _q: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+    assert used is False and reason == "RuntimeError"
+
+    _, used, reason = rerank_scars_with_jev(
+        "q", sample_cands, jev_fn=lambda _s, _q: {"answers": {"scar_0": "not-a-float"}}
+    )
+    assert used is False and reason == "invalid_jev_response"
+
+    _, used, reason = rerank_scars_with_jev(
+        "q",
+        sample_cands,
+        jev_fn=lambda _s, _q: {"status": "unavailable", "fallback_reason": "rate_limited"},
+    )
+    assert used is False and reason == "rate_limited"
+
+    # Successful in-cone reranking: promote scar-alpha-2 above scar-alpha-1
+    def _mock_in_cone_jev(state: dict[str, Any], questions: list[dict[str, str]]) -> dict[str, Any]:
+        scores: dict[str, Any] = {}
+        for q, cand in zip(questions, state["candidates"]):
+            if cand["id"] == "scar-alpha-2":
+                scores[q["id"]] = {"probability": 0.97}
+            elif cand["id"] == "scar-alpha-1":
+                scores[q["id"]] = {"probability": 0.12}
+            else:
+                scores[q["id"]] = {"probability": 0.05}
+        return {"status": "ok", "answers": scores}
+
+    res_reranked = inject_cone_memory(
+        repo,
+        owned_globs=["alpha/**"],
+        ops_dir=ops_dir,
+        record_ledger=False,
+        enable_jev_rerank=True,
+        include_cross_cone_scars=False,
+        jev_fn=_mock_in_cone_jev,
+    )
+    assert res_reranked.jev_rerank_used is True
+    assert res_reranked.jev_fallback_reason is None
+    assert res_reranked.scar_hits[0]["record_id"] == "scar-alpha-2"
+    assert res_reranked.scar_hits[0]["jev_score"] == 0.97
+    assert res_reranked.block.index("ALPHA_SCAR_TWO") < res_reranked.block.index("ALPHA_SCAR_ONE")
+    assert "BETA_CROSS_CONE_VALID" not in res_reranked.block
+
+    # Opt-in cross-cone promotion: promote valid beta scar, keep blocked ones out
+    seen_ids: list[str] = []
+
+    def _mock_cross_cone_jev(state: dict[str, Any], questions: list[dict[str, str]]) -> dict[str, Any]:
+        scores: dict[str, float] = {}
+        for q, cand in zip(questions, state["candidates"]):
+            seen_ids.append(cand["id"])
+            if cand["id"] == "scar-beta-valid":
+                scores[q["id"]] = 0.99
+            elif cand["id"] == "scar-alpha-2":
+                scores[q["id"]] = 0.50
+            else:
+                scores[q["id"]] = 0.10
+        return {"answers": scores}
+
+    res_cross = inject_cone_memory(
+        repo,
+        owned_globs=["alpha/**"],
+        ops_dir=ops_dir,
+        record_ledger=False,
+        enable_jev_rerank=True,
+        include_cross_cone_scars=True,
+        jev_fn=_mock_cross_cone_jev,
+    )
+    assert res_cross.jev_rerank_used is True
+    assert res_cross.scar_hits[0]["record_id"] == "scar-beta-valid"
+    assert res_cross.scar_hits[0]["source_cone"] == "cross_cone"
+    assert res_cross.block.index("BETA_CROSS_CONE_VALID") < res_cross.block.index("ALPHA_SCAR_TWO")
+    for blocked_id in (
+        "scar-beta-unverified",
+        "scar-beta-retired",
+        "scar-beta-revoked",
+        "scar-beta-receipt-false",
+    ):
+        assert blocked_id not in seen_ids, f"Blocked cross-cone scar reached Jev: {blocked_id}"

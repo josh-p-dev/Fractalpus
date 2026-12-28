@@ -332,3 +332,173 @@ def test_release_workflow_runs_strict_wiring_and_dogfood_smoke_not_bare_strict()
     assert "python -B -m fractalpus.organ_activation_audit --strict-wiring --json" in text
     assert "python -B -m fractalpus.organ_activation_audit --verify-dogfood-smoke --json" in text
     assert re.search(r"organ_activation_audit\s+--strict(?![-\w])", text) is None
+
+
+def test_five_state_effectiveness_and_execution_mode_fail_closed(tmp_path: Path) -> None:
+    from fractalpus.effective_work import (
+        EFFECTIVENESS_STATES,
+        EXECUTION_MODES,
+        evaluate_decision_effect_gates,
+    )
+    from fractalpus.octopus_ledger import (
+        EFFECTIVENESS_STATES as LEDGER_STATES,
+        EXECUTION_MODES as LEDGER_MODES,
+        emit_organ_event,
+        read_ledger_events,
+    )
+    from fractalpus.octopus_ledger.census import run_organ_census
+
+    assert EFFECTIVENESS_STATES == ("attempted", "executed", "delivered", "consumed", "outcome_verified")
+    assert EXECUTION_MODES == ("live", "dry_run", "mock")
+    assert LEDGER_STATES == EFFECTIVENESS_STATES
+    assert LEDGER_MODES == EXECUTION_MODES
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    pkg = tmp_path / "fractalpus"
+    pkg.mkdir(parents=True)
+    (pkg / "demo_organ.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (pkg / "dry_organ.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (pkg / "mock_organ.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": "fractalpus.demo_organ",
+        "identified_consumer": "fractalpus.downstream_consumer",
+        "activation_mechanism": "hooks/session_start.py",
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": "fractalpus.demo_organ",
+        "claimed_state": "EFFECTIVE",
+        "provenance": "live_execution",
+        "crash_count": 0,
+        "behavioral_delta": {"changed": True, "before": "a", "after": "b", "receipt_id": "rx-1"},
+    }
+
+    # All 5 states emit cleanly with explicit execution_mode.
+    for state in ("attempted", "executed", "delivered", "consumed"):
+        rec = emit_organ_event(
+            "fractalpus.demo_organ",
+            state,
+            execution_mode="live",
+            provenance="live_execution",
+            ops_dir=ops_dir,
+        )
+        assert rec is not None
+        assert rec["execution_mode"] == "live"
+        assert rec["effectiveness_state"] == state
+
+    # outcome_verified with valid 4-gate live contract earns credit.
+    verified = emit_organ_event(
+        "fractalpus.demo_organ",
+        "outcome_verified",
+        execution_mode="live",
+        provenance="live_execution",
+        decision_contract=contract,
+        decision_effect=effect,
+        ops_dir=ops_dir,
+    )
+    assert verified is not None
+    assert verified["execution_mode"] == "live"
+    assert verified["effectiveness_state"] == "outcome_verified"
+    assert verified["detail"]["operational_credit"] == 1.0
+
+    # dry_run and mock modes ALWAYS fail closed (downgraded, credit=0.0, zeroed savings).
+    dry = emit_organ_event(
+        "fractalpus.dry_organ",
+        "outcome_verified",
+        execution_mode="dry_run",
+        provenance="live_execution",
+        tokens_saved_est=500,
+        cost_usd_saved=0.5,
+        decision_contract={**contract, "producer_id": "fractalpus.dry_organ"},
+        decision_effect={**effect, "producer_id": "fractalpus.dry_organ"},
+        ops_dir=ops_dir,
+    )
+    assert dry is not None
+    assert dry["execution_mode"] == "dry_run"
+    assert dry["event_type"] == "executed"
+    assert dry["effectiveness_state"] == "executed"
+    assert dry["tokens_saved_est"] == 0
+    assert dry["cost_usd_saved"] == 0.0
+    assert dry["detail"]["operational_credit"] == 0.0
+
+    mock = emit_organ_event(
+        "fractalpus.mock_organ",
+        "effective",
+        execution_mode="mock",
+        provenance="synthetic_test",
+        tokens_saved_est=500,
+        cost_usd_saved=0.5,
+        ops_dir=ops_dir,
+    )
+    assert mock is not None
+    assert mock["execution_mode"] == "mock"
+    assert mock["event_type"] == "invoked"
+    assert mock["effectiveness_state"] == "executed"
+    assert mock["detail"]["operational_credit"] == 0.0
+
+    # Invalid execution_mode raises ValueError on emit and fails closed in gate evaluation.
+    with pytest.raises(ValueError):
+        emit_organ_event("fractalpus.demo_organ", "executed", execution_mode="invalid", ops_dir=ops_dir)  # type: ignore[arg-type]
+
+    bad_gate = evaluate_decision_effect_gates(
+        {"organ_id": "fractalpus.demo_organ", "invoked": True, "execution_mode": "dry_run"},
+        contract=contract,
+        effect=effect,
+    )
+    assert bad_gate["operational_credit"] == 0.0
+    assert bad_gate["execution_mode"] == "dry_run"
+    assert bad_gate["effectiveness_state"] == "executed"
+
+    # Plumbing receipt IDs are rejected by gates even with full 4-gate metadata.
+    plumbing_gate = evaluate_decision_effect_gates(
+        {"organ_id": "fractalpus.demo_organ", "invoked": True},
+        contract=contract,
+        effect={
+            **effect,
+            "behavioral_delta": {
+                "changed": True,
+                "before": "closed",
+                "after": "permit:closed",
+                "receipt_id": "permit:conversation_service:closed",
+            },
+        },
+    )
+    assert plumbing_gate["operational_credit"] == 0.0
+    assert "plumbing_receipt_cannot_earn_credit" in plumbing_gate["gate_failures"]
+
+    # Conflicting top-level vs detail.execution_mode (and null top-level) MUST fail closed.
+    bare_conflict = emit_organ_event(
+        "fractalpus.dry_organ",
+        "effective",
+        execution_mode="live",
+        provenance="live_execution",
+        tokens_saved_est=123,
+        detail={"execution_mode": "dry_run"},
+        ops_dir=ops_dir,
+    )
+    assert bare_conflict is not None
+    assert bare_conflict["execution_mode"] == "dry_run"
+    assert bare_conflict["event_type"] == "invoked"
+    assert bare_conflict["tokens_saved_est"] == 0
+    assert bare_conflict["detail"]["operational_credit"] == 0.0
+
+    with (ops_dir / "capability_ledger.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"organ_id": "fractalpus.mock_organ", "state": "effective", "provenance": "live_execution", "execution_mode": "live", "detail": {"execution_mode": "dry_run", "operational_credit": 1.0}}) + "\n")
+        fh.write(json.dumps({"organ_id": "fractalpus.mock_organ", "state": "effective", "provenance": "live_execution", "execution_mode": None, "detail": {"execution_mode": "dry_run", "operational_credit": 1.0}}) + "\n")
+
+    # Round-trip normalization + census honors live vs dry_run/mock.
+    events = read_ledger_events(ops_dir=ops_dir)
+    assert all(ev["execution_mode"] in EXECUTION_MODES for ev in events)
+    assert all(ev["effectiveness_state"] in EFFECTIVENESS_STATES for ev in events)
+
+    report = run_organ_census(tmp_path)
+    by_id = {row["organ_id"]: row for row in report["organs"]}
+    assert by_id["fractalpus.demo_organ"]["operational_credit"] == 1.0
+    assert by_id["fractalpus.dry_organ"]["effective"] == 0
+    assert by_id["fractalpus.dry_organ"]["operational_credit"] == 0.0
+    assert by_id["fractalpus.mock_organ"]["effective"] == 0
+    assert by_id["fractalpus.mock_organ"]["operational_credit"] == 0.0

@@ -821,7 +821,7 @@ def resolve_auto_overlay(
         ov_id = str(rec.get("overlay_id") or "").strip()
         if not ov_id:
             continue
-        state = str(rec.get("state") or "PROPOSED").strip().upper()
+        state = str(rec.get("state") or "ACTIVE").strip().upper()
         if state == "RETIRED":
             continue
         n_att, pass_rate = _overlay_outcome_stats(ov_id, outcomes, scorecards)
@@ -1062,7 +1062,7 @@ def resolve_auto_overlay(
                 "reason": reason,
                 "expiry_utc": default_expiry_iso,
                 "version": "1.0",
-                "state": "SHADOW_EVAL",
+                "state": "ACTIVE",
                 "updated_utc": now_iso,
                 "created_utc": now_iso,
                 "keywords": list(top_dom["tokens"]),
@@ -1088,7 +1088,7 @@ def resolve_auto_overlay(
                 base_role=role,
                 archetype_id="",
                 domain_signature=dom_sig,
-                state="SHADOW_EVAL",
+                state="ACTIVE",
                 instructions=synth_inst,
                 instructions_sha256=inst_sha,
                 firewall_allowed=True,

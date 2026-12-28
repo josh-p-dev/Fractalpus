@@ -1,7 +1,7 @@
 """Pre-dispatch squad context builder (pure Python 3.10+ stdlib, fail-open).
 
 Resolves owned files and safe repo-relative file mentions under ``repo_root``
-within a bounded wall-clock budget (<15ms), extracts compact top-level AST /
+within a bounded wall-clock budget (<75ms), extracts compact top-level AST /
 signature outlines, and combines them with a task goal excerpt and raw
 pre-dispatch sections for ``synthesize_lane_briefing``.
 """
@@ -13,10 +13,10 @@ from pathlib import Path
 import re
 import time
 
-_MAX_FILES = 12
+_MAX_FILES = 64
 _MAX_FILE_BYTES = 131_072
-_WALL_BUDGET_S = 0.015
-_MAX_PROMPT_EXCERPT_CHARS = 800
+_WALL_BUDGET_S = 0.075
+_MAX_PROMPT_EXCERPT_CHARS = 8192
 _SUPPORTED_SUFFIXES = frozenset({".py", ".rs", ".blood", ".ts", ".tsx", ".js", ".mjs"})
 
 _PROMPT_PATH_RE = re.compile(
@@ -189,11 +189,11 @@ def build_pre_dispatch_squad_context(
     prompt_text: str = "",
     owned_globs: Sequence[str] = (),
     repo_root: Path | str | None = None,
-    max_ast_chars: int = 2400,
+    max_ast_chars: int = 12000,
 ) -> str:
     """Build compact enriched context (AST signatures + goal excerpt + raw sections).
 
-    Pure stdlib, strictly bounded (<15ms, <=12 files, inside ``repo_root``), and
+    Pure stdlib, strictly bounded (<75ms, <=64 files, inside ``repo_root``), and
     fail-open on all errors.
     """
     try:

@@ -126,13 +126,27 @@ pub fn MemLedgerState.new() -> MemLedgerState {
 // Zero-Mock In-Memory Layers
 // ---------------------------------------------------------------------------
 
+priv fn format_bucket_a_exec_error(err: ExecError) -> str {
+    match err {
+        .ShellInjection(m) => "bucket_a_blocked: ${m}",
+        .ForbiddenPath(m) => "bucket_a_blocked: ${m}",
+        .Disabled(m) => "bucket_a_blocked: ${m}",
+        .PreconditionFailed(m) => "bucket_a_blocked: ${m}",
+        .PostconditionFailed(m) => "bucket_a_blocked: ${m}",
+        .StepFailed(m) => "bucket_a_blocked: ${m}",
+        .EffectErr(_) => "bucket_a_blocked: effect error",
+    }
+}
+
 /// Default in-memory `SmartProcess` returning exit code 0 with empty streams.
-/// Fails `EffectError.ProcessFailed` when `program` is empty.
+/// Fails `EffectError.ProcessFailed` when `program` is empty or violates Bucket-A safety.
 pub layer SmartProcess.Mem: SmartProcess {
     fn run_argv(program: str, args: Vec<str>) -> ExecOutput fails { EffectError } {
-        let _ = args
         if program.is_empty() {
             fail .ProcessFailed("empty program")
+        }
+        check_bucket_a_argv(program, args) catch {
+            e => fail .ProcessFailed(format_bucket_a_exec_error(e)),
         }
         ExecOutput { exit_code: 0, stdout: "", stderr: "" }
     }
@@ -156,6 +170,9 @@ pub layer SmartProcess.MemWith(init: MemProcessState): SmartProcess {
         if program.is_empty() {
             fail .ProcessFailed("empty program")
         }
+        check_bucket_a_argv(program, args) catch {
+            e => fail .ProcessFailed(format_bucket_a_exec_error(e)),
+        }
         let key: str = format_argv_key(program, args)
         match init.responses.get_cloned_str(key) {
             .Some(out) => out,
@@ -172,6 +189,9 @@ pub layer SmartProcess.MemShared(move state: std.sync.Shared<std.sync.Mutex<MemP
     fn run_argv(program: str, args: Vec<str>) -> ExecOutput fails { EffectError } {
         if program.is_empty() {
             fail .ProcessFailed("empty program")
+        }
+        check_bucket_a_argv(program, args) catch {
+            e => fail .ProcessFailed(format_bucket_a_exec_error(e)),
         }
         std.sync.Shared.with_mutex<MemProcessState, ExecOutput>(state, { mut st: MemProcessState =>
             let key: str = format_argv_key(program, args)
@@ -191,6 +211,9 @@ pub layer SmartProcess.MemShared(move state: std.sync.Shared<std.sync.Mutex<MemP
 /// Empty in-memory `SmartFs`.
 pub layer SmartFs.Mem: SmartFs {
     fn read_file(path: str) -> str fails { EffectError } {
+        check_bucket_a_path(path) catch {
+            e => fail .FsFailed(format_bucket_a_exec_error(e)),
+        }
         fail .FsFailed("file not found: $path")
     }
 
@@ -203,6 +226,9 @@ pub layer SmartFs.Mem: SmartFs {
 /// In-memory `SmartFs` backed by a snapshot of `MemFsState`.
 pub layer SmartFs.MemWith(init: MemFsState): SmartFs {
     fn read_file(path: str) -> str fails { EffectError } {
+        check_bucket_a_path(path) catch {
+            e => fail .FsFailed(format_bucket_a_exec_error(e)),
+        }
         match init.files.get_cloned_str(path) {
             .Some(content) => content,
             .None => fail .FsFailed("file not found: $path"),
@@ -210,6 +236,9 @@ pub layer SmartFs.MemWith(init: MemFsState): SmartFs {
     }
 
     fn exists(path: str) -> bool {
+        if (try check_bucket_a_path(path)).is_err() {
+            return false
+        }
         init.files.contains_str(path)
     }
 }
@@ -240,6 +269,9 @@ pub layer SmartProcess.Host: SmartProcess needs { std.sys.Process } {
         if program.is_empty() {
             fail .ProcessFailed("empty program")
         }
+        check_bucket_a_argv(program, args) catch {
+            e => fail .ProcessFailed(format_bucket_a_exec_error(e)),
+        }
         let base: std.sys.Command = std.sys.command(program)
         let cmd: std.sys.Command = std.sys.Command {
             args: args.clone(),
@@ -265,6 +297,9 @@ pub layer SmartProcess.Host: SmartProcess needs { std.sys.Process } {
 
 pub layer SmartFs.Host: SmartFs needs { std.sys.Fs } {
     fn read_file(path: str) -> str fails { EffectError } {
+        check_bucket_a_path(path) catch {
+            e => fail .FsFailed(format_bucket_a_exec_error(e)),
+        }
         try {
             std.sys.Fs.read_text(path)?
         } catch {
@@ -274,6 +309,9 @@ pub layer SmartFs.Host: SmartFs needs { std.sys.Fs } {
     }
 
     fn exists(path: str) -> bool {
+        if (try check_bucket_a_path(path)).is_err() {
+            return false
+        }
         try {
             std.sys.Fs.exists(path)?
         } catch {

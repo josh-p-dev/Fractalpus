@@ -78,6 +78,11 @@ from fractalpus.smartscripts.jev_s1_adapter import (
     ask_s1_pack,
     decide_tri_state,
 )
+from fractalpus.smartscripts.native_portal_bridge import (
+    ParityReceipt,
+    PortalStepReceipt,
+    execute_v2_s0_node,
+)
 from fractalpus.smartscripts.trajectory_cerebellum import (
     HybridNodeAnchor,
     is_tier_b_blocked_step,
@@ -209,6 +214,7 @@ def _invoke_openrouter_embedded_s2(
         messages.append({"role": "system", "content": redacted_system})
     messages.append({"role": "user", "content": redacted_prompt})
 
+    provider_cfg: dict[str, Any] = {"sort": "price", "allow_fallbacks": True}
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -219,6 +225,8 @@ def _invoke_openrouter_embedded_s2(
         payload["temperature"] = float(temperature)
     if output_schema == "json_object" or isinstance(output_schema, Mapping):
         payload["response_format"] = {"type": "json_object"}
+        provider_cfg["require_parameters"] = True
+    payload["provider"] = provider_cfg
 
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -1185,6 +1193,48 @@ class HybridDagExecutor:
 
     def _run_det_node(self, node: DagNode, context: Mapping[str, Any]) -> Any:
         spec = node.spec
+        if spec.get("use_native_portal") or ("command_argv" in spec and spec["command_argv"] is not None):
+            raw_inputs: dict[str, Any] = (
+                dict(context.get("inputs", {}))
+                if isinstance(context.get("inputs"), Mapping)
+                else {}
+            )
+            if isinstance(spec.get("inputs"), Mapping):
+                raw_inputs.update(spec["inputs"])
+            receipt = execute_v2_s0_node(
+                node,
+                inputs=raw_inputs,
+                native_bin=spec.get("native_bin"),
+                dry_run=bool(spec.get("dry_run", False)),
+                prefer_native=bool(spec.get("prefer_native", True)),
+                verify_parity=bool(spec.get("verify_parity", False)),
+            )
+            if isinstance(receipt, ParityReceipt):
+                if receipt.native.bucket_a_blocked or receipt.python.bucket_a_blocked:
+                    raise DagExecutionError(
+                        receipt.native.error or receipt.python.error or "bucket_a_blocked"
+                    )
+                return {
+                    "returncode": receipt.native.exit_code,
+                    "stdout": receipt.native.stdout,
+                    "stderr": receipt.native.stderr,
+                    "engine": receipt.native.engine,
+                    "differential_match": receipt.differential_match,
+                    "parity_receipt": receipt.to_dict(),
+                }
+            if isinstance(receipt, PortalStepReceipt):
+                if receipt.bucket_a_blocked or (not receipt.ok and receipt.engine == "guard"):
+                    raise DagExecutionError(receipt.error or "bucket_a_blocked")
+                return {
+                    "returncode": receipt.exit_code,
+                    "stdout": receipt.stdout,
+                    "stderr": receipt.stderr,
+                    "engine": receipt.engine,
+                    "fallback_used": receipt.fallback_used,
+                    "fallback_reason": receipt.fallback_reason,
+                    "coerced_inputs": receipt.coerced_inputs,
+                }
+
         if "callable" in spec and spec["callable"] is not None:
             name = spec["callable"]
             fn = name if callable(name) else self.callables.get(str(name))

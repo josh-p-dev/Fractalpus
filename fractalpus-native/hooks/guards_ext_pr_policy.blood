@@ -194,6 +194,88 @@ priv fn ge_resolve_git_ref_path_sha(dirs: GeGitDirs, ref_path: str, depth: u64) 
     .None
 }
 
+pub enum GeHeadRefResult {
+    Resolved(str),
+    Denied(str, str),
+}
+
+pub fn ge_resolve_explicit_head_ref_sha(cwd: str, raw_head: str, configured_repo: str) -> GeHeadRefResult needs { std.sys.Fs } {
+    let trimmed = ge_trim(raw_head)
+    if trimmed.is_empty() {
+        return .Denied("pr_verify_gate_head", "[PR-VERIFY-GATE] Empty explicit head ref.")
+    }
+    let colon_idx: u64 = loop (k: u64 = 0) {
+        if k >= trimmed.len() || trimmed.byte(k) == 58 { break k }
+        continue(k + 1)
+    }
+    let branch_raw = if colon_idx < trimmed.len() {
+        let rest = ge_slice(trimmed, colon_idx + 1, trimmed.len())
+        if rest.contains(":") {
+            return .Denied("pr_verify_gate_head", "[PR-VERIFY-GATE] Invalid explicit head ref '$raw_head': multiple ':' separators.")
+        }
+        let owner = ge_trim(ge_slice(trimmed, 0, colon_idx))
+        let br = ge_trim(rest)
+        if owner.is_empty() || br.is_empty() {
+            return .Denied("pr_verify_gate_head", "[PR-VERIFY-GATE] Invalid explicit head ref '$raw_head': empty owner or branch.")
+        }
+        let slash_idx: u64 = loop (s: u64 = 0) {
+            if s >= configured_repo.len() || configured_repo.byte(s) == 47 { break s }
+            continue(s + 1)
+        }
+        if slash_idx > 0 && slash_idx < configured_repo.len() {
+            let cfg_owner = ascii_lower(ge_slice(configured_repo, 0, slash_idx))
+            if ascii_lower(owner) != cfg_owner {
+                return .Denied("pr_verify_gate_head", "[PR-VERIFY-GATE] Explicit head fork owner '$owner' does not match configured repository '$configured_repo'.")
+            }
+        }
+        br
+    } else {
+        trimmed
+    }
+    let branch = if branch_raw.starts_with("refs/heads/") {
+        ge_slice(branch_raw, 11, branch_raw.len())
+    } else {
+        branch_raw
+    }
+    if branch.is_empty() {
+        return .Denied("pr_verify_gate_head", "[PR-VERIFY-GATE] Empty explicit head branch in '$raw_head'.")
+    }
+    if branch == "main" || branch == "master" {
+        return .Denied("pr_verify_gate_main_branch", "[PR-VERIFY-GATE] Cannot target main/master branch via explicit head '$raw_head'.")
+    }
+    if branch.contains("..") || branch.contains("\\") || branch.contains(":")
+        || branch.contains(" ") || branch.contains("\t") || branch.contains("\n") || branch.contains("\r")
+    {
+        return .Denied("pr_verify_gate_head", "[PR-VERIFY-GATE] Unsafe characters in explicit head ref '$raw_head'.")
+    }
+    let .Some(dirs) = ge_resolve_git_dirs(cwd) else {
+        return .Denied("pr_verify_gate_head", "[PR-VERIFY-GATE] Unable to resolve git dirs for explicit head ref '$raw_head'.")
+    }
+    let local_sha = ge_resolve_git_ref_path_sha(dirs, "refs/heads/$branch", 0)
+    let remote_sha = ge_resolve_git_ref_path_sha(dirs, "refs/remotes/origin/$branch", 0)
+    let resolved = match local_sha {
+        .Some(lsha) => match remote_sha {
+            .Some(rsha) => {
+                if lsha != rsha {
+                    return .Denied("pr_verify_gate_head", "[PR-VERIFY-GATE] Divergent local and origin refs for explicit head '$raw_head'.")
+                }
+                lsha
+            }
+            .None => lsha,
+        }
+        .None => match remote_sha {
+            .Some(rsha) => rsha,
+            .None => {
+                return .Denied("pr_verify_gate_head", "[PR-VERIFY-GATE] Unresolvable explicit head ref '$raw_head'.")
+            }
+        }
+    }
+    if resolved.len() != 40 {
+        return .Denied("pr_verify_gate_head", "[PR-VERIFY-GATE] Explicit head ref '$raw_head' did not resolve to a 40-char SHA.")
+    }
+    .Resolved(ascii_lower(resolved))
+}
+
 pub fn ge_resolve_git_head_sha(cwd: str) -> Option<str> needs { std.sys.Fs } {
     let .Some(dirs) = ge_resolve_git_dirs(cwd) else { return .None }
     let .Some(raw) = fs_read_text(join_path(dirs.git_dir, "HEAD")) else { return .None }
@@ -392,6 +474,7 @@ priv struct GeCreateTarget {
 
 pub struct GeMergeTarget {
     pub pr_number: Option<str>,
+    pub head_branch: str,
     pub repo: str,
     pub match_head_commit: str,
     pub env_state: GeEnvState,
@@ -562,6 +645,7 @@ pub fn ge_extract_pr_merge_target(
     let match_head_commit = ""
     let invalid_reason = prefix_invalid
     let pr_num: Option<str> = .None
+    let head_branch = ""
     loop (i: u64 = merge_idx + 1) {
         if i >= tokens.len() { break }
         let tok = ge_trim(strip_shell_quotes(tokens[i]))
@@ -608,7 +692,7 @@ pub fn ge_extract_pr_merge_target(
             }
             continue(i + 1)
         }
-        if pr_num is .None {
+        if pr_num is .None && head_branch.is_empty() {
             let pull_start: u64 = loop (j: u64 = 0) {
                 if j >= tok.len() { break 0 }
                 if ge_starts_with_at_exact(tok, j, "/pull/") { break j + 6 }
@@ -622,6 +706,9 @@ pub fn ge_extract_pr_merge_target(
                 } else if lo_tok.starts_with("http://github.com/") && pull_start > 18 + 6 {
                     ge_normalize_gh_repo(ge_slice(lo_tok, 18, pull_start - 6))
                 } else {
+                    if (lo_tok.starts_with("https://") || lo_tok.starts_with("http://")) && invalid_reason is .None {
+                        invalid_reason = .Some("unsupported PR URL host")
+                    }
                     ""
                 }
                 if !url_repo.is_empty() {
@@ -639,12 +726,19 @@ pub fn ge_extract_pr_merge_target(
             }
             if start < end && (pull_start > 0 || end == tok.len()) {
                 pr_num = .Some(ge_slice(tok, start, end))
+            } else if pull_start > 0 {
+                if invalid_reason is .None {
+                    invalid_reason = .Some("invalid PR URL")
+                }
+            } else if !tok.is_empty() {
+                head_branch = tok
             }
         }
         continue(i + 1)
     }
     GeMergeTarget {
         pr_number: pr_num,
+        head_branch: head_branch,
         repo: cmd_repo,
         match_head_commit: match_head_commit,
         env_state: prefix_env,
@@ -655,6 +749,7 @@ pub fn ge_extract_pr_merge_target(
 pub fn ge_validate_merge_receipt(
     rec: std.SecureMap<str, std.json.Value>,
     cwd: str,
+    configured_repo: str,
     target: GeMergeTarget,
 ) -> Option<str> needs { std.sys.Fs } {
     let decision = ascii_lower(ge_trim(map_get_str(rec, "decision")))
@@ -682,9 +777,12 @@ pub fn ge_validate_merge_receipt(
         }
     }
     if !has_sha { return .Some("receipt is missing a commit SHA") }
-    let rec_repo = ss_normalize_repo(first_non_empty(map_get_str(rec, "repo"), map_get_str(rec, "repository")))
+    let rec_repo = ge_normalize_gh_repo(first_non_empty(map_get_str(rec, "repo"), map_get_str(rec, "repository")))
     if !target.repo.is_empty() && (rec_repo.is_empty() || rec_repo != target.repo) {
         return .Some("receipt repository '$rec_repo' does not match '${target.repo}'")
+    }
+    if !configured_repo.is_empty() && !rec_repo.is_empty() && rec_repo != configured_repo {
+        return .Some("receipt repository '$rec_repo' does not match workspace repository '$configured_repo'")
     }
     let .Some(cmd_pr) = target.pr_number else {
         return .Some("missing PR number in gh pr merge command")

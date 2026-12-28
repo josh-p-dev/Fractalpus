@@ -418,11 +418,13 @@ def test_adaptive_concurrency_and_cartridge_evolution() -> None:
     # Scales with CPU & RAM without any hardcoded ceiling
     high_cap = compute_adaptive_concurrency(128, os_cpu_count=16, available_ram_mb=16384)
     assert high_cap == 128
-    # Respects RAM headroom and 429 backpressure
+    # Respects RAM headroom and 429 backpressure (no cpus * 8 clamp on I/O-bound workers)
     ram_bound = compute_adaptive_concurrency(128, os_cpu_count=16, available_ram_mb=512, ram_mb_per_worker=32)
     assert ram_bound == 16
-    throttled = compute_adaptive_concurrency(64, os_cpu_count=8, available_ram_mb=8192, pressure_factor=0.25)
-    assert throttled == 16
+    throttled = compute_adaptive_concurrency(
+        256, os_cpu_count=8, available_ram_mb=8192, pressure_factor=0.25, ram_mb_per_worker=32
+    )
+    assert throttled == 64
 
     base = IndividualCartridge(
         cartridge_id="evolver",

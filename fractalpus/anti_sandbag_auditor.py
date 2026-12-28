@@ -1,15 +1,19 @@
-"""Deterministic structural anti-sandbagging and learned-helplessness auditor.
+"""Anti-sandbagging and learned-helplessness auditor with 4-System Frontier Inquisitor.
 
 Thin pure-Python 3.10+ stdlib compatibility facade over dynamically discovered
-cells in ``fractalpus.auditor_cells``. Preserves public and private symbol
-exports, CLI behavior, and zero-``PYTHONPATH`` execution with zero
-``sys.path`` mutations.
+cells in ``fractalpus.auditor_cells`` plus default-ON 4-System Frontier-Intelligence
+Semantic Sandbag Inquisitor (``fractalpus.quality.frontier_sandbag_inquisitor``).
+Preserves public and private symbol exports, CLI behavior, and zero-``PYTHONPATH``
+execution with zero ``sys.path`` mutations.
 """
 from __future__ import annotations
 
 # ruff: noqa: F822
 
+from collections.abc import Sequence
 import importlib.util
+import json
+import os
 import pathlib
 import sys
 from typing import Any
@@ -79,6 +83,129 @@ for _cell_stem in [
             continue
         globals().setdefault(_sym_name, _sym_val)
 
+from fractalpus.quality.frontier_sandbag_inquisitor import (  # noqa: E402
+    SEVEN_NOUL_PACK as SEVEN_NOUL_PACK,
+    FrontierInquisitionResult as FrontierInquisitionResult,
+    inquire_repo as inquire_repo,
+    run_frontier_inquisition,
+)
+
+_CELL_AUDIT_REPO = _CELLS_MOD.resolve_symbol("audit_repo")
+_CELL_BUILD_PARSER = _CELLS_MOD.resolve_symbol("_build_parser")
+_CELL_MAIN = _CELLS_MOD.resolve_symbol("main")
+
+
+def audit_repo(
+    repo_root: pathlib.Path | str = ".",
+    *,
+    pcp_only: bool = False,
+    target_paths: Sequence[pathlib.Path | str] | None = None,
+    strict: bool = False,
+    scan_python: bool = True,
+    diff_base: str | None = None,
+    frontier: bool = True,
+    offline: bool = False,
+    allow_live_network: bool | None = None,
+    enable_astra: bool = True,
+) -> dict[str, Any]:
+    """Run deterministic structural audit + default-ON 4-System Frontier Inquisitor."""
+    result = _CELL_AUDIT_REPO(
+        repo_root,
+        pcp_only=pcp_only,
+        target_paths=target_paths,
+        strict=strict,
+        scan_python=scan_python,
+        diff_base=diff_base,
+    )
+    if pcp_only or not frontier:
+        result["intelligence_tier"] = "offline_structural_fallback_degraded"
+        result["frontier_inquisition"] = None
+        return result
+
+    eff_live = (
+        (not offline and not bool(os.environ.get("PYTEST_CURRENT_TEST")))
+        if allow_live_network is None
+        else (bool(allow_live_network) and not offline)
+    )
+    inquisition = run_frontier_inquisition(
+        repo_root,
+        target_paths=target_paths,
+        allow_live_network=eff_live,
+        offline=offline or not eff_live,
+        enable_astra=enable_astra,
+    ).to_dict()
+    result["frontier_inquisition"] = inquisition
+    result["intelligence_tier"] = inquisition["intelligence_tier"]
+    return result
+
+
+def _build_parser() -> Any:
+    parser = _CELL_BUILD_PARSER()
+    parser.add_argument(
+        "--frontier",
+        "--inquisitor",
+        action="store_true",
+        default=True,
+        dest="frontier",
+        help="Run the 4-System Frontier-Intelligence Semantic Sandbag Inquisitor (default: enabled).",
+    )
+    parser.add_argument(
+        "--no-frontier",
+        action="store_false",
+        dest="frontier",
+        help="Disable the 4-System Frontier Sandbag Inquisitor for deterministic-only CI.",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Force offline structural fallback (explicitly marks intelligence_tier degraded).",
+    )
+    parser.add_argument(
+        "--no-astra",
+        action="store_true",
+        help="Disable 1-pass Frontier gpt-6.3-astra escalation.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if (
+        args.consequential_gate
+        or args.tdd_slop_guard
+        or args.cellular_taste
+        or args.diff_base is not None
+    ):
+        return int(_CELL_MAIN(argv))
+
+    result = audit_repo(
+        args.repo,
+        pcp_only=args.pcp_only,
+        target_paths=args.targets,
+        strict=args.strict,
+        scan_python=args.scan_python,
+        diff_base=None,
+        frontier=args.frontier,
+        offline=args.offline,
+        allow_live_network=False if args.offline else None,
+        enable_astra=not args.no_astra,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        status = "PASS" if result["passed"] else "FAIL"
+        summary = result["summary"]
+        print(
+            f"[anti_sandbag_auditor] {status} | tier={result.get('intelligence_tier')} "
+            f"| findings={summary['total_findings']} "
+            f"| P0={summary['by_severity'].get('P0', 0)} "
+            f"P1={summary['by_severity'].get('P1', 0)} "
+            f"P2={summary['by_severity'].get('P2', 0)} "
+            f"| topology_unlimited={result['topology_unlimited']}"
+        )
+    return 0 if result["passed"] else 1
+
 
 def __getattr__(name: str) -> Any:
     return _CELLS_MOD.resolve_symbol(name)
@@ -92,10 +219,8 @@ def __dir__() -> list[str]:
 __all__ = sorted(
     name for name in globals()
     if not name.startswith("_")
-    and name not in {"HOSTED_JEV_ENDPOINT", "importlib", "pathlib"}
+    and name not in {"HOSTED_JEV_ENDPOINT", "importlib", "json", "os", "pathlib", "sys"}
 )
-
-main = _CELLS_MOD.resolve_symbol("main")
 
 if __name__ == "__main__":
     raise SystemExit(main())

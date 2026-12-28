@@ -8,7 +8,7 @@ sync/async transports) with:
   backpressure.
 - Pre-egress secret and local user-path redaction with tamper-evident SHA-256
   receipt chains via ``SovereignPortalSession``.
-- Signature-defensive ``select_provider_route`` integration for throughput-sorted
+- Signature-defensive ``select_provider_route`` integration for price-sorted
   OpenRouter provider routing without ``max_price`` throttling in uncapped mode.
 - Jev 3-outcome perturbation-gate aggregation (``act`` / ``escalate`` / ``hold``).
 """
@@ -260,7 +260,7 @@ def _select_hyper_squad_provider_route(
     route = dict(select_provider_route(**call_kwargs))
     provider = dict(route.get("provider") or {})
     if auto_provider_routing:
-        provider["sort"] = "throughput"
+        provider["sort"] = "price"
         provider["allow_fallbacks"] = True
     else:
         provider["allow_fallbacks"] = False
@@ -893,11 +893,21 @@ class HyperSquadRunner:
             if spec.output_schema is not None:
                 user_payload["required_output_schema"] = dict(spec.output_schema)
 
-            reasoning_cfg = (
+            reasoning_cfg: dict[str, Any] | None = (
                 {"effort": spec.cartridge.reasoning_effort}
                 if spec.cartridge.reasoning_effort != "none"
-                else dict(route.get("reasoning") or {"effort": "none"})
+                else (
+                    dict(route["reasoning"])
+                    if isinstance(route.get("reasoning"), Mapping)
+                    else None
+                )
             )
+
+            provider_for_request = dict(route["provider"])
+            if self.auto_provider_routing and (
+                spec.output_schema is not None or reasoning_cfg is not None
+            ):
+                provider_for_request.setdefault("require_parameters", True)
 
             if effective_redact:
                 # Redact structured user_payload BEFORE JSON serialization so
@@ -908,7 +918,7 @@ class HyperSquadRunner:
                         "mind_id": mind_id,
                         "system_text": system_text,
                         "user_payload": user_payload,
-                        "provider": dict(route["provider"]),
+                        "provider": provider_for_request,
                     },
                     fail_open=True,
                 )
@@ -918,12 +928,12 @@ class HyperSquadRunner:
                 sanitized_system = str(portal_res.sanitized_request.get("system_text") or "")
                 sanitized_user_payload = portal_res.sanitized_request.get("user_payload")
                 sanitized_provider = dict(
-                    portal_res.sanitized_request.get("provider") or route["provider"]
+                    portal_res.sanitized_request.get("provider") or provider_for_request
                 )
             else:
                 sanitized_system = system_text
                 sanitized_user_payload = user_payload
-                sanitized_provider = dict(route["provider"])
+                sanitized_provider = provider_for_request
 
             user_text = json.dumps(
                 sanitized_user_payload, sort_keys=True, ensure_ascii=False, default=str
@@ -935,9 +945,10 @@ class HyperSquadRunner:
                     {"role": "user", "content": user_text},
                 ],
                 "temperature": spec.temperature,
-                "reasoning": reasoning_cfg,
                 "provider": sanitized_provider,
             }
+            if reasoning_cfg is not None:
+                sanitized_payload["reasoning"] = reasoning_cfg
             if spec.max_tokens is not None:
                 sanitized_payload["max_tokens"] = int(spec.max_tokens)
             if spec.output_schema is not None:

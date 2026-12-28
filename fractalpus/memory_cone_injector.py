@@ -10,9 +10,11 @@ import argparse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 import fnmatch
 import json
 import math
+import os
 from pathlib import Path, PurePosixPath
 import re
 import sqlite3
@@ -31,22 +33,143 @@ from fractalpus.research.bitemporal_pyramid import (
 from fractalpus.stigmergic_board.pheromone import Pheromone
 from fractalpus.stigmergic_board.privacy import sanitize_public_text
 
+try:
+    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+except Exception:  # pragma: no cover - fallback when config_loader lacks slug or python -I
+    MODEL_SLUG_JEV_1_16_0 = "jev-1.16.0"
+
 __all__ = [
+    "CANONICAL_UNVERIFIED_TRUST_TIER",
     "CAPABILITY_ID",
     "CONE_HEADER",
     "MAX_CONE_INJECTION_CHARS",
     "TARGET_LATENCY_MS",
+    "UNVERIFIED_TRUST_TIERS",
     "ConeInjectionResult",
+    "ScarTrustTier",
     "build_cone_ledger_records",
     "extract_owned_globs",
     "inject_cone_memory",
+    "is_unverified_trust_tier",
     "main",
+    "normalize_scar_trust_tier",
+    "rerank_scars_with_jev",
+    "resolve_cone_injection_max_chars",
 ]
 
-MAX_CONE_INJECTION_CHARS: int = 600
+MAX_CONE_INJECTION_CHARS: int = 8192
 TARGET_LATENCY_MS: float = 10.0
 CONE_HEADER: str = "[Cone Memory & Pheromones]"
 CAPABILITY_ID: str = "memory_cone_injector"
+_CONE_INJECTION_MAX_CHARS_ENV: str = "FRACTALPUS_CONE_INJECTION_MAX_CHARS"
+
+
+class ScarTrustTier(str, Enum):
+    """Canonical scar trust tiers shared across scar compiler and cone injector."""
+
+    RECEIPT_VERIFIED = "receipt_verified"
+    UNVERIFIED_NOTE = "unverified_note"
+    LEGACY_UNVERIFIED = "unverified"
+
+
+CANONICAL_UNVERIFIED_TRUST_TIER: str = ScarTrustTier.UNVERIFIED_NOTE.value
+UNVERIFIED_TRUST_TIERS: frozenset[str] = frozenset(
+    {
+        ScarTrustTier.UNVERIFIED_NOTE.value,
+        ScarTrustTier.LEGACY_UNVERIFIED.value,
+    }
+)
+
+
+def normalize_scar_trust_tier(raw: Any) -> str:
+    """Normalize a raw ``trust_tier`` string into canonical graveyard vocabulary."""
+    if raw is None:
+        return ""
+    norm = str(raw).strip().lower()
+    if norm in UNVERIFIED_TRUST_TIERS:
+        return CANONICAL_UNVERIFIED_TRUST_TIER
+    return norm
+
+
+def is_unverified_trust_tier(raw: Any) -> bool:
+    """Return True when *raw* matches any canonical or legacy unverified tier."""
+    return normalize_scar_trust_tier(raw) == CANONICAL_UNVERIFIED_TRUST_TIER
+
+
+def _parse_positive_int(raw: Any) -> int | None:
+    """Parse a strictly positive non-bool integer, or return None."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            val = int(text)
+        except ValueError:
+            return None
+        return val if val > 0 else None
+    return None
+
+
+def _extract_max_chars_from_config(cfg: Mapping[str, Any]) -> int | None:
+    """Look up cone injection max chars in a config mapping."""
+    mem = cfg.get("memory")
+    if isinstance(mem, Mapping):
+        val = _parse_positive_int(mem.get("max_cone_injection_chars"))
+        if val is not None:
+            return val
+    injector = cfg.get("memory_cone_injector")
+    if isinstance(injector, Mapping):
+        val = _parse_positive_int(injector.get("max_chars"))
+        if val is not None:
+            return val
+    for key in ("max_cone_injection_chars", "cone_injection_max_chars"):
+        val = _parse_positive_int(cfg.get(key))
+        if val is not None:
+            return val
+    return None
+
+
+def resolve_cone_injection_max_chars(
+    repo_root: str | Path | None = None,
+    *,
+    ops_dir: str | Path | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> int:
+    """Resolve the cone injection character budget from env, config, or default."""
+    env_val = _parse_positive_int(os.environ.get(_CONE_INJECTION_MAX_CHARS_ENV))
+    if env_val is not None:
+        return env_val
+
+    if config is not None and isinstance(config, Mapping):
+        cfg_val = _extract_max_chars_from_config(config)
+        if cfg_val is not None:
+            return cfg_val
+
+    resolved_ops: Path | None = None
+    if ops_dir is not None:
+        resolved_ops = Path(ops_dir)
+    elif repo_root is not None:
+        resolved_ops = Path(repo_root) / ".ops"
+
+    if resolved_ops is not None:
+        for filename in ("fractalpus.local.json", "fractalpus.json"):
+            cfg_path = resolved_ops / filename
+            if not cfg_path.is_file():
+                continue
+            try:
+                raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(raw_cfg, Mapping):
+                cfg_val = _extract_max_chars_from_config(raw_cfg)
+                if cfg_val is not None:
+                    return cfg_val
+
+    return MAX_CONE_INJECTION_CHARS
 
 _BOARD_SUBDIR = "fractalpus_stigmergy"
 _DB_FILENAME = "board.sqlite3"
@@ -127,6 +250,9 @@ class ConeInjectionResult:
     fallback_reason: str | None = None
     binary_sha256: str | None = None
     revoked_dropped: int = 0
+    max_chars_effective: int = MAX_CONE_INJECTION_CHARS
+    jev_rerank_used: bool = False
+    jev_fallback_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -144,6 +270,9 @@ class ConeInjectionResult:
             "fallback_reason": self.fallback_reason,
             "binary_sha256": self.binary_sha256,
             "revoked_dropped": int(self.revoked_dropped),
+            "max_chars_effective": int(self.max_chars_effective),
+            "jev_rerank_used": bool(self.jev_rerank_used),
+            "jev_fallback_reason": self.jev_fallback_reason,
         }
 
 
@@ -610,15 +739,16 @@ def _resolve_board_db_path(
 
 
 def _is_structurally_eligible(payload: Mapping[str, Any]) -> bool:
-    """Exclude permanently inactive, retired, or unverified-note records."""
+    """Exclude permanently inactive, retired, or unverified records."""
     if payload.get("active") is False:
+        return False
+    if payload.get("receipt_verified") is False:
         return False
     for key in ("status", "state", "antibody_state"):
         val = payload.get(key)
         if val is not None and str(val).strip().lower() in _INACTIVE_STATUS_VALUES:
             return False
-    trust_tier = payload.get("trust_tier")
-    if trust_tier is not None and str(trust_tier).strip().lower() == "unverified_note":
+    if is_unverified_trust_tier(payload.get("trust_tier")):
         return False
     return True
 
@@ -1724,6 +1854,160 @@ def _scar_display_summary(rec: BiTemporalRecord) -> str:
     return rec.summary
 
 
+def _extract_noul_probability(raw_answer: Any) -> float | None:
+    """Parse a finite ``noul`` probability clamped to ``[0.0, 1.0]``."""
+    val: Any = raw_answer
+    if isinstance(raw_answer, Mapping):
+        val = None
+        for key in ("probability", "prob", "yes_probability", "score", "p"):
+            if key in raw_answer and raw_answer[key] is not None:
+                val = raw_answer[key]
+                break
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    prob = float(val)
+    if not math.isfinite(prob):
+        return None
+    if prob < 0.0:
+        return 0.0
+    if prob > 1.0:
+        return 1.0
+    return prob
+
+
+def rerank_scars_with_jev(
+    query_text: str,
+    scar_candidates: Sequence[Mapping[str, Any]],
+    *,
+    owned_globs: Sequence[str] = (),
+    model: str | None = None,
+    jev_fn: Any = None,
+    timeout_s: float = 2.0,
+) -> tuple[list[dict[str, Any]], bool, str | None]:
+    """Optionally rerank scar candidates via S1 ``jev-1.16.0`` (strictly fail-open).
+
+    Returns ``(ranked_scars, jev_used, fallback_reason)``.
+    """
+    baseline = sorted(
+        (dict(item) for item in scar_candidates),
+        key=lambda h: (-float(h.get("score", 0.0)), str(h.get("record_id", ""))),
+    )
+    if not baseline:
+        return ([], False, None)
+
+    effective_model = model or MODEL_SLUG_JEV_1_16_0
+    safe_query = sanitize_public_text(str(query_text or ""))[:1024]
+    safe_globs = [sanitize_public_text(str(g)) for g in owned_globs]
+
+    candidate_entries: list[dict[str, str]] = []
+    questions: list[dict[str, str]] = []
+    qid_to_idx: dict[str, int] = {}
+    rid_to_idx: dict[str, int] = {}
+    for idx, cand in enumerate(baseline):
+        rid = sanitize_public_text(str(cand.get("record_id") or f"scar_{idx}"))
+        summary = sanitize_public_text(str(cand.get("summary") or ""))[:512]
+        qid = f"scar_{idx}"
+        qid_to_idx[qid] = idx
+        rid_to_idx[rid] = idx
+        candidate_entries.append({"id": rid, "summary": summary})
+        questions.append(
+            {
+                "id": qid,
+                "type": "noul",
+                "instructions": (
+                    f"Is scar '{rid}' materially relevant to task query '{safe_query}' "
+                    f"and owned globs {safe_globs}? Summary: {summary}"
+                ),
+            }
+        )
+
+    state: dict[str, Any] = {
+        "task": "memory_cone_scar_rerank",
+        "owned_globs": safe_globs,
+        "query": safe_query,
+        "candidates": candidate_entries,
+    }
+
+    try:
+        if jev_fn is None:
+            if not (
+                os.environ.get("JEV_API_KEY", "").strip()
+                or os.environ.get("SYSTEMONE_API_KEY", "").strip()
+            ):
+                return (baseline, False, "missing_api_key")
+            from fractalpus import jev_adapter
+
+            ask_pack = jev_adapter.ask_pack
+            try:
+                raw = ask_pack(
+                    state,
+                    questions,
+                    model=effective_model,
+                    caller_scope="fractalpus.memory_cone_injector.scar_rerank",
+                    timeout_s=timeout_s,
+                )
+            except TypeError:
+                raw = ask_pack(
+                    state,
+                    questions,
+                    model=effective_model,
+                    caller_scope="fractalpus.memory_cone_injector.scar_rerank",
+                )
+        else:
+            raw = jev_fn(state, questions)
+
+        raw_status = getattr(raw, "status", None)
+        if raw_status is None and isinstance(raw, Mapping) and "status" in raw:
+            raw_status = raw.get("status")
+        if raw_status is not None and raw_status != "ok":
+            fb = getattr(raw, "fallback_reason", None)
+            if fb is None and isinstance(raw, Mapping):
+                fb = raw.get("fallback_reason")
+            return (baseline, False, str(fb or "jev_unavailable"))
+
+        if isinstance(raw, Mapping):
+            answers = raw["answers"] if "answers" in raw else raw
+        else:
+            answers = getattr(raw, "answers", None)
+
+        if not isinstance(answers, Mapping):
+            return (baseline, False, "invalid_jev_response")
+
+        scores_by_idx: dict[int, float] = {}
+        for qid, idx in qid_to_idx.items():
+            if qid in answers:
+                prob = _extract_noul_probability(answers[qid])
+                if prob is not None:
+                    scores_by_idx[idx] = prob
+        if not scores_by_idx:
+            for rid, idx in rid_to_idx.items():
+                if rid in answers:
+                    prob = _extract_noul_probability(answers[rid])
+                    if prob is not None:
+                        scores_by_idx[idx] = prob
+
+        if not scores_by_idx:
+            return (baseline, False, "invalid_jev_response")
+
+        enriched: list[tuple[float, float, str, dict[str, Any]]] = []
+        for idx, cand in enumerate(baseline):
+            item = dict(cand)
+            base_score = float(item.get("score", 0.0))
+            rid = str(item.get("record_id", ""))
+            if idx in scores_by_idx:
+                jscore = round(scores_by_idx[idx], 4)
+                item["jev_score"] = jscore
+                sort_j = jscore
+            else:
+                sort_j = -1.0
+            enriched.append((sort_j, base_score, rid, item))
+
+        enriched.sort(key=lambda tup: (-tup[0], -tup[1], tup[2]))
+        return ([tup[3] for tup in enriched], True, None)
+    except Exception as exc:
+        return (baseline, False, type(exc).__name__)
+
+
 def inject_cone_memory(
     repo_root: str | Path,
     *,
@@ -1733,7 +2017,7 @@ def inject_cone_memory(
     shifts_dir: str | Path | None = None,
     pcp_context: str = "",
     task_context: str = "",
-    max_chars: int = MAX_CONE_INJECTION_CHARS,
+    max_chars: int | None = None,
     as_of: str | float | int | None = None,
     hops: int = 2,
     top_k: int = 5,
@@ -1749,11 +2033,20 @@ def inject_cone_memory(
     use_native: bool = True,
     native_timeout_s: float = 0.25,
     native_dispatcher: Any = None,
+    enable_jev_rerank: bool = False,
+    include_cross_cone_scars: bool = False,
+    jev_fn: Any = None,
+    jev_timeout_s: float = 2.0,
 ) -> ConeInjectionResult:
     """Query cone-scoped bi-temporal PPR claims, active scars, and pheromones."""
     t0 = time.perf_counter()
     root = Path(repo_root).resolve()
     resolved_ops = (Path(ops_dir) if ops_dir is not None else root / ".ops").resolve()
+    effective_max_chars = (
+        resolve_cone_injection_max_chars(root, ops_dir=resolved_ops)
+        if max_chars is None
+        else max(0, int(max_chars))
+    )
     target_ledger = (
         Path(ledger_path) if ledger_path is not None else resolved_ops / "capability_ledger.jsonl"
     )
@@ -1792,6 +2085,7 @@ def inject_cone_memory(
             cache_hit=False,
             ledger_recorded=ledger_ok,
             effective=False,
+            max_chars_effective=effective_max_chars,
         )
 
     as_of_given = as_of is not None
@@ -1871,7 +2165,7 @@ def inject_cone_memory(
                     eval_ts=eval_ts,
                     hops=norm_hops,
                     recall_k=recall_k,
-                    max_chars=max_chars,
+                    max_chars=effective_max_chars,
                     timeout_s=native_timeout_s,
                     record_ledger=record_ledger,
                     ledger_path=target_ledger,
@@ -1955,6 +2249,63 @@ def inject_cone_memory(
             if len(ppr_hits) >= top_k and len(scar_hits) >= top_k:
                 break
 
+    # 1b. Optional S1 jev-1.16.0 scar relevance ranking (fail-open, opt-in)
+    jev_rerank_used = False
+    jev_fallback_reason: str | None = None
+    if (enable_jev_rerank or jev_fn is not None) and top_k > 0:
+        in_cone_scar_ids = {str(h.get("record_id", "")) for h in scar_hits}
+        candidates_for_rerank: list[dict[str, Any]] = [
+            {**h, "source_cone": "in_cone"} for h in scar_hits
+        ]
+        if include_cross_cone_scars and cached_state.records_by_id:
+            for rid, rec in sorted(cached_state.records_by_id.items()):
+                if rid in in_cone_scar_ids:
+                    continue
+                if not _is_scar_record(rec, cached_state.scar_ids):
+                    continue
+                if rid in cached_state.revoked_record_ids:
+                    revoked_dropped += 1
+                    continue
+                if _is_record_revoked(
+                    rec,
+                    rev_cids,
+                    rev_kids,
+                    signer_map=signer_map,
+                    revoked_record_ids=cached_state.revoked_record_ids,
+                    capsule_ledger=capsule_ledger,
+                    revocation_store_corrupt=rev_corrupt,
+                ):
+                    revoked_dropped += 1
+                    continue
+                if not _is_valid_at_time(rec, eval_ts, as_of_given=as_of_given):
+                    continue
+                candidates_for_rerank.append(
+                    {
+                        "record_id": rec.record_id,
+                        "kind": rec.kind,
+                        "summary": sanitize_public_text(_scar_display_summary(rec)),
+                        "score": 0.0,
+                        "hop_distance": -1,
+                        "t_valid": rec.t_valid,
+                        "t_invalid": rec.t_invalid,
+                        "source_cone": "cross_cone",
+                    }
+                )
+        if candidates_for_rerank:
+            ranked_scars, jev_rerank_used, jev_fallback_reason = rerank_scars_with_jev(
+                profile.query_text,
+                candidates_for_rerank,
+                owned_globs=norm_globs,
+                jev_fn=jev_fn,
+                timeout_s=jev_timeout_s,
+            )
+            if jev_rerank_used or not include_cross_cone_scars:
+                scar_hits = ranked_scars[:top_k]
+            else:
+                scar_hits = [
+                    h for h in ranked_scars if h.get("source_cone") == "in_cone"
+                ][:top_k]
+
     # 2. Pheromones from SQLite WAL board (read-only) + JSON blackboard (cached)
     all_pheromones: list[dict[str, Any]] = []
     db_path = _resolve_board_db_path(root, resolved_ops, board_dir)
@@ -1987,7 +2338,7 @@ def inject_cone_memory(
         scar_hits=scar_hits,
         ppr_hits=ppr_hits,
         other_ph_hits=kept_others,
-        max_chars=max(0, int(max_chars)),
+        max_chars=effective_max_chars,
     )
     effective = bool(block)
     query_ms = (time.perf_counter() - t0) * 1000.0
@@ -2026,6 +2377,9 @@ def inject_cone_memory(
         fallback_reason=fallback_reason,
         binary_sha256=binary_sha256,
         revoked_dropped=revoked_dropped,
+        max_chars_effective=effective_max_chars,
+        jev_rerank_used=jev_rerank_used,
+        jev_fallback_reason=jev_fallback_reason,
     )
 
 
@@ -2053,8 +2407,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--repo", default=".", help="Repository root directory")
     parser.add_argument("--glob", dest="globs", action="append", default=[], help="Owned glob (repeatable)")
     parser.add_argument("--cid", default=None, help="Conversation / shift ID")
-    parser.add_argument("--max-chars", type=int, default=MAX_CONE_INJECTION_CHARS)
+    parser.add_argument(
+        "--max-chars",
+        type=int,
+        default=None,
+        help="Override cone injection char budget (defaults to config/env)",
+    )
     parser.add_argument("--as-of", default=None, help="ISO-8601 timestamp or Unix epoch")
+    parser.add_argument(
+        "--jev-rerank",
+        action="store_true",
+        help="Enable optional S1 jev-1.16.0 scar relevance reranking",
+    )
+    parser.add_argument(
+        "--cross-cone-scars",
+        action="store_true",
+        help="Allow cross-cone scar candidates during Jev reranking",
+    )
     parser.add_argument("--benchmark", type=int, default=0, help="Run N iterations and report latency stats")
     parser.add_argument("--no-ledger", action="store_true", help="Disable capability ledger recording")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
@@ -2072,6 +2441,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_chars=args.max_chars,
                 as_of=args.as_of,
                 record_ledger=record_ledger,
+                enable_jev_rerank=args.jev_rerank,
+                include_cross_cone_scars=args.cross_cone_scars,
             )
             samples.append(res.elapsed_ms)
             last_res = res
@@ -2107,6 +2478,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_chars=args.max_chars,
         as_of=args.as_of,
         record_ledger=record_ledger,
+        enable_jev_rerank=args.jev_rerank,
+        include_cross_cone_scars=args.cross_cone_scars,
     )
     if args.json:
         print(json.dumps(res.to_dict(), indent=2, sort_keys=True))

@@ -1,0 +1,986 @@
+"""Fail-closed Deliverable QA Gate (``DeliverableQAReceiptV1``).
+
+Pure Python 3.10+ stdlib implementation with optional, fail-open integration
+for hosted Jev 1.16.0 System-1 grounding checks and the Fractalpus Living
+Organism capability ledger.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+from typing import Any
+
+SUPPORTED_DELIVERABLE_KINDS: tuple[str, ...] = (
+    "podcast_episode",
+    "ui_or_portal_workflow",
+    "external_oss_bounty_pr",
+    "security_bounty_submission",
+)
+
+_MANDATORY_ACTUATION_KINDS = frozenset(
+    {"ui_or_portal_workflow", "security_bounty_submission"}
+)
+
+_BANNED_PROXY_MODES = frozenset(
+    {
+        "static_html",
+        "html_proxy",
+        "regex_prefill",
+        "dataclass_prefill",
+        "mock",
+        "stub",
+        "dry_run",
+        "none",
+        "kill_switch",
+    }
+)
+
+_FALLBACK_CHAPTER_BLUEPRINTS: tuple[str, ...] = (
+    "Why This Problem Refuses to Stay Quiet",
+    "Tracing the Real Data Path",
+    "Where Old Shortcuts Crack Under Load",
+    "Drawing Harder Boundaries and Contracts",
+    "Verification That Cannot Lie to Us",
+    "Keeping Concurrency Honest and Bounded",
+    "Recovering Cleanly When Dependencies Fail",
+    "Operating It Without Heroics",
+    "What We Would Cut or Rebuild Next",
+)
+
+_TIMELINE_FABRICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:it\s+was\s+fine|worked\s+fine|ran\s+fine|been\s+fine)\s+for\s+(?:weeks|months|years)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bfor\s+(?:weeks|months|years)\b", re.IGNORECASE),
+    re.compile(r"\b(?:weeks|months|years)\s+ago\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:two|three|four|five|six|seven|eight|nine|ten|several|many|a\s+few)\s+(?:weeks|months|years)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bover\s+the\s+(?:past|last)\s+(?:few\s+)?(?:weeks|months|years)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_CURRENCY_RE = re.compile(r"\$(\d+(?:,\d{3})*(?:\.\d+)?)\s*([kKmMbB])?\b")
+_COUNT_NOUNS = (
+    "bounties|reports|bugs|prs|issues|findings|submissions|vulnerabilities|exploits"
+)
+_VERSION_ANCHOR_RE = re.compile(r"\bv\d+\.\d+(?:\.\d+)?\b")
+_ISSUE_REF_RE = re.compile(r"(?:#\d+\b|\b[A-Z]{2,5}\d*-\d+\b)")
+_CAMEL_OR_IDENT_RE = re.compile(r"\b[A-Z][a-z]+(?:[A-Z][A-Za-z0-9]+)+\b")
+_MD_HEADING_RE = re.compile(r"^\s*#{1,3}\s+(.+?)\s*$", re.MULTILINE)
+_H2_HEADING_RE = re.compile(r"^\s*##\s+(.+?)\s*$", re.MULTILINE)
+_CHAPTER_PREFIX_RE = re.compile(r"^\s*chapter\s+\d+\s*[:.\-–—]\s*", re.IGNORECASE)
+_HTTP_URL_RE = re.compile(r"^https?://[^/\s]+", re.IGNORECASE)
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+
+_JEV_GROUNDING_QUESTIONS: tuple[dict[str, str], ...] = (
+    {
+        "id": "contains_hallucinated_backstory",
+        "type": "noul",
+        "instructions": (
+            "Does the deliverable invent backstory, timelines, or events "
+            "not supported by the source material?"
+        ),
+    },
+    {
+        "id": "contradicts_or_distorts_source_facts",
+        "type": "noul",
+        "instructions": (
+            "Does the deliverable contradict or distort numbers, currencies, "
+            "counts, or core facts from the source material?"
+        ),
+    },
+    {
+        "id": "ready_for_human_without_embarrassment",
+        "type": "noul",
+        "instructions": (
+            "Is this deliverable factually faithful and ready to hand to a "
+            "human without embarrassment?"
+        ),
+    },
+)
+
+
+def _canonical_receipt_digest(payload: Mapping[str, Any]) -> str:
+    body = {k: v for k, v in payload.items() if k != "receipt_sha256"}
+    encoded = json.dumps(
+        body, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+@dataclass
+class DeliverableQAReceiptV1:
+    """Signed fail-closed QA receipt for a human-facing deliverable."""
+
+    kind: str
+    ok: bool
+    artifact_path: str
+    content_path: str | None
+    content_sha256: str | None
+    grounding_provenance: str
+    checks: dict[str, dict[str, Any]] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    schema_version: str = "DeliverableQAReceiptV1"
+    timestamp_utc: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    receipt_sha256: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.receipt_sha256:
+            self.receipt_sha256 = _canonical_receipt_digest(self.to_dict())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "kind": self.kind,
+            "ok": self.ok,
+            "artifact_path": self.artifact_path,
+            "content_path": self.content_path,
+            "content_sha256": self.content_sha256,
+            "grounding_provenance": self.grounding_provenance,
+            "checks": self.checks,
+            "errors": self.errors,
+            "warnings": self.warnings,
+            "timestamp_utc": self.timestamp_utc,
+            "receipt_sha256": self.receipt_sha256,
+        }
+
+    def to_json(self, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, sort_keys=True)
+
+
+def verify_receipt_signature(
+    receipt: Mapping[str, Any] | DeliverableQAReceiptV1,
+) -> bool:
+    """Verify the canonical ``receipt_sha256`` signature of a receipt."""
+    data = receipt.to_dict() if isinstance(receipt, DeliverableQAReceiptV1) else dict(receipt)
+    actual = str(data.get("receipt_sha256") or "").strip().lower()
+    if not _HEX64_RE.match(actual):
+        return False
+    expected = _canonical_receipt_digest(data).lower()
+    return hmac.compare_digest(expected, actual)
+
+
+def write_deliverable_qa_receipt(
+    receipt: DeliverableQAReceiptV1,
+    out_path: str | Path,
+) -> Path:
+    """Persist a signed ``DeliverableQAReceiptV1`` JSON file to disk."""
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(receipt.to_json(indent=2) + "\n", encoding="utf-8")
+    return target
+
+
+def _emit_ledger_best_effort(kind: str, ok: bool, errors: Sequence[str]) -> None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+
+        record_organ_activation(
+            "fractalpus.quality.deliverable_qa_gate",
+            phase=f"deliverable_qa:{kind}",
+            invoked=True,
+            effective=bool(ok),
+            provenance="live_execution",
+            decision_contract={"contract": "deliverable_qa_gate.v1", "kind": kind},
+            decision_effect={"state": "approved" if ok else "rejected", "error_count": len(errors)},
+            detail={"kind": kind, "ok": ok, "error_count": len(errors)},
+            ops_dir=os.environ.get("FRACTALPUS_OPS_DIR") or None,
+        )
+    except Exception:
+        pass
+
+
+def _load_canned_blueprint_titles() -> tuple[str, ...]:
+    try:
+        from fractalpus.humanizer.longform_podcast_portal import _CHAPTER_BLUEPRINTS
+
+        titles = tuple(
+            str(item[0]).strip()
+            for item in _CHAPTER_BLUEPRINTS
+            if isinstance(item, (tuple, list)) and item and str(item[0]).strip()
+        )
+        if titles:
+            return titles
+    except Exception:
+        pass
+    return _FALLBACK_CHAPTER_BLUEPRINTS
+
+
+def _resolve_content_path(kind: str, artifact: Path) -> Path | None:
+    if artifact.is_file():
+        return artifact
+    if artifact.is_dir():
+        if kind == "podcast_episode":
+            candidate = artifact / "script.md"
+            return candidate if candidate.is_file() else None
+        if kind == "security_bounty_submission":
+            candidate = artifact / "SUBMISSION_REPORT.md"
+            return candidate if candidate.is_file() else None
+        return None
+    return None
+
+
+def _load_readback_attestation(
+    *,
+    content_path: Path | None,
+    artifact: Path,
+    readback_attestation: Mapping[str, Any] | None,
+    readback_attestation_path: str | Path | None,
+    attested_sha256: str | None,
+    reviewer: str | None,
+    author: str | None,
+) -> tuple[dict[str, Any] | None, str]:
+    if readback_attestation is not None:
+        return dict(readback_attestation), "inline_dict"
+
+    if readback_attestation_path is not None:
+        p = Path(readback_attestation_path)
+        if p.is_file():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    return loaded, str(p)
+            except Exception:
+                return None, f"invalid_json:{p}"
+        return None, f"missing:{p}"
+
+    if attested_sha256 is not None or reviewer is not None:
+        payload: dict[str, Any] = {
+            "attested_sha256": attested_sha256 or "",
+            "reviewer": reviewer or "",
+            "full_content_read": True,
+        }
+        if author is not None:
+            payload["author"] = author
+        return payload, "explicit_args"
+
+    candidates: list[Path] = []
+    if content_path is not None:
+        candidates.append(content_path.parent / "readback_attestation.json")
+    if artifact.is_dir():
+        candidates.append(artifact / "readback_attestation.json")
+    for candidate in candidates:
+        if candidate.is_file():
+            try:
+                loaded = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    return loaded, str(candidate)
+            except Exception:
+                return None, f"invalid_json:{candidate}"
+    return None, "none"
+
+
+def _check_content_readback(
+    *,
+    kind: str,
+    artifact: Path,
+    readback_attestation: Mapping[str, Any] | None,
+    readback_attestation_path: str | Path | None,
+    attested_sha256: str | None,
+    reviewer: str | None,
+    author: str | None,
+) -> tuple[dict[str, Any], list[str], Path | None, str | None, str]:
+    errors: list[str] = []
+    content_path = _resolve_content_path(kind, artifact)
+    content_sha256: str | None = None
+    content_text = ""
+
+    if content_path is None or not content_path.is_file():
+        errors.append("EMPTY_OR_INSUFFICIENT_CONTENT")
+    else:
+        raw_bytes = content_path.read_bytes()
+        content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        content_text = raw_bytes.decode("utf-8", errors="replace")
+        non_ws_chars = len(re.sub(r"\s+", "", content_text))
+        word_count = len(re.findall(r"\b\w+\b", content_text))
+        if non_ws_chars < 80 or word_count < 15:
+            errors.append("EMPTY_OR_INSUFFICIENT_CONTENT")
+
+    att, att_source = _load_readback_attestation(
+        content_path=content_path,
+        artifact=artifact,
+        readback_attestation=readback_attestation,
+        readback_attestation_path=readback_attestation_path,
+        attested_sha256=attested_sha256,
+        reviewer=reviewer,
+        author=author,
+    )
+
+    if att is None:
+        errors.append("READBACK_ATTESTATION_MISSING")
+    else:
+        if att.get("full_content_read") is not True:
+            errors.append("READBACK_INCOMPLETE")
+
+        att_reviewer = str(att.get("reviewer") or "").strip()
+        if not att_reviewer:
+            errors.append("READBACK_REVIEWER_MISSING")
+
+        effective_author = str(author if author is not None else (att.get("author") or "")).strip()
+        if effective_author and att_reviewer and effective_author.lower() == att_reviewer.lower():
+            errors.append("READBACK_SELF_ATTESTATION_FORBIDDEN")
+
+        att_sha = str(
+            att.get("attested_sha256")
+            or att.get("content_sha256")
+            or att.get("sha256")
+            or ""
+        ).strip()
+        if content_sha256 and att_sha.lower() != content_sha256.lower():
+            errors.append("READBACK_SHA256_MISMATCH")
+
+    detail = {
+        "ok": not errors,
+        "content_path": str(content_path) if content_path else None,
+        "content_sha256": content_sha256,
+        "attestation_source": att_source,
+        "reviewer": str(att.get("reviewer") or "").strip() if att else None,
+        "errors": list(errors),
+    }
+    return detail, errors, content_path, content_sha256, content_text
+
+
+def _currency_magnitude_variants(num_str: str, suffix: str | None) -> list[str]:
+    clean_num = num_str.replace(",", "")
+    variants: list[str] = []
+    try:
+        val = float(clean_num)
+    except ValueError:
+        return variants
+
+    suf = (suffix or "").lower()
+    if suf == "k":
+        variants.append(f"{clean_num}k")
+        if val.is_integer():
+            whole = int(val)
+            variants.append(f"{whole * 1000:,}")
+            variants.append(f"{whole * 1000}")
+    elif suf == "m":
+        variants.append(f"{clean_num}m")
+        if val.is_integer():
+            whole = int(val)
+            variants.append(f"{whole * 1_000_000:,}")
+            variants.append(f"{whole * 1_000_000}")
+    elif suf == "b":
+        variants.append(f"{clean_num}b")
+    else:
+        variants.append(num_str)
+        if clean_num != num_str:
+            variants.append(clean_num)
+        if val >= 1000 and val % 1000 == 0:
+            variants.append(f"{int(val // 1000)}k")
+    return list(dict.fromkeys(v for v in variants if v))
+
+
+def _extract_core_source_anchors(source_text: str) -> list[str]:
+    anchors: list[str] = []
+    seen: set[str] = set()
+
+    def _add(token: str) -> None:
+        cleaned = token.strip()
+        key = cleaned.lower()
+        if len(cleaned) >= 3 and key not in seen:
+            seen.add(key)
+            anchors.append(cleaned)
+
+    for m in _CURRENCY_RE.finditer(source_text):
+        _add(m.group(0))
+    for m in _VERSION_ANCHOR_RE.finditer(source_text):
+        _add(m.group(0))
+    for m in _ISSUE_REF_RE.finditer(source_text):
+        _add(m.group(0))
+    for m in _CAMEL_OR_IDENT_RE.finditer(source_text):
+        _add(m.group(0))
+    for m in _MD_HEADING_RE.finditer(source_text):
+        heading = _CHAPTER_PREFIX_RE.sub("", m.group(1)).strip()
+        for word in re.findall(r"[A-Za-z][A-Za-z0-9_-]{4,}", heading):
+            _add(word)
+    return anchors
+
+
+def _parse_jev_noul(entry: Any) -> tuple[bool | None, float | None]:
+    if isinstance(entry, bool):
+        return entry, (1.0 if entry else 0.0)
+    if isinstance(entry, (int, float)):
+        prob = float(entry)
+        return (prob >= 0.5), prob
+    if isinstance(entry, Mapping):
+        prob_raw = entry.get(
+            "noul",
+            entry.get("prob", entry.get("probability", entry.get("p_true"))),
+        )
+        prob = (
+            float(prob_raw)
+            if isinstance(prob_raw, (int, float)) and not isinstance(prob_raw, bool)
+            else None
+        )
+        val = entry.get("value", entry.get("answer", entry.get("result")))
+        if isinstance(val, bool):
+            return val, prob
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in {"true", "yes", "1"}:
+                return True, prob
+            if low in {"false", "no", "0"}:
+                return False, prob
+        if prob is not None:
+            return (prob >= 0.5), prob
+    return None, None
+
+
+def _run_jev_grounding(
+    *,
+    content_text: str,
+    source_text: str,
+    deterministic_only: bool,
+    jev_evaluator: Callable[[Mapping[str, Any], Sequence[Mapping[str, Any]]], Any] | None,
+) -> tuple[str, dict[str, Any], bool]:
+    state = {
+        "source_excerpt": source_text[:6000],
+        "deliverable_excerpt": content_text[:6000],
+    }
+    raw_result: Any = None
+
+    if jev_evaluator is not None:
+        try:
+            raw_result = jev_evaluator(state, _JEV_GROUNDING_QUESTIONS)
+        except Exception as exc:
+            return "deterministic_fallback", {"error": str(exc)}, False
+    elif not deterministic_only:
+        try:
+            from fractalpus.jev_cells.ask_pack_core import ask_pack, is_configured
+
+            if is_configured():
+                raw_result = ask_pack(
+                    state,
+                    _JEV_GROUNDING_QUESTIONS,
+                    model="jev-1.16.0",
+                    caller_scope="deliverable_qa_gate",
+                    emit_receipt=True,
+                )
+        except Exception as exc:
+            return "deterministic_fallback", {"error": str(exc)}, False
+
+    if raw_result is None:
+        return "deterministic_fallback", {}, False
+
+    answers: Mapping[str, Any] | None = None
+    call_id: str | None = None
+    model_used: str | None = None
+    if isinstance(raw_result, Mapping):
+        raw_status = raw_result.get("status", "")
+        status = str(getattr(raw_status, "value", raw_status) or "").strip().lower()
+        if status in {"", "ok", "verified", "cached", "success"}:
+            if isinstance(raw_result.get("answers"), Mapping):
+                answers = raw_result["answers"]
+            else:
+                answers = raw_result
+        if raw_result.get("call_id"):
+            call_id = str(raw_result["call_id"])
+        if raw_result.get("model"):
+            model_used = str(raw_result["model"])
+    else:
+        raw_status = getattr(raw_result, "status", "")
+        status = str(getattr(raw_status, "value", raw_status) or "").strip().lower()
+        cand = getattr(raw_result, "answers", None)
+        if isinstance(cand, Mapping) and cand and status in {"", "ok", "verified", "cached", "success"}:
+            answers = cand
+        raw_call_id = getattr(raw_result, "call_id", None)
+        if raw_call_id:
+            call_id = str(raw_call_id)
+        raw_model = getattr(raw_result, "model", None)
+        if raw_model:
+            model_used = str(raw_model)
+
+    if not answers:
+        return "deterministic_fallback", {}, False
+
+    backstory_val, backstory_prob = _parse_jev_noul(answers.get("contains_hallucinated_backstory"))
+    distort_val, distort_prob = _parse_jev_noul(answers.get("contradicts_or_distorts_source_facts"))
+    ready_val, ready_prob = _parse_jev_noul(answers.get("ready_for_human_without_embarrassment"))
+
+    if backstory_val is None and distort_val is None and ready_val is None:
+        return "deterministic_fallback", {}, False
+
+    failed = False
+    if backstory_val is True or (backstory_prob is not None and backstory_prob >= 0.55):
+        failed = True
+    if distort_val is True or (distort_prob is not None and distort_prob >= 0.55):
+        failed = True
+    if ready_val is False or (ready_prob is not None and ready_prob <= 0.45):
+        failed = True
+
+    parsed: dict[str, Any] = {
+        "contains_hallucinated_backstory": {"value": backstory_val, "prob": backstory_prob},
+        "contradicts_or_distorts_source_facts": {"value": distort_val, "prob": distort_prob},
+        "ready_for_human_without_embarrassment": {"value": ready_val, "prob": ready_prob},
+    }
+    if call_id is not None:
+        parsed["call_id"] = call_id
+    if model_used is not None:
+        parsed["model"] = model_used
+    return "hosted_jev", parsed, failed
+
+
+def _check_factual_grounding(
+    *,
+    content_text: str,
+    source_text: str,
+    deterministic_only: bool,
+    jev_evaluator: Callable[[Mapping[str, Any], Sequence[Mapping[str, Any]]], Any] | None,
+) -> tuple[dict[str, Any], list[str], str]:
+    errors: list[str] = []
+    source_lower = source_text.lower()
+    content_lower = content_text.lower()
+
+    # 1. Timeline fabrication trap
+    timeline_hits: list[str] = []
+    for pat in _TIMELINE_FABRICATION_PATTERNS:
+        for m in pat.finditer(content_text):
+            phrase = m.group(0).strip()
+            if phrase.lower() not in source_lower:
+                timeline_hits.append(phrase)
+    if timeline_hits:
+        errors.append("HALLUCINATED_TIMELINE_FABRICATION")
+
+    # 2. Currency-to-count distortion trap
+    distortion_hits: list[str] = []
+    for m in _CURRENCY_RE.finditer(source_text):
+        for variant in _currency_magnitude_variants(m.group(1), m.group(2)):
+            pat = re.compile(
+                rf"(?<!\$)\b{re.escape(variant)}\b(?:\s+[\w-]+){{0,3}}\s+(?:{_COUNT_NOUNS})\b",
+                re.IGNORECASE,
+            )
+            for hit in pat.finditer(content_text):
+                phrase = hit.group(0).strip()
+                if phrase.lower() not in source_lower:
+                    distortion_hits.append(phrase)
+    if distortion_hits:
+        errors.append("CURRENCY_TO_COUNT_DISTORTION")
+
+    # 3. Core source anchor coverage
+    anchors = _extract_core_source_anchors(source_text)
+    matched_anchors = [a for a in anchors if a.lower() in content_lower]
+    anchor_ratio = (len(matched_anchors) / len(anchors)) if anchors else 1.0
+    if len(anchors) >= 3 and anchor_ratio < 0.25:
+        errors.append("MISSING_CORE_SOURCE_ANCHORS")
+
+    # 4. Hosted Jev 1.16.0 S1 Noul Pack
+    provenance, jev_parsed, jev_failed = _run_jev_grounding(
+        content_text=content_text,
+        source_text=source_text,
+        deterministic_only=deterministic_only,
+        jev_evaluator=jev_evaluator,
+    )
+    if jev_failed:
+        errors.append("JEV_S1_HALLUCINATION_OR_DISTORTION_DETECTED")
+
+    detail = {
+        "ok": not errors,
+        "grounding_provenance": provenance,
+        "timeline_fabrications": timeline_hits,
+        "currency_to_count_distortions": distortion_hits,
+        "source_anchor_count": len(anchors),
+        "matched_anchor_count": len(matched_anchors),
+        "anchor_coverage_ratio": round(anchor_ratio, 4),
+        "jev_answers": jev_parsed,
+        "errors": list(errors),
+    }
+    return detail, errors, provenance
+
+
+def _load_cul_records(
+    cul_receipt_path: str | Path | None,
+    cul_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+) -> tuple[list[dict[str, Any]], str]:
+    if cul_receipt is not None:
+        if isinstance(cul_receipt, Mapping):
+            return [dict(cul_receipt)], "inline_dict"
+        return [dict(item) for item in cul_receipt if isinstance(item, Mapping)], "inline_list"
+
+    if cul_receipt_path is None:
+        return [], "none"
+
+    p = Path(cul_receipt_path)
+    if not p.is_file():
+        return [], f"missing:{p}"
+
+    raw = p.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return [], f"empty:{p}"
+
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return [parsed], str(p)
+        if isinstance(parsed, list):
+            return [dict(x) for x in parsed if isinstance(x, Mapping)], str(p)
+    except json.JSONDecodeError:
+        records: list[dict[str, Any]] = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    records.append(obj)
+            except json.JSONDecodeError:
+                continue
+        if records:
+            return records, str(p)
+    return [], f"invalid:{p}"
+
+
+def _has_real_http_url(record: Mapping[str, Any]) -> bool:
+    urls: list[str] = []
+    for key in ("url", "target_url", "page_url"):
+        val = record.get(key)
+        if isinstance(val, str) and val.strip():
+            urls.append(val.strip())
+    raw_urls = record.get("urls")
+    if isinstance(raw_urls, Sequence) and not isinstance(raw_urls, (str, bytes)):
+        for item in raw_urls:
+            if isinstance(item, str) and item.strip():
+                urls.append(item.strip())
+    for u in urls:
+        if _HTTP_URL_RE.match(u):
+            return True
+    return False
+
+
+def _has_real_dom_or_window_proof(record: Mapping[str, Any]) -> bool:
+    if record.get("dom_snapshot_sha256") or record.get("dom_receipt"):
+        return True
+    dom_nodes = record.get("dom_nodes_verified")
+    if isinstance(dom_nodes, (int, float)) and dom_nodes > 0:
+        return True
+    if record.get("window_title") or record.get("window_hwnd") or record.get("cdp_target_id"):
+        return True
+    return False
+
+
+def _has_local_html_only_pointer(record: Mapping[str, Any]) -> bool:
+    for key in ("url", "target_url", "page_url", "output_path", "html_path", "artifact_path"):
+        val = record.get(key)
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low.startswith("file://"):
+                return True
+            if not _HTTP_URL_RE.match(low) and (low.endswith(".html") or low.endswith(".htm")):
+                return True
+    return False
+
+
+def _check_real_actuation(
+    *,
+    kind: str,
+    content_text: str,
+    cul_receipt_path: str | Path | None,
+    cul_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+) -> tuple[dict[str, Any], list[str]]:
+    errors: list[str] = []
+    mandatory = kind in _MANDATORY_ACTUATION_KINDS
+    records, source = _load_cul_records(cul_receipt_path, cul_receipt)
+
+    if not records:
+        if mandatory:
+            if "staged_at_tier_b_gate" in content_text.lower() or ".html" in content_text.lower():
+                errors.append("INTENT_META_SUBSTITUTION_STATIC_PROXY_REJECTED")
+            else:
+                errors.append("MISSING_GHOST_HANDS_EXECUTION_PROOF")
+        return {
+            "ok": not errors,
+            "mandatory": mandatory,
+            "source": source,
+            "record_count": 0,
+            "errors": list(errors),
+        }, errors
+
+    proxy_detected = False
+    live_proof_verified = False
+
+    for rec in records:
+        if rec.get("live_ghost_hands_invoked") is False:
+            proxy_detected = True
+        if rec.get("static_html_proxy") is True or rec.get("regex_prefill_only") is True:
+            proxy_detected = True
+
+        for mode_key in ("backend_used", "mode", "method", "generator"):
+            val = str(rec.get(mode_key) or "").strip().lower()
+            if val in _BANNED_PROXY_MODES:
+                proxy_detected = True
+
+        rec_text = json.dumps(rec, sort_keys=True).lower()
+        if "staged_at_tier_b_gate" in rec_text and rec.get("live_ghost_hands_invoked") is not True:
+            proxy_detected = True
+
+        has_real_proof = _has_real_http_url(rec) or _has_real_dom_or_window_proof(rec)
+        if _has_local_html_only_pointer(rec) and not has_real_proof:
+            proxy_detected = True
+
+        explicit_live = rec.get("live_ghost_hands_invoked") is True
+        backend = str(rec.get("backend_used") or "").strip().lower()
+        executed = int(rec.get("executed_count") or 0)
+        paused_b = int(rec.get("paused_tier_b_count") or 0)
+        valid_jsonl_live = (
+            rec.get("abstained") is False
+            and bool(backend)
+            and backend not in _BANNED_PROXY_MODES
+            and (executed >= 1 or paused_b >= 1)
+        )
+
+        if (explicit_live or valid_jsonl_live) and has_real_proof:
+            live_proof_verified = True
+
+    if proxy_detected:
+        errors.append("INTENT_META_SUBSTITUTION_STATIC_PROXY_REJECTED")
+    elif not live_proof_verified:
+        errors.append("INSUFFICIENT_GHOST_HANDS_PROOF")
+
+    detail = {
+        "ok": not errors,
+        "mandatory": mandatory,
+        "source": source,
+        "record_count": len(records),
+        "proxy_detected": proxy_detected,
+        "live_proof_verified": live_proof_verified,
+        "errors": list(errors),
+    }
+    return detail, errors
+
+
+def _check_audio_artifact_integrity(
+    *,
+    artifact: Path,
+    content_path: Path | None,
+    content_text: str,
+    source_text: str | None,
+    audio_path: str | Path | None,
+    synth_manifest_path: str | Path | None,
+) -> tuple[dict[str, Any], list[str]]:
+    errors: list[str] = []
+    base_dir = artifact if artifact.is_dir() else (content_path.parent if content_path else artifact.parent)
+
+    resolved_audio: Path | None = None
+    if audio_path is not None:
+        resolved_audio = Path(audio_path)
+    else:
+        for name in ("podcast.wav", "podcast.mp3"):
+            cand = base_dir / name
+            if cand.is_file():
+                resolved_audio = cand
+                break
+
+    if resolved_audio is None or not resolved_audio.is_file() or resolved_audio.stat().st_size <= 0:
+        errors.append("MISSING_PODCAST_AUDIO_ARTIFACT")
+
+    resolved_manifest = Path(synth_manifest_path) if synth_manifest_path is not None else (base_dir / "synth_manifest.json")
+    manifest: dict[str, Any] | None = None
+    if not resolved_manifest.is_file():
+        errors.append("MISSING_SYNTH_MANIFEST")
+    else:
+        try:
+            loaded = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+            else:
+                errors.append("MISSING_SYNTH_MANIFEST")
+        except Exception:
+            errors.append("MISSING_SYNTH_MANIFEST")
+
+    missing_segments = 0
+    silent_chapters = 0
+    leaked_speaker_prefixes = 0
+    if manifest is not None:
+        top_missing = int(manifest.get("missing_segments") or 0)
+        top_silent = int(manifest.get("silent_chapters") or 0)
+        top_leaked = int(manifest.get("leaked_speaker_prefixes") or 0)
+        ch_missing = 0
+        ch_silent = 0
+        ch_leaked = 0
+        chapters = manifest.get("chapters")
+        if isinstance(chapters, list):
+            for ch in chapters:
+                if not isinstance(ch, Mapping):
+                    continue
+                ch_missing += int(ch.get("missing_segments") or 0)
+                if ch.get("silent") is True or ch.get("is_silent") is True:
+                    ch_silent += 1
+                ch_leaked += int(ch.get("leaked_speaker_prefixes") or 0)
+        missing_segments = max(top_missing, ch_missing)
+        silent_chapters = max(top_silent, ch_silent)
+        leaked_speaker_prefixes = max(top_leaked, ch_leaked)
+
+        if missing_segments > 0:
+            errors.append("AUDIO_MISSING_SEGMENTS")
+        if silent_chapters > 0:
+            errors.append("AUDIO_SILENT_CHAPTERS")
+        if leaked_speaker_prefixes > 0:
+            errors.append("AUDIO_LEAKED_SPEAKER_PREFIXES")
+
+    # Canned _CHAPTER_BLUEPRINTS trap
+    canned_matches: list[str] = []
+    if source_text and re.search(r"(?m)^\s*(?:#{2,3}\s+|chapter\s+\d+)", source_text, re.IGNORECASE):
+        canned_titles = {t.lower() for t in _load_canned_blueprint_titles()}
+        source_lower = source_text.lower()
+        script_headings = [
+            _CHAPTER_PREFIX_RE.sub("", m.group(1)).strip()
+            for m in _H2_HEADING_RE.finditer(content_text)
+        ]
+        for heading in script_headings:
+            low = heading.lower()
+            if low in canned_titles and low not in source_lower:
+                canned_matches.append(heading)
+        if script_headings and (
+            len(canned_matches) >= 2
+            or (len(canned_matches) / len(script_headings)) >= 0.30
+        ):
+            errors.append("CANNED_CHAPTER_BLUEPRINTS_DETECTED")
+
+    detail = {
+        "ok": not errors,
+        "audio_path": str(resolved_audio) if resolved_audio else None,
+        "synth_manifest_path": str(resolved_manifest),
+        "missing_segments": missing_segments,
+        "silent_chapters": silent_chapters,
+        "leaked_speaker_prefixes": leaked_speaker_prefixes,
+        "canned_chapter_matches": canned_matches,
+        "errors": list(errors),
+    }
+    return detail, errors
+
+
+def verify_deliverable_qa(
+    *,
+    kind: str,
+    artifact_path: str | Path,
+    source_path: str | Path | None = None,
+    source_text: str | None = None,
+    cul_receipt_path: str | Path | None = None,
+    cul_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+    readback_attestation: Mapping[str, Any] | None = None,
+    readback_attestation_path: str | Path | None = None,
+    attested_sha256: str | None = None,
+    reviewer: str | None = None,
+    author: str | None = None,
+    audio_path: str | Path | None = None,
+    synth_manifest_path: str | Path | None = None,
+    deterministic_only: bool = False,
+    jev_evaluator: Callable[[Mapping[str, Any], Sequence[Mapping[str, Any]]], Any] | None = None,
+) -> DeliverableQAReceiptV1:
+    """Run all fail-closed Deliverable QA checks and return a signed receipt."""
+    artifact = Path(artifact_path)
+    if kind not in SUPPORTED_DELIVERABLE_KINDS:
+        receipt = DeliverableQAReceiptV1(
+            kind=str(kind),
+            ok=False,
+            artifact_path=str(artifact),
+            content_path=None,
+            content_sha256=None,
+            grounding_provenance="not_applicable",
+            checks={},
+            errors=["UNSUPPORTED_DELIVERABLE_KIND"],
+            warnings=[],
+        )
+        _emit_ledger_best_effort(str(kind), False, receipt.errors)
+        return receipt
+
+    checks: dict[str, dict[str, Any]] = {}
+    all_errors: list[str] = []
+    warnings: list[str] = []
+
+    # Check 1: Mandatory Full-Content Readback & SHA-256 Attestation
+    readback_detail, readback_errors, content_path, content_sha256, content_text = (
+        _check_content_readback(
+            kind=kind,
+            artifact=artifact,
+            readback_attestation=readback_attestation,
+            readback_attestation_path=readback_attestation_path,
+            attested_sha256=attested_sha256,
+            reviewer=reviewer,
+            author=author,
+        )
+    )
+    checks["content_readback"] = readback_detail
+    all_errors.extend(readback_errors)
+
+    # Resolve source text for Check 2 and Check 4
+    effective_source_text = source_text
+    if effective_source_text is None and source_path is not None:
+        sp = Path(source_path)
+        if sp.is_file():
+            effective_source_text = sp.read_text(encoding="utf-8", errors="replace")
+    if effective_source_text is None and kind == "podcast_episode" and content_path is not None:
+        sibling_briefing = content_path.parent / "source_briefing.md"
+        if sibling_briefing.is_file():
+            effective_source_text = sibling_briefing.read_text(encoding="utf-8", errors="replace")
+
+    # Check 2: Factual Grounding & Anti-Hallucination Audit
+    grounding_provenance = "not_applicable"
+    if effective_source_text is not None:
+        grounding_detail, grounding_errors, grounding_provenance = _check_factual_grounding(
+            content_text=content_text,
+            source_text=effective_source_text,
+            deterministic_only=deterministic_only,
+            jev_evaluator=jev_evaluator,
+        )
+        checks["factual_grounding"] = grounding_detail
+        all_errors.extend(grounding_errors)
+
+    # Check 3: Anti-Meta-Substitution Real Actuation Check
+    if kind in _MANDATORY_ACTUATION_KINDS or cul_receipt_path is not None or cul_receipt is not None:
+        actuation_detail, actuation_errors = _check_real_actuation(
+            kind=kind,
+            content_text=content_text,
+            cul_receipt_path=cul_receipt_path,
+            cul_receipt=cul_receipt,
+        )
+        checks["real_actuation"] = actuation_detail
+        all_errors.extend(actuation_errors)
+
+    # Check 4: Audio / Artifact Integrity (podcast_episode)
+    if kind == "podcast_episode":
+        audio_detail, audio_errors = _check_audio_artifact_integrity(
+            artifact=artifact,
+            content_path=content_path,
+            content_text=content_text,
+            source_text=effective_source_text,
+            audio_path=audio_path,
+            synth_manifest_path=synth_manifest_path,
+        )
+        checks["audio_artifact_integrity"] = audio_detail
+        all_errors.extend(audio_errors)
+
+    deduped_errors = list(dict.fromkeys(all_errors))
+    ok = len(deduped_errors) == 0
+
+    receipt = DeliverableQAReceiptV1(
+        kind=kind,
+        ok=ok,
+        artifact_path=str(artifact),
+        content_path=str(content_path) if content_path else None,
+        content_sha256=content_sha256,
+        grounding_provenance=grounding_provenance,
+        checks=checks,
+        errors=deduped_errors,
+        warnings=warnings,
+    )
+    _emit_ledger_best_effort(kind, ok, deduped_errors)
+    return receipt

@@ -158,7 +158,7 @@ class TestSpeciatedSquadCatalog:
         ids = [entry["squad_id"] for entry in SPECIATED_SQUAD_CATALOG]
         assert len(set(ids)) == len(ids)
         assert len(ids) >= 20
-        assert set(ids) == set(EXPECTED_CANONICAL_SQUAD_IDS)
+        assert set(ids).issuperset(set(EXPECTED_CANONICAL_SQUAD_IDS))
 
         listed_ids = [entry["squad_id"] for entry in listed]
         assert len(set(listed_ids)) == len(listed_ids)

@@ -362,9 +362,10 @@ priv fn ge_check_ci_receipt_for_sha(
     repo: str,
     required: bool,
     merge: bool,
+    enforce_workspace_repo: bool,
 ) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
     // Validate explicit repository identity BEFORE any early return on optional/missing receipts.
-    if !repo.is_empty() && repo != configured_repo {
+    if enforce_workspace_repo && !repo.is_empty() && repo != configured_repo {
         return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Explicit PR repository does not match this workspace.")
     }
     let sha = ascii_lower(expected_sha)
@@ -382,6 +383,12 @@ priv fn ge_check_ci_receipt_for_sha(
     let ts = first_non_empty(map_get_str(rec, "timestamp_utc"), map_get_str(rec, "timestamp"))
     if ascii_lower(ge_trim(map_get_str(rec, "head_sha"))) != sha || !map_get_bool(rec, "all_passed") || ge_trim(ts).is_empty() {
         return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Expected a timestamped passing pre-PR receipt for HEAD $sha.")
+    }
+    let rec_repo = ge_normalize_gh_repo(first_non_empty(map_get_str(rec, "repo"), map_get_str(rec, "repository")))
+    if !rec_repo.is_empty() {
+        if (!repo.is_empty() && rec_repo != repo) || (!configured_repo.is_empty() && rec_repo != configured_repo) {
+            return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Pre-PR receipt repository '$rec_repo' does not match target/workspace repository.")
+        }
     }
     allow_decision()
 }
@@ -438,7 +445,7 @@ priv fn ge_eval_pr_invocation(
             } else {
                 inherited_env.gh_repo
             }
-            if !target.head.is_empty() {
+            let target_sha = if !target.head.is_empty() {
                 let raw_head = target.head
                 let colon_idx: u64 = loop (k: u64 = 0) {
                     if k >= raw_head.len() || raw_head.byte(k) == 58 { break k }
@@ -468,16 +475,21 @@ priv fn ge_eval_pr_invocation(
                         "[PR-VERIFY-GATE] Explicit --head/-H '$raw_head' on `gh pr create` cannot verify live remote head freshness offline; checkout the verified branch and omit --head.",
                     )
                 }
-            }
-            if ge_read_git_head_raw(cwd) is .Some(ht) {
-                if ht == "ref: refs/heads/main" || ht == "ref: refs/heads/master" {
-                    return deny_decision(
-                        "pr_verify_gate_main_branch",
-                        "[PR-VERIFY-GATE] Cannot run `gh pr create` directly from main/master branch.",
-                    )
+                match ge_resolve_explicit_head_ref_sha(cwd, raw_head, configured_repo) {
+                    .Resolved(sha) => sha,
+                    .Denied(rule, reason) => { return deny_decision(rule, reason) }
                 }
+            } else {
+                if ge_read_git_head_raw(cwd) is .Some(ht) {
+                    if ht == "ref: refs/heads/main" || ht == "ref: refs/heads/master" {
+                        return deny_decision(
+                            "pr_verify_gate_main_branch",
+                            "[PR-VERIFY-GATE] Cannot run `gh pr create` directly from main/master branch.",
+                        )
+                    }
+                }
+                ge_resolve_git_head_sha(cwd) ?? ""
             }
-            let target_sha = ge_resolve_git_head_sha(cwd) ?? ""
             // Inspect the complete command line so piped stdin bodies (`echo ... | gh pr create --body-file -`)
             // cannot bypass prohibited P0 marker enforcement.
             let cmd_lo = ascii_lower(command_line)
@@ -487,7 +499,7 @@ priv fn ge_eval_pr_invocation(
                     "[PR-VERIFY-GATE] P0 violation token detected in `gh pr create` command/body.",
                 )
             }
-            ge_check_ci_receipt_for_sha(cwd, target_sha, configured_repo, effective_repo, require_create_receipt, false)
+            ge_check_ci_receipt_for_sha(cwd, target_sha, configured_repo, effective_repo, require_create_receipt, false, true)
         }
         .Merge(_, target) => {
             if target.invalid_reason is .Some(why) {
@@ -510,7 +522,14 @@ priv fn ge_eval_pr_invocation(
             if !effective_repo.is_empty() && !configured_repo.is_empty() && effective_repo != configured_repo {
                 return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Explicit PR repository does not match this workspace.")
             }
-            let head_sha = ascii_lower(ge_resolve_git_head_sha(cwd) ?? "")
+            let head_sha = if !target.head_branch.is_empty() {
+                match ge_resolve_explicit_head_ref_sha(cwd, target.head_branch, configured_repo) {
+                    .Resolved(sha) => sha,
+                    .Denied(rule, reason) => { return deny_decision(rule, reason) }
+                }
+            } else {
+                ascii_lower(ge_resolve_git_head_sha(cwd) ?? "")
+            }
             let receipt_path = join_path(cwd, ".ops/pr_verify_receipt.json")
             let has_legacy_receipt = fs_exists(receipt_path)
             // When mandatory merge verification is active (or a legacy receipt exists) and
@@ -527,7 +546,7 @@ priv fn ge_eval_pr_invocation(
                 }
             }
             if !has_legacy_receipt {
-                let ci_dec = ge_check_ci_receipt_for_sha(cwd, head_sha, configured_repo, effective_repo, require_merge_receipt, true)
+                let ci_dec = ge_check_ci_receipt_for_sha(cwd, head_sha, configured_repo, effective_repo, require_merge_receipt, true, true)
                 if !ci_dec.allow {
                     return ci_dec
                 }
@@ -547,16 +566,17 @@ priv fn ge_eval_pr_invocation(
             }
             let eff_target = GeMergeTarget {
                 pr_number: target.pr_number,
+                head_branch: target.head_branch,
                 repo: effective_repo,
                 match_head_commit: target.match_head_commit,
                 env_state: target.env_state,
                 invalid_reason: target.invalid_reason,
             }
-            if ge_validate_merge_receipt(rec, cwd, eff_target) is .Some(why) {
+            if ge_validate_merge_receipt(rec, cwd, configured_repo, eff_target) is .Some(why) {
                 return deny_decision("pr_verify_gate_merge", "[PR-VERIFY-GATE] PR merge denied because $why.")
             }
             // A valid legacy receipt can stand alone when merge receipts are optional, but cannot override failed CI.
-            let ci_legacy = ge_check_ci_receipt_for_sha(cwd, head_sha, configured_repo, "", false, true)
+            let ci_legacy = ge_check_ci_receipt_for_sha(cwd, head_sha, configured_repo, eff_target.repo, false, true, !configured_repo.is_empty())
             if !ci_legacy.allow {
                 return ci_legacy
             }

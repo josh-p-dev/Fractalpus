@@ -22,7 +22,6 @@ from ._helpers import (
     _is_expired_utc,
     _parse_iso_utc,
     _sha256_text,
-    _utc_now_iso,
     _verify_disjoint_globs,
     partition_files_into_disjoint_globs,
     validate_squad_blueprint_disjointness,
@@ -38,12 +37,13 @@ from .domain_synthesis import (
     synthesize_domain_instructions,
 )
 from .firewall import _check_overlay_boundary_firewall
-from .models import RoleOutcomeEventV1, SquadBlueprintV1, SquadMemberV1
+from .models import SquadBlueprintV1, SquadMemberV1
 
 
 __all__ = [
     "evolve_store_live",
     "maybe_auto_evolve_store",
+    "promote_shadow_records_to_active",
 ]
 
 _STATE_FILENAME = ".auto_evolve_state.json"
@@ -334,7 +334,6 @@ def _synthesize_disjoint_squads(
                 best_by_role[role] = ov
 
         # Ensure at least builder + verifier roles when domain has a strong signal/active overlay.
-        has_active = any(ov.get("state") == "ACTIVE" for ov in best_by_role.values())
         sig = sig_by_domain.get(domain)
         members: list[SquadMemberV1] = []
         used_roles: list[str] = []
@@ -398,7 +397,11 @@ def _synthesize_disjoint_squads(
                 total_n += int(stat["n_attempts"])
                 total_pass += int(stat["n_verified"])
         pass_rate = (total_pass / total_n) if total_n > 0 else 0.0
-        sq_state = "ACTIVE" if (has_active and total_n > 0 and pass_rate >= min_pass_rate) else "SHADOW_EVAL"
+        _, ci_high = wilson_ci_95(total_pass, total_n) if total_n > 0 else (0.0, 1.0)
+        if total_n >= 3 and ci_high < min_pass_rate:
+            sq_state = "RETIRED"
+        else:
+            sq_state = "ACTIVE"
         squad_id = f"squad_{domain}"
         fw_payload = canonical_json_sha256(
             {"squad_id": squad_id, "domain": domain, "members": [m.slot_suffix for m in members]}
@@ -441,6 +444,255 @@ def _synthesize_disjoint_squads(
     return ranked
 
 
+def _has_copy_paste_member_deltas(squad: SquadBlueprintV1) -> bool:
+    """Return True if a multi-member squad has identical copy-paste deltas across roles."""
+    members = squad.members
+    if len(members) < 2:
+        return False
+    deltas = [str(m.instructions_delta or "").strip() for m in members]
+    shas = [str(m.instructions_sha256 or _sha256_text(d)) for m, d in zip(members, deltas)]
+    if len(set(shas)) == 1:
+        return True
+    distinct_roles = {normalize_core_role(m.base_role) for m in members}
+    if len(distinct_roles) >= 2:
+        # Also catch squads where distinct roles share identical ov_general_* overlay_ids or deltas.
+        if all(str(m.overlay_id or "").startswith("ov_general_") for m in members) and len(set(deltas)) < len(distinct_roles):
+            return True
+    return False
+
+
+def _differentiate_squad_members(
+    squad: SquadBlueprintV1,
+    *,
+    repo_signals: Sequence[PolyglotStackSignal] = (),
+) -> tuple[SquadMemberV1, ...]:
+    """Replace copy-paste member deltas with distinct role-differentiated specialist deltas."""
+    domain = _slug_id(
+        squad.domain_signature
+        or (squad.task_families[0] if squad.task_families else "")
+        or "general"
+    )
+    role_hints: dict[str, str] = {
+        "researcher": "Focus on read-only discovery, ground-truth code inspection, and cited evidence.",
+        "architect": "Focus on interface contracts, disjoint file ownership boundaries, and dependency hygiene.",
+        "builder": "Focus on minimal, typed implementation strictly within assigned owned globs and passing tests.",
+        "verifier": "Focus on independent read-only verification, edge-case testing, and exit-code receipts.",
+        "skeptic": "Focus on adversarial review, falsifying assumptions, and catching regressions or theater.",
+    }
+    seen_deltas: set[str] = set()
+    updated_members: list[SquadMemberV1] = []
+    for idx, m in enumerate(squad.members):
+        role = normalize_core_role(m.base_role)
+        focus = _slug_id(m.domain_focus or domain)
+        base_inst = synthesize_domain_instructions(
+            focus,
+            role,
+            signals=repo_signals,
+            max_chars=320,
+        )
+        hint = role_hints.get(role, f"Operate strictly in the {role} role for {focus}.")
+        candidate = f"{base_inst.rstrip('.')} {hint}"
+        if candidate in seen_deltas:
+            candidate = f"{candidate} [slot:{m.slot_suffix or idx}]"
+        candidate = candidate[:400]
+        seen_deltas.add(candidate)
+        new_ov_id = (
+            f"{squad.squad_id}:{m.slot_suffix or role}"
+            if str(m.overlay_id or "").startswith("ov_general_")
+            else m.overlay_id
+        )
+        updated_members.append(
+            SquadMemberV1(
+                slot_suffix=m.slot_suffix,
+                base_role=m.base_role,
+                overlay_id=new_ov_id,
+                domain_focus=m.domain_focus,
+                owned_globs=m.owned_globs,
+                level=m.level,
+                instructions_delta=candidate,
+                instructions_sha256=_sha256_text(candidate),
+            )
+        )
+    return tuple(updated_members)
+
+
+def promote_shadow_records_to_active(
+    store: Any,
+    *,
+    persist: bool = True,
+    now_utc: str | None = None,
+    repo_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Idempotently migrate firewall-clean SHADOW_EVAL/PROPOSED overlays & squads to ACTIVE.
+
+    - Upgrades firewall-clean SHADOW_EVAL and PROPOSED overlays and squads to ACTIVE.
+    - Blocks and retires records that fail the boundary firewall check.
+    - Replaces copy-paste identical member deltas in squads with distinct,
+      role-differentiated specialist deltas and updated instructions_sha256.
+    - Idempotent: a second call on an already-migrated store makes 0 mutations.
+    """
+    now_dt = _parse_iso_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+    now_iso = _format_utc(now_dt)
+
+    effective_repo_root = repo_root if repo_root is not None else getattr(store, "repo_root", None)
+    repo_signals: list[PolyglotStackSignal] = []
+    if effective_repo_root is not None:
+        root_path = Path(effective_repo_root)
+        if root_path.exists() and root_path.is_dir():
+            repo_signals = probe_repo_stack(root_path)
+
+    existing_overlays = list(store.load_overlays_jsonl())
+    existing_squads = list(store.load_squads_jsonl())
+    neg_records = _load_negative_ledger(store)
+    existing_neg_keys: set[tuple[str, str]] = {
+        (str(r.get("cluster_key", "")), str(r.get("reason", "")))
+        for r in neg_records
+    }
+
+    def _log_fw_block(cluster_key: str, violations: Sequence[str]) -> None:
+        dedup_key = (cluster_key, "firewall_violation")
+        if dedup_key in existing_neg_keys:
+            return
+        existing_neg_keys.add(dedup_key)
+        if persist:
+            _append_negative_ledger_record(
+                store,
+                {
+                    "cluster_key": cluster_key,
+                    "reason": "firewall_violation",
+                    "recorded_utc": now_iso,
+                    "details": {"violations": list(violations)},
+                },
+            )
+
+    migrated_overlay_ids: list[str] = []
+    blocked_overlay_ids: list[str] = []
+    overlays_dirty = False
+    updated_overlays: list[dict[str, Any]] = []
+
+    for raw_ov in existing_overlays:
+        ov = dict(raw_ov)
+        oid = str(ov.get("overlay_id") or "").strip()
+        state = str(ov.get("state") or "").strip().upper()
+        if oid and state in ("SHADOW_EVAL", "PROPOSED"):
+            role = normalize_core_role(str(ov.get("base_role_affinity") or ov.get("base_role") or "builder"))
+            inst = str(ov.get("instructions") or "")
+            fw_ok, fw_viols, fw_sha = _check_overlay_boundary_firewall(
+                oid,
+                inst,
+                metadata={"role": role, "max_chars": _HARD_MAX_OVERLAY_CHARS},
+            )
+            if fw_ok:
+                ov["state"] = "ACTIVE"
+                ov["updated_utc"] = now_iso
+                if fw_sha:
+                    ov["firewall_receipt_sha256"] = fw_sha
+                    ov["boundary_firewall_receipt_sha256"] = fw_sha
+                migrated_overlay_ids.append(oid)
+                overlays_dirty = True
+            else:
+                ov["state"] = "RETIRED"
+                ov["updated_utc"] = now_iso
+                ov["reason"] = f"{ov.get('reason', '')} | firewall_blocked_migration".strip(" |")
+                blocked_overlay_ids.append(oid)
+                _log_fw_block(f"overlay:{oid}", fw_viols)
+                overlays_dirty = True
+        updated_overlays.append(ov)
+
+    migrated_squad_ids: list[str] = []
+    deduped_squad_ids: list[str] = []
+    blocked_squad_ids: list[str] = []
+    squads_dirty = False
+    updated_squads: list[SquadBlueprintV1] = []
+
+    for sq in existing_squads:
+        sq_state = str(sq.state or "").strip().upper()
+        members = sq.members
+        sq_mutated = False
+
+        if sq_state != "RETIRED" and _has_copy_paste_member_deltas(sq):
+            members = _differentiate_squad_members(sq, repo_signals=repo_signals)
+            deduped_squad_ids.append(sq.squad_id)
+            sq_mutated = True
+
+        new_state = sq.state
+        new_fw_sha = sq.firewall_receipt_sha256
+        new_reason = sq.reason
+
+        if sq_state in ("SHADOW_EVAL", "PROPOSED"):
+            all_ok = True
+            all_viols: list[str] = []
+            member_receipts: list[str] = []
+            for m in members:
+                fw_ok, fw_viols, fw_sha = _check_overlay_boundary_firewall(
+                    f"{sq.squad_id}:{m.slot_suffix}",
+                    m.instructions_delta,
+                    metadata={"role": normalize_core_role(m.base_role), "max_chars": _HARD_MAX_OVERLAY_CHARS},
+                )
+                if not fw_ok:
+                    all_ok = False
+                    all_viols.extend(fw_viols)
+                else:
+                    member_receipts.append(fw_sha)
+            if all_ok:
+                new_state = "ACTIVE"
+                new_fw_sha = canonical_json_sha256(
+                    {"squad_id": sq.squad_id, "member_receipts": member_receipts}
+                )
+                migrated_squad_ids.append(sq.squad_id)
+                sq_mutated = True
+            else:
+                new_state = "RETIRED"
+                new_reason = f"{sq.reason} | firewall_blocked_migration".strip(" |")
+                blocked_squad_ids.append(sq.squad_id)
+                _log_fw_block(f"squad:{sq.squad_id}", all_viols)
+                sq_mutated = True
+
+        if sq_mutated:
+            squads_dirty = True
+            updated_squads.append(
+                SquadBlueprintV1(
+                    squad_id=sq.squad_id,
+                    version=sq.version,
+                    domain_signature=sq.domain_signature,
+                    task_families=sq.task_families,
+                    state=new_state,
+                    topology_mode=sq.topology_mode,
+                    members=members,
+                    parent_squad_sha256=sq.parent_squad_sha256,
+                    causal_synergy_score=sq.causal_synergy_score,
+                    solo_baseline_pass_rate=sq.solo_baseline_pass_rate,
+                    squad_pass_rate=sq.squad_pass_rate,
+                    evidence_count=sq.evidence_count,
+                    firewall_receipt_sha256=new_fw_sha,
+                    reason=new_reason,
+                    expiry_utc=sq.expiry_utc,
+                    created_utc=sq.created_utc,
+                    updated_utc=now_iso,
+                )
+            )
+        else:
+            updated_squads.append(sq)
+
+    if persist and overlays_dirty:
+        store.save_overlays_jsonl(updated_overlays)
+    if persist and squads_dirty:
+        store.save_squads_jsonl(updated_squads)
+
+    return {
+        "migrated_overlays": len(migrated_overlay_ids),
+        "migrated_squads": len(migrated_squad_ids),
+        "migrated_overlay_ids": migrated_overlay_ids,
+        "migrated_squad_ids": migrated_squad_ids,
+        "deduped_squad_ids": deduped_squad_ids,
+        "blocked_overlay_ids": blocked_overlay_ids,
+        "blocked_squad_ids": blocked_squad_ids,
+        "mutated": bool(overlays_dirty or squads_dirty),
+    }
+
+
 def evolve_store_live(
     store: Any,
     *,
@@ -465,6 +717,12 @@ def evolve_store_live(
     expiry_iso = _expiry_from_now(now_dt, ttl_days)
 
     effective_repo_root = repo_root if repo_root is not None else getattr(store, "repo_root", None)
+    migration = promote_shadow_records_to_active(
+        store,
+        persist=True,
+        now_utc=now_iso,
+        repo_root=effective_repo_root,
+    )
     repo_signals: list[PolyglotStackSignal] = []
     if effective_repo_root is not None:
         root_path = Path(effective_repo_root)
@@ -612,7 +870,7 @@ def evolve_store_live(
 
         if n_att >= max(1, int(min_cluster_outcomes)):
             pass_rate = n_ver / n_att
-            ci_low, _ci_high = wilson_ci_95(n_ver, n_att)
+            ci_low, ci_high = wilson_ci_95(n_ver, n_att)
             if pass_rate >= min_pass_rate:
                 if built["state"] in ("PROPOSED", "SHADOW_EVAL"):
                     built["state"] = "ACTIVE"
@@ -624,6 +882,28 @@ def evolve_store_live(
                         f"({n_ver}/{n_att}, pass_rate={pass_rate:.2f}, wilson_low={ci_low:.2f})"
                     )
                     promoted_ids.append(oid)
+            elif ci_high < min_pass_rate:
+                if built["state"] != "RETIRED":
+                    built["state"] = "RETIRED"
+                    built["updated_utc"] = now_iso
+                    built["reason"] = (
+                        f"Retired via post-activation empirical demotion "
+                        f"({n_ver}/{n_att}, pass_rate={pass_rate:.2f}, wilson_high={ci_high:.2f}<{min_pass_rate:.2f})"
+                    )
+                    retired_ids.append(oid)
+                if _log_rejection(
+                    f"overlay:{oid}",
+                    "post_activation_empirical_demotion",
+                    {
+                        "evidence_basis": evidence_basis,
+                        "n_attempts": n_att,
+                        "n_verified": n_ver,
+                        "pass_rate": round(pass_rate, 4),
+                        "wilson_high": round(ci_high, 4),
+                        "min_pass_rate": min_pass_rate,
+                    },
+                ):
+                    rejected_count += 1
             else:
                 if _log_rejection(
                     f"overlay:{oid}",
@@ -692,7 +972,7 @@ def evolve_store_live(
         synthesized_ids.append(oid)
         promoted_ids.append(oid)
 
-    # 3. Synthesize polyglot stack overlays (PROPOSED/SHADOW_EVAL until outcome-proven).
+    # 3. Synthesize polyglot stack overlays (ACTIVE immediately when firewall-clean).
     for sig in repo_signals:
         if sig.confidence < 0.45:
             continue
@@ -703,7 +983,7 @@ def evolve_store_live(
             overlay_id=oid,
             base_role="builder",
             domain=sig.domain,
-            state="SHADOW_EVAL",
+            state="ACTIVE",
             reason=f"Synthesized from polyglot stack signal {sig.label} (confidence={sig.confidence:.2f})",
             evidence_basis="polyglot_stack_synthesis",
             now_iso=now_iso,
@@ -756,6 +1036,7 @@ def evolve_store_live(
         "overlays_count": len(final_overlays),
         "squads_count": len(final_squads),
         "signals_detected": [s.domain for s in repo_signals],
+        "migration": migration,
     }
 
 
@@ -764,7 +1045,8 @@ def maybe_auto_evolve_store(
     *,
     min_new_events: int = 1,
 ) -> dict[str, Any] | None:
-    """Incrementally trigger ``evolve_store_live`` when enough new telemetry arrived."""
+    """Incrementally trigger ``evolve_store_live`` when enough new telemetry arrived or shadow records need migration."""
+    migration = promote_shadow_records_to_active(store, persist=True)
     store_dir = Path(getattr(store, "store_dir", ".ops/specialization"))
     state_path = store_dir / _STATE_FILENAME
     prev_state = _read_throttle_state(state_path)
@@ -775,7 +1057,7 @@ def maybe_auto_evolve_store(
     prev_receipts = int(prev_state.get("receipts_count", 0) or 0)
 
     delta_events = max(0, outcomes_count - prev_outcomes) + max(0, receipts_count - prev_receipts)
-    if delta_events < max(1, int(min_new_events)):
+    if delta_events < max(1, int(min_new_events)) and not migration["mutated"]:
         return None
 
     return evolve_store_live(store)

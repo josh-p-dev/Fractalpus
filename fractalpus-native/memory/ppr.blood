@@ -2,7 +2,7 @@
 namespace memory
 
 /// Hard upper bound for rendered memory injection blocks.
-pub const DEFAULT_INJECTION_BUDGET_CHARS: u64 = 799u64
+pub const DEFAULT_INJECTION_BUDGET_CHARS: u64 = 8192u64
 
 /// Weight assigned to provenance edges (`record <-> parent_record`).
 priv const PROVENANCE_EDGE_WEIGHT: f64 = 1.5
@@ -470,7 +470,7 @@ pub fn ppr_recall(
 /// Renders ranked PPR results into a bounded injection block using
 /// `[<capsule_kind>:<record_id>] <summary>` lines, never exceeding `budget_chars`.
 ///
-/// Enforces `1 <= budget_chars <= DEFAULT_INJECTION_BUDGET_CHARS (799)`.
+/// Enforces `1 <= budget_chars <= DEFAULT_INJECTION_BUDGET_CHARS (8192)`.
 pub fn render_budgeted_injection(
     results: Vec<PprResult>,
     budget_chars: u64,

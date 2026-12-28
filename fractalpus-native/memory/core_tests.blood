@@ -359,7 +359,7 @@ test "ppr_recall rejects a capped iterate that reverses the converged winner" {
     }
 }
 
-test "render_budgeted_injection enforces strict 1..=799 bounds and truncates with ellipsis" {
+test "render_budgeted_injection enforces strict 1..=8192 bounds and truncates with ellipsis" {
     let long_rec = mk_rec(
         "long-1", "prior_art",
         "word word word word word word word word word word word word word word word word word word word word",
@@ -377,13 +377,45 @@ test "render_budgeted_injection enforces strict 1..=799 bounds and truncates wit
     assert rendered.contains("[prior_art:long-1]")
     assert rendered.ends_with("...")
 
+    let big_summary: str = ""
+    loop (i: u64 = 0u64) {
+        if i >= 500u64 {
+            break
+        }
+        big_summary.push("abcdefghij")
+        continue(i + 1u64)
+    }
+    let big_rec = mk_rec(
+        "big-1", "prior_art",
+        big_summary,
+        "2024-01-01T00:00:00Z", .None, "2024-01-01T00:00:00Z", .None,
+        [], [], [], "core", 1.0, 3600.0, 0u64, 100.0,
+    )
+    let r_big = PprResult {
+        record: big_rec,
+        score: 1.0,
+        hop_distance: 1u64,
+        matched_entities: [],
+    }
+
+    let r4096 = render_budgeted_injection([r_big.clone()], 4096u64)?
+    assert r4096.len() == 4096u64
+    assert r4096.contains("[prior_art:big-1]")
+    assert r4096.ends_with("...")
+
+    let r8192 = render_budgeted_injection([r_big], 8192u64)?
+    assert r8192.len() <= 8192u64
+    assert r8192.len() > 4096u64
+    assert r8192.contains("[prior_art:big-1]")
+    assert !r8192.ends_with("...")
+
     let zero_res: Result<str, MemoryError> = try render_budgeted_injection([r.clone()], 0u64)
     assert match zero_res {
         .Err(MemoryError.InvalidBudget { .. }) => true,
         _ => false,
     }
 
-    let over_res: Result<str, MemoryError> = try render_budgeted_injection([r], 800u64)
+    let over_res: Result<str, MemoryError> = try render_budgeted_injection([r], 8193u64)
     assert match over_res {
         .Err(MemoryError.InvalidBudget { .. }) => true,
         _ => false,

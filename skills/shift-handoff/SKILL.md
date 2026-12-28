@@ -1,6 +1,11 @@
 ---
 name: shift-handoff
 description: Detect shift staleness (shift_budgets) and run lossless Shift N -> Parent -> Shift N+1 rotations with SHIFT_HANDOFF.md/json.
+autonomic_hooks: ["pre_invocation", "shift_rotation", "compaction_recovery"]
+produces: ["SquadForgeManifestV1", "TrialBriefV1"]
+consumes: ["ShatterSlicePlanV1", "TruthCheckReceiptV1"]
+triggers: ["shift-handoff", "rotate-shift", "staleness-red", "handoff"]
+cli_verb: "fractalpus bus rotate-shift"
 ---
 
 # `/shift-handoff` — Autonomic 4-Tier (`L0..L3`) Pre-Compaction Shift Rotation

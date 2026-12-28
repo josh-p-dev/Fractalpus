@@ -3,6 +3,11 @@ name: research-plan
 description: >-
   2-Phase Cheap-Scout to Falsifiable-Plan protocol: parallel read-only scouts,
   Prior-Art + graveyard recall, frozen plan.md contracts, ColMAD dual-checks.
+autonomic_hooks: ["pre_dispatch", "wave_plan"]
+produces: ["ShatterSlicePlanV1", "TrialBriefV1"]
+consumes: ["IntentGapBundleV1", "UnhollowPlanV1"]
+triggers: ["research-plan", "cheap-scout", "falsifiable-plan", "plan-md"]
+cli_verb: "fractalpus plan"
 ---
 
 # `/research-plan` — Holistic 2-Phase Scout to Falsifiable Plan

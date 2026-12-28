@@ -763,3 +763,208 @@ def test_l2_delegation_hook_is_pure_stdlib_isolated_safe() -> None:
     assert audit_hooks_pure_stdlib(REPO_ROOT / "hooks") == []
     result = run_hook_isolation_canary(REPO_ROOT, isolated=True)
     assert result["ok"] is True, result
+
+
+def _is_nightly_or_manual_only_if(expr: object) -> bool:
+    """Return True iff a GitHub Actions `if:` expression restricts execution to schedule/workflow_dispatch."""
+    import re
+
+    if not isinstance(expr, str) or not expr.strip():
+        return False
+    normalized = " ".join(expr.split())
+    if any(forbidden in normalized for forbidden in ("pull_request", "FRACTALPUS_CI_FULL", "push", "docs_only")):
+        return False
+    terms = [t.strip().strip("()") for t in normalized.split("||")]
+    # Strip optional outer `always() && (...)` wrapper for artifact/summary steps.
+    if len(terms) == 2 and terms[0].startswith("always() &&"):
+        terms = [terms[0].split("&&", 1)[1].strip().lstrip("(").strip(), terms[1].rstrip(")").strip()]
+    allowed_exact = {
+        "github.event_name == 'schedule'",
+        'github.event_name == "schedule"',
+        "github.event_name == 'workflow_dispatch'",
+        'github.event_name == "workflow_dispatch"',
+    }
+    return bool(terms) and all(re.sub(r"\s+", " ", t) in allowed_exact for t in terms)
+
+
+def test_ci_pr_fast_path_blocks_whole_repo_bloat_creep() -> None:
+    """Anti-creep gate (#3622): whole-repo audits must stay off pull_request fast path."""
+    import yaml
+
+    ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+    wf = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+    jobs = wf["jobs"]
+
+    # Branch-protection required check names must stay exact, with no job-level if on fast-gate-static.
+    assert jobs["fast-gate-static"]["name"] == "Fast gate static (ubuntu-latest / Python 3.12)"
+    assert "if" not in jobs["fast-gate-static"]
+    assert jobs["fast-gate"]["name"] == "Fast gate (ubuntu-latest / Python 3.12)"
+
+    bloated_pr_tokens = (
+        "borax_stub_audit.py",
+        "anti_theater_guard.py",
+        "check_public_hygiene.py",
+        "check_release_parity.py",
+        "org_bus.py --self-test",
+        "gh_board.py --self-test",
+        "guard_universal_safety.py --self-test",
+        "fractalpus ci-local",
+        "tests/test_packaging_and_hygiene.py",
+        "tests/test_hook_contract_parity.py",
+        "tests/test_ops_config_override_isolation.py",
+        "tests/test_release_parity_workflow.py",
+    )
+
+    static_steps = jobs["fast-gate-static"]["steps"]
+    pr_static_runs: list[str] = []
+    nightly_static_runs: list[str] = []
+    for step in static_steps:
+        step_if = step.get("if", "")
+        step_run = step.get("run") or ""
+        step_name = step.get("name", "")
+        if _is_nightly_or_manual_only_if(step_if):
+            nightly_static_runs.append(step_run)
+        else:
+            pr_static_runs.append(step_run)
+            for token in bloated_pr_tokens:
+                assert token not in step_run, (
+                    f"CI bloat creep (#3622): step {step_name!r} executes {token!r} on pull_request "
+                    f"(if={step_if!r}). Gate it to schedule/workflow_dispatch only."
+                )
+            assert "ci-local-receipt" not in step_name, (
+                f"CI bloat creep (#3622): step {step_name!r} must be gated to schedule/workflow_dispatch only."
+            )
+            if "wheel_smoke_gate.py" in step_run:
+                assert "FULL_MATRIX_REQUIRED" not in step_run, (
+                    "wheel_smoke_gate.py must not be forced on PRs by FULL_MATRIX_REQUIRED"
+                )
+                assert "PACKAGING_CHANGED" in step_run
+
+    combined_nightly_runs = "\n".join(nightly_static_runs)
+    for token in bloated_pr_tokens:
+        assert token in combined_nightly_runs, (
+            f"Nightly/manual audit step must retain {token!r} gated to schedule/workflow_dispatch."
+        )
+
+    combined_pr_runs = "\n".join(pr_static_runs)
+    assert "fractalpus.hook_isolation_canary" in combined_pr_runs
+    assert "fractalpus.rsi.immutable_rails" in combined_pr_runs
+    assert "--tdd-slop-guard" in combined_pr_runs and "--diff-base" in combined_pr_runs
+
+    # Dedicated oss-shield workflow stays intact on pull_request.
+    oss_wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "oss-shield.yml").read_text(encoding="utf-8"))
+    assert "pull_request" in oss_wf.get(True, oss_wf.get("on", {}))
+    assert "oss-shield" in oss_wf["jobs"]
+
+
+def test_ci_native_blood_interop_not_forced_by_full_matrix_on_pr() -> None:
+    """Anti-creep gate (#3622): native-blood-interop only runs on PRs when native_interop_required=='true'."""
+    import shutil
+    import yaml
+
+    ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+    wf = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+    jobs = wf["jobs"]
+
+    native_if = str(jobs["native-blood-interop"].get("if", ""))
+    assert "native_interop_required == 'true'" in native_if
+    assert "full_matrix_required" not in native_if
+    assert "pytest_targets" not in native_if
+
+    fast_gate_step = jobs["fast-gate"]["steps"][0]
+    fast_gate_script = fast_gate_step["run"]
+    bash = shutil.which("bash")
+    if bash is None and os.name == "nt":
+        for cand in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"):
+            if Path(cand).is_file():
+                bash = cand
+                break
+    if bash is None:
+        pytest.skip("bash unavailable to execute fast-gate script")
+
+    cases = [
+        # (env_overrides, expected_rc)
+        (
+            {
+                "EVENT_NAME": "pull_request",
+                "CI_PATH": "full_matrix",
+                "STATIC_RESULT": "success",
+                "TESTS_RESULT": "success",
+                "NATIVE_INTEROP_RESULT": "skipped",
+                "NATIVE_INTEROP_REQUIRED": "false",
+                "FULL_MATRIX_REQUIRED": "true",
+                "PYTEST_TARGETS": "tests",
+                "CI_FULL": "false",
+            },
+            0,
+        ),
+        (
+            {
+                "EVENT_NAME": "pull_request",
+                "CI_PATH": "targeted",
+                "STATIC_RESULT": "success",
+                "TESTS_RESULT": "success",
+                "NATIVE_INTEROP_RESULT": "skipped",
+                "NATIVE_INTEROP_REQUIRED": "true",
+                "FULL_MATRIX_REQUIRED": "false",
+                "PYTEST_TARGETS": "tests/test_sample.py",
+                "CI_FULL": "false",
+            },
+            1,
+        ),
+        (
+            {
+                "EVENT_NAME": "pull_request",
+                "CI_PATH": "targeted",
+                "STATIC_RESULT": "success",
+                "TESTS_RESULT": "success",
+                "NATIVE_INTEROP_RESULT": "success",
+                "NATIVE_INTEROP_REQUIRED": "true",
+                "FULL_MATRIX_REQUIRED": "false",
+                "PYTEST_TARGETS": "tests/test_sample.py",
+                "CI_FULL": "false",
+            },
+            0,
+        ),
+        (
+            {
+                "EVENT_NAME": "pull_request",
+                "CI_PATH": "targeted",
+                "STATIC_RESULT": "success",
+                "TESTS_RESULT": "success",
+                "NATIVE_INTEROP_RESULT": "skipped",
+                "NATIVE_INTEROP_REQUIRED": "false",
+                "FULL_MATRIX_REQUIRED": "false",
+                "PYTEST_TARGETS": "tests/test_sample.py",
+                "CI_FULL": "false",
+            },
+            0,
+        ),
+        (
+            {
+                "EVENT_NAME": "pull_request",
+                "CI_PATH": "targeted",
+                "STATIC_RESULT": "success",
+                "TESTS_RESULT": "success",
+                "NATIVE_INTEROP_RESULT": "skipped",
+                "NATIVE_INTEROP_REQUIRED": "false",
+                "FULL_MATRIX_REQUIRED": "false",
+                "PYTEST_TARGETS": "",
+                "CI_FULL": "true",
+            },
+            1,
+        ),
+    ]
+    for env_overrides, expected_rc in cases:
+        proc = subprocess.run(
+            [bash, "-c", fast_gate_script],
+            env={**os.environ, **env_overrides},
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode == expected_rc, (
+            f"fast-gate returned {proc.returncode} (expected {expected_rc}) for {env_overrides}: "
+            f"{proc.stdout}{proc.stderr}"
+        )

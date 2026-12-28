@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
-from collections.abc import Sequence
+import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
@@ -149,12 +152,85 @@ def ensure_git_info_exclude(
     return exclude_path
 
 
+_RETRYABLE_WINERRORS = frozenset({5, 32})
+_REPLACE_MAX_ATTEMPTS = 6
+_REPLACE_BASE_DELAY_SECONDS = 0.02
+
+
+def _is_retryable_replace_error(exc: OSError) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    winerror = getattr(exc, "winerror", None)
+    if winerror in _RETRYABLE_WINERRORS:
+        return True
+    return exc.errno == errno.EACCES
+
+
+def _target_fingerprint(target: Path) -> tuple[int, int, int] | str | None:
+    try:
+        st = target.stat()
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+@contextmanager
+def _atomic_write_lock(target: Path) -> Iterator[None]:
+    """Serialize cooperating writers via an OS-managed file lock (auto-released on close/crash)."""
+    lock_path = target.with_name(f".{target.name}.lock")
+    lock_fh = open(lock_path, "a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            lock_fh.seek(0)
+            for attempt in range(_REPLACE_MAX_ATTEMPTS):
+                try:
+                    msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if attempt + 1 >= _REPLACE_MAX_ATTEMPTS:
+                        raise PermissionError(errno.EACCES, f"Concurrent write lock busy: {lock_path}")
+                    time.sleep(_REPLACE_BASE_DELAY_SECONDS * (2**attempt))
+            try:
+                yield
+            finally:
+                try:
+                    lock_fh.seek(0)
+                    msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+
+            for attempt in range(_REPLACE_MAX_ATTEMPTS):
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if attempt + 1 >= _REPLACE_MAX_ATTEMPTS:
+                        raise PermissionError(errno.EACCES, f"Concurrent write lock busy: {lock_path}")
+                    time.sleep(_REPLACE_BASE_DELAY_SECONDS * (2**attempt))
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    finally:
+        lock_fh.close()
+
+
 def safe_write_json(
     path: Path,
     payload: Any,
     *,
     repo_root: Path | None = None,
     scrub: bool = True,
+    acquire_lock: bool = True,
 ) -> tuple[Path, int]:
     """Atomically write JSON after optional secret scrubbing and boundary check."""
     target = path.resolve()
@@ -166,15 +242,39 @@ def safe_write_json(
         clean_payload, redacted_count = scrub_structure(payload)
     target.parent.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(clean_payload, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".tmp-", suffix=".json")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(serialized)
-        os.replace(tmp_name, target)
-    except Exception:
+    initial_fingerprint = _target_fingerprint(target)
+    lock_cm = _atomic_write_lock(target) if acquire_lock else nullcontext()
+    with lock_cm:
+        current_fingerprint = _target_fingerprint(target)
+        if (
+            initial_fingerprint is None
+            or current_fingerprint is None
+            or current_fingerprint != initial_fingerprint
+        ):
+            raise PermissionError(errno.EACCES, f"Target modified concurrently before write: {target}")
+        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".tmp-", suffix=".json")
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(serialized)
+            for attempt in range(_REPLACE_MAX_ATTEMPTS):
+                try:
+                    os.replace(tmp_name, target)
+                    break
+                except OSError as exc:
+                    if not _is_retryable_replace_error(exc) or attempt + 1 >= _REPLACE_MAX_ATTEMPTS:
+                        raise
+                    time.sleep(_REPLACE_BASE_DELAY_SECONDS * (2**attempt))
+                    current_fingerprint = _target_fingerprint(target)
+                    if (
+                        initial_fingerprint is None
+                        or current_fingerprint is None
+                        or current_fingerprint != initial_fingerprint
+                    ):
+                        raise
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
     return target, redacted_count

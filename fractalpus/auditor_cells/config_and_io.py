@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -160,6 +161,36 @@ def _paragraph_bounds(lines: Sequence[str]) -> list[tuple[int, int]]:
     return bounds
 
 
+def _iter_pruned_files(
+    base_dir: Path,
+    skip_dirs: frozenset[str],
+    *,
+    suffix: str | None = None,
+    suffixes: frozenset[str] | None = None,
+) -> list[Path]:
+    """Walk ``base_dir`` with in-place ``dirnames`` pruning before descent.
+
+    Never follows symlinks (``followlinks=False``) and never skips ``base_dir``
+    itself even if its own name appears in ``skip_dirs``.
+    """
+    results: list[Path] = []
+    suffix_lower = suffix.lower() if suffix is not None else None
+    suffixes_lower = frozenset(s.lower() for s in suffixes) if suffixes is not None else None
+    for dirpath, dirnames, filenames in os.walk(base_dir, topdown=True, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in skip_dirs and not d.endswith(".egg-info")
+        )
+        parent = Path(dirpath)
+        for fname in sorted(filenames):
+            candidate = parent / fname
+            if suffix_lower is not None and candidate.suffix.lower() != suffix_lower:
+                continue
+            if suffixes_lower is not None and candidate.suffix.lower() not in suffixes_lower:
+                continue
+            results.append(candidate)
+    return results
+
+
 def _collect_cap_target_files(root: Path, target_paths: Sequence[Path | str] | None) -> list[Path]:
     found: list[Path] = []
     seen: set[Path] = set()
@@ -179,13 +210,11 @@ def _collect_cap_target_files(root: Path, target_paths: Sequence[Path | str] | N
             _add_file(root / rel)
         pcp_dir = root / "pcp"
         if pcp_dir.is_dir():
-            for path in sorted(pcp_dir.rglob("*.md")):
+            for path in _iter_pruned_files(pcp_dir, _SKIP_DIRS, suffix=".md"):
                 _add_file(path)
         templates_dir = root / "templates"
         if templates_dir.is_dir():
-            for path in sorted(templates_dir.rglob("*")):
-                if any(part in _SKIP_DIRS for part in path.parts):
-                    continue
+            for path in _iter_pruned_files(templates_dir, _SKIP_DIRS):
                 _add_file(path)
         return found
 
@@ -195,9 +224,7 @@ def _collect_cap_target_files(root: Path, target_paths: Sequence[Path | str] | N
         if candidate.is_file():
             _add_file(candidate)
         elif candidate.is_dir():
-            for path in sorted(candidate.rglob("*")):
-                if any(part in _SKIP_DIRS for part in path.relative_to(candidate).parts):
-                    continue
+            for path in _iter_pruned_files(candidate, _SKIP_DIRS):
                 _add_file(path)
     return found
 
@@ -220,12 +247,7 @@ def _collect_python_target_files(
         files.append(candidate)
 
     if target_paths is None:
-        for path in sorted(root.rglob("*.py")):
-            if not path.is_file():
-                continue
-            rel_parts = path.relative_to(root).parts
-            if any(part in _DEFAULT_HELPLESSNESS_SKIP_DIRS for part in rel_parts):
-                continue
+        for path in _iter_pruned_files(root, _DEFAULT_HELPLESSNESS_SKIP_DIRS, suffix=".py"):
             _add(path)
         return files
 
@@ -235,11 +257,6 @@ def _collect_python_target_files(
         if candidate.is_file():
             _add(candidate)
         elif candidate.is_dir():
-            for path in sorted(candidate.rglob("*.py")):
-                if not path.is_file():
-                    continue
-                rel_parts = path.relative_to(candidate).parts
-                if any(part in _SKIP_DIRS for part in rel_parts):
-                    continue
+            for path in _iter_pruned_files(candidate, _SKIP_DIRS, suffix=".py"):
                 _add(path)
     return files

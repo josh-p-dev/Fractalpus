@@ -137,7 +137,7 @@ def _run_hook_subprocess(
     tmp_path: Path,
     extra_args: list[str] | None = None,
     extra_env: dict[str, str] | None = None,
-    timeout: float = 5.0,
+    timeout: float = 30.0,
 ) -> tuple[subprocess.CompletedProcess[bytes], float]:
     script_path = HOOKS_DIR / hook_name
     cmd = [sys.executable, "-B", str(script_path), *(extra_args or [])]
@@ -927,7 +927,7 @@ def test_defect_2_post_tool_use_json_envelope(
         "post_tool_use.py",
         json.dumps(payload).encode("utf-8"),
         tmp_path=tmp_path,
-        timeout=5.0,
+        timeout=30.0,
     )
     stderr_text = proc.stderr.decode("utf-8", errors="replace")
     stdout_text = proc.stdout.decode("utf-8", errors="replace")

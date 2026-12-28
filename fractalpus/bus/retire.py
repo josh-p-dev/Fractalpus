@@ -764,6 +764,136 @@ def _classify_five_state_outcome(
     return "VERIFIED_FAIL"
 
 
+def _resolve_semantic_task_family(
+    *,
+    card: Mapping[str, Any],
+    ctx: Mapping[str, Any],
+    done_data: Mapping[str, Any] | None,
+    owned_globs: Any,
+    role_val: str,
+    resolved_wave_id: str,
+) -> str:
+    """Resolve a concrete non-'general', non-'*' semantic_task_family."""
+    for src in (done_data or {}, card, ctx):
+        for key in ("semantic_task_family", "task_family"):
+            raw = str(src.get(key) or "").strip()
+            if raw and raw.lower() not in {"general", "*"}:
+                return raw
+
+    if isinstance(owned_globs, str):
+        globs_list = [owned_globs]
+    elif isinstance(owned_globs, Sequence):
+        globs_list = [str(g or "").strip() for g in owned_globs]
+    else:
+        globs_list = []
+
+    skip_segments = {"", ".", "..", "*", "**", "fractalpus", "src", "lib", "tests", "test"}
+    for raw_glob in globs_list:
+        norm = raw_glob.replace("\\", "/").strip("/")
+        for seg in norm.split("/"):
+            clean = seg.strip().lower()
+            if clean and clean not in skip_segments and "*" not in clean and "?" not in clean:
+                return clean.split(".")[0] or clean
+
+    wave_clean = str(resolved_wave_id or "").strip()
+    if wave_clean and wave_clean.lower() not in {"general", "*"}:
+        return wave_clean
+
+    role_clean = str(role_val or "builder").strip().lower() or "builder"
+    return f"{role_clean}_task"
+
+
+def _resolve_role_outcome_attribution(
+    *,
+    card: Mapping[str, Any],
+    pre_dispatch_binding: Mapping[str, Any],
+    squad_overlay: Mapping[str, Any],
+    ctx: Mapping[str, Any],
+    done_data: Mapping[str, Any] | None,
+    owned_globs: Any,
+    role_val: str,
+    level_val: str,
+    slot: str,
+    resolved_wave_id: str,
+) -> dict[str, Any]:
+    """Resolve concrete attribution fields for RoleOutcomeEventV1 before emission."""
+    semantic_task_family = _resolve_semantic_task_family(
+        card=card,
+        ctx=ctx,
+        done_data=done_data,
+        owned_globs=owned_globs,
+        role_val=role_val,
+        resolved_wave_id=resolved_wave_id,
+    )
+
+    overlay_ids = [
+        str(x).strip()
+        for x in (
+            card.get("overlay_ids")
+            or ctx.get("overlay_ids")
+            or pre_dispatch_binding.get("overlay_ids")
+            or squad_overlay.get("overlay_ids")
+            or ()
+        )
+        if str(x).strip() and str(x).strip() != "*"
+    ]
+    overlay_id = (
+        str(
+            card.get("overlay_id")
+            or ctx.get("overlay_id")
+            or pre_dispatch_binding.get("overlay_id")
+            or squad_overlay.get("overlay_id")
+            or ""
+        ).strip()
+    )
+    if overlay_id == "*":
+        overlay_id = ""
+    if not overlay_id and overlay_ids:
+        overlay_id = overlay_ids[0]
+    if not overlay_id:
+        overlay_id = f"{role_val}-base"
+    if not overlay_ids:
+        overlay_ids = [overlay_id]
+
+    squad_id = (
+        str(card.get("squad_id") or "").strip()
+        or str(ctx.get("squad_id") or "").strip()
+        or str(pre_dispatch_binding.get("squad_chemistry_id") or pre_dispatch_binding.get("squad_id") or "").strip()
+        or str(squad_overlay.get("squad_id") or "").strip()
+    )
+    if not squad_id or squad_id == "*":
+        squad_id = f"{role_val}-squad"
+
+    position_slot = (
+        str(slot or "").strip()
+        or str(card.get("position_slot") or card.get("slot") or "").strip()
+        or str(ctx.get("position_slot") or ctx.get("slot") or "").strip()
+        or str(level_val or "").strip().lower()
+        or "a_1"
+    )
+    if position_slot == "*":
+        position_slot = "a_1"
+
+    persona_pair_id = (
+        str(card.get("persona_pair_id") or "").strip()
+        or str(ctx.get("persona_pair_id") or "").strip()
+        or str(pre_dispatch_binding.get("persona_pair_id") or "").strip()
+        or str(squad_overlay.get("persona_pair_id") or "").strip()
+        or f"{role_val}:{overlay_id}"
+    )
+    if persona_pair_id == "*":
+        persona_pair_id = f"{role_val}:{overlay_id}"
+
+    return {
+        "persona_pair_id": persona_pair_id,
+        "position_slot": position_slot,
+        "overlay_id": overlay_id,
+        "overlay_ids": tuple(overlay_ids),
+        "squad_id": squad_id,
+        "semantic_task_family": semantic_task_family,
+    }
+
+
 def _record_active_bai_and_specialist_memory_on_retire(
     *,
     target_ops: pathlib.Path,
@@ -801,29 +931,43 @@ def _record_active_bai_and_specialist_memory_on_retire(
     # 1. Single live ACTIVE NormalMixtureBAIRacer (zero SHADOW_EVAL)
     if evidence.get("outcome_verified") is True or five_state == "ROLLED_BACK":
         try:
-            from fractalpus.specialization.bai_racing import NormalMixtureBAIRacer
+            from fractalpus.specialization.bai_racing import (
+                DEFAULT_PLACEBO_ARM_ID,
+                NormalMixtureBAIRacer,
+            )
 
+            neg_ledger_path = target_ops / "specialization" / "negative_ledger.jsonl"
             racer_path = target_ops / "specialization" / "bai_racer_state.json"
             if racer_path.is_file():
                 try:
                     racer = NormalMixtureBAIRacer.load(racer_path)
-                    if eff_arm not in racer.active_arms and eff_arm not in racer.eliminated_arms:
-                        racer_dict = racer.to_dict()
-                        arm_ids_list = list(racer_dict.get("arm_order") or racer_dict.get("arms") or [])
-                        arm_ids_list.append(eff_arm)
-                        racer_dict["arm_order"] = arm_ids_list
-                        racer_dict.setdefault("arms", {})[eff_arm] = {"arm_id": eff_arm, "n": 0, "sum": 0.0, "sum_sq": 0.0}
-                        racer = NormalMixtureBAIRacer.from_dict(racer_dict)
+                    racer.enforce_placebo = True
+                    racer.placebo_arm_id = racer.placebo_arm_id or DEFAULT_PLACEBO_ARM_ID
+                    racer.negative_ledger_path = neg_ledger_path
+                    racer.register_arm(racer.placebo_arm_id)
+                    racer.register_arm(eff_arm)
                 except Exception:
-                    racer = NormalMixtureBAIRacer(arm_ids=(eff_arm,))
+                    racer = NormalMixtureBAIRacer(
+                        arm_ids=(eff_arm,),
+                        enforce_placebo=True,
+                        placebo_arm_id=DEFAULT_PLACEBO_ARM_ID,
+                        negative_ledger_path=neg_ledger_path,
+                    )
             else:
-                racer = NormalMixtureBAIRacer(arm_ids=(eff_arm,))
+                racer = NormalMixtureBAIRacer(
+                    arm_ids=(eff_arm,),
+                    enforce_placebo=True,
+                    placebo_arm_id=DEFAULT_PLACEBO_ARM_ID,
+                    negative_ledger_path=neg_ledger_path,
+                )
             racer.record(eff_arm, eff_reward)
             racer_path.parent.mkdir(parents=True, exist_ok=True)
             racer.save(racer_path)
             out["bai_racer_updated"] = True
             out["bai_arm_id"] = eff_arm
             out["bai_racer_path"] = str(racer_path)
+            out["placebo_arm_id"] = racer.placebo_arm_id
+            out["enforce_placebo"] = True
         except Exception as exc:
             _log_degraded_hook("bai_racer_active", exc, ops_dir=target_ops)
 
@@ -2049,54 +2193,99 @@ def _run_post_retire_hooks(
             tier_written = isinstance(toe, dict)
             if tier_written:
                 result["tier_outcomes_emitted"] += 1
-            if evidence["outcome_verified"] and ob._record_role_outcome_event(
-                ops_dir=target_ops,
-                conversation_id=cid,
-                role_id=role_val,
-                task_family=str(card.get("task_family") or ctx.get("task_family") or resolved_wave_id or "general"),
-                outcome_link_id=str(card.get("outcome_link_id") or ""),
-                receipt_id=str(card.get("selection_receipt_id") or ""),
-                prompt_sha256=str(card.get("prompt_sha256") or ""),
-                verified_pass=evidence["verified_pass"],
-                first_pass_merge=evidence["first_pass_merge"],
-                ci_passed=evidence["ci_passed"],
-                independent_verifier_passed=evidence["independent_verifier_passed"],
-                token_cost_usd=usd_val,
-                latency_sec=wall_s,
-                outcome_verified=True,
-                wave_id=resolved_wave_id,
-                pr_number=evidence["pr_number"],
-                candidate_sha=evidence["candidate_sha"],
-                verifier_verdict=evidence["verifier_verdict"],
-                rolled_back=evidence["rolled_back"],
-                verified_non_pr_outcome=evidence["verified_non_pr_outcome"],
-                active_gear=gear_val,
-            ):
-                result["role_outcomes_emitted"] += 1
+            _card_sq_ov = card.get("squad_overlay") if isinstance(card.get("squad_overlay"), dict) else {}
+            _ctx_sq_ov = ctx.get("squad_overlay") if isinstance(ctx.get("squad_overlay"), dict) else {}
+            _merged_sq_ov = {**_ctx_sq_ov, **_card_sq_ov}
+            _card_pre_bind = card.get("pre_dispatch_binding") if isinstance(card.get("pre_dispatch_binding"), dict) else {}
+            _ctx_pre_bind = ctx.get("pre_dispatch_binding") if isinstance(ctx.get("pre_dispatch_binding"), dict) else {}
+            _merged_pre_bind = {**_ctx_pre_bind, **_card_pre_bind}
+            _done_data = (
+                _read_json_dict_safe(pathlib.Path(str(ctx.get("done_sentinel") or card.get("done_sentinel"))))
+                if (ctx.get("done_sentinel") or card.get("done_sentinel"))
+                else None
+            )
+            attribution = _resolve_role_outcome_attribution(
+                card=card,
+                pre_dispatch_binding=_merged_pre_bind,
+                squad_overlay=_merged_sq_ov,
+                ctx=ctx,
+                done_data=_done_data,
+                owned_globs=owned_globs_val,
+                role_val=role_val,
+                level_val=level_val,
+                slot=str(slot or card.get("slot") or ""),
+                resolved_wave_id=resolved_wave_id,
+            )
+            eff_task_family = attribution["semantic_task_family"]
+            eff_overlay_ids = list(attribution["overlay_ids"])
+            eff_squad_id = attribution["squad_id"]
+            if evidence["outcome_verified"] and target_ops.exists():
+                try:
+                    from fractalpus.bus_cells.routing_telemetry_cell import _replace_role_outcome
+                    from fractalpus.specialization.models import RoleOutcomeEventV1
+                    from fractalpus.specialization.store import (
+                        SpecializationStore,
+                        validate_attributed_role_outcome,
+                    )
+
+                    spec_store = SpecializationStore(
+                        target_ops / "specialization",
+                        resolve_worktree=False,
+                        auto_evolve=False,
+                        repo_root=repo_root,
+                    )
+                    outcome_event = RoleOutcomeEventV1(
+                        event_id=f"retire:{cid}:{resolved_wave_id}",
+                        outcome_link_id=str(card.get("outcome_link_id") or ""),
+                        receipt_id=str(card.get("selection_receipt_id") or ""),
+                        conversation_id=cid,
+                        role_id=role_val,
+                        overlay_ids=attribution["overlay_ids"],
+                        prompt_sha256=str(card.get("prompt_sha256") or ""),
+                        task_family=eff_task_family,
+                        verified_pass=bool(evidence["verified_pass"]) and not evidence["rolled_back"],
+                        first_pass_merge=bool(evidence["first_pass_merge"]) and not evidence["rolled_back"],
+                        ci_passed=bool(evidence["ci_passed"]),
+                        independent_verifier_passed=bool(evidence["independent_verifier_passed"]),
+                        token_cost_usd=usd_val,
+                        latency_sec=wall_s,
+                        utilized_behavior_verified=True,
+                        recorded_utc=_utc_now_iso(),
+                        persona_pair_id=attribution["persona_pair_id"],
+                        position_slot=attribution["position_slot"],
+                        overlay_id=attribution["overlay_id"],
+                        squad_id=eff_squad_id,
+                        semantic_task_family=eff_task_family,
+                    )
+                    validate_attributed_role_outcome(outcome_event)
+                    _replace_role_outcome(
+                        spec_store,
+                        outcome_event,
+                        {
+                            "outcome_verified": True,
+                            "pr_number": evidence["pr_number"],
+                            "candidate_sha": str(evidence["candidate_sha"] or "").strip(),
+                            "wave_id": str(resolved_wave_id or ""),
+                            "verifier_verdict": str(evidence["verifier_verdict"] or "").strip().upper(),
+                            "rolled_back": bool(evidence["rolled_back"]),
+                            "verified_non_pr_outcome": evidence["verified_non_pr_outcome"] is True,
+                            "active_gear": str(gear_val or "").strip().lower(),
+                        },
+                    )
+                    result["role_outcomes_emitted"] += 1
+                except ValueError as exc:
+                    _log_degraded_hook("role_outcome_laundering_rejected", exc, ops_dir=target_ops)
+                    result.setdefault("role_outcome_rejections", []).append(
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                except Exception as exc:
+                    _log_degraded_hook("specialization_store", exc, ops_dir=target_ops)
             five_state = _classify_five_state_outcome(evidence, rolled_back=rollback_flag)
-            eff_task_family = str(card.get("task_family") or ctx.get("task_family") or resolved_wave_id or "general").strip()
-            eff_overlay_ids = [
-                str(x).strip()
-                for x in (card.get("overlay_ids") or ctx.get("overlay_ids") or ())
-                if str(x).strip()
-            ]
             eff_hat_ids = [
                 str(x).strip()
                 for x in (card.get("hat_ids") or ctx.get("hat_ids") or ())
                 if str(x).strip()
             ]
-            _card_sq_ov = card.get("squad_overlay") if isinstance(card.get("squad_overlay"), dict) else {}
-            _ctx_sq_ov = ctx.get("squad_overlay") if isinstance(ctx.get("squad_overlay"), dict) else {}
-            _card_pre_bind = card.get("pre_dispatch_binding") if isinstance(card.get("pre_dispatch_binding"), dict) else {}
-            _ctx_pre_bind = ctx.get("pre_dispatch_binding") if isinstance(ctx.get("pre_dispatch_binding"), dict) else {}
-            eff_squad_id = (
-                str(card.get("squad_id") or "").strip()
-                or str(ctx.get("squad_id") or "").strip()
-                or str(_card_pre_bind.get("squad_chemistry_id") or _card_pre_bind.get("squad_id") or "").strip()
-                or str(_ctx_pre_bind.get("squad_chemistry_id") or _ctx_pre_bind.get("squad_id") or "").strip()
-                or str(_card_sq_ov.get("squad_id") or "").strip()
-                or str(_ctx_sq_ov.get("squad_id") or "").strip()
-            )
             eff_specialist_id = str(card.get("specialist_id") or ctx.get("specialist_id") or "").strip() or (
                 f"{role_val}:{'+'.join(eff_overlay_ids)}" if eff_overlay_ids else role_val
             )

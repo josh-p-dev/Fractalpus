@@ -17,7 +17,7 @@ from fractalpus.auditor_cells.config_and_io import (
     _display_path,
     _read_text_safe,
 )
-from fractalpus.auditor_cells.hard_cap_ast import _NAME_SPLIT_RE
+from fractalpus.auditor_cells.hard_cap_ast import _NAME_SPLIT_RE, parse_python_ast_quiet
 
 _TDD_THEATER_INVENTORY_TOKENS: frozenset[str] = frozenset({
     "skills",
@@ -103,7 +103,7 @@ def extract_tdd_theater_ast_evidence(
     if not isinstance(source, str) or not source.strip():
         return []
     try:
-        tree = ast.parse(source)
+        tree = parse_python_ast_quiet(source, filename=path)
     except (SyntaxError, ValueError):
         return []
 

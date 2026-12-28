@@ -252,14 +252,15 @@ def run_local_main_with_full_sync(
     )
     root = Path(raw_repo).expanduser().resolve() if raw_repo else Path.cwd().resolve()
 
+    home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
     raw_plugins = plugins_dir if plugins_dir is not None else getattr(args, "plugins_dir", None)
     p_dir = (
         Path(raw_plugins).expanduser().resolve()
         if raw_plugins
-        else (Path.home() / ".gemini" / "config" / "plugins")
+        else (home / ".gemini" / "config" / "plugins")
     )
-
-    home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
+    runner_args = argparse.Namespace(**vars(args))
+    runner_args.plugins_dir = str(p_dir)
     dry_run = bool(getattr(args, "dry_run", False))
 
     # Step 1: Resilient shadow-plugin eviction (no mutation during dry-run).
@@ -273,6 +274,15 @@ def run_local_main_with_full_sync(
         }
     else:
         shadow_eviction = evict_shadow_plugin_dirs_resilient(p_dir)
+        if not shadow_eviction.get("ok", True):
+            return {
+                "ok": False,
+                "rc": 1,
+                "exit_code": 1,
+                "shadow_eviction": shadow_eviction,
+                "error": str(shadow_eviction.get("error") or "shadow eviction failed"),
+                "receipt_paths": {},
+            }
 
     # Step 2: Execute local-main upgrade runner under resilient shadow eviction.
     runner = upgrade_runner or run_local_self_upgrade_cli
@@ -281,27 +291,57 @@ def run_local_main_with_full_sync(
     upgrade_output: str | None = None
     upgrade_ok = True
     with resilient_shadow_eviction_context(p_dir) as evict_ctx:
-        if capture_json:
-            stdout_buf = io.StringIO()
-            with contextlib.redirect_stdout(stdout_buf):
-                rc = int(runner(args))
-            captured = stdout_buf.getvalue().strip()
-            if captured:
-                try:
-                    parsed = json.loads(captured)
-                except (json.JSONDecodeError, ValueError):
-                    upgrade_output = captured
-                else:
-                    if isinstance(parsed, dict):
-                        upgrade_result = parsed
-                        upgrade_ok = bool(parsed.get("ok", True))
-                    else:
+        try:
+            if capture_json:
+                stdout_buf = io.StringIO()
+                with contextlib.redirect_stdout(stdout_buf):
+                    rc = int(runner(runner_args))
+                captured = stdout_buf.getvalue().strip()
+                if captured:
+                    try:
+                        parsed = json.loads(captured)
+                    except (json.JSONDecodeError, ValueError):
                         upgrade_output = captured
-        else:
-            rc = int(runner(args))
+                    else:
+                        if isinstance(parsed, dict):
+                            upgrade_result = parsed
+                            upgrade_ok = bool(parsed.get("ok", True))
+                        else:
+                            upgrade_output = captured
+            else:
+                rc = int(runner(runner_args))
+        except RuntimeError as exc:
+            failed_call = next(
+                (
+                    c
+                    for c in (evict_ctx.get("calls") or [])
+                    if isinstance(c, dict) and not c.get("ok", True)
+                ),
+                None,
+            )
+            if failed_call is not None:
+                return {
+                    "ok": False,
+                    "rc": 1,
+                    "exit_code": 1,
+                    "shadow_eviction": failed_call,
+                    "error": str(exc) or "shadow_eviction_failed",
+                    "receipt_paths": {},
+                }
+            raise
 
     if rc != 0:
         upgrade_ok = False
+
+    extra_calls = evict_ctx.get("calls") or []
+    for call_res in extra_calls:
+        if isinstance(call_res, dict) and not call_res.get("ok", True):
+            shadow_eviction["ok"] = False
+            shadow_eviction["degraded"] = True
+            if not shadow_eviction.get("error"):
+                shadow_eviction["error"] = str(
+                    call_res.get("error") or "shadow eviction failed"
+                )
 
     extra_deferred = evict_ctx.get("deferred") or []
     if extra_deferred:
@@ -434,7 +474,8 @@ def run_local_main_with_full_sync(
     else:
         native_sha = ""
 
-    overall_ok = (rc == 0) and upgrade_ok and wheel_ok and native_ok
+    shadow_ok = bool(shadow_eviction.get("ok", True))
+    overall_ok = (rc == 0) and upgrade_ok and wheel_ok and native_ok and shadow_ok
 
     plugin_json_version = read_plugin_json_version(p_dir / "fractalpus")
     recycled_mcp_pids = _read_latest_recycled_mcp_pids(root)

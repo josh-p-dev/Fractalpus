@@ -375,13 +375,8 @@ def test_523k_live_tokens_identical_red_across_python_native_and_rotation(
         dispatcher._VERIFIED_NATIVE_RESP_IDS.add(id(fake_allow))
         return fake_allow
 
-    class _FakeCutover:
-        @staticmethod
-        def is_double_check_s0_enabled() -> bool:
-            return False
-
+    monkeypatch.setenv("FRACTALPUS_NATIVE_DOUBLE_CHECK_S0", "0")
     monkeypatch.setattr(dispatcher, "try_native_pre_tool_use_handoff", _fake_native_handoff)
-    monkeypatch.setattr(dispatcher, "_get_native_cutover", lambda: _FakeCutover())
     native_path_resp = dispatcher.dispatch_pre_tool_use(payload, allow_native=True)
     assert native_path_resp.get("decision") == "deny", native_path_resp
     # Verify certified-native path ALSO writes per-CID scratch/.fractalpus_shift_state.json

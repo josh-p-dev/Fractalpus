@@ -529,6 +529,35 @@ def test_wave_planner_routes_multi_subsystem_lane_to_strict_4_tier() -> None:
     )
     assert route_rec == "strict_4_tier"
 
+    # Even with a populated single-sub inventory, broad ownership pattern `src/**` stays strict.
+    populated_repo = [f"src/api/f{i}.py" for i in range(11)]
+    route_pop, _reason_pop, _sub_count_pop = wave_planner.classify_lane_topology(
+        ["src/**"], sniper_max_files=20, repo_files=populated_repo
+    )
+    assert route_pop == "strict_4_tier"
+
+
+def test_wave_planner_clamps_explicit_limit_against_bus_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for env_key in ("FRACTALPUS_CONFIG", "FRACTALPUS_USER_CONFIG", "FRACTALPUS_ROOT", "PLUGIN_ROOT"):
+        monkeypatch.delenv(env_key, raising=False)
+    (tmp_path / ".ops").mkdir()
+    (tmp_path / ".ops" / "fractalpus.json").write_text(
+        json.dumps({"topology": {"sniper_max_files": 5}}),
+        encoding="utf-8",
+    )
+    six_files = [f"src/api/mod_{i}.py" for i in range(6)]
+    assert wave_planner._resolve_sniper_max_files(tmp_path, 10) == 5
+    plan = wave_planner.plan_wave(
+        tmp_path,
+        [{"task_id": "t6", "title": "6 files", "files": six_files}],
+        sniper_max_files=10,
+    )
+    assert plan.lanes[0].topology_route == "strict_4_tier"
+    with pytest.raises(ValueError, match="<=5"):
+        org_bus.validate_sniper_scope(six_files, cwd=tmp_path)
+
     single_sub_wild = [f"src/api/new{i}.py" for i in range(5)]
     route_single, _reason_single, sub_count_single = wave_planner.classify_lane_topology(
         single_sub_wild, sniper_max_files=20

@@ -1549,15 +1549,19 @@ def classify_lane_topology(
 
     subsystems: set[str] = set()
     unresolved_subsystem_glob = False
-    for f in resolved:
+    for f in (*norm_files, *resolved):
         parts = [p for p in f.split("/") if p and p != "."]
         if len(parts) >= 3:
             if _has_glob_meta(parts[0]) or _has_glob_meta(parts[1]):
                 unresolved_subsystem_glob = True
-            subsystems.add(f"{parts[0]}/{parts[1]}")
         elif len(parts) == 2:
             if _has_glob_meta(parts[0]) or "**" in parts[1] or parts[1] == "*":
                 unresolved_subsystem_glob = True
+    for f in resolved:
+        parts = [p for p in f.split("/") if p and p != "."]
+        if len(parts) >= 3:
+            subsystems.add(f"{parts[0]}/{parts[1]}")
+        elif len(parts) == 2:
             subsystems.add(parts[0])
         elif parts:
             subsystems.add("<root>")
@@ -1776,22 +1780,15 @@ def build_bus_manifest(
 
 
 def _resolve_sniper_max_files(repo_root: Path, explicit: int | None) -> int:
-    if explicit is not None and explicit >= 1:
-        return int(explicit)
     from fractalpus.bus_cells._shared import (
         DEFAULT_SNIPER_MAX_FILES,
         resolve_sniper_max_files_shared,
     )
 
-    layer_cap = resolve_sniper_max_files_shared(
-        cwd=repo_root,
-        include_repo_root_config=True,
-        strict_plugin_default=True,
-    )
     # Never emit a 1-hop_sniper manifest that exceeds what the bus validator
     # (`role_routing_cell.resolve_sniper_max_files` -> `config_loader.load_config`
-    # with fallback to `DEFAULT_SNIPER_MAX_FILES`) will currently accept under
-    # conflicting or invalid `topology` / `adaptive_topology` layers.
+    # with fallback to `DEFAULT_SNIPER_MAX_FILES`) will currently accept — even
+    # when an explicit caller/CLI limit (e.g. legacy default 10) is supplied.
     try:
         from scripts import config_loader
     except ImportError:
@@ -1801,6 +1798,15 @@ def _resolve_sniper_max_files(repo_root: Path, explicit: int | None) -> int:
     bus_cap = _extract_sniper_max_files(config_loader.load_config(str(repo_root)))
     if bus_cap is None:
         bus_cap = DEFAULT_SNIPER_MAX_FILES
+
+    if explicit is not None and explicit >= 1:
+        return min(int(explicit), bus_cap)
+
+    layer_cap = resolve_sniper_max_files_shared(
+        cwd=repo_root,
+        include_repo_root_config=True,
+        strict_plugin_default=True,
+    )
     return min(layer_cap, bus_cap)
 
 

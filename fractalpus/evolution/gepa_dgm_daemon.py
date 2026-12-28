@@ -1230,11 +1230,22 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
             deltas = _compute_metric_deltas(outcome, config.baseline_receipt)
             if outcome.verdict == "IMMUTABLE_RAIL_BLOCK":
                 verdict = "REJECT"
-                violation_type = "immutable_rail_violation"
+                cand_text = (
+                    config.candidate_after_texts[idx]
+                    if idx < len(config.candidate_after_texts)
+                    else (outcome.rationale or "")
+                )
+                _sw_ok, sw_vtype, sw_reason = _run_shadow_worktree_check(
+                    config, repo_root, ops_dir, outcome.target_path, cand_text
+                )
+                violation_type = sw_vtype or "immutable_rail_violation"
                 reason = (
-                    ",".join(outcome.firewall_violations)
-                    if outcome.firewall_violations
-                    else "immutable_rails_failed"
+                    sw_reason
+                    or (
+                        ",".join(outcome.firewall_violations)
+                        if outcome.firewall_violations
+                        else "immutable_rails_failed"
+                    )
                 )
                 rejected_count += 1
             elif outcome.verdict in {"DUPLICATE_REJECTED_SKIP", "DUPLICATE_SKIPPED"}:

@@ -729,10 +729,10 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
         "gear_default": "cruise",
         "gear_auto_transmission": True,
         "pcp_rotation_compactions": 1,
-        "shift_l0_yellow_turns": 38,
-        "shift_l0_red_turns": 50,
-        "shift_sub_l0_yellow_turns": 36,
-        "shift_sub_l0_red_turns": 48,
+        "shift_l0_yellow_turns": 150,
+        "shift_l0_red_turns": 175,
+        "shift_sub_l0_yellow_turns": 150,
+        "shift_sub_l0_red_turns": 175,
         "sniper_max_files": 20,
         "models": {
             "l0": "gemini-4-neon-xhigh",
@@ -768,18 +768,18 @@ def _read_config_defaults(repo_root: Path) -> dict[str, Any]:
             "sniper_max_files": 20,
         },
         "shift_budgets": {
-            "yellow_steps": 180,
-            "red_steps": 250,
-            "yellow_turns": 36,
-            "red_turns": 48,
+            "yellow_steps": 900,
+            "red_steps": 1050,
+            "yellow_turns": 150,
+            "red_turns": 175,
             "yellow_transcript_mb": 1.5,
             "red_transcript_mb": 2.5,
             "pcp_rotation_compactions": 1,
             "by_level": {
-                "L0": {"yellow_turns": 38, "red_turns": 50, "yellow_steps": 200, "red_steps": 270},
-                "L1": {"yellow_turns": 36, "red_turns": 48, "yellow_steps": 180, "red_steps": 250},
-                "L2": {"yellow_turns": 36, "red_turns": 48, "yellow_steps": 180, "red_steps": 250},
-                "L3": {"yellow_turns": 36, "red_turns": 48, "yellow_steps": 180, "red_steps": 250},
+                "L0": {"yellow_turns": 150, "red_turns": 175, "yellow_steps": 900, "red_steps": 1050},
+                "L1": {"yellow_turns": 150, "red_turns": 175, "yellow_steps": 900, "red_steps": 1050},
+                "L2": {"yellow_turns": 150, "red_turns": 175, "yellow_steps": 900, "red_steps": 1050},
+                "L3": {"yellow_turns": 150, "red_turns": 175, "yellow_steps": 900, "red_steps": 1050},
             },
         },
     }
@@ -1436,10 +1436,10 @@ def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
     blood_crate_count = int(facts.get("blood_crate_count", 0))
     sniper_max_files = int(facts.get("sniper_max_files", 20))
     registered_organs_count = int(facts.get("registered_organs_count", 0))
-    l0_y = facts.get("shift_l0_yellow_turns", 50)
-    l0_r = facts.get("shift_l0_red_turns", 60)
-    sub_y = facts.get("shift_sub_l0_yellow_turns", 15)
-    sub_r = facts.get("shift_sub_l0_red_turns", 20)
+    l0_y = facts.get("shift_l0_yellow_turns", 150)
+    l0_r = facts.get("shift_l0_red_turns", 175)
+    sub_y = facts.get("shift_sub_l0_yellow_turns", 150)
+    sub_r = facts.get("shift_sub_l0_red_turns", 175)
     auto_tx = "default-ON" if facts.get("gear_auto_transmission", True) else "default-OFF"
     models = facts.get("models") or {}
     m_l0 = models.get("l0", "gemini-4-neon-xhigh")
@@ -1569,10 +1569,10 @@ def _render_architecture_runtime_snapshot(facts: dict[str, Any]) -> str:
     blood_crate_count = int(facts.get("blood_crate_count", 0))
     organs_count = int(facts.get("registered_organs_count", 0))
     sniper_max_files = int(facts.get("sniper_max_files", 20))
-    l0_y = facts.get("shift_l0_yellow_turns", 50)
-    l0_r = facts.get("shift_l0_red_turns", 60)
-    sub_y = facts.get("shift_sub_l0_yellow_turns", 15)
-    sub_r = facts.get("shift_sub_l0_red_turns", 20)
+    l0_y = facts.get("shift_l0_yellow_turns", 150)
+    l0_r = facts.get("shift_l0_red_turns", 175)
+    sub_y = facts.get("shift_sub_l0_yellow_turns", 150)
+    sub_r = facts.get("shift_sub_l0_red_turns", 175)
     auto_tx = "default-ON" if facts.get("gear_auto_transmission", True) else "default-OFF"
     models = facts.get("models") or {}
     m_l0 = models.get("l0", "gemini-4-neon-xhigh")
@@ -1644,10 +1644,10 @@ def _render_readme_live_metrics(facts: dict[str, Any]) -> str:
     blood_crate_count = int(facts.get("blood_crate_count", 0))
     organs_count = int(facts.get("registered_organs_count", 0))
     sniper_max_files = int(facts.get("sniper_max_files", 20))
-    l0_y = facts.get("shift_l0_yellow_turns", 50)
-    l0_r = facts.get("shift_l0_red_turns", 60)
-    sub_y = facts.get("shift_sub_l0_yellow_turns", 15)
-    sub_r = facts.get("shift_sub_l0_red_turns", 20)
+    l0_y = facts.get("shift_l0_yellow_turns", 150)
+    l0_r = facts.get("shift_l0_red_turns", 175)
+    sub_y = facts.get("shift_sub_l0_yellow_turns", 150)
+    sub_r = facts.get("shift_sub_l0_red_turns", 175)
     gear_default = facts.get("gear_default", "cruise")
     auto_tx = "true" if facts.get("gear_auto_transmission", True) else "false"
     models = facts.get("models") or {}
@@ -1875,10 +1875,10 @@ def _render_config_defaults(facts: dict[str, Any]) -> str:
         "",
         "| Budget Metric | Default |",
         "| :--- | :--- |",
-        f"| `yellow_steps` / `red_steps` | `{sb.get('yellow_steps', 75)}` / `{sb.get('red_steps', 100)}` |",
-        f"| `yellow_turns` / `red_turns` (default) | `{sb.get('yellow_turns', 15)}` / `{sb.get('red_turns', 20)}` |",
-        f"| `by_level.L0` (`yellow_turns` / `red_turns`) | `{facts.get('shift_l0_yellow_turns', 50)}` / `{facts.get('shift_l0_red_turns', 60)}` |",
-        f"| `by_level.L1–L3` (`yellow_turns` / `red_turns`) | `{facts.get('shift_sub_l0_yellow_turns', 15)}` / `{facts.get('shift_sub_l0_red_turns', 20)}` |",
+        f"| `yellow_steps` / `red_steps` | `{sb.get('yellow_steps', 900)}` / `{sb.get('red_steps', 1050)}` |",
+        f"| `yellow_turns` / `red_turns` (default) | `{sb.get('yellow_turns', 150)}` / `{sb.get('red_turns', 175)}` |",
+        f"| `by_level.L0` (`yellow_turns` / `red_turns`) | `{facts.get('shift_l0_yellow_turns', 150)}` / `{facts.get('shift_l0_red_turns', 175)}` |",
+        f"| `by_level.L1–L3` (`yellow_turns` / `red_turns`) | `{facts.get('shift_sub_l0_yellow_turns', 150)}` / `{facts.get('shift_sub_l0_red_turns', 175)}` |",
         f"| `yellow_transcript_mb` / `red_transcript_mb` | `{sb.get('yellow_transcript_mb', 1.0)}` MB / `{sb.get('red_transcript_mb', 2.5)}` MB |",
         f"| `pcp_rotation_compactions` | `{facts.get('pcp_rotation_compactions', 1)}` |",
     ])

@@ -626,6 +626,9 @@ class NativeHotPathDispatcher:
             verdict_verified_parity=False,
             reason=reason,
         )
+        if reason == "env_opt_out":
+            fallback_action = "dispatch_env_opt_out"
+            fallback_effective = True
         _emit_dispatcher_decision_effect(
             action=fallback_action,
             before=f"dispatch_pending:{domain}",

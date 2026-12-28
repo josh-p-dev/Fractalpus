@@ -43,11 +43,15 @@ def _load_native_policy() -> Any:
             / "native_cutover"
             / "policy.py"
         )
-        spec = importlib.util.spec_from_file_location("_fractalpus_native_policy", policy_path)
+        mod_name = "_fractalpus_native_policy"
+        existing = sys.modules.get(mod_name)
+        if existing is not None:
+            return existing
+        spec = importlib.util.spec_from_file_location(mod_name, policy_path)
         if spec is None or spec.loader is None:
             raise ImportError(f"Unable to load native dispatch policy from {policy_path}")
         mod = importlib.util.module_from_spec(spec)
-        sys.modules["_fractalpus_native_policy"] = mod
+        sys.modules[mod_name] = mod
         spec.loader.exec_module(mod)
         return mod
 

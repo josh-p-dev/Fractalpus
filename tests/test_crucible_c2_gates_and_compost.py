@@ -122,29 +122,29 @@ def test_elegance_clean_module_scores_100_with_accurate_metrics(tmp_path: Path) 
 
 
 def test_elegance_function_length_p2_and_p1_penalties(tmp_path: Path) -> None:
-    """Function length thresholds emit P2 above limit and P1 above 1.5x limit."""
-    p2_path = _write_py(tmp_path, "len_p2.py", _make_long_function("medium_fn", 10))
-    p2_report = elegance_gate.analyze_file_elegance(p2_path, max_func_lines=10)
+    """Behavioral nesting thresholds emit P2 above limit and P1 above limit + 2."""
+    p2_path = _write_py(tmp_path, "nest_pen_p2.py", _make_nested_function("medium_fn", 5))
+    p2_report = elegance_gate.analyze_file_elegance(p2_path, max_nesting=4)
     assert p2_report["p1_count"] == 0
     assert p2_report["p2_count"] == 1
-    assert p2_report["findings"][0]["rule"] == "function_too_long"
+    assert p2_report["findings"][0]["rule"] == "excessive_nesting"
     assert p2_report["findings"][0]["severity"] == "p2"
     assert p2_report["elegance_score"] == 95
 
-    p1_path = _write_py(tmp_path, "len_p1.py", _make_long_function("huge_fn", 15))
-    p1_report = elegance_gate.analyze_file_elegance(p1_path, max_func_lines=10)
+    p1_path = _write_py(tmp_path, "nest_pen_p1.py", _make_nested_function("huge_fn", 7))
+    p1_report = elegance_gate.analyze_file_elegance(p1_path, max_nesting=4)
     assert p1_report["p1_count"] == 1
     assert p1_report["p2_count"] == 0
-    assert p1_report["findings"][0]["rule"] == "function_too_long"
+    assert p1_report["findings"][0]["rule"] == "excessive_nesting"
     assert p1_report["findings"][0]["severity"] == "p1"
     assert p1_report["elegance_score"] == 85
 
 
 def test_elegance_score_clamps_to_zero(tmp_path: Path) -> None:
     """Score penalty formula clamps at 0 when many P1 findings accumulate."""
-    funcs = "\n".join(_make_long_function(f"long_{i}", 18) for i in range(8))
+    funcs = "\n".join(_make_nested_function(f"deep_{i}", 7) for i in range(8))
     path = _write_py(tmp_path, "many_p1.py", funcs)
-    report = elegance_gate.analyze_file_elegance(path, max_func_lines=10, min_dup_lines=0)
+    report = elegance_gate.analyze_file_elegance(path, max_nesting=4, min_dup_lines=0)
     assert report["p1_count"] == 8
     assert report["elegance_score"] == 0
 
@@ -285,7 +285,7 @@ def test_elegance_fail_closed_error_paths(tmp_path: Path) -> None:
 def test_audit_changed_elegance_strict_non_strict_and_empty(tmp_path: Path) -> None:
     """audit_changed_elegance enforces strict/non-strict rules and blocking errors."""
     p2_path = _write_py(tmp_path, "p2_only.py", "def no_doc() -> int:\n    return 1\n")
-    p1_path = _write_py(tmp_path, "p1_long.py", _make_long_function("too_long", 100))
+    p1_path = _write_py(tmp_path, "p1_deep.py", _make_nested_function("too_deep", 7))
     syntax_path = _write_py(tmp_path, "broken.py", "def oops(:\n    pass\n")
 
     empty_rep = elegance_gate.audit_changed_elegance(tmp_path, files=[], strict=True)

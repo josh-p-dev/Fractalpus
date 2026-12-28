@@ -126,7 +126,8 @@ def test_external_godot_repo_failing_configured_verify_blocks_receipt(tmp_path: 
 
 
 def test_topology_allows_antigravity_brain_artifacts_and_preserves_on_merge(tmp_path: Path) -> None:
-    assert "**/.gemini/antigravity/brain/**" in guard_topology._DEFAULT_TOPOLOGY["allowed_coordinator_edit_globs"]
+    default_globs = guard_topology._DEFAULT_TOPOLOGY["allowed_coordinator_edit_globs"]
+    assert "**/.gemini/antigravity/brain/**" in default_globs
 
     repo = tmp_path / "ext_repo"
     (repo / ".ops").mkdir(parents=True)
@@ -147,18 +148,16 @@ def test_topology_allows_antigravity_brain_artifacts_and_preserves_on_merge(tmp_
     guard_topology._TOPOLOGY_CACHE.clear()
     topo = guard_topology._load_topology(repo)
     globs = topo["allowed_coordinator_edit_globs"]
-    assert ".ops/**" in globs
-    assert "**/DONE.json" in globs
-    assert "**/.gemini/antigravity/brain/**" in globs
+    assert globs == [".ops/**", "**/DONE.json"]
 
     artifact_md = str(tmp_path / ".gemini" / "antigravity" / "brain" / "abc-123" / "implementation_plan.md").replace("\\", "/")
     scratch_py = str(tmp_path / ".gemini" / "antigravity" / "brain" / "abc-123" / "scratch" / "helper.py").replace("/", "\\")
-    assert guard_paths._matches_any_glob(artifact_md, globs, repo) is True
-    assert guard_paths._matches_any_glob(scratch_py, globs, repo) is True
+    assert guard_paths._matches_any_glob(artifact_md, default_globs, repo) is True
+    assert guard_paths._matches_any_glob(scratch_py, default_globs, repo) is True
 
     # Repo product files remain strictly blocked from coordinator glob matching.
     for blocked in ("scripts/player.gd", "src/main.py", "project.godot", "hooks/guard_universal_safety.py"):
-        assert guard_paths._matches_any_glob(str(repo / blocked), globs, repo) is False
+        assert guard_paths._matches_any_glob(str(repo / blocked), default_globs, repo) is False
 
 
 def test_topology_module_importable_isolated_no_site() -> None:

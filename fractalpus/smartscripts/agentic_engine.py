@@ -1235,8 +1235,18 @@ class SmartScriptAgenticEngine:
         context: Mapping[str, Any] | None = None,
         initial_files: Sequence[str] | None = None,
         output_schema: Mapping[str, Any] | None = None,
+        repo_root: Path | str | None = None,
     ) -> AgenticEngineReceipt:
         """Execute a multi-turn tool-calling run for ``goal`` and return a receipt."""
+        if repo_root is not None:
+            override_root = Path(repo_root).resolve()
+            if override_root != self.repo_root:
+                return self.clone(repo_root=override_root, toolset=None).run(
+                    goal,
+                    context=context,
+                    initial_files=initial_files,
+                    output_schema=output_schema,
+                )
         t0 = time.perf_counter()
         client = self._resolve_client()
 

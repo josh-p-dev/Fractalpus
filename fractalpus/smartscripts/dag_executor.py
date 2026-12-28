@@ -21,7 +21,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, is_dataclass
 import inspect
 import json
 import os
@@ -580,6 +580,7 @@ class HybridDagExecutor:
         subplaybook_composer: Any | None = None,
         s2_handler: Callable[..., Any] | None = None,
         embedded_s2_fn: Callable[..., dict[str, Any]] | None = None,
+        agentic_engine: Any | None = None,
         openrouter_base_url: str | None = None,
         ask_pack_fn: Callable[..., Any] | None = None,
         budget_ledger: BudgetLedger | None = None,
@@ -626,6 +627,7 @@ class HybridDagExecutor:
         self.subplaybook_composer = subplaybook_composer
         self.s2_handler = s2_handler
         self.embedded_s2_fn = embedded_s2_fn
+        self.agentic_engine = agentic_engine
         self.openrouter_base_url = openrouter_base_url
         self.ask_pack_fn = ask_pack_fn
         self.budget_ledger = budget_ledger
@@ -809,6 +811,8 @@ class HybridDagExecutor:
                                 modality, action = "system2_escalate", "escalate"
                             elif nr.execution_tier == "tier_2_5_embedded_s2":
                                 modality, action = "system2_escalate", "solve"
+                            elif nr.execution_tier == "tier_2_5_agentic_explore":
+                                modality, action = "system2_escalate", "explore"
                             elif nr.node_kind == "call":
                                 modality, action = "smartscript", "call"
                             else:
@@ -1139,6 +1143,17 @@ class HybridDagExecutor:
 
             if node.kind == "embedded_s2":
                 receipt = self._run_embedded_s2_node(
+                    node,
+                    wave_index=wave_index,
+                    context=context,
+                    outputs=outputs,
+                    node_breakers=node_breakers,
+                    t0=t0,
+                )
+                return receipt, new_skips
+
+            if node.kind == "agentic_explore":
+                receipt = self._run_agentic_explore_node(
                     node,
                     wave_index=wave_index,
                     context=context,
@@ -1851,6 +1866,149 @@ class HybridDagExecutor:
             breaker_results=node_breakers,
             output=output_payload,
             cache_hit=cache_hit,
+        )
+
+    def _run_agentic_explore_node(
+        self,
+        node: DagNode,
+        *,
+        wave_index: int,
+        context: Mapping[str, Any],
+        outputs: Mapping[str, Any],
+        node_breakers: list[dict[str, Any]],
+        t0: float,
+    ) -> NodeExecutionReceipt:
+        spec = node.spec
+        engine_context = {**context, **outputs}
+        goal = str(spec.get("goal") or spec.get("prompt") or "")
+        initial_files = spec.get("initial_files")
+        output_schema = spec.get("output_schema")
+        system_prompt = spec.get("system_prompt")
+        model = spec.get("model")
+        jev_pre_gate = spec.get("jev_pre_gate")
+        jev_final_check = spec.get("jev_final_check")
+        toolset = spec.get("toolset")
+
+        if self.agentic_engine is not None:
+            if hasattr(self.agentic_engine, "run") and callable(self.agentic_engine.run):
+                raw_result = self.agentic_engine.run(
+                    goal,
+                    context=engine_context,
+                    initial_files=initial_files,
+                    output_schema=output_schema,
+                )
+            else:
+                raw_result = self.agentic_engine(
+                    goal,
+                    context=engine_context,
+                    initial_files=initial_files,
+                    output_schema=output_schema,
+                    node=node,
+                )
+        else:
+            try:
+                from fractalpus.smartscripts.agentic_engine import SmartScriptAgenticEngine
+            except ImportError as exc:
+                return NodeExecutionReceipt(
+                    node_id=node.id,
+                    node_kind=node.kind,
+                    wave_index=wave_index,
+                    execution_tier="tier_2_5_agentic_explore",
+                    status="escalated",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    tri_state="escalate",
+                    breaker_results=node_breakers,
+                    output={
+                        "g8_verdict": "escalate",
+                        "status": "intelligence_unavailable",
+                        "error": str(exc),
+                    },
+                    error=f"agentic_engine_unavailable: {exc}",
+                )
+
+            engine_kwargs: dict[str, Any] = {
+                "repo_root": self.repo_root if self.repo_root is not None else "."
+            }
+            for key, val in (
+                ("toolset", toolset),
+                ("system_prompt", system_prompt),
+                ("model", model),
+                ("jev_pre_gate", jev_pre_gate),
+                ("jev_final_check", jev_final_check),
+            ):
+                if val is not None:
+                    engine_kwargs[key] = val
+            engine = SmartScriptAgenticEngine(**engine_kwargs)
+            raw_result = engine.run(
+                goal,
+                context=engine_context,
+                initial_files=initial_files,
+                output_schema=output_schema,
+            )
+
+        if hasattr(raw_result, "to_dict") and callable(raw_result.to_dict):
+            receipt_dict = dict(raw_result.to_dict())
+        elif is_dataclass(raw_result) and not isinstance(raw_result, type):
+            receipt_dict = asdict(raw_result)
+        elif isinstance(raw_result, Mapping):
+            receipt_dict = dict(raw_result)
+        else:
+            receipt_dict = {"status": "error", "result": str(raw_result)}
+
+        rec_status = str(receipt_dict.get("status") or "")
+        if rec_status == "ok":
+            node_status = "ok"
+            g8_verdict = "proceed"
+            tri_state = "proceed"
+            err: str | None = None
+        elif rec_status in {"intelligence_unavailable", "escalated"}:
+            node_status = "escalated"
+            g8_verdict = "escalate"
+            tri_state = "escalate"
+            err = str(receipt_dict.get("error") or receipt_dict.get("reason") or rec_status)
+        else:
+            node_status = "escalated"
+            g8_verdict = "hold"
+            tri_state = "hold"
+            err = str(receipt_dict.get("error") or receipt_dict.get("reason") or rec_status or "non_ok_status")
+
+        in_tok = int(receipt_dict.get("input_tokens") or 0)
+        out_tok = int(receipt_dict.get("output_tokens") or 0)
+        raw_total_tok = receipt_dict.get("tokens_used")
+        tokens_used = int(raw_total_tok) if raw_total_tok is not None else (in_tok + out_tok)
+        est_cost = float(receipt_dict.get("estimated_cost_usd") or 0.0)
+        model_id_val = receipt_dict.get("served_model") or receipt_dict.get("model")
+        model_id = str(model_id_val) if model_id_val is not None else None
+
+        jev_call_ids = receipt_dict.get("jev_call_ids")
+        if isinstance(jev_call_ids, Sequence) and not isinstance(jev_call_ids, (str, bytes)) and len(jev_call_ids) > 0:
+            jev_call_id = str(jev_call_ids[0]) if jev_call_ids[0] is not None else None
+        else:
+            raw_jev_id = receipt_dict.get("jev_call_id")
+            jev_call_id = str(raw_jev_id) if raw_jev_id is not None else None
+
+        return NodeExecutionReceipt(
+            node_id=node.id,
+            node_kind=node.kind,
+            wave_index=wave_index,
+            execution_tier="tier_2_5_agentic_explore",
+            status=node_status,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            tokens_used=tokens_used,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            estimated_cost_usd=est_cost,
+            jev_call_id=jev_call_id,
+            model_id=model_id,
+            tri_state=tri_state,
+            breaker_results=node_breakers,
+            output={
+                "g8_verdict": g8_verdict,
+                "status": rec_status,
+                "model": model_id,
+                "agentic_receipt": receipt_dict,
+            },
+            error=err,
         )
 
     def _run_escalate_s2_node(

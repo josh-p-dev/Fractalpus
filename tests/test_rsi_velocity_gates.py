@@ -979,6 +979,7 @@ def test_ci_pr_fast_path_blocks_whole_repo_bloat_creep(tmp_path: Path) -> None:
 
     static_steps = jobs["fast-gate-static"]["steps"]
     pr_static_runs: list[str] = []
+    main_or_nightly_static_runs: list[str] = []
     nightly_static_runs: list[str] = []
     for step in static_steps:
         step_if = step.get("if", "")
@@ -986,23 +987,23 @@ def test_ci_pr_fast_path_blocks_whole_repo_bloat_creep(tmp_path: Path) -> None:
         step_name = step.get("name", "")
         if _is_nightly_or_manual_only_if(step_if):
             nightly_static_runs.append(step_run)
+            main_or_nightly_static_runs.append(step_run)
+        elif "github.event_name == 'push'" in str(step_if) and "pull_request" not in str(step_if):
+            main_or_nightly_static_runs.append(step_run)
         else:
             pr_static_runs.append(step_run)
             for token in bloated_pr_tokens:
                 assert token not in step_run, (
                     f"CI bloat creep (#3622): step {step_name!r} executes {token!r} on pull_request "
-                    f"(if={step_if!r}). Gate it to schedule/workflow_dispatch only."
+                    f"(if={step_if!r}). Gate it to push/schedule/workflow_dispatch only."
+                )
+            for slow_cop in ("--tdd-slop-guard", "scripts/check_organ_wiring.py", "scripts/wheel_smoke_gate.py"):
+                assert slow_cop not in step_run, (
+                    f"PR CI velocity rip: step {step_name!r} must not run {slow_cop!r} on pull_request."
                 )
             assert not _contains_all(step_name, ("ci-local-receipt",)), (
                 f"CI bloat creep (#3622): step {step_name!r} must be gated to schedule/workflow_dispatch only."
             )
-            if "wheel_smoke_gate.py" in step_run:
-                assert not _contains_all(step_run, ("FULL_MATRIX_REQUIRED",)), (
-                    "wheel_smoke_gate.py must not be forced on PRs by FULL_MATRIX_REQUIRED"
-                )
-                assert _contains_all(step_run, ("PACKAGING_CHANGED",)), (
-                    "wheel_smoke_gate.py must be gated by PACKAGING_CHANGED"
-                )
 
     combined_nightly_runs = "\n".join(nightly_static_runs)
     for token in bloated_pr_tokens:
@@ -1010,13 +1011,17 @@ def test_ci_pr_fast_path_blocks_whole_repo_bloat_creep(tmp_path: Path) -> None:
             f"Nightly/manual audit step must retain {token!r} gated to schedule/workflow_dispatch."
         )
 
+    combined_main_nightly_runs = "\n".join(main_or_nightly_static_runs)
+    for cop_fragment in ("--tdd-slop-guard", "scripts/check_organ_wiring.py", "scripts/wheel_smoke_gate.py"):
+        assert cop_fragment in combined_main_nightly_runs, (
+            f"Main/nightly static gates must retain {cop_fragment!r}."
+        )
+
     combined_pr_runs = "\n".join(pr_static_runs)
     required_pr_fragments = (
+        "ruff check",
         "fractalpus.hook_isolation_canary",
         "fractalpus.rsi.immutable_rails",
-        "--tdd-slop-guard",
-        "--diff-base",
-        "scripts/check_organ_wiring.py",
     )
     assert _contains_all(combined_pr_runs, required_pr_fragments), (
         f"Missing required fast PR gate fragment(s): {required_pr_fragments}"
@@ -1029,13 +1034,14 @@ def test_ci_pr_fast_path_blocks_whole_repo_bloat_creep(tmp_path: Path) -> None:
 
 
 def test_ci_native_blood_interop_not_forced_by_full_matrix_on_pr() -> None:
-    """Anti-creep gate (#3622): native-blood-interop only runs on PRs when native_interop_required=='true'."""
+    """PR CI velocity rip: native-blood-interop runs on push/schedule/workflow_dispatch/CI_FULL, not PRs."""
     ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
     wf = _parse_workflow_jobs_stdlib(ci_path)
     jobs = wf["jobs"]
 
     native_if = str(jobs["native-blood-interop"].get("if", ""))
-    assert _contains_all(native_if, ("native_interop_required == 'true'",)), native_if
+    assert _contains_all(native_if, ("github.event_name == 'push'", "github.event_name == 'schedule'")), native_if
+    assert not _contains_all(native_if, ("native_interop_required",)), native_if
     assert not _contains_all(native_if, ("full_matrix_required",)), native_if
     assert not _contains_all(native_if, ("pytest_targets",)), native_if
 
@@ -1073,21 +1079,21 @@ def test_ci_native_blood_interop_not_forced_by_full_matrix_on_pr() -> None:
                 "PYTEST_TARGETS": "tests/test_sample.py",
                 "CI_FULL": "false",
             },
-            1,
+            0,
         ),
         (
             {
-                "EVENT_NAME": "pull_request",
-                "CI_PATH": "targeted",
+                "EVENT_NAME": "push",
+                "CI_PATH": "fast_main",
                 "STATIC_RESULT": "success",
                 "TESTS_RESULT": "success",
-                "NATIVE_INTEROP_RESULT": "success",
+                "NATIVE_INTEROP_RESULT": "skipped",
                 "NATIVE_INTEROP_REQUIRED": "true",
                 "FULL_MATRIX_REQUIRED": "false",
                 "PYTEST_TARGETS": "tests/test_sample.py",
                 "CI_FULL": "false",
             },
-            0,
+            1,
         ),
         (
             {

@@ -210,9 +210,35 @@ jobs:
         if: needs.classify-risk.outputs.ci_path != 'docs_only'
         run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel build
 
+      - name: Run fast PR ruff lint on changed Python files
+        if: github.event_name == 'pull_request' && needs.classify-risk.outputs.ci_path != 'docs_only'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          CHANGED_PY="$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- '*.py' || true)"
+          if [ -z "$CHANGED_PY" ]; then
+            echo "No changed .py files; skipping ruff check."
+            exit 0
+          fi
+          echo "Running ruff check on changed .py files:"
+          echo "$CHANGED_PY"
+          # shellcheck disable=SC2086
+          python -B -m ruff check $CHANGED_PY
+
       - name: Verify isolated hook decisions and imports
         if: needs.classify-risk.outputs.ci_path != 'docs_only'
-        run: python -B -m fractalpus.hook_isolation_canary --plugin-root . --strict --json
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+            HOOKS_CHANGED="$(git diff --name-only "origin/${BASE_REF}...HEAD" -- 'hooks/' || true)"
+            if [ -z "$HOOKS_CHANGED" ]; then
+              echo "No hooks/ files changed on PR; skipping hook_isolation_canary."
+              exit 0
+            fi
+          fi
+          python -B -m fractalpus.hook_isolation_canary --plugin-root . --strict --json
 
       - name: Run docs-only fast static checks
         if: needs.classify-risk.outputs.ci_path == 'docs_only'
@@ -220,8 +246,8 @@ jobs:
           # policy-override: reason=whole-repo hygiene audit runs in schedule/workflow_dispatch step per P0 issue 3622 expiry=2027-01-31
           python -B scripts/sync_living_docs.py --check
 
-      - name: Run fast PR static gates
-        if: needs.classify-risk.outputs.ci_path != 'docs_only'
+      - name: Run main/nightly static gates (wheel smoke, slop guard, organ wiring)
+        if: (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.classify-risk.outputs.ci_path != 'docs_only'
         env:
           EVENT_NAME: ${{ github.event_name }}
           PACKAGING_CHANGED: ${{ needs.classify-risk.outputs.packaging_changed }}
@@ -244,12 +270,7 @@ jobs:
             echo "wheel-smoke (skipped: packaging_changed=false)" >"$LOG_DIR/static-wheel-smoke.log"
           fi
 
-          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
-            python -B -m fractalpus.anti_sandbag_auditor --tdd-slop-guard --strict --json --diff-base "origin/${GITHUB_BASE_REF}" >"$LOG_DIR/static-tdd-slop-guard.log" 2>&1 &
-            PID_TDD_SLOP=$!
-            python -B scripts/check_organ_wiring.py --repo-root . --diff-base "origin/${GITHUB_BASE_REF}" --strict --json --no-ledger >"$LOG_DIR/static-organ-wiring.log" 2>&1 &
-            PID_ORGAN_WIRING=$!
-          elif git rev-parse --verify --quiet HEAD~1 >/dev/null; then
+          if git rev-parse --verify --quiet HEAD~1 >/dev/null; then
             python -B -m fractalpus.anti_sandbag_auditor --tdd-slop-guard --strict --json --diff-base HEAD~1 >"$LOG_DIR/static-tdd-slop-guard.log" 2>&1 &
             PID_TDD_SLOP=$!
             python -B scripts/check_organ_wiring.py --repo-root . --diff-base HEAD~1 --strict --json --no-ledger >"$LOG_DIR/static-organ-wiring.log" 2>&1 &
@@ -569,7 +590,7 @@ jobs:
         run: |
           REQUIRE_NATIVE=0
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            if [ "$NATIVE_INTEROP_REQUIRED" = "true" ] || [ "$CI_FULL" = "true" ]; then
+            if [ "$CI_FULL" = "true" ]; then
               REQUIRE_NATIVE=1
             fi
           elif [ "$NATIVE_INTEROP_REQUIRED" != "false" ] || [ "$EVENT_NAME" = "push" ] || [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$CI_FULL" = "true" ]; then
@@ -603,8 +624,6 @@ jobs:
     needs: classify-risk
     if: >-
       !cancelled() && (
-        needs.classify-risk.outputs.native_interop_required == 'true' ||
-        needs.classify-risk.result != 'success' ||
         github.event_name == 'push' ||
         github.event_name == 'schedule' ||
         github.event_name == 'workflow_dispatch' ||

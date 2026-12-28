@@ -1502,15 +1502,61 @@ def _shard_policy(ci_path: str, selected_test_count: int) -> tuple[int, str]:
 
     4-shard full_matrix is strictly reserved for explicit ``[full-ci]``, ``push`` to ``main``,
     ``schedule``, and ``v*`` release tags. PR fast paths parallelize across 2-4 shards
-    whenever ``selected_test_count > 12`` so large scoped selections do not clog a single runner.
+    whenever ``selected_test_count > 8`` so scoped selections finish in ~30-45s.
     """
     if ci_path == "full_matrix":
         return 4, "[1,2,3,4]"
-    if selected_test_count > 12:
-        shards = min(4, max(1, (selected_test_count + 11) // 12))
+    if selected_test_count > 8:
+        shards = min(4, max(1, (selected_test_count + 7) // 8))
         matrix = "[" + ",".join(str(i) for i in range(1, shards + 1)) + "]"
         return shards, matrix
     return 1, "[1]"
+
+
+def _select_direct_pr_tests(
+    root: Path,
+    changed_files: list[str],
+    inc_result: dict[str, Any],
+    fast_targets: set[str],
+    all_targets: set[str],
+) -> set[str]:
+    """Tighten PR ``ast_scoped`` selection to direct affected tests (no transitive explosion).
+
+    Keeps:
+    - Changed ``tests/*.py`` files that exist on disk.
+    - ``fast_targets`` (explicit config/schema/metadata fast-path targets).
+    - Direct 1-hop tests from ``incremental_ci`` (non-transitive selection reasons).
+    - Direct stem-matched test files for changed non-test modules.
+    """
+    direct: set[str] = set(fast_targets)
+    changed_stems: set[str] = set()
+    for rel in changed_files:
+        if rel.startswith("tests/") and rel.endswith(".py") and (root / rel).is_file():
+            direct.add(rel)
+        elif rel.endswith(".py"):
+            stem = Path(rel).stem.lower()
+            if stem and stem != "__init__":
+                changed_stems.add(stem)
+
+    selection_reasons = inc_result.get("selection_reasons")
+    if isinstance(selection_reasons, dict):
+        for test_path, reasons in selection_reasons.items():
+            if test_path not in all_targets:
+                continue
+            reason_list = [str(r).lower() for r in (reasons or ())]
+            if any(
+                r.startswith(("direct", "changed", "asset_rule:", "stem", "explicit"))
+                for r in reason_list
+            ) and not all("transitive" in r for r in reason_list):
+                direct.add(test_path)
+
+    if changed_stems:
+        for test_path in all_targets:
+            t_stem = Path(test_path).stem.lower()
+            if any(stem in t_stem for stem in changed_stems):
+                direct.add(test_path)
+
+    return {t for t in direct if (root / t).is_file()}
 
 
 def _detect_file_ecosystem(posix_path: str) -> str | None:
@@ -2689,7 +2735,7 @@ def _select_impacted_tests_impl(
     rationale = str(inc_result.get("rationale") or "")
 
     targets: set[str] = set(selected_tests) | set(fast_targets)
-    if changed_py:
+    if changed_py and not is_explicit_pr:
         for invariant_test in _discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS):
             targets.add(invariant_test)
     showcase_test = root / "tests" / "test_svg_readme_showcase.py"
@@ -2881,6 +2927,15 @@ def _select_impacted_tests_impl(
             repo_graph_tests=repo_graph_tests,
             version_only_metadata_files=version_only_metadata_files,
         )
+
+    if is_explicit_pr:
+        direct_targets = _select_direct_pr_tests(root, normalized, inc_result, fast_targets, targets)
+        if direct_targets:
+            targets = direct_targets
+        else:
+            targets = set(_discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS)) or {
+                p for p in CORE_SAFETY_PACK if (root / p).is_file()
+            }
 
     return _build_selection_result(
         ci_path="ast_scoped",

@@ -3007,6 +3007,10 @@ def synthesize_and_attach_handoff_from_cid(
 
 def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     ob = resolve_org_bus(org_bus_mod)
+    if getattr(args, "fast_spawn", False) or os.environ.get("FRACTALPUS_FAST_SPAWN", "").strip() == "1":
+        from fractalpus.bus.fast_spawn import handle_launch_one_fast_spawn
+
+        return handle_launch_one_fast_spawn(args, ob=ob)
     with _launch_io_memo_scope(ob):
         return _cmd_launch_one_impl(args, ob=ob)
 
@@ -3965,6 +3969,7 @@ def register_launch_commands(subparsers, org_bus_mod=None):
     p_one.add_argument("--disk-block-gb", type=float, default=None, help="Override disk guard block threshold in GB")
     p_one.add_argument("--ignore-disk-guard", action="store_true", default=False, help="Downgrade disk guard block to a warning and proceed")
     p_one.add_argument("--no-worktree-pool", action="store_true", default=False, help="Disable multi-drive disk-aware worktree and cache pool spillover")
+    p_one.add_argument("--fast-spawn", action="store_true", default=False, help="Use daemon/warm-pool fast-spawn path with async enrichment")
     p_one.set_defaults(func=_cmd_launch_one)
 
     p_sniper = subparsers.add_parser("launch-sniper", allow_abbrev=False, help="Launch a direct L2 sniper conversation for a semantically isolated, single-subsystem fix (delegates to launch-one)")

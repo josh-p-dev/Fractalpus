@@ -115,6 +115,9 @@ from fractalpus.doctor_cells.mcp_smartscripts import (
     _check_smartscripts_integrity,
     _inspect_smartscripts_summary,
 )
+from fractalpus.doctor_cells.mojo_provenance import (
+    _check_sovereign_mojo_provenance,
+)
 from fractalpus.doctor_cells.native_blood import (
     _DEFAULT_MIN_UNIFIED_MCP_TOOLS,
     _NATIVE_SUMS_FILENAMES,
@@ -155,6 +158,7 @@ _CHECK_REGISTRY = {
     "train.hygiene": _check_train_hygiene,
     "config.banned_models": _check_config_banned_models,
     "env.path_shim_shadow": _check_env_path_shim_shadow,
+    "sovereign.mojo_provenance": _check_sovereign_mojo_provenance,
     **build_check_registry(),
 }
 

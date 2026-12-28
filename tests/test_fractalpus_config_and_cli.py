@@ -452,7 +452,7 @@ def test_fractal_topology_guard_enforcement(tmp_path: Path) -> None:
     # 4. PreInvocation turn-start reminder for L0/L1 and L2->L3 contract, silent on invocationNum > 0
     rem = fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L0", "invocationNum": 0})
     rem_msg = rem["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert rem_msg.startswith("[FRACTAL-TOPOLOGY GUARD] L0 | GREEN | delegate via fractalpus bus launch-one")
+    assert rem_msg.startswith("[FRACTAL-TOPOLOGY GUARD] L0 | UNKNOWN | delegate via fractalpus bus launch-one")
     assert "\n" not in rem_msg
     rem_pc = fractal_topology_guard.handle_payload(
         {"cwd": cwd, "level": "L0", "invocationNum": 1, "postCompaction": True}
@@ -465,7 +465,7 @@ def test_fractal_topology_guard_enforcement(tmp_path: Path) -> None:
     assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L0", "invocationNum": 1}) == {}
     l2_rem = fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L2", "invocationNum": 0})
     l2_rem_msg = l2_rem["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert l2_rem_msg.startswith("[FRACTAL-TOPOLOGY GUARD] L2 | GREEN |")
+    assert l2_rem_msg.startswith("[FRACTAL-TOPOLOGY GUARD] L2 | UNKNOWN |")
     assert "\n" not in l2_rem_msg
     l2_pc = fractal_topology_guard.handle_payload(
         {"cwd": cwd, "level": "L2", "invocationNum": 1, "postCompaction": True}

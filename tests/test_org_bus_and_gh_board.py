@@ -1066,6 +1066,8 @@ def test_gh_board_create_with_and_without_epic_links_subissue(
 
     def fake_run_gh(args: list[str], stdin_text: str | None = None) -> str:
         gh_calls.append((args, stdin_text))
+        if args[:2] == ["issue", "list"]:
+            return "[]"
         if args[:2] == ["issue", "create"]:
             return "https://github.com/acme/demo-app/issues/42\n"
         if args[:3] == ["issue", "view", "42"]:
@@ -1109,13 +1111,14 @@ def test_gh_board_create_with_and_without_epic_links_subissue(
         "epic": 4,
     }
 
-    create_args, create_stdin = gh_calls[0]
+    assert gh_calls[0][0][:2] == ["issue", "list"]
+    create_args, create_stdin = gh_calls[1]
     assert create_args[:2] == ["issue", "create"]
     assert "--milestone" in create_args and "Wave 1" in create_args
     assert create_args.count("--label") == 3
     assert create_stdin == "Full mocked suite"
 
-    gql_args, gql_stdin = gh_calls[3]
+    gql_args, gql_stdin = gh_calls[4]
     assert gql_args == ["api", "graphql", "--input", "-"]
     gql_payload = json.loads(gql_stdin or "{}")
     assert "addSubIssue" in gql_payload["query"]

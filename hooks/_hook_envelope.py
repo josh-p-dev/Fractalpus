@@ -32,6 +32,12 @@ __all__ = [
     "resolve_ops_dir",
     "resolve_shifts_dir",
     "safe_cid",
+    "CanonicalIdentity",
+    "extract_host_instance_id",
+    "resolve_canonical_identity",
+    "resolve_canonical_cid",
+    "record_session_start_binding",
+    "resolve_session_start_binding",
     "file_lock",
     "atomic_write_json",
     "append_jsonl_locked",
@@ -113,33 +119,400 @@ _CID_ENV_VARS: tuple[str, ...] = (
     "CODEX_SESSION_ID",
 )
 
+_HOST_INSTANCE_PAYLOAD_KEYS: tuple[str, ...] = (
+    "hostInstanceId",
+    "host_instance_id",
+    "instanceId",
+    "instance_id",
+    "windowId",
+    "window_id",
+)
+
+_HOST_INSTANCE_ENV_VARS: tuple[str, ...] = (
+    "FRACTALPUS_HOST_INSTANCE_ID",
+    "ANTIGRAVITY_HOST_INSTANCE_ID",
+    "ANTIGRAVITY_LS_ADDRESS",
+)
+
+_SESSION_BINDINGS_FILENAME = ".session_host_bindings.json"
+
 _BRAIN_CID_PATH_RE = re.compile(r"[/\\]brain[/\\]([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:[/\\]|$)")
 
+_UUID_EXACT_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 
-def _extract_cid_from_payload(raw: dict[str, Any]) -> str:
-    """Extract conversation/session/cascade/trajectory ID across all harness payload shapes."""
-    for key in _CID_PAYLOAD_KEYS:
-        val = raw.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    for container_key in ("metadata", "context", "conversation", "session"):
-        sub = raw.get(container_key)
-        if isinstance(sub, dict):
-            for key in _CID_PAYLOAD_KEYS + ("id",):
-                val = sub.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
-    for path_key in ("artifactDirectoryPath", "artifact_dir", "transcriptPath", "transcript_path"):
-        pval = raw.get(path_key)
-        if isinstance(pval, str) and pval.strip():
-            m = _BRAIN_CID_PATH_RE.search(pval)
-            if m:
-                return m.group(1)
-    for env_key in _CID_ENV_VARS:
+
+@dataclass(frozen=True)
+class CanonicalIdentity:
+    """Result of canonical conversation identity resolution across all hooks and autopilot."""
+
+    cid: str = ""
+    status: str = "unknown"  # "ok" | "unknown" | "conflict"
+    source: str = "none"  # "payload" | "path_ancestry" | "session_binding" | "conflict" | "none"
+    reason: str = ""
+    candidates: tuple[str, ...] = ()
+
+
+def _normalize_cid_for_cmp(cid: str) -> str:
+    cleaned = str(cid or "").strip()
+    if _UUID_EXACT_RE.match(cleaned):
+        return cleaned.lower()
+    return cleaned
+
+
+def _norm_workspace_path(path_val: str | Path) -> str:
+    try:
+        resolved = Path(path_val).expanduser().resolve()
+    except OSError:
+        resolved = Path(path_val).expanduser()
+    return os.path.normcase(str(resolved))
+
+
+def extract_host_instance_id(payload: dict[str, Any] | None) -> str:
+    """Extract a host-instance identifier from payload or host-instance env vars."""
+    if isinstance(payload, dict):
+        for key in _HOST_INSTANCE_PAYLOAD_KEYS:
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        for container_key in ("metadata", "context", "host", "session"):
+            sub = payload.get(container_key)
+            if isinstance(sub, dict):
+                for key in _HOST_INSTANCE_PAYLOAD_KEYS:
+                    val = sub.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+    for env_key in _HOST_INSTANCE_ENV_VARS:
         ev = os.environ.get(env_key, "").strip()
         if ev:
             return ev
     return ""
+
+
+def _candidate_workspace_roots(payload: dict[str, Any] | None) -> list[Path]:
+    if not isinstance(payload, dict):
+        return []
+    roots: list[Path] = []
+    seen: set[str] = set()
+    raw_candidates: list[Any] = [payload.get("cwd")]
+    for ws_key in ("workspacePaths", "workspace_paths", "workspace_roots"):
+        vals = payload.get(ws_key)
+        if isinstance(vals, list):
+            raw_candidates.extend(vals)
+        elif isinstance(vals, str):
+            raw_candidates.append(vals)
+    for item in raw_candidates:
+        if isinstance(item, str) and item.strip():
+            norm = _norm_workspace_path(item.strip())
+            if norm not in seen:
+                seen.add(norm)
+                roots.append(Path(item.strip()))
+    return roots
+
+
+@contextmanager
+def _strict_file_lock(lock_path: Path, timeout_s: float = 0.5) -> Iterator[None]:
+    """Exclusive cross-platform file lock that raises TimeoutError instead of entering unlocked."""
+    target = Path(lock_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    fh = open(target, "a+b")
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt  # type: ignore[import-not-found]
+
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"failed to acquire exclusive lock: {target}") from exc
+                    time.sleep(0.01)
+            yield
+            return
+        import fcntl  # type: ignore[import-not-found]
+
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"failed to acquire exclusive lock: {target}") from exc
+                time.sleep(0.01)
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt  # type: ignore[import-not-found]
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl  # type: ignore[import-not-found]
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+
+
+def record_session_start_binding(
+    ws_root: str | Path,
+    cid: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    host_instance_id: str | None = None,
+) -> bool:
+    """Persist a trusted SessionStart host-instance + workspace -> CID binding under `.ops/`.
+
+    Fails closed when exclusive locking cannot be acquired, and marks concurrent reuse of the
+    same host-instance + workspace by a different CID as ``ambiguous`` instead of silently
+    reassigning CID-less events to the newest session.
+    """
+    clean_cid = str(cid or "").strip()
+    if not clean_cid or clean_cid.lower() in ("default", "unknown"):
+        return False
+    norm_cid = _normalize_cid_for_cmp(clean_cid)
+    host_id = str(host_instance_id or extract_host_instance_id(payload) or "").strip()
+    if not host_id:
+        return False
+    try:
+        root_path = Path(ws_root).expanduser().resolve()
+    except OSError:
+        root_path = Path(ws_root).expanduser()
+    ops_dir = root_path / ".ops"
+    if not ops_dir.is_dir():
+        return False
+    binding_path = ops_dir / _SESSION_BINDINGS_FILENAME
+    lock_path = ops_dir / f".{_SESSION_BINDINGS_FILENAME}.lock"
+    norm_ws = _norm_workspace_path(root_path)
+    try:
+        with _strict_file_lock(lock_path, timeout_s=0.5):
+            existing = read_json_file(binding_path, default={})
+            data = dict(existing) if isinstance(existing, dict) else {}
+            bindings = dict(data.get("bindings")) if isinstance(data.get("bindings"), dict) else {}
+            prev = bindings.get(host_id)
+            if isinstance(prev, dict):
+                prev_ws = str(prev.get("workspace_root") or "").strip()
+                prev_cid = str(prev.get("cid") or "").strip()
+                prev_status = str(prev.get("status") or "ok").strip().lower()
+                same_ws = bool(prev_ws) and _norm_workspace_path(prev_ws) == norm_ws
+                if same_ws and (
+                    prev_status == "ambiguous"
+                    or (prev_cid and _normalize_cid_for_cmp(prev_cid) != norm_cid)
+                ):
+                    seen_cids = {
+                        str(c).strip()
+                        for c in (prev.get("cids") or [])
+                        if isinstance(c, str) and c.strip()
+                    }
+                    if prev_cid:
+                        seen_cids.add(prev_cid)
+                    seen_cids.add(clean_cid)
+                    bindings[host_id] = {
+                        "cid": "",
+                        "status": "ambiguous",
+                        "cids": sorted(seen_cids),
+                        "workspace_root": norm_ws,
+                        "updated_epoch": time.time(),
+                    }
+                    data["schema_version"] = 1
+                    data["bindings"] = bindings
+                    atomic_write_json(binding_path, data)
+                    return False
+            bindings[host_id] = {
+                "cid": clean_cid,
+                "status": "ok",
+                "workspace_root": norm_ws,
+                "updated_epoch": time.time(),
+            }
+            data["schema_version"] = 1
+            data["bindings"] = bindings
+            atomic_write_json(binding_path, data)
+        return True
+    except (OSError, TimeoutError):
+        return False
+
+
+def resolve_session_start_binding(
+    payload: dict[str, Any] | None,
+    *,
+    host_instance_id: str | None = None,
+) -> str:
+    """Resolve CID strictly via unambiguous SessionStart (host_instance_id + workspace_root) binding."""
+    if not isinstance(payload, dict):
+        return ""
+    host_id = str(host_instance_id or extract_host_instance_id(payload) or "").strip()
+    if not host_id:
+        return ""
+    for ws_cand in _candidate_workspace_roots(payload):
+        norm_ws = _norm_workspace_path(ws_cand)
+        ops_dir = ws_cand / ".ops"
+        binding_path = ops_dir / _SESSION_BINDINGS_FILENAME
+        if not binding_path.is_file():
+            continue
+        data = read_json_file(binding_path, default=None)
+        if not isinstance(data, dict):
+            continue
+        bindings = data.get("bindings")
+        if not isinstance(bindings, dict):
+            continue
+        entry = bindings.get(host_id)
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("status") or "ok").strip().lower() == "ambiguous":
+            return ""
+        entry_ws = str(entry.get("workspace_root") or "").strip()
+        entry_cid = str(entry.get("cid") or "").strip()
+        if not entry_ws or not entry_cid or entry_cid.lower() in ("default", "unknown"):
+            continue
+        if _norm_workspace_path(entry_ws) == norm_ws:
+            return entry_cid
+    return ""
+
+
+def resolve_canonical_identity(
+    payload: dict[str, Any] | None,
+    *,
+    allow_session_binding: bool = True,
+) -> CanonicalIdentity:
+    """Single canonical CID resolver shared across all hooks and autopilot rotation.
+
+    Precedence:
+      1. Explicit canonical CID from payload (including nested metadata/context/conversation/session)
+      2. Validated transcriptPath / artifactDirectoryPath ancestry
+      3. Trusted SessionStart host-instance + workspace binding
+
+    Rejects conflicting identities instead of silently choosing one.
+    Never guesses the newest transcript globally and never returns ``'default'``.
+    """
+    if not isinstance(payload, dict):
+        return CanonicalIdentity(
+            cid="",
+            status="unknown",
+            source="none",
+            reason="invalid_payload",
+        )
+
+    explicit_by_norm: dict[str, str] = {}
+    for key in _CID_PAYLOAD_KEYS:
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            cleaned = val.strip()
+            explicit_by_norm.setdefault(_normalize_cid_for_cmp(cleaned), cleaned)
+    for container_key in ("metadata", "context", "conversation", "session"):
+        sub = payload.get(container_key)
+        if isinstance(sub, dict):
+            for key in _CID_PAYLOAD_KEYS + ("id",):
+                val = sub.get(key)
+                if isinstance(val, str) and val.strip():
+                    cleaned = val.strip()
+                    explicit_by_norm.setdefault(_normalize_cid_for_cmp(cleaned), cleaned)
+
+    path_by_norm: dict[str, str] = {}
+    for path_key in ("artifactDirectoryPath", "artifact_dir", "transcriptPath", "transcript_path"):
+        pval = payload.get(path_key)
+        if isinstance(pval, str) and pval.strip():
+            m = _BRAIN_CID_PATH_RE.search(pval)
+            if m:
+                pcid = m.group(1)
+                path_by_norm.setdefault(_normalize_cid_for_cmp(pcid), pcid)
+
+    if len(explicit_by_norm) > 1:
+        cands = tuple(sorted(explicit_by_norm.values()))
+        return CanonicalIdentity(
+            cid="",
+            status="conflict",
+            source="conflict",
+            reason=f"conflicting explicit CIDs: {', '.join(cands)}",
+            candidates=cands,
+        )
+
+    if len(path_by_norm) > 1:
+        cands = tuple(sorted(path_by_norm.values()))
+        return CanonicalIdentity(
+            cid="",
+            status="conflict",
+            source="conflict",
+            reason=f"conflicting path ancestry CIDs: {', '.join(cands)}",
+            candidates=cands,
+        )
+
+    if explicit_by_norm and path_by_norm:
+        exp_norm, exp_val = next(iter(explicit_by_norm.items()))
+        p_norm, p_val = next(iter(path_by_norm.items()))
+        if exp_norm != p_norm:
+            cands = (exp_val, p_val)
+            return CanonicalIdentity(
+                cid="",
+                status="conflict",
+                source="conflict",
+                reason=f"explicit CID {exp_val!r} conflicts with path ancestry CID {p_val!r}",
+                candidates=cands,
+            )
+        return CanonicalIdentity(
+            cid=exp_val,
+            status="ok",
+            source="payload",
+            candidates=(exp_val,),
+        )
+
+    if explicit_by_norm:
+        exp_val = next(iter(explicit_by_norm.values()))
+        return CanonicalIdentity(
+            cid=exp_val,
+            status="ok",
+            source="payload",
+            candidates=(exp_val,),
+        )
+
+    if path_by_norm:
+        p_val = next(iter(path_by_norm.values()))
+        return CanonicalIdentity(
+            cid=p_val,
+            status="ok",
+            source="path_ancestry",
+            candidates=(p_val,),
+        )
+
+    if allow_session_binding:
+        bound_cid = resolve_session_start_binding(payload)
+        if bound_cid:
+            return CanonicalIdentity(
+                cid=bound_cid,
+                status="ok",
+                source="session_binding",
+                candidates=(bound_cid,),
+            )
+
+    return CanonicalIdentity(
+        cid="",
+        status="unknown",
+        source="none",
+        reason="no canonical CID in payload, path ancestry, or trusted SessionStart binding",
+    )
+
+
+def resolve_canonical_cid(
+    payload: dict[str, Any] | None,
+    *,
+    allow_session_binding: bool = True,
+) -> str:
+    """Return canonical CID string, or empty string when unknown or conflicting."""
+    return resolve_canonical_identity(payload, allow_session_binding=allow_session_binding).cid
+
+
+def _extract_cid_from_payload(raw: dict[str, Any]) -> str:
+    """Extract canonical conversation ID from payload/path ancestry without global or env guessing."""
+    return resolve_canonical_identity(raw, allow_session_binding=False).cid
 
 _CURSOR_KEYS = frozenset({
     "cursor_version",

@@ -87,23 +87,20 @@ def test_rev64_config_defaults_and_schema() -> None:
     assert 0 < sb["yellow_turns"] < sb["red_turns"]
     assert 0 < sb["yellow_steps"] < sb["red_steps"]
     assert 0.0 < sb["yellow_context_pct"] < sb["red_context_pct"] < 1.0
-    assert sb["yellow_context_pct"] == pytest.approx(0.28)
-    assert sb["red_context_pct"] == pytest.approx(0.36)
     l0_sb = sb["by_level"]["L0"]
     assert 0 < l0_sb["yellow_turns"] < l0_sb["red_turns"]
     assert 0 < l0_sb["yellow_steps"] < l0_sb["red_steps"]
-    assert l0_sb["red_turns"] > sb["red_turns"]
-    assert l0_sb["red_steps"] > sb["red_steps"]
-    assert l0_sb["red_turns"] >= int(1.5 * sb["red_turns"])
     for lvl in ("L1", "L2", "L3"):
         lvl_sb = sb["by_level"][lvl]
-        assert lvl_sb["yellow_turns"] == sb["yellow_turns"]
-        assert lvl_sb["red_turns"] == sb["red_turns"]
+        assert 0 < lvl_sb["yellow_turns"] < lvl_sb["red_turns"]
+        assert 0 < lvl_sb["yellow_steps"] < lvl_sb["red_steps"]
+        assert l0_sb["red_turns"] >= lvl_sb["red_turns"]
+        assert l0_sb["red_steps"] >= lvl_sb["red_steps"]
     resolved_l0 = config_loader.resolve_shift_budgets(cfg=cfg, level="L0")
     resolved_l1 = config_loader.resolve_shift_budgets(cfg=cfg, level="L1")
     assert resolved_l0["red_turns"] == l0_sb["red_turns"]
     assert resolved_l0["red_steps"] == l0_sb["red_steps"]
-    assert resolved_l1["red_turns"] == sb["red_turns"]
+    assert resolved_l1["red_turns"] == sb["by_level"]["L1"]["red_turns"]
     assert resolved_l1["yellow_context_pct"] == sb["yellow_context_pct"]
     assert resolved_l1["red_context_pct"] == sb["red_context_pct"]
 

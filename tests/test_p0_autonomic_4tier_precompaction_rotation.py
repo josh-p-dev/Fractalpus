@@ -683,7 +683,8 @@ def test_staleness_guard_resolves_cid_from_alias_keys_and_active_shift_card_fall
     saved = json.loads(brain_state_file.read_text(encoding="utf-8"))
     assert alias_cid in saved and saved[alias_cid]["last_zone"] == "red"
 
-    # 2. Completely omitted CID/transcript/artifactDir resolves active shift card with most recent transcript
+    # 2. Completely omitted CID/transcript/artifactDir MUST NOT guess the newest transcript globally
+    # (W0-03 #3404: concurrent sessions sharing a workspace must fail-safe to UNKNOWN, never cross-contaminate).
     ws = tmp_path / "repo_ws"
     shifts_dir = ws / ".ops" / "shifts"
     shifts_dir.mkdir(parents=True, exist_ok=True)
@@ -699,11 +700,10 @@ def test_staleness_guard_resolves_cid_from_alias_keys_and_active_shift_card_fall
         encoding="utf-8",
     )
     bare_payload = {"invocationNum": 0, "cwd": str(ws), "level": "L0"}
-    assert ssg._resolve_conv_id(bare_payload) == live_cid
-    bare_resp = ssg.handle_pre_invocation(bare_payload, now=9100.0)
-    bare_txt = "\n".join(_extract_inject_step_texts(bare_resp))
-    assert "RED" in bare_txt and "context=43%" in bare_txt
-    assert (brain_dir / live_cid / "scratch" / ".fractalpus_shift_state.json").is_file()
+    assert ssg._resolve_conv_id(bare_payload) == ""
+    bare_zone, bare_reasons = ssg.get_live_staleness_status(bare_payload, now=9100.0)
+    assert bare_zone == "unknown" and bare_reasons
+    assert not (brain_dir / live_cid / "scratch" / ".fractalpus_shift_state.json").is_file()
 
 
 def test_call_cs_refreshes_stale_endpoint_and_retries_after_host_restart(

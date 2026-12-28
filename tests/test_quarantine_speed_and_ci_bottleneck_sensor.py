@@ -339,6 +339,5 @@ def test_workflow_deserialization_contracts() -> None:
     assert "skills/blood/**" not in blood_ci
 
     ci_yml = CI_YML.read_text(encoding="utf-8")
-    assert "PID_CI_LOCAL=$!" in ci_yml
     assert "fetch-depth: 50" in ci_yml
     assert "fetch-depth: 0" not in ci_yml

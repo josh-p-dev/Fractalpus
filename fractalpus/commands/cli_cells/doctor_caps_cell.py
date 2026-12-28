@@ -58,6 +58,16 @@ def _check_unborn_head(repo_dir: Path) -> tuple[bool, str]:
 
 def _resolve_installed_wheel_version() -> str:
     """Resolve installed ``fractalpus`` wheel version, preferring ``.dist-info`` over stale ``.egg-info``."""
+    try:
+        dist = _ilm.distribution("fractalpus")
+        ver = str(getattr(dist, "version", "") or "").strip()
+        raw_path = getattr(dist, "_path", None)
+        path_str = str(raw_path).replace("\\", "/").lower() if raw_path is not None else ""
+        if ver and (".dist-info" in path_str or ".egg-info" not in path_str):
+            return ver
+    except Exception:
+        pass
+
     site_dist_info_vers: list[str] = []
     any_dist_info_vers: list[str] = []
     try:
@@ -390,9 +400,24 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
         t.start()
         return t
 
+    def _probe_env_compat() -> Any:
+        if not verify_live:
+            try:
+                return probe_environment(
+                    repo_dir,
+                    include_organ_activation=False,
+                    include_subpackage_wiring=False,
+                )
+            except TypeError:
+                try:
+                    return probe_environment(repo_dir, include_subpackage_wiring=False)
+                except TypeError:
+                    return probe_environment(repo_dir)
+        return probe_environment(repo_dir)
+
     threads: dict[str, threading.Thread] = {
         "caps": _run_daemon("caps", _cli_attr("_collect_capabilities", _collect_capabilities), repo_dir, plugin_root),
-        "env": _run_daemon("env", probe_environment, repo_dir),
+        "env": _run_daemon("env", _probe_env_compat),
     }
     if verify_live:
         _lp_mod = _import_fractalpus_module("live_probes")

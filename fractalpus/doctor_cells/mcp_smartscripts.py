@@ -230,6 +230,38 @@ def _check_organ_runtime_activation(repo_root: Path, ctx: dict[str, Any]) -> dic
                 symptom="Organ runtime activation audit skipped (disabled in config).",
                 evidence={"available": True, "skipped": True, "reason": "disabled_in_config"},
             )
+    if ctx.get("fast_default_run"):
+        import importlib.util
+
+        try:
+            spec = importlib.util.find_spec("fractalpus.organ_activation_audit")
+        except (ImportError, ModuleNotFoundError, ValueError):
+            spec = None
+        if spec is None:
+            return _make_check(
+                cid,
+                severity="WARN",
+                status="warn",
+                fixable=False,
+                symptom="Organ runtime activation audit module is unavailable.",
+                root_cause="fractalpus.organ_activation_audit spec not found.",
+                evidence={"available": False, "fast_mode": True},
+                remediation="Ensure fractalpus/organ_activation_audit.py is installed and importable.",
+            )
+        return _make_check(
+            cid,
+            severity="INFO",
+            status="ok",
+            symptom=(
+                "Organ runtime activation audit ready (fast doctor mode; "
+                "run `fractalpus doctor --check organ.runtime_activation` for full audit)."
+            ),
+            evidence={
+                "available": True,
+                "fast_mode": True,
+            },
+        )
+
     try:
         from fractalpus import organ_activation_audit  # type: ignore[import-not-found]
     except ImportError as exc:
@@ -245,10 +277,30 @@ def _check_organ_runtime_activation(repo_root: Path, ctx: dict[str, Any]) -> dic
         )
 
     try:
-        report = organ_activation_audit.run_organ_activation_audit(
-            repo_root=repo_root,
-            include_downstream_init=False,
-        )
+        fast_ids: list[str] = []
+        if not ctx.get("single_check") and not ctx.get("verify_live"):
+            fast_ids = [
+                str(o["id"])
+                for o in getattr(organ_activation_audit, "ORGANS_REGISTRY", ())
+                if isinstance(o, dict) and o.get("id") and o.get("id") != "subpackage_wiring_coverage"
+            ]
+        if fast_ids:
+            try:
+                report = organ_activation_audit.run_organ_activation_audit(
+                    repo_root=repo_root,
+                    include_downstream_init=False,
+                    organ_ids=fast_ids,
+                )
+            except TypeError:
+                report = organ_activation_audit.run_organ_activation_audit(
+                    repo_root=repo_root,
+                    include_downstream_init=False,
+                )
+        else:
+            report = organ_activation_audit.run_organ_activation_audit(
+                repo_root=repo_root,
+                include_downstream_init=False,
+            )
     except Exception as exc:
         return _make_check(
             cid,

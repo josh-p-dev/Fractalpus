@@ -15,7 +15,6 @@ from fractalpus.commands.cli_cells._shared import (
     _get_models_dict,
     _load_effective_config,
     _load_script_module,
-    _try_load_profiler_module,
     _with_l3_model_defaults,
     get_plugin_version,
 )
@@ -177,16 +176,17 @@ def _check_topology_and_l3(repo_dir: Path, plugin_root: Path, add_check: AddChec
 def _check_repo_toolchains(repo_dir: Path, eff_cfg: dict[str, Any] | None, add_check: AddCheckFn) -> dict[str, list[str]]:
     """Advisory check of detected repo toolchain binaries."""
     repo_profile = eff_cfg.get("repo_profile") if (eff_cfg and isinstance(eff_cfg.get("repo_profile"), dict)) else None
-    if repo_profile is None:
-        profiler_mod = _cli_attr("_try_load_profiler_module", _try_load_profiler_module)()
-        if profiler_mod is not None and callable(getattr(profiler_mod, "profile_repo", None)):
-            try:
-                repo_profile = profiler_mod.profile_repo(repo_dir)
-            except Exception:
-                repo_profile = None
-
     raw_cmds: list[str] = []
     detected_bins_set: set[str] = set()
+    if repo_profile is None:
+        if any((repo_dir / m).is_file() for m in ("pyproject.toml", "setup.py", "setup.cfg")):
+            detected_bins_set.add("python")
+        if (repo_dir / "Cargo.toml").is_file():
+            detected_bins_set.add("rustc")
+        if any((repo_dir / m).is_file() for m in ("package.json", "tsconfig.json")):
+            detected_bins_set.add("node")
+        if (repo_dir / "go.mod").is_file():
+            detected_bins_set.add("go")
     if isinstance(repo_profile, dict):
         prof_cmds = repo_profile.get("commands")
         if isinstance(prof_cmds, dict):
@@ -435,7 +435,7 @@ def _run_doctor_extra_checks(
     import threading
     import time
 
-    timeout_s = float(os.environ.get("FRACTALPUS_DOCTOR_EXTRA_TIMEOUT_S", "4.0"))
+    timeout_s = float(os.environ.get("FRACTALPUS_DOCTOR_EXTRA_TIMEOUT_S", "1.2"))
     buckets: dict[str, list[tuple[str, str, str]]] = {
         "repo_toolchains": [],
         "accelerators": [],

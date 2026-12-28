@@ -7,11 +7,12 @@ ownership, and extracts ONLY direct human user turns.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 import json
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any
 
 from fractalpus.intent_archaeology.harvesters import (
@@ -217,26 +218,76 @@ def _extract_raw_payload(rec: Mapping[str, Any]) -> Any:
     return raw_payload
 
 
-def _select_transcript_entries(brain_root: Path) -> list[tuple[str, Path, Path, Path | None]]:
-    """Find ``(session_id, session_dir, primary_path, full_path_or_none)`` preferring compact transcripts."""
+def _iter_transcript_entries(
+    brain_root: Path,
+    *,
+    since_mtime: float | None = None,
+    newest_first: bool = False,
+    deadline: float | None = None,
+) -> Iterator[tuple[str, Path, Path, Path | None]]:
+    """Lazily yield ``(session_id, session_dir, primary_path, full_path_or_none)``.
+
+    Uses ``os.scandir`` cached stat metadata to avoid redundant NTFS syscalls
+    on Windows and prunes entries older than ``since_mtime - 60.0`` before
+    touching ``.system_generated/logs``.
+    """
     if not brain_root.is_dir():
-        return []
-    found: list[tuple[str, Path, Path, Path | None]] = []
-    for session_dir in sorted(p for p in brain_root.iterdir() if p.is_dir()):
+        return
+    cutoff = (since_mtime - 60.0) if since_mtime is not None else None
+    candidates: list[tuple[str, str, float]] = []
+    try:
+        with os.scandir(brain_root) as it:
+            for entry in it:
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    st_mtime = entry.stat(follow_symlinks=False).st_mtime
+                except OSError:
+                    continue
+                if cutoff is not None and st_mtime < cutoff:
+                    continue
+                candidates.append((entry.name, entry.path, st_mtime))
+    except OSError:
+        return
+
+    if newest_first:
+        candidates.sort(key=lambda item: (-item[2], item[0]))
+    else:
+        candidates.sort(key=lambda item: item[0])
+
+    for name, entry_path, _st_mtime in candidates:
+        if deadline is not None and time.monotonic() >= deadline:
+            return
+        session_dir = Path(entry_path)
         logs_dir = session_dir / ".system_generated" / "logs"
         if not logs_dir.is_dir():
             continue
         compact_t = logs_dir / "transcript.jsonl"
         full_t = logs_dir / "transcript_full.jsonl"
         if compact_t.is_file():
-            found.append((session_dir.name, session_dir, compact_t, full_t if full_t.is_file() else None))
+            yield (name, session_dir, compact_t, full_t if full_t.is_file() else None)
         elif full_t.is_file():
-            found.append((session_dir.name, session_dir, full_t, None))
+            yield (name, session_dir, full_t, None)
         else:
             extra = sorted(logs_dir.glob("transcript*.jsonl"))
             if extra:
-                found.append((session_dir.name, session_dir, extra[0], None))
-    return found
+                yield (name, session_dir, extra[0], None)
+
+
+def _select_transcript_entries(
+    brain_root: Path,
+    *,
+    since_mtime: float | None = None,
+    newest_first: bool = False,
+) -> list[tuple[str, Path, Path, Path | None]]:
+    """Find ``(session_id, session_dir, primary_path, full_path_or_none)`` preferring compact transcripts."""
+    return list(
+        _iter_transcript_entries(
+            brain_root,
+            since_mtime=since_mtime,
+            newest_first=newest_first,
+        )
+    )
 
 
 def _select_transcript_files(brain_root: Path) -> list[tuple[str, Path, Path]]:
@@ -464,10 +515,18 @@ def harvest_antigravity(
     repo_root: str | Path,
     *,
     roots: Sequence[Path] | None = None,
+    since_mtime: float | None = None,
+    max_scan_seconds: float | None = None,
+    newest_first: bool = False,
 ) -> HarvesterScanResult:
     """Harvest repo-scoped human prompts from Antigravity brain transcript JSONLs."""
     resolved_root = Path(repo_root).resolve()
     scan_roots = [Path(r).expanduser() for r in (roots if roots is not None else default_antigravity_roots())]
+    deadline = (
+        time.monotonic() + max(0.0, float(max_scan_seconds))
+        if max_scan_seconds is not None
+        else None
+    )
 
     prompts: list[HarvestedPromptV1] = []
     files_scanned = 0
@@ -475,7 +534,16 @@ def harvest_antigravity(
     skipped_other_repo_sessions = 0
 
     for root_dir in scan_roots:
-        for session_id, session_dir, transcript_path, full_path in _select_transcript_entries(root_dir):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        for session_id, session_dir, transcript_path, full_path in _iter_transcript_entries(
+            root_dir,
+            since_mtime=since_mtime,
+            newest_first=newest_first,
+            deadline=deadline,
+        ):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             files_scanned += 1
             sidecar_candidates: list[str] = _read_session_sidecar_paths(session_dir)
             if any(not path_belongs_to_repo(cand, resolved_root) for cand in sidecar_candidates):

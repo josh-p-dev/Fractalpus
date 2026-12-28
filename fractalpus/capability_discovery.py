@@ -754,7 +754,11 @@ def _detect_repo_signals(repo_root: Path) -> dict[str, Any]:
     }
 
 
-def get_organ_activation_summary(repo_root: Path) -> dict[str, Any]:
+def get_organ_activation_summary(
+    repo_root: Path,
+    *,
+    include_subpackage_wiring: bool = True,
+) -> dict[str, Any]:
     """Return a compact JSON-serializable summary of core organ runtime activation."""
     try:
         from fractalpus import organ_activation_audit  # type: ignore[import-not-found]
@@ -767,10 +771,30 @@ def get_organ_activation_summary(repo_root: Path) -> dict[str, Any]:
             "error": "organ_activation_audit module unavailable",
         }
     try:
-        report = organ_activation_audit.run_organ_activation_audit(
-            repo_root=Path(repo_root),
-            include_downstream_init=False,
-        )
+        fast_ids: list[str] = []
+        if not include_subpackage_wiring:
+            fast_ids = [
+                str(o["id"])
+                for o in getattr(organ_activation_audit, "ORGANS_REGISTRY", ())
+                if isinstance(o, dict) and o.get("id") and o.get("id") != "subpackage_wiring_coverage"
+            ]
+        if fast_ids:
+            try:
+                report = organ_activation_audit.run_organ_activation_audit(
+                    repo_root=Path(repo_root),
+                    include_downstream_init=False,
+                    organ_ids=fast_ids,
+                )
+            except TypeError:
+                report = organ_activation_audit.run_organ_activation_audit(
+                    repo_root=Path(repo_root),
+                    include_downstream_init=False,
+                )
+        else:
+            report = organ_activation_audit.run_organ_activation_audit(
+                repo_root=Path(repo_root),
+                include_downstream_init=False,
+            )
     except Exception as exc:
         return {
             "available": True,
@@ -810,6 +834,8 @@ def probe_environment(
     *,
     probe_bin: Callable[[str], str | None] = shutil.which,
     home_dir: Path | None = None,
+    include_organ_activation: bool = True,
+    include_subpackage_wiring: bool = True,
 ) -> dict[str, Any]:
     """Probe available agent harnesses, developer toolchains, and repo signals.
 
@@ -856,6 +882,12 @@ def probe_environment(
     detected_harnesses = sorted(k for k, v in harnesses.items() if v["detected"])
     available_toolchains = sorted(k for k, v in toolchains.items() if v["available"])
 
+    organ_activation = (
+        get_organ_activation_summary(root, include_subpackage_wiring=include_subpackage_wiring)
+        if include_organ_activation
+        else {"available": True, "skipped": True, "reason": "fast_mode"}
+    )
+
     return {
         "schema_version": "1.0",
         "repo_name": root.name,
@@ -866,7 +898,7 @@ def probe_environment(
         "available_toolchains": available_toolchains,
         "repo_signals": repo_signals,
         "subsystems": subsystems,
-        "organ_activation": get_organ_activation_summary(root),
+        "organ_activation": organ_activation,
     }
 
 

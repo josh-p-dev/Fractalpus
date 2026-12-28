@@ -2021,6 +2021,44 @@ def main(argv: list[str] | None = None) -> int:
             enrich_domain_subparsers(hands_root)
         args = hands_root.parse_args(effective_argv)
         return _handle_hands(args)
+    if effective_argv and effective_argv[0] == "doctor":
+        import argparse
+
+        from fractalpus.commands.doctor_cmd import register_parser as _register_doctor_parser
+
+        doc_root = argparse.ArgumentParser(prog="fractalpus")
+        doc_sub = doc_root.add_subparsers(dest="command")
+        _register_doctor_parser(doc_sub)
+        if callable(enrich_domain_subparsers):
+            enrich_domain_subparsers(doc_root)
+        args = doc_root.parse_args(effective_argv)
+        return int(args.func(args))
+    if effective_argv and effective_argv[0] == "capabilities":
+        import argparse
+
+        from fractalpus.commands.cli_cells.doctor_caps_cell import (
+            register_parser as _register_caps_parser,
+        )
+
+        caps_root = argparse.ArgumentParser(prog="fractalpus")
+        caps_sub = caps_root.add_subparsers(dest="command")
+        _register_caps_parser(caps_sub)
+        if callable(enrich_domain_subparsers):
+            enrich_domain_subparsers(caps_root)
+        args = caps_root.parse_args(effective_argv)
+        return int(args.func(args))
+    if effective_argv and effective_argv[0] == "doctrine":
+        import argparse
+
+        from fractalpus.commands.doctrine_cmd import register_parser as _register_doctrine_parser
+
+        doctrine_root = argparse.ArgumentParser(prog="fractalpus")
+        doctrine_sub = doctrine_root.add_subparsers(dest="command")
+        _register_doctrine_parser(doctrine_sub)
+        if callable(enrich_domain_subparsers):
+            enrich_domain_subparsers(doctrine_root)
+        args = doctrine_root.parse_args(effective_argv)
+        return int(args.func(args))
     if effective_argv and effective_argv[0] == "evolve":
         import argparse
 

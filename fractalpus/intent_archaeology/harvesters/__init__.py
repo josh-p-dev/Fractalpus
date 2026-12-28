@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -464,6 +465,9 @@ def harvest_repo_prompts(
     extra_roots: Mapping[str, Any] | None = None,
     scrub: bool = True,
     harvesters_dir: str | Path | None = None,
+    since_mtime: float | None = None,
+    max_scan_seconds: float | None = None,
+    newest_first: bool = False,
 ) -> HarvestResult:
     """Harvest, scrub, deduplicate, and chronologically sort repo-scoped human prompts.
 
@@ -472,6 +476,11 @@ def harvest_repo_prompts(
     resolved_root = Path(repo_root).resolve()
     registry = discover_harvesters(package_dir=harvesters_dir)
     selected = _resolve_requested_harvesters(sources, registry)
+    deadline = (
+        time.monotonic() + max(0.0, float(max_scan_seconds))
+        if max_scan_seconds is not None
+        else None
+    )
 
     all_prompts: list[HarvestedPromptV1] = []
     per_harness_counts: dict[str, int] = {}
@@ -481,8 +490,27 @@ def harvest_repo_prompts(
     total_redactions = 0
 
     for spec in selected:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         roots = _resolve_roots_for_harvester(spec, extra_roots)
-        scan_result = spec.harvest_fn(resolved_root, roots=roots)
+        call_kwargs: dict[str, Any] = {"roots": roots}
+        try:
+            sig = inspect.signature(spec.harvest_fn)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            params = {}
+            accepts_var_kw = False
+        if since_mtime is not None and (accepts_var_kw or "since_mtime" in params):
+            call_kwargs["since_mtime"] = since_mtime
+        if deadline is not None and (accepts_var_kw or "max_scan_seconds" in params):
+            remaining = max(0.0, deadline - time.monotonic())
+            if remaining <= 0.0:
+                break
+            call_kwargs["max_scan_seconds"] = remaining
+        if newest_first and (accepts_var_kw or "newest_first" in params):
+            call_kwargs["newest_first"] = newest_first
+        scan_result = spec.harvest_fn(resolved_root, **call_kwargs)
         total_files += int(scan_result.files_scanned)
         total_matching += int(scan_result.matching_sessions)
         total_skipped += int(scan_result.skipped_other_repo_sessions)

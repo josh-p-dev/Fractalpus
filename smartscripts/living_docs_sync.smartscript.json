@@ -1,0 +1,70 @@
+{
+  "schema_version": "smartscript.v2",
+  "plan_id": "living_docs_sync",
+  "metadata": {
+    "extends": "base-3gear-core",
+    "description": "3-Gear living-docs synchronization DAG: System-0 deterministic fact extraction, System-1 hosted Jev semantic contradiction gating, and System-2 surgical prose repair.",
+    "architecture": "3-gear-living-docs",
+    "trigger_mode": "explicit_or_git_hook",
+    "no_artificial_caps": true
+  },
+  "nodes": [
+    {
+      "id": "s0_extract_facts",
+      "kind": "det",
+      "depends_on": [],
+      "spec": {
+        "callable": "fractalpus.docs_sync.s0_facts:extract_s0_bundle",
+        "effect_class": "pure",
+        "idempotent": true,
+        "description": "Extract exact System-0 facts: SemVer strings, AST CLI/skill/role/script/blood-crate counts, AUTOGEN marker spans, and SHA-256 digests."
+      }
+    },
+    {
+      "id": "s1_jev_semantic_gate",
+      "kind": "jev_s1",
+      "depends_on": [
+        "s0_extract_facts"
+      ],
+      "spec": {
+        "wire_type": "noul",
+        "description": "Calibrated hosted Jev System-1 semantic doc-truth and contradiction gate against the S0 fact bundle.",
+        "questions": [
+          "contradicts_hosted_jev_truth",
+          "contradicts_3substrate_architecture",
+          "contradicts_version_or_roadmap_facts",
+          "has_stale_or_fabricated_claims"
+        ]
+      }
+    },
+    {
+      "id": "s2_deepseek_prose_repair",
+      "kind": "embedded_s2",
+      "depends_on": [
+        "s1_jev_semantic_gate"
+      ],
+      "spec": {
+        "system_prompt": "You are a surgical technical documentation repair engine. Repair only prose spans flagged by the System-1 semantic gate using strictly the verified System-0 facts. Preserve untouched prose, headings, formatting, and AUTOGEN marker blocks verbatim. Return a JSON object containing the minimal repairs.",
+        "prompt_template": "Using the verified System-0 fact bundle and System-1 contradiction gate findings, produce surgical prose repairs for the flagged documentation spans only.\n\nS0 Facts:\n{s0_facts}\n\nS1 Gate Findings:\n{s1_gate}\n\nFlagged Document Spans:\n{flagged_spans}",
+        "input_bindings": {
+          "s0_facts": "s0_extract_facts",
+          "s1_gate": "s1_jev_semantic_gate",
+          "flagged_spans": "s1_jev_semantic_gate.flagged_spans"
+        },
+        "output_schema": "json_object",
+        "fallback_kind": "det",
+        "verify_with_jev_s1": true,
+        "engine_contract": "agentic_explore",
+        "context_strategy": "full_neighborhood",
+        "exploration_tools": [
+          "read_file",
+          "search_code",
+          "list_files",
+          "git_log"
+        ],
+        "read_only_tools_scoped_to_repo_root": true,
+        "description": "OpenRouter DeepSeek System-2 surgical prose repair with full-neighborhood context, read-only repo-scoped exploration tools, deterministic fallback, and no artificial caps."
+      }
+    }
+  ]
+}

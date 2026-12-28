@@ -2287,6 +2287,9 @@ def _lower_steps_to_hybrid(
             spec["input_schema"] = in_schema
         if out_schema and "output_schema" not in spec:
             spec["output_schema"] = out_schema
+        raw_portal_verb = step.get("portal_verb")
+        if isinstance(raw_portal_verb, str) and raw_portal_verb.strip():
+            spec["portal_verb"] = raw_portal_verb.strip()
         spec["gear"] = gear
         spec["label"] = label
 
@@ -2391,6 +2394,198 @@ def _unwrap_compile_envelope(
         "source_trace_count": int(meta.get("source_trace_count", 1)),
     }
     return unwrapped, envelope_meta
+
+
+def _finalize_compiled_dag(
+    *,
+    workflow_id: str,
+    dag_nodes: Sequence[DagNode | Mapping[str, Any]],
+    edges_out: list[dict[str, Any]],
+    parameters: list[dict[str, Any]],
+    gear_summary: dict[str, int],
+    validation: dict[str, Any],
+    ops_dir: Path | str | None,
+    emit_telemetry: bool,
+    telemetry_before: str,
+    telemetry_detail: Mapping[str, Any],
+    template_generalized: bool = False,
+    source_trace_count: int = 1,
+    extra_metadata: Mapping[str, Any] | None = None,
+) -> HybridCompileResult:
+    """Compile validated nodes via ``dag.compile_dag``, emit optional telemetry, and return envelope."""
+    metadata: dict[str, Any] = {
+        "compiler_version": HYBRID_COMPILER_VERSION,
+        "edges": edges_out,
+        "parameters": parameters,
+        "gear_summary": gear_summary,
+        "template_generalized": template_generalized,
+        "source_trace_count": source_trace_count,
+    }
+    if extra_metadata:
+        for key, value in extra_metadata.items():
+            metadata.setdefault(key, copy.deepcopy(value))
+    plan: DagPlan = compile_dag(
+        plan_id=workflow_id,
+        nodes=dag_nodes,
+        metadata=metadata,
+    )
+    dag_dict = plan.to_dict()
+    c_hash = plan.canonical_hash()
+    telemetry: dict[str, Any] = {}
+    if emit_telemetry:
+        telemetry = emit_compiler_telemetry(
+            action="compile",
+            receipt_id=c_hash[:16],
+            before=telemetry_before,
+            after=f"compiled:{c_hash[:12]}",
+            effective=True,
+            ops_dir=ops_dir,
+            detail=dict(telemetry_detail),
+        )
+    return HybridCompileResult(
+        ok=True,
+        workflow_id=workflow_id,
+        schema_version=SCHEMA_VERSION,
+        dag=dag_dict,
+        edges=tuple(edges_out),
+        parameters=tuple(parameters),
+        gear_summary=gear_summary,
+        validation=validation,
+        bucket_a_violations=(),
+        telemetry=telemetry,
+        canonical_hash=c_hash,
+        template_generalized=template_generalized,
+        source_trace_count=source_trace_count,
+    )
+
+
+def _attach_portal_verbs(dag_nodes: Sequence[DagNode]) -> list[DagNode]:
+    """Attach canonical ``portal_verb`` metadata when a node references a registered portal verb."""
+    if not dag_nodes:
+        return []
+    candidates: list[tuple[int, str]] = []
+    for idx, node in enumerate(dag_nodes):
+        spec = node.spec
+        if not isinstance(spec, Mapping):
+            continue
+        for key in ("portal_verb", "target_id", "ref"):
+            val = spec.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append((idx, val.strip()))
+                break
+    if not candidates:
+        return list(dag_nodes)
+
+    from fractalpus.smartscripts.auto_composer import get_portal_verb_spec
+
+    updated = list(dag_nodes)
+    for idx, candidate in candidates:
+        verb_id = candidate.split("@", 1)[0]
+        pv_spec = get_portal_verb_spec(verb_id)
+        if pv_spec is None:
+            continue
+        node = updated[idx]
+        if node.spec.get("portal_verb") == pv_spec.verb_id:
+            continue
+        new_spec = copy.deepcopy(dict(node.spec))
+        new_spec["portal_verb"] = pv_spec.verb_id
+        updated[idx] = DagNode(
+            id=node.id,
+            kind=node.kind,
+            depends_on=node.depends_on,
+            spec=new_spec,
+            optional_stub=node.optional_stub,
+        )
+    return updated
+
+
+def _compile_portal_composition_payload(
+    payload: Mapping[str, Any],
+    *,
+    workflow_id: str | None,
+    ops_dir: Path | str | None,
+    emit_telemetry: bool,
+) -> HybridCompileResult:
+    """Delegate ``portal.composition.v1`` payloads to ``auto_composer`` lazily."""
+    from fractalpus.smartscripts.auto_composer import (
+        render_smartscript_v2_dag,
+        validate_portal_plan,
+    )
+
+    wf_id = _slugify_id(
+        workflow_id
+        or payload.get("composition_id")
+        or payload.get("workflow_id")
+        or payload.get("plan_id")
+        or payload.get("id")
+        or "portal_composition",
+        "portal_composition",
+    )
+    report = validate_portal_plan(payload, raise_on_error=False)
+    if not report.valid:
+        errors = [{"code": "portal_validation_error", "message": msg} for msg in report.errors]
+        telemetry: dict[str, Any] = {}
+        if emit_telemetry:
+            telemetry = emit_compiler_telemetry(
+                action="compile",
+                receipt_id=f"invalid:{wf_id}",
+                before="portal.composition.v1",
+                after=f"invalid:{len(errors)}_errors",
+                effective=False,
+                ops_dir=ops_dir,
+                detail={"workflow_id": wf_id, "error_count": len(errors)},
+            )
+        return HybridCompileResult(
+            ok=False,
+            workflow_id=wf_id,
+            schema_version=SCHEMA_VERSION,
+            dag=None,
+            edges=(),
+            parameters=(),
+            gear_summary={g: 0 for g in VALID_GEARS},
+            validation={
+                "valid": False,
+                "errors": errors,
+                "warnings": [{"code": "portal_warning", "message": w} for w in report.warnings],
+                "bucket_a_violations": [],
+                "cycle_paths": [],
+                "topo_order": list(report.topo_order),
+            },
+            bucket_a_violations=(),
+            telemetry=telemetry,
+            canonical_hash=None,
+            template_generalized=False,
+            source_trace_count=1,
+        )
+
+    rendered_dag = render_smartscript_v2_dag(payload)
+    raw_nodes = [n for n in rendered_dag.get("nodes", ()) if isinstance(n, Mapping)]
+    dag_nodes = _attach_portal_verbs([DagNode.from_dict(n) for n in raw_nodes])
+    gear_summary = _compute_gear_summary(raw_nodes)
+    validation = {
+        "valid": True,
+        "errors": [],
+        "warnings": [{"code": "portal_warning", "message": w} for w in report.warnings],
+        "bucket_a_violations": [],
+        "cycle_paths": [],
+        "topo_order": list(report.topo_order),
+    }
+    rendered_meta = rendered_dag.get("metadata") if isinstance(rendered_dag.get("metadata"), Mapping) else {}
+    return _finalize_compiled_dag(
+        workflow_id=wf_id,
+        dag_nodes=dag_nodes,
+        edges_out=[],
+        parameters=[],
+        gear_summary=gear_summary,
+        validation=validation,
+        ops_dir=ops_dir,
+        emit_telemetry=emit_telemetry,
+        telemetry_before="portal.composition.v1",
+        telemetry_detail={"workflow_id": wf_id, "node_count": len(dag_nodes)},
+        template_generalized=False,
+        source_trace_count=1,
+        extra_metadata=rendered_meta,
+    )
 
 
 def _fail_closed_compile_result(
@@ -2581,6 +2776,13 @@ def _compile_workflow_inner(
         else:
             raise HybridCompilerError("compile_workflow received an empty sequence")
     elif isinstance(payload, Mapping):
+        if payload.get("schema_version") == "portal.composition.v1":
+            return _compile_portal_composition_payload(
+                payload,
+                workflow_id=workflow_id,
+                ops_dir=ops_dir,
+                emit_telemetry=emit_telemetry,
+            )
         if isinstance(payload.get("traces"), Sequence) and not isinstance(payload.get("traces"), (str, bytes)):
             traces = payload["traces"]
             if len(traces) >= 2:
@@ -2757,50 +2959,26 @@ def _compile_workflow_inner(
 
             node_id_list = [str(n["id"]).strip() for n in raw_nodes if isinstance(n.get("id"), str) and n["id"].strip()]
             edge_preds = _edge_predecessors_map(node_id_list, edges_out)
-            dag_nodes = [
-                _build_dag_node_from_mapping(
-                    n,
-                    extra_depends_on=edge_preds.get(str(n["id"]).strip(), ()),
-                )
-                for n in raw_nodes
-            ]
-            plan: DagPlan = compile_dag(
-                plan_id=wf_id,
-                nodes=dag_nodes,
-                metadata={
-                    "compiler_version": HYBRID_COMPILER_VERSION,
-                    "edges": edges_out,
-                    "parameters": parameters,
-                    "gear_summary": gear_summary,
-                    "template_generalized": template_generalized,
-                    "source_trace_count": source_trace_count,
-                },
+            dag_nodes = _attach_portal_verbs(
+                [
+                    _build_dag_node_from_mapping(
+                        n,
+                        extra_depends_on=edge_preds.get(str(n["id"]).strip(), ()),
+                    )
+                    for n in raw_nodes
+                ]
             )
-            dag_dict = plan.to_dict()
-            c_hash = plan.canonical_hash()
-            telemetry = {}
-            if emit_telemetry:
-                telemetry = emit_compiler_telemetry(
-                    action="compile",
-                    receipt_id=c_hash[:16],
-                    before="raw_dag",
-                    after=f"compiled:{c_hash[:12]}",
-                    effective=True,
-                    ops_dir=ops_dir,
-                    detail={"workflow_id": wf_id, "node_count": len(dag_nodes)},
-                )
-            return HybridCompileResult(
-                ok=True,
+            return _finalize_compiled_dag(
                 workflow_id=wf_id,
-                schema_version=SCHEMA_VERSION,
-                dag=dag_dict,
-                edges=tuple(edges_out),
-                parameters=tuple(parameters),
+                dag_nodes=dag_nodes,
+                edges_out=edges_out,
+                parameters=parameters,
                 gear_summary=gear_summary,
                 validation=val.to_dict(),
-                bucket_a_violations=(),
-                telemetry=telemetry,
-                canonical_hash=c_hash,
+                ops_dir=ops_dir,
+                emit_telemetry=emit_telemetry,
+                telemetry_before="raw_dag",
+                telemetry_detail={"workflow_id": wf_id, "node_count": len(dag_nodes)},
                 template_generalized=template_generalized,
                 source_trace_count=source_trace_count,
             )
@@ -2912,47 +3090,22 @@ def _compile_workflow_inner(
             source_trace_count=source_trace_count,
         )
 
-    plan = compile_dag(
-        plan_id=wf_id,
-        nodes=dag_nodes,
-        metadata={
-            "compiler_version": HYBRID_COMPILER_VERSION,
-            "edges": edges_out,
-            "parameters": parameters,
-            "gear_summary": gear_summary,
-            "template_generalized": template_generalized,
-            "source_trace_count": source_trace_count,
-        },
-    )
-    dag_dict = plan.to_dict()
-    c_hash = plan.canonical_hash()
-    telemetry = {}
-    if emit_telemetry:
-        telemetry = emit_compiler_telemetry(
-            action="compile",
-            receipt_id=c_hash[:16],
-            before=f"traces:{source_trace_count}",
-            after=f"compiled:{c_hash[:12]}",
-            effective=True,
-            ops_dir=ops_dir,
-            detail={
-                "workflow_id": wf_id,
-                "node_count": len(dag_nodes),
-                "template_generalized": template_generalized,
-            },
-        )
-    return HybridCompileResult(
-        ok=True,
+    dag_nodes = _attach_portal_verbs(dag_nodes)
+    return _finalize_compiled_dag(
         workflow_id=wf_id,
-        schema_version=SCHEMA_VERSION,
-        dag=dag_dict,
-        edges=tuple(edges_out),
-        parameters=tuple(parameters),
+        dag_nodes=dag_nodes,
+        edges_out=edges_out,
+        parameters=parameters,
         gear_summary=gear_summary,
         validation=val.to_dict(),
-        bucket_a_violations=(),
-        telemetry=telemetry,
-        canonical_hash=c_hash,
+        ops_dir=ops_dir,
+        emit_telemetry=emit_telemetry,
+        telemetry_before=f"traces:{source_trace_count}",
+        telemetry_detail={
+            "workflow_id": wf_id,
+            "node_count": len(dag_nodes),
+            "template_generalized": template_generalized,
+        },
         template_generalized=template_generalized,
         source_trace_count=source_trace_count,
     )

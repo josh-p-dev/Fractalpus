@@ -907,7 +907,7 @@ def test_file_issue_does_not_bypass_dedup_on_allow_non_atomic(
         body="Acceptance criteria: test",
         input=None,
         label=[],
-        repo=None,
+        repo="owner/repo",
         epic=None,
         dry_run=False,
         json=True,

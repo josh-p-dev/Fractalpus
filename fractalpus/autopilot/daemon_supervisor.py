@@ -82,6 +82,8 @@ DEFAULT_LOCAL_UPGRADE_DEBOUNCE_SECONDS: float = 90.0
 SUBPROCESS_ISOLATED_SUBSYSTEMS: frozenset[str] = frozenset(
     {"local_self_upgrade", "release_train"}
 )
+ASYNC_BACKGROUND_SUBSYSTEMS: frozenset[str] = frozenset({"local_self_upgrade"})
+DEFAULT_ASYNC_GRACE_SECONDS: float = 0.05
 _CURRENT_IN_FLIGHT_STATE = threading.local()
 
 
@@ -500,8 +502,11 @@ class AutopilotDaemonSupervisor:
         self._last_run_ts: dict[str, float] = {}
         self._last_receipts: dict[str, dict[str, Any]] = {}
         self._in_flight: dict[str, dict[str, Any]] = {}
+        self._async_pending: dict[str, dict[str, Any]] = {}
         self._in_flight_lock = threading.Lock()
         self._evicted_lease_count: dict[str, int] = {}
+        self.async_subsystems: frozenset[str] = ASYNC_BACKGROUND_SUBSYSTEMS
+        self._async_grace_seconds: float = DEFAULT_ASYNC_GRACE_SECONDS
         self._last_eviction: dict[str, dict[str, Any]] = {}
         self._last_merge_seen_ts: float | None = None
         self._stop_requested: bool = False
@@ -1635,6 +1640,113 @@ class AutopilotDaemonSupervisor:
             started, dry_run=dry_run, timeout_s=self._timeout_for_subsystem(name)
         )
 
+    def _dispatch_async_subsystem(
+        self,
+        name: str,
+        handler: Callable[..., dict[str, Any]],
+        *,
+        dry_run: bool,
+        now_ts: float,
+        now_iso: str,
+        force: bool,
+    ) -> SubsystemReceipt:
+        """Run a slow subsystem out-of-band so it never blocks the main tick loop."""
+        cadence = self.cadences[name]
+        timeout_s = self._timeout_for_subsystem(name)
+        now_mono = time.monotonic()
+
+        # 1. Check if a previously started async execution has already finished or is still running.
+        pending = self._async_pending.get(name)
+        if pending is not None:
+            done_evt: threading.Event = pending["done"]
+            if done_evt.is_set():
+                self._async_pending.pop(name, None)
+                return self._finalize_isolated_subsystem(
+                    pending,
+                    dry_run=dry_run,
+                    timeout_s=timeout_s,
+                )
+            with self._in_flight_lock:
+                evicted = self._evict_if_expired_locked(
+                    name, pending, now_mono=now_mono, now_ts=now_ts
+                )
+            if evicted:
+                self._async_pending.pop(name, None)
+            else:
+                t0_mono = float(pending.get("t0_mono", now_mono))
+                lease_ttl_s = float(pending.get("lease_ttl_s", self._lease_ttl_for_subsystem(name)))
+                lease_elapsed_s = round(max(0.0, now_mono - t0_mono), 3)
+                lease_remaining_s = round(max(0.0, lease_ttl_s - lease_elapsed_s), 3)
+                receipt = SubsystemReceipt(
+                    name=name,
+                    ok=True,
+                    status="running_async",
+                    ran_utc=now_iso,
+                    duration_ms=0.0,
+                    cadence_sec=cadence,
+                    summary={
+                        "async_background": True,
+                        "lease_ttl_s": round(lease_ttl_s, 3),
+                        "lease_elapsed_s": lease_elapsed_s,
+                        "lease_remaining_s": lease_remaining_s,
+                        "evicted_count": self._evicted_lease_count.get(name, 0),
+                    },
+                    error=None,
+                )
+                self._last_receipts[name] = receipt.to_dict()
+                return receipt
+
+        # 2. Respect cadence when not forced.
+        last_ts = self._last_run_ts.get(name)
+        if not force and last_ts is not None and (now_ts - last_ts) < cadence:
+            prev = self._last_receipts.get(name)
+            return SubsystemReceipt(
+                name=name,
+                ok=True,
+                status="skipped",
+                ran_utc=str(prev.get("ran_utc")) if isinstance(prev, dict) else now_iso,
+                duration_ms=0.0,
+                cadence_sec=cadence,
+                summary={"reason": "cadence_not_elapsed"},
+                error=None,
+            )
+
+        # 3. Start isolated worker and wait only a brief grace window so fast no-ops finish inline.
+        started = self._start_isolated_subsystem(name, handler, dry_run=dry_run, now_ts=now_ts)
+        if isinstance(started, SubsystemReceipt):
+            self._last_receipts[name] = started.to_dict()
+            return started
+
+        started_done: threading.Event = started["done"]
+        if self._async_grace_seconds > 0.0:
+            started_done.wait(timeout=self._async_grace_seconds)
+        if started_done.is_set():
+            return self._finalize_isolated_subsystem(
+                started,
+                dry_run=dry_run,
+                timeout_s=timeout_s,
+            )
+
+        self._last_run_ts[name] = now_ts
+        self._async_pending[name] = started
+        receipt = SubsystemReceipt(
+            name=name,
+            ok=True,
+            status="running_async",
+            ran_utc=now_iso,
+            duration_ms=round((time.perf_counter() - float(started["t0"])) * 1000.0, 2),
+            cadence_sec=cadence,
+            summary={
+                "async_background": True,
+                "started_async": True,
+                "lease_ttl_s": round(float(started.get("lease_ttl_s", self._lease_ttl_for_subsystem(name))), 3),
+                "evicted_count": self._evicted_lease_count.get(name, 0),
+            },
+            error=None,
+        )
+        self._last_receipts[name] = receipt.to_dict()
+        return receipt
+
     # ------------------------------------------------------------------
     # Lifecycle methods: tick, run_forever, start, stop, status
     # ------------------------------------------------------------------
@@ -1659,6 +1771,17 @@ class AutopilotDaemonSupervisor:
         immediate_receipts: dict[str, SubsystemReceipt] = {}
 
         for name in self.active_subsystems:
+            if name in self.async_subsystems and not dry_run:
+                async_receipt = self._dispatch_async_subsystem(
+                    name,
+                    handlers[name],
+                    dry_run=dry_run,
+                    now_ts=now_ts,
+                    now_iso=now_iso,
+                    force=force_all,
+                )
+                immediate_receipts[name] = async_receipt
+                continue
             stalled = self._check_stalled_in_flight(name, now_ts)
             if stalled is not None:
                 self._last_receipts[name] = stalled.to_dict()

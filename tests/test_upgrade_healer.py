@@ -57,6 +57,7 @@ def test_split_brain_and_debris_dry_run_vs_apply(tmp_path: Path) -> None:
     pkg_dir = sp / "fractalpus"
     pkg_dir.mkdir()
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "cli.py").write_text("", encoding="utf-8")
 
     current_dist = sp / "fractalpus-9.9.9.dist-info"
     stale_egg = sp / "fractalpus-0.1.0.egg"
@@ -1856,3 +1857,201 @@ def test_pass3_p2_9_empty_ops_lockfile_detected_and_populated(tmp_path: Path) ->
     assert applied["updated"] is True
     updated = json.loads(lock_path.read_text(encoding="utf-8"))
     assert updated["installed_version"] == "9.9.9"
+
+
+def test_pass7_p1_1_nested_conda_env_not_matched_by_base_prefix(tmp_path: Path) -> None:
+    base_prefix = tmp_path / "miniconda3"
+    other_env_py = base_prefix / "envs" / "OTHER" / "python.exe"
+    procs = [
+        {
+            "pid": 9301,
+            "command_line": f"{other_env_py} -m fractalpus mcp serve",
+            "started_utc": "2026-06-01T11:00:00Z",
+        },
+        {
+            "pid": 9302,
+            "command_line": f"{base_prefix / 'python.exe'} -m fractalpus mcp serve",
+            "started_utc": "2026-06-01T11:00:00Z",
+        },
+    ]
+    stale = find_stale_mcp_daemon_pids(
+        process_lister=lambda: procs,
+        activated_utc="2026-06-01T12:00:00Z",
+        site_packages_dirs=[base_prefix],
+    )
+    assert [p["pid"] for p in stale] == [9302]
+
+
+def test_pass7_p1_2_partial_target_missing_cli_py_does_not_delete_complete_egg(
+    tmp_path: Path,
+) -> None:
+    sp = tmp_path / "site-packages"
+    sp.mkdir()
+    partial_pkg = sp / "fractalpus"
+    partial_pkg.mkdir()
+    (partial_pkg / "__init__.py").write_text('__version__ = "2.0.0"\n', encoding="utf-8")
+
+    target_dist = sp / "fractalpus-2.0.0.dist-info"
+    target_dist.mkdir()
+    (target_dist / "METADATA").write_text(
+        "Name: fractalpus\nVersion: 2.0.0\n", encoding="utf-8"
+    )
+    old_egg = sp / "fractalpus-1.0.0.egg"
+    old_egg_pkg = old_egg / "fractalpus"
+    old_egg_pkg.mkdir(parents=True)
+    (old_egg_pkg / "__init__.py").write_text('__version__ = "1.0.0"\n', encoding="utf-8")
+    (old_egg_pkg / "cli.py").write_text("", encoding="utf-8")
+    (sp / "easy-install.pth").write_text(str(old_egg) + "\n", encoding="utf-8")
+
+    scan = scan_site_packages_conflicts(
+        site_packages_dirs=[sp],
+        authoritative_version="2.0.0",
+    )
+    assert scan["conflicts"] == []
+    assert old_egg.exists()
+
+
+def test_pass7_p1_3_hooks_rollback_aborts_on_concurrent_edit_during_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugins_dir = tmp_path / "plugins"
+    plugin_root = plugins_dir / "fractalpus"
+    plugin_root.mkdir(parents=True)
+    hooks_path = plugin_root / "hooks.json"
+    hooks_path.write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"command": "python hook.py"}]}}),
+        encoding="utf-8",
+    )
+    concurrent_bytes = b'{"hooks": {"PreToolUse": [{"command": "newer_writer"}]}}\n'
+    orig_replace = os.replace
+    replace_calls = {"n": 0}
+
+    def flaky_rollback_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if Path(dst).resolve() == hooks_path.resolve():
+            replace_calls["n"] += 1
+            if replace_calls["n"] == 2:
+                Path(dst).write_bytes(concurrent_bytes)
+                raise _make_os_error(32, "sharing violation")
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky_rollback_replace)
+
+    res = repair_hooks_json(
+        plugins_dir,
+        dry_run=False,
+        hook_canary_runner=lambda _root: {"ok": False, "error": "canary_failed"},
+    )
+    assert res["ok"] is False
+    assert res["restored"] is False
+    assert res.get("rollback_skipped_concurrent_modification") is True
+    assert hooks_path.read_bytes() == concurrent_bytes
+
+
+def test_pass7_p1_4_shared_plugin_receipt_does_not_overwrite_downstream_lockfile(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "downstream-app"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "downstream-app"\nversion = "1.0.0"\n', encoding="utf-8"
+    )
+    ops = repo / ".ops"
+    ops.mkdir()
+    lock_path = ops / "fractalpus.lock.json"
+    original = {
+        "installed_version": "1.0.0",
+        "commit_sha": "aaa111",
+        "ref": "v1.0.0",
+    }
+    lock_path.write_text(json.dumps(original), encoding="utf-8")
+
+    plugins_dir = tmp_path / "plugins"
+    plug = plugins_dir / "fractalpus"
+    plug.mkdir(parents=True)
+    from fractalpus.upgrade_cells.activation_receipt import PLUGIN_RECEIPT_NAME
+
+    (plug / PLUGIN_RECEIPT_NAME).write_text(
+        json.dumps({"activated_version": "2.0.0", "activated_commit_sha": "bbb222"}),
+        encoding="utf-8",
+    )
+
+    res = reconcile_ops_lockfile(repo, dry_run=False, plugins_dir=plugins_dir)
+    assert res["ok"] is True
+    assert res.get("skipped_unverified_repo") is True
+    assert json.loads(lock_path.read_text(encoding="utf-8")) == original
+
+
+def test_pass7_p1_5_lockfile_cas_aborts_on_concurrent_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _plugins = _make_temp_repo(tmp_path, version="2.0.0")
+    ops = repo / ".ops"
+    ops.mkdir()
+    lock_path = ops / "fractalpus.lock.json"
+    lock_path.write_text(
+        json.dumps({"installed_version": "1.0.0", "commit_sha": "aaa111"}),
+        encoding="utf-8",
+    )
+    newer_bytes = json.dumps(
+        {"installed_version": "3.0.0", "commit_sha": "ccc333"}
+    ).encode("utf-8")
+    orig_read_bytes = Path.read_bytes
+    reads = {"n": 0}
+
+    def racing_read_bytes(self: Path) -> bytes:
+        if self.resolve() == lock_path.resolve():
+            reads["n"] += 1
+            if reads["n"] == 2:
+                self.write_bytes(newer_bytes)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", racing_read_bytes)
+
+    res = reconcile_ops_lockfile(repo, dry_run=False)
+    assert res["ok"] is False
+    assert res["updated"] is False
+    assert res.get("error") == "concurrent_modification_before_write"
+    assert lock_path.read_bytes() == newer_bytes
+
+
+def test_pass7_p1_6_home_dir_with_plugins_dir_and_rebuild_native_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    upgrade_cmd.register_parser(sub)
+    home = tmp_path / "sandbox-home"
+    home.mkdir()
+    plugins = tmp_path / "sandbox-plugins"
+    plugins.mkdir()
+    args = parser.parse_args(
+        [
+            "upgrade",
+            "--local-main",
+            "--rebuild-native",
+            "--home-dir",
+            str(home),
+            "--plugins-dir",
+            str(plugins),
+            "--json",
+        ]
+    )
+    rc = upgrade_cmd.cmd_upgrade(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 2
+    assert payload["ok"] is False
+    assert "--home-dir is only supported with --heal" in payload["error"]
+
+
+def test_pass7_p2_heal_all_repos_rejected_exit_2(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    upgrade_cmd.register_parser(sub)
+    args = parser.parse_args(["upgrade", "--heal", "--all-repos", "--json"])
+    rc = upgrade_cmd.cmd_upgrade(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 2
+    assert payload["ok"] is False
+    assert "--all-repos" in payload["error"]

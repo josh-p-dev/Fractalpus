@@ -887,6 +887,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             flag
             for attr, flag in (
                 ("check", "--check"),
+                ("all_repos", "--all-repos"),
                 ("local_main", "--local-main"),
                 ("from_github", "--from-github"),
                 ("latest", "--latest"),
@@ -986,7 +987,9 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 print(f"  ! {err}", file=sys.stderr)
         return 0 if report.get("ok") else 1
 
-    if getattr(args, "home_dir", None) and not getattr(args, "heal", False) and not getattr(args, "plugins_dir", None):
+    if getattr(args, "home_dir", None) and not getattr(args, "heal", False) and (
+        not getattr(args, "plugins_dir", None) or getattr(args, "rebuild_native", False)
+    ):
         msg = "--home-dir is only supported with --heal."
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": msg}, indent=2))

@@ -495,6 +495,12 @@ def _cmdline_matches_ownership(
             before_ok = idx == 0 or norm_cmd[idx - 1] in (' ', '\t', '"', "'", '=')
             after_ok = end == len(norm_cmd) or norm_cmd[end] in ('/', ' ', '\t', '"', "'", ',', ';')
             if before_ok and after_ok:
+                rest = norm_cmd[end:]
+                # Never match a nested Conda/venv environment (e.g. miniconda3/envs/OTHER/...)
+                # via its parent base interpreter prefix.
+                if rest.startswith("/envs/"):
+                    idx = norm_cmd.find(prefix, idx + 1)
+                    continue
                 return True
             idx = norm_cmd.find(prefix, idx + 1)
     return False
@@ -772,6 +778,9 @@ def _has_surviving_importable_code(
     exp_ver = str(expected_version or "").strip()
     pkg_init = sp_dir / "fractalpus" / "__init__.py"
     if pkg_init.is_file():
+        # Require positive evidence of a complete target package payload, not just __init__.py.
+        if not (sp_dir / "fractalpus" / "cli.py").is_file():
+            return False
         declared = _declared_payload_version(pkg_init)
         if declared and exp_ver and declared != exp_ver:
             return False
@@ -793,7 +802,7 @@ def _has_surviving_importable_code(
                 continue
             if entry.is_dir():
                 egg_init = entry / "fractalpus" / "__init__.py"
-                if egg_init.is_file():
+                if egg_init.is_file() and (entry / "fractalpus" / "cli.py").is_file():
                     declared = _declared_payload_version(egg_init)
                     if declared and exp_ver and declared != exp_ver:
                         continue
@@ -801,7 +810,8 @@ def _has_surviving_importable_code(
             elif entry.is_file():
                 try:
                     with zipfile.ZipFile(entry) as zf:
-                        if "fractalpus/__init__.py" in zf.namelist():
+                        names = set(zf.namelist())
+                        if "fractalpus/__init__.py" in names and "fractalpus/cli.py" in names:
                             return True
                 except (zipfile.BadZipFile, OSError):
                     continue
@@ -958,7 +968,8 @@ def reconcile_ops_lockfile(
         }
 
     try:
-        data = json.loads(lock_path.read_text(encoding="utf-8"))
+        original_lock_bytes = lock_path.read_bytes()
+        data = json.loads(original_lock_bytes.decode("utf-8"))
     except (OSError, ValueError, TypeError) as exc:
         return {
             "ok": False,
@@ -985,7 +996,35 @@ def reconcile_ops_lockfile(
 
     is_self_repo = _is_fractalpus_pyproject(root)
     receipt: dict[str, Any] | None = None
+    repo_scoped_receipt = False
     if not is_self_repo:
+        # Check for an explicit repo-scoped receipt first; never trust an unrelated
+        # shared plugin receipt to overwrite a downstream repo's pinned provenance.
+        try:
+            from fractalpus.upgrade_cells.activation_receipt import REPO_RECEIPT_REL_PATH
+
+            repo_receipt_file = root / REPO_RECEIPT_REL_PATH
+            if repo_receipt_file.is_file():
+                parsed_repo_receipt = json.loads(repo_receipt_file.read_text(encoding="utf-8"))
+                if isinstance(parsed_repo_receipt, dict):
+                    receipt = parsed_repo_receipt
+                    repo_scoped_receipt = True
+        except Exception:
+            receipt = None
+        if receipt is None:
+            try:
+                shared = read_activation_receipt(
+                    repo_root=root,
+                    plugins_dir=Path(plugins_dir) if plugins_dir is not None else None,
+                )
+                if isinstance(shared, dict):
+                    shared_repo = str(shared.get("repo_root") or "").strip()
+                    if shared_repo and _normalize_scope_path(shared_repo) == _normalize_scope_path(root):
+                        receipt = shared
+                        repo_scoped_receipt = True
+            except Exception:
+                receipt = None
+    else:
         try:
             receipt = read_activation_receipt(
                 repo_root=root,
@@ -1001,7 +1040,7 @@ def reconcile_ops_lockfile(
             if isinstance(receipt, dict)
             else ""
         )
-    elif isinstance(receipt, dict) and receipt.get("activated_version"):
+    elif repo_scoped_receipt and isinstance(receipt, dict) and receipt.get("activated_version"):
         auth_version = str(receipt.get("activated_version") or "").strip()
         head_sha = str(receipt.get("activated_commit_sha") or "").strip()
     else:
@@ -1062,9 +1101,14 @@ def reconcile_ops_lockfile(
     stamp = _utc_now_iso()
     new_data["updated_utc"] = stamp
     new_data["updated_at"] = stamp
+    reconciled_bytes = (json.dumps(new_data, indent=2) + "\n").encode("utf-8")
     try:
-        _write_json_atomic(lock_path, new_data)
-    except OSError as exc:
+        _write_bytes_atomic(
+            lock_path,
+            reconciled_bytes,
+            expected_bytes=original_lock_bytes,
+        )
+    except (OSError, RuntimeError) as exc:
         err_res: dict[str, Any] = {
             "ok": False,
             "present": True,
@@ -1263,12 +1307,15 @@ def repair_hooks_json(
     rollback_skipped = False
     if not canary_ok:
         try:
-            current_bytes = hooks_path.read_bytes()
-            if current_bytes == repaired_bytes:
-                _write_bytes_atomic(hooks_path, original_bytes)
-                restored = True
-            else:
-                rollback_skipped = True
+            _write_bytes_atomic(
+                hooks_path,
+                original_bytes,
+                expected_bytes=repaired_bytes,
+            )
+            restored = True
+        except RuntimeError:
+            restored = False
+            rollback_skipped = True
         except OSError:
             restored = False
 

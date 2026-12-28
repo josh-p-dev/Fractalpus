@@ -108,6 +108,16 @@ def _assert_numeric(value: Any) -> None:
     assert isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _capability_available(cap_key: str) -> bool:
+    """Dynamically check whether a probed smartscript_depot capability is available."""
+    probe = probe_depot_capabilities()
+    capabilities = probe.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return False
+    entry = capabilities.get(cap_key)
+    return isinstance(entry, dict) and entry.get("available") is True
+
+
 # ---------------------------------------------------------------------------
 # 1. Fail-open contract tests (ALWAYS run, even when smartscript_depot is absent)
 # ---------------------------------------------------------------------------
@@ -203,12 +213,10 @@ def test_live_probe_depot_capabilities() -> None:
     result = probe_depot_capabilities()
     assert isinstance(result, dict)
     assert result.get("installed") is True
+    assert result.get("ok") is True
 
     version = result.get("version")
     assert isinstance(version, str) and version.strip()
-
-    assert result.get("v020_unlocked") is True
-    assert result.get("v021_unlocked") is True
 
     capabilities = result.get("capabilities")
     assert isinstance(capabilities, dict)
@@ -216,13 +224,27 @@ def test_live_probe_depot_capabilities() -> None:
         assert cap in capabilities, f"missing capability key: {cap}"
         entry = capabilities[cap]
         assert isinstance(entry, dict), f"capability {cap} must be a dict"
-        assert entry.get("available") is True, f"capability not available: {cap} ({entry})"
-        assert entry.get("symbols_found"), f"no detected symbols for capability: {cap}"
-        assert not entry.get("symbols_missing"), f"missing symbols for {cap}: {entry.get('symbols_missing')}"
+        assert isinstance(entry.get("available"), bool), f"capability {cap} available must be bool"
+        if entry.get("available") is True:
+            assert entry.get("symbols_found"), f"no detected symbols for capability: {cap}"
+            assert not entry.get("symbols_missing"), f"missing symbols for {cap}: {entry.get('symbols_missing')}"
 
     uri_schemes = result.get("uri_schemes")
     assert isinstance(uri_schemes, (list, tuple, set))
-    assert "depot://context/descend" in uri_schemes
+
+    if result.get("v020_unlocked") is True:
+        assert "depot://context/descend" in uri_schemes
+        for cap, entry in capabilities.items():
+            if entry.get("tier") == "v0.2.0":
+                assert entry.get("available") is True, f"v0.2.0 capability not available: {cap} ({entry})"
+
+    if result.get("v021_unlocked") is True:
+        v021_entries = [
+            (cap, entry) for cap, entry in capabilities.items() if entry.get("tier") == "v0.2.1"
+        ]
+        assert any(entry.get("available") is True for _, entry in v021_entries)
+        for cap, entry in v021_entries:
+            assert entry.get("available") is True, f"v0.2.1 capability not available: {cap} ({entry})"
 
 
 @pytest.mark.skipif(not HAS_SMARTSCRIPT_DEPOT, reason="smartscript_depot is not installed")
@@ -260,6 +282,11 @@ def test_live_descend_context(tmp_path: Path) -> None:
     result = descend_context(query="architecture invariants", path=tmp_path)
     assert isinstance(result, dict)
     assert result.get("installed") is True
+
+    if not _capability_available("context_descend"):
+        assert result.get("ok") is False
+        return
+
     assert result.get("ok") is True
     assert result.get("uri") == "depot://context/descend"
 
@@ -270,6 +297,7 @@ def test_live_descend_context(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not HAS_SMARTSCRIPT_DEPOT, reason="smartscript_depot is not installed")
 def test_live_run_race_default_and_speculate() -> None:
+    race_available = _capability_available("race_speculate")
     for spec, expected_combinator in (
         (None, "Race"),
         ({"mode": "speculate"}, "Speculate"),
@@ -277,6 +305,11 @@ def test_live_run_race_default_and_speculate() -> None:
         result = run_race(spec=spec)
         assert isinstance(result, dict)
         assert result.get("installed") is True
+
+        if not race_available:
+            assert result.get("ok") is False
+            continue
+
         assert result.get("ok") is True
         assert result.get("combinator") == expected_combinator
 

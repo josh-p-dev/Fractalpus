@@ -369,9 +369,7 @@ def bench_cli_warp_speed(
 
 
 def _ensure_repo_on_sys_path(repo_root: Path) -> None:
-    repo_str = str(repo_root.resolve())
-    if repo_str not in sys.path:
-        sys.path.insert(0, repo_str)
+    _ = repo_root  # Kept for backwards compatibility; callers must not mutate sys.path.
 
 
 def bench_smartscript_jev_openrouter(repo_root: Path) -> dict[str, Any]:

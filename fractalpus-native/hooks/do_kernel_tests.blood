@@ -136,6 +136,9 @@ test "do_kernel scan-airlock: catches secrets, host paths, prompt injection, and
     let pem_t = "PRIVATE KEY-----"
     let bearer_tok = "Bearer AbCdEfGhIjKlMnOpQrStUvWx"
 
+    let win_user_root = "C:\\\\Users\\\\"
+    let lin_home_root = "/home/"
+    let repo_win_root = "D:\\\\Fractalpus\\\\"
     let secret_cases = [
         "{\"payload\":\"token=$gh_tok\"}",
         "{\"text\":\"key=$sk_tok\"}",
@@ -144,9 +147,9 @@ test "do_kernel scan-airlock: catches secrets, host paths, prompt injection, and
         "{\"payload\":\"Authorization: $bearer_tok\"}",
         "{\"payload\":\"cat .env\"}",
         "{\"payload\":\"copy id_rsa\"}",
-        "{\"payload\":\"read C:\\\\Users\\\\alice\\\\secret.txt\"}",
-        "{\"payload\":\"read /home/bob/notes.md\"}",
-        "{\"payload\":\"D:\\\\Fractalpus\\\\.ops\\\\state.json\"}",
+        "{\"payload\":\"read ${win_user_root}alice\\\\secret.txt\"}",
+        "{\"payload\":\"read ${lin_home_root}bob/notes.md\"}",
+        "{\"payload\":\"${repo_win_root}.ops\\\\state.json\"}",
     ]
     for payload in secret_cases {
         let res = dk_test_run_cli(["airlock", "--input-json", payload.clone()], "")

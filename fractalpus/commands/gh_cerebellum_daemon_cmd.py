@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from fractalpus.cerebellum.evolution_ledger import EvolutionLedger
 from fractalpus.commands import CommandSpec
 from fractalpus.cul.cerebellum_daemon import (
     CerebellumDistillerDaemon,
@@ -162,6 +163,23 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     return 0 if receipt.verified else 1
 
 
+def _cmd_ledger(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir) if args.state_dir else (Path(".ops") / "cerebellum")
+    ledger = EvolutionLedger(ledger_path=state_dir / "evolution_ledger.jsonl")
+    chain_ok, errors = ledger.verify_chain()
+    payload: dict[str, Any] = {
+        "ok": chain_ok,
+        "ledger_path": str(ledger.ledger_path),
+        "chain_valid": chain_ok,
+        "errors": errors,
+        "summary": ledger.summary(),
+    }
+    if getattr(args, "pack_id", None):
+        payload["entries"] = [e.to_dict() for e in ledger.read_entries(pack_id=str(args.pack_id))]
+    _emit(payload, as_json=bool(args.json))
+    return 0 if chain_ok else 1
+
+
 def cmd_gh_cerebellum(args: argparse.Namespace) -> int:
     handler = getattr(args, "cerebellum_func", None)
     if handler is None:
@@ -206,6 +224,12 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     p_replay.add_argument("--no-heal", action="store_true", help="Disable drift healing escalation.")
     p_replay.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output.")
     p_replay.set_defaults(func=cmd_gh_cerebellum, cerebellum_func=_cmd_replay)
+
+    p_ledger = sub.add_parser("ledger", help="Inspect and verify the tamper-evident cerebellum evolution ledger.")
+    p_ledger.add_argument("--state-dir", default=argparse.SUPPRESS, help="Private state directory.")
+    p_ledger.add_argument("--pack-id", default=None, help="Optional pack_id filter to include matching entries.")
+    p_ledger.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output.")
+    p_ledger.set_defaults(func=cmd_gh_cerebellum, cerebellum_func=_cmd_ledger)
 
     return p
 

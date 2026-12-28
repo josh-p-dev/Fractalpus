@@ -1,6 +1,11 @@
 ---
 name: auto-composer
 description: "Thinking With Portals: recursively compose SmartScripts, embedded S2 JSON reasoning, Jev S1 calibrated gates, and Blood verifiers into graduated smartscript.v2 DAGs."
+autonomic_hooks: ["post_tool_use", "pattern_graduation", "post_wave"]
+produces: ["MicroMindBlueprintV1", "SquadForgeManifestV1"]
+consumes: ["HuntedToolManifestV1", "TrialBriefV1"]
+triggers: ["auto-composer", "smartscript-v2", "thinking-with-portals", "cerebellum-distill"]
+cli_verb: "fractalpus smartscripts"
 ---
 
 # `/auto-composer` — "Thinking With Portals" Recursive `smartscript.v2` Composition

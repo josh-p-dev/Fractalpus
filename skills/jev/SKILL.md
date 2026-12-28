@@ -1,6 +1,11 @@
 ---
 name: jev
 description: Build, lint, and optimize Jev 1.16.0 LTSafe System-One packs (noul, choice, score, box) with calibrated probabilities, multimodal images, and anti-jaggedness craft.
+autonomic_hooks: ["pre_dispatch", "decision_gate", "post_tool_use"]
+produces: ["TruthCheckReceiptV1"]
+consumes: ["IntentGapBundleV1", "TrialBriefV1"]
+triggers: ["jev", "system-one", "calibrated-gate", "decision-boundary"]
+cli_verb: "fractalpus jev"
 ---
 
 # `/jev` — Agent-Native Jev 1.16.0 LTSafe System-One Mastery

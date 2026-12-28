@@ -481,3 +481,59 @@ def test_non_ascii_identifier_normalization_not_bypassed_by_prefilter() -> None:
     findings = cow.scan_sys_modules_dead_wiring(src, "hooks/unicode_test.py")
     assert len(findings) == 1
     assert findings[0]["rule"] == "sys_modules_dead_wiring"
+
+
+def test_intermediate_registered_probe_dependency_stays_reachable(tmp_path: Path) -> None:
+    cow = _load_gate_module()
+    repo = tmp_path / "repo"
+    _write(repo / "fractalpus" / "__init__.py", "")
+    _write(repo / "fractalpus" / "target.py", "def go() -> int:\n    return 3\n")
+    _write(repo / "fractalpus" / "organ_probes" / "__init__.py", "")
+    _write(
+        repo / "fractalpus" / "organ_probes" / "group" / "probe.py",
+        "from fractalpus.target import go\n"
+        "def register_organ_probe(name):\n"
+        "    return lambda fn: fn\n"
+        "@register_organ_probe('group')\n"
+        "def run_probe() -> int:\n"
+        "    return go()\n",
+    )
+    _write(
+        repo / "scripts" / "init_org.py",
+        "import fractalpus.organ_probes\n"
+        "def main():\n"
+        "    return fractalpus.organ_probes\n",
+    )
+    g = cow._build_python_graph(repo, target_organs_hint={"fractalpus.target"}, compute_rule24=False)
+    assert g["reachable_from"].get("fractalpus.target") == ["scripts.init_org"]
+
+
+def test_adjacent_string_literal_dynamic_import_and_from_continuation(tmp_path: Path) -> None:
+    cow = _load_gate_module()
+    cases = {
+        "adjacent_str": (
+            "import importlib\n"
+            'def run():\n    return importlib.import_module("fractalpus." "target").go()\n'
+        ),
+        "from_backslash": (
+            "from \\\n"
+            "fractalpus.target import go\n"
+            "def run():\n    return go()\n"
+        ),
+    }
+    for name, body in cases.items():
+        repo = tmp_path / name
+        _write(repo / "fractalpus" / "__init__.py", "")
+        _write(repo / "fractalpus" / "target.py", "def go() -> int:\n    return 5\n")
+        _write(repo / "scripts" / "init_org.py", body)
+        g = cow._build_python_graph(repo, target_organs_hint={"fractalpus.target"}, compute_rule24=False)
+        assert g["reachable_from"].get("fractalpus.target") == ["scripts.init_org"], f"missed {name}"
+
+
+def test_windows_case_insensitive_py_extension_discovery(tmp_path: Path, monkeypatch) -> None:
+    cow = _load_gate_module()
+    repo = tmp_path / "repo"
+    _write(repo / "scripts" / "probe.PY", "import sys\ndef bad():\n    return sys.modules.get('fractalpus.dead')\n")
+    monkeypatch.setattr(cow.sys, "platform", "win32")
+    found = cow._iter_files_pruned(repo / "scripts", suffix=".py")
+    assert any(p.name == "probe.PY" for p in found)

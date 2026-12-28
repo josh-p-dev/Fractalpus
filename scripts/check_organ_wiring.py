@@ -69,7 +69,7 @@ _DYN_IMPORT_LIT_RE = re.compile(
     r"""(?:import_module|__import__|_load_sibling_module|_load_guard_cell)\s*\(\s*['"]([^'"]+)['"]"""
 )
 _DYN_IMPORT_KIND_RE = re.compile(
-    r"""(import_module|__import__|_load_sibling_module|_load_guard_cell)\s*\(\s*['"]([^'"]+)['"]"""
+    r"""(import_module|__import__|_load_sibling_module|_load_guard_cell)\s*\(\s*['"]([^'"]+)['"]\s*[,)]"""
 )
 
 
@@ -85,7 +85,7 @@ def _add_exact_module(by_target: dict[str, set[str]], target: str, mod_id: str) 
 
 
 _AMBIGUOUS_IMPORT_RE = re.compile(
-    r"(?m)(?:\\\r?\n[ \t]*import\b|\bimport\b[^\n]*\([^)]*#[^\n]*\)|\b(?:from|import)\b[^\n#]*(?:[ \t]\.|\.[ \t]))"
+    r"(?m)(?:\\\r?\n[ \t]*import\b|\bfrom[ \t]*\\\r?\n|\bimport\b[^\n]*\([^)]*#[^\n]*\)|\b(?:from|import)\b[^\n#]*(?:[ \t]\.|\.[ \t]))"
 )
 _ANY_DYN_LOADER_RE = re.compile(
     r"\b(?:import_module|__import__|_load_sibling_module|_load_guard_cell)\s*\("
@@ -296,10 +296,13 @@ def _iter_files_pruned(
     if not base.is_dir():
         return []
     found: list[Path] = []
+    case_insensitive = sys.platform == "win32"
+    suffix_check = suffix.lower() if case_insensitive else suffix
     for dirpath, dirnames, filenames in os.walk(base):
         dirnames[:] = sorted(d for d in dirnames if d not in excluded_dirs)
         for fn in filenames:
-            if fn.endswith(suffix):
+            fn_check = fn.lower() if case_insensitive else fn
+            if fn_check.endswith(suffix_check):
                 found.append(Path(dirpath) / fn)
     found.sort()
     return found
@@ -1604,6 +1607,14 @@ def _build_python_graph(
                             frontier.appendleft(parent_pkg)
                         else:
                             frontier.append(parent_pkg)
+
+                # Restore reverse-consumer expansion at every BFS hop (e.g. registered cells).
+                for consumer in list(reverse_consumers.get(tgt, ())):
+                    if consumer not in expanded:
+                        if consumer in entrypoint_roots:
+                            frontier.appendleft(consumer)
+                        else:
+                            frontier.append(consumer)
 
                 # Prioritize direct live entrypoint candidates before deeper hops.
                 cands = set(import_index.get(tgt, ()))

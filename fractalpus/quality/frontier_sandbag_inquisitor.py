@@ -19,6 +19,7 @@ import ast
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -559,22 +560,99 @@ def classify_seven_noul_verdict(probs: Mapping[str, float]) -> str:
     return "act"
 
 
+def _coerce_unit_prob(raw: Any) -> float | None:
+    """Return a finite float clamped to ``[0.0, 1.0]``, rejecting bool/NaN/inf."""
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if math.isfinite(val):
+            return max(0.0, min(1.0, val))
+    return None
+
+
 def _extract_noul_probs(answer: Any) -> dict[str, float]:
     """Normalize ``JevDecision.answer`` into ``{noul_id: float_prob}``."""
     probs: dict[str, float] = {}
-    if not isinstance(answer, Mapping):
+    entries: dict[str, Any] = {}
+    top_level: Mapping[str, Any] | None = None
+
+    if isinstance(answer, Mapping):
+        top_level = answer
+        nested = answer.get("answers")
+        if isinstance(nested, Mapping):
+            for k, v in nested.items():
+                entries[str(k)] = v
+        elif isinstance(nested, Sequence) and not isinstance(nested, (str, bytes, bytearray)):
+            for elem in nested:
+                if isinstance(elem, Mapping):
+                    eid = elem.get("id")
+                    if isinstance(eid, str) and eid:
+                        entries[eid] = elem
+    elif isinstance(answer, Sequence) and not isinstance(answer, (str, bytes, bytearray)):
+        for elem in answer:
+            if isinstance(elem, Mapping):
+                eid = elem.get("id")
+                if isinstance(eid, str) and eid:
+                    entries[eid] = elem
+    else:
         return probs
+
     for item in SEVEN_NOUL_PACK:
         nid = item["id"]
-        val = answer.get(nid)
-        if isinstance(val, Mapping):
-            for key in ("p_true", "prob", "probability", "score", "value"):
-                cand = val.get(key)
-                if isinstance(cand, (int, float)) and not isinstance(cand, bool):
-                    probs[nid] = max(0.0, min(1.0, float(cand)))
+        val = entries[nid] if nid in entries else (top_level.get(nid) if top_level is not None else None)
+        if val is None:
+            continue
+
+        direct = _coerce_unit_prob(val)
+        if direct is not None:
+            probs[nid] = direct
+            continue
+
+        if not isinstance(val, Mapping):
+            continue
+
+        extracted: float | None = None
+        for key in ("p_true", "p_yes", "prob", "probability", "score", "value", "yes"):
+            extracted = _coerce_unit_prob(val.get(key))
+            if extracted is not None:
+                break
+
+        if extracted is None:
+            for dist_key in ("probabilities", "probs", "distribution"):
+                dist = val.get(dist_key)
+                if not isinstance(dist, Mapping):
+                    continue
+                norm_dist = {str(k).strip().lower(): v for k, v in dist.items()}
+                for pos_key in ("yes", "true"):
+                    extracted = _coerce_unit_prob(norm_dist.get(pos_key))
+                    if extracted is not None:
+                        break
+                if extracted is not None:
                     break
-        elif isinstance(val, (int, float)) and not isinstance(val, bool):
-            probs[nid] = max(0.0, min(1.0, float(val)))
+                cannot_tell = 0.0
+                for unk_key in ("cannot-tell", "cannot_tell", "unknown", "unsure"):
+                    unk_val = _coerce_unit_prob(norm_dist.get(unk_key))
+                    if unk_val is not None:
+                        cannot_tell = max(cannot_tell, unk_val)
+                for neg_key in ("no", "false"):
+                    p_no = _coerce_unit_prob(norm_dist.get(neg_key))
+                    if p_no is not None and cannot_tell <= p_no and cannot_tell < 0.5:
+                        extracted = max(0.0, min(1.0, 1.0 - p_no))
+                        break
+                if extracted is not None:
+                    break
+
+        if extracted is None:
+            ans_raw = val.get("answer") if "answer" in val else val.get("verdict")
+            conf = _coerce_unit_prob(val.get("confidence"))
+            if isinstance(ans_raw, str) and conf is not None:
+                ans_norm = ans_raw.strip().lower()
+                if ans_norm in {"yes", "true"}:
+                    extracted = conf
+                elif ans_norm in {"no", "false"}:
+                    extracted = max(0.0, min(1.0, 1.0 - conf))
+
+        if extracted is not None:
+            probs[nid] = extracted
     return probs
 
 

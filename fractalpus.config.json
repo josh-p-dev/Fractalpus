@@ -10,7 +10,7 @@
     "l3_subagent": "gemini-helium-low",
     "worker": "gemini-helium-low",
     "subagent": "gemini-helium-low",
-    "peer_sniper": "gemini-4-neon-medium",
+    "peer_sniper": "gpt-6.3-astra",
     "peer_sniper_effort": "high",
     "peer_sniper_enabled": false,
     "allowed_l0_models": [
@@ -31,6 +31,8 @@
       "gemini-helium-low"
     ],
     "allowed_peer_sniper_models": [
+      "gemini-helium-medium",
+      "gemini-helium-high",
       "gemini-4-neon-low",
       "gemini-4-neon-medium",
       "gemini-4-neon-high",
@@ -66,21 +68,21 @@
     ]
   },
   "shift_budgets": {
-    "yellow_steps": 200,
-    "red_steps": 270,
-    "yellow_turns": 38,
-    "red_turns": 50,
+    "yellow_steps": 180,
+    "red_steps": 250,
+    "yellow_turns": 36,
+    "red_turns": 48,
     "yellow_context_pct": 0.32,
     "red_context_pct": 0.40,
     "context_window_tokens": 1000000,
-    "yellow_transcript_mb": 4.0,
-    "red_transcript_mb": 8.0,
+    "yellow_transcript_mb": 1.5,
+    "red_transcript_mb": 2.5,
     "pcp_rotation_compactions": 1,
     "red_compactions": 1,
-    "max_pcp_chars": 8192,
-    "max_single_pin_chars": 400,
-    "max_pins_block_chars": 1600,
-    "max_current_chars": 4096,
+    "max_pcp_chars": 16384,
+    "max_single_pin_chars": 800,
+    "max_pins_block_chars": 3200,
+    "max_current_chars": 8192,
     "by_level": {
       "L0": {
         "yellow_turns": 38,
@@ -154,7 +156,7 @@
     },
     "enforce_topology_hook": true,
     "forbid_direct_code_edits_at": ["L0", "L1"],
-    "allowed_coordinator_edit_globs": [".ops/**", "**/SHIFT_HANDOFF.*", "**/deliverable.md", "**/DONE.json", "**/*_brief.md", "**/implementation_plan.md", "**/walkthrough.md", "**/.gemini/antigravity/brain/**"],
+    "allowed_coordinator_edit_globs": [".ops/**", "**/SHIFT_HANDOFF.*", "**/deliverable.md", "**/DONE.json", "**/*_brief.md", "**/briefs/**", "**/implementation_plan.md", "**/walkthrough.md", "**/.gemini/antigravity/brain/**"],
     "max_parallel_l1": null,
     "max_parallel_l2_per_l1": null,
     "max_workers_per_l2": null,
@@ -182,7 +184,7 @@
   "chief_of_staff": {
     "enabled": true,
     "role": "chief_of_staff",
-    "default_model_tier": "worker",
+    "default_model_tier": "l1",
     "allow_at_levels": ["L0", "L1", "L2", "L3"]
   },
   "supervisor": {
@@ -236,9 +238,9 @@
     "enabled": true,
     "provider": "openrouter",
     "endpoint": "https://openrouter.ai/api/v1/chat/completions",
-    "default_model": "deepseek/deepseek-v4.1-flash-1214",
-    "fast_model": "deepseek/deepseek-v4.1-flash-1214",
-    "fast_provider_sort": "throughput",
+    "default_model": "deepseek/deepseek-v4.1-flash-1214:floor",
+    "fast_model": "deepseek/deepseek-v4.1-flash-1214:floor",
+    "fast_provider_sort": "price",
     "batch_model": "deepseek/deepseek-v4.1-flash-1214:batch",
     "tee_model": "deepseek/deepseek-v4.1-flash-1214:tee",
     "fallback_alias": "~deepseek/deepseek-flash-latest",
@@ -265,7 +267,7 @@
         "l2": ["gemini-helium-low", "gemini-helium-medium"],
         "l3": ["gemini-helium-low"],
         "worker": ["gemini-helium-low"],
-        "peer_sniper": ["gemini-4-neon-medium"],
+        "peer_sniper": ["gpt-6.3-astra"],
         "native_verifier": ["gemini-4-neon-high"]
       },
       "fanout_cap": null,
@@ -290,11 +292,11 @@
         "l2": ["gemini-helium-medium", "gemini-helium-low", "gemini-helium-high"],
         "l3": ["gemini-helium-medium", "gemini-helium-low"],
         "worker": ["gemini-helium-low", "gemini-helium-medium"],
-        "peer_sniper": ["gemini-4-neon-medium"],
+        "peer_sniper": ["gpt-6.3-astra"],
         "native_verifier": ["gemini-4-neon-high"]
       },
       "fanout_cap": null,
-      "intelligence_range": ["low", "high"],
+      "intelligence_range": ["low", "medium", "high"],
       "shift_up_when": {
         "noul_min": 0.5,
         "score_min": 0.5,
@@ -315,7 +317,7 @@
         "l2": ["gemini-helium-high", "gemini-4-neon-low", "gemini-helium-medium"],
         "l3": ["gemini-helium-medium", "gemini-helium-low"],
         "worker": ["gemini-helium-medium", "gemini-helium-low"],
-        "peer_sniper": ["gemini-4-neon-high"],
+        "peer_sniper": ["gpt-6.3-astra"],
         "native_verifier": ["gemini-4-neon-high"]
       },
       "fanout_cap": null,
@@ -340,7 +342,7 @@
         "l2": ["gemini-4-neon-medium", "gemini-4-neon-low", "gemini-helium-high"],
         "l3": ["gemini-4-neon-low", "gemini-helium-medium", "gemini-helium-low"],
         "worker": ["gemini-helium-medium", "gemini-helium-low"],
-        "peer_sniper": ["gemini-4-neon-high"],
+        "peer_sniper": ["gpt-6.3-astra"],
         "native_verifier": ["gemini-4-neon-high"]
       },
       "fanout_cap": null,
@@ -399,7 +401,7 @@
     "enabled": true,
     "e_value_threshold": 20.0,
     "map_elites": true,
-    "sleep_autophagy": true,
+    "sleep_autophagy": false,
     "immune_loop": true,
     "signed_leaderboard": true
   },

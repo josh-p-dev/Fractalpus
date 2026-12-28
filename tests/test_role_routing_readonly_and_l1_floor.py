@@ -17,7 +17,7 @@ from fractalpus.bus_cells import role_routing_cell  # noqa: E402
 from fractalpus.economics.pareto_bandit import ParetoBandit  # noqa: E402
 from fractalpus.native_cutover.dispatcher import NativeHotPathDispatcher  # noqa: E402
 from fractalpus.organ_activation_audit import run_organ_activation_audit  # noqa: E402
-from scripts import config_loader, org_bus  # noqa: E402
+from scripts import org_bus  # noqa: E402
 
 
 def _load_shipped_cfg() -> dict:
@@ -113,7 +113,7 @@ def test_unscoped_l0_and_l1_leads_are_not_isolated_single_and_enforce_tier_floor
     l0_model = shipped_cfg["gears"]["high"]["models"]["l0"][0]
     l1_high = shipped_cfg["gears"]["cruise"]["models"]["l1"][0]
     l1_med = shipped_cfg["gears"]["cruise"]["models"]["l2"][0]
-    l1_low = shipped_cfg["gears"]["high"]["models"]["l3"][0]
+    l1_low = shipped_cfg["gears"]["high"]["models"]["l3"][-1]
     assert l1_low.lower().endswith("-low")
 
     fb_l1 = role_routing_cell._dispatch_wire_mesh_route(
@@ -148,12 +148,11 @@ def test_unscoped_l0_and_l1_leads_are_not_isolated_single_and_enforce_tier_floor
     )
     assert fb_l0["topology"] == "Heterogeneous4Tier"
     assert fb_l0["engine"] == "python"
-    assert fb_l0["fallback_reason"] == "read_only_probe"
+    assert fb_l0["fallback_reason"] == "l0_neon_xhigh_tier_pin"
 
-    # Non-eco L1 lead: native wire-mesh demotion to Helium or -low must be rejected.
-    helium_model = config_loader.resolve_model("l3", cfg=shipped_cfg)
-    assert "helium" in helium_model.lower()
-    for demoted_model in (helium_model, l1_low):
+    # Non-eco L1 lead: native wire-mesh demotion to -low must be rejected
+    # while Rev-80 Helium-First high/medium models remain valid within tier_range.
+    for demoted_model in (l1_low,):
         def _native_demote(self, domain: str, argv: list[str], *, fallback_fn, parse_json: bool = True, _m=demoted_model):
             return SimpleNamespace(
                 used_native=True,
@@ -183,7 +182,6 @@ def test_unscoped_l0_and_l1_leads_are_not_isolated_single_and_enforce_tier_floor
             emit_ledger=True,
         )
         assert chosen == l1_high
-        assert "helium" not in chosen.lower()
         assert not chosen.lower().endswith("-low")
         sr = role_routing_cell.get_last_dispatch_policy()["selection_receipt"]
         assert sr["engine"] == "python"

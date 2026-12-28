@@ -127,14 +127,18 @@ def test_pre_pr_parity_default_strips_heavy_whole_repo_bloat(tmp_path: Path) -> 
             tmp_path, ["tests/test_feature.py"], full_audit=True
         )
     ]
-    for bloat in (
+    assert full_audit_names == [
+        "oss_shield",
         "public_hygiene",
+        "tdd_slop_guard",
         "borax_stub_audit",
         "anti_theater_guard",
+        "organ_wiring_gate",
+        "immutable_rails",
         "guard_universal_safety_self_test",
         "null_work_probe",
-    ):
-        assert bloat in full_audit_names
+        "pytest",
+    ]
 
 
 def test_anti_creep_always_on_invariant_tests_locked() -> None:
@@ -250,12 +254,19 @@ def test_packaging_hygiene_not_unconditional_for_unrelated_module(
     [
         "skills/demo/SKILL.md",
         "fractalpus/upgrade/healer.py",
+        "fractalpus/_upgrade_helper.py",
+        "fractalpus/_build_backend.py",
         "fractalpus/commands/cli_cells/upgrade_cell.py",
         "scripts/check_public_hygiene.py",
+        "hooks/guard_universal_safety.py",
         "pyproject.toml",
+        "mcp_config.json",
+        "LICENSE",
         "pcp/roles/builder.md",
         "examples/demo/README.md",
         "templates/AGENTS.md",
+        "docs/AGENT-SETUP.md",
+        "assets/logo.svg",
         "README.md",
         "CHANGELOG.md",
         "llms.txt",
@@ -325,3 +336,53 @@ def test_xdist_skipped_for_four_or_fewer_test_files(
 
     assert ("-n" in fast_cmd) is expect_xdist
     assert ("-n" in pre_pr_cmd) is expect_xdist
+
+
+def test_real_router_skips_packaging_for_unrelated_python_and_keeps_on_mixed_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    monkeypatch.setattr(ci_local, "resolve_base_ref", lambda _root, ref: ref)
+
+    monkeypatch.setattr(
+        ci_local,
+        "collect_changed_files",
+        lambda _root, _ref: ["fractalpus/cul/tier_policy.py"],
+    )
+    unrelated_receipt = ci_local.run_fast_gate(
+        repo_root,
+        base_ref="origin/main",
+        dry_run=True,
+        pre_pr_parity=True,
+    )
+    assert "tests/test_packaging_and_hygiene.py" not in unrelated_receipt["pytest_targets"]
+    assert "tests/test_no_sys_path_mutations.py" in unrelated_receipt["pytest_targets"]
+    assert "tests/test_no_bare_scripts_import.py" in unrelated_receipt["pytest_targets"]
+
+    monkeypatch.setattr(
+        ci_local,
+        "collect_changed_files",
+        lambda _root, _ref: ["tests/conftest.py", "docs/AGENT-SETUP.md", "mcp_config.json"],
+    )
+    mixed_receipt = ci_local.run_fast_gate(
+        repo_root,
+        base_ref="origin/main",
+        dry_run=True,
+        pre_pr_parity=True,
+    )
+    assert "tests/test_packaging_and_hygiene.py" in mixed_receipt["pytest_targets"]
+    assert "tests/test_no_sys_path_mutations.py" in mixed_receipt["pytest_targets"]
+    assert "tests/test_no_bare_scripts_import.py" in mixed_receipt["pytest_targets"]
+
+
+def test_immutable_rails_step_inspects_git_diff(tmp_path: Path) -> None:
+    steps = ci_local.build_pre_pr_parity_steps(
+        tmp_path, ["tests/test_feature.py"], base_ref="origin/main", head_ref="HEAD"
+    )
+    rails = next(s for s in steps if s["name"] == "immutable_rails")
+    cmd = rails["command"]
+    assert "--git-diff" in cmd
+    assert "origin/main...HEAD" in cmd
+    assert "--mode" in cmd and "all-pr" in cmd
+    assert "--self-check" not in cmd
+

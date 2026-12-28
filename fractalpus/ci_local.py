@@ -696,7 +696,12 @@ def build_pre_pr_parity_steps(
             "-B",
             "-m",
             "fractalpus.rsi.immutable_rails",
-            "--self-check",
+            "--repo-root",
+            str(repo_root),
+            "--git-diff",
+            f"{base_ref}...{head_ref}",
+            "--mode",
+            "all-pr",
             "--json",
         ],
     }
@@ -1477,14 +1482,15 @@ def run_fast_gate(
                 repo_root,
                 raw_targets,
             )
-        if (
-            not force_all
-            and should_run_packaging_hygiene(changed_files)
-            and (repo_root / PACKAGING_HYGIENE_TEST).is_file()
-            and PACKAGING_HYGIENE_TEST not in pytest_targets
-            and "tests" not in pytest_targets
-        ):
-            pytest_targets.append(PACKAGING_HYGIENE_TEST)
+        if not force_all:
+            if not should_run_packaging_hygiene(changed_files):
+                pytest_targets = [t for t in pytest_targets if t != PACKAGING_HYGIENE_TEST]
+            elif (
+                (repo_root / PACKAGING_HYGIENE_TEST).is_file()
+                and PACKAGING_HYGIENE_TEST not in pytest_targets
+                and "tests" not in pytest_targets
+            ):
+                pytest_targets.append(PACKAGING_HYGIENE_TEST)
         steps = build_pre_pr_parity_steps(
             repo_root,
             pytest_targets,

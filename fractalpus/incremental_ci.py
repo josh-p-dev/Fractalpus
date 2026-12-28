@@ -86,8 +86,11 @@ PACKAGING_HYGIENE_TEST = "tests/test_packaging_and_hygiene.py"
 PACKAGING_HYGIENE_TRIGGER_FILES = frozenset({
     "pyproject.toml",
     "plugin.json",
+    "mcp_config.json",
+    "LICENSE",
     "fractalpus.config.json",
     "fractalpus.config.schema.json",
+    "fractalpus/_build_backend.py",
     "hooks.json",
     "AGENTS.md",
     *DOCS_ASSET_FILES,
@@ -102,7 +105,11 @@ PACKAGING_HYGIENE_TRIGGER_PREFIXES = (
     "rules/",
     "examples/",
     "templates/",
+    "hooks/",
+    "scripts/",
+    *DOCS_ASSET_PREFIXES,
     "fractalpus/upgrade/",
+    "fractalpus/_upgrade",
     "fractalpus/commands/cli_cells/upgrade",
 )
 NATIVE_BLOOD_DIR = "fractalpus-native"

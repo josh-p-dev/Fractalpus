@@ -11,12 +11,160 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any, NamedTuple
 from urllib.parse import unquote, urlparse
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+_SKIP_PCP_SUBDIRS = frozenset({"archive", "archived", "active"})
+
+
+class _CachedShiftCard(NamedTuple):
+    mtime_ns: int
+    size: int
+    path: pathlib.Path
+    data: dict[str, Any]
+    cid: str
+
+
+_SHIFT_CARD_CACHE_LOCK = threading.Lock()
+_SHIFT_CARD_CACHE: dict[str, _CachedShiftCard] = {}
+
+
+def _shift_card_cache_key(path: pathlib.Path | str) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def clear_shift_card_cache() -> None:
+    """Clear the in-process shift card parse cache (used by tests)."""
+    with _SHIFT_CARD_CACHE_LOCK:
+        _SHIFT_CARD_CACHE.clear()
+
+
+def _evict_shift_card_cache(path: pathlib.Path | str) -> None:
+    key = _shift_card_cache_key(path)
+    with _SHIFT_CARD_CACHE_LOCK:
+        _SHIFT_CARD_CACHE.pop(key, None)
+
+
+def _read_cached_shift_card(raw_path: str, mtime_ns: int, size: int) -> _CachedShiftCard | None:
+    key = _shift_card_cache_key(raw_path)
+    with _SHIFT_CARD_CACHE_LOCK:
+        cached = _SHIFT_CARD_CACHE.get(key)
+        if cached is not None and cached.mtime_ns == mtime_ns and cached.size == size:
+            return cached
+    try:
+        with open(raw_path, "rb") as fh:
+            raw = fh.read()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            raw = raw[3:]
+        data = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    entry = _CachedShiftCard(
+        mtime_ns=mtime_ns,
+        size=size,
+        path=pathlib.Path(raw_path),
+        data=data,
+        cid=_card_cid(data),
+    )
+    with _SHIFT_CARD_CACHE_LOCK:
+        _SHIFT_CARD_CACHE[key] = entry
+    return entry
+
+
+def _effective_scan_dirs(dirs: list[pathlib.Path]) -> list[pathlib.Path]:
+    effective: list[pathlib.Path] = []
+    for d in dirs:
+        active_dir = d / "active"
+        if active_dir.is_dir() and not _is_symlink_or_reparse(active_dir):
+            effective.append(active_dir)
+        else:
+            effective.append(d)
+    return effective
+
+
+def _iter_scandir_cards(
+    dirs: list[pathlib.Path],
+    *,
+    include_pcp_subdirs: bool = True,
+) -> list[_CachedShiftCard]:
+    cards: list[_CachedShiftCard] = []
+    seen_keys: set[str] = set()
+    for d in dirs:
+        try:
+            with os.scandir(d) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        pcp_candidates: list[str] = []
+        for entry in entries:
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    name = entry.name
+                    if not name.endswith(".json") or _is_manifest_filename(name):
+                        continue
+                    raw_path = entry.path
+                    key = _shift_card_cache_key(raw_path)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    st = entry.stat(follow_symlinks=False)
+                    cached = _read_cached_shift_card(raw_path, st.st_mtime_ns, st.st_size)
+                    if cached is not None:
+                        cards.append(cached)
+                elif include_pcp_subdirs and entry.is_dir(follow_symlinks=False):
+                    name = entry.name
+                    if name.startswith(".") or name.lower() in _SKIP_PCP_SUBDIRS:
+                        continue
+                    pcp_candidates.append(os.path.join(entry.path, "pcp_card.json"))
+            except OSError:
+                continue
+        for pcp_path in pcp_candidates:
+            try:
+                st = os.stat(pcp_path, follow_symlinks=False)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+            except OSError:
+                continue
+            key = _shift_card_cache_key(pcp_path)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            cached = _read_cached_shift_card(pcp_path, st.st_mtime_ns, st.st_size)
+            if cached is not None:
+                cards.append(cached)
+    return cards
+
+
+def _scan_shift_cards(
+    dirs: list[pathlib.Path],
+    *,
+    conflicts: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, pathlib.Path], dict[str, int | None]]:
+    cards: list[dict[str, Any]] = []
+    mapping: dict[str, pathlib.Path] = {}
+    card_mtimes: dict[str, int | None] = {}
+    by_cid_data: dict[str, dict[str, Any]] = {}
+    for entry in _iter_scandir_cards(dirs, include_pcp_subdirs=True):
+        cards.append(entry.data)
+        cid = entry.cid
+        if not cid:
+            continue
+        if cid in mapping:
+            if conflicts is not None and mapping[cid] != entry.path:
+                if entry.data != by_cid_data.get(cid):
+                    conflicts.add(cid)
+        else:
+            mapping[cid] = entry.path
+            card_mtimes[cid] = entry.mtime_ns
+            by_cid_data[cid] = entry.data
+    return cards, mapping, card_mtimes
 
 _TERMINAL_STATUSES = frozenset({"retired", "archived", "completed", "done"})
 # Mirror bus_cells._shared.VALID_DONE_STATUSES without loading the CLI/config stack.
@@ -695,47 +843,36 @@ def _stamp_card_archived_on_disk(
             pass
 
     # Also ensure matching card files in shifts dirs have archived_utc & retired/archived stamped.
-    for d in dirs:
-        if not d.is_dir():
+    for entry in _iter_scandir_cards(dirs, include_pcp_subdirs=True):
+        if entry.cid != cid:
             continue
-        try:
-            card_paths = sorted(d.glob("*.json")) + sorted(d.glob("*/pcp_card.json"))
-        except OSError:
-            continue
-        for p in card_paths:
-            if not p.is_file() or _is_manifest_filename(p.name):
-                continue
+        p = entry.path
+        data = entry.data
+        needs_write = (
+            not bool(data.get("retired"))
+            or not bool(data.get("archived"))
+            or data.get("active") is not False
+            or str(data.get("status") or "").strip().lower() != "retired"
+            or not str(data.get("archived_utc") or "").strip()
+        )
+        if needs_write:
+            updated_data = dict(data)
+            updated_data["retired"] = True
+            updated_data["archived"] = True
+            updated_data["active"] = False
+            updated_data["status"] = "retired"
+            updated_data.setdefault("retired_utc", ts)
+            updated_data["archived_utc"] = ts
+            updated_data["updated_utc"] = ts
             try:
-                data = json.loads(p.read_text(encoding="utf-8-sig"))
+                _atomic_write_json_file(p, updated_data)
+                _evict_shift_card_cache(p)
             except Exception:
                 continue
-            if not isinstance(data, dict):
-                continue
-            if _card_cid(data) != cid:
-                continue
-            needs_write = (
-                not bool(data.get("retired"))
-                or not bool(data.get("archived"))
-                or data.get("active") is not False
-                or str(data.get("status") or "").strip().lower() != "retired"
-                or not str(data.get("archived_utc") or "").strip()
-            )
-            if needs_write:
-                data["retired"] = True
-                data["archived"] = True
-                data["active"] = False
-                data["status"] = "retired"
-                data.setdefault("retired_utc", ts)
-                data["archived_utc"] = ts
-                data["updated_utc"] = ts
-                try:
-                    _atomic_write_json_file(p, data)
-                except Exception:
-                    continue
-            key = str(p.resolve()) if p.exists() else str(p)
-            if key not in seen_paths:
-                seen_paths.add(key)
-                stamped.append(str(p))
+        key = _shift_card_cache_key(p)
+        if key not in seen_paths:
+            seen_paths.add(key)
+            stamped.append(str(p))
     return stamped
 
 
@@ -811,27 +948,8 @@ def _load_cards(org_bus: Any, *, shifts_dir: str = "", repo_root: str = "") -> l
         except Exception:
             pass
 
-    dirs = _resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
-
-    cards: list[dict[str, Any]] = []
-    seen_paths: set[str] = set()
-    for d in dirs:
-        if not d.is_dir():
-            continue
-        for p in sorted(d.glob("*.json")):
-            if _is_manifest_filename(p.name):
-                continue
-            key = str(p.resolve()) if p.exists() else str(p)
-            if key in seen_paths:
-                continue
-            seen_paths.add(key)
-            try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    cards.append(data)
-            except Exception:
-                continue
-    return cards
+    dirs = _effective_scan_dirs(_resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=repo_root))
+    return [entry.data for entry in _iter_scandir_cards(dirs, include_pcp_subdirs=False)]
 
 
 def _card_cid(card: dict[str, Any]) -> str:
@@ -1038,27 +1156,37 @@ def _prune_retired_shift_cards(
     errors: list[dict[str, str]] = []
 
     for d in dirs:
-        if not d.is_dir():
+        try:
+            with os.scandir(d) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
             continue
-        for p in sorted(d.glob("*.json")):
-            if not p.is_file():
-                continue
-            key = str(p.resolve()) if p.exists() else str(p)
-            if key in seen_paths:
-                continue
-            seen_paths.add(key)
-
-            if _is_manifest_filename(p.name):
-                skipped_manifests.append(str(p))
-                continue
-            if p.name.lower() in {"done.json", "deliverable.md"}:
-                continue
-
+        for entry in entries:
             try:
-                data = json.loads(p.read_text(encoding="utf-8-sig"))
-            except Exception:
-                continue
-            if not isinstance(data, dict):
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                name = entry.name
+                if not name.endswith(".json"):
+                    continue
+                raw_path = entry.path
+                key = _shift_card_cache_key(raw_path)
+                if key in seen_paths:
+                    continue
+                seen_paths.add(key)
+
+                if _is_manifest_filename(name):
+                    skipped_manifests.append(raw_path)
+                    continue
+                if name.lower() in {"done.json", "deliverable.md"}:
+                    continue
+
+                st = entry.stat(follow_symlinks=False)
+                cached = _read_cached_shift_card(raw_path, st.st_mtime_ns, st.st_size)
+                if cached is None:
+                    continue
+                p = cached.path
+                data = cached.data
+            except OSError:
                 continue
 
             if isinstance(data.get("conversations"), list) and not data.get("conversation_id"):
@@ -1076,7 +1204,7 @@ def _prune_retired_shift_cards(
             record = {
                 "file": str(p),
                 "destination": str(dest),
-                "conversation_id": _card_cid(data),
+                "conversation_id": cached.cid,
                 "level": _card_level(data),
                 "status": str(data.get("status") or ""),
                 "age_hours": round(age_h, 2) if age_h is not None else 0.0,
@@ -1091,6 +1219,7 @@ def _prune_retired_shift_cards(
             try:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(p), str(dest))
+                _evict_shift_card_cache(p)
                 pruned_cards.append(record)
             except Exception as exc:
                 errors.append({"file": str(p), "error": str(exc)})
@@ -1125,33 +1254,7 @@ def _mtime_ns(path: pathlib.Path) -> int | None:
 def _index_card_paths(
     dirs: list[pathlib.Path], *, conflicts: set[str] | None = None,
 ) -> dict[str, pathlib.Path]:
-    mapping: dict[str, pathlib.Path] = {}
-    for d in dirs:
-        if not d.is_dir():
-            continue
-        try:
-            paths = sorted(d.glob("*.json")) + sorted(d.glob("*/pcp_card.json"))
-        except OSError:
-            continue
-        for p in paths:
-            if not p.is_file() or _is_manifest_filename(p.name):
-                continue
-            try:
-                data = json.loads(p.read_text(encoding="utf-8-sig"))
-            except Exception:
-                continue
-            if not isinstance(data, dict):
-                continue
-            cid = _card_cid(data)
-            if cid in mapping and conflicts is not None and mapping[cid] != p:
-                try:
-                    other = json.loads(mapping[cid].read_text(encoding="utf-8-sig"))
-                except (OSError, ValueError):
-                    other = None
-                if data != other:
-                    conflicts.add(cid)
-            elif cid and cid not in mapping:
-                mapping[cid] = p
+    _, mapping, _ = _scan_shift_cards(dirs, conflicts=conflicts)
     return mapping
 
 
@@ -1262,9 +1365,12 @@ def sweep_orphans(
     t0 = time.perf_counter()
     org_bus = resolve_org_bus(org_bus_mod)
     dirs = _resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
-    cards = _load_cards(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
-    card_paths_by_cid = _index_card_paths(dirs)
-    card_mtimes = {cid: _mtime_ns(path) for cid, path in card_paths_by_cid.items()}
+    scan_dirs = _effective_scan_dirs(dirs)
+    if callable(getattr(org_bus, "_load_shift_cards", None)):
+        cards = _load_cards(org_bus, shifts_dir=shifts_dir, repo_root=repo_root)
+        _, card_paths_by_cid, card_mtimes = _scan_shift_cards(scan_dirs)
+    else:
+        cards, card_paths_by_cid, card_mtimes = _scan_shift_cards(scan_dirs)
     # Workers can finish another turn during Git inspection and already be IDLE
     # again by the time we query CS. Detect appended or newly created transcripts.
     transcripts = {
@@ -1528,7 +1634,6 @@ def sweep_orphans(
             skipped_protected += 1
             continue
 
-        has_done = _done_sentinel_exists(card)
         self_terminal = (
             bool(card.get("retired"))
             or has_done
@@ -1721,7 +1826,7 @@ def sweep_orphans(
             skipped_recheck.append(cid)
             continue
         conflicts: set[str] = set()
-        fresh_paths = _index_card_paths(dirs, conflicts=conflicts)
+        fresh_paths = _index_card_paths(scan_dirs, conflicts=conflicts)
         if cid in conflicts or fresh_paths.get(cid) != card_path:
             skipped_recheck.append(cid)
             continue
@@ -1811,7 +1916,7 @@ def sweep_orphans(
             if cat != "workspace_orphan":
                 stamped = _stamp_card_archived_on_disk(
                     cid,
-                    dirs=dirs,
+                    dirs=scan_dirs,
                     org_bus=org_bus,
                     shifts_dir=shifts_dir,
                     repo_root=repo_root,

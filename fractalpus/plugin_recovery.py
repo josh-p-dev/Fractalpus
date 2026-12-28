@@ -79,27 +79,102 @@ def _migrate_legacy_backup_if_needed(live: Path) -> Path:
     return target
 
 
+def _format_lock_holder(meta_path: Path) -> str:
+    """Return a concise diagnostic string describing the current lock holder."""
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            pid = data.get("pid", "unknown")
+            acquired = data.get("acquired_utc", "unknown")
+            return f"pid={pid}, acquired_utc={acquired}"
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        pass
+    return "unknown"
+
+
 @contextmanager
-def plugin_lock(live: Path) -> Iterator[None]:
-    """Nonblocking process lock, released by the OS even after a process crash."""
+def plugin_lock(
+    live: Path,
+    timeout_s: float = 15.0,
+    poll_interval_s: float = 0.1,
+) -> Iterator[None]:
+    """Bounded-wait process lock, non-inheritable and released by the OS on crash."""
     # Keep a stable inode outside plugins_dir so Antigravity never scans it.
     state_dir = _state_dir_for_live(live)
     state_dir.mkdir(parents=True, exist_ok=True)
     lock_name = "activation.lock" if live.name.lower() == "fractalpus" else f"{live.name}.activation.lock"
-    with (state_dir / lock_name).open("a+b") as lock:
+    lock_path = state_dir / lock_name
+    # Store holder metadata in a sibling sidecar so Windows mandatory byte-range
+    # locking on byte 0 never blocks contention readers with PermissionError.
+    meta_path = state_dir / f"{lock_name}.meta"
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    sleep_step = max(0.005, float(poll_interval_s))
+    acquired = False
+
+    with lock_path.open("a+b") as lock:
+        fd = lock.fileno()
         try:
-            if os.name == "nt":
-                import msvcrt
+            os.set_inheritable(fd, False)
+        except OSError:
+            pass
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
 
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
+                    lock.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
 
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise OSError(f"plugin activation lock unavailable for {live}, retry later") from exc
-        yield
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    holder = _format_lock_holder(meta_path)
+                    raise OSError(
+                        f"plugin activation lock unavailable for {live} "
+                        f"(held by {holder}), retry later"
+                    ) from exc
+                time.sleep(min(sleep_step, remaining))
+
+        try:
+            meta_payload = json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "acquired_utc": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            tmp_meta = state_dir / f"{lock_name}.meta.{os.getpid()}.tmp"
+            try:
+                tmp_meta.write_text(meta_payload, encoding="utf-8")
+                os.replace(tmp_meta, meta_path)
+            except OSError:
+                try:
+                    tmp_meta.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            yield
+        finally:
+            if acquired:
+                try:
+                    meta_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        lock.seek(0)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                except OSError:
+                    pass
 
 
 def _quarantine_path(live: Path) -> Path:

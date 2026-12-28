@@ -18,6 +18,7 @@ from fractalpus.stack_profiler.adapters import (
     RepoSnapshot,
     StackDetection,
     detect_registered_stacks,
+    register_stack_adapter,
 )
 
 MCP_SERVER_HINT: str = "fractalpus mcp serve"
@@ -54,6 +55,7 @@ DEFAULT_SKIP_DIRS: frozenset[str] = frozenset(
         ".tox",
         ".eggs",
         ".ops",
+        ".godot",
     }
 )
 
@@ -77,8 +79,42 @@ _SOURCE_EXTENSIONS: frozenset[str] = frozenset(
         ".blood",
         ".ex",
         ".exs",
+        ".gd",
     }
 )
+
+
+@register_stack_adapter("godot", display_name="Godot 4", priority=42)
+def _detect_godot(snapshot: RepoSnapshot) -> StackDetection | None:
+    project_godots = snapshot.find_files_named("project.godot")
+    gd_files = snapshot.files_matching_ext(".gd")
+    gd_count = snapshot.ext_counts.get(".gd", 0)
+    if not project_godots and gd_count == 0 and not gd_files:
+        return None
+
+    evidence = list(dict.fromkeys(project_godots[:3] + gd_files[:3]))
+    confidence = 0.98 if project_godots else (0.75 if gd_count >= 2 else 0.6)
+    return StackDetection(
+        stack_id="godot",
+        display_name="Godot 4",
+        confidence=confidence,
+        evidence_files=evidence,
+        build_commands=["godot --headless --path . --quit"],
+        test_commands=["godot --headless --path . --script res://tests/run_tests.gd"],
+        verify_commands=["godot --headless --path . --check-only --quit"],
+        lint_commands=["gdlint ."],
+        risk_globs=[
+            "project.godot",
+            "**/project.godot",
+            "export_presets.cfg",
+            "**/*.tscn",
+            "**/*.tres",
+        ],
+        owned_globs=["**/*.gd", "src/**/*.gd", "scenes/**/*.tscn", "tests/**/*.gd"],
+        domain_cartridges=["godot-game", "gdscript"],
+        smartscripts=["godot-headless-check", "gdscript-lint"],
+        recommended_specialists=["godot-gameplay-builder", "gdscript-verifier"],
+    )
 
 _BROWNFIELD_RULE_FILES: frozenset[str] = frozenset(
     {

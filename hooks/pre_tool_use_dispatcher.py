@@ -1110,6 +1110,31 @@ def _run_universal_safety_guard(
     return _run_bucket_a_secret_scan(event, env, payload=payload)
 
 
+def _run_plan_contract_gate(
+    payload: dict[str, Any],
+    event: Any | None = None,
+) -> dict[str, Any] | None:
+    """Run pure-stdlib fail-closed PlanContractV1 & trust-boundary gate."""
+    env = _get_envelope()
+    if event is None:
+        event = env.parse_hook_event(payload, default_event=env.EventType.PRE_TOOL_USE)
+    try:
+        gate_mod = _load_guard_cell("plan_contract_gate")
+        gate_res = gate_mod.evaluate_pre_tool_use(payload, event=event)
+        if _is_deny_response(gate_res):
+            return gate_res
+    except Exception as exc:
+        detail = _redact_single_line(f"{type(exc).__name__}: {exc}")
+        _log_stderr("plan_contract_gate failed (fail-closed)", detail)
+        return env.format_hook_response(
+            decision="deny",
+            reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: plan_contract_gate error ({detail}).",
+            harness=event.harness,
+            event_type=env.EventType.PRE_TOOL_USE,
+        )
+    return None
+
+
 def _run_shift_staleness_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any] | None:
     """Run shift_staleness_guard.handle_pre_tool_use; return deny dict or None (fail-safe)."""
     if _is_truthy_env("FRACTALPUS_DISABLE_SHIFT_STALENESS_BLOCK"):
@@ -1268,6 +1293,10 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                 stale_deny = _run_shift_staleness_pre_tool_use(payload)
                 if stale_deny is not None:
                     return _sanitize_pre_tool_use_response(stale_deny, event.harness)
+                # Always run fail-closed PlanContractV1 & trust-boundary gate before every allow return.
+                plan_deny = _run_plan_contract_gate(payload, event)
+                if plan_deny is not None:
+                    return _sanitize_pre_tool_use_response(plan_deny, event.harness)
                 auto_res = _run_post_native_autonomic_guards(payload, event, include_smartscript=True)
                 if _is_deny_response(auto_res):
                     return _sanitize_pre_tool_use_response(auto_res, event.harness)
@@ -1298,6 +1327,11 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
     stale_deny = _run_shift_staleness_pre_tool_use(payload)
     if stale_deny is not None:
         return _sanitize_pre_tool_use_response(stale_deny, event.harness)
+
+    # 1.75 plan_contract_gate (fail-closed trust boundaries & 2-tier PlanContractV1 gate)
+    plan_deny = _run_plan_contract_gate(payload, event)
+    if plan_deny is not None:
+        return _sanitize_pre_tool_use_response(plan_deny, event.harness)
 
     # 2. fractal_topology_guard (fail-closed)
     smartscript_ran_in_topology = False

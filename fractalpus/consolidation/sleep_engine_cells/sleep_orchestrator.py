@@ -12,6 +12,10 @@ import tempfile
 import time
 
 from fractalpus.autophagy.entropy_reaper_bot import run_entropy_reaper_bot
+from fractalpus.benchmarks.blood_control_crates_parity import (
+    CRATE_TARGETS as BLOOD_CRATE_TARGETS,
+    audit_crate_hazards,
+)
 from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
 from fractalpus.consolidation.expensive_success import scan_expensive_successes
 from fractalpus.consolidation.overlay_evolver import OverlayEvolutionReport
@@ -29,6 +33,12 @@ from fractalpus.eval.consequential_perturbation import evaluate_flattening_realm
 from fractalpus.eval.consequential_perturbation import score_intervention_outcome
 from fractalpus.eval.consequential_perturbation import should_trigger_intelligence
 from fractalpus.immune.immune_loop import run_immune_cycle
+from fractalpus.oracle_cells.counterfactual_integrity_cell import (
+    emit_counterfactual_integrity_effect,
+    evaluate_blind_specimen_reference,
+    gate_operational_credit_and_promotion,
+    run_zero_inference_mutant_tournament,
+)
 from fractalpus.smartscripts.taste_sauce_compiler import _normalize_noul_entry
 from fractalpus.smartscripts.taste_sauce_compiler import scan_and_compile_taste_sauce
 from fractalpus.vitals.pareto_radar import compute_pareto_radar
@@ -233,6 +243,7 @@ def run_sleep_consolidation(
     enable_invention_synthesizer: bool = True,
     evolution_config_overrides: Mapping[str, Any] | None = None,
     flattening_judge: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    candidate_audit_receipt: str | bytes | Mapping[str, Any] | None = None,
     live_jev: bool | None = None,
     no_jev: bool = False,
 ) -> dict[str, Any]:
@@ -579,6 +590,66 @@ def run_sleep_consolidation(
     )
     all_gates_ok = bool(all_gates_ok and flattening_eval["decision"] != "hold")
 
+    # Counterfactual constitution & timed-out audit fail-closed integrity gate (scar-1b7282b02121)
+    cf_scorecard = run_zero_inference_mutant_tournament(
+        "sleep_consolidation_reference_evaluator",
+        evaluate_blind_specimen_reference,
+    )
+    effective_audit_receipt: str | bytes | Mapping[str, Any] = (
+        candidate_audit_receipt
+        if candidate_audit_receipt is not None
+        else {
+            "verdict": "PASS" if all_gates_ok else "FAIL",
+            "p0_count": 0 if all_gates_ok else 1,
+            "p1_count": 0,
+            "review_disposition": {"exit_code": 0 if all_gates_ok else 1, "timed_out": False},
+        }
+    )
+    cf_gate = gate_operational_credit_and_promotion(cf_scorecard, effective_audit_receipt)
+    prev_gates_ok = all_gates_ok
+    all_gates_ok = bool(all_gates_ok and cf_gate.allowed)
+    counterfactual_integrity_dict: dict[str, Any] = {
+        "verdict": cf_gate.verdict,
+        "allowed": cf_gate.allowed,
+        "operational_credit_allowed": cf_gate.operational_credit_allowed,
+        "promotion_allowed": cf_gate.promotion_allowed,
+        "integrity_score": cf_gate.integrity_score,
+        "mutants_total": cf_scorecard.mutants_total,
+        "mutants_caught": cf_scorecard.mutants_caught,
+        "reasons": list(cf_gate.reasons),
+    }
+    if not dry_run and ops_path.is_dir():
+        emit_counterfactual_integrity_effect(
+            action="sleep_consolidation_gate",
+            before=prev_gates_ok,
+            after=all_gates_ok,
+            receipt_id=semantic_state_digest[:12],
+            effective=True,
+            ops_dir=ops_path,
+            detail={"verdict": cf_gate.verdict, "integrity_score": cf_gate.integrity_score},
+        )
+
+    # Blood control-plane crate static hazard & parity readiness gate (SW06)
+    native_root = effective_repo / "fractalpus-native"
+    crate_hazard_violations: dict[str, list[str]] = {}
+    crates_checked = 0
+    if native_root.is_dir():
+        for crate_id, (rel_dir, _exe_stem) in BLOOD_CRATE_TARGETS.items():
+            crate_dir = native_root / rel_dir
+            if crate_dir.is_dir():
+                crates_checked += 1
+                violations = audit_crate_hazards(crate_dir)
+                if violations:
+                    crate_hazard_violations[crate_id] = violations
+    blood_hazards_clean = not crate_hazard_violations
+    all_gates_ok = bool(all_gates_ok and blood_hazards_clean)
+    blood_crate_parity_hazards_dict: dict[str, Any] = {
+        "crates_checked": crates_checked,
+        "crates_clean": crates_checked - len(crate_hazard_violations),
+        "all_clean": blood_hazards_clean,
+        "hazard_violations": crate_hazard_violations,
+    }
+
     # Unified octopus_brain profile/cycle signal (safe import/fallback)
     octopus_brain_signal: dict[str, Any]
     try:
@@ -644,6 +715,8 @@ def run_sleep_consolidation(
             "fallback_reason": flattening_fallback_reason,
             "model": flattening_model,
         },
+        "counterfactual_integrity": counterfactual_integrity_dict,
+        "blood_crate_parity_hazards": blood_crate_parity_hazards_dict,
         "octopus_brain_signal": octopus_brain_signal,
         "semantic_state_digest": semantic_state_digest,
         "legible_scoreboard_line": legible_scoreboard_line,

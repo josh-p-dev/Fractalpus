@@ -1,4 +1,4 @@
-# Fractalpus Roadmap (`v5.1.1`) — `josh-p-dev/Fractalpus`
+# Fractalpus Roadmap (`v5.2.0`) — `josh-p-dev/Fractalpus`
 
 > Living roadmap synchronized deterministically from repository state via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
 
@@ -16,7 +16,7 @@
 | **`v3.9.5–v3.9.8`** | **Anti-Brick Shield, Native Blood Crates & Living MCP** | Shipped | 3-Layer Anti-Brick Shield (`python -I -S -B` hook isolation canary, atomic A/B plugin staging + watchdog), `19`-crate `fractalpus-native/` Blood core (`v0.0.23`), Living MCP Server (`roots/list`), Day-0 Awakening, C5 Arrival Tablets, thread-safe discovery, and global `sys.modules` wipe ban. |
 | **`v4.0.0`** | **"FOOM" (Full Octopus Online Moment)** | Shipped | Unified `19`-crate 3-OS `fractalpus-native` static binary with SHA-256 verification and fail-closed Python fallback, Living MCP workspace targeting, Axis-C Clean Consumer Crucible, silent `CREATE_NO_WINDOW` Windows subprocesses, and Real-RSI closed-loop evaluator cure. |
 | **`v5.0.0`** | **"Sovereign Yin-Yang Native-First"** | Shipped | Direct `<5ms` native Blood hooks & zero-import CLI hot-path, `20/20` 3-OS static `fractalpus-native` + `-NativeOnly` installers, Sovereign Yin-Yang C-ABI/JSON Portal, plus 24-cluster `#368` Live-LLM FOOM Crucible `docs/FOOM_RECEIPT.md` & Stage 5 Blind Transfer. |
-| **`v5.1.1`** | **Current Release Baseline** | **Shipped (Current)** | Active `v5.1.1` baseline (`117` CLI commands, `10` PCP roles, `25` skills, `19` native Blood crates). |
+| **`v5.2.0`** | **Current Release Baseline** | **Shipped (Current)** | Active `v5.2.0` baseline (`121` CLI commands, `10` PCP roles, `25` skills, `19` native Blood crates). |
 | **`v5.x / Future`** | **Downstream-Validated Unlocks & Consent-Gated Federation** | Planned | Hardware/Build Resource Leases (`gpu-render` / compiler locks), Non-Intrusive Child Milestones, Multimodal Visual/Audio QA Gates, Typed Cross-Lane Schema Contracts, and Consent-Gated Domain-Pack Federated Tablets / multi-repo federation. |
 
 ## Roadmap Graph

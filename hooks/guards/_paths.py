@@ -163,6 +163,23 @@ def _candidate_paths(path_str: str, ws_root: Path | None) -> list[str]:
     return [norm] if norm and norm != "." else []
 
 
+def _is_antigravity_brain_artifact_path(target: Path) -> bool:
+    """Return True if resolved `target` lies inside `<...>/.gemini/antigravity/brain/<cid>/...`."""
+    posix = _strip_extended_length_prefix(target.as_posix())
+    parts = [seg for seg in posix.split("/") if seg]
+    low_parts = [seg.lower() for seg in parts]
+    for idx in range(len(low_parts) - 3):
+        if (
+            low_parts[idx] == ".gemini"
+            and low_parts[idx + 1] == "antigravity"
+            and low_parts[idx + 2] == "brain"
+        ):
+            cid = parts[idx + 3]
+            if cid not in ("", ".", "..") and len(parts) > idx + 4:
+                return True
+    return False
+
+
 def is_allowed_coordinator_path(
     path_str: str,
     allowed_globs: list[str],
@@ -175,6 +192,13 @@ def is_allowed_coordinator_path(
     if target is None:
         return False
     if any(root in target.parents for root in allowed_dirs or ()):
+        return True
+    # Allow Antigravity's own user-facing artifacts and scratch files under
+    # <appDataDir>/.gemini/antigravity/brain/<cid>/** when enabled by allowed_globs,
+    # while never relaxing workspace containment for any other external path.
+    if _is_antigravity_brain_artifact_path(target) and _matches_any_glob(
+        path_str, allowed_globs, ws_root
+    ):
         return True
     # Workspace globs must never match an external repo's relative path or a
     # filename such as DONE.json outside the configured runtime directories.

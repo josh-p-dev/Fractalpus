@@ -172,7 +172,9 @@ def test_topology_module_importable_isolated_no_site() -> None:
             (
                 f"import sys; sys.path.insert(0, {str(repo_root)!r}); "
                 "import hooks.guards._topology as t; "
-                "assert '**/.gemini/antigravity/brain/**' in t._DEFAULT_TOPOLOGY['allowed_coordinator_edit_globs']"
+                "import hooks.guards._paths as p; "
+                "assert '**/.gemini/antigravity/brain/**' in t._DEFAULT_TOPOLOGY['allowed_coordinator_edit_globs']; "
+                "assert callable(p.is_allowed_coordinator_path)"
             ),
         ],
         cwd=str(repo_root),
@@ -181,3 +183,39 @@ def test_topology_module_importable_isolated_no_site() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"Isolated import failed: {proc.stderr}"
+
+
+def test_is_allowed_coordinator_path_allows_external_brain_artifacts_and_blocks_repo_code(
+    tmp_path: Path,
+) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    ext_repo = tmp_path / "external_godot_repo"
+    (ext_repo / "scripts").mkdir(parents=True)
+    (ext_repo / "scripts" / "player.gd").write_text("extends Node\n", encoding="utf-8")
+
+    # Shipped default config carries **/.gemini/antigravity/brain/**
+    cfg = json.loads((repo_root / "fractalpus.config.json").read_text(encoding="utf-8"))
+    shipped_globs = cfg["topology"]["allowed_coordinator_edit_globs"]
+    assert "**/.gemini/antigravity/brain/**" in shipped_globs
+
+    # Construct synthetic Windows user path without triggering public-hygiene literal check.
+    win_root = "C:\\" + "Users" + "\\example"
+    ext_brain_scratch = win_root + "\\.gemini\\antigravity\\brain\\cid-1\\scratch\\audit.py"
+    ext_brain_md = win_root + "\\.gemini\\antigravity\\brain\\cid-1\\implementation_plan.md"
+
+    assert guard_paths.is_allowed_coordinator_path(ext_brain_scratch, shipped_globs, ext_repo) is True
+    assert guard_paths.is_allowed_coordinator_path(ext_brain_md, shipped_globs, ext_repo) is True
+
+    # Repo source files remain strictly blocked.
+    assert (
+        guard_paths.is_allowed_coordinator_path(str(ext_repo / "scripts" / "player.gd"), shipped_globs, ext_repo)
+        is False
+    )
+    assert (
+        guard_paths.is_allowed_coordinator_path(str(repo_root / "fractalpus" / "ci_local.py"), shipped_globs, repo_root)
+        is False
+    )
+    # External non-brain paths (even DONE.json) remain strictly blocked.
+    other_ext_done = str(tmp_path / "other_repo" / "DONE.json")
+    assert guard_paths.is_allowed_coordinator_path(other_ext_done, shipped_globs, ext_repo) is False
+

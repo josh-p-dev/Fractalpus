@@ -154,7 +154,7 @@
     },
     "enforce_topology_hook": true,
     "forbid_direct_code_edits_at": ["L0", "L1"],
-    "allowed_coordinator_edit_globs": [".ops/**", "**/SHIFT_HANDOFF.*", "**/deliverable.md", "**/DONE.json", "**/*_brief.md", "**/implementation_plan.md", "**/walkthrough.md"],
+    "allowed_coordinator_edit_globs": [".ops/**", "**/SHIFT_HANDOFF.*", "**/deliverable.md", "**/DONE.json", "**/*_brief.md", "**/implementation_plan.md", "**/walkthrough.md", "**/.gemini/antigravity/brain/**"],
     "max_parallel_l1": null,
     "max_parallel_l2_per_l1": null,
     "max_workers_per_l2": null,

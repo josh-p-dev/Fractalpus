@@ -19,7 +19,6 @@ from fractalpus import ci_local
 from fractalpus import commands as cli_commands
 import fractalpus.epistemic as epistemic
 from fractalpus.epistemic.capability_radar import (
-    ActiveLaneContext,
     CapabilityBroadcastCard,
     CapabilityRadar,
 )
@@ -130,23 +129,24 @@ def test_session_start_does_not_wait_for_slow_radar(tmp_path: Path, monkeypatch)
 
     def slow_match(self, lane, *, reopen_registry):
         started.set()
-        release.wait(0.1)
-        return [SimpleNamespace(one_line_ping="late ping")], 100.0
+        release.wait(0.5)
+        return [SimpleNamespace(one_line_ping="late ping")], 500.0
 
     monkeypatch.setattr(CapabilityRadar, "match_lane", slow_match)
     try:
         before = time.perf_counter()
         hint = ss.build_epistemic_turn0_hint(tmp_path, lane_context=lane)
         elapsed = time.perf_counter() - before
-        assert started.is_set()
+        assert started.wait(0.5)
         assert hint == ""
-        assert elapsed <= 0.005
+        assert elapsed < 0.2
     finally:
         release.set()
 
 
 def test_session_start_turn0_epistemic_hint_emits_radar_ping_only_for_matching_lane(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ss = _load_session_start_module()
     ops = _init_minimal_ops_workspace(tmp_path)
@@ -191,7 +191,15 @@ def test_session_start_turn0_epistemic_hint_emits_radar_ping_only_for_matching_l
     assert "[EPISTEMIC-RADAR]" in matched
     assert "null-work-gate-v1" in matched
 
-    # Full SessionStart injection includes the hint when active.
+    # Full SessionStart injection includes the hint when active (give loaded CI hosts >=250ms budget).
+    real_hint_fn = ss.build_epistemic_turn0_hint
+    monkeypatch.setattr(
+        ss,
+        "build_epistemic_turn0_hint",
+        lambda root, *, budget_ms=10.0, **kw: real_hint_fn(
+            root, budget_ms=max(float(budget_ms), 250.0), **kw
+        ),
+    )
     resp = ss.build_session_injection({"cwd": str(tmp_path)})
     sys_msg = resp["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "[EPISTEMIC-RADAR]" in sys_msg

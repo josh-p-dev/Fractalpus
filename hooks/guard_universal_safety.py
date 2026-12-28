@@ -1600,6 +1600,9 @@ def _read_own_repo_explicit_receipt_policy(repo_root: str) -> tuple[bool | None,
 
 def _is_codex_cli_installed(cfg: dict[str, Any] | None = None) -> bool:
     """Return True when the `codex` CLI binary is available on PATH or configured explicitly."""
+    env_codex = os.environ.get("CODEX_CLI_PATH", "").strip()
+    if env_codex and (os.path.isfile(env_codex) or shutil.which(env_codex)):
+        return True
     if isinstance(cfg, dict):
         for section_name in ("pre_pr", "astra_pool", "codex"):
             sec = cfg.get(section_name)
@@ -1626,7 +1629,7 @@ def _has_recorded_head_astra_p0(receipt_dirs: list[Path], head_sha: str) -> bool
         path = rdir / f"{head_sha}.astra.json"
         try:
             raw = path.read_text(encoding="utf-8-sig")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             continue
         try:
             data = json.loads(raw)
@@ -1660,6 +1663,9 @@ def _resolve_require_create_receipt(cfg: dict[str, Any] | None, repo_root: str) 
             if primary_root is not None:
                 primary_cfg = config_loader.load_config(primary_root, inherit_worktree_config=False)
                 if _explicit_require_create_receipt(primary_cfg) is True:
+                    return True
+                prim_explicit, prim_malformed = _read_own_repo_explicit_receipt_policy(primary_root)
+                if prim_malformed or prim_explicit is True:
                     return True
         except Exception as exc:
             _log_degraded("pre_pr_primary_config", exc)

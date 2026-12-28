@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 from fractalpus.bus_cells.routing_telemetry_cell import (
@@ -17,7 +18,12 @@ from fractalpus.routing_economy import (
     RoutingDecisionReceiptV1,
     RoutingEconomy,
 )
-from scripts.routing_bandit import (
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from scripts.routing_bandit import (  # noqa: E402
     rank_specialization_triples,
     recommend_tier,
     record_outcome,

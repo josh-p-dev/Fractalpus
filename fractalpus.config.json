@@ -174,7 +174,15 @@
     "enabled": true,
     "auto_research_before_plan": true,
     "require_issue_plan": false,
+    "enforce_plan_contract_gate": false,
     "default_max_l2_per_l1": null
+  },
+  "pre_pr": {
+    "require_shift_left_astra": false
+  },
+  "pr_verify_gate": {
+    "require_create_receipt": false,
+    "require_merge_receipt": false
   },
   "routing": {
     "mode": "balanced",

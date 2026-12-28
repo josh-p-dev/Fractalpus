@@ -377,7 +377,6 @@ priv fn tool_mesh_route_task(repo_root: str, args: std.SecureMap<str, std.json.V
     let is_isolated_single = subsystems <= 1u64
         && !shared_contracts
         && !risk_high
-        && files <= sniper_max
 
     let topology = "Heterogeneous4Tier"
     let modality = "CliApi"
@@ -395,7 +394,7 @@ priv fn tool_mesh_route_task(repo_root: str, args: std.SecureMap<str, std.json.V
             modality = "CliApi"
             reason = "isolated_single_subsystem_sniper_scoped"
         }
-    } else if subsystems <= 2u64 && !risk_high && files <= sniper_max {
+    } else if subsystems <= 2u64 && !risk_high {
         topology = "FlatPeerGuild"
         modality = if shared_contracts { "BrowserDomUia" } else { "CliApi" }
         reason = "bounded_dual_subsystem_guild"

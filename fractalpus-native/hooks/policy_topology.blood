@@ -261,7 +261,7 @@ priv fn evaluate_topology_pre_invocation(
     level: str,
     invocation_num: u64,
     post_compact: bool,
-    sniper_max_files: u64,
+    _sniper_max_files: u64,
 ) -> str {
     if invocation_num != 0 && !post_compact {
         return ""
@@ -270,25 +270,11 @@ priv fn evaluate_topology_pre_invocation(
     if lvl == "L0" {
         return "[FRACTAL-TOPOLOGY GUARD] L0 | GREEN | delegate via fractalpus bus launch-one --level L1"
     }
-    let cap_str = topo_u64_to_str(sniper_max_files)
-    let next_str = topo_u64_to_str(sniper_max_files + 1)
     if lvl == "L1" {
-        let out = std.bytes.Bytes.with_capacity(128)
-        out.push_str("[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >=")
-        out.push_str(next_str)
-        out.push_str(" files: launch-one --level L2 | 1-")
-        out.push_str(cap_str)
-        out.push_str(" files: launch-sniper --sniper-file <f>")
-        return out.to_str() ?? ""
+        return "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | multi-subsystem: launch-one --level L2 | isolated disjoint lane: launch-sniper --sniper-file <f>"
     }
     if lvl == "L2" {
-        let out = std.bytes.Bytes.with_capacity(128)
-        out.push_str("[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=")
-        out.push_str(next_str)
-        out.push_str(" files: launch-one --level L3 | 1-")
-        out.push_str(cap_str)
-        out.push_str(" files: launch-sniper --sniper-file <f>")
-        return out.to_str() ?? ""
+        return "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | multi-subsystem: launch-one --level L3 | isolated disjoint lane: launch-sniper --sniper-file <f>"
     }
     if lvl == "L3" {
         return "[FRACTAL-TOPOLOGY GUARD] L3 | GREEN | Mode B atomic /swarm workers & subagents within owned_globs"

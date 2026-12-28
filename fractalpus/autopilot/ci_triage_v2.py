@@ -10,6 +10,7 @@ a focused 1-hop ``ci-triage-sniper`` on the PR's existing worktree.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -21,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from fractalpus.bus_io import file_lock
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 FAILURE_FAMILIES: tuple[str, ...] = (
@@ -376,6 +378,16 @@ def _extract_jev_family_choice(answer: Any) -> str | None:
     return None
 
 
+def _is_accepted_dispatch_entry(entry: Any) -> bool:
+    """Return True only for persisted dispatch records whose launch actually succeeded."""
+    if not isinstance(entry, Mapping):
+        return False
+    if entry.get("launch_accepted") is False:
+        return False
+    rc = entry.get("returncode", 0)
+    return not isinstance(rc, bool) and rc == 0
+
+
 def _emit_ci_triage_decision_effect(
     *,
     before: str,
@@ -386,14 +398,13 @@ def _emit_ci_triage_decision_effect(
     ops_dir: Path | None = None,
 ) -> None:
     """Record a fail-open DecisionEffectV1 receipt when Jev classification runs."""
-    if ops_dir is None and not os.environ.get("FRACTALPUS_OPS_DIR"):
+    if ops_dir is None:
         return
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
     except Exception:
         return
     organ_id = "fractalpus.autopilot.ci_triage_v2"
-    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
     contract = {
         "schema_version": "DecisionContractV1",
         "producer_id": organ_id,
@@ -424,7 +435,7 @@ def _emit_ci_triage_decision_effect(
             decision_contract=contract,
             decision_effect=effect,
             detail={"check_name": check_name, "before": before, "after": after},
-            ops_dir=eff_ops,
+            ops_dir=ops_dir,
         )
     except Exception:
         pass
@@ -707,7 +718,9 @@ class CITriageSniperV2:
             check=False,
         )
 
-    def _find_worktree_for_branch(self, branch_name: str) -> str | None:
+    def _find_worktree_for_branch(
+        self, branch_name: str, *, expected_head_sha: str = ""
+    ) -> str | None:
         assert self.subprocess_runner is not None
         if not branch_name:
             return None
@@ -717,11 +730,20 @@ class CITriageSniperV2:
         if proc.returncode != 0:
             return None
         current_wt: str | None = None
+        current_head: str = ""
         target_ref = f"refs/heads/{branch_name}"
+        want_sha = expected_head_sha.strip().lower()
         for line in proc.stdout.splitlines():
             if line.startswith("worktree "):
                 current_wt = line.split(" ", 1)[1].strip()
+                current_head = ""
+            elif line.startswith("HEAD "):
+                current_head = line.split(" ", 1)[1].strip().lower()
             elif line.startswith("branch ") and line.split(" ", 1)[1].strip() == target_ref:
+                if want_sha and current_head and not (
+                    current_head.startswith(want_sha) or want_sha.startswith(current_head)
+                ):
+                    continue
                 return current_wt
         return None
 
@@ -889,7 +911,20 @@ class CITriageSniperV2:
         assert self.state_path is not None
         assert self.subprocess_runner is not None
 
+        lock_ctx = (
+            contextlib.nullcontext()
+            if self.dry_run
+            else file_lock(self.state_path, timeout_s=30.0)
+        )
+        with lock_ctx:
+            return self._run_once_locked()
+
+    def _run_once_locked(self) -> dict[str, Any]:
+        assert self.state_path is not None
+        assert self.subprocess_runner is not None
+
         now = self.clock()
+        effect_ops_dir: Path | None = None if self.dry_run else (self.repo_root / ".ops")
         state: dict[str, Any] = _read_json(
             self.state_path,
             {"dispatched": {}, "open_incidents": {}, "mttg_history": []},
@@ -928,7 +963,7 @@ class CITriageSniperV2:
             check_name = str(first_fail.get("name") or first_fail.get("context") or "ci-check")
             dedupe_key = f"{pr_number}:{head_sha}"
 
-            if dedupe_key in dispatched:
+            if dedupe_key in dispatched and _is_accepted_dispatch_entry(dispatched.get(dedupe_key)):
                 if pr_key not in open_incidents:
                     details_url = str(first_fail.get("detailsUrl") or first_fail.get("targetUrl") or "")
                     run_id, job_id = extract_run_and_job_ids(details_url)
@@ -937,7 +972,7 @@ class CITriageSniperV2:
                         log_snippet,
                         check_name=check_name,
                         use_jev=self.use_jev,
-                        ops_dir=self.repo_root / ".ops",
+                        ops_dir=effect_ops_dir,
                     )
                     open_incidents[pr_key] = {
                         "pr_number": pr_number,
@@ -956,7 +991,7 @@ class CITriageSniperV2:
                 log_snippet,
                 check_name=check_name,
                 use_jev=self.use_jev,
-                ops_dir=self.repo_root / ".ops",
+                ops_dir=effect_ops_dir,
             )
             if pr_key not in open_incidents:
                 open_incidents[pr_key] = {
@@ -968,7 +1003,7 @@ class CITriageSniperV2:
                     "check_name": check_name,
                 }
 
-            worktree = self._find_worktree_for_branch(branch)
+            worktree = self._find_worktree_for_branch(branch, expected_head_sha=head_sha)
             sniper_max_files = resolve_sniper_max_files(self.repo_root)
             suspect_files, truncated_count = extract_suspect_files(
                 log_snippet,

@@ -303,3 +303,130 @@ def test_classify_failure_jev_override_updates_directive(monkeypatch: pytest.Mon
     assert res["used_jev"] is True
     assert res["family"] == "merge_conflict"
     assert "conflict" in res["directive"].lower()
+
+
+def test_legacy_failed_dispatch_entry_is_retried_and_not_permanently_deduped(
+    tmp_path: Path,
+) -> None:
+    """Pre-upgrade state with returncode=2 must be retried instead of staying stranded."""
+    state_path = tmp_path / ".ops" / "autopilot" / "ci_triage_state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(
+        json.dumps(
+            {
+                "dispatched": {
+                    "3088:legacysha1234": {
+                        "pr_number": 3088,
+                        "head_sha": "legacysha1234",
+                        "returncode": 2,
+                    }
+                },
+                "open_incidents": {},
+                "mttg_history": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    sample_prs = [
+        {
+            "number": 3088,
+            "headRefName": "fix/legacy-retry",
+            "headRefOid": "legacysha1234",
+            "statusCheckRollup": [
+                {
+                    "name": "pytest",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/josh-p-dev/Fractalpus/actions/runs/1/job/2",
+                }
+            ],
+        }
+    ]
+    launched: list[list[str]] = []
+
+    def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["gh", "pr", "list"]:
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=json.dumps(sample_prs), stderr="")
+        if cmd[:3] == ["gh", "run", "view"]:
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="FAILED tests/test_a.py::test_1\n", stderr="")
+        if cmd[:1] == ["git"]:
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+        launched.append(list(cmd))
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="ok", stderr="")
+
+    sniper = CITriageSniperV2(
+        repo_root=tmp_path,
+        state_path=state_path,
+        dry_run=False,
+        use_jev=False,
+        subprocess_runner=runner,
+        comms_emitter=lambda target, **kw: {"ok": True, "to": target},
+    )
+    r1 = sniper.run_once()
+    assert len(r1["actions"]) == 1
+    assert r1["actions"][0]["returncode"] == 0
+    assert len(launched) == 1
+
+    r2 = sniper.run_once()
+    assert r2["actions"] == []
+    assert len(launched) == 1
+
+
+def test_dry_run_and_sandbox_do_not_contaminate_external_ops_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inherited FRACTALPUS_OPS_DIR must never receive writes from dry_run or sandboxed triage."""
+    external_ops = tmp_path / "external_live_ops"
+    external_ops.mkdir(parents=True, exist_ok=True)
+    sandbox_repo = tmp_path / "sandbox_repo"
+    sandbox_repo.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(external_ops))
+    monkeypatch.setenv("JEV_API_KEY", "unit-test-jev-key")
+
+    sample_prs = [
+        {
+            "number": 3089,
+            "headRefName": "fix/dry-run-isolation",
+            "headRefOid": "cafebabe1234",
+            "statusCheckRollup": [
+                {
+                    "name": "pytest",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/josh-p-dev/Fractalpus/actions/runs/3/job/4",
+                }
+            ],
+        }
+    ]
+
+    def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["gh", "pr", "list"]:
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=json.dumps(sample_prs), stderr="")
+        if cmd[:3] == ["gh", "run", "view"]:
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="FAILED tests/test_b.py::test_2\n", stderr="")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    def fake_ask_pack(state: Mapping[str, Any], questions: Any, **kwargs: Any) -> JevDecision:
+        return JevDecision(
+            status="ok",
+            answer={"model": "jev-1.16.0", "answers": {"family": {"choice": "infra_flake"}}},
+            requested_model="jev-1.16.0",
+            answered_model="jev-1.16.0",
+            state_digest="digest",
+            latency_ms=1,
+            attempts=1,
+            input_tokens=10,
+            fallback_reason=None,
+            call_id="dry-run-isolation-call",
+        )
+
+    sniper = CITriageSniperV2(
+        repo_root=sandbox_repo,
+        dry_run=True,
+        use_jev=True,
+        subprocess_runner=runner,
+    )
+    with mock.patch.object(jev_adapter, "ask_pack", side_effect=fake_ask_pack):
+        res = sniper.run_once()
+
+    assert len(res["actions"]) == 1
+    assert list(external_ops.iterdir()) == []
+

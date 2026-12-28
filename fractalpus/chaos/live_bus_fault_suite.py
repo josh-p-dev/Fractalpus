@@ -977,7 +977,14 @@ def _run_simulated_ci_failure_auto_triage(
     )
 
     with (
-        mock.patch.dict(os.environ, {"JEV_API_KEY": "chaos-schema-probe-key"}, clear=False),
+        mock.patch.dict(
+            os.environ,
+            {
+                "JEV_API_KEY": "chaos-schema-probe-key",
+                "FRACTALPUS_OPS_DIR": str(sandbox_dir / ".ops"),
+            },
+            clear=False,
+        ),
         mock.patch.object(jev_adapter, "ask_pack", side_effect=_schema_validating_ask_pack),
     ):
         first_run = sniper.run_once()

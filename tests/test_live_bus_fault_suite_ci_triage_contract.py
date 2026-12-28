@@ -61,3 +61,18 @@ def test_chaos_ci_triage_negative_control_fails_when_recovery_disabled(tmp_path:
         tmp_path / "chaos_neg", enable_recovery=False
     )
     assert receipt.recovered is False
+
+
+def test_chaos_ci_triage_does_not_contaminate_inherited_ops_dir(
+    tmp_path: Path, monkeypatch
+) -> None:
+    external_ops = tmp_path / "external_live_ops"
+    external_ops.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(external_ops))
+
+    receipt = _run_simulated_ci_failure_auto_triage(
+        tmp_path / "chaos_isolated", enable_recovery=True
+    )
+    assert receipt.recovered is True
+    assert list(external_ops.iterdir()) == []
+

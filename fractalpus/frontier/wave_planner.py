@@ -1549,8 +1549,13 @@ def classify_lane_topology(
 
     subsystems: set[str] = set()
     for f in resolved:
-        parts = f.split("/")
-        subsystems.add(parts[0] if len(parts) > 1 else "<root>")
+        parts = [p for p in f.split("/") if p and p != "."]
+        if len(parts) >= 3:
+            subsystems.add(f"{parts[0]}/{parts[1]}")
+        elif len(parts) == 2:
+            subsystems.add(parts[0])
+        elif parts:
+            subsystems.add("<root>")
     subsystem_count = len(subsystems)
 
     reasons: list[str] = []

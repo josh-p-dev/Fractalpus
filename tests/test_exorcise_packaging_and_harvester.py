@@ -509,3 +509,10 @@ def test_wave_planner_routes_multi_subsystem_lane_to_strict_4_tier() -> None:
     )
     assert sub_count == 2
     assert route == "strict_4_tier"
+
+    nested_sub = [f"src/api/f{i}.py" for i in range(10)] + ["src/ui/index.py"]
+    route_nested, _reason_nested, sub_count_nested = wave_planner.classify_lane_topology(
+        nested_sub, sniper_max_files=20
+    )
+    assert sub_count_nested == 2
+    assert route_nested == "strict_4_tier"

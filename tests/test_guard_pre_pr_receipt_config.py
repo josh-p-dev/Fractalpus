@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -64,7 +65,15 @@ def test_pr_verify_gate_false_allows_without_receipt(tmp_path: Path) -> None:
         None,
         {"pr_verify_gate": {"require_create_receipt": True}},
         {"pr_verify_gate": {"require_create_receipt": "false"}},
+        {"pr_verify_gate": {"require_receipt": True}},
+        {
+            "pr_verify_gate": {
+                "require_create_receipt": False,
+                "require_receipt": True,
+            }
+        },
         {"bon_mav": {"require_create_receipt": True}},
+        {"bon_mav": {"require_receipt": True}},
         {
             "pr_verify_gate": {"require_create_receipt": False},
             "bon_mav": {"require_create_receipt": True},
@@ -92,6 +101,69 @@ def test_bon_mav_false_allows_without_receipt(tmp_path: Path) -> None:
 
     res = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(repo))
     assert res["decision"] == "allow", res
+
+
+def test_pr_verify_gate_require_receipt_false_allows_without_receipt(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _write_ops_config(repo, {"pr_verify_gate": {"require_receipt": False}})
+
+    res = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(repo))
+    assert res["decision"] == "allow", res
+
+
+def test_optional_receipt_still_rejects_failed_corrupt_or_mismatched_head_receipt(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    head_sha = _init_repo(repo)
+    _write_ops_config(repo, {"pr_verify_gate": {"require_create_receipt": False}})
+    receipts_dir = repo / ".ops" / "pre_pr_receipts"
+    receipts_dir.mkdir(parents=True, exist_ok=True)
+    head_receipt = receipts_dir / f"{head_sha}.json"
+    wrong_sha = "0" * 40 if head_sha != "0" * 40 else "1" * 40
+
+    # An unrelated stale SHA receipt does not block when receipts are optional.
+    (receipts_dir / f"{wrong_sha}.json").write_text(
+        json.dumps(
+            {
+                "head_sha": wrong_sha,
+                "timestamp_utc": "2026-12-28T09:00:00Z",
+                "all_passed": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(repo))["decision"] == "allow"
+
+    for payload in (
+        json.dumps(
+            {
+                "head_sha": head_sha,
+                "timestamp_utc": "2026-12-28T09:00:00Z",
+                "all_passed": False,
+            }
+        ),
+        json.dumps(
+            {
+                "head_sha": wrong_sha,
+                "timestamp_utc": "2026-12-28T09:00:00Z",
+                "all_passed": True,
+            }
+        ),
+        json.dumps(
+            {
+                "head_sha": head_sha,
+                "timestamp_utc": "   ",
+                "all_passed": True,
+            }
+        ),
+        "{corrupt json",
+    ):
+        head_receipt.write_text(payload, encoding="utf-8")
+        res = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(repo))
+        assert res["decision"] == "deny", (payload, res)
+        assert head_sha[:8] in res["reason"]
 
 
 def test_require_create_receipt_false_keeps_astra_and_scar_checks(tmp_path: Path) -> None:
@@ -198,6 +270,72 @@ def test_linked_worktree_cannot_weaken_primary_require_create_receipt_true(tmp_p
 
     res = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(worktree))
     assert res["decision"] == "deny", res
+
+
+def test_linked_worktree_cannot_weaken_unconfigured_primary_default(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    _init_repo(primary)
+    worktree = tmp_path / "linked-wt"
+    _git(primary, "worktree", "add", "-b", "wt-branch", str(worktree), "HEAD")
+    _write_ops_config(worktree, {"pr_verify_gate": {"require_create_receipt": False}})
+
+    res = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(worktree))
+    assert res["decision"] == "deny", res
+
+
+def test_nested_ops_config_cannot_weaken_repo_root_requirement(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _write_ops_config(repo, {"pr_verify_gate": {"require_create_receipt": True}})
+    nested = repo / "tests"
+    nested.mkdir()
+    _write_ops_config(nested, {"pr_verify_gate": {"require_create_receipt": False}})
+
+    res_direct = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(nested))
+    assert res_direct["decision"] == "deny", res_direct
+
+    res_cd = guard_universal_safety.evaluate_command('cd tests && gh pr create --title "test"', cwd=str(repo))
+    assert res_cd["decision"] == "deny", res_cd
+
+
+def test_cd_into_repo_with_malformed_config_fails_closed(tmp_path: Path) -> None:
+    caller = tmp_path / "repo_a"
+    _init_repo(caller)
+    _write_ops_config(caller, {"pr_verify_gate": {"require_create_receipt": False}})
+
+    target = tmp_path / "repo_b"
+    _init_repo(target)
+    bad_cfg = target / ".ops" / "fractalpus.json"
+    bad_cfg.parent.mkdir(parents=True, exist_ok=True)
+    bad_cfg.write_text("{malformed json", encoding="utf-8")
+
+    res_direct = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(target))
+    assert res_direct["decision"] == "deny", res_direct
+
+    res_cd = guard_universal_safety.evaluate_command(
+        f'cd "{target}" && gh pr create --title "test"',
+        cwd=str(caller),
+    )
+    assert res_cd["decision"] == "deny", res_cd
+
+
+def test_self_test_isolated_from_user_config_opt_out(tmp_path: Path) -> None:
+    user_cfg = tmp_path / "user-config.json"
+    user_cfg.write_text(
+        json.dumps({"pr_verify_gate": {"require_create_receipt": False}}),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["FRACTALPUS_USER_CONFIG"] = str(user_cfg)
+    proc = subprocess.run(
+        [sys.executable, "-I", str(_GUARD_SCRIPT), "--self-test"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def test_cd_into_repo_with_require_create_receipt_false(tmp_path: Path) -> None:

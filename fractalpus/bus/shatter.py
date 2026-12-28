@@ -205,6 +205,15 @@ def expand_scope_globs(
 
     for raw_token in raw_tokens:
         rel_pattern = _validate_and_normalize_token(root, raw_token)
+        # Python 3.12's Path.glob("dir/**") yields directories only, not nested files.
+        if rel_pattern.endswith("/**"):
+            base_pattern = rel_pattern[:-3]
+            if base_pattern and not glob.has_magic(base_pattern):
+                rel_pattern = base_pattern
+            else:
+                rel_pattern = f"{rel_pattern}/*"
+        elif rel_pattern == "**":
+            rel_pattern = "**/*"
         if glob.has_magic(rel_pattern):
             for candidate in root.glob(rel_pattern):
                 if not candidate.is_file():

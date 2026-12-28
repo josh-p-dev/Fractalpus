@@ -178,7 +178,14 @@ def _update_entry_telemetry(
 
 
 def _iter_ops_dirs(payload: dict[str, Any]) -> list[Path]:
-    """Return candidate `.ops` directories walking upward from cwd/workspacePaths and linked worktree roots."""
+    """Return candidate `.ops` directories, honoring `FRACTALPUS_OPS_DIR` before workspace/worktree discovery."""
+    ops_dirs: list[Path] = []
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_ops:
+        env_path = Path(env_ops).expanduser()
+        if env_path.is_dir():
+            ops_dirs.append(env_path)
+
     cwd_candidates: list[Path] = []
     raw_cwd = payload.get("cwd")
     if isinstance(raw_cwd, str) and raw_cwd.strip():
@@ -190,9 +197,8 @@ def _iter_ops_dirs(payload: dict[str, Any]) -> list[Path]:
                 if isinstance(item, str) and item.strip():
                     cwd_candidates.append(Path(item.strip()))
     if not cwd_candidates:
-        return []
+        return ops_dirs
 
-    ops_dirs: list[Path] = []
     for c in cwd_candidates:
         try:
             resolved_c = c.resolve()
@@ -223,9 +229,9 @@ def _iter_ops_dirs(payload: dict[str, Any]) -> list[Path]:
 
 
 def _resolve_level_from_bus_directory(payload: dict[str, Any], conv_id: str) -> str | None:
-    """Resolve conversation tier by matching `conversation_id` (case-insensitive) in `.ops/bus_directory.json`."""
-    target_cid = conv_id.strip().lower()
-    if not target_cid or target_cid in ("default", "unknown"):
+    """Resolve conversation tier by matching `conversation_id` via canonical `_normalize_cid_for_cmp` in `.ops/bus_directory.json`."""
+    target_cid = _hook_envelope._normalize_cid_for_cmp(conv_id)
+    if not target_cid or target_cid.lower() in ("default", "unknown"):
         return None
     for od in _iter_ops_dirs(payload):
         bd_path = od / "bus_directory.json"
@@ -247,7 +253,9 @@ def _resolve_level_from_bus_directory(payload: dict[str, Any], conv_id: str) -> 
         for entry in candidates:
             if not isinstance(entry, dict):
                 continue
-            entry_cid = str(entry.get("conversation_id") or entry.get("cid") or "").strip().lower()
+            entry_cid = _hook_envelope._normalize_cid_for_cmp(
+                str(entry.get("conversation_id") or entry.get("cid") or "")
+            )
             if entry_cid and entry_cid == target_cid:
                 norm = config_loader.normalize_shift_budget_level(entry.get("level"))
                 if norm is not None:

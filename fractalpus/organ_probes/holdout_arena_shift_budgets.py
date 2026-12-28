@@ -163,7 +163,7 @@ def _check_shift_budgets(cfg: dict[str, Any], label: str) -> list[str]:
         )
         for raw_lvl, tier_cfg in by_level.items():
             norm_lvl = str(raw_lvl).strip().upper()
-            if norm_lvl not in ("L0", "L1", "L2", "L3") or not isinstance(tier_cfg, dict):
+            if not norm_lvl or not isinstance(tier_cfg, dict):
                 continue
             for key, limit in tier_checks:
                 val = tier_cfg.get(key)

@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-
-from hooks import shift_staleness_guard as ssg
+import sys
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from hooks import shift_staleness_guard as ssg  # noqa: E402
 
 
 def test_config_shift_budgets_calibrated_below_compaction_ceiling() -> None:

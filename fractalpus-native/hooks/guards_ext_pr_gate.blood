@@ -142,32 +142,314 @@ priv fn ge_canonical_git_common_dir(repo_root: str) -> Option<str> needs { std.s
     .Some(ss_canon_key(common_canon))
 }
 
-priv fn ge_resolve_pr_guard_root(
+priv fn ge_is_repo_slug_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 45 || b == 46 || b == 95
+}
+
+priv fn ge_is_valid_owner_repo(slug: str) -> bool {
+    if slug.is_empty() || slug.contains("..") {
+        return false
+    }
+    let slash_pos: u64 = 0
+    let slash_count: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= slug.len() { break }
+        let b = slug.byte(i)
+        if b == 47 {
+            slash_pos = i
+            slash_count += 1
+            if slash_count > 1 { return false }
+        } else if !ge_is_repo_slug_byte(b) {
+            return false
+        }
+        continue(i + 1)
+    }
+    if slash_count != 1 || slash_pos == 0 || slash_pos + 1 >= slug.len() {
+        return false
+    }
+    let owner = ge_slice(slug, 0, slash_pos)
+    let repo = ge_slice(slug, slash_pos + 1, slug.len())
+    owner != "." && owner != ".." && repo != "." && repo != ".."
+}
+
+priv fn ge_normalize_git_remote_url(raw_url: str) -> str {
+    let s = ascii_lower(ge_trim(raw_url))
+    if s.is_empty() {
+        return ""
+    }
+    let rest = if s.starts_with("git@github.com:") {
+        ge_slice(s, 15, s.len())
+    } else if s.starts_with("ssh://git@github.com/") {
+        ge_slice(s, 21, s.len())
+    } else if s.starts_with("ssh://github.com/") {
+        ge_slice(s, 17, s.len())
+    } else if s.starts_with("https://github.com/") {
+        ge_slice(s, 19, s.len())
+    } else if s.starts_with("http://github.com/") {
+        ge_slice(s, 18, s.len())
+    } else if s.starts_with("https://") || s.starts_with("http://") {
+        let after_scheme = if s.starts_with("https://") {
+            ge_slice(s, 8, s.len())
+        } else {
+            ge_slice(s, 7, s.len())
+        }
+        let slash_idx: u64 = loop (i: u64 = 0) {
+            if i >= after_scheme.len() || after_scheme.byte(i) == 47 { break i }
+            continue(i + 1)
+        }
+        if slash_idx >= after_scheme.len() {
+            return ""
+        }
+        let authority = ge_slice(after_scheme, 0, slash_idx)
+        let at_idx: u64 = loop (i: u64 = 0) {
+            if i >= authority.len() || authority.byte(i) == 64 { break i }
+            continue(i + 1)
+        }
+        if at_idx == 0 || at_idx >= authority.len() {
+            return ""
+        }
+        let host = ge_slice(authority, at_idx + 1, authority.len())
+        if host != "github.com" {
+            return ""
+        }
+        ge_slice(after_scheme, slash_idx + 1, after_scheme.len())
+    } else {
+        return ""
+    }
+    let norm = ge_normalize_gh_repo(rest)
+    if ge_is_valid_owner_repo(norm) { norm } else { "" }
+}
+
+priv fn ge_is_origin_remote_section_header(line: str) -> bool {
+    let t = ge_trim(line)
+    if !t.starts_with("[") {
+        return false
+    }
+    let close_idx: u64 = loop (i: u64 = 1) {
+        if i >= t.len() || t.byte(i) == 93 { break i }
+        continue(i + 1)
+    }
+    if close_idx >= t.len() || close_idx <= 1 {
+        return false
+    }
+    let inner = ge_trim(ge_slice(t, 1, close_idx))
+    let sp_idx: u64 = loop (i: u64 = 0) {
+        if i >= inner.len() || inner.byte(i) == 32 || inner.byte(i) == 9 { break i }
+        continue(i + 1)
+    }
+    if sp_idx == 0 || sp_idx >= inner.len() {
+        return false
+    }
+    let sec = ascii_lower(ge_slice(inner, 0, sp_idx))
+    if sec != "remote" {
+        return false
+    }
+    let sub = ge_trim(ge_slice(inner, sp_idx + 1, inner.len()))
+    sub == "\"origin\""
+}
+
+priv fn ge_read_git_origin_repo(repo_root: str) -> str needs { std.sys.Fs } {
+    let .Some(dirs) = ge_resolve_git_dirs(repo_root) else { return "" }
+    let .Some(raw) = fs_read_text(join_path(dirs.common_dir, "config")) else { return "" }
+    let in_origin = false
+    for line in raw.lines() {
+        let t = ge_trim(line)
+        if t.is_empty() || t.starts_with("#") || t.starts_with(";") {
+            continue
+        }
+        if t.starts_with("[") {
+            in_origin = ge_is_origin_remote_section_header(t)
+            continue
+        }
+        if !in_origin {
+            continue
+        }
+        let eq_idx: u64 = loop (i: u64 = 0) {
+            if i >= t.len() || t.byte(i) == 61 { break i }
+            continue(i + 1)
+        }
+        if eq_idx == 0 || eq_idx >= t.len() {
+            continue
+        }
+        let key = ascii_lower(ge_trim(ge_slice(t, 0, eq_idx)))
+        if key != "url" {
+            continue
+        }
+        let raw_val = ge_trim(ge_slice(t, eq_idx + 1, t.len()))
+        let val = if raw_val.len() >= 2 && raw_val.byte(0) == 34 && raw_val.byte(raw_val.len() - 1) == 34 {
+            ge_slice(raw_val, 1, raw_val.len() - 1)
+        } else {
+            let comment_idx: u64 = loop (i: u64 = 0) {
+                if i >= raw_val.len() || raw_val.byte(i) == 35 || raw_val.byte(i) == 59 { break i }
+                continue(i + 1)
+            }
+            ge_trim(ge_slice(raw_val, 0, comment_idx))
+        }
+        return ge_normalize_git_remote_url(val)
+    }
+    ""
+}
+
+priv fn ge_workspace_repo_identity(repo_root: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let (pol, _) = ge_resolve_pr_gate_policy(repo_root, repo_root)
+    first_non_empty(pol.configured_repo, ge_read_git_origin_repo(repo_root))
+}
+
+priv enum GeResolvedPrRoot {
+    Workspace(str),
+    ExternalRepo(str, str),
+    Denied,
+}
+
+priv fn ge_is_path_overlapping_workspace(
+    workspace_paths: Vec<str>,
+    repo_root: str,
+    repo_common: str,
+) -> bool needs { std.sys.Fs } {
+    for raw_ws in workspace_paths {
+        if ss_canonicalize_path(raw_ws) is .Some(ws_canon) {
+            if ss_path_is_within(ws_canon, repo_root) || ss_path_is_within(repo_root, ws_canon) {
+                return true
+            }
+            if ge_find_git_root_unbounded(ws_canon) is .Some(ws_root) {
+                if ge_canonical_git_common_dir(ws_root) is .Some(ws_common) {
+                    if ws_common == repo_common {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn ge_resolve_direct_external_repo(event: HookEvent) -> Option<(str, str, str)> needs { std.sys.Fs, std.sys.Random } {
+    if event.workspace_paths.is_empty() {
+        return .None
+    }
+    let .Some(cwd_canon) = ss_canonicalize_path(event.cwd) else { return .None }
+    let .Some(ext_root) = ge_find_git_root_unbounded(cwd_canon) else { return .None }
+    let .Some(ext_common) = ge_canonical_git_common_dir(ext_root) else { return .None }
+    let ext_origin = ge_read_git_origin_repo(ext_root)
+    if ext_origin.is_empty() {
+        return .None
+    }
+    if ge_is_path_overlapping_workspace(event.workspace_paths, ext_root, ext_common) {
+        return .None
+    }
+    let first_ws_repo = ""
+    for raw_ws in event.workspace_paths {
+        if ss_canonicalize_path(raw_ws) is .Some(ws_canon) {
+            if ge_find_git_root_unbounded(ws_canon) is .Some(ws_root) {
+                let ws_repo = ge_workspace_repo_identity(ws_root)
+                if !ws_repo.is_empty() {
+                    if ws_repo == ext_origin {
+                        return .None
+                    }
+                    if first_ws_repo.is_empty() {
+                        first_ws_repo = ws_repo
+                    }
+                }
+            }
+        }
+    }
+    .Some((ext_root, ext_origin, first_ws_repo))
+}
+
+priv fn ge_resolve_pr_guard_root_ex(
     base_root: str,
     event_cwd: str,
+    workspace_paths: Vec<str>,
     segs: Vec<GeCmdSeg>,
     pr_seg_idx: u64,
     shell: GeShellKind,
-) -> Option<str> needs { std.sys.Fs } {
+    direct_ext: bool,
+    direct_ext_origin: str,
+    workspace_repo: str,
+) -> GeResolvedPrRoot needs { std.sys.Fs } {
     let cd_dir = match ge_simulate_cwd_at(segs, pr_seg_idx, event_cwd, shell) {
-        .Unchanged => { return .Some(base_root.clone()) }
-        .Ambiguous => { return .None }
+        .Unchanged => {
+            if direct_ext {
+                return .ExternalRepo(base_root.clone(), direct_ext_origin.clone())
+            }
+            return .Workspace(base_root.clone())
+        }
+        .Ambiguous => { return .Denied }
         .Changed(d) => d,
     }
     let .Some(wt_root) = ge_find_git_root_unbounded(cd_dir) else {
-        return .None
+        return .Denied
     }
-    if ss_canon_key(wt_root) == ss_canon_key(base_root) {
-        return .Some(base_root.clone())
+    if !direct_ext && ss_canon_key(wt_root) == ss_canon_key(base_root) {
+        return .Workspace(base_root.clone())
     }
-    // Allow linked worktrees that share the exact same canonical git commondir
-    // as the workspace repository, while failing closed on unrelated directories.
-    let .Some(base_common) = ge_canonical_git_common_dir(base_root) else { return .None }
-    let .Some(wt_common) = ge_canonical_git_common_dir(wt_root) else { return .None }
-    if base_common == wt_common {
-        return .Some(wt_root)
+    let .Some(base_common) = ge_canonical_git_common_dir(base_root) else { return .Denied }
+    let .Some(wt_common) = ge_canonical_git_common_dir(wt_root) else { return .Denied }
+    if !direct_ext && base_common == wt_common {
+        return .Workspace(wt_root)
     }
-    .None
+    if direct_ext && ge_is_path_overlapping_workspace(workspace_paths, wt_root, wt_common) {
+        return .Denied
+    }
+    let ext_origin = ge_read_git_origin_repo(wt_root)
+    if !ext_origin.is_empty() && (workspace_repo.is_empty() || ext_origin != workspace_repo) {
+        return .ExternalRepo(wt_root, ext_origin)
+    }
+    .Denied
+}
+
+priv fn ge_has_p0_violation_token(command_line: str) -> bool {
+    let cmd_lo = ascii_lower(command_line)
+    cmd_lo.contains("forbidden_script_tag") || cmd_lo.contains("unexpected_script_tag_added")
+}
+
+priv fn ge_validate_external_create_head(raw_head: str) -> PolicyDecision {
+    let trimmed = ge_trim(raw_head)
+    if trimmed.is_empty() {
+        return deny_decision("pr_verify_gate_head", "[PR-VERIFY-GATE] Empty explicit --head on `gh pr create`.")
+    }
+    let colon_idx: u64 = loop (k: u64 = 0) {
+        if k >= trimmed.len() || trimmed.byte(k) == 58 { break k }
+        continue(k + 1)
+    }
+    let branch_raw = if colon_idx < trimmed.len() {
+        let owner = ge_trim(ge_slice(trimmed, 0, colon_idx))
+        let rest = ge_trim(ge_slice(trimmed, colon_idx + 1, trimmed.len()))
+        if owner.is_empty() || rest.is_empty() || rest.contains(":") {
+            return deny_decision("pr_verify_gate_head", "[PR-VERIFY-GATE] Invalid explicit --head '$raw_head'.")
+        }
+        if owner.contains("..") || owner.contains("\\")
+            || owner.contains(" ") || owner.contains("\t") || owner.contains("\n") || owner.contains("\r")
+        {
+            return deny_decision("pr_verify_gate_head", "[PR-VERIFY-GATE] Unsafe characters in explicit --head '$raw_head'.")
+        }
+        rest
+    } else {
+        trimmed
+    }
+    let branch_name = if branch_raw.starts_with("refs/heads/") {
+        ge_slice(branch_raw, 11, branch_raw.len())
+    } else {
+        branch_raw
+    }
+    if branch_name.is_empty() {
+        return deny_decision("pr_verify_gate_head", "[PR-VERIFY-GATE] Empty explicit --head branch in '$raw_head'.")
+    }
+    if branch_name == "main" || branch_name == "master" {
+        return deny_decision(
+            "pr_verify_gate_main_branch",
+            "[PR-VERIFY-GATE] Cannot run `gh pr create` targeting main/master branch.",
+        )
+    }
+    if branch_name.contains("..") || branch_name.contains("\\") || branch_name.contains(":")
+        || branch_name.contains(" ") || branch_name.contains("\t") || branch_name.contains("\n") || branch_name.contains("\r")
+    {
+        return deny_decision(
+            "pr_verify_gate_head",
+            "[PR-VERIFY-GATE] Unsafe characters in explicit --head '$raw_head'.",
+        )
+    }
+    allow_decision()
 }
 
 priv fn ge_has_wrapper_dir_override_range(tokens: Vec<str>, from_idx: u64, cmd_start: u64) -> bool {
@@ -397,27 +679,64 @@ priv fn ge_eval_pr_invocation(
     base_root: str,
     event_cwd: str,
     command_line: str,
+    workspace_paths: Vec<str>,
     segs: Vec<GeCmdSeg>,
     inv: GePrInvocation,
     shell: GeShellKind,
+    direct_ext: bool,
+    direct_ext_origin: str,
+    workspace_repo: str,
 ) -> PolicyDecision needs { std.sys.Fs, std.sys.Random } {
     let seg_idx: u64 = match inv {
         .Create(si, _) => si,
         .Merge(si, _) => si,
     }
-    let .Some(cwd) = ge_resolve_pr_guard_root(base_root, event_cwd, segs, seg_idx, shell) else {
-        return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Cannot resolve repository within workspace.")
+    let (cwd, is_external_root, ext_origin) = match ge_resolve_pr_guard_root_ex(
+        base_root,
+        event_cwd,
+        workspace_paths,
+        segs,
+        seg_idx,
+        shell,
+        direct_ext,
+        direct_ext_origin,
+        workspace_repo,
+    ) {
+        .Workspace(r) => (r, false, ""),
+        .ExternalRepo(r, orig) => (r, true, orig),
+        .Denied => {
+            return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Cannot resolve repository within workspace.")
+        }
     }
-    let (policy, config_err) = ge_resolve_pr_gate_policy(base_root, cwd)
+    let (policy, config_err) = if is_external_root {
+        ge_resolve_pr_gate_policy(cwd, cwd)
+    } else {
+        ge_resolve_pr_gate_policy(base_root, cwd)
+    }
     if config_err is .Some(why) {
         return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Fail-closed on configuration error: $why.")
+    }
+    let configured_repo = if is_external_root {
+        first_non_empty(policy.configured_repo, ext_origin)
+    } else {
+        policy.configured_repo
+    }
+    if is_external_root && !workspace_repo.is_empty() && configured_repo == workspace_repo {
+        return deny_decision(
+            "pr_verify_gate_receipt",
+            "[PR-VERIFY-GATE] External repository configuration conflicts with workspace repository.",
+        )
     }
     if !policy.enabled {
         return allow_decision()
     }
     let require_create_receipt = policy.require_create_receipt
     let require_merge_receipt = policy.require_merge_receipt
-    let configured_repo = policy.configured_repo
+    let effective_ws_repo = if is_external_root {
+        ""
+    } else {
+        first_non_empty(configured_repo, workspace_repo)
+    }
     // Require a resolved Git repository root before applying optional merge defaults
     // so scoped workspace fallbacks cannot silently skip an enclosing repo's policy.
     if ss_lstat_state(join_path(cwd, ".git")) != .Safe || ge_resolve_git_dirs(cwd) is .None {
@@ -431,6 +750,28 @@ priv fn ge_eval_pr_invocation(
         .Create(_, target) => {
             if target.invalid_reason is .Some(why) {
                 return deny_decision("pr_verify_gate_head", "[PR-VERIFY-GATE] Invalid `gh pr create` target option: $why.")
+            }
+            if !is_external_root
+                && !target.repo.is_empty()
+                && !effective_ws_repo.is_empty()
+                && ge_is_valid_owner_repo(target.repo)
+                && target.repo != effective_ws_repo
+                && !target.env_state.gh_repo_invalid
+                && !inherited_env.gh_repo_invalid
+            {
+                if ge_has_p0_violation_token(command_line) {
+                    return deny_decision(
+                        "pr_verify_gate_p0_violation",
+                        "[PR-VERIFY-GATE] P0 violation token detected in `gh pr create` command/body.",
+                    )
+                }
+                if !target.head.is_empty() {
+                    let head_dec = ge_validate_external_create_head(target.head)
+                    if !head_dec.allow {
+                        return head_dec
+                    }
+                }
+                return allow_decision()
             }
             let effective_repo = if !target.repo.is_empty() {
                 target.repo
@@ -492,8 +833,7 @@ priv fn ge_eval_pr_invocation(
             }
             // Inspect the complete command line so piped stdin bodies (`echo ... | gh pr create --body-file -`)
             // cannot bypass prohibited P0 marker enforcement.
-            let cmd_lo = ascii_lower(command_line)
-            if cmd_lo.contains("forbidden_script_tag") || cmd_lo.contains("unexpected_script_tag_added") {
+            if ge_has_p0_violation_token(command_line) {
                 return deny_decision(
                     "pr_verify_gate_p0_violation",
                     "[PR-VERIFY-GATE] P0 violation token detected in `gh pr create` command/body.",
@@ -504,6 +844,22 @@ priv fn ge_eval_pr_invocation(
         .Merge(_, target) => {
             if target.invalid_reason is .Some(why) {
                 return deny_decision("pr_verify_gate_receipt", "[PR-VERIFY-GATE] Invalid `gh pr merge` target option: $why.")
+            }
+            if !is_external_root
+                && !target.repo.is_empty()
+                && !effective_ws_repo.is_empty()
+                && ge_is_valid_owner_repo(target.repo)
+                && target.repo != effective_ws_repo
+                && !target.env_state.gh_repo_invalid
+                && !inherited_env.gh_repo_invalid
+            {
+                if ge_has_p0_violation_token(command_line) {
+                    return deny_decision(
+                        "pr_verify_gate_p0_violation",
+                        "[PR-VERIFY-GATE] P0 violation token detected in `gh pr merge` command/body.",
+                    )
+                }
+                return allow_decision()
             }
             let effective_repo = if !target.repo.is_empty() {
                 target.repo
@@ -641,13 +997,36 @@ pub fn ge_check_pr_verify_gate(
             "[PR-VERIFY-GATE] Command substitution alongside `gh pr` is rejected (fail-closed).",
         )
     }
-    let .Some(base_root) = ge_resolve_guard_root(event) else {
+    let direct_ext = false
+    let base_root = ""
+    let direct_ext_origin = ""
+    let workspace_repo = ""
+    if ge_resolve_guard_root(event) is .Some(br) {
+        base_root = br
+        workspace_repo = ge_workspace_repo_identity(base_root)
+    } else if ge_resolve_direct_external_repo(event) is .Some((ext_root, ext_origin, ws_repo)) {
+        direct_ext = true
+        base_root = ext_root
+        direct_ext_origin = ext_origin
+        workspace_repo = ws_repo
+    } else {
         return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Cannot resolve repository within workspace.")
     }
     // Resolve and validate EACH PR invocation independently against its own working
     // directory, control-flow state, target repository, explicit --head, and receipts.
     for inv in invocations {
-        let decision = ge_eval_pr_invocation(base_root, event.cwd, event.command_line, segs, inv, shell)
+        let decision = ge_eval_pr_invocation(
+            base_root,
+            event.cwd,
+            event.command_line,
+            event.workspace_paths,
+            segs,
+            inv,
+            shell,
+            direct_ext,
+            direct_ext_origin,
+            workspace_repo,
+        )
         if !decision.allow {
             return decision
         }

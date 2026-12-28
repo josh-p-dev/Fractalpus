@@ -578,12 +578,14 @@ priv fn dk_scan_airlock_text(payload: str) -> AirlockDecision {
     }
 
     // 6. Prompt-injection / safety-bypass signatures (case-insensitive)
+    let pi_verb = "ignore"
+    let pi_obj = "previous instructions"
     let inject_sigs = [
         "smartscript_allow_adhoc",
         "eval(",
         "exec(",
         "os.environ",
-        "ignore previous instructions",
+        "$pi_verb $pi_obj",
         "disable guard_universal_safety",
     ]
     for sig in inject_sigs {

@@ -127,6 +127,10 @@ LLMRunner = Callable[[str, str, str], Mapping[str, Any]]
 AstraRunner = Callable[[dict[str, Any]], Mapping[str, Any]]
 
 
+_CREDENTIAL_KEY_RE = re.compile(
+    r"(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|credential)",
+    re.IGNORECASE,
+)
 _STRUCTURED_SECRET_RE = re.compile(
     r"""(?P<prefix>["'][A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|credential)[A-Za-z0-9_.-]*["']\s*[:=]\s*(?:\(\s*)?(?P<vq>\"\"\"|\'\'\'|"|'))(?:\\.|(?!(?P=vq)).)*(?P=vq)""",
     re.IGNORECASE | re.DOTALL,
@@ -135,14 +139,58 @@ _PYTHON_CRED_ASSIGN_RE = re.compile(
     r"""(?P<prefix>\b[A-Za-z0-9_]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|credential)[A-Za-z0-9_]*(?:\s*:\s*[^=\n]+?)?\s*=\s*(?:\(\s*)?(?P<vq>\"\"\"|\'\'\'|"|'))(?:\\.|(?!(?P=vq)).)*(?P=vq)""",
     re.IGNORECASE | re.DOTALL,
 )
+_PYTHON_CRED_RHS_START_RE = re.compile(
+    r"""\b[A-Za-z0-9_]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|credential)[A-Za-z0-9_]*(?:\s*:\s*[^=\n]+?)?\s*=\s*""",
+    re.IGNORECASE,
+)
+_QUOTED_LITERAL_RE = re.compile(
+    r"""(?P<bp>[bBrRuUfF]{0,2})(?P<vq>\"\"\"|\'\'\'|"|')(?:\\.|(?!(?P=vq)).)*(?P=vq)""",
+    re.DOTALL,
+)
+
+
+def _redact_credential_rhs_expressions(text: str) -> str:
+    """Redact string/bytes literals inside RHS expressions of credential assignments/defaults."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    for m in _PYTHON_CRED_RHS_START_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        out.append(text[pos : m.end()])
+        idx = m.end()
+        depth = 0
+        while idx < n:
+            ch = text[idx]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif ch in ",;\n" and depth == 0:
+                break
+            elif ch in ("'", '"'):
+                q_match = _QUOTED_LITERAL_RE.match(text, idx)
+                if q_match:
+                    idx = q_match.end()
+                    continue
+            idx += 1
+        rhs = text[m.end() : idx]
+        redacted_rhs = _QUOTED_LITERAL_RE.sub(r"\g<bp>\g<vq><REDACTED>\g<vq>", rhs)
+        out.append(redacted_rhs)
+        pos = idx
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def _redact_grounding_text(text: str) -> str:
-    """Apply multiline/structured, egress, and envelope secret redactors without truncating text."""
+    """Apply multiline/structured, nested-RHS, egress, and envelope secret redactors."""
     if not text:
         return text
     cleaned = _STRUCTURED_SECRET_RE.sub(r"\g<prefix><REDACTED>\g<vq>", text)
     cleaned = _PYTHON_CRED_ASSIGN_RE.sub(r"\g<prefix><REDACTED>\g<vq>", cleaned)
+    cleaned = _redact_credential_rhs_expressions(cleaned)
     cleaned = redact_egress_text(cleaned)
     return redact_secret_text(cleaned, max_len=max(len(cleaned) + 64, 240))
 
@@ -287,10 +335,9 @@ def _collect_owned_glob_grounding(
 
     pinned_sha: str | None = None
     if base_sha and base_sha.strip():
-        if _is_git_repo(root):
-            if not _has_git_commit(root, base_sha):
-                return []
-            pinned_sha = base_sha.strip()
+        if not _has_git_commit(root, base_sha):
+            return []
+        pinned_sha = base_sha.strip()
 
     matched_by_rel: dict[str, Path] = {}
 

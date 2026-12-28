@@ -199,24 +199,38 @@ _CODE = re.compile(
 _REMEDIATION_CLAUSE_RE = re.compile(
     r"(?im)(?:"
     r"\*{1,2}(?:fix|remediation|recommendation|resolution|expected behavior)\s*:?\*{1,2}"
-    r"|(?:^|[.!?]\s+)(?:[-*]\s*)?(?:#{1,6}\s*)?(?:fix|remediation|recommendation|resolution|expected behavior)\s*:"
+    r"|(?:^[ \t]*|[.!?]\s+)(?:[-*]\s*)?(?:#{1,6}\s*)?(?:fix|remediation|recommendation|resolution|expected behavior)\s*:"
     r"|\b(?:instead,\s*use|replace\s+with)\b"
-    r")[^\n]*(?:\n(?![ \t]*(?:[-*]\s*)?\*{0,2}(?:scope|files?|paths?|affected[ _](?:paths?|globs?|files?)|counterexample|evidence|verdict|title|reason)\*{0,2}\s*[:=]|[ \t]*$)[^\n]*)*"
+    r")[^\n]*(?:\n(?![ \t]*(?:[-*]\s*)?\*{0,2}(?:scope|files?|paths?|affected[ _](?:paths?|globs?|files?)|counterexample|evidence|verdict|title|reason)\*{0,2}\s*[:=])[^\n]*)*"
 )
 
 
-def _strip_remediation_clauses(text: str) -> str:
-    """Truncate fix/remediation sections while keeping fenced and inline code opaque."""
+def _split_remediation_clauses(text: str) -> tuple[str, str]:
+    """Return (kept_text, removed_remediation_text) while keeping fenced and inline code opaque."""
     stashed: list[str] = []
 
     def _stash(match: re.Match[str]) -> str:
         stashed.append(match[0])
         return f"\x01{len(stashed) - 1}\x01"
 
+    def _restore(val: str) -> str:
+        return re.sub(r"\x01(\d+)\x01", lambda m: stashed[int(m[1])], val)
+
     masked = _FENCE.sub(_stash, text)
     masked = _INLINE.sub(_stash, masked)
-    stripped = _REMEDIATION_CLAUSE_RE.sub("", masked).rstrip()
-    return re.sub(r"\x01(\d+)\x01", lambda m: stashed[int(m[1])], stripped)
+    removed_parts: list[str] = []
+
+    def _collect(match: re.Match[str]) -> str:
+        removed_parts.append(match[0])
+        return ""
+
+    stripped = _REMEDIATION_CLAUSE_RE.sub(_collect, masked).rstrip()
+    return _restore(stripped), _restore("\n".join(removed_parts))
+
+
+def _strip_remediation_clauses(text: str) -> str:
+    """Truncate fix/remediation sections while keeping fenced and inline code opaque."""
+    return _split_remediation_clauses(text)[0]
 
 
 def _has_self_package_import_inversion(
@@ -228,6 +242,8 @@ def _has_self_package_import_inversion(
     pkg = pattern.removeprefix("ast:import:").split(":", 1)[0].strip()
     if not pkg:
         return False
+    if not affected_globs:
+        return pkg == "fractalpus"
     for glob in affected_globs:
         norm = str(glob).replace("\\", "/").lstrip("./")
         parts = norm.split("/")
@@ -701,11 +717,9 @@ def synthesize_candidate_rule(
     if explicit:
         pattern = str(finding[explicit] or "")
     else:
-        stripped_title = _strip_remediation_clauses(title)
-        stripped_reason = _strip_remediation_clauses(reason)
-        remediation_tail = (
-            title[len(stripped_title) :] + "\n" + reason[len(stripped_reason) :]
-        )
+        stripped_title, removed_title = _split_remediation_clauses(title)
+        stripped_reason, removed_reason = _split_remediation_clauses(reason)
+        remediation_tail = f"{removed_title}\n{removed_reason}"
         code_clean = code
         if (
             code_clean.strip()
@@ -727,8 +741,6 @@ def synthesize_candidate_rule(
         pattern = _infer_pattern(code, context, language)
         if not pattern:
             return None
-    if _has_self_package_import_inversion(pattern, paths):
-        return None
     kind = finding.get("kind") or (
         "ast_predicate"
         if explicit == "ast_predicate" or pattern.startswith("ast:")
@@ -742,6 +754,8 @@ def synthesize_candidate_rule(
         and "hook" in (title + reason).lower()
     ):
         paths = ["hooks/**"]
+    if _has_self_package_import_inversion(pattern, paths):
+        return None
     raw_wave_idx = finding.get("created_wave_index")
     effective_wave_index = (
         int(raw_wave_idx) if raw_wave_idx else _derive_wave_index(wave_id, created_wave_index, repo_root)

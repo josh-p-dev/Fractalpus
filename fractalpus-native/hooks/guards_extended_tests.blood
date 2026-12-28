@@ -590,8 +590,8 @@ test "guards_extended: pr_verify_gate validates each PR command independently ac
         ev_two.workspace_paths = ["/p1/repo"]
         assert gxt_eval("{}", ev_two, "L3").rule == "pr_verify_gate_create_missing"
 
-        // First create targeting wrong repo cannot be masked by second create targeting right repo.
-        let ev_bad_repo = gxt_make_cwd_cmd("/p1/repo", "run_command", "cd ../wt1 && gh pr create -R org/evil --fill && gh pr create -R org/project --fill")
+        // First create with ambient GH_REPO override cannot be masked by second create targeting right repo.
+        let ev_bad_repo = gxt_make_cwd_cmd("/p1/repo", "run_command", "cd ../wt1 && env GH_REPO=org/evil gh pr create --fill && gh pr create -R org/project --fill")
         ev_bad_repo.workspace_paths = ["/p1/repo"]
         assert gxt_eval("{}", ev_bad_repo, "L3").rule == "pr_verify_gate_receipt"
 
@@ -1007,10 +1007,10 @@ test "guards_extended: pr_verify_gate resolves explicit --head SHA and verifies 
         ev_ps_bt_head.workspace_paths = ["/p3/repo"]
         assert gxt_eval("{}", ev_ps_bt_head, "L3").rule == "pr_verify_gate_head"
 
-        // Editor-mode -eR cluster targeting wrong repo MUST fail closed.
-        let ev_er_bad = gxt_make_cwd_cmd("/p3/repo", "run_command", "cd ../wt1 && gh pr create -eR org/other --fill")
+        // Editor-mode -eR cluster with empty repo value MUST fail closed.
+        let ev_er_bad = gxt_make_cwd_cmd("/p3/repo", "run_command", "cd ../wt1 && gh pr create -eR \"\" --fill")
         ev_er_bad.workspace_paths = ["/p3/repo"]
-        assert gxt_eval("{}", ev_er_bad, "L3").rule == "pr_verify_gate_receipt"
+        assert gxt_eval("{}", ev_er_bad, "L3").rule == "pr_verify_gate_head"
 
         // Explicit --head targeting main/master is blocked with main_branch rule.
         let ev_head_main = gxt_make_cwd_cmd("/p3/repo", "run_command", "cd ../wt1 && gh pr create --head main --fill")
@@ -1035,14 +1035,6 @@ test "guards_extended: pr_verify_gate validates explicit -R/--repo independently
         std.sys.write_text("/p4/repo/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"}}")?
 
         let wrong_repo_cmds = [
-            "gh pr merge 42 -R org/other --squash",
-            "gh pr merge 42 --repo=org/other --squash",
-            "gh pr merge 42 -Rorg/other --squash",
-            "gh pr merge 42 -sR org/other",
-            "gh pr merge 42 -Adev@example.net -R org/other --squash",
-            "gh pr merge 42 -sA dev@example.net -R org/other",
-            "gh pr -R org/other merge 42 --squash",
-            "gh pr merge https://github.com/org/other/pull/42 --squash",
             "env GH_REPO=org/other gh pr merge 42 --squash",
             "GH_REPO=org/other gh pr merge 42 --squash",
             "GH_REPO=\"org/other\" gh pr merge 42 --squash",
@@ -1053,22 +1045,36 @@ test "guards_extended: pr_verify_gate validates explicit -R/--repo independently
             "export GH_REPO=org/other; false && export GH_REPO=org/project; gh pr merge 42 --squash",
             "export GH_REPO=org/other; if false; then unset GH_REPO; fi; gh pr merge 42 --squash",
             "if true; then export GH_REPO=org/other; fi; gh pr merge 42 --squash",
-            "if true; then gh pr merge 42 -R org/other --squash; fi",
             "if true; then env GH_REPO=org/other gh pr merge 42 --squash; fi",
-            "if (gh pr merge 42 -R org/other --squash); then echo ok; fi",
             "if (env GH_REPO=org/other gh pr merge 42 --squash); then echo ok; fi",
-            "$$out = gh pr merge 42 -R org/other --squash",
-            "$$out=gh pr merge 42 -R org/other --squash",
+            "$$out = gh pr merge 42 -R invalid_no_slash --squash",
+            "$$out=gh pr merge 42 -R invalid_no_slash --squash",
             "$$env:GH_REPO = \"org/other\"; gh pr merge 42 --squash",
             "Set-Item Env:GH_REPO org/other; gh pr merge 42 --squash",
             "Set-Item -Path:Env:GH_REPO -Value:org/other; gh pr merge 42 --squash",
             "env GH_REPO=github.com/org/other gh pr merge 42 --squash",
             "env GH_REPO=$$TARGET gh pr merge 42 --squash",
             "env GH_HOST=ghe.evil.local gh pr merge 42 --squash",
+            "gh pr merge 42 -R invalid_no_slash --squash",
+            "gh pr merge 42 -R ghe.evil.local/org/other --squash",
         ]
-        // State 1: BOTH receipts omitted (optional merge default) -> wrong -R / GH_REPO MUST still be denied!
+        let explicit_external_cmds = [
+            "gh pr merge 42 -R org/other --squash",
+            "gh pr merge 42 --repo=org/other --squash",
+            "gh pr merge 42 -Rorg/other --squash",
+            "gh pr merge 42 -sR org/other",
+            "gh pr merge 42 -Adev@example.net -R org/other --squash",
+            "gh pr merge 42 -sA dev@example.net -R org/other",
+            "gh pr -R org/other merge 42 --squash",
+            "gh pr merge https://github.com/org/other/pull/42 --squash",
+        ]
+        // State 1: BOTH receipts omitted (optional merge default) -> ambient GH_REPO / GH_HOST / invalid -R MUST still be denied,
+        // while clean explicit external CLI -R / GitHub PR URL from a configured workspace is allowed!
         for cmd in wrong_repo_cmds {
             assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", cmd), "L3").rule == "pr_verify_gate_receipt"
+        }
+        for cmd in explicit_external_cmds {
+            assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", cmd), "L3").allow
         }
         // Matching -R / GH_REPO or explicit dominating override/unset is allowed under default optional merge receipts.
         assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "gh pr merge 42 -R org/project --squash"), "L3").allow
@@ -1077,10 +1083,13 @@ test "guards_extended: pr_verify_gate validates explicit -R/--repo independently
         assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "export GH_REPO=org/other; true && unset GH_REPO && gh pr merge 42 --squash"), "L3").allow
         assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "export GH_REPO=org/other; gh pr merge 42 -R org/project --squash"), "L3").allow
 
-        // State 2: Passing CI receipt present -> wrong -R / GH_REPO MUST still be denied (both merge and create), matching allowed.
+        // State 2: Passing CI receipt present -> ambient GH_REPO / GH_HOST / invalid -R MUST still be denied, matching & explicit external -R allowed.
         std.sys.write_text("/p4/repo/.ops/pre_pr_receipts/$sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
         for cmd in wrong_repo_cmds {
             assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", cmd), "L3").rule == "pr_verify_gate_receipt"
+        }
+        for cmd in explicit_external_cmds {
+            assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", cmd), "L3").allow
         }
         assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "env GH_REPO=org/other gh pr create --fill"), "L3").rule == "pr_verify_gate_receipt"
         assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "env GH_REPO=org/project gh pr create --fill"), "L3").allow
@@ -1088,7 +1097,119 @@ test "guards_extended: pr_verify_gate validates explicit -R/--repo independently
 
         // State 3: Legacy receipt claiming org/other still cannot bypass configured github.repo=org/project.
         std.sys.write_text("/p4/repo/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":true,\"head_sha\":\"$sha\",\"pr_number\":42,\"repo\":\"org/other\"}")?
-        assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "gh pr merge 42 -R org/other --squash"), "L3").rule == "pr_verify_gate_receipt"
+        assert gxt_eval("{}", gxt_make_cwd_cmd("/p4/repo", "run_command", "gh pr merge 42 -R org/project --squash"), "L3").rule == "pr_verify_gate_merge"
+    }
+}
+
+test "guards_extended: pr_verify_gate allows verified external git repos and explicit external -R while protecting workspace" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let ws_sha = "1111111111111111111111111111111111111111"
+        let ext_sha = "2222222222222222222222222222222222222222"
+        let dup_sha = "3333333333333333333333333333333333333333"
+
+        // Workspace repo: josh-p-dev/Fractalpus (on main + require_create_receipt: true).
+        std.sys.Fs.make_dir_all("/ws/fractalpus/.git/refs/heads/feat")?
+        std.sys.Fs.make_dir_all("/ws/fractalpus/.ops")?
+        std.sys.write_text("/ws/fractalpus/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/ws/fractalpus/.git/refs/heads/main", "$ws_sha\n")?
+        std.sys.write_text("/ws/fractalpus/.git/refs/heads/feat/ws", "$ws_sha\n")?
+        std.sys.write_text("/ws/fractalpus/.git/config", "[remote \"origin\"]\n\turl = https://github.com/josh-p-dev/Fractalpus.git\n")?
+        std.sys.write_text("/ws/fractalpus/fractalpus.config.json", "{\"github\":{\"repo\":\"josh-p-dev/Fractalpus\"}}")?
+        std.sys.write_text("/ws/fractalpus/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":true}}")?
+
+        // Sibling external git repo: josh-p-dev/Smartscript-Depot.
+        std.sys.Fs.make_dir_all("/ws/smartscript-depot/.git/refs/heads/feat")?
+        std.sys.write_text("/ws/smartscript-depot/.git/HEAD", "ref: refs/heads/feat/v020\n")?
+        std.sys.write_text("/ws/smartscript-depot/.git/refs/heads/feat/v020", "$ext_sha\n")?
+        std.sys.write_text("/ws/smartscript-depot/.git/config", "[remote \"origin\"]\n\turl = https://github.com/josh-p-dev/Smartscript-Depot.git\n")?
+
+        // 1. cd ../smartscript-depot && gh pr create -R josh-p-dev/Smartscript-Depot (HTTPS and SSH origin) -> ALLOW.
+        let ev_ext_r = gxt_make_cwd_cmd("/ws/fractalpus", "run_command", "cd ../smartscript-depot && gh pr create -R josh-p-dev/Smartscript-Depot --title test")
+        ev_ext_r.workspace_paths = ["/ws/fractalpus"]
+        assert gxt_eval("{}", ev_ext_r, "L3").allow
+
+        std.sys.write_text("/ws/smartscript-depot/.git/config", "[remote \"origin\"]\n\turl = git@github.com:josh-p-dev/Smartscript-Depot.git\n")?
+        assert gxt_eval("{}", ev_ext_r, "L3").allow
+
+        // 2. cd ../smartscript-depot && gh pr create --title test (no -R) -> ALLOW.
+        let ev_ext_bare = gxt_make_cwd_cmd("/ws/fractalpus", "run_command", "cd ../smartscript-depot && gh pr create --title test")
+        ev_ext_bare.workspace_paths = ["/ws/fractalpus"]
+        assert gxt_eval("{}", ev_ext_bare, "L3").allow
+
+        // 3. cd ../smartscript-depot && gh pr create -R josh-p-dev/Fractalpus -> DENY (pr_verify_gate_receipt).
+        let ev_ext_ws_spoof = gxt_make_cwd_cmd("/ws/fractalpus", "run_command", "cd ../smartscript-depot && gh pr create -R josh-p-dev/Fractalpus --title test")
+        ev_ext_ws_spoof.workspace_paths = ["/ws/fractalpus"]
+        assert gxt_eval("{}", ev_ext_ws_spoof, "L3").rule == "pr_verify_gate_receipt"
+
+        // 4. cd ../smartscript-depot && gh pr create -R evil/other -> DENY (pr_verify_gate_receipt).
+        let ev_ext_evil_r = gxt_make_cwd_cmd("/ws/fractalpus", "run_command", "cd ../smartscript-depot && gh pr create -R evil/other --title test")
+        ev_ext_evil_r.workspace_paths = ["/ws/fractalpus"]
+        assert gxt_eval("{}", ev_ext_evil_r, "L3").rule == "pr_verify_gate_receipt"
+
+        // 5. External repo opting into .ops/fractalpus.json require_create_receipt: true -> DENY without receipt, ALLOW with its own SHA-bound receipt.
+        std.sys.Fs.make_dir_all("/ws/smartscript-depot/.ops/pre_pr_receipts")?
+        std.sys.write_text("/ws/smartscript-depot/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":true}}")?
+        assert gxt_eval("{}", ev_ext_bare, "L3").rule == "pr_verify_gate_create_missing"
+        std.sys.write_text("/ws/smartscript-depot/.ops/pre_pr_receipts/$ext_sha.json", "{\"schema_version\":\"1.0\",\"head_sha\":\"$ext_sha\",\"timestamp_utc\":\"2026-12-28T08:00:00Z\",\"all_passed\":true}")?
+        assert gxt_eval("{}", ev_ext_bare, "L3").allow
+        std.sys.Fs.remove("/ws/smartscript-depot/.ops/fractalpus.json")?
+        std.sys.Fs.remove("/ws/smartscript-depot/.ops/pre_pr_receipts/$ext_sha.json")?
+
+        // 6. External repo on main branch -> DENY (pr_verify_gate_main_branch).
+        std.sys.write_text("/ws/smartscript-depot/.git/HEAD", "ref: refs/heads/main\n")?
+        assert gxt_eval("{}", ev_ext_bare, "L3").rule == "pr_verify_gate_main_branch"
+        std.sys.write_text("/ws/smartscript-depot/.git/HEAD", "ref: refs/heads/feat/v020\n")?
+
+        // 7. Second clone of workspace repo (origin = josh-p-dev/Fractalpus) -> DENY (pr_verify_gate_workspace).
+        std.sys.Fs.make_dir_all("/ws/fractalpus-clone/.git/refs/heads/feat")?
+        std.sys.write_text("/ws/fractalpus-clone/.git/HEAD", "ref: refs/heads/feat/spoof\n")?
+        std.sys.write_text("/ws/fractalpus-clone/.git/refs/heads/feat/spoof", "$dup_sha\n")?
+        std.sys.write_text("/ws/fractalpus-clone/.git/config", "[remote \"origin\"]\n\turl = https://github.com/josh-p-dev/Fractalpus.git\n")?
+        let ev_dup_clone = gxt_make_cwd_cmd("/ws/fractalpus", "run_command", "cd ../fractalpus-clone && gh pr create --title test")
+        ev_dup_clone.workspace_paths = ["/ws/fractalpus"]
+        assert gxt_eval("{}", ev_dup_clone, "L3").rule == "pr_verify_gate_workspace"
+
+        // 8. Direct cwd = "/ext/smartscript-depot" with workspace_paths = ["/ws/fractalpus"] -> ALLOW.
+        std.sys.Fs.make_dir_all("/ext/smartscript-depot/.git/refs/heads/feat")?
+        std.sys.write_text("/ext/smartscript-depot/.git/HEAD", "ref: refs/heads/feat/v020\n")?
+        std.sys.write_text("/ext/smartscript-depot/.git/refs/heads/feat/v020", "$ext_sha\n")?
+        std.sys.write_text("/ext/smartscript-depot/.git/config", "[remote \"origin\"]\n\turl = https://github.com/josh-p-dev/Smartscript-Depot.git\n")?
+        let ev_direct_ext = gxt_make_cwd_cmd("/ext/smartscript-depot", "run_command", "gh pr create --title test")
+        ev_direct_ext.workspace_paths = ["/ws/fractalpus"]
+        assert gxt_eval("{}", ev_direct_ext, "L3").allow
+        let ev_direct_ext_ws_r = gxt_make_cwd_cmd("/ext/smartscript-depot", "run_command", "gh pr create -R josh-p-dev/Fractalpus --title test")
+        ev_direct_ext_ws_r.workspace_paths = ["/ws/fractalpus"]
+        assert gxt_eval("{}", ev_direct_ext_ws_r, "L3").rule == "pr_verify_gate_receipt"
+
+        // 9. From workspace (cwd = "/ws/fractalpus", even on main with require_create_receipt: true):
+        let ev_ws_ext_head = gxt_make_cwd_cmd("/ws/fractalpus", "run_command", "gh pr create -R josh-p-dev/Smartscript-Depot --head feat/v020-l2d-mantra-docs-pkg --base main --title test")
+        ev_ws_ext_head.workspace_paths = ["/ws/fractalpus"]
+        assert gxt_eval("{}", ev_ws_ext_head, "L3").allow
+
+        let ev_ws_ext_plain = gxt_make_cwd_cmd("/ws/fractalpus", "run_command", "gh pr create -R josh-p-dev/Smartscript-Depot --title test")
+        ev_ws_ext_plain.workspace_paths = ["/ws/fractalpus"]
+        assert gxt_eval("{}", ev_ws_ext_plain, "L3").allow
+
+        let ev_ws_ext_main = gxt_make_cwd_cmd("/ws/fractalpus", "run_command", "gh pr create -R josh-p-dev/Smartscript-Depot --head main --title test")
+        ev_ws_ext_main.workspace_paths = ["/ws/fractalpus"]
+        assert gxt_eval("{}", ev_ws_ext_main, "L3").rule == "pr_verify_gate_main_branch"
+
+        let ev_ws_ext_p0 = gxt_make_cwd_cmd("/ws/fractalpus", "run_command", "gh pr create -R josh-p-dev/Smartscript-Depot --body \"forbidden_script_tag\"")
+        ev_ws_ext_p0.workspace_paths = ["/ws/fractalpus"]
+        assert gxt_eval("{}", ev_ws_ext_p0, "L3").rule == "pr_verify_gate_p0_violation"
+
+        // Workspace repo itself STILL enforces main branch block AND require_create_receipt: true!
+        let ev_ws_self_r = gxt_make_cwd_cmd("/ws/fractalpus", "run_command", "gh pr create -R josh-p-dev/Fractalpus --title test")
+        ev_ws_self_r.workspace_paths = ["/ws/fractalpus"]
+        assert gxt_eval("{}", ev_ws_self_r, "L3").rule == "pr_verify_gate_main_branch"
+
+        let ev_ws_self_bare = gxt_make_cwd_cmd("/ws/fractalpus", "run_command", "gh pr create --title test")
+        ev_ws_self_bare.workspace_paths = ["/ws/fractalpus"]
+        assert gxt_eval("{}", ev_ws_self_bare, "L3").rule == "pr_verify_gate_main_branch"
+
+        std.sys.write_text("/ws/fractalpus/.git/HEAD", "ref: refs/heads/feat/ws\n")?
+        assert gxt_eval("{}", ev_ws_self_r, "L3").rule == "pr_verify_gate_create_missing"
+        assert gxt_eval("{}", ev_ws_self_bare, "L3").rule == "pr_verify_gate_create_missing"
     }
 }
 

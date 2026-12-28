@@ -565,9 +565,10 @@ def test_finding_2_heal_verify_live_release_invokes_gate_respecting_dry_run(
         gate_calls.append(kwargs)
         return {"ok": True, "checked": True}
 
+    from fractalpus import release_activation_gate
     from fractalpus.upgrade_cells import dirty_install_healer
 
-    monkeypatch.setattr(upgrade_cmd, "_run_live_release_gate", fake_gate)
+    monkeypatch.setattr(release_activation_gate, "verify_live_release", fake_gate)
     monkeypatch.setattr(
         dirty_install_healer,
         "heal_dirty_install",

@@ -1645,6 +1645,18 @@ def produce_longform_podcast(
         )
         else None
     )
+    if render and ok:
+        final_ok, final_errs = validate_deliverable_qa_receipt(
+            final_qa_receipt_dict,
+            expected_content_sha256=script_sha256,
+            expected_kind="podcast_episode",
+            expected_phase="final",
+        )
+        if not final_qa_receipt_path_str or not final_ok:
+            ok = False
+            deliverable_qa_receipt_path.unlink(missing_ok=True)
+            final_qa_receipt_path_str = None
+            error = f"deliverable_qa_final_failed_closed: {', '.join(final_errs or ['MISSING_FINAL_QA_RECEIPT'])}"
 
     podcast_receipt_payload: dict[str, Any] = {
         "schema_version": "PodcastReceiptV1",

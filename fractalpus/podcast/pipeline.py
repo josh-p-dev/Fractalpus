@@ -1049,7 +1049,24 @@ def render_episode(
             )
             return blocked_receipt
         if effective_source_text is None:
-            effective_source_text = sp.read_text(encoding="utf-8", errors="replace")
+            loaded_src = sp.read_text(encoding="utf-8", errors="replace")
+            if not loaded_src.strip():
+                blocked_receipt = {
+                    "ok": False,
+                    "error": "deliverable_qa_pre_render_blocked: MISSING_SOURCE_PATH",
+                    "deliverable_qa_errors": ["MISSING_SOURCE_PATH"],
+                    "deliverable_qa_receipt": None,
+                    "deliverable_qa_pre_render_receipt_path": str(pre_render_qa_receipt_out_path),
+                    "deliverable_qa_receipt_path": None,
+                    "script_path": str(src),
+                    "out_dir": str(out),
+                }
+                (out / "podcast_receipt.json").write_text(
+                    json.dumps(blocked_receipt, indent=2, sort_keys=True),
+                    encoding="utf-8",
+                )
+                return blocked_receipt
+            effective_source_text = loaded_src
     if effective_source_text is None:
         sibling_briefing = src.parent / "source_briefing.md"
         if sibling_briefing.is_file():

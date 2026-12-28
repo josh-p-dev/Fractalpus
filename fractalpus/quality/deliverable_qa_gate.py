@@ -75,7 +75,10 @@ _TIMELINE_FABRICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
-_CURRENCY_RE = re.compile(r"\$(\d+(?:,\d{3})*(?:\.\d+)?)\s*([kKmMbB])?\b")
+_CURRENCY_RE = re.compile(
+    r"\$(\d+(?:,\d{3})*(?:\.\d+)?)\s*(thousand|million|billion|[kKmMbB])?\b",
+    re.IGNORECASE,
+)
 _COUNT_NOUNS = (
     "bounties|reports|bugs|prs|issues|findings|submissions|vulnerabilities|exploits"
 )
@@ -92,12 +95,14 @@ _REPO_PATH_RE = re.compile(
     r"[A-Za-z0-9_./-]+\.(?:py|rs|ts|tsx|js|jsx|json|toml|yaml|yml|md|sh|ps1|blood)"
 )
 _NUMERIC_CLAIM_RE = re.compile(
-    r"(?:\$\d+(?:,\d{3})*(?:\.\d+)?(?:\s*[kKmMbB])?\b"
+    r"(?:\$\d+(?:,\d{3})*(?:\.\d+)?(?:\s*(?:thousand|million|billion|[kKmMbB]))?\b"
     r"|\b\d+(?:,\d{3})*(?:\.\d+)?\s*%"
     r"|\b\d+(?:,\d{3})*(?:\.\d+)?\s*(?:ms|s|sec|min|hr|hrs|GB|MB|KB)\b"
+    r"|\b\d+(?:,\d{3})*(?:\.\d+)?x\b"
     r"|\b\d+/\d+\b"
     r"|(?<!\w)#\d+\b"
-    r"|\bv\d+\.\d+(?:\.\d+)?\b)"
+    r"|\bv\d+\.\d+(?:\.\d+)?\b)",
+    re.IGNORECASE,
 )
 _NUMERIC_GROUNDING_KINDS = frozenset({"investigative_brief", "humanizer_report"})
 
@@ -293,6 +298,15 @@ def validate_deliverable_qa_receipt(
                 cr = checks_val.get("content_readback")
                 if not isinstance(cr, Mapping) or cr.get("ok") is not True:
                     errors.append("QA_RECEIPT_CHECKS_FAILED")
+                else:
+                    cr_sha = str(cr.get("content_sha256") or "").strip().lower()
+                    top_sha = str(data.get("content_sha256") or "").strip().lower()
+                    if cr_sha and top_sha and cr_sha != top_sha:
+                        errors.append("QA_RECEIPT_CONTENT_MISMATCH")
+                if kind == "podcast_episode":
+                    aai = checks_val.get("audio_artifact_integrity")
+                    if not isinstance(aai, Mapping) or aai.get("ok") is not True:
+                        errors.append("QA_RECEIPT_CHECKS_FAILED")
                 if expected_source_sha256 is not None:
                     fg = checks_val.get("factual_grounding")
                     if not isinstance(fg, Mapping) or fg.get("ok") is not True:
@@ -757,11 +771,11 @@ def _parse_currency_decimal(token: str) -> Decimal | None:
     except InvalidOperation:
         return None
     suf = (m.group(2) or "").lower()
-    if suf == "k":
+    if suf in {"k", "thousand"}:
         amount *= Decimal("1000")
-    elif suf == "m":
+    elif suf in {"m", "million"}:
         amount *= Decimal("1000000")
-    elif suf == "b":
+    elif suf in {"b", "billion"}:
         amount *= Decimal("1000000000")
     return amount.normalize()
 
@@ -1287,7 +1301,11 @@ def verify_deliverable_qa(
             all_errors.append("MISSING_SOURCE_PATH")
         elif effective_source_text is None:
             try:
-                effective_source_text = sp.read_text(encoding="utf-8", errors="replace")
+                loaded_src = sp.read_text(encoding="utf-8", errors="replace")
+                if not loaded_src.strip():
+                    all_errors.append("MISSING_SOURCE_PATH")
+                else:
+                    effective_source_text = loaded_src
             except OSError:
                 all_errors.append("MISSING_SOURCE_PATH")
     if effective_source_text is None and kind == "podcast_episode" and content_path is not None:

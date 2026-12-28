@@ -139,7 +139,27 @@ def test_longform_podcast_portal_blocks_kokoro_before_synthesis(tmp_path: Path) 
 
     def _passing_render_spy(script_path: Path, out_dir: Path, **kwargs: Any) -> dict[str, Any]:
         passing_render_calls.append({"script_path": script_path, "out_dir": out_dir, **kwargs})
-        return {"ok": True, "voice_counts": {"af_heart": 2, "am_michael": 2}}
+        (out_dir / "podcast.wav").write_bytes(b"RIFF\x24\x00\x00\x00WAVE")
+        (out_dir / "synth_manifest.json").write_text(
+            json.dumps({"missing_segments": 0, "silent_chapters": 0, "leaked_speaker_prefixes": 0}),
+            encoding="utf-8",
+        )
+        final_qa = verify_deliverable_qa(
+            kind="podcast_episode",
+            artifact_path=out_dir,
+            source_text=source_text,
+            attested_sha256=hashlib.sha256(script_path.read_bytes()).hexdigest(),
+            reviewer="spy_post_render",
+            author="test_author",
+            pre_render=False,
+            deterministic_only=True,
+        )
+        write_deliverable_qa_receipt(final_qa, out_dir / "deliverable_qa_receipt.json")
+        return {
+            "ok": True,
+            "voice_counts": {"af_heart": 2, "am_michael": 2},
+            "deliverable_qa_receipt": final_qa.to_dict(),
+        }
 
     good_dialogue = (
         "**Maya:** Release v5.2.0 keeps the $58K payout budget explicitly tied to #3053 "

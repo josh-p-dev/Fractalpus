@@ -644,7 +644,8 @@ def test_pr_polyglot_pure_non_python_skips_whole_repo_pytest(monkeypatch) -> Non
     assert res["ci_path"] == "ast_scoped"
     assert res["shard_count"] == 1
     assert res["pytest_targets"] != ["tests"]
-    assert len(res["pytest_targets"]) >= 1
+    assert 1 <= len(res["pytest_targets"]) <= 20
+
 
 
 

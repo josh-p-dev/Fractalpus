@@ -2436,7 +2436,13 @@ def _select_impacted_tests_impl(
     if "fractalpus.config.json" in normalized and not _is_safe_config_schema_diff(
         root, base_ref, head_ref, runner=runner
     ):
-        sec_targets = list(_discover_tests(root, keywords=_SECURITY_RAILS_KEYWORDS)) or list(SECURITY_RAILS_PACK)
+        sec_set = set(_discover_tests(root, keywords=_SECURITY_RAILS_KEYWORDS)) or {
+            p for p in SECURITY_RAILS_PACK if (root / p).is_file()
+        }
+        for p in normalized:
+            if p.startswith("tests/") and p.endswith(".py") and (root / p).is_file():
+                sec_set.add(p)
+        sec_targets = sorted(sec_set)
         receipt = {
             **_receipt_fields_from_inc(None),
             "selected_tests": list(sec_targets),
@@ -2540,9 +2546,9 @@ def _select_impacted_tests_impl(
                 label = "Config/schema" if has_config_schema_files else "Docs/assets/release"
                 reason = f"{label} fast path matched {len(selected_fast)} test file(s)."
         elif is_explicit_pr:
-            selected_fast = (
-                list(_discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS)) or list(CORE_SAFETY_PACK)
-            )
+            selected_fast = list(_discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS)) or [
+                p for p in CORE_SAFETY_PACK if (root / p).is_file()
+            ]
             label = "Config/schema" if has_config_schema_files else "Docs/assets/release"
             reason = (
                 f"{label} PR fast path found no targeted tests; "
@@ -2701,20 +2707,15 @@ def _select_impacted_tests_impl(
 
     if polyglot_ecosystems and is_explicit_pr:
         if fallback_full:
-            pg_pytest_targets = sorted(
-                set(
-                    _collect_scoped_override_targets(
-                        root, normalized, remaining_files, fast_targets, repo_graph_tests
-                    )
-                )
-                | set(targets)
+            pg_pytest_targets = _collect_scoped_override_targets(
+                root, normalized, remaining_files, fast_targets, repo_graph_tests
             )
         else:
             pg_pytest_targets = sorted(targets)
         if not pg_pytest_targets:
-            pg_pytest_targets = (
-                list(_discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS)) or list(CORE_SAFETY_PACK)
-            )
+            pg_pytest_targets = list(_discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS)) or [
+                p for p in CORE_SAFETY_PACK if (root / p).is_file()
+            ]
         return _build_selection_result(
             ci_path="ast_scoped",
             full_matrix_required=False,
@@ -2770,9 +2771,9 @@ def _select_impacted_tests_impl(
 
     if not targets:
         if is_explicit_pr:
-            pr_fallback_targets = (
-                list(_discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS)) or list(CORE_SAFETY_PACK)
-            )
+            pr_fallback_targets = list(_discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS)) or [
+                p for p in CORE_SAFETY_PACK if (root / p).is_file()
+            ]
             return _build_selection_result(
                 ci_path="ast_scoped",
                 full_matrix_required=False,

@@ -11,8 +11,10 @@ Handles:
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+import contextlib
 from datetime import datetime, timezone
+import errno
 import json
 import os
 from pathlib import Path
@@ -27,22 +29,40 @@ import tempfile
 import time
 from typing import Any
 
-from fractalpus.local_self_upgrade import _is_exact_mcp_serve_cmdline
+from fractalpus.plugin_recovery import is_link
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
-from fractalpus.upgrade_cells.activation_receipt import probe_all_local_pythons
+from fractalpus.upgrade_cells.activation_receipt import (
+    probe_all_local_pythons,
+    read_activation_receipt,
+)
 from fractalpus.upgrade_cells.shadow_eviction import (
     evict_shadow_plugin_dirs_resilient,
     is_missing_path_error,
     is_transient_lock_error,
 )
 
+try:
+    from fractalpus.doctor_cells.locks import _DEBRIS_RE as _PIP_DEBRIS_RE
+except Exception:
+    _PIP_DEBRIS_RE = re.compile(
+        r"^~(?:~+|[+-])?(?:ractalpus|fractalpus)-.*$",
+        re.IGNORECASE,
+    )
+
+try:
+    from fractalpus.doctor_cells._common import DEFAULT_UPGRADE_LOCK_NAME
+except Exception:
+    DEFAULT_UPGRADE_LOCK_NAME = "fractalpus-upgrade.lock"
+
 _DIST_EGG_RE = re.compile(
-    r"^fractalpus-(?P<ver>[^/\\]+?)(?:-py\d[\d.]*)?\.(?:egg|egg-info|dist-info)$",
+    r"^fractalpus-(?P<ver>\d[0-9A-Za-z._+-]*?)(?:-py\d[\d.]*)?\.(?:egg|egg-info|dist-info)$",
     re.IGNORECASE,
 )
-_PIP_DEBRIS_RE = re.compile(
-    r"^~[+-][^/\\]*?(?:ractalpus|fractalpus)[^/\\]*$",
-    re.IGNORECASE,
+_PYPROJECT_PROJECT_SECTION_RE = re.compile(
+    r"(?ms)^\[project\]\s*(.*?)(?=^\[|\Z)"
+)
+_PYPROJECT_NAME_RE = re.compile(
+    r'(?m)^\s*name\s*=\s*["\']([^"\']+)["\']'
 )
 _PYPROJECT_VERSION_RE = re.compile(
     r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']'
@@ -74,24 +94,42 @@ def _parse_version_key(ver: str) -> tuple[int, int, int, int, str]:
     return (major, minor, patch, is_stable, rest)
 
 
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+def _write_bytes_atomic(
+    path: Path,
+    content: bytes,
+    *,
+    max_attempts: int = 3,
+    retry_delay_s: float = 0.05,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
+    attempts = max(1, int(max_attempts))
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
+            mode="wb",
             dir=str(path.parent),
             prefix=f".{path.name}.",
             suffix=".tmp",
             delete=False,
         ) as handle:
             tmp_path = Path(handle.name)
-            json.dump(payload, handle, indent=2)
-            handle.write("\n")
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        last_exc: BaseException | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                os.replace(tmp_path, path)
+                tmp_path = None
+                return
+            except OSError as exc:
+                if not is_transient_lock_error(exc) or attempt >= attempts:
+                    raise
+                last_exc = exc
+                if retry_delay_s > 0:
+                    time.sleep(retry_delay_s)
+        if last_exc is not None:
+            raise last_exc
     except BaseException:
         if tmp_path is not None:
             try:
@@ -101,12 +139,42 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+def _write_json_atomic(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    max_attempts: int = 3,
+    retry_delay_s: float = 0.05,
+) -> None:
+    raw = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    _write_bytes_atomic(path, raw, max_attempts=max_attempts, retry_delay_s=retry_delay_s)
+
+
+def _is_fractalpus_pyproject(repo_root: Path) -> bool:
+    pyproject = repo_root / "pyproject.toml"
+    if not pyproject.is_file():
+        return False
+    try:
+        text = pyproject.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    sec = _PYPROJECT_PROJECT_SECTION_RE.search(text)
+    if not sec:
+        return False
+    m = _PYPROJECT_NAME_RE.search(sec.group(1))
+    return bool(m and m.group(1).strip().lower() == "fractalpus")
+
+
 def _read_authoritative_version(repo_root: Path) -> str:
     pyproject = repo_root / "pyproject.toml"
     if pyproject.is_file():
+        if not _is_fractalpus_pyproject(repo_root):
+            return ""
         try:
             text = pyproject.read_text(encoding="utf-8")
-            m = _PYPROJECT_VERSION_RE.search(text)
+            sec = _PYPROJECT_PROJECT_SECTION_RE.search(text)
+            search_text = sec.group(1) if sec else text
+            m = _PYPROJECT_VERSION_RE.search(search_text)
             if m and m.group(1).strip():
                 return m.group(1).strip()
         except OSError:
@@ -120,7 +188,12 @@ def _read_authoritative_version(repo_root: Path) -> str:
         if cand.is_file():
             try:
                 data = json.loads(cand.read_text(encoding="utf-8"))
-                ver = str(data.get("version") or "").strip() if isinstance(data, dict) else ""
+                if not isinstance(data, dict):
+                    continue
+                name = str(data.get("name") or "").strip().lower()
+                if name and name != "fractalpus":
+                    continue
+                ver = str(data.get("version") or "").strip()
                 if ver:
                     return ver
             except (OSError, ValueError, TypeError):
@@ -149,7 +222,10 @@ def _read_git_head_sha(repo_root: Path) -> str:
     return ""
 
 
-def _discover_site_packages_dirs(site_packages_dirs: list[Path | str] | None) -> list[Path]:
+def _discover_site_packages_dirs(
+    site_packages_dirs: list[Path | str] | None,
+    plugins_dir: Path | str | None = None,
+) -> list[Path]:
     if site_packages_dirs is not None:
         return [Path(p) for p in site_packages_dirs]
     seen: set[str] = set()
@@ -168,7 +244,12 @@ def _discover_site_packages_dirs(site_packages_dirs: list[Path | str] | None) ->
     try:
         from fractalpus.doctor_cells._common import _site_packages_dirs
 
-        for sp in _site_packages_dirs():
+        resolved_plugins = (
+            Path(plugins_dir)
+            if plugins_dir is not None
+            else (Path.home() / ".gemini" / "config" / "plugins")
+        )
+        for sp in _site_packages_dirs(resolved_plugins):
             _add(sp)
     except Exception:
         pass
@@ -234,12 +315,22 @@ def remove_path_resilient(
             }
         except Exception as exc:
             if is_missing_path_error(exc):
+                if not target.exists() and not is_link(target):
+                    return {
+                        "ok": True,
+                        "path": str(target),
+                        "removed": False,
+                        "already_missing": True,
+                        "attempts": attempt,
+                    }
                 return {
-                    "ok": True,
+                    "ok": False,
                     "path": str(target),
                     "removed": False,
-                    "already_missing": True,
+                    "already_missing": False,
+                    "source_still_exists": True,
                     "attempts": attempt,
+                    "error": str(exc) or type(exc).__name__,
                 }
             if not is_transient_lock_error(exc):
                 return {
@@ -275,12 +366,9 @@ def remove_path_resilient(
 
 
 def _default_list_mcp_processes() -> list[dict[str, Any]]:
-    try:
-        from fractalpus.release_activation_gate import _default_list_mcp_processes as _gate_list
+    from fractalpus.release_activation_gate import _default_list_mcp_processes as _gate_list
 
-        return list(_gate_list() or [])
-    except Exception:
-        return []
+    return list(_gate_list() or [])
 
 
 def _default_kill_pid(pid: int) -> bool:
@@ -305,39 +393,70 @@ def _default_kill_pid(pid: int) -> bool:
         return False
 
 
-def find_stale_mcp_daemon_pids(
+def _list_stale_mcp_daemon_pids(
     *,
     process_lister: Callable[[], list[dict[str, Any]]] | None = None,
-) -> list[dict[str, Any]]:
-    """Return stale ``fractalpus mcp serve`` process dicts, excluding self and parent PID."""
+    activated_utc: str = "",
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Return ``(stale_process_dicts, listing_error)`` normalized across Windows/POSIX."""
+    from fractalpus.release_activation_gate import (
+        _extract_process_fields,
+        _is_mcp_serve_cmdline,
+        _parse_iso_utc,
+        _parse_process_start_utc,
+    )
+
     lister = process_lister if process_lister is not None else _default_list_mcp_processes
     try:
         raw_procs = lister() or []
-    except Exception:
-        return []
+    except Exception as exc:
+        return [], str(exc) or type(exc).__name__
 
+    activated_dt = _parse_iso_utc(activated_utc) if activated_utc else None
     protected_pids = {os.getpid(), os.getppid()}
     candidates: list[dict[str, Any]] = []
     seen: set[int] = set()
     for proc in raw_procs:
         if not isinstance(proc, dict):
             continue
-        raw_pid = proc.get("pid") if proc.get("pid") is not None else proc.get("ProcessId")
-        try:
-            pid = int(raw_pid)
-        except (TypeError, ValueError):
+        pid, cmdline, raw_start = _extract_process_fields(proc)
+        if pid is None or pid <= 0 or pid in protected_pids or pid in seen:
             continue
-        if pid <= 0 or pid in protected_pids or pid in seen:
+        cmdline_str = str(cmdline or "").strip()
+        if not cmdline_str:
             continue
-        cmdline = str(proc.get("cmdline") or proc.get("CommandLine") or "").strip()
-        if not cmdline:
+        if _SELF_QUERY_RE.search(cmdline_str):
             continue
-        if _SELF_QUERY_RE.search(cmdline):
+        if not _is_mcp_serve_cmdline(cmdline_str):
             continue
-        if not _is_exact_mcp_serve_cmdline(cmdline):
+        started_dt = _parse_process_start_utc(raw_start)
+        if activated_dt is not None and started_dt is not None and started_dt >= activated_dt:
+            # Daemon started at or after activation: healthy/fresh, do not recycle.
+            continue
+        if activated_dt is None and started_dt is not None:
+            # Without an activation timestamp we have no staleness proof.
             continue
         seen.add(pid)
-        candidates.append({"pid": pid, "cmdline": cmdline})
+        candidates.append(
+            {
+                "pid": pid,
+                "cmdline": cmdline_str,
+                "started_utc": str(raw_start or ""),
+            }
+        )
+    return candidates, None
+
+
+def find_stale_mcp_daemon_pids(
+    *,
+    process_lister: Callable[[], list[dict[str, Any]]] | None = None,
+    activated_utc: str = "",
+) -> list[dict[str, Any]]:
+    """Return stale ``fractalpus mcp serve`` process dicts, excluding self and parent PID."""
+    candidates, _err = _list_stale_mcp_daemon_pids(
+        process_lister=process_lister,
+        activated_utc=activated_utc,
+    )
     return candidates
 
 
@@ -346,13 +465,24 @@ def recycle_mcp_pids(
     *,
     dry_run: bool = False,
     process_killer: Callable[[int], bool] | None = None,
+    process_lister: Callable[[], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Terminate exact numeric stale MCP PIDs (never kill-by-name)."""
+    from fractalpus.release_activation_gate import (
+        _extract_process_fields,
+        _is_mcp_serve_cmdline,
+    )
+
     protected_pids = {os.getpid(), os.getppid()}
-    numeric_pids: list[int] = []
+    entries: list[tuple[int, str]] = []
     seen: set[int] = set()
     for item in pids:
-        raw_pid = item.get("pid") if isinstance(item, dict) else item
+        if isinstance(item, dict):
+            raw_pid = item.get("pid")
+            expected_cmd = str(item.get("cmdline") or "").strip()
+        else:
+            raw_pid = item
+            expected_cmd = ""
         try:
             pid = int(raw_pid)
         except (TypeError, ValueError):
@@ -360,8 +490,9 @@ def recycle_mcp_pids(
         if pid <= 0 or pid in protected_pids or pid in seen:
             continue
         seen.add(pid)
-        numeric_pids.append(pid)
+        entries.append((pid, expected_cmd))
 
+    numeric_pids = [pid for pid, _ in entries]
     if dry_run:
         return {
             "ok": True,
@@ -371,10 +502,40 @@ def recycle_mcp_pids(
             "failed_pids": [],
         }
 
+    # Revalidate exact PID + command line identity right before killing when lister is provided.
+    live_by_pid: dict[int, str] | None = None
+    if process_lister is not None:
+        try:
+            live_by_pid = {}
+            for proc in process_lister() or []:
+                if not isinstance(proc, dict):
+                    continue
+                lp_id, lp_cmd, _lp_start = _extract_process_fields(proc)
+                if lp_id is not None and lp_id > 0:
+                    live_by_pid[lp_id] = str(lp_cmd or "").strip()
+        except Exception as exc:
+            return {
+                "ok": False,
+                "dry_run": False,
+                "candidate_pids": numeric_pids,
+                "recycled_pids": [],
+                "failed_pids": numeric_pids,
+                "error": str(exc) or type(exc).__name__,
+            }
+
     killer = process_killer if process_killer is not None else _default_kill_pid
     recycled: list[int] = []
     failed: list[int] = []
-    for pid in numeric_pids:
+    skipped_changed: list[int] = []
+    for pid, expected_cmd in entries:
+        if live_by_pid is not None:
+            current_cmd = live_by_pid.get(pid)
+            if current_cmd is None or not _is_mcp_serve_cmdline(current_cmd):
+                skipped_changed.append(pid)
+                continue
+            if expected_cmd and current_cmd != expected_cmd:
+                skipped_changed.append(pid)
+                continue
         try:
             ok = bool(killer(int(pid)))
         except Exception:
@@ -389,6 +550,7 @@ def recycle_mcp_pids(
         "candidate_pids": numeric_pids,
         "recycled_pids": recycled,
         "failed_pids": failed,
+        "skipped_changed_pids": skipped_changed,
     }
 
 
@@ -396,9 +558,10 @@ def scan_site_packages_conflicts(
     *,
     site_packages_dirs: list[Path | str] | None = None,
     authoritative_version: str = "",
+    plugins_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Scan site-packages dirs for conflicting fractalpus distributions and pip debris."""
-    dirs = _discover_site_packages_dirs(site_packages_dirs)
+    dirs = _discover_site_packages_dirs(site_packages_dirs, plugins_dir=plugins_dir)
     auth_ver = str(authoritative_version or "").strip()
     conflicts: list[dict[str, Any]] = []
     debris: list[dict[str, Any]] = []
@@ -432,6 +595,11 @@ def scan_site_packages_conflicts(
             continue
 
         if auth_ver:
+            has_surviving_target = any(ver == auth_ver for _, ver in matched_dists)
+            # NEVER delete the sole installed Fractalpus distribution or any dist
+            # unless a surviving target-version distribution exists in this site-packages.
+            if not has_surviving_target or len(matched_dists) <= 1:
+                continue
             for entry, ver in matched_dists:
                 if ver != auth_ver:
                     conflicts.append(
@@ -475,8 +643,9 @@ def reconcile_ops_lockfile(
     repo_root: Path | str,
     *,
     dry_run: bool = False,
+    plugins_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Compare and reconcile ``.ops/fractalpus.lock.json`` against repo version and git HEAD."""
+    """Compare and reconcile ``.ops/fractalpus.lock.json`` against verified Fractalpus provenance."""
     root = Path(repo_root)
     lock_path = root / ".ops" / "fractalpus.lock.json"
     if not lock_path.is_file():
@@ -516,8 +685,35 @@ def reconcile_ops_lockfile(
             "error": "lockfile root must be a JSON object",
         }
 
-    auth_version = _read_authoritative_version(root)
-    head_sha = _read_git_head_sha(root)
+    is_self_repo = _is_fractalpus_pyproject(root)
+    receipt: dict[str, Any] | None = None
+    if not is_self_repo:
+        try:
+            receipt = read_activation_receipt(
+                repo_root=root,
+                plugins_dir=Path(plugins_dir) if plugins_dir is not None else None,
+            )
+        except Exception:
+            receipt = None
+
+    if is_self_repo:
+        auth_version = _read_authoritative_version(root)
+        head_sha = _read_git_head_sha(root)
+    elif isinstance(receipt, dict) and receipt.get("activated_version"):
+        auth_version = str(receipt.get("activated_version") or "").strip()
+        head_sha = str(receipt.get("activated_commit_sha") or "").strip()
+    else:
+        return {
+            "ok": True,
+            "present": True,
+            "path": str(lock_path),
+            "drifted": False,
+            "updated": False,
+            "skipped_unverified_repo": True,
+            "dry_run": bool(dry_run),
+            "changes": {},
+        }
+
     changes: dict[str, dict[str, Any]] = {}
     new_data = dict(data)
 
@@ -548,7 +744,21 @@ def reconcile_ops_lockfile(
     stamp = _utc_now_iso()
     new_data["updated_utc"] = stamp
     new_data["updated_at"] = stamp
-    _write_json_atomic(lock_path, new_data)
+    try:
+        _write_json_atomic(lock_path, new_data)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "present": True,
+            "path": str(lock_path),
+            "drifted": True,
+            "updated": False,
+            "dry_run": False,
+            "authoritative_version": auth_version,
+            "head_sha": head_sha,
+            "changes": changes,
+            "error": str(exc) or type(exc).__name__,
+        }
     return {
         "ok": True,
         "present": True,
@@ -598,7 +808,8 @@ def repair_hooks_json(
     hook_canary_runner: Callable[[Path], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Repair bare ``python``/``python3`` commands in ``plugins_dir/fractalpus/hooks.json``."""
-    hooks_path = Path(plugins_dir) / "fractalpus" / "hooks.json"
+    plugin_root = Path(plugins_dir) / "fractalpus"
+    hooks_path = plugin_root / "hooks.json"
     if not hooks_path.is_file():
         return {
             "ok": True,
@@ -611,8 +822,22 @@ def repair_hooks_json(
             "canary": None,
         }
 
+    if is_link(plugin_root):
+        return {
+            "ok": True,
+            "present": True,
+            "path": str(hooks_path),
+            "needs_repair": False,
+            "repaired": False,
+            "skipped_linked_install": True,
+            "dry_run": bool(dry_run),
+            "repairs": [],
+            "canary": None,
+        }
+
     try:
-        data = json.loads(hooks_path.read_text(encoding="utf-8"))
+        original_bytes = hooks_path.read_bytes()
+        data = json.loads(original_bytes.decode("utf-8"))
     except (OSError, ValueError, TypeError) as exc:
         return {
             "ok": False,
@@ -642,32 +867,98 @@ def repair_hooks_json(
             "canary": None,
         }
 
-    _write_json_atomic(hooks_path, new_data)
+    try:
+        _write_json_atomic(hooks_path, new_data)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "present": True,
+            "path": str(hooks_path),
+            "needs_repair": True,
+            "repaired": False,
+            "dry_run": False,
+            "repairs": repairs,
+            "canary": None,
+            "error": str(exc) or type(exc).__name__,
+        }
 
-    canary_result: dict[str, Any] | None = None
+    canary_result: dict[str, Any]
     if hook_canary_runner is not None:
         try:
-            canary_result = hook_canary_runner(hooks_path)
+            canary_result = hook_canary_runner(hooks_path.parent)
+            if not isinstance(canary_result, dict):
+                canary_result = {"ok": False, "error": "canary_returned_non_dict"}
         except Exception as exc:
             canary_result = {"ok": False, "error": str(exc) or type(exc).__name__}
     else:
         try:
             from fractalpus.hook_isolation_canary import run_stripped_path_hook_canary
 
-            canary_result = run_stripped_path_hook_canary(hooks_path)
-        except Exception:
-            canary_result = None
+            canary_result = run_stripped_path_hook_canary(
+                hooks_path.parent,
+                hooks_json_path=hooks_path,
+            )
+            if not isinstance(canary_result, dict):
+                canary_result = {"ok": False, "error": "canary_returned_non_dict"}
+        except Exception as exc:
+            canary_result = {"ok": False, "error": str(exc) or type(exc).__name__}
+
+    canary_ok = bool(canary_result.get("ok", False))
+    restored = False
+    if not canary_ok:
+        try:
+            _write_bytes_atomic(hooks_path, original_bytes)
+            restored = True
+        except OSError:
+            restored = False
 
     return {
-        "ok": True if canary_result is None else bool(canary_result.get("ok", True)),
+        "ok": canary_ok,
         "present": True,
         "path": str(hooks_path),
         "needs_repair": True,
-        "repaired": True,
+        "repaired": canary_ok,
+        "restored": restored,
         "dry_run": False,
         "repairs": repairs,
         "canary": canary_result,
     }
+
+
+@contextlib.contextmanager
+def _healer_upgrade_lock() -> Iterator[tuple[bool, Path, str | None]]:
+    """Acquire an exclusive lockfile matching ``DEFAULT_UPGRADE_LOCK_NAME``."""
+    lock_path = Path(
+        os.environ.get("FRACTALPUS_UPGRADE_LOCK")
+        or (Path(tempfile.gettempdir()) / DEFAULT_UPGRADE_LOCK_NAME)
+    )
+    fd: int | None = None
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        meta = json.dumps({"pid": os.getpid(), "started_at": time.time()}).encode("utf-8")
+        os.write(fd, meta)
+        os.close(fd)
+        fd = None
+    except FileExistsError:
+        yield False, lock_path, f"upgrade_lock_busy:{lock_path}"
+        return
+    except OSError as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        yield False, lock_path, str(exc) or type(exc).__name__
+        return
+
+    try:
+        yield True, lock_path, None
+    finally:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def heal_dirty_install(
@@ -699,105 +990,193 @@ def heal_dirty_install(
     errors: list[str] = []
 
     # 1. MCP stale PID detection (before site-packages removal so lock callback can recycle)
-    stale_mcp_entries = find_stale_mcp_daemon_pids(process_lister=process_lister)
+    receipt_for_mcp: dict[str, Any] | None = None
+    try:
+        receipt_for_mcp = read_activation_receipt(
+            repo_root=resolved_repo,
+            plugins_dir=resolved_plugins,
+        )
+    except Exception:
+        receipt_for_mcp = None
+    activated_utc = (
+        str(receipt_for_mcp.get("activated_utc") or "").strip()
+        if isinstance(receipt_for_mcp, dict)
+        else ""
+    )
+
+    stale_mcp_entries, mcp_list_error = _list_stale_mcp_daemon_pids(
+        process_lister=process_lister,
+        activated_utc=activated_utc,
+    )
     candidate_pids = [entry["pid"] for entry in stale_mcp_entries]
     mcp_result: dict[str, Any] = {
-        "ok": True,
+        "ok": mcp_list_error is None,
         "dry_run": bool(dry_run),
         "candidate_pids": candidate_pids,
         "recycled_pids": [],
         "failed_pids": [],
     }
+    if mcp_list_error is not None:
+        mcp_result["error"] = mcp_list_error
+        errors.append(f"mcp_list_failed:{mcp_list_error}")
     recycled_for_lock = False
 
     def _recycle_once(_exc: BaseException) -> None:
         nonlocal recycled_for_lock, mcp_result
-        if dry_run or not auto_recycle_mcp_on_lock or recycled_for_lock or not candidate_pids:
+        if dry_run or not auto_recycle_mcp_on_lock or recycled_for_lock or not stale_mcp_entries:
             return
         recycled_for_lock = True
         mcp_result = recycle_mcp_pids(
-            candidate_pids,
+            stale_mcp_entries,
             dry_run=False,
             process_killer=process_killer,
+            process_lister=process_lister,
         )
 
-    # 2. Split-brain multi-Python & site-packages conflict/debris scan + repair
-    pythons_probe = probe_all_local_pythons(repo_root=resolved_repo, prober=python_prober)
-    auth_version = _read_authoritative_version(resolved_repo)
-    sp_scan = scan_site_packages_conflicts(
-        site_packages_dirs=site_packages_dirs,
-        authoritative_version=auth_version,
-    )
-    removed: list[dict[str, Any]] = []
-    skipped_missing: list[dict[str, Any]] = []
-    remove_failures: list[dict[str, Any]] = []
+    lock_cm: contextlib.AbstractContextManager[tuple[bool, Path | None, str | None]]
+    if dry_run:
+        lock_cm = contextlib.nullcontext((True, None, None))
+    else:
+        lock_cm = _healer_upgrade_lock()
 
-    if not dry_run:
-        targets = list(sp_scan["conflicts"]) + list(sp_scan["debris"])
-        for item in targets:
-            res = remove_path_resilient(
-                item["path"],
-                max_retries=max_retries,
-                retry_delay_s=retry_delay_s,
-                remove_fn=remove_fn,
-                on_lock_callback=_recycle_once if auto_recycle_mcp_on_lock else None,
+    with lock_cm as (lock_acquired, _lock_path, lock_error):
+        if not lock_acquired:
+            err_msg = lock_error or "upgrade_lock_busy"
+            errors.append(err_msg)
+            return {
+                "ok": False,
+                "dry_run": bool(dry_run),
+                "repo_root": str(resolved_repo),
+                "plugins_dir": str(resolved_plugins),
+                "errors": errors,
+                "split_brain": {
+                    "ok": False,
+                    "dry_run": bool(dry_run),
+                    "pythons": [],
+                    "site_packages_dirs": [],
+                    "authoritative_version": "",
+                    "conflicts": [],
+                    "debris": [],
+                    "removed": [],
+                    "skipped_missing": [],
+                    "failures": [],
+                },
+                "mcp_processes": mcp_result,
+                "lockfile": {"ok": True, "present": False, "drifted": False, "updated": False},
+                "hooks": {"ok": True, "present": False, "needs_repair": False, "repaired": False},
+                "shadow_eviction": {
+                    "ok": True,
+                    "degraded": False,
+                    "dry_run": bool(dry_run),
+                    "evicted": [],
+                    "planned": [],
+                    "skipped_missing": [],
+                    "deferred": [],
+                },
+                "doctor": None,
+            }
+
+        # 2. Split-brain multi-Python & site-packages conflict/debris scan + repair
+        pythons_probe = probe_all_local_pythons(repo_root=resolved_repo, prober=python_prober)
+        auth_version = _read_authoritative_version(resolved_repo)
+        sp_scan = scan_site_packages_conflicts(
+            site_packages_dirs=site_packages_dirs,
+            authoritative_version=auth_version,
+            plugins_dir=resolved_plugins,
+        )
+        removed: list[dict[str, Any]] = []
+        skipped_missing: list[dict[str, Any]] = []
+        remove_failures: list[dict[str, Any]] = []
+
+        if not dry_run:
+            targets = list(sp_scan["conflicts"]) + list(sp_scan["debris"])
+            for item in targets:
+                res = remove_path_resilient(
+                    item["path"],
+                    max_retries=max_retries,
+                    retry_delay_s=retry_delay_s,
+                    remove_fn=remove_fn,
+                    on_lock_callback=_recycle_once if auto_recycle_mcp_on_lock else None,
+                )
+                if res.get("already_missing"):
+                    skipped_missing.append(res)
+                elif res.get("removed"):
+                    removed.append(res)
+                elif not res.get("ok"):
+                    remove_failures.append(res)
+                    errors.append(
+                        f"site_packages_remove_failed:{item['path']}:{res.get('error', '')}"
+                    )
+
+        interpreter_versions: dict[str, str] = {}
+        if isinstance(pythons_probe, list):
+            for entry in pythons_probe:
+                if not isinstance(entry, dict):
+                    continue
+                exe = str(entry.get("python") or entry.get("executable") or "").strip()
+                ver = str(entry.get("version") or "").strip()
+                if exe and ver:
+                    interpreter_versions[exe] = ver
+        distinct_versions = sorted(set(interpreter_versions.values()))
+        version_mismatch = len(distinct_versions) > 1
+        if version_mismatch:
+            errors.append(f"python_version_mismatch:{','.join(distinct_versions)}")
+
+        split_brain_result: dict[str, Any] = {
+            "ok": len(remove_failures) == 0 and not version_mismatch,
+            "dry_run": bool(dry_run),
+            "pythons": pythons_probe,
+            "interpreter_versions": interpreter_versions,
+            "version_mismatch": version_mismatch,
+            "site_packages_dirs": sp_scan["site_packages_dirs"],
+            "authoritative_version": auth_version,
+            "conflicts": sp_scan["conflicts"],
+            "debris": sp_scan["debris"],
+            "removed": removed,
+            "skipped_missing": skipped_missing,
+            "failures": remove_failures,
+        }
+
+        # If not dry_run and we still have stale MCP PIDs that weren't recycled during a lock event,
+        # recycle them now.
+        if not dry_run and stale_mcp_entries and not recycled_for_lock:
+            mcp_result = recycle_mcp_pids(
+                stale_mcp_entries,
+                dry_run=False,
+                process_killer=process_killer,
+                process_lister=process_lister,
             )
-            if res.get("already_missing"):
-                skipped_missing.append(res)
-            elif res.get("removed"):
-                removed.append(res)
-            elif not res.get("ok"):
-                remove_failures.append(res)
-                errors.append(f"site_packages_remove_failed:{item['path']}:{res.get('error', '')}")
+        if not mcp_result.get("ok", True) and mcp_list_error is None:
+            errors.append(f"mcp_recycle_failed:{mcp_result.get('failed_pids')}")
 
-    split_brain_result: dict[str, Any] = {
-        "ok": len(remove_failures) == 0,
-        "dry_run": bool(dry_run),
-        "pythons": pythons_probe,
-        "site_packages_dirs": sp_scan["site_packages_dirs"],
-        "authoritative_version": auth_version,
-        "conflicts": sp_scan["conflicts"],
-        "debris": sp_scan["debris"],
-        "removed": removed,
-        "skipped_missing": skipped_missing,
-        "failures": remove_failures,
-    }
-
-    # If not dry_run and we still have stale MCP PIDs that weren't recycled during a lock event,
-    # recycle them now.
-    if not dry_run and candidate_pids and not recycled_for_lock:
-        mcp_result = recycle_mcp_pids(
-            candidate_pids,
-            dry_run=False,
-            process_killer=process_killer,
+        # 3. Reconcile .ops/fractalpus.lock.json
+        lockfile_result = reconcile_ops_lockfile(
+            resolved_repo,
+            dry_run=dry_run,
+            plugins_dir=resolved_plugins,
         )
-    if not mcp_result.get("ok", True):
-        errors.append(f"mcp_recycle_failed:{mcp_result.get('failed_pids')}")
+        if not lockfile_result.get("ok", True):
+            errors.append(f"lockfile_reconcile_failed:{lockfile_result.get('error', '')}")
 
-    # 3. Reconcile .ops/fractalpus.lock.json
-    lockfile_result = reconcile_ops_lockfile(resolved_repo, dry_run=dry_run)
-    if not lockfile_result.get("ok", True):
-        errors.append(f"lockfile_reconcile_failed:{lockfile_result.get('error', '')}")
+        # 4. Repair hooks.json bare python/python3 commands
+        hooks_result = repair_hooks_json(
+            resolved_plugins,
+            dry_run=dry_run,
+            hook_canary_runner=hook_canary_runner,
+        )
+        if not hooks_result.get("ok", True):
+            errors.append(f"hooks_repair_failed:{hooks_result.get('error', '')}")
 
-    # 4. Repair hooks.json bare python/python3 commands
-    hooks_result = repair_hooks_json(
-        resolved_plugins,
-        dry_run=dry_run,
-        hook_canary_runner=hook_canary_runner,
-    )
-    if not hooks_result.get("ok", True):
-        errors.append(f"hooks_repair_failed:{hooks_result.get('error', '')}")
-
-    # 5. Resilient shadow plugin eviction
-    shadow_result = evict_shadow_plugin_dirs_resilient(
-        resolved_plugins,
-        dry_run=dry_run,
-        max_attempts=max_retries,
-        retry_delay_s=retry_delay_s,
-        move_fn=move_fn,
-    )
-    if not shadow_result.get("ok", True):
-        errors.append(f"shadow_eviction_failed:{shadow_result.get('error', '')}")
+        # 5. Resilient shadow plugin eviction
+        shadow_result = evict_shadow_plugin_dirs_resilient(
+            resolved_plugins,
+            dry_run=dry_run,
+            max_attempts=max_retries,
+            retry_delay_s=retry_delay_s,
+            move_fn=move_fn,
+        )
+        if not shadow_result.get("ok", True):
+            errors.append(f"shadow_eviction_failed:{shadow_result.get('error', '')}")
 
     # 6. Post-heal doctor verification
     doctor_summary: dict[str, Any] | None = None

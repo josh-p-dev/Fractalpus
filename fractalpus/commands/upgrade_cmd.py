@@ -486,6 +486,8 @@ def _resolve_plugins_dir(args: argparse.Namespace) -> Path:
     raw = getattr(args, "plugins_dir", None)
     if raw:
         return Path(raw).expanduser().resolve()
+    if getattr(args, "home_dir", None):
+        return _resolve_home_dir(args) / ".gemini" / "config" / "plugins"
     return Path.home() / ".gemini" / "config" / "plugins"
 
 
@@ -856,14 +858,64 @@ def _emit_local_main_result(
 
 def cmd_upgrade(args: argparse.Namespace) -> int:
     if getattr(args, "heal", False):
+        incompatible_flags = [
+            flag
+            for attr, flag in (
+                ("check", "--check"),
+                ("local_main", "--local-main"),
+                ("from_github", "--from-github"),
+                ("latest", "--latest"),
+                ("auto_upgrade", "--auto-upgrade"),
+            )
+            if getattr(args, attr, False)
+        ]
+        if incompatible_flags:
+            msg = f"--heal cannot be combined with {', '.join(incompatible_flags)}."
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": msg, "errors": [msg]}, indent=2))
+            else:
+                print(f"[upgrade --heal] ERROR: {msg}", file=sys.stderr)
+            return 2
+
         from fractalpus.upgrade_cells.dirty_install_healer import heal_dirty_install
 
-        report = heal_dirty_install(
-            repo_root=_resolve_repo_root(args),
-            plugins_dir=_resolve_plugins_dir(args),
-            home_dir=_resolve_home_dir(args),
-            dry_run=bool(getattr(args, "dry_run", False)),
-        )
+        resolved_repo = _resolve_repo_root(args)
+        resolved_plugins = _resolve_plugins_dir(args)
+        resolved_home = _resolve_home_dir(args)
+        dry_run = bool(getattr(args, "dry_run", False))
+        try:
+            report = heal_dirty_install(
+                repo_root=resolved_repo,
+                plugins_dir=resolved_plugins,
+                home_dir=resolved_home,
+                dry_run=dry_run,
+            )
+        except OSError as exc:
+            err_msg = f"heal_io_error:{exc}"
+            report = {
+                "ok": False,
+                "dry_run": dry_run,
+                "repo_root": str(resolved_repo),
+                "plugins_dir": str(resolved_plugins),
+                "errors": [err_msg],
+                "error": err_msg,
+            }
+
+        if getattr(args, "verify_live_release", False) and report.get("ok"):
+            gate = _run_live_release_gate(
+                repo_root=resolved_repo,
+                plugins_dir=resolved_plugins,
+                home_dir=resolved_home,
+                auto_recycle_stale_mcp=not dry_run,
+                evict_shadows=not dry_run,
+            )
+            report["live_release_gate"] = gate
+            if not gate.get("ok"):
+                report["ok"] = False
+                errs = list(report.get("errors") or [])
+                errs.append("live_release_gate_failed")
+                report["errors"] = errs
+
         if getattr(args, "json", False):
             print(json.dumps(report, indent=2))
         else:
@@ -903,6 +955,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                     f"  doctor     : ok={bool(doc.get('ok'))} "
                     f"status={doc.get('status') or ''}"
                 )
+            if "live_release_gate" in report:
+                print(_format_live_release_gate_line(report["live_release_gate"]))
             for err in report.get("errors") or []:
                 print(f"  ! {err}", file=sys.stderr)
         return 0 if report.get("ok") else 1

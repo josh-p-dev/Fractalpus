@@ -24,7 +24,10 @@ from ._common import (
     _site_packages_dirs,
 )
 
-_DEBRIS_RE = re.compile(r"^(?:~+ractalpus-.*\.dist-info|~-fractalpus-.*)$", re.IGNORECASE)
+_DEBRIS_RE = re.compile(
+    r"^~(?:~+|[+-])?(?:ractalpus|fractalpus)-.*$",
+    re.IGNORECASE,
+)
 
 
 def _is_missing_path_error(exc: OSError) -> bool:
@@ -56,7 +59,9 @@ def _rmtree_resilient(
             return "removed"
         except OSError as exc:
             if _is_missing_path_error(exc):
-                return "already_missing"
+                if not path.exists() and not path.is_symlink():
+                    return "already_missing"
+                return f"error: {exc}"
             if _is_transient_lock_error(exc) and attempt + 1 < attempts:
                 time.sleep(retry_delay_s)
                 continue
@@ -166,8 +171,12 @@ def _check_lock_pip_debris(repo_root: Path, ctx: dict[str, Any]) -> dict[str, An
     if ctx["apply_fix"]:
         for entry in debris:
             try:
-                _rmtree_resilient(entry)
-                removed.append(str(entry))
+                result = _rmtree_resilient(entry)
+                if result.startswith("error:"):
+                    remaining.append(str(entry))
+                    errors[str(entry)] = result
+                else:
+                    removed.append(str(entry))
             except OSError as exc:
                 remaining.append(str(entry))
                 errors[str(entry)] = str(exc)

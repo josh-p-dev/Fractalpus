@@ -95,9 +95,16 @@ def _unique_quarantine_dest(quarantine_dir: Path, entry_name: str) -> Path:
     return candidate
 
 
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+def _write_json_atomic(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    max_attempts: int = 3,
+    retry_delay_s: float = 0.05,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
+    attempts = max(1, int(max_attempts))
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -112,7 +119,20 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        last_exc: BaseException | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                os.replace(tmp_path, path)
+                tmp_path = None
+                return
+            except OSError as exc:
+                if not is_transient_lock_error(exc) or attempt >= attempts:
+                    raise
+                last_exc = exc
+                if retry_delay_s > 0:
+                    time.sleep(retry_delay_s)
+        if last_exc is not None:
+            raise last_exc
     except BaseException:
         if tmp_path is not None:
             try:
@@ -260,6 +280,7 @@ def evict_shadow_plugin_dirs_resilient(
         last_exc: BaseException | None = None
         moved = False
         already_missing = False
+        source_still_exists = False
         for attempt in range(1, attempts + 1):
             try:
                 mover(entry, dest)
@@ -267,7 +288,11 @@ def evict_shadow_plugin_dirs_resilient(
                 break
             except Exception as exc:
                 if is_missing_path_error(exc):
-                    already_missing = True
+                    if not entry.exists() and not is_link(entry):
+                        already_missing = True
+                        break
+                    last_exc = exc
+                    source_still_exists = True
                     break
                 if not is_transient_lock_error(exc):
                     raise
@@ -296,18 +321,19 @@ def evict_shadow_plugin_dirs_resilient(
             )
         else:
             assert last_exc is not None
-            deferred.append(
-                {
-                    "name": entry.name,
-                    "source": str(entry),
-                    "destination": str(dest),
-                    "reason": effective_reason,
-                    "error": str(last_exc) or type(last_exc).__name__,
-                    "winerror": getattr(last_exc, "winerror", None),
-                    "attempts": attempts,
-                    "queued_utc": _utc_now_iso(),
-                }
-            )
+            entry_deferred: dict[str, Any] = {
+                "name": entry.name,
+                "source": str(entry),
+                "destination": str(dest),
+                "reason": effective_reason,
+                "error": str(last_exc) or type(last_exc).__name__,
+                "winerror": getattr(last_exc, "winerror", None),
+                "attempts": attempts,
+                "queued_utc": _utc_now_iso(),
+            }
+            if source_still_exists:
+                entry_deferred["source_still_exists"] = True
+            deferred.append(entry_deferred)
 
     if not dry_run and (deferred or queue_path.exists()):
         payload: dict[str, Any] = {
@@ -316,10 +342,25 @@ def evict_shadow_plugin_dirs_resilient(
             "updated_utc": _utc_now_iso(),
             "deferred": deferred,
         }
-        _write_json_atomic(queue_path, payload)
+        try:
+            _write_json_atomic(queue_path, payload, max_attempts=attempts, retry_delay_s=retry_delay_s)
+        except OSError as exc:
+            err_msg = str(exc) or type(exc).__name__
+            return {
+                "ok": False,
+                "degraded": True,
+                "dry_run": bool(dry_run),
+                "evicted": evicted,
+                "planned": planned,
+                "skipped_missing": skipped_missing,
+                "deferred": deferred,
+                "error": err_msg,
+                "retry_queue_path": str(queue_path),
+            }
 
+    has_source_still_exists = any(item.get("source_still_exists") for item in deferred)
     return {
-        "ok": True,
+        "ok": not has_source_still_exists,
         "degraded": bool(deferred),
         "dry_run": bool(dry_run),
         "evicted": evicted,

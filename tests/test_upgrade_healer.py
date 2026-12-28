@@ -200,7 +200,9 @@ def test_winerror_3_graceful_recovery_in_remove_and_shadow_eviction(tmp_path: Pa
     shadow = plugins / "fractalpus.staging"
     shadow.mkdir()
 
-    def missing_move(_src: Path, _dest: Path) -> None:
+    def missing_move(src: Path, _dest: Path) -> None:
+        if src.exists():
+            src.rmdir()
         raise _make_os_error(3, "path not found")
 
     evict_res = evict_shadow_plugin_dirs_resilient(
@@ -339,7 +341,7 @@ def test_hooks_json_repair_dry_run_and_apply_with_canary(tmp_path: Path) -> None
     assert applied["ok"] is True
     assert applied["repaired"] is True
     assert len(applied["repairs"]) == 2
-    assert canary_calls == [hooks_path]
+    assert canary_calls == [hooks_dir]
 
     repaired_data = json.loads(hooks_path.read_text(encoding="utf-8"))
     cmds = [item["command"] for item in repaired_data["hooks"]["PreToolUse"]]
@@ -423,6 +425,8 @@ def test_doctor_locks_pip_debris_winerror_3_and_32(
         key = path.name
         calls[key] = calls.get(key, 0) + 1
         if key == debris_missing.name:
+            if path.exists():
+                path.rmdir()
             raise _make_os_error(3, "path not found")
         if key == debris_locked.name and calls[key] == 1:
             raise _make_os_error(32, "sharing violation")
@@ -468,3 +472,398 @@ def test_doctor_env_parity_ops_lock_json_updates_both_timestamps(tmp_path: Path)
     assert after["extra_flag"] == "keep-me"
     assert after["updated_at"].endswith("Z")
     assert after["updated_utc"] == after["updated_at"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Astra peer-review regression tests (Findings #1-#11)
+# ---------------------------------------------------------------------------
+
+
+def test_finding_1_unrelated_repo_and_sole_distribution_protected(tmp_path: Path) -> None:
+    repo = tmp_path / "other-repo"
+    plugins = tmp_path / "plugins"
+    sp = tmp_path / "site-packages"
+    repo.mkdir()
+    plugins.mkdir()
+    sp.mkdir()
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "other-app"\nversion = "9.9.9"\n',
+        encoding="utf-8",
+    )
+
+    unrelated_pkg = sp / "fractalpus-tools-1.1.0.egg-info"
+    sole_dist = sp / "fractalpus-0.5.0.dist-info"
+    unrelated_pkg.mkdir()
+    sole_dist.mkdir()
+
+    report = heal_dirty_install(
+        repo_root=repo,
+        plugins_dir=plugins,
+        dry_run=False,
+        site_packages_dirs=[sp],
+        python_prober=lambda p: {"ok": True, "python": str(p), "version": "0.5.0"},
+        process_lister=lambda: [],
+        run_doctor_check=False,
+        retry_delay_s=0.0,
+    )
+    assert report["split_brain"]["conflicts"] == []
+    assert report["split_brain"]["removed"] == []
+    assert unrelated_pkg.exists()
+    assert sole_dist.exists()
+
+
+@pytest.mark.parametrize(
+    "bad_flag",
+    ["--check", "--local-main", "--from-github", "--latest"],
+)
+def test_finding_2_incompatible_heal_flags_exit_2_without_mutation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], bad_flag: str
+) -> None:
+    repo, plugins = _make_temp_repo(tmp_path, version="9.9.9")
+    home = tmp_path / "home"
+    home.mkdir()
+    ops = repo / ".ops"
+    ops.mkdir()
+    lock_path = ops / "fractalpus.lock.json"
+    original = {"installed_version": "0.1.0", "version": "0.1.0"}
+    lock_path.write_text(json.dumps(original), encoding="utf-8")
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    upgrade_cmd.register_parser(sub)
+    args = parser.parse_args(
+        [
+            "upgrade",
+            "--heal",
+            bad_flag,
+            "--json",
+            "--repo-root",
+            str(repo),
+            "--plugins-dir",
+            str(plugins),
+            "--home-dir",
+            str(home),
+        ]
+    )
+    rc = upgrade_cmd.cmd_upgrade(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 2
+    assert payload["ok"] is False
+    assert json.loads(lock_path.read_text(encoding="utf-8")) == original
+
+
+def test_finding_2_heal_verify_live_release_invokes_gate_respecting_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, plugins = _make_temp_repo(tmp_path, version="9.9.9")
+    home = tmp_path / "home"
+    home.mkdir()
+
+    gate_calls: list[dict[str, Any]] = []
+
+    def fake_gate(**kwargs: Any) -> dict[str, Any]:
+        gate_calls.append(kwargs)
+        return {"ok": True, "checked": True}
+
+    from fractalpus.upgrade_cells import dirty_install_healer
+
+    monkeypatch.setattr(upgrade_cmd, "_run_live_release_gate", fake_gate)
+    monkeypatch.setattr(
+        dirty_install_healer,
+        "heal_dirty_install",
+        lambda **kwargs: {
+            "ok": True,
+            "dry_run": kwargs["dry_run"],
+            "errors": [],
+            "repo_root": str(kwargs["repo_root"]),
+            "plugins_dir": str(kwargs["plugins_dir"]),
+        },
+    )
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    upgrade_cmd.register_parser(sub)
+    args = parser.parse_args(
+        [
+            "upgrade",
+            "--heal",
+            "--dry-run",
+            "--verify-live-release",
+            "--json",
+            "--repo-root",
+            str(repo),
+            "--plugins-dir",
+            str(plugins),
+            "--home-dir",
+            str(home),
+        ]
+    )
+    rc = upgrade_cmd.cmd_upgrade(args)
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert out["live_release_gate"] == {"ok": True, "checked": True}
+    assert gate_calls
+    assert gate_calls[0]["auto_recycle_stale_mcp"] is False
+    assert gate_calls[0]["evict_shadows"] is False
+
+
+def test_finding_3_mcp_posix_windows_normalization_freshness_and_errors() -> None:
+    base_pid = max(os.getpid(), os.getppid()) + 60000
+    stale_win_pid = base_pid + 1
+    fresh_posix_pid = base_pid + 2
+    activated_utc = "2026-06-01T12:00:00Z"
+
+    procs = [
+        {
+            "ProcessId": stale_win_pid,
+            "CommandLine": "python.exe -m fractalpus mcp serve",
+            "CreationDate": "2026-06-01T11:00:00Z",
+        },
+        {
+            "pid": fresh_posix_pid,
+            "command_line": "/usr/bin/python3 -m fractalpus mcp serve",
+            "started_utc": "2026-06-01T13:00:00Z",
+        },
+    ]
+
+    found = find_stale_mcp_daemon_pids(
+        process_lister=lambda: procs,
+        activated_utc=activated_utc,
+    )
+    assert [p["pid"] for p in found] == [stale_win_pid]
+
+    killed: list[int] = []
+    # Revalidation rejects if cmdline changed before kill
+    reval_res = recycle_mcp_pids(
+        found,
+        dry_run=False,
+        process_killer=lambda pid: (killed.append(pid) or True),
+        process_lister=lambda: [
+            {
+                "ProcessId": stale_win_pid,
+                "CommandLine": "python.exe -m http.server 8000",
+                "CreationDate": "2026-06-01T11:00:00Z",
+            }
+        ],
+    )
+    assert killed == []
+    assert reval_res["recycled_pids"] == []
+
+    def boom_lister() -> list[dict[str, Any]]:
+        raise RuntimeError("process list failed")
+
+    err_report = heal_dirty_install(
+        dry_run=True,
+        site_packages_dirs=[],
+        python_prober=lambda p: {"ok": True, "python": str(p)},
+        process_lister=boom_lister,
+        run_doctor_check=False,
+    )
+    assert err_report["mcp_processes"]["ok"] is False
+    assert "process list failed" in err_report["mcp_processes"]["error"]
+
+
+def test_finding_4_home_dir_without_plugins_dir_does_not_use_real_home(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "custom-home"
+    home.mkdir()
+    args = argparse.Namespace(plugins_dir=None, home_dir=str(home))
+    resolved = upgrade_cmd._resolve_plugins_dir(args)
+    expected = (home / ".gemini" / "config" / "plugins").resolve()
+    assert resolved == expected
+    assert resolved != (Path.home() / ".gemini" / "config" / "plugins").resolve()
+
+
+def test_finding_5_hooks_canary_receives_plugin_root_and_restores_on_failure(
+    tmp_path: Path,
+) -> None:
+    plugins = tmp_path / "plugins"
+    plugin_root = plugins / "fractalpus"
+    plugin_root.mkdir(parents=True)
+    hooks_path = plugin_root / "hooks.json"
+    original_data = {
+        "hooks": {
+            "PreToolUse": [
+                {"type": "command", "command": "python -m fractalpus hook check"}
+            ]
+        }
+    }
+    original_text = json.dumps(original_data, indent=2)
+    hooks_path.write_text(original_text, encoding="utf-8")
+
+    seen_roots: list[Path] = []
+
+    def failing_canary(root: Path) -> dict[str, Any]:
+        seen_roots.append(root)
+        return {"ok": False, "error": "canary failed"}
+
+    res = repair_hooks_json(plugins, dry_run=False, hook_canary_runner=failing_canary)
+    assert res["ok"] is False
+    assert res["repaired"] is False
+    assert res["restored"] is True
+    assert seen_roots == [plugin_root]
+    assert hooks_path.read_text(encoding="utf-8") == original_text
+
+
+def test_finding_6_lockfile_skips_unrelated_downstream_repo(tmp_path: Path) -> None:
+    repo = tmp_path / "downstream-app"
+    ops = repo / ".ops"
+    ops.mkdir(parents=True)
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "downstream-app"\nversion = "9.9.9"\n',
+        encoding="utf-8",
+    )
+    lock_path = ops / "fractalpus.lock.json"
+    original = {"installed_version": "0.1.0", "commit_sha": "abc123"}
+    lock_path.write_text(json.dumps(original), encoding="utf-8")
+
+    res = reconcile_ops_lockfile(repo, dry_run=False)
+    assert res["ok"] is True
+    assert res["skipped_unverified_repo"] is True
+    assert res["updated"] is False
+    assert json.loads(lock_path.read_text(encoding="utf-8")) == original
+
+
+def test_finding_7_linked_install_skips_hooks_mutation(tmp_path: Path) -> None:
+    plugins = tmp_path / "plugins"
+    plugins.mkdir()
+    real_checkout = tmp_path / "real-checkout"
+    real_checkout.mkdir()
+    hooks_path = real_checkout / "hooks.json"
+    original = {"hooks": {"PreToolUse": [{"type": "command", "command": "python -V"}]}}
+    hooks_path.write_text(json.dumps(original), encoding="utf-8")
+
+    link = plugins / "fractalpus"
+    try:
+        link.symlink_to(real_checkout, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks not permitted in this environment")
+
+    res = repair_hooks_json(plugins, dry_run=False)
+    assert res["ok"] is True
+    assert res["skipped_linked_install"] is True
+    assert res["repaired"] is False
+    assert json.loads(hooks_path.read_text(encoding="utf-8")) == original
+
+
+def test_finding_8_multi_python_version_disagreement_marks_split_brain_not_ok(
+    tmp_path: Path,
+) -> None:
+    repo, plugins = _make_temp_repo(tmp_path, version="9.9.9")
+
+    versions = iter(["9.9.9", "0.2.0"])
+
+    def mismatch_prober(py_path: str | Path) -> dict[str, Any]:
+        return {"ok": True, "python": str(py_path), "version": next(versions, "0.2.0")}
+
+    report = heal_dirty_install(
+        repo_root=repo,
+        plugins_dir=plugins,
+        dry_run=True,
+        site_packages_dirs=[],
+        python_prober=mismatch_prober,
+        process_lister=lambda: [],
+        run_doctor_check=False,
+    )
+    sb = report["split_brain"]
+    if len(sb.get("interpreter_versions", {})) > 1:
+        assert sb["version_mismatch"] is True
+        assert sb["ok"] is False
+    else:
+        pytest.skip("single Python interpreter detected on host")
+
+
+def test_finding_9_winerror_3_with_existing_source_is_not_already_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. dirty_install_healer.remove_path_resilient
+    still_here = tmp_path / "still-here"
+    still_here.mkdir()
+    res = remove_path_resilient(
+        still_here,
+        max_retries=1,
+        retry_delay_s=0.0,
+        remove_fn=lambda _p: (_ for _ in ()).throw(_make_os_error(3, "dest missing")),
+    )
+    assert res["ok"] is False
+    assert res["already_missing"] is False
+    assert still_here.exists()
+
+    # 2. shadow_eviction.evict_shadow_plugin_dirs_resilient
+    plugins = tmp_path / "plugins"
+    plugins.mkdir()
+    shadow = plugins / "fractalpus.staging"
+    shadow.mkdir()
+    ev = evict_shadow_plugin_dirs_resilient(
+        plugins,
+        dry_run=False,
+        max_attempts=1,
+        retry_delay_s=0.0,
+        move_fn=lambda _s, _d: (_ for _ in ()).throw(_make_os_error(3, "dest missing")),
+    )
+    assert ev["ok"] is False
+    assert ev["skipped_missing"] == []
+    assert ev["deferred"]
+    assert ev["deferred"][0]["source_still_exists"] is True
+
+    # 3. doctor_cells.locks._rmtree_resilient
+    debris = tmp_path / "~ractalpus-3.0.0.dist-info"
+    debris.mkdir()
+    monkeypatch.setattr(
+        locks.shutil,
+        "rmtree",
+        lambda _p: (_ for _ in ()).throw(_make_os_error(3, "dest missing")),
+    )
+    out = locks._rmtree_resilient(debris, max_attempts=1, retry_delay_s=0.0)
+    assert out.startswith("error:")
+    assert debris.exists()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "~ractalpus-3.0.0.dist-info",
+        "~~ractalpus-3.0.0.dist-info",
+        "~+ractalpus-3.0.0.dist-info",
+        "~-fractalpus-0.2.0",
+    ],
+)
+def test_finding_10_shared_debris_regex_matches_all_canonical_names(name: str) -> None:
+    assert locks._DEBRIS_RE.match(name) is not None
+
+
+def test_finding_11_unrecoverable_oserror_returns_structured_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, plugins = _make_temp_repo(tmp_path, version="9.9.9")
+    home = tmp_path / "home"
+    home.mkdir()
+
+    def crash_heal(**_kwargs: Any) -> dict[str, Any]:
+        raise OSError(errno.EIO, "disk io error")
+
+    from fractalpus.upgrade_cells import dirty_install_healer
+
+    monkeypatch.setattr(dirty_install_healer, "heal_dirty_install", crash_heal)
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    upgrade_cmd.register_parser(sub)
+    args = parser.parse_args(
+        [
+            "upgrade",
+            "--heal",
+            "--json",
+            "--repo-root",
+            str(repo),
+            "--plugins-dir",
+            str(plugins),
+            "--home-dir",
+            str(home),
+        ]
+    )
+    rc = upgrade_cmd.cmd_upgrade(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert payload["ok"] is False
+    assert payload["errors"]

@@ -6,6 +6,7 @@ Discovered automatically via ``SUBSYSTEM_SPEC`` with zero edits to
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -13,21 +14,38 @@ from fractalpus.upgrade_cells.downstream_auto_upgrade import run_downstream_auto
 
 
 def run_downstream_auto_upgrade_tick(
-    ctx: dict[str, Any] | None = None,
+    repo_root: Path | str | Mapping[str, Any] | None = None,
+    dry_run: bool | Mapping[str, Any] = False,
     *,
     repo_dir: Path | str | None = None,
-    dry_run: bool = False,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Execute one autopilot tick for opt-in downstream auto-upgrade."""
+    """Execute one autopilot tick for opt-in downstream auto-upgrade.
+
+    Accepts ``(repo_dir, context)`` from ``AutopilotDaemonSupervisor``,
+    positional/keyword ``(repo_root, dry_run)``, or a single context mapping.
+    """
     del kwargs
-    resolved_repo = repo_dir
-    if resolved_repo is None and isinstance(ctx, dict):
-        resolved_repo = ctx.get("repo_dir") or ctx.get("repo_root")
-        dry_run = bool(dry_run or ctx.get("dry_run", False))
+    resolved_repo: Path | str | None = repo_dir
+    resolved_dry_run = False
+
+    if isinstance(repo_root, Mapping):
+        if resolved_repo is None:
+            resolved_repo = repo_root.get("repo_dir") or repo_root.get("repo_root")
+        resolved_dry_run = bool(repo_root.get("dry_run", False))
+    elif resolved_repo is None and repo_root is not None:
+        resolved_repo = repo_root
+
+    if isinstance(dry_run, Mapping):
+        if resolved_repo is None:
+            resolved_repo = dry_run.get("repo_dir") or dry_run.get("repo_root")
+        resolved_dry_run = bool(resolved_dry_run or dry_run.get("dry_run", False))
+    else:
+        resolved_dry_run = bool(resolved_dry_run or dry_run)
+
     result = run_downstream_auto_upgrade(
         repo_root=resolved_repo,
-        dry_run=dry_run,
+        dry_run=resolved_dry_run,
         quiet=True,
     )
     ok = result.get("status") != "error" and result.get("status") != "failed"

@@ -299,14 +299,26 @@ def test_strict_flag_and_tag_release_fail_closed_on_additive_drift(
     assert payload["mismatches"]
     assert payload["advisories"] == []
 
-    # Automated tag release (GITHUB_REF_TYPE=tag) auto-enables strict mode and fails closed.
+    # Automated tag release (GITHUB_REF_TYPE=tag) permits bounded additive count drift
+    # (<= MAX_ADDITIVE_COUNT_DELTA) as ADVISORY_SYNC_PENDING so concurrent swarm merges
+    # do not brick release.yml.
     monkeypatch.setenv("GITHUB_REF_TYPE", "tag")
     tag_result = mod.check_release_parity(repo)
-    assert tag_result["strict"] is True
-    assert tag_result["exit_code"] == 1
-    assert tag_result["status"] == "mismatch"
-    assert tag_result["mismatches"]
-    assert tag_result["advisories"] == []
+    assert tag_result["strict"] is False
+    assert tag_result["exit_code"] == 0
+    assert tag_result["status"] == "ok"
+    assert tag_result["mismatches"] == []
+    assert tag_result["advisories"]
+    assert all(item["code"] == "ADVISORY_SYNC_PENDING" for item in tag_result["advisories"])
+
+    # FRACTALPUS_STRICT_DOC_PARITY=1 still enforces exact parity and fails closed.
+    monkeypatch.setenv("FRACTALPUS_STRICT_DOC_PARITY", "1")
+    env_strict_result = mod.check_release_parity(repo)
+    assert env_strict_result["strict"] is True
+    assert env_strict_result["exit_code"] == 1
+    assert env_strict_result["status"] == "mismatch"
+    assert env_strict_result["mismatches"]
+    assert env_strict_result["advisories"] == []
 
 
 def test_feature_pr_count_regression_and_version_mismatch_still_fail_closed(

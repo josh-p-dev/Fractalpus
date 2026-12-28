@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.3.2] - 2026-12-28
+
+Immutable append-only SemVer patch release **Fractalpus v5.3.2 — "The Autonomic Brain, Zero-Shadow Specialization & Runtime Wiring"**.
+
+> **Release Note:** Tags `v5.3.0` and `v5.3.1` never published GitHub Releases (`v5.3.0` hit living-docs drift; `v5.3.1` hit `organ_activation_audit --strict-wiring` on unwired `benchmarks` & `oracle_cells`). **`v5.3.2` is the first published `v5.3.x` release**, consolidating all Rev-76..83 upgrades plus real runtime wiring of `benchmarks` & `oracle_cells`, `W1-B`, Downstream Auto-Upgrade, `truth-check`, and `handoff-capsule`.
+
+### Added, Changed & Fixed (Since v5.3.1)
+- **Active Runtime Wiring for `benchmarks` & `oracle_cells` (`sleep_engine`):** Wired `fractalpus.oracle_cells.counterfactual_integrity_cell` (fail-closed `scar-1b7282b02121` timed-out audit gate + zero-inference mutant tournament) and `fractalpus.benchmarks.blood_control_crates_parity` (static Blood control-plane crate hazard & parity readiness audit) into `fractalpus/consolidation/sleep_engine_cells/sleep_orchestrator.py` (`WIRED_IN_DEFAULT_LOOP: 84/84`, `UNIT_ONLY_UNWIRED: 0`).
+- **Rev 83 Downstream Auto-Upgrade, `W1-B`, `truth-check` & `handoff-capsule`:** Consolidated latest `main` merges including downstream auto-upgrade subsystem, `W1-B` live pilot harness, `truth-check`, and cross-repo `GeniusCapsuleV1` `handoff-capsule` packager & CLI.
+- **Synced Living Docs & Release Parity:** Regenerated all living documentation headers, badges, wheel URLs, module metrics, and CLI command tables for `v5.3.2` (`check_release_parity.py --dry-run` 100% green).
+
 ## [5.3.1] - 2026-12-28
 
 Immutable append-only SemVer patch release **Fractalpus v5.3.1 — "The Autonomic Brain, Zero-Shadow Specialization & Full-Organism Uncorking"**.

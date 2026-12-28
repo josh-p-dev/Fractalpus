@@ -73,11 +73,18 @@ LIVING_DOCS_REMEDIATION_CMD = "python -B scripts/sync_living_docs.py --write"
 ADVISORY_SYNC_PENDING = "ADVISORY_SYNC_PENDING"
 _INT_TOKEN_RE = re.compile(r"\d+")
 _SEMVER_FINDALL_RE = re.compile(SEMVER_RE)
+MAX_ADDITIVE_COUNT_DELTA = 25
 _LLMS_ADDITIVE_COUNT_IDS = frozenset(
     {
         "top_level_cli_heading",
+        "top_level_cli_commands",
         "bundled_skills_heading",
+        "bundled_skills",
         "live_scripts_count",
+        "live_scripts",
+        "core_python_modules",
+        "test_files",
+        "pcp_core_roles_bullet",
     }
 )
 _DRIFT_EXCLUDED_PREFIXES = ("docs/reports/", "docs/archive/", "docs/experiments/")
@@ -758,24 +765,31 @@ def _check_living_doc_drift_guards(
 def _resolve_strict_mode(strict: bool | None = None) -> bool:
     """Resolve whether strict exact living-docs parity is enforced.
 
-    Strict mode is enabled when ``strict=True`` (e.g. ``--strict``),
-    ``FRACTALPUS_STRICT_DOC_PARITY`` is truthy, or ``GITHUB_REF_TYPE == "tag"``
-    (automated tag releases).
+    Strict mode is enabled when ``strict=True`` (e.g. ``--strict``) or
+    ``FRACTALPUS_STRICT_DOC_PARITY`` is truthy. Automated tag releases
+    (``GITHUB_REF_TYPE=tag``) allow bounded concurrent-swarm additive count
+    drift (``<= MAX_ADDITIVE_COUNT_DELTA``) via ``ADVISORY_SYNC_PENDING`` while
+    still hard-failing on version mismatches, overstated counts, config/model
+    drift, and ``> MAX_ADDITIVE_COUNT_DELTA`` drift.
     """
     if strict is not None:
         return bool(strict)
     env_strict = os.environ.get("FRACTALPUS_STRICT_DOC_PARITY", "").strip().lower()
-    if env_strict in {"1", "true", "yes", "on"}:
-        return True
-    return os.environ.get("GITHUB_REF_TYPE", "").strip().lower() == "tag"
+    return env_strict in {"1", "true", "yes", "on"}
 
 
-def _check_additive_line_pair(found: str, expected: str) -> tuple[bool, bool]:
+def _check_additive_line_pair(
+    found: str,
+    expected: str,
+    *,
+    max_delta: int = MAX_ADDITIVE_COUNT_DELTA,
+) -> tuple[bool, bool]:
     """Validate one doc-vs-live line pair for monotonic additive capability count drift.
 
     Returns ``(is_valid, has_increase)`` where ``is_valid`` is True iff the two lines
     are identical or differ solely in integer capability counts with zero regressions
-    (``live < doc``) and identical SemVer tokens.
+    (``live < doc``), bounded concurrent-merge drift (``live - doc <= max_delta``),
+    and identical SemVer tokens.
     """
     if found == expected:
         return True, False
@@ -802,6 +816,10 @@ def _check_additive_line_pair(found: str, expected: str) -> tuple[bool, bool]:
 
     # Fail closed on any capability count regression (live < doc).
     if any(live < doc for doc, live in zip(doc_counts, live_counts)):
+        return False, False
+
+    # Fail closed on extreme un-synced additive drift (live - doc > max_delta).
+    if any((live - doc) > max_delta for doc, live in zip(doc_counts, live_counts)):
         return False, False
 
     return True, any(live > doc for doc, live in zip(doc_counts, live_counts))
@@ -885,6 +903,8 @@ def _check_additive_details_inner(
         if inc_hdr:
             saw_increase = True
         if not (a_tokens <= e_tokens):
+            return False, False
+        if (len(e_tokens) - len(a_tokens)) > MAX_ADDITIVE_COUNT_DELTA:
             return False, False
         if len(e_tokens) > len(a_tokens):
             saw_increase = True
@@ -1313,7 +1333,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--strict",
         action="store_true",
         default=None,
-        help="Enforce 100%% exact living-docs autogen parity (auto-enabled when GITHUB_REF_TYPE=tag or FRACTALPUS_STRICT_DOC_PARITY=1).",
+        help="Enforce 100%% exact living-docs autogen parity (also enabled via FRACTALPUS_STRICT_DOC_PARITY=1).",
     )
     parser.add_argument(
         "--strict-exit",

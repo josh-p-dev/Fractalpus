@@ -1,3 +1,4 @@
+# wiring-exempt: reason=hooks remain pure-stdlib (python -I -S -B); direct PreToolUse/SessionStart seams enforce PlanContractV1 without importing fractalpus.* expiry=2027-06-30
 """Intelligent Gravity-Well Engine (S0 + S1 ``jev-1.16.0`` + S2 OpenRouter ``:floor``).
 
 Evaluates structural impulse signals against standing orders, active long-horizon
@@ -571,21 +572,76 @@ def evaluate_impulse_hook(
     repo_root: Path | str | None = None,
     *,
     engine: GravityWellEngine | None = None,
+    contract_path: Path | str | None = None,
+    repo: str | None = None,
+    current_base_sha: str | None = None,
+    target_paths: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """<2ms fast-path hook bridge ready for 1-line PreToolUse/PreInvocation plug-in."""
+    """<2ms fast-path hook bridge failing CLOSED on missing/corrupt contract or error."""
     try:
+        effective_contract = contract_path
+        if effective_contract is None and isinstance(event, Mapping):
+            raw_cp = event.get("contract_path") or event.get("plan_contract_path")
+            if isinstance(raw_cp, str) and raw_cp.strip():
+                effective_contract = raw_cp.strip()
+
+        if effective_contract is not None:
+            from fractalpus.planner_council.contract import verify_plan_contract
+
+            eff_repo = repo
+            if eff_repo is None and isinstance(event, Mapping):
+                raw_repo = event.get("repo")
+                eff_repo = str(raw_repo).strip() if isinstance(raw_repo, str) and raw_repo.strip() else None
+            eff_sha = current_base_sha
+            if eff_sha is None and isinstance(event, Mapping):
+                raw_sha = event.get("current_base_sha") or event.get("merge_base_sha") or event.get("base_sha")
+                eff_sha = str(raw_sha).strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
+            eff_targets = list(target_paths)
+            if isinstance(event, Mapping):
+                if not eff_targets:
+                    raw_targets = event.get("target_paths")
+                    if isinstance(raw_targets, (list, tuple)):
+                        eff_targets = [str(t) for t in raw_targets if isinstance(t, str) and t.strip()]
+                proposed = event.get("proposed_action")
+                if isinstance(proposed, Mapping):
+                    prop_target = str(proposed.get("target") or "").strip()
+                    if prop_target and prop_target not in eff_targets:
+                        eff_targets.append(prop_target)
+
+            vres = verify_plan_contract(
+                effective_contract,
+                repo=eff_repo,
+                current_base_sha=eff_sha,
+                target_paths=eff_targets,
+            )
+            if not vres.ok:
+                return {
+                    "decision": "act",
+                    "s1_verdict": "FAIL",
+                    "allowed": False,
+                    "reason": vres.reason,
+                    "error": f"plan_contract_verification_failed: {vres.reason}",
+                    "missing_requirements": list(vres.missing_requirements),
+                    "impulse_signals": [],
+                    "challenge": None,
+                    "escalation_prompt": (
+                        f"[GravityWell Fail-Closed] PlanContractV1 verification failed ({vres.reason})."
+                    ),
+                }
+
         context = ImpulseContext.from_mapping(event)
         gw = engine or GravityWellEngine(repo_root=repo_root)
         decision = gw.evaluate(context, log_intervention=True)
         return decision.to_dict()
     except Exception as exc:
-        # Fail-open safely so a malformed hook event never bricks unrelated tool calls.
+        # Fail-closed: never allow execution when authorization/verification errors occur.
         return {
-            "decision": "hold",
-            "s1_verdict": "PASS",
-            "allowed": True,
+            "decision": "act",
+            "s1_verdict": "FAIL",
+            "allowed": False,
+            "reason": "gravity_well_hook_error",
             "error": f"gravity_well_hook_error: {exc}",
             "impulse_signals": [],
             "challenge": None,
-            "escalation_prompt": "",
+            "escalation_prompt": f"[GravityWell Fail-Closed] Hook verification error: {exc}",
         }

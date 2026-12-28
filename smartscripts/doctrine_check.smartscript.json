@@ -1,0 +1,106 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "doctrine-check",
+  "extends": "base-3gear-core",
+  "version": "1.0.0",
+  "description": "Dec-2026 4-System doctrine verification DAG: System-0 deterministic context assembly, hosted jev-1.16.0 System-1 <180ms hot-path constituent judgment gate, curious 1M-context deepseek/deepseek-v4.1-flash-1214:floor System-2A exploration via SmartScriptAgenticEngine, and escalation to 4-tier Fractalpus Swarms (System-2B) via escalate_to_swarm: true.",
+  "nodes": [
+    {
+      "id": "s0_load_doctrine_and_context",
+      "kind": "det",
+      "description": "Dynamically loads docs/DOCTRINE.json (including ARMOR fields generator_reasoning, known_flattening_modes, constituent_channel), assembles full architectural context (callers, callees, sibling modules, hooks, configs, recent git log), and enforces repo-jail and verify_public_plan_airgap.",
+      "inputs": [
+        "docs/DOCTRINE.json",
+        "target_paths",
+        "repo_root"
+      ],
+      "config": {
+        "doctrine_path": "docs/DOCTRINE.json",
+        "armor_fields": [
+          "generator_reasoning",
+          "known_flattening_modes",
+          "constituent_channel"
+        ],
+        "context_sources": [
+          "callers",
+          "callees",
+          "sibling_modules",
+          "hooks",
+          "configs",
+          "recent_git_log"
+        ],
+        "enforce_repo_jail": true,
+        "airgap_gate": "verify_public_plan_airgap"
+      },
+      "outputs": [
+        "doctrine_principles",
+        "assembled_context",
+        "airgap_verified"
+      ]
+    },
+    {
+      "id": "s1_jev_doctrine_gate",
+      "kind": "jev_s1",
+      "depends_on": [
+        "s0_load_doctrine_and_context"
+      ],
+      "model": "jev-1.16.0",
+      "wire_type": "choice",
+      "choices": [
+        "ALIGNED",
+        "VIOLATION",
+        "ESCALATE"
+      ],
+      "description": "Evaluates active DoctrinePrincipleV1 semantic audit_question, rubric, and ARMOR Anti-Flattening fields against assembled context to catch vocabulary-preserving flattening on the <180ms hot path.",
+      "inputs": [
+        "doctrine_principles",
+        "assembled_context"
+      ],
+      "config": {
+        "schema": "DoctrinePrincipleV1",
+        "evaluate_fields": [
+          "audit_question",
+          "rubric",
+          "generator_reasoning",
+          "known_flattening_modes",
+          "constituent_channel"
+        ],
+        "latency_target_ms": 180
+      },
+      "outputs": [
+        "verdict",
+        "confidence",
+        "principle_results"
+      ]
+    },
+    {
+      "id": "s2_curiosity_explore",
+      "kind": "agentic_explore",
+      "depends_on": [
+        "s1_jev_doctrine_gate"
+      ],
+      "condition": "verdict in ('VIOLATION', 'ESCALATE')",
+      "model": "deepseek/deepseek-v4.1-flash-1214:floor",
+      "max_tokens": null,
+      "max_turns": 8,
+      "tools": [
+        "read_file",
+        "search_code",
+        "list_files",
+        "git_log",
+        "query_jev_s1"
+      ],
+      "outputs": [
+        "critique",
+        "escalate_to_swarm",
+        "exploration_trace"
+      ],
+      "description": "Conditional uncapped curiosity-driven multi-turn read-only exploration via SmartScriptAgenticEngine following threads across the repository, emitting architectural critique and escalate_to_swarm: true when systemic cross-subsystem gaps warrant System-2B 4-tier Fractalpus Swarm investigation.",
+      "config": {
+        "engine": "SmartScriptAgenticEngine",
+        "read_only": true,
+        "context_window": "1M"
+      }
+    }
+  ]
+}

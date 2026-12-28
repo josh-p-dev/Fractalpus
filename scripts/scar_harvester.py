@@ -717,14 +717,54 @@ def _harvest_dirs_with_overrides(
     return dedupe_records(filtered), overrides
 
 
+def run_3gear_pipeline(
+    records: Sequence[dict[str, Any]],
+    *,
+    repo_root: str | Path | None = None,
+    offline: bool = False,
+    jev_fn: Any = None,
+    s2_fn: Any = None,
+    cache_enabled: bool = True,
+    jev_threshold: float = 0.5,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Run the canonical 3-Gear ``smartscript.v2`` scar pipeline (S0 -> S1 -> S2 -> S0)."""
+    return _scar_compiler().run_scar_pipeline_3gear(
+        records,
+        repo_root=repo_root,
+        offline=offline,
+        jev_fn=jev_fn,
+        s2_fn=s2_fn,
+        cache_enabled=cache_enabled,
+        jev_threshold=jev_threshold,
+    )
+
+
 def harvest_dirs(
     input_dirs: list[Path], min_severity: str = "P2", *, for_compilation: bool = False,
     repo_root: Path | None = None,
+    offline: bool = False,
+    use_3gear: bool = False,
+    jev_fn: Any = None,
+    s2_fn: Any = None,
 ) -> list[dict[str, Any]]:
-    """Parse all markdown receipt files in ``input_dirs`` and filter by ``min_severity``."""
+    """Parse all markdown receipt files in ``input_dirs`` and filter by ``min_severity``.
+
+    Drops spammy ``scar-autophagy-*`` literal-drift noise deterministically at S0.
+    When ``use_3gear=True``, also executes live S1 (Jev) + S2 (OpenRouter ``:floor``).
+    """
     records, _ = _harvest_dirs_with_overrides(
         input_dirs, min_severity=min_severity, for_compilation=for_compilation, repo_root=repo_root,
     )
+    sc = _scar_compiler()
+    records = [r for r in records if not sc.is_autophagy_literal_drift_noise(r)]
+    if use_3gear:
+        records, _receipt = sc.run_scar_pipeline_3gear(
+            records,
+            repo_root=repo_root,
+            offline=offline,
+            jev_fn=jev_fn,
+            s2_fn=s2_fn,
+        )
     return records
 
 
@@ -768,6 +808,10 @@ def compile_rules_from_records(
     graveyard_path: Path | None = None,
     emit_ledger: bool = False,
     compile_overrides: dict[str, dict[str, Any]] | None = None,
+    offline: bool = False,
+    use_3gear: bool = True,
+    jev_fn: Any = None,
+    s2_fn: Any = None,
 ) -> dict[str, Any]:
     """Compile open P0/P1 failures without changing the harvested records."""
     findings = []
@@ -779,6 +823,7 @@ def compile_rules_from_records(
     return _scar_compiler().compile_scars_from_findings(
         findings, repo_root=repo_root, wave_id=wave_id, clean_corpus=clean_corpus,
         rules_path=rules_path, graveyard_path=graveyard_path, emit_ledger=emit_ledger,
+        offline=offline, use_3gear=use_3gear, jev_fn=jev_fn, s2_fn=s2_fn,
     )
 
 

@@ -1,0 +1,21 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "mixin-curious-s2",
+  "name": "mixin-curious-s2",
+  "version": "1.0.0",
+  "description": "Mixin enabling curious S2 repo exploration with adaptive context.",
+  "params": {
+    "curiosity_enabled": true,
+    "allow_repo_exploration": true
+  },
+  "env": {},
+  "hooks": {
+    "before_run": [],
+    "after_run": []
+  },
+  "metadata": {
+    "curious_s2": true,
+    "context_mode": "1m_adaptive"
+  },
+  "nodes": []
+}

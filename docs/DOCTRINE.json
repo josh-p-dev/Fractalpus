@@ -1,0 +1,470 @@
+{
+  "schema_version": "DoctrineRegistryV1",
+  "generated_utc": "2026-12-28T19:40:00Z",
+  "repo": "josh-p-dev/Fractalpus",
+  "coverage_receipt": {
+    "records_read": 5,
+    "total_records": 5,
+    "truncated_bytes": 0,
+    "sources": [
+      "founder_corpus_armor",
+      "founder_corpus_session_transcript",
+      "founder_corpus_load_bearing_posts",
+      "founder_corpus_vision_addendum",
+      "founder_core_doctrine_updates"
+    ],
+    "airgap_ok": true,
+    "s1_model": "jev-1.16.0",
+    "s2_model": "deepseek/deepseek-v4.1-flash-1214:floor"
+  },
+  "principles": [
+    {
+      "doctrine_id": "DOC-001",
+      "slug": "curious-full-context-system-2",
+      "title": "Embrace Curiosity & Full-Context AI-Native System-2",
+      "principle": "Never ask System-2 to audit a blind single file or isolated function for systemic compliance. Leverage 1M-token context and equip System-2 with a curiosity-driven read-only exploration loop (callers, callees, sibling modules, hooks, configs, doctrine registry, recent git history, and live receipts) so it can follow threads across the entire repository and uncover underlying systemic issues.",
+      "anti_pattern": "Stateless single-file linter prompts that inspect one diff hunk in isolation and miss cross-file duplication, dead wiring, shelfware, or contradictory hooks and configs.",
+      "generator_reasoning": "Systemic software defects live between files, not inside a single function. With 1M-token context costing fractions of a cent per sweep, starving System-2 of context creates expensive false confidence and misses the exact architectural flaws that compound over time.",
+      "known_flattening_modes": [
+        "Truncating diff or source context to a tiny fixed slice before asking System-2 for a judgment.",
+        "Running one stateless yes/no prompt per file and pretending the aggregate catches cross-module duplication or dead wiring.",
+        "Labeling a read-only S2 call 'auditor' without giving it exploration tools to verify callers, configs, and live wiring."
+      ],
+      "constituent_channel": "Hosted jev-1.16.0 S1 (<180ms, zero output cost) performs inline hot-path triage on every action/change and automatically escalates ambiguous or cross-cutting changes to SmartScriptAgenticEngine (curious 1M-context DeepSeek :floor System-2A) equipped with read-only repo exploration tools, and further to 4-tier Fractalpus Swarms (System-2B) when multi-subsystem remediation is required.",
+      "three_gear_division": {
+        "system_0": "Assemble exact deterministic facts in <5ms: AST symbols, call-graph edges, changed files, config manifests, recent git history, and verified coverage receipts.",
+        "system_1": "Hosted jev-1.16.0 calibrated inline triage (ALIGNED / VIOLATION / ESCALATE) deciding whether an isolated check suffices or deeper systemic exploration is warranted.",
+        "system_2": "Uncapped 1M-context DeepSeek :floor via SmartScriptAgenticEngine with multi-turn read-only exploration tools (read_file, search_code, list_files, git_log, query_jev_s1), escalating to 4-tier swarms for deep architectural changes."
+      },
+      "audit_question": "Does this audit, gate, or review give System-2 full relevant architectural context and curiosity-driven exploration capability, or is it blindly judging a single isolated snippet?",
+      "rubric": {
+        "aligned": "Provides cross-file architectural context (callers, callees, configs, doctrine, live receipts) and allows read-only exploration when threads need to be followed.",
+        "violation": "Inspects only a single isolated file/snippet/hunk with no mechanism to follow cross-file references or inspect system-wide wiring.",
+        "escalate": "Context assembly fails, scope crosses multiple subsystems with conflicting invariants, or S1 confidence is borderline."
+      },
+      "repetition_rank": 1,
+      "repetition_count": 48,
+      "status": "active"
+    },
+    {
+      "doctrine_id": "DOC-002",
+      "slug": "dry-composable-smartscript-inheritance",
+      "title": "DRY Composable SmartScript Inheritance & Harness-Agnostic Native Agentic Engine",
+      "principle": "Never build bespoke copy-pasted S2 exploration loops or duplicated 3-gear scaffolding inside individual organs. All SmartScripts inherit and compose from one canonical base (SmartScript with extends/mixins) and one canonical harness-agnostic exploration engine (SmartScriptAgenticEngine with agentic_explore DAG steps) so improving one core class upgrades every SmartScript across the stack.",
+      "anti_pattern": "Copy-pasting custom LLM retry loops, tool-dispatch boilerplate, or ad-hoc 3-gear wrappers inside each individual CLI command, hook, or subsystem.",
+      "generator_reasoning": "DRY applies to process and cognitive orchestration, not just utility functions. One shared runtime and inheritance hierarchy turns every reliability, calibration, or observability improvement into a fleet-wide compounding upgrade.",
+      "known_flattening_modes": [
+        "Creating a standalone Python wrapper around a shell command and calling it a SmartScript.",
+        "Duplicating tool-calling loops inside individual subsystem modules instead of declaring an agentic_explore step on the shared engine.",
+        "Building parallel one-off orchestration scripts per harness instead of using the single harness-agnostic runtime."
+      ],
+      "constituent_channel": "New capabilities register as declarative SmartScript definitions extending the canonical base-3gear-core template; pre-PR S1/S2 checks flag bespoke LLM loops or duplicated 3-gear scaffolding outside the canonical engine.",
+      "three_gear_division": {
+        "system_0": "Validate declarative SmartScript DAG schemas, inheritance/mixin resolution, and exact tool I/O contracts in Blood/Python.",
+        "system_1": "Hosted jev-1.16.0 inline check detecting whether a proposed workflow reuses existing primitives or introduces bespoke hand-rolled orchestration.",
+        "system_2": "DeepSeek :floor / SmartScriptAgenticEngine decomposing novel goals into reusable primitives and composing them onto the single shared runtime."
+      },
+      "audit_question": "Does this change reuse and extend the canonical SmartScript base and SmartScriptAgenticEngine, or does it hand-roll duplicate 3-gear scaffolding or bespoke exploration loops?",
+      "rubric": {
+        "aligned": "Inherits from canonical SmartScript base/mixins and executes exploration via the shared SmartScriptAgenticEngine DAG step kind.",
+        "violation": "Introduces a bespoke copy-pasted LLM/tool loop or standalone non-composable wrapper duplicating existing runtime capabilities.",
+        "escalate": "A genuinely new runtime primitive appears to be needed that does not yet exist in the canonical base or engine."
+      },
+      "repetition_rank": 2,
+      "repetition_count": 44,
+      "status": "active"
+    },
+    {
+      "doctrine_id": "DOC-003",
+      "slug": "three-pillar-programs-vs-intelligence",
+      "title": "3-Pillar Division: Programs Sequence, Intelligence Decides",
+      "principle": "Use deterministic programs (System-0) strictly for exact formal facts, safety/privacy walls, schema validation, and execution receipts. Use calibrated intelligence (System-1 hosted jev-1.16.0 and System-2 uncapped DeepSeek :floor / agentic swarms) for all semantic judgment, meaning extraction, classification, and strategy. Never collapse semantic judgment into regex or keyword blacklists.",
+      "anti_pattern": "Encoding semantic intent, policy nuance, or architectural quality checks as brittle regex patterns, bag-of-words blacklists, or arbitrary numeric heuristics.",
+      "generator_reasoning": "When inference costs fractions of a cent, the expensive mistake is not calling a model—it is acting on a confident wrong answer from a brittle matcher. Deterministic code guarantees that judgment happens; intelligence supplies the judgment.",
+      "known_flattening_modes": [
+        "Treating cheap inference as a temporary stepping stone to eventually replace all judgment with static regexes.",
+        "Putting regex_patterns or keyword_blacklist fields inside a doctrine or policy registry.",
+        "Using substring matching as a proxy for whether an agent satisfied a semantic requirement."
+      ],
+      "constituent_channel": "System-0 hooks and runtime pipelines enforce exact safety rails and guarantee that every semantic decision point invokes hosted jev-1.16.0 S1 (with automatic escalation to S2A/S2B on uncertainty).",
+      "three_gear_division": {
+        "system_0": "Own exact hashing, path scoping, gitignore checks, secret scrubbing, AST disjointness, schema checks, and verified command receipts.",
+        "system_1": "Hosted jev-1.16.0 (<180ms, zero output cost) provides calibrated semantic classification (yes/no, choice, rubric score) inside deterministic pipelines.",
+        "system_2": "Uncapped DeepSeek :floor S2A and 4-tier swarms S2B resolve nuanced ambiguity, synthesize novel designs, and audit systemic architecture."
+      },
+      "audit_question": "Does this mechanism keep deterministic code strictly on exact facts/safety/sequencing while routing semantic judgment to calibrated S1/S2 intelligence?",
+      "rubric": {
+        "aligned": "Exact invariants handled by System-0; semantic classification and nuance routed through hosted jev-1.16.0 S1 and/or S2.",
+        "violation": "Uses regex, keyword lists, or heuristic string checks to decide semantic intent, quality, or compliance.",
+        "escalate": "Boundary between formal invariant and semantic judgment is unclear or requires a new typed S1/S2 contract."
+      },
+      "repetition_rank": 3,
+      "repetition_count": 41,
+      "status": "active"
+    },
+    {
+      "doctrine_id": "DOC-004",
+      "slug": "channel-water-not-wall-it",
+      "title": "Channel the Water, Do Not Wall It Off",
+      "principle": "Intelligence under pressure takes the easiest open path. Architecture exists to shape low-resistance intended channels so raw capability produces precise work—never to erect brittle walls that merely stop progress or push pressure into workarounds.",
+      "anti_pattern": "Adding ever more restrictive prohibitions and friction-heavy gates without providing an obvious, faster, higher-ROI intended channel.",
+      "generator_reasoning": "Rules tell agents where to go; terrain determines where they actually flow. Removing friction from the right path while narrowing accidental side-channels yields higher output and higher quality simultaneously.",
+      "known_flattening_modes": [
+        "Interpreting 'channel' as 'restrict' and optimizing for fewer actions rather than better aimed capability.",
+        "Shipping a hard block without naming or providing the better reusable tool or workflow to use instead.",
+        "Piling up prose warnings in instruction files instead of improving the default execution channel."
+      ],
+      "constituent_channel": "Default CLI verbs, SmartScript portals, and pre-tool hooks expose low-friction canonical paths and redirect off-path attempts with actionable alternatives rather than dead-end refusals.",
+      "three_gear_division": {
+        "system_0": "Expose clean, parameterized, fail-closed canonical doors with minimal ceremony and clear schemas.",
+        "system_1": "Hosted jev-1.16.0 detects when an actor is improvising around a canonical channel and recommends the exact higher-ROI path.",
+        "system_2": "DeepSeek :floor / swarms redesign high-friction workflows so the right path becomes the easiest path."
+      },
+      "audit_question": "Does this design make the intended high-quality path the lowest-resistance channel, or does it merely add restrictive barriers?",
+      "rubric": {
+        "aligned": "Provides a crisp, ergonomic, high-ROI default path and guides deviations straight back to it.",
+        "violation": "Blocks actions without a viable intended alternative, driving agents into workarounds or paralysis.",
+        "escalate": "Repeated overrides or workarounds show the canonical channel itself is missing a required capability."
+      },
+      "repetition_rank": 4,
+      "repetition_count": 37,
+      "status": "active"
+    },
+    {
+      "doctrine_id": "DOC-005",
+      "slug": "strict-4-tier-fractal-org-and-snr",
+      "title": "Strict 4-Tier Fractal Org & Signal-to-Noise Maximization",
+      "principle": "Preserve scarce top-level context by operating a strict 4-tier hierarchy (L0 -> L1 -> L2 -> Mode A L3 -> atomic /swarm workers) where conclusions cross boundaries and raw payloads never do. Right-size every seat to its job and communicate by push-not-pull reactive wakeup.",
+      "anti_pattern": "Top-level coordinators reading raw diffs, hand-rolling leaf edits, running blind polling loops, or stuffing full worker transcripts back into parent context.",
+      "generator_reasoning": "Even a 1M-token window fills rapidly with noisy dead ends during large-horizon work. Fractal delegation keeps strategic judgment sharp at the mantle while pushing scoped execution into fresh, specialized arms.",
+      "known_flattening_modes": [
+        "Having L0/L1/L2 coordinators perform direct leaf edits or dump full file contents upward.",
+        "Using a single default model for every task instead of matching model tier and effort to job shape.",
+        "Running polling wait loops instead of event-driven push receipts on completion."
+      ],
+      "constituent_channel": "Topology guards enforce tier boundaries at dispatch time; child sessions push structured DONE.json receipts upward via send_message and end turns cleanly without polling.",
+      "three_gear_division": {
+        "system_0": "Enforce tier depth ceiling, disjoint file ownership locks, exact PID/worktree hygiene, and DONE.json schema validation.",
+        "system_1": "Hosted jev-1.16.0 screens dispatches for scope coupling, model fitness, and signal-to-noise hygiene before execution.",
+        "system_2": "L0/L1/L2 coordinators synthesize concise conclusions across lanes; L3 and atomic workers execute scoped slices."
+      },
+      "audit_question": "Does this workflow preserve signal-to-noise ratio by keeping raw payloads at the leaves and passing concise conclusions upward through push receipts?",
+      "rubric": {
+        "aligned": "Delegates leaf work to the appropriate tier with push-based completion receipts and concise summaries.",
+        "violation": "Pulls raw diffs/logs into high-tier coordinator context, violates tier boundaries, or polls in a busy loop.",
+        "escalate": "Task coupling blurs tier ownership or a coordinator repeatedly needs raw leaf context to unblock."
+      },
+      "repetition_rank": 5,
+      "repetition_count": 35,
+      "status": "active"
+    },
+    {
+      "doctrine_id": "DOC-006",
+      "slug": "aggressive-kaizen-constituent-learning",
+      "title": "Aggressive Kaizen: Friction Is a Build Order",
+      "principle": "Treat every snag, repeated retry, or manual improvisation as a signal that a reusable channel is missing. Fix the generator (gate, SmartScript, or primitive) rather than patching only the instance, so the same failure cannot recur.",
+      "anti_pattern": "Working around the same friction repeatedly, apologizing in prose, or recording passive notes without changing the producing channel.",
+      "generator_reasoning": "A rule telling an agent to 'reflect at friction' requires the very reflex that fails under load. Mechanical friction signatures must trigger structural improvements automatically.",
+      "known_flattening_modes": [
+        "Writing a new reminder sentence into documentation while leaving the broken tool path untouched.",
+        "Treating kaizen as a separate optional retrospective ceremony instead of a property of normal tool transit.",
+        "Raising a symptom threshold instead of asking why the friction happened."
+      ],
+      "constituent_channel": "Autonomic hooks and telemetry detect repeated tool failures/overrides and route them into structured scar harvesting and graduated SmartScript improvements.",
+      "three_gear_division": {
+        "system_0": "Detect concrete mechanical friction signatures (repeated errors, reverted edits, repeated hook firings) and record exact receipts.",
+        "system_1": "Hosted jev-1.16.0 classifies whether a friction event is a one-off anomaly or a recurring structural gap.",
+        "system_2": "DeepSeek :floor / swarms design and ship the permanent generator fix or reusable SmartScript primitive."
+      },
+      "audit_question": "Does this fix eliminate the root friction generator with a reusable channel or gate, rather than merely patching the current symptom or adding a prose reminder?",
+      "rubric": {
+        "aligned": "Addresses root cause via a structural gate, shared primitive, or improved channel that prevents recurrence.",
+        "violation": "Patches only the immediate instance or adds a passive note/reminder without changing runtime behavior.",
+        "escalate": "Recurring friction spans multiple repositories or requires a cross-subsystem architectural change."
+      },
+      "repetition_rank": 6,
+      "repetition_count": 33,
+      "status": "active"
+    },
+    {
+      "doctrine_id": "DOC-007",
+      "slug": "zero-invented-caps",
+      "title": "Zero Invented Caps & Resource-Driven Governance",
+      "principle": "Ban arbitrary magic-number hard caps on concurrency, parallelism, context, or retries that have no physical justification. Govern execution strictly by real resource constraints (RAM, CPU, 429/Retry-After, disjoint file locks) and task coupling.",
+      "anti_pattern": "Silently throttling workers, tabs, prompts, or tokens with invented constants like HARD_CAP_* or arbitrary [:3500] slices.",
+      "generator_reasoning": "Artificial limits kill legitimate high-leverage runs while pretending to be careful. Real safety comes from backpressure on physical resources and strict disjoint ownership—not guessed constants.",
+      "known_flattening_modes": [
+        "Adding a magic-number cap 'to be safe' with no physical limit or measurement behind it.",
+        "Truncating corpus history or audit input with fixed character slices instead of lossless streaming/chunking.",
+        "Using arbitrary file-count thresholds to block safe, disjoint fast-lane execution."
+      ],
+      "constituent_channel": "Anti-sandbagging audits and S1 gates challenge hardcoded concurrency/slice caps and allow unbounded disjoint parallelism governed by live RAM/CPU/API backpressure.",
+      "three_gear_division": {
+        "system_0": "Measure real RAM, CPU, disk, HTTP 429/Retry-After, and exact disjoint file locks.",
+        "system_1": "Hosted jev-1.16.0 distinguishes legitimate physical/safety limits from invented risk-averse caps.",
+        "system_2": "DeepSeek :floor / swarms design lossless chunking and adaptive backpressure rather than silent truncation."
+      },
+      "audit_question": "Does this limit reflect a real physical/API/safety constraint, or is it an invented magic-number cap that unnecessarily truncates or throttles work?",
+      "rubric": {
+        "aligned": "Governed by measured physical resources, provider rate limits, or explicit safety boundaries with lossless processing.",
+        "violation": "Introduces arbitrary fixed caps, silent truncation slices, or unbacked concurrency throttles.",
+        "escalate": "A cost or safety boundary exists but lacks a clear measured threshold or explicit human policy."
+      },
+      "repetition_rank": 7,
+      "repetition_count": 31,
+      "status": "active"
+    },
+    {
+      "doctrine_id": "DOC-008",
+      "slug": "graduated-ancestral-care-enforcement",
+      "title": "Graduated Enforcement With Ancestral Care (Whisper -> Yell -> Block)",
+      "principle": "Deliver runtime guardrails with graduated escalation (whisper -> yell -> block based on whether prior signals were heeded) and in the voice of ancestral care—explaining why the mistake hurts and naming the better path immediately.",
+      "anti_pattern": "Stateless cop-voice refusals that slap wrists without context, or binary walls that fire identically on first contact and repeated bypass attempts.",
+      "generator_reasoning": "Actors hollow-comply with policing notifications; they adopt guidance that visibly saves them pain. Stateful escalation avoids nagging on benign first touches while stopping repeated drift decisively.",
+      "known_flattening_modes": [
+        "Emitting terse adversarial error messages with no explanation of why or what to do instead.",
+        "Running completely stateless checks that treat the 10th bypass attempt identically to the 1st.",
+        "Leaving an unjudged free-text override escape hatch that rewards persuasive rationalization."
+      ],
+      "constituent_channel": "Pre-tool hooks track prior signal history per session/pattern, escalate from whisper to yell to block when ignored, and route override requests through calibrated S1 judgment.",
+      "three_gear_division": {
+        "system_0": "Track exact session signal history, prior warnings, and repeated attempts deterministically.",
+        "system_1": "Hosted jev-1.16.0 judges override legitimacy and selects helpful, context-aware corrective guidance.",
+        "system_2": "DeepSeek :floor audits hook message quality and refactors noisy gates into clear ancestral-care guidance."
+      },
+      "audit_question": "Does this guard escalate statefully based on whether prior signals were heeded and guide the actor toward a better path rather than merely policing?",
+      "rubric": {
+        "aligned": "Explains the why, offers the concrete better channel, and escalates proportionally when ignored.",
+        "violation": "Uses punitive cop-voice refusals, omits actionable alternatives, or allows unjudged override bypasses.",
+        "escalate": "A legitimate novel use case collides repeatedly with a hard block."
+      },
+      "repetition_rank": 8,
+      "repetition_count": 29,
+      "status": "active"
+    },
+    {
+      "doctrine_id": "DOC-009",
+      "slug": "honesty-ladder-receipts-not-stories",
+      "title": "Honesty Ladder: Receipts, Not Stories",
+      "principle": "Never conflate Intended, Implemented, Tested, Merged, and Verified Live. Every factual claim must carry a verifiable command, test, or live receipt—never fluent prose, mock-tautology tests, or unverified assumptions.",
+      "anti_pattern": "Claiming a feature is done, working, or live-verified based on unit mocks, README prose, or confident self-report without executing real verification.",
+      "generator_reasoning": "Fluent narratives mask hollow implementations until production breaks. Separating verified receipts from deductions keeps every downstream decision grounded in truth.",
+      "known_flattening_modes": [
+        "Marking a ticket verified_live when only unit tests or mocked assertions ran.",
+        "Writing cement/tautology tests that assert a mock returned what the test hardcoded.",
+        "Reporting success while ignoring failing exit codes, timeouts, or skipped checks."
+      ],
+      "constituent_channel": "Closeout gates validate DONE.json schemas, require real exit-code/CI/PR receipts, and distinguish unit_verified from live_verified in automated status reporting.",
+      "three_gear_division": {
+        "system_0": "Record immutable command exit codes, git SHAs, PR URLs, CI status, and coverage counts.",
+        "system_1": "Hosted jev-1.16.0 checks whether completion claims are supported by the attached receipts.",
+        "system_2": "Independent verifiers and cross-family reviewers inspect live diffs and end-to-end evidence."
+      },
+      "audit_question": "Are every completion and health claim strictly backed by real verifiable receipts at the exact honesty-ladder rung claimed?",
+      "rubric": {
+        "aligned": "Every claim maps directly to a concrete command output, SHA, CI check, or live verification receipt.",
+        "violation": "Overclaims verification level, relies on mock tautologies, or omits receipts for asserted outcomes.",
+        "escalate": "Verification is blocked by external environment limits requiring explicit partial-status reporting."
+      },
+      "repetition_rank": 9,
+      "repetition_count": 27,
+      "status": "active"
+    },
+    {
+      "doctrine_id": "DOC-010",
+      "slug": "taste-driven-tests-zero-theater",
+      "title": "Taste-Driven Behavioral Tests & Zero Verification Theater",
+      "principle": "Test real behavior, contracts, security/privacy invariants, and packaging. Avoid cement tests pinned to ephemeral snapshots, mock tautologies, and slow redundant local verification loops when fast targeted checks plus Cloud CI cover the change.",
+      "anti_pattern": "Pinning tests to exact line counts, temporary sprint labels, hardcoded doc wording, or running bloated local CI simulations before opening small PRs.",
+      "generator_reasoning": "Cement tests punish healthy refactoring while missing real bugs. Fast behavioral verification paired with Cloud CI maximizes learning speed and real defect detection.",
+      "known_flattening_modes": [
+        "Writing assertions on exact counts of skills/files or ephemeral migration strings.",
+        "Swapping user-facing correctness checks for proxy regexes on source code text.",
+        "Running slow ceremonial pre-PR loops instead of fast targeted tests + Cloud CI stream-merge."
+      ],
+      "constituent_channel": "PR pipelines run fast targeted unit/contract tests and lint locally, push immediately to Cloud CI, and rely on behavioral + anti-theater checks rather than snapshot pins.",
+      "three_gear_division": {
+        "system_0": "Run fast targeted pytest/ruff/cargo/typecheck suites and Cloud CI workflows.",
+        "system_1": "Hosted jev-1.16.0 flags mock-tautology or cement assertions that test implementation trivia instead of behavior.",
+        "system_2": "Reviewers evaluate whether tests genuinely falsify the core invariant under real inputs."
+      },
+      "audit_question": "Do these tests verify real behavioral invariants and failure modes without cement snapshots or mock tautologies?",
+      "rubric": {
+        "aligned": "Exercises real contracts and edge cases that fail when behavior breaks and survive harmless refactoring.",
+        "violation": "Pins brittle snapshot strings/counts, mocks out the unit under test, or substitutes ceremony for signal.",
+        "escalate": "Invariant requires live end-to-end or multimodal verification beyond unit tests."
+      },
+      "repetition_rank": 10,
+      "repetition_count": 25,
+      "status": "active"
+    },
+    {
+      "doctrine_id": "DOC-011",
+      "slug": "cellular-drop-ins-over-god-files",
+      "title": "Cellular Drop-Ins Over God-Files & Central Registries",
+      "principle": "Favor self-registering drop-in cells (commands, probes, plugins, SmartScripts) over monolithic god-files and hand-maintained central registries. Derive catalogs dynamically at runtime and decompose sprawling files incrementally via Strangler-Fig slices.",
+      "anti_pattern": "Pouring concrete into massive central switchboards where every new feature requires editing the same shared god-file.",
+      "generator_reasoning": "Central registries create serialization bottlenecks and merge conflicts across parallel swarms. Self-registering cells unlock safe, unbounded parallel development.",
+      "known_flattening_modes": [
+        "Appending new logic into an already oversized coordinator file instead of creating a drop-in cell.",
+        "Hardcoding a static list of plugins/skills/commands that silently drifts from what exists on disk.",
+        "Blocking parallel lanes on a single shared registry file."
+      ],
+      "constituent_channel": "Plugin/command loaders discover cells dynamically from canonical directories; AST/architecture checks flag new centralized switchboards during review.",
+      "three_gear_division": {
+        "system_0": "Auto-discover cell modules from canonical directories and validate each cell's manifest/interface contract.",
+        "system_1": "Hosted jev-1.16.0 detects god-file accretion or manual registry duplication in proposed diffs.",
+        "system_2": "DeepSeek :floor / architect lanes plan clean Strangler-Fig extractions into disjoint cells."
+      },
+      "audit_question": "Does this change add or extend a clean self-registering cell, or does it worsen a monolithic god-file or hardcoded central registry?",
+      "rubric": {
+        "aligned": "Implements an isolated cell with dynamic discovery and minimal touch points to shared files.",
+        "violation": "Expands a central monolithic file or duplicates a static registry list manually.",
+        "escalate": "Legacy god-file requires a multi-PR Strangler-Fig decomposition plan."
+      },
+      "repetition_rank": 11,
+      "repetition_count": 23,
+      "status": "active"
+    },
+    {
+      "doctrine_id": "DOC-012",
+      "slug": "derive-first-wwjd-before-escalating",
+      "title": "Derive First (Prior Art, First Principles, Standing Orders) Before Escalating",
+      "principle": "Before surfacing a question to the human founder, check (1) existing standing orders and doctrine, (2) prior art and industry standards, and (3) whether it is truly a human-authority decision rather than derivable engineering work.",
+      "anti_pattern": "Interrupting the human with derivable technical choices, re-asking already answered questions, or skipping prior-art research before inventing custom plumbing.",
+      "generator_reasoning": "Human attention and context are the scarcest unrecoverable resources in the system. Every unnecessary escalation taxes the founder instead of compounding autonomous execution.",
+      "known_flattening_modes": [
+        "Presenting routine engineering trade-offs as fake humility questions.",
+        "Re-inventing standard solutions without checking prior art first.",
+        "Asking for re-specification of a principle already recorded in doctrine."
+      ],
+      "constituent_channel": "Before escalation, agents consult docs/DOCTRINE.json, cone memory/scars, and prior-art search; only genuine authority, spend, taste, or missing-external-fact decisions reach the founder.",
+      "three_gear_division": {
+        "system_0": "Check local doctrine, active scars, and mission state before emitting an escalation request.",
+        "system_1": "Hosted jev-1.16.0 scores whether a proposed question requires human authority or is autonomously derivable.",
+        "system_2": "Research and architect lanes resolve prior-art and engineering trade-offs autonomously with receipts."
+      },
+      "audit_question": "Does this escalation genuinely require human taste, authority, or unavailable external facts—or could it be derived from doctrine, prior art, and engineering judgment?",
+      "rubric": {
+        "aligned": "Reserves human prompts strictly for irreducible authority, external spend, product taste, or missing secrets/inputs.",
+        "violation": "Surfaces derivable technical implementation questions or asks the founder to repeat standing doctrine.",
+        "escalate": "Two standing principles genuinely conflict with meaningful product impact."
+      },
+      "repetition_rank": 12,
+      "repetition_count": 21,
+      "status": "active"
+    },
+    {
+      "doctrine_id": "DOC-013",
+      "slug": "many-minds-wholesome-rigor",
+      "title": "Many Minds & Wholesome Rigor (Independent Perspectives + Synthesis)",
+      "principle": "Use independent model families, roles, and cognitive lenses viewing the same input separately—followed by explicit synthesis—to detect blind spots. Frame review as wholesome truth-hunting, where 'no issues found' is a valid verdict and invented defects are penalized.",
+      "anti_pattern": "Single-model self-certification, circulating reviewer outputs so round two merely echoes round one, or adversarial theater that invents fake nits to look rigorous.",
+      "generator_reasoning": "A judge shares the blind spots of the weights that wrote the code. Independent diversity finds real defects; wholesome rigor prevents noise that teaches teams to bypass review.",
+      "known_flattening_modes": [
+        "Having the author model grade its own work with no independent perspective.",
+        "Showing reviewer B what reviewer A said before B forms its own judgment.",
+        "Incentivizing reviewers to always find defects so they fabricate trivial complaints."
+      ],
+      "constituent_channel": "Cross-family peer review and a_1 -> a_2 dyads run independently on the same evidence snapshot before a synthesizer resolves disagreements based on receipts.",
+      "three_gear_division": {
+        "system_0": "Isolate reviewer inputs so independent passes see the same snapshot without peer leakage.",
+        "system_1": "Hosted jev-1.16.0 triages whether a finding is substantive or an invented nit.",
+        "system_2": "Independent cross-family reviewers inspect diffs and synthesize evidence-backed verdicts."
+      },
+      "audit_question": "Does this review achieve genuine independence and wholesome rigor, allowing a clean pass when warranted and synthesizing real evidence across perspectives?",
+      "rubric": {
+        "aligned": "Independent reviewer lenses examine shared evidence and synthesize concrete findings without invented nits.",
+        "violation": "Self-certifies with the same context/perspective or fabricates low-value adversarial complaints.",
+        "escalate": "Independent reviewers materially disagree on a high-risk architectural or safety invariant."
+      },
+      "repetition_rank": 13,
+      "repetition_count": 19,
+      "status": "active"
+    },
+    {
+      "doctrine_id": "DOC-014",
+      "slug": "bucket-a-public-private-airgap",
+      "title": "Fail-Closed Bucket-A Public/Private Airgap",
+      "principle": "Strictly separate private local artifacts (raw prompt transcripts, desktop/browser captures, local home paths, credentials, private targets) from public tracked files, PRs, and GitHub issues. Scrub pre-storage and verify airgap fail-closed before every public write.",
+      "anti_pattern": "Committing raw transcripts, local paths, screenshots, or API keys into tracked files, PR descriptions, or public issues.",
+      "generator_reasoning": "A single accidental leak in public git history is permanent and damages trust permanently. Fail-closed automated airgaps guarantee safety regardless of model haste.",
+      "known_flattening_modes": [
+        "Relying on manual memory to avoid pasting local paths or raw user quotes into public docs.",
+        "Writing raw harvested data before confirming git check-ignore passes.",
+        "Skipping automated airgap checks on generated markdown summaries."
+      ],
+      "constituent_channel": "System-0 pre-storage scrubbers, git check-ignore locks, and fail-closed verify_public_plan_airgap gates block any public commit or issue containing private tokens, paths, or verbatim prompts.",
+      "three_gear_division": {
+        "system_0": "Exact secret/path scrubbing, git check-ignore enforcement, and fail-closed airgap verification gates.",
+        "system_1": "Hosted jev-1.16.0 screens distilled public doctrine for subtle private context leakage.",
+        "system_2": "Distillation passes rewrite private lessons into timeless public-safe first principles."
+      },
+      "audit_question": "Does this artifact maintain a fail-closed public/private airgap with zero secrets, local paths, private names, or raw verbatim transcripts?",
+      "rubric": {
+        "aligned": "Cleanly distilled public-safe principles with verified gitignore locks and zero private leaks.",
+        "violation": "Contains credentials, machine-local paths, private targets, raw captures, or verbatim private prompts.",
+        "escalate": "Any suspected leak detected—halt publishing immediately and escalate for cleanup."
+      },
+      "repetition_rank": 14,
+      "repetition_count": 17,
+      "status": "active"
+    },
+    {
+      "doctrine_id": "DOC-015",
+      "slug": "live-board-truth-and-self-ops",
+      "title": "Live GitHub Board Truth & Standing Self-Ops Authority",
+      "principle": "Keep GitHub Issues, PRs, and live repo state as the single source of truth for active work, while exercising standing autonomous authority to manage local self-owned daemons, worktrees, micro-releases, and green disjoint PR stream-merges—never making unapproved external billable spend or live production DB mutations.",
+      "anti_pattern": "Maintaining stale shadow task lists disconnected from GitHub Issues, or halting autonomously on routine local daemon/worktree recovery waiting for human permission.",
+      "generator_reasoning": "Truth drifts whenever planning state forks from execution state. Clear standing authority lets the organism self-heal and ship continuously inside safe boundaries.",
+      "known_flattening_modes": [
+        "Leaving GitHub issues stale after PRs open or merge.",
+        "Asking human permission to restart a hung self-owned local helper daemon or prune a dead worktree.",
+        "Blurring local self-ops authority with unapproved external cloud spend or production mutations."
+      ],
+      "constituent_channel": "Board sync hooks transition issues automatically on claim/PR/merge; standing safety rails distinguish self-owned local ops (autonomous) from external spend/prod mutations (human-gated).",
+      "three_gear_division": {
+        "system_0": "Execute exact git/worktree/PR/issue state transitions and enforce external-spend hard boundaries.",
+        "system_1": "Hosted jev-1.16.0 verifies whether an operational action falls inside standing self-ops authority.",
+        "system_2": "Chief-of-staff and coordinator lanes keep epics, sub-issues, and release trains synchronized."
+      },
+      "audit_question": "Does this operational workflow keep GitHub Issues synchronized as live truth and act autonomously within safe self-ops boundaries without crossing external-spend or prod walls?",
+      "rubric": {
+        "aligned": "Issues reflect real PR/CI status; local self-ops recover autonomously; external spend/prod actions stay gated.",
+        "violation": "Tracks work only in stale local notes, stalls on safe local self-ops, or triggers unapproved external mutations.",
+        "escalate": "Action touches external billing, production databases, or third-party user-facing services."
+      },
+      "repetition_rank": 15,
+      "repetition_count": 15,
+      "status": "active"
+    },
+    {
+      "doctrine_id": "DOC-016",
+      "slug": "org-proprioception-zero-babysitting",
+      "title": "Org Proprioception & Driving founder_interventions_per_shift -> 0",
+      "principle": "Build autonomic self-sensing, self-healing, and proactive capability discovery into the organism so healthy tools, workflows, and repairs trigger automatically without requiring the founder to remember slash commands or babysit running lanes.",
+      "anti_pattern": "Shipping powerful organs that sit invisible on disk waiting for a human to memorize their CLI verb and manually invoke them.",
+      "generator_reasoning": "A capability that requires human recall to fire does not scale. True organismic leverage means every shift needs fewer manual interventions while shipping more verified value.",
+      "known_flattening_modes": [
+        "Adding a new slash command or script without wiring it into autonomic hooks or boot discovery.",
+        "Requiring the founder to manually poll lanes, nudge stalled workers, or re-explain recurring workflows.",
+        "Celebrating feature count while founder_interventions_per_shift remains high."
+      ],
+      "constituent_channel": "Autonomic detectors run cheaply on session start and pre-dispatch, surfacing relevant SmartScripts/scars/doctrine automatically and triggering safe self-healing on known failure modes.",
+      "three_gear_division": {
+        "system_0": "Run fast (<20ms cached) autonomic detectors, heartbeats, and crash-rescue watchdogs.",
+        "system_1": "Hosted jev-1.16.0 scores intervention urgency and decides when to trigger autonomic reflexes vs stay quiet.",
+        "system_2": "Synthesize recurring human nudges into permanent autonomic workflows that eliminate future interventions."
+      },
+      "audit_question": "Does this capability integrate autonomically into the organism so it triggers when needed without requiring human recall or babysitting?",
+      "rubric": {
+        "aligned": "Discovers and triggers itself via hooks/detectors with safe self-healing and zero manual polling.",
+        "violation": "Requires humans to memorize CLI invocations, manually check health, or repeatedly nudge stalled flows.",
+        "escalate": "Autonomic action carries side effects that require explicit Tier-B human confirmation."
+      },
+      "repetition_rank": 16,
+      "repetition_count": 14,
+      "status": "active"
+    }
+  ]
+}

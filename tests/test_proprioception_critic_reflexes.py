@@ -139,12 +139,26 @@ def test_standalone_dict_and_to_dict_compatibility(tmp_path: Path) -> None:
 )
 def test_classify_org_health_states(state: str) -> None:
     snapshot = {"shift_id": "s1", "role_inversions": [{"cid": "cid-l2"}] if state != "healthy" else []}
-    result = classify_org_health(snapshot, s1_caller=_make_s1_health_caller(state, confidence=0.87))
+    captured_questions: list[Mapping[str, Any]] = []
+    inner_caller = _make_s1_health_caller(state, confidence=0.87)
+
+    def _spy_caller(st: Mapping[str, Any], questions: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        captured_questions.extend(questions)
+        return inner_caller(st, questions)
+
+    result = classify_org_health(snapshot, s1_caller=_spy_caller)
 
     assert result["health_state"] == state
     assert result["degraded_reason"] is None
     assert result["confidence"] == pytest.approx(0.87)
     assert result["model"]
+    assert len(captured_questions) == 1
+    health_q = captured_questions[0]
+    assert health_q["type"] == "choice"
+    assert isinstance(health_q.get("criteria"), dict)
+    assert set(health_q["criteria"]) == {"healthy", "drift_warning", "critical_org_failure"}
+    assert all(isinstance(v, str) and v.strip() for v in health_q["criteria"].values())
+    assert "choices" not in health_q
 
 
 def test_classify_org_health_fail_open_reports_degraded_reason() -> None:
@@ -174,13 +188,20 @@ def test_classify_human_corrections_detects_polite_missed_defect() -> None:
             }
         ],
     }
+    captured_questions: list[Mapping[str, Any]] = []
+    inner_caller = _make_s1_correction_caller(
+        is_escaped=True,
+        defect_family="stale_or_broken_state",
+        confidence=0.92,
+    )
+
+    def _spy_caller(st: Mapping[str, Any], questions: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        captured_questions.extend(questions)
+        return inner_caller(st, questions)
+
     items, degraded_reason = classify_human_corrections(
         snapshot,
-        s1_caller=_make_s1_correction_caller(
-            is_escaped=True,
-            defect_family="stale_or_broken_state",
-            confidence=0.92,
-        ),
+        s1_caller=_spy_caller,
     )
 
     assert degraded_reason is None
@@ -191,6 +212,14 @@ def test_classify_human_corrections_detects_polite_missed_defect() -> None:
     assert item.defect_family == "stale_or_broken_state"
     assert item.summary
     assert item.confidence == pytest.approx(0.92)
+    choice_qs = [q for q in captured_questions if q.get("type") == "choice"]
+    assert len(choice_qs) == 1
+    defect_q = choice_qs[0]
+    assert isinstance(defect_q.get("criteria"), dict)
+    assert len(defect_q["criteria"]) >= 1
+    assert "stale_or_broken_state" in defect_q["criteria"]
+    assert all(isinstance(v, str) and v.strip() for v in defect_q["criteria"].values())
+    assert "choices" not in defect_q
 
 
 def test_classify_human_corrections_skips_non_defects() -> None:

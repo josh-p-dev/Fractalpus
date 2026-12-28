@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shlex
 import sys
 import threading
@@ -638,13 +639,21 @@ def _bind_pre_dispatch_context(
     meta: dict[str, Any] = {}
     effective_overlay: Any = None
     auto_overlay_id = ""
+    _norm_role = str(role or "").strip().lower()
+    _is_coordinator_lane = norm_bus_lvl in {"l0", "l1"} or _norm_role in {
+        "coordinator",
+        "chief_of_staff",
+        "cos",
+        "l0",
+        "l1",
+    }
 
     # 1, 3, 4: Run independent pre-dispatch read stages concurrently with fail-open timeout
     resolve_ov = getattr(ob, "_resolve_auto_specialist_overlay", None)
     load_cap = getattr(ob, "_load_verified_capsule_injection", None)
     parallel_stages: dict[str, Callable[[], Any]] = {}
 
-    if callable(resolve_ov):
+    if callable(resolve_ov) and (not _is_coordinator_lane or explicit_overlay is not None):
         def _stage_overlay() -> tuple[Any, str]:
             return resolve_ov(
                 ops_dir=ops_dir,
@@ -658,6 +667,8 @@ def _bind_pre_dispatch_context(
                 owned_globs=owned_globs,
             )
         parallel_stages["overlay"] = _stage_overlay
+    elif _is_coordinator_lane and explicit_overlay is None:
+        meta["overlay_suppressed_for_coordinator"] = True
 
     if callable(load_cap) and ops_dir is not None:
         def _stage_capsule() -> str:
@@ -768,12 +779,22 @@ def _bind_pre_dispatch_context(
         if cap_inj not in prompt_text:
             sections.append(cap_inj)
 
-    # 4. Memory cone digest (<10ms fail-open)
+    # 4. Memory cone digest (<10ms fail-open) — deduplicate scars already present in prompt_text
     cone_block = str(stage_results.get("memory_cone") or "").strip()
     if cone_block:
-        digest = hashlib.sha256(cone_block.encode("utf-8")).hexdigest()[:16]
-        sections.append(f"{cone_block}\n(memory_cone_digest={digest})")
-        meta["memory_cone_digest"] = digest
+        existing_scars = set(re.findall(r"\bscar-[a-z0-9_.-]+", prompt_text, re.IGNORECASE))
+        if existing_scars:
+            deduped_lines: list[str] = []
+            for _line in cone_block.splitlines():
+                _line_scars = set(re.findall(r"\bscar-[a-z0-9_.-]+", _line, re.IGNORECASE))
+                if _line_scars and _line_scars.issubset(existing_scars):
+                    continue
+                deduped_lines.append(_line)
+            cone_block = "\n".join(deduped_lines).strip()
+        if cone_block:
+            digest = hashlib.sha256(cone_block.encode("utf-8")).hexdigest()[:16]
+            sections.append(f"{cone_block}\n(memory_cone_digest={digest})")
+            meta["memory_cone_digest"] = digest
 
     # 5. Stigmergic bus bridge pre-launch route & claim return value
     bridge_summary = _extract_bridge_route_summary(bridge_result)
@@ -809,8 +830,10 @@ def _bind_pre_dispatch_context(
     eff_squad_id = explicit_squad_id or ("" if auto_overlay_disabled else accepted_squad_id)
     if eff_squad_id:
         meta["squad_id"] = eff_squad_id
-    should_resolve_chemistry = bool(eff_squad_id) or (
-        not auto_overlay_disabled and bool(selected_overlay_ids)
+    should_resolve_chemistry = (
+        bool(explicit_squad_id)
+        if _is_coordinator_lane
+        else (bool(eff_squad_id) or (not auto_overlay_disabled and bool(selected_overlay_ids)))
     )
     if should_resolve_chemistry:
         try:
@@ -879,27 +902,30 @@ def _bind_pre_dispatch_context(
                 membrane_input = cm_proj.projected_text
         except Exception as cm_exc:
             meta["membrane_error"] = f"{type(cm_exc).__name__}: {cm_exc}"
-        try:
-            from fractalpus.intel.hook_accelerators import synthesize_lane_briefing
-
-            _synth_budget = min(3.5, _get_pre_dispatch_timeout_s())
+        if len(membrane_input) > 1600 and os.environ.get("FRACTALPUS_SKIP_S2_BRIEFING", "").strip() != "1":
             try:
-                synth = synthesize_lane_briefing(
-                    membrane_input, ops_dir=ops_dir, timeout_seconds=_synth_budget
-                )
-            except TypeError:
-                synth = synthesize_lane_briefing(membrane_input, ops_dir=ops_dir)
-            meta["triad_briefing_engine"] = str(synth.get("engine") or "s0_compact")
-            if (
-                synth.get("compressed")
-                and synth.get("engine") == "embedded_s2_deepseek_v4_1_1214"
-                and isinstance(synth.get("briefing"), str)
-                and synth["briefing"].strip()
-            ):
-                meta["triad_briefing_words"] = int(synth.get("word_count") or 0)
-                sections.insert(0, f"### Synthesized Lane Briefing\n{synth['briefing'].strip()}")
-        except Exception:
-            meta.setdefault("triad_briefing_engine", "s0_compact")
+                from fractalpus.intel.hook_accelerators import synthesize_lane_briefing
+
+                _synth_budget = min(2.0, _get_pre_dispatch_timeout_s())
+                try:
+                    synth = synthesize_lane_briefing(
+                        membrane_input, ops_dir=ops_dir, timeout_seconds=_synth_budget
+                    )
+                except TypeError:
+                    synth = synthesize_lane_briefing(membrane_input, ops_dir=ops_dir)
+                meta["triad_briefing_engine"] = str(synth.get("engine") or "s0_compact")
+                if (
+                    synth.get("compressed")
+                    and synth.get("engine") == "embedded_s2_deepseek_v4_1_1214"
+                    and isinstance(synth.get("briefing"), str)
+                    and synth["briefing"].strip()
+                ):
+                    meta["triad_briefing_words"] = int(synth.get("word_count") or 0)
+                    sections.insert(0, f"### Synthesized Lane Briefing\n{synth['briefing'].strip()}")
+            except Exception:
+                meta.setdefault("triad_briefing_engine", "s0_compact")
+        else:
+            meta["triad_briefing_engine"] = "s0_compact"
         block = "## Pre-Dispatch Binding\n\n" + "\n\n".join(sections)
         bound_prompt = prepend_preserving_leading_slash_command(block, bound_prompt)
         bound_prompt = preserve_leading_slash_command_across(prompt_text, bound_prompt)

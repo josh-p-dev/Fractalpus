@@ -24,6 +24,67 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _archive_retired_card_files(
+    shifts_dir: pathlib.Path | str | None,
+    cids: Sequence[str],
+) -> list[str]:
+    """Move retired shift card JSON files from hot shifts/ root into shifts/archive/."""
+    if not shifts_dir or not cids:
+        return []
+    sdir = pathlib.Path(shifts_dir)
+    if not sdir.is_dir():
+        return []
+    archive_dir = sdir / "archive"
+    moved: list[str] = []
+    for raw_cid in cids:
+        cid = str(raw_cid or "").strip()
+        if not cid:
+            continue
+        src = sdir / f"{cid}.json"
+        if not src.is_file():
+            continue
+        try:
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            dst = archive_dir / src.name
+            os.replace(src, dst)
+            moved.append(str(dst))
+        except OSError:
+            continue
+    return moved
+
+
+def _slim_retire_output(payload: Any) -> Any:
+    """Return compact single-line summary dict for default bus retire stdout."""
+    if not isinstance(payload, dict):
+        return payload
+    out: dict[str, Any] = {}
+    for k in (
+        "conversation_id",
+        "retired",
+        "archived",
+        "new_title",
+        "retired_utc",
+        "descendant_errors",
+        "errors",
+        "all_completed",
+        "selected_count",
+        "retired_count",
+        "dry_run",
+        "manifest",
+    ):
+        if k in payload:
+            out[k] = payload[k]
+    pr = payload.get("post_retire")
+    if isinstance(pr, dict):
+        out["post_retire_ok"] = bool(pr.get("ok", True))
+        out["post_retire"] = {
+            "ok": bool(pr.get("ok", True)),
+            "retired_count": int(pr.get("retired_count", 0) or 0),
+            "budget_settled": list(pr.get("budget_settled") or []),
+        }
+    return out
+
+
 def _log_degraded_hook(
     organ: str,
     exc: BaseException,
@@ -242,7 +303,16 @@ def _resolve_active_gear(
     ledger_path = target_ops / "routing_ledger.jsonl"
     if ledger_path.is_file() and (receipt_id or cid):
         try:
-            lines = ledger_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            _tail_bytes = 262144
+            with ledger_path.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                if size > _tail_bytes:
+                    fh.seek(size - _tail_bytes)
+                    fh.readline()  # discard partial leading line
+                else:
+                    fh.seek(0)
+                lines = fh.read().decode("utf-8", errors="replace").splitlines()
         except OSError:
             lines = []
         for raw_line in reversed(lines):
@@ -3614,6 +3684,8 @@ def cmd_retire(args: argparse.Namespace) -> int:
     )
     if isinstance(result, dict):
         result["post_retire"] = post_retire_res
+    if not dry_run_flag and archive_flag is not False:
+        _archive_retired_card_files(resolved_shifts_dir, confirmed_cids)
     if not dry_run_flag and archive_flag is not False and not _should_skip_auto_reap(args):
         try:
             ob._best_effort_reap_orphans(
@@ -3623,7 +3695,9 @@ def cmd_retire(args: argparse.Namespace) -> int:
             )
         except Exception as exc:
             _log_degraded_hook("auto_reap_orphans", exc, ops_dir=retire_ops_dir)
-    print(json.dumps(result), flush=True)
+    verbose_flag = bool(getattr(args, "verbose", False))
+    out_payload = result if verbose_flag else _slim_retire_output(result)
+    print(json.dumps(out_payload), flush=True)
     custody_failed = (
         isinstance(post_retire_res, dict)
         and isinstance(post_retire_res.get("backlog_custody_transfer"), dict)
@@ -3914,4 +3988,5 @@ def register_retire_commands(subparsers, org_bus_mod=None):
     p_retire.add_argument("--rollback-budget", action="store_true", help="Roll back the budget reservation instead of committing")
     p_retire.add_argument("--ops-dir", default="", help="Optional .ops runtime directory for BudgetLedger resolution")
     p_retire.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge")
+    p_retire.add_argument("--verbose", action="store_true", default=False, help="Emit full post_retire telemetry blob instead of compact summary")
     p_retire.set_defaults(func=_cmd_retire, archive=True, recursive=None)

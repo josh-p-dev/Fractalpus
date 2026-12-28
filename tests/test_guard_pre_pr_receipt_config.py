@@ -283,6 +283,114 @@ def test_linked_worktree_cannot_weaken_unconfigured_primary_default(tmp_path: Pa
     assert res["decision"] == "deny", res
 
 
+def test_primary_opt_out_cannot_weaken_strict_linked_worktree(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    _init_repo(primary)
+    _write_ops_config(primary, {"pr_verify_gate": {"require_create_receipt": False}})
+    worktree = tmp_path / "linked-wt"
+    _git(primary, "worktree", "add", "-b", "wt-branch", str(worktree), "HEAD")
+    (worktree / "fractalpus.config.json").write_text(
+        json.dumps({"pr_verify_gate": {"require_create_receipt": True}}) + "\n",
+        encoding="utf-8",
+    )
+
+    res = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(worktree))
+    assert res["decision"] == "deny", res
+
+
+def test_explicit_head_does_not_inherit_checkout_exemption(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo)
+    _git(repo, "branch", "main", base_sha)
+    _write_ops_config(repo, {"pr_verify_gate": {"require_create_receipt": False}})
+
+    # Branch B has a failed HEAD receipt while checkout remains on clean base A.
+    _git(repo, "branch", "branch-b", base_sha)
+    feature_file = repo / "feature.py"
+    feature_file.write_text("x = 1\n" * 35, encoding="utf-8")
+    _git(repo, "add", "--", "feature.py")
+    b_sha = _git(repo, "commit-tree", _git(repo, "write-tree"), "-p", base_sha, "-m", "branch b")
+    _git(repo, "update-ref", "refs/heads/branch-b", b_sha)
+    _git(repo, "rm", "-f", "feature.py")
+
+    receipts_dir = repo / ".ops" / "pre_pr_receipts"
+    receipts_dir.mkdir(parents=True, exist_ok=True)
+    (receipts_dir / f"{b_sha}.json").write_text(
+        json.dumps(
+            {
+                "head_sha": b_sha,
+                "timestamp_utc": "2026-12-28T09:00:00Z",
+                "all_passed": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for cmd in (
+        'gh pr create --head branch-b --title "test"',
+        'gh pr create -H branch-b --title "test"',
+    ):
+        res = guard_universal_safety.evaluate_command(cmd, cwd=str(repo))
+        assert res["decision"] == "deny", (cmd, res)
+        assert b_sha[:8] in res["reason"]
+
+
+def test_explicit_repo_override_does_not_inherit_exemption(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _write_ops_config(
+        repo,
+        {
+            "github": {"repo": "org/allowed-repo"},
+            "pr_verify_gate": {"require_create_receipt": False},
+        },
+    )
+
+    # Matching repo keeps the opt-out.
+    res_match = guard_universal_safety.evaluate_command(
+        'gh pr create --repo org/allowed-repo --title "test"', cwd=str(repo)
+    )
+    assert res_match["decision"] == "allow", res_match
+
+    # Mismatched --repo, -R, and GH_REPO overrides lose the opt-out.
+    for cmd in (
+        'gh pr create --repo org/other-repo --title "test"',
+        'gh pr create -R org/other-repo --title "test"',
+        'GH_REPO=org/other-repo gh pr create --title "test"',
+    ):
+        res = guard_universal_safety.evaluate_command(cmd, cwd=str(repo))
+        assert res["decision"] == "deny", (cmd, res)
+
+
+def test_unresolved_cd_target_fails_closed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _write_ops_config(repo, {"pr_verify_gate": {"require_create_receipt": False}})
+
+    res = guard_universal_safety.evaluate_command('cd "$env:TARGET"; gh pr create --title "test"', cwd=str(repo))
+    assert res["decision"] == "deny", res
+    assert "directory change target" in res["reason"]
+
+
+def test_inaccessible_receipt_is_not_treated_as_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    head_sha = _init_repo(repo)
+    _write_ops_config(repo, {"pr_verify_gate": {"require_create_receipt": False}})
+    real_lstat = os.lstat
+
+    def _deny_receipt_lstat(path: os.PathLike[str] | str) -> os.stat_result:
+        if f"{head_sha}.json" in str(path):
+            raise PermissionError("access denied")
+        return real_lstat(path)
+
+    monkeypatch.setattr(os, "lstat", _deny_receipt_lstat)
+    res = guard_universal_safety.evaluate_command('gh pr create --title "test"', cwd=str(repo))
+    assert res["decision"] == "deny", res
+    assert head_sha[:8] in res["reason"]
+
+
 def test_nested_ops_config_cannot_weaken_repo_root_requirement(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)

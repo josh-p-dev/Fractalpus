@@ -236,9 +236,10 @@ _RETRYABLE_WINDOWS_REPLACE_ERRORS = frozenset({5, 32})
 
 
 def _is_retryable_windows_replace_error(exc: OSError) -> bool:
-    if isinstance(exc, PermissionError):
-        return True
-    return getattr(exc, "winerror", None) in _RETRYABLE_WINDOWS_REPLACE_ERRORS
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None:
+        return winerror in _RETRYABLE_WINDOWS_REPLACE_ERRORS
+    return os.name == "nt" and isinstance(exc, PermissionError)
 
 
 def _replace_with_windows_retry(
@@ -258,7 +259,7 @@ def _replace_with_windows_retry(
         except OSError as exc:
             if not _is_retryable_windows_replace_error(exc) or attempt + 1 >= attempts:
                 raise
-            delay = min(max_delay_s, base_delay_s * (2**attempt)) * (0.5 + random.random())
+            delay = min(max_delay_s, base_delay_s * (2**attempt) * (0.5 + random.random()))
             time.sleep(delay)
 
 

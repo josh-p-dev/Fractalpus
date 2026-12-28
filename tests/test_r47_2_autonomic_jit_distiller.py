@@ -357,12 +357,19 @@ def test_coexistence_with_urgent_comms_v2_inbox_drain(tmp_path: Path) -> None:
         ops_dir=ops_dir,
     )
 
+    # Codex PostToolUse drains URGENT while preserving NORMAL & DIGEST;
+    # on Antigravity, urgent messages are preserved for PreInvocation injectSteps.
+    codex_shell_payload = {
+        "hook_event_name": "PostToolUse",
+        "codex": True,
+        "session_id": cid,
+        "cwd": str(tmp_path),
+        "tool_name": "bash",
+        "tool_input": {"command": "git status --short"},
+        "tool_response": {"exit_code": 0, "stdout": ""},
+    }
     res = _run_dispatcher_subprocess(
-        _antigravity_shell_payload(
-            cwd=tmp_path,
-            command="git status --short",
-            session_id=cid,
-        ),
+        codex_shell_payload,
         cwd=tmp_path,
     )
     ctx = res.get("additionalContext", "")

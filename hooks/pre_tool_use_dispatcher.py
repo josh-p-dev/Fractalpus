@@ -677,7 +677,22 @@ def _format_urgent_jsonl_entry(record: dict[str, Any]) -> str:
     return " | ".join(parts)
 
 
-def drain_urgent_bus_inbox(payload: dict[str, Any], event: Any | None = None) -> str:
+def _harness_preserves_tool_context(harness: Any, env: Any) -> bool:
+    """Return True only for harnesses whose PreToolUse protocol preserves additionalContext.
+
+    On Antigravity, strict protojson PreToolUseHookResult strips additionalContext;
+    urgent inbox envelopes MUST stay untouched until PreInvocation injects them via
+    `injectSteps`.
+    """
+    return harness in (env.Harness.CODEX, env.Harness.CLAUDE_CODE)
+
+
+def drain_urgent_bus_inbox(
+    payload: dict[str, Any],
+    event: Any | None = None,
+    *,
+    surfaced_by: str = "pre_tool_use_dispatcher",
+) -> str:
     """Fast-path (<5ms no-op) mid-session drainer for URGENT/HIGH bus inbox envelopes.
 
     Drains ONLY URGENT/HIGH records (or empty-priority records with urgent kind) from
@@ -791,7 +806,7 @@ def drain_urgent_bus_inbox(payload: dict[str, Any], event: Any | None = None) ->
                     data["delivered_utc"] = now_utc
                     data["delivery_attempts"] = int(data.get("delivery_attempts") or 0) + 1
                     data["last_surfaced_utc"] = now_utc
-                    data["last_surfaced_by"] = "pre_tool_use_dispatcher"
+                    data["last_surfaced_by"] = surfaced_by
                     try:
                         env.atomic_write_json(msg_path, data)
                     except OSError:
@@ -896,10 +911,16 @@ def try_native_pre_tool_use_handoff(
     if _is_deny_response(native_resp):
         return native_resp
 
-    if drain_inbox and not _response_has_inbox_marker(native_resp):
-        urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
+    env = _get_envelope()
+    eff_event = event if event is not None else env.parse_hook_event(payload, default_event=env.EventType.PRE_TOOL_USE)
+    if (
+        drain_inbox
+        and _harness_preserves_tool_context(eff_event.harness, env)
+        and not _response_has_inbox_marker(native_resp)
+    ):
+        urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=eff_event)
         if urgent_inbox_ctx:
-            _merge_inbox_context_into_response(native_resp, urgent_inbox_ctx, event=event)
+            _merge_inbox_context_into_response(native_resp, urgent_inbox_ctx, event=eff_event)
     return native_resp
 
 
@@ -1252,7 +1273,10 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                     return _sanitize_pre_tool_use_response(auto_res, event.harness)
                 if auto_res is not None:
                     _merge_advisory_into_response(native_resp, auto_res, event=event)
-                if not _response_has_inbox_marker(native_resp):
+                if (
+                    _harness_preserves_tool_context(event.harness, env)
+                    and not _response_has_inbox_marker(native_resp)
+                ):
                     urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
                     if urgent_inbox_ctx:
                         _merge_inbox_context_into_response(native_resp, urgent_inbox_ctx, event=event)
@@ -1343,10 +1367,13 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
         except Exception as exc:
             _log_stderr("dogfood_telemetry_hook degraded", f"{type(exc).__name__}: {exc}")
 
-    # 5. Durable file-inbox mid-session URGENT/HIGH drain (all tools, <5ms no-op fast path)
-    urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
-    if urgent_inbox_ctx and urgent_inbox_ctx not in additional_contexts:
-        additional_contexts.append(urgent_inbox_ctx)
+    # 5. Durable file-inbox mid-session URGENT/HIGH drain (Codex/Claude ONLY;
+    # on Antigravity, strict protojson PreToolUseHookResult strips additionalContext,
+    # so urgent inbox envelopes are drained in PreInvocation via injectSteps instead).
+    if _harness_preserves_tool_context(event.harness, env):
+        urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
+        if urgent_inbox_ctx and urgent_inbox_ctx not in additional_contexts:
+            additional_contexts.append(urgent_inbox_ctx)
 
     merged_ac = "\n".join(additional_contexts)
     merged_sm = "\n".join(system_messages)

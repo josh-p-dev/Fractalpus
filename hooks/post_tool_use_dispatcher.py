@@ -1014,10 +1014,13 @@ def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True
             except Exception as exc:
                 _warn_degraded("stop_push_hook", exc)
 
-    # 5. Durable file-inbox mid-session URGENT/HIGH drain (all tools, <5ms no-op fast path)
-    urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
-    if urgent_inbox_ctx and urgent_inbox_ctx not in additional_contexts:
-        additional_contexts.append(urgent_inbox_ctx)
+    # 5. Durable file-inbox mid-session URGENT/HIGH drain (Codex/Claude ONLY;
+    # on Antigravity, PostToolUse does not deliver additionalContext, so urgent
+    # inbox envelopes are preserved intact for PreInvocation injectSteps).
+    if is_codex_or_claude:
+        urgent_inbox_ctx = drain_urgent_bus_inbox(payload, event=event)
+        if urgent_inbox_ctx and urgent_inbox_ctx not in additional_contexts:
+            additional_contexts.append(urgent_inbox_ctx)
 
     # 6. Autonomic JIT SmartScript distiller (shell tools only; 0.01ms no-op for non-shell tools)
     if tool_lower in _JIT_DISTILLER_TOOLS:

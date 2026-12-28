@@ -17,7 +17,7 @@ fractalpus config        # inspect/update unified config
 fractalpus preset balanced
 fractalpus models set --l0 <model> --l1 <model> --l2 <model> --l3 <model> --l3-subagent <model> --worker <model>
 ```
-**Flagship Defaults (`fractalpus.config.json`):** `L0=gemini-4-carbon-high` (`Orchestrator · Carbon High` / `Orchestrator (Carbon)`), `L1=gemini-4-neon-high`, `L2=gemini-4-neon-medium`, `L3=gemini-helium-high`, `worker/subagent=gemini-helium-medium`, `#unlimited` parallelism (`null` across all tiers). **Banned:** `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`. `peer_sniper_enabled: false` (strictly opt-in with 1-pass cap).
+**Flagship Defaults (`fractalpus.config.json`, Rev 80 Helium-First Lean `cruise`):** `L0=gemini-4-neon-xhigh` (`Gemini Neon (XHigh)` / `Orchestrator (Neon)`), `L1=gemini-helium-high`, `L2=gemini-helium-medium`, `L3=gemini-helium-medium`, `l3_subagent/worker/subagent=gemini-helium-low`, `#unlimited` parallelism (`null` across all tiers). **Banned:** `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`. `peer_sniper_enabled: false` (strictly opt-in with 1-pass cap).
 
 ## Polyglot & Interactive Onboarding CLI
 Run the polyglot onboarder or zero-friction wrapper to detect language stacks, stamp `.ops/fractalpus.json` (with `unlimited` concurrency and default-ON Ghost Hands), and update `.gitignore`:

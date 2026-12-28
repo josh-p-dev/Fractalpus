@@ -79,17 +79,18 @@ def test_plan_contract_gate_blocks_and_allows_real_cases(tmp_path: Path) -> None
             lane_count=2,
         )
 
-    # 2. Blocks >5-file launch without contract
+    # 2. Allows single-lane >5-file launch without contract (Programs vs Intelligence: no file-count cutoff)
     six_files = [f"src/mod_{i}.py" for i in range(6)]
-    with pytest.raises(RuntimeError, match="PLAN_CONTRACT_REQUIRED"):
-        _enforce_plan_contract_gate(
-            repo_root=tmp_path,
-            ops_dir=ops_dir,
-            work_id="w1b-six",
-            target_paths=six_files,
-            planned_globs=six_files,
-            lane_count=1,
-        )
+    res_six = _enforce_plan_contract_gate(
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        work_id="w1b-six",
+        target_paths=six_files,
+        planned_globs=six_files,
+        lane_count=1,
+    )
+    assert res_six["ok"] is True
+    assert res_six["skipped"] is True
 
     # 3. Blocks architectural/new-organ launch without contract
     with pytest.raises(RuntimeError, match="PLAN_CONTRACT_REQUIRED"):

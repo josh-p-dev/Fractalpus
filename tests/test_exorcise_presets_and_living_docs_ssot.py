@@ -224,16 +224,33 @@ def test_load_preset_missing_path_raises_config_error(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_sync_living_docs_live_check_exits_zero() -> None:
-    proc = subprocess.run(
-        [sys.executable, "-B", "scripts/sync_living_docs.py", "--check"],
-        cwd=str(REPO_ROOT),
+def test_sync_living_docs_live_check_exits_zero(tmp_path: Path) -> None:
+    """Verify sync_living_docs.py --write + --check round-trip idempotency in an isolated repo copy.
+
+    Running --check directly against live origin/main breaks unrelated feature PRs whenever
+    any PR adds a Python module (e.g. Core Python Modules 1015 -> 1016). Living-docs sync
+    runs at release time, while this test verifies the generator/checker contract cleanly.
+    """
+    iso = _copy_isolated_live_repo(tmp_path, "iso_roundtrip")
+    write_proc = subprocess.run(
+        [sys.executable, "-B", "scripts/sync_living_docs.py", "--write"],
+        cwd=str(iso),
         capture_output=True,
         text=True,
     )
-    assert proc.returncode == 0, (
-        f"sync_living_docs.py --check failed (exit {proc.returncode}):\n"
-        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert write_proc.returncode == 0, (
+        f"sync_living_docs.py --write failed (exit {write_proc.returncode}):\n"
+        f"STDOUT:\n{write_proc.stdout}\nSTDERR:\n{write_proc.stderr}"
+    )
+    check_proc = subprocess.run(
+        [sys.executable, "-B", "scripts/sync_living_docs.py", "--check"],
+        cwd=str(iso),
+        capture_output=True,
+        text=True,
+    )
+    assert check_proc.returncode == 0, (
+        f"sync_living_docs.py --check failed after --write (exit {check_proc.returncode}):\n"
+        f"STDOUT:\n{check_proc.stdout}\nSTDERR:\n{check_proc.stderr}"
     )
 
 

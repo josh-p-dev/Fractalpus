@@ -495,6 +495,7 @@ class ContradictionReportV1:
     conflicts: tuple[ContradictionPair, ...]
     all_pairs: tuple[ContradictionPair, ...]
     warnings: tuple[str, ...] = ()
+    philosophy_violations: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -511,6 +512,7 @@ class ContradictionReportV1:
             "conflicts": [p.to_dict() for p in self.conflicts],
             "all_pairs": [p.to_dict() for p in self.all_pairs],
             "warnings": list(self.warnings),
+            "philosophy_violations": list(self.philosophy_violations),
         }
 
 
@@ -1183,6 +1185,7 @@ def detect_contradictions(
     mode: str = "auto",
     s1_client: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
     s2_client: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
+    include_philosophy_audit: bool = True,
 ) -> ContradictionReportV1:
     """Detect semantic contradictions between candidate invariants and active beliefs.
 
@@ -1313,6 +1316,20 @@ def detect_contradictions(
     else:
         judge_mode = "offline_deterministic"
 
+    philosophy_violations: tuple[dict[str, Any], ...] = ()
+    if include_philosophy_audit:
+        try:
+            from fractalpus.auditor_cells.philosophy_violation_auditor import (
+                audit_philosophy_violations,
+            )
+
+            phil_report = audit_philosophy_violations(root, mode=norm_mode)
+            philosophy_violations = tuple(v.to_dict() for v in phil_report.violations)
+        except Exception as exc:
+            warnings.append(f"philosophy_audit_fallback:{type(exc).__name__}:{exc}")
+
+    summary["philosophy_violations"] = len(philosophy_violations)
+
     # Deduplicate warnings while preserving order.
     dedup_warnings = tuple(dict.fromkeys(warnings))
 
@@ -1330,6 +1347,7 @@ def detect_contradictions(
         conflicts=conflicts,
         all_pairs=tuple(all_pairs),
         warnings=dedup_warnings,
+        philosophy_violations=philosophy_violations,
     )
 
 

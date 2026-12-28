@@ -266,11 +266,16 @@ def _is_allowed_suspect_path(
 def extract_suspect_files(
     log_text: str,
     *,
-    max_files: int,
+    max_files: int | None = None,
     repo_root: Path | None = None,
     changed_files: Sequence[str] | None = None,
 ) -> tuple[list[str], int]:
-    """Extract deduplicated suspect file paths from CI failure logs, bounded by ``max_files``."""
+    """Extract deduplicated suspect file paths from CI failure logs.
+
+    Passes all valid deduplicated suspect files by default (no invented
+    ``sniper_max_files`` truncation); ``max_files`` is honored only if a caller
+    explicitly passes a non-negative integer bound.
+    """
     text = log_text or ""
     if not text:
         return [], 0
@@ -313,6 +318,8 @@ def extract_suspect_files(
         seen.add(path_str)
         unique_files.append(path_str)
 
+    if max_files is None:
+        return unique_files, 0
     limit = max(0, int(max_files))
     bounded = unique_files[:limit]
     truncated_count = max(0, len(unique_files) - limit)
@@ -510,14 +517,14 @@ def _emit_ci_triage_decision_effect(
 def _sanitize_sniper_files(
     suspect_files: Sequence[str],
     *,
-    max_files: int = 20,
+    max_files: int | None = None,
     repo_root: Path | None = None,
     changed_files: Sequence[str] | None = None,
 ) -> list[str]:
-    """Sanitize suspect paths into 1..max_files valid repo-relative POSIX paths."""
+    """Sanitize suspect paths into valid deduplicated repo-relative POSIX paths."""
     cleaned: list[str] = []
     seen: set[str] = set()
-    limit = max(1, int(max_files))
+    limit: int | None = max(1, int(max_files)) if max_files is not None else None
     root = Path(repo_root).resolve() if repo_root is not None else None
     enforce_repo_exists = bool(root is not None and (root / ".git").exists())
     changed_set: set[str] | None = None
@@ -543,7 +550,7 @@ def _sanitize_sniper_files(
             continue
         seen.add(norm.lower())
         cleaned.append(norm)
-        if len(cleaned) >= limit:
+        if limit is not None and len(cleaned) >= limit:
             break
     return cleaned or ["README.md"]
 
@@ -557,11 +564,12 @@ def build_ci_triage_sniper_cmd(
     repo_root: Path,
     worktree: str | None = None,
     suspect_files: Sequence[str] = (),
-    sniper_max_files: int = 20,
+    sniper_max_files: int | None = None,
     parent_cid: str = "",
     changed_files: Sequence[str] | None = None,
 ) -> list[str]:
     """Build a parser-valid ``fractalpus bus launch-sniper`` argv matching ``rescue.py``."""
+    _ = sniper_max_files
     safe_sha = re.sub(r"[^A-Za-z0-9_.-]+", "", str(head_sha)[:12]) or "unknown"
     safe_pr = re.sub(r"[^A-Za-z0-9_.-]+", "", str(pr_number)) or "0"
     slot = f"ci-triage-pr-{safe_pr}-{safe_sha}"[:48]
@@ -569,7 +577,7 @@ def build_ci_triage_sniper_cmd(
     target_root = str(worktree) if worktree else str(repo_root)
     sniper_files = _sanitize_sniper_files(
         suspect_files,
-        max_files=sniper_max_files,
+        max_files=None,
         repo_root=repo_root,
         changed_files=changed_files,
     )
@@ -1107,7 +1115,7 @@ class CITriageSniperV2:
             changed_files = self._extract_pr_changed_files(pr)
             suspect_files, truncated_count = extract_suspect_files(
                 log_snippet,
-                max_files=sniper_max_files,
+                max_files=None,
                 repo_root=self.repo_root,
                 changed_files=changed_files,
             )

@@ -28,7 +28,7 @@ Operational guide for **Project Ghost Hands (`MAX CUL v4`)** (`fractalpus/cul` +
 
 Under the **Rev-76 Standing Human Authority Envelope**, full autonomous actuation (isolated full-computer app automation, parallel research, live public HTTPS fetches with `BLOCKED_SSRF` fail-closed, real-browser E2E verification, and non-wall form/UI progression) is **default ON** with zero ceremony. Execution pauses **only** at the **5 immutable hard walls** (and `.ops/cul_kill_switch`), never via timid static HTML staging proxies.
 
-> **Zero-Slop Mandate:** **ZERO Web Cockpit UI** and **ZERO external Claude/Codex/Astra calls**. Reports are static, self-contained HTML/Markdown/JSON artifacts with verifiable receipts and fail-closed `DeliverableQAGate` (`DeliverableQAReceiptV1`).
+> **Zero-Slop Mandate:** **ZERO Web Cockpit UI** and **ZERO external Claude calls** (MITNC-1.0 Bucket A). Cross-family Codex/Astra multimodal QA is permitted per `skills/astra-sniper/SKILL.md`. Reports are static, self-contained HTML/Markdown/JSON artifacts with verifiable receipts and fail-closed `DeliverableQAGate` (`DeliverableQAReceiptV1`).
 
 ## 1. Zero-Ceremony Python Quickstart (`GhostHands`)
 
@@ -177,7 +177,7 @@ The Rev-76 **Standing Human Authority Envelope** supersedes legacy timid "zero a
 | `cul.allowed_tiers` | `["L0", "L1", "L2", "L3"]` | Org tiers permitted to invoke `fractalpus cul`. |
 | `cul.hwnd_allowlist` | `[]` | Explicitly allowlisted target window handles. |
 | `cul.process_allowlist` | `[]` | Explicitly allowlisted target process names. |
-| `cul.max_lease_ttl_sec` | `120` | Hard upper bound (seconds) on control leases. |
+| `cul.max_lease_ttl_sec` | `3600` | SSOT upper bound (seconds) on control leases (`fractalpus.config.json`). |
 | `cul.kill_switch_path` | `".ops/cul_kill_switch"` | Atomic kill-switch sentinel path. |
 | `cul.outcomes_log_path` | `".ops/cul_outcomes.jsonl"` | Append-only CUL outcome telemetry log. |
 

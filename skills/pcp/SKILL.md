@@ -7,13 +7,13 @@ description: Inspect, pin, or render the DRY Role + LevelN Post-Compaction Promp
 
 Compiled by `<PLUGIN_ROOT>/scripts/pcp_engine.py` with `fractalpus.config.json` placeholders: `{{MODEL_L0}}`, `{{MODEL_L1}}`, `{{MODEL_L2}}`, `{{MODEL_L3}}`, `{{MODEL_L3_SUBAGENT}}`, `{{MODEL_WORKER}}`, `{{MODEL_SUBAGENT}}`, `{{MODEL_PEER_SNIPER}}`, `{{MAX_PARALLEL_L3_PER_L2}}`, `{{MAX_SUBAGENTS_PER_L3}}`, `{{BANNED_MODELS}}`.
 
-## 1. Rev-80 Helium-First Placeholders & Dynamic Role Discovery (Zero Hardcoded Allowlists)
-- **Rev-80 Helium-First Lean Gearing (Zero-Carbon shipped defaults):** `{{MODEL_L0}}` resolves to `gemini-4-neon-xhigh` (zero Carbon recommendations); `L1` runs `gemini-helium-medium..gemini-4-neon-high` (default `gemini-helium-high`, highest `gemini-4-neon-high`); `L2` runs `gemini-helium-low..gemini-4-neon-low` (default `gemini-helium-medium`, ceiling `gemini-4-neon-medium`); `L3` runs `gemini-helium-low..gemini-helium-medium` (default `gemini-helium-medium`, ceiling `gemini-4-neon-low`); `L4`/workers/subagents default `gemini-helium-low`. Parallelism defaults to `#unlimited` (`null`) — zero invented slot caps.
+## 1. Model Placeholders & Dynamic Role Discovery (Zero Hardcoded Allowlists)
+- **Model & Topology SSOT:** Model defaults, gear ranges/ceilings, parallelism caps (`#unlimited` / `null` default), and `banned_models` are resolved from `fractalpus.config.json` / `.ops/fractalpus.json` (`models.*`, `gears.*`, `topology.*`, `banned_models`).
 - **Dynamic Composition Stack (`pcp/levels/*.md` × `pcp/roles/*.md`):**
   1. **Base (`pcp/base.md`):** Canonical 4-System Yin-Yang (Blood S0 + hosted `jev-1.16.0` S1 — never local/`$0` + OpenRouter `:floor` S2 + Agentic S2), Honesty Ladder, Bucket-A rails, Push-First Comms v2, and `DecisionEffectV1` rules.
   2. **Levels (`pcp/levels/{l0,l1,l2,l3,worker}.md`):**
-     - `l0`: Executive (`gemini-4-neon-xhigh`); 3-substrate orchestration (`bus launch --manifest`, `astra-pool`, `SquadProcess`/`HyperSquadRunner`).
-     - `l1`: Domain coordinator; AST-disjoint L2 fan-out; `<400K` rotation.
+     - `l0`: Executive (`{{MODEL_L0}}`); 3-substrate orchestration (`bus launch --manifest`, `astra-pool`, `SquadProcess`/`HyperSquadRunner`).
+     - `l1`: Domain coordinator; AST-disjoint L2 fan-out; `shift_budgets.*` rotation.
      - `l2`: Execution lead; Mode A L3 vs. `<=20`-file 1-hop `launch-sniper`; `l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0` (zero direct product edits, native `/swarm`, or `invoke_subagent(research)` at L0/L1/L2).
      - `l3`: Deepest tier (**hard `L4+` ceiling**); ONLY tier spawning native `/swarm` workers & leaf subagents (`l3_subagents_count >= 1`).
      - `worker`: Disjoint `/swarm` leaf author/verifier spawned only by L3.
@@ -32,11 +32,11 @@ Compiled by `<PLUGIN_ROOT>/scripts/pcp_engine.py` with `fractalpus.config.json` 
 PCP assembly hydrates live epistemic state alongside the static role/level layers:
 - **Bi-Temporal Cone Memory & Scars:** `fractalpus memory query` + AST-scoped `.ops/graveyard.jsonl` scars (bounded by `graveyard.inject_max_scars` / `inject_max_chars`) + `fractalpus architect cones`.
 - **C5 Arrival Tablets & Federated Packs:** Verified `Arrival Tablets` (`fractalpus epistemic`, `fractalpus genius-capsule inspect|verify`) and signed federated tablets hydrated fail-closed on hygiene/signatures.
-- **`ShiftCapsuleV1` (5-Gate SHA-256 Freshness Proof):** Compact handoff capsule (`fractalpus/shift_capsule.py`) guaranteeing fresh git/file digests across `<400K` shift rotations.
-- **Rev-82 Autonomic Brain (Zero Babysitting) & Cross-Organism Composition:** PCP layers instruct every tier (`L0..L3`) to autonomously engage Fractalpus's live organs on task triggers without waiting for human slash-command prompts — `/recover-intent`, SmartScripts (`fractalpus smartscripts run`, `fractalpus compose`), Jev S1 tuning + `SS-09..SS-11` (`fractalpus perturbation audit`), `reopen_radar`, blind-witness `DeliverableQAGate`, Ghost Hands (`fractalpus cul`), `<180s` `fractalpus upgrade --local-main --json`, and Push-First Comms v2 (`bus send|directory|inbox|done|rebind|retire|close-wave`; singleton `fractalpus autopilot` / `supervisor-daemon`; zero polling).
+- **`ShiftCapsuleV1` (5-Gate SHA-256 Freshness Proof):** Compact handoff capsule (`fractalpus/shift_capsule.py`) guaranteeing fresh git/file digests across `shift_budgets.*` shift rotations.
+- **Autonomic Brain (Zero Babysitting) & Cross-Organism Composition:** PCP layers instruct every tier (`L0..L3`) to autonomously engage Fractalpus's live organs on task triggers without waiting for human slash-command prompts — `/recover-intent`, SmartScripts (`fractalpus smartscripts run`, `fractalpus compose`), Jev S1 tuning + `SS-09..SS-11` (`fractalpus perturbation audit`), `reopen_radar`, blind-witness `DeliverableQAGate`, Ghost Hands (`fractalpus cul`), `<180s` `fractalpus upgrade --local-main --json`, and Push-First Comms v2 (`bus send|directory|inbox|done|rebind|retire|close-wave`; singleton `fractalpus autopilot` / `supervisor-daemon`; zero polling).
 
-## 4. Pre-Compaction Hook (`<400K`) & CLI (`scripts/pcp_engine.py`)
-- **`hooks/pcp_recovery_hook.py` & `hooks/shift_staleness_guard.py`:** `PreInvocation` O(1) offset check -> `{}` normally; injects compiled DRY PCP on `CHECKPOINT #1`; emits `[SHIFT_ROTATION_TRIGGER]` strictly below Antigravity's `~500K` compaction cliff (`0.32` yellow / `0.40` red context, `2.5/4.0 MB` transcript, `pcp_rotation_compactions=1`).
+## 4. Pre-Compaction Hook (`shift_budgets.*`) & CLI (`scripts/pcp_engine.py`)
+- **`hooks/pcp_recovery_hook.py` & `hooks/shift_staleness_guard.py`:** `PreInvocation` O(1) offset check -> `{}` normally; injects compiled DRY PCP on `CHECKPOINT #1`; emits `[SHIFT_ROTATION_TRIGGER]` based on the `shift_budgets.*` SSOT thresholds in `fractalpus.config.json` / `.ops/fractalpus.json`.
 - **Verified CLI Commands:**
 ```bash
 python -X utf8 "<PLUGIN_ROOT>/scripts/pcp_engine.py" inspect --cwd "<repo>" --conversation-id "<CID>"

@@ -1012,41 +1012,12 @@ def screen_duplicates_jev(
 
 
 def _detect_bloat_signals(title: str, body: str) -> list[str]:
-    """Detect multi-subsystem breadth and >20-file scope bloat signals."""
+    """Detect multi-subsystem breadth bloat signals (never hardcoded file-count caps)."""
     raw = f"{title}\n{body}"
     lowered = raw.lower()
     signals: list[str] = [
         name for name, pattern in _SUBSYSTEM_PATTERNS if pattern.search(lowered)
     ]
-
-    def _match_exceeds_file_limit(match: re.Match[str]) -> bool:
-        count = int(match.group("count"))
-        qual = (match.group("qual") or "").strip().lower()
-        plus = match.group("plus") or ""
-        if plus or qual in {"over", "more than"} or qual.startswith("more "):
-            return count >= 20
-        return count > 20
-
-    has_large_file_count = any(
-        _match_exceeds_file_limit(match) for match in _EXPLICIT_FILE_COUNT_RE.finditer(lowered)
-    )
-    if not has_large_file_count:
-        distinct_files: set[str] = set()
-        raw_no_urls = _URL_RE.sub(" ", raw)
-        for match in _FILE_PATH_RE.finditer(raw_no_urls):
-            candidate = match.group(0).strip(".,;:()[]{}\"'`")
-            if not candidate or "://" in candidate:
-                continue
-            ext = candidate.rsplit(".", 1)[-1].lower()
-            has_slash = ("/" in candidate) or ("\\" in candidate)
-            if has_slash or ext in _KNOWN_CODE_EXTENSIONS:
-                norm_path = candidate.replace("\\", "/").lower()
-                distinct_files.add(norm_path)
-        if len(distinct_files) > 20:
-            has_large_file_count = True
-
-    if has_large_file_count:
-        signals.append("file_count>20")
     return signals
 
 
@@ -1077,7 +1048,7 @@ def build_split_recommendation(
         "reason": reason,
         "detected_subsystems": subsystems,
         "suggested_action": (
-            "Split into smaller atomic sub-issues (<=20 files, single subsystem) "
+            "Split into smaller atomic sub-issues (single coherent objective, clear subsystem boundary) "
             "or plan via 'fractalpus gh-portal plan'."
         ),
         "atomicity_probability": prob_rounded,
@@ -1105,7 +1076,7 @@ def _score_atomicity_and_priority_local(
     combined = f"{title}\n{body}".lower()
     prio = _infer_priority_local(title, body)
     has_ac = any(k in combined for k in ("acceptance", "verify", "test", "criteria", "- [ ]"))
-    is_bloated = len(bloat_signals) >= 3 or "file_count>20" in bloat_signals
+    is_bloated = len(bloat_signals) >= 3
     atom_prob = 0.25 if is_bloated else (0.85 if has_ac else 0.7)
     is_atomic = atom_prob >= 0.5
     split_recommended = not is_atomic
@@ -1144,8 +1115,6 @@ def score_atomicity_and_priority_jev(
     scrubbed = scrub_issue_payload(title, body)
     bloat_signals = list(_detect_bloat_signals(scrubbed.title, scrubbed.body))
     file_count = len(disjoint_files) if disjoint_files is not None else 0
-    if file_count > 20 and "file_count>20" not in bloat_signals:
-        bloat_signals.append("file_count>20")
     if dry_run:
         return _score_atomicity_and_priority_local(
             scrubbed.title,
@@ -1181,7 +1150,8 @@ def score_atomicity_and_priority_jev(
             "id": "is_atomic",
             "type": "noul",
             "instructions": (
-                "Is this issue atomic (scoped to <=20 files with concrete, verifiable acceptance criteria)?"
+                "Is this issue atomic (single coherent objective, clear subsystem boundary, "
+                "and concrete verifiable acceptance criteria)?"
             ),
         }
     )
@@ -1208,8 +1178,6 @@ def score_atomicity_and_priority_jev(
         else:
             best_priority = max(_PRIORITY_CHOICES, key=lambda p: avg_probs[p])
         atom_prob = round(_extract_noul_prob(answers.get("is_atomic")), 4)
-        if file_count > 20 or "file_count>20" in bloat_signals:
-            atom_prob = min(atom_prob, 0.25)
         is_atomic = atom_prob >= 0.5
         split_recommended = not is_atomic
         split_recommendation = (

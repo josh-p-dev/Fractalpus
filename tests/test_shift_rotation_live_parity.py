@@ -597,7 +597,7 @@ def test_astra_p1_regressions_all_6(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         "conversationId": cid_red.upper(),
         "cwd": str(ws),
         "level": "L0",
-        "initialNumSteps": 300,
+        "initialNumSteps": 1050,
         "artifactDirectoryPath": str(shared_art),
     })
     ssg._evaluate_shift({

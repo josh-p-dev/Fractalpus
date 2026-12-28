@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+from .active_experiment_designer import (
+    ActiveExperimentDesigner,
+    ConformalRiskOracleProtocol,
+    DEFAULT_PROBE_MENU,
+    ExperimentStepReceipt,
+    ProbeValuation,
+    SequentialExperimentPlanReceipt,
+    VerificationProbe,
+)
 from .allocator import (
     AllocationDecision,
     ObservationResult,
@@ -24,11 +33,18 @@ from .manifest_compiler import compile_voi_scout_manifest, run_stage1_voi_scouti
 from .token_accounting import count_tokens_exact
 
 __all__ = [
+    "ActiveExperimentDesigner",
     "AllocationDecision",
+    "ConformalRiskOracleProtocol",
+    "DEFAULT_PROBE_MENU",
+    "ExperimentStepReceipt",
     "ObservationResult",
+    "ProbeValuation",
     "ScoutTarget",
+    "SequentialExperimentPlanReceipt",
     "StoppingReceipt",
     "TargetValuation",
+    "VerificationProbe",
     "VoIBenchmarkReport",
     "VoIBenchmarkTaskResult",
     "VoILoopResult",

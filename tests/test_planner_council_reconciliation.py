@@ -55,6 +55,8 @@ def test_craft_lenses_have_no_literal_ellipsis_placeholders() -> None:
         (lambda d: d.__setitem__("alternatives_rejected", ["..."]), "alternatives_rejected[0]"),
         (lambda d: d.__setitem__("invariants", []), "invariants"),
         (lambda d: d.__setitem__("verification", ["   "]), "verification[0]"),
+        (lambda d: d.__setitem__("verification", ["pytest <test_path>"]), "verification[0]"),
+        (lambda d: d.__setitem__("verification", ["pytest <...>"]), "verification[0]"),
         (lambda d: d["consumer_wiring_proof"].__setitem__("producer_paths", ["..."]), "consumer_wiring_proof.producer_paths[0]"),
         (lambda d: d["consumer_wiring_proof"].__setitem__("runtime_callers", ["TBD"]), "consumer_wiring_proof.runtime_callers[0]"),
         (lambda d: d["consumer_wiring_proof"].__setitem__("autonomic_trigger", "…"), "consumer_wiring_proof.autonomic_trigger"),
@@ -329,3 +331,102 @@ def test_invalid_max_rounds_fails_closed(tmp_path: Path) -> None:
     assert res.ok is False
     assert res.contract is None
     assert res.errors == ("invalid_max_rounds:0",)
+
+
+def test_a2_placeholder_critique_and_empty_override_fail_closed(tmp_path: Path) -> None:
+    def fake_llm_bad_critique(seat: str, _sys: str, _user_prompt: str) -> dict[str, Any]:
+        if seat == "a_1":
+            return _concrete_proposal()
+        return {"verdict": "SEALED", "critique": "...", **_concrete_proposal()}
+
+    res_critique = PlannerCouncilEngine(
+        repo_root=tmp_path,
+        llm_runner=fake_llm_bad_critique,
+        allow_live_clients=False,
+    ).run_council(
+        work_id="swc01-bad-critique",
+        repo="josh-p-dev/Fractalpus",
+        base_sha=BASE_SHA,
+        owned_globs=["fractalpus/planner_council/council.py"],
+        intent="Reject placeholder a_2 critique.",
+    )
+    assert res_critique.ok is False
+    assert res_critique.contract is None
+    assert any(err.startswith("a2_placeholder_output:critique") for err in res_critique.errors)
+
+    def fake_llm_empty_override(seat: str, _sys: str, _user_prompt: str) -> dict[str, Any]:
+        if seat == "a_1":
+            return _concrete_proposal()
+        return {"verdict": "SEALED", "critique": "Reviewed.", "verification": []}
+
+    res_empty = PlannerCouncilEngine(
+        repo_root=tmp_path,
+        llm_runner=fake_llm_empty_override,
+        allow_live_clients=False,
+    ).run_council(
+        work_id="swc01-empty-override",
+        repo="josh-p-dev/Fractalpus",
+        base_sha=BASE_SHA,
+        owned_globs=["fractalpus/planner_council/council.py"],
+        intent="Reject explicit empty override in a_2.",
+    )
+    assert res_empty.ok is False
+    assert res_empty.contract is None
+    assert any(err.startswith("a2_placeholder_output:verification") for err in res_empty.errors)
+
+
+@pytest.mark.parametrize(
+    ("astra_behavior", "expected_error_prefix"),
+    [
+        ({"verdict": "CONTESTED", "findings": ["P0 bypass"]}, "cross_family_not_sealed:CONTESTED"),
+        ({"verdict": "UNAVAILABLE", "findings": ["offline"]}, "cross_family_not_sealed:UNAVAILABLE"),
+        (RuntimeError("astra timeout"), "cross_family_failed:astra timeout"),
+    ],
+)
+def test_post_reconciliation_astra_failure_never_persists_contract(
+    tmp_path: Path,
+    astra_behavior: Any,
+    expected_error_prefix: str,
+) -> None:
+    def fake_llm(seat: str, _sys: str, user_prompt: str) -> dict[str, Any]:
+        payload = json.loads(user_prompt)
+        round_idx = payload["round"]
+        if seat == "a_1":
+            return _concrete_proposal(intent=f"Reconciled proposal round {round_idx}.")
+        if round_idx == 1:
+            return {
+                **_concrete_proposal(),
+                "verdict": "CONTESTED",
+                "critique": "Add explicit symlink guard invariant.",
+            }
+        return {
+            **payload["a1_proposal"],
+            "verdict": "SEALED",
+            "critique": "All P0 issues resolved in round 2.",
+        }
+
+    def fake_astra(_ctx: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(astra_behavior, Exception):
+            raise astra_behavior
+        return astra_behavior
+
+    out_path = tmp_path / ".ops" / "plan_contracts" / "must-not-exist.json"
+    res = PlannerCouncilEngine(
+        repo_root=tmp_path,
+        llm_runner=fake_llm,
+        astra_runner=fake_astra,
+        allow_live_clients=False,
+    ).run_council(
+        work_id="swc01-astra-fail",
+        repo="josh-p-dev/Fractalpus",
+        base_sha=BASE_SHA,
+        owned_globs=["hooks/guards/plan_contract_gate.py"],
+        intent="Ensure Astra failures prevent persistence.",
+        output_path=out_path,
+    )
+
+    assert res.ok is False
+    assert res.contract is None
+    assert res.rounds == 2
+    assert not out_path.exists()
+    assert expected_error_prefix in res.errors

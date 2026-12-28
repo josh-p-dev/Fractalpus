@@ -92,6 +92,7 @@ _PLACEHOLDER_EXACT_TOKENS: frozenset[str] = frozenset(
 )
 _ELLIPSIS_ONLY_RE = re.compile(r"^(?:\.{2,}|…+)$")
 _ANGLE_PLACEHOLDER_RE = re.compile(r"^<[^<>]+>$")
+_EMBEDDED_ANGLE_PLACEHOLDER_RE = re.compile(r"<(?:[A-Za-z_][A-Za-z0-9_.\-/]*|\.{2,}|…)>")
 
 LLMRunner = Callable[[str, str, str], Mapping[str, Any]]
 AstraRunner = Callable[[dict[str, Any]], Mapping[str, Any]]
@@ -153,6 +154,8 @@ def _is_placeholder_text(value: Any) -> bool:
         return True
     if _ANGLE_PLACEHOLDER_RE.match(stripped):
         return True
+    if _EMBEDDED_ANGLE_PLACEHOLDER_RE.search(stripped):
+        return True
     normalized = stripped.lower().rstrip(".:;,!?")
     return normalized in _PLACEHOLDER_EXACT_TOKENS
 
@@ -161,25 +164,31 @@ def _check_placeholder_str_list(
     raw: Any,
     field_name: str,
     *,
-    required: bool,
     offending: list[str],
 ) -> None:
     if not isinstance(raw, (list, tuple)):
-        if required or raw is not None:
-            offending.append(field_name)
+        offending.append(field_name)
         return
     if not raw:
-        if required:
-            offending.append(field_name)
+        offending.append(field_name)
         return
     for idx, item in enumerate(raw):
         if _is_placeholder_text(item):
             offending.append(f"{field_name}[{idx}]")
 
 
-def _find_placeholder_fields(payload: Mapping[str, Any], *, require_all: bool = True) -> list[str]:
+def _find_placeholder_fields(
+    payload: Mapping[str, Any],
+    *,
+    require_all: bool = True,
+    require_critique: bool = False,
+) -> list[str]:
     """Return field paths containing placeholder or empty values."""
     offending: list[str] = []
+
+    if require_critique or "critique" in payload:
+        if _is_placeholder_text(payload.get("critique")):
+            offending.append("critique")
 
     if require_all or "intent" in payload:
         if _is_placeholder_text(payload.get("intent")):
@@ -190,7 +199,6 @@ def _find_placeholder_fields(payload: Mapping[str, Any], *, require_all: bool = 
             _check_placeholder_str_list(
                 payload.get(list_field),
                 list_field,
-                required=require_all,
                 offending=offending,
             )
 
@@ -204,7 +212,6 @@ def _find_placeholder_fields(payload: Mapping[str, Any], *, require_all: bool = 
                     _check_placeholder_str_list(
                         cwp.get(sub_list),
                         f"consumer_wiring_proof.{sub_list}",
-                        required=require_all,
                         offending=offending,
                     )
             if require_all or "autonomic_trigger" in cwp:
@@ -377,11 +384,16 @@ class PlannerCouncilEngine:
         system_prompt: str,
         payload: dict[str, Any],
         require_all: bool,
+        require_critique: bool = False,
     ) -> tuple[dict[str, Any], list[str]]:
         """Invoke a council seat and retry once if placeholder/empty values are returned."""
         prompt = json.dumps(payload, indent=2, sort_keys=True)
         out = dict(llm_fn(seat, system_prompt, prompt))
-        bad_fields = _find_placeholder_fields(out, require_all=require_all)
+        bad_fields = _find_placeholder_fields(
+            out,
+            require_all=require_all,
+            require_critique=require_critique,
+        )
         if not bad_fields:
             return out, []
 
@@ -393,7 +405,11 @@ class PlannerCouncilEngine:
         )
         retry_prompt = json.dumps(retry_payload, indent=2, sort_keys=True)
         out = dict(llm_fn(seat, system_prompt, retry_prompt))
-        bad_fields = _find_placeholder_fields(out, require_all=require_all)
+        bad_fields = _find_placeholder_fields(
+            out,
+            require_all=require_all,
+            require_critique=require_critique,
+        )
         return out, bad_fields
 
     def run_council(
@@ -515,6 +531,7 @@ class PlannerCouncilEngine:
                     system_prompt=a2_system,
                     payload=a2_payload,
                     require_all=False,
+                    require_critique=True,
                 )
             except Exception as exc:
                 return CouncilRunResult(

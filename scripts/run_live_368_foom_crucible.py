@@ -1488,6 +1488,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_DISCOVERY_USD,
         help="Discovery USD cost charge applied to arm B (default: %(default)s).",
     )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=_REPO_ROOT,
+        help="Repository root path for preflight scans and budget ledger (default: %(default)s).",
+    )
     return parser
 
 
@@ -1527,6 +1533,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     try:
+        repo_root = args.repo_root
         seal = holdout_seal_sha256()
 
         if args.mode == "preflight":
@@ -1563,7 +1570,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             receipt_obj = run_24cluster_5arm_crucible(
                 mode="offline",
-                repo_root=_REPO_ROOT,
+                repo_root=repo_root,
                 holdout_seal=(args.holdout_seal.strip() if args.holdout_seal else None),
                 budget_spec=budget,
             )
@@ -1602,7 +1609,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             shared_spend_guard = SpendGuard(max_usd=args.max_usd)
             shared_ledger = _open_budget_ledger(
-                _REPO_ROOT / ".ops" / "budget.sqlite",
+                repo_root / ".ops" / "budget.sqlite",
                 args.max_usd,
             )
             call_llm = make_openrouter_caller(
@@ -1625,7 +1632,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             receipt_obj = run_24cluster_5arm_crucible(
                 mode="live",
-                repo_root=_REPO_ROOT,
+                repo_root=repo_root,
                 holdout_seal=(args.holdout_seal.strip() if args.holdout_seal else None),
                 budget_spec=budget,
                 arm_executor=arm_executor,
@@ -1646,7 +1653,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 2
             rev56_holdout = final_holdout(args.holdout_seal.strip())
             verify_clean_holdout_preflight(
-                _REPO_ROOT,
+                repo_root,
                 clusters=_rev56_view_to_fingerprint_clusters(rev56_holdout),
                 holdout_seal=args.holdout_seal.strip(),
             )

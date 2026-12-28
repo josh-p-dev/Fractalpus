@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 
@@ -34,6 +36,20 @@ from fractalpus.eval_firewall import SymmetricEProcess
 from fractalpus.octopus_ledger.emitter import PROVENANCE_LIVE, PROVENANCE_SYNTHETIC
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_crucible_cli_module() -> Any:
+    mod_name = "fractalpus_test_run_live_368_foom_crucible"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    script_path = _REPO_ROOT / "scripts" / "run_live_368_foom_crucible.py"
+    spec = importlib.util.spec_from_file_location(mod_name, script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def test_offline_24cluster_5arm_blinding_evalues_and_seal(tmp_path: Path) -> None:
@@ -245,10 +261,10 @@ def test_cli_live_mode_with_mocked_clients(
         JevCheckResult,
         LLMResponse,
     )
-    from scripts import run_live_368_foom_crucible as cli_mod
+
+    cli_mod = _load_crucible_cli_module()
 
     monkeypatch.setattr(cli_mod, "resolve_openrouter_key", lambda: "sk-test-mock-key")
-    monkeypatch.setattr(cli_mod, "_REPO_ROOT", tmp_path)
 
     llm_calls = 0
     jev_calls = 0
@@ -289,7 +305,7 @@ def test_cli_live_mode_with_mocked_clients(
     monkeypatch.setattr(cli_mod, "make_jev_caller", lambda **_kw: _mock_jev)
     monkeypatch.setattr(cli_mod, "make_blood_caller", lambda **_kw: _mock_blood)
 
-    rc = cli_mod.main(["--mode", "live", "--live", "--json"])
+    rc = cli_mod.main(["--mode", "live", "--live", "--repo-root", str(tmp_path), "--json"])
     assert rc == 0
     out = capsys.readouterr().out
     data = json.loads(out)
@@ -446,7 +462,8 @@ def test_legacy_holdout_preflight_detects_rev56_leakage(
         HOLDOUT_SEAL_SHA256,
         final_holdout,
     )
-    from scripts import run_live_368_foom_crucible as cli_mod
+
+    cli_mod = _load_crucible_cli_module()
 
     rev56_holdout = final_holdout(HOLDOUT_SEAL_SHA256)
     first_cid = rev56_holdout.cluster_ids[0]
@@ -458,9 +475,18 @@ def test_legacy_holdout_preflight_detects_rev56_leakage(
         json.dumps({"cluster_id": first_cid, "note": first_spec.get("task", "")}) + "\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(cli_mod, "_REPO_ROOT", tmp_path)
 
-    rc = cli_mod.main(["--mode", "holdout", "--holdout-seal", HOLDOUT_SEAL_SHA256, "--json"])
+    rc = cli_mod.main(
+        [
+            "--mode",
+            "holdout",
+            "--holdout-seal",
+            HOLDOUT_SEAL_SHA256,
+            "--repo-root",
+            str(tmp_path),
+            "--json",
+        ]
+    )
     assert rc == 2
     payload = json.loads(capsys.readouterr().out)
     assert payload["verdict"] == "CONTAMINATED"

@@ -103,7 +103,7 @@ def test_graveyard_memory_cone_and_session_end_uncorked() -> None:
 
     assert MAX_CONE_INJECTION_CHARS == 8192
     cone_sig = inspect.signature(inject_cone_memory)
-    assert cone_sig.parameters["max_chars"].default in (None, 8192)
+    assert cone_sig.parameters["max_chars"].default is None
 
     assert session_end_octopus_hook._MAX_TAIL_BYTES == 524288
     assert session_end_octopus_hook._MAX_TAIL_LINES == 2000

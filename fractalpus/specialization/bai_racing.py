@@ -623,6 +623,13 @@ class NormalMixtureBAIRacer:
         return cls.from_dict(raw)
 
 
+def run_persona_oracle_probe(**kwargs: Any) -> dict[str, Any]:
+    """Delegate to the live 4-arm divergent synthesis & anti-sycophancy oracle."""
+    from .live_persona_oracle import run_persona_oracle_probe as _run_oracle
+
+    return _run_oracle(**kwargs)
+
+
 __all__ = [
     "BAIEliminationReceiptV1",
     "DEFAULT_BAI_ALPHA",
@@ -634,5 +641,6 @@ __all__ = [
     "format_bai_arm_key",
     "normal_mixture_cs_width",
     "parse_bai_arm_key",
+    "run_persona_oracle_probe",
     "validate_bai_context_key",
 ]

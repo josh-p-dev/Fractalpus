@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -33,7 +34,26 @@ from fractalpus.budget.ledger import (
     InsufficientBudgetError,
     estimate_openrouter_cost_usd,
 )
+from fractalpus.infra.resilience import (
+    CircuitConfig,
+    CircuitOpenError,
+    CircuitRegistry,
+    ErrorClass,
+    _extract_retry_after,
+    _extract_status_code,
+    classify_error,
+)
 from fractalpus.intel.provider_router import normalize_budget_policy, select_provider_route
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def key_fingerprint(api_key: str | None) -> str:
+    """Return an opaque SHA-256 fingerprint for telemetry (zero key-prefix logging)."""
+    if not api_key:
+        return "none"
+    digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+    return f"sha256:{digest[:12]}"
 
 OPENROUTER_REFERER = "https://github.com/josh-p-dev/Fractalpus"
 OPENROUTER_TITLE = "Fractalpus"
@@ -384,6 +404,12 @@ class OpenRouterClient:
         agent_id: str = "embedded_intel",
         daily_budget_usd: float | str | None = None,
         auto_provider_routing: bool | None = None,
+        circuit_registry: CircuitRegistry | None = None,
+        circuit_name: str = "openrouter",
+        max_retries: int = 2,
+        retry_backoff_s: float = 0.25,
+        telemetry_callback: Callable[[str, dict[str, Any]], None] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._explicit_api_key = api_key
         self._secrets_path = secrets_path
@@ -407,6 +433,18 @@ class OpenRouterClient:
         self.auto_provider_routing: bool = (
             bool(auto_provider_routing) if auto_provider_routing is not None else True
         )
+        self._circuit_registry: CircuitRegistry = (
+            circuit_registry if circuit_registry is not None else CircuitRegistry()
+        )
+        self.circuit_name = str(circuit_name or "openrouter")
+        self._circuit_breaker = self._circuit_registry.get(
+            self.circuit_name,
+            CircuitConfig.for_provider(),
+        )
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_s = max(0.0, float(retry_backoff_s))
+        self._telemetry_callback = telemetry_callback
+        self._sleep_fn: Callable[[float], None] = sleep_fn
         self._accounting_lock = threading.Lock()
         self._reserved_usd: float = 0.0
         self.total_input_tokens: int = 0
@@ -614,6 +652,16 @@ class OpenRouterClient:
 
         return _SquadBudgetHook()
 
+    def _emit_telemetry(self, event: str, fields: Mapping[str, Any]) -> None:
+        """Emit structured LLM telemetry with zero key-prefix disclosure."""
+        payload = {"event": event, **dict(fields)}
+        _LOGGER.debug("%s %s", event, json.dumps(payload, sort_keys=True, default=str))
+        if self._telemetry_callback is not None:
+            try:
+                self._telemetry_callback(event, payload)
+            except Exception:
+                pass
+
     def _execute_completion(
         self,
         messages: Sequence[Mapping[str, Any]],
@@ -691,50 +739,164 @@ class OpenRouterClient:
                 )
             raise RuntimeError("openrouter_key_missing")
 
+        fp = key_fingerprint(api_key)
+        raw_resp: dict[str, Any] | None = None
         reserved_daily = 0.0
         reservation_id: str | None = None
-        if self.daily_budget_usd is not None or self.budget_ledger is not None:
-            est_usd = self._estimate_preflight_usd(outbound_messages, model)
+
+        for attempt in range(self.max_retries + 1):
             try:
-                reserved_daily, reservation_id = self._reserve_budget(est_usd)
-            except InsufficientBudgetError as exc:
+                permit = self._circuit_breaker.acquire(key=fp)
+            except CircuitOpenError as exc:
+                self._emit_telemetry(
+                    "llm_circuit_open",
+                    {
+                        "model": model,
+                        "key_fingerprint": fp,
+                        "attempt": attempt,
+                        "state": exc.state.value,
+                        "retry_after_s": exc.retry_after_s,
+                        "permanently_failed": exc.permanently_failed,
+                        "reason": exc.reason,
+                    },
+                )
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 if self.fail_open:
-                    err_text = str(exc)
-                    if not err_text.startswith("daily_budget_exceeded:"):
-                        err_text = f"budget_exceeded: {err_text}"
                     return (
                         IntelResult(
                             ok=False,
                             model=model,
                             latency_ms=latency_ms,
                             fallback_used=True,
-                            error=err_text,
+                            error=f"llm_circuit_open: {exc}",
                         ),
                         None,
                     )
                 raise
 
-        try:
-            raw_resp = self._post_chat_completions(payload, api_key=api_key)
-        except (urllib_error.URLError, urllib_error.HTTPError, TimeoutError, ValueError, OSError) as exc:
-            self._rollback_budget(reserved_daily, reservation_id, reason="http_error")
-            latency_ms = (time.perf_counter() - t0) * 1000.0
-            if self.fail_open:
-                return (
-                    IntelResult(
-                        ok=False,
-                        model=model,
-                        latency_ms=latency_ms,
-                        fallback_used=True,
-                        error=f"openrouter_request_failed: {exc}",
-                    ),
-                    None,
+            reserved_daily = 0.0
+            reservation_id = None
+            if self.daily_budget_usd is not None or self.budget_ledger is not None:
+                est_usd = self._estimate_preflight_usd(outbound_messages, model)
+                try:
+                    reserved_daily, reservation_id = self._reserve_budget(est_usd)
+                except InsufficientBudgetError as exc:
+                    self._circuit_breaker.release_without_outcome(permit)
+                    err_text = str(exc)
+                    if not err_text.startswith("daily_budget_exceeded:"):
+                        err_text = f"budget_exceeded: {err_text}"
+                    self._emit_telemetry(
+                        "llm_error",
+                        {
+                            "model": model,
+                            "key_fingerprint": fp,
+                            "attempt": attempt,
+                            "error_category": "budget_exceeded",
+                            "error": redact_egress_text(err_text),
+                        },
+                    )
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
+                    if self.fail_open:
+                        return (
+                            IntelResult(
+                                ok=False,
+                                model=model,
+                                latency_ms=latency_ms,
+                                fallback_used=True,
+                                error=err_text,
+                            ),
+                            None,
+                        )
+                    raise
+
+            try:
+                raw_resp = self._post_chat_completions(payload, api_key=api_key)
+                self._circuit_breaker.record_success(key=fp, permit=permit)
+                break
+            except (urllib_error.URLError, urllib_error.HTTPError, TimeoutError, ValueError, OSError) as exc:
+                self._rollback_budget(reserved_daily, reservation_id, reason="http_error")
+                reserved_daily = 0.0
+                reservation_id = None
+                error_class = classify_error(exc)
+                retry_after_s = _extract_retry_after(exc)
+                status_code = _extract_status_code(exc)
+                self._circuit_breaker.record_failure(
+                    error_class,
+                    key=fp,
+                    retry_after_s=retry_after_s,
+                    permit=permit,
                 )
-            raise
-        except BaseException:
-            self._rollback_budget(reserved_daily, reservation_id, reason="unexpected_error")
-            raise
+                is_retryable = (
+                    error_class in (ErrorClass.TRANSIENT, ErrorClass.RATE_LIMIT)
+                    and attempt < self.max_retries
+                )
+                redacted_err = redact_egress_text(str(exc))
+                if is_retryable:
+                    delay_s = (
+                        float(retry_after_s)
+                        if (retry_after_s is not None and retry_after_s > 0.0)
+                        else self.retry_backoff_s * (2**attempt)
+                    )
+                    self._emit_telemetry(
+                        "llm_retry",
+                        {
+                            "model": model,
+                            "key_fingerprint": fp,
+                            "attempt": attempt + 1,
+                            "max_retries": self.max_retries,
+                            "error_class": error_class.value,
+                            "status_code": status_code,
+                            "retry_after_s": retry_after_s,
+                            "delay_s": delay_s,
+                            "error": redacted_err,
+                        },
+                    )
+                    if delay_s > 0.0:
+                        self._sleep_fn(delay_s)
+                    continue
+
+                self._emit_telemetry(
+                    "llm_error",
+                    {
+                        "model": model,
+                        "key_fingerprint": fp,
+                        "attempt": attempt,
+                        "error_class": error_class.value,
+                        "status_code": status_code,
+                        "retry_after_s": retry_after_s,
+                        "error": redacted_err,
+                    },
+                )
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                if self.fail_open:
+                    return (
+                        IntelResult(
+                            ok=False,
+                            model=model,
+                            latency_ms=latency_ms,
+                            fallback_used=True,
+                            error=f"openrouter_request_failed: {exc}",
+                        ),
+                        None,
+                    )
+                raise
+            except BaseException:
+                self._rollback_budget(reserved_daily, reservation_id, reason="unexpected_error")
+                self._circuit_breaker.release_without_outcome(permit)
+                raise
+
+        if raw_resp is None:
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            return (
+                IntelResult(
+                    ok=False,
+                    model=model,
+                    latency_ms=latency_ms,
+                    fallback_used=True,
+                    error="openrouter_request_failed: empty_response",
+                ),
+                None,
+            )
 
         choices = raw_resp.get("choices") or []
         first_msg = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}

@@ -27,6 +27,7 @@ from fractalpus.release_train import (
     _run_git,
     compute_unreleased_user_facing_age,
     parse_commits,
+    run_organ_wiring_preflight,
     validate_semver,
 )
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
@@ -466,6 +467,28 @@ def _release_lock(lock_path: Path, owner_token: str) -> None:
             pass
 
 
+_LOCAL_UNTRACKED_ALLOWLIST: frozenset[str] = frozenset({"AGENTS.md", ".ops"})
+
+
+def _is_blocking_dirty_line(line: str) -> bool:
+    """Return True if a ``git status --porcelain`` line should block a release cut.
+
+    Tracked changes (``M``, ``A``, ``D``, ``R``, ``C``, ``U``) always fail closed —
+    including under ``.ops/`` or ``AGENTS.md``. Only local-only untracked artifacts
+    (``?? AGENTS.md``, ``?? .ops``, ``?? .ops/...``) are exempted.
+    """
+    stripped = line.rstrip("\r\n")
+    if not stripped.strip():
+        return False
+    status = stripped[:2]
+    rel_path = stripped[3:].strip().strip('"').replace("\\", "/")
+    if status == "??":
+        if rel_path in _LOCAL_UNTRACKED_ALLOWLIST or rel_path.startswith(".ops/"):
+            return False
+        return True
+    return True
+
+
 def _collect_git_snapshot(
     repo_root: Path,
     *,
@@ -481,9 +504,7 @@ def _collect_git_snapshot(
         dirty_lines = [
             line
             for line in status_proc.stdout.splitlines()
-            if line.strip()
-            and not line[3:].strip().startswith(".ops/")
-            and line[3:].strip() != ".ops"
+            if _is_blocking_dirty_line(line)
         ]
         is_dirty = bool(dirty_lines)
 
@@ -698,6 +719,7 @@ def run_release_train_tick(
     ci_checker: Callable[..., Mapping[str, Any]] | None = None,
     release_executor: Callable[[Path, str, str], dict[str, Any]] | None = None,
     publication_checker: Callable[[Path, str, str], Mapping[str, Any]] | None = None,
+    organ_wiring_checker: Callable[[Path], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute one fail-closed continuous micro-release train evaluation tick."""
     root = Path(repo_root).resolve()
@@ -918,40 +940,63 @@ def run_release_train_tick(
                 action_taken = "dry_run_would_cut"
                 status_str = "dry_run"
             else:
-                executor = release_executor or _default_release_executor
+                wiring_check_fn = organ_wiring_checker or run_organ_wiring_preflight
                 try:
-                    exec_res = executor(root, next_version, target_sha)
+                    if organ_wiring_checker is None:
+                        wiring_res = dict(wiring_check_fn(root, target_sha=target_sha))
+                    else:
+                        try:
+                            wiring_res = dict(wiring_check_fn(root, target_sha=target_sha))
+                        except TypeError:
+                            wiring_res = dict(wiring_check_fn(root))
                 except Exception as exc:
+                    wiring_res = {
+                        "ok": False,
+                        "reason": f"organ_wiring_exception:{type(exc).__name__}: {exc}",
+                    }
+                if not wiring_res.get("ok"):
                     ok = False
-                    exec_error = f"{type(exc).__name__}: {exc}"
-                    action_taken = "release_failed"
+                    exec_error = str(
+                        wiring_res.get("reason") or "organ_wiring_preflight_failed"
+                    )
+                    action_taken = "preflight_failed"
+                    skip_reason = "organ_wiring_failed"
                     status_str = "error"
                 else:
-                    if isinstance(exec_res, dict) and exec_res.get("ok") is True:
-                        new_last_cut_epoch = now_ts
-                        if exec_res.get("publication_verified") is True:
-                            action_taken = "release_cut"
-                            status_str = "ok"
-                            new_publication_state = "published"
-                            new_last_released_version = next_version
-                            new_last_released_sha = target_sha
-                            new_pending_version = None
-                            new_pending_sha = None
-                        else:
-                            action_taken = "publication_pending"
-                            status_str = "pending"
-                            new_publication_state = "pending"
-                            new_pending_version = next_version
-                            new_pending_sha = target_sha
-                    else:
+                    executor = release_executor or _default_release_executor
+                    try:
+                        exec_res = executor(root, next_version, target_sha)
+                    except Exception as exc:
                         ok = False
-                        exec_error = str(
-                            (exec_res or {}).get("error")
-                            if isinstance(exec_res, dict)
-                            else "release_executor_failed"
-                        )
+                        exec_error = f"{type(exc).__name__}: {exc}"
                         action_taken = "release_failed"
                         status_str = "error"
+                    else:
+                        if isinstance(exec_res, dict) and exec_res.get("ok") is True:
+                            new_last_cut_epoch = now_ts
+                            if exec_res.get("publication_verified") is True:
+                                action_taken = "release_cut"
+                                status_str = "ok"
+                                new_publication_state = "published"
+                                new_last_released_version = next_version
+                                new_last_released_sha = target_sha
+                                new_pending_version = None
+                                new_pending_sha = None
+                            else:
+                                action_taken = "publication_pending"
+                                status_str = "pending"
+                                new_publication_state = "pending"
+                                new_pending_version = next_version
+                                new_pending_sha = target_sha
+                        else:
+                            ok = False
+                            exec_error = str(
+                                (exec_res or {}).get("error")
+                                if isinstance(exec_res, dict)
+                                else "release_executor_failed"
+                            )
+                            action_taken = "release_failed"
+                            status_str = "error"
 
         receipt: dict[str, Any] = {
             "schema_version": "1.0",

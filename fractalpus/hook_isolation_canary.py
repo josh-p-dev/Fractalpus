@@ -395,6 +395,296 @@ def run_hook_isolation_canary(
     return result
 
 
+def stripped_path_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of ``base_env`` with ``PATH`` stripped to bare OS/GUI defaults."""
+    source = os.environ if base_env is None else base_env
+    env = {k: v for k, v in source.items() if k.upper() != "PATH"}
+    if os.name == "nt":
+        sys_root = env.get("SystemRoot") or env.get("SYSTEMROOT") or os.environ.get("SystemRoot") or r"C:\Windows"
+        env["PATH"] = f"{sys_root}\\System32;{sys_root}"
+    else:
+        env["PATH"] = "/usr/bin:/bin"
+    return env
+
+
+def _parse_hook_timeout(raw_timeout: Any, fallback: float) -> float:
+    """Return a positive finite timeout in seconds, falling back when omitted/invalid."""
+    if (
+        isinstance(raw_timeout, (int, float))
+        and not isinstance(raw_timeout, bool)
+        and raw_timeout > 0
+        and raw_timeout != float("inf")
+        and raw_timeout == raw_timeout
+    ):
+        return float(raw_timeout)
+    return float(fallback)
+
+
+def _collect_hooks_json_command_specs(
+    hooks_json: dict[str, Any],
+    *,
+    default_timeout: float = 15.0,
+) -> list[dict[str, Any]]:
+    """Collect enabled hook command specs including configured ``timeout`` budgets."""
+    out: list[dict[str, Any]] = []
+    for entry_name, entry in hooks_json.items():
+        if not isinstance(entry, dict) or not bool(entry.get("enabled", True)):
+            continue
+        for event_name, items in entry.items():
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                item_timeout = _parse_hook_timeout(item.get("timeout"), default_timeout)
+                if isinstance(item.get("command"), str):
+                    out.append(
+                        {
+                            "entry": str(entry_name),
+                            "event": str(event_name),
+                            "command": item["command"],
+                            "timeout": item_timeout,
+                        }
+                    )
+                nested = item.get("hooks")
+                if isinstance(nested, list):
+                    for sub in nested:
+                        if isinstance(sub, dict) and isinstance(sub.get("command"), str):
+                            sub_timeout = _parse_hook_timeout(sub.get("timeout"), item_timeout)
+                            out.append(
+                                {
+                                    "entry": str(entry_name),
+                                    "event": str(event_name),
+                                    "command": sub["command"],
+                                    "timeout": sub_timeout,
+                                }
+                            )
+    return out
+
+
+def _collect_hooks_json_commands(hooks_json: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """Collect ``(entry_name, event_name, command)`` tuples for enabled hooks in ``hooks.json``."""
+    return [
+        (str(spec["entry"]), str(spec["event"]), str(spec["command"]))
+        for spec in _collect_hooks_json_command_specs(hooks_json)
+    ]
+
+
+def _validate_pre_tool_use_stdout(stdout_bytes: bytes) -> tuple[bool, str | None]:
+    """Fail closed unless a benign PreToolUse hook returns a valid non-deny JSON object."""
+    text = (stdout_bytes or b"").decode("utf-8", errors="replace").strip()
+    if not text:
+        return False, "pre_tool_use_empty_stdout"
+    try:
+        response = json.loads(text)
+    except ValueError:
+        return False, "pre_tool_use_invalid_json"
+    if not isinstance(response, dict):
+        return False, "pre_tool_use_stdout_not_object"
+    nested = response.get("hookSpecificOutput") or {}
+    if not isinstance(nested, dict):
+        return False, "pre_tool_use_invalid_hook_specific_output"
+    decisions = {
+        str(obj.get(key, "")).strip().lower()
+        for obj in (response, nested)
+        for key in ("decision", "permissionDecision")
+        if key in obj and obj.get(key) is not None
+    }
+    if decisions & {"deny", "block"}:
+        return False, "pre_tool_use_returned_deny"
+    return True, None
+
+
+def _benign_payload_for_event(event_name: str, workspace: Path) -> dict[str, Any]:
+    ws = str(workspace)
+    payload: dict[str, Any] = {
+        "cwd": ws,
+        "workspacePaths": [ws],
+        "level": "L3",
+    }
+    if event_name == "PreToolUse":
+        payload["toolCall"] = {"name": "run_command", "args": {"CommandLine": "echo hello"}}
+    elif event_name == "PostToolUse":
+        payload["toolCall"] = {"name": "run_command", "args": {"CommandLine": "echo hello"}}
+        payload["toolResult"] = {"ok": True}
+    return payload
+
+
+def _run_shell_command_under_stripped_path(
+    command: str,
+    plugin_root: Path,
+    env: dict[str, str],
+    payload: dict[str, Any],
+    *,
+    timeout: float = 15.0,
+) -> subprocess.CompletedProcess[bytes]:
+    """Execute one ``hooks.json`` command via ``cmd /c`` (Windows) or ``sh -c`` (POSIX)."""
+    encoded = json.dumps(payload).encode("utf-8")
+    if os.name == "nt":
+        comspec = (
+            env.get("COMSPEC")
+            or env.get("ComSpec")
+            or os.environ.get("COMSPEC")
+            or r"C:\Windows\System32\cmd.exe"
+        )
+        # Pass a raw command line string with shell=False so Python does not escape
+        # embedded double quotes as \" (which cmd.exe does not understand).
+        return subprocess.run(
+            f'"{comspec}" /d /c "{command}"',
+            cwd=str(plugin_root),
+            env=env,
+            input=encoded,
+            shell=False,
+            **windows_silent_subprocess_kwargs(),
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    return subprocess.run(
+        ["sh", "-c", command],
+        cwd=str(plugin_root),
+        env=env,
+        input=encoded,
+        shell=False,
+        **windows_silent_subprocess_kwargs(),
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def run_stripped_path_hook_canary(
+    plugin_root: Path | str,
+    *,
+    hooks_json_path: Path | str | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Execute installed ``hooks.json`` commands under stripped OS/GUI ``PATH`` and fail closed."""
+    root = Path(plugin_root).resolve()
+    manifest = Path(hooks_json_path) if hooks_json_path is not None else (root / "hooks.json")
+    env = stripped_path_env()
+    if not manifest.is_file():
+        return {
+            "ok": False,
+            "hooks_json": str(manifest),
+            "stripped_path": env["PATH"],
+            "checked_count": 0,
+            "failed_count": 1,
+            "error": "hooks_json_missing",
+            "results": [],
+        }
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError) as exc:
+        return {
+            "ok": False,
+            "hooks_json": str(manifest),
+            "stripped_path": env["PATH"],
+            "checked_count": 0,
+            "failed_count": 1,
+            "error": f"invalid_hooks_json: {type(exc).__name__}",
+            "results": [],
+        }
+    if not isinstance(data, dict):
+        return {
+            "ok": False,
+            "hooks_json": str(manifest),
+            "stripped_path": env["PATH"],
+            "checked_count": 0,
+            "failed_count": 1,
+            "error": "hooks_json_not_object",
+            "results": [],
+        }
+
+    entries = _collect_hooks_json_command_specs(data, default_timeout=timeout)
+    if not entries:
+        return {
+            "ok": False,
+            "hooks_json": str(manifest),
+            "stripped_path": env["PATH"],
+            "checked_count": 0,
+            "failed_count": 1,
+            "error": "no_enabled_hook_commands",
+            "results": [],
+        }
+
+    unique_cmds: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for spec in entries:
+        key = (str(spec["event"]), str(spec["command"]))
+        if key not in seen:
+            seen.add(key)
+            unique_cmds.append(spec)
+
+    results: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(
+        prefix="fractalpus-stripped-path-", ignore_cleanup_errors=True
+    ) as workspace:
+        ws = Path(workspace)
+        (ws / ".git").mkdir()
+        run_env = dict(env)
+        run_env.update(
+            PYTHONPATH="",
+            PYTHONNOUSERSITE="1",
+            HOME=workspace,
+            USERPROFILE=workspace,
+            PLUGIN_ROOT=str(root),
+            FRACTALPUS_ROOT=str(root),
+            FRACTALPUS_NO_AUTO_PLUGIN_SYNC="1",
+            FRACTALPUS_DISABLE_NATIVE_HOOKS="1",
+            FRACTALPUS_OPS_DIR=str(ws / ".ops"),
+            FRACTALPUS_USER_CONFIG=str(ws / "config.json"),
+        )
+        for spec in unique_cmds:
+            entry_name = str(spec["entry"])
+            event_name = str(spec["event"])
+            cmd = str(spec["command"])
+            cmd_timeout = float(spec["timeout"])
+            row: dict[str, Any] = {
+                "entry": entry_name,
+                "event": event_name,
+                "command": cmd,
+                "timeout": cmd_timeout,
+                "ok": False,
+                "exit_code": None,
+                "error": None,
+            }
+            try:
+                proc = _run_shell_command_under_stripped_path(
+                    cmd,
+                    root,
+                    run_env,
+                    _benign_payload_for_event(event_name, ws),
+                    timeout=cmd_timeout,
+                )
+                row["exit_code"] = proc.returncode
+                if proc.returncode == 0:
+                    if event_name == "PreToolUse":
+                        ok_json, err_code = _validate_pre_tool_use_stdout(proc.stdout)
+                        if ok_json:
+                            row["ok"] = True
+                        else:
+                            row["error"] = err_code
+                    else:
+                        row["ok"] = True
+                else:
+                    stderr_text = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+                    row["error"] = stderr_text[:240] or f"exit_status_{proc.returncode}"
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                row["error"] = type(exc).__name__
+            results.append(row)
+
+    failed_count = sum(1 for r in results if not r["ok"])
+    return {
+        "ok": failed_count == 0,
+        "hooks_json": str(manifest),
+        "stripped_path": env["PATH"],
+        "checked_count": len(results),
+        "failed_count": failed_count,
+        "results": results,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plugin-root", type=Path, default=Path.cwd())
@@ -405,6 +695,11 @@ def main() -> int:
         action="store_true",
         help="Require native-enabled deny-parity probes to pass against a staged native hook binary.",
     )
+    parser.add_argument(
+        "--verify-stripped-path",
+        action="store_true",
+        help="Execute installed hooks.json commands under stripped OS/GUI PATH and fail closed.",
+    )
     parser.add_argument("--native-bin", type=Path, default=None)
     args = parser.parse_args()
     result = run_hook_isolation_canary(
@@ -414,6 +709,10 @@ def main() -> int:
     )
     result["violations"] = audit_hooks_pure_stdlib(args.plugin_root / "hooks")
     result["ok"] = result["ok"] and not result["violations"]
+    if args.verify_stripped_path:
+        stripped = run_stripped_path_hook_canary(args.plugin_root)
+        result["stripped_path_canary"] = stripped
+        result["ok"] = result["ok"] and bool(stripped["ok"])
     print(json.dumps(result, indent=None if args.json else 2))
     return int(args.strict and not result["ok"])
 

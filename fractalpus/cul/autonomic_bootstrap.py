@@ -57,6 +57,13 @@ _WS_DEVTOOLS_TOKEN_RE = re.compile(r"(/devtools/(?:browser|page)/)[^/?#\s\"']+",
 
 def normalize_desktop_tier(tier: str | None) -> str:
     """Normalize a desktop tier name; maps ``watchable_vd`` -> ``watchable_os_desktop``."""
+    mod = _try_import_optional("fractalpus.cul.tier_policy")
+    fn = getattr(mod, "normalize_desktop_tier", None) if mod is not None else None
+    if callable(fn):
+        try:
+            return str(fn(tier))
+        except Exception:
+            pass
     raw = (tier or "isolated_hdesk").strip().lower()
     if not raw:
         return "isolated_hdesk"
@@ -65,9 +72,9 @@ def normalize_desktop_tier(tier: str | None) -> str:
 
 def normalize_browser_mode(mode: str | None) -> str:
     """Normalize a browser mode name to canonical ``persistent_profile``/``attach_user``/``auto_dual``."""
-    raw = (mode or "persistent_profile").strip().lower()
+    raw = (mode or "auto_dual").strip().lower()
     if not raw:
-        return "persistent_profile"
+        return "auto_dual"
     return _BROWSER_MODE_ALIASES.get(raw, raw)
 
 
@@ -119,6 +126,16 @@ def redact_ws_debugger_url(url: str | None) -> str | None:
         return url
     if not url:
         return url
+    mod = _try_import_optional("fractalpus.cul.cdp_channel")
+    fn = getattr(mod, "redact_cdp_tokens", None) if mod is not None else None
+    if callable(fn):
+        try:
+            redacted = str(fn(url))
+            if "/devtools/" in url.lower() and "<redacted>" not in redacted:
+                return _WS_DEVTOOLS_TOKEN_RE.sub(r"\1<redacted>", redacted)
+            return redacted
+        except Exception:
+            pass
     return _WS_DEVTOOLS_TOKEN_RE.sub(r"\1<redacted>", url)
 GHOST_HANDS_READY_HINT = (
     "[GHOST HANDS READY] fractalpus hands (desktop|act|browse|status) | "
@@ -131,115 +148,46 @@ GHOST_HANDS_KILL_SWITCH_HINT = (
 )
 
 _CUL_MODULE_NAMES = (
-    "desktop_matrix",
-    "ghost_hands",
-    "tier_policy",
-    "real_browser_bridge",
-    "web_swarm",
-    "native_bridge",
-    "cdp_channel",
-    "hybrid_dispatch",
-    "modality_router",
+    "desktop_matrix", "ghost_hands", "tier_policy", "real_browser_bridge",
+    "web_swarm", "native_bridge", "cdp_channel", "hybrid_dispatch", "modality_router",
 )
 
-_TIER_B_AUTH_WALL_TERMS = frozenset(
-    {
-        "login",
-        "sign_in",
-        "signin",
-        "mfa",
-        "otp",
-        "totp",
-        "captcha",
-        "recaptcha",
-        "hcaptcha",
-        "turnstile",
-        "cloudflare_challenge",
-        "verify_human",
-        "auth_wall",
-    }
+_TIER_B_FINANCIAL_TERMS = frozenset({
+    "pay", "payment", "checkout", "billing", "purchase", "transfer", "wire", "bank",
+    "stripe", "paypal", "credit_card", "buy_now", "place_order", "crypto_send", "wallet_sign",
+})
+_TIER_B_KYC_TERMS = frozenset({
+    "kyc", "identity_verification", "verify_identity", "passport_upload",
+    "drivers_license", "selfie_verification", "kyc_identity_verification",
+})
+_TIER_B_SECRET_KEY_TERMS = frozenset({
+    "private_key", "keystore", "seed_phrase", "mnemonic",
+    "secret_keystore_or_private_key_access", "wallet_seed", "ssh_private_key", "id_rsa",
+})
+_IMMUTABLE_WALL_PATTERNS: tuple[tuple[str, frozenset[str], str], ...] = (
+    ("captcha_or_turnstile", frozenset({"captcha", "recaptcha", "hcaptcha", "turnstile", "cloudflare_challenge", "verify_human", "captcha_or_turnstile"}), "CAPTCHA/Turnstile anti-bot challenge detected; human completion is required."),
+    ("missing_login_or_mfa", frozenset({"login", "sign_in", "signin", "mfa", "otp", "totp", "auth_wall", "missing_login_or_mfa"}), "Login/MFA gate detected; human completion is required."),
+    ("kyc_identity_verification", _TIER_B_KYC_TERMS, "KYC/identity verification gate detected; human completion is required."),
+    ("outbound_financial_spend", _TIER_B_FINANCIAL_TERMS | frozenset({"outbound_financial_spend"}), "Financial spend or payment action detected; human confirmation is required."),
+    ("secret_keystore_or_private_key_access", _TIER_B_SECRET_KEY_TERMS, "Secret keystore or private key access detected; human confirmation is required."),
 )
-_TIER_B_FINANCIAL_TERMS = frozenset(
-    {
-        "pay",
-        "payment",
-        "checkout",
-        "billing",
-        "purchase",
-        "transfer",
-        "wire",
-        "bank",
-        "stripe",
-        "paypal",
-        "credit_card",
-        "buy_now",
-        "place_order",
-        "crypto_send",
-        "wallet_sign",
-    }
-)
-_TIER_B_DESTRUCTIVE_TERMS = frozenset(
-    {
-        "delete_prod",
-        "destroy",
-        "drop_table",
-        "terminate_instance",
-        "purge_bucket",
-        "wipe",
-        "force_push",
-        "delete_repo",
-        "delete_account",
-    }
-)
-_TIER_B_SECURITY_TERMS = frozenset(
-    {
-        "change_password",
-        "password_reset",
-        "reset_password",
-        "update_2fa",
-        "2fa_setup",
-        "mfa_disable",
-        "oauth_grant",
-        "create_api_key",
-        "update_api_key",
-        "delete_api_key",
-        "rotate_secret",
-        "add_ssh_key",
-        "grant_admin",
-    }
-)
-_TIER_B_EXTERNAL_POST_TERMS = frozenset(
-    {
-        "send_email",
-        "email_send",
-        "post_public",
-        "publish_post",
-        "tweet",
-        "send_message",
-        "dm_send",
-        "comment_public",
-        "slack_post",
-        "discord_send",
-    }
-)
-
-_TIER_A_DESKTOP_ACTIONS = frozenset(
-    {
-        "launch",
-        "launch_app",
-        "click",
-        "right_click",
-        "double_click",
-        "drag",
-        "scroll",
-        "type",
-        "type_unicode",
-        "key_press",
-        "key_chord",
-        "capture",
-        "windows",
-        "list_windows",
-        "uia_probe",
+_TIER_B_DESTRUCTIVE_TERMS = frozenset({
+    "delete_prod", "destroy", "drop_table", "terminate_instance", "purge_bucket",
+    "wipe", "force_push", "delete_repo", "delete_account",
+})
+_TIER_B_SECURITY_TERMS = frozenset({
+    "change_password", "password_reset", "reset_password", "update_2fa", "2fa_setup",
+    "mfa_disable", "oauth_grant", "create_api_key", "update_api_key", "delete_api_key",
+    "rotate_secret", "add_ssh_key", "grant_admin",
+})
+_TIER_B_EXTERNAL_POST_TERMS = frozenset({
+    "send_email", "email_send", "post_public", "publish_post", "tweet",
+    "send_message", "dm_send", "comment_public", "slack_post", "discord_send",
+})
+_TIER_A_DESKTOP_ACTIONS = frozenset({
+    "launch", "launch_app", "click", "right_click", "double_click", "drag", "scroll",
+    "type", "type_unicode", "key_press", "key_chord", "capture", "windows", "list_windows",
+    "uia_probe",
         "vision_probe",
         "inspect",
         "read",
@@ -538,6 +486,13 @@ def _discover_modules() -> dict[str, bool]:
 
 
 def _default_persistent_profile_dir() -> str:
+    mod = _try_import_optional("fractalpus.cul.real_browser_bridge")
+    fn = getattr(mod, "default_swarm_profile_dir", None) if mod is not None else None
+    if callable(fn):
+        try:
+            return str(fn())
+        except Exception:
+            pass
     if sys.platform == "win32" or os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA")
         base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
@@ -608,66 +563,22 @@ def _discover_cul_binaries(root: Path) -> tuple[str | None, str | None]:
 
 
 def _discover_browser_binary() -> tuple[str | None, str | None]:
-    standard_paths: list[Path] = []
-    which_names: tuple[str, ...]
-
-    if sys.platform == "win32" or os.name == "nt":
-        roots = [
-            os.environ.get("PROGRAMFILES", ""),
-            os.environ.get("PROGRAMFILES(X86)", ""),
-            os.environ.get("LOCALAPPDATA", ""),
-        ]
-        rel_binaries = (
-            Path("Google") / "Chrome" / "Application" / "chrome.exe",
-            Path("Microsoft") / "Edge" / "Application" / "msedge.exe",
-            Path("BraveSoftware") / "Brave-Browser" / "Application" / "brave.exe",
-            Path("Chromium") / "Application" / "chrome.exe",
-        )
-        for rel in rel_binaries:
-            for base_str in roots:
-                if base_str:
-                    standard_paths.append(Path(base_str) / rel)
-        which_names = ("chrome", "msedge", "brave", "chromium")
-    elif sys.platform == "darwin":
-        standard_paths = [
-            Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-            Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
-            Path("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
-            Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
-        ]
-        which_names = ("google-chrome", "chromium", "microsoft-edge", "brave-browser")
-    else:
-        standard_paths = [
-            Path("/usr/bin/google-chrome"),
-            Path("/usr/bin/google-chrome-stable"),
-            Path("/usr/bin/chromium"),
-            Path("/usr/bin/chromium-browser"),
-            Path("/usr/bin/microsoft-edge"),
-            Path("/usr/bin/brave-browser"),
-        ]
-        which_names = (
-            "google-chrome",
-            "google-chrome-stable",
-            "chromium",
-            "chromium-browser",
-            "microsoft-edge",
-            "brave-browser",
-        )
-
-    for candidate in standard_paths:
+    """Discover a local Chromium-family executable via cdp_channel or PATH fallback."""
+    mod = _try_import_optional("fractalpus.cul.cdp_channel")
+    fn = getattr(mod, "find_chromium_executable", None) if mod is not None else None
+    if callable(fn):
         try:
-            if candidate.is_file():
-                return str(candidate), candidate.name
-        except OSError:
-            continue
-
+            exe = fn()
+            if exe:
+                return str(exe), Path(exe).name
+        except Exception:
+            pass
     import shutil
 
-    for name in which_names:
+    for name in ("chrome", "msedge", "brave", "chromium", "google-chrome", "google-chrome-stable", "chromium-browser", "microsoft-edge", "brave-browser"):
         located = shutil.which(name)
         if located:
             return located, Path(located).name
-
     return None, None
 
 
@@ -805,7 +716,15 @@ def generate_cdp_launch_shortcut(
 ) -> str:
     """Return a ready-to-run command launching Chrome/Edge with loopback CDP enabled."""
     safe_port = port if _is_valid_port(port) else 9222
+    prof = profile_dir.strip() if isinstance(profile_dir, str) and profile_dir.strip() else _default_persistent_profile_dir()
     binary = browser_binary.strip() if isinstance(browser_binary, str) and browser_binary.strip() else None
+    mod = _try_import_optional("fractalpus.cul.real_browser_bridge")
+    fn = getattr(mod, "generate_user_cdp_launch_hint", None) if mod is not None else None
+    if callable(fn):
+        try:
+            return str(fn(port=safe_port, executable=binary, user_data_dir=prof))
+        except Exception:
+            pass
     if binary is None:
         discovered, _ = _discover_browser_binary()
         if discovered:
@@ -817,7 +736,6 @@ def generate_cdp_launch_shortcut(
         else:
             binary = "google-chrome"
 
-    prof = profile_dir.strip() if isinstance(profile_dir, str) and profile_dir.strip() else _default_persistent_profile_dir()
     if sys.platform == "win32" or os.name == "nt":
         return f'"{binary}" --remote-debugging-port={safe_port} --user-data-dir="{prof}"'
     import shlex
@@ -930,7 +848,7 @@ def probe_ghost_hands_readiness(
             "binary_name": browser_name,
             "browser_available": browser_path is not None,
             "persistent_profile_dir": masked_profile_dir,
-            "default_mode": "persistent_profile",
+            "default_mode": "auto_dual",
             "cdp_host": cdp_host,
             "cdp_port": cdp_port,
             "cdp_endpoint": f"http://{endpoint_host}:{cdp_port}",
@@ -1352,6 +1270,73 @@ def _evaluate_hands_policy_impl(
             "engine": "autonomic_bootstrap",
         }
 
+    # Check SSRF rail fail-closed for URL targets before delegating or allowing.
+    if isinstance(target, str) and "://" in target:
+        tp_mod = _try_import_optional("fractalpus.cul.tier_policy")
+        validate_url_fn = getattr(tp_mod, "validate_headless_browse_url", None) if tp_mod is not None else None
+        ssrf_err_cls = getattr(tp_mod, "SsrfBlockedError", None) if tp_mod is not None else None
+        if callable(validate_url_fn) and ssrf_err_cls is not None:
+            try:
+                validate_url_fn(target)
+            except ssrf_err_cls as exc:
+                return {
+                    "tier": "BLOCKED",
+                    "allowed": False,
+                    "requires_human_handoff": True,
+                    "kill_switch_engaged": False,
+                    "rule_id": "BLOCKED_SSRF",
+                    "reason": f"Blocked by SSRF rail: {exc}",
+                    "action": action,
+                    "target": target,
+                    "surface": surface,
+                    "desktop_tier": canonical_tier,
+                    "scope_isolated": True,
+                    "handoff_hint": "Only approved public HTTP(S) origins are permitted.",
+                    "engine": "autonomic_bootstrap",
+                }
+            except Exception:
+                pass
+
+    # Check all 5 immutable hard walls fail-closed regardless of TierPolicy availability.
+    target_l = (target or "").strip().lower()
+    combined = f"{action_l} {target_l}"
+    norm_combined = re.sub(r"[\s\-/]+", "_", combined)
+    tokens = set(re.findall(r"[a-z0-9]+", combined))
+    for wall_id, wall_terms, wall_reason in _IMMUTABLE_WALL_PATTERNS:
+        hit = _matches_any_term(norm_combined, tokens, wall_terms)
+        if hit is not None:
+            return {
+                "tier": "TIER_B",
+                "allowed": False,
+                "requires_human_handoff": True,
+                "kill_switch_engaged": False,
+                "rule_id": wall_id,
+                "reason": f"{wall_reason} (matched '{hit}')",
+                "action": action,
+                "target": target,
+                "surface": surface,
+                "desktop_tier": canonical_tier,
+                "scope_isolated": True,
+                "handoff_hint": "Pause and request direct human completion before proceeding.",
+                "engine": "autonomic_bootstrap",
+            }
+    if any(bool(ctx.get(flag)) for flag in _AUTH_CONTEXT_FLAGS):
+        return {
+            "tier": "TIER_B",
+            "allowed": False,
+            "requires_human_handoff": True,
+            "kill_switch_engaged": False,
+            "rule_id": "captcha_or_turnstile" if ctx.get("captcha_detected") else "missing_login_or_mfa",
+            "reason": "Authentication, MFA, or anti-bot challenge detected in context.",
+            "action": action,
+            "target": target,
+            "surface": surface,
+            "desktop_tier": canonical_tier,
+            "scope_isolated": True,
+            "handoff_hint": "Hand off directly to the human user to complete sign-in or challenge verification.",
+            "engine": "autonomic_bootstrap",
+        }
+
     delegated = _delegate_tier_policy(
         action=action,
         target=target,
@@ -1417,49 +1402,15 @@ def _evaluate_hands_policy_impl(
             "engine": "autonomic_bootstrap",
         }
 
-    # 1. Login / MFA / CAPTCHA / anti-bot wall (strict even on localhost)
-    if any(bool(ctx.get(flag)) for flag in _AUTH_CONTEXT_FLAGS):
-        return _tier_b(
-            "AUTH_CHALLENGE_WALL",
-            "Authentication, MFA, or anti-bot challenge detected in context.",
-            "Hand off directly to the human user to complete sign-in or challenge verification.",
-        )
-    auth_hit = _matches_any_term(norm_combined, tokens, _TIER_B_AUTH_WALL_TERMS)
-    if auth_hit is not None:
-        return _tier_b(
-            "AUTH_CHALLENGE_WALL",
-            f"Auth/challenge gate matched '{auth_hit}'; anti-bypass forbids automated completion.",
-            "Pause and let the human user complete login, MFA, or challenge verification.",
-        )
+    # Remaining Tier-B categories (immutable 5 walls & auth context flags already enforced above).
+    for rule_id, terms, reason, hint in (
+        ("DESTRUCTIVE_DELETE", _TIER_B_DESTRUCTIVE_TERMS, "Destructive action matched", "Pause and obtain explicit human confirmation before destructive deletion."),
+        ("SECURITY_ACCOUNT_MUTATION", _TIER_B_SECURITY_TERMS, "Security or account mutation matched", "Pause and request human execution for credential, secret, or privilege changes."),
+    ):
+        hit = _matches_any_term(norm_combined, tokens, terms)
+        if hit is not None:
+            return _tier_b(rule_id, f"{reason} '{hit}'.", hint)
 
-    # 2. Payments / financials
-    fin_hit = _matches_any_term(norm_combined, tokens, _TIER_B_FINANCIAL_TERMS)
-    if fin_hit is not None:
-        return _tier_b(
-            "FINANCIAL_PAYMENT",
-            f"Financial or payment action matched '{fin_hit}'.",
-            "Pause and request explicit human approval or direct user completion for payment.",
-        )
-
-    # 3. Destructive production deletes
-    del_hit = _matches_any_term(norm_combined, tokens, _TIER_B_DESTRUCTIVE_TERMS)
-    if del_hit is not None:
-        return _tier_b(
-            "DESTRUCTIVE_DELETE",
-            f"Destructive action matched '{del_hit}'.",
-            "Pause and obtain explicit human confirmation before destructive deletion.",
-        )
-
-    # 4. Auth / security / account mutations
-    sec_hit = _matches_any_term(norm_combined, tokens, _TIER_B_SECURITY_TERMS)
-    if sec_hit is not None:
-        return _tier_b(
-            "SECURITY_ACCOUNT_MUTATION",
-            f"Security or account mutation matched '{sec_hit}'.",
-            "Pause and request human execution for credential, secret, or privilege changes.",
-        )
-
-    # 5. External public posts / communications on non-local targets
     post_hit = _matches_any_term(norm_combined, tokens, _TIER_B_EXTERNAL_POST_TERMS)
     if post_hit is not None and not is_local:
         return _tier_b(
@@ -1734,6 +1685,27 @@ def _capture_desktop_surface_impl(
             "valid_tiers": list(VALID_DESKTOP_TIERS),
         }
     desktop_tier = canonical_tier
+
+    if out_path:
+        pr_mod = _try_import_optional("fractalpus.cul.privacy_rail")
+        validate_fn = getattr(pr_mod, "validate_private_capture_path", None) if pr_mod is not None else None
+        err_cls = getattr(pr_mod, "PrivatePathViolationError", None) if pr_mod is not None else None
+        if callable(validate_fn) and err_cls is not None:
+            try:
+                validate_fn(out_path, repo_root=root)
+            except err_cls as exc:
+                return {
+                    "ok": False,
+                    "surface": "desktop",
+                    "desktop_tier": desktop_tier,
+                    "app": app,
+                    "hwnd": hwnd,
+                    "out_path": out_path,
+                    "captured": False,
+                    "backend": "privacy_rail",
+                    "error": f"Private capture path violation: {exc}",
+                    "guidance": "Write desktop captures strictly under .ops/captures/ outside tracked git files.",
+                }
 
     policy = evaluate_hands_policy(
         "capture",
@@ -2053,7 +2025,7 @@ def dispatch_hands_browse(
     urls: list[str] | None = None,
     query: str = "",
     max_tabs: int | None = None,
-    mode: str = "persistent_profile",
+    mode: str = "auto_dual",
     repo_root: Path | str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -2098,7 +2070,7 @@ def _dispatch_hands_browse_impl(
     urls: list[str] | None = None,
     query: str = "",
     max_tabs: int | None = None,
-    mode: str = "persistent_profile",
+    mode: str = "auto_dual",
     dry_run: bool = False,
 ) -> dict[str, Any]:
     canonical_mode = normalize_browser_mode(mode)
@@ -2390,7 +2362,7 @@ def dispatch_hands_act(
     app: str = "",
     urls: list[str] | None = None,
     desktop_tier: str = "isolated_hdesk",
-    mode: str = "persistent_profile",
+    mode: str = "auto_dual",
     max_tabs: int | None = None,
     repo_root: Path | str | None = None,
     dry_run: bool = False,
@@ -2440,7 +2412,7 @@ def _dispatch_hands_act_impl(
     app: str = "",
     urls: list[str] | None = None,
     desktop_tier: str = "isolated_hdesk",
-    mode: str = "persistent_profile",
+    mode: str = "auto_dual",
     max_tabs: int | None = None,
     dry_run: bool = False,
     copilot_armed: bool = False,

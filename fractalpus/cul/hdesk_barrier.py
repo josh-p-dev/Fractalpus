@@ -59,45 +59,23 @@ def _emit_hdesk_barrier_decision_effect(
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     try:
-        from fractalpus.octopus_ledger.emitter import record_organ_activation
+        from fractalpus.cul.choreographer import _emit_cul_decision_effect
     except Exception:
         return None
-    organ_id = "fractalpus.cul.hdesk_barrier"
-    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
-    contract = {
-        "schema_version": "DecisionContractV1",
-        "producer_id": organ_id,
-        "identified_consumer": consumer_id,
-        "activation_mechanism": activation_mechanism,
-        "default_on": True,
-    }
-    effect = {
-        "schema_version": "DecisionEffectV1",
-        "producer_id": organ_id,
-        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
-        "provenance": "live_execution",
-        "crash_count": 1 if crashed else 0,
-        "behavioral_delta": {
-            "changed": bool(effective),
-            "before": str(before),
-            "after": str(after),
-            "receipt_id": str(receipt_id),
-        },
-    }
-    try:
-        return record_organ_activation(
-            organ_id,
-            phase=f"cul_hdesk:{action}",
-            invoked=True,
-            effective=bool(effective),
-            provenance="live_execution",
-            decision_contract=contract,
-            decision_effect=effect,
-            detail={"action": action, **(detail or {})},
-            ops_dir=eff_ops,
-        )
-    except Exception:
-        return None
+    return _emit_cul_decision_effect(
+        action=action,
+        consumer_id=consumer_id,
+        activation_mechanism=activation_mechanism,
+        before=before,
+        after=after,
+        receipt_id=receipt_id,
+        effective=effective,
+        crashed=crashed,
+        ops_dir=ops_dir,
+        detail=detail,
+        organ_id="fractalpus.cul.hdesk_barrier",
+        phase_prefix="cul_hdesk",
+    )
 
 
 class BarrierTimeoutError(CulError, TimeoutError):

@@ -278,12 +278,12 @@ def test_s0_rescan_composting_across_all_three_dispatchers(
     assert "[NATIVE-S0-OK]" in inv_joined
     assert "PCP_KEPT" in inv_joined
     assert pre_inv_calls["pcp"] == 1
-    assert pre_inv_calls["stale"] == 0 and pre_inv_calls["topo"] == 0
+    assert pre_inv_calls["stale"] == 1 and pre_inv_calls["topo"] == 0
 
     monkeypatch.setenv("FRACTALPUS_DOUBLE_CHECK_S0", "1")
     pre_invocation_dispatcher.dispatch_pre_invocation(inv_payload)
     assert pre_inv_calls["pcp"] == 2
-    assert pre_inv_calls["stale"] == 1 and pre_inv_calls["topo"] == 1
+    assert pre_inv_calls["stale"] == 2 and pre_inv_calls["topo"] == 1
     monkeypatch.delenv("FRACTALPUS_DOUBLE_CHECK_S0", raising=False)
 
     # --- 3. post_tool_use_dispatcher ---

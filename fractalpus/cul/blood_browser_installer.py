@@ -61,10 +61,29 @@ BLOOD_BROWSER_RECEIPT_FILENAME = "blood_browser_install_receipt.json"
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _VERSION_RE = re.compile(r"(v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9_.-]+)?)")
-_DEFAULT_LINUX_GZ_FALLBACK = Path(
-    "D:/Fractalpus-ops/research/blood_browser/l2_b/dist_linux/blood-browser-linux-x64.gz"
-)
 _MIN_LINUX_GLIBC: tuple[int, int] = (2, 28)
+
+
+def _resolve_default_linux_gz_fallback() -> Path | None:
+    asset_name = BLOOD_BROWSER_ASSET_NAMES["linux-x64"]
+    ops_root = (
+        os.environ.get("FRACTALPUS_OPS_ROOT", "").strip()
+        or os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    )
+    if ops_root:
+        return Path(ops_root) / "research" / "blood_browser" / "l2_b" / "dist_linux" / asset_name
+
+    if sys.platform.startswith("win"):
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if not local_app_data:
+            return None
+        candidate = Path(local_app_data) / "fractalpus" / "cache" / "blood-browser" / asset_name
+    else:
+        xdg_cache_home = os.environ.get("XDG_CACHE_HOME", "").strip()
+        cache_base = Path(xdg_cache_home) if xdg_cache_home else Path.home() / ".cache"
+        candidate = cache_base / "fractalpus" / "blood-browser" / asset_name
+
+    return candidate if candidate.is_file() else None
 
 _PROBE_CACHE_LOCK = threading.Lock()
 _PROBE_CACHE: tuple[tuple[Any, ...], "BloodBrowserRuntimeProbe"] | None = None
@@ -501,7 +520,9 @@ def _prepare_linux_x64_binary_for_docker() -> tuple[Path | None, str]:
     if env_gz:
         gz_candidates.append(Path(env_gz))
     gz_candidates.append(install_dir / BLOOD_BROWSER_ASSET_NAMES["linux-x64"])
-    gz_candidates.append(_DEFAULT_LINUX_GZ_FALLBACK)
+    fallback_gz = _resolve_default_linux_gz_fallback()
+    if fallback_gz is not None:
+        gz_candidates.append(fallback_gz)
 
     pinned_sha = BLOOD_BROWSER_PINNED_SHA256["linux-x64"]
     for gz_path in gz_candidates:

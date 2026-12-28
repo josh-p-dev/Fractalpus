@@ -258,12 +258,32 @@ def cmd_ship(args: argparse.Namespace) -> int:
 
     if worktree_path:
         try:
-            wt_mod = _cli_attr("_load_script_module", _load_script_module)("worktree_gc")
-            remove_fn = getattr(wt_mod, "remove_worktree_safe", None) if wt_mod is not None else None
+            remove_fn = None
+            try:
+                from fractalpus.worktree_ops import remove_worktree_safe
+
+                remove_fn = remove_worktree_safe
+            except ImportError:
+                wt_mod = _cli_attr("_load_script_module", _load_script_module)("worktree_gc")
+                remove_fn = getattr(wt_mod, "remove_worktree_safe", None) if wt_mod is not None else None
             if not callable(remove_fn):
-                raise ImportError("worktree_gc.remove_worktree_safe unavailable")
-            wt_res = remove_fn(worktree_path, dry_run=dry_run)
-            receipt["steps"]["worktree_cleanup"] = {"ok": True, "result": wt_res}
+                raise ImportError("fractalpus.worktree_ops.remove_worktree_safe unavailable")
+            wt_res = remove_fn(worktree_path, base_ref=f"origin/{base}", dry_run=dry_run)
+            wt_ok = bool(wt_res.get("ok", True)) if isinstance(wt_res, dict) else bool(wt_res)
+            if wt_ok:
+                receipt["steps"]["worktree_cleanup"] = {"ok": True, "result": wt_res}
+            else:
+                wt_err = str(
+                    (wt_res.get("error") or wt_res.get("reason_code") or "worktree removal failed")
+                    if isinstance(wt_res, dict)
+                    else "worktree removal failed"
+                )
+                receipt["warnings"].append(f"worktree cleanup failed: {wt_err}")
+                receipt["steps"]["worktree_cleanup"] = {
+                    "ok": False,
+                    "error": wt_err,
+                    "result": wt_res,
+                }
         except Exception as exc:
             receipt["warnings"].append(f"worktree cleanup skipped/failed: {exc}")
             receipt["steps"]["worktree_cleanup"] = {"ok": False, "error": str(exc)}

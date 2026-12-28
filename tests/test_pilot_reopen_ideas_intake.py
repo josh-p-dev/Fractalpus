@@ -278,3 +278,143 @@ def test_cli_self_registers_and_runs_scan_status(tmp_path: Path, capsys: pytest.
 
     summary = status_summary(repo)
     assert summary["intake_count"] == 5
+
+
+def test_scan_skips_tests_and_docstrings_and_placeholder_blockers(tmp_path: Path) -> None:
+    # 1. Test directories and test filenames must be skipped even with valid blockers.
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir(parents=True)
+    (tests_dir / "test_fixture.py").write_text(
+        "# TODO(blocked-by: real_capability_flag): inside tests dir\n",
+        encoding="utf-8",
+    )
+    src_dir = tmp_path / "src"
+    src_dir.mkdir(parents=True)
+    (src_dir / "helper.test.ts").write_text(
+        "// TODO(blocked-by: #901): inside test.ts file\n",
+        encoding="utf-8",
+    )
+    (src_dir / "test_inline.py").write_text(
+        "# TODO(blocked-by: #902): inside test_*.py file\n",
+        encoding="utf-8",
+    )
+
+    # 2. Docstrings, CLI help strings, and placeholder blockers must be ignored.
+    (src_dir / "intake_self.py").write_text(
+        '''"""Mines TODO(blocked-by: real_looking_docstring_blocker) notes."""
+
+HELP_TEXT = """
+Usage: scan TODO(blocked-by: #777) entries
+"""
+PATTERN = r"TODO(blocked-by:([^)]+?))"
+
+# TODO(blocked-by: ...): ellipsis placeholder
+# TODO(blocked-by: <blocker>): angle-bracket placeholder
+# TODO(blocked-by: <...>): angle ellipsis placeholder
+# TODO(blocked-by: foo): foo placeholder
+# TODO(blocked-by: bar): bar placeholder
+# TODO(blocked-by: TODO): todo placeholder
+# TODO(blocked-by: ???): punctuation-only placeholder
+# TODO(blocked-by: ): empty placeholder
+# TODO(blocked-by: real_unlock_flag): genuine blocked TODO in production code
+''',
+        encoding="utf-8",
+    )
+
+    report = scan_and_ingest(tmp_path, use_s2=False, dry_run=True)
+    assert report.source_counts["todo_blocked"] == 1
+    assert report.mined_count == 1
+    idea = report.ideas[0]
+    assert idea.source_path == "src/intake_self.py"
+    assert idea.blocker == "real_unlock_flag"
+    assert "genuine blocked TODO" in idea.title
+
+
+def test_graveyard_jsonl_mines_real_schemas_and_skips_inactive(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    records = [
+        # Shape 1: sleep_autophagy scar_recorded (active)
+        {
+            "active": True,
+            "antibody_advice": "Stop coupling tests/test_example.py to internal refactors.",
+            "antibody_state": "active",
+            "created_utc": "2026-12-25T13:41:02Z",
+            "do_instead": "Refactor tests/test_example.py to assert public behavior contracts.",
+            "event": "scar_recorded",
+            "expires_utc": "2027-01-08T13:41:02Z",
+            "fingerprint": "abc123def456",
+            "id": "scar-autophagy-abc123",
+            "scar_id": "scar-autophagy-abc123",
+            "schema_version": "2.0",
+            "severity": "P2",
+            "source": "sleep_autophagy",
+            "state": "active",
+            "status": "active",
+            "superseded_by": None,
+            "symptom": "tests/test_example.py edited in unrelated refactors (ratio=1.0)",
+            "tags": ["autophagy", "cement_test"],
+            "title": "Cement test churn: tests/test_example.py",
+        },
+        # Shape 2: astra scar (active)
+        {
+            "antibody_state": "active",
+            "created_utc": "2026-12-27T09:57:39+00:00",
+            "event": "scar",
+            "expires_after_waves": 5,
+            "fingerprint": "sha256:9e8f2b257eec",
+            "id": "scar-9e8f2b257eec",
+            "reason": "Broken installations shadow working interpreters when fallback_ms >= 50 ms.",
+            "rejection_reason": "no deterministic rule",
+            "scar_id": "scar-9e8f2b257eec",
+            "schema_version": "2.0",
+            "severity": "P1",
+            "source": "astra",
+            "title": "Broken installations shadow working interpreters.",
+        },
+        # Inactive: active=False (must skip)
+        {
+            "active": False,
+            "id": "scar-inactive-1",
+            "scar_id": "scar-inactive-1",
+            "title": "Should be skipped because active is false",
+        },
+        # Superseded (must skip)
+        {
+            "active": True,
+            "id": "scar-superseded-1",
+            "scar_id": "scar-superseded-1",
+            "superseded_by": "scar-9e8f2b257eec",
+            "title": "Should be skipped because superseded",
+        },
+        # Resolved status (must skip)
+        {
+            "status": "resolved",
+            "id": "scar-resolved-1",
+            "scar_id": "scar-resolved-1",
+            "title": "Should be skipped because resolved",
+        },
+    ]
+    jsonl_lines = [json.dumps(r) for r in records]
+    jsonl_lines.insert(2, "{not valid json")
+    (ops_dir / "graveyard.jsonl").write_text("\n".join(jsonl_lines) + "\n", encoding="utf-8")
+
+    first = scan_and_ingest(tmp_path, use_s2=False)
+    assert first.source_counts["graveyard"] == 2
+    assert first.ingested_count == 2
+    by_path = {i.source_path for i in first.ideas}
+    assert by_path == {".ops/graveyard.jsonl"}
+    titles = {i.title for i in first.ideas}
+    assert "Cement test churn: tests/test_example.py" in titles
+    assert "Broken installations shadow working interpreters." in titles
+    astra_idea = next(i for i in first.ideas if "Broken installations" in i.title)
+    assert astra_idea.line_number == 2
+    assert any(c.metric_key == "fallback_ms" and c.operator == ">=" and c.threshold == 50 for c in astra_idea.conditions)
+    auto_idea = next(i for i in first.ideas if "Cement test churn" in i.title)
+    assert auto_idea.expiry_utc == "2027-01-08T13:41:02Z"
+    assert "cement_test" in auto_idea.tags
+
+    second = scan_and_ingest(tmp_path, use_s2=False)
+    assert second.mined_count == 2
+    assert second.ingested_count == 0
+    assert second.skipped_existing_count == 2

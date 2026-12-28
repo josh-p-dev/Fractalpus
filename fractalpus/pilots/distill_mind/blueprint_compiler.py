@@ -194,7 +194,7 @@ class MicroMindBlueprintV1:
     allow_fallbacks: bool = True
     allowed_tools: tuple[str, ...] = field(default_factory=tuple)
     routing_mode: str = "standard"
-    reasoning_effort: str = "none"
+    reasoning_effort: str | None = None
     temperature: float = 0.0
     max_tokens: int | None = None
     budget_cap_usd: float | None = None
@@ -207,6 +207,7 @@ class MicroMindBlueprintV1:
     evolved_scars: tuple[str, ...] = field(default_factory=tuple)
     version: str = "1.0.0"
     created_at: str = ""
+    name: str | None = None
 
     def __post_init__(self) -> None:
         if not self.blueprint_id.strip():
@@ -231,7 +232,7 @@ class MicroMindBlueprintV1:
                 f"routing_mode must be one of {sorted(_VALID_ROUTING_MODES)}, "
                 f"got {self.routing_mode!r}"
             )
-        if self.reasoning_effort not in _VALID_REASONING_EFFORTS:
+        if self.reasoning_effort is not None and self.reasoning_effort not in _VALID_REASONING_EFFORTS:
             raise ValueError(
                 f"reasoning_effort must be one of {sorted(_VALID_REASONING_EFFORTS)}, "
                 f"got {self.reasoning_effort!r}"
@@ -255,7 +256,8 @@ class MicroMindBlueprintV1:
             specialty=self.specialty,
             system_prompt=self.system_prompt,
             allowed_tools=self.allowed_tools,
-            reasoning_effort=self.reasoning_effort,
+            # IndividualCartridge uses "none" as its internal sentinel to omit payload.reasoning.
+            reasoning_effort=self.reasoning_effort if self.reasoning_effort is not None else "none",
             routing_mode=self.routing_mode,
             evolved_scars=self.evolved_scars,
             version=self.version,
@@ -314,7 +316,9 @@ class MicroMindBlueprintV1:
             allow_fallbacks=allow_fallbacks,
             allowed_tools=tuple(spec.cartridge.allowed_tools),
             routing_mode=spec.cartridge.routing_mode,
-            reasoning_effort=spec.cartridge.reasoning_effort,
+            reasoning_effort=(
+                None if spec.cartridge.reasoning_effort == "none" else spec.cartridge.reasoning_effort
+            ),
             temperature=spec.temperature,
             max_tokens=spec.max_tokens,
             budget_cap_usd=budget_cap_usd,
@@ -327,7 +331,7 @@ class MicroMindBlueprintV1:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "blueprint_id": self.blueprint_id,
             "title": self.title,
@@ -344,7 +348,6 @@ class MicroMindBlueprintV1:
             "output_schema": dict(self.output_schema),
             "jev_gates": [g.to_dict() for g in self.jev_gates],
             "routing_mode": self.routing_mode,
-            "reasoning_effort": self.reasoning_effort,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "budget_cap_usd": self.budget_cap_usd,
@@ -358,6 +361,11 @@ class MicroMindBlueprintV1:
             "version": self.version,
             "created_at": self.created_at,
         }
+        if self.name is not None:
+            payload["name"] = self.name
+        if self.reasoning_effort is not None:
+            payload["reasoning_effort"] = self.reasoning_effort
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> MicroMindBlueprintV1:
@@ -376,10 +384,19 @@ class MicroMindBlueprintV1:
         )
         raw_tools = data.get("allowed_tools") or ()
         raw_scars = data.get("evolved_scars") or ()
+        raw_effort = data.get("reasoning_effort")
+        reasoning_effort = (
+            None
+            if raw_effort is None or str(raw_effort).strip() == ""
+            else str(raw_effort).strip()
+        )
+        raw_name = data.get("name")
+        name = None if raw_name is None or str(raw_name).strip() == "" else str(raw_name).strip()
         return cls(
             schema_version=str(data.get("schema_version", BLUEPRINT_SCHEMA_VERSION)),
             blueprint_id=str(data["blueprint_id"]),
             title=str(data["title"]),
+            name=name,
             task_kind=str(data["task_kind"]),
             specialty=str(data.get("specialty") or data["task_kind"]),
             system_prompt=str(data["system_prompt"]),
@@ -391,7 +408,7 @@ class MicroMindBlueprintV1:
             output_schema=dict(data["output_schema"]),
             jev_gates=gates,
             routing_mode=str(data.get("routing_mode", "standard")),
-            reasoning_effort=str(data.get("reasoning_effort", "none")),
+            reasoning_effort=reasoning_effort,
             temperature=float(data.get("temperature", 0.0)),
             max_tokens=(
                 None
@@ -617,7 +634,9 @@ def _infer_task_kind(task_spec: Mapping[str, Any]) -> str:
         return _slugify(explicit, fallback="recurring_chore").replace("-", "_")
     corpus_parts = [
         str(task_spec.get("title") or ""),
+        str(task_spec.get("name") or ""),
         str(task_spec.get("description") or ""),
+        str(task_spec.get("goal") or ""),
         str(task_spec.get("specialty") or ""),
         str(task_spec.get("system_prompt") or ""),
     ]
@@ -670,11 +689,115 @@ def _extract_turn_count(task_spec: Mapping[str, Any]) -> int:
     return len(turns) if isinstance(turns, Sequence) and not isinstance(turns, (str, bytes)) else 0
 
 
+_JSON_SCHEMA_TYPES = frozenset({"string", "number", "integer", "boolean", "array", "object"})
+
+
+def _format_spec_items(raw: Any, *, redact: bool) -> list[str]:
+    """Normalize custom spec fields (inputs, constraints) into clean bullet lines."""
+    if raw is None:
+        return []
+    items: list[str] = []
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if cleaned:
+            items.append(cleaned)
+    elif isinstance(raw, Mapping):
+        for key, value in raw.items():
+            key_s = str(key).strip()
+            if not key_s:
+                continue
+            if isinstance(value, (Mapping, list)):
+                rendered = json.dumps(value, ensure_ascii=False, sort_keys=True)
+            else:
+                rendered = str(value).strip()
+            items.append(f"{key_s}: {rendered}" if rendered else key_s)
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        for entry in raw:
+            if isinstance(entry, Mapping):
+                items.append(json.dumps(dict(entry), ensure_ascii=False, sort_keys=True))
+            else:
+                cleaned = str(entry).strip()
+                if cleaned:
+                    items.append(cleaned)
+    else:
+        cleaned = str(raw).strip()
+        if cleaned:
+            items.append(cleaned)
+    return [redact_egress_text(item) if redact else item for item in items]
+
+
+def _normalize_output_schema(raw_outputs: Any) -> dict[str, Any] | None:
+    """Convert a custom ``outputs`` spec into a valid JSON Schema object, if possible."""
+    if not raw_outputs:
+        return None
+    if isinstance(raw_outputs, Mapping):
+        if raw_outputs.get("type") == "object" and isinstance(raw_outputs.get("properties"), Mapping):
+            return dict(raw_outputs)
+        properties: dict[str, Any] = {}
+        for field_name, field_spec in raw_outputs.items():
+            key = str(field_name).strip()
+            if not key:
+                continue
+            if isinstance(field_spec, Mapping):
+                properties[key] = dict(field_spec)
+            elif isinstance(field_spec, str):
+                cleaned = field_spec.strip()
+                if cleaned.lower() in _JSON_SCHEMA_TYPES:
+                    properties[key] = {"type": cleaned.lower()}
+                else:
+                    properties[key] = {"type": "string", "description": cleaned}
+            elif isinstance(field_spec, list):
+                if field_spec and all(isinstance(v, str) for v in field_spec):
+                    properties[key] = {"type": "string", "enum": list(field_spec)}
+                else:
+                    properties[key] = {"type": "array"}
+            else:
+                properties[key] = {"description": str(field_spec)}
+        if properties:
+            return {
+                "type": "object",
+                "properties": properties,
+                "required": list(properties.keys()),
+                "additionalProperties": False,
+            }
+        return None
+    if isinstance(raw_outputs, Sequence) and not isinstance(raw_outputs, (str, bytes, bytearray)):
+        properties = {}
+        for entry in raw_outputs:
+            if isinstance(entry, str):
+                key = entry.strip()
+                if key:
+                    properties[key] = {"type": "string"}
+            elif isinstance(entry, Mapping):
+                key = str(entry.get("name") or "").strip()
+                if not key:
+                    continue
+                prop: dict[str, Any] = {}
+                raw_type = str(entry.get("type") or "string").strip().lower()
+                prop["type"] = raw_type if raw_type in _JSON_SCHEMA_TYPES else "string"
+                if entry.get("description"):
+                    prop["description"] = str(entry["description"]).strip()
+                if isinstance(entry.get("enum"), list):
+                    prop["enum"] = list(entry["enum"])
+                properties[key] = prop
+        if properties:
+            return {
+                "type": "object",
+                "properties": properties,
+                "required": list(properties.keys()),
+                "additionalProperties": False,
+            }
+    return None
+
+
 def _compile_system_prompt(
     *,
     title: str,
     task_kind: str,
     description: str,
+    goal: str = "",
+    spec_inputs: Sequence[str] = (),
+    constraints: Sequence[str] = (),
     preset_instructions: str,
     explicit_prompt: str,
     trace_notes: Sequence[str],
@@ -688,9 +811,18 @@ def _compile_system_prompt(
     cleaned_desc = description.strip()
     if cleaned_desc:
         sections.append(f"Task Scope: {cleaned_desc}")
+    cleaned_goal = goal.strip()
+    if cleaned_goal:
+        sections.append(f"Goal: {cleaned_goal}")
     sections.append(explicit_prompt.strip() or preset_instructions)
+    if spec_inputs:
+        input_lines = "\n".join(f"- {item}" for item in spec_inputs)
+        sections.append(f"Inputs:\n{input_lines}")
     if allowed_tools:
         sections.append(f"Allowlisted Tools: {', '.join(allowed_tools)}.")
+    if constraints:
+        constraint_lines = "\n".join(f"- {item}" for item in constraints)
+        sections.append(f"Constraints:\n{constraint_lines}")
     if trace_notes:
         distilled = "\n".join(f"- {note}" for note in trace_notes[:6])
         sections.append(f"Distilled Recurring Rules:\n{distilled}")
@@ -844,13 +976,18 @@ def compile_blueprint(
 
     trace_digest = _canonical_digest(task_spec)
 
+    raw_name = str(task_spec.get("name") or "").strip()
     raw_title = str(
         task_spec.get("title")
+        or raw_name
         or resolved_kind.replace("_", " ").title()
     ).strip()
+    name = (redact_egress_text(raw_name) if redact_egress else raw_name) if raw_name else None
     title = redact_egress_text(raw_title) if redact_egress else raw_title
     raw_description = str(task_spec.get("description") or "").strip()
     description = redact_egress_text(raw_description) if redact_egress else raw_description
+    raw_goal = str(task_spec.get("goal") or "").strip()
+    goal = redact_egress_text(raw_goal) if redact_egress else raw_goal
     if blueprint_id:
         resolved_id = _slugify(blueprint_id)
     elif task_spec.get("blueprint_id"):
@@ -858,7 +995,12 @@ def compile_blueprint(
     else:
         base_id = _slugify(f"{resolved_kind}-{title}")
         resolved_id = f"{base_id[:55].rstrip('-')}-{trace_digest[:8]}"
-    specialty = str(task_spec.get("specialty") or preset["specialty"]).strip()
+    default_specialty = (
+        preset["specialty"]
+        if resolved_kind in _TASK_PRESETS
+        else _slugify(raw_name or raw_title, fallback=preset["specialty"])
+    )
+    specialty = str(task_spec.get("specialty") or default_specialty).strip()
     source_turns = _extract_turn_count(task_spec)
 
     if max_turns is not None:
@@ -875,12 +1017,17 @@ def compile_blueprint(
         )
 
     allowed_tools = _extract_tools(task_spec)
+    spec_inputs = _format_spec_items(task_spec.get("inputs"), redact=redact_egress)
+    constraints = _format_spec_items(task_spec.get("constraints"), redact=redact_egress)
     trace_notes = _extract_trace_notes(task_spec, redact=redact_egress)
     explicit_prompt = str(task_spec.get("system_prompt") or "")
     system_prompt = _compile_system_prompt(
         title=title,
         task_kind=resolved_kind,
         description=description,
+        goal=goal,
+        spec_inputs=spec_inputs,
+        constraints=constraints,
         preset_instructions=str(preset["instructions"]),
         explicit_prompt=explicit_prompt,
         trace_notes=trace_notes,
@@ -889,11 +1036,15 @@ def compile_blueprint(
     )
 
     raw_schema = task_spec.get("output_schema")
-    output_schema = (
-        dict(raw_schema)
-        if isinstance(raw_schema, Mapping)
-        else json.loads(json.dumps(preset["output_schema"]))
-    )
+    if isinstance(raw_schema, Mapping):
+        output_schema = dict(raw_schema)
+    else:
+        normalized_outputs = _normalize_output_schema(task_spec.get("outputs"))
+        output_schema = (
+            normalized_outputs
+            if normalized_outputs is not None
+            else json.loads(json.dumps(preset["output_schema"]))
+        )
 
     if jev_gates is not None:
         resolved_gates = tuple(jev_gates)
@@ -914,9 +1065,17 @@ def compile_blueprint(
 
     trace_digest_already_set = trace_digest
 
+    raw_effort = task_spec.get("reasoning_effort")
+    reasoning_effort = (
+        None
+        if raw_effort is None or str(raw_effort).strip() == ""
+        else str(raw_effort).strip()
+    )
+
     blueprint = MicroMindBlueprintV1(
         blueprint_id=resolved_id,
         title=title,
+        name=name,
         task_kind=resolved_kind,
         specialty=specialty,
         system_prompt=system_prompt,
@@ -928,7 +1087,7 @@ def compile_blueprint(
         allow_fallbacks=bool(task_spec.get("allow_fallbacks", True)),
         allowed_tools=allowed_tools,
         routing_mode=str(task_spec.get("routing_mode") or "standard"),
-        reasoning_effort=str(task_spec.get("reasoning_effort") or "none"),
+        reasoning_effort=reasoning_effort,
         temperature=float(task_spec.get("temperature", 0.0)),
         max_tokens=(
             None

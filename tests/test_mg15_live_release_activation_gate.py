@@ -87,6 +87,25 @@ def _init_git_repo(repo: Path) -> None:
     _git(repo, "config", "commit.gpgsign", "false")
 
 
+def _mark_self_repo(repo: Path) -> None:
+    """Create minimal self-repo markers so ``is_self_repo(repo)`` returns True.
+
+    Keeps self-repo monotonic-guard tests isolated from the downstream semver
+    check against the live installed ``fractalpus`` version.
+    """
+    local_upgrade = repo / "fractalpus" / "local_self_upgrade.py"
+    local_upgrade.parent.mkdir(parents=True, exist_ok=True)
+    local_upgrade.write_text("# test self-repo marker\n", encoding="utf-8")
+    (repo / "plugin.json").write_text(
+        json.dumps({"name": "fractalpus", "version": "4.1.0"}),
+        encoding="utf-8",
+    )
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "fractalpus"\nversion = "4.1.0"\n',
+        encoding="utf-8",
+    )
+
+
 def _commit_file(repo: Path, rel_path: str, content: str, message: str) -> str:
     target = repo / rel_path
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -1205,6 +1224,7 @@ def test_cmd_upgrade_chain_local_main_and_exact_tag_override(
     plugins_dir = tmp_path / "plugins"
     home_dir = tmp_path / "home"
     _init_git_repo(repo)
+    _mark_self_repo(repo)
     _write_plugin_manifest(plugins_dir, "4.1.0")
 
     sha_a = _commit_file(repo, "app.py", "VERSION = '4.1.0'\n", "commit A v4.1.0")
@@ -1851,6 +1871,7 @@ def test_metadata_sync_only_equal_sha_blocks_overwrite(
     plugins_dir = tmp_path / "plugins"
     home_dir = tmp_path / "home"
     _init_git_repo(repo)
+    _mark_self_repo(repo)
     _write_plugin_manifest(plugins_dir, "4.1.0")
     sha_a = _commit_file(repo, "app.py", "VERSION = '4.1.0'\n", "v4.1.0")
     _git(repo, "tag", "v4.1.0")
@@ -1926,6 +1947,7 @@ def test_older_local_main_blocked_from_chain_local_main(
     plugins_dir = tmp_path / "plugins"
     home_dir = tmp_path / "home"
     _init_git_repo(repo)
+    _mark_self_repo(repo)
     _write_plugin_manifest(plugins_dir, "4.1.0")
     sha_a = _commit_file(repo, "app.py", "VERSION = '4.1.0'\n", "commit A")
     _git(repo, "tag", "v4.1.0")
@@ -2016,6 +2038,7 @@ def test_latest_resolves_tag_before_monotonic_guard(
     plugins_dir = tmp_path / "plugins"
     home_dir = tmp_path / "home"
     _init_git_repo(repo)
+    _mark_self_repo(repo)
     _write_plugin_manifest(plugins_dir, "4.1.0")
     _commit_file(repo, "app.py", "VERSION = '4.1.0'\n", "v4.1.0")
     _git(repo, "tag", "v4.1.0")
@@ -2071,6 +2094,7 @@ def test_fractalpus_managed_only_install_still_runs_monotonic_guard(
     plugins_dir = tmp_path / "plugins"
     home_dir = tmp_path / "home"
     _init_git_repo(repo)
+    _mark_self_repo(repo)
     plugin_dir = _write_plugin_manifest(plugins_dir, "4.1.0")
     _commit_file(repo, "app.py", "VERSION = '4.1.0'\n", "v4.1.0")
     _git(repo, "tag", "v4.1.0")
@@ -2224,6 +2248,7 @@ def test_native_refresh_failure_does_not_record_stale_native_sha(
     plugins_dir = tmp_path / "plugins"
     home_dir = tmp_path / "home"
     _init_git_repo(repo)
+    _mark_self_repo(repo)
     _write_plugin_manifest(plugins_dir, "4.1.0")
     sha = _commit_file(repo, "app.py", "VERSION = '4.1.0'\n", "v4.1.0")
 
@@ -2313,6 +2338,7 @@ def test_block_unverified_monotonic_guard_fails_closed(
     plugins_dir = tmp_path / "plugins"
     home_dir = tmp_path / "home"
     _init_git_repo(repo)
+    _mark_self_repo(repo)
     _write_plugin_manifest(plugins_dir, "4.1.0")
     _commit_file(repo, "app.py", "VERSION = '4.1.0'\n", "v4.1.0")
 

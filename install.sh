@@ -1365,6 +1365,100 @@ prepare_plugin_bundle() {
     PLUGIN_SRC_ROOT="$src_root"
 }
 
+stamp_installed_hooks_json_python() {
+    bare_only=0
+    if [ "${1:-}" = "--bare-only" ]; then
+        bare_only=1
+        shift
+    fi
+    hooks_json="$1"
+    py_path="${2:-}"
+    if [ ! -f "$hooks_json" ]; then
+        return 0
+    fi
+    if [ -z "$py_path" ]; then
+        if command -v discover_python_interpreters >/dev/null 2>&1; then
+            py_path="$(discover_python_interpreters | { IFS= read -r first && printf '%s' "$first"; } || true)"
+        elif command -v python3 >/dev/null 2>&1; then
+            py_path="$(command -v python3)"
+        elif command -v python >/dev/null 2>&1; then
+            py_path="$(command -v python)"
+        fi
+    fi
+    if [ -z "$py_path" ]; then
+        return 0
+    fi
+    "$py_path" -B -c '
+import json, os, re, shlex, sys, tempfile
+
+hooks_path = sys.argv[1]
+py_exe = sys.argv[2]
+bare_only = sys.argv[3] == "1"
+if len(py_exe) >= 2 and py_exe[0] == py_exe[-1] and py_exe[0] in ("\"", "\x27"):
+    py_exe = py_exe[1:-1]
+quoted_py = shlex.quote(py_exe) if any(ch.isspace() for ch in py_exe) else py_exe
+py_re = re.compile(r"^python(\d+(\.\d+)*)?(\.exe)?$", re.IGNORECASE)
+
+def rewrite_cmd(cmd):
+    if not isinstance(cmd, str) or not cmd.strip():
+        return cmd
+    lead_len = len(cmd) - len(cmd.lstrip())
+    lead_ws = cmd[:lead_len]
+    trimmed = cmd[lead_len:]
+    if trimmed[0] in ("\"", "\x27"):
+        q = trimmed[0]
+        close = trimmed.find(q, 1)
+        if close < 0:
+            return cmd
+        exe_tok = trimmed[1:close]
+        rest = trimmed[close + 1:]
+    else:
+        m = re.match(r"^(\S+)(.*)$", trimmed, re.DOTALL)
+        if not m:
+            return cmd
+        exe_tok, rest = m.group(1), m.group(2)
+    if not rest or not rest[0].isspace():
+        return cmd
+    if bare_only and ("/" in exe_tok or "\\" in exe_tok):
+        return cmd
+    leaf = os.path.basename(exe_tok.replace("\\", "/"))
+    if not py_re.fullmatch(leaf):
+        return cmd
+    return lead_ws + quoted_py + rest
+
+changed = False
+def walk(node):
+    global changed
+    if isinstance(node, list):
+        for item in node:
+            walk(item)
+    elif isinstance(node, dict):
+        for k, v in list(node.items()):
+            if k == "command" and isinstance(v, str):
+                nv = rewrite_cmd(v)
+                if nv != v:
+                    node[k] = nv
+                    changed = True
+            else:
+                walk(v)
+
+with open(hooks_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+walk(data)
+if not changed:
+    raise SystemExit(0)
+parent = os.path.dirname(os.path.abspath(hooks_path))
+fd, tmp = tempfile.mkstemp(prefix=".hooks.json.", suffix=".tmp", dir=parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, hooks_path)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+' "$hooks_json" "$py_path" "$bare_only"
+}
+
 sync_plugin_assets() {
     local src_root="$1"
     local item
@@ -1385,6 +1479,10 @@ sync_plugin_assets() {
                 || die "Failed to sync plugin file: ${item}"
         fi
     done
+    if [ -f "${src_root}/hooks.json" ] && [ -f "${PLUGIN_DIR}/hooks.json" ]; then
+        stamp_installed_hooks_json_python "${PLUGIN_DIR}/hooks.json" \
+            || die "Failed to stamp absolute Python path into ${PLUGIN_DIR}/hooks.json"
+    fi
 
     for item in pcp skills; do
         if [ -d "${src_root}/${item}" ]; then
@@ -2290,14 +2388,22 @@ recycle_stale_mcp_pids() {
 }
 
 discover_python_interpreters() {
-    local seen="|" py real
-    for cand in $(which -a python3 python 2>/dev/null || true); do
-        [ -x "$cand" ] || continue
-        real="$(cd "$(dirname "$cand")" && pwd -P)/$(basename "$cand")"
-        case "$seen" in *"|${real}|"*) continue ;; esac
-        seen="${seen}${real}|"
-        printf '%s\n' "$real"
+    seen="|"
+    old_ifs="${IFS-}"
+    IFS=':'
+    for dir in $PATH; do
+        [ -n "$dir" ] || dir="."
+        for name in python3 python; do
+            cand="${dir%/}/${name}"
+            [ -f "$cand" ] && [ -x "$cand" ] || continue
+            dir_real="$(cd "$(dirname "$cand")" 2>/dev/null && pwd -P)" || continue
+            real="${dir_real}/${name}"
+            case "$seen" in *"|${real}|"*) continue ;; esac
+            seen="${seen}${real}|"
+            printf '%s\n' "$real"
+        done
     done
+    IFS="$old_ifs"
 }
 
 sync_local_python_environments() {
@@ -2546,24 +2652,32 @@ main() {
         prepare_plugin_bundle "$staged_plugin"
     fi
 
+    local stamp_existing_hooks=0 need_plugin_lock=0
+    if [ "$NATIVE_ONLY" -eq 0 ] && [ -z "$PLUGIN_SRC_ROOT" ] && [ -f "${PLUGIN_DIR}/hooks.json" ]; then
+        stamp_existing_hooks=1
+    fi
+    if [ -n "$staged_plugin" ] || [ "$stamp_existing_hooks" -eq 1 ]; then
+        need_plugin_lock=1
+    fi
+
     # Validate destination path types and non-overlap before acquiring lock or mutating anything
     validate_non_overlapping_destinations
     if { [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; } && [ ! -d "$INSTALL_DIR" ]; then
         die "Refusing to install: destination bin path exists and is not a directory: ${INSTALL_DIR}"
     fi
     validate_prev_dir_safe
-    if [ -n "$staged_plugin" ]; then
+    if [ "$need_plugin_lock" -eq 1 ]; then
         validate_plugin_subtree_safe
     fi
 
     # Acquire shared exclusive installation lock (same path & flock(2) protocol as native upgrade.blood)
     acquire_install_lock "$INSTALL_DIR"
-    if [ -n "$staged_plugin" ]; then
+    if [ "$need_plugin_lock" -eq 1 ]; then
         acquire_plugin_lock "$PLUGIN_DIR"
     fi
 
-    # Snapshot previous known-good state (isolated per destination bin dir; plugin included only when syncing)
-    if [ -n "$staged_plugin" ]; then
+    # Snapshot previous known-good state (isolated per destination bin dir; plugin included when syncing or stamping)
+    if [ "$need_plugin_lock" -eq 1 ]; then
         snapshot_prev_known_good 1
     else
         snapshot_prev_known_good 0
@@ -2592,6 +2706,11 @@ main() {
     if [ -n "$PLUGIN_SRC_ROOT" ]; then
         sync_plugin_assets "$PLUGIN_SRC_ROOT"
         log "Synced plugin assets into ${PLUGIN_DIR}."
+    elif [ "$stamp_existing_hooks" -eq 1 ]; then
+        PLUGIN_MUTATED=1
+        stamp_installed_hooks_json_python --bare-only "${PLUGIN_DIR}/hooks.json" \
+            || die "Failed to stamp absolute Python path into ${PLUGIN_DIR}/hooks.json"
+        log "Stamped bare Python commands in ${PLUGIN_DIR}/hooks.json."
     fi
 
     # Post-swap 5/5 Anti-Brick canary verification:

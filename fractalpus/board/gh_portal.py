@@ -906,6 +906,7 @@ def plan_mega_epic(
     *,
     existing_issues: Sequence[Mapping[str, Any]] = (),
     llm_fn: Callable[[str, str], str] | None = None,
+    client: OpenRouterClient | None = None,
 ) -> MegaEpicPlanV1:
     """Turn messy human/agent intent into a validated ``MegaEpicPlanV1`` (fail-open)."""
     scrubbed = scrub_issue_payload("", raw_intent)
@@ -933,7 +934,7 @@ def plan_mega_epic(
         raw_text = (
             llm_fn(system_prompt, user_prompt)
             if llm_fn is not None
-            else _call_openrouter_deepseek(system_prompt, user_prompt)
+            else _call_openrouter_deepseek(system_prompt, user_prompt, client=client)
         )
         # Strip optional markdown code fences
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip(), flags=re.IGNORECASE)

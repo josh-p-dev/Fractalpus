@@ -132,7 +132,7 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus `topology.sniper_max_files: 20` — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Rev 40 QualityMaxx Defaults:** L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `145` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `29` bundled skills · `78` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
+> - **Verified Surface Parity:** `146` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `29` bundled skills · `78` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Latest Highlights (`v5.3.2` from `CHANGELOG.md`):**
 >   - **Active Runtime Wiring for `benchmarks` & `oracle_cells` (`sleep_engine`):** Wired `fractalpus.oracle_cells.counterfactual_integrity_cell` (fail-closed `scar-1b7282b02121` timed-out audit gate +…
 >   - **Rev 83 Downstream Auto-Upgrade, `W1-B`, `truth-check` & `handoff-capsule`:** Consolidated latest `main` merges including downstream auto-upgrade subsystem, `W1-B` live pilot harness, `truth-check`, and…
@@ -144,9 +144,9 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 
 ---
 
-## 4. Native CLI Reference (All 145 Top-Level Commands — v5.3.2)
+## 4. Native CLI Reference (All 146 Top-Level Commands — v5.3.2)
 
-Fractalpus `v5.3.2` exposes **145 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v5.3.2` exposes **146 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 
@@ -322,6 +322,10 @@ Key nested v3 surfaces:
 | `fractalpus release-train` | `plan\|run\|status` | Autonomous release-train orchestration and parity verification |
 | `fractalpus reopen-ideas` | `scan\|list\|reopen` | Scan and reopen deferred ideas when preconditions become satisfied |
 | `fractalpus truth-check` | `run\|verify` | Fail-closed repository truth-check and claim receipt verifier |
+| `fractalpus belief-dag` | `supersede\|resolve\|lineage\|status` | Append-only Reason+Expiry belief supersession DAG & lineage store |
+| `fractalpus contradiction-scan` | `run\|status` | Detect semantic contradictions between candidate invariants and active beliefs/policies |
+| `fractalpus fault-taxonomy` | `classify\|verify-receipt\|taxonomy` | 4-way contested-failure fault taxonomy classifier with blind-witness isolation |
+| `fractalpus shatter` | `partition\|dispatch\|status\|handoff\|mcp` | Optional override CLI for AST-disjoint wave shattering |
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](archive/research/wave11_cli.md)).
 

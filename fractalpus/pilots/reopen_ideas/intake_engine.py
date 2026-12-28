@@ -19,9 +19,12 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 import hashlib
+import io
+import json
 import os
 from pathlib import Path
 import re
+import tokenize
 from typing import Any
 
 from fractalpus.budget.ledger import OPENROUTER_DEEPSEEK_V41_1214_MODEL
@@ -56,7 +59,42 @@ _IGNORED_DIRS: frozenset[str] = frozenset(
         "target",
         ".next",
         ".turbo",
+        "tests",
+        "test",
+        "__tests__",
+        "fixtures",
+        "testdata",
     }
+)
+
+_TEST_FILE_RE = re.compile(
+    r"^(?:test_.*|.*_test)\.[a-z0-9]+$|\.(?:test|spec)\.[a-z0-9]+$",
+    re.IGNORECASE,
+)
+
+_PLACEHOLDER_BLOCKERS: frozenset[str] = frozenset(
+    {
+        "todo",
+        "tbd",
+        "fixme",
+        "foo",
+        "bar",
+        "baz",
+        "example",
+        "placeholder",
+        "xxx",
+        "none",
+        "n/a",
+        "na",
+        "blocker",
+        "reason",
+        "id",
+        "issue",
+    }
+)
+
+_INACTIVE_GRAVEYARD_STATUSES: frozenset[str] = frozenset(
+    {"resolved", "closed", "superseded", "inactive", "archived_resolved", "fixed"}
 )
 
 _TEXT_EXTENSIONS: frozenset[str] = frozenset(
@@ -159,6 +197,7 @@ _UNIT_MAP: dict[str, str] = {
 
 _ADR_DIRS: tuple[str, ...] = ("docs/adr", "docs/decisions")
 _GRAVEYARD_DIRS: tuple[str, ...] = ("docs/graveyard", ".ops/graveyard")
+_GRAVEYARD_JSONL_PATHS: tuple[str, ...] = (".ops/graveyard.jsonl",)
 
 
 def _slugify(text: str, max_len: int = 40) -> str:
@@ -576,12 +615,51 @@ def mine_adr_files(repo_root: Path) -> tuple[list[ReopenIdeaV1], int]:
     return ideas, scanned
 
 
+def _is_placeholder_blocker(blocker: str) -> bool:
+    """Return True for placeholder, template, regex, or punctuation-only blockers."""
+    cleaned = blocker.strip()
+    if not cleaned:
+        return True
+    # Reject ellipsis or punctuation-only strings.
+    if not any(ch.isalnum() for ch in cleaned):
+        return True
+    # Reject angle-bracket template placeholders like <blocker> or <...>.
+    if cleaned.startswith("<") and cleaned.endswith(">"):
+        return True
+    # Reject regex pattern fragments (e.g. from source code defining the matcher).
+    if any(tok in cleaned for tok in ("[^", "\\s", "\\w", "(?", "+?")):
+        return True
+    # Reject known placeholder tokens.
+    low = cleaned.lower().strip("`\"'.,:;!?()[]{}")
+    if not low or low in _PLACEHOLDER_BLOCKERS:
+        return True
+    return False
+
+
+def _extract_python_comment_lines(text: str) -> list[tuple[int, str]]:
+    """Return ``(lineno, comment_text)`` pairs from Python source, ignoring docstrings/literals."""
+    comments: list[tuple[int, str]] = []
+    try:
+        tokens = tokenize.generate_tokens(io.StringIO(text).readline)
+        for tok in tokens:
+            if tok.type == tokenize.COMMENT:
+                comments.append((tok.start[0], tok.string))
+    except (tokenize.TokenError, IndentationError):
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            stripped = line.lstrip()
+            if stripped.startswith("#"):
+                comments.append((lineno, stripped))
+    return comments
+
+
 def _iter_repo_files(repo_root: Path) -> Iterable[Path]:
     root = Path(repo_root).resolve()
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS)
         base = Path(dirpath)
         for fname in sorted(filenames):
+            if _TEST_FILE_RE.search(fname):
+                continue
             p = base / fname
             if p.suffix.lower() in _TEXT_EXTENSIONS:
                 yield p
@@ -598,11 +676,18 @@ def mine_todo_blocked(repo_root: Path) -> tuple[list[ReopenIdeaV1], int]:
         text = _read_text_safe(path)
         if not text or "blocked" not in text.lower():
             continue
-        for lineno, line in enumerate(text.splitlines(), start=1):
+        suffix = path.suffix.lower()
+        if suffix in {".py", ".pyi"}:
+            candidate_lines: Iterable[tuple[int, str]] = _extract_python_comment_lines(text)
+        else:
+            candidate_lines = enumerate(text.splitlines(), start=1)
+        for lineno, line in candidate_lines:
             m = _TODO_BLOCKED_RE.search(line)
             if not m:
                 continue
             blocker = m.group(1).strip()
+            if _is_placeholder_blocker(blocker):
+                continue
             note = m.group(2).strip().rstrip("*/").strip()
             title = note if note else f"TODO blocked by {blocker}"
             conditions = extract_predicates_s0(
@@ -670,31 +755,162 @@ def _extract_graveyard_ideas(path: Path, repo_root: Path) -> list[ReopenIdeaV1]:
     return ideas
 
 
+def _collapse_text(value: Any, max_len: int = 200) -> str:
+    if not isinstance(value, str):
+        return ""
+    collapsed = re.sub(r"\s+", " ", value).strip()
+    if max_len > 0 and len(collapsed) > max_len:
+        return collapsed[: max_len - 3].rstrip() + "..."
+    return collapsed
+
+
+def _extract_graveyard_jsonl_ideas(path: Path, repo_root: Path) -> list[ReopenIdeaV1]:
+    """Parse real JSONL graveyard records (e.g. ``.ops/graveyard.jsonl``)."""
+    text = _read_text_safe(path)
+    if not text:
+        return []
+    rel_path = _rel_posix(path, repo_root)
+    ideas: list[ReopenIdeaV1] = []
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+
+        # Skip explicitly superseded or inactive records.
+        if rec.get("superseded_by"):
+            continue
+        if rec.get("active") is False:
+            continue
+        status_val = str(rec.get("status") or rec.get("state") or "").strip().lower()
+        if status_val in _INACTIVE_GRAVEYARD_STATUSES:
+            continue
+
+        rec_id = (
+            _collapse_text(rec.get("scar_id"), max_len=80)
+            or _collapse_text(rec.get("id"), max_len=80)
+            or f"line_{lineno}"
+        )
+        raw_title = (
+            _collapse_text(rec.get("title"), max_len=160)
+            or _collapse_text(rec.get("symptom"), max_len=160)
+            or _collapse_text(rec.get("symptom_pattern"), max_len=160)
+            or _collapse_text(rec.get("summary"), max_len=160)
+            or rec_id
+        )
+        reason_text = (
+            _collapse_text(rec.get("reason"), max_len=240)
+            or _collapse_text(rec.get("symptom"), max_len=240)
+            or _collapse_text(rec.get("rejection_reason"), max_len=240)
+            or _collapse_text(rec.get("antibody_advice"), max_len=240)
+            or f"Archived in {rel_path}:{lineno}"
+        )
+        description = (
+            _collapse_text(rec.get("do_instead"), max_len=240)
+            or _collapse_text(rec.get("antibody_advice"), max_len=240)
+            or reason_text
+        )
+        expiry_raw = rec.get("expires_utc") or rec.get("valid_to")
+        expiry_utc = expiry_raw.strip() if isinstance(expiry_raw, str) and expiry_raw.strip() else None
+
+        predicate_parts = [
+            raw_title,
+            str(rec.get("reason") or ""),
+            str(rec.get("do_instead") or ""),
+            str(rec.get("antibody_advice") or ""),
+            str(rec.get("symptom") or ""),
+            str(rec.get("reopen_when") or ""),
+        ]
+        conditions = extract_predicates_s0(
+            "\n".join(p for p in predicate_parts if p),
+            fallback_slug=_slugify(rec_id, max_len=32),
+        )
+
+        tags_list: list[str] = ["graveyard", "deferred", "intake"]
+        raw_tags = rec.get("tags")
+        if isinstance(raw_tags, list):
+            for tag in raw_tags:
+                if isinstance(tag, str) and tag.strip() and tag.strip() not in tags_list:
+                    tags_list.append(tag.strip())
+        source_val = rec.get("source")
+        if isinstance(source_val, str) and source_val.strip():
+            src_tag = f"source:{source_val.strip()}"
+            if src_tag not in tags_list:
+                tags_list.append(src_tag)
+
+        fp_src = f"{rel_path}|{rec_id}|{rec.get('fingerprint', '')}"
+        short_hash = hashlib.sha256(fp_src.encode("utf-8")).hexdigest()[:8]
+        hypothesis_id = f"graveyard-{_slugify(rec_id, max_len=28)}-{short_hash}"
+        proposed_action = (
+            _collapse_text(rec.get("do_instead"), max_len=200)
+            or _collapse_text(rec.get("antibody_advice"), max_len=200)
+            or f"Revisit graveyard record '{raw_title[:80]}' from {rel_path}:{lineno}."
+        )
+
+        ideas.append(
+            ReopenIdeaV1(
+                hypothesis_id=hypothesis_id,
+                title=raw_title,
+                source_kind="graveyard",
+                source_path=rel_path,
+                line_number=lineno,
+                description=description,
+                reason_deferred=reason_text,
+                conditions=conditions,
+                tags=tuple(tags_list),
+                proposed_wave_action=proposed_action,
+                expiry_utc=expiry_utc,
+                extraction_mode="s0_deterministic",
+            )
+        )
+    return ideas
+
+
 def mine_graveyard_notes(repo_root: Path) -> tuple[list[ReopenIdeaV1], int]:
-    """Mine graveyard notes from ``docs/graveyard/`` and ``*graveyard*.md`` files."""
+    """Mine graveyard notes from ``docs/graveyard/``, ``*graveyard*.md``, and ``.ops/graveyard.jsonl``."""
     root = Path(repo_root).resolve()
-    candidates: set[Path] = set()
+    md_candidates: set[Path] = set()
+    jsonl_candidates: set[Path] = set()
+
     for rel_dir in _GRAVEYARD_DIRS:
         g_dir = root / rel_dir
         if g_dir.is_dir():
             for path in g_dir.rglob("*"):
-                if path.is_file() and path.suffix.lower() in _DOC_EXTENSIONS:
-                    candidates.add(path.resolve())
+                if not path.is_file():
+                    continue
+                suf = path.suffix.lower()
+                if suf in _DOC_EXTENSIONS:
+                    md_candidates.add(path.resolve())
+                elif suf == ".jsonl":
+                    jsonl_candidates.add(path.resolve())
+    for rel_jsonl in _GRAVEYARD_JSONL_PATHS:
+        j_path = root / rel_jsonl
+        if j_path.is_file():
+            jsonl_candidates.add(j_path.resolve())
     for base in (root, root / "docs"):
         if not base.is_dir():
             continue
         for path in base.iterdir():
-            if (
-                path.is_file()
-                and path.suffix.lower() in _DOC_EXTENSIONS
-                and "graveyard" in path.name.lower()
-            ):
-                candidates.add(path.resolve())
+            if not path.is_file() or "graveyard" not in path.name.lower():
+                continue
+            suf = path.suffix.lower()
+            if suf in _DOC_EXTENSIONS:
+                md_candidates.add(path.resolve())
+            elif suf == ".jsonl":
+                jsonl_candidates.add(path.resolve())
 
     ideas: list[ReopenIdeaV1] = []
-    for path in sorted(candidates):
+    for path in sorted(md_candidates):
         ideas.extend(_extract_graveyard_ideas(path, root))
-    return ideas, len(candidates)
+    for path in sorted(jsonl_candidates):
+        ideas.extend(_extract_graveyard_jsonl_ideas(path, root))
+    return ideas, len(md_candidates) + len(jsonl_candidates)
 
 
 def _refine_with_s2(

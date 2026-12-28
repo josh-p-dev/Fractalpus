@@ -743,6 +743,55 @@ def discover_portal_catalog(repo_root: str | Path | None = None) -> list[PortalN
     return sorted(by_id.values(), key=lambda n: (n.kind, n.id))
 
 
+def _normalize_phrase(text: str) -> str:
+    """Normalize hyphens, underscores, colons, and slashes into single spaces."""
+    return " ".join(re.sub(r"[-_:/]+", " ", text.lower()).split())
+
+
+def _node_bare_name(node: PortalNode) -> str:
+    """Return the normalized bare name of a portal node (stripping kind prefix like 'cli:')."""
+    raw = node.id.split(":", 1)[1] if ":" in node.id else node.id
+    return _normalize_phrase(raw)
+
+
+def _distinctive_tokens(text: str) -> set[str]:
+    return {
+        t
+        for t in _TOKEN_RE.findall(text.lower())
+        if len(t) >= 2 and t not in _CLAUSE_STOPWORDS
+    }
+
+
+def _phrase_in_query(phrase: str, normalized_query: str) -> bool:
+    if not phrase or not normalized_query:
+        return False
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", normalized_query))
+
+
+def _score_node_for_query(node: PortalNode, query: str) -> tuple[int, int, int, int, str]:
+    """Return sortable score tuple (lower is better) for matching ``node`` to ``query``."""
+    kind_boost = {"smartscript": 3, "blood": 2, "cli": 1, "embedded_s2": 1, "jev_s1": 1}
+    norm_query = _normalize_phrase(query)
+    q_tokens = _distinctive_tokens(query)
+    if not q_tokens:
+        return (0, 0, 0, -kind_boost.get(node.kind, 0), node.id)
+
+    bare_name = _node_bare_name(node)
+    bare_tokens = _distinctive_tokens(bare_name)
+    exact_hit = 0
+    if bare_name and _phrase_in_query(bare_name, norm_query):
+        # Reward exact compound matches (e.g. "release-train" / "contradiction scan") strongly.
+        exact_hit = 10 + (5 * len(bare_tokens)) if len(bare_tokens) >= 2 else 6
+
+    id_overlap = len(q_tokens & bare_tokens)
+    haystack = " ".join(
+        [node.id, node.description, " ".join(node.tags), node.command]
+    ).lower()
+    h_tokens = _distinctive_tokens(haystack)
+    overlap = len(q_tokens & h_tokens)
+    return (-exact_hit, -id_overlap, -overlap, -kind_boost.get(node.kind, 0), node.id)
+
+
 def search_portal_catalog(
     catalog: Sequence[PortalNode],
     query: str,
@@ -751,22 +800,14 @@ def search_portal_catalog(
     healthy_only: bool = True,
 ) -> list[PortalNode]:
     """Score and return top-K portal nodes matching ``query``."""
-    q_tokens = set(_TOKEN_RE.findall(query.lower()))
-    scored: list[tuple[int, int, str, PortalNode]] = []
-    kind_boost = {"smartscript": 3, "blood": 2, "cli": 1, "embedded_s2": 1, "jev_s1": 1}
-
+    scored: list[tuple[tuple[int, int, int, int, str], PortalNode]] = []
     for node in catalog:
         if healthy_only and not node.healthy:
             continue
-        haystack = " ".join(
-            [node.id, node.description, " ".join(node.tags), node.command]
-        ).lower()
-        h_tokens = set(_TOKEN_RE.findall(haystack))
-        overlap = len(q_tokens & h_tokens) if q_tokens else 0
-        scored.append((-overlap, -kind_boost.get(node.kind, 0), node.id, node))
+        scored.append((_score_node_for_query(node, query), node))
 
-    scored.sort(key=lambda item: (item[0], item[1], item[2]))
-    return [item[3] for item in scored[: max(1, top_k)]]
+    scored.sort(key=lambda item: item[0])
+    return [item[1] for item in scored[: max(1, top_k)]]
 
 
 # ---------------------------------------------------------------------------
@@ -1022,7 +1063,31 @@ def _clause_meaningful_tokens(clause: str) -> set[str]:
 
 def _node_token_set(node: PortalNode) -> set[str]:
     haystack = " ".join([node.id, node.description, " ".join(node.tags), node.command]).lower()
-    return {t for t in _TOKEN_RE.findall(haystack) if len(t) >= 2}
+    return _distinctive_tokens(haystack)
+
+
+def _match_best_node_for_clause(
+    clause: str,
+    catalog: Sequence[PortalNode],
+) -> PortalNode | None:
+    """Return the best healthy actionable node matching ``clause``, or ``None``."""
+    c_tokens = _clause_meaningful_tokens(clause)
+    if not c_tokens:
+        return None
+    norm_clause = _normalize_phrase(clause)
+    candidates: list[tuple[tuple[int, int, int, int, str], PortalNode]] = []
+    for node in catalog:
+        if not node.healthy or node.kind not in {"smartscript", "blood", "cli"}:
+            continue
+        bare_name = _node_bare_name(node)
+        exact_hit = bool(bare_name and _phrase_in_query(bare_name, norm_clause))
+        if not exact_hit and not (c_tokens & _node_token_set(node)):
+            continue
+        candidates.append((_score_node_for_query(node, clause), node))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
 
 
 def _find_unmet_clauses(
@@ -1039,13 +1104,17 @@ def _find_unmet_clauses(
         and n.kind in {"smartscript", "blood", "cli"}
         and (matched_ids is None or n.id in matched_ids)
     ]
-    node_tokens = [_node_token_set(n) for n in healthy_actionable]
+    node_info = [(_node_bare_name(n), _node_token_set(n)) for n in healthy_actionable]
     unmet: list[str] = []
     for clause in _split_goal_clauses(goal):
         c_tokens = _clause_meaningful_tokens(clause)
         if not c_tokens:
             continue
-        if not any(c_tokens & nt for nt in node_tokens):
+        norm_clause = _normalize_phrase(clause)
+        if not any(
+            (bare and _phrase_in_query(bare, norm_clause)) or bool(c_tokens & nt)
+            for bare, nt in node_info
+        ):
             unmet.append(clause)
     return unmet
 
@@ -1059,10 +1128,23 @@ def _deterministic_portal_fallback(
     actionable = [
         n for n in top_catalog if n.healthy and n.kind in {"smartscript", "blood", "cli"}
     ]
+    # Prefer per-clause best matches so compound hyphenated CLI capabilities
+    # (e.g. cli:release-train, cli:contradiction-scan) are selected directly.
+    selected: list[PortalNode] = []
+    selected_ids: set[str] = set()
+    for clause in _split_goal_clauses(goal):
+        best = _match_best_node_for_clause(clause, actionable)
+        if best is not None and best.id not in selected_ids:
+            selected.append(best)
+            selected_ids.add(best.id)
+    if not selected and actionable:
+        selected.append(actionable[0])
+        selected_ids.add(actionable[0].id)
+
     nodes: list[PortalCompositionNode] = []
 
-    if actionable:
-        first = actionable[0]
+    if selected:
+        first = selected[0]
         first_kind = "call" if first.kind == "smartscript" else "det"
         nodes.append(
             PortalCompositionNode(
@@ -1119,28 +1201,29 @@ def _deterministic_portal_fallback(
         )
     )
 
-    # Downstream SmartScript / Blood / CLI portal if a second distinct capability exists
-    if len(actionable) >= 2:
-        second = actionable[1]
-        second_kind = "call" if second.kind == "smartscript" else "det"
+    # Downstream SmartScript / Blood / CLI portals for remaining matched clauses
+    for idx, extra_node in enumerate(selected[1:], start=1):
+        extra_kind = "call" if extra_node.kind == "smartscript" else "det"
+        follow_id = "portal_follow" if idx == 1 else f"portal_follow_{idx}"
+        out_key = "final_output" if idx == 1 else f"final_output_{idx}"
         nodes.append(
             PortalCompositionNode(
-                id="portal_follow",
-                kind=second_kind,
-                target_id=second.id,
+                id=follow_id,
+                kind=extra_kind,
+                target_id=extra_node.id,
                 input_bindings={
                     "plan": "$s2_reason.structured_plan",
                     "gate_verdict": "$jev_gate.verdict",
                 },
                 depends_on=("s2_reason", "jev_gate"),
-                output_key="final_output",
-                spec={"command": second.command} if second.command else {},
+                output_key=out_key,
+                spec={"command": extra_node.command} if extra_node.command else {},
             )
         )
 
     # Clause-level gap check: emit explicit needs_synthesis=True nodes for unmet clauses
     matched_ids = {n.target_id for n in nodes if n.kind in {"call", "det"} and not n.needs_synthesis}
-    unmet_clauses = _find_unmet_clauses(goal, top_catalog, matched_ids=matched_ids)
+    unmet_clauses = _find_unmet_clauses(goal, actionable, matched_ids=matched_ids)
     for idx, clause in enumerate(unmet_clauses, start=1):
         synth_slug = _slugify(clause, default=f"missing-{idx}")
         nodes.append(
@@ -1259,12 +1342,267 @@ def _estimate_compression(
     }
 
 
+def build_default_s2_llm_fn(
+    *,
+    client: Any | None = None,
+    key_resolver: Callable[[], str | None] | None = None,
+) -> Callable[[str, list[dict[str, Any]]], Any] | None:
+    """Build a live OpenRouter ``:floor`` S2 synthesizer callback if a key is available.
+
+    Uses zero ``max_tokens`` caps, zero USD/RPM spend caps (``daily_budget_usd=None``),
+    and ``auto_provider_routing=True`` (``sort="price"``). Returns ``None`` when no key
+    is configured so offline callers gracefully fall back to deterministic planning.
+    """
+    try:
+        from fractalpus.budget.ledger import OPENROUTER_DEEPSEEK_V41_1214_MODEL
+        from fractalpus.intel.openrouter_client import (
+            OpenRouterClient,
+            resolve_openrouter_key,
+        )
+    except Exception:
+        return None
+
+    model = f"{OPENROUTER_DEEPSEEK_V41_1214_MODEL}:floor"
+    if client is None:
+        resolver = key_resolver or resolve_openrouter_key
+        if not resolver():
+            return None
+        active_client = OpenRouterClient(
+            default_model=model,
+            daily_budget_usd=None,
+            auto_provider_routing=True,
+            fail_open=True,
+        )
+    else:
+        active_client = client
+
+    system_prompt = (
+        "You are Fractalpus Auto-Composer (System-2 Portal Synthesizer). "
+        "Return strict JSON matching PortalCompositionV1 with keys: "
+        "composition_id (optional), goal, nodes (list of objects with id, kind, target_id, "
+        "input_bindings, depends_on, output_key, needs_synthesis, spec). "
+        "Allowed node kinds: call, det, embedded_s2, jev_s1, branch. "
+        "Use 'call' for smartscript targets, 'det' for cli/blood targets, "
+        "'embedded_s2' with target_id='portal:embedded_s2', and 'jev_s1' with "
+        "target_id='portal:jev_s1' (spec.wire_type='choice'). "
+        "Every target_id for 'call'/'det' MUST come from the provided catalog unless "
+        "needs_synthesis=true. Every $node_id.output_key reference MUST point to an "
+        "ancestor in depends_on and match its output_key. Never include cron/timer/sleep keys "
+        "or secrets."
+    )
+
+    def _synthesize(goal: str, catalog_items: list[dict[str, Any]]) -> dict[str, Any]:
+        compact_catalog = [
+            {
+                "id": item.get("id"),
+                "kind": item.get("kind"),
+                "command": item.get("command", ""),
+                "description": item.get("description", ""),
+                "tags": item.get("tags", []),
+            }
+            for item in catalog_items
+        ]
+        user_prompt = json.dumps(
+            {"goal": goal, "catalog": compact_catalog},
+            ensure_ascii=False,
+        )
+        res = active_client.ask_json(
+            user_prompt,
+            system=system_prompt,
+            model=model,
+            temperature=0.1,
+            max_tokens=None,
+        )
+        if not getattr(res, "ok", False):
+            raise RuntimeError(str(getattr(res, "error", None) or "openrouter_call_failed"))
+        parsed = getattr(res, "parsed_json", None)
+        if isinstance(parsed, Mapping):
+            return dict(parsed)
+        text = getattr(res, "text", "")
+        if isinstance(text, str) and text.strip():
+            loaded = json.loads(text)
+            if isinstance(loaded, Mapping):
+                return dict(loaded)
+        raise RuntimeError("openrouter_empty_json_response")
+
+    return _synthesize
+
+
+def _extract_jev_bool(answer_map: Mapping[str, Any], key: str) -> bool | None:
+    entry = answer_map.get(key)
+    if isinstance(entry, bool):
+        return entry
+    if isinstance(entry, (int, float)):
+        return float(entry) >= 0.5
+    if isinstance(entry, Mapping):
+        for field_name in ("value", "answer", "result"):
+            val = entry.get(field_name)
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, str) and val.strip().lower() in {"yes", "true", "pass"}:
+                return True
+            if isinstance(val, str) and val.strip().lower() in {"no", "false", "fail"}:
+                return False
+        for prob_key in ("noul", "probability", "p", "score", "yes_probability", "confidence"):
+            val = entry.get(prob_key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return float(val) >= 0.5
+    return None
+
+
+def _extract_jev_choice(answer_map: Mapping[str, Any], key: str) -> str:
+    entry = answer_map.get(key)
+    if isinstance(entry, str) and entry.strip():
+        return entry.strip().lower()
+    if isinstance(entry, Mapping):
+        for field_name in ("choice", "value", "selected", "answer", "label"):
+            val = entry.get(field_name)
+            if isinstance(val, str) and val.strip():
+                return val.strip().lower()
+        probs = entry.get("probabilities")
+        if isinstance(probs, Mapping) and probs:
+            best_k = max(
+                probs.items(),
+                key=lambda kv: float(kv[1]) if isinstance(kv[1], (int, float)) else -1.0,
+            )[0]
+            return str(best_k).strip().lower()
+    return "cannot-tell"
+
+
+def build_default_jev_fn(
+    *,
+    ask_pack_fn: Callable[..., Any] | None = None,
+    key_resolver: Callable[[], str | None] | None = None,
+) -> Callable[[dict[str, Any], str], Any] | None:
+    """Build a live hosted ``jev-1.16.0`` appraisal callback if a Jev API key is available.
+
+    Imports ``HOSTED_JEV_MODEL_ID`` from :mod:`fractalpus.budget.ledger` and runs with
+    zero USD spend caps (``enforce_budget=False``, ``budget_run_cap_usd=None``,
+    ``budget_daily_cap_usd=None``). Returns ``None`` when no key is configured.
+    """
+    try:
+        from fractalpus import jev_adapter
+        from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
+    except Exception:
+        return None
+
+    if ask_pack_fn is None:
+        resolver = key_resolver or getattr(jev_adapter, "resolve_api_key", None)
+        if not callable(resolver) or not resolver():
+            return None
+        active_ask_pack = jev_adapter.ask_pack
+    else:
+        active_ask_pack = ask_pack_fn
+
+    def _appraise(plan_dict: dict[str, Any], goal: str) -> dict[str, Any]:
+        nodes = plan_dict.get("nodes", [])
+        compact_nodes = [
+            {
+                "id": n.get("id"),
+                "kind": n.get("kind"),
+                "target_id": n.get("target_id"),
+                "needs_synthesis": bool(n.get("needs_synthesis", False)),
+                "depends_on": n.get("depends_on", []),
+            }
+            for n in (nodes if isinstance(nodes, Sequence) else ())
+            if isinstance(n, Mapping)
+        ]
+        state = {
+            "goal": goal,
+            "composition_id": plan_dict.get("composition_id"),
+            "nodes": compact_nodes,
+        }
+        questions = [
+            {
+                "id": "covers_goal",
+                "type": "noul",
+                "instructions": (
+                    "Does this portal composition DAG reasonably cover the stated goal "
+                    "using real healthy catalog capabilities without major missing steps?"
+                ),
+            },
+            {
+                "id": "missing_safety_gate",
+                "type": "noul",
+                "instructions": (
+                    "Is this portal composition missing a required safety or verification gate "
+                    "(such as a jev_s1 or branch node) before downstream execution?"
+                ),
+            },
+            {
+                "id": "verdict",
+                "type": "choice",
+                "criteria": {
+                    "proceed": "Plan covers the goal using healthy catalog capabilities with a safety/verification gate.",
+                    "revise": "Plan is close but needs adjustment, better target selection, or an added gate.",
+                    "hold": "Plan is missing core capabilities, contains unbuilt stubs, or is unsafe to graduate.",
+                },
+                "instructions": (
+                    "Choose whether to proceed with graduating this portal, revise it, or hold it."
+                ),
+            },
+        ]
+        decision = active_ask_pack(
+            state,
+            questions,
+            model=HOSTED_JEV_MODEL_ID,
+            caller_scope="fractalpus.smartscripts.auto_composer.appraisal",
+            enforce_budget=False,
+            budget_run_cap_usd=None,
+            budget_daily_cap_usd=None,
+        )
+        status = str(getattr(decision, "status", "") or "").strip().lower()
+        if status != "ok":
+            err = (
+                getattr(decision, "http_error_summary", None)
+                or getattr(decision, "error_code", None)
+                or getattr(decision, "fallback_reason", None)
+                or f"jev_status_{status or 'unknown'}"
+            )
+            return {
+                "source": "jev_unavailable",
+                "verdict": "cannot-tell",
+                "covers_goal": None,
+                "error": str(err),
+                "model": getattr(decision, "answered_model", None) or HOSTED_JEV_MODEL_ID,
+            }
+
+        raw_answer = getattr(decision, "answer", None)
+        if isinstance(raw_answer, Mapping):
+            nested_answers = raw_answer.get("answers")
+            answer_map = nested_answers if isinstance(nested_answers, Mapping) else raw_answer
+        else:
+            answer_map = {}
+        covers_goal = _extract_jev_bool(answer_map, "covers_goal")
+        missing_gate = _extract_jev_bool(answer_map, "missing_safety_gate")
+        verdict = _extract_jev_choice(answer_map, "verdict")
+        reused = [
+            n["target_id"]
+            for n in compact_nodes
+            if n.get("kind") in {"call", "det"} and not n.get("needs_synthesis")
+        ]
+        return {
+            "source": "jev_s1",
+            "model": getattr(decision, "answered_model", None) or HOSTED_JEV_MODEL_ID,
+            "call_id": getattr(decision, "call_id", None),
+            "latency_ms": getattr(decision, "latency_ms", None),
+            "covers_goal": covers_goal,
+            "missing_safety_gate": bool(missing_gate) if missing_gate is not None else False,
+            "unnecessary_complexity": len(compact_nodes) > 12,
+            "portal_reuse_score": round(len(reused) / max(1, len(compact_nodes)), 3),
+            "verdict": verdict,
+        }
+
+    return _appraise
+
+
 def compose_portal_plan(
     goal: str,
     catalog: Sequence[PortalNode],
     *,
     llm_fn: Callable[[str, list[dict[str, Any]]], Any] | None = None,
     jev_fn: Callable[[dict[str, Any], str], Any] | None = None,
+    auto_wire: bool = False,
     visited_stack: Sequence[str] | None = None,
     composition_id: str | None = None,
     top_k: int = 12,
@@ -1276,15 +1614,30 @@ def compose_portal_plan(
 
     comp_id = composition_id or f"portal-{_slugify(goal)}"
     top_catalog = search_portal_catalog(catalog, goal, top_k=top_k, healthy_only=True)
+    # Also ensure best clause-matched nodes are visible to both S2 and deterministic fallback.
+    seen_top_ids = {n.id for n in top_catalog}
+    for clause in _split_goal_clauses(goal):
+        best = _match_best_node_for_clause(clause, catalog)
+        if best is not None and best.id not in seen_top_ids:
+            top_catalog.append(best)
+            seen_top_ids.add(best.id)
     top_catalog_dicts = [n.to_dict() for n in top_catalog]
+
+    effective_llm_fn = llm_fn
+    if effective_llm_fn is None and auto_wire:
+        effective_llm_fn = build_default_s2_llm_fn()
+
+    effective_jev_fn = jev_fn
+    if effective_jev_fn is None and auto_wire:
+        effective_jev_fn = build_default_jev_fn()
 
     candidate: PortalCompositionV1 | None = None
     synth_source = "deterministic_fallback"
 
     # Gear 2A (S2, fail-open)
-    if llm_fn is not None:
+    if effective_llm_fn is not None:
         try:
-            raw = llm_fn(goal, top_catalog_dicts)
+            raw = effective_llm_fn(goal, top_catalog_dicts)
             if isinstance(raw, str):
                 raw = json.loads(raw)
             if isinstance(raw, Mapping):
@@ -1302,9 +1655,9 @@ def compose_portal_plan(
 
     # Gear 1 (Jev S1, fail-open with honest jev_unavailable tracking)
     appraisal: dict[str, Any] | None = None
-    if jev_fn is not None:
+    if effective_jev_fn is not None:
         try:
-            raw_appraisal = jev_fn(candidate.to_dict(), goal)
+            raw_appraisal = effective_jev_fn(candidate.to_dict(), goal)
             if isinstance(raw_appraisal, Mapping):
                 appraisal = dict(raw_appraisal)
                 appraisal.setdefault("source", "jev_s1")
@@ -1629,6 +1982,8 @@ __all__ = [
     "PortalValidationError",
     "PortalValidationReport",
     "PortalVerbSpec",
+    "build_default_jev_fn",
+    "build_default_s2_llm_fn",
     "compose_portal_plan",
     "discover_portal_catalog",
     "get_portal_verb_handler",

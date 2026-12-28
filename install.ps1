@@ -1079,6 +1079,118 @@ function Find-PluginSourceRoot {
     throw 'Plugin bundle does not contain expected syncable assets (hooks.json, plugin.json, pcp, skills, rules\AGENTS.md).'
 }
 
+function Set-InstalledHooksJsonPython {
+    param(
+        [Parameter(Mandatory = $true)][string]$HooksJsonPath,
+        [string]$PythonPath = '',
+        [switch]$BarePythonOnly
+    )
+    if (-not (Test-Path -LiteralPath $HooksJsonPath -PathType Leaf)) {
+        return $false
+    }
+    $resolvedPython = $PythonPath.Trim()
+    if ([string]::IsNullOrWhiteSpace($resolvedPython)) {
+        $detected = @(Get-LocalPythonInterpreters)
+        if ($detected.Count -eq 0) {
+            return $false
+        }
+        $resolvedPython = [string]$detected[0]
+    }
+    if ($resolvedPython.Length -ge 2 -and $resolvedPython.StartsWith('"') -and $resolvedPython.EndsWith('"')) {
+        $resolvedPython = $resolvedPython.Substring(1, $resolvedPython.Length - 2)
+    }
+    $quotedPython = $resolvedPython
+    if ($resolvedPython -match '\s') {
+        $quotedPython = '"' + $resolvedPython + '"'
+    }
+
+    $rawText = [System.IO.File]::ReadAllText($HooksJsonPath, [System.Text.Encoding]::UTF8)
+    $doc = $rawText | ConvertFrom-Json
+    $script:hooksJsonChanged = $false
+
+    function Update-HooksCommandToken {
+        param([string]$CommandText, [string]$ReplacementExe, [bool]$BareOnly)
+        if ([string]::IsNullOrWhiteSpace($CommandText)) {
+            return $CommandText
+        }
+        $trimmed = $CommandText.TrimStart()
+        $leadWsLen = $CommandText.Length - $trimmed.Length
+        $leadWs = if ($leadWsLen -gt 0) { $CommandText.Substring(0, $leadWsLen) } else { '' }
+        $exeToken = ''
+        $rest = ''
+        if ($trimmed.StartsWith('"')) {
+            $closeIdx = $trimmed.IndexOf('"', 1)
+            if ($closeIdx -lt 0) {
+                return $CommandText
+            }
+            $exeToken = $trimmed.Substring(1, $closeIdx - 1)
+            $rest = $trimmed.Substring($closeIdx + 1)
+        } elseif ($trimmed -match '^(\S+)(.*)$') {
+            $exeToken = $Matches[1]
+            $rest = $Matches[2]
+        } else {
+            return $CommandText
+        }
+        if ([string]::IsNullOrEmpty($rest) -or ($rest -notmatch '^\s')) {
+            return $CommandText
+        }
+        if ($BareOnly -and ($exeToken.IndexOf('/') -ge 0 -or $exeToken.IndexOf('\') -ge 0)) {
+            return $CommandText
+        }
+        $exeLeaf = [System.IO.Path]::GetFileName($exeToken)
+        if ($exeLeaf -notmatch '^(?i)python(\d+(\.\d+)*)?(\.exe)?$') {
+            return $CommandText
+        }
+        $updated = $leadWs + $ReplacementExe + $rest
+        return $updated
+    }
+
+    function Update-HooksNode {
+        param($Node, [string]$ReplacementExe, [bool]$BareOnly)
+        if ($null -eq $Node) {
+            return
+        }
+        if ($Node -is [System.Collections.IList]) {
+            foreach ($item in $Node) {
+                Update-HooksNode -Node $item -ReplacementExe $ReplacementExe -BareOnly $BareOnly
+            }
+            return
+        }
+        if ($Node -is [System.Management.Automation.PSCustomObject]) {
+            foreach ($prop in $Node.PSObject.Properties) {
+                if ($prop.Name -eq 'command' -and $prop.Value -is [string]) {
+                    $oldCmd = [string]$prop.Value
+                    $newCmd = Update-HooksCommandToken -CommandText $oldCmd -ReplacementExe $ReplacementExe -BareOnly $BareOnly
+                    if (-not [string]::Equals($oldCmd, $newCmd, [System.StringComparison]::Ordinal)) {
+                        $prop.Value = $newCmd
+                        $script:hooksJsonChanged = $true
+                    }
+                } else {
+                    Update-HooksNode -Node $prop.Value -ReplacementExe $ReplacementExe -BareOnly $BareOnly
+                }
+            }
+        }
+    }
+
+    Update-HooksNode -Node $doc -ReplacementExe $quotedPython -BareOnly ([bool]$BarePythonOnly)
+    if (-not $script:hooksJsonChanged) {
+        return $true
+    }
+    $outJson = ($doc | ConvertTo-Json -Depth 32) + "`n"
+    $parentDir = Split-Path -Path $HooksJsonPath -Parent
+    $tmpPath = Join-Path $parentDir ('.hooks.json.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    try {
+        [System.IO.File]::WriteAllText($tmpPath, $outJson, $utf8NoBom)
+        Move-Item -LiteralPath $tmpPath -Destination $HooksJsonPath -Force
+    } finally {
+        if (Test-Path -LiteralPath $tmpPath) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+    return $true
+}
+
 function Sync-PluginAssets {
     param(
         [Parameter(Mandatory = $true)][string]$SourceRoot,
@@ -1095,6 +1207,11 @@ function Sync-PluginAssets {
             $dst = Join-Path $TargetPluginDir $fileName
             Copy-Item -LiteralPath $src -Destination $dst -Force
         }
+    }
+    $srcHooksJson = Join-Path $SourceRoot 'hooks.json'
+    $installedHooksJson = Join-Path $TargetPluginDir 'hooks.json'
+    if ((Test-Path -LiteralPath $srcHooksJson -PathType Leaf) -and (Test-Path -LiteralPath $installedHooksJson -PathType Leaf)) {
+        $null = Set-InstalledHooksJsonPython -HooksJsonPath $installedHooksJson
     }
 
     $dirItems = @('pcp', 'skills')
@@ -2255,7 +2372,10 @@ try {
         throw ("Another Fractalpus installation/upgrade holds the exclusive lock '{0}': {1}" -f $lockPath, $_.Exception.Message)
     }
 
-    if ($null -ne $pluginSourceRoot) {
+    $stampExistingHooksJson = (-not $NativeOnly) -and ($null -eq $pluginSourceRoot) -and (Test-Path -LiteralPath (Join-Path $resolvedPluginDir 'hooks.json') -PathType Leaf)
+    $needPluginLock = ($null -ne $pluginSourceRoot) -or $stampExistingHooksJson
+
+    if ($needPluginLock) {
         $pluginParent = Split-Path -Path $resolvedPluginDir -Parent
         $pluginLeaf = Split-Path -Path $resolvedPluginDir -Leaf
         if ([string]::IsNullOrWhiteSpace($pluginParent) -or [string]::IsNullOrWhiteSpace($pluginLeaf)) {
@@ -2273,8 +2393,8 @@ try {
         }
     }
 
-    # Capture per-destination rollback snapshot of existing live binary, alias, and (if syncing) plugin dir.
-    $snapshot = New-RollbackSnapshot -SnapshotParent $resolvedInstallDir -LiveBinary $liveBin -AliasBinary $aliasBin -TargetPluginDir $resolvedPluginDir -IncludePlugin ($null -ne $pluginSourceRoot)
+    # Capture per-destination rollback snapshot of existing live binary, alias, and (if syncing/stamping) plugin dir.
+    $snapshot = New-RollbackSnapshot -SnapshotParent $resolvedInstallDir -LiveBinary $liveBin -AliasBinary $aliasBin -TargetPluginDir $resolvedPluginDir -IncludePlugin $needPluginLock
 
     $recycledMcpPids = @()
     if ($Rescue) {
@@ -2326,6 +2446,10 @@ try {
             Assert-PluginSubtreeSafe -TargetPluginDir $resolvedPluginDir
             $pluginSwapped = $true
             Sync-PluginAssets -SourceRoot $pluginSourceRoot -TargetPluginDir $resolvedPluginDir
+        } elseif ($stampExistingHooksJson) {
+            Assert-PluginSubtreeSafe -TargetPluginDir $resolvedPluginDir
+            $pluginSwapped = $true
+            $null = Set-InstalledHooksJsonPython -HooksJsonPath (Join-Path $resolvedPluginDir 'hooks.json') -BarePythonOnly
         }
 
         # Post-swap 5/5 Anti-Brick canary verification:

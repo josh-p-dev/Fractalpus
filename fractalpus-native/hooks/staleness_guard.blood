@@ -832,16 +832,98 @@ priv fn sg_encode_state_file(
     out.to_str() ?? "{}"
 }
 
-priv fn sg_write_state_atomic(state_path: str, json: str) -> bool needs { std.sys.Fs } {
-    try {
-        let data = std.bytes.of_str(json)
-        std.sys.Fs.write_atomic(state_path, data.view_of())?
-        true
-    } catch {
-        std.sys.IoError { kind, .. } => match kind {
-            .Invalid => fs_write_text(state_path, json)
-            _ => false
+priv fn sg_retry_backoff(attempt: u64) {
+    let spins = sg_sat_mul_u64(sg_sat_add_u64(attempt, 1), 2048)
+    loop (i: u64 = 0) {
+        if i >= spins { break }
+        continue(sg_sat_add_u64(i, 1))
+    }
+}
+
+priv fn sg_is_transient_io_kind(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .WouldBlock => true
+        .Denied => true
+        .Exists => true
+        .Other { code } => code == 32 || code == 33 || code == 5 || code == 11 || code == 35
+        _ => false
+    }
+}
+
+priv linear enum SgLockResult {
+    Acquired(Option<std.sys.Fs.Lock>),
+    Busy,
+    Failed,
+}
+
+priv fn sg_try_lock_with_retry(lock_path: str) -> SgLockResult needs { std.sys.Fs } {
+    loop (attempt: u64 = 0) {
+        if attempt >= 16 { break .Busy }
+        let unsupported = false
+        let transient = false
+        let fatal = false
+        let acquired: Option<std.sys.Fs.Lock> = try {
+            std.sys.Fs.try_lock_path(lock_path, .Exclusive)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                match kind {
+                    .Invalid => { unsupported = true }
+                    .WouldBlock => {}
+                    _ => {
+                        if sg_is_transient_io_kind(kind) {
+                            transient = true
+                        } else {
+                            fatal = true
+                        }
+                    }
+                }
+                .None
+            }
         }
+        match move acquired {
+            .Some(lock) => { break .Acquired(.Some(move lock)) }
+            .None => {
+                if unsupported { break .Acquired(.None) }
+                if fatal { break .Failed }
+                if attempt + 1 >= 16 {
+                    if transient { break .Failed }
+                    break .Busy
+                }
+                sg_retry_backoff(attempt)
+                continue(sg_sat_add_u64(attempt, 1))
+            }
+        }
+    }
+}
+
+priv fn sg_write_state_atomic(state_path: str, json: str) -> bool needs { std.sys.Fs } {
+    let data = std.bytes.of_str(json)
+    loop (attempt: u64 = 0) {
+        if attempt >= 8 { break false }
+        let retry = false
+        let fallback_write = false
+        let ok: bool = try {
+            std.sys.Fs.write_atomic(state_path, data.view_of())?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .Invalid => {
+                    fallback_write = true
+                    false
+                }
+                _ => {
+                    if sg_is_transient_io_kind(kind) {
+                        retry = true
+                    }
+                    false
+                }
+            }
+        }
+        if ok { break true }
+        if fallback_write { break fs_write_text(state_path, json) }
+        if !retry || attempt + 1 >= 8 { break false }
+        sg_retry_backoff(attempt)
+        continue(sg_sat_add_u64(attempt, 1))
     }
 }
 
@@ -945,6 +1027,12 @@ priv fn sg_read_valid_state_opt(
     .Some(out)
 }
 
+priv enum SgMirrorSyncResult {
+    Synced(SgPersistedState),
+    LockBusy,
+    Failed,
+}
+
 priv fn sg_sync_mirror_state(
     fallback_dir: str,
     fallback_stem: str,
@@ -952,17 +1040,20 @@ priv fn sg_sync_mirror_state(
     merged: SgPersistedState,
     th: SgThresholds,
     level: str,
-) -> Option<SgPersistedState> needs { std.sys.Fs, std.sys.Random } {
+) -> SgMirrorSyncResult needs { std.sys.Fs, std.sys.Random } {
     let state_path = join_path(fallback_dir, "$fallback_stem.json")
     let lock_path = join_path(fallback_dir, "$fallback_stem.lock")
-    if !fs_make_dir_all(fallback_dir) { return .None }
-    let attempt = try_inbox_lock(lock_path)
-    let .Some(held) = move attempt else { return .None }
+    if !fs_make_dir_all(fallback_dir) { return .Failed }
+    let held: Option<std.sys.Fs.Lock> = match sg_try_lock_with_retry(lock_path) {
+        .Acquired(h) => move h
+        .Busy => { return .LockBusy }
+        .Failed => { return .Failed }
+    }
     let existing_root: Option<std.SecureMap<str, std.json.Value>> = match fs_presence(state_path) {
         .Absent => .None,
         .Unknown => {
             release_inbox_lock(move held)
-            return .None
+            return .Failed
         }
         .Present => {
             match fs_read_text(state_path) {
@@ -977,18 +1068,18 @@ priv fn sg_sync_mirror_state(
                         }
                         if !all_ok {
                             release_inbox_lock(move held)
-                            return .None
+                            return .Failed
                         }
                         .Some(m)
                     }
                     .None => {
                         release_inbox_lock(move held)
-                        return .None
+                        return .Failed
                     }
                 }
                 .None => {
                     release_inbox_lock(move held)
-                    return .None
+                    return .Failed
                 }
             }
         }
@@ -1009,7 +1100,7 @@ priv fn sg_sync_mirror_state(
     let encoded = sg_encode_state_file(existing_root, cid_key, final_state)
     let ok = sg_write_state_atomic(state_path, encoded)
     release_inbox_lock(move held)
-    if ok { .Some(final_state) } else { .None }
+    if ok { .Synced(final_state) } else { .Failed }
 }
 
 priv fn sg_finish_with_mirror(
@@ -1020,11 +1111,20 @@ priv fn sg_finish_with_mirror(
     updated_state: SgPersistedState,
     th: SgThresholds,
 ) -> SgEvalResult needs { std.sys.Fs, std.sys.Random } {
-    let .Some(saved) = sg_sync_mirror_state(fallback_dir, fallback_stem, safe, updated_state, th, result.level) else {
-        return SgEvalResult {
-            zone: "red",
-            reasons: ["shift state mirror write failed"],
-            level: result.level.clone(),
+    let saved: SgPersistedState = match sg_sync_mirror_state(fallback_dir, fallback_stem, safe, updated_state, th, result.level) {
+        .Synced(s) => s
+        .LockBusy => {
+            // Transient mirror lock contention after bounded retries must not
+            // brick a healthy active session whose primary artifact write succeeded.
+            // Artifact/corrupt/write failures remain fail-closed.
+            return result
+        }
+        .Failed => {
+            return SgEvalResult {
+                zone: "red",
+                reasons: ["shift state mirror write failed"],
+                level: result.level.clone(),
+            }
         }
     }
     // An artifact error (lock contention, corrupt state, write failure)
@@ -1242,60 +1342,28 @@ priv fn sg_eval_at_with_state(
         )
     }
 
-    let lock_busy: bool = false
-    let lock_fatal: bool = false
-
-    let lock_attempt: Option<Option<std.sys.Fs.Lock>> = try {
-        let ml = std.sys.Fs.try_lock_path(lock_path, .Exclusive)?
-        .Some(ml)
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            match kind {
-                .Invalid => .None
-                .WouldBlock => {
-                    lock_busy = true
-                    .None
-                }
-                _ => {
-                    lock_fatal = true
-                    .None
-                }
-            }
+    match sg_try_lock_with_retry(lock_path) {
+        .Acquired(ml) => {
+            let res = sg_update_state_body_full(state_path, cid_key, steps, tr_path, th, eff_level, post_compact, mirror_seed)
+            release_inbox_lock(move ml)
+            res
         }
-    }
-
-    match move lock_attempt {
-        .Some(ml) => {
-            match move ml {
-                .Some(lock) => {
-                    let res = sg_update_state_body_full(state_path, cid_key, steps, tr_path, th, eff_level, post_compact, mirror_seed)
-                    std.sys.Fs.Lock.release(move lock)
-                    res
-                }
-                .None => (
-                    SgEvalResult {
-                        zone: "red",
-                        reasons: ["shift state lock busy"],
-                        level: eff_level.clone(),
-                    },
-                    fallback_state,
-                )
-            }
-        }
-        .None => {
-            if lock_busy || lock_fatal {
-                (
-                    SgEvalResult {
-                        zone: "red",
-                        reasons: ["shift state unavailable"],
-                        level: eff_level.clone(),
-                    },
-                    fallback_state,
-                )
-            } else {
-                sg_update_state_body_full(state_path, cid_key, steps, tr_path, th, eff_level, post_compact, mirror_seed)
-            }
-        }
+        .Busy => (
+            SgEvalResult {
+                zone: "red",
+                reasons: ["shift state lock busy"],
+                level: eff_level.clone(),
+            },
+            fallback_state,
+        ),
+        .Failed => (
+            SgEvalResult {
+                zone: "red",
+                reasons: ["shift state unavailable"],
+                level: eff_level.clone(),
+            },
+            fallback_state,
+        ),
     }
 }
 
@@ -1380,7 +1448,11 @@ priv fn sg_is_allowed_handoff_file(path: str, artifact_dir: str, cwd: str) -> bo
     {
         return true
     }
-    base.ends_with("_brief.md") && base.len() > 9
+    (base.ends_with("_brief.md") && base.len() > 9)
+        || base.ends_with("shift_handoff.md")
+        || base.ends_with("shift_handoff.json")
+        || base.ends_with("shift_handoff.txt")
+        || base.ends_with("done.json")
 }
 
 // Reject operators even inside quotes. The invoking shell may interpret
@@ -1876,11 +1948,45 @@ pub fn evaluate_staleness_pre_tool(
     )
 }
 
+priv fn sg_resolve_level_from_bus_directory(event: HookEvent, fallback_level: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    if !event.level_hint.is_empty() {
+        let norm = normalize_level_str(event.level_hint)
+        if !norm.is_empty() { return norm }
+    }
+    let resolved = resolve_caller_level(event, "")
+    if !resolved.is_empty() { return resolved }
+    let cid = sg_resolve_cid_key(event)
+    if cid != "default" && !event.cwd.is_empty() {
+        let dir_path = join_path(event.cwd, ".ops/bus_directory.json")
+        if fs_read_text(dir_path) is .Some(raw) {
+            if parse_json_opt(raw) is .Some(parsed) {
+                if parsed.get_view_str(cid) is .Some(ev) {
+                    let lvl = normalize_level_str(val_get_str(ev, "level"))
+                    if !lvl.is_empty() { return lvl }
+                }
+                for key in parsed.keys_view() {
+                    if parsed.get_view_str(key) is .Some(ev) {
+                        if ev.is_object() {
+                            let ecid = val_get_str(ev, "conversation_id").trim()
+                            let ecid2 = val_get_str(ev, "cid").trim()
+                            if ecid == cid || ecid2 == cid {
+                                let lvl = normalize_level_str(val_get_str(ev, "level"))
+                                if !lvl.is_empty() { return lvl }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fallback_level.clone()
+}
+
 pub fn evaluate_staleness_banner(
     root: std.SecureMap<str, std.json.Value>,
     event: HookEvent,
 ) -> str needs { std.sys.Fs, std.sys.Random } {
-    evaluate_staleness_banner_for_level(root, event, resolve_caller_level(event, "L0"))
+    evaluate_staleness_banner_for_level(root, event, sg_resolve_level_from_bus_directory(event, "L0"))
 }
 
 priv fn evaluate_staleness_banner_for_level(

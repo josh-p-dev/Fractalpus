@@ -1127,7 +1127,11 @@ def test_infra_resilience_circuit_breaker_and_ledger(
 
     _assert_paired_ledger_contract(ops_dir, "fractalpus.infra.resilience", "classify_error")
     _assert_paired_ledger_contract(ops_dir, "fractalpus.infra.resilience", "register_circuit")
-    _assert_paired_ledger_contract(ops_dir, "fractalpus.infra.resilience", "acquire_permit")
+    # acquire_permit is classified as plumbing (plumbing_receipt_cannot_earn_credit),
+    # so it emits invoked-only telemetry rather than operational-credit effective rows.
+    permit_events = _events_for_organ(ops_dir, "fractalpus.infra.resilience", "acquire_permit")
+    assert any(ev.get("event_type") == "invoked" for ev in permit_events), permit_events
+    assert not any(ev.get("event_type") == "effective" for ev in permit_events), permit_events
     _assert_paired_ledger_contract(ops_dir, "fractalpus.infra.resilience", "record_failure")
     _assert_paired_ledger_contract(ops_dir, "fractalpus.infra.resilience", "record_success")
     _assert_paired_ledger_contract(ops_dir, "fractalpus.infra.resilience", "reset_circuit")

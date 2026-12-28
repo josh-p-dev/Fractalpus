@@ -228,6 +228,140 @@ def _tail(text: str, max_lines: int = 12) -> str:
     return "\n".join(lines[-max_lines:])
 
 
+def run_organ_wiring_preflight(
+    repo_root: Path | str,
+    *,
+    target_sha: str | None = None,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    """Run ``organ_activation_audit --strict-wiring`` against the immutable candidate checkout.
+
+    Fails closed when ``fractalpus/organ_activation_audit.py`` is missing, fails to run,
+    returns invalid JSON, or reports ``ok != True``. When ``target_sha`` is provided, creates
+    a temporary detached worktree for that exact commit and runs the audit in an isolated
+    subprocess with ``PYTHONPATH`` pinned to the candidate checkout so host packages cannot
+    shadow the candidate code.
+    """
+    root = Path(repo_root).resolve()
+    temp_wt: Path | None = None
+    audit_root = root
+    try:
+        if target_sha:
+            wt_dir = Path(tempfile.mkdtemp(prefix="fractalpus-preflight-wt-"))
+            add_res = _run_git(
+                root,
+                ["worktree", "add", "--detach", str(wt_dir), target_sha],
+                timeout=DEFAULT_SUBPROCESS_TIMEOUT,
+            )
+            if add_res.returncode != 0:
+                shutil.rmtree(wt_dir, ignore_errors=True)
+                return {
+                    "ok": False,
+                    "ran": False,
+                    "target_sha": target_sha,
+                    "reason": (
+                        f"preflight_worktree_failed:"
+                        f"{(add_res.stderr or add_res.stdout).strip()}"
+                    ),
+                    "failing_organs": [],
+                }
+            temp_wt = wt_dir
+            audit_root = wt_dir
+
+        organ_audit_script = audit_root / "fractalpus" / "organ_activation_audit.py"
+        if not organ_audit_script.is_file():
+            return {
+                "ok": False,
+                "ran": False,
+                "target_sha": target_sha,
+                "reason": "organ_activation_audit_missing",
+                "failing_organs": [],
+            }
+
+        sub_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"}
+        }
+        sub_env["PYTHONPATH"] = str(audit_root)
+        sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        cmd = [
+            sys.executable,
+            "-B",
+            "-m",
+            "fractalpus.organ_activation_audit",
+            "--repo",
+            str(audit_root),
+            "--strict-wiring",
+            "--no-init",
+            "--json",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(audit_root),
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "ran": True,
+                "target_sha": target_sha,
+                "reason": f"organ_activation_audit_timeout:{timeout}s",
+                "failing_organs": [],
+            }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "ran": False,
+                "target_sha": target_sha,
+                "reason": f"organ_activation_audit_exec_error:{exc}",
+                "failing_organs": [],
+            }
+
+        raw_stdout = (proc.stdout or "").strip()
+        parsed: dict[str, Any] | None = None
+        if raw_stdout:
+            try:
+                candidate = json.loads(raw_stdout)
+                if isinstance(candidate, dict):
+                    parsed = candidate
+            except json.JSONDecodeError:
+                parsed = None
+
+        if parsed is None:
+            detail = (proc.stderr or raw_stdout or f"rc={proc.returncode}").strip()
+            return {
+                "ok": False,
+                "ran": True,
+                "target_sha": target_sha,
+                "reason": f"organ_activation_audit_invalid_output:{detail[:240]}",
+                "failing_organs": [],
+            }
+
+        ok = proc.returncode == 0 and bool(parsed.get("ok"))
+        failing = list(parsed.get("failing_organs") or [])
+        return {
+            "ok": ok,
+            "ran": True,
+            "target_sha": target_sha,
+            "summary": parsed.get("summary"),
+            "failing_organs": failing,
+            "reason": "ok" if ok else f"organ_wiring_failed:{failing or proc.returncode}",
+        }
+    finally:
+        if temp_wt is not None:
+            _run_git(root, ["worktree", "remove", "--force", str(temp_wt)])
+            _run_git(root, ["worktree", "prune"])
+            shutil.rmtree(temp_wt, ignore_errors=True)
+
+
 class ReleaseTrainController:
     """Orchestrates the release train FSM with rollback and attestation."""
 
@@ -958,6 +1092,13 @@ class ReleaseTrainController:
         self._verify_publish_gates()
 
         root = self._active_root()
+        wiring_preflight = run_organ_wiring_preflight(root)
+        if not wiring_preflight.get("ok"):
+            raise RuntimeError(
+                "Organ wiring preflight (--strict-wiring) failed before tag publish: "
+                f"{wiring_preflight.get('reason')}"
+            )
+
         tag_res = self._run_cmd(
             ["git", "tag", "-a", self.tag, "-m", f"Release {self.tag}"],
             cwd=root,

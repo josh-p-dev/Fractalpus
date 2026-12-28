@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
+import os
 import re
 import subprocess
 import sys
@@ -131,7 +132,7 @@ _STRUCTURED_SECRET_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _PYTHON_CRED_ASSIGN_RE = re.compile(
-    r"""(?P<prefix>\b[A-Za-z0-9_]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|credential)[A-Za-z0-9_]*\s*=\s*(?:\(\s*)?(?P<vq>\"\"\"|\'\'\'|"|'))(?:\\.|(?!(?P=vq)).)*(?P=vq)""",
+    r"""(?P<prefix>\b[A-Za-z0-9_]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|credential)[A-Za-z0-9_]*(?:\s*:\s*[^=\n]+?)?\s*=\s*(?:\(\s*)?(?P<vq>\"\"\"|\'\'\'|"|'))(?:\\.|(?!(?P=vq)).)*(?P=vq)""",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -212,6 +213,21 @@ def _extract_python_symbols(source: str) -> list[str]:
     return symbols
 
 
+def _is_git_repo(repo_root: Path) -> bool:
+    """Return True if repo_root is inside a git worktree."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+    except OSError:
+        return False
+
+
 def _has_git_commit(repo_root: Path, base_sha: str | None) -> bool:
     """Return True if base_sha resolves to a real commit object in repo_root."""
     if not base_sha or not re.fullmatch(r"[0-9a-fA-F]{7,64}", base_sha.strip()):
@@ -269,7 +285,12 @@ def _collect_owned_glob_grounding(
     if extra_forbidden is None:
         return []
 
-    pinned_sha = base_sha.strip() if _has_git_commit(root, base_sha) else None
+    pinned_sha: str | None = None
+    if base_sha and base_sha.strip():
+        if _is_git_repo(root):
+            if not _has_git_commit(root, base_sha):
+                return []
+            pinned_sha = base_sha.strip()
 
     matched_by_rel: dict[str, Path] = {}
 
@@ -282,7 +303,14 @@ def _collect_owned_glob_grounding(
             continue
 
         candidates: list[Path]
-        if any(ch in _GLOB_MAGIC_CHARS for ch in pattern):
+        if "**" in pattern:
+            candidates = []
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                dirnames[:] = [d for d in dirnames if d.lower() not in _BUILTIN_FORBIDDEN_SEGMENTS]
+                dp = Path(dirpath)
+                for fname in filenames:
+                    candidates.append(dp / fname)
+        elif any(ch in _GLOB_MAGIC_CHARS for ch in pattern):
             try:
                 candidates = list(root.glob(pattern))
             except (OSError, ValueError):

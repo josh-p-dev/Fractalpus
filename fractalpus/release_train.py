@@ -228,6 +228,43 @@ def _tail(text: str, max_lines: int = 12) -> str:
     return "\n".join(lines[-max_lines:])
 
 
+def run_organ_wiring_preflight(repo_root: Path | str) -> dict[str, Any]:
+    """Run ``organ_activation_audit --strict-wiring`` before cutting or pushing a release tag."""
+    root = Path(repo_root).resolve()
+    organ_audit_script = root / "fractalpus" / "organ_activation_audit.py"
+    if not organ_audit_script.is_file():
+        return {
+            "ok": True,
+            "ran": False,
+            "reason": "fractalpus/organ_activation_audit.py not present",
+            "failing_organs": [],
+        }
+    try:
+        from fractalpus import organ_activation_audit as _organ_audit
+    except ImportError as exc:
+        return {
+            "ok": False,
+            "ran": False,
+            "reason": f"organ_activation_audit_import_failed:{exc}",
+            "failing_organs": [],
+        }
+    res = _organ_audit.run_organ_activation_audit(
+        root,
+        strict=False,
+        strict_wiring=True,
+        include_downstream_init=False,
+    )
+    ok = bool(res.get("ok"))
+    failing = list(res.get("failing_organs") or [])
+    return {
+        "ok": ok,
+        "ran": True,
+        "summary": res.get("summary"),
+        "failing_organs": failing,
+        "reason": "ok" if ok else f"organ_wiring_failed:{failing}",
+    }
+
+
 class ReleaseTrainController:
     """Orchestrates the release train FSM with rollback and attestation."""
 
@@ -958,6 +995,13 @@ class ReleaseTrainController:
         self._verify_publish_gates()
 
         root = self._active_root()
+        wiring_preflight = run_organ_wiring_preflight(root)
+        if not wiring_preflight.get("ok"):
+            raise RuntimeError(
+                "Organ wiring preflight (--strict-wiring) failed before tag publish: "
+                f"{wiring_preflight.get('reason')}"
+            )
+
         tag_res = self._run_cmd(
             ["git", "tag", "-a", self.tag, "-m", f"Release {self.tag}"],
             cwd=root,

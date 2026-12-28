@@ -123,8 +123,11 @@ def test_pre_dispatch_squad_uncorked_behavior(tmp_path: Path) -> None:
 
     pkg = tmp_path / "pkg"
     pkg.mkdir()
+    created_files: list[Path] = []
     for i in range(20):
-        (pkg / f"mod_{i:02d}.py").write_text(f"def fn_{i:02d}(x):\n    return x\n", encoding="utf-8")
+        fp = pkg / f"mod_{i:02d}.py"
+        fp.write_text(f"def fn_{i:02d}(x):\n    return x\n", encoding="utf-8")
+        created_files.append(fp.resolve())
 
     import time
 
@@ -134,7 +137,7 @@ def test_pre_dispatch_squad_uncorked_behavior(tmp_path: Path) -> None:
         "",
         time.monotonic() + 5.0,
     )
-    assert len(collected) == 20
+    assert {p.resolve() for p in collected} == set(created_files)
 
     long_goal = "Objective detail. " * 180  # > 3000 chars
     ctx = pre_dispatch_squad.build_pre_dispatch_squad_context(

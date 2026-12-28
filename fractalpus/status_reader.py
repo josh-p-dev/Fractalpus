@@ -684,6 +684,15 @@ def read_status(
                 jsonl_futs = [pool.submit(_read_jsonl_tail, sp, cache=cache) for sp in stream_paths]
                 shift_reads = [f.result() for f in shift_futs]
                 jsonl_results = [f.result() for f in jsonl_futs]
+            # Retry any transient descriptor-exhaustion ("error") reads serially after pool drains.
+            shift_reads = [
+                _read_json_file(shift_files[idx][1], cache=cache) if res[1] == "error" else res
+                for idx, res in enumerate(shift_reads)
+            ]
+            jsonl_results = [
+                _read_jsonl_tail(stream_paths[idx], cache=cache) if res[2] == "error" else res
+                for idx, res in enumerate(jsonl_results)
+            ]
         except RuntimeError:
             shift_reads = [_read_json_file(fpath, cache=cache) for _k, fpath in shift_files]
             jsonl_results = [_read_jsonl_tail(sp, cache=cache) for sp in stream_paths]

@@ -9,7 +9,8 @@ from pathlib import Path
 import re
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
@@ -175,6 +176,33 @@ def _target_fingerprint(target: Path) -> tuple[int, int, int] | str | None:
     return (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
+@contextmanager
+def _atomic_write_lock(target: Path) -> Iterator[None]:
+    """Serialize cooperating writers to ``target`` via an exclusive sidecar lockfile."""
+    lock_path = target.with_name(f".{target.name}.lock")
+    lock_fd: int | None = None
+    for attempt in range(_REPLACE_MAX_ATTEMPTS):
+        try:
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            if attempt + 1 >= _REPLACE_MAX_ATTEMPTS:
+                raise PermissionError(errno.EACCES, f"Concurrent write lock busy: {lock_path}")
+            time.sleep(_REPLACE_BASE_DELAY_SECONDS * (2**attempt))
+    try:
+        yield
+    finally:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            try:
+                os.unlink(lock_path)
+            except OSError:
+                pass
+
+
 def safe_write_json(
     path: Path,
     payload: Any,
@@ -192,26 +220,31 @@ def safe_write_json(
         clean_payload, redacted_count = scrub_structure(payload)
     target.parent.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(clean_payload, indent=2, sort_keys=True) + "\n"
-    initial_fingerprint = _target_fingerprint(target)
-    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".tmp-", suffix=".json")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(serialized)
-        for attempt in range(_REPLACE_MAX_ATTEMPTS):
-            try:
-                os.replace(tmp_name, target)
-                break
-            except OSError as exc:
-                if not _is_retryable_replace_error(exc) or attempt + 1 >= _REPLACE_MAX_ATTEMPTS:
-                    raise
-                time.sleep(_REPLACE_BASE_DELAY_SECONDS * (2**attempt))
-                current_fingerprint = _target_fingerprint(target)
-                if initial_fingerprint is None or current_fingerprint is None or current_fingerprint != initial_fingerprint:
-                    raise
-    except Exception:
+    with _atomic_write_lock(target):
+        initial_fingerprint = _target_fingerprint(target)
+        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".tmp-", suffix=".json")
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(serialized)
+            for attempt in range(_REPLACE_MAX_ATTEMPTS):
+                try:
+                    os.replace(tmp_name, target)
+                    break
+                except OSError as exc:
+                    if not _is_retryable_replace_error(exc) or attempt + 1 >= _REPLACE_MAX_ATTEMPTS:
+                        raise
+                    time.sleep(_REPLACE_BASE_DELAY_SECONDS * (2**attempt))
+                    current_fingerprint = _target_fingerprint(target)
+                    if (
+                        initial_fingerprint is None
+                        or current_fingerprint is None
+                        or current_fingerprint != initial_fingerprint
+                    ):
+                        raise
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
     return target, redacted_count

@@ -442,7 +442,6 @@ def test_ci_local_includes_wiring_gate_and_emits_live_ledger_receipts(
     repo = tmp_path / "repo"
     _init_mini_repo(repo)
     _write(repo / "scripts" / "ci_router.py", "")
-    _write(repo / "scripts" / "ci_router.py", "")
     _write(repo / "tests" / "test_dummy.py", "def test_ok():\n    assert True\n")
 
     pre_pr_steps = ci_local.build_pre_pr_parity_steps(repo, ["tests/test_dummy.py"], base_ref="main")

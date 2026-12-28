@@ -177,7 +177,9 @@ _PATH = re.compile(
     r"|(?<=[/\\])[\w.*?\[\]!-]*[*?][\w.*?\[\]!-]*)",
     re.I,
 )
-_SCOPE_LABEL = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:scope|affected[ _](?:paths?|globs?|files?))\s*[:=]")
+_SCOPE_LABEL = re.compile(
+    r"(?im)^\s*(?:[-*]\s*)?\*{0,2}(?:scope|affected[ _](?:paths?|globs?|files?))\*{0,2}\s*[:=]"
+)
 _VERDICT = re.compile(
     r"^(?:#{1,6}\s*)?(?:[-*>]\s*)?(?:\[[^]\n]+\]\s*)?"
     r"(?:(?:overall\s+)?verdict\s*[:=-]?\s*)?\[?(FAIL|PASS)\b(?![- ]?1\b)",
@@ -197,7 +199,7 @@ _CODE = re.compile(
 _REMEDIATION_CLAUSE_RE = re.compile(
     r"(?is)(?:"
     r"\*{1,2}(?:fix|remediation|recommendation|resolution|expected behavior)\s*:?\*{1,2}"
-    r"|(?:^|\s)(?:[-*]\s*)?(?:#{1,6}\s*)?(?:fix|remediation|recommendation|resolution|expected behavior)\s*:"
+    r"|(?:^|\n|[.!?]\s+)(?:[-*]\s*)?(?:#{1,6}\s*)?(?:fix|remediation|recommendation|resolution|expected behavior)\s*:"
     r"|\b(?:instead,\s*use|replace\s+with)\b"
     r").*$"
 )
@@ -228,6 +230,7 @@ def _has_self_package_import_inversion(
         return False
     for glob in affected_globs:
         norm = str(glob).replace("\\", "/").lstrip("./")
+        parts = norm.split("/")
         if (
             norm == pkg
             or norm.startswith(pkg + "/")
@@ -235,6 +238,7 @@ def _has_self_package_import_inversion(
             or norm.endswith("/" + pkg)
             or norm == "**"
             or norm.startswith("**/")
+            or (len(parts) >= 2 and fnmatchcase(pkg, parts[0]))
         ):
             return True
     return False

@@ -5,6 +5,8 @@ Composes:
   - ``fractalpus.intel.openrouter_client`` (uncapped ``:floor`` OpenRouter client)
   - ``scripts/invoke_astra_portable.py`` (cross-family red-team when core/hooks/bus/security
     rails are in scope)
+
+# wiring-exempt: reason=wave1_a_and_1_b_hook_bus_wiring_follows_pr3137 expiry=2027-01-15
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -41,10 +44,15 @@ _FLOOR_PROVIDER_POLICY: dict[str, Any] = {
 
 _A1_CRAFT_LENS = (
     "Role: AmbitionMaxxing Bold Proposer (a_1). Output STRICT JSON with keys: "
-    "intent (str), alternatives_rejected (list[str], >=1 concrete alternative + why rejected), "
-    "invariants (list[str], >=1 hard behavioral invariant), "
-    "verification (list[str], >=1 live/behavioral verification command), "
-    "consumer_wiring_proof ({producer_paths: list[str], runtime_callers: list[str], autonomic_trigger: str}). "
+    "intent (concrete non-empty string stating the root objective), "
+    "alternatives_rejected (non-empty list of concrete strings naming rejected alternatives and why), "
+    "invariants (non-empty list of hard behavioral invariant strings), "
+    "verification (non-empty list of runnable live or behavioral verification command strings), "
+    "consumer_wiring_proof (object with non-empty producer_paths list of repo paths, "
+    "non-empty runtime_callers list of caller paths, and concrete autonomic_trigger string). "
+    "NEVER output placeholder values such as literal ellipsis, angle-bracket stubs, TBD, TODO, "
+    "or empty strings; every field must contain real, concrete, repo-grounded details. "
+    "When a2_feedback is present, reconcile every objection from a_2 into a complete revised proposal. "
     "Refuse toy proxies and shelfware."
 )
 
@@ -57,15 +65,34 @@ _A2_CRAFT_LENS = (
     "items at once. Capture rejected symptom-level patches in alternatives_rejected and sharpen the "
     "collapsed root objective in intent without adding bloat. "
     "Output STRICT JSON with keys: "
-    "verdict ('SEALED' or 'CONTESTED'), "
-    "critique (str), "
-    "intent (str), "
-    "alternatives_rejected (list[str]), "
-    "invariants (list[str]), "
-    "verification (list[str]), "
-    "consumer_wiring_proof ({producer_paths: list[str], runtime_callers: list[str], autonomic_trigger: str}). "
-    "Emit 'CONTESTED' if any P0 flaw remains unresolved."
+    "verdict (either 'SEALED' or 'CONTESTED'), "
+    "critique (concrete non-empty explanation of findings or why objections are resolved), "
+    "intent (concrete non-empty string), "
+    "alternatives_rejected (non-empty list of concrete strings), "
+    "invariants (non-empty list of hard behavioral invariant strings), "
+    "verification (non-empty list of runnable verification command strings), "
+    "consumer_wiring_proof (object with producer_paths list, runtime_callers list, and autonomic_trigger string). "
+    "NEVER output placeholder values such as literal ellipsis, angle-bracket stubs, TBD, TODO, "
+    "or empty strings. Emit 'CONTESTED' if any P0 flaw remains unresolved."
 )
+
+_PLACEHOLDER_EXACT_TOKENS: frozenset[str] = frozenset(
+    {
+        "tbd",
+        "todo",
+        "fixme",
+        "tba",
+        "placeholder",
+        "n/a",
+        "none",
+        "null",
+        "xxx",
+        "lorem ipsum",
+    }
+)
+_ELLIPSIS_ONLY_RE = re.compile(r"^(?:\.{2,}|…+)$")
+_ANGLE_PLACEHOLDER_RE = re.compile(r"^<[^<>]+>$")
+_EMBEDDED_ANGLE_PLACEHOLDER_RE = re.compile(r"<(?:[A-Za-z_][A-Za-z0-9_.\-/]*|\.{2,}|…)>")
 
 LLMRunner = Callable[[str, str, str], Mapping[str, Any]]
 AstraRunner = Callable[[dict[str, Any]], Mapping[str, Any]]
@@ -116,6 +143,89 @@ def _extract_str_list(raw: Any, fallback: Sequence[str] = ()) -> list[str]:
     return [str(x).strip() for x in fallback if str(x).strip()]
 
 
+def _is_placeholder_text(value: Any) -> bool:
+    """Return True if value is not a concrete non-placeholder string."""
+    if not isinstance(value, str):
+        return True
+    stripped = value.strip()
+    if not stripped:
+        return True
+    if _ELLIPSIS_ONLY_RE.match(stripped):
+        return True
+    if _ANGLE_PLACEHOLDER_RE.match(stripped):
+        return True
+    if _EMBEDDED_ANGLE_PLACEHOLDER_RE.search(stripped):
+        return True
+    normalized = stripped.lower().rstrip(".:;,!?")
+    return normalized in _PLACEHOLDER_EXACT_TOKENS
+
+
+def _check_placeholder_str_list(
+    raw: Any,
+    field_name: str,
+    *,
+    offending: list[str],
+) -> None:
+    if not isinstance(raw, (list, tuple)):
+        offending.append(field_name)
+        return
+    if not raw:
+        offending.append(field_name)
+        return
+    for idx, item in enumerate(raw):
+        if _is_placeholder_text(item):
+            offending.append(f"{field_name}[{idx}]")
+
+
+def _find_placeholder_fields(
+    payload: Mapping[str, Any],
+    *,
+    require_all: bool = True,
+    require_critique: bool = False,
+) -> list[str]:
+    """Return field paths containing placeholder or empty values."""
+    offending: list[str] = []
+
+    if require_critique or "critique" in payload:
+        if _is_placeholder_text(payload.get("critique")):
+            offending.append("critique")
+
+    if require_all or "intent" in payload:
+        if _is_placeholder_text(payload.get("intent")):
+            offending.append("intent")
+
+    for list_field in ("alternatives_rejected", "invariants", "verification"):
+        if require_all or list_field in payload:
+            _check_placeholder_str_list(
+                payload.get(list_field),
+                list_field,
+                offending=offending,
+            )
+
+    if require_all or "consumer_wiring_proof" in payload:
+        cwp = payload.get("consumer_wiring_proof")
+        if not isinstance(cwp, Mapping):
+            offending.append("consumer_wiring_proof")
+        else:
+            for sub_list in ("producer_paths", "runtime_callers"):
+                if require_all or sub_list in cwp:
+                    _check_placeholder_str_list(
+                        cwp.get(sub_list),
+                        f"consumer_wiring_proof.{sub_list}",
+                        offending=offending,
+                    )
+            if require_all or "autonomic_trigger" in cwp:
+                if _is_placeholder_text(cwp.get("autonomic_trigger")):
+                    offending.append("consumer_wiring_proof.autonomic_trigger")
+
+    return offending
+
+
+def _has_placeholder_values(payload: Mapping[str, Any], *, require_all: bool = True) -> bool:
+    """Return True if any required/provided council payload field contains placeholder values."""
+    return bool(_find_placeholder_fields(payload, require_all=require_all))
+
+
 def _extract_cwp(raw: Any, fallback: Mapping[str, Any] | None = None) -> dict[str, Any]:
     src = raw if isinstance(raw, Mapping) else {}
     fb = fallback if isinstance(fallback, Mapping) else {}
@@ -138,6 +248,7 @@ class CouncilRunResult:
     cross_family_sha256: str | None = None
     requires_cross_family: bool = False
     saved_path: str | None = None
+    rounds: int = 1
     errors: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -150,6 +261,7 @@ class CouncilRunResult:
             "cross_family_sha256": self.cross_family_sha256,
             "requires_cross_family": self.requires_cross_family,
             "saved_path": self.saved_path,
+            "rounds": self.rounds,
             "errors": list(self.errors),
         }
 
@@ -264,6 +376,42 @@ class PlannerCouncilEngine:
                 return {"verdict": "CONTESTED", "raw_report": text}
             return decoded
 
+    def _call_seat_with_placeholder_retry(
+        self,
+        llm_fn: LLMRunner,
+        *,
+        seat: str,
+        system_prompt: str,
+        payload: dict[str, Any],
+        require_all: bool,
+        require_critique: bool = False,
+    ) -> tuple[dict[str, Any], list[str]]:
+        """Invoke a council seat and retry once if placeholder/empty values are returned."""
+        prompt = json.dumps(payload, indent=2, sort_keys=True)
+        out = dict(llm_fn(seat, system_prompt, prompt))
+        bad_fields = _find_placeholder_fields(
+            out,
+            require_all=require_all,
+            require_critique=require_critique,
+        )
+        if not bad_fields:
+            return out, []
+
+        retry_payload = dict(payload)
+        retry_payload["placeholder_retry_error"] = (
+            f"Previous response contained placeholder or empty values in: {', '.join(bad_fields)}. "
+            "Replace every placeholder (ellipsis, angle-bracket stub, TBD, TODO, or empty string) "
+            "with concrete, repo-grounded content and return STRICT JSON."
+        )
+        retry_prompt = json.dumps(retry_payload, indent=2, sort_keys=True)
+        out = dict(llm_fn(seat, system_prompt, retry_prompt))
+        bad_fields = _find_placeholder_fields(
+            out,
+            require_all=require_all,
+            require_critique=require_critique,
+        )
+        return out, bad_fields
+
     def run_council(
         self,
         *,
@@ -276,10 +424,20 @@ class PlannerCouncilEngine:
         expiry_hours: float = 72.0,
         output_path: str | Path | None = None,
         now_utc: datetime | None = None,
+        max_rounds: int = 2,
     ) -> CouncilRunResult:
-        """Execute a_1 -> a_2 (+ Astra when triggered) and return a sealed PlanContractV1."""
+        """Execute bounded a_1 -> a_2 reconciliation (+ Astra when triggered) and seal PlanContractV1."""
         norm_globs = sorted({normalize_repo_path(g) for g in owned_globs})
         needs_cf = requires_cross_family_redteam(norm_globs)
+        if max_rounds < 1:
+            return CouncilRunResult(
+                ok=False,
+                contract=None,
+                requires_cross_family=needs_cf,
+                rounds=0,
+                errors=(f"invalid_max_rounds:{max_rounds}",),
+            )
+
         llm_fn = self._llm_runner or self._default_llm_runner
         astra_fn = self._astra_runner or self._default_astra_runner
 
@@ -289,63 +447,169 @@ class PlannerCouncilEngine:
             regime="divergent",
             craft_lens=_A1_CRAFT_LENS,
         )
-        a1_prompt = json.dumps(
-            {
-                "work_id": work_id,
-                "repo": repo,
-                "base_sha": base_sha,
-                "owned_globs": norm_globs,
-                "intent": intent,
-                "context_summary": context_summary,
-            },
-            indent=2,
-            sort_keys=True,
-        )
-        try:
-            a1_out = dict(llm_fn("a_1", a1_system, a1_prompt))
-        except Exception as exc:
-            return CouncilRunResult(
-                ok=False,
-                contract=None,
-                requires_cross_family=needs_cf,
-                errors=(f"a1_failed:{exc}",),
-            )
-
         a2_system = PersonaPromptCompiler.compile(
             A2_ANTAGONISTIC_SKEPTIC,
             seat="a_2",
             regime="divergent",
             craft_lens=_A2_CRAFT_LENS,
         )
-        a2_prompt = json.dumps(
-            {
+
+        a1_out: dict[str, Any] = {}
+        a2_out: dict[str, Any] = {}
+        a2_verdict = "CONTESTED"
+        rounds_completed = 0
+
+        for round_idx in range(1, max_rounds + 1):
+            rounds_completed = round_idx
+            a1_payload: dict[str, Any] = {
                 "work_id": work_id,
                 "repo": repo,
                 "base_sha": base_sha,
                 "owned_globs": norm_globs,
                 "intent": intent,
                 "context_summary": context_summary,
-                "a1_proposal": a1_out,
-            },
-            indent=2,
-            sort_keys=True,
-        )
-        try:
-            a2_out = dict(llm_fn("a_2", a2_system, a2_prompt))
-        except Exception as exc:
-            return CouncilRunResult(
-                ok=False,
-                contract=None,
-                a1_proposal=a1_out,
-                requires_cross_family=needs_cf,
-                errors=(f"a2_failed:{exc}",),
-            )
+                "round": round_idx,
+            }
+            if round_idx > 1:
+                a1_payload["reconciled_proposal"] = True
+                a1_payload["previous_a1_proposal"] = a1_out
+                a1_payload["a2_feedback"] = {
+                    "verdict": a2_verdict,
+                    "critique": a2_out.get("critique"),
+                    "invariants": a2_out.get("invariants"),
+                    "alternatives_rejected": a2_out.get("alternatives_rejected"),
+                    "verification": a2_out.get("verification"),
+                    "consumer_wiring_proof": a2_out.get("consumer_wiring_proof"),
+                }
 
-        a2_verdict = str(a2_out.get("verdict") or "CONTESTED").strip().upper()
+            try:
+                a1_out, a1_bad = self._call_seat_with_placeholder_retry(
+                    llm_fn,
+                    seat="a_1",
+                    system_prompt=a1_system,
+                    payload=a1_payload,
+                    require_all=True,
+                )
+            except Exception as exc:
+                return CouncilRunResult(
+                    ok=False,
+                    contract=None,
+                    a1_proposal=a1_out,
+                    a2_critique=a2_out,
+                    requires_cross_family=needs_cf,
+                    rounds=rounds_completed,
+                    errors=(f"a1_failed:{exc}",),
+                )
+            if a1_bad:
+                return CouncilRunResult(
+                    ok=False,
+                    contract=None,
+                    a1_proposal=a1_out,
+                    a2_critique=a2_out,
+                    requires_cross_family=needs_cf,
+                    rounds=rounds_completed,
+                    errors=(f"a1_placeholder_output:{','.join(a1_bad)}",),
+                )
+
+            a2_payload: dict[str, Any] = {
+                "work_id": work_id,
+                "repo": repo,
+                "base_sha": base_sha,
+                "owned_globs": norm_globs,
+                "intent": intent,
+                "context_summary": context_summary,
+                "round": round_idx,
+                "a1_proposal": a1_out,
+            }
+            if round_idx > 1:
+                a2_payload["previous_a2_critique"] = a2_out
+
+            try:
+                a2_out, a2_bad = self._call_seat_with_placeholder_retry(
+                    llm_fn,
+                    seat="a_2",
+                    system_prompt=a2_system,
+                    payload=a2_payload,
+                    require_all=False,
+                    require_critique=True,
+                )
+            except Exception as exc:
+                return CouncilRunResult(
+                    ok=False,
+                    contract=None,
+                    a1_proposal=a1_out,
+                    requires_cross_family=needs_cf,
+                    rounds=rounds_completed,
+                    errors=(f"a2_failed:{exc}",),
+                )
+            if a2_bad:
+                return CouncilRunResult(
+                    ok=False,
+                    contract=None,
+                    a1_proposal=a1_out,
+                    a2_critique=a2_out,
+                    requires_cross_family=needs_cf,
+                    rounds=rounds_completed,
+                    errors=(f"a2_placeholder_output:{','.join(a2_bad)}",),
+                )
+
+            a2_verdict = str(a2_out.get("verdict") or "CONTESTED").strip().upper()
+            if a2_verdict == "SEALED":
+                break
+
         council_seats = [
             f"a_1:{A1_BOLD_PROPOSER.pole_code}",
             f"a_2:{A2_ANTAGONISTIC_SKEPTIC.pole_code}",
         ]
+
+        if a2_verdict != "SEALED":
+            return CouncilRunResult(
+                ok=False,
+                contract=None,
+                a1_proposal=a1_out,
+                a2_critique=a2_out,
+                requires_cross_family=needs_cf,
+                rounds=rounds_completed,
+                errors=(f"a2_skeptic_not_sealed:{a2_verdict}",),
+            )
+
+        final_intent = str(a2_out.get("intent") or a1_out.get("intent") or intent).strip()
+        alternatives = _extract_str_list(
+            a2_out.get("alternatives_rejected"),
+            a1_out.get("alternatives_rejected", ()),
+        )
+        invariants = _extract_str_list(
+            a2_out.get("invariants"),
+            a1_out.get("invariants", ()),
+        )
+        verification = _extract_str_list(
+            a2_out.get("verification"),
+            a1_out.get("verification", ()),
+        )
+        cwp = _extract_cwp(
+            a2_out.get("consumer_wiring_proof"),
+            a1_out.get("consumer_wiring_proof"),
+        )
+        merged_bad = _find_placeholder_fields(
+            {
+                "intent": final_intent,
+                "alternatives_rejected": alternatives,
+                "invariants": invariants,
+                "verification": verification,
+                "consumer_wiring_proof": cwp,
+            },
+            require_all=True,
+        )
+        if merged_bad:
+            return CouncilRunResult(
+                ok=False,
+                contract=None,
+                a1_proposal=a1_out,
+                a2_critique=a2_out,
+                requires_cross_family=needs_cf,
+                rounds=rounds_completed,
+                errors=(f"merged_placeholder_output:{','.join(merged_bad)}",),
+            )
 
         cf_report: dict[str, Any] | None = None
         cf_sha: str | None = None
@@ -370,6 +634,7 @@ class PlannerCouncilEngine:
                     a1_proposal=a1_out,
                     a2_critique=a2_out,
                     requires_cross_family=True,
+                    rounds=rounds_completed,
                     errors=(f"cross_family_failed:{exc}",),
                 )
             cf_verdict = str(cf_report.get("verdict") or "CONTESTED").strip().upper()
@@ -385,40 +650,12 @@ class PlannerCouncilEngine:
                     cross_family_report=cf_report,
                     cross_family_sha256=cf_sha,
                     requires_cross_family=True,
+                    rounds=rounds_completed,
                     errors=(f"cross_family_not_sealed:{cf_verdict}",),
                 )
 
-        if a2_verdict != "SEALED":
-            return CouncilRunResult(
-                ok=False,
-                contract=None,
-                a1_proposal=a1_out,
-                a2_critique=a2_out,
-                cross_family_report=cf_report,
-                cross_family_sha256=cf_sha,
-                requires_cross_family=needs_cf,
-                errors=(f"a2_skeptic_not_sealed:{a2_verdict}",),
-            )
-
         now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         expiry_ts = (now + timedelta(hours=float(expiry_hours))).isoformat().replace("+00:00", "Z")
-        final_intent = str(a2_out.get("intent") or a1_out.get("intent") or intent).strip()
-        alternatives = _extract_str_list(
-            a2_out.get("alternatives_rejected"),
-            a1_out.get("alternatives_rejected", ()),
-        )
-        invariants = _extract_str_list(
-            a2_out.get("invariants"),
-            a1_out.get("invariants", ()),
-        )
-        verification = _extract_str_list(
-            a2_out.get("verification"),
-            a1_out.get("verification", ()),
-        )
-        cwp = _extract_cwp(
-            a2_out.get("consumer_wiring_proof"),
-            a1_out.get("consumer_wiring_proof"),
-        )
 
         try:
             contract = seal_plan_contract(
@@ -447,6 +684,7 @@ class PlannerCouncilEngine:
                 cross_family_report=cf_report,
                 cross_family_sha256=cf_sha,
                 requires_cross_family=needs_cf,
+                rounds=rounds_completed,
                 errors=(f"seal_failed:{exc}",),
             )
 
@@ -463,6 +701,7 @@ class PlannerCouncilEngine:
             cross_family_sha256=cf_sha,
             requires_cross_family=needs_cf,
             saved_path=saved_path,
+            rounds=rounds_completed,
         )
 
 

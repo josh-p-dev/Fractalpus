@@ -340,12 +340,21 @@ def _lookup_scorecard(
 
 def _resolve_jev_scorer(
     jev_scorer: Callable[[str, Mapping[str, Any]], float] | None,
-    use_jev: bool,
+    use_jev: bool | str,
 ) -> tuple[Callable[[str, Mapping[str, Any]], float] | None, str, str]:
-    """Resolve scorer backend honestly via ``jev_scorer``."""
+    """Resolve scorer backend honestly via ``jev_scorer``.
+
+    ``use_jev="auto"`` (default) uses hosted ``jev-1.16.0`` when keyed and
+    falls back honestly to local scoring with reason ``"jev_unkeyed"`` when unkeyed.
+    """
     if jev_scorer is not None:
         return jev_scorer, "custom_callable", ""
-    if use_jev:
+    if isinstance(use_jev, str):
+        mode = use_jev.strip().lower()
+        jev_enabled = mode in {"auto", "true", "1", "yes", "on", "hosted"}
+    else:
+        jev_enabled = bool(use_jev)
+    if jev_enabled:
         api_key, _key_source = resolve_jev_api_key()
         if api_key:
             return None, "jev_hosted", ""
@@ -371,7 +380,7 @@ def select_specialist(
     generalist_overlay_ids: tuple[str, ...] = (),
     generalist_native_agent_type: str = "self",
     jev_scorer: Callable[[str, Mapping[str, Any]], float] | None = None,
-    use_jev: bool = False,
+    use_jev: bool | str = "auto",
     baseline_pass_rate: float = 0.5,
     baseline_cost_usd: float = DEFAULT_BASELINE_COST_USD,
     prompt_version: str = "1.0",
@@ -433,6 +442,7 @@ def select_specialist(
 
     # 3. Resolve fit scores via custom callable, hosted jev-1.16.0, or local fallback.
     active_jev, scorer_backend, fallback_reason = _resolve_jev_scorer(jev_scorer, use_jev)
+    use_jev_hosted = scorer_backend == "jev_hosted"
 
     jev_call_id: str | None = None
     jev_model: str | None = None
@@ -472,7 +482,7 @@ def select_specialist(
                 )
                 for cand in enriched_candidates
             ]
-    elif use_jev:
+    elif use_jev_hosted:
         jev_candidates: list[dict[str, Any]] = []
         cand_keys: list[str] = []
         for idx, cand in enumerate(enriched_candidates):

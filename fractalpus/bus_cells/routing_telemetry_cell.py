@@ -514,6 +514,26 @@ def _emit_retire_tier_outcome(
         return None
 
 
+def _discover_allowed_roles(repo_root: pathlib.Path | None = None) -> tuple[str, ...]:
+    """Derive allowed roles dynamically from ``pcp/roles/*.md`` (zero hardcoded allowlists)."""
+    search_roots: list[pathlib.Path] = []
+    if repo_root is not None:
+        search_roots.append(pathlib.Path(repo_root))
+    search_roots.append(pathlib.Path(__file__).resolve().parents[2])
+    roles: set[str] = set()
+    for root in search_roots:
+        roles_dir = root / "pcp" / "roles"
+        if not roles_dir.is_dir():
+            continue
+        for md_path in sorted(roles_dir.glob("*.md")):
+            stem = md_path.stem.strip().lower()
+            if stem and stem.replace("_", "").isalnum():
+                roles.add(stem)
+        if roles:
+            break
+    return tuple(sorted(roles))
+
+
 def _record_launch_specialization(
     *,
     ops_dir: pathlib.Path | None,
@@ -524,9 +544,14 @@ def _record_launch_specialization(
     role: str,
     tags: list[str] | tuple[str, ...] = (),
     delivered_prompt_sha256: str = "",
-    use_jev: bool = True,
-) -> dict[str, str]:
-    """Fail-open specialization selection + receipt recording on launch."""
+    use_jev: bool | str = "auto",
+    owned_globs: list[str] | tuple[str, ...] = (),
+    repo_root: pathlib.Path | str | None = None,
+    hat_ids: list[str] | tuple[str, ...] = (),
+    squad_id: str = "",
+    specialist_id: str = "",
+) -> dict[str, Any]:
+    """Fail-open specialization selection + overlay + WHY/HOW memory projection on launch."""
     select_fn = _ob_attr("select_specialist", _FALLBACK_SELECT_SPECIALIST)
     store_cls = _ob_attr("SpecializationStore", _FALLBACK_SPECIALIZATION_STORE)
     receipt_cls = _ob_attr("SelectionReceiptV1", _FALLBACK_SELECTION_RECEIPT_V1)
@@ -535,14 +560,28 @@ def _record_launch_specialization(
     if ops_dir is None or not ops_dir.exists():
         return {}
     try:
+        eff_root = pathlib.Path(repo_root) if repo_root is not None else ops_dir.parent
         store = store_cls(ops_dir / "specialization")
         try:
             scorecards = store.load_scorecards()
         except Exception as exc:
             record_degraded_organ("specialization_store", exc, context="load_scorecards", ops_dir=ops_dir, emit_stderr=False)
             scorecards = None
+
+        # Load real ACTIVE overlays from SpecializationStore (fixing zero-overlay selections)
+        loaded_overlays: list[Mapping[str, Any]] = []
+        load_ov_fn = getattr(store, "load_overlays_jsonl", None)
+        if callable(load_ov_fn):
+            try:
+                raw_ovs = load_ov_fn()
+                if isinstance(raw_ovs, Sequence):
+                    loaded_overlays = [ov for ov in raw_ovs if isinstance(ov, Mapping)]
+            except Exception as exc:
+                record_degraded_organ("specialization_store", exc, context="load_overlays_jsonl", ops_dir=ops_dir, emit_stderr=False)
+
         norm_role = _norm_role(role)
-        candidates = [
+        allowed_roles = _discover_allowed_roles(eff_root)
+        candidates: list[dict[str, Any]] = [
             {
                 "role": norm_role,
                 "task_families": [task_family] if task_family else [],
@@ -550,7 +589,8 @@ def _record_launch_specialization(
                 "prompt_sha256": delivered_prompt_sha256,
             }
         ]
-        if norm_role != "coordinator":
+        # Dynamically add coordinator fallback if present or distinct
+        if norm_role != "coordinator" and (not allowed_roles or "coordinator" in allowed_roles):
             candidates.append(
                 {
                     "role": "coordinator",
@@ -559,26 +599,80 @@ def _record_launch_specialization(
                     "prompt_sha256": "",
                 }
             )
-        receipt = select_fn(
-            task_text=str(task_text or "")[:1200],
-            task_family=str(task_family or "general"),
-            candidates=candidates,
-            scorecards=scorecards,
-            task_tags=tuple(str(t) for t in tags if str(t).strip()),
-            conversation_id=str(conversation_id or ""),
-            level=str(level or "L3"),
-            generalist_role=norm_role or "coordinator",
-            use_jev=bool(use_jev),
-            delivered_prompt_sha256=delivered_prompt_sha256,
-        )
+        task_features: dict[str, Any] = {}
+        if owned_globs:
+            task_features["owned_globs"] = [str(g) for g in owned_globs if str(g).strip()]
+        if eff_root is not None:
+            task_features["repo_root"] = str(eff_root)
+
+        select_kwargs: dict[str, Any] = {
+            "task_text": str(task_text or "")[:1200],
+            "task_family": str(task_family or "general"),
+            "candidates": candidates,
+            "scorecards": scorecards,
+            "task_tags": tuple(str(t) for t in tags if str(t).strip()),
+            "conversation_id": str(conversation_id or ""),
+            "level": str(level or "L3"),
+            "generalist_role": norm_role or "coordinator",
+            "use_jev": use_jev,
+            "delivered_prompt_sha256": delivered_prompt_sha256,
+            "store": store,
+            "overlays": loaded_overlays,
+            "repo_root": eff_root,
+            "ops_dir": ops_dir,
+        }
+        if task_features:
+            select_kwargs["task_features"] = task_features
+        try:
+            receipt = select_fn(**select_kwargs)
+        except TypeError:
+            # Backward compatibility for minimal test monkeypatches of select_specialist
+            for extra_k in ("store", "overlays", "repo_root", "ops_dir", "task_features"):
+                select_kwargs.pop(extra_k, None)
+            select_kwargs["use_jev"] = bool(use_jev) if not isinstance(use_jev, str) else use_jev.lower() != "false"
+            receipt = select_fn(**select_kwargs)
         if receipt_cls is not None and not isinstance(receipt, receipt_cls):
             return {}
         store.record_selection_receipt(receipt)
-        return {
+
+        chosen_role = str(receipt.chosen_role)
+        eff_overlay_ids = tuple(str(x) for x in (getattr(receipt, "chosen_overlay_ids", ()) or ()) if str(x).strip())
+        eff_specialist_id = str(specialist_id or "").strip() or (
+            f"{chosen_role}:{'+'.join(eff_overlay_ids)}" if eff_overlay_ids else chosen_role
+        )
+        eff_hat_ids = tuple(str(h).strip() for h in hat_ids if str(h).strip())
+
+        # Load persistent WHY/HOW specialist memory projection (W2-A)
+        memory_projection = ""
+        try:
+            from fractalpus.specialization.specialist_memory import project_specialist_memory
+
+            memory_projection = project_specialist_memory(
+                eff_specialist_id,
+                chosen_role,
+                str(task_text or ""),
+                owned_globs=tuple(str(g) for g in owned_globs if str(g).strip()),
+                ops_dir=ops_dir,
+                hat_ids=eff_hat_ids,
+            )
+        except Exception as exc:
+            record_degraded_organ("specialist_memory", exc, context=f"project_specialist_memory:{conversation_id}", ops_dir=ops_dir, emit_stderr=False)
+
+        result_info: dict[str, Any] = {
             "selection_receipt_id": str(receipt.receipt_id),
             "outcome_link_id": str(receipt.outcome_link_id),
-            "selection_chosen_role": str(receipt.chosen_role),
+            "selection_chosen_role": chosen_role,
+            "specialist_id": eff_specialist_id,
+            "overlay_ids": list(eff_overlay_ids),
+            "hat_ids": list(eff_hat_ids),
+            "squad_id": str(squad_id or ""),
+            "task_family": str(getattr(receipt, "task_family", "") or task_family or "general"),
+            "overlays_loaded_count": len(loaded_overlays),
+            "allowed_roles_count": len(allowed_roles),
         }
+        if memory_projection:
+            result_info["specialist_memory_projection"] = memory_projection
+        return result_info
     except Exception as exc:
         record_degraded_organ("specialization_selector", exc, context=f"_record_launch_specialization:{conversation_id}", ops_dir=ops_dir)
         return {}

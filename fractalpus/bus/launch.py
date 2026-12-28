@@ -38,6 +38,98 @@ __all__ = [
 ]
 
 _PUSH_CLOSEOUT_MARKER = "## Closeout Protocol (PUSH — NEVER POLL)"
+_READ_ONLY_SCOUT_ROLES = frozenset(
+    {"researcher", "verifier", "mutation_verifier", "skeptic", "taste_critic"}
+)
+
+
+def _discover_dynamic_roles(repo_root: pathlib.Path | None = None) -> frozenset[str]:
+    """Derive allowed roles dynamically from ``pcp/roles/*.md`` (zero hardcoded allowlists)."""
+    search_roots: list[pathlib.Path] = []
+    if repo_root is not None:
+        search_roots.append(pathlib.Path(repo_root))
+    search_roots.append(pathlib.Path(__file__).resolve().parents[2])
+    roles: set[str] = set()
+    for root in search_roots:
+        roles_dir = root / "pcp" / "roles"
+        if not roles_dir.is_dir():
+            continue
+        for md_path in sorted(roles_dir.glob("*.md")):
+            stem = md_path.stem.strip().lower()
+            if stem and stem.replace("_", "").isalnum():
+                roles.add(stem)
+        if roles:
+            break
+    return frozenset(roles)
+
+
+def _enforce_plan_contract_gate(
+    *,
+    repo_root: pathlib.Path,
+    ops_dir: pathlib.Path | None,
+    work_id: str,
+    target_paths: list[str] | tuple[str, ...],
+    planned_globs: list[str] | tuple[str, ...],
+    lane_count: int = 1,
+    role: str = "",
+    contract_path: str | pathlib.Path | None = None,
+    read_only: bool = False,
+    red_handoff: bool = False,
+    touches_architecture: bool = False,
+) -> dict[str, Any]:
+    """Mandatory pre-RPC PlanContractV1 gate (outside enrichment, before budget reserve).
+
+    Blocks multi-lane (>1), >5-file, or new-organ/architectural launches without a valid
+    sealed PlanContractV1 unless strictly:
+      - read-only scout,
+      - single-module <=5-file fix, or
+      - RED shift handoff.
+    """
+    from fractalpus.planner_council.contract import (
+        default_contract_path,
+        requires_plan_contract,
+        verify_plan_contract,
+    )
+
+    norm_role = str(role or "").strip().lower()
+    is_read_only_scout = bool(read_only) or (lane_count <= 1 and norm_role in _READ_ONLY_SCOUT_ROLES and not touches_architecture)
+    is_red_handoff = bool(red_handoff)
+    if is_read_only_scout:
+        return {"ok": True, "skipped": True, "reason": "read_only_scout"}
+    if is_red_handoff:
+        return {"ok": True, "skipped": True, "reason": "red_shift_handoff"}
+
+    is_multi_lane = int(lane_count) > 1
+    needs_contract = requires_plan_contract(
+        target_paths,
+        planned_globs,
+        is_multi_lane=is_multi_lane,
+        touches_architecture=bool(touches_architecture),
+        repo_root=repo_root,
+    )
+    if not needs_contract:
+        return {"ok": True, "skipped": True, "reason": "fast_path_within_threshold"}
+
+    eff_contract_path: pathlib.Path
+    if contract_path is not None and str(contract_path).strip():
+        eff_contract_path = pathlib.Path(contract_path)
+    else:
+        eff_contract_path = default_contract_path(repo_root, work_id)
+
+    ver = verify_plan_contract(
+        eff_contract_path,
+        target_paths=target_paths,
+        planned_globs=planned_globs,
+        expected_work_id=work_id if work_id else None,
+    )
+    if not ver.ok:
+        missing_str = ", ".join(ver.missing_requirements) if ver.missing_requirements else ver.reason
+        raise RuntimeError(
+            f"PLAN_CONTRACT_REQUIRED: launch blocked before budget/resource reservation "
+            f"(work_id={work_id!r}, contract={eff_contract_path}, reason={ver.reason}, "
+            f"missing=[{missing_str}])"
+        )
+    return {"ok": True, "skipped": False, "reason": ver.reason, "contract_sha256": ver.contract_sha256}
 _WORKTREE_POOL_META_KEYS = (
     "selected_volume",
     "spilled_over",
@@ -385,6 +477,8 @@ def _bind_pre_dispatch_context(
     no_auto_overlay: bool = False,
     architect_cones_summary: dict[str, Any] | None = None,
     bridge_result: Any = None,
+    specialist_memory_projection: str = "",
+    selected_overlay_ids: list[str] | tuple[str, ...] = (),
 ) -> tuple[str, dict[str, Any], Any, str]:
     """Bind specialist overlay, AST cones, ShiftCapsuleV1, memory cone digest & bridge BEFORE RPC send.
 
@@ -443,7 +537,9 @@ def _bind_pre_dispatch_context(
                 raise role_overlay_mod.OverlayValidationError("overlay.instructions exceeds max_chars")
             if not isinstance(ov_obj.role, str) or not role_overlay_mod._ROLE_ID_RE.fullmatch(ov_obj.role):
                 raise role_overlay_mod.OverlayValidationError("overlay.role must be a valid identifier")
-            if ov_obj.role.lower() not in role_overlay_mod._CORE_ROLES_SET:
+            dynamic_roles = _discover_dynamic_roles(resolved_cwd)
+            core_roles = set(getattr(role_overlay_mod, "_CORE_ROLES_SET", ())) | set(dynamic_roles)
+            if core_roles and ov_obj.role.lower() not in core_roles:
                 raise role_overlay_mod.OverlayValidationError(f"overlay.role not allowed: {ov_obj.role!r}")
             fw_rcpt = role_overlay_mod.RoleBoundaryFirewall().enforce(ov_obj)
             composed_ov, _ = role_overlay_mod.compose_overlay("", ov_obj)
@@ -531,29 +627,41 @@ def _bind_pre_dispatch_context(
         if bridge_summary.get("fsm_bypassed"):
             meta["bridge_fsm_bypassed"] = True
 
+    # 6. Persistent WHY/HOW specialist memory projection (selected BEFORE prompt binding)
+    if selected_overlay_ids:
+        meta["selected_overlay_ids"] = [str(x) for x in selected_overlay_ids if str(x).strip()]
+    mem_proj = str(specialist_memory_projection or "").strip()
+    if mem_proj:
+        sections.append(f"### Specialist Memory (WHY/HOW)\n{mem_proj}")
+        meta["specialist_memory_injected"] = True
+
     bound_prompt = prompt_text
     if sections:
         raw_sections_text = "\n\n".join(sections)
-        squad_context = raw_sections_text
+        # 7. Consumer-specific Context Membrane (16384 bytes uncorked)
+        membrane_input = raw_sections_text
         try:
-            from fractalpus.intel.pre_dispatch_squad import build_pre_dispatch_squad_context
+            from fractalpus.context_membrane.joint_sufficiency import assemble_consumer_membrane
 
-            enriched = build_pre_dispatch_squad_context(
+            cm_proj = assemble_consumer_membrane(
                 raw_sections_text,
-                prompt_text=prompt_text,
+                role=role or "builder_debug",
+                level=level or "",
                 owned_globs=owned_globs or (),
-                repo_root=resolved_cwd,
+                task_family=task_family or "",
+                max_bytes=16384,
             )
-            if isinstance(enriched, str) and enriched.strip():
-                squad_context = enriched
-                if enriched.strip() != raw_sections_text.strip():
-                    meta["pre_dispatch_squad_enriched"] = True
-        except Exception:
-            squad_context = raw_sections_text
+            meta["membrane_decision"] = str(cm_proj.decision)
+            meta["membrane_projected_bytes"] = int(cm_proj.projected_bytes)
+            meta["membrane_bytes_saved"] = int(cm_proj.bytes_saved)
+            if cm_proj.projected_text.strip():
+                membrane_input = cm_proj.projected_text
+        except Exception as cm_exc:
+            meta["membrane_error"] = f"{type(cm_exc).__name__}: {cm_exc}"
         try:
             from fractalpus.intel.hook_accelerators import synthesize_lane_briefing
 
-            synth = synthesize_lane_briefing(squad_context, ops_dir=ops_dir)
+            synth = synthesize_lane_briefing(membrane_input, ops_dir=ops_dir)
             meta["triad_briefing_engine"] = str(synth.get("engine") or "s0_compact")
             if (
                 synth.get("compressed")
@@ -1558,6 +1666,35 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         or (pathlib.Path(str(manifest["repo_root"])) if str(manifest.get("repo_root") or "").strip() else pathlib.Path.cwd())
     )
     budget_ops_dir = effective_repo_root / ".ops"
+    _all_manifest_globs: list[str] = []
+    for _ln in prepared_lanes:
+        _ent = _ln.get("entry") if isinstance(_ln.get("entry"), dict) else {}
+        for _g in (_ent.get("owned_globs") or ()):
+            _gs = str(_g).strip()
+            if _gs and _gs not in _all_manifest_globs:
+                _all_manifest_globs.append(_gs)
+    _manifest_work_id = str(
+        manifest.get("work_id")
+        or manifest.get("wave_id")
+        or getattr(args, "wave_id", "")
+        or spec_path.stem
+    ).strip()
+    _manifest_contract_path = manifest.get("plan_contract_path") or getattr(args, "plan_contract", None)
+    _manifest_red_handoff = bool(manifest.get("red_handoff", False)) or bool(getattr(args, "red_handoff", False))
+    _manifest_touches_arch = bool(manifest.get("touches_architecture", False))
+    _enforce_plan_contract_gate(
+        repo_root=effective_repo_root,
+        ops_dir=budget_ops_dir,
+        work_id=_manifest_work_id,
+        target_paths=_all_manifest_globs,
+        planned_globs=_all_manifest_globs,
+        lane_count=len(prepared_lanes),
+        role=str(prepared_lanes[0].get("pcp_role", "")) if len(prepared_lanes) == 1 else "",
+        contract_path=_manifest_contract_path,
+        read_only=bool(manifest.get("read_only", False)),
+        red_handoff=_manifest_red_handoff,
+        touches_architecture=_manifest_touches_arch,
+    )
     architect_cones_summary = _run_preflight_architect_cones(effective_repo_root, prepared_lanes)
     _launch_attempt_id = uuid.uuid4().hex[:12]
     _launch_exec_id = f"launch:{spec_path.stem}:{_launch_attempt_id}"
@@ -1687,6 +1824,29 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                         flush=True,
                     )
             task_family_pre = ob.normalize_task_family(entry.get("task_family") or lane["epic_val"])
+            pre_spec_info: dict[str, Any] = {}
+            spec_fn = getattr(ob, "_record_launch_specialization", None)
+            if callable(spec_fn):
+                try:
+                    pre_spec_info = spec_fn(
+                        ops_dir=budget_ops_dir,
+                        conversation_id=str(entry["slot"]),
+                        task_text=lane["brief_text"],
+                        task_family=task_family_pre,
+                        level=lane["pcp_level"],
+                        role=lane["pcp_role"],
+                        tags=lane["tags"],
+                        delivered_prompt_sha256="",
+                        use_jev="auto" if not bool(getattr(args, "no_jev", False)) else False,
+                        owned_globs=list(entry.get("owned_globs") or []),
+                        repo_root=effective_repo_root,
+                        hat_ids=list(entry.get("hat_ids") or ()),
+                        squad_id=str(entry.get("squad_id") or ""),
+                        specialist_id=str(entry.get("specialist_id") or ""),
+                    ) or {}
+                except TypeError:
+                    pre_spec_info = {}
+            lane["pre_spec_info"] = pre_spec_info
             bound_prompt, pre_binding, pre_overlay, pre_overlay_id = _bind_pre_dispatch_context(
                 ob,
                 prompt_text=lane["brief_text"],
@@ -1694,7 +1854,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 level=lane["pcp_level"],
                 role=lane["pcp_role"],
                 norm_bus_lvl=lane["norm_bus_lvl"],
-                task_family=task_family_pre,
+                task_family=str(pre_spec_info.get("task_family") or task_family_pre),
                 tags=lane["tags"],
                 title=str(entry.get("title") or ""),
                 owned_globs=list(entry.get("owned_globs") or []),
@@ -1704,6 +1864,8 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 no_auto_overlay=bool(getattr(args, "no_auto_overlay", False)),
                 architect_cones_summary=architect_cones_summary,
                 bridge_result=bridge_result,
+                specialist_memory_projection=str(pre_spec_info.get("specialist_memory_projection") or ""),
+                selected_overlay_ids=list(pre_spec_info.get("overlay_ids") or ()),
             )
             _lane_explicit_goal = entry.get("goal_directive")
             if _lane_explicit_goal is None:
@@ -2008,18 +2170,22 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             card_extra.update(pcp_hashes)
             if pcp_hashes.get("overlay_receipt_sha256") and auto_overlay_id:
                 card_extra["auto_overlay_id"] = auto_overlay_id
-            spec_info = ob._record_launch_specialization(
-                ops_dir=budget_ops_dir,
-                conversation_id=cid,
-                task_text=lane["brief_text"],
-                task_family=task_family_val,
-                level=pcp_level,
-                role=pcp_role,
-                tags=lane["tags"],
-                delivered_prompt_sha256=pcp_hashes.get("prompt_sha256", ""),
-                use_jev=not bool(getattr(args, "no_jev", False)),
-            )
-            card_extra.update(spec_info)
+            pre_spec = lane.get("pre_spec_info") if isinstance(lane.get("pre_spec_info"), dict) else {}
+            if pre_spec:
+                card_extra.update({k: v for k, v in pre_spec.items() if k != "specialist_memory_projection"})
+            else:
+                spec_info = ob._record_launch_specialization(
+                    ops_dir=budget_ops_dir,
+                    conversation_id=cid,
+                    task_text=lane["brief_text"],
+                    task_family=task_family_val,
+                    level=pcp_level,
+                    role=pcp_role,
+                    tags=lane["tags"],
+                    delivered_prompt_sha256=pcp_hashes.get("prompt_sha256", ""),
+                    use_jev="auto" if not bool(getattr(args, "no_jev", False)) else False,
+                )
+                card_extra.update(spec_info)
             rdr = ob._emit_launch_routing_receipt(
                 ops_dir=budget_ops_dir,
                 conversation_id=cid,
@@ -2450,6 +2616,19 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             wave_id=_launch_one_wave,
             measured_benefit={"saved_ms": round(saved_ms, 3)} if pool_effective else None,
         )
+    _enforce_plan_contract_gate(
+        repo_root=effective_repo_root_one,
+        ops_dir=budget_ops_dir,
+        work_id=str(getattr(args, "wave_id", "") or args.slot),
+        target_paths=owned_globs,
+        planned_globs=owned_globs,
+        lane_count=1,
+        role=pcp_role,
+        contract_path=getattr(args, "plan_contract", None),
+        read_only=bool(getattr(args, "read_only", False)),
+        red_handoff=bool(getattr(args, "red_handoff", False)),
+        touches_architecture=bool(getattr(args, "touches_architecture", False)),
+    )
     budget_ledger = ob.get_budget_ledger(budget_ops_dir)
     budget_handle: Any | None = None
     budget_receipt: dict[str, Any] | None = None
@@ -2487,6 +2666,25 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                         flush=True,
                     )
             task_family_pre = ob.normalize_task_family(epic_val)
+            pre_spec_one: dict[str, Any] = {}
+            spec_fn_one = getattr(ob, "_record_launch_specialization", None)
+            if callable(spec_fn_one):
+                try:
+                    pre_spec_one = spec_fn_one(
+                        ops_dir=budget_ops_dir,
+                        conversation_id=str(args.slot),
+                        task_text=brief_text,
+                        task_family=task_family_pre,
+                        level=pcp_level,
+                        role=pcp_role,
+                        tags=tags,
+                        delivered_prompt_sha256="",
+                        use_jev="auto" if not bool(getattr(args, "no_jev", False)) else False,
+                        owned_globs=owned_globs,
+                        repo_root=effective_repo_root_one,
+                    ) or {}
+                except TypeError:
+                    pre_spec_one = {}
             dispatched_prompt, pre_dispatch_binding, pre_effective_overlay, pre_auto_overlay_id = (
                 _bind_pre_dispatch_context(
                     ob,
@@ -2495,7 +2693,7 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     level=pcp_level,
                     role=pcp_role,
                     norm_bus_lvl=norm_bus_lvl,
-                    task_family=task_family_pre,
+                    task_family=str(pre_spec_one.get("task_family") or task_family_pre),
                     tags=tags,
                     title=str(getattr(args, "title", "") or ""),
                     owned_globs=owned_globs,
@@ -2505,6 +2703,8 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     no_auto_overlay=bool(getattr(args, "no_auto_overlay", False)),
                     architect_cones_summary=None,
                     bridge_result=bridge_result,
+                    specialist_memory_projection=str(pre_spec_one.get("specialist_memory_projection") or ""),
+                    selected_overlay_ids=list(pre_spec_one.get("overlay_ids") or ()),
                 )
             )
             if norm_bus_lvl == "l0":
@@ -2727,18 +2927,21 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     card_extra.update(pcp_hashes)
     if pcp_hashes.get("overlay_receipt_sha256") and auto_overlay_id:
         card_extra["auto_overlay_id"] = auto_overlay_id
-    spec_info = ob._record_launch_specialization(
-        ops_dir=budget_ops_dir,
-        conversation_id=cid,
-        task_text=brief_text,
-        task_family=task_family_val,
-        level=pcp_level,
-        role=pcp_role,
-        tags=tags,
-        delivered_prompt_sha256=pcp_hashes.get("prompt_sha256", ""),
-        use_jev=not bool(getattr(args, "no_jev", False)),
-    )
-    card_extra.update(spec_info)
+    if pre_spec_one:
+        card_extra.update({k: v for k, v in pre_spec_one.items() if k != "specialist_memory_projection"})
+    else:
+        spec_info = ob._record_launch_specialization(
+            ops_dir=budget_ops_dir,
+            conversation_id=cid,
+            task_text=brief_text,
+            task_family=task_family_val,
+            level=pcp_level,
+            role=pcp_role,
+            tags=tags,
+            delivered_prompt_sha256=pcp_hashes.get("prompt_sha256", ""),
+            use_jev="auto" if not bool(getattr(args, "no_jev", False)) else False,
+        )
+        card_extra.update(spec_info)
     rdr = ob._emit_launch_routing_receipt(
         ops_dir=budget_ops_dir,
         conversation_id=cid,

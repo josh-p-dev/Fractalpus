@@ -40,7 +40,7 @@ from fractalpus.consolidation.lossless_handoff_compressor import (
 )
 from fractalpus.crucible_gen4.slim_tablet_bon_solver import (
     MAX_CAUSAL_SCARS as _GEN4_MAX_CAUSAL_SCARS,
-    MAX_SLIM_CONTEXT_BYTES,
+    MAX_SLIM_CONTEXT_BYTES as _GEN4_MAX_SLIM_CONTEXT_BYTES,
     CausalScar,
     SlimContextMembrane,
     _truncate_utf8_safe,
@@ -56,8 +56,8 @@ DEFAULT_CONSUMER_ID = "fractalpus.bus_cells.manifest_launch_cell"
 ACTIVATION_MECHANISM = (
     "fractalpus.bus_cells.slim_membrane_pipeline_cell.prepare_slim_worker_brief"
 )
-MAX_MEMBRANE_BYTES: int = MAX_SLIM_CONTEXT_BYTES
-MAX_CAUSAL_SCARS: int = _GEN4_MAX_CAUSAL_SCARS
+MAX_MEMBRANE_BYTES: int = 16384
+MAX_CAUSAL_SCARS: int = 12
 LATENCY_BUDGET_MS: float = 500.0
 
 _ANCHOR_PRIORITY_ORDER: tuple[str, ...] = (
@@ -440,8 +440,8 @@ class SlimMembraneBusPipeline:
             clean_consumer = DEFAULT_CONSUMER_ID
         self.consumer_id: str = clean_consumer
         self.membrane = SlimContextMembrane(
-            max_bytes=self.max_bytes,
-            max_scars=self.max_scars,
+            max_bytes=min(self.max_bytes, _GEN4_MAX_SLIM_CONTEXT_BYTES),
+            max_scars=min(self.max_scars, _GEN4_MAX_CAUSAL_SCARS),
         )
 
     def prepare(
@@ -726,6 +726,26 @@ class SlimMembraneBusPipeline:
         )
 
         prepared_brief = membrane_ctx.rendered_text
+        consumer_membrane_summary: dict[str, Any] = {}
+        try:
+            from fractalpus.context_membrane.joint_sufficiency import assemble_consumer_membrane
+
+            cm_proj = assemble_consumer_membrane(
+                prepared_brief,
+                role=str(self.consumer_id or "builder_debug"),
+                active_scars=scars_seq,
+                max_bytes=self.max_bytes,
+            )
+            consumer_membrane_summary = {
+                "decision": cm_proj.decision,
+                "projected_bytes": int(cm_proj.projected_bytes),
+                "bytes_saved": int(cm_proj.bytes_saved),
+                "included_shards": len(cm_proj.included_shard_ids),
+            }
+            if cm_proj.projected_text.strip() and _utf8_len(cm_proj.projected_text) <= self.max_bytes:
+                prepared_brief = cm_proj.projected_text
+        except Exception as cm_exc:
+            consumer_membrane_summary = {"error": f"{type(cm_exc).__name__}: {cm_exc}"}
         final_truncated = False
         if _utf8_len(prepared_brief) > self.max_bytes:
             prepared_brief, final_truncated = _truncate_utf8_safe(prepared_brief, self.max_bytes)
@@ -834,6 +854,7 @@ class SlimMembraneBusPipeline:
             "scars_dropped": scars_dropped,
             "scars_retained": [s.to_dict() for s in membrane_ctx.scars_retained],
             "tablet_sha256": membrane_ctx.tablet_sha256,
+            "consumer_membrane": consumer_membrane_summary,
         }
         handoff_summary: dict[str, Any] = {
             "invoked": handoff_invoked,

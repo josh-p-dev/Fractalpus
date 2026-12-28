@@ -250,19 +250,20 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
     except Exception as exc:
         _log_stderr("pcp_recovery_hook degraded", f"{type(exc).__name__}: {exc}")
 
-    if not native_certified_s0:
-        # 2. shift_staleness_guard
-        try:
-            stale_mod = _load_sibling_module("shift_staleness_guard")
-            stale_res = stale_mod.handle_pre_invocation(payload)
-            if _is_deny_response(stale_res):
-                return stale_res
-            _collect_pre_invocation_output(
-                stale_res, inject_steps, system_messages, additional_contexts, termination_behavior
-            )
-        except Exception as exc:
-            _log_stderr("shift_staleness_guard degraded", f"{type(exc).__name__}: {exc}")
+    # 2. shift_staleness_guard (always runs: parity with pre_tool_use_dispatcher W0-03
+    # so native Blood certified_s0=True never suppresses Python [SHIFT_ROTATION_TRIGGER])
+    try:
+        stale_mod = _load_sibling_module("shift_staleness_guard")
+        stale_res = stale_mod.handle_pre_invocation(payload)
+        if _is_deny_response(stale_res):
+            return stale_res
+        _collect_pre_invocation_output(
+            stale_res, inject_steps, system_messages, additional_contexts, termination_behavior
+        )
+    except Exception as exc:
+        _log_stderr("shift_staleness_guard degraded", f"{type(exc).__name__}: {exc}")
 
+    if not native_certified_s0:
         # 3. fractal_topology_guard (PreInvocation phase)
         try:
             topo_mod = _load_sibling_module("fractal_topology_guard")

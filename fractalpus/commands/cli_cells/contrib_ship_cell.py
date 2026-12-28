@@ -258,10 +258,16 @@ def cmd_ship(args: argparse.Namespace) -> int:
 
     if worktree_path:
         try:
-            wt_mod = _cli_attr("_load_script_module", _load_script_module)("worktree_gc")
-            remove_fn = getattr(wt_mod, "remove_worktree_safe", None) if wt_mod is not None else None
+            remove_fn = None
+            try:
+                from fractalpus.worktree_ops import remove_worktree_safe
+
+                remove_fn = remove_worktree_safe
+            except ImportError:
+                wt_mod = _cli_attr("_load_script_module", _load_script_module)("worktree_gc")
+                remove_fn = getattr(wt_mod, "remove_worktree_safe", None) if wt_mod is not None else None
             if not callable(remove_fn):
-                raise ImportError("worktree_gc.remove_worktree_safe unavailable")
+                raise ImportError("fractalpus.worktree_ops.remove_worktree_safe unavailable")
             wt_res = remove_fn(worktree_path, dry_run=dry_run)
             receipt["steps"]["worktree_cleanup"] = {"ok": True, "result": wt_res}
         except Exception as exc:

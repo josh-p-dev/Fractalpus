@@ -401,7 +401,7 @@ L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> 
 `scripts/pcp_engine.py` compiles **5 PCP levels** (`pcp/levels/*.md`) × **10 PCP roles** (`pcp/roles/*.md`) *(expanded from the historical 5×8 / 40-pair `v1.4.0` baseline)*:
 
 - **5 PCP Levels:** `l0`, `l1`, `l2`, `l3`, `worker`
-- **10 PCP Roles:** `architect`, `blood_worker`, `builder`, `chief_of_staff`, `coordinator`, `integrator`, `mutation_verifier`, `researcher`, `skeptic`, `verifier`
+- **16 PCP Roles:** `architect`, `blood_worker`, `bounty_hunter`, `builder`, `chief_of_staff`, `coordinator`, `formal_prover`, `ghost_hands_operator`, `integrator`, `mutation_verifier`, `oss_diplomat`, `researcher`, `showrunner`, `skeptic`, `taste_critic`, `verifier`
 
 ### 25 Bundled Skills (`skills/*/SKILL.md`)
 

@@ -69,10 +69,16 @@ VALID_ROLES: tuple[str, ...] = (
     "mutation_verifier",
     "architect",
     "blood_worker",
+    "bounty_hunter",
     "builder",
+    "formal_prover",
+    "ghost_hands_operator",
     "verifier",
     "integrator",
+    "oss_diplomat",
+    "showrunner",
     "skeptic",
+    "taste_critic",
 )
 MAX_PCP_CHARS = int(config_loader.resolve_shift_budgets().get("max_pcp_chars", 8192))
 MAX_SINGLE_PIN_CHARS = int(config_loader.resolve_shift_budgets().get("max_single_pin_chars", 400))

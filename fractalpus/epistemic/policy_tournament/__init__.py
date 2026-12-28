@@ -1,24 +1,26 @@
-"""Epistemic policy tournament package."""
+"""Backward-compatible re-export shim for benchmarks.epistemic.policy_tournament."""
 
-from __future__ import annotations
-
-from .blind_decomp_protocol import (
+from benchmarks.epistemic.policy_tournament import (
     AccessAuditEvent,
+    AtomicLease,
+    BUCKET_A_FORBIDDEN_ACTIONS,
+    BeliefExtinctionTracker,
+    BeliefRecord,
     BlindDecompProtocol,
     BlindDecompReport,
-    DisagreementDiff,
-    LaneProposal,
-    MindSubmission,
-    SealLeakError,
-    SealedDraft,
-)
-from .event_replay import (
-    BUCKET_A_FORBIDDEN_ACTIONS,
+    Blood2FLeaseTable,
+    CeremonyAbolitionProposal,
+    CompostDecision,
     DEFAULT_LEASE_TTL_S,
-    NULL_BASELINE_NAME,
-    VALID_EVENT_TYPES,
+    DisagreementDiff,
+    ExtinctionReport,
+    FLAT_LEASE_DAG_NAME,
+    FlatLeaseDAGPolicy,
     InvariantViolation,
+    LaneProposal,
     LiveObservation,
+    MindSubmission,
+    NULL_BASELINE_NAME,
     NullNoOpPolicy,
     OrgEvent,
     PolicyAction,
@@ -26,29 +28,19 @@ from .event_replay import (
     ReopenCondition,
     ReplayPolicy,
     ReplayState,
+    STRICT_FOUR_TIER_NAME,
+    SealLeakError,
+    SealedDraft,
     SimulationDivergence,
     SpeculativePolicyReplayEngine,
-    TournamentReport,
-    check_action_invariants,
-    globs_overlap,
-    normalize_glob,
-)
-from .extinction_tracker import (
-    BeliefExtinctionTracker,
-    BeliefRecord,
-    CompostDecision,
-    ExtinctionReport,
-)
-from .flat_lease_challenger import (
-    AtomicLease,
-    Blood2FLeaseTable,
-    CeremonyAbolitionProposal,
-    FLAT_LEASE_DAG_NAME,
-    FlatLeaseDAGPolicy,
-    STRICT_FOUR_TIER_NAME,
     StrictFourTierPolicy,
+    TournamentReport,
+    VALID_EVENT_TYPES,
+    check_action_invariants,
     evaluate_flat_lease_challenge,
+    globs_overlap,
     has_glob_conflict,
+    normalize_glob,
 )
 
 __all__ = [

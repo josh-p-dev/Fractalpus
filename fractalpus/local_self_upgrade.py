@@ -9,6 +9,7 @@ plus an in-module native-enabled deny-parity canary.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -42,6 +43,9 @@ from fractalpus.plugin_recovery import (
 _NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 _SCHEMA_VERSION = "1.0"
 _RECEIPT_REL_PATH = Path(".ops") / "rsi" / "host_upgrade_receipts.jsonl"
+_WHEEL_CACHE_REL_PATH = Path(".ops") / "cache" / "wheels"
+_BUS_INBOX_REL_PATH = Path(".ops") / "bus_inbox"
+DEFAULT_UPGRADE_BUDGET_SECONDS: float = 180.0
 _INSTALL_MARKER_FILE = ".fractalpus-managed"
 _DEFAULT_SHARED_DB_NAME = "fractalpus-native.db"
 
@@ -625,6 +629,288 @@ def discover_local_python_interpreters(
     return discovered
 
 
+def _read_cached_wheel_info(
+    repo_root: Path,
+    *,
+    merge_commit_sha: str,
+    version: str,
+) -> dict[str, Any] | None:
+    """Return cached wheel metadata when HEAD SHA + version match a prior verified build."""
+    cache_dir = repo_root / _WHEEL_CACHE_REL_PATH
+    if not cache_dir.is_dir():
+        return None
+    receipt_file = repo_root / _RECEIPT_REL_PATH
+    if not receipt_file.is_file():
+        return None
+    matched_name: str | None = None
+    matched_sha256: str | None = None
+    try:
+        lines = receipt_file.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            row = json.loads(stripped)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not (isinstance(row, dict) and row.get("ok") is True):
+            continue
+        if str(row.get("merge_commit_sha") or "").strip() != merge_commit_sha:
+            continue
+        if str(row.get("version") or "").strip() != version:
+            continue
+        w_name = str(row.get("wheel_name") or "").strip()
+        w_sha = str(row.get("wheel_sha256") or "").strip().lower()
+        if w_name and _HEX64_RE.match(w_sha):
+            matched_name = w_name
+            matched_sha256 = w_sha
+            break
+    if not matched_name or not matched_sha256:
+        return None
+    cand = cache_dir / matched_name
+    if not cand.is_file():
+        return None
+    if _sha256_file(cand) != matched_sha256:
+        return None
+    return {
+        "wheel_path": cand,
+        "wheel_name": cand.name,
+        "wheel_sha256": matched_sha256,
+        "elapsed_s": 0.0,
+        "reused": True,
+    }
+
+
+def _cache_built_wheel(repo_root: Path, wheel_info: dict[str, Any]) -> None:
+    """Persist a verified wheel in ``.ops/cache/wheels`` for SHA-keyed reuse."""
+    src = Path(wheel_info["wheel_path"])
+    if not src.is_file():
+        return
+    cache_dir = repo_root / _WHEEL_CACHE_REL_PATH
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        dest = cache_dir / src.name
+        _atomic_copy_file(src, dest)
+    except OSError:
+        pass
+
+
+def ensure_native_binary_on_path(
+    binary_path: Path | str | None,
+    *,
+    target_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Ensure ``fractalpus-native`` resolves cleanly on an active user ``PATH`` directory."""
+    bin_name = _native_binary_name()
+    src = Path(binary_path).expanduser().resolve() if binary_path is not None else None
+    src_sha = _sha256_file(src) if (src is not None and src.is_file()) else ""
+    existing_which = shutil.which("fractalpus-native")
+    if existing_which:
+        which_path = Path(existing_which)
+        which_sha = _sha256_file(which_path)
+        if not src_sha or which_sha == src_sha:
+            return {
+                "ok": True,
+                "already_on_path": True,
+                "which_path": str(which_path),
+                "sha256": which_sha,
+            }
+
+    if src is None or not src.is_file():
+        return {
+            "ok": bool(existing_which),
+            "already_on_path": bool(existing_which),
+            "which_path": existing_which,
+            "error": None if existing_which else "native_binary_missing",
+        }
+
+    candidates: list[Path] = []
+    if target_dir is not None:
+        candidates.append(Path(target_dir).expanduser().resolve())
+    else:
+        path_env = os.environ.get("PATH", "")
+        home_norm = os.path.normcase(str(Path.home()))
+        for entry in path_env.split(os.pathsep):
+            cleaned = entry.strip().strip('"')
+            if not cleaned:
+                continue
+            cand_dir = Path(cleaned)
+            if _is_windows_apps_stub(cand_dir):
+                continue
+            if os.path.normcase(str(cand_dir)).startswith(home_norm) and cand_dir.is_dir():
+                candidates.append(cand_dir)
+        if os.name == "nt":
+            local_app = os.environ.get("LOCALAPPDATA", "").strip()
+            base = Path(local_app) if local_app else Path.home() / "AppData" / "Local"
+            candidates.append(base / "fractalpus" / "bin")
+        else:
+            candidates.append(Path.home() / ".local" / "bin")
+
+    seen: set[str] = set()
+    for dest_dir in candidates:
+        norm = os.path.normcase(str(dest_dir))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_bin = dest_dir / bin_name
+            _atomic_copy_file(src, dest_bin, make_executable=True)
+            if src_sha:
+                _write_sha256sums_for_binary(dest_dir, bin_name, src_sha)
+            resolved_which = shutil.which("fractalpus-native")
+            return {
+                "ok": True,
+                "already_on_path": False,
+                "linked_path": str(dest_bin),
+                "which_path": resolved_which or str(dest_bin),
+                "sha256": src_sha,
+            }
+        except OSError:
+            continue
+
+    return {
+        "ok": False,
+        "already_on_path": False,
+        "which_path": existing_which,
+        "error": "no_writable_user_path_dir",
+    }
+
+
+def _collect_new_capabilities(
+    repo_root: Path,
+    previous_sha: str | None,
+    current_sha: str,
+) -> list[str]:
+    """Summarize newly changed top-level subsystems/skills since previous verified SHA."""
+    if not previous_sha or previous_sha == current_sha:
+        return []
+    proc = _run_git(repo_root, "diff", "--name-only", previous_sha, current_sha)
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    areas: set[str] = set()
+    for line in proc.stdout.splitlines():
+        rel = line.strip().replace("\\", "/")
+        if not rel or rel.startswith(("tests/", ".ops/", "docs/")):
+            continue
+        parts = rel.split("/")
+        if len(parts) >= 2 and parts[0] in ("fractalpus", "skills", "hooks", "scripts", "fractalpus-native"):
+            areas.add(f"{parts[0]}/{parts[1]}")
+        elif parts:
+            areas.add(parts[0])
+    return sorted(areas)[:25]
+
+
+def emit_self_upgrade_activated_event(
+    repo_root: Path | str,
+    *,
+    version: str,
+    merge_commit_sha: str,
+    previous_commit_sha: str | None = None,
+    native_binary_sha256: str = "",
+    observed_upgrade_epoch: int | str | None = None,
+    new_capabilities: Sequence[str] = (),
+    elapsed_s: float = 0.0,
+    within_budget: bool = True,
+    bus_inbox_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Emit structured ``[SELF_UPGRADE_ACTIVATED]`` event into ``.ops/bus_inbox/``."""
+    root = Path(repo_root).expanduser().resolve()
+    inbox = Path(bus_inbox_dir).expanduser().resolve() if bus_inbox_dir is not None else (root / _BUS_INBOX_REL_PATH)
+    short_sha = str(merge_commit_sha or "")[:8] or "unknown"
+    ts_ns = time.time_ns()
+    event_id = f"self_upgrade_activated_{short_sha}_{ts_ns}"
+    event_path = inbox / f"{event_id}.json"
+    caps = list(new_capabilities)
+    if not caps and previous_commit_sha:
+        caps = _collect_new_capabilities(root, previous_commit_sha, merge_commit_sha)
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "event_id": event_id,
+        "event_type": "[SELF_UPGRADE_ACTIVATED]",
+        "tag": "[SELF_UPGRADE_ACTIVATED]",
+        "version": str(version or "").strip(),
+        "merge_commit_sha": str(merge_commit_sha or "").strip(),
+        "previous_commit_sha": str(previous_commit_sha or "").strip() or None,
+        "native_binary_sha256": str(native_binary_sha256 or "").strip().lower() or None,
+        "observed_upgrade_epoch": observed_upgrade_epoch,
+        "new_capabilities": caps,
+        "elapsed_s": round(float(elapsed_s), 3),
+        "within_budget_180s": bool(within_budget),
+        "emitted_utc": _utc_now_iso(),
+        "action": "replan_and_assimilate_new_organs",
+    }
+    _atomic_write_bytes(event_path, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return {"event_path": str(event_path), "event_id": event_id, "payload": payload}
+
+
+def _install_single_wheel_and_verify(
+    exe: str,
+    whl: Path,
+    tmp_cwd: str,
+    clean_env: dict[str, str],
+    norm_expected: str,
+    timeout: float,
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "interpreter": exe,
+        "ok": False,
+        "version": "",
+        "install_rc": None,
+        "verify_rc": None,
+        "error": None,
+    }
+    try:
+        inst = subprocess.run(
+            [exe, "-m", "pip", "install", "--force-reinstall", "--no-deps", str(whl)],
+            cwd=tmp_cwd,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+            creationflags=_NO_WINDOW_FLAGS,
+            check=False,
+        )
+        row["install_rc"] = inst.returncode
+        if inst.returncode != 0:
+            row["error"] = (inst.stderr or inst.stdout or "").strip()[-400:]
+            return row
+
+        ver_proc = subprocess.run(
+            [exe, "-B", "-c", "import fractalpus; print(getattr(fractalpus, '__version__', ''))"],
+            cwd=tmp_cwd,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            shell=False,
+            creationflags=_NO_WINDOW_FLAGS,
+            check=False,
+        )
+        row["verify_rc"] = ver_proc.returncode
+        if ver_proc.returncode != 0:
+            row["error"] = (ver_proc.stderr or ver_proc.stdout or "").strip()[-400:]
+            return row
+        imported_ver = ver_proc.stdout.strip()
+        row["version"] = imported_ver
+        if not imported_ver:
+            row["error"] = "empty imported fractalpus.__version__"
+            return row
+        if norm_expected and imported_ver.lstrip("v") != norm_expected:
+            row["error"] = (
+                f"imported version mismatch: got {imported_ver!r}, expected {norm_expected!r}"
+            )
+            return row
+        row["ok"] = True
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        row["error"] = f"{type(exc).__name__}: {exc}"
+    return row
+
+
 def install_wheel_across_interpreters(
     wheel_path: Path | str,
     interpreters: Sequence[str | Path],
@@ -632,78 +918,40 @@ def install_wheel_across_interpreters(
     expected_version: str | None = None,
     timeout: float = 120.0,
 ) -> list[dict[str, Any]]:
-    """Force-reinstall wheel across all interpreters and verify import with ``PYTHONPATH=''``."""
+    """Force-reinstall wheel across all interpreters in parallel and verify import with ``PYTHONPATH=''``."""
     whl = Path(wheel_path).expanduser().resolve()
     if not whl.is_file():
         raise FileNotFoundError(f"Wheel not found: {whl}")
     norm_expected = str(expected_version or "").strip().lstrip("v") if expected_version is not None else ""
+    exe_list = [str(raw_exe) for raw_exe in interpreters]
+    if not exe_list:
+        return []
 
-    results: list[dict[str, Any]] = []
     clean_env = dict(os.environ)
     clean_env["PYTHONPATH"] = ""
 
     with tempfile.TemporaryDirectory(prefix="fractalpus-whl-verify-") as tmp_cwd:
-        for raw_exe in interpreters:
-            exe = str(raw_exe)
-            row: dict[str, Any] = {
-                "interpreter": exe,
-                "ok": False,
-                "version": "",
-                "install_rc": None,
-                "verify_rc": None,
-                "error": None,
-            }
-            try:
-                inst = subprocess.run(
-                    [exe, "-m", "pip", "install", "--force-reinstall", "--no-deps", str(whl)],
-                    cwd=tmp_cwd,
-                    env=clean_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    shell=False,
-                    creationflags=_NO_WINDOW_FLAGS,
-                    check=False,
+        if len(exe_list) == 1:
+            return [
+                _install_single_wheel_and_verify(
+                    exe_list[0], whl, tmp_cwd, clean_env, norm_expected, timeout
                 )
-                row["install_rc"] = inst.returncode
-                if inst.returncode != 0:
-                    row["error"] = (inst.stderr or inst.stdout or "").strip()[-400:]
-                    results.append(row)
-                    continue
-
-                ver_proc = subprocess.run(
-                    [exe, "-B", "-c", "import fractalpus; print(getattr(fractalpus, '__version__', ''))"],
-                    cwd=tmp_cwd,
-                    env=clean_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=15.0,
-                    shell=False,
-                    creationflags=_NO_WINDOW_FLAGS,
-                    check=False,
+            ]
+        # Parallelize across all discovered interpreters (no static invented cap).
+        with ThreadPoolExecutor(max_workers=len(exe_list)) as pool:
+            futures = [
+                pool.submit(
+                    _install_single_wheel_and_verify,
+                    exe,
+                    whl,
+                    tmp_cwd,
+                    clean_env,
+                    norm_expected,
+                    timeout,
                 )
-                row["verify_rc"] = ver_proc.returncode
-                if ver_proc.returncode != 0:
-                    row["error"] = (ver_proc.stderr or ver_proc.stdout or "").strip()[-400:]
-                    results.append(row)
-                    continue
-                imported_ver = ver_proc.stdout.strip()
-                row["version"] = imported_ver
-                if not imported_ver:
-                    row["error"] = "empty imported fractalpus.__version__"
-                    results.append(row)
-                    continue
-                if norm_expected and imported_ver.lstrip("v") != norm_expected:
-                    row["error"] = (
-                        f"imported version mismatch: got {imported_ver!r}, expected {norm_expected!r}"
-                    )
-                    results.append(row)
-                    continue
-                row["ok"] = True
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                row["error"] = f"{type(exc).__name__}: {exc}"
-            results.append(row)
-    return results
+                for exe in exe_list
+            ]
+            return [fut.result() for fut in futures]
 
 
 def discover_local_blood_compiler() -> Path | None:
@@ -1105,11 +1353,17 @@ def _verify_plugin_slot(
 ) -> dict[str, Any]:
     """Run pure-stdlib AST audit, isolated 5/5 canary (all interpreters), and native deny-parity canary."""
     violations = audit_hooks_pure_stdlib(plugin_root / "hooks")
-    iso_results: list[dict[str, Any]] = []
-    for exe in interpreters:
+    def _run_iso_canary(exe: str) -> dict[str, Any]:
         res = run_hook_isolation_canary(plugin_root, python_exe=exe, isolated=True)
         res["interpreter"] = exe
-        iso_results.append(res)
+        return res
+
+    iso_results: list[dict[str, Any]] = []
+    if len(interpreters) <= 1:
+        iso_results = [_run_iso_canary(exe) for exe in interpreters]
+    else:
+        with ThreadPoolExecutor(max_workers=len(interpreters)) as pool:
+            iso_results = list(pool.map(_run_iso_canary, interpreters))
     canary_5of5_ok = (not violations) and bool(iso_results) and all(r.get("ok") is True for r in iso_results)
 
     native_res = run_native_deny_parity_canary(
@@ -1651,16 +1905,32 @@ def run_local_self_upgrade(
                 swapped_copy_slot = True
                 receipt["prev_known_good"] = str(backup_slot) if backup_slot.exists() else None
 
-            # 2. Build wheel once & install across all discovered interpreters (after plugin verified & swapped).
+            # 2. Reuse SHA-matched wheel or build once & install across all discovered interpreters in parallel.
             if not skip_wheel:
                 try:
-                    with tempfile.TemporaryDirectory(prefix="fractalpus-local-whl-") as wheel_dir:
-                        wheel_info = build_wheel_once(root, wheel_dir, python_exe=interpreters[0])
+                    cached_wheel = _read_cached_wheel_info(
+                        root,
+                        merge_commit_sha=merge_sha,
+                        version=version,
+                    )
+                    if cached_wheel is not None:
+                        wheel_info = cached_wheel
+                        receipt["wheel_reused"] = True
                         install_results = install_wheel_across_interpreters(
                             wheel_info["wheel_path"],
                             interpreters,
                             expected_version=version,
                         )
+                    else:
+                        receipt["wheel_reused"] = False
+                        with tempfile.TemporaryDirectory(prefix="fractalpus-local-whl-") as wheel_dir:
+                            wheel_info = build_wheel_once(root, wheel_dir, python_exe=interpreters[0])
+                            _cache_built_wheel(root, wheel_info)
+                            install_results = install_wheel_across_interpreters(
+                                wheel_info["wheel_path"],
+                                interpreters,
+                                expected_version=version,
+                            )
                     receipt["interpreters_verified"] = install_results
                     failed_installs = [r for r in install_results if not r.get("ok")]
                     if failed_installs:
@@ -1707,6 +1977,9 @@ def run_local_self_upgrade(
                     _rollback_swapped_plugin()
                     raise
 
+            if active_native_bin is not None:
+                receipt["native_path_sync"] = ensure_native_binary_on_path(active_native_bin)
+
         # 4. Recycle stale/lagging fractalpus mcp serve processes if not already recycled pre-swap (e.g. linked slot).
         _run_mcp_recycle_once()
         receipt["live_swap_utc"] = _utc_now_iso()
@@ -1714,6 +1987,92 @@ def run_local_self_upgrade(
         if wheel_info is not None:
             receipt["wheel_name"] = wheel_info["wheel_name"]
             receipt["wheel_sha256"] = wheel_info["wheel_sha256"]
+        elapsed_now = round(time.perf_counter() - t0, 3)
+        receipt["elapsed_s"] = elapsed_now
+        receipt["budget_seconds"] = DEFAULT_UPGRADE_BUDGET_SECONDS
+        receipt["within_budget_180s"] = elapsed_now < DEFAULT_UPGRADE_BUDGET_SECONDS
+
+        # 5. Atomically update .ops/live_release_activation_receipt.json, MCP upgrade epoch, and emit replan event.
+        prev_sha = _read_last_receipt_sha(root)
+        try:
+            from fractalpus.upgrade_cells.activation_receipt import (
+                build_activation_receipt,
+                write_activation_receipts,
+            )
+
+            py_map: dict[str, dict[str, Any]] = {}
+            for row in receipt.get("interpreters_verified") or []:
+                if isinstance(row, dict) and row.get("interpreter"):
+                    py_map[str(row["interpreter"])] = {
+                        "interpreter": str(row["interpreter"]),
+                        "ok": bool(row.get("ok")),
+                        "version": str(row.get("version") or version),
+                        "is_site_packages": bool(row.get("is_site_packages", not row.get("skipped_wheel"))),
+                        "error": str(row.get("error") or ""),
+                    }
+            act_receipt = build_activation_receipt(
+                activated_version=version,
+                activated_commit_sha=merge_sha,
+                python_site_packages=py_map,
+                plugin_json_version=version,
+                native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
+                recycled_mcp_pids=list(receipt.get("mcp_recycled_pids") or []),
+                activated_utc=str(receipt["live_swap_utc"]),
+                source="local_main",
+            )
+            receipt["activation_receipt_written"] = write_activation_receipts(
+                act_receipt,
+                repo_root=root,
+                plugins_dir=target_plugins_dir if receipt.get("slot_mode") == "copy" else None,
+            )
+        except Exception as act_exc:
+            receipt["activation_receipt_error"] = f"{type(act_exc).__name__}: {act_exc}"
+
+        observed_epoch: int | None = None
+        try:
+            from fractalpus.mcp_server.live_state import (
+                stamp_mcp_server_live_epoch,
+                stamp_upgrade_epoch,
+            )
+
+            epoch_info = stamp_upgrade_epoch(
+                root,
+                version=version,
+                commit_sha=merge_sha,
+                native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
+                wheel_sha256=str(receipt.get("wheel_sha256") or ""),
+                source="local_self_upgrade",
+            )
+            observed_epoch = int(epoch_info["upgrade_epoch"])
+            receipt["observed_upgrade_epoch"] = observed_epoch
+            receipt["observed_upgrade_epoch_sha256"] = epoch_info["upgrade_epoch_sha256"]
+            stamp_mcp_server_live_epoch(
+                root,
+                observed_upgrade_epoch=observed_epoch,
+                observed_upgrade_epoch_sha256=epoch_info["upgrade_epoch_sha256"],
+                commit_sha=merge_sha,
+                native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
+                version=version,
+                mark_reload_required=False,
+            )
+        except Exception as ep_exc:
+            receipt["upgrade_epoch_error"] = f"{type(ep_exc).__name__}: {ep_exc}"
+
+        try:
+            evt = emit_self_upgrade_activated_event(
+                root,
+                version=version,
+                merge_commit_sha=merge_sha,
+                previous_commit_sha=prev_sha,
+                native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
+                observed_upgrade_epoch=observed_epoch,
+                elapsed_s=elapsed_now,
+                within_budget=bool(receipt["within_budget_180s"]),
+            )
+            receipt["replan_event_id"] = evt["event_id"]
+            receipt["replan_event_path"] = evt["event_path"]
+        except Exception as evt_exc:
+            receipt["replan_event_error"] = f"{type(evt_exc).__name__}: {evt_exc}"
     except Exception as exc:
         receipt["ok"] = False
         receipt["error"] = f"{type(exc).__name__}: {exc}"

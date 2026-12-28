@@ -92,6 +92,23 @@ MAX_ROLLUP_BYTES = 20 * 1024
 DEFAULT_RECALL_MAX_CHARS = 700
 DEFAULT_RECALL_LIMIT = 5
 
+# 4-stage wisdom receipt contract aligned with fractalpus.graveyard_cells.wisdom_pipeline
+# and the 5-state effectiveness contract in fractalpus.effective_work.
+WISDOM_STAGES: tuple[str, ...] = ("retrieved", "delivered", "used", "prevented")
+DECISION_EFFECT_STATES: tuple[str, ...] = (
+    "AVAILABLE",
+    "ENABLED",
+    "INVOKED",
+    "CONSUMED",
+    "EFFECTIVE",
+)
+STAGE_TO_EFFECT_STATE: dict[str, str] = {
+    "retrieved": "ENABLED",
+    "delivered": "INVOKED",
+    "used": "CONSUMED",
+    "prevented": "EFFECTIVE",
+}
+
 _SCOPE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _BUCKET_SUMMARY_MAX_CHARS = 240
@@ -806,6 +823,115 @@ def recall_budgeted(
     return results
 
 
+def build_wisdom_receipt(
+    item_id: str,
+    *,
+    scope_id: str = "",
+    consumer_id: str = "",
+    retrieved: bool = False,
+    delivered: bool = False,
+    used: bool = False,
+    prevented: bool = False,
+    retrieved_receipt: str = "",
+    delivered_receipt: str = "",
+    used_receipt: str = "",
+    prevented_receipt: str = "",
+    independent_outcome_verified: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Build a pure-stdlib 4-stage receipt mapped to the 5-state effectiveness contract."""
+    ts_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if dry_run or not retrieved:
+        effect_state = "AVAILABLE"
+    elif not delivered:
+        effect_state = "ENABLED"
+    elif not used:
+        effect_state = "INVOKED"
+    elif not prevented or not independent_outcome_verified or not str(prevented_receipt).strip():
+        effect_state = "CONSUMED"
+    else:
+        effect_state = "EFFECTIVE"
+
+    stages = {
+        "retrieved": bool(retrieved),
+        "delivered": bool(delivered),
+        "used": bool(used),
+        "prevented": bool(prevented),
+    }
+    return {
+        "schema_version": "1.0",
+        "item_id": str(item_id),
+        "source": "memory_rollup",
+        "scope_id": str(scope_id),
+        "consumer_id": str(consumer_id),
+        "retrieved": stages["retrieved"],
+        "retrieved_utc": ts_now if stages["retrieved"] else None,
+        "retrieved_receipt": str(retrieved_receipt).strip(),
+        "delivered": stages["delivered"],
+        "delivered_utc": ts_now if stages["delivered"] else None,
+        "delivered_receipt": str(delivered_receipt).strip(),
+        "used": stages["used"],
+        "used_utc": ts_now if stages["used"] else None,
+        "used_receipt": str(used_receipt).strip(),
+        "prevented": stages["prevented"],
+        "prevented_utc": ts_now if stages["prevented"] else None,
+        "prevented_receipt": str(prevented_receipt).strip(),
+        "independent_outcome_verified": bool(independent_outcome_verified),
+        "dry_run": bool(dry_run),
+        "completed_stages": [s for s in WISDOM_STAGES if stages[s]],
+        "effect_state": effect_state,
+        "effective": effect_state == "EFFECTIVE",
+    }
+
+
+def recall_with_receipts(
+    scope_id: str,
+    query: str,
+    *,
+    consumer_id: str = "",
+    mark_delivered: bool = False,
+    max_chars: int = DEFAULT_RECALL_MAX_CHARS,
+    limit: int = DEFAULT_RECALL_LIMIT,
+    base_dir: str | Path = ".ops/memory_rollups",
+) -> dict[str, Any]:
+    """Recall budgeted rollup entries along with 4-stage wisdom receipts."""
+    entries = recall_budgeted(
+        scope_id,
+        query,
+        max_chars=max_chars,
+        limit=limit,
+        base_dir=base_dir,
+    )
+    receipts: list[dict[str, Any]] = []
+    state_counts = {state: 0 for state in DECISION_EFFECT_STATES}
+    for entry in entries:
+        digest = hashlib.sha256(
+            f"{scope_id}|{entry.get('timestamp', '')}|{entry.get('summary', '')}".encode("utf-8")
+        ).hexdigest()[:12]
+        item_id = f"rollup-{digest}"
+        rec = build_wisdom_receipt(
+            item_id,
+            scope_id=scope_id,
+            consumer_id=consumer_id,
+            retrieved=True,
+            delivered=bool(mark_delivered and consumer_id),
+            retrieved_receipt=f"rollup_recall:{scope_id}:{item_id}",
+            delivered_receipt=(
+                f"rollup_deliver:{consumer_id}:{item_id}"
+                if (mark_delivered and consumer_id)
+                else ""
+            ),
+        )
+        receipts.append(rec)
+        state_counts[rec["effect_state"]] += 1
+
+    return {
+        "entries": entries,
+        "receipts": receipts,
+        "effect_state_counts": state_counts,
+    }
+
+
 def build_capsule_from_rollup(
     scope_id: str,
     *,
@@ -876,6 +1002,8 @@ def main(argv: list[str] | None = None) -> int:
     recall_parser.add_argument("--base-dir", default=".ops/memory_rollups")
     recall_parser.add_argument("--max-chars", type=int, default=DEFAULT_RECALL_MAX_CHARS)
     recall_parser.add_argument("--limit", type=int, default=DEFAULT_RECALL_LIMIT)
+    recall_parser.add_argument("--with-receipts", action="store_true")
+    recall_parser.add_argument("--consumer-id", default="")
     recall_parser.add_argument("--summary", action="store_true")
 
     status_parser = subparsers.add_parser("status", help="Show rollup status for a scope.")
@@ -900,26 +1028,40 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "recall":
-        results = recall_budgeted(
-            args.scope_id,
-            args.query,
-            max_chars=args.max_chars,
-            limit=args.limit,
-            base_dir=args.base_dir,
-        )
+        if args.with_receipts:
+            payload = recall_with_receipts(
+                args.scope_id,
+                args.query,
+                consumer_id=args.consumer_id,
+                mark_delivered=bool(args.consumer_id),
+                max_chars=args.max_chars,
+                limit=args.limit,
+                base_dir=args.base_dir,
+            )
+            results = payload["entries"]
+        else:
+            payload = None
+            results = recall_budgeted(
+                args.scope_id,
+                args.query,
+                max_chars=args.max_chars,
+                limit=args.limit,
+                base_dir=args.base_dir,
+            )
         if args.summary:
             total_chars = sum(len(str(item.get("summary", ""))) for item in results)
             top_score = results[0]["score"] if results else 0
-            _emit_summary(
-                {
-                    "scope_id": args.scope_id,
-                    "hits": len(results),
-                    "chars": total_chars,
-                    "top_score": top_score,
-                }
-            )
+            summary_out: dict[str, Any] = {
+                "scope_id": args.scope_id,
+                "hits": len(results),
+                "chars": total_chars,
+                "top_score": top_score,
+            }
+            if payload is not None:
+                summary_out["receipts"] = len(payload["receipts"])
+            _emit_summary(summary_out)
         else:
-            print(json.dumps(results, indent=2))
+            print(json.dumps(payload if payload is not None else results, indent=2))
         return 0
 
     if args.command == "status":

@@ -14,6 +14,7 @@ except ImportError:
 
 from .models import (
     _MOCK_IDENTIFIERS,
+    _MONKEYPATCH_MOCK_ATTRS,
     _STUB_STATUS_KEY_NAMES,
     _TOML_KV_NUM_RE,
     _TOML_SECTION_RE,
@@ -207,8 +208,15 @@ def _collect_local_imports(
 def _is_mock_reference_node(node: ast.AST) -> bool:
     if isinstance(node, ast.Name) and node.id in _MOCK_IDENTIFIERS:
         return True
-    if isinstance(node, ast.Attribute) and node.attr in _MOCK_IDENTIFIERS:
-        return True
+    if isinstance(node, ast.Attribute):
+        if node.attr in _MOCK_IDENTIFIERS:
+            return True
+        if (
+            isinstance(node.value, ast.Name)
+            and node.value.id == "monkeypatch"
+            and node.attr in _MONKEYPATCH_MOCK_ATTRS
+        ):
+            return True
     if isinstance(node, ast.Import):
         return any("mock" in a.name.lower() for a in node.names)
     if isinstance(node, ast.ImportFrom):

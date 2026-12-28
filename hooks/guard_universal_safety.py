@@ -24,6 +24,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -249,7 +250,11 @@ _PRIOR_ENV_BYPASS_RE = re.compile(
     r"^(?:(?:export|set)\s+|\$env:)FRACTALPUS_SKIP_PRE_PR_GATE\s*=\s*(.+)$",
     re.IGNORECASE,
 )
-_CD_CMDS = frozenset({"cd", "set-location", "sl", "pushd"})
+_PRIOR_GH_REPO_RE = re.compile(
+    r"^(?:(?:export|set)\s+|\$env:)GH_REPO\s*=\s*(.+)$",
+    re.IGNORECASE,
+)
+_CD_CMDS = frozenset({"cd", "set-location", "sl", "pushd", "push-location"})
 _ROBOCOPY_DANGEROUS_FLAGS = frozenset({"/mir", "/purge", "-mir", "-purge"})
 _ROBOCOPY_SAFE_JUNCTION_FLAGS = frozenset({"/xj", "/xjd", "-xj", "-xjd"})
 _ROBOCOPY_DENY_REASON = (
@@ -758,26 +763,71 @@ def _is_gh_pr_create_args(args: list[str]) -> bool:
     return False
 
 
-def _gh_pr_base(args: list[str]) -> str | None:
-    """Read a literal PR target, ignoring flag-like text in titles and bodies."""
-    target = None
+_GH_PR_CREATE_VALUE_FLAGS = frozenset({
+    *_GH_VALUE_FLAGS, "-B", "--base", "-t", "--title", "-b", "--body", "-F", "--body-file",
+    "-H", "--head", "-a", "--assignee", "-l", "--label", "-m", "--milestone",
+    "-p", "--project", "-r", "--reviewer", "-T", "--template", "--recover",
+})
+
+
+def _gh_pr_flag_value(args: list[str], short_flag: str, long_flag: str, *, label: str) -> str | None:
+    """Read a literal `gh pr create` flag value, ignoring flag-like text inside other option values."""
+    target: str | None = None
     tokens = iter(args)
     for token in tokens:
-        flag, equals, value = _strip_outer_quotes(token).partition("=")
-        if flag == "--":
+        unq = _strip_outer_quotes(token)
+        if unq == "--":
             break
-        if flag in ("-B", "--base"):
-            ref = _strip_outer_quotes(value if equals else next(tokens, ""))
+        flag, equals, value = unq.partition("=")
+        matched = False
+        raw_val = ""
+        if flag in (short_flag, long_flag):
+            matched = True
+            raw_val = value if equals else next(tokens, "")
+        elif short_flag and unq.startswith(short_flag) and len(unq) > len(short_flag) and not unq.startswith("--"):
+            matched = True
+            raw_val = unq[len(short_flag):]
+        if matched:
+            ref = _strip_outer_quotes(raw_val).strip()
             if not ref or ref.startswith("-") or target is not None:
-                raise ValueError("Missing or ambiguous PR base")
+                raise ValueError(f"Missing or ambiguous PR {label}")
             target = ref
-        elif not equals and flag in (
-            *_GH_VALUE_FLAGS, "-t", "--title", "-b", "--body", "-F", "--body-file",
-            "-H", "--head", "-a", "--assignee", "-l", "--label", "-m", "--milestone",
-            "-p", "--project", "-r", "--reviewer", "-T", "--template", "--recover",
-        ):
+        elif not equals and flag in _GH_PR_CREATE_VALUE_FLAGS:
             next(tokens, None)
     return target
+
+
+def _gh_pr_base(args: list[str]) -> str | None:
+    """Read a literal PR target, ignoring flag-like text in titles and bodies."""
+    return _gh_pr_flag_value(args, "-B", "--base", label="base")
+
+
+def _gh_pr_head(args: list[str]) -> str | None:
+    """Read an explicit literal PR `--head`/`-H` ref, ignoring flag-like text in other option values."""
+    return _gh_pr_flag_value(args, "-H", "--head", label="head")
+
+
+def _gh_pr_repo(args: list[str]) -> str | None:
+    """Read an explicit literal PR `--repo`/`-R` override, ignoring flag-like text in other option values."""
+    return _gh_pr_flag_value(args, "-R", "--repo", label="repo")
+
+
+def _normalize_gh_repo(raw: str | None) -> str:
+    """Normalize a GitHub repo slug or URL to lowercase `owner/repo`, or empty string if unparseable."""
+    text = (raw or "").strip().strip("'\"")
+    if not text:
+        return ""
+    if text.endswith(".git"):
+        text = text[:-4]
+    text = text.rstrip("/")
+    m = re.match(r"^(?:https?://|ssh://|git://)?(?:[^@/]+@)?github\.com[:/]([^/\s]+/[^/\s]+)$", text, re.IGNORECASE)
+    if m:
+        return m.group(1).lower()
+    if re.fullmatch(r"github\.com/[^/\s]+/[^/\s]+", text, re.IGNORECASE):
+        return text.split("/", 1)[1].lower()
+    if re.fullmatch(r"[^/\s:]+/[^/\s:]+", text):
+        return text.lower()
+    return ""
 
 
 def _has_valid_pre_pr_receipt(paths: list[Path], head_sha: str) -> bool:
@@ -1489,6 +1539,162 @@ def _has_rev60_one_pass_astra_receipt(
     return False, detail
 
 
+def _explicit_require_create_receipt(cfg: dict[str, Any] | None) -> bool | None:
+    """Return explicit boolean policy from `pr_verify_gate` / `bon_mav`, or `None` if unset.
+
+    Checks both `require_create_receipt` and `require_receipt` in each section to match
+    native PR gate policy (`guards_ext_pr_policy.blood`). Returns `True` if any explicit
+    boolean is `True` (fail-closed).
+    """
+    if not isinstance(cfg, dict):
+        return None
+    explicit: list[bool] = []
+    for section in ("pr_verify_gate", "bon_mav"):
+        sec = cfg.get(section)
+        if isinstance(sec, dict):
+            for key in ("require_create_receipt", "require_receipt"):
+                val = sec.get(key)
+                if isinstance(val, bool):
+                    explicit.append(val)
+    if not explicit:
+        return None
+    return any(explicit)
+
+
+def _read_own_repo_explicit_receipt_policy(repo_root: str) -> tuple[bool | None, bool]:
+    """Read explicit receipt-policy booleans solely from `repo_root`'s own config files.
+
+    Returns `(explicit_bool_or_none, malformed)`. Checks `fractalpus.config.json` and
+    `.ops/{ORG_CONFIG.json,fractalpus.json,fractalpus.local.json}` independently of
+    primary-repo inheritance so a strict linked worktree cannot be weakened by a primary
+    override.
+    """
+    root = Path(repo_root)
+    paths = [
+        root / "fractalpus.config.json",
+        root / ".ops" / "ORG_CONFIG.json",
+        root / ".ops" / "fractalpus.json",
+        root / ".ops" / "fractalpus.local.json",
+    ]
+    explicit: list[bool] = []
+    for path in paths:
+        try:
+            raw = path.read_text(encoding="utf-8-sig")
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None, True
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None, True
+        if not isinstance(data, dict):
+            return None, True
+        val = _explicit_require_create_receipt(data)
+        if val is not None:
+            explicit.append(val)
+    if not explicit:
+        return None, False
+    return any(explicit), False
+
+
+def _is_codex_cli_installed(cfg: dict[str, Any] | None = None) -> bool:
+    """Return True when the `codex` CLI binary is available on PATH or configured explicitly."""
+    env_codex = os.environ.get("CODEX_CLI_PATH", "").strip()
+    if env_codex and (os.path.isfile(env_codex) or shutil.which(env_codex)):
+        return True
+    if isinstance(cfg, dict):
+        for section_name in ("pre_pr", "astra_pool", "codex"):
+            sec = cfg.get(section_name)
+            if isinstance(sec, dict):
+                for key in ("codex_bin", "codex_path"):
+                    raw = sec.get(key)
+                    if isinstance(raw, str) and raw.strip():
+                        candidate = raw.strip()
+                        if os.path.isfile(candidate) or shutil.which(candidate):
+                            return True
+        for key in ("codex_bin", "codex_path"):
+            raw = cfg.get(key)
+            if isinstance(raw, str) and raw.strip():
+                candidate = raw.strip()
+                if os.path.isfile(candidate) or shutil.which(candidate):
+                    return True
+    names = ("codex", "codex.cmd", "codex.exe") if os.name == "nt" else ("codex",)
+    return any(shutil.which(name) is not None for name in names)
+
+
+def _has_recorded_head_astra_p0(receipt_dirs: list[Path], head_sha: str) -> bool:
+    """Return True if an existing HEAD `.astra.json` receipt records `p0_count > 0`."""
+    for rdir in receipt_dirs:
+        path = rdir / f"{head_sha}.astra.json"
+        try:
+            raw = path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            p0 = data.get("p0_count")
+            if type(p0) is int and p0 > 0:
+                return True
+    return False
+
+
+def _resolve_require_create_receipt(cfg: dict[str, Any] | None, repo_root: str) -> bool:
+    """Resolve whether a missing `.ops/pre_pr_receipts/<head_sha>.json` blocks `gh pr create`.
+
+    Defaults to `False` (opt-in) when neither `pr_verify_gate` nor `bon_mav` explicitly sets a
+    boolean. Malformed repo config fails closed. When running inside a linked git worktree
+    (and inheritance is not disabled), neither a worktree-local `False` may weaken an
+    explicitly strict primary repo nor a primary `False` may weaken an explicitly strict
+    linked worktree.
+    """
+    explicit = _explicit_require_create_receipt(cfg)
+    effective = False if explicit is None else explicit
+    if not effective:
+        wt_explicit, wt_malformed = _read_own_repo_explicit_receipt_policy(repo_root)
+        if wt_malformed or wt_explicit is True:
+            return True
+    if not effective and not _is_truthy_env_value(os.environ.get("FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT", "")):
+        try:
+            primary_root = config_loader.resolve_primary_repo_root(repo_root)
+            if primary_root is not None:
+                primary_cfg = config_loader.load_config(primary_root, inherit_worktree_config=False)
+                if _explicit_require_create_receipt(primary_cfg) is True:
+                    return True
+                prim_explicit, prim_malformed = _read_own_repo_explicit_receipt_policy(primary_root)
+                if prim_malformed or prim_explicit is True:
+                    return True
+        except Exception as exc:
+            _log_degraded("pre_pr_primary_config", exc)
+            return True
+    return effective
+
+
+def _resolve_checkout_gh_repo(resolved_cwd: str, cfg: dict[str, Any]) -> str:
+    """Resolve normalized `owner/repo` for the checkout via `github.repo` config or `origin` remote."""
+    gh_cfg = cfg.get("github") if isinstance(cfg, dict) else None
+    configured = _normalize_gh_repo(gh_cfg.get("repo") if isinstance(gh_cfg, dict) else "")
+    if configured:
+        return configured
+    try:
+        proc = subprocess.run(
+            ["git", "-C", resolved_cwd, "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            creationflags=_WIN32_NO_WINDOW,
+        )
+        if proc.returncode == 0:
+            return _normalize_gh_repo(proc.stdout)
+    except Exception:
+        pass
+    return ""
+
+
 # Reason+Expiry: prevents blind red PRs failing 7s local gates; valid while GitHub PRs are created via gh pr create.
 def _check_pre_pr_receipt_guard(
     text: str, cwd: str | None, rails: dict[str, Any], cfg: dict[str, Any] | None = None,
@@ -1498,8 +1704,10 @@ def _check_pre_pr_receipt_guard(
     if _is_truthy_env_value(os.environ.get(_PRE_PR_BYPASS_ENV, "")):
         return None
 
-    effective_cwd = cwd or os.getcwd()
+    initial_cwd = cwd or os.getcwd()
+    effective_cwd = initial_cwd
     segment_env_bypass = False
+    segment_gh_repo = os.environ.get("GH_REPO", "").strip()
     pending_cd_targets: list[str] = []
 
     for seg in _shell_split.split_shell_segments(text):
@@ -1507,6 +1715,10 @@ def _check_pre_pr_receipt_guard(
         if env_m:
             if _is_truthy_env_value(env_m.group(1)):
                 segment_env_bypass = True
+            continue
+        gh_repo_m = _PRIOR_GH_REPO_RE.match(seg.strip())
+        if gh_repo_m:
+            segment_gh_repo = _strip_outer_quotes(gh_repo_m.group(1)).strip()
             continue
 
         tokens, _ok = _shell_split.tokenize_shell_segment(seg)
@@ -1516,6 +1728,7 @@ def _check_pre_pr_receipt_guard(
             continue
 
         inline_bypass = False
+        inline_gh_repo: str | None = None
         idx = 0
         while idx < len(tokens):
             m = _ENV_ASSIGN_RE.match(tokens[idx])
@@ -1525,6 +1738,8 @@ def _check_pre_pr_receipt_guard(
             val = tokens[idx][m.end() :]
             if key == _PRE_PR_BYPASS_ENV and _is_truthy_env_value(val):
                 inline_bypass = True
+            elif key == "GH_REPO":
+                inline_gh_repo = _strip_outer_quotes(val).strip()
             idx += 1
 
         rem = tokens[idx:]
@@ -1558,6 +1773,7 @@ def _check_pre_pr_receipt_guard(
             continue
 
         resolved_cwd = effective_cwd
+        unresolved_cd = False
         if pending_cd_targets:
             for cd_target in pending_cd_targets:
                 try:
@@ -1566,10 +1782,14 @@ def _check_pre_pr_receipt_guard(
                         cand = Path(resolved_cwd) / cand
                     if cand.is_dir():
                         resolved_cwd = str(cand)
+                    else:
+                        unresolved_cd = True
                 except OSError:
-                    pass
+                    unresolved_cd = True
             effective_cwd = resolved_cwd
             pending_cd_targets.clear()
+        if unresolved_cd:
+            return "Blocked (fail-closed): unable to resolve directory change target before `gh pr create`."
 
         try:
             top_proc = subprocess.run(
@@ -1598,6 +1818,27 @@ def _check_pre_pr_receipt_guard(
         if not _HEX_40_RE.fullmatch(raw_head):
             return None
         head_sha = raw_head.lower()
+        try:
+            explicit_head = _gh_pr_head(rem[1:])
+        except ValueError as exc:
+            return f"Blocked (fail-closed): unable to parse PR `--head` ({exc})."
+        if explicit_head is not None:
+            try:
+                eh_proc = subprocess.run(
+                    ["git", "-C", resolved_cwd, "rev-parse", "--verify", "--quiet", f"{explicit_head}^{{commit}}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                    creationflags=_WIN32_NO_WINDOW,
+                )
+            except Exception as exc:
+                _log_degraded("pre_pr_explicit_head", exc)
+                return f"Blocked (fail-closed): unable to verify explicit `--head` ({type(exc).__name__})."
+            eh_raw = eh_proc.stdout.strip()
+            if eh_proc.returncode != 0 or not _HEX_40_RE.fullmatch(eh_raw):
+                return f"Blocked (fail-closed): unable to resolve explicit `--head` {explicit_head!r} to a commit SHA."
+            head_sha = eh_raw.lower()
 
         repo_root_str = top_proc.stdout.strip() if top_proc.returncode == 0 else ""
         repo_root = Path(repo_root_str or resolved_cwd)
@@ -1606,7 +1847,52 @@ def _check_pre_pr_receipt_guard(
         if fallback_path not in candidates:
             candidates.append(fallback_path)
 
-        if not _has_valid_pre_pr_receipt(candidates, head_sha):
+        # Resolve policy from the Git top-level root (not a subdirectory with a nested `.ops/`),
+        # and fail closed (never inherit the caller's opt-out) if target config loading fails.
+        active_cfg = cfg if isinstance(cfg, dict) else {}
+        active_rails = rails
+        if os.path.normcase(os.path.abspath(str(repo_root))) != os.path.normcase(os.path.abspath(initial_cwd)):
+            try:
+                loaded_target_cfg = config_loader.load_config(str(repo_root))
+                if isinstance(loaded_target_cfg, dict):
+                    active_cfg = loaded_target_cfg
+                    target_sr = active_cfg.get("safety_rails")
+                    active_rails = target_sr if isinstance(target_sr, dict) else {}
+                else:
+                    active_cfg = {}
+                    active_rails = {}
+            except Exception as exc:
+                _log_degraded("pre_pr_target_config", exc)
+                active_cfg = {}
+                active_rails = {}
+
+        # Optional receipt policy applies ONLY to the verified repository, and ONLY to
+        # confirmed missing HEAD receipts; inaccessible, failed, malformed, or mismatched
+        # receipts are still rejected.
+        has_receipt_file = False
+        for path in candidates:
+            try:
+                os.lstat(path)
+                has_receipt_file = True
+                break
+            except FileNotFoundError:
+                continue
+            except OSError:
+                has_receipt_file = True
+                break
+
+        require_create_receipt = _resolve_require_create_receipt(active_cfg, str(repo_root))
+        try:
+            explicit_repo_raw = _gh_pr_repo(rem[1:]) or inline_gh_repo or segment_gh_repo
+        except ValueError as exc:
+            return f"Blocked (fail-closed): unable to parse PR `--repo` ({exc})."
+        if explicit_repo_raw:
+            target_repo = _normalize_gh_repo(explicit_repo_raw)
+            checkout_repo = _resolve_checkout_gh_repo(resolved_cwd, active_cfg)
+            if not target_repo or not checkout_repo or target_repo != checkout_repo:
+                require_create_receipt = True
+
+        if (require_create_receipt or has_receipt_file) and not _has_valid_pre_pr_receipt(candidates, head_sha):
             return (
                 f"Blocked: missing valid Pre-PR verification receipt for HEAD {head_sha[:8]} "
                 f"(.ops/pre_pr_receipts/{head_sha}.json). Run "
@@ -1615,10 +1901,13 @@ def _check_pre_pr_receipt_guard(
                 "`FRACTALPUS_SKIP_PRE_PR_GATE=1` for emergency hotfixes."
             )
 
-        pre_pr_cfg = (cfg or {}).get("pre_pr") if isinstance(cfg, dict) else {}
+        pre_pr_cfg = active_cfg.get("pre_pr")
         if not isinstance(pre_pr_cfg, dict):
             pre_pr_cfg = {}
-        require_astra = pre_pr_cfg.get("require_shift_left_astra", rails.get("require_shift_left_astra", True))
+        require_astra = pre_pr_cfg.get(
+            "require_shift_left_astra",
+            active_rails.get("require_shift_left_astra", False),
+        )
         min_code_loc = pre_pr_cfg.get("shift_left_astra_min_code_loc", 30)
         if type(min_code_loc) is not int or min_code_loc < 0:
             min_code_loc = 30
@@ -1635,16 +1924,22 @@ def _check_pre_pr_receipt_guard(
                 return violation
         if require_astra and code_loc > min_code_loc:
             receipt_dirs = [path.parent for path in candidates]
-            valid, detail = _has_rev60_one_pass_astra_receipt(
-                resolved_cwd, receipt_dirs, head_sha, base, explicit=target is not None,
-            )
-            if not valid:
-                return (
-                    f"Blocked: shift-left Astra receipt for HEAD {head_sha[:8]} is invalid ({detail}). "
-                    f"Expected .ops/pre_pr_receipts/{head_sha}.astra.json (or a Rev 60 Pass-1 ancestor "
-                    f"receipt with p0_count == 0 on {base.ref}..HEAD). Run "
-                    f"`python -B -m fractalpus.astra_pool.cli audit-pr --cwd . --base {base.ref} --effort high`."
+            strict_astra = bool(pre_pr_cfg.get("require_shift_left_astra_strict", False))
+            if (
+                strict_astra
+                or _is_codex_cli_installed(active_cfg)
+                or _has_recorded_head_astra_p0(receipt_dirs, head_sha)
+            ):
+                valid, detail = _has_rev60_one_pass_astra_receipt(
+                    resolved_cwd, receipt_dirs, head_sha, base, explicit=target is not None,
                 )
+                if not valid:
+                    return (
+                        f"Blocked: shift-left Astra receipt for HEAD {head_sha[:8]} is invalid ({detail}). "
+                        f"Expected .ops/pre_pr_receipts/{head_sha}.astra.json (or a Rev 60 Pass-1 ancestor "
+                        f"receipt with p0_count == 0 on {base.ref}..HEAD). Run "
+                        f"`python -B -m fractalpus.astra_pool.cli audit-pr --cwd . --base {base.ref} --effort high`."
+                    )
 
     return None
 
@@ -2086,8 +2381,12 @@ def _run_self_test() -> int:
 
     # Pre-PR receipt guard (Contract A / Contract C)
     prev_skip_env = os.environ.pop(_PRE_PR_BYPASS_ENV, None)
+    prev_cfg_env = os.environ.pop("FRACTALPUS_CONFIG", None)
+    prev_inherit_env = os.environ.pop("FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT", None)
+    prev_user_cfg_env = os.environ.get("FRACTALPUS_USER_CONFIG")
     try:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_git:
+            os.environ["FRACTALPUS_USER_CONFIG"] = str(Path(tmp_git) / "no-such-user-config.json")
             repo = Path(tmp_git)
 
             def fixture_git(*args: str) -> str:
@@ -2103,6 +2402,19 @@ def _run_self_test() -> int:
             fixture_git("update-ref", "HEAD", head_sha)
             receipts_dir = repo / ".ops" / "pre_pr_receipts"
             receipts_dir.mkdir(parents=True, exist_ok=True)
+            (repo / ".ops" / "fractalpus.json").write_text(
+                json.dumps(
+                    {
+                        "pr_verify_gate": {"require_create_receipt": True},
+                        "pre_pr": {
+                            "require_shift_left_astra": True,
+                            "require_shift_left_astra_strict": True,
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
             head_receipt = receipts_dir / f"{head_sha}.json"
             repo_cwd = str(repo)
 
@@ -2309,6 +2621,14 @@ def _run_self_test() -> int:
     finally:
         if prev_skip_env is not None:
             os.environ[_PRE_PR_BYPASS_ENV] = prev_skip_env
+        if prev_cfg_env is not None:
+            os.environ["FRACTALPUS_CONFIG"] = prev_cfg_env
+        if prev_inherit_env is not None:
+            os.environ["FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT"] = prev_inherit_env
+        if prev_user_cfg_env is None:
+            os.environ.pop("FRACTALPUS_USER_CONFIG", None)
+        else:
+            os.environ["FRACTALPUS_USER_CONFIG"] = prev_user_cfg_env
     total += 14
 
     print(f"PASS: all {total} universal safety cases verified.")

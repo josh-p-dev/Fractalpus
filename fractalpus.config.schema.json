@@ -384,13 +384,8 @@
         "enabled": { "type": "boolean", "default": true },
         "auto_research_before_plan": { "type": "boolean", "default": true },
         "require_issue_plan": { "type": "boolean", "default": false },
-        "default_max_l2_per_l1": { "type": ["integer", "null"], "minimum": 0, "default": null, "description": "Default maximum L2 agents per L1 during planning; null or 0 means unlimited." },
-        "speculative_fork_k": {
-          "type": ["integer", "null"],
-          "minimum": 1,
-          "default": null,
-          "description": "Default speculative fork breadth k during planning; null means unbounded / backpressure-governed."
-        }
+        "enforce_plan_contract_gate": { "type": "boolean", "default": false, "description": "Opt-in Tier-2 PlanContractV1 enforcement for code edits; defaults to false for downstream repos." },
+        "default_max_l2_per_l1": { "type": ["integer", "null"], "minimum": 0, "default": null, "description": "Default maximum L2 agents per L1 during planning; null or 0 means unlimited." }
       }
     },
     "routing": {

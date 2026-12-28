@@ -55,8 +55,14 @@ def _make_sealed_contract(
     )
 
 
-def _setup_ws(tmp_path: Path) -> Path:
-    (tmp_path / ".ops").mkdir(parents=True, exist_ok=True)
+def _setup_ws(tmp_path: Path, *, enforce_plan_contract_gate: bool = True) -> Path:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    if enforce_plan_contract_gate:
+        (ops_dir / "fractalpus.json").write_text(
+            json.dumps({"planning": {"enforce_plan_contract_gate": True}}),
+            encoding="utf-8",
+        )
     return tmp_path
 
 
@@ -637,3 +643,88 @@ def test_p2_9_session_start_nested_radar_and_specialist_latest_revision(tmp_path
     digest = session_start.read_autonomic_hydration_digest(ws, budget_ms=20.0)
     assert "specialist_deltas=0/1" in digest, digest
     assert "reopen_radar=1/2" in digest, digest
+
+
+def test_p0_3668_downstream_repo_without_optin_allows_multi_file_edits(tmp_path: Path) -> None:
+    ws = _setup_ws(tmp_path, enforce_plan_contract_gate=False)
+    cid = "99999999-1111-1111-1111-111111111111"
+    for rel in (
+        "app/a.py",
+        "app/b.py",
+        "lib/c.py",
+        "lib/d.py",
+        "workers/e.py",
+        "workers/f.py",
+    ):
+        res = plan_contract_gate.evaluate_pre_tool_use(
+            {
+                "cwd": str(ws),
+                "conversationId": cid,
+                "toolName": "edit_file",
+                "toolInput": {"Path": str(ws / rel)},
+            }
+        )
+        assert res is None, f"Downstream repo without opt-in must allow {rel}, got {res}"
+
+
+def test_p0_3668_opted_in_repo_allows_source_plus_test_without_multi_module(tmp_path: Path) -> None:
+    ws = _setup_ws(tmp_path, enforce_plan_contract_gate=True)
+    cid = "99999999-2222-2222-2222-222222222222"
+    res_src = plan_contract_gate.evaluate_pre_tool_use(
+        {
+            "cwd": str(ws),
+            "conversationId": cid,
+            "toolName": "edit_file",
+            "toolInput": {"Path": str(ws / "src" / "feature.py")},
+        }
+    )
+    assert res_src is None, f"Expected Tier-1 allow for source file, got {res_src}"
+
+    res_test = plan_contract_gate.evaluate_pre_tool_use(
+        {
+            "cwd": str(ws),
+            "conversationId": cid,
+            "toolName": "edit_file",
+            "toolInput": {"Path": str(ws / "tests" / "test_feature.py")},
+        }
+    )
+    assert res_test is None, f"1 source + 1 test must NOT trigger multi_module, got {res_test}"
+
+
+def test_p0_3668_opted_in_repo_denies_two_prod_modules_without_contract(tmp_path: Path) -> None:
+    ws = _setup_ws(tmp_path, enforce_plan_contract_gate=True)
+    cid = "99999999-3333-3333-3333-333333333333"
+    res1 = plan_contract_gate.evaluate_pre_tool_use(
+        {
+            "cwd": str(ws),
+            "conversationId": cid,
+            "toolName": "edit_file",
+            "toolInput": {"Path": str(ws / "src" / "a.py")},
+        }
+    )
+    assert res1 is None
+
+    deny = plan_contract_gate.evaluate_pre_tool_use(
+        {
+            "cwd": str(ws),
+            "conversationId": cid,
+            "toolName": "edit_file",
+            "toolInput": {"Path": str(ws / "lib" / "b.py")},
+        }
+    )
+    assert deny is not None and deny["decision"] == "deny"
+    assert plan_contract_gate.REASON_CONTRACT_MISSING in deny["reason"]
+
+
+def test_p0_3668_protected_plan_contracts_denied_even_without_optin(tmp_path: Path) -> None:
+    ws = _setup_ws(tmp_path, enforce_plan_contract_gate=False)
+    deny = plan_contract_gate.evaluate_pre_tool_use(
+        {
+            "cwd": str(ws),
+            "conversationId": "99999999-4444-4444-4444-444444444444",
+            "toolName": "write_file",
+            "toolInput": {"Path": str(ws / ".ops" / "plan_contracts" / "forged.json")},
+        }
+    )
+    assert deny is not None and deny["decision"] == "deny"
+    assert plan_contract_gate.REASON_PLAN_CONTRACT_PROTECTED in deny["reason"]

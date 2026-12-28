@@ -220,6 +220,75 @@ def normalize_repo_path(raw: str | Path) -> str:
     return "/".join(parts)
 
 
+def _resolve_common_git_dir(ws_root: Path) -> Path | None:
+    """Resolve the canonical common ``.git`` directory for ``ws_root``, or None."""
+    dot_git = ws_root / ".git"
+    try:
+        if dot_git.is_dir():
+            return dot_git.resolve()
+        if dot_git.is_file():
+            first_line = dot_git.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if first_line and first_line[0].strip().lower().startswith("gitdir:"):
+                raw_gd = first_line[0].split(":", 1)[1].strip()
+                gd = Path(raw_gd)
+                gd = gd.resolve() if gd.is_absolute() else (ws_root / gd).resolve()
+                commondir_file = gd / "commondir"
+                if commondir_file.is_file():
+                    cd_raw = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    if cd_raw:
+                        cd = Path(cd_raw)
+                        return cd.resolve() if cd.is_absolute() else (gd / cd).resolve()
+                if gd.parent.name.lower() == "worktrees":
+                    return gd.parent.parent.resolve()
+                return gd
+    except OSError:
+        return None
+    return None
+
+
+def _resolve_linked_worktree_root(target_path_str: str, ws_root: Path) -> Path | None:
+    """If ``target_path_str`` lies inside a verified linked git worktree of ``ws_root``,
+    return that worktree root; otherwise return ``None`` (fail-closed)."""
+    common_git_dir = _resolve_common_git_dir(ws_root)
+    if common_git_dir is None:
+        return None
+    worktrees_dir_nc = os.path.normcase(str((common_git_dir / "worktrees").resolve()))
+    common_git_nc = os.path.normcase(str(common_git_dir))
+
+    try:
+        cur = Path(target_path_str)
+    except (OSError, ValueError):
+        return None
+
+    # Walk up parent directories looking for a genuine `.git` file/dir bound to `common_git_dir`.
+    candidates = [cur, *cur.parents]
+    for cand in candidates:
+        dot_git = cand / ".git"
+        try:
+            if dot_git.is_file():
+                lines = dot_git.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if not lines or not lines[0].strip().lower().startswith("gitdir:"):
+                    return None
+                raw_gd = lines[0].split(":", 1)[1].strip()
+                if not raw_gd:
+                    return None
+                gd = Path(raw_gd)
+                gd = gd.resolve() if gd.is_absolute() else (cand / gd).resolve()
+                if not gd.is_dir():
+                    return None
+                # Must live directly under `<common_git_dir>/worktrees/<name>`
+                if os.path.normcase(str(gd.parent.resolve())) == worktrees_dir_nc:
+                    return cand.resolve()
+                return None
+            if dot_git.is_dir():
+                if os.path.normcase(str(dot_git.resolve())) == common_git_nc:
+                    return cand.resolve()
+                return None
+        except OSError:
+            return None
+    return None
+
+
 def normalize_guard_path(raw: str, ws_root: Path | None = None) -> str:
     """Normalize Windows/POSIX paths (prefixes, ADS, .., trailing dots/spaces, case) for guards."""
     text = str(raw or "").strip().strip('"').strip("'")
@@ -273,6 +342,16 @@ def normalize_guard_path(raw: str, ws_root: Path | None = None) -> str:
             return rebuilt_lower[len(ws_norm.rstrip("/")) + 1 :]
         if ws_norm and rebuilt_lower == ws_norm.rstrip("/"):
             return ""
+        # Verified linked git worktree of ws_root: strip the linked worktree root
+        # so repo-relative PlanContractV1 globs match without allowing arbitrary external paths.
+        if is_abs:
+            wt_root = _resolve_linked_worktree_root(rebuilt, ws_root)
+            if wt_root is not None:
+                wt_norm = normalize_guard_path(str(wt_root), ws_root=None)
+                if wt_norm and rebuilt_lower.startswith(wt_norm.rstrip("/") + "/"):
+                    return rebuilt_lower[len(wt_norm.rstrip("/")) + 1 :]
+                if wt_norm and rebuilt_lower == wt_norm.rstrip("/"):
+                    return ""
     return rebuilt_lower
 
 
@@ -676,6 +755,78 @@ def _module_key(norm_rel_path: str) -> str:
     return "<root>"
 
 
+def _is_test_path(norm_rel_path: str) -> bool:
+    """Return True if *norm_rel_path* is a test file or under a test directory."""
+    mod = _module_key(norm_rel_path)
+    if mod == "tests" or mod.startswith("test"):
+        return True
+    parts = [pt.lower() for pt in norm_rel_path.split("/") if pt]
+    if not parts:
+        return False
+    basename = parts[-1]
+    if basename == "conftest.py":
+        return True
+    if basename.endswith(".py") and (basename.startswith("test_") or basename.endswith("_test.py")):
+        return True
+    return False
+
+
+def _is_plan_contract_gate_enforced(payload: Mapping[str, Any], ws_root: Path | None) -> bool:
+    """Return True only when ``planning.enforce_plan_contract_gate`` is explicitly opted in.
+
+    Downstream repos default to ``False`` so ``fractalpus init-org`` users are never
+    hard-blocked on code edits by a missing Tier-2 ``PlanContractV1``.
+    Protected trust-boundary writes are enforced unconditionally before this check.
+    """
+    explicit = payload.get("enforce_plan_contract_gate")
+    if isinstance(explicit, bool):
+        return explicit
+    if ws_root is None:
+        return False
+
+    roots: list[Path] = [ws_root]
+    dot_git = ws_root / ".git"
+    if dot_git.is_file():
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "--git-common-dir"],
+                cwd=str(ws_root),
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+                creationflags=_WIN32_NO_WINDOW,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                common_raw = Path(proc.stdout.strip())
+                common_dir = common_raw if common_raw.is_absolute() else (ws_root / common_raw).resolve()
+                primary_root = common_dir.parent
+                if primary_root != ws_root:
+                    roots.append(primary_root)
+        except Exception:
+            pass
+
+    for root in roots:
+        for cfg_path in (
+            root / ".ops" / "fractalpus.local.json",
+            root / ".ops" / "fractalpus.json",
+            root / "fractalpus.config.json",
+        ):
+            if not cfg_path.is_file():
+                continue
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+                if isinstance(cfg, Mapping):
+                    planning = cfg.get("planning")
+                    if isinstance(planning, Mapping):
+                        flag = planning.get("enforce_plan_contract_gate")
+                        if isinstance(flag, bool):
+                            return flag
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+    return False
+
+
 def _extract_command_text(tool_input: Mapping[str, Any], payload: Mapping[str, Any]) -> str:
     for container in (tool_input, payload):
         if not isinstance(container, Mapping):
@@ -811,6 +962,48 @@ def _resolve_shared_ledger_dir(ws_root: Path) -> Path:
     return ws_root / DEFAULT_SCOPE_LEDGERS_REL_DIR
 
 
+def _find_shift_card_path(ws_root: Path | None, safe_cid: str) -> Path | None:
+    """Locate ``<safe_cid>.json`` under ``<ws_root>/.ops/shifts`` or configured ops runtime shifts dir."""
+    if not safe_cid:
+        return None
+    candidates: list[Path] = []
+    if ws_root is not None:
+        candidates.append(ws_root / ".ops" / "shifts" / f"{safe_cid}.json")
+        # Check repo-local ops config for external shifts_dir / ops_runtime_dir (e.g. D:\Fractalpus-ops\shifts)
+        for cfg_name in ("fractalpus.local.json", "fractalpus.json"):
+            cfg_path = ws_root / ".ops" / cfg_name
+            if not cfg_path.is_file():
+                continue
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+                if isinstance(cfg, Mapping) and isinstance(cfg.get("paths"), Mapping):
+                    paths_cfg = cfg["paths"]
+                    sdir = paths_cfg.get("shifts_dir")
+                    if isinstance(sdir, str) and sdir.strip():
+                        p = Path(sdir.strip())
+                        candidates.append((p if p.is_absolute() else (ws_root / p)) / f"{safe_cid}.json")
+                    odir = paths_cfg.get("ops_runtime_dir")
+                    if isinstance(odir, str) and odir.strip():
+                        p = Path(odir.strip())
+                        candidates.append((p if p.is_absolute() else (ws_root / p)) / "shifts" / f"{safe_cid}.json")
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+    env_shifts = os.environ.get("FRACTALPUS_SHIFTS_DIR", "").strip()
+    if env_shifts:
+        candidates.append(Path(env_shifts) / f"{safe_cid}.json")
+    env_ops = os.environ.get("FRACTALPUS_OPS_RUNTIME_DIR", "").strip()
+    if env_ops:
+        candidates.append(Path(env_ops) / "shifts" / f"{safe_cid}.json")
+
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 def _resolve_wave_key(payload: Mapping[str, Any], ws_root: Path | None) -> str:
     explicit = payload.get("wave_key") or payload.get("work_id")
     if isinstance(explicit, str) and explicit.strip():
@@ -827,15 +1020,28 @@ def _resolve_wave_key(payload: Mapping[str, Any], ws_root: Path | None) -> str:
 
     if cid and ws_root is not None:
         safe = _safe_key(cid)
-        shift_path = ws_root / ".ops" / "shifts" / f"{safe}.json"
-        if shift_path.is_file():
+        shift_path = _find_shift_card_path(ws_root, safe)
+        if shift_path is not None:
             try:
                 card = json.loads(shift_path.read_text(encoding="utf-8-sig"))
                 if isinstance(card, Mapping):
-                    for k in ("wave_key", "parent_cid", "parent_conversation_id"):
+                    # Prefer lane-specific identifiers (wave_key, work_id, sniper CID, or
+                    # parent-namespaced slot) before bare parent_cid so sibling lanes and
+                    # sequential reused-slot snipers never collide in one ledger.
+                    for k in ("wave_key", "work_id"):
                         v = card.get(k)
                         if isinstance(v, str) and v.strip():
                             return _safe_key(v)
+                    if card.get("sniper") is True or str(card.get("role") or "").strip().lower() == "sniper":
+                        return safe
+                    parent_raw = card.get("parent_cid") or card.get("parent_conversation_id")
+                    parent_key = _safe_key(parent_raw) if isinstance(parent_raw, str) and parent_raw.strip() else ""
+                    slot_raw = card.get("slot")
+                    if isinstance(slot_raw, str) and slot_raw.strip():
+                        slot_key = _safe_key(slot_raw)
+                        return f"{parent_key}__{slot_key}" if parent_key else f"{safe}__{slot_key}"
+                    if parent_key:
+                        return parent_key
             except (OSError, json.JSONDecodeError, ValueError):
                 pass
 
@@ -854,25 +1060,32 @@ def _resolve_wave_kind(payload: Mapping[str, Any], ws_root: Path | None) -> str:
     try:
         env = _load_hook_envelope()
         identity = env.resolve_canonical_identity(dict(payload), allow_session_binding=True)
-        if identity.status == "ok" and identity.cid and ws_root is not None:
-            shift_path = ws_root / ".ops" / "shifts" / f"{_safe_key(identity.cid)}.json"
-            if shift_path.is_file():
-                card = json.loads(shift_path.read_text(encoding="utf-8-sig"))
-                if isinstance(card, Mapping):
-                    wk = card.get("wave_kind")
-                    if isinstance(wk, str) and wk.strip():
-                        return wk.strip().lower()
-                    # Conservative fail-closed default for bus-launched multi-lane shift cards
-                    # written without an explicit wave_kind (e.g. launch.py / pcp_engine.py).
-                    if card.get("sniper") is True or str(card.get("role") or "").strip().lower() == "sniper":
-                        return "single_lane"
-                    if card.get("parent_cid") or card.get("parent_conversation_id") or card.get("epic"):
-                        return "multi_lane"
-                    lvl = str(card.get("level") or "").strip().upper()
-                    if lvl in {"L0", "L1", "L2"}:
-                        return "multi_lane"
     except Exception:
-        pass
+        # Fail closed on unexpected identity/envelope resolution errors so
+        # Tier-2 PlanContractV1 verification is never bypassed silently.
+        return "multi_lane"
+    if identity.status == "ok" and identity.cid and ws_root is not None:
+        shift_path = _find_shift_card_path(ws_root, _safe_key(identity.cid))
+        if shift_path is not None:
+            try:
+                card = json.loads(shift_path.read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                # Corrupt or unreadable shift card must fail closed to multi_lane.
+                return "multi_lane"
+            if not isinstance(card, Mapping):
+                return "multi_lane"
+            wk = card.get("wave_kind")
+            if isinstance(wk, str) and wk.strip():
+                return wk.strip().lower()
+            # Conservative fail-closed default for bus-launched multi-lane shift cards
+            # written without an explicit wave_kind (e.g. launch.py / pcp_engine.py).
+            if card.get("sniper") is True or str(card.get("role") or "").strip().lower() == "sniper":
+                return "single_lane"
+            if card.get("parent_cid") or card.get("parent_conversation_id") or card.get("epic"):
+                return "multi_lane"
+            lvl = str(card.get("level") or "").strip().upper()
+            if lvl in {"L0", "L1", "L2"}:
+                return "multi_lane"
     return "single_lane"
 
 
@@ -884,8 +1097,8 @@ def _resolve_expected_work_id(payload: Mapping[str, Any], ws_root: Path | None) 
         env = _load_hook_envelope()
         identity = env.resolve_canonical_identity(dict(payload), allow_session_binding=True)
         if identity.status == "ok" and identity.cid and ws_root is not None:
-            shift_path = ws_root / ".ops" / "shifts" / f"{_safe_key(identity.cid)}.json"
-            if shift_path.is_file():
+            shift_path = _find_shift_card_path(ws_root, _safe_key(identity.cid))
+            if shift_path is not None:
                 card = json.loads(shift_path.read_text(encoding="utf-8-sig"))
                 if isinstance(card, Mapping):
                     wid = card.get("work_id")
@@ -1240,6 +1453,10 @@ def evaluate_pre_tool_use(
     if ws_root is None or not (ws_root / ".ops").is_dir():
         return None
 
+    # 2b. Opt-in gate check for downstream repos (protected trust boundaries above stay ALWAYS denied).
+    if not _is_plan_contract_gate_enforced(payload, ws_root):
+        return None
+
     # 3. RED shift rotation / explicit expiring override exemption.
     if payload.get("shift_rotation") is True or os.environ.get("FRACTALPUS_SHIFT_ROTATION") == "1":
         return None
@@ -1287,7 +1504,7 @@ def evaluate_pre_tool_use(
             wave_kind = _resolve_wave_kind(payload, ws_root)
             has_new_pkg = any(_is_new_package_path(t, ws_root) for t in non_exempt)
             has_arch = any(_is_architectural_path(t) for t in cumulative_files)
-            modules = {_module_key(t) for t in cumulative_files}
+            non_test_modules = {_module_key(t) for t in cumulative_files if not _is_test_path(t)}
 
             # Monotonic latch: once a wave triggers Tier 2 (e.g. creating a new package),
             # subsequent edits after the directory exists NEVER revert to Tier 1.
@@ -1303,7 +1520,7 @@ def evaluate_pre_tool_use(
                 tier2_reasons.append("architectural_path")
             if wave_kind != "single_lane" and "wave_kind_multi_lane" not in tier2_reasons:
                 tier2_reasons.append("wave_kind_multi_lane")
-            if len(modules) > 1 and "multi_module" not in tier2_reasons:
+            if len(non_test_modules) > 1 and "multi_module" not in tier2_reasons:
                 tier2_reasons.append("multi_module")
 
             requires_tier2 = prev_tier2 or bool(tier2_reasons)

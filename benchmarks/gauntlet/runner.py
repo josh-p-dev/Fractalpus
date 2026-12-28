@@ -111,8 +111,9 @@ def run_gauntlet(
     run_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute selected arenas with blind grading and emit ``GauntletReceiptV1`` JSONL."""
-    if mode not in {"local", "live"}:
-        raise ValueError(f"Unsupported mode {mode!r}; expected 'local' or 'live'")
+    if mode not in {"local", "offline", "live"}:
+        raise ValueError(f"Unsupported mode {mode!r}; expected 'local', 'offline', or 'live'")
+    effective_mode = "local" if mode == "offline" else mode
     selected = tuple(arenas)
     if not selected:
         raise ValueError("arenas must be non-empty")
@@ -120,17 +121,17 @@ def run_gauntlet(
     if unknown:
         raise ValueError(f"Unknown arena(s): {unknown!r}; valid={ARENA_IDS!r}")
 
-    rid = run_id or f"gauntlet-s{seed}-{mode}"
+    rid = run_id or f"gauntlet-s{seed}-{effective_mode}"
     t0 = time.perf_counter()
     results: list[ArenaTaskResult] = []
 
     for arena_id in selected:
         if arena_id == ARENA_POLYGLOT_CODING:
-            results.extend(run_polyglot_arena(seed=seed, mode=mode))
+            results.extend(run_polyglot_arena(seed=seed, mode=effective_mode))
         elif arena_id == ARENA_VISUAL_ACTUATION:
-            results.extend(run_visual_actuation_arena(seed=seed, mode=mode))
+            results.extend(run_visual_actuation_arena(seed=seed, mode=effective_mode))
         elif arena_id == ARENA_REPO_TRANSFER:
-            results.extend(run_repo_transfer_arena(seed=seed, mode=mode))
+            results.extend(run_repo_transfer_arena(seed=seed, mode=effective_mode))
 
     prev_hash = GENESIS_SHA256
     receipts: list[GauntletReceiptV1] = []
@@ -183,9 +184,9 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42, help="Deterministic seed.")
     parser.add_argument(
         "--mode",
-        choices=("local", "live"),
+        choices=("local", "offline", "live"),
         default="local",
-        help="Execution mode: deterministic local fixtures or optional live LLM/CUL.",
+        help="Execution mode: deterministic local/offline fixtures or live LLM/CUL.",
     )
     parser.add_argument(
         "--output-jsonl",

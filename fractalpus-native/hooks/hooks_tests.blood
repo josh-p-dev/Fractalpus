@@ -886,10 +886,10 @@ test "integration: session-start and stop dispatchers via run_cli_args" {
 test "integration: pre-tool-use wires RED-zone gate, extended guards, CoS exempt, and banner" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live } {
         std.sys.Fs.make_dir_all("/red/.ops/shifts")?
-        std.sys.write_text("/red/.ops/shifts/cid-red.json", "{\"level\":\"L1\",\"zone\":\"red\",\"step_count\":999}")?
+        std.sys.write_text("/red/.ops/shifts/cid-red.json", "{\"level\":\"L1\",\"zone\":\"red\",\"step_count\":1150}")?
 
-        // Non-handoff edit denied at RED (initialNumSteps=999 triggers & persists RED)
-        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/red\",\"session_id\":\"cid-red\",\"level\":\"L1\",\"initialNumSteps\":999,\"tool_name\":\"edit_file\",\"tool_input\":{\"TargetFile\":\"src/app.py\"}}")
+        // Non-handoff edit denied at RED (initialNumSteps=1150 triggers & persists RED)
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/red\",\"session_id\":\"cid-red\",\"level\":\"L1\",\"initialNumSteps\":1150,\"tool_name\":\"edit_file\",\"tool_input\":{\"TargetFile\":\"src/app.py\"}}")
         let rc1 = run_pre_tool_use()
         let out1 = std.sys.Stdio.Capture.stdout_text()?
         assert rc1 == 0
@@ -897,7 +897,7 @@ test "integration: pre-tool-use wires RED-zone gate, extended guards, CoS exempt
         assert out1.contains("SHIFT_ROTATION_TRIGGER")
 
         // Handoff allowlist file permitted at RED with banner (monotonic persisted RED)
-        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/red\",\"session_id\":\"cid-red\",\"level\":\"L1\",\"initialNumSteps\":999,\"tool_name\":\"write_to_file\",\"tool_input\":{\"TargetFile\":\"/red/.ops/CURRENT.md\"}}")
+        std.sys.Stdio.Capture.feed_text("{\"cwd\":\"/red\",\"session_id\":\"cid-red\",\"level\":\"L1\",\"initialNumSteps\":1150,\"tool_name\":\"write_to_file\",\"tool_input\":{\"TargetFile\":\"/red/.ops/CURRENT.md\"}}")
         let rc2 = run_pre_tool_use()
         let out2 = std.sys.Stdio.Capture.stdout_text()?
         assert rc2 == 0
@@ -1263,7 +1263,7 @@ priv fn bb1_replay_quarter(first: u64) -> bool needs { std.sys.Random } fails { 
                     allow_count += 1
                     bb1_json_decision_matches(resp, true)
                 } else if slot == 42 {
-                    let resp = evaluate_pre_tool_payload("{\"cwd\":\"/sg_yellow\",\"conversationId\":\"cid-y\",\"level\":\"L1\",\"initialNumSteps\":220,\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}")
+                    let resp = evaluate_pre_tool_payload("{\"cwd\":\"/sg_yellow\",\"conversationId\":\"cid-y\",\"level\":\"L1\",\"initialNumSteps\":920,\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}")
                     allow_count += 1
                     bb1_json_decision_matches(resp, true) && resp.contains("SHIFT_STALENESS_YELLOW")
                 } else if slot == 43 {
@@ -2153,17 +2153,17 @@ test "p2_29: single-condition unlock negatives and RED reacquire persists update
 
         // RED lock reacquisition must actually persist updated max_steps (not merely return RED from lock failure).
         let state_file = join_path(art_dir, "scratch/.fractalpus_shift_state.json")
-        let out1 = evaluate_pre_tool_payload("{\"cwd\":\"$art_json\",\"artifactDirectoryPath\":\"$art_json\",\"conversationId\":\"td29\",\"level\":\"L1\",\"initialNumSteps\":410,\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/app.py\"}}")
+        let out1 = evaluate_pre_tool_payload("{\"cwd\":\"$art_json\",\"artifactDirectoryPath\":\"$art_json\",\"conversationId\":\"td29\",\"level\":\"L1\",\"initialNumSteps\":1110,\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/app.py\"}}")
         assert bb1_parse_decision(out1) is .Some("deny")
         assert out1.contains("SHIFT_ROTATION_TRIGGER")
         let saved1 = std.sys.Fs.read_text(state_file)?
-        assert saved1.contains("\"max_steps\":410")
+        assert saved1.contains("\"max_steps\":1110")
 
-        let out2 = evaluate_pre_tool_payload("{\"cwd\":\"$art_json\",\"artifactDirectoryPath\":\"$art_json\",\"conversationId\":\"td29\",\"level\":\"L1\",\"initialNumSteps\":425,\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/app.py\"}}")
+        let out2 = evaluate_pre_tool_payload("{\"cwd\":\"$art_json\",\"artifactDirectoryPath\":\"$art_json\",\"conversationId\":\"td29\",\"level\":\"L1\",\"initialNumSteps\":1125,\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"src/app.py\"}}")
         assert bb1_parse_decision(out2) is .Some("deny")
         assert out2.contains("SHIFT_ROTATION_TRIGGER")
         let saved2 = std.sys.Fs.read_text(state_file)?
-        assert saved2.contains("\"max_steps\":425")
+        assert saved2.contains("\"max_steps\":1125")
     }
 }
 
@@ -2342,5 +2342,23 @@ test "p1_shiftleft_dispatcher_regressions" {
         }
         assert rc_can != 0
         assert bb1_parse_bool_field(bb1_last_nonempty_line(out_can), "ok") is .Some(false)
+    }
+}
+
+test "p0_3668: unconfigured downstream repo allows gh pr create while explicit opt-in enforces receipt" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/downstream_clean/.git")?
+        std.sys.write_text("/downstream_clean/.git/HEAD", "0123456789abcdef0123456789abcdef01234567\n")?
+
+        let out_allow = evaluate_pre_tool_payload("{\"cwd\":\"/downstream_clean\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr create --title test\"}}")
+        assert bb1_parse_decision(out_allow) is .Some("allow")
+
+        std.sys.Fs.make_dir_all("/downstream_optin/.git")?
+        std.sys.write_text("/downstream_optin/.git/HEAD", "0123456789abcdef0123456789abcdef01234567\n")?
+        std.sys.Fs.make_dir_all("/downstream_optin/.ops")?
+        std.sys.write_text("/downstream_optin/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"enabled\":true,\"require_create_receipt\":true}}")?
+
+        let out_deny = evaluate_pre_tool_payload("{\"cwd\":\"/downstream_optin\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr create --title test\"}}")
+        assert bb1_parse_decision(out_deny) is .Some("deny")
     }
 }

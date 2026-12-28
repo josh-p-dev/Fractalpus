@@ -1,7 +1,6 @@
 {
   "$schema": "../fractalpus.config.schema.json",
   "schema_version": "1.0",
-  "org_name": "Fractalpus",
   "preset_name": "balanced",
   "description": "Default balanced L0 -> L1 -> L2 topology: strong executive orchestrator at L0, mid-tier domain leads at L1, fast high-reasoning deep workers at L2, and economical specialist workers.",
   "models": {
@@ -35,129 +34,25 @@
       "verifier": "worker"
     }
   },
-  "banned_models": {
-    "universal_substrings": [
-      "carbon",
-      "neon-xhigh",
-      "flash_lite",
-      "flash-lite",
-      "claude",
-      "anthropic",
-      "opus",
-      "sonnet",
-      "haiku"
-    ],
-    "child_only_substrings": [
-      "neon-high"
-    ]
-  },
   "shift_budgets": {
-    "yellow_steps": 160,
-    "red_steps": 280,
-    "yellow_age_hours": 4.0,
-    "red_age_hours": 8.0,
+    "yellow_steps": 900,
+    "red_steps": 1050,
+    "yellow_turns": 150,
+    "red_turns": 175,
+    "yellow_context_pct": 0.32,
+    "red_context_pct": 0.40,
     "yellow_transcript_mb": 4.0,
     "red_transcript_mb": 10.0,
-    "pcp_rotation_compactions": 2,
-    "red_compactions": 4,
+    "pcp_rotation_compactions": 1,
+    "red_compactions": 1,
     "max_pcp_chars": 8192,
     "max_single_pin_chars": 400,
     "max_pins_block_chars": 1600,
     "max_current_chars": 4096
   },
-  "paths": {
-    "worktree_root": ".ops/worktrees",
-    "ops_runtime_dir": "",
-    "current_state_path": ".ops/CURRENT.md",
-    "shifts_dir": ""
-  },
-  "github": {
-    "repo": "",
-    "enforce_issue_binding": true,
-    "require_sub_issues_per_wave": true,
-    "labels": {
-      "status": [
-        "status:ready",
-        "status:in-progress",
-        "status:in-review",
-        "status:blocked"
-      ],
-      "level": [
-        "level:l0",
-        "level:l1",
-        "level:l2",
-        "level:l3"
-      ],
-      "priority": [
-        "priority:p0",
-        "priority:p1",
-        "priority:p2"
-      ],
-      "type": [
-        "type:epic",
-        "type:feature",
-        "type:bug",
-        "type:hygiene"
-      ]
-    },
-    "peer_swarms": []
-  },
-  "safety_rails": {
-    "forbidden_path_patterns": [],
-    "max_staged_blob_mb": 50,
-    "block_force_push": true,
-    "block_no_verify": true,
-    "block_direct_main_push": true,
-    "block_rm_rf_worktree": true,
-    "block_kill_by_name": true
-  },
-  "topology": {
-    "fanout_law": {
-      "L0": "org_bus:L1",
-      "L1": "org_bus:L2",
-      "L2": "org_bus:L3",
-      "L3": "swarm:subagent"
-    },
-    "enforce_topology_hook": true,
-    "forbid_direct_code_edits_at": [
-      "L0",
-      "L1"
-    ],
-    "allowed_coordinator_edit_globs": [
-      ".ops/**",
-      "**/SHIFT_HANDOFF.*",
-      "**/deliverable.md",
-      "**/DONE.json",
-      "**/*_brief.md"
-    ],
-    "max_parallel_l1": null,
-    "max_parallel_l2_per_l1": null,
-    "max_workers_per_l2": null,
-    "max_parallel_l3_per_l2": null,
-    "max_subagents_per_l3": null,
-    "l2_direct_edit_soft_limit": 0,
-    "l2_enforce_mode": "strict"
-  },
-  "planning": {
-    "enabled": true,
-    "auto_research_before_plan": true,
-    "require_issue_plan": false,
-    "default_max_l2_per_l1": null
-  },
   "routing": {
     "mode": "balanced",
     "allow_fallback": true,
     "respect_role_overrides": true
-  },
-  "chief_of_staff": {
-    "enabled": true,
-    "role": "chief_of_staff",
-    "default_model_tier": "worker",
-    "allow_at_levels": [
-      "L0",
-      "L1",
-      "L2",
-      "L3"
-    ]
   }
 }

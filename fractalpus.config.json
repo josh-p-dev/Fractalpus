@@ -68,10 +68,10 @@
     ]
   },
   "shift_budgets": {
-    "yellow_steps": 900,
-    "red_steps": 1050,
-    "yellow_turns": 150,
-    "red_turns": 175,
+    "yellow_steps": 180,
+    "red_steps": 250,
+    "yellow_turns": 36,
+    "red_turns": 48,
     "yellow_context_pct": 0.32,
     "red_context_pct": 0.40,
     "context_window_tokens": 1000000,
@@ -85,28 +85,28 @@
     "max_current_chars": 8192,
     "by_level": {
       "L0": {
-        "yellow_turns": 150,
-        "red_turns": 175,
-        "yellow_steps": 900,
-        "red_steps": 1050
+        "yellow_turns": 38,
+        "red_turns": 50,
+        "yellow_steps": 200,
+        "red_steps": 270
       },
       "L1": {
-        "yellow_turns": 150,
-        "red_turns": 175,
-        "yellow_steps": 900,
-        "red_steps": 1050
+        "yellow_turns": 36,
+        "red_turns": 48,
+        "yellow_steps": 180,
+        "red_steps": 250
       },
       "L2": {
-        "yellow_turns": 150,
-        "red_turns": 175,
-        "yellow_steps": 900,
-        "red_steps": 1050
+        "yellow_turns": 36,
+        "red_turns": 48,
+        "yellow_steps": 180,
+        "red_steps": 250
       },
       "L3": {
-        "yellow_turns": 150,
-        "red_turns": 175,
-        "yellow_steps": 900,
-        "red_steps": 1050
+        "yellow_turns": 36,
+        "red_turns": 48,
+        "yellow_steps": 180,
+        "red_steps": 250
       }
     }
   },
@@ -174,8 +174,15 @@
     "enabled": true,
     "auto_research_before_plan": true,
     "require_issue_plan": false,
-    "default_max_l2_per_l1": null,
-    "speculative_fork_k": null
+    "enforce_plan_contract_gate": false,
+    "default_max_l2_per_l1": null
+  },
+  "pre_pr": {
+    "require_shift_left_astra": false
+  },
+  "pr_verify_gate": {
+    "require_create_receipt": false,
+    "require_merge_receipt": false
   },
   "routing": {
     "mode": "balanced",

@@ -31,7 +31,50 @@ import time
 from typing import Any, Mapping, Sequence
 
 SCHEMA_VERSION = "fractalpus.frontier.wave_plan.v1"
-SNIPER_MAX_FILES_DEFAULT = 10
+
+
+def _extract_sniper_max_files(data: Any) -> int | None:
+    if not isinstance(data, dict):
+        return None
+    for section in ("topology", "adaptive_topology"):
+        sec = data.get(section)
+        if not isinstance(sec, dict):
+            continue
+        raw = sec.get("sniper_max_files")
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, int) and raw >= 1:
+            return int(raw)
+        if isinstance(raw, str):
+            try:
+                val = int(raw.strip())
+            except ValueError:
+                continue
+            if val >= 1:
+                return val
+    return None
+
+
+def _load_canonical_sniper_max_files_default() -> int:
+    from fractalpus._paths import get_plugin_root
+
+    cfg_path = get_plugin_root() / "fractalpus.config.json"
+    data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {cfg_path}, got {type(data).__name__}")
+    val = _extract_sniper_max_files(data)
+    if val is not None:
+        return val
+    raise ValueError(
+        f"Missing or invalid positive integer sniper_max_files in {cfg_path} "
+        "(expected under 'topology' or 'adaptive_topology')."
+    )
+
+
+def __getattr__(name: str) -> Any:
+    if name == "SNIPER_MAX_FILES_DEFAULT":
+        return _load_canonical_sniper_max_files_default()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _IGNORED_WALK_DIRS: frozenset[str] = frozenset(
     {
@@ -1487,10 +1530,15 @@ def _expand_lane_files(files: Sequence[str], repo_files: Sequence[str] | None) -
 def classify_lane_topology(
     files: Sequence[str],
     *,
-    sniper_max_files: int = SNIPER_MAX_FILES_DEFAULT,
+    sniper_max_files: int | None = None,
     repo_files: Sequence[str] | None = None,
 ) -> tuple[str, str, int]:
     """Classify a lane as ``1-hop_sniper`` or ``strict_4_tier``."""
+    eff_sniper_max = (
+        _load_canonical_sniper_max_files_default()
+        if sniper_max_files is None
+        else int(sniper_max_files)
+    )
     norm_files = [normalize_repo_glob(f) for f in files if f and f.strip()]
     if not norm_files:
         return ("1-hop_sniper", "Empty scope (0 files)", 0)
@@ -1500,24 +1548,40 @@ def classify_lane_topology(
     file_count = len(resolved)
 
     subsystems: set[str] = set()
+    unresolved_subsystem_glob = False
+    for f in (*norm_files, *resolved):
+        parts = [p for p in f.split("/") if p and p != "."]
+        if len(parts) >= 3:
+            if _has_glob_meta(parts[0]) or _has_glob_meta(parts[1]):
+                unresolved_subsystem_glob = True
+        elif len(parts) == 2:
+            if _has_glob_meta(parts[0]) or "**" in parts[1] or parts[1] == "*":
+                unresolved_subsystem_glob = True
     for f in resolved:
-        parts = f.split("/")
-        subsystems.add(parts[0] if len(parts) > 1 else "<root>")
+        parts = [p for p in f.split("/") if p and p != "."]
+        if len(parts) >= 3:
+            subsystems.add(f"{parts[0]}/{parts[1]}")
+        elif len(parts) == 2:
+            subsystems.add(parts[0])
+        elif parts:
+            subsystems.add("<root>")
+    if unresolved_subsystem_glob:
+        has_broad = True
     subsystem_count = len(subsystems)
 
     reasons: list[str] = []
     if has_broad:
         reasons.append("contains broad multi-subsystem glob")
-    if file_count > sniper_max_files:
-        reasons.append(f"file_count={file_count} > sniper_max_files={sniper_max_files}")
-    if subsystem_count > 2:
-        reasons.append(f"subsystem_count={subsystem_count} > 2")
+    if file_count > eff_sniper_max:
+        reasons.append(f"file_count={file_count} > sniper_max_files={eff_sniper_max}")
+    if subsystem_count > 1:
+        reasons.append(f"subsystem_count={subsystem_count} > 1")
 
     if reasons:
         return ("strict_4_tier", "; ".join(reasons), subsystem_count)
     return (
         "1-hop_sniper",
-        f"file_count={file_count} <= {sniper_max_files} and subsystem_count={subsystem_count} <= 2",
+        f"file_count={file_count} <= {eff_sniper_max} and subsystem_count={subsystem_count} <= 1",
         subsystem_count,
     )
 
@@ -1716,23 +1780,34 @@ def build_bus_manifest(
 
 
 def _resolve_sniper_max_files(repo_root: Path, explicit: int | None) -> int:
+    from fractalpus.bus_cells._shared import (
+        DEFAULT_SNIPER_MAX_FILES,
+        resolve_sniper_max_files_shared,
+    )
+
+    # Never emit a 1-hop_sniper manifest that exceeds what the bus validator
+    # (`role_routing_cell.resolve_sniper_max_files` -> `config_loader.load_config`
+    # with fallback to `DEFAULT_SNIPER_MAX_FILES`) will currently accept — even
+    # when an explicit caller/CLI limit (e.g. legacy default 10) is supplied.
+    try:
+        from scripts import config_loader
+    except ImportError:
+        from fractalpus._paths import load_plugin_script
+
+        config_loader = load_plugin_script("config_loader")
+    bus_cap = _extract_sniper_max_files(config_loader.load_config(str(repo_root)))
+    if bus_cap is None:
+        bus_cap = DEFAULT_SNIPER_MAX_FILES
+
     if explicit is not None and explicit >= 1:
-        return int(explicit)
-    for rel in (".ops/fractalpus.json", "fractalpus.config.json"):
-        cfg_path = repo_root / rel
-        if not cfg_path.is_file():
-            continue
-        try:
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, ValueError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        for section in ("topology", "adaptive_topology"):
-            sec = data.get(section)
-            if isinstance(sec, dict) and isinstance(sec.get("sniper_max_files"), int) and sec["sniper_max_files"] >= 1:
-                return int(sec["sniper_max_files"])
-    return SNIPER_MAX_FILES_DEFAULT
+        return min(int(explicit), bus_cap)
+
+    layer_cap = resolve_sniper_max_files_shared(
+        cwd=repo_root,
+        include_repo_root_config=True,
+        strict_plugin_default=True,
+    )
+    return min(layer_cap, bus_cap)
 
 
 def _collect_repo_files(repo_root: Path) -> list[str]:

@@ -24,6 +24,22 @@ DEFAULT_TTL_DAYS = 90
 _VALID_SOURCES = frozenset({"astra", "graveyard"})
 _VALID_SEVERITIES = frozenset({"P0", "P1", "P2"})
 _VALID_KINDS = frozenset({"ast", "regex"})
+_INACTIVE_LIFECYCLE_STATES = frozenset(
+    {
+        "inactive",
+        "retired",
+        "expired",
+        "superseded",
+        "quarantined",
+        "hardened_by_test",
+        "archived",
+        "resolved",
+        "closed",
+    }
+)
+_LIFECYCLE_EVENTS = frozenset(
+    {"hit", "prevented", "harden", "supersede", "quarantine", "expire"}
+)
 
 _SEVERITY_ALIASES: dict[str, str] = {
     "P0": "P0",
@@ -48,6 +64,126 @@ _BACKTICK_RE = re.compile(r"`([^`\n]{2,120})`")
 _IMPORT_TEXT_RE = re.compile(
     r"\b(?:from\s+([a-zA-Z_][\w.]*)\s+import|import\s+([a-zA-Z_][\w.]*))\b"
 )
+_PROHIBITION_CUE_RE = re.compile(
+    r"\b(?:avoid|never|ban|banned|forbid|forbidden|do\s+not|don't|disallow|disallowed|prohibit|prohibited|must\s+not|no)\b",
+    re.IGNORECASE,
+)
+_POSITIVE_RECOMMENDATION_CUE_RE = re.compile(
+    r"^\s*(?:use|prefer|replace\s+with|switch\s+to|migrate\s+to)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_SPLIT_RE = re.compile(r"(?:\.(?:\s+|$)|[!?;,\n]+|(?<=:)(?=\s|$))")
+_SHA256_HEX_RE = re.compile(r"^(?:sha256:)?[0-9a-fA-F]{64}$")
+_RECEIPT_EXIT_RE = re.compile(r"\b(?:exit|rc|returncode)\s*[:=]?\s*[1-9]\d*\b", re.IGNORECASE)
+_RECEIPT_CMD_FAIL_RE = re.compile(
+    r"\b(?:failed|failure|error|traceback|assertionerror|pytest|ruff|mypy|p0|p1)\b",
+    re.IGNORECASE,
+)
+_RECEIPT_JSON_KEY_HINTS = ("exit", "status", "error", "sha256", "receipt", "cmd", "command")
+_FILENAME_TUPLE_ITEM_RE = re.compile(r"^[a-zA-Z0-9_.\-/]+$")
+_TREG_MIN_FIRINGS = 10
+_TREG_MAX_OVERRIDE_RATIO = 0.15
+
+
+def _is_valid_sha256_digest(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA256_HEX_RE.match(value.strip()))
+
+
+def _is_valid_receipt_value(val: str) -> bool:
+    s = str(val or "").strip()
+    if not s:
+        return False
+    if _SHA256_HEX_RE.match(s):
+        return True
+    if s.startswith("{"):
+        try:
+            parsed = json.loads(s)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            if any(
+                any(hint in str(k).lower() for hint in _RECEIPT_JSON_KEY_HINTS)
+                for k in parsed.keys()
+            ):
+                return True
+    try:
+        if len(s) < 1024 and Path(s).is_file():
+            return True
+    except (OSError, ValueError):
+        pass
+    if _RECEIPT_EXIT_RE.search(s) or _RECEIPT_CMD_FAIL_RE.search(s):
+        return True
+    return False
+
+
+def _has_valid_v2_receipt_provenance(rec: dict[str, Any]) -> bool:
+    """Validate v2 scar receipt provenance consistently with scar_store._is_active_verified_scar."""
+    is_v2_schema = str(rec.get("schema_version") or "").strip().startswith("2")
+    raw_trust_tier = str(rec.get("trust_tier") or "").strip().lower()
+    is_tier_verified = raw_trust_tier == "receipt_verified"
+    has_unverified_tier = bool(raw_trust_tier) and not is_tier_verified
+    has_receipt_verified_flag = rec.get("receipt_verified") is True
+
+    if rec.get("receipt_verified") is False or has_unverified_tier:
+        return False
+
+    # Any v2 scar must explicitly declare BOTH receipt_verified=True AND
+    # trust_tier="receipt_verified" before active promotion (matches scar_store.py).
+    if is_v2_schema and (not has_receipt_verified_flag or not is_tier_verified):
+        return False
+
+    if "falsifying_receipt_sha256" in rec and rec["falsifying_receipt_sha256"] is not None:
+        return _is_valid_sha256_digest(rec["falsifying_receipt_sha256"])
+
+    is_v2_verified = is_tier_verified or has_receipt_verified_flag or is_v2_schema
+    if not is_v2_verified:
+        return True
+
+    receipt_items: list[str] = []
+    for k in ("falsifying_receipt", "falsified_by"):
+        v = rec.get(k)
+        if isinstance(v, str) and v.strip():
+            receipt_items.append(v.strip())
+        elif isinstance(v, list):
+            for item in v:
+                if isinstance(item, str) and item.strip():
+                    receipt_items.append(item.strip())
+    if not receipt_items:
+        return False
+    return any(_is_valid_receipt_value(item) for item in receipt_items)
+
+
+def _parse_filename_tuple_literal(literal: str, tags: tuple[str, ...]) -> tuple[str, ...] | None:
+    """Detect ssot_drift comma-joined sorted filename-tuple literals."""
+    if "," not in literal:
+        return None
+    parts = [p.strip() for p in literal.split(",") if p.strip()]
+    if len(parts) < 2:
+        return None
+    if "filename_tuple" in tags:
+        return tuple(sorted(set(parts)))
+    if len(parts) >= 3 and parts == sorted(set(parts)) and all(
+        _FILENAME_TUPLE_ITEM_RE.match(p) and ("." in p or "/" in p) for p in parts
+    ):
+        return tuple(parts)
+    return None
+
+
+def _safe_nonneg_int(value: Any, default: int = 0) -> int:
+    """Safely parse a non-negative integer counter without aborting on malformed input."""
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value if value >= 0 else default
+    if isinstance(value, float):
+        return int(value) if value >= 0 else default
+    if isinstance(value, str):
+        try:
+            parsed = int(value.strip())
+            return parsed if parsed >= 0 else default
+        except ValueError:
+            return default
+    return default
 
 __all__ = [
     "AntibodyFinding",
@@ -130,9 +266,37 @@ def _merge_rule_globs(
     existing: AntibodyRuleV1, incoming: AntibodyRuleV1
 ) -> AntibodyRuleV1:
     merged_globs = tuple(sorted(set(existing.file_globs) | set(incoming.file_globs)))
-    if merged_globs == existing.file_globs:
+    merged_excludes = tuple(
+        sorted(set(existing.exclude_files) | set(incoming.exclude_files))
+    )
+    if (
+        merged_globs == existing.file_globs
+        and merged_excludes == existing.exclude_files
+    ):
         return existing
-    return replace(existing, file_globs=merged_globs)
+    return replace(existing, file_globs=merged_globs, exclude_files=merged_excludes)
+
+
+def _strip_file_line(value: Any) -> str:
+    """Strip optional trailing ':lineno' from a file_line string and normalize to posix."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip().replace("\\", "/")
+    if not text:
+        return ""
+    return re.sub(r":\d+$", "", text)
+
+
+def _build_ssot_literal_regex(literal: str, *, is_url: bool = False) -> str:
+    """Build a 0%-FP escaped literal regex with appropriate boundary guards."""
+    escaped = re.escape(literal)
+    if is_url or literal.startswith(("http://", "https://")):
+        prefix = r"(?<![\w./-])" if literal[0].isalnum() or literal[0] in "_./-" else ""
+        suffix = r"(?![\w./-])" if literal[-1].isalnum() or literal[-1] in "_./-" else ""
+        return f"{prefix}{escaped}{suffix}"
+    prefix = r"(?<![\w.-])" if literal[0].isalnum() or literal[0] in "_." else ""
+    suffix = r"(?![\w.-])" if literal[-1].isalnum() or literal[-1] in "_." else ""
+    return f"{prefix}{escaped}{suffix}"
 
 
 _FILE_PATH_EXTENSIONS = (".json", ".jsonl", ".md", ".txt", ".yaml", ".yml")
@@ -185,6 +349,9 @@ class AntibodyRuleV1:
     expires_at: str = ""
     file_globs: tuple[str, ...] = ("*.py",)
     exclude_comments: bool = True
+    ttl_waves: int | None = None
+    tags: tuple[str, ...] = ()
+    exclude_files: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         norm_source = str(self.source).strip().lower()
@@ -202,6 +369,28 @@ class AntibodyRuleV1:
 
         norm_globs = _normalize_globs(self.file_globs)
         object.__setattr__(self, "file_globs", norm_globs)
+
+        norm_tags = tuple(
+            str(t).strip() for t in (self.tags or ()) if str(t).strip()
+        )
+        object.__setattr__(self, "tags", norm_tags)
+
+        norm_excludes = tuple(
+            str(f).replace("\\", "/").strip()
+            for f in (self.exclude_files or ())
+            if str(f).strip()
+        )
+        object.__setattr__(self, "exclude_files", norm_excludes)
+
+        if (
+            self.ttl_waves is not None
+            and isinstance(self.ttl_waves, int)
+            and not isinstance(self.ttl_waves, bool)
+            and self.ttl_waves > 0
+        ):
+            object.__setattr__(self, "ttl_waves", int(self.ttl_waves))
+        else:
+            object.__setattr__(self, "ttl_waves", None)
 
         created_str, expires_str = _resolve_timestamps(
             self.created_at,
@@ -224,6 +413,9 @@ class AntibodyRuleV1:
             "expires_at": self.expires_at,
             "file_globs": list(self.file_globs),
             "exclude_comments": self.exclude_comments,
+            "ttl_waves": self.ttl_waves,
+            "tags": list(self.tags),
+            "exclude_files": list(self.exclude_files),
         }
 
     def is_expired(self, now: datetime | None = None) -> bool:
@@ -279,7 +471,11 @@ class CompilationResult:
         }
 
 
-def _infer_ast_predicate(text: str) -> tuple[str | None, str]:
+def _infer_ast_predicate(
+    text: str,
+    *,
+    require_prohibition_for_import: bool = False,
+) -> tuple[str | None, str]:
     """Infer a deterministic AST predicate from finding text or pattern."""
     lower = text.lower()
     if "bare except" in lower or re.search(r"\bexcept\s*:", text):
@@ -309,11 +505,37 @@ def _infer_ast_predicate(text: str) -> tuple[str | None, str]:
         return "call:eval", "eval("
     if re.search(r"\bexec\s*\(", text):
         return "call:exec", "exec("
-    imp_match = _IMPORT_TEXT_RE.search(text)
-    if imp_match:
-        mod = imp_match.group(1) or imp_match.group(2)
-        if mod:
-            return f"import:{mod}", f"import {mod}"
+    if require_prohibition_for_import:
+        carry_prohibition = False
+        for raw_clause in _CLAUSE_SPLIT_RE.split(text):
+            clause = raw_clause.strip()
+            if not clause or clause.startswith("```"):
+                continue
+            ends_with_colon = clause.endswith(":")
+            body = clause[:-1].strip() if ends_with_colon else clause
+            has_prohibition = bool(_PROHIBITION_CUE_RE.search(body))
+            has_positive = bool(_POSITIVE_RECOMMENDATION_CUE_RE.search(body))
+            imp_match = _IMPORT_TEXT_RE.search(body)
+            if imp_match:
+                if has_positive and not has_prohibition:
+                    carry_prohibition = False
+                    continue
+                if has_prohibition or carry_prohibition:
+                    mod = imp_match.group(1) or imp_match.group(2)
+                    if mod:
+                        return f"import:{mod}", f"import {mod}"
+                carry_prohibition = ends_with_colon and has_prohibition and not has_positive
+                continue
+            if ends_with_colon:
+                carry_prohibition = has_prohibition and not has_positive
+            else:
+                carry_prohibition = False
+    else:
+        imp_match = _IMPORT_TEXT_RE.search(text)
+        if imp_match:
+            mod = imp_match.group(1) or imp_match.group(2)
+            if mod:
+                return f"import:{mod}", f"import {mod}"
     return None, ""
 
 
@@ -486,7 +708,18 @@ def compile_astra_findings(
             if not pattern:
                 pattern = ast_predicate
         else:
-            inferred_pred, inferred_pat = _infer_ast_predicate(combined_text)
+            inferred_pred: str | None = None
+            inferred_pat = ""
+            if explicit_pattern and kind != "regex":
+                inferred_pred, inferred_pat = _infer_ast_predicate(
+                    explicit_pattern,
+                    require_prohibition_for_import=False,
+                )
+            if inferred_pred is None:
+                inferred_pred, inferred_pat = _infer_ast_predicate(
+                    combined_text,
+                    require_prohibition_for_import=(explicit_kind != "ast"),
+                )
             if inferred_pred is not None and kind != "regex":
                 ast_predicate = inferred_pred
                 kind = "ast"
@@ -594,6 +827,20 @@ def compile_graveyard_scars(
             sources_loaded=(),
         )
 
+    # Pass 1: parse JSONL and materialize append-only lifecycle events (matches scar_store.py).
+    scars_by_id: dict[str, dict[str, Any]] = {}
+    nested_rule_to_scar: dict[str, str] = {}
+    order: list[str] = []
+    anonymous_records: list[dict[str, Any]] = []
+    pending_events: list[dict[str, Any]] = []
+
+    def _extract_record_globs(rec: dict[str, Any]) -> tuple[str, ...]:
+        tm = rec.get("trigger_matcher")
+        raw = rec.get("file_globs") or rec.get("owned_globs") or rec.get("globs")
+        if not raw and isinstance(tm, dict):
+            raw = tm.get("file_globs")
+        return _normalize_globs(raw)
+
     for raw_line in raw_lines:
         line = raw_line.strip()
         if not line:
@@ -607,51 +854,323 @@ def compile_graveyard_scars(
             malformed_skipped += 1
             continue
 
+        event = str(record.get("event") or "").strip().lower()
+        if event in _LIFECYCLE_EVENTS:
+            pending_events.append(record)
+            continue
+
         nested = record.get("antibody_rule")
         if nested is not None and not isinstance(nested, dict):
             malformed_skipped += 1
             continue
 
-        merged: dict[str, Any] = dict(record)
+        merged_rec: dict[str, Any] = dict(record)
         if isinstance(nested, dict):
-            merged.update(nested)
+            merged_rec.update(nested)
+
+        # Key lifecycle materialization by outer scar_id/id BEFORE nested rule_id
+        # so quarantining/expiring a scar always reaches its nested rule.
+        outer_id = str(record.get("scar_id") or record.get("id") or "").strip()
+        nested_rule_id = (
+            str(nested.get("rule_id") or "").strip()
+            if isinstance(nested, dict)
+            else ""
+        )
+        rec_id = outer_id or str(merged_rec.get("rule_id") or "").strip()
+        if rec_id:
+            if outer_id and nested_rule_id and nested_rule_id != outer_id:
+                nested_rule_to_scar[nested_rule_id] = outer_id
+            if rec_id not in scars_by_id:
+                order.append(rec_id)
+                scars_by_id[rec_id] = merged_rec
+            else:
+                prev_rec = scars_by_id[rec_id]
+                union_globs = list(
+                    dict.fromkeys(
+                        _extract_record_globs(prev_rec) + _extract_record_globs(merged_rec)
+                    )
+                )
+                merged_copy = dict(merged_rec)
+                if union_globs:
+                    merged_copy["file_globs"] = union_globs
+                    merged_copy["owned_globs"] = union_globs
+                scars_by_id[rec_id] = merged_copy
+            inline_supersedes = str(merged_rec.get("supersedes") or "").strip()
+            if inline_supersedes:
+                inv_at = (
+                    str(
+                        merged_rec.get("valid_from")
+                        or merged_rec.get("created_utc")
+                        or ""
+                    ).strip()
+                    or None
+                )
+                pending_events.append(
+                    {
+                        "event": "supersede",
+                        "target_id": inline_supersedes,
+                        "superseded_by": rec_id,
+                        "invalid_at": inv_at,
+                    }
+                )
+        else:
+            anonymous_records.append(merged_rec)
+
+    for ev in pending_events:
+        event = str(ev.get("event") or "").strip().lower()
+        target_id = str(
+            ev.get("target_id") or ev.get("scar_id") or ev.get("rule_id") or ""
+        ).strip()
+        target = scars_by_id.get(target_id)
+        if target is None and target_id in nested_rule_to_scar:
+            target = scars_by_id.get(nested_rule_to_scar[target_id])
+        if target is None:
+            continue
+        if event == "supersede":
+            sup_by = str(ev.get("superseded_by") or "").strip()
+            inv_at = str(ev.get("invalid_at") or "").strip() or None
+            if sup_by:
+                target["superseded_by"] = sup_by
+                if inv_at:
+                    target["invalid_at"] = inv_at
+                    target["valid_to"] = inv_at
+                target["status"] = "superseded"
+                target["antibody_state"] = "superseded"
+        elif event == "quarantine":
+            target["quarantined"] = True
+            target["status"] = "quarantined"
+            target["antibody_state"] = "expired"
+            q_reason = str(ev.get("reason") or "").strip()
+            if q_reason:
+                target["quarantine_reason"] = q_reason
+            q_utc = str(
+                ev.get("quarantined_utc") or ev.get("created_utc") or ""
+            ).strip()
+            if q_utc:
+                target["quarantined_utc"] = q_utc
+        elif event == "expire":
+            exp_cond = str(
+                ev.get("expiry_condition") or ev.get("reason") or "expired"
+            ).strip()
+            vt = str(ev.get("valid_to") or ev.get("created_utc") or "").strip() or None
+            target["antibody_state"] = "expired"
+            target["status"] = "expired"
+            target["expiry_condition"] = exp_cond
+            if vt:
+                target["valid_to"] = vt
+                target["expires_utc"] = vt
+        elif event == "harden":
+            repro = str(ev.get("repro_test_path") or "").strip()
+            if repro:
+                target["repro_test_path"] = repro
+            target["antibody_state"] = "hardened_by_test"
+            target["status"] = "hardened_by_test"
+        elif event == "hit":
+            target["hit_count"] = _safe_nonneg_int(target.get("hit_count")) + 1
+        elif event == "prevented":
+            target["prevented_count"] = _safe_nonneg_int(target.get("prevented_count")) + 1
+            target["firing_count"] = _safe_nonneg_int(target.get("firing_count")) + 1
+            if ev.get("override") is True:
+                target["override_count"] = _safe_nonneg_int(target.get("override_count")) + 1
+
+    materialized_records = [scars_by_id[sid] for sid in order] + anonymous_records
+
+    for merged in materialized_records:
+        # Lifecycle & expiry filtering (0 false inclusion of dead/superseded/unverified scars)
+        if merged.get("active") is False or merged.get("quarantined") is True:
+            continue
+
+        trust_tier_norm = str(merged.get("trust_tier") or "").strip().lower()
+        if trust_tier_norm == "unverified_note" or merged.get("receipt_verified") is False:
+            continue
+        if not _has_valid_v2_receipt_provenance(merged):
+            continue
+
+        status_raw = merged.get("status")
+        if isinstance(status_raw, str):
+            status_norm = status_raw.strip().lower()
+            if status_norm in _INACTIVE_LIFECYCLE_STATES:
+                if status_norm == "expired":
+                    expired_skipped += 1
+                continue
+
+        ab_state_raw = merged.get("antibody_state")
+        if isinstance(ab_state_raw, str):
+            ab_state_norm = ab_state_raw.strip().lower()
+            if ab_state_norm == "candidate":
+                continue
+            if ab_state_norm in _INACTIVE_LIFECYCLE_STATES:
+                if ab_state_norm == "expired":
+                    expired_skipped += 1
+                continue
+
+        # Automatic Treg override decay expiry (matches scar_store.py:421-427).
+        firing = _safe_nonneg_int(merged.get("firing_count"))
+        if firing == 0:
+            firing = _safe_nonneg_int(merged.get("prevented_count"))
+        overrides = _safe_nonneg_int(merged.get("override_count"))
+        if firing >= _TREG_MIN_FIRINGS and (overrides / firing) > _TREG_MAX_OVERRIDE_RATIO:
+            expired_skipped += 1
+            continue
+
+        if merged.get("superseded_by"):
+            continue
+
+        invalid_at_raw = merged.get("invalid_at")
+        if invalid_at_raw:
+            invalid_dt = _parse_iso_utc(str(invalid_at_raw))
+            if invalid_dt is not None and invalid_dt <= ref_now:
+                expired_skipped += 1
+            continue
+
+        raw_tags = merged.get("tags")
+        tags: tuple[str, ...] = (
+            tuple(str(t).strip() for t in raw_tags if str(t).strip())
+            if isinstance(raw_tags, (list, tuple, set))
+            else ()
+        )
+
+        raw_ttl_days = merged.get("ttl_days")
+        if (
+            isinstance(raw_ttl_days, (int, float))
+            and not isinstance(raw_ttl_days, bool)
+            and raw_ttl_days > 0
+        ):
+            entry_ttl_days = max(1, int(raw_ttl_days))
+        else:
+            entry_ttl_days = default_ttl_days
+
+        raw_ttl_waves = merged.get("ttl_waves")
+        if raw_ttl_waves is None:
+            raw_ttl_waves = merged.get("expires_after_waves")
+        ttl_waves: int | None = (
+            int(raw_ttl_waves)
+            if isinstance(raw_ttl_waves, int)
+            and not isinstance(raw_ttl_waves, bool)
+            and raw_ttl_waves > 0
+            else None
+        )
+
+        # Glob extraction (file_globs / owned_globs / globs / trigger_matcher.file_globs)
+        trigger_matcher = merged.get("trigger_matcher")
+        raw_globs = (
+            merged.get("file_globs")
+            or merged.get("owned_globs")
+            or merged.get("globs")
+        )
+        if not raw_globs and isinstance(trigger_matcher, dict):
+            raw_globs = trigger_matcher.get("file_globs")
+        file_globs = _normalize_globs(raw_globs)
 
         ast_predicate_raw = merged.get("ast_predicate")
         pattern_raw = merged.get("pattern") or merged.get("anti_pattern")
-        if not ast_predicate_raw and not pattern_raw:
-            continue
+        exclude_files: tuple[str, ...] = ()
+        exclude_comments = bool(merged.get("exclude_comments", True))
 
-        severity = _normalize_severity(merged.get("severity"), default="P1")
-        ast_predicate = (
-            str(ast_predicate_raw).strip()
-            if isinstance(ast_predicate_raw, str) and ast_predicate_raw.strip()
-            else None
-        )
-        pattern = str(pattern_raw or "").strip()
-        explicit_kind = str(merged.get("kind") or "").strip().lower()
+        if ast_predicate_raw or pattern_raw:
+            ast_predicate = (
+                str(ast_predicate_raw).strip()
+                if isinstance(ast_predicate_raw, str) and ast_predicate_raw.strip()
+                else None
+            )
+            pattern = str(pattern_raw or "").strip()
+            explicit_kind = str(merged.get("kind") or "").strip().lower()
 
-        if ast_predicate:
-            kind = "ast"
-            if not pattern:
-                pattern = ast_predicate
-        elif explicit_kind == "ast":
-            inferred_pred, inferred_pat = _infer_ast_predicate(pattern)
-            if inferred_pred:
-                ast_predicate = inferred_pred
+            if ast_predicate:
                 kind = "ast"
                 if not pattern:
-                    pattern = inferred_pat
+                    pattern = ast_predicate
+            elif explicit_kind == "ast":
+                inferred_pred, inferred_pat = _infer_ast_predicate(pattern)
+                if inferred_pred:
+                    ast_predicate = inferred_pred
+                    kind = "ast"
+                    if not pattern:
+                        pattern = inferred_pat
+                else:
+                    kind = "regex"
             else:
                 kind = "regex"
+
+            if kind == "regex" and not _is_valid_regex(pattern):
+                malformed_skipped += 1
+                continue
+        elif (
+            isinstance(trigger_matcher, str)
+            and trigger_matcher.strip().startswith("ssot_drift:")
+        ) or ("ssot_drift" in tags):
+            if isinstance(trigger_matcher, str) and trigger_matcher.strip().startswith(
+                "ssot_drift:"
+            ):
+                literal = trigger_matcher.strip()[len("ssot_drift:") :].strip()
+            else:
+                literal = str(merged.get("symptom_pattern") or "").strip()
+            if not literal:
+                continue
+
+            ssot_file = _strip_file_line(merged.get("file_line"))
+            if ssot_file:
+                exclude_files = (ssot_file,)
+                filtered_globs = tuple(
+                    g for g in file_globs if g.replace("\\", "/") != ssot_file
+                )
+                file_globs = filtered_globs if filtered_globs else file_globs
+
+            filename_tuple = _parse_filename_tuple_literal(literal, tags)
+            if filename_tuple is not None:
+                ast_predicate = f"string_collection:{','.join(filename_tuple)}"
+                pattern = literal
+                kind = "ast"
+                exclude_comments = True
+            else:
+                is_url = "url" in tags or literal.startswith(("http://", "https://"))
+                pattern = _build_ssot_literal_regex(literal, is_url=is_url)
+                if not _is_valid_regex(pattern):
+                    malformed_skipped += 1
+                    continue
+
+                ast_predicate = None
+                kind = "regex"
+                exclude_comments = True
         else:
-            kind = "regex"
+            # Non-ssot_drift v2.0 scars (e.g. cement_test / astra prose scars):
+            # Never emit raw file paths or prose as regexes; only accept deterministic AST predicates.
+            tm_text = (
+                trigger_matcher.strip()
+                if isinstance(trigger_matcher, str)
+                and not trigger_matcher.strip().startswith("cement_test:")
+                else ""
+            )
+            # Exclude positive remediation fields (antibody_advice, do_instead) so
+            # recommended fixes (e.g. "Use import pathlib") never become forbidden rules.
+            combined_text = "\n".join(
+                str(part).strip()
+                for part in (
+                    tm_text,
+                    merged.get("title") or "",
+                    merged.get("reason") or "",
+                    merged.get("symptom_pattern") or "",
+                    merged.get("symptom") or "",
+                )
+                if part and str(part).strip()
+            )
+            inferred_pred, inferred_pat = _infer_ast_predicate(
+                combined_text,
+                require_prohibition_for_import=True,
+            )
+            if inferred_pred is None:
+                continue
+            ast_predicate = inferred_pred
+            pattern = inferred_pat
+            kind = "ast"
+            exclude_comments = True
 
-        if kind == "regex" and not _is_valid_regex(pattern):
-            malformed_skipped += 1
-            continue
-
+        severity = _normalize_severity(merged.get("severity"), default="P1")
         reason = str(
-            merged.get("reason")
+            merged.get("antibody_advice")
+            or merged.get("do_instead")
+            or merged.get("reason")
+            or merged.get("title")
             or merged.get("summary")
             or merged.get("lesson")
             or merged.get("description")
@@ -667,13 +1186,8 @@ def compile_graveyard_scars(
             or merged.get("expires_utc")
             or merged.get("valid_to"),
             now=ref_now,
-            default_ttl_days=default_ttl_days,
+            default_ttl_days=entry_ttl_days,
         )
-
-        file_globs = _normalize_globs(
-            merged.get("file_globs") or merged.get("owned_globs")
-        )
-        exclude_comments = bool(merged.get("exclude_comments", True))
 
         rule_id = str(
             merged.get("rule_id") or merged.get("scar_id") or merged.get("id") or ""
@@ -695,6 +1209,9 @@ def compile_graveyard_scars(
             expires_at=expires_at,
             file_globs=file_globs,
             exclude_comments=exclude_comments,
+            ttl_waves=ttl_waves,
+            tags=tags,
+            exclude_files=exclude_files,
         )
 
         if rule.is_expired(ref_now):
@@ -917,6 +1434,27 @@ def _evaluate_ast_predicate(
                     )
         return hits
 
+    if pred.startswith("string_collection:"):
+        raw_items = pred[len("string_collection:") :].strip()
+        target_items = tuple(sorted({p.strip() for p in raw_items.split(",") if p.strip()}))
+        if not target_items:
+            return hits
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+                if all(
+                    isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    for elt in node.elts
+                ):
+                    distinct = tuple(sorted({elt.value for elt in node.elts}))
+                    if distinct == target_items:
+                        hits.append(
+                            (
+                                getattr(node, "lineno", 1),
+                                f"Duplicated string collection ({', '.join(target_items)})",
+                            )
+                        )
+        return hits
+
     if pred.startswith("call:"):
         rest = pred[len("call:") :].strip()
         if not rest:
@@ -1096,7 +1634,12 @@ def evaluate_antibodies(
 
         masked_text: str | None = None
 
+        rel_posix_norm = rel_posix.replace("\\", "/")
         for rule in active_rules:
+            if rule.exclude_files and any(
+                rel_posix_norm == ef.replace("\\", "/") for ef in rule.exclude_files
+            ):
+                continue
             if not _matches_globs(rel_posix, resolved.name, rule.file_globs):
                 continue
 

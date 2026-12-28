@@ -653,6 +653,32 @@ def test_manifest_batch_launch_applies_goal_for_l0_and_preserves_swarm_for_l1(
     _write_repo_ops(repo, mission=_sample_rev62_mission())
     _seed_real_capability_hints(repo)
 
+    from datetime import datetime, timedelta, timezone
+    from fractalpus.planner_council.contract import default_contract_path, seal_plan_contract
+
+    _contract = seal_plan_contract(
+        work_id="manifest",
+        repo="acme/demo-repo",
+        base_sha="d43cf294",
+        owned_globs=["src/l0.py", "src/l1.py"],
+        intent="test manifest batch launch goal continuity for L0 and swarm preservation for L1",
+        alternatives_rejected=["single-lane"],
+        invariants=["L0 starts with /goal", "L1 starts with /swarm"],
+        verification=["pytest tests/test_rev62_l0_goal_continuity.py"],
+        consumer_wiring_proof={
+            "producer_paths": ["fractalpus/bus/launch.py"],
+            "runtime_callers": ["cmd_launch"],
+            "autonomic_trigger": "bus launch --manifest",
+        },
+        council_seats=["a1_proposer", "a2_skeptic"],
+        independent_verifier="codex",
+        a2_skeptic_verdict="SEALED",
+        expiry=(datetime.now(timezone.utc) + timedelta(days=7)).isoformat().replace("+00:00", "Z"),
+    )
+    _cpath = default_contract_path(repo, "manifest")
+    _cpath.parent.mkdir(parents=True, exist_ok=True)
+    _cpath.write_text(json.dumps(_contract.to_dict()), encoding="utf-8")
+
     l0_brief = tmp_path / "l0_brief.md"
     l0_brief.write_text("/swarm\n# L0 Manifest Rotation\nRun Rev 62.\n", encoding="utf-8")
     l1_brief = tmp_path / "l1_brief.md"

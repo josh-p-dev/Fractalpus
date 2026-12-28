@@ -28,6 +28,14 @@ DEFAULT_INTERVAL_SECONDS = 2.0
 PERMISSION_RETRY_DELAY_S = 0.025  # 25ms
 THREADPOOL_MIN_FILES = 64
 
+
+def _compute_status_reader_workers(total_files: int) -> int:
+    """Scale ThreadPoolExecutor worker count from host CPU headroom with no hardcoded cap."""
+    if total_files <= 1:
+        return 1
+    cpu_headroom = max(1, (os.cpu_count() or 4) * 4)
+    return min(total_files, cpu_headroom)
+
 JSONL_STREAMS = (
     "routing_ledger.jsonl",
     "cognitive_traces.jsonl",
@@ -665,15 +673,39 @@ def read_status(
     jsonl_results: list[tuple[list[dict[str, Any]], int, str, str | None]] = []
     stream_paths = [ops_path / stream_name for stream_name in JSONL_STREAMS] if include_telemetry else []
 
-    if len(shift_files) + len(stream_paths) >= THREADPOOL_MIN_FILES:
+    total_files = len(shift_files) + len(stream_paths)
+    if total_files >= THREADPOOL_MIN_FILES:
         import concurrent.futures
 
-        max_workers = min(16, len(shift_files) + len(stream_paths))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            shift_futs = [pool.submit(_read_json_file, item[1], cache=cache) for item in shift_files]
-            jsonl_futs = [pool.submit(_read_jsonl_tail, sp, cache=cache) for sp in stream_paths]
-            shift_reads = [f.result() for f in shift_futs]
-            jsonl_results = [f.result() for f in jsonl_futs]
+        max_workers = _compute_status_reader_workers(total_files)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                shift_futs = [pool.submit(_read_json_file, item[1], cache=cache) for item in shift_files]
+                jsonl_futs = [pool.submit(_read_jsonl_tail, sp, cache=cache) for sp in stream_paths]
+                shift_reads = [f.result() for f in shift_futs]
+                jsonl_results = [f.result() for f in jsonl_futs]
+            # Retry only transient descriptor-exhaustion (EMFILE/ENFILE) reads serially after pool drains.
+            def _is_fd_exhaustion(detail: str | None) -> bool:
+                if not detail:
+                    return False
+                low = detail.lower()
+                return "too many open files" in low or "emfile" in low or "enfile" in low
+
+            shift_reads = [
+                _read_json_file(shift_files[idx][1], cache=cache)
+                if res[1] == "error" and _is_fd_exhaustion(res[2])
+                else res
+                for idx, res in enumerate(shift_reads)
+            ]
+            jsonl_results = [
+                _read_jsonl_tail(stream_paths[idx], cache=cache)
+                if res[2] == "error" and _is_fd_exhaustion(res[3])
+                else res
+                for idx, res in enumerate(jsonl_results)
+            ]
+        except RuntimeError:
+            shift_reads = [_read_json_file(fpath, cache=cache) for _k, fpath in shift_files]
+            jsonl_results = [_read_jsonl_tail(sp, cache=cache) for sp in stream_paths]
     else:
         shift_reads = [_read_json_file(fpath, cache=cache) for _k, fpath in shift_files]
         jsonl_results = [_read_jsonl_tail(sp, cache=cache) for sp in stream_paths]

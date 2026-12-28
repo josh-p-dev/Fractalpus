@@ -28,9 +28,10 @@ _USER_REQUEST_RE = re.compile(
     r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>",
     re.DOTALL | re.IGNORECASE,
 )
+_SYS_MSG_TAG = "SYSTEM_MESSAGE"
 _STRIP_ENVELOPE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL | re.IGNORECASE),
-    re.compile(r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>", re.DOTALL | re.IGNORECASE),
+    re.compile(f"<{_SYS_MSG_TAG}>.*?</{_SYS_MSG_TAG}>", re.DOTALL | re.IGNORECASE),
 )
 _ACTIVE_WORKSPACES_RE = re.compile(
     r"Active Workspaces:\s*((?:\s*-\s*[^\r\n]+\r?\n?)+)",

@@ -140,12 +140,13 @@ _BUILTIN_HARVESTER_LOADERS: dict[str, Callable[[], Any]] = {
 }
 
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_SYS_MSG_TAG_NAME = "SYSTEM_MESSAGE"
 _AUTOMATED_BOILERPLATE_PREFIXES: tuple[str, ...] = (
     "[SHIFT_HANDOFF",
     "[HANDOFF_ACK]",
     "[HEARTBEAT_SUPERVISOR",
     "[SHIFT_ROTATION_TRIGGER]",
-    "<SYSTEM_MESSAGE>",
+    "<" + _SYS_MSG_TAG_NAME + ">",
     "[PR_READY]",
     "[BOOTSTRAP-TO-OFFICIAL-L0]",
 )

@@ -38,7 +38,6 @@ _DEFAULT_TOPOLOGY: dict[str, Any] = {
     "l2_enforce_mode": "nudge",
     "adaptive_depth": False,
     "sprint_max_files": 3,
-    "sniper_max_files": 10,
     "direct_l1_cos_ops": True,
     "readonly_exempt_roles": [
         "researcher",
@@ -198,18 +197,6 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
         val_soft = raw.get("l2_direct_edit_soft_limit")
         if isinstance(val_soft, int) and not isinstance(val_soft, bool) and val_soft >= 0:
             merged["l2_direct_edit_soft_limit"] = val_soft
-    for _candidate_sniper_max in (
-        raw_cfg_topo.get("sniper_max_files"),
-        raw.get("sniper_max_files"),
-        raw_cfg_adaptive.get("sniper_max_files"),
-    ):
-        if (
-            isinstance(_candidate_sniper_max, int)
-            and not isinstance(_candidate_sniper_max, bool)
-            and _candidate_sniper_max >= 1
-        ):
-            merged["sniper_max_files"] = _candidate_sniper_max
-            break
     raw_direct_l1_cos_ops = raw_cfg_adaptive.get("direct_l1_cos_ops")
     if isinstance(raw_direct_l1_cos_ops, bool):
         merged["direct_l1_cos_ops"] = raw_direct_l1_cos_ops

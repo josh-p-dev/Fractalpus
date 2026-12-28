@@ -716,10 +716,12 @@ def _is_bootstrap_exempt_path(norm_rel_path: str) -> bool:
         return False
     if p == ".ops" or p.startswith(".ops/") or "/.ops/" in p:
         return True
+    if p == "briefs" or p.startswith("briefs/") or "/briefs/" in p:
+        return True
     base = p.rsplit("/", 1)[-1]
     if base in _BOOTSTRAP_BASENAMES:
         return True
-    if base.startswith("shift_handoff."):
+    if base.startswith("shift_handoff.") or base.endswith("_brief.md") or base == "deliverable.md":
         return True
     return False
 

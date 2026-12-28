@@ -185,7 +185,7 @@ def _resolve_conversation_level(payload: dict[str, Any]) -> str:
         if norm is not None:
             return norm
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
-    conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
+    conv_id = _resolve_conv_id(payload)
     art_dir = payload.get("artifactDirectoryPath")
     art_path = Path(art_dir) if isinstance(art_dir, str) and art_dir.strip() else None
     ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
@@ -268,36 +268,20 @@ def _resolve_brain_dir() -> Path:
 
 
 def _extract_explicit_conv_id(payload: dict[str, Any]) -> str:
-    """Extract CID from any known payload key, nested metadata, brain path, or env var."""
-    for key in _CID_PAYLOAD_KEYS:
-        val = payload.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    for container_key in ("metadata", "context", "conversation", "session"):
-        sub = payload.get(container_key)
-        if isinstance(sub, dict):
-            for key in _CID_PAYLOAD_KEYS + ("id",):
-                val = sub.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
-    for path_key in ("artifactDirectoryPath", "artifact_dir", "transcriptPath", "transcript_path"):
-        pval = payload.get(path_key)
-        if isinstance(pval, str) and pval.strip():
-            m = _BRAIN_CID_RE.search(pval)
-            if m:
-                return m.group(1)
-    for env_key in _CID_ENV_VARS:
-        ev = os.environ.get(env_key, "").strip()
-        if ev:
-            return ev
-    return ""
+    """Extract CID via the single canonical resolver in ``_hook_envelope``."""
+    return _hook_envelope.resolve_canonical_identity(payload, allow_session_binding=False).cid
 
 
-def _discover_active_conv_id_from_shifts(payload: dict[str, Any]) -> str:
-    """Fallback when Antigravity omits CID/transcript: match most-recently-active shift card transcript for cwd."""
-    brain_dir = _resolve_brain_dir()
-    if not brain_dir.is_dir():
-        return ""
+def _resolve_conv_id(payload: dict[str, Any]) -> str:
+    """Resolve canonical conversation/session identifier; never guesses globally or returns ``'default'``."""
+    ident = _hook_envelope.resolve_canonical_identity(payload, allow_session_binding=True)
+    return ident.cid if ident.status == "ok" else ""
+
+
+def _is_managed_session(payload: dict[str, Any]) -> bool:
+    """Return True for managed shifts (`FRACTALPUS_MANAGED_SHIFT` or active `.ops/shifts/*.json`)."""
+    if os.environ.get("FRACTALPUS_MANAGED_SHIFT", "").strip().lower() in _TRUTHY_ENV_VALUES:
+        return True
     cwd_candidates: list[Path] = []
     raw_cwd = payload.get("cwd")
     if isinstance(raw_cwd, str) and raw_cwd.strip():
@@ -309,20 +293,17 @@ def _discover_active_conv_id_from_shifts(payload: dict[str, Any]) -> str:
                 if isinstance(item, str) and item.strip():
                     cwd_candidates.append(Path(item.strip()))
     if not cwd_candidates:
-        return ""
+        return False
 
     shift_dirs: list[Path] = []
-    norm_cwds: set[str] = set()
     for c in cwd_candidates:
         try:
             resolved_c = c.resolve()
         except OSError:
             resolved_c = c
-        norm_cwds.add(os.path.normcase(str(resolved_c)))
         sd = resolved_c / ".ops" / "shifts"
         if sd.is_dir() and sd not in shift_dirs:
             shift_dirs.append(sd)
-        # Also check primary repo .ops/shifts when cwd is a sibling git worktree
         git_marker = resolved_c / ".git"
         if git_marker.is_file():
             try:
@@ -331,21 +312,12 @@ def _discover_active_conv_id_from_shifts(payload: dict[str, Any]) -> str:
                     gd = Path(gtxt.split(":", 1)[1].strip())
                     if not gd.is_absolute():
                         gd = (resolved_c / gd).resolve()
-                    # <main_repo>/.git/worktrees/<wt_name> -> <main_repo>
                     if gd.parent.name.lower() == "worktrees" and gd.parent.parent.name.lower() == ".git":
                         main_sd = gd.parent.parent.parent / ".ops" / "shifts"
                         if main_sd.is_dir() and main_sd not in shift_dirs:
                             shift_dirs.append(main_sd)
             except OSError:
                 pass
-
-    if not shift_dirs:
-        return ""
-
-    best_exact_cid = ""
-    best_exact_mtime = -1.0
-    best_any_cid = ""
-    best_any_mtime = -1.0
 
     for sd in shift_dirs:
         try:
@@ -368,49 +340,16 @@ def _discover_active_conv_id_from_shifts(payload: dict[str, Any]) -> str:
                 or card.get("active") is False
             ):
                 continue
-            cid = str(card.get("cid") or card.get("conversation_id") or "").strip()
-            if not cid:
-                continue
-            tr_cand = brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
-            try:
-                if not tr_cand.is_file():
-                    continue
-                mtime = tr_cand.stat().st_mtime
-            except OSError:
-                continue
-            card_wt_matched = False
-            for wk in ("worktree", "workspace_root", "repo_root", "cwd"):
-                raw_w = card.get(wk)
-                if isinstance(raw_w, str) and raw_w.strip():
-                    try:
-                        nw = os.path.normcase(str(Path(raw_w.strip()).resolve()))
-                    except OSError:
-                        nw = os.path.normcase(raw_w.strip())
-                    if nw in norm_cwds:
-                        card_wt_matched = True
-                        break
-            if card_wt_matched and mtime > best_exact_mtime:
-                best_exact_mtime = mtime
-                best_exact_cid = cid
-            elif mtime > best_any_mtime:
-                best_any_mtime = mtime
-                best_any_cid = cid
-
-    return best_exact_cid or best_any_cid
+            if str(card.get("cid") or card.get("conversation_id") or "").strip():
+                return True
+    return False
 
 
-def _resolve_conv_id(payload: dict[str, Any]) -> str:
-    """Resolve conversation/session identifier consistently across hook handlers."""
-    explicit = _extract_explicit_conv_id(payload)
-    if explicit:
-        return explicit
-    discovered = _discover_active_conv_id_from_shifts(payload)
-    if discovered:
-        return discovered
-    return "default"
-
-
-def _find_transcript_path(payload: dict[str, Any]) -> str | None:
+def _find_transcript_path(payload: dict[str, Any], *, cid: str | None = None) -> str | None:
+    ident = _hook_envelope.resolve_canonical_identity(payload, allow_session_binding=True)
+    if ident.status == "conflict":
+        return None
+    eff_cid = cid if cid is not None else (ident.cid if ident.status == "ok" else "")
     p = payload.get("transcriptPath") or payload.get("transcript_path")
     if isinstance(p, str) and p.strip() and Path(p).is_file():
         return p
@@ -425,9 +364,8 @@ def _find_transcript_path(payload: dict[str, Any]) -> str | None:
         for c in candidates:
             if c.is_file():
                 return str(c)
-    cid = _resolve_conv_id(payload)
-    if cid and cid != "default":
-        c = _resolve_brain_dir() / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    if eff_cid and eff_cid.lower() not in ("default", "unknown"):
+        c = _resolve_brain_dir() / eff_cid / ".system_generated" / "logs" / "transcript.jsonl"
         try:
             if c.is_file():
                 return str(c)
@@ -436,19 +374,23 @@ def _find_transcript_path(payload: dict[str, Any]) -> str | None:
     return p if isinstance(p, str) and p.strip() else None
 
 
-def _state_path(payload: dict[str, Any]) -> Path:
+def _state_path(payload: dict[str, Any], *, cid: str | None = None) -> Path | None:
+    """Return strictly per-CID high-water state path, or None when identity is unknown/conflicting."""
+    eff_cid = cid if cid is not None else _resolve_conv_id(payload)
+    if not eff_cid or eff_cid.lower() in ("default", "unknown"):
+        return None
     art = payload.get("artifactDirectoryPath") or payload.get("artifact_dir")
     if isinstance(art, str) and art.strip():
         return Path(art) / "scratch" / ".fractalpus_shift_state.json"
-    cid = _resolve_conv_id(payload)
-    if cid and cid != "default":
-        brain_cid_dir = _resolve_brain_dir() / cid
-        try:
-            if brain_cid_dir.is_dir():
-                return brain_cid_dir / "scratch" / ".fractalpus_shift_state.json"
-        except OSError:
-            pass
-    safe = _hook_envelope.safe_cid(cid)
+    brain_cid_dir = _resolve_brain_dir() / eff_cid
+    try:
+        if brain_cid_dir.is_dir():
+            return brain_cid_dir / "scratch" / ".fractalpus_shift_state.json"
+    except OSError:
+        pass
+    safe = _hook_envelope.safe_cid(eff_cid)
+    if not safe or safe.lower() in ("default", "unknown"):
+        return None
     return Path(tempfile.gettempdir()) / f"fractalpus_shift_state_{safe}.json"
 
 
@@ -1141,26 +1083,45 @@ def _is_allowed_command(command: str) -> bool:
     return True
 
 
-_ZONE_RANK = {"green": 0, "yellow": 1, "red": 2}
+_ZONE_RANK = {"unknown": -1, "green": 0, "yellow": 1, "red": 2}
 
 
 def _evaluate_shift(
     payload: dict[str, Any], now: float | None = None, *, turn_start: bool = False,
 ) -> tuple[str, list[str], str, bool]:
-    """Persist one decision. Only turn starts consume the YELLOW reminder."""
+    """Persist one per-CID decision. Never persists shared ``default`` GREEN on unknown identity."""
+    ident = _hook_envelope.resolve_canonical_identity(payload, allow_session_binding=True)
     tier = _resolve_conversation_level(payload)
+    if ident.status == "conflict":
+        return "unknown", [f"identity_conflict: {ident.reason}"], tier, turn_start
+    if ident.status != "ok" or not ident.cid:
+        return "unknown", ["identity_unavailable"], tier, False
+
+    cid = ident.cid
     thresholds = _load_thresholds(payload.get("cwd"), level=tier)
-    cid = _resolve_conv_id(payload)
-    sf = _state_path(payload)
-    tr_path = _find_transcript_path(payload)
+    sf = _state_path(payload, cid=cid)
+    if sf is None:
+        return "unknown", ["identity_unavailable"], tier, False
+    tr_path = _find_transcript_path(payload, cid=cid)
     steps = _safe_nonneg_int(payload.get("initialNumSteps") or payload.get("step_count"))
 
     with _state_lock(sf):
         state = _load_state_file(sf)
-        entry = state.setdefault(cid, {})
+        # Keep strictly per-CID high-water state (never share a 'default' bucket).
+        raw_entry = state.get(cid)
+        entry: dict[str, Any] = dict(raw_entry) if isinstance(raw_entry, dict) else {}
         stats, scan = _inspect_transcript(tr_path, time.time() if now is None else now, entry)
         entry["scan"] = scan
         steps = max(steps, _safe_nonneg_int(entry.get("max_steps")))
+        has_any_telemetry = (
+            bool(stats.get("has_transcript"))
+            or steps > 0
+            or str(entry.get("last_zone") or "").strip().lower() in ("green", "yellow", "red")
+            or str(entry.get("level") or "").strip().lower() in ("green", "yellow", "red")
+        )
+        if not has_any_telemetry:
+            return "unknown", ["telemetry_unavailable"], tier, False
+
         zone, reasons = evaluate_staleness(
             initial_num_steps=steps, transcript_stats=stats, thresholds=thresholds,
         )
@@ -1174,7 +1135,7 @@ def _evaluate_shift(
         # for the whole conversation, even when the transcript is omitted.
         for field in ("level", "last_zone"):
             previous = str(entry.get(field)).lower()
-            if _ZONE_RANK.get(previous, 0) > _ZONE_RANK[zone]:
+            if _ZONE_RANK.get(previous, -1) > _ZONE_RANK.get(zone, -1):
                 zone = previous
                 reasons = entry.get("last_reasons") or [f"persisted_state={zone}"]
 
@@ -1182,6 +1143,7 @@ def _evaluate_shift(
         emit = (zone == "red") or (turn_start and zone == "yellow")
         entry["level"] = zone
         _update_entry_telemetry(entry, eff_steps=steps, tstats=stats, zone=zone, reasons=reasons)
+        state = {cid: entry}
         _atomic_write(sf, state)
         return zone, reasons, tier, emit
 
@@ -1197,8 +1159,48 @@ def get_live_staleness_status(
         return "unknown", []
 
 
+def _is_allowed_diagnostic_or_handoff_action(tool_name_lower: str, tool_args: dict[str, Any]) -> bool:
+    """Allow diagnostics, recovery, drain, and handoff operations when RED or UNKNOWN (managed)."""
+    if tool_name_lower in ("read_file", "view_file"):
+        return True
+    if tool_name_lower == "send_message":
+        msg_body = str(tool_args.get("Message") or tool_args.get("message") or "")
+        msg_upper = msg_body.upper()
+        if any(marker in msg_upper for marker in _ROTATION_SEND_MESSAGE_MARKERS):
+            return True
+    if tool_name_lower == "manage_task":
+        action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
+        if action in ("list", "status"):
+            return True
+    if tool_name_lower == "manage_subagents":
+        action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
+        if action == "list":
+            return True
+    if tool_name_lower == "swarm":
+        action = str(tool_args.get("action") or tool_args.get("Action") or "").strip().lower()
+        if action in ("status", "kill"):
+            return True
+    if tool_name_lower in (
+        "edit_file",
+        "write_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_to_file",
+    ):
+        keys = ("TargetFile", "target_file", "Path", "path", "file_path", "filePath", "target_path")
+        targets = [tool_args[key] for key in keys if key in tool_args]
+        if targets and all(isinstance(path, str) and _is_allowed_handoff_file(path) for path in targets):
+            return True
+    if tool_name_lower in ("run_command", "bash", "execute_command", "powershell", "pwsh", "shell", "cmd", "terminal"):
+        keys = ("CommandLine", "command", "cmd", "script", "Script")
+        commands = [tool_args[key] for key in keys if key in tool_args]
+        if commands and all(isinstance(cmd, str) and _is_allowed_command(cmd) for cmd in commands):
+            return True
+    return False
+
+
 def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
-    """PreToolUse hook: allows at GREEN/YELLOW, HARD-BLOCKS non-handoff actions at RED."""
+    """PreToolUse hook: allows at GREEN/YELLOW, restricts mutations on RED or managed UNKNOWN."""
     if _is_staleness_block_disabled():
         return {}
     event = _hook_envelope.parse_hook_event(
@@ -1229,58 +1231,27 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
             system_message=yellow_msg,
         )
 
+    if level == "unknown":
+        if _is_managed_session(payload) and not _is_allowed_diagnostic_or_handoff_action(tool_name_lower, tool_args):
+            reason_msg = (
+                f"[FRACTALPUS SHIFT-STALENESS WATCHDOG: UNKNOWN — FAIL-SAFE]\n"
+                f"Tool {tool_name!r} blocked in managed session: canonical conversation identity "
+                f"or shift telemetry is unavailable ({', '.join(reasons)}). "
+                "Diagnostics, recovery, and handoff actions remain allowed."
+            )
+            return _hook_envelope.format_hook_response(
+                decision="deny",
+                reason=reason_msg,
+                harness=event.harness,
+                event_type=_hook_envelope.EventType.PRE_TOOL_USE,
+            )
+        return {}
+
     if level != "red":
         return {}
 
-    # At RED: check if operation is an allowlisted drain or handoff action
-    # 1. read_file
-    if tool_name_lower == "read_file":
+    if _is_allowed_diagnostic_or_handoff_action(tool_name_lower, tool_args):
         return {}
-
-    # 2. send_message (allowed at RED ONLY for explicit shift-rotation messages)
-    if tool_name_lower == "send_message":
-        msg_body = str(tool_args.get("Message") or tool_args.get("message") or "")
-        msg_upper = msg_body.upper()
-        if any(marker in msg_upper for marker in _ROTATION_SEND_MESSAGE_MARKERS):
-            return {}
-
-    # 3. manage_task list / status
-    if tool_name_lower == "manage_task":
-        action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
-        if action in ("list", "status"):
-            return {}
-
-    # 4. manage_subagents list
-    if tool_name_lower == "manage_subagents":
-        action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
-        if action == "list":
-            return {}
-
-    # 5. swarm status / kill
-    if tool_name_lower == "swarm":
-        action = str(tool_args.get("action") or tool_args.get("Action") or "").strip().lower()
-        if action in ("status", "kill"):
-            return {}
-
-    # 6. File mutating tools (allowed strictly on handoff/continuity files)
-    if tool_name_lower in (
-        "edit_file",
-        "write_file",
-        "replace_file_content",
-        "multi_replace_file_content",
-        "write_to_file",
-    ):
-        keys = ("TargetFile", "target_file", "Path", "path", "file_path", "filePath", "target_path")
-        targets = [tool_args[key] for key in keys if key in tool_args]
-        if targets and all(isinstance(path, str) and _is_allowed_handoff_file(path) for path in targets):
-            return {}
-
-    # 7. Safe command execution
-    if tool_name_lower in ("run_command", "bash", "execute_command", "powershell", "pwsh", "shell", "cmd", "terminal"):
-        keys = ("CommandLine", "command", "cmd", "script", "Script")
-        commands = [tool_args[key] for key in keys if key in tool_args]
-        if commands and all(isinstance(cmd, str) and _is_allowed_command(cmd) for cmd in commands):
-            return {}
 
     # Hard block everything else at RED
     reason_msg = (

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import errno
+import socket
+
 from ._shared import (
     Any,
     ErrorClass,
@@ -171,6 +174,40 @@ def check_cs_backpressure(*, ops_dir: pathlib.Path | str | None = None) -> float
         return 0.0
 
 
+def _is_definite_pre_delivery_error(exc: BaseException) -> bool:
+    """Return True strictly when a failure occurred before the server could process the request."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (401, 403)
+    if isinstance(exc, (ConnectionRefusedError, socket.gaierror)):
+        return True
+    if isinstance(exc, OSError):
+        err_no = getattr(exc, "errno", None)
+        winerr = getattr(exc, "winerror", None)
+        if err_no in (
+            errno.ECONNREFUSED,
+            getattr(errno, "EHOSTUNREACH", -1),
+            getattr(errno, "ENETUNREACH", -1),
+        ):
+            return True
+        if winerr in (10061, 10065, 10051):
+            return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, BaseException) and reason is not exc:
+            return _is_definite_pre_delivery_error(reason)
+    return False
+
+
+def _verify_retry_target_cid(method: str, payload: dict[str, Any]) -> bool:
+    """Verify target conversationId is present and valid UUID before retrying a CID-scoped RPC."""
+    if method != "SendMessage" and "conversationId" not in payload:
+        return True
+    target_cid = str(payload.get("conversationId") or "").strip()
+    if not target_cid:
+        return False
+    return bool(_UUID_RE.match(target_cid))
+
+
 def call_cs(
     method: str,
     payload: dict[str, Any],
@@ -229,9 +266,13 @@ def call_cs(
             )
             return parsed
         except urllib.error.HTTPError as exc:
-            if not refreshed_once and exc.code in (401, 403):
+            if (
+                not refreshed_once
+                and exc.code in (401, 403)
+                and _verify_retry_target_cid(method, payload)
+            ):
                 fresh_addr, fresh_csrf = refresh_cs_credentials(addr, csrf, ops_dir=ops_dir)
-                if fresh_addr and fresh_csrf:
+                if fresh_addr and fresh_csrf and (fresh_addr != addr or fresh_csrf != csrf):
                     if registry is not None and permit is not None:
                         registry.release_without_outcome(permit)
                         outcome_recorded = True
@@ -281,15 +322,25 @@ def call_cs(
                 body=body,
             ) from exc
         except (TimeoutError, urllib.error.URLError, OSError) as exc:
-            if not refreshed_once:
+            definite_pre_delivery = _is_definite_pre_delivery_error(exc)
+            if (
+                definite_pre_delivery
+                and not refreshed_once
+                and _verify_retry_target_cid(method, payload)
+            ):
                 fresh_addr, fresh_csrf = refresh_cs_credentials(addr, csrf, ops_dir=ops_dir)
-                if fresh_addr and fresh_csrf:
+                if fresh_addr and fresh_csrf and (fresh_addr != addr or fresh_csrf != csrf):
                     if registry is not None and permit is not None:
                         registry.release_without_outcome(permit)
                         outcome_recorded = True
                     addr, csrf = fresh_addr, fresh_csrf
                     refreshed_once = True
                     continue
+            if not definite_pre_delivery:
+                try:
+                    setattr(exc, "uncertain_delivery", True)
+                except Exception:
+                    pass
             if registry is not None and ErrorClass is not None:
                 registry.record_failure(
                     cs_circuit_name,
@@ -306,7 +357,10 @@ def call_cs(
                 after=f"rpc_error:{type(exc).__name__}:{method}",
                 receipt_id=f"cs:{method}:err",
                 effective=False,
-                detail={"error_type": type(exc).__name__},
+                detail={
+                    "error_type": type(exc).__name__,
+                    "uncertain_delivery": not definite_pre_delivery,
+                },
             )
             raise
         finally:

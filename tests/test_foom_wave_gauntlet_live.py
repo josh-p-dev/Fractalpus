@@ -92,11 +92,14 @@ class _LoopbackCaptureServer:
                         idx = len(parent.jev_requests)
                     resp = {
                         "call_id": f"jev-loopback-{idx:04d}",
-                        "answered_model": "jev-1.16.0",
+                        "model": "jev-1.16.0",
                         "cost_usd": 0.0005,
-                        "pred_point": [0.5, 0.5],
-                        "pred_bbox": [0.4, 0.4, 0.6, 0.6],
-                        "region_index": 0,
+                        "answers": {
+                            "locate": {
+                                "box": [0.4, 0.4, 0.6, 0.6],
+                                "region_index": 0,
+                            }
+                        },
                     }
                 else:
                     with parent._lock:
@@ -154,20 +157,14 @@ class _LoopbackCaptureServer:
 
 def _polyglot_reference_files_for_seed(tmp_path: Path, seed: int) -> dict[str, str]:
     """Read reference patch files from a temp sandbox without mocking."""
-    try:
-        from benchmarks.polyglot_crucibles.fixtures import load_tasks, materialize_sandbox
-    except ImportError:
-        return {}
-    tasks = load_tasks()
-    if not tasks:
-        return {}
-    task = tasks[seed % len(tasks)]
-    sandbox = materialize_sandbox(task, tmp_path / "ref_sandbox")
-    ref_patch = getattr(task, "reference_patch", None)
-    if isinstance(ref_patch, dict):
-        return {str(k): str(v) for k, v in ref_patch.items()}
-    _ = sandbox
-    return {}
+    from benchmarks.polyglot_crucibles.fixtures import materialize_sandbox
+
+    sandbox = materialize_sandbox("python", tmp_path / "ref_sandbox", seed=seed)
+    patched = sandbox.reference_patch(sandbox.root_dir)
+    return {
+        str(rel): (sandbox.root_dir / str(rel)).read_text(encoding="utf-8")
+        for rel in patched
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -317,9 +314,9 @@ def test_live_mode_loopback_server_executes_all_three_arenas(
     poly_treat = [
         r for r in treat_rows if r["arena_id"] == "polyglot_coding"
     ]
-    if fix_files and poly_treat:
-        assert any(r["passed"] is True for r in poly_treat)
-        assert any(r["metadata"].get("postflight_exit_code") == 0 for r in poly_treat)
+    assert fix_files and poly_treat
+    assert any(r["passed"] is True for r in poly_treat)
+    assert any(r["metadata"].get("postflight_exit_code") == 0 for r in poly_treat)
 
     repo_rows = [r for r in rows if r["arena_id"] == "repo_transfer"]
     assert all(r["metadata"].get("tamper_rejected") is True for r in repo_rows)
@@ -471,6 +468,109 @@ def test_reconcile_retire_interventions_is_idempotent(tmp_path: Path) -> None:
     assert second["processed_count"] == 0
     assert second["already_reconciled_skipped"] == 2
     assert len(InterventionBridge(repo_root=tmp_path).load_history()) == 2
+
+
+def test_astra_p1_regressions_wave_scorecard_and_reconciler(tmp_path: Path) -> None:
+    """Regression coverage for Astra P1s: shared exec_id, unverified_effective, wave filter, nested blocks, timeouts."""
+    ops_dir = tmp_path / ".ops"
+    (ops_dir / "rsi").mkdir(parents=True)
+    (ops_dir / "eval").mkdir(parents=True)
+    (ops_dir / "pre_pr_receipts").mkdir(parents=True)
+
+    # 1. Shared execution_id across 2 distinct organs + 1 explicitly unverified effect + 1 W1 latency event
+    ledger_rows = [
+        {
+            "organ_id": "organ.alpha",
+            "state": "effective",
+            "execution_id": "shared-exec-1",
+            "wave_id": "wave-2",
+            "latency_ms": 15.0,
+            "provenance": {"source": "live_execution"},
+            "detail": {
+                "decision_effect_state": "EFFECTIVE",
+                "operational_credit": 1.0,
+                "files_checked": 2,
+                "blocked": True,
+            },
+        },
+        {
+            "organ_id": "organ.beta",
+            "state": "effective",
+            "execution_id": "shared-exec-1",
+            "wave_id": "wave-2",
+            "latency_ms": 25.0,
+            "provenance": {"source": "live_execution"},
+            "detail": {
+                "unverified_effective": True,
+                "decision_effect_state": "INVOKED",
+                "operational_credit": 0.0,
+                "evidence": {"receipt_id": "auto-gen-id"},
+                "files_checked": 2,
+            },
+        },
+        {
+            "organ_id": "organ.gamma",
+            "state": "invoked",
+            "execution_id": "w1-only-exec",
+            "wave_id": "wave-1",
+            "latency_ms": 42.0,
+            "provenance": {"source": "live_execution"},
+            "detail": {"files_checked": 1},
+        },
+    ]
+    (ops_dir / "capability_ledger.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in ledger_rows) + "\n", encoding="utf-8"
+    )
+    # W1 dry-run perturbation must not leak into wave-2
+    (ops_dir / "eval" / "perturbation_receipts.jsonl").write_text(
+        json.dumps({"wave_id": "wave-1", "dry_run": True, "passed": True}) + "\n",
+        encoding="utf-8",
+    )
+
+    sc = compute_wave_scorecard(tmp_path, wave_id="wave-2", ops_dir=ops_dir)
+    assert sc["live_invoked_organs_count"] == 2
+    assert sc["live_effective_organs_count"] == 1
+    assert sc["organ_effective_ratio"] == 0.5
+    assert sc["perturbation_pass_rate"] is None
+
+    # 2. Timed-out Astra receipt with 0 findings must NOT earn prevention credit;
+    #    nested detail.blocked=True with paired execution_id produces exactly 1 candidate.
+    (ops_dir / "pre_pr_receipts" / "timeout.json").write_text(
+        json.dumps({"verdict": "FAIL", "exit_code": 124, "timed_out": True, "findings": []}),
+        encoding="utf-8",
+    )
+    rec = reconcile_retire_interventions(tmp_path, conversation_id="conv-p1")
+    assert rec["prevented_disasters"] == 1
+
+    # 3. Repeated wave_scorecard snapshots must NOT multiply prevented_disaster_credits
+    from fractalpus.vitals.scoreboard_publisher import collect_scoreboard_metrics
+
+    (ops_dir / "rsi" / "wave_scorecard.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"wave_id": "wave-2", "prevented_disaster_credits": 1, "verified_pr_merges": 1}),
+                json.dumps({"wave_id": "wave-2", "prevented_disaster_credits": 1, "verified_pr_merges": 1}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    scanned = collect_scoreboard_metrics(ops_dir)["wave_scorecard"]
+    assert scanned["prevented_disaster_credits"] == 1
+
+    # 4. verify_receipt_chain rejects malformed live_verified receipt with only {"response_sha256": "x"}
+    from benchmarks.gauntlet.contracts import GENESIS_SHA256, compute_receipt_sha256
+
+    bad_row = {
+        "schema_version": GAUNTLET_RECEIPT_SCHEMA,
+        "prev_sha256": GENESIS_SHA256,
+        "provenance": "live_execution",
+        "live_verified": True,
+        "metadata": {"response_sha256": "x"},
+    }
+    bad_row["receipt_sha256"] = compute_receipt_sha256(bad_row, GENESIS_SHA256)
+    ok, err = verify_receipt_chain([bad_row])
+    assert not ok and err is not None
 
 
 def test_scoreboard_publisher_5of5_measured_and_legible_net_anomalies(

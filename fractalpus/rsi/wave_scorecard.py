@@ -406,9 +406,11 @@ def _git_commit_utc(
 
 def _is_canonical_effective(row: Mapping[str, Any], detail: Mapping[str, Any]) -> bool:
     """Return True if a live ledger row represents a verified canonical DecisionEffectV1 effect."""
-    # Strict anti-theater rejections
+    # Strict anti-theater & explicit unverified rejections FIRST (before any fallback evidence)
     for container in (row, detail):
         if container.get("effective") is False or container.get("effective") == 0:
+            return False
+        if container.get("unverified_effective") is True or container.get("verified") is False:
             return False
         for flag in ("dry_run", "fixture", "synthetic_test"):
             if container.get(flag) is True:
@@ -416,6 +418,10 @@ def _is_canonical_effective(row: Mapping[str, Any], detail: Mapping[str, Any]) -
         eff_state = str(container.get("effectiveness_state") or "").strip().lower()
         de_state = str(container.get("decision_effect_state") or "").strip().lower()
         if eff_state in _REJECTED_EFFECT_STATES or de_state in _REJECTED_EFFECT_STATES:
+            return False
+        if eff_state in {"unverified", "not_verified", "invoked"}:
+            return False
+        if de_state in {"invoked", "unverified", "not_verified"}:
             return False
 
     state = str(row.get("state") or "").strip().lower()
@@ -437,8 +443,8 @@ def _is_canonical_effective(row: Mapping[str, Any], detail: Mapping[str, Any]) -
                 if "before" in delta and "after" in delta and delta.get("before") != delta.get("after"):
                     return True
         op_credit = _as_float(detail.get("operational_credit"), default=None)
-        if op_credit is not None and op_credit > 0:
-            return True
+        if op_credit is not None:
+            return op_credit > 0
         evidence = detail.get("evidence")
         if isinstance(evidence, Mapping) and str(evidence.get("receipt_id") or "").strip():
             return True
@@ -483,8 +489,9 @@ def _compute_pr_merge_kpi(
             if commit_min >= 0.0:
                 commit_to_merge.append(commit_min)
 
+    historical_git_pr_estimate = 0
     if counted == 0 and fallback_to_git and (wave_id is None or wave_id == "wave-current"):
-        counted = _git_merged_pr_count(repo_root)
+        historical_git_pr_estimate = _git_merged_pr_count(repo_root)
 
     return {
         "median_pr_open_to_merge_min": round(statistics.median(open_to_merge), 2)
@@ -493,6 +500,7 @@ def _compute_pr_merge_kpi(
         "first_commit_to_merge_min": round(statistics.median(commit_to_merge), 2)
         if commit_to_merge
         else None,
+        "historical_git_pr_estimate": historical_git_pr_estimate,
         "merged_pr_count": counted,
     }
 
@@ -557,32 +565,39 @@ def _compute_organ_effectiveness_kpi(
 
         known_organs.add(organ)
         exec_id = str(row.get("execution_id") or "").strip()
+        exec_key = (organ, exec_id) if exec_id else None
 
         savings = _observed_savings(row)
         has_legacy_benefit = bool(savings) or violations_caught > 0 or blocked
         has_canonical_effect = _is_canonical_effective(row, detail)
-        has_verified_benefit = has_legacy_benefit or has_canonical_effect
+        explicitly_unverified = (
+            row.get("unverified_effective") is True
+            or detail.get("unverified_effective") is True
+            or str(detail.get("decision_effect_state") or row.get("decision_effect_state") or "").strip().upper()
+            in {"INVOKED", "UNVERIFIED"}
+        )
+        has_verified_benefit = (not explicitly_unverified) and (has_legacy_benefit or has_canonical_effect)
 
         if state == "effective":
-            # Avoid double-counting an effective row as a second invocation when its execution_id was invoked.
-            if not exec_id or exec_id not in seen_invoked_exec_ids:
+            # Avoid double-counting an effective row as a second invocation when (organ, execution_id) was invoked.
+            if exec_key is None or exec_key not in seen_invoked_exec_ids:
                 organ_invoked[organ] = organ_invoked.get(organ, 0) + 1
                 live_invoked_events += 1
-                if exec_id:
-                    seen_invoked_exec_ids.add(exec_id)
+                if exec_key is not None:
+                    seen_invoked_exec_ids.add(exec_key)
         else:
-            if not exec_id or exec_id not in seen_invoked_exec_ids:
+            if exec_key is None or exec_key not in seen_invoked_exec_ids:
                 organ_invoked[organ] = organ_invoked.get(organ, 0) + 1
                 live_invoked_events += 1
-                if exec_id:
-                    seen_invoked_exec_ids.add(exec_id)
+                if exec_key is not None:
+                    seen_invoked_exec_ids.add(exec_key)
 
         if has_verified_benefit:
-            if not exec_id or exec_id not in seen_effective_exec_ids:
+            if exec_key is None or exec_key not in seen_effective_exec_ids:
                 organ_effective[organ] = organ_effective.get(organ, 0) + 1
                 live_effective_events += 1
-                if exec_id:
-                    seen_effective_exec_ids.add(exec_id)
+                if exec_key is not None:
+                    seen_effective_exec_ids.add(exec_key)
 
     live_invoked_organs = len(organ_invoked)
     live_effective_organs = min(len(organ_effective), live_invoked_organs)
@@ -870,11 +885,17 @@ def _emit_rsi_decision_effect(
 def _compute_foom_dimensions(
     ledger_events: Sequence[Mapping[str, Any]],
     ops_dir: Path,
+    *,
+    wave_id: str | None = None,
 ) -> dict[str, Any]:
     """Compute optional FOOM dimensions strictly from real receipts (never fabricated)."""
     latencies: list[float] = []
     for row in ledger_events:
-        if not isinstance(row, Mapping) or not _is_live_event(row):
+        if (
+            not isinstance(row, Mapping)
+            or not _is_live_event(row)
+            or not _is_non_synthetic_record(row, wave_id=wave_id)
+        ):
             continue
         detail = row.get("detail") if isinstance(row.get("detail"), Mapping) else {}
         ms = _as_float(row.get("latency_ms"), default=None)
@@ -906,7 +927,11 @@ def _compute_foom_dimensions(
                 )
 
     perturbation_pass_rate: float | None = None
-    pert_rows = _read_jsonl(ops_dir / "eval" / "perturbation_receipts.jsonl")
+    pert_rows = [
+        r
+        for r in _read_jsonl(ops_dir / "eval" / "perturbation_receipts.jsonl")
+        if _is_non_synthetic_record(r, wave_id=wave_id)
+    ]
     if pert_rows:
         passed = sum(
             1
@@ -916,7 +941,11 @@ def _compute_foom_dimensions(
         perturbation_pass_rate = round(passed / len(pert_rows), 4)
 
     generational_e_value: float | None = None
-    eval_rows = _read_jsonl(ops_dir / "eval" / "e_value_receipts.jsonl")
+    eval_rows = [
+        r
+        for r in _read_jsonl(ops_dir / "eval" / "e_value_receipts.jsonl")
+        if _is_non_synthetic_record(r, wave_id=wave_id)
+    ]
     if eval_rows:
         for r in reversed(eval_rows):
             ev = _as_float(r.get("e_value") or r.get("generational_e_value"), default=None)
@@ -1010,7 +1039,7 @@ def compute_wave_scorecard(
     )
     kpi5 = _compute_reap_false_positive_kpi(eff_reaps, wave_id=eff_wave_id)
     kpi6 = _compute_zero_dollar_smartscript_kpi(eff_ss, eff_mech, wave_id=eff_wave_id)
-    foom_dims = _compute_foom_dimensions(eff_ledger, resolved_ops)
+    foom_dims = _compute_foom_dimensions(eff_ledger, resolved_ops, wave_id=eff_wave_id)
 
     scorecard = {
         "schema_version": SCHEMA_VERSION,

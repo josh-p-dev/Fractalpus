@@ -426,7 +426,9 @@ def _scan_wave_scorecards(ops_dir: Path) -> dict[str, Any]:
             if isinstance(obj.get("prevented_disaster_credits"), (int, float)) and not isinstance(
                 obj.get("prevented_disaster_credits"), bool
             ):
-                total_prevented += int(obj["prevented_disaster_credits"])
+                # wave_scorecard.jsonl stores cumulative InterventionBridge snapshots;
+                # consume the latest snapshot rather than summing repeated snapshots.
+                total_prevented = int(obj["prevented_disaster_credits"])
                 has_prevented = True
             merge_val = obj.get("merged_pr_count")
             if merge_val is None:
@@ -838,10 +840,22 @@ def _scan_per_organ_effectiveness(ops_dir: Path) -> dict[str, Any]:
                 continue
             bucket = organs.setdefault(organ_id, {"invoked": 0, "effective": 0, "failed": 0})
             state = str(obj.get("state") or obj.get("event_type") or "").strip().lower()
+            detail = obj.get("detail") if isinstance(obj.get("detail"), Mapping) else {}
+            de_state = str(
+                detail.get("decision_effect_state") or obj.get("decision_effect_state") or ""
+            ).strip().upper()
+            explicitly_unverified = (
+                obj.get("unverified_effective") is True
+                or detail.get("unverified_effective") is True
+                or obj.get("effective") is False
+                or detail.get("effective") is False
+                or de_state in {"INVOKED", "UNVERIFIED", "REJECTED", "FAILED", "DOWNGRADED"}
+            )
             if state == "invoked":
                 bucket["invoked"] += 1
             elif state == "effective":
-                bucket["effective"] += 1
+                if not explicitly_unverified:
+                    bucket["effective"] += 1
             elif state in {"failed", "error"}:
                 bucket["failed"] += 1
 

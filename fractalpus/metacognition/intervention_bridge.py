@@ -356,15 +356,22 @@ def _scan_astra_receipts(ops_path: Path) -> list[dict[str, Any]]:
         if not isinstance(payload, dict):
             continue
 
+        if payload.get("timed_out") is True:
+            continue
+        exit_code = payload.get("exit_code")
+        if exit_code is not None and exit_code != 0:
+            continue
+        if str(payload.get("error") or "").strip():
+            continue
+
         verdict = str(payload.get("verdict") or payload.get("status") or "").lower()
         findings = payload.get("findings") or payload.get("catches") or payload.get("blockers") or []
         blockers = payload.get("blockers") or []
         is_pass_verdict = verdict in {"pass", "passed", "ok", "approved", "lgtm"}
-        has_catch = verdict in {"block", "blocked", "fail", "failed", "changes_requested", "reject", "rejected"}
-        if isinstance(blockers, list) and blockers:
-            has_catch = True
-        elif not is_pass_verdict and isinstance(findings, list) and findings:
-            has_catch = True
+        has_substantive_findings = (isinstance(findings, list) and len(findings) > 0) or (
+            isinstance(blockers, list) and len(blockers) > 0
+        )
+        has_catch = (not is_pass_verdict) and has_substantive_findings
         if not has_catch:
             continue
 
@@ -394,6 +401,7 @@ def _scan_capability_ledger_blocks(ops_path: Path) -> list[dict[str, Any]]:
     except OSError:
         return []
 
+    seen_exec_keys: set[tuple[str, str]] = set()
     for idx, raw_line in enumerate(lines, start=1):
         line = raw_line.strip()
         if not line:
@@ -405,25 +413,74 @@ def _scan_capability_ledger_blocks(ops_path: Path) -> list[dict[str, Any]]:
         if not isinstance(row, dict):
             continue
 
-        event = str(row.get("event") or row.get("status") or row.get("outcome") or "").lower()
-        blocked = bool(row.get("blocked")) or any(
-            token in event for token in ("block", "violation", "denied", "reject")
+        detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
+        event_tokens = " ".join(
+            str(v or "").lower()
+            for v in (
+                row.get("event"),
+                row.get("status"),
+                row.get("outcome"),
+                detail.get("event"),
+                detail.get("status"),
+                detail.get("outcome"),
+                detail.get("decision"),
+                detail.get("action"),
+                detail.get("verdict"),
+            )
+        )
+        blocked = (
+            bool(row.get("blocked"))
+            or bool(detail.get("blocked"))
+            or any(token in event_tokens for token in ("block", "violation", "denied", "reject"))
         )
         if not blocked:
             continue
 
-        key = f"{idx}:{row.get('timestamp', '')}:{row.get('capability', row.get('hook', row.get('tool', '')))}"
+        target = str(
+            row.get("organ_id")
+            or row.get("capability")
+            or row.get("hook")
+            or row.get("tool")
+            or detail.get("organ_id")
+            or detail.get("hook")
+            or detail.get("tool")
+            or ""
+        )
+        exec_id = str(row.get("execution_id") or detail.get("execution_id") or "").strip()
+        if exec_id:
+            exec_key = (target, exec_id)
+            if exec_key in seen_exec_keys:
+                continue
+            seen_exec_keys.add(exec_key)
+            key = f"exec:{target}:{exec_id}"
+        else:
+            key = f"{idx}:{row.get('timestamp', '')}:{target}"
         warning_id = str(row.get("warning_id") or "").strip() or _stable_warning_id("ledger", key)
         candidates.append(
             {
                 "warning_id": warning_id,
                 "source": "capability_ledger",
-                "event": event or "blocked",
-                "target": str(row.get("capability") or row.get("hook") or row.get("tool") or ""),
+                "event": str(row.get("event") or detail.get("decision") or detail.get("outcome") or "blocked").lower(),
+                "target": target,
                 "timestamp": str(row.get("timestamp") or ""),
             }
         )
     return candidates
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if a process with the given PID appears to be alive."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def reconcile_retire_interventions(
@@ -447,9 +504,21 @@ def reconcile_retire_interventions(
         while True:
             try:
                 lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(lock_fd, str(os.getpid()).encode("ascii"))
                 break
             except FileExistsError:
                 if time.monotonic() >= deadline:
+                    owner_alive = False
+                    try:
+                        owner_text = lock_path.read_text(encoding="utf-8").strip()
+                        if owner_text.isdigit():
+                            owner_alive = _is_pid_alive(int(owner_text))
+                    except OSError:
+                        owner_alive = False
+                    if owner_alive:
+                        raise TimeoutError(
+                            f"Intervention reconciliation lock held by live process: {lock_path}"
+                        )
                     try:
                         lock_path.unlink(missing_ok=True)
                     except OSError:

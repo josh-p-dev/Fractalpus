@@ -285,14 +285,20 @@ def verify_receipt_chain(
             return False, f"index {idx}: honesty violation (local_fixture marked live_verified)"
         if row.get("provenance") == PROVENANCE_LIVE_EXECUTION and row.get("live_verified"):
             meta = row.get("metadata")
-            has_evidence = isinstance(meta, Mapping) and any(
-                isinstance(meta.get(key), str) and bool(str(meta.get(key)).strip())
-                for key in ("request_id", "call_id", "response_sha256")
+            sha_val = meta.get("response_sha256") if isinstance(meta, Mapping) else None
+            has_valid_sha = (
+                isinstance(sha_val, str)
+                and len(sha_val.strip()) == 64
+                and all(ch in "0123456789abcdefABCDEF" for ch in sha_val.strip())
             )
-            if not has_evidence:
+            has_call_or_req_id = isinstance(meta, Mapping) and any(
+                isinstance(meta.get(key), str) and bool(str(meta.get(key)).strip())
+                for key in ("request_id", "call_id")
+            )
+            if not (has_valid_sha and has_call_or_req_id):
                 return (
                     False,
-                    f"index {idx}: honesty violation (live_execution marked live_verified without request_id/call_id/response_sha256)",
+                    f"index {idx}: honesty violation (live_execution marked live_verified without valid 64-hex response_sha256 and request_id/call_id)",
                 )
         expected_prev = str(actual_hash)
     return True, None

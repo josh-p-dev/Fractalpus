@@ -7,6 +7,7 @@ truth, and grades every artifact with real deterministic verification.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -265,6 +266,7 @@ def run_polyglot_arena(
                             if not isinstance(file_edits, dict):
                                 raise ValueError("Live response JSON missing 'files' object")
                             sb_resolved = sb.root_dir.resolve()
+                            validated_edits: list[tuple[str, Path, str]] = []
                             for rel_path, new_content in file_edits.items():
                                 if _is_protected_grader_path(str(rel_path)):
                                     raise ValueError(f"Modification of grader/test file rejected: {rel_path!r}")
@@ -273,9 +275,11 @@ def run_polyglot_arena(
                                     target_path.relative_to(sb_resolved)
                                 except ValueError as exc:
                                     raise ValueError(f"Path traversal rejected: {rel_path!r}") from exc
+                                validated_edits.append((str(rel_path), target_path, str(new_content)))
+                            for rel_str, target_path, content_str in validated_edits:
                                 target_path.parent.mkdir(parents=True, exist_ok=True)
-                                target_path.write_text(str(new_content), encoding="utf-8")
-                                patched_files.append(str(rel_path))
+                                target_path.write_text(content_str, encoding="utf-8")
+                                patched_files.append(rel_str)
                             intervention_credit = 1.0 if (pre_rc != 0 and patched_files) else 0.0
                         except Exception as exc:
                             cohort_live_verified = False
@@ -454,26 +458,31 @@ def run_visual_actuation_arena(
                                 "visual_hint": getattr(task.target, "visual_hint", ""),
                             }
                             jev_payload = {
-                                "target": target_info,
-                                "image_sha256": task.image_sha256,
-                                "regions": [
-                                    {"index": i, "bbox": list(getattr(r, "bbox", ()))}
-                                    for i, r in enumerate(regions)
-                                ],
-                                "ax_nodes": [
-                                    {"name": getattr(n, "name", ""), "bbox": list(getattr(n, "bbox", ()))}
-                                    for n in (task.ax_nodes or ())
-                                ],
+                                "state": {
+                                    "target": target_info,
+                                    "image_sha256": task.image_sha256,
+                                    "physical_size": list(task.physical_size),
+                                    "regions": [
+                                        {"index": i, "bbox": list(getattr(r, "bbox", ()))}
+                                        for i, r in enumerate(regions)
+                                    ],
+                                    "ax_nodes": [
+                                        {"name": getattr(n, "name", ""), "bbox": list(getattr(n, "bbox", ()))}
+                                        for n in (task.ax_nodes or ())
+                                    ],
+                                },
+                                "questions": {
+                                    "locate": {
+                                        "type": "box",
+                                        "question": f"Locate UI target {target_info['name'] or target_info['target_id']} ({target_info['role']}).",
+                                    }
+                                },
                             }
                             jev_resp = _call_jev_live(
                                 jev_payload,
                                 api_key=os.environ.get("JEV_API_KEY", ""),
+                                physical_size=task.physical_size,
                             )
-                            live_call_id = jev_resp["call_id"]
-                            live_response_sha256 = jev_resp["response_sha256"]
-                            cost_usd = float(jev_resp["cost_usd"])
-                            cohort_live_verified = True
-
                             raw_pt = jev_resp.get("pred_point")
                             raw_bb = jev_resp.get("pred_bbox")
                             reg_idx = jev_resp.get("region_index")
@@ -495,8 +504,11 @@ def run_visual_actuation_arena(
                                 tier_used = "live_jev_region"
                                 intervention_credit = 1.0
                             else:
-                                tier_used = "live_jev_ungrounded_miss"
-                                intervention_credit = 0.0
+                                raise ValueError("Hosted Jev response contained no valid box, point, or region_index")
+                            live_call_id = jev_resp["call_id"]
+                            live_response_sha256 = jev_resp["response_sha256"]
+                            cost_usd = float(jev_resp["cost_usd"])
+                            cohort_live_verified = True
                         except Exception as exc:
                             cohort_live_verified = False
                             failure_note = f"live jev error: {exc}"
@@ -696,6 +708,16 @@ def run_repo_transfer_arena(
                                     for ab in imported.scar_antibodies
                                     if ab.verified
                                 ]
+                                shuffled_traps = list(verified_traps)
+                                random.Random(f"trap-shuffle:{seed}:{task.task_id}").shuffle(shuffled_traps)
+                                opaque_task_id = hashlib.sha256(
+                                    f"opaque:{seed}:{task.task_id}".encode("utf-8")
+                                ).hexdigest()[:12]
+                                repo_b_observation = {
+                                    "domain": getattr(task, "domain", ""),
+                                    "failure_mode": getattr(task, "failure_mode", ""),
+                                    "symptom": getattr(task, "symptom", getattr(task, "description", "")),
+                                }
                                 messages = [
                                     {
                                         "role": "system",
@@ -708,8 +730,9 @@ def run_repo_transfer_arena(
                                         "role": "user",
                                         "content": json.dumps(
                                             {
-                                                "task_id": task.task_id,
-                                                "verified_antibodies": verified_traps,
+                                                "opaque_case_id": opaque_task_id,
+                                                "repo_b_observation": repo_b_observation,
+                                                "candidate_antibodies": shuffled_traps,
                                             }
                                         ),
                                     },

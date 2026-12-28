@@ -138,11 +138,8 @@ def test_legacy_and_lab_top_level_aliases_are_silent_by_default(argv: tuple[str,
 
 
 def test_drop_in_command_cell_defaults_to_lab_tier_without_registry_edits(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    import fractalpus.commands as cmds
-    from fractalpus.commands import domain_router
-
     cell_file = tmp_path / "toy_experiment_cmd.py"
     cell_file.write_text(
         "\n".join(
@@ -163,23 +160,40 @@ def test_drop_in_command_cell_defaults_to_lab_tier_without_registry_edits(
         encoding="utf-8",
     )
 
-    discovered = cmds.discover_commands(package_dir=tmp_path)
-    assert "toy-experiment" in discovered
-    toy_spec = discovered["toy-experiment"]
-    assert toy_spec.tier == ""
-
-    fake_help = {"toy-experiment": toy_spec.help}
-    monkeypatch.setattr(domain_router, "_discover_live_parser_help", lambda: fake_help)
-    monkeypatch.setattr(domain_router, "_discover_live_command_specs", lambda: discovered)
-
-    catalog = {c["name"]: c for c in domain_router.get_all_cli_commands()}
-    entry = catalog["toy-experiment"]
+    probe_code = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "import fractalpus.commands as cmds\n"
+        "from fractalpus.commands import domain_router\n"
+        "discovered = cmds.discover_commands(package_dir=Path(sys.argv[1]))\n"
+        "assert 'toy-experiment' in discovered\n"
+        "toy_spec = discovered['toy-experiment']\n"
+        "assert toy_spec.tier == ''\n"
+        "cmds.register_command(toy_spec)\n"
+        "catalog = {c['name']: c for c in domain_router.get_all_cli_commands()}\n"
+        "lab_names = sorted(c['name'] for c in domain_router.get_lab_cli_commands())\n"
+        "print(json.dumps({'entry': catalog['toy-experiment'], 'in_lab': 'toy-experiment' in lab_names}))\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code, str(tmp_path)],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    entry = payload["entry"]
     assert entry["domain"] == "lab"
     assert entry["tier"] == "lab"
     assert entry["primary"] is False
     assert entry["hidden"] is True
     assert entry["preferred"] == "fractalpus lab toy-experiment"
     assert entry["lab_group"] == "Benchmarks & Evaluation"
-
-    lab_names = {c["name"] for c in domain_router.get_lab_cli_commands()}
-    assert "toy-experiment" in lab_names
+    assert payload["in_lab"] is True

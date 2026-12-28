@@ -12,7 +12,7 @@ Pure Python 3.10+ stdlib + internal Fractalpus imports. Compiles a repository
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 import json
 import os
@@ -378,6 +378,11 @@ def _build_execution_dag_from_report(
                 "depends_on": lane_deps,
             }
         )
+    unserialized = list(stage2_cone_audit.get("unserialized_barrel_edges") or ())
+    if unserialized:
+        dag_lanes = []
+        deps = {}
+        disjoint_verified = False
     contention_risk = {
         "overall_risk_band": str(stage2_cone_audit.get("overall_risk_band") or "low"),
         "max_risk_score": stage2_cone_audit.get("max_risk_score", 0.0),
@@ -386,6 +391,8 @@ def _build_execution_dag_from_report(
         "swarm_parallelism_score": stage2_contention.get("swarm_parallelism_score"),
         "amdahl_serial_fraction_est": stage2_contention.get("amdahl_serial_fraction_est"),
     }
+    if unserialized:
+        contention_risk["unserialized_barrel_edges"] = unserialized
     return ExecutionDAG(
         schema_version=SCHEMA_VERSION,
         engine=str(native_meta.get("engine") or "python_fallback"),
@@ -511,6 +518,28 @@ def build_execution_dag(
     )
     dag_raw = report.get("execution_dag")
     if isinstance(dag_raw, Mapping):
+        cone_audit = (
+            report.get("stage2_cone_audit")
+            if isinstance(report.get("stage2_cone_audit"), Mapping)
+            else {}
+        )
+        unserialized = list(cone_audit.get("unserialized_barrel_edges") or ())
+        contention_risk = dict(dag_raw.get("contention_risk") or {})
+        if unserialized:
+            contention_risk["unserialized_barrel_edges"] = unserialized
+            return ExecutionDAG(
+                schema_version=str(dag_raw.get("schema_version") or SCHEMA_VERSION),
+                engine=str(dag_raw.get("engine") or "python_fallback"),
+                used_native=bool(dag_raw.get("used_native", False)),
+                elapsed_ms=float(dag_raw.get("elapsed_ms") or 0.0),
+                disjoint_verified=False,
+                overlap_count=int(dag_raw.get("overlap_count") or 0),
+                lanes=(),
+                dependencies={},
+                contention_risk=contention_risk,
+                fallback_reason=dag_raw.get("fallback_reason"),
+                binary_sha256=dag_raw.get("binary_sha256"),
+            )
         return ExecutionDAG(
             schema_version=str(dag_raw.get("schema_version") or SCHEMA_VERSION),
             engine=str(dag_raw.get("engine") or "python_fallback"),
@@ -520,7 +549,7 @@ def build_execution_dag(
             overlap_count=int(dag_raw.get("overlap_count") or 0),
             lanes=tuple(dict(ln) for ln in (dag_raw.get("lanes") or ())),
             dependencies={str(k): list(v) for k, v in (dag_raw.get("dependencies") or {}).items()},
-            contention_risk=dict(dag_raw.get("contention_risk") or {}),
+            contention_risk=contention_risk,
             fallback_reason=dag_raw.get("fallback_reason"),
             binary_sha256=dag_raw.get("binary_sha256"),
         )
@@ -1767,6 +1796,40 @@ def compile_parallel_wave(
                 parent = posixpath.dirname(rel)
                 if parent and parent != ".":
                     non_barrel_by_dir[parent].append(rel)
+        def _has_indirect_path(start: str, target: str, adj: dict[str, set[str]]) -> bool:
+            queue: deque[str] = deque()
+            visited: set[str] = set()
+            for nxt in adj.get(start, ()):
+                if nxt == target:
+                    continue
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append(nxt)
+            while queue:
+                cur = queue.popleft()
+                for nxt in adj.get(cur, ()):
+                    if nxt == target:
+                        return True
+                    if nxt not in visited and nxt != start:
+                        visited.add(nxt)
+                        queue.append(nxt)
+            return False
+
+        def _would_merge_create_cycle(rel_root: str, sib_root: str) -> bool:
+            if rel_root == sib_root:
+                return False
+            adj: dict[str, set[str]] = defaultdict(set)
+            for src, tgt in directed_imports:
+                if src not in non_hot_set or tgt not in non_hot_set:
+                    continue
+                sr = uf.find(src)
+                tr = uf.find(tgt)
+                if sr != tr:
+                    adj[sr].add(tr)
+            return _has_indirect_path(rel_root, sib_root, adj) or _has_indirect_path(
+                sib_root, rel_root, adj
+            )
+
         for rel in non_hot_files:
             if not _is_barrel(rel):
                 continue
@@ -1781,7 +1844,11 @@ def compile_parallel_wave(
             else:
                 siblings = non_barrel_by_dir.get(parent)
                 if siblings:
-                    uf.union(rel, sorted(siblings)[0])
+                    rel_root = uf.find(rel)
+                    for sib in sorted(siblings):
+                        if not _would_merge_create_cycle(rel_root, uf.find(sib)):
+                            uf.union(rel, sib)
+                            break
 
         clusters_by_root: dict[str, list[str]] = defaultdict(list)
         for rel in non_hot_files:
@@ -2040,6 +2107,10 @@ def compile_parallel_wave(
         "catalog_size": len(archetypes),
     }
 
+    cone_succeeded = "error" not in stage2_cone_audit
+    has_unserialized_barrel_edges = bool(unserialized_barrel_edges)
+    publishable = cone_succeeded and not has_unserialized_barrel_edges
+
     # A standalone bus consumer reads the brief from disk, even if it also
     # receives inline markdown. Keep worker output separate for each launch.
     written_artifacts = {"briefs": []}
@@ -2060,7 +2131,7 @@ def compile_parallel_wave(
         worker_dir = launch_dir / "workers" / run_id / lane["slot"]
         lane["brief_path"] = brief_file.as_posix()
         lane["output_dir"] = worker_dir.as_posix()
-        if not dry_run:
+        if not dry_run and publishable:
             worker_dir.mkdir(parents=True, exist_ok=True)
             written_artifacts["briefs"].append(_atomic_write_text(brief_file, lane["brief_markdown"]))
 
@@ -2084,7 +2155,6 @@ def compile_parallel_wave(
         voi_priority_map=stage1_voi.get("priority_risk_map"),
     )
 
-    cone_succeeded = "error" not in stage2_cone_audit
     stage2_contention = {
         "hot_lock_count": len(stage0_lanes),
         "hot_lock_paths": [ln["files"][0] for ln in stage0_lanes],
@@ -2117,9 +2187,10 @@ def compile_parallel_wave(
         ),
         "binary_sha256": native_summary["binary_sha256"],
     }
+    disjoint_ok = not has_unserialized_barrel_edges
     execution_dag = _build_execution_dag_from_report(
         all_lanes,
-        disjoint_verified=True,
+        disjoint_verified=disjoint_ok,
         overlap_count=0,
         stage2_cone_audit=stage2_cone_audit,
         stage2_contention=stage2_contention,
@@ -2133,7 +2204,7 @@ def compile_parallel_wave(
     )
     report = {
         "schema_version": SCHEMA_VERSION,
-        "ok": cone_succeeded,
+        "ok": publishable,
         "dry_run": dry_run,
         "repo_root": root.as_posix(),
         "epic_description": epic_description,
@@ -2143,7 +2214,7 @@ def compile_parallel_wave(
         "lane_count": len(all_lanes),
         "stage0_strangler_count": len(stage0_lanes),
         "micro_lane_count": len(micro_lanes),
-        "disjoint_verified": True,
+        "disjoint_verified": disjoint_ok,
         "overlap_count": 0,
         "languages": languages,
         "stage1_voi": stage1_voi,
@@ -2161,9 +2232,10 @@ def compile_parallel_wave(
     }
 
     if not dry_run:
-        _write_wave_artifacts(report, output_dir, board_plan_out, bus_manifest_out)
+        if publishable:
+            _write_wave_artifacts(report, output_dir, board_plan_out, bus_manifest_out)
         if should_emit:
-            eff_ok = bool(files and all_lanes and cone_succeeded and ledger_receipt.get("invoked_event_id"))
+            eff_ok = bool(files and all_lanes and publishable and ledger_receipt.get("invoked_event_id"))
             if eff_ok:
                 _emit_ledger_event(
                     ledger_receipt,

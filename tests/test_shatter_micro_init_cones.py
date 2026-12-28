@@ -541,3 +541,266 @@ def test_p1_3_worktree_handoff_preserves_compiler_slot_ids_for_dependencies(
             deps_seen += 1
             assert dep in emitted_slots, f"Dependency {dep} missing from emitted worktrees {emitted_slots}"
     assert deps_seen >= 1
+
+
+def test_p1_1_unmatched_scope_not_train_ready_and_handoff_rejects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(tmp_path / "ops"))
+
+    disp = run_dispatch(
+        repo,
+        scope=["doesntexist.py"],
+        granularity="micro",
+        execute=False,
+        emit_ledger=False,
+        worktree_root=tmp_path / "wt",
+        pr_numbers=["42"],
+    )
+    assert disp["plan"]["ok"] is False
+    assert disp["reflex"]["decision"] == "hold"
+    assert disp["train_handoff"]["ready"] is False
+
+    plan_path = repo / ".ops" / "rejected_plan.json"
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    plan_path.write_text(json.dumps(disp["plan"], indent=2), encoding="utf-8")
+
+    handoff = run_handoff(
+        repo,
+        plan_path=plan_path,
+        worktree_root=tmp_path / "wt",
+        pr_numbers=["42"],
+        dry_run=True,
+        emit_ledger=False,
+    )
+    assert handoff["ok"] is False
+    assert handoff["train_handoff"]["ready"] is False
+
+
+def test_p1_2_cyclic_barrel_blocks_manifest_publication_and_dag(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    rel_files = [
+        "a/index.ts",
+        "b/index.ts",
+    ]
+    _write_file(repo / "a/index.ts", "import { b } from '../b/index';\nexport const a = b;\n")
+    _write_file(repo / "b/index.ts", "import { a } from '../a/index';\nexport const b = a;\n")
+
+    out_dir = tmp_path / "out"
+    board_out = out_dir / "board.json"
+    manifest_out = out_dir / "manifest.json"
+    briefs_dir = out_dir / "briefs"
+
+    compiled = compile_parallel_wave(
+        repo,
+        target_files=rel_files,
+        granularity="micro",
+        dry_run=False,
+        emit_ledger=False,
+        output_dir=out_dir,
+        briefs_dir=briefs_dir,
+        board_plan_out=board_out,
+        bus_manifest_out=manifest_out,
+    )
+    assert compiled["ok"] is False
+    assert compiled["disjoint_verified"] is False
+    assert not board_out.exists()
+    assert not manifest_out.exists()
+    assert not briefs_dir.exists() or not any(briefs_dir.iterdir())
+    exec_dag = compiled["execution_dag"]
+    assert exec_dag["disjoint_verified"] is False
+    assert exec_dag["lanes"] == []
+    assert exec_dag["dependencies"] == {}
+    assert exec_dag["contention_risk"].get("unserialized_barrel_edges")
+
+
+def test_p1_3_mixed_file_and_glob_ownership_fails_closed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    lanes = [
+        {"slot": "lane-a", "files": [], "owned_globs": ["pkg/**"]},
+        {"slot": "lane-b", "files": ["pkg/shared.py"], "owned_globs": ["tests/**"]},
+    ]
+    reflex = evaluate_autonomic_shatter_reflex(
+        repo, lanes=lanes, dry_run=True, emit_ledger=False
+    )
+    assert reflex["decision"] == "hold"
+    assert reflex["ok"] is False
+
+    handoff = plan_collision_free_worktree_handoff(
+        repo, lanes=lanes, wave_id="w-p13-mix", worktree_root=tmp_path / "wt", dry_run=True, emit_ledger=False
+    )
+    assert handoff["ok"] is False
+    assert handoff["collision_free"] is False
+    assert any(o.get("type") == "file_glob_overlap" for o in handoff["overlaps"])
+
+
+def test_p1_4_windows_drive_qualified_absolute_path_rejected(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    abs_win = "C:\\repo\\fractalpus\\bus\\shatter.py"
+    lanes = [
+        {"slot": "lane-a", "files": ["fractalpus/bus/shatter.py"], "owned_globs": ["fractalpus/bus/shatter.py"]},
+        {"slot": "lane-b", "files": [abs_win], "owned_globs": [abs_win]},
+    ]
+    handoff = plan_collision_free_worktree_handoff(
+        repo, lanes=lanes, wave_id="w-p14", worktree_root=tmp_path / "wt", dry_run=True, emit_ledger=False
+    )
+    assert handoff["ok"] is False
+    assert handoff["collision_free"] is False
+    assert any(o.get("type") == "invalid_path" for o in handoff["overlaps"])
+
+
+def test_p1_5_case_insensitive_slot_worktree_collision_rejected(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    lanes = [
+        {"slot": "ABC", "files": ["pkg_a/a.py"], "owned_globs": ["pkg_a/a.py"]},
+        {"slot": "abc", "files": ["pkg_b/b.py"], "owned_globs": ["pkg_b/b.py"]},
+    ]
+    handoff = plan_collision_free_worktree_handoff(
+        repo, lanes=lanes, wave_id="w-p15", worktree_root=tmp_path / "wt", dry_run=True, emit_ledger=False
+    )
+    assert handoff["ok"] is False
+    assert handoff["collision_free"] is False
+    assert handoff["worktrees"] == []
+
+
+def test_p1_6_explicit_lanes_cyclic_dependencies_rejected(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    lanes = [
+        {"slot": "lane-a", "files": ["a.py"], "owned_globs": ["a.py"], "dependencies": ["lane-b"]},
+        {"slot": "lane-b", "files": ["b.py"], "owned_globs": ["b.py"], "dependencies": ["lane-a"]},
+    ]
+    reflex = evaluate_autonomic_shatter_reflex(
+        repo, lanes=lanes, dry_run=True, emit_ledger=False
+    )
+    assert reflex["decision"] == "hold"
+    assert reflex["ok"] is False
+
+    handoff = plan_collision_free_worktree_handoff(
+        repo, lanes=lanes, wave_id="w-p16", worktree_root=tmp_path / "wt", dry_run=True, emit_ledger=False
+    )
+    assert handoff["ok"] is False
+    assert handoff["collision_free"] is False
+    assert any(o.get("type") == "cyclic_dependency" for o in handoff["overlaps"])
+
+
+def test_p2_7_acyclic_orphan_barrel_chain_avoids_artificial_cycle(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    rel_files = [
+        "a/index.ts",
+        "b/index.ts",
+        "a/leaf.ts",
+    ]
+    _write_file(repo / "a/index.ts", "import { b } from '../b/index';\nexport const a = b;\n")
+    _write_file(repo / "b/index.ts", "import { leaf } from '../a/leaf';\nexport const b = leaf;\n")
+    _write_file(repo / "a/leaf.ts", "export const leaf = 1;\n")
+
+    compiled = compile_parallel_wave(repo, target_files=rel_files, granularity="micro", dry_run=True, emit_ledger=False)
+    assert compiled["ok"] is True
+    _assert_acyclic(compiled["micro_lanes"])
+
+
+def test_p2_8_dispatch_escalate_does_not_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess as sp
+
+    repo = tmp_path / "repo"
+    _write_file(repo / "pkg_only/solo.py", "X = 1\n")
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(tmp_path / "ops"))
+
+    called = False
+    orig_run = sp.run
+
+    def _fake_run(*args: Any, **kwargs: Any) -> Any:
+        nonlocal called
+        cmd = args[0] if args else kwargs.get("args", ())
+        if isinstance(cmd, (list, tuple)) and "bus" in cmd and "launch" in cmd:
+            called = True
+            raise AssertionError("bus launch must not be invoked when reflex is escalate")
+        return orig_run(*args, **kwargs)
+
+    monkeypatch.setattr(sp, "run", _fake_run)
+    disp = run_dispatch(
+        repo,
+        scope=["pkg_only/solo.py"],
+        granularity="micro",
+        execute=True,
+        emit_ledger=False,
+        worktree_root=tmp_path / "wt",
+    )
+    assert disp["reflex"]["decision"] == "escalate"
+    assert disp["dispatched"] is False
+    assert called is False
+
+
+def test_p2_9_reflex_emits_hold_when_plan_ok_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    ops_dir = tmp_path / "ops"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    lanes = [
+        {"slot": "lane-a", "files": ["pkg_a/a.py"], "owned_globs": ["pkg_a/a.py"]},
+        {"slot": "lane-b", "files": ["pkg_b/b.py"], "owned_globs": ["pkg_b/b.py"]},
+    ]
+    res = evaluate_autonomic_shatter_reflex(
+        repo,
+        lanes=lanes,
+        plan_ok=False,
+        plan_error="cone audit rejected",
+        dry_run=False,
+        emit_ledger=True,
+    )
+    assert res["decision"] == "hold"
+    assert res["ok"] is False
+    assert "cone audit rejected" in res["reason"]
+
+
+def test_p2_10_empty_ownership_lanes_fail_closed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    reflex = evaluate_autonomic_shatter_reflex(
+        repo, lanes=[{}, {}], dry_run=True, emit_ledger=False
+    )
+    assert reflex["decision"] == "hold"
+    assert reflex["ok"] is False
+    assert any(o.get("type") == "empty_ownership" for o in reflex["overlaps"])
+
+
+def test_p2_11_run_handoff_rejects_mismatched_repo_root(tmp_path: Path) -> None:
+    actual_repo = tmp_path / "actual"
+    other_repo = tmp_path / "other"
+    actual_repo.mkdir()
+    other_repo.mkdir()
+
+    plan_path = other_repo / "plan.json"
+    plan_data = {
+        "schema_version": "ShatterSlicePlanV1",
+        "ok": True,
+        "disjoint_verified": True,
+        "repo_root": str(actual_repo.resolve()),
+        "wave_id": "w-p211",
+        "slices": [
+            {"slice_id": "s-1", "files": ["pkg/a.py"], "owned_globs": ["pkg/a.py"]},
+        ],
+    }
+    plan_path.write_text(json.dumps(plan_data, indent=2), encoding="utf-8")
+
+    handoff = run_handoff(
+        other_repo,
+        plan_path=plan_path,
+        worktree_root=tmp_path / "wt",
+        dry_run=True,
+        emit_ledger=False,
+    )
+    assert handoff["ok"] is False
+    assert handoff["collision_free"] is False
+    assert "repo_root" in str(handoff.get("error") or "")

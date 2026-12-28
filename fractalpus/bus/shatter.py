@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+import fnmatch
 import glob
 from graphlib import CycleError, TopologicalSorter
 import json
@@ -733,6 +734,12 @@ def _normalize_lane_specs(items: Sequence[Mapping[str, Any]]) -> list[dict[str, 
     return normalized
 
 
+def _path_matches_glob(path: str, pattern: str) -> bool:
+    return fnmatch.fnmatchcase(path, pattern) or (
+        pattern.endswith("/**") and path.startswith(pattern[:-2])
+    )
+
+
 def _collect_cross_lane_overlaps(normalized_lanes: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     from fractalpus.architect.wave_partitioner import _verify_all_lanes_disjoint
 
@@ -740,17 +747,29 @@ def _collect_cross_lane_overlaps(normalized_lanes: Sequence[Mapping[str, Any]]) 
     seen_slots: set[str] = set()
     duplicate_slots: set[str] = set()
     file_owners: dict[str, set[str]] = {}
+    all_slots: set[str] = set()
     for lane in normalized_lanes:
         slot = str(lane.get("slot") or "")
-        if slot in seen_slots:
+        all_slots.add(slot)
+        folded_slot = slot.casefold()
+        if folded_slot in seen_slots:
             duplicate_slots.add(slot)
         else:
-            seen_slots.add(slot)
-        for fpath in list(lane.get("files") or ()) + list(lane.get("owned_globs") or ()):
+            seen_slots.add(folded_slot)
+        lane_files = list(lane.get("files") or ())
+        lane_globs = list(lane.get("owned_globs") or ())
+        if not lane_files and not lane_globs:
+            overlaps.append({"type": "empty_ownership", "slot": slot})
+        for fpath in lane_files + lane_globs:
             f_str = str(fpath)
-            if f_str == ".." or f_str.startswith("../") or f_str.startswith("/"):
+            if (
+                f_str == ".."
+                or f_str.startswith("../")
+                or f_str.startswith("/")
+                or bool(_WIN_DRIVE_RE.match(f_str))
+            ):
                 overlaps.append({"type": "invalid_path", "path": f_str, "slot": slot})
-        for fpath in lane.get("files") or ():
+        for fpath in lane_files:
             file_owners.setdefault(str(fpath), set()).add(slot)
     for slot in sorted(duplicate_slots):
         overlaps.append({"type": "duplicate_slot", "slot": slot})
@@ -758,6 +777,43 @@ def _collect_cross_lane_overlaps(normalized_lanes: Sequence[Mapping[str, Any]]) 
         owners = sorted(file_owners[fpath])
         if len(owners) > 1:
             overlaps.append({"type": "file_overlap", "path": fpath, "lanes": owners})
+
+    for lane in normalized_lanes:
+        slot = str(lane.get("slot") or "")
+        for fpath in lane.get("files") or ():
+            f_str = str(fpath)
+            for other in normalized_lanes:
+                other_slot = str(other.get("slot") or "")
+                if other_slot == slot:
+                    continue
+                for pat in other.get("owned_globs") or ():
+                    p_str = str(pat)
+                    if _path_matches_glob(f_str, p_str):
+                        overlaps.append(
+                            {
+                                "type": "file_glob_overlap",
+                                "path": f_str,
+                                "glob": p_str,
+                                "lanes": sorted({slot, other_slot}),
+                            }
+                        )
+
+    dep_graph: dict[str, list[str]] = {}
+    for lane in normalized_lanes:
+        slot = str(lane.get("slot") or "")
+        deps = [str(d) for d in (lane.get("dependencies") or ())]
+        valid_deps: list[str] = []
+        for dep in deps:
+            if dep not in all_slots:
+                overlaps.append({"type": "unknown_dependency", "slot": slot, "dependency": dep})
+            else:
+                valid_deps.append(dep)
+        dep_graph[slot] = valid_deps
+    if dep_graph:
+        try:
+            list(TopologicalSorter(dep_graph).static_order())
+        except CycleError as exc:
+            overlaps.append({"type": "cyclic_dependency", "detail": str(exc)})
 
     named_globs = [
         (str(lane.get("slot") or ""), [str(g) for g in (lane.get("owned_globs") or ())])
@@ -784,6 +840,8 @@ def evaluate_autonomic_shatter_reflex(
     dry_run: bool = False,
     emit_ledger: bool = True,
     jev_scorer: Any = None,
+    plan_ok: bool | None = None,
+    plan_error: str = "",
 ) -> dict[str, Any]:
     """Evaluate multi-file scope or explicit lanes with a 3-outcome fail-closed reflex gate."""
     root = Path(repo_root).resolve()
@@ -892,6 +950,11 @@ def evaluate_autonomic_shatter_reflex(
                     decision = "escalate"
                     reason = "scope requires review"
 
+    if plan_ok is False:
+        decision = "hold"
+        disjoint_verified = False
+        reason = f"compiler rejected plan: {plan_error or 'wave compiler rejected plan'}"
+
     jev_status = "skipped_unconfigured"
     jev_result: Any = None
     if jev_scorer is not None and callable(jev_scorer):
@@ -972,6 +1035,7 @@ def plan_collision_free_worktree_handoff(
     worktree_root: str | Path | None = None,
     branch_prefix: str = "feat",
     pr_numbers: Sequence[int | str] | None = None,
+    plan_ok: bool = True,
     dry_run: bool = False,
     emit_ledger: bool = True,
 ) -> dict[str, Any]:
@@ -1008,7 +1072,7 @@ def plan_collision_free_worktree_handoff(
             if prs
             else "fractalpus train stream --prs <green_subset>"
         ),
-        "ready": bool(prs) and len(overlaps) == 0,
+        "ready": bool(prs) and len(overlaps) == 0 and len(norm_slices) > 0 and bool(plan_ok),
         "strategy": "stream_merge_green_disjoint_prs",
     }
 
@@ -1020,10 +1084,20 @@ def plan_collision_free_worktree_handoff(
     else:
         wt_base = resolved_wt_root.rstrip("/")
         repo_posix = root.as_posix()
+        seen_wt_paths: set[str] = set()
         for item in norm_slices:
             slot = item["slot"]
             branch = f"{branch_prefix}/{resolved_wave_id}-{slot}"
             wt_path = f"{wt_base}/{resolved_wave_id}-{slot}"
+            norm_wt_path = os.path.normcase(os.path.normpath(wt_path)).casefold()
+            if norm_wt_path in seen_wt_paths:
+                overlaps.append({"type": "worktree_path_collision", "slot": slot, "worktree_path": wt_path})
+                worktrees.clear()
+                cleanup_commands.clear()
+                train_handoff["ready"] = False
+                error = f"Worktree path collision detected ({len(overlaps)})"
+                break
+            seen_wt_paths.add(norm_wt_path)
             create_cmd = f"git -C {repo_posix} worktree add -b {branch} {wt_path}"
             cleanup_cmd = f"git -C {repo_posix} worktree remove {wt_path}"
             worktrees.append(
@@ -1040,7 +1114,10 @@ def plan_collision_free_worktree_handoff(
             )
             cleanup_commands.append(cleanup_cmd)
 
-    collision_free = len(overlaps) == 0
+    collision_free = len(overlaps) == 0 and bool(plan_ok)
+    if not plan_ok:
+        error = error or "Plan failed verification"
+        train_handoff["ready"] = False
     result = {
         "schema_version": "CollisionFreeWorktreeHandoffV1",
         "ok": collision_free,

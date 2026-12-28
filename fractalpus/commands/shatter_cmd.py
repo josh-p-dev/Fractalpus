@@ -306,27 +306,27 @@ def run_dispatch(
         goal=goal,
         manifest_path=str(target_manifest),
     )
+    compiler_ok = bool(report.get("ok", True) and report.get("disjoint_verified", True))
+    compiler_err = str(report.get("error") or "wave compiler rejected plan") if not compiler_ok else ""
     reflex = evaluate_autonomic_shatter_reflex(
         root,
         goal=goal,
         lanes=plan["slices"],
         granularity=granularity,
         wave_id=plan["wave_id"],
+        plan_ok=compiler_ok,
+        plan_error=compiler_err,
         dry_run=not execute,
         emit_ledger=bool(emit_ledger and execute),
     )
-    if not report.get("ok", True) or not report.get("disjoint_verified", True):
-        reflex["ok"] = False
-        reflex["decision"] = "hold"
-        reflex["disjoint_verified"] = False
-        compiler_err = str(report.get("error") or "wave compiler rejected plan")
-        reflex["reason"] = f"compiler rejected plan: {compiler_err}"
+    plan_ok = bool(compiler_ok and plan["slices"])
     worktree_handoff = plan_collision_free_worktree_handoff(
         root,
         slices=plan["slices"],
         wave_id=plan["wave_id"],
         worktree_root=worktree_root,
         pr_numbers=pr_numbers,
+        plan_ok=plan_ok,
         dry_run=not execute,
         emit_ledger=bool(emit_ledger and execute),
     )
@@ -336,7 +336,7 @@ def run_dispatch(
     launch_returncode: int | None = None
     launch_stdout = ""
     launch_stderr = ""
-    if execute and plan["ok"]:
+    if execute and plan["ok"] and reflex.get("decision") == "act":
         target_plan = _resolve_plan_path(root, None)
         plan["plan_path"] = str(target_plan)
         _atomic_write_json(target_plan, plan)
@@ -473,7 +473,60 @@ def run_handoff(
             "plan_path": str(target),
             "error": f"Failed to parse shatter plan: {exc}",
         }
-    slices = data.get("slices") if isinstance(data, Mapping) and isinstance(data.get("slices"), list) else []
+    empty_train_handoff = {
+        "ready": False,
+        "prs": [],
+        "command": "fractalpus train stream --prs <green_subset>",
+        "strategy": "stream_merge_green_disjoint_prs",
+    }
+    if not isinstance(data, Mapping):
+        return {
+            "schema_version": SHATTER_HANDOFF_SCHEMA,
+            "action": "handoff",
+            "ok": False,
+            "collision_free": False,
+            "repo_root": str(root),
+            "plan_path": str(target),
+            "train_handoff": empty_train_handoff,
+            "error": "Saved shatter plan rejected: expected JSON object",
+        }
+    declared_repo = str(data.get("repo_root") or "").strip()
+    if declared_repo:
+        if os.path.normcase(str(Path(declared_repo).resolve())) != os.path.normcase(str(root)):
+            return {
+                "schema_version": SHATTER_HANDOFF_SCHEMA,
+                "action": "handoff",
+                "ok": False,
+                "collision_free": False,
+                "repo_root": str(root),
+                "plan_path": str(target),
+                "wave_id": str(data.get("wave_id") or ""),
+                "train_handoff": empty_train_handoff,
+                "error": (
+                    f"Saved shatter plan repo_root ({declared_repo}) "
+                    f"does not match requested repo_root ({root})"
+                ),
+            }
+    slices = data.get("slices") if isinstance(data.get("slices"), list) else []
+    rejection_reasons: list[str] = []
+    if data.get("ok") is False:
+        rejection_reasons.append("plan ok is False")
+    if data.get("disjoint_verified") is False:
+        rejection_reasons.append("plan disjoint_verified is False")
+    if not slices:
+        rejection_reasons.append("plan has no slices")
+    if rejection_reasons:
+        return {
+            "schema_version": SHATTER_HANDOFF_SCHEMA,
+            "action": "handoff",
+            "ok": False,
+            "collision_free": False,
+            "repo_root": str(data.get("repo_root") or root),
+            "plan_path": str(target),
+            "wave_id": str(data.get("wave_id") or ""),
+            "train_handoff": empty_train_handoff,
+            "error": f"Saved shatter plan rejected: {', '.join(rejection_reasons)}",
+        }
     wave_id = str(data.get("wave_id") or "")
     worktree_handoff = plan_collision_free_worktree_handoff(
         root,

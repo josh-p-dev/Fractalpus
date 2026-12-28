@@ -737,6 +737,25 @@ def run_release_train_tick(
 
     try:
         prev_state = _read_json_dict(state_path)
+        if not config["enabled"] and not force:
+            disabled_receipt: dict[str, Any] = {
+                **prev_state,
+                "schema_version": "1.0",
+                "ok": True,
+                "updated_utc": _utc_iso(now_ts),
+                "enabled": False,
+                "dry_run": dry_run,
+                "action_taken": "none",
+                "trigger_reason": None,
+                "skip_reason": "disabled",
+                "status": "skipped",
+                "error": None,
+            }
+            _atomic_write_text(
+                state_path, json.dumps(disabled_receipt, indent=2, sort_keys=True) + "\n"
+            )
+            return disabled_receipt
+
         ref_name, target_sha, ref_err = _resolve_immutable_ref(root, base_ref)
         if ref_err is not None or target_sha is None:
             receipt_err: dict[str, Any] = {

@@ -13,6 +13,7 @@ from typing import Any
 from fractalpus.proof_carrying_capsules import CapsuleKeyring
 
 from .composer import compose_cartridges, import_cartridge, list_cartridges
+from .genius_capsule import export_genius_capsule, import_genius_capsule
 from .packager import export_cartridge
 from .verifier import verify_cartridge
 
@@ -250,6 +251,85 @@ def _handle_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _extract_signing_key(args: argparse.Namespace) -> bytes | str | None:
+    explicit = getattr(args, "signing_key", None)
+    if explicit:
+        return str(explicit)
+    keyring_json = getattr(args, "keyring_json", None)
+    if not keyring_json:
+        return None
+    raw = json.loads(Path(keyring_json).read_text(encoding="utf-8-sig"))
+    if not isinstance(raw, Mapping):
+        raise ValueError("keyring JSON must be a mapping")
+    hmac_keys = raw.get("hmac_keys") if isinstance(raw.get("hmac_keys"), Mapping) else raw
+    kid = getattr(args, "key_id", None) or "default"
+    if kid in hmac_keys:
+        return str(hmac_keys[kid])
+    if len(hmac_keys) == 1:
+        return str(next(iter(hmac_keys.values())))
+    return None
+
+
+def _handle_export_genius(args: argparse.Namespace) -> int:
+    try:
+        signing_key = _extract_signing_key(args)
+        report = export_genius_capsule(
+            args.repo,
+            args.out,
+            name=args.name,
+            include_shadow_squads=bool(getattr(args, "include_shadow_squads", False)),
+            consent_override=getattr(args, "consent_override", None),
+            signing_key=signing_key,
+            key_id=str(getattr(args, "key_id", None) or "default"),
+        )
+        if args.json:
+            _print_json(report.to_dict())
+        elif report.ok:
+            print(
+                f"exported genius capsule '{report.capsule_id}' to {report.capsule_path} "
+                f"[merkle={report.merkle_root}, squads={report.squads_count}, "
+                f"tablets={report.arrival_tablets_count}, smartscripts={report.smartscripts_count}]"
+            )
+        else:
+            print(
+                f"export-genius blocked ({report.consent_state}): {report.blocked_reason}",
+                file=sys.stderr,
+            )
+        return 0 if report.ok else 1
+    except Exception as exc:
+        return _emit_error(exc, as_json=args.json)
+
+
+def _handle_import_genius(args: argparse.Namespace) -> int:
+    try:
+        signing_key = _extract_signing_key(args)
+        report = import_genius_capsule(
+            args.bundle,
+            args.repo,
+            strategy=args.strategy,
+            consent_override=getattr(args, "consent_override", None),
+            signing_key=signing_key,
+            require_signature=bool(getattr(args, "require_signature", False)),
+        )
+        if args.json:
+            _print_json(report.to_dict())
+        elif report.ok:
+            print(
+                f"imported genius capsule '{report.capsule_id}' into {report.target_repo_root} "
+                f"[squads=+{report.squads_added}/~{report.squads_updated}/={report.squads_skipped}, "
+                f"tablets=+{report.tablets_added}/~{report.tablets_updated}/={report.tablets_skipped}, "
+                f"smartscripts=+{report.smartscripts_added}/~{report.smartscripts_updated}/={report.smartscripts_skipped}]"
+            )
+        else:
+            print(
+                f"import-genius blocked ({report.consent_state}): {report.blocked_reason}",
+                file=sys.stderr,
+            )
+        return 0 if report.ok else 1
+    except Exception as exc:
+        return _emit_error(exc, as_json=args.json)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m fractalpus.cartridges",
@@ -327,6 +407,68 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--dir", default=None, help="Optional directory to scan for bundles.")
     p_list.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_list.set_defaults(func=_handle_list)
+
+    p_exp_g = subparsers.add_parser(
+        "export-genius",
+        help="Export a consent-gated, privacy-scrubbed Genius Capsule.",
+    )
+    p_exp_g.add_argument("--repo", required=True, help="Source repository root path.")
+    p_exp_g.add_argument("--out", required=True, help="Output genius capsule JSON path.")
+    p_exp_g.add_argument("--name", default="", help="Optional capsule display name.")
+    p_exp_g.add_argument("--version", default="1.0.0", help="Capsule semantic version.")
+    p_exp_g.add_argument(
+        "--consent-override",
+        default=None,
+        help="Explicit federation consent override (e.g. 'granted').",
+    )
+    p_exp_g.add_argument("--keyring-json", default=None, help="Path to HMAC keyring JSON file.")
+    p_exp_g.add_argument("--key-id", default=None, help="Signing key_id in keyring.")
+    p_exp_g.add_argument("--signing-key", default=None, help="HMAC signing key material.")
+    p_exp_g.add_argument(
+        "--no-require-merkle",
+        action="store_true",
+        help="Do not attach RFC 6962 Merkle proofs on export.",
+    )
+    p_exp_g.add_argument(
+        "--include-shadow-squads",
+        action="store_true",
+        help="Include shadow-only/inactive squads.",
+    )
+    p_exp_g.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_exp_g.set_defaults(func=_handle_export_genius)
+
+    p_imp_g = subparsers.add_parser(
+        "import-genius",
+        help="Verify consent/integrity/privacy and import a Genius Capsule.",
+    )
+    p_imp_g.add_argument("bundle", help="Path to the genius capsule JSON file.")
+    p_imp_g.add_argument("--repo", required=True, help="Target repository root path.")
+    p_imp_g.add_argument(
+        "--strategy",
+        choices=_MERGE_STRATEGIES,
+        default="union",
+        help="Merge strategy for conflicting records.",
+    )
+    p_imp_g.add_argument(
+        "--consent-override",
+        default=None,
+        help="Explicit federation consent override (e.g. 'granted').",
+    )
+    p_imp_g.add_argument("--keyring-json", default=None, help="Path to HMAC keyring JSON file.")
+    p_imp_g.add_argument("--key-id", default=None, help="Signing key_id in keyring.")
+    p_imp_g.add_argument("--signing-key", default=None, help="HMAC signing key material.")
+    p_imp_g.add_argument(
+        "--require-signature",
+        action="store_true",
+        help="Require a valid detached signature.",
+    )
+    p_imp_g.add_argument(
+        "--no-require-merkle",
+        action="store_true",
+        help="Do not require Merkle proofs on import.",
+    )
+    p_imp_g.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_imp_g.set_defaults(func=_handle_import_genius)
 
     return parser
 

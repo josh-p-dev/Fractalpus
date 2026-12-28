@@ -391,6 +391,7 @@ class GepaEvolveConfig:
     candidate_after_texts: tuple[str, ...] = ()
     candidate_target_paths: tuple[str, ...] = ()
     retry_patch_hashes: frozenset[str] = frozenset()
+    retry_content_keys: frozenset[tuple[str, str]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -513,22 +514,39 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
         prov = str(node.metadata.get("eval_provenance", "")).strip()
         return prov if prov else "synthetic"
 
-    retry_patch_hashes = frozenset(config.retry_patch_hashes)
+    retry_patch_hashes: set[str] = set(config.retry_patch_hashes)
+    retry_content_keys: set[tuple[str, str]] = set(config.retry_content_keys)
+
+    def _is_retry_exempt(t_path: str, p_sha: str) -> bool:
+        if not p_sha:
+            return False
+        return (t_path, p_sha) in retry_content_keys or p_sha in retry_patch_hashes
+
+    def _consume_retry_exemption(t_path: str, p_sha: str) -> None:
+        retry_content_keys.discard((t_path, p_sha))
+        retry_patch_hashes.discard(p_sha)
+
+    def _build_existing_archive_content_keys(
+        nodes: Sequence[ParetoArchiveNode],
+    ) -> dict[tuple[str, str, str, str], str]:
+        return {
+            (
+                node.artifact_kind,
+                node.target_path,
+                node.patch_sha256,
+                _node_eval_provenance(node),
+            ): node.candidate_id
+            for node in nodes
+            if node.patch_sha256
+            and not _is_retry_exempt(node.target_path, node.patch_sha256)
+        }
+
     archive = ParetoArchive(work_dir, max_archive_size=config.max_archive_size)
     existing_nodes = archive.nodes()
     existing_archive_hashes: dict[str, str] = {
         node.candidate_id: node.patch_sha256 for node in existing_nodes
     }
-    existing_archive_content_keys: dict[tuple[str, str, str, str], str] = {
-        (
-            node.artifact_kind,
-            node.target_path,
-            node.patch_sha256,
-            _node_eval_provenance(node),
-        ): node.candidate_id
-        for node in existing_nodes
-        if node.patch_sha256 and node.patch_sha256 not in retry_patch_hashes
-    }
+    existing_archive_content_keys = _build_existing_archive_content_keys(existing_nodes)
     rejected_hashes = load_rejected_patch_hashes(negative_ledger_path)
 
     baseline_receipt = (
@@ -702,16 +720,9 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
             existing_archive_hashes = {
                 node.candidate_id: node.patch_sha256 for node in refreshed_pre
             }
-            existing_archive_content_keys = {
-                (
-                    node.artifact_kind,
-                    node.target_path,
-                    node.patch_sha256,
-                    _node_eval_provenance(node),
-                ): node.candidate_id
-                for node in refreshed_pre
-                if node.patch_sha256 and node.patch_sha256 not in retry_patch_hashes
-            }
+            existing_archive_content_keys = _build_existing_archive_content_keys(
+                refreshed_pre
+            )
             resolved_pre_id, dup_pre_id = _resolve_candidate_id(
                 proposal.proposal_id,
                 proposal.patch_sha256,
@@ -740,16 +751,9 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
                 existing_archive_hashes = {
                     node.candidate_id: node.patch_sha256 for node in refreshed_nodes
                 }
-                existing_archive_content_keys = {
-                    (
-                        node.artifact_kind,
-                        node.target_path,
-                        node.patch_sha256,
-                        _node_eval_provenance(node),
-                    ): node.candidate_id
-                    for node in refreshed_nodes
-                    if node.patch_sha256 and node.patch_sha256 not in retry_patch_hashes
-                }
+                existing_archive_content_keys = _build_existing_archive_content_keys(
+                    refreshed_nodes
+                )
                 resolved_id, dup_id = _resolve_candidate_id(
                     proposal.proposal_id,
                     proposal.patch_sha256,
@@ -766,6 +770,7 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
             if verdict == "AUTO_REVERT":
                 # Never erase critical regression evidence when a concurrent writer
                 # inserted the same content while we were evaluating.
+                _consume_retry_exemption(proposal.target_path, proposal.patch_sha256)
                 auto_reverted_count += 1
                 record_negative_ledger_entry(
                     negative_ledger_path, patch_sha256=proposal.patch_sha256, target_path=proposal.target_path,
@@ -789,9 +794,13 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
                         candidate_id=dup_cand_id,
                     )
                 )
-            elif proposal.patch_sha256 in retry_patch_hashes:
-                # Previously deferred (e.g. transient judge timeout): allow full
-                # re-adjudication downstream instead of suppressing as duplicate.
+            elif _is_retry_exempt(proposal.target_path, proposal.patch_sha256):
+                # Previously deferred (e.g. transient judge timeout): allow a SINGLE
+                # re-adjudication downstream, then consume the exemption so identical
+                # proposals in subsequent generations of this run are skipped as dupes.
+                _consume_retry_exemption(proposal.target_path, proposal.patch_sha256)
+                if proposal.patch_sha256:
+                    existing_archive_content_keys[content_key] = dup_cand_id
                 if verdict == "PROMOTE":
                     promoted_count += 1
                     baseline_receipt = cand_receipt
@@ -815,6 +824,7 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
                 )
             continue
 
+        _consume_retry_exemption(proposal.target_path, proposal.patch_sha256)
         existing_archive_hashes[effective_candidate_id] = proposal.patch_sha256
         if proposal.patch_sha256:
             existing_archive_content_keys[content_key] = effective_candidate_id

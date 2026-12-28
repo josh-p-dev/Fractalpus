@@ -1047,11 +1047,11 @@ def _record_negative_ledger_v2(
     )
 
 
-def _load_retryable_deferred_hashes(ledger_path: Path) -> frozenset[str]:
-    """Return patch SHA-256 hashes whose latest non-skip daemon verdict is DEFER."""
+def _load_retryable_deferred_keys(ledger_path: Path) -> frozenset[tuple[str, str]]:
+    """Return (target_path, patch_sha256) keys whose latest non-skip daemon verdict is DEFER."""
     if not ledger_path.is_file():
         return frozenset()
-    latest_verdict: dict[str, str] = {}
+    latest_verdict: dict[tuple[str, str], str] = {}
     try:
         for line in ledger_path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
@@ -1064,15 +1064,21 @@ def _load_retryable_deferred_hashes(ledger_path: Path) -> frozenset[str]:
             if not isinstance(row, dict):
                 continue
             rec = row.get("payload") if isinstance(row.get("payload"), dict) else row
+            target_path = str(rec.get("target_path") or "").strip()
             patch_sha = str(rec.get("patch_sha256") or "").strip()
             verdict = str(rec.get("verdict") or "").strip().upper()
             reason = str(rec.get("reason") or "").strip()
-            if not patch_sha or not verdict or reason == "archive_duplicate_skip":
+            if not target_path or not patch_sha or not verdict or reason == "archive_duplicate_skip":
                 continue
-            latest_verdict[patch_sha] = verdict
+            latest_verdict[(target_path, patch_sha)] = verdict
     except OSError:
         return frozenset()
-    return frozenset(sha for sha, v in latest_verdict.items() if v == "DEFER")
+    return frozenset(key for key, v in latest_verdict.items() if v == "DEFER")
+
+
+def _load_retryable_deferred_hashes(ledger_path: Path) -> frozenset[str]:
+    """Backward-compatible wrapper returning patch SHA-256 hashes from retryable keys."""
+    return frozenset(sha for _target_path, sha in _load_retryable_deferred_keys(ledger_path))
 
 
 def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport:
@@ -1175,7 +1181,7 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
         initial_text=config.initial_text,
         candidate_after_texts=config.candidate_after_texts,
         candidate_target_paths=config.candidate_target_paths,
-        retry_patch_hashes=_load_retryable_deferred_hashes(ledger_path),
+        retry_content_keys=_load_retryable_deferred_keys(ledger_path),
     )
     loop_report: EvolveLoopReport = run_gepa_evolve_loop(evolve_cfg)
 

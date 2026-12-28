@@ -1710,3 +1710,203 @@ def test_r3_p1_8_qualified_dotted_import_prohibition_preserved(
     assert hit_files == ["uses_minidom.py"]
 
 
+# ---------------------------------------------------------------------------
+# R4 P1 cures (64cb08fa.astra.json)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_p1_1_retry_exemption_consumed_once_per_content_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work_dir = tmp_path / "gepa_retry_once"
+    after_text = "guidance: deferred patch retried once\n"
+    target = "pcp/roles/builder.md"
+    prop = _make_stub_proposal(proposal_id="prop-retry", after_text=after_text, target_path=target)
+
+    base_receipt = _make_frontier_receipt(0.60, latency=100.0, cost=0.05)
+    good_receipt = _make_frontier_receipt(0.95, latency=50.0, cost=0.01)
+
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", lambda *a, **kw: prop)
+
+    # First run seeds the archive with the content key.
+    first = run_gepa_evolve_loop(
+        GepaEvolveConfig(
+            work_dir=work_dir,
+            repo_root=tmp_path,
+            generations=1,
+            no_jev=True,
+            dry_run=True,
+            evaluator=lambda *a, **kw: good_receipt,
+            baseline_receipt=base_receipt,
+            target_path=target,
+            candidate_after_texts=(after_text,),
+        )
+    )
+    assert first.outcomes[0].evaluated is True
+    assert first.outcomes[0].verdict == "PROMOTE"
+
+    # Retry run with two identical proposals: exemption must be consumed on gen 0 only.
+    retry = run_gepa_evolve_loop(
+        GepaEvolveConfig(
+            work_dir=work_dir,
+            repo_root=tmp_path,
+            generations=2,
+            no_jev=True,
+            dry_run=True,
+            evaluator=lambda *a, **kw: good_receipt,
+            baseline_receipt=base_receipt,
+            target_path=target,
+            candidate_after_texts=(after_text, after_text),
+            retry_content_keys=frozenset({(target, prop.patch_sha256)}),
+        )
+    )
+    assert retry.promoted_count == 1
+    assert retry.duplicate_skipped_count == 1
+    assert retry.outcomes[0].verdict == "PROMOTE"
+    assert retry.outcomes[0].evaluated is True
+    assert retry.outcomes[1].verdict == "ARCHIVE_DUPLICATE_SKIP"
+    assert retry.outcomes[1].evaluated is False
+
+
+def test_r4_p1_2_daemon_retry_eligibility_scoped_by_target_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.evolution.gepa_dgm_daemon import (
+        EvolutionDaemonConfig,
+        _load_retryable_deferred_keys,
+        run_evolution_daemon,
+    )
+
+    ops_dir = tmp_path / ".ops"
+    state_dir = ops_dir / "evolution_daemon"
+    ledger_path = ops_dir / "evolution_daemon_ledger.jsonl"
+    shared_text = "guidance: identical patch across two target files\n"
+    shared_sha = sha256_bytes(shared_text.encode("utf-8"))
+    target_a = "pcp/roles/file_a.md"
+    target_b = "pcp/roles/file_b.md"
+
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "target_path": target_a,
+                        "patch_sha256": shared_sha,
+                        "verdict": "PROMOTE",
+                        "reason": "promoted",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "target_path": target_b,
+                        "patch_sha256": shared_sha,
+                        "verdict": "DEFER",
+                        "reason": "judge_timeout",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert _load_retryable_deferred_keys(ledger_path) == frozenset({(target_b, shared_sha)})
+
+    # Seed archive for both target files so only the deferred target gets retried.
+    def _make_prop(*args: Any, **kwargs: Any) -> MutationProposalRecord:
+        t_path = str(kwargs.get("target_path") or target_a)
+        return _make_stub_proposal(
+            proposal_id=f"prop-{Path(t_path).stem}",
+            after_text=shared_text,
+            target_path=t_path,
+        )
+
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", _make_prop)
+    base_receipt = _make_frontier_receipt(0.60, latency=100.0, cost=0.05)
+    good_receipt = _make_frontier_receipt(0.95, latency=50.0, cost=0.01)
+
+    run_gepa_evolve_loop(
+        GepaEvolveConfig(
+            work_dir=state_dir,
+            repo_root=tmp_path,
+            generations=2,
+            no_jev=True,
+            dry_run=True,
+            evaluator=lambda *a, **kw: good_receipt,
+            baseline_receipt=base_receipt,
+            candidate_target_paths=(target_a, target_b),
+            candidate_after_texts=(shared_text, shared_text),
+        )
+    )
+
+    daemon_report = run_evolution_daemon(
+        EvolutionDaemonConfig(
+            repo_root=tmp_path,
+            ops_dir=ops_dir,
+            state_dir=state_dir,
+            ledger_path=ledger_path,
+            generations=2,
+            e_value_threshold=1.0,
+            dry_run=True,
+            no_jev=True,
+            evaluator=lambda *a, **kw: good_receipt,
+            baseline_receipt=base_receipt,
+            rails_checker=lambda: {"ok": True, "passed": 5, "total": 5, "details": {}},
+            candidate_target_paths=(target_a, target_b),
+            candidate_after_texts=(shared_text, shared_text),
+            candidate_paired_samples=(
+                tuple({"baseline_score": 0.6, "candidate_score": 0.95} for _ in range(12)),
+                tuple({"baseline_score": 0.6, "candidate_score": 0.95} for _ in range(12)),
+            ),
+        )
+    )
+    by_target = {r.target_path: r for r in daemon_report.receipts}
+    assert by_target[target_a].verdict == "DEFER"
+    assert by_target[target_a].reason == "archive_duplicate_skip"
+    assert by_target[target_b].reason != "archive_duplicate_skip"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Do not use:\nfrom telnetlib import Telnet",
+        "Never import:\n```python\nfrom telnetlib import Telnet\n```",
+    ],
+)
+def test_r4_p1_3_multiline_prohibition_preserves_import_rule(
+    tmp_path: Path, text: str
+) -> None:
+    from fractalpus.graveyard_cells.astra_antibody_compiler import compile_astra_findings
+
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    compiled = compile_astra_findings(
+        [{"severity": "P1", "reason": text, "id": "astra-multiline-telnetlib"}],
+        now=now,
+    )
+    by_id = {r.rule_id: r for r in compiled.active_rules}
+    assert "astra-multiline-telnetlib" in by_id
+    assert by_id["astra-multiline-telnetlib"].ast_predicate == "import:telnetlib"
+
+
+def test_r4_p1_4_comma_separated_remediation_vs_prohibition_clauses(
+    tmp_path: Path,
+) -> None:
+    from fractalpus.graveyard_cells.astra_antibody_compiler import compile_astra_findings
+
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    remed_only = compile_astra_findings(
+        [{"severity": "P1", "reason": "Avoid hardcoded paths, use import pathlib instead."}],
+        now=now,
+    )
+    assert remed_only.active_rules == ()
+
+    mixed = compile_astra_findings(
+        [{"severity": "P1", "reason": "Use import pathlib, never import pickle."}],
+        now=now,
+    )
+    assert len(mixed.active_rules) == 1
+    assert mixed.active_rules[0].ast_predicate == "import:pickle"
+
+
+

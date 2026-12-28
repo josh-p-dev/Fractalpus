@@ -72,7 +72,7 @@ _POSITIVE_RECOMMENDATION_CUE_RE = re.compile(
     r"^\s*(?:use|prefer|replace\s+with|switch\s+to|migrate\s+to)\b",
     re.IGNORECASE,
 )
-_CLAUSE_SPLIT_RE = re.compile(r"(?:\.(?:\s+|$)|[!?;:\n]+)")
+_CLAUSE_SPLIT_RE = re.compile(r"(?:\.(?:\s+|$)|[!?;,\n]+|(?<=:)(?=\s|$))")
 _SHA256_HEX_RE = re.compile(r"^(?:sha256:)?[0-9a-fA-F]{64}$")
 _RECEIPT_EXIT_RE = re.compile(r"\b(?:exit|rc|returncode)\s*[:=]?\s*[1-9]\d*\b", re.IGNORECASE)
 _RECEIPT_CMD_FAIL_RE = re.compile(
@@ -496,17 +496,30 @@ def _infer_ast_predicate(
     if re.search(r"\bexec\s*\(", text):
         return "call:exec", "exec("
     if require_prohibition_for_import:
-        for clause in _CLAUSE_SPLIT_RE.split(text):
-            imp_match = _IMPORT_TEXT_RE.search(clause)
-            if not imp_match:
+        carry_prohibition = False
+        for raw_clause in _CLAUSE_SPLIT_RE.split(text):
+            clause = raw_clause.strip()
+            if not clause or clause.startswith("```"):
                 continue
-            if _POSITIVE_RECOMMENDATION_CUE_RE.search(clause):
+            ends_with_colon = clause.endswith(":")
+            body = clause[:-1].strip() if ends_with_colon else clause
+            has_prohibition = bool(_PROHIBITION_CUE_RE.search(body))
+            has_positive = bool(_POSITIVE_RECOMMENDATION_CUE_RE.search(body))
+            imp_match = _IMPORT_TEXT_RE.search(body)
+            if imp_match:
+                if has_positive and not has_prohibition:
+                    carry_prohibition = False
+                    continue
+                if has_prohibition or carry_prohibition:
+                    mod = imp_match.group(1) or imp_match.group(2)
+                    if mod:
+                        return f"import:{mod}", f"import {mod}"
+                carry_prohibition = ends_with_colon and has_prohibition and not has_positive
                 continue
-            if not _PROHIBITION_CUE_RE.search(clause):
-                continue
-            mod = imp_match.group(1) or imp_match.group(2)
-            if mod:
-                return f"import:{mod}", f"import {mod}"
+            if ends_with_colon:
+                carry_prohibition = has_prohibition and not has_positive
+            else:
+                carry_prohibition = False
     else:
         imp_match = _IMPORT_TEXT_RE.search(text)
         if imp_match:

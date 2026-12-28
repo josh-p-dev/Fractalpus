@@ -284,3 +284,86 @@ def test_process_env_and_no_sync_flag(tmp_path: Path) -> None:
     assert res.returncode == 0
     data = json.loads(res.stdout)
     assert data["ok"] is True
+
+
+def test_resolve_native_binary_path_and_std_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fractalpus.commands.bloodshot_cmd as bloodshot_cmd
+
+    fake_home = tmp_path / "home"
+    fake_cwd = tmp_path / "cwd"
+    fake_py_dir = tmp_path / "pybin"
+    fake_bin_dir = tmp_path / "pathbin"
+    fake_repo_root = tmp_path / "empty_repo"
+    for d in (fake_home, fake_cwd, fake_py_dir, fake_bin_dir, fake_repo_root):
+        d.mkdir(parents=True)
+
+    suffix = ".exe" if os.name == "nt" else ""
+    monkeypatch.delenv("FRACTALPUS_NATIVE_BIN", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.chdir(fake_cwd)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(sys, "executable", str(fake_py_dir / f"python{suffix}"))
+    monkeypatch.setattr(bloodshot_cmd, "__file__", str(fake_repo_root / "fractalpus" / "commands" / "bloodshot_cmd.py"))
+
+    # 1. PATH discovery resolves fractalpus-native when env and local dirs are empty
+    path_exe = fake_bin_dir / f"fractalpus-native{suffix}"
+    path_exe.write_bytes(b"fake")
+    monkeypatch.setattr(bloodshot_cmd.shutil, "which", lambda name: str(path_exe) if name == "fractalpus-native" else None)
+    resolved = bloodshot_cmd._resolve_native_binary()
+    assert resolved == (path_exe, True)
+
+    # 2. Standard install dir ~/.local/bin fallback when PATH returns None
+    monkeypatch.setattr(bloodshot_cmd.shutil, "which", lambda name: None)
+    local_bin_exe = fake_home / ".local" / "bin" / f"fractalpus-native{suffix}"
+    local_bin_exe.parent.mkdir(parents=True)
+    local_bin_exe.write_bytes(b"fake")
+    resolved_home = bloodshot_cmd._resolve_native_binary()
+    assert resolved_home == (local_bin_exe, True)
+
+    # 3. Interpreter dir fallback when ~/.local/bin does not exist
+    local_bin_exe.unlink()
+    py_exe = fake_py_dir / f"fractalpus-native{suffix}"
+    py_exe.write_bytes(b"fake")
+    resolved_py = bloodshot_cmd._resolve_native_binary()
+    assert resolved_py == (py_exe, True)
+
+    # 4. Bare command name in FRACTALPUS_NATIVE_BIN resolves via shutil.which
+    custom_exe = tmp_path / f"custom_bloodshot{suffix}"
+    custom_exe.write_bytes(b"fake")
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", "custom_bloodshot")
+    monkeypatch.setattr(bloodshot_cmd.shutil, "which", lambda name: str(custom_exe) if name == "custom_bloodshot" else None)
+    resolved_env = bloodshot_cmd._resolve_native_binary()
+    assert resolved_env == (custom_exe, False)
+
+
+def test_dispatch_bloodshot_auto_and_native_use_path_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import fractalpus.commands.bloodshot_cmd as bloodshot_cmd
+
+    fake_bin = tmp_path / ("fractalpus-native.exe" if os.name == "nt" else "fractalpus-native")
+    fake_bin.write_bytes(b"fake")
+    monkeypatch.delenv("FRACTALPUS_NATIVE_BIN", raising=False)
+    monkeypatch.setattr(bloodshot_cmd, "_resolve_native_binary", lambda: (fake_bin, True))
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], check: bool = False) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(bloodshot_cmd.subprocess, "run", fake_run)
+    assert bloodshot_cmd.dispatch_bloodshot(["health", "--engine", "native", "--json"]) == 0
+    assert bloodshot_cmd.dispatch_bloodshot(["health", "--engine", "auto", "--json"]) == 0
+    assert seen_cmds == [
+        [str(fake_bin), "bloodshot", "health", "--json"],
+        [str(fake_bin), "bloodshot", "health", "--json"],
+    ]
+
+    # Auto mode falls back to python_fallback on exit code 78 (_EXIT_NOT_YET_LINKED)
+    def fake_run_78(cmd: list[str], check: bool = False) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 78)
+
+    monkeypatch.setattr(bloodshot_cmd.subprocess, "run", fake_run_78)
+    rc_auto = bloodshot_cmd.dispatch_bloodshot(["health", "--engine", "auto", "--json"])
+    assert rc_auto == 0
+    out = capsys.readouterr().out
+    assert json.loads(out)["engine"] == "python_fallback"

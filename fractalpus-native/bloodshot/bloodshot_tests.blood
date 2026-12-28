@@ -176,3 +176,99 @@ test "sync deletes stale synced files and guards traversal names" {
         let _ = try std.sys.Fs.remove_tree(root)
     }
 }
+
+test "windows path helpers produce pure backslash paths with zero forward slashes" {
+    let joined = bs_path_join("C:\\Program Files", "Git/bin/bash.exe", true)
+    assert(joined == "C:\\Program Files\\Git\\bin\\bash.exe")
+    assert(!joined.contains("/"))
+
+    let normed = bs_path_norm("C:\\Program Files/Git/bin/bash.exe", true)
+    assert(normed == "C:\\Program Files\\Git\\bin\\bash.exe")
+    assert(!normed.contains("/"))
+
+    let posix_joined = bs_path_join("/usr/local", "bin/bash", false)
+    assert(posix_joined == "/usr/local/bin/bash")
+}
+
+test "windows run plan avoids mixed slashes and relative double-prefix" {
+    provide { std.sys.Host } {
+        let p_m = build_run_plan("measure", ".", "vendor/bloodshot", ["compare", "a.png", "b.png"], false, true)
+        assert(p_m.ok)
+        assert(p_m.args.len() >= 1u64)
+
+        let p_f = build_run_plan("frame", ".", ".ops/tmp/nonexistent_bs_3884", ["demo", "0"], false, true)
+        assert(p_f.ok)
+
+        if runner_is_windows() {
+            assert(!p_m.executable.contains("/"))
+            assert(p_m.routed_via_git_bash)
+            assert(p_m.args[0u64] == "scripts/measure")
+
+            // Missing dir with no scripts/bloodshot.cmd routes via Git Bash with relative script arg
+            assert(!p_f.executable.contains("/"))
+            assert(p_f.routed_via_git_bash)
+            assert(p_f.args.len() >= 2u64)
+            assert(p_f.args[0u64] == "scripts/bloodshot")
+            assert(p_f.args[1u64] == "frame")
+
+            // Missing cwd fails cleanly with directory-not-found error
+            provide { std.sys.Stdio.Capture } {
+                let rc = run_subcmd_cli("frame", ["--bloodshot-dir", ".ops/tmp/nonexistent_bs_3884", "demo", "0"])
+                assert(rc == 1u8)
+            }
+        }
+    }
+}
+
+test "runner spawns git bash (abs and rel dir) and cmd wrapper cleanly on windows" {
+    provide { std.sys.Host } {
+        if !runner_is_windows() {
+            return
+        }
+        let rel_bs = ".ops/tmp/test_spawn_bs_3884"
+        let scripts_dir = bs_path_join(rel_bs, "scripts", true)
+        let _ = try std.sys.Fs.remove_tree(rel_bs)
+        std.sys.Fs.make_dir_all(scripts_dir) catch { _ => assert(false) }
+
+        let bs_sh = bs_path_join(scripts_dir, "bloodshot", true)
+        std.sys.write_text(bs_sh, "#!/usr/bin/env bash\necho \"BASH_OK:$*\"\n") catch { _ => assert(false) }
+
+        // 1. Relative bloodshot dir via Git Bash
+        let rc_rel = run_subcmd_cli("frame", ["--bloodshot-dir", rel_bs.clone(), "--no-sync", "--skip-audit", "demo", "0"])
+        assert(rc_rel == 0u8)
+
+        // 2. Absolute bloodshot dir via Git Bash
+        let abs_bs = std.path.resolve(rel_bs) catch {
+            std.sys.IoError { .. } => rel_bs.clone()
+        }
+        let rc_abs = run_subcmd_cli("frame", ["--bloodshot-dir", abs_bs, "--no-sync", "--skip-audit", "demo", "0"])
+        assert(rc_abs == 0u8)
+
+        // 3. scripts/bloodshot.cmd wrapper routed via cmd.exe /d /c
+        let bs_cmd = bs_path_join(scripts_dir, "bloodshot.cmd", true)
+        std.sys.write_text(bs_cmd, "@echo off\r\necho CMD_OK:%*\r\n") catch { _ => assert(false) }
+        let p_cmd = build_run_plan("frame", ".", rel_bs, ["demo", "0"], false, true)
+        assert(p_cmd.ok)
+        assert(!p_cmd.routed_via_git_bash)
+        assert(p_cmd.executable.lower().ends_with("cmd.exe"))
+        assert(p_cmd.args[0u64] == "/d")
+        assert(p_cmd.args[1u64] == "/c")
+        assert(p_cmd.args[2u64] == "scripts\\bloodshot.cmd")
+
+        let rc_cmd = run_subcmd_cli("frame", ["--bloodshot-dir", rel_bs.clone(), "--no-sync", "--skip-audit", "demo", "0"])
+        assert(rc_cmd == 0u8)
+
+        let _ = try std.sys.Fs.remove_tree(rel_bs)
+    }
+}
+
+test "runner_build_process_env strips windows drive pseudo-vars" {
+    provide { std.sys.Host } {
+        let env_list = runner_build_process_env(".", "vendor/bloodshot", false)
+        for i in 0u64..env_list.len() {
+            let e = env_list[i]
+            assert(!e.is_empty())
+            assert(!e.starts_with("="))
+        }
+    }
+}

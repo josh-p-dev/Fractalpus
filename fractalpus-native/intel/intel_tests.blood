@@ -22,6 +22,7 @@ test "redact_egress strips secrets, local paths, and ISO timestamps" {
     assert(!std.text.contains(r.redacted_text, "carol"))
     assert(!std.text.contains(r.redacted_text, "2026-12-27T05:58:01Z"))
     assert(std.text.contains(r.redacted_text, "[REDACTED_ENV]"))
+    assert(std.text.contains(r.redacted_text, "PRIVATE_KEY\t=\t[REDACTED_ENV]"))
     assert(std.text.contains(r.redacted_text, "Bearer [REDACTED]"))
     assert(std.text.contains(r.redacted_text, "[REDACTED_API_KEY]"))
     assert(std.text.contains(r.redacted_text, "<USER_HOME>"))

@@ -11,6 +11,14 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot.constitution.substrate import (
+    SubstrateDiffResult,
+    SubstrateManifestV1 as DepotSubstrateManifestV1,
+    capture_substrate_manifest,
+    dedup_fingerprint,
+    diff_substrate_manifests,
+)
+
 SCHEMA_VERSION: str = "SubstrateManifestV1"
 DEFAULT_MANIFEST_REL: str = ".ops/substrate_manifest.json"
 DEFAULT_MAX_TAIL_BYTES: int = 262_144
@@ -371,3 +379,48 @@ def extract_flat_metrics(manifest: dict[str, Any]) -> dict[str, Any]:
 
     _put("manifest_sha256", manifest.get("manifest_sha256"))
     return flat
+
+
+def to_depot_substrate_manifest(manifest: dict[str, Any]) -> DepotSubstrateManifestV1:
+    """Convert a Fractalpus SubstrateManifestV1 dict into upstream Depot SubstrateManifestV1."""
+    models_raw = manifest.get("models") if isinstance(manifest.get("models"), dict) else {}
+    models = {str(k): str(v) for k, v in models_raw.items() if isinstance(v, str) and v.strip()}
+
+    lc = manifest.get("latency_and_cost") if isinstance(manifest.get("latency_and_cost"), dict) else {}
+    latency_p95_ms: dict[str, float] = {}
+    cost_per_1m_usd: dict[str, float] = {}
+    for key, val in lc.items():
+        num = _to_finite_float(val)
+        if num is None or num < 0.0:
+            continue
+        if "latency_ms" in key:
+            latency_p95_ms[key] = num
+        elif "cost" in key:
+            cost_per_1m_usd[key] = num
+
+    organs_raw = manifest.get("native_organs") if isinstance(manifest.get("native_organs"), dict) else {}
+    caps = organs_raw.get("live_capabilities")
+    effective_organs = tuple(str(c) for c in caps) if isinstance(caps, (list, tuple)) else ()
+
+    return capture_substrate_manifest(
+        models=models,
+        latency_p95_ms=latency_p95_ms,
+        cost_per_1m_usd=cost_per_1m_usd,
+        effective_organs=effective_organs,
+    )
+
+
+__all__ = [
+    "DEFAULT_MANIFEST_REL",
+    "DEFAULT_MAX_TAIL_BYTES",
+    "DepotSubstrateManifestV1",
+    "SCHEMA_VERSION",
+    "SubstrateDiffResult",
+    "build_substrate_manifest",
+    "capture_substrate_manifest",
+    "dedup_fingerprint",
+    "diff_substrate_manifests",
+    "extract_flat_metrics",
+    "to_depot_substrate_manifest",
+    "write_substrate_manifest",
+]

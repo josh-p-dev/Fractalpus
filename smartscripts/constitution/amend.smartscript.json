@@ -1,0 +1,16 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "constitution-amend",
+  "name": "constitution-amend",
+  "version": "0.1.0",
+  "portal_uri": "depot://constitution/amend",
+  "extends": "base-3gear-core",
+  "mixins": ["mixin-doctrine-grounded", "mixin-airgap-safe"],
+  "description": "Evaluate candidate constitution amendments under the N-1 auditor separation law.",
+  "metadata": {
+    "portal_uri": "depot://constitution/amend",
+    "caller_independent": true,
+    "upstream_package": "smartscript-depot==0.1.0",
+    "adapter_module": "fractalpus.smartscripts.constitution_kernel:run_constitution_amend"
+  }
+}

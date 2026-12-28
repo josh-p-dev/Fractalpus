@@ -1,0 +1,16 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "constitution-review",
+  "name": "constitution-review",
+  "version": "0.1.0",
+  "portal_uri": "depot://constitution/review",
+  "extends": "base-3gear-core",
+  "mixins": ["mixin-doctrine-grounded", "mixin-airgap-safe"],
+  "description": "Anti-flattening constitutional review over diffs, artifacts, and SmartScripts with HMAC-signed ConstitutionalVerdictV1 receipts.",
+  "metadata": {
+    "portal_uri": "depot://constitution/review",
+    "caller_independent": true,
+    "upstream_package": "smartscript-depot==0.1.0",
+    "adapter_module": "fractalpus.smartscripts.constitution_kernel:run_constitution_review"
+  }
+}

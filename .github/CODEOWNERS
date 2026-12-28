@@ -6,5 +6,6 @@
 /scripts/config_loader.py @josh-p-dev
 /fractalpus.config.json @josh-p-dev
 /pcp/ @josh-p-dev
+/fractalpus/smartscripts/constitution_kernel.py @josh-p-dev
 /SECURITY.md @josh-p-dev
 /.github/CODEOWNERS @josh-p-dev

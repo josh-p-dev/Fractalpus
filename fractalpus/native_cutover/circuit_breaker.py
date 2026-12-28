@@ -17,6 +17,12 @@ from typing import Any
 SCHEMA_VERSION = "1.0"
 _BREAKER_LOCK_TIMEOUT_S = 2.0
 _BREAKER_LOCK_STALE_S = 15.0
+FATAL_ERROR_CATEGORIES: frozenset[str] = frozenset(
+    {"execution", "timeout", "infra_error", "crash", "corrupt_output"}
+)
+NON_FATAL_ERROR_CATEGORIES: frozenset[str] = frozenset(
+    {"validation", "gate_rejected", "user_cancelled", "policy_denied"}
+)
 _TRANSIENT_LOCK_TOKENS: tuple[str, ...] = (
     "breaker_lock_timeout",
     "lock_timeout",
@@ -402,15 +408,40 @@ class NativeCircuitBreaker:
         reason: str = "",
         *,
         immediate_open: bool = False,
+        error_category: str = "execution",
     ) -> tuple[TargetBreakerState, dict[str, Any]]:
         targets, _ = self._load_targets()
         now = self._now()
         state = targets.get(target, TargetBreakerState(target=target))
         previous_state = state.state
         prev_failures = state.failure_count
-        if not immediate_open and is_transient_lock_contention(reason):
+        normalized_category = str(error_category or "execution").strip().lower() or "execution"
+
+        if normalized_category in NON_FATAL_ERROR_CATEGORIES:
             state_snapshot = f"{previous_state.value}:failures={prev_failures}"
             emit_kwargs: dict[str, Any] = {
+                "action": "non_fatal_failure_ignored",
+                "before": state_snapshot,
+                "after": state_snapshot,
+                "receipt_id": f"cb_non_fatal:{target}:{normalized_category}:{prev_failures}",
+                "effective": False,
+                "crashed": False,
+                "ops_dir": self.state_path.parent,
+                "detail": {
+                    "subject": target,
+                    "previous_state": previous_state.value,
+                    "new_state": previous_state.value,
+                    "immediate_open": False,
+                    "reason": str(reason),
+                    "error_category": normalized_category,
+                    "fatal": False,
+                },
+            }
+            return state, emit_kwargs
+
+        if not immediate_open and is_transient_lock_contention(reason):
+            state_snapshot = f"{previous_state.value}:failures={prev_failures}"
+            emit_kwargs = {
                 "action": "transient_lock_contention",
                 "before": state_snapshot,
                 "after": state_snapshot,
@@ -424,6 +455,7 @@ class NativeCircuitBreaker:
                     "new_state": previous_state.value,
                     "immediate_open": False,
                     "reason": str(reason),
+                    "error_category": normalized_category,
                 },
             }
             return state, emit_kwargs
@@ -446,7 +478,7 @@ class NativeCircuitBreaker:
         self._persist(targets)
         before = f"{previous_state.value}:failures={prev_failures}"
         after = f"{state.state.value}:failures={state.failure_count}"
-        emit_kwargs: dict[str, Any] = {
+        emit_kwargs = {
             "action": "record_failure",
             "before": before,
             "after": after,
@@ -459,6 +491,8 @@ class NativeCircuitBreaker:
                 "new_state": state.state.value,
                 "immediate_open": bool(immediate_open),
                 "reason": str(reason),
+                "error_category": normalized_category,
+                "fatal": True,
             },
         }
         return state, emit_kwargs
@@ -595,6 +629,7 @@ class NativeCircuitBreaker:
         reason: str = "",
         *,
         immediate_open: bool = False,
+        error_category: str = "execution",
     ) -> TargetBreakerState:
         lock_path = _acquire_breaker_lock(self.state_path)
         if lock_path is None:
@@ -610,13 +645,17 @@ class NativeCircuitBreaker:
                     "subject": target,
                     "reason": "breaker_lock_timeout",
                     "immediate_open": bool(immediate_open),
+                    "error_category": str(error_category or "execution").strip().lower() or "execution",
                 },
             )
             return self.get_state(target)
         pending_emit: dict[str, Any] | None = None
         try:
             state, pending_emit = self._record_failure_unlocked(
-                target, reason, immediate_open=immediate_open
+                target,
+                reason,
+                immediate_open=immediate_open,
+                error_category=error_category,
             )
         finally:
             _release_breaker_lock(lock_path)

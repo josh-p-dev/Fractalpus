@@ -136,7 +136,7 @@ def test_session_start_hydration_expiry_wave_ttl_nested_vitals_and_latency(
     ws = tmp_path / "repo"
     ops = ws / ".ops"
     _write_json(ops / "MISSION.json", {"status": "active", "scope_repo": ".", "revision": 64, "authorized_by": "human", "superseded_by": None})
-    (ops / "CURRENT.md").write_text("# Mission\n" + ("X" * 6000), encoding="utf-8")
+    (ops / "CURRENT.md").write_text("# Mission\n" + ("X" * 10000), encoding="utf-8")
     _write_json(ops / "capsules" / "corrupt.json", {"schema_version": "bad"})
     _write_json(ops / "capsules" / "latest.json", {
         "schema_version": "shift_capsule/v1", "capsule_id": "abcdef1234567890", "scope_id": "rev64-s2",

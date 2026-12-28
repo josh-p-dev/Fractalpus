@@ -25,6 +25,7 @@ from fractalpus.smartscripts.dag import (
     DagPlan,
     DagValidationError,
     compile_dag,
+    resolve_embedded_s2_default_model,
 )
 from fractalpus.smartscripts.dag_executor import (
     HybridDagExecutor,
@@ -46,7 +47,7 @@ def test_embedded_s2_dag_compile_roundtrip_and_alias_normalization() -> None:
         },
     )
     assert alias_node.kind == "embedded_s2"
-    assert alias_node.spec["model"] == DEFAULT_EMBEDDED_S2_MODEL
+    assert alias_node.spec["model"] == resolve_embedded_s2_default_model()
 
     plan = compile_dag(
         "yin-yang-roundtrip",

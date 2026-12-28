@@ -80,10 +80,10 @@ DEFAULT_SUBSYSTEM_LEASE_MULTIPLIER: float = 2.0
 DEFAULT_LOCAL_UPGRADE_DEBOUNCE_SECONDS: float = 90.0
 
 SUBPROCESS_ISOLATED_SUBSYSTEMS: frozenset[str] = frozenset(
-    {"local_self_upgrade", "release_train"}
+    {"local_self_upgrade", "release_train", "doctrine_capture"}
 )
 ASYNC_BACKGROUND_SUBSYSTEMS: frozenset[str] = frozenset(
-    {"local_self_upgrade", "orphan_reaper"}
+    {"local_self_upgrade", "orphan_reaper", "doctrine_capture"}
 )
 DEFAULT_ASYNC_GRACE_SECONDS: float = 0.05
 _CURRENT_IN_FLIGHT_STATE = threading.local()

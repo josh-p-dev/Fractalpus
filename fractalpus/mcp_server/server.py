@@ -20,6 +20,7 @@ from .tools import (
     MCPToolError,
     _is_plugin_install_dir,
     call_tool,
+    get_active_do_stage,
     list_tools,
     parse_root_uri_or_path,
     resolve_workspace_root,
@@ -108,7 +109,8 @@ class MCPServer:
         ops_dir = self._resolve_ops_dir()
         if ops_dir is None:
             return None
-        tools = list_tools()
+        active_stage = get_active_do_stage(self.repo_root)
+        tools = list_tools(stage=active_stage, repo_root=self.repo_root)
         version = _get_package_version()
         pid = os.getpid()
         repo_str = str(self.repo_root) if self.repo_root is not None else None
@@ -116,6 +118,7 @@ class MCPServer:
             version,
             pid,
             len(tools),
+            active_stage,
             repo_str,
             self._upgrade_epoch,
             self._last_epoch_sha256,
@@ -130,6 +133,7 @@ class MCPServer:
             "server_name": self.server_name,
             "version": version,
             "pid": pid,
+            "do_stage": active_stage,
             "tool_count": len(tools),
             "tools": [t["name"] for t in tools],
             "repo_root": repo_str,
@@ -388,7 +392,7 @@ class MCPServer:
             return _result_response(req_id, {})
 
         if method == "tools/list":
-            tools_out = list_tools()
+            tools_out = list_tools(repo_root=self.repo_root)
             self.write_live_manifest(force=False)
             return _result_response(req_id, {"tools": tools_out})
 

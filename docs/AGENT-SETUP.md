@@ -275,6 +275,10 @@ Key nested v3 surfaces:
 | `fractalpus merkle` | `[args...]` | SLSA-for-Agents Merkle provenance ledger and receipt verifier |
 | `fractalpus neuro-pbt` | `[args...]` | Neuro-PBT population-based training and evolution runner |
 | `fractalpus podcast` | `probe-tts\|plan\|compile-cues\|render\|verify` | Composable Kokoro-82M GPU podcast cue compiler, renderer, and fail-closed verifier |
+| `fractalpus bloodshot` | `audit\|sync\|verify\|render` | Author, audit, sync, verify, and render portable Bloodshot 3D/2D films (WGSL/MetalRT) |
+| `fractalpus doctrine` | `list\|check\|export` | Inspect and verify the executable doctrine registry |
+| `fractalpus lab` | `run\|status` | Run and inspect Fractalpus lab experiments |
+| `fractalpus proprioception` | `snapshot\|watch` | Inspect live fleet proprioception and telemetry |
 | `fractalpus stigmergic-board` | `[args...]` | Stigmergic Blackboard coordination and pheromone board |
 | `fractalpus supervisor-daemon` | `[args...]` | `120s/240s` Heartbeat Supervisor daemon for non-freezing swarms |
 | `fractalpus verify-falsify` | `[--diff-base <ref>] [--compile-graveyard] [--json]` | Shift-left counterfactual verification & executable Astra-to-graveyard antibody compiler |
@@ -435,7 +439,7 @@ L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> 
 
 - **Core Orchestration & Tiers:** `init-org`, `setup-keys`, `upgrade`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `ops-delegate`
 - **Planning, Board & Recovery:** `research-plan`, `gh-board`, `gh-portal`, `jev`, `pcp`, `shatter`, `shift-handoff`, `rsi-loop`
-- **Computer Use, Native & Adversarial QA:** `cul`, `blood`, `astra-sniper`, `borax-party`, `exorcise`, `peer-reviewer`, `recover-intent`
+- **Computer Use, Native & Adversarial QA:** `cul`, `blood`, `bloodshot`, `astra-sniper`, `borax-party`, `exorcise`, `peer-reviewer`, `recover-intent`
 - **Composable Media & Humanization:** `auto-composer`, `compose-now`, `humanizer`, `hunt-smartscripts`, `podcast`
 
 ### RSI Ethos

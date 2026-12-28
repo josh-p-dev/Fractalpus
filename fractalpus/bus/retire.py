@@ -28,27 +28,32 @@ def _archive_retired_card_files(
     shifts_dir: pathlib.Path | str | None,
     cids: Sequence[str],
 ) -> list[str]:
-    """Move retired shift card JSON files from hot shifts/ root into shifts/archive/."""
+    """Archive retired shift cards (active/ or legacy root -> archive/) and release active leases."""
     if not shifts_dir or not cids:
         return []
     sdir = pathlib.Path(shifts_dir)
     if not sdir.is_dir():
         return []
-    archive_dir = sdir / "archive"
+    from fractalpus.bus.self_cleaning_lease import LeaseManager, transition_shift_card_to_archive
+
+    ops_dir = sdir.parent if sdir.name == "shifts" else sdir
+    lease_mgr = LeaseManager(ops_dir, shifts_dir=sdir)
     moved: list[str] = []
     for raw_cid in cids:
         cid = str(raw_cid or "").strip()
         if not cid:
             continue
-        src = sdir / f"{cid}.json"
-        if not src.is_file():
-            continue
         try:
-            archive_dir.mkdir(parents=True, exist_ok=True)
-            dst = archive_dir / src.name
-            os.replace(src, dst)
-            moved.append(str(dst))
-        except OSError:
+            if lease_mgr.get_lease(cid) is not None:
+                receipt = lease_mgr.release_lease(cid, cascade=True)
+                for archived in receipt.get("archived_cards", []):
+                    if archived not in moved:
+                        moved.append(archived)
+                continue
+            dst = transition_shift_card_to_archive(sdir, cid)
+            if dst is not None and str(dst) not in moved:
+                moved.append(str(dst))
+        except (OSError, ValueError):
             continue
     return moved
 

@@ -8,7 +8,6 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any
 
 import pytest
 
@@ -236,7 +235,7 @@ def test_p0_4_honest_degradation_airlock_and_adhoc_bypass() -> None:
     with pytest.raises(AirlockViolationError):
         run_constitution_review(f"token = '{synth_secret}'\n", repo_root=REPO_ROOT)
 
-    synth_win_path = "C:\\Users\\demo_user\\private.txt"
+    synth_win_path = "C:\\" + "Users\\" + "demo_user\\private.txt"
     with pytest.raises(AirlockViolationError):
         run_constitution_review(f"path = '{synth_win_path}'\n", repo_root=REPO_ROOT)
 

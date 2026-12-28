@@ -1,0 +1,14 @@
+{
+  "id": "blind-council",
+  "description": "Run N blind parallel research lenses (<30s, 0 tabs) with DeepSeek :floor + optional Codex gpt-6.3-astra + a_1->a_2 synthesis.",
+  "mutates_when_apply": false,
+  "uses_jev": false,
+  "default_dry_run": false,
+  "schema_version": "smartscript.v2.1",
+  "uri": "depot://org/blind-council",
+  "nozzle_module": "fractalpus.smartscripts.nozzles.blind_council",
+  "maturity": {
+    "stage": 1,
+    "provenance": "s2_router"
+  }
+}

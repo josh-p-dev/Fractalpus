@@ -1,0 +1,170 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "adhoc-intent-router",
+  "name": "Ad-Hoc Shell Command 3-Gear Intent Router",
+  "version": "1.0.0",
+  "extends": "base-3gear-core",
+  "description": "3-Gear composable SmartScript DAG replacing brittle semantic regexes in adhoc_interceptor.py with deterministic S0 lexical parsing, calibrated Jev S1 intent gating, and curious S2 OpenRouter explanation/suggestion.",
+  "metadata": {
+    "owner_issue": "#3746",
+    "parent_epic": "#3742",
+    "portfolio_epic": "#3713",
+    "agentic_engine": "fractalpus.smartscripts.agentic_engine.SmartScriptAgenticEngine",
+    "extends": "base-3gear-core",
+    "facade_module": "fractalpus.smartscripts.adhoc_interceptor",
+    "fail_open": true,
+    "hot_path_budget_ms": 2.0
+  },
+  "inputs": {
+    "command": {
+      "type": "string",
+      "required": true,
+      "description": "Raw shell command line to classify."
+    },
+    "ws_root": {
+      "type": "string",
+      "required": false,
+      "default": ".",
+      "description": "Repository root path for SmartScript health index and S2 architectural neighborhood context."
+    },
+    "ops_dir": {
+      "type": "string",
+      "required": false,
+      "default": ".ops",
+      "description": "Operations directory containing smartscripts/capability_index.json and config."
+    },
+    "mode": {
+      "type": "string",
+      "required": false,
+      "default": "advisory",
+      "enum": ["enforce", "advisory", "off"],
+      "description": "Evaluation mode."
+    },
+    "enable_s1": {
+      "type": "boolean",
+      "required": false,
+      "default": true,
+      "description": "Enable hosted Jev S1 calibrated intent gate for ambiguous commands."
+    },
+    "enable_s2": {
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "description": "Enable curious OpenRouter S2 explanation/suggestion when S1 escalates."
+    }
+  },
+  "nodes": [
+    {
+      "id": "s0_lexical_extract",
+      "kind": "s0_deterministic",
+      "description": "Pure-Python quote-aware lexical command parser separating executable/code tokens from quoted string literals, stripping quoted message flags, redacting secrets, and extracting bypass/input tokens.",
+      "depends_on": [],
+      "handler": "fractalpus.smartscripts.adhoc_interceptor:extract_command_facts",
+      "input_bindings": {
+        "command": "$inputs.command"
+      },
+      "output_key": "command_facts",
+      "invariants_kept": [
+        "secret_redaction",
+        "version_parsing",
+        "quoted_message_flag_stripping",
+        "bypass_flag_extraction",
+        "input_kv_extraction",
+        "lexical_segment_and_pipe_parsing",
+        "readonly_search_literal_isolation"
+      ]
+    },
+    {
+      "id": "s0_exact_match",
+      "kind": "s0_deterministic",
+      "description": "Fast (<0.5ms) deterministic rule evaluation using structured CommandFacts tokens instead of brittle substring regexes. Never false-positives on read-only search literals like git grep \"rotate-shift\".",
+      "depends_on": ["s0_lexical_extract"],
+      "handler": "fractalpus.smartscripts.adhoc_interceptor:evaluate_shell_command",
+      "input_bindings": {
+        "command": "$inputs.command",
+        "ws_root": "$inputs.ws_root",
+        "ops_dir": "$inputs.ops_dir",
+        "mode": "$inputs.mode"
+      },
+      "output_key": "s0_decision",
+      "short_circuit_if": "s0_decision.matched == true or s0_decision.bypass_reason != null or command_facts.is_readonly_search == true"
+    },
+    {
+      "id": "s1_jev_intent_gate",
+      "kind": "jev_s1",
+      "description": "Calibrated System-1 choice + noul intent gate matching ambiguous operational shell commands to healthy registered SmartScripts or 'none_benign'.",
+      "depends_on": ["s0_lexical_extract", "s0_exact_match"],
+      "fallback_node": "s0_exact_match",
+      "output_key": "s1_verdict",
+      "spec": {
+        "model_ssot": "scripts.config_loader:MODEL_SLUG_JEV_1_16_0",
+        "target_latency_ms": 180,
+        "fail_open": true,
+        "questions": [
+          {
+            "id": "is_operational_workflow",
+            "type": "noul",
+            "instructions": "Is this shell command performing a multi-step operational workflow that should be routed to a compiled SmartScript rather than a benign single read/search/build command?"
+          },
+          {
+            "id": "target_smartscript",
+            "type": "choice",
+            "instructions": "Which healthy SmartScript (if any) best matches the operational intent of this command? Return none_benign for read-only searches, inspections, or ordinary dev commands."
+          }
+        ]
+      },
+      "when": "inputs.enable_s1 == true and s0_decision.matched == false and command_facts.is_readonly_search == false"
+    },
+    {
+      "id": "s2_openrouter_explain",
+      "kind": "embedded_s2",
+      "description": "Optional curious multi-turn System-2 semantic explanation and SmartScript suggestion over full architectural neighborhood context with SHA-256 disk caching.",
+      "depends_on": ["s1_jev_intent_gate"],
+      "fallback_node": "s1_jev_intent_gate",
+      "output_key": "s2_guidance",
+      "spec": {
+        "model_ssot": "fractalpus.intel.openrouter_client:OPENROUTER_DEEPSEEK_V41_1214_MODEL",
+        "routing_suffix": ":floor",
+        "cache_enabled": true,
+        "cache_key": "sha256(command + healthy_ids + context_digest)",
+        "context_policy": "full_architectural_neighborhood",
+        "context_includes": [
+          "smartscript_registry",
+          "capability_index",
+          "adhoc_intent_router_dag",
+          "recent_git_log"
+        ],
+        "curiosity_tools": [
+          "read_file",
+          "search_code",
+          "list_files",
+          "git_log"
+        ],
+        "delegate_engine": "fractalpus.smartscripts.agentic_engine.SmartScriptAgenticEngine",
+        "max_caps": "unlimited"
+      },
+      "when": "inputs.enable_s2 == true and s1_verdict.escalate_s2 == true"
+    }
+  ],
+  "output": {
+    "engine": "3gear_smartscript_v2",
+    "dag_id": "adhoc-intent-router",
+    "fields": [
+      "action",
+      "matched",
+      "rule_id",
+      "target_id",
+      "replacement_command",
+      "reason",
+      "gear_used",
+      "jev_call_id",
+      "jev_model",
+      "jev_latency_ms",
+      "openrouter_model",
+      "cache_hit",
+      "s2_explanation",
+      "s2_suggestion",
+      "tool_calls"
+    ]
+  }
+}

@@ -356,14 +356,17 @@ def test_direct_openrouter_callers_attach_price_sort_provider(
         )
     ) as srv:
         monkeypatch.setenv("OPENROUTER_API_KEY", _fake_key("direct"))
+        monkeypatch.setenv("FRACTALPUS_OPENROUTER_URL", srv.url)
+
+        expected_callers: list[str] = []
 
         # 1. humanizer.bridge
-        monkeypatch.setattr(humanizer_bridge, "_OPENROUTER_URL", srv.url)
         assert humanizer_bridge._call_openrouter_yin_yang("hi", system_prompt="sys")
+        expected_callers.append("humanizer.bridge")
 
         # 2. humanizer.communication_profile
-        monkeypatch.setattr(communication_profile, "_OPENROUTER_URL", srv.url)
         assert communication_profile._call_openrouter_escalation("hi", "sys")
+        expected_callers.append("humanizer.communication_profile")
 
         # 3. humanizer.investigative_engine
         investigative_engine._http_openrouter_call(
@@ -371,10 +374,12 @@ def test_direct_openrouter_callers_attach_price_sort_provider(
             api_url=srv.url,
             api_key=_fake_key("direct"),
         )
+        expected_callers.append("humanizer.investigative_engine")
 
         # 4. board.gh_portal
         monkeypatch.setattr(gh_portal, "OPENROUTER_API_URL", srv.url)
         assert gh_portal._call_openrouter_deepseek("sys", "user")
+        expected_callers.append("board.gh_portal")
 
         # 5. smartscripts.dag_executor
         dag_res = dag_executor._invoke_openrouter_embedded_s2(
@@ -383,6 +388,7 @@ def test_direct_openrouter_callers_attach_price_sort_provider(
             base_url=srv.url,
         )
         assert dag_res["status"] == "ok"
+        expected_callers.append("smartscripts.dag_executor")
 
         # 6. jev_cells.craft_advisor
         orig_urlopen = craft_advisor.urllib_request.urlopen
@@ -399,12 +405,13 @@ def test_direct_openrouter_callers_attach_price_sort_provider(
         monkeypatch.setattr(craft_advisor.urllib_request, "urlopen", _redirect_urlopen)
         pack_res = craft_advisor.design_jev_pack("design a gate", use_openrouter=True)
         assert pack_res["source"] == "openrouter"
+        expected_callers.append("jev_cells.craft_advisor")
 
-    assert len(srv.requests) == 6
-    for idx, req in enumerate(srv.requests):
+    assert len(srv.requests) == len(expected_callers)
+    for caller_name, req in zip(expected_callers, srv.requests, strict=True):
         prov = req["body"].get("provider")
-        assert isinstance(prov, dict), f"caller #{idx} missing provider block"
-        assert prov.get("sort") == "price", f"caller #{idx} expected sort=price, got {prov}"
-        assert prov.get("allow_fallbacks") is True, f"caller #{idx} expected allow_fallbacks=True"
-        assert "max_tokens" not in req["body"], f"caller #{idx} unexpectedly capped max_tokens"
-        assert "reasoning" not in req["body"], f"caller #{idx} unexpectedly forced reasoning"
+        assert isinstance(prov, dict), f"{caller_name} missing provider block"
+        assert prov.get("sort") == "price", f"{caller_name} expected sort=price, got {prov}"
+        assert prov.get("allow_fallbacks") is True, f"{caller_name} expected allow_fallbacks=True"
+        assert "max_tokens" not in req["body"], f"{caller_name} unexpectedly capped max_tokens"
+        assert "reasoning" not in req["body"], f"{caller_name} unexpectedly forced reasoning"

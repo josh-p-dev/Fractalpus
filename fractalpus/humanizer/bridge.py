@@ -255,8 +255,9 @@ def _call_openrouter_yin_yang(
         "temperature": 0.4,
         "provider": {"sort": "price", "allow_fallbacks": True},
     }
+    url = (os.environ.get("FRACTALPUS_OPENROUTER_URL") or _OPENROUTER_URL).strip()
     req = urllib.request.Request(
-        _OPENROUTER_URL,
+        url,
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {api_key}",

@@ -200,10 +200,12 @@ def test_multi_tab_extract_and_action_are_fenced(tmp_path: Path) -> None:
             )
 
         results = asyncio.run(_run_all())
-        assert len(results) == 7
+        assert {r.task_id for r in results} == {t.task_id for t in tasks}
         extract_results = [r for r in results if r.task_id != "tab-click"]
         click_result = next(r for r in results if r.task_id == "tab-click")
-        assert len(extract_results) == 6
+        assert {r.task_id for r in extract_results} == {
+            t.task_id for t in tasks if t.action == "extract"
+        }
         for res in extract_results:
             assert res.status == TAB_STATUS_COMPLETED
             assert res.status_code == 200
@@ -895,48 +897,46 @@ def test_finding8_execute_tasks_isolates_exceptions_and_propagates_kill_switch(t
         )
 
 
-def test_finding9_web_swarm_measure_serial_runs_serial_batch(monkeypatch: pytest.MonkeyPatch) -> None:
-    from fractalpus.cul.web_swarm import TabTaskResult, TabTaskSpec, WebSwarmOrchestrator
+def test_finding9_web_swarm_measure_serial_runs_serial_batch() -> None:
+    from fractalpus.cul.web_swarm import TabTaskSpec, WebSwarmOrchestrator
 
-    class _DummyTransport:
-        async def send(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-            return {}
+    class _CountingTransport:
+        def __init__(self) -> None:
+            self.create_target_calls = 0
+
+        async def send(self, payload: dict[str, Any]) -> dict[str, Any]:
+            method = payload.get("method")
+            if method == "Target.createTarget":
+                self.create_target_calls += 1
+                return {"result": {"targetId": f"target-{self.create_target_calls}"}}
+            if method == "Target.attachToTarget":
+                return {"result": {"sessionId": f"session-{self.create_target_calls}"}}
+            if method == "Runtime.evaluate":
+                return {"result": {"result": {"value": "ok"}}}
+            return {"result": {}}
 
         async def close(self) -> None:
             return None
 
-    orch = WebSwarmOrchestrator(transport=_DummyTransport(), browser_mode="cdp")
-    seen_max_tabs: list[int] = []
-
-    async def _fake_run_batch(
-        task_list: Any, *, effective_max_tabs: int, **kwargs: Any
-    ) -> tuple[list[TabTaskResult], float]:
-        seen_max_tabs.append(effective_max_tabs)
-        return (
-            [
-                TabTaskResult(
-                    tab_id=t.tab_id,
-                    url=t.url,
-                    final_url=t.url,
-                    title="OK",
-                    status="OK",
-                    elapsed_s=0.01,
-                    steps_completed=1,
-                    extracted_text="ok",
-                    fenced_content="",
-                )
-                for t in task_list
-            ],
-            0.02,
-        )
-
-    monkeypatch.setattr(orch, "_run_batch", _fake_run_batch)
     tasks = [
         TabTaskSpec(tab_id="t1", url="https://example.com/1"),
         TabTaskSpec(tab_id="t2", url="https://example.com/2"),
     ]
-    report = asyncio.run(orch.run_tasks_async(tasks, measure_serial=True))
+    base_transport = _CountingTransport()
+    base_report = asyncio.run(
+        WebSwarmOrchestrator(
+            transport=base_transport, browser_mode="cdp", allow_public_https=True
+        ).run_tasks_async(tasks, measure_serial=False)
+    )
+    assert base_report.serial_mode == "estimated_sum"
+
+    serial_transport = _CountingTransport()
+    report = asyncio.run(
+        WebSwarmOrchestrator(
+            transport=serial_transport, browser_mode="cdp", allow_public_https=True
+        ).run_tasks_async(tasks, measure_serial=True)
+    )
     assert report.serial_mode == "measured"
     assert report.serial_elapsed_s >= 0.0
-    assert 1 in seen_max_tabs
-    assert len(seen_max_tabs) == 2
+    assert serial_transport.create_target_calls == base_transport.create_target_calls * 2
+    assert serial_transport.create_target_calls >= len(tasks) * 2

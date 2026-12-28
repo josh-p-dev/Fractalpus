@@ -134,7 +134,7 @@ def test_engine_emits_schema_valid_defect_receipt(tmp_path: Path) -> None:
         summary="Seeded red box regression detected in after.png",
     )
     assert rec["severity"] == "P1"
-    assert len(rec["fingerprint_16"]) == 16
+    assert rec["fingerprint_16"] == rec["fingerprint"][:16]
     assert out_jsonl.exists()
     stored = json.loads(out_jsonl.read_text(encoding="utf-8").strip())
     assert stored["fingerprint"] == rec["fingerprint"]
@@ -340,48 +340,39 @@ def test_run_visual_qa_emits_visual_qa_runner_organ_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import fractalpus.cul.visual_engine as ve
+    import fractalpus.octopus_ledger.emitter as ledger_emitter
 
-    emitted: list[dict] = []
+    emitted: list[tuple[str, dict]] = []
 
-    def _capture_emit(**kwargs):
-        emitted.append(kwargs)
+    def _capture_activation(organ_id: str, **kwargs):
+        emitted.append((organ_id, kwargs))
         return {"ok": True}
 
-    monkeypatch.setattr(ve, "_emit_visual_decision_effect", _capture_emit)
+    monkeypatch.setattr(ledger_emitter, "record_organ_activation", _capture_activation)
 
     # Exception path
     with pytest.raises(Exception):
-        ve.run_visual_qa(target=str(tmp_path / "does_not_exist.html"))
+        ve.run_visual_qa(
+            target=str(tmp_path / "does_not_exist.html"),
+            vision_mode="dom-only",
+        )
     assert emitted
-    assert emitted[-1]["organ_id"] == "fractalpus.cul.visual_qa_runner"
-    assert emitted[-1]["consumer_id"] == "fractalpus.cul.visual_qa_runner"
+    assert emitted[-1][0] == "fractalpus.cul.visual_qa_runner"
+    assert emitted[-1][1]["decision_contract"]["identified_consumer"] == "fractalpus.cul.visual_qa_runner"
 
     # Success / non-exception path
     emitted.clear()
     html_path = tmp_path / "page.html"
     html_path.write_text("<html><body><h1>ok</h1></body></html>", encoding="utf-8")
-    shot_bytes = encode_png_rgb(16, 16, _make_rgb(16, 16))
 
-    def _fake_capture(target_url: str, screenshot_file: Path, **kwargs):
-        screenshot_file.parent.mkdir(parents=True, exist_ok=True)
-        screenshot_file.write_bytes(shot_bytes)
-        return (
-            str(screenshot_file),
-            "a" * 64,
-            {
-                "viewport": {"width": 800, "height": 600},
-                "document_scroll": {"width": 800, "height": 600},
-                "defects": [],
-                "elements": [],
-            },
-        )
-
-    monkeypatch.setattr(ve, "_capture_with_playwright", _fake_capture)
-    monkeypatch.setattr(ve, "_run_vision_audit", lambda *a, **kw: ({}, []))
-    ve.run_visual_qa(target=str(html_path), out_path=tmp_path / "out.json")
+    ve.run_visual_qa(
+        target=str(html_path),
+        out_path=tmp_path / "out.json",
+        vision_mode="dom-only",
+    )
     assert emitted
-    assert emitted[-1]["organ_id"] == "fractalpus.cul.visual_qa_runner"
-    assert emitted[-1]["consumer_id"] == "fractalpus.cul.visual_qa_runner"
+    assert emitted[-1][0] == "fractalpus.cul.visual_qa_runner"
+    assert emitted[-1][1]["decision_contract"]["identified_consumer"] == "fractalpus.cul.visual_qa_runner"
 
 
 def test_facade_consumes_ops_dir_and_enforces_kill_switch(

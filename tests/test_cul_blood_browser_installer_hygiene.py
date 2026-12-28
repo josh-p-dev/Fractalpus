@@ -101,8 +101,11 @@ def test_prepare_docker_binary_handles_none_fallback_and_rejects_tampered_gz(
     _clear_fallback_env(monkeypatch)
     install_dir = tmp_path / "install"
     install_dir.mkdir()
+    empty_xdg = tmp_path / "empty_xdg"
+    empty_home = tmp_path / "empty_home"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(empty_xdg))
+    monkeypatch.setattr(Path, "home", lambda: empty_home)
     monkeypatch.setattr(bbi, "default_install_dir", lambda: install_dir)
-    monkeypatch.setattr(bbi, "_resolve_default_linux_gz_fallback", lambda: None)
 
     assert bbi._prepare_linux_x64_binary_for_docker() == (None, "docker_linux_binary_not_found")
 

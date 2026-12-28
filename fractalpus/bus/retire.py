@@ -853,13 +853,22 @@ def _record_active_bai_and_specialist_memory_on_retire(
             _log_degraded_hook("specialist_memory", exc, ops_dir=target_ops)
 
     # 3. Live personality_chemistry trait evolution -> <ops_dir>/specialization/personas.jsonl (state='ACTIVE')
+    # Gate strictly on decisive verified outcomes (VERIFIED_PASS / VERIFIED_FAIL / ROLLED_BACK);
+    # defer UNVERIFIED_RETIREMENT_ONLY and CONTESTED_OR_INCONCLUSIVE without mutating persona history.
     out["persona_evolved"] = False
+    _decisive_verified = five_state in {"VERIFIED_PASS", "VERIFIED_FAIL", "ROLLED_BACK"} and (
+        evidence.get("outcome_verified") is True or five_state == "ROLLED_BACK"
+    )
+    if not _decisive_verified:
+        out["persona_evolution_deferred_reason"] = f"non_decisive_outcome:{five_state}"
+        return out
     try:
         from fractalpus.squads.personality_chemistry import (
             evolve_persona_from_signal,
             get_squad_chemistry,
             load_personas_from_jsonl,
         )
+        from fractalpus.storage_io import file_lock
 
         personas_path = target_ops / "specialization" / "personas.jsonl"
         eff_squad = str(squad_id or "").strip() or (
@@ -870,27 +879,37 @@ def _record_active_bai_and_specialist_memory_on_retire(
             (m for m in chem.members if m.callsign == chem.synthesizer_callsign),
             chem.members[0],
         )
-        if personas_path.is_file():
-            try:
-                existing = load_personas_from_jsonl(store_path=personas_path)
+        personas_path.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(personas_path):
+            if personas_path.is_file():
+                try:
+                    existing = load_personas_from_jsonl(store_path=personas_path)
+                except Exception as load_exc:
+                    _log_degraded_hook(
+                        "personality_chemistry.retire_evolve",
+                        load_exc,
+                        ops_dir=target_ops,
+                    )
+                    out["persona_evolution_aborted_reason"] = (
+                        f"malformed_history:{type(load_exc).__name__}"
+                    )
+                    return out
                 for prev in reversed(existing):
                     if prev.persona_id == base_persona.persona_id:
                         base_persona = prev
                         break
-            except Exception:
-                pass
-        outcome_passed = five_state == "VERIFIED_PASS"
-        feedback_summary = (
-            f"retire {five_state} for {task_family or 'general'} "
-            f"(role={role_val or 'builder'}, gear={gear_val or 'active'})"
-        )
-        evolved = evolve_persona_from_signal(
-            base_persona,
-            signal_kind=f"retire_{five_state.lower()}",
-            feedback_summary=feedback_summary,
-            outcome_passed=outcome_passed,
-            store_path=personas_path,
-        )
+            outcome_passed = five_state == "VERIFIED_PASS"
+            feedback_summary = (
+                f"retire {five_state} for {task_family or 'general'} "
+                f"(role={role_val or 'builder'}, gear={gear_val or 'active'})"
+            )
+            evolved = evolve_persona_from_signal(
+                base_persona,
+                signal_kind=f"retire_{five_state.lower()}",
+                feedback_summary=feedback_summary,
+                outcome_passed=outcome_passed,
+                store_path=personas_path,
+            )
         out["persona_evolved"] = True
         out["persona_id"] = evolved.persona_id
         out["persona_generation"] = evolved.generation
@@ -2066,7 +2085,18 @@ def _run_post_retire_hooks(
                 for x in (card.get("hat_ids") or ctx.get("hat_ids") or ())
                 if str(x).strip()
             ]
-            eff_squad_id = str(card.get("squad_id") or ctx.get("squad_id") or "").strip()
+            _card_sq_ov = card.get("squad_overlay") if isinstance(card.get("squad_overlay"), dict) else {}
+            _ctx_sq_ov = ctx.get("squad_overlay") if isinstance(ctx.get("squad_overlay"), dict) else {}
+            _card_pre_bind = card.get("pre_dispatch_binding") if isinstance(card.get("pre_dispatch_binding"), dict) else {}
+            _ctx_pre_bind = ctx.get("pre_dispatch_binding") if isinstance(ctx.get("pre_dispatch_binding"), dict) else {}
+            eff_squad_id = (
+                str(card.get("squad_id") or "").strip()
+                or str(ctx.get("squad_id") or "").strip()
+                or str(_card_pre_bind.get("squad_chemistry_id") or _card_pre_bind.get("squad_id") or "").strip()
+                or str(_ctx_pre_bind.get("squad_chemistry_id") or _ctx_pre_bind.get("squad_id") or "").strip()
+                or str(_card_sq_ov.get("squad_id") or "").strip()
+                or str(_ctx_sq_ov.get("squad_id") or "").strip()
+            )
             eff_specialist_id = str(card.get("specialist_id") or ctx.get("specialist_id") or "").strip() or (
                 f"{role_val}:{'+'.join(eff_overlay_ids)}" if eff_overlay_ids else role_val
             )

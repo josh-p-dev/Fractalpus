@@ -348,6 +348,87 @@ def _try_import_ask_s1_pack() -> Callable[..., Any] | None:
         return None
 
 
+def _extract_s1_choice_verdict_and_confidence(
+    raw_answer: Any,
+    question_id: str = "doctrine_verdict",
+) -> tuple[str, float, str]:
+    """Extract ``(verdict, confidence, rationale)`` from a Jev S1 ``choice`` answer."""
+    node: Any = raw_answer
+    if isinstance(raw_answer, Mapping):
+        container: Mapping[str, Any] = raw_answer
+        if question_id not in container and isinstance(container.get("answers"), Mapping):
+            container = container["answers"]
+        if question_id in container:
+            node = container[question_id]
+        else:
+            node = container
+
+    if not isinstance(node, Mapping):
+        return _normalize_verdict(node), 0.5, ""
+
+    raw_verdict: Any = None
+    for key in ("choice", "answer", "verdict", "label", "decision"):
+        val = node.get(key)
+        if val is not None and str(val).strip() != "":
+            raw_verdict = val
+            break
+
+    max_prob: float | None = None
+    probs = node.get("probabilities")
+    if isinstance(probs, Mapping) and probs:
+        best_key: str | None = None
+        best_val: float | None = None
+        for k, v in probs.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                fv = float(v)
+                if best_val is None or fv > best_val:
+                    best_key = str(k)
+                    best_val = fv
+        if best_val is not None:
+            max_prob = best_val
+            if raw_verdict is None and best_key is not None:
+                raw_verdict = best_key
+
+    confidence: float | None = None
+    for key in ("confidence", "probability", "p"):
+        val = node.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            confidence = float(val)
+            break
+    if confidence is None:
+        confidence = max_prob if max_prob is not None else 0.5
+
+    rationale = str(node.get("rationale") or node.get("reason") or "").strip()
+    return _normalize_verdict(raw_verdict), max(0.0, min(1.0, confidence)), rationale
+
+
+def _extract_real_call_id(raw_response: Any) -> str:
+    """Extract a real provider/Jev call ID from a mapping or ``JevS1Decision``."""
+    if isinstance(raw_response, Mapping):
+        for key in ("jev_call_id", "call_id", "id"):
+            val = raw_response.get(key)
+            if val is not None:
+                text = str(val).strip()
+                if text:
+                    return text
+        return ""
+
+    if raw_response is None:
+        return ""
+
+    for attr in ("call_id", "jev_call_id"):
+        val = getattr(raw_response, attr, None)
+        if val is not None:
+            text = str(val).strip()
+            if text:
+                return text
+
+    raw_decision = getattr(raw_response, "raw_decision", None)
+    if raw_decision is not None and raw_decision is not raw_response:
+        return _extract_real_call_id(raw_decision)
+    return ""
+
+
 def _invoke_jev_s1(
     *,
     jev_client: Any,
@@ -395,18 +476,59 @@ def _invoke_jev_s1(
         ask_s1_pack = _try_import_ask_s1_pack()
         if ask_s1_pack is None:
             return None
+        s1_state = {
+            "audit_question": audit_question,
+            "evidence_summary": evidence_summary,
+            "principle": dict(principle) if principle is not None else {},
+        }
+        s1_questions = [
+            {
+                "id": "doctrine_verdict",
+                "type": "choice",
+                "instructions": audit_question,
+                "criteria": {
+                    "ALIGNED": "The plan, diff, or repository evidence clearly satisfies the doctrine principle.",
+                    "VIOLATION": "The plan, diff, or repository evidence clearly violates or undermines the doctrine principle.",
+                    "ESCALATE": "Evidence is ambiguous, incomplete, or warrants deeper System-2 exploration.",
+                },
+            }
+        ]
         raw_response = ask_s1_pack(
-            question=audit_question,
-            context=evidence_summary,
-            choices=["ALIGNED", "VIOLATION", "ESCALATE"],
+            state=s1_state,
+            questions=s1_questions,
             model=MODEL_SLUG_JEV_1_16_0,
+            caller_scope="fractalpus.doctrine.gate",
         )
     else:
         return None
 
+    if raw_response is None:
+        return None
+
+    if (
+        not isinstance(raw_response, Mapping)
+        and hasattr(raw_response, "answer")
+        and hasattr(raw_response, "status")
+    ):
+        status = str(getattr(raw_response, "status", "") or "").strip().lower()
+        answer = getattr(raw_response, "answer", None)
+        if status != "ok" and answer is None:
+            return None
+        verdict, confidence, rationale = _extract_s1_choice_verdict_and_confidence(
+            answer,
+            question_id="doctrine_verdict",
+        )
+        call_id = _extract_real_call_id(raw_response) or f"jev-{uuid.uuid4().hex[:12]}"
+        return {
+            "verdict": verdict,
+            "confidence": confidence,
+            "jev_call_id": call_id,
+            "rationale": rationale,
+        }
+
     if not isinstance(raw_response, Mapping):
         verdict = _normalize_verdict(raw_response)
-        call_id = f"jev-{uuid.uuid4().hex[:12]}"
+        call_id = _extract_real_call_id(raw_response) or f"jev-{uuid.uuid4().hex[:12]}"
         return {
             "verdict": verdict,
             "confidence": 0.5,
@@ -424,12 +546,7 @@ def _invoke_jev_s1(
         confidence = float(raw_response.get("confidence", 0.5))
     except (TypeError, ValueError):
         confidence = 0.5
-    call_id = str(
-        raw_response.get("jev_call_id")
-        or raw_response.get("call_id")
-        or raw_response.get("id")
-        or f"jev-{uuid.uuid4().hex[:12]}"
-    )
+    call_id = _extract_real_call_id(raw_response) or f"jev-{uuid.uuid4().hex[:12]}"
     return {
         "verdict": verdict,
         "confidence": max(0.0, min(1.0, confidence)),
@@ -1227,8 +1344,45 @@ def _run_explorer(
     engine_cls = _try_import_agentic_engine()
     if engine_cls is not None and s2_client is None:
         try:
-            engine = engine_cls(repo_root=repo_root, model=S2_MODEL)
-            if hasattr(engine, "explore"):
+            engine = engine_cls(
+                repo_root=repo_root,
+                model=S2_MODEL,
+                max_turns=max(1, int(max_exploration_turns)),
+            )
+            if hasattr(engine, "run"):
+                goal = (
+                    f"Evaluate doctrine principle '{principle.get('doctrine_id', '')}' "
+                    f"({principle.get('title', '')}) against the {subject_kind}.\n\n"
+                    f"Audit question: {principle.get('audit_question', '')}\n"
+                    f"Generator reasoning: {principle.get('generator_reasoning', '')}\n"
+                    f"Known flattening modes: {principle.get('known_flattening_modes', [])}\n\n"
+                    f"Subject:\n{subject_text}"
+                )
+                receipt = engine.run(goal=goal, context=dict(context))
+                rec_status = str(getattr(receipt, "status", "") or "").strip().lower()
+                if rec_status in {"ok", "escalated"}:
+                    for t_name in list(getattr(receipt, "tools_invoked", None) or []):
+                        tools.tool_calls_count += 1
+                        tools.call_log.append(
+                            {
+                                "tool": str(t_name),
+                                "args": {},
+                                "ok": True,
+                                "blocked": False,
+                            }
+                        )
+                    for f_path in list(getattr(receipt, "files_explored", None) or []):
+                        tools._record_file_inspected(str(f_path).replace("\\", "/"))
+                    for cid in list(getattr(receipt, "jev_call_ids", None) or []):
+                        if cid and cid not in tools.jev_call_ids:
+                            tools.jev_call_ids.append(str(cid))
+                    return {
+                        "critique": str(getattr(receipt, "answer", "") or "").strip(),
+                        "escalate_to_swarm": rec_status == "escalated",
+                        "turns": int(getattr(receipt, "turns", 0) or 0),
+                        "openrouter_model": str(getattr(receipt, "served_model", "") or S2_MODEL),
+                    }
+            elif hasattr(engine, "explore"):
                 out = engine.explore(
                     principle=dict(principle),
                     subject_text=subject_text,

@@ -361,3 +361,152 @@ def test_recover_intent_skill_removed_arbitrary_file_cap() -> None:
     content = skill_path.read_text(encoding="utf-8")
     assert "sniper_max_files" not in content
     assert "<= 20" not in content
+
+
+def test_live_ask_s1_pack_signature_and_real_call_id(tmp_path: Path, monkeypatch: Any) -> None:
+    import fractalpus.doctrine.gate as gate_mod
+    from fractalpus.smartscripts.jev_s1_adapter import JevS1Decision
+
+    _write_doctrine(tmp_path, _sample_principles())
+    monkeypatch.setenv("TYPESAFE_API_KEY", "test-key-not-real")
+    captured: list[dict[str, Any]] = []
+
+    def _fake_ask_s1_pack(
+        state: Any,
+        questions: Any,
+        *,
+        model: str = "",
+        caller_scope: str = "",
+        **kwargs: Any,
+    ) -> JevS1Decision:
+        captured.append(
+            {
+                "state": state,
+                "questions": list(questions),
+                "model": model,
+                "caller_scope": caller_scope,
+            }
+        )
+        return JevS1Decision(
+            status="ok",
+            answer={
+                "doctrine_verdict": {
+                    "choice": "ALIGNED",
+                    "confidence": 0.94,
+                    "probabilities": {"ALIGNED": 0.94, "VIOLATION": 0.04, "ESCALATE": 0.02},
+                }
+            },
+            call_id="jev-real-12345",
+            answered_model=gate_mod.MODEL_SLUG_JEV_1_16_0,
+        )
+
+    monkeypatch.setattr(gate_mod, "_try_import_ask_s1_pack", lambda: _fake_ask_s1_pack)
+
+    result = evaluate_plan_or_diff_against_doctrine(
+        subject_text="Aligned change evaluated through real ask_s1_pack contract.",
+        repo_root=tmp_path,
+        live=True,
+    )
+
+    assert _field(result, "status") == "ok"
+    assert _field(result, "jev_call_ids") == ["jev-real-12345"]
+    assert captured, "ask_s1_pack must be invoked"
+    first = captured[0]
+    assert isinstance(first["state"], dict)
+    assert isinstance(first["questions"], list) and len(first["questions"]) == 1
+    q = first["questions"][0]
+    assert q["id"] == "doctrine_verdict"
+    assert q["type"] == "choice"
+    assert set(q["criteria"].keys()) == {"ALIGNED", "VIOLATION", "ESCALATE"}
+    assert first["caller_scope"] == "fractalpus.doctrine.gate"
+
+
+def test_live_ask_s1_pack_non_ok_without_answer_returns_unavailable(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import fractalpus.doctrine.gate as gate_mod
+    from fractalpus.smartscripts.jev_s1_adapter import JevS1Decision
+
+    _write_doctrine(tmp_path, _sample_principles())
+    monkeypatch.setenv("TYPESAFE_API_KEY", "test-key-not-real")
+
+    def _fake_ask_s1_pack(
+        state: Any,
+        questions: Any,
+        *,
+        model: str = "",
+        caller_scope: str = "",
+        **kwargs: Any,
+    ) -> JevS1Decision:
+        return JevS1Decision(
+            status="error",
+            answer=None,
+            call_id=None,
+            skipped_reason="provider_timeout",
+        )
+
+    monkeypatch.setattr(gate_mod, "_try_import_ask_s1_pack", lambda: _fake_ask_s1_pack)
+
+    result = evaluate_plan_or_diff_against_doctrine(
+        subject_text="Check honest unavailable handling.",
+        repo_root=tmp_path,
+        live=True,
+    )
+
+    assert _field(result, "status") == "intelligence_unavailable"
+
+
+def test_run_explorer_invokes_agentic_engine_run_and_propagates_receipt(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import fractalpus.doctrine.gate as gate_mod
+    from fractalpus.smartscripts.agentic_engine import AgenticEngineReceipt
+
+    _write_doctrine(tmp_path, _sample_principles())
+    engine_calls: list[dict[str, Any]] = []
+
+    class _FakeEngine:
+        def __init__(self, *, repo_root: Path, model: str, max_turns: int) -> None:
+            engine_calls.append(
+                {"repo_root": repo_root, "model": model, "max_turns": max_turns}
+            )
+
+        def run(self, *, goal: str, context: dict[str, Any]) -> AgenticEngineReceipt:
+            engine_calls.append({"goal": goal, "context": context})
+            return AgenticEngineReceipt(
+                status="escalated",
+                answer="Confirmed flattening risk in fractalpus/example.py.",
+                served_model="deepseek/deepseek-v4.1-flash-1214:floor",
+                jev_call_ids=["jev-engine-77"],
+                turns=3,
+                tools_invoked=["list_files", "read_file"],
+                files_explored=["fractalpus/example.py"],
+            )
+
+    monkeypatch.setattr(gate_mod, "_try_import_agentic_engine", lambda: _FakeEngine)
+
+    s1 = _make_fake_s1({"custom-test-principle-alpha": "VIOLATION"})
+    result = evaluate_plan_or_diff_against_doctrine(
+        subject_text="Investigate flattening risk via SmartScriptAgenticEngine.",
+        repo_root=tmp_path,
+        live=True,
+        jev_client=s1,
+        s2_client=None,
+        max_exploration_turns=5,
+    )
+
+    assert any("goal" in c for c in engine_calls), "SmartScriptAgenticEngine.run must be called"
+    assert engine_calls[0]["max_turns"] == 5
+    assert _field(result, "tool_calls_count") == 2
+    assert "fractalpus/example.py" in (_field(result, "files_inspected") or [])
+    assert _field(result, "openrouter_model") == "deepseek/deepseek-v4.1-flash-1214:floor"
+    assert (_field(result, "exploration_trace") or {}).get("turns") == 3
+    assert _field(result, "escalate_to_swarm") is True
+    assert "jev-engine-77" in (_field(result, "jev_call_ids") or [])
+    verdicts = _field(result, "verdicts") or []
+    assert any(
+        v.get("critique") == "Confirmed flattening risk in fractalpus/example.py."
+        for v in verdicts
+    )

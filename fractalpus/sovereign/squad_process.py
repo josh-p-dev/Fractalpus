@@ -80,24 +80,25 @@ def compute_adaptive_concurrency(
     os_cpu_count: int | None = None,
     available_ram_mb: int | None = None,
     pressure_factor: float = 1.0,
-    ram_mb_per_worker: int = 32,
+    ram_mb_per_worker: int = 16,
 ) -> int:
-    """Compute OS-CPU/RAM-adaptive worker concurrency without arbitrary hard caps.
+    """Compute RAM- and backpressure-adaptive concurrency without CPU-multiplier clamps.
 
-    For I/O-bound HTTP ephemeral micro-minds, concurrency scales organically with
-    host logical CPUs, available RAM headroom, and live 429 backpressure.
+    For network/I/O-bound HTTP ephemeral micro-minds, concurrency scales directly
+    from available RAM headroom and live 429 ``pressure_factor`` rather than a
+    ``cpus * 8`` thread ceiling. ``os_cpu_count`` is accepted for API compatibility.
     """
+    del os_cpu_count
     if task_count <= 1:
         return max(1, task_count)
-    cpus = max(1, int(os_cpu_count if os_cpu_count is not None else (os.cpu_count() or 4)))
+    eff_ram_per_worker = max(1, int(ram_mb_per_worker))
     ram_mb = max(
-        ram_mb_per_worker,
+        eff_ram_per_worker,
         int(available_ram_mb if available_ram_mb is not None else _detect_available_ram_mb()),
     )
-    cpu_budget = cpus * 8
-    ram_budget = max(1, ram_mb // max(1, ram_mb_per_worker))
+    ram_budget = max(1, ram_mb // eff_ram_per_worker)
     clamped_pressure = max(0.1, min(1.0, float(pressure_factor)))
-    adaptive_limit = max(1, int(min(cpu_budget, ram_budget) * clamped_pressure))
+    adaptive_limit = max(1, int(ram_budget * clamped_pressure))
     return max(1, min(task_count, adaptive_limit))
 
 

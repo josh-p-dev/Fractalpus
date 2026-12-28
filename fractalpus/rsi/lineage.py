@@ -49,9 +49,9 @@ ALLOWED_TARGET_SURFACES: tuple[str, ...] = (
     "control_plane_policy",
 )
 ALLOWED_RISK_TIERS: tuple[str, ...] = ("low", "medium", "high")
-MAX_PATCH_KEYS: int = 8
-MAX_PATCH_BYTES: int = 8192
-MAX_PATCH_FILES: int = 2
+MAX_PATCH_KEYS: int = 128
+MAX_PATCH_BYTES: int = 524288
+MAX_PATCH_FILES: int = 64
 
 LINEAGE_SCHEMA_VERSION: str = "1.0"
 
@@ -348,7 +348,13 @@ class MutationProposal:
         return False
 
 
-def validate_mutation_proposal(proposal_or_dict: MutationProposal | Mapping[str, Any]) -> MutationProposal:
+def validate_mutation_proposal(
+    proposal_or_dict: MutationProposal | Mapping[str, Any],
+    *,
+    max_patch_keys: int | None = None,
+    max_patch_bytes: int | None = None,
+    max_patch_files: int | None = None,
+) -> MutationProposal:
     """Validate *proposal_or_dict*, compute canonical digest, and hard-reject violations."""
     if isinstance(proposal_or_dict, MutationProposal):
         data = proposal_or_dict.to_dict()
@@ -397,21 +403,24 @@ def validate_mutation_proposal(proposal_or_dict: MutationProposal | Mapping[str,
         raise ValueError(f"invalid_tokens_delta: must be int, got {raw_tokens_delta!r}")
     tokens_delta = int(raw_tokens_delta)
 
+    eff_max_keys = MAX_PATCH_KEYS if max_patch_keys is None else max_patch_keys
+    eff_max_bytes = MAX_PATCH_BYTES if max_patch_bytes is None else max_patch_bytes
+    eff_max_files = MAX_PATCH_FILES if max_patch_files is None else max_patch_files
     diff_or_patch = data.get("diff_or_patch")
     if not isinstance(diff_or_patch, Mapping) or len(diff_or_patch) == 0:
         raise ValueError("invalid_diff_or_patch: must be a non-empty dict")
-    if len(diff_or_patch) > MAX_PATCH_KEYS:
+    if len(diff_or_patch) > eff_max_keys:
         raise ValueError(
-            f"diff_or_patch_too_many_keys: {len(diff_or_patch)} > {MAX_PATCH_KEYS}"
+            f"diff_or_patch_too_many_keys: {len(diff_or_patch)} > {eff_max_keys}"
         )
     patch_dict = dict(diff_or_patch)
     _check_multi_surface_sprawl(target_surface, patch_dict)
     patch_bytes = canonical_json_bytes(patch_dict)
-    if len(patch_bytes) > MAX_PATCH_BYTES:
-        raise ValueError(f"diff_or_patch_too_large: {len(patch_bytes)} > {MAX_PATCH_BYTES}")
+    if len(patch_bytes) > eff_max_bytes:
+        raise ValueError(f"diff_or_patch_too_large: {len(patch_bytes)} > {eff_max_bytes}")
     file_count = _count_patch_files(patch_dict)
-    if file_count > MAX_PATCH_FILES:
-        raise ValueError(f"diff_or_patch_too_many_files: {file_count} > {MAX_PATCH_FILES}")
+    if file_count > eff_max_files:
+        raise ValueError(f"diff_or_patch_too_many_files: {file_count} > {eff_max_files}")
 
     rollback_pointer = str(data.get("rollback_pointer", "")).strip()
     if not rollback_pointer:
@@ -478,6 +487,9 @@ def create_mutation_proposal(
     created_utc: str | None = None,
     created_wave: int = 0,
     tokens_delta: int = 0,
+    max_patch_keys: int | None = None,
+    max_patch_bytes: int | None = None,
+    max_patch_files: int | None = None,
 ) -> MutationProposal:
     """Create and validate a :class:`MutationProposal` with a canonical digest."""
     return validate_mutation_proposal(
@@ -493,7 +505,10 @@ def create_mutation_proposal(
             "created_utc": created_utc if created_utc is not None else _utc_now_iso(),
             "created_wave": created_wave,
             "tokens_delta": tokens_delta,
-        }
+        },
+        max_patch_keys=max_patch_keys,
+        max_patch_bytes=max_patch_bytes,
+        max_patch_files=max_patch_files,
     )
 
 

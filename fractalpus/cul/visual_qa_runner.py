@@ -60,8 +60,8 @@ _KILL_SWITCH_TRUE_VALUES = frozenset({"1", "true", "yes", "on", "engaged"})
 _VIEWPORT_WIDTH = 1280
 _VIEWPORT_HEIGHT = 720
 _VIEWPORT_HASH = f"{_VIEWPORT_WIDTH}x{_VIEWPORT_HEIGHT}"
-_MAX_INDEXED_ELEMENTS = 250
-_MAX_LOOKUP_PROBES = 10
+_MAX_INDEXED_ELEMENTS = 5000
+_MAX_LOOKUP_PROBES = 100
 _EXPLICIT_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:([\\/]|$)")
 _FALLBACK_TAGS = frozenset(
@@ -1441,10 +1441,10 @@ def _run_vision_audit(
                 "or layout corruption."
             ),
             budget=VisionSearchBudget(
-                max_requests=2,
-                max_tiles=6,
-                max_cost_usd=0.05,
-                max_seconds=15.0,
+                max_requests=64,
+                max_tiles=64,
+                max_cost_usd=50.0,
+                max_seconds=180.0,
             ),
         )
     except KillSwitchError:

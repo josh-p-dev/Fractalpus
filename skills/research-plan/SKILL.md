@@ -7,7 +7,7 @@ autonomic_hooks: ["pre_dispatch", "wave_plan"]
 produces: ["ShatterSlicePlanV1", "TrialBriefV1"]
 consumes: ["IntentGapBundleV1", "UnhollowPlanV1"]
 triggers: ["research-plan", "cheap-scout", "falsifiable-plan", "plan-md"]
-cli_verb: "fractalpus plan"
+cli_verb: "fractalpus plan-council"
 ---
 
 # `/research-plan` — Holistic 2-Phase Scout to Falsifiable Plan

@@ -7,7 +7,7 @@ autonomic_hooks: ["post_wave", "anti_slop_gate", "pre_pr"]
 produces: ["TruthCheckReceiptV1", "TrialBriefV1"]
 consumes: ["UnhollowPlanV1", "MicroMindBlueprintV1"]
 triggers: ["borax-party", "borax-hunt", "anti-slop", "falsification"]
-cli_verb: "fractalpus borax"
+cli_verb: "fractalpus verify-falsify"
 ---
 
 # `/borax-party` — Anti-Slop Borax Hunts, Anti-Sandbagging & Swarm Cup

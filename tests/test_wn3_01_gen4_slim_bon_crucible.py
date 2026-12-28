@@ -665,9 +665,25 @@ def test_offline_solver_downgrades_live_execution_and_reports_invoked(
             assert rec.get("provenance") == PROVENANCE_SYNTHETIC
             assert rec.get("provenance") != PROVENANCE_LIVE
             assert rec.get("effective") is not True
-    raw_ledger = "\n".join(p.read_text(encoding="utf-8") for p in ledger_files)
-    assert PROVENANCE_SYNTHETIC in raw_ledger
-    assert PROVENANCE_LIVE not in raw_ledger
+    ledger_records = [
+        json.loads(line)
+        for path in ledger_files
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert ledger_records
+    for rec in ledger_records:
+        assert rec.get("provenance") == PROVENANCE_SYNTHETIC
+        assert rec.get("provenance") != PROVENANCE_LIVE
+        assert rec.get("execution_mode") == "mock"
+        detail = rec.get("detail") or {}
+        if isinstance(detail, dict):
+            eff = detail.get("decision_effect")
+            if isinstance(eff, dict):
+                assert eff.get("provenance") == PROVENANCE_SYNTHETIC
+                assert eff.get("provenance") != PROVENANCE_LIVE
+            gate_failures = detail.get("gate_failures") or []
+            assert "non_live_execution_mode:mock" in gate_failures
 
 
 @pytest.mark.parametrize("k_branches", [1, 2])

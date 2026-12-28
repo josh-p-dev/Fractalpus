@@ -1127,7 +1127,27 @@ def test_infra_resilience_circuit_breaker_and_ledger(
 
     _assert_paired_ledger_contract(ops_dir, "fractalpus.infra.resilience", "classify_error")
     _assert_paired_ledger_contract(ops_dir, "fractalpus.infra.resilience", "register_circuit")
-    _assert_paired_ledger_contract(ops_dir, "fractalpus.infra.resilience", "acquire_permit")
+    acquire_events = _events_for_organ(ops_dir, "fractalpus.infra.resilience", "acquire_permit")
+    assert acquire_events, "expected acquire_permit events"
+    assert not any(ev.get("event_type") == "effective" for ev in acquire_events), (
+        f"plumbing acquire_permit must not earn effective credit: {acquire_events}"
+    )
+    plumbing_acquires = [
+        ev
+        for ev in acquire_events
+        if isinstance(ev.get("detail"), dict) and ev["detail"].get("plumbing") is True
+    ]
+    assert plumbing_acquires, f"expected plumbing acquire_permit events, got {acquire_events}"
+    for ev in plumbing_acquires:
+        assert ev.get("event_type") == "invoked"
+        assert ev.get("provenance") == "live_execution"
+        detail = ev["detail"]
+        assert detail.get("operational_credit") == 0.0
+        assert "plumbing_receipt_cannot_earn_credit" in (detail.get("gate_failures") or [])
+        effect = detail.get("decision_effect")
+        assert isinstance(effect, dict)
+        assert effect.get("claimed_state") == "INVOKED"
+        assert effect.get("behavioral_delta", {}).get("changed") is False
     _assert_paired_ledger_contract(ops_dir, "fractalpus.infra.resilience", "record_failure")
     _assert_paired_ledger_contract(ops_dir, "fractalpus.infra.resilience", "record_success")
     _assert_paired_ledger_contract(ops_dir, "fractalpus.infra.resilience", "reset_circuit")

@@ -396,11 +396,17 @@ def test_cs_transport_cell_wiring(
         )
         ok_resp = cs_transport_cell.call_cs("Ping", {"hello": "world"})
         assert ok_resp == {"ok": True}
-        _assert_paired_effective(
-            _events_for(ops_dir, organ, "call_cs"),
-            organ_id=organ,
-            action="call_cs",
-        )
+        ping_events = _events_for(ops_dir, organ, "call_cs")
+        _assert_invoked_only(ping_events, organ_id=organ, action="call_cs")
+        assert any(
+            isinstance(ev.get("detail"), dict)
+            and ev["detail"].get("method") == "Ping"
+            and ev["detail"].get("plumbing") is True
+            and ev["detail"].get("operational_credit") == 0.0
+            and ev["detail"].get("decision_effect_state") == "INVOKED"
+            and "plumbing_receipt_cannot_earn_credit" in (ev["detail"].get("gate_failures") or [])
+            for ev in ping_events
+        ), f"expected Ping plumbing invoked-only event, got {ping_events}"
 
         # 500 error path (isolated ops dir for clean invoked-only check)
         err_ops = tmp_path / "ops_cs_500"

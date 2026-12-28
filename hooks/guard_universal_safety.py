@@ -1209,6 +1209,37 @@ def _astra_execution_error(data: dict[str, Any]) -> str | None:
     return None
 
 
+def _base_advance_is_disjoint(
+    resolved_cwd: str,
+    base: _PrBase,
+    pr_files: list[str] | tuple[str, ...] | None,
+) -> bool:
+    """Return True iff base.merge_sha..base.sha modifies no files in pr_files (fail-closed)."""
+    if not resolved_cwd or not base.merge_sha or not base.sha or pr_files is None:
+        return False
+    if base.merge_sha == base.sha:
+        return True
+    try:
+        proc = subprocess.run(
+            ["git", "-C", resolved_cwd, "diff", "--name-only", "-z", f"{base.merge_sha}..{base.sha}"],
+            capture_output=True,
+            timeout=15,
+            check=False,
+            creationflags=_WIN32_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+    base_files = {
+        p.replace("\\", "/")
+        for p in proc.stdout.decode("utf-8", "surrogateescape").split("\0")
+        if p
+    }
+    pr_set = {p.replace("\\", "/") for p in pr_files if p}
+    return base_files.isdisjoint(pr_set)
+
+
 def _has_valid_shift_left_astra_receipt(
     paths: list[Path],
     head_sha: str,
@@ -1217,6 +1248,8 @@ def _has_valid_shift_left_astra_receipt(
     explicit: bool,
     allow_p1: bool = False,
     allow_p0: bool = False,
+    resolved_cwd: str = "",
+    pr_files: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[bool, str]:
     detail = "missing"
     for path in paths:
@@ -1251,12 +1284,16 @@ def _has_valid_shift_left_astra_receipt(
                 if data.get("base_ref") != base.ref:
                     detail = "mismatched base_ref"
                     continue
-                if rec_base != base.sha:
-                    detail = "mismatched base_sha"
-                    continue
                 if rec_merge_base != base.merge_sha:
                     detail = "mismatched merge_base_sha"
                     continue
+                if rec_base != base.sha:
+                    if not (
+                        base.merge_sha
+                        and _base_advance_is_disjoint(resolved_cwd, base, pr_files)
+                    ):
+                        detail = "mismatched base_sha"
+                        continue
             if not rec_merge_base and not rec_base:
                 detail = "missing base_sha"
                 continue
@@ -1448,6 +1485,7 @@ def _has_rev60_one_pass_astra_receipt(
     base: _PrBase | None,
     *,
     explicit: bool,
+    pr_files: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[bool, str]:
     """Rev 60 Law 1: 1-pass-per-PR Shift-Left Astra gate with fail-closed P0 safety."""
     head_paths = [d / f"{head_sha}.astra.json" for d in receipt_dirs]
@@ -1455,7 +1493,13 @@ def _has_rev60_one_pass_astra_receipt(
     if head_p0:
         return False, head_p0
     valid, detail = _has_valid_shift_left_astra_receipt(
-        head_paths, head_sha, base, explicit=explicit, allow_p1=False,
+        head_paths,
+        head_sha,
+        base,
+        explicit=explicit,
+        allow_p1=False,
+        resolved_cwd=resolved_cwd,
+        pr_files=pr_files,
     )
     if valid:
         return True, ""
@@ -1464,7 +1508,13 @@ def _has_rev60_one_pass_astra_receipt(
     # allow ONLY if a prior ancestor commit on the feature's first-parent lineage already
     # had a valid Astra receipt (>= 2 passes ran with 0 P0s — never trap on Pass 2+ P1s).
     head_p0_clean, head_p0_detail = _has_valid_shift_left_astra_receipt(
-        head_paths, head_sha, base, explicit=explicit, allow_p1=True,
+        head_paths,
+        head_sha,
+        base,
+        explicit=explicit,
+        allow_p1=True,
+        resolved_cwd=resolved_cwd,
+        pr_files=pr_files,
     )
     if head_p0_clean:
         fp_ancestors, fp_ok = _list_branch_ancestor_shas(
@@ -1475,7 +1525,14 @@ def _has_rev60_one_pass_astra_receipt(
         for anc_sha in fp_ancestors:
             anc_paths = [d / f"{anc_sha}.astra.json" for d in receipt_dirs]
             anc_valid, _ = _has_valid_shift_left_astra_receipt(
-                anc_paths, anc_sha, base, explicit=explicit, allow_p1=True, allow_p0=True,
+                anc_paths,
+                anc_sha,
+                base,
+                explicit=explicit,
+                allow_p1=True,
+                allow_p0=True,
+                resolved_cwd=resolved_cwd,
+                pr_files=pr_files,
             )
             if anc_valid:
                 return True, ""
@@ -1514,7 +1571,13 @@ def _has_rev60_one_pass_astra_receipt(
             # A second file for this SHA cannot confirm its own P0.
             continue
         anc_valid, _ = _has_valid_shift_left_astra_receipt(
-            anc_paths, anc_sha, base, explicit=explicit, allow_p1=True,
+            anc_paths,
+            anc_sha,
+            base,
+            explicit=explicit,
+            allow_p1=True,
+            resolved_cwd=resolved_cwd,
+            pr_files=pr_files,
         )
         if anc_valid:
             clean_all_shas.append(anc_sha)
@@ -1931,7 +1994,12 @@ def _check_pre_pr_receipt_guard(
                 or _has_recorded_head_astra_p0(receipt_dirs, head_sha)
             ):
                 valid, detail = _has_rev60_one_pass_astra_receipt(
-                    resolved_cwd, receipt_dirs, head_sha, base, explicit=target is not None,
+                    resolved_cwd,
+                    receipt_dirs,
+                    head_sha,
+                    base,
+                    explicit=target is not None,
+                    pr_files=changed_files,
                 )
                 if not valid:
                     return (

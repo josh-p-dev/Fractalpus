@@ -550,7 +550,8 @@ def _audit_refs(cwd: Path, base: str) -> tuple[str, str]:
     if not re.fullmatch(r"\w[\w./-]*", base) or ".." in base:
         raise ValueError("Invalid base ref")
     head = _git_sha(cwd, "rev-parse", "HEAD")
-    return head, _git_sha(cwd, "merge-base", base, "HEAD") if head else ""
+    base_sha = _git_sha(cwd, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}") if head else ""
+    return head, base_sha
 
 
 def _compile_scars(m: AstraMissionSpec, text: str, wave_id: str) -> dict[str, Any]:

@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import subprocess
+import sys
 from typing import Any
 
 import pytest
@@ -426,3 +428,186 @@ def test_strict_types_additional_props_descriptions_and_no_overwrite(
     assert args.func(args) == 1
     _ = capsys.readouterr()
     assert json.loads(existing.read_text(encoding="utf-8")) == {"keep": True}
+
+
+def test_reasoning_effort_not_forced_to_none_and_preserved_when_explicit() -> None:
+    default_bp = compile_blueprint(_pr_triage_fixture()).blueprint
+    assert default_bp.reasoning_effort is None
+    default_dict = default_bp.to_dict()
+    assert "reasoning_effort" not in default_dict
+    assert "reasoning_effort" not in json.loads(default_bp.to_json())
+
+    # Execution transport must not receive a forced reasoning payload when unset.
+    seen_payloads: list[dict[str, Any]] = []
+
+    def capture_transport(payload: dict[str, Any]) -> dict[str, Any]:
+        seen_payloads.append(payload)
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "verdict": "ready",
+                                "summary": "ok",
+                                "risk_findings": [],
+                            }
+                        )
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+        }
+
+    res = execute_blueprint(
+        default_bp,
+        {"pr": 7},
+        client_fn=capture_transport,
+        jev_evaluator=lambda _g, _o: {"score": 0.95},
+    )
+    assert res["ok"] is True
+    assert "reasoning" not in seen_payloads[0]
+
+    # Explicit non-default reasoning_effort is preserved end-to-end.
+    explicit_spec = _pr_triage_fixture()
+    explicit_spec["reasoning_effort"] = "high"
+    explicit_bp = compile_blueprint(explicit_spec).blueprint
+    assert explicit_bp.reasoning_effort == "high"
+    assert explicit_bp.to_dict()["reasoning_effort"] == "high"
+    assert explicit_bp.to_ephemeral_mind_spec().cartridge.reasoning_effort == "high"
+    round_tripped = MicroMindBlueprintV1.from_json(explicit_bp.to_json())
+    assert round_tripped.reasoning_effort == "high"
+    rebuilt = MicroMindBlueprintV1.from_ephemeral_mind_spec(
+        explicit_bp.to_ephemeral_mind_spec(),
+        task_kind=explicit_bp.task_kind,
+        jev_gates=explicit_bp.jev_gates,
+    )
+    assert rebuilt.reasoning_effort == "high"
+
+
+def test_compile_honors_custom_name_goal_inputs_outputs_constraints() -> None:
+    custom_spec: dict[str, Any] = {
+        "name": "Invoice Duplicate Detector",
+        "task_kind": "ci_triage",
+        "goal": "Detect duplicate vendor invoices across nightly batch exports.",
+        "inputs": [
+            "invoice_batch_csv",
+            {"name": "vendor_allowlist", "type": "array"},
+        ],
+        "outputs": {
+            "duplicates": {"type": "array", "items": {"type": "string"}},
+            "risk_level": ["low", "medium", "high"],
+            "summary": "string",
+        },
+        "constraints": [
+            "Never auto-approve amounts above 10000.",
+            "Cite exact invoice_id values.",
+        ],
+    }
+
+    receipt = compile_blueprint(custom_spec)
+    bp = receipt.blueprint
+    bp_dict = bp.to_dict()
+
+    assert receipt.validation.ok is True
+    assert bp.title == "Invoice Duplicate Detector"
+    assert bp.name == "Invoice Duplicate Detector"
+    assert bp_dict["title"] == "Invoice Duplicate Detector"
+    assert bp_dict["name"] == "Invoice Duplicate Detector"
+    assert bp.title != "Ci Triage"
+    assert "reasoning_effort" not in bp_dict
+    assert "Detect duplicate vendor invoices across nightly batch exports." in bp.system_prompt
+    assert "invoice_batch_csv" in bp.system_prompt
+    assert "vendor_allowlist" in bp.system_prompt
+    assert "Never auto-approve amounts above 10000." in bp.system_prompt
+    assert "Cite exact invoice_id values." in bp.system_prompt
+
+    assert bp.output_schema["type"] == "object"
+    props = bp.output_schema["properties"]
+    assert {"duplicates", "risk_level", "summary"} <= props.keys()
+    assert len(props) == 3
+    assert bp.output_schema["properties"]["risk_level"] == {
+        "type": "string",
+        "enum": ["low", "medium", "high"],
+    }
+    assert bp.output_schema["properties"]["summary"] == {"type": "string"}
+    assert bp.output_schema["additionalProperties"] is False
+
+
+def test_normalize_outputs_supports_list_and_full_json_schema() -> None:
+    list_bp = compile_blueprint(
+        {
+            "name": "Flake Summarizer",
+            "goal": "Group flaky tests by signature.",
+            "outputs": ["root_cause", "fix_plan"],
+        }
+    ).blueprint
+    assert {"root_cause", "fix_plan"} <= list_bp.output_schema["properties"].keys()
+    assert list_bp.output_schema["required"] == ["root_cause", "fix_plan"]
+    assert list_bp.specialty == "flake-summarizer"
+
+    schema_obj = {
+        "type": "object",
+        "properties": {"score": {"type": "number"}},
+        "required": ["score"],
+    }
+    schema_bp = compile_blueprint(
+        {
+            "name": "Score Emitter",
+            "goal": "Emit a calibrated score.",
+            "outputs": schema_obj,
+        }
+    ).blueprint
+    assert schema_bp.output_schema == schema_obj
+
+
+def test_compile_cli_end_to_end_preserves_custom_spec_and_omits_reasoning_effort_none(
+    tmp_path: Path,
+) -> None:
+    spec_path = tmp_path / "custom_spec.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "name": "Release Note Verifier",
+                "goal": "Cross-check changelog bullets against merged commit titles.",
+                "inputs": ["changelog_md", "merged_commits_json"],
+                "outputs": {
+                    "verified": "boolean",
+                    "missing_entries": {"type": "array", "items": {"type": "string"}},
+                },
+                "constraints": ["Report exact commit SHAs for every gap."],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "fractalpus",
+            "distill-mind",
+            "compile",
+            "--input",
+            str(spec_path),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    out = json.loads(proc.stdout)
+    bp = out["blueprint"]
+
+    assert out["validation"]["ok"] is True
+    assert "reasoning_effort" not in bp
+    assert bp["title"] == "Release Note Verifier"
+    assert bp["name"] == "Release Note Verifier"
+    assert "Ci Triage" not in bp["title"]
+    assert "Cross-check changelog bullets against merged commit titles." in bp["system_prompt"]
+    assert "changelog_md" in bp["system_prompt"]
+    assert "merged_commits_json" in bp["system_prompt"]
+    assert "Report exact commit SHAs for every gap." in bp["system_prompt"]
+    assert {"verified", "missing_entries"} <= bp["output_schema"]["properties"].keys()
+    assert bp["output_schema"]["properties"]["verified"] == {"type": "boolean"}

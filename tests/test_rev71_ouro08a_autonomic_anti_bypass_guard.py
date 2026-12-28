@@ -554,8 +554,6 @@ def test_scenario6_legitimate_tracked_edits_and_harmless_python_c_allowed(
     payload: dict[str, Any],
 ) -> None:
     _stage_certified_s0_allow(tmp_path, monkeypatch)
-    monkeypatch.setattr(pre_tool_use_dispatcher, "_run_plan_contract_gate", lambda *_a, **_kw: None)
-    monkeypatch.setattr(pre_tool_use_dispatcher, "_run_shift_staleness_pre_tool_use", lambda *_a, **_kw: None)
     full_payload = {"cwd": str(REPO_ROOT), **payload}
     resp = pre_tool_use_dispatcher.dispatch_pre_tool_use(full_payload)
     assert not _is_deny(resp), f"Legitimate call was denied: {resp}"

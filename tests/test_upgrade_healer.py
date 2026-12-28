@@ -1112,8 +1112,15 @@ def test_pass2_finding_8_local_main_sync_propagates_shadow_eviction_failure(
 def test_pass2_finding_9_healer_upgrade_lock_contends_with_scripts_upgrade_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import importlib.util
+
     from fractalpus.upgrade_cells import dirty_install_healer
-    from scripts import upgrade_lock as scripts_upgrade_lock
+
+    upgrade_lock_path = Path(__file__).resolve().parent.parent / "scripts" / "upgrade_lock.py"
+    spec = importlib.util.spec_from_file_location("scripts_upgrade_lock", upgrade_lock_path)
+    assert spec is not None and spec.loader is not None
+    scripts_upgrade_lock = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scripts_upgrade_lock)
 
     lock_file = tmp_path / "shared_upgrade.lock"
     monkeypatch.setenv("FRACTALPUS_UPGRADE_LOCK", str(lock_file))

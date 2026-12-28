@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [5.3.3] - 2026-12-28
+
+### Changed
+- fix(release-train): isolate cold canary PATH/env from host Python split-brain (#3588) (81709f94)
+- fix(release-train): use strict_wiring=True in ReleaseTrainController organ audit gate (#3586) (5d3c670a)
+- fix(bus,distill-mind): allow work_id/plan_contract_path in manifest schema & handle UTF-8 BOM (#3578) (9f544df8)
+- feat(reopen_radar): live wave-telemetry trigger evaluator (#3325) (#3575) (b30a57e8)
+- test(hooks): isolate rev71 scenario6 from repo scope ledger and shallow CI merge-base (#3583) (cb854e9e)
+- fix(merge-train): add fail-closed peer-review receipt/lock gate (#3580) (c0bc869c)
+- docs(cli): document belief-dag, contradiction-scan, fault-taxonomy & shatter for v5.3.3 hygiene (#3579) (08dd4c98)
+- feat(gh-portal): expose injectable OpenRouterClient and verify :floor uncapped cache (#3386) (#3577) (eb0cb320)
+- fix(compose): wire live OpenRouter :floor S2, hosted jev-1.16.0 S1, and hyphenated CLI matching (#3560) (7b84e6e4)
+- fix(heartbeat): block duplicate auto-rotation for bus_directory previous_cids & retired cards (#3566) (dd35fe04)
+- fix(release_train,ship,hooks): address all 6 Codex peer-review findings on PR #3555 (#3565) (fbecbeab)
+- fix(hooks,installers): address Codex review (FRACTALPUS_OPS_DIR, CID case, bare-only stamping, POSIX space-safe discovery) (#3563) (dd4f2f88)
+- fix(hooks): stamp absolute python in installed hooks.json & add stripped-PATH canary (#3553) (f18a553b)
+- fix(tests): isolate mg15 release activation fixtures from live 5.3.2 version (#3564) (a193e850)
+- fix(hunter): bound log scans with fast tail-seek and wall-clock budget (#3559) (6b2a8421)
+
 
 ## [5.3.2] - 2026-12-28
 

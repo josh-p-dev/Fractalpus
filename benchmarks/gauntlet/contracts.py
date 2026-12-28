@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -34,8 +35,14 @@ COHORT_IDS: tuple[str, ...] = (COHORT_BASELINE, COHORT_TREATMENT)
 PROVENANCE_LOCAL_FIXTURE: str = "local_fixture"
 PROVENANCE_LIVE_LLM: str = "live_llm"
 PROVENANCE_LIVE_CUL: str = "live_cul"
+PROVENANCE_LIVE_EXECUTION: str = "live_execution"
 VALID_PROVENANCES: frozenset[str] = frozenset(
-    {PROVENANCE_LOCAL_FIXTURE, PROVENANCE_LIVE_LLM, PROVENANCE_LIVE_CUL}
+    {
+        PROVENANCE_LOCAL_FIXTURE,
+        PROVENANCE_LIVE_LLM,
+        PROVENANCE_LIVE_CUL,
+        PROVENANCE_LIVE_EXECUTION,
+    }
 )
 
 
@@ -58,6 +65,41 @@ def compute_chain_sha256(hashes: Sequence[str]) -> str:
     """Compute aggregate SHA-256 digest over an ordered sequence of receipt hashes."""
     joined = "|".join(hashes) if hashes else GENESIS_SHA256
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
+def resolve_openrouter_endpoint() -> str:
+    """Resolve OpenRouter chat completions endpoint from env override or ledger SSOT."""
+    override = os.environ.get("OPENROUTER_API_URL", "").strip()
+    if override:
+        return override
+    from fractalpus.budget.ledger import OPENROUTER_ENDPOINT
+
+    return str(OPENROUTER_ENDPOINT)
+
+
+def resolve_openrouter_s2_model() -> str:
+    """Resolve OpenRouter S2 model slug from ledger SSOT with ``:floor`` suffix."""
+    from fractalpus.budget.ledger import OPENROUTER_DEEPSEEK_V41_1214_MODEL
+
+    slug = str(OPENROUTER_DEEPSEEK_V41_1214_MODEL).strip()
+    return slug if slug.endswith(":floor") else f"{slug}:floor"
+
+
+def resolve_jev_endpoint() -> str:
+    """Resolve Hosted Jev endpoint from env override or ledger SSOT."""
+    override = os.environ.get("JEV_API_URL", "").strip()
+    if override:
+        return override
+    from fractalpus.budget.ledger import HOSTED_JEV_ENDPOINT
+
+    return str(HOSTED_JEV_ENDPOINT)
+
+
+def resolve_jev_model() -> str:
+    """Resolve Hosted Jev model ID from ledger SSOT."""
+    from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
+
+    return str(HOSTED_JEV_MODEL_ID)
 
 
 def resolve_live_model(tier: str = "l2", *, cwd: str | Path | None = None) -> str:
@@ -241,5 +283,16 @@ def verify_receipt_chain(
             return False, f"index {idx}: receipt_sha256 mismatch"
         if row.get("provenance") == PROVENANCE_LOCAL_FIXTURE and row.get("live_verified"):
             return False, f"index {idx}: honesty violation (local_fixture marked live_verified)"
+        if row.get("provenance") == PROVENANCE_LIVE_EXECUTION and row.get("live_verified"):
+            meta = row.get("metadata")
+            has_evidence = isinstance(meta, Mapping) and any(
+                isinstance(meta.get(key), str) and bool(str(meta.get(key)).strip())
+                for key in ("request_id", "call_id", "response_sha256")
+            )
+            if not has_evidence:
+                return (
+                    False,
+                    f"index {idx}: honesty violation (live_execution marked live_verified without request_id/call_id/response_sha256)",
+                )
         expected_prev = str(actual_hash)
     return True, None

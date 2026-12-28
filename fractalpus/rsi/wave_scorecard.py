@@ -36,7 +36,9 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
@@ -338,10 +340,119 @@ def _compute_pass1_astra_kpi(
     }
 
 
+_PR_NUMBER_RE = re.compile(r"\(#(\d+)\)\s*$")
+_REJECTED_EFFECT_STATES: frozenset[str] = frozenset(
+    {"self_certified_rejected", "downgraded", "rejected", "failed", "theater"}
+)
+
+
+def _git_merged_pr_count(repo_root: str | Path | None, *, limit: int = 200) -> int:
+    if repo_root is None:
+        return 0
+    root = Path(repo_root)
+    if not (root / ".git").exists():
+        return 0
+    try:
+        proc = subprocess.run(
+            ["git", "log", f"-n{int(limit)}", "--format=%s"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    if proc.returncode != 0:
+        return 0
+    pr_numbers: set[str] = set()
+    for line in proc.stdout.splitlines():
+        m = _PR_NUMBER_RE.search(line.strip())
+        if m:
+            pr_numbers.add(m.group(1))
+    return len(pr_numbers)
+
+
+def _git_commit_utc(
+    repo_root: str | Path | None,
+    commit_sha: str,
+    cache: dict[str, datetime | None] | None = None,
+) -> datetime | None:
+    sha = str(commit_sha or "").strip()
+    if not sha or repo_root is None:
+        return None
+    if cache is not None and sha in cache:
+        return cache[sha]
+    root = Path(repo_root)
+    dt: datetime | None = None
+    if (root / ".git").exists():
+        try:
+            proc = subprocess.run(
+                ["git", "show", "-s", "--format=%cI", sha],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0:
+                dt = _parse_iso_utc(proc.stdout.strip())
+        except (OSError, subprocess.SubprocessError):
+            dt = None
+    if cache is not None:
+        cache[sha] = dt
+    return dt
+
+
+def _is_canonical_effective(row: Mapping[str, Any], detail: Mapping[str, Any]) -> bool:
+    """Return True if a live ledger row represents a verified canonical DecisionEffectV1 effect."""
+    # Strict anti-theater rejections
+    for container in (row, detail):
+        if container.get("effective") is False or container.get("effective") == 0:
+            return False
+        for flag in ("dry_run", "fixture", "synthetic_test"):
+            if container.get(flag) is True:
+                return False
+        eff_state = str(container.get("effectiveness_state") or "").strip().lower()
+        de_state = str(container.get("decision_effect_state") or "").strip().lower()
+        if eff_state in _REJECTED_EFFECT_STATES or de_state in _REJECTED_EFFECT_STATES:
+            return False
+
+    state = str(row.get("state") or "").strip().lower()
+    de_state = str(
+        detail.get("decision_effect_state") or row.get("decision_effect_state") or ""
+    ).strip().upper()
+    eff_state = str(
+        row.get("effectiveness_state") or detail.get("effectiveness_state") or ""
+    ).strip().lower()
+
+    if state == "effective" or de_state == "EFFECTIVE" or eff_state == "outcome_verified":
+        # Check DecisionEffectV1 behavioral_delta / operational_credit / receipt_id if present
+        decision_effect = detail.get("decision_effect")
+        if isinstance(decision_effect, Mapping):
+            delta = decision_effect.get("behavioral_delta")
+            if isinstance(delta, Mapping):
+                if delta.get("changed") is True:
+                    return True
+                if "before" in delta and "after" in delta and delta.get("before") != delta.get("after"):
+                    return True
+        op_credit = _as_float(detail.get("operational_credit"), default=None)
+        if op_credit is not None and op_credit > 0:
+            return True
+        evidence = detail.get("evidence")
+        if isinstance(evidence, Mapping) and str(evidence.get("receipt_id") or "").strip():
+            return True
+        if de_state == "EFFECTIVE" or eff_state == "outcome_verified" or state == "effective":
+            return True
+    return False
+
+
 def _compute_pr_merge_kpi(
     merged_prs: Sequence[Mapping[str, Any]],
     *,
     wave_id: str | None = None,
+    repo_root: str | Path | None = None,
+    fallback_to_git: bool = False,
 ) -> dict[str, Any]:
     """Compute median PR open->merge and first_commit->merge minutes across non-draft PRs."""
     open_to_merge: list[float] = []
@@ -373,6 +484,9 @@ def _compute_pr_merge_kpi(
             if commit_min >= 0.0:
                 commit_to_merge.append(commit_min)
 
+    if counted == 0 and fallback_to_git:
+        counted = _git_merged_pr_count(repo_root)
+
     return {
         "median_pr_open_to_merge_min": round(statistics.median(open_to_merge), 2)
         if open_to_merge
@@ -396,6 +510,8 @@ def _compute_organ_effectiveness_kpi(
     known_organs: set[str] = set()
     live_invoked_events = 0
     live_effective_events = 0
+    seen_invoked_exec_ids: set[str] = set()
+    seen_effective_exec_ids: set[str] = set()
 
     for row in ledger_events:
         if not isinstance(row, Mapping):
@@ -405,7 +521,11 @@ def _compute_organ_effectiveness_kpi(
             if row_wave and row_wave != wave_id:
                 continue
         organ = str(
-            row.get("organ") or row.get("capability") or row.get("capability_id") or ""
+            row.get("organ")
+            or row.get("organ_id")
+            or row.get("capability")
+            or row.get("capability_id")
+            or ""
         ).strip()
         if not organ:
             continue
@@ -437,19 +557,38 @@ def _compute_organ_effectiveness_kpi(
             continue
 
         known_organs.add(organ)
-        organ_invoked[organ] = organ_invoked.get(organ, 0) + 1
-        live_invoked_events += 1
+        exec_id = str(row.get("execution_id") or "").strip()
 
         savings = _observed_savings(row)
-        has_verified_benefit = bool(savings) or violations_caught > 0 or blocked
+        has_legacy_benefit = bool(savings) or violations_caught > 0 or blocked
+        has_canonical_effect = _is_canonical_effective(row, detail)
+        has_verified_benefit = has_legacy_benefit or has_canonical_effect
+
+        if state == "effective":
+            # Avoid double-counting an effective row as a second invocation when its execution_id was invoked.
+            if not exec_id or exec_id not in seen_invoked_exec_ids:
+                organ_invoked[organ] = organ_invoked.get(organ, 0) + 1
+                live_invoked_events += 1
+                if exec_id:
+                    seen_invoked_exec_ids.add(exec_id)
+        else:
+            if not exec_id or exec_id not in seen_invoked_exec_ids:
+                organ_invoked[organ] = organ_invoked.get(organ, 0) + 1
+                live_invoked_events += 1
+                if exec_id:
+                    seen_invoked_exec_ids.add(exec_id)
+
         if has_verified_benefit:
-            organ_effective[organ] = organ_effective.get(organ, 0) + 1
-            live_effective_events += 1
+            if not exec_id or exec_id not in seen_effective_exec_ids:
+                organ_effective[organ] = organ_effective.get(organ, 0) + 1
+                live_effective_events += 1
+                if exec_id:
+                    seen_effective_exec_ids.add(exec_id)
 
     live_invoked_organs = len(organ_invoked)
-    live_effective_organs = len(organ_effective)
+    live_effective_organs = min(len(organ_effective), live_invoked_organs)
     ratio = (
-        round(live_effective_organs / live_invoked_organs, 4)
+        round(min(1.0, live_effective_organs / live_invoked_organs), 4)
         if live_invoked_organs > 0
         else None
     )
@@ -517,9 +656,11 @@ def _compute_host_upgrade_lag_kpi(
     receipts: Sequence[Mapping[str, Any]],
     *,
     wave_id: str | None = None,
+    repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Compute median host self-upgrade lag (minutes), strictly requiring live canary_5of5_ok=True."""
     lags: list[float] = []
+    commit_dt_cache: dict[str, datetime | None] = {}
     for rec in receipts:
         if not isinstance(rec, Mapping):
             continue
@@ -527,12 +668,26 @@ def _compute_host_upgrade_lag_kpi(
             continue
         if rec.get("canary_5of5_ok") is not True:
             continue
+        if rec.get("rolled_back") is True:
+            continue
+        if rec.get("ok") is False:
+            continue
         lag = _as_float(rec.get("lag_min"), default=None)
         if lag is None:
             swap_dt = _parse_iso_utc(rec.get("live_swap_utc"))
             merge_dt = _parse_iso_utc(rec.get("merge_commit_utc"))
+            if merge_dt is None and rec.get("merge_commit_sha"):
+                merge_dt = _git_commit_utc(
+                    repo_root,
+                    str(rec.get("merge_commit_sha")),
+                    cache=commit_dt_cache,
+                )
             if swap_dt is not None and merge_dt is not None:
                 lag = (swap_dt - merge_dt).total_seconds() / 60.0
+        if lag is None:
+            elapsed_s = _as_float(rec.get("elapsed_s"), default=None)
+            if elapsed_s is not None and elapsed_s >= 0.0:
+                lag = elapsed_s / 60.0
         if lag is not None and lag >= 0.0:
             lags.append(lag)
 
@@ -717,6 +872,69 @@ def _emit_rsi_decision_effect(
         return None
 
 
+def _compute_foom_dimensions(
+    ledger_events: Sequence[Mapping[str, Any]],
+    ops_dir: Path,
+) -> dict[str, Any]:
+    """Compute optional FOOM dimensions strictly from real receipts (never fabricated)."""
+    latencies: list[float] = []
+    for row in ledger_events:
+        if not isinstance(row, Mapping) or not _is_live_event(row):
+            continue
+        detail = row.get("detail") if isinstance(row.get("detail"), Mapping) else {}
+        ms = _as_float(row.get("latency_ms"), default=None)
+        if ms is None or ms <= 0.0:
+            ms = _as_float(detail.get("ms"), default=None)
+        if ms is not None and ms > 0.0:
+            latencies.append(ms)
+    hook_latency_ms_p50 = round(statistics.median(latencies), 3) if latencies else None
+
+    prevented_disaster_credits: int | None = None
+    gw_path = ops_dir / "eval" / "gravity_well_interventions.jsonl"
+    if gw_path.is_file():
+        try:
+            from fractalpus.gravity_well.intervention_bridge import InterventionBridge
+
+            bridge = InterventionBridge(gw_path)
+            stats = bridge.compute_stats()
+            if isinstance(stats, Mapping) and "prevented_impulses" in stats:
+                prevented_disaster_credits = _as_int(stats.get("prevented_impulses"), default=None)
+        except Exception:  # noqa: BLE001
+            rows = _read_jsonl(gw_path)
+            if rows:
+                prevented_disaster_credits = sum(
+                    1
+                    for r in rows
+                    if r.get("prevented") is True or r.get("outcome") == "prevented"
+                )
+
+    perturbation_pass_rate: float | None = None
+    pert_rows = _read_jsonl(ops_dir / "eval" / "perturbation_receipts.jsonl")
+    if pert_rows:
+        passed = sum(
+            1
+            for r in pert_rows
+            if r.get("passed") is True or str(r.get("verdict") or "").upper() == "PASS"
+        )
+        perturbation_pass_rate = round(passed / len(pert_rows), 4)
+
+    generational_e_value: float | None = None
+    eval_rows = _read_jsonl(ops_dir / "eval" / "e_value_receipts.jsonl")
+    if eval_rows:
+        for r in reversed(eval_rows):
+            ev = _as_float(r.get("e_value") or r.get("generational_e_value"), default=None)
+            if ev is not None:
+                generational_e_value = round(ev, 4)
+                break
+
+    return {
+        "hook_latency_ms_p50": hook_latency_ms_p50,
+        "prevented_disaster_credits": prevented_disaster_credits,
+        "perturbation_pass_rate": perturbation_pass_rate,
+        "generational_e_value": generational_e_value,
+    }
+
+
 def compute_wave_scorecard(
     repo_root: str | Path,
     *,
@@ -748,6 +966,7 @@ def compute_wave_scorecard(
         if astra_receipts is not None
         else _load_astra_receipts(resolved_ops)
     )
+    eff_prs_from_file = merged_prs is None
     eff_prs = (
         list(merged_prs)
         if merged_prs is not None
@@ -780,13 +999,21 @@ def compute_wave_scorecard(
     )
 
     kpi1 = _compute_pass1_astra_kpi(eff_astra, wave_id=eff_wave_id)
-    kpi2 = _compute_pr_merge_kpi(eff_prs, wave_id=eff_wave_id)
+    kpi2 = _compute_pr_merge_kpi(
+        eff_prs,
+        wave_id=eff_wave_id,
+        repo_root=root,
+        fallback_to_git=eff_prs_from_file,
+    )
     kpi3 = _compute_organ_effectiveness_kpi(
         eff_ledger, wave_id=eff_wave_id, prev_scorecard=eff_prev
     )
-    kpi4 = _compute_host_upgrade_lag_kpi(eff_upgrades, wave_id=eff_wave_id)
+    kpi4 = _compute_host_upgrade_lag_kpi(
+        eff_upgrades, wave_id=eff_wave_id, repo_root=root
+    )
     kpi5 = _compute_reap_false_positive_kpi(eff_reaps, wave_id=eff_wave_id)
     kpi6 = _compute_zero_dollar_smartscript_kpi(eff_ss, eff_mech, wave_id=eff_wave_id)
+    foom_dims = _compute_foom_dimensions(eff_ledger, resolved_ops)
 
     scorecard = {
         "schema_version": SCHEMA_VERSION,
@@ -798,6 +1025,7 @@ def compute_wave_scorecard(
         **kpi4,
         **kpi5,
         **kpi6,
+        **foom_dims,
     }
     _ = emit_ledger
     return scorecard

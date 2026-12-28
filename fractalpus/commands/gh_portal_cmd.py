@@ -116,6 +116,17 @@ def _cmd_file_issue(args: argparse.Namespace) -> int:
         )
         return 2
     effective_repo = _resolve_default_repo(getattr(args, "repo", None))
+    if not args.dry_run and not effective_repo:
+        _emit(
+            {
+                "ok": False,
+                "error": "repo_resolution_failed",
+                "detail": "could not resolve target GitHub repository; pass --repo owner/name",
+            },
+            as_json=args.json,
+            summary="file-issue failed: could not resolve target GitHub repository (pass --repo owner/name)",
+        )
+        return 1
     if not bypass_dedup and not args.dry_run:
         existing = gh_list_open_issues(effective_repo) if effective_repo else gh_list_open_issues(None)
         top_candidates = compute_dedup_candidates(scrubbed.title, scrubbed.body, existing)

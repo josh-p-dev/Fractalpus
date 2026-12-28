@@ -107,6 +107,7 @@ _SUBSYSTEM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 )
 
 _EXPLICIT_FILE_COUNT_RE: re.Pattern[str] = re.compile(r"\b(\d+)\+?\s+files?\b", re.IGNORECASE)
+_URL_RE: re.Pattern[str] = re.compile(r"https?://\S+", re.IGNORECASE)
 _FILE_PATH_RE: re.Pattern[str] = re.compile(r"[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,8}")
 _KNOWN_CODE_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -686,8 +687,9 @@ def gh_link_sub_issue(
             child_number=child_number,
         )
         linked = bool(res.get("linked", False) or res.get("ok", False) or res.get("status") in {"linked", "already_linked"})
-        if res.get("already_linked") and res.get("parent_number") is not None and res.get("parent_number") != epic_number:
-            linked = False
+        if res.get("already_linked") or res.get("status") == "already_linked":
+            if res.get("parent_number") != epic_number:
+                linked = False
         return {
             "ok": linked,
             "dry_run": False,
@@ -728,19 +730,44 @@ def _default_jev_ask_pack(
     )
 
 
+def _coerce_answers_mapping(obj: Any) -> dict[str, Any]:
+    if isinstance(obj, Mapping):
+        return dict(obj)
+    if isinstance(obj, Sequence) and not isinstance(obj, (str, bytes, bytearray)):
+        out: dict[str, Any] = {}
+        for item in obj:
+            if isinstance(item, Mapping):
+                key = item.get("id") or item.get("question_id") or item.get("key") or item.get("name")
+                if key:
+                    out[str(key)] = item
+        return out
+    return {}
+
+
 def _extract_jev_answers(raw_response: Any) -> dict[str, Any]:
     if isinstance(raw_response, Mapping):
-        if "answers" in raw_response and isinstance(raw_response["answers"], Mapping):
-            return dict(raw_response["answers"])
+        if "answers" in raw_response:
+            coerced = _coerce_answers_mapping(raw_response["answers"])
+            if coerced:
+                return coerced
         return dict(raw_response)
+    if isinstance(raw_response, Sequence) and not isinstance(raw_response, (str, bytes, bytearray)):
+        return _coerce_answers_mapping(raw_response)
     answer = getattr(raw_response, "answer", None)
     if isinstance(answer, Mapping):
-        if "answers" in answer and isinstance(answer["answers"], Mapping):
-            return dict(answer["answers"])
+        if "answers" in answer:
+            coerced = _coerce_answers_mapping(answer["answers"])
+            if coerced:
+                return coerced
         return dict(answer)
+    if isinstance(answer, Sequence) and not isinstance(answer, (str, bytes, bytearray)):
+        coerced = _coerce_answers_mapping(answer)
+        if coerced:
+            return coerced
     answers = getattr(raw_response, "answers", None)
-    if isinstance(answers, Mapping):
-        return dict(answers)
+    coerced = _coerce_answers_mapping(answers)
+    if coerced:
+        return coerced
     return {}
 
 
@@ -892,7 +919,8 @@ def _detect_bloat_signals(title: str, body: str) -> list[str]:
     )
     if not has_large_file_count:
         distinct_files: set[str] = set()
-        for match in _FILE_PATH_RE.finditer(raw):
+        raw_no_urls = _URL_RE.sub(" ", raw)
+        for match in _FILE_PATH_RE.finditer(raw_no_urls):
             candidate = match.group(0).strip(".,;:()[]{}\"'`")
             if not candidate or "://" in candidate:
                 continue

@@ -956,21 +956,37 @@ def test_concurrent_no_dedup_does_not_permanently_disable_dedup_guard() -> None:
 
 def test_gh_link_sub_issue_omitted_repo_resolves_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
     """Omitting repo must pass empty string (not None) to resolve_repo and reject unverified conflicts."""
+    import json
+    import scripts.gh_board as gh_board
     from fractalpus.board.gh_portal import gh_link_sub_issue
     from fractalpus.board_cells import subissues
 
     seen_repo_args: list[Any] = []
     monkeypatch.setattr(subissues, "resolve_repo", lambda r: (seen_repo_args.append(r), "o/r")[1])
-    monkeypatch.setattr(subissues, "_get_issue_node", lambda _r, n: {"id": f"I_{n}", "number": n})
+    def fake_run_gh(args: list[str], **_kw: Any) -> str:
+        return json.dumps({"id": f"I_{args[2]}", "number": int(args[2])})
+    monkeypatch.setattr(subissues, "run_gh", fake_run_gh)
+    monkeypatch.setattr(gh_board, "run_gh", fake_run_gh)
+    # Missing parent_number on already_linked must fail closed
+    monkeypatch.setattr(
+        subissues,
+        "link_subissue",
+        lambda *_a, **_kw: {"linked": True, "already_linked": True},
+    )
+    res_unverified = gh_link_sub_issue(1, 2, repo=None, dry_run=False)
+    assert seen_repo_args == [""]
+    assert res_unverified["ok"] is False
+
+    # Mismatched parent_number must fail closed
     monkeypatch.setattr(
         subissues,
         "link_subissue",
         lambda *_a, **_kw: {"linked": True, "already_linked": True, "parent_number": 999},
     )
-    res = gh_link_sub_issue(1, 2, repo=None, dry_run=False)
-    assert seen_repo_args == [""]
-    assert res["ok"] is False
+    res_mismatch = gh_link_sub_issue(1, 2, repo=None, dry_run=False)
+    assert res_mismatch["ok"] is False
 
+    # Verified matching parent_number succeeds
     monkeypatch.setattr(
         subissues,
         "link_subissue",
@@ -978,6 +994,102 @@ def test_gh_link_sub_issue_omitted_repo_resolves_cleanly(monkeypatch: pytest.Mon
     )
     res_ok = gh_link_sub_issue(1, 2, repo=None, dry_run=False)
     assert res_ok["ok"] is True
+
+
+def test_extract_jev_answers_supports_list_form_for_atomicity_and_dedup() -> None:
+    """List-form Jev answers must unwrap cleanly for both atomicity/priority and dedup screening."""
+    from fractalpus.board.gh_portal import (
+        DedupCandidate,
+        score_atomicity_and_priority_jev,
+        screen_duplicates_jev,
+    )
+
+    list_quality_resp = {
+        "answers": [
+            {"id": "priority_perm_0", "probabilities": {"p0": 0.01, "p1": 0.09, "p2": 0.90}},
+            {"id": "priority_perm_1", "probabilities": {"p0": 0.01, "p1": 0.09, "p2": 0.90}},
+            {"id": "priority_perm_2", "probabilities": {"p0": 0.01, "p1": 0.09, "p2": 0.90}},
+            {"id": "is_atomic", "noul": 0.96},
+        ]
+    }
+    quality = score_atomicity_and_priority_jev(
+        "Fix typo in README",
+        "Update one word in docs.",
+        jev_fn=lambda _s, _q: list_quality_resp,
+    )
+    assert quality.priority == "p2"
+    assert quality.is_atomic is True
+    assert quality.split_recommended is False
+
+    list_dedup_resp = {
+        "answers": [
+            {"id": "dup_42", "noul": 0.91},
+        ]
+    }
+    cand = DedupCandidate(
+        number=42,
+        title="Existing bug",
+        url="https://github.com/o/r/issues/42",
+        score=0.4,
+        exact_title_match=False,
+    )
+    dedup = screen_duplicates_jev(
+        "Existing bug report",
+        "Same symptom",
+        [cand],
+        jev_fn=lambda _s, _q: list_dedup_resp,
+    )
+    assert dedup.gear_used == "S1_jev"
+    assert dedup.is_duplicate is True
+    assert dedup.scores[42] == 0.91
+
+
+def test_repo_resolution_failure_blocks_live_writes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Live file-issue must fail closed with zero create calls when repo resolution fails."""
+    import argparse
+    import json
+    from fractalpus.commands import gh_portal_cmd
+
+    create_called = False
+
+    def fail_create(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        nonlocal create_called
+        create_called = True
+        return {"ok": True, "number": 1}
+
+    monkeypatch.setattr(gh_portal_cmd, "_resolve_default_repo", lambda _r: None)
+    monkeypatch.setattr(gh_portal_cmd, "gh_create_issue", fail_create)
+    args = argparse.Namespace(
+        title="Atomic fix",
+        body="Acceptance criteria: pass",
+        input=None,
+        label=[],
+        repo=None,
+        epic=None,
+        dry_run=False,
+        json=True,
+        force=True,
+        allow_non_atomic=True,
+        no_dedup=True,
+        allow_duplicate=True,
+    )
+    rc = gh_portal_cmd._cmd_file_issue(args)
+    assert rc == 1
+    assert create_called is False
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False
+    assert out["error"] == "repo_resolution_failed"
+
+
+def test_url_references_do_not_trigger_file_count_bloat() -> None:
+    """Distinct HTML URLs in an issue body must not count as >20 code files."""
+    from fractalpus.board.gh_portal import _detect_bloat_signals
+
+    urls = "\n".join(f"https://example.com/docs/page_{i}.html" for i in range(25))
+    signals = _detect_bloat_signals("Check doc links", urls)
+    assert "file_count>20" not in signals
 
 
 def test_gh_board_reload_does_not_recurse() -> None:

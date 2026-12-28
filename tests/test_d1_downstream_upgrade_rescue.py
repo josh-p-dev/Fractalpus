@@ -33,6 +33,25 @@ def _make_mini_repo(root: Path, *, version: str = "4.0.0") -> Path:
     (root / "plugin.json").write_text(json.dumps({"name": "fractalpus", "version": version}) + "\n", encoding="utf-8")
     (root / "fractalpus.config.json").write_text("{}\n", encoding="utf-8")
     (root / "fractalpus.config.schema.json").write_text("{}\n", encoding="utf-8")
+    (root / "hooks.json").write_text(
+        json.dumps(
+            {
+                "fractalpus-pre-tool-use": {
+                    "enabled": True,
+                    "PreToolUse": [
+                        {
+                            "type": "command",
+                            "command": "python ./hooks/pre_tool_use_dispatcher.py",
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     (root / "README.md").write_text("# Fractalpus\n", encoding="utf-8")
     (root / "LICENSE").write_text("MITNC\n", encoding="utf-8")
 
@@ -84,6 +103,7 @@ def test_copy_plugin_tree_whitelist_ignores_malformed_root_debris(
         "plugin.json",
         "fractalpus.config.json",
         "fractalpus.config.schema.json",
+        "hooks.json",
         "README.md",
         "LICENSE",
         "fractalpus/marker.py",
@@ -97,6 +117,12 @@ def test_copy_plugin_tree_whitelist_ignores_malformed_root_debris(
         ".fractalpus-managed",
     ):
         assert (staged / rel).is_file(), f"Missing canonical staged file: {rel}"
+
+    # hooks.json is stamped cleanly with the resolved absolute Python executable.
+    stamped_hooks = json.loads((staged / "hooks.json").read_text(encoding="utf-8"))
+    stamped_cmd = stamped_hooks["fractalpus-pre-tool-use"]["PreToolUse"][0]["command"]
+    assert stamped_cmd.startswith(f'"{sys.executable}"') or stamped_cmd.startswith(sys.executable)
+    assert "pre_tool_use_dispatcher.py" in stamped_cmd
 
     # Garbage & non-whitelisted entries are completely absent.
     for absent in (

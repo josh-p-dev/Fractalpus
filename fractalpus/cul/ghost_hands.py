@@ -173,6 +173,67 @@ def to_gh2_browser_mode(mode: str | None) -> str:
     return "auto"
 
 
+_FAILED_STATUS_VALUES = frozenset({"failed", "error", "blocked", "blocked_ssrf"})
+
+
+def _payload_indicates_failure(raw_payload: Any) -> tuple[bool, str | None]:
+    """Detect failure states across both mapping payloads and report dataclasses."""
+    if raw_payload is None:
+        return False, None
+
+    if isinstance(raw_payload, Mapping):
+        if raw_payload.get("ok") is False:
+            err = raw_payload.get("error") or raw_payload.get("reason")
+            return True, str(err) if err is not None else "ok=False"
+        if raw_payload.get("abstained") is True:
+            err = raw_payload.get("error") or raw_payload.get("reason")
+            return True, str(err) if err is not None else "abstained=True"
+        status = str(raw_payload.get("status", "") or "").strip().lower()
+        if status in _FAILED_STATUS_VALUES:
+            err = raw_payload.get("error") or raw_payload.get("reason")
+            return True, str(err) if err is not None else f"status={status}"
+        return False, None
+
+    if isinstance(raw_payload, (str, bytes, bytearray)):
+        return False, None
+
+    if getattr(raw_payload, "ok", None) is False:
+        err = getattr(raw_payload, "error", None) or getattr(raw_payload, "reason", None)
+        return True, str(err) if err is not None else "ok=False"
+    if getattr(raw_payload, "abstained", None) is True:
+        err = getattr(raw_payload, "error", None) or getattr(raw_payload, "reason", None)
+        return True, str(err) if err is not None else "abstained=True"
+    failed_count = int(getattr(raw_payload, "failed_count", 0) or 0)
+    tabs_failed = int(getattr(raw_payload, "tabs_failed", 0) or 0)
+    error_count = int(getattr(raw_payload, "error_count", 0) or 0)
+    if failed_count > 0 or tabs_failed > 0 or error_count > 0:
+        err = getattr(raw_payload, "error", None) or getattr(raw_payload, "reason", None)
+        if err is not None:
+            return True, str(err)
+        for seq_attr in ("results", "reports", "tabs"):
+            seq = getattr(raw_payload, seq_attr, None)
+            if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes, bytearray)):
+                for item in seq:
+                    item_failed, item_err = _payload_indicates_failure(item)
+                    if item_failed:
+                        return True, item_err
+        return True, (
+            f"failed_count={failed_count or tabs_failed}, error_count={error_count}"
+        )
+    status = str(getattr(raw_payload, "status", "") or "").strip().lower()
+    if status in _FAILED_STATUS_VALUES:
+        err = getattr(raw_payload, "error", None) or getattr(raw_payload, "reason", None)
+        return True, str(err) if err is not None else f"status={status}"
+    for seq_attr in ("results", "reports", "tabs"):
+        seq = getattr(raw_payload, seq_attr, None)
+        if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes, bytearray)):
+            for item in seq:
+                item_failed, item_err = _payload_indicates_failure(item)
+                if item_failed:
+                    return True, item_err
+    return False, None
+
+
 def _validate_max_tabs(max_tabs: int | None) -> int | None:
     """Validate max_tabs without imposing any hard downward cap (Rev-28)."""
     if max_tabs is None:
@@ -1120,9 +1181,8 @@ class GhostHands:
                 )
 
             fenced = _ensure_fenced_content(raw_payload, source_url=target)
-            tab_ok = not (
-                isinstance(raw_payload, Mapping) and raw_payload.get("ok") is False
-            )
+            tab_failed, tab_error = _payload_indicates_failure(raw_payload)
+            tab_ok = not tab_failed
             entry: dict[str, Any] = {
                 "index": idx,
                 "target": target,
@@ -1143,6 +1203,8 @@ class GhostHands:
                     entry["title"] = raw_payload["title"]
                 if "error" in raw_payload and raw_payload["error"] is not None:
                     entry["error"] = raw_payload["error"]
+            if not tab_ok and tab_error is not None and "error" not in entry:
+                entry["error"] = tab_error
             return idx, backend_name, entry, False, not tab_ok
 
         admissible_concurrency, farm_probe_info = (
@@ -1319,7 +1381,7 @@ class GhostHands:
             before=f"jobs:{len(jobs)}",
             after=f"completed:{completed}",
             receipt_id=f"farm_v2:{len(jobs)}:{time.time_ns()}",
-            effective=bool(completed > 0 or (len(jobs) > 0 and failed == 0)),
+            effective=bool(completed > 0 and failed == 0),
             crashed=False,
             ops_dir=self._outcomes_log_path.parent,
         )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import math
 import re
 from typing import Any
@@ -11,9 +11,35 @@ __all__ = [
     "METAPHOR_FAMILIES",
     "ProseSlopAuditor",
     "audit_prose_slop",
+    "audit_s0_leaks_only",
     "audit_source_grounding",
+    "audit_taste_jev_s1",
     "repair_slop_deterministic",
+    "resolve_jev_model_slug",
 ]
+
+
+def resolve_jev_model_slug() -> str:
+    """Resolve hosted Jev model slug via SSOT config loader (no hardcoded literals)."""
+    try:
+        from scripts.config_loader import MODEL_SLUG_JEV_1_16_0  # type: ignore[attr-defined]
+
+        if isinstance(MODEL_SLUG_JEV_1_16_0, str) and MODEL_SLUG_JEV_1_16_0.strip():
+            return MODEL_SLUG_JEV_1_16_0.strip()
+    except Exception:
+        pass
+    try:
+        from scripts.config_loader import resolve_jev_config
+
+        cfg = resolve_jev_config()
+        model = cfg.get("model") if isinstance(cfg, Mapping) else None
+        if isinstance(model, str) and model.strip():
+            return model.strip()
+    except Exception:
+        pass
+    from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
+
+    return str(HOSTED_JEV_MODEL_ID)
 
 METAPHOR_FAMILIES: dict[str, tuple[str, ...]] = {
     "kitchen": (
@@ -52,42 +78,14 @@ METAPHOR_FAMILIES: dict[str, tuple[str, ...]] = {
     ),
 }
 
-_METAPHOR_RETIRED_REPLACEMENTS: dict[str, dict[str, str]] = {
-    "kitchen": {
-        "head chef": "coordinator",
-        "line cook": "worker",
-        "prep station": "workspace",
-        "ticket rail": "status feed",
-        "expediter": "merger",
-        "kitchen": "team",
-        "chef": "lead",
-    },
-    "pit_crew": {
-        "race engineer": "coordinator",
-        "wheel-gun": "specialist",
-        "wheel gun": "specialist",
-        "pit crew": "team",
-        "pit stop": "handoff",
-        "pit bay": "workspace",
-        "pit lane": "queue",
-        "lollipop": "release gate",
-    },
-    "seagull": {
-        "seagull": "reviewer",
-        "flock": "group",
-    },
-    "symphony": {
-        "symphony": "system",
-        "orchestra": "team",
-        "conductor": "coordinator",
-        "baton": "handoff",
-    },
-    "assembly_line": {
-        "assembly line": "pipeline",
-        "factory floor": "workspace",
-        "conveyor belt": "queue",
-    },
-}
+_SECRET_TOKEN_RE = re.compile(
+    r"(?:BEGIN [A-Z ]*PRIVATE KEY[\s\S]*?END [A-Z ]*PRIVATE KEY|"
+    r"\bsk-(?:or-v1-)?[A-Za-z0-9_-]{12,}\b|"
+    r"\bgh[pousr]_[A-Za-z0-9]{16,}\b|"
+    r"\bAIza[A-Za-z0-9_-]{12,}\b|"
+    r"\bAKIA[0-9A-Z]{16}\b|"
+    r"\bBearer\s+[A-Za-z0-9._-]{12,}\b)"
+)
 
 _WORD_RE = re.compile(r"[A-Za-z0-9_'-]+")
 _CHAPTER_HEADING_RE = re.compile(r"^##\s+(.+)$")
@@ -453,13 +451,191 @@ def _repair_line_sycophant(line: str) -> str:
     return line
 
 
-def _strip_retired_metaphor_terms(line: str, retired_metaphors: set[str]) -> str:
-    out = line
-    for family in retired_metaphors:
-        replacements = _METAPHOR_RETIRED_REPLACEMENTS.get(family, {})
-        for term, replacement in sorted(replacements.items(), key=lambda kv: -len(kv[0])):
-            out = re.sub(rf"\b{re.escape(term)}\b", replacement, out, flags=re.IGNORECASE)
-    return out
+def audit_s0_leaks_only(
+    text: str,
+    *,
+    locked_facts: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Pure S0 deterministic leak-only gate: secrets, paths, URLs, fences, SHAs, and locked facts."""
+    content = text or ""
+    lines = content.splitlines()
+    findings: list[dict[str, Any]] = []
+    secret_count = 0
+    leaked_artifact_count = 0
+
+    for line_no, raw_line in enumerate(lines, start=1):
+        for match in _SECRET_TOKEN_RE.finditer(raw_line):
+            secret_count += 1
+            findings.append(
+                {
+                    "kind": "secret_leak",
+                    "line_number": line_no,
+                    "snippet": _snippet(raw_line),
+                    "detail": "Potential secret/token detected in output.",
+                }
+            )
+        seen_leak_spans: set[tuple[str, str]] = set()
+        line_for_backticks = _FENCE_RE.sub("", raw_line)
+        for leak_name, pattern in _LEAK_CHECKS:
+            target_line = line_for_backticks if leak_name == "inline_backtick" else raw_line
+            for match in pattern.finditer(target_line):
+                matched_text = match.group(0)
+                if leak_name == "inline_backtick" and "`" not in matched_text:
+                    continue
+                dedupe_key = (leak_name, matched_text)
+                if dedupe_key in seen_leak_spans:
+                    continue
+                seen_leak_spans.add(dedupe_key)
+                leaked_artifact_count += 1
+                findings.append(
+                    {
+                        "kind": "leaked_artifact",
+                        "line_number": line_no,
+                        "snippet": _snippet(raw_line),
+                        "detail": f"Leaked {leak_name}: {matched_text!r}",
+                    }
+                )
+
+    missing_facts: list[str] = []
+    if locked_facts:
+        for fact in locked_facts:
+            token = str(fact or "").strip()
+            if token and token not in content:
+                missing_facts.append(token)
+                findings.append(
+                    {
+                        "kind": "missing_locked_fact",
+                        "line_number": 1,
+                        "snippet": token,
+                        "detail": f"Claim-locked fact missing verbatim: {token!r}",
+                    }
+                )
+
+    reasons: list[str] = []
+    if secret_count > 0:
+        reasons.append(f"secret_leak_count={secret_count} exceeds max=0")
+    if leaked_artifact_count > 0:
+        reasons.append(f"leaked_artifact_count={leaked_artifact_count} exceeds max=0")
+    if missing_facts:
+        reasons.append(f"missing_locked_facts={len(missing_facts)}")
+
+    return {
+        "ok": len(reasons) == 0,
+        "gate": "s0_leaks_only",
+        "secret_leak_count": secret_count,
+        "leaked_artifact_count": leaked_artifact_count,
+        "missing_locked_facts": missing_facts,
+        "findings": findings,
+        "reasons": reasons,
+    }
+
+
+def audit_taste_jev_s1(
+    text: str,
+    *,
+    jev_fn: Callable[..., Any] | None = None,
+    mode: str = "auto",
+    deterministic: bool = False,
+) -> dict[str, Any]:
+    """S1 hosted Jev Noul taste check replacing hardcoded regex metaphor substitution."""
+    model_slug = resolve_jev_model_slug()
+    normalized_mode = (mode or "auto").strip().lower()
+    if deterministic or normalized_mode in {"offline", "deterministic"}:
+        if jev_fn is None:
+            return {
+                "ok": True,
+                "status": "skipped",
+                "backend": "offline_deterministic",
+                "model": model_slug,
+                "hosted_jev_invoked": False,
+                "reason": "deterministic_mode",
+                "taste_flags": [],
+            }
+
+    questions: list[dict[str, str]] = [
+        {
+            "id": "stale_or_mixed_metaphors",
+            "type": "noul",
+            "instructions": (
+                "Does this prose recycle stale clichés, mixed metaphors, or robotic "
+                "template phrasing that would annoy a careful human reader?"
+            ),
+        },
+        {
+            "id": "natural_human_voice",
+            "type": "noul",
+            "instructions": (
+                "Does this prose read like sharp, natural, un-sycophantic human writing?"
+            ),
+        },
+    ]
+
+    if jev_fn is not None:
+        try:
+            raw = jev_fn(text, {"mode": normalized_mode, "model": model_slug, "questions": questions})
+            payload = dict(raw) if isinstance(raw, Mapping) else {}
+            stale_val = payload.get("stale_or_mixed_metaphors")
+            natural_val = payload.get("natural_human_voice")
+            taste_flags: list[str] = []
+            if stale_val is True or (isinstance(stale_val, (int, float)) and not isinstance(stale_val, bool) and float(stale_val) >= 0.70):
+                taste_flags.append("stale_or_mixed_metaphors")
+            if natural_val is False or (isinstance(natural_val, (int, float)) and not isinstance(natural_val, bool) and float(natural_val) <= 0.30):
+                taste_flags.append("unnatural_voice")
+            return {
+                "ok": len(taste_flags) == 0,
+                "status": "ok",
+                "backend": "custom_jev_fn",
+                "model": model_slug,
+                "hosted_jev_invoked": True,
+                "answer": payload,
+                "taste_flags": taste_flags,
+            }
+        except Exception as exc:
+            return {
+                "ok": True,
+                "status": "error",
+                "backend": "custom_jev_fn",
+                "model": model_slug,
+                "hosted_jev_invoked": False,
+                "reason": f"{type(exc).__name__}: {exc}",
+                "taste_flags": [],
+            }
+
+    try:
+        from fractalpus.smartscripts.jev_s1_adapter import ask_s1_pack
+
+        decision = ask_s1_pack(
+            {"excerpt": (text or "")[:6000]},
+            questions,
+            caller_scope="fractalpus.humanizer.anti_slop_prose_gate",
+        )
+        status = str(getattr(decision, "status", "error"))
+        answer = getattr(decision, "answer", None)
+        taste_flags = []
+        if isinstance(answer, Mapping):
+            stale_val = answer.get("stale_or_mixed_metaphors")
+            if stale_val is True or (isinstance(stale_val, (int, float)) and not isinstance(stale_val, bool) and float(stale_val) >= 0.70):
+                taste_flags.append("stale_or_mixed_metaphors")
+        return {
+            "ok": len(taste_flags) == 0,
+            "status": status,
+            "backend": "hosted_jev",
+            "model": str(getattr(decision, "answered_model", None) or model_slug),
+            "hosted_jev_invoked": status == "ok",
+            "reason": getattr(decision, "skipped_reason", None),
+            "answer": answer,
+            "taste_flags": taste_flags,
+        }
+    except Exception as exc:
+        return {
+            "ok": True,
+            "status": "error",
+            "backend": "hosted_jev",
+            "model": model_slug,
+            "hosted_jev_invoked": False,
+            "reason": f"{type(exc).__name__}: {exc}",
+            "taste_flags": [],
+        }
 
 
 def _repair_line_tree_simulator(line: str) -> str:
@@ -475,7 +651,8 @@ def repair_slop_deterministic(
     *,
     retired_metaphors: set[str] | None = None,
 ) -> str:
-    """Apply deterministic S0 cleanup for leaked artifacts, sycophancy, and contrastive clichés."""
+    """Apply deterministic S0 leak/artifact cleanup only (no regex metaphor word-swaps)."""
+    del retired_metaphors  # Metaphor taste is evaluated via S1 hosted Jev (`audit_taste_jev_s1`).
     if not text:
         return ""
     repaired_lines: list[str] = []
@@ -490,8 +667,6 @@ def repair_slop_deterministic(
         line = _repair_line_tree_simulator(line)
         line = _repair_line_sycophant(line)
         line = _repair_line_contrast(line)
-        if retired_metaphors:
-            line = _strip_retired_metaphor_terms(line, retired_metaphors)
         line = re.sub(r"[ \t]{2,}", " ", line).rstrip()
         if raw_line.strip() and (not line.strip() or _EMPTY_SPEAKER_TURN_RE.match(line.strip())):
             continue

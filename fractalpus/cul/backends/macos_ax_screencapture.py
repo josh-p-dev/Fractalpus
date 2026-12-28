@@ -737,11 +737,11 @@ class MacOsAxScreenCaptureBackend:
         w_px, h_px = (None, None) if cg_window_id is not None else ((monitor.width_px, monitor.height_px) if monitor is not None else (None, None))
         if not execute:
             return CaptureReceipt(
-                platform=self.platform, backend_name=self.backend_name, ok=True,
+                platform=self.platform, backend_name=self.backend_name, ok=False,
                 output_path=str(validated), command=cmd, strategy=strategy, window_id=cg_window_id,
                 dry_run=True, width_px=w_px, height_px=h_px, backing_scale=scale,
                 notes=("Dry-run capture plan generated without executing screencapture.",),
-                metadata={},
+                metadata={}, error="NOT_IMPLEMENTED_ON_OS",
             )
         res = invoke_runner_safe(cmd, runner_fn=self._runner_fn, env=self._env)
         ok = res.returncode == 0
@@ -792,25 +792,25 @@ class MacOsAxScreenCaptureBackend:
         if not plan["supported_jxa"]:
             if not execute:
                 return ActuationReceipt(
-                    platform=self.platform, backend_name=self.backend_name, ok=True,
+                    platform=self.platform, backend_name=self.backend_name, ok=False,
                     action=action_str, target=target, tier=decision.tier, allowed=decision.allowed,
                     dispatched=False, dry_run=True, command=(), policy_rule_id=decision.rule_id,
                     reason="CGEvent plan generated (dry-run); native CoreGraphics/Swift dispatcher required for execution",
-                    metadata=meta,
+                    metadata=meta, error="NOT_IMPLEMENTED_ON_OS",
                 )
             return ActuationReceipt(
                 platform=self.platform, backend_name=self.backend_name, ok=False,
                 action=action_str, target=target, tier=decision.tier, allowed=decision.allowed,
                 dispatched=False, dry_run=False, command=(), policy_rule_id=decision.rule_id,
                 reason="CGEvent pointer/gesture dispatch is not implemented via JXA stub; native CoreGraphics/Swift dispatcher required",
-                metadata=meta,
+                metadata=meta, error="NOT_IMPLEMENTED_ON_OS",
             )
         if not execute:
             return ActuationReceipt(
-                platform=self.platform, backend_name=self.backend_name, ok=True,
+                platform=self.platform, backend_name=self.backend_name, ok=False,
                 action=action_str, target=target, tier=decision.tier, allowed=decision.allowed,
                 dispatched=False, dry_run=True, command=cmd, policy_rule_id=decision.rule_id,
-                reason=decision.reason, metadata=meta,
+                reason=decision.reason, metadata=meta, error="NOT_IMPLEMENTED_ON_OS",
             )
         res = invoke_runner_safe(cmd, runner_fn=self._runner_fn, env=self._env)
         meta["returncode"] = res.returncode

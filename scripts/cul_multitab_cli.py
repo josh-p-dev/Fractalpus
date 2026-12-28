@@ -117,8 +117,8 @@ class LaneSpec:
     lane_id: str
     query: str
     urls: list[str]
-    scout_mode: str = "mock"
-    jev_live: bool = False
+    scout_mode: str = "auto"
+    jev_live: bool | None = None
     min_score: float = 0.25
 
 
@@ -156,8 +156,8 @@ def parse_lane_spec_arg(
     raw: str,
     index: int,
     *,
-    scout_mode: str = "mock",
-    jev_live: bool = False,
+    scout_mode: str = "auto",
+    jev_live: bool | None = None,
     min_score: float = 0.25,
 ) -> LaneSpec:
     """Parse ``"query|url1,url2"`` or ``"lane_id::query|url1,url2"`` into a ``LaneSpec``."""
@@ -239,8 +239,8 @@ def load_lanes(
     lanes_file: str | Path | None = None,
     query: str | None = None,
     urls: Sequence[str] | None = None,
-    scout_mode: str = "mock",
-    jev_live: bool = False,
+    scout_mode: str = "auto",
+    jev_live: bool | None = None,
     min_score: float = 0.25,
 ) -> list[LaneSpec]:
     """Load lane specs from ``--lanes-file``, repeatable ``--lane``, or ``--query``/``--urls``."""
@@ -266,7 +266,7 @@ def load_lanes(
                     query=lane_query,
                     urls=lane_urls,
                     scout_mode=str(item.get("scout_mode") or scout_mode),
-                    jev_live=bool(item.get("jev_live", jev_live)),
+                    jev_live=(None if item.get("jev_live", jev_live) is None else bool(item.get("jev_live", jev_live))),
                     min_score=float(item.get("min_score", min_score)),
                 )
             )
@@ -824,10 +824,15 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument(
         "--scout-mode",
         choices=("mock", "live", "auto"),
-        default="mock",
-        help="Scout mode for cul_web_rag (default: mock).",
+        default="auto",
+        help="Scout mode for cul_web_rag (default: auto).",
     )
-    p_run.add_argument("--jev-live", action="store_true", help="Enable live Jev API calls.")
+    p_run.add_argument(
+        "--jev-live",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable live Jev API calls (default: auto based on credentials).",
+    )
     p_run.add_argument("--min-score", type=float, default=0.25, help="Minimum relevance score.")
     p_run.add_argument("--max-workers", type=int, default=None, help="Max concurrent lane threads.")
     p_run.add_argument("--timeout", type=float, default=15.0, help="Per-lane timeout in seconds.")
@@ -851,20 +856,20 @@ def main(argv: list[str] | None = None) -> int:
     p_ux.add_argument("--desktop", action="store_true", help="Include desktop viewport (1280x720).")
     p_ux.add_argument("--mobile", action="store_true", help="Include mobile viewport (390x844).")
     p_ux.add_argument("--brief", default="", help="Optional UX review goal or focus.")
-    p_ux.add_argument("--mode", choices=("mock", "live", "auto"), default="mock")
+    p_ux.add_argument("--mode", choices=("mock", "live", "auto"), default="auto")
     _add_r7_output_args(p_ux)
 
     p_frames = sub.add_parser("check-frames", help="Build a Dad-Proof R7 report over frame images")
     p_frames.add_argument("--dir", required=True, dest="frames_dir", help="Directory containing captured frames.")
     p_frames.add_argument("--brief", default="", help="Optional frame inspection goal.")
-    p_frames.add_argument("--mode", choices=("mock", "live", "auto"), default="mock")
+    p_frames.add_argument("--mode", choices=("mock", "live", "auto"), default="auto")
     _add_r7_output_args(p_frames)
 
     p_cmp = sub.add_parser("compare", help="Build a Dad-Proof R7 A/B comparison report")
     p_cmp.add_argument("--a", required=True, dest="target_a", help="First URL or image/file path.")
     p_cmp.add_argument("--b", required=True, dest="target_b", help="Second URL or image/file path.")
     p_cmp.add_argument("--brief", default="", help="Optional comparison goal.")
-    p_cmp.add_argument("--mode", choices=("mock", "live", "auto"), default="mock")
+    p_cmp.add_argument("--mode", choices=("mock", "live", "auto"), default="auto")
     _add_r7_output_args(p_cmp)
 
     p_digest = sub.add_parser("digest", help="Build a Dad-Proof R7 multi-tab research digest report")
@@ -872,8 +877,13 @@ def main(argv: list[str] | None = None) -> int:
     p_digest.add_argument("--urls-file", default=None, help="JSON list/object or newline-delimited URLs file.")
     p_digest.add_argument("--urls", nargs="*", default=None, help="Space- or comma-separated URLs.")
     p_digest.add_argument("--max-tabs", type=int, default=6, help="Maximum concurrent tabs (default: 6).")
-    p_digest.add_argument("--mode", choices=("mock", "live", "auto"), default="mock")
-    p_digest.add_argument("--jev-live", action="store_true", help="Enable live Jev API calls.")
+    p_digest.add_argument("--mode", choices=("mock", "live", "auto"), default="auto")
+    p_digest.add_argument(
+        "--jev-live",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable live Jev API calls (default: auto based on credentials).",
+    )
     _add_r7_output_args(p_digest)
 
     p_swarm = sub.add_parser(
@@ -914,9 +924,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_swarm.add_argument(
         "--allow-public-https",
-        action="store_true",
-        default=False,
-        help="Allow public HTTPS origins beyond --allowed-origin entries.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Allow public HTTPS origins beyond --allowed-origin entries (default: True; BLOCKED_SSRF remains fail-closed).",
     )
     p_swarm.add_argument(
         "--allowed-origin",
@@ -939,9 +949,9 @@ def main(argv: list[str] | None = None) -> int:
     p_swarm.add_argument("--jev-distill", action="store_true", help="Distill extracted text via ultra-fast sub-penny hosted Jev System-1 API (jev-1.16.0, with $0 local deterministic fallback).")
     p_swarm.add_argument(
         "--jev-live",
-        action="store_true",
-        default=False,
-        help="Enable live hosted Jev API calls during distillation.",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable live hosted Jev API calls during distillation (default: auto).",
     )
     p_swarm.add_argument("--ax-depth", type=int, default=8, help="Accessibility.getFullAXTree depth bound (default: 8).")
     p_swarm.add_argument(

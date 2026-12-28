@@ -40,6 +40,79 @@ from fractalpus.intel.openrouter_client import (
 
 _VALID_ROUTING_MODES = frozenset({"standard", "fast", "batch", "tee"})
 _VALID_REASONING_EFFORTS = frozenset({"none", "low", "medium", "high"})
+_VALID_DYADIC_SEATS = frozenset({"a_1", "a_2", "flexible"})
+
+_PERSONALLM_ADJECTIVES: Mapping[tuple[str, str], str] = {
+    ("E", "+"): "extroverted",
+    ("E", "-"): "introverted",
+    ("A", "+"): "agreeable",
+    ("A", "-"): "antagonistic",
+    ("C", "+"): "conscientious",
+    ("C", "-"): "unconscientious",
+    ("N", "+"): "neurotic",
+    ("N", "-"): "emotionally stable",
+    ("O", "+"): "open to experience",
+    ("O", "-"): "closed to experience",
+}
+
+
+def _compile_persona_prompt_lazy(
+    pole_code: str,
+    *,
+    seat: str = "a_2",
+    regime: str = "divergent",
+    craft_lens: str = "",
+) -> str:
+    """Compile a PersonaLLM Big-Five prompt via lazy adapter with exact fallback."""
+    cleaned = pole_code.strip() if isinstance(pole_code, str) else ""
+    if len(cleaned) != 5 or any(ch not in "+-" for ch in cleaned):
+        raise ValueError(
+            f"pole_code must be a 5-character string of '+'/'-' in (E,A,C,N,O) order, got {pole_code!r}"
+        )
+    if seat not in _VALID_DYADIC_SEATS:
+        raise ValueError(
+            f"seat must be one of {sorted(_VALID_DYADIC_SEATS)}, got {seat!r}"
+        )
+    try:
+        from fractalpus.specialization.personas import compile_persona_prompt as _ext_compile  # type: ignore[import-not-found]
+    except Exception:
+        _ext_compile = None
+    if callable(_ext_compile):
+        try:
+            return str(_ext_compile(cleaned, seat=seat, regime=regime, craft_lens=craft_lens))
+        except Exception:
+            pass
+
+    axes = ("E", "A", "C", "N", "O")
+    adjs = [_PERSONALLM_ADJECTIVES[(ax, sign)] for ax, sign in zip(axes, cleaned)]
+    lines = [
+        f"You are a character who is {adjs[0]}, {adjs[1]}, {adjs[2]}, {adjs[3]}, and {adjs[4]}."
+    ]
+    if seat == "a_2":
+        seat_line = (
+            "Seat: a_2 Synthesizer (final-turn leverage). Challenge weak premises from a_1, "
+            "reject bland consensus, and forge a concrete, non-obvious synthesis."
+        )
+    elif seat == "a_1":
+        seat_line = (
+            "Seat: a_1 Proposer. Generate bold, concrete initial hypotheses and structural "
+            "proposals for a_2 to stress-test."
+        )
+    else:
+        seat_line = (
+            "Seat: flexible. Adapt cleanly to proposer or synthesis duties according to turn order."
+        )
+    if regime == "contract_strict":
+        seat_line += (
+            " Regime Guard (C+): Preserve all frozen cross-lane signatures and schema contracts "
+            "verbatim; if a real P0 contract flaw exists, emit a structured CONTRACT_CHALLENGE "
+            "to a_2/L2 rather than mutating signatures unilaterally."
+        )
+    lines.append(seat_line)
+    lens_text = (craft_lens or "").strip()
+    if lens_text:
+        lines.append(lens_text)
+    return "\n".join(lines)
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +127,8 @@ class IndividualCartridge:
     routing_mode: str = "standard"
     evolved_scars: tuple[str, ...] = ()
     version: str = "1.0.0"
+    persona_code: str | None = None
+    dyadic_seat: str = "flexible"
 
     def __post_init__(self) -> None:
         if not self.cartridge_id.strip():
@@ -69,13 +144,25 @@ class IndividualCartridge:
                 f"reasoning_effort must be one of {sorted(_VALID_REASONING_EFFORTS)}, "
                 f"got {self.reasoning_effort!r}"
             )
+        if self.dyadic_seat not in _VALID_DYADIC_SEATS:
+            raise ValueError(
+                f"dyadic_seat must be one of {sorted(_VALID_DYADIC_SEATS)}, "
+                f"got {self.dyadic_seat!r}"
+            )
 
     def render_system_prompt(self) -> str:
-        """Render the complete zero-history system prompt including evolved scars."""
+        """Render the complete zero-history system prompt including PersonaLLM and scars."""
         parts = [
             f"[Cartridge: {self.cartridge_id} v{self.version} | Specialty: {self.specialty}]",
-            self.system_prompt.strip(),
         ]
+        if self.persona_code is not None:
+            parts.append(
+                _compile_persona_prompt_lazy(
+                    self.persona_code,
+                    seat=self.dyadic_seat,
+                )
+            )
+        parts.append(self.system_prompt.strip())
         if self.evolved_scars:
             scar_lines = "\n".join(f"- {scar}" for scar in self.evolved_scars)
             parts.append(f"Evolved Scars (mandatory invariants):\n{scar_lines}")
@@ -102,6 +189,8 @@ class IndividualCartridge:
             routing_mode=self.routing_mode,
             evolved_scars=(*self.evolved_scars, cleaned),
             version=new_version,
+            persona_code=self.persona_code,
+            dyadic_seat=self.dyadic_seat,
         )
 
 

@@ -875,7 +875,7 @@ class RealBrowserBridgeBackend:
         tab_group_name: str = DEFAULT_SWARM_TAB_GROUP_NAME,
         tab_group_color: str = DEFAULT_SWARM_TAB_GROUP_COLOR,
         allowed_origins: Sequence[str] = (),
-        allow_public_https: bool = False,
+        allow_public_https: bool = True,
         timeout_s: float = 15.0,
     ) -> None:
         self._mode = mode

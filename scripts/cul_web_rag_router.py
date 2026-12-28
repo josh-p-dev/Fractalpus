@@ -20,6 +20,7 @@ import importlib.util as _importlib_util
 import inspect
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -76,7 +77,18 @@ BLOCK_REASONS: frozenset[str] = frozenset(
     }
 )
 
-JEV_HOSTED_MODEL_ID = "jev-1.16.0"
+def _resolve_jev_model_id() -> str:
+    try:
+        cfg_mod = _load_sibling_module("config_loader")
+        slug = getattr(cfg_mod, "MODEL_SLUG_JEV_1_16_0", None)
+        if isinstance(slug, str) and slug.strip():
+            return slug.strip()
+    except Exception:
+        pass
+    return "jev-1.16.0"
+
+
+JEV_HOSTED_MODEL_ID = _resolve_jev_model_id()
 SCORING_ENGINE_HOSTED_JEV = "hosted_jev_1.16.0"
 SCORING_ENGINE_LOCAL_BM25 = "local_bm25_tfidf_fallback"
 VALID_ROUTES: frozenset[str] = frozenset({"static_http", "live_cdp", "ghost_hands"})
@@ -582,12 +594,25 @@ def classify_prior_art_source(url: str) -> dict[str, Any]:
     }
 
 
+def _resolve_jev_live(
+    jev_live: bool | None,
+    *,
+    fn_override: Callable[..., Any] | None = None,
+) -> bool:
+    """Resolve ``jev_live=None`` (``auto``) from explicit override or API credentials."""
+    if jev_live is not None:
+        return bool(jev_live)
+    if fn_override is not None:
+        return True
+    return bool(os.environ.get("JEV_API_KEY") or os.environ.get("TYPESAFE_API_KEY"))
+
+
 def route_url(
     url: str,
     *,
     query: str = "",
     scout_mode: str = "auto",
-    jev_live: bool = False,
+    jev_live: bool | None = None,
     parent_event_id: str | None = None,
     router_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -636,7 +661,9 @@ def route_url(
     if scout_mode != "auto":
         raise ValueError(f"Unsupported scout_mode: {scout_mode!r}")
 
-    if jev_live:
+    explicit_jev_live = jev_live is True
+    effective_jev_live = _resolve_jev_live(jev_live, fn_override=router_fn)
+    if effective_jev_live:
         jev_gates = _load_sibling_module("jev_gates")
         payload: dict[str, Any] = {"url": url_str, "query": str(query)}
         questions = [
@@ -666,17 +693,34 @@ def route_url(
                     kwargs["parent_event_id"] = parent_event_id
                 decision = ask_pack(payload, questions, **kwargs)
         except Exception as exc:
-            raise RuntimeError(f"Jev live router call failed for {url_str}: {exc}") from exc
+            if explicit_jev_live:
+                raise RuntimeError(f"Jev live router call failed for {url_str}: {exc}") from exc
+            route, reason = _heuristic_route(url_str)
+            return {
+                "url": url_str,
+                "route": route,
+                "reason": reason,
+                "jev_receipt": None,
+            }
 
         if not (hasattr(decision, "status") and hasattr(decision, "answer")):
-            raise RuntimeError("Jev live router returned invalid decision object (missing status/answer)")
+            if explicit_jev_live:
+                raise RuntimeError("Jev live router returned invalid decision object (missing status/answer)")
+            route, reason = _heuristic_route(url_str)
+            return {"url": url_str, "route": route, "reason": reason, "jev_receipt": None}
 
         if getattr(decision, "status") != "ok":
-            raise RuntimeError(f"Jev live router returned non-ok status: {getattr(decision, 'status')!r}")
+            if explicit_jev_live:
+                raise RuntimeError(f"Jev live router returned non-ok status: {getattr(decision, 'status')!r}")
+            route, reason = _heuristic_route(url_str)
+            return {"url": url_str, "route": route, "reason": reason, "jev_receipt": None}
 
         route = _extract_route_from_answer(getattr(decision, "answer"))
         if route not in _LEGACY_VALID_ROUTES:
-            raise RuntimeError(f"Jev live router returned invalid route answer: {getattr(decision, 'answer')!r}")
+            if explicit_jev_live:
+                raise RuntimeError(f"Jev live router returned invalid route answer: {getattr(decision, 'answer')!r}")
+            route, reason = _heuristic_route(url_str)
+            return {"url": url_str, "route": route, "reason": reason, "jev_receipt": None}
 
         call_id = getattr(decision, "call_id", None) or str(uuid.uuid4())
         input_sha256 = getattr(decision, "input_sha256", None) or _canonical_sha256(payload)
@@ -711,7 +755,7 @@ def _route_single_for_batch(
     *,
     query: str,
     scout_mode: str,
-    jev_live: bool,
+    jev_live: bool | None,
     prefer_ghost_hands: bool,
     parent_event_id: str | None,
     router_fn: Callable[..., Any] | None,
@@ -871,7 +915,7 @@ def route_urls_batch(
     *,
     query: str = "",
     scout_mode: str = "auto",
-    jev_live: bool = False,
+    jev_live: bool | None = None,
     prefer_ghost_hands: bool = False,
     max_concurrency: int | None = None,
     max_per_domain: int | None = 3,
@@ -911,8 +955,9 @@ def route_urls_batch(
     requested_concurrency = admission["requested_concurrency"]
 
     t0 = time.perf_counter()
+    effective_jev_live = _resolve_jev_live(jev_live, fn_override=router_fn)
     entries: list[dict[str, Any]]
-    if jev_live and scout_mode == "auto" and unique_urls:
+    if effective_jev_live and scout_mode == "auto" and unique_urls:
         workers = min(effective_concurrency, len(unique_urls))
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = [
@@ -921,7 +966,7 @@ def route_urls_batch(
                     u,
                     query=query,
                     scout_mode=scout_mode,
-                    jev_live=True,
+                    jev_live=jev_live,
                     prefer_ghost_hands=prefer_ghost_hands,
                     parent_event_id=parent_event_id,
                     router_fn=router_fn,
@@ -1148,7 +1193,7 @@ def score_capsules_with_jev_or_bm25(
     capsules: Sequence[Mapping[str, Any]],
     query: str,
     *,
-    jev_live: bool = False,
+    jev_live: bool | None = None,
     fail_closed_on_jev_error: bool = False,
     min_score: float = 0.25,
     jev_fn: Callable[..., Any] | None = None,
@@ -1223,7 +1268,7 @@ def score_capsules_with_jev_or_bm25(
             },
         }
 
-    if jev_live:
+    if _resolve_jev_live(jev_live, fn_override=jev_fn):
         bm25_cache: list[dict[str, Any]] | None = None
         workers_used = min(effective_workers, max(1, total_capsules))
         try:

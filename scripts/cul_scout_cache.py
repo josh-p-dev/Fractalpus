@@ -262,7 +262,7 @@ def _miss_metadata(
     }
 
 
-def compute_url_cache_key(url: str, *, mode: str = "mock") -> str:
+def compute_url_cache_key(url: str, *, mode: str = "auto") -> str:
     """Return a hermetic SHA-256 hex digest for a single canonical URL and mode."""
     canonical = {
         "mode": str(mode),
@@ -275,7 +275,7 @@ def compute_url_cache_key(url: str, *, mode: str = "mock") -> str:
 def compute_cache_key(
     urls: list[str],
     *,
-    mode: str = "mock",
+    mode: str = "auto",
     browser_path: str = "",
     timeout_s: float = 15.0,
     max_concurrency: int = 8,

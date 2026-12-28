@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import time
 from pathlib import Path
@@ -11,11 +12,141 @@ from . import register_organ_probe
 from ._common import (
     OrganProbeContext,
     _find_repo_file,
-    _is_nonempty_file,
     _l3_level_from_shared,
     _make_level,
     _rollup_organ,
 )
+
+_OUTCOME_STRUCTURED_KEYS = (
+    "action",
+    "method",
+    "timestamp",
+    "timestamp_utc",
+    "status",
+    "command",
+    "verdict",
+)
+_PROBE_STRUCTURED_KEYS = (
+    "schema_version",
+    "ready",
+    "desktop",
+    "browser",
+    "probed_utc",
+    "ok",
+    "status",
+    "tier_policy",
+    "backend",
+    "checks",
+)
+
+
+def _has_nonempty_field(obj: dict[str, Any], key: str) -> bool:
+    if key not in obj:
+        return False
+    val = obj[key]
+    if val is None:
+        return False
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, (dict, list, tuple, set)):
+        return bool(val)
+    if key == "timestamp" and isinstance(val, (int, float)) and not isinstance(val, bool):
+        return True
+    if key in ("ok", "ready") and isinstance(val, bool):
+        return True
+    return not isinstance(val, str)
+
+
+def _validate_cul_ops_receipts(ops: Path) -> tuple[str, str, dict[str, Any]]:
+    """Validate structured JSON/JSONL CUL receipt files under .ops/."""
+    outcomes_path = ops / "cul_outcomes.jsonl"
+    probe_path = ops / "ghost_hands_probe.json"
+
+    present: list[str] = []
+    valid: list[str] = []
+    invalid: dict[str, str] = {}
+    details: dict[str, Any] = {}
+
+    if outcomes_path.exists():
+        present.append(outcomes_path.name)
+        try:
+            raw = outcomes_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            invalid[outcomes_path.name] = f"unreadable: {exc}"
+        else:
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+            if not lines:
+                invalid[outcomes_path.name] = "empty file"
+            else:
+                parsed_count = 0
+                structured_count = 0
+                parse_err: str | None = None
+                for idx, line in enumerate(lines, start=1):
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        parse_err = f"invalid JSON on line {idx}: {exc.msg}"
+                        break
+                    if not isinstance(obj, dict):
+                        parse_err = f"line {idx} is not a JSON object"
+                        break
+                    parsed_count += 1
+                    if any(_has_nonempty_field(obj, k) for k in _OUTCOME_STRUCTURED_KEYS):
+                        structured_count += 1
+                if parse_err:
+                    invalid[outcomes_path.name] = parse_err
+                elif structured_count == 0:
+                    invalid[outcomes_path.name] = (
+                        f"no JSON object with non-empty field in {_OUTCOME_STRUCTURED_KEYS}"
+                    )
+                else:
+                    valid.append(outcomes_path.name)
+                    details[outcomes_path.name] = {
+                        "records": parsed_count,
+                        "structured_records": structured_count,
+                    }
+
+    if probe_path.exists():
+        present.append(probe_path.name)
+        try:
+            raw = probe_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            invalid[probe_path.name] = f"unreadable: {exc}"
+        else:
+            if not raw.strip():
+                invalid[probe_path.name] = "empty file"
+            else:
+                try:
+                    obj = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    invalid[probe_path.name] = f"invalid JSON: {exc.msg}"
+                else:
+                    if not isinstance(obj, dict):
+                        invalid[probe_path.name] = "top-level JSON value is not an object"
+                    else:
+                        matched_keys = [
+                            k for k in _PROBE_STRUCTURED_KEYS if _has_nonempty_field(obj, k)
+                        ]
+                        if not matched_keys:
+                            invalid[probe_path.name] = (
+                                f"missing non-empty probe keys (expected any of {_PROBE_STRUCTURED_KEYS})"
+                            )
+                        else:
+                            valid.append(probe_path.name)
+                            details[probe_path.name] = {"keys": matched_keys}
+
+    evidence: dict[str, Any] = {
+        "files": present,
+        "valid_files": valid,
+        "invalid_files": invalid,
+        "details": details,
+    }
+    if not present:
+        return "missing", "No cul_outcomes.jsonl or ghost_hands_probe.json.", evidence
+    if invalid:
+        bad = "; ".join(f"{name} ({reason})" for name, reason in invalid.items())
+        return "fail", f"Invalid CUL receipt(s): {bad}.", evidence
+    return "pass", f"Validated CUL receipt(s): {', '.join(valid)}.", evidence
 
 
 def _run_cul_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
@@ -207,11 +338,8 @@ def audit_ghost_hands_cul(ctx: OrganProbeContext) -> dict[str, Any]:
     l3 = _l3_level_from_shared(init_res, _check_l3)
 
     ops = repo_root / ".ops"
-    found = [p.name for p in (ops / "cul_outcomes.jsonl", ops / "ghost_hands_probe.json") if _is_nonempty_file(p)]
-    if found:
-        l4 = _make_level("pass", f"Found CUL receipt(s): {', '.join(found)}.", {"files": found})
-    else:
-        l4 = _make_level("missing", "No non-empty cul_outcomes.jsonl or ghost_hands_probe.json.", {"files": []})
+    l4_status, l4_msg, l4_ev = _validate_cul_ops_receipts(ops)
+    l4 = _make_level(l4_status, l4_msg, l4_ev)
 
     return _rollup_organ(
         spec,

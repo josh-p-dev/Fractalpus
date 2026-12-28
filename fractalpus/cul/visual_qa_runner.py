@@ -60,8 +60,8 @@ _KILL_SWITCH_TRUE_VALUES = frozenset({"1", "true", "yes", "on", "engaged"})
 _VIEWPORT_WIDTH = 1280
 _VIEWPORT_HEIGHT = 720
 _VIEWPORT_HASH = f"{_VIEWPORT_WIDTH}x{_VIEWPORT_HEIGHT}"
-_MAX_INDEXED_ELEMENTS = 5000
 _MAX_LOOKUP_PROBES = 100
+_MAX_INDEXED_ELEMENTS = 5000
 _EXPLICIT_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:([\\/]|$)")
 _FALLBACK_TAGS = frozenset(
@@ -1096,7 +1096,6 @@ class _StaticHtmlFallbackParser(HTMLParser):
         should_index = (
             not is_hidden_input
             and (tag_l in _FALLBACK_TAGS or role in _FALLBACK_ROLES)
-            and self._counter < _MAX_INDEXED_ELEMENTS
         )
         if should_index:
             idx = self._counter

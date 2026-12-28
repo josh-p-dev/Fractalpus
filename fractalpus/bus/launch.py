@@ -669,6 +669,13 @@ def _bind_pre_dispatch_context(
         parallel_stages["overlay"] = _stage_overlay
     elif _is_coordinator_lane and explicit_overlay is None:
         meta["overlay_suppressed_for_coordinator"] = True
+        sections.append(
+            "### Coordinator CLI Instinct Card\n"
+            "- Launch L1/sniper: `fractalpus bus launch-one --level L1 --role <role> --epic <E> --issue <I> --brief-file <f>` | `fractalpus bus launch-sniper --issue <I> --brief-file <f>`\n"
+            "- Retire/tidy/rebind: `fractalpus bus retire --conversation-id <cid> --archive --no-recursive --no-reap-orphans --no-worktree-cleanup` | `fractalpus bus tidy` | `fractalpus bus rebind` | `fractalpus bus directory rebind`\n"
+            "- Board verbs: `fractalpus board create|link|transition|close|audit` (e.g. `board transition --issue <I> --status in-review --comment \"PR #<N> (<sha>)\"`)\n"
+            "- Daemon ops: `fractalpus autopilot status|start|stop`"
+        )
 
     if callable(load_cap) and ops_dir is not None:
         def _stage_capsule() -> str:

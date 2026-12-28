@@ -111,6 +111,8 @@ def test_launch_suppresses_auto_overlay_for_l0_coordinator(tmp_path: pathlib.Pat
     assert auto_id == ""
     assert meta.get("overlay_suppressed_for_coordinator") is True
     assert "polyglot-swe-squad" not in bound
+    assert "### Coordinator CLI Instinct Card" in bound
+    assert "fractalpus bus tidy" in bound
 
 
 def test_retire_tail_seek_gear_and_archive_card_and_slim_output(tmp_path: pathlib.Path) -> None:

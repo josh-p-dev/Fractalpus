@@ -267,8 +267,8 @@ def test_upgrade_canary_shielded_self_upgrade_contract() -> None:
 
 def test_all_referenced_fractalpus_cli_commands_exist_live() -> None:
     """Every `fractalpus <subcommand>` referenced across the 8 skills must exist in the live CLI."""
+    from fractalpus import cli as fractalpus_cli
     from fractalpus.commands import discover_commands
-    from scripts import fractalpus_cli
 
     parser = fractalpus_cli.build_parser()
     live_commands: set[str] = set(discover_commands().keys())

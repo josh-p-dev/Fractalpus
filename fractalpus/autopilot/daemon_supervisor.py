@@ -109,10 +109,11 @@ def _terminate_process_tree(proc: Any) -> bool:
         elif os.name != "nt" and isinstance(pid, int) and pid > 0:
             try:
                 pgid = os.getpgid(pid)
-                os.killpg(pgid, signal.SIGTERM)
-                time.sleep(0.1)
-                if callable(poll_fn) and poll_fn() is None:
-                    os.killpg(pgid, signal.SIGKILL)
+                if pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGTERM)
+                    time.sleep(0.1)
+                    if callable(poll_fn) and poll_fn() is None:
+                        os.killpg(pgid, signal.SIGKILL)
             except Exception:
                 pass
         if callable(poll_fn) and poll_fn() is None:
@@ -822,8 +823,10 @@ class AutopilotDaemonSupervisor:
         )
         state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
         if isinstance(state, dict):
-            state["process"] = proc
-            if state.get("evicted"):
+            with self._in_flight_lock:
+                state["process"] = proc
+                already_evicted = bool(state.get("evicted"))
+            if already_evicted:
                 _terminate_process_tree(proc)
                 return {
                     "ok": False,
@@ -1302,16 +1305,21 @@ class AutopilotDaemonSupervisor:
         t0_mono = float(existing.get("t0_mono", now_mono))
         elapsed_s = round(max(0.0, now_mono - t0_mono), 3)
         lease_ttl_s = round(float(existing.get("lease_ttl_s", 0.0)), 3)
+        proc = existing.get("process")
+        terminated_pid: int | None = None
+        if proc is not None:
+            _terminate_process_tree(proc)
+            poll_fn = getattr(proc, "poll", None)
+            if callable(poll_fn) and poll_fn() is None:
+                # Retain lease ownership until child death is confirmed.
+                return False
+            pid_val = getattr(proc, "pid", None)
+            if isinstance(pid_val, int):
+                terminated_pid = pid_val
         existing["evicted"] = True
         cancel_evt = existing.get("cancel_event")
         if isinstance(cancel_evt, threading.Event):
             cancel_evt.set()
-        proc = existing.get("process")
-        terminated_pid: int | None = None
-        if proc is not None and _terminate_process_tree(proc):
-            pid_val = getattr(proc, "pid", None)
-            if isinstance(pid_val, int):
-                terminated_pid = pid_val
         if self._in_flight.get(name) is existing:
             self._in_flight.pop(name, None)
         evict_count = self._evicted_lease_count.get(name, 0) + 1
@@ -1335,9 +1343,14 @@ class AutopilotDaemonSupervisor:
         return True
 
     def _terminate_all_in_flight_processes(self) -> None:
-        """Terminate any live child subprocesses tracked in ``self._in_flight`` on shutdown."""
+        """Mark all in-flight leases evicted and terminate any live child subprocesses on shutdown."""
         with self._in_flight_lock:
             items = list(self._in_flight.values())
+            for existing in items:
+                existing["evicted"] = True
+                cancel_evt = existing.get("cancel_event")
+                if isinstance(cancel_evt, threading.Event):
+                    cancel_evt.set()
         for existing in items:
             proc = existing.get("process")
             if proc is not None:

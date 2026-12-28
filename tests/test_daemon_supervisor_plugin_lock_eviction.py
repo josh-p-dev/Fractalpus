@@ -20,12 +20,16 @@ from fractalpus.supervisor import common as supervisor_common
 
 
 def _spawn_lock_holder_subprocess(code: str, arg: str) -> subprocess.Popen[str]:
+    extra: dict[str, Any] = {}
+    if os.name != "nt":
+        extra["start_new_session"] = True
     proc = subprocess.Popen(
         [sys.executable, "-c", code, arg],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
+        **extra,
     )
     assert proc.stdout is not None
     ready = proc.stdout.readline().strip()

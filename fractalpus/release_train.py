@@ -791,6 +791,7 @@ class ReleaseTrainController:
             ["git", "worktree", "list", "--porcelain"],
             cwd=self.repo_root,
         )
+        found_managed_temp = False
         if wt_list.returncode == 0 and wt_list.stdout:
             current_wt: str | None = None
             for line in wt_list.stdout.splitlines():
@@ -805,6 +806,7 @@ class ReleaseTrainController:
                     if not is_managed_temp:
                         # Never delete a developer's own worktree.
                         return
+                    found_managed_temp = True
                     self._run_cmd(
                         ["git", "worktree", "remove", "--force", current_wt],
                         cwd=self.repo_root,
@@ -812,6 +814,9 @@ class ReleaseTrainController:
                     current_wt = None
                 elif not line.strip():
                     current_wt = None
+        if not found_managed_temp:
+            # Require positive evidence of automated release-train ownership before deleting the branch.
+            return
         self._run_cmd(["git", "worktree", "prune"], cwd=self.repo_root)
         self._run_cmd(["git", "branch", "-D", self.release_branch], cwd=self.repo_root)
         self._record_event(

@@ -798,3 +798,115 @@ test "staleness: missing artifact directory cannot hide a previous RED" {
         assert evaluate_staleness_banner(rb2, eb2).contains("compactions=2 >= 1")
     }
 }
+
+// =========================================================================
+// 15. Bounded mirror lock retry avoids false RED; corrupt/write failure stays fail-closed
+// =========================================================================
+
+test "staleness: mirror lock contention does not brick green session and genuine failures stay red" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sg_mirror_lock")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let fb_dir = td.path().replace("\\", "/")
+        let cid = "sniper_55383344"
+        let safe = sg_sanitize_cid(cid)
+        let stem = "$safe.staleness"
+        let lock_path = join_path(fb_dir, "$stem.lock")
+        let state_path = join_path(fb_dir, "$stem.json")
+        let th = sg_default_thresholds()
+        let healthy = SgEvalResult { zone: "green", reasons: [], level: "L1" }
+        let persisted = sg_empty_persisted_state()
+        persisted.max_steps = 34
+        persisted.zone = "green"
+
+        // Hold the mirror sentinel lock exclusively to simulate parallel hook contention.
+        let held = std.sys.Fs.try_lock_path(lock_path, .Exclusive)?
+        let .Some(lock) = move held else {
+            assert false
+            return
+        }
+        let busy_res = sg_sync_mirror_state(fb_dir, stem, safe, persisted, th, "L1")
+        assert busy_res is .LockBusy
+
+        let kept_green = sg_finish_with_mirror(fb_dir, stem, safe, healthy, persisted, th)
+        assert kept_green.zone == "green"
+        assert kept_green.level == "L1"
+
+        // A RED primary result MUST remain RED even when the mirror lock is busy.
+        let already_red = SgEvalResult { zone: "red", reasons: ["shift state write failed"], level: "L1" }
+        let kept_red = sg_finish_with_mirror(fb_dir, stem, safe, already_red, persisted, th)
+        assert kept_red.zone == "red"
+        assert kept_red.reasons[0] == "shift state write failed"
+
+        // Once the lock is released, sync succeeds and persists cleanly.
+        std.sys.Fs.Lock.release(move lock)
+        let ok_res = sg_sync_mirror_state(fb_dir, stem, safe, persisted, th, "L1")
+        assert ok_res is .Synced(_)
+        assert (fs_read_text(state_path) ?? "").contains("\"max_steps\":34")
+
+        // Corrupt mirror state MUST still fail closed as RED with mirror write failed.
+        std.sys.write_text(state_path, "{corrupt json")?
+        let corrupt_res = sg_sync_mirror_state(fb_dir, stem, safe, persisted, th, "L1")
+        assert corrupt_res is .Failed
+        let healthy_after = SgEvalResult { zone: "green", reasons: [], level: "L1" }
+        let corrupt_eval = sg_finish_with_mirror(fb_dir, stem, safe, healthy_after, persisted, th)
+        assert corrupt_eval.zone == "red"
+        assert corrupt_eval.reasons[0] == "shift state mirror write failed"
+    }
+}
+
+// =========================================================================
+// 16. Prefixed *SHIFT_HANDOFF.(md|json|txt) and *DONE.json allowed at RED
+// =========================================================================
+
+test "staleness: prefixed shift_handoff and done files allowed at RED while blocking traversal" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let allowed = [
+            ".ops/L1_SHIFT_HANDOFF.md",
+            ".ops/2026_shift_handoff.json",
+            ".ops/cos_SHIFT_HANDOFF.txt",
+            "/art/L2_SHIFT_HANDOFF.md",
+            "/art/sniper_DONE.json",
+            "/art/scratch/cos5_done.json",
+        ]
+        for path in allowed {
+            let (r, e) = sg_test_parse_event("{\"conversationId\":\"pref1\",\"cwd\":\"/ws\",\"artifactDirectoryPath\":\"/art\",\"initialNumSteps\":450,\"tool_name\":\"write_file\",\"tool_input\":{\"Path\":\"$path\"}}")?
+            assert evaluate_staleness_pre_tool(r, e, "L1").allow
+        }
+
+        let denied = [
+            "src/L1_SHIFT_HANDOFF.md",
+            "src/sniper_DONE.json",
+            ".ops/../src/L1_SHIFT_HANDOFF.md",
+            "/art/../escape_DONE.json",
+            "L1_SHIFT_HANDOFF.md",
+        ]
+        for path in denied {
+            let (r, e) = sg_test_parse_event("{\"conversationId\":\"pref2\",\"cwd\":\"/ws\",\"artifactDirectoryPath\":\"/art\",\"initialNumSteps\":450,\"tool_name\":\"write_file\",\"tool_input\":{\"Path\":\"$path\"}}")?
+            assert !evaluate_staleness_pre_tool(r, e, "L1").allow
+        }
+    }
+}
+
+// =========================================================================
+// 17. Level resolution falls back to bus_directory.json instead of L0
+// =========================================================================
+
+test "staleness: evaluate_staleness_banner resolves tier from bus_directory.json" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/bus_ws/.ops")?
+        std.sys.write_text(
+            "/bus_ws/.ops/bus_directory.json",
+            "{\"l1_slot\":{\"conversation_id\":\"cid-l1-real\",\"level\":\"L1\"},\"cid-l2-direct\":{\"level\":\"L2\"}}",
+        )?
+        let (r1, e1) = sg_test_parse_event("{\"cwd\":\"/bus_ws\",\"conversationId\":\"cid-l1-real\",\"initialNumSteps\":280}")?
+        let b1 = evaluate_staleness_banner(r1, e1)
+        assert b1.contains("level=L1")
+        assert !b1.contains("level=L0")
+
+        let (r2, e2) = sg_test_parse_event("{\"cwd\":\"/bus_ws\",\"conversationId\":\"cid-l2-direct\",\"initialNumSteps\":280}")?
+        let b2 = evaluate_staleness_banner(r2, e2)
+        assert b2.contains("level=L2")
+        assert !b2.contains("level=L0")
+    }
+}

@@ -15,7 +15,7 @@ priv fn sg_test_parse_event(json: str) -> (std.SecureMap<str, std.json.Value>, H
 }
 
 // =========================================================================
-// 1. GREEN -> YELLOW -> RED via initialNumSteps (200, 270)
+// 1. GREEN -> YELLOW -> RED via initialNumSteps (900, 1050)
 // =========================================================================
 
 test "staleness: green yellow red step thresholds" {
@@ -23,15 +23,15 @@ test "staleness: green yellow red step thresholds" {
         let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"s1\",\"initialNumSteps\":100}")?
         assert evaluate_staleness_banner(r1, e1) == ""
 
-        let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"s2\",\"initialNumSteps\":200}")?
+        let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"s2\",\"initialNumSteps\":900}")?
         let b2 = evaluate_staleness_banner(r2, e2)
         assert b2.contains("[SHIFT_STALENESS_YELLOW]")
-        assert b2.contains("steps=200 >= 200")
+        assert b2.contains("steps=900 >= 900")
 
-        let (r3, e3) = sg_test_parse_event("{\"conversationId\":\"s3\",\"initialNumSteps\":270}")?
+        let (r3, e3) = sg_test_parse_event("{\"conversationId\":\"s3\",\"initialNumSteps\":1050}")?
         let b3 = evaluate_staleness_banner(r3, e3)
         assert b3.contains("[SHIFT_ROTATION_TRIGGER]")
-        assert b3.contains("steps=270 >= 270")
+        assert b3.contains("steps=1050 >= 1050")
     }
 }
 
@@ -152,14 +152,14 @@ test "staleness: either Python zone can raise the native high-water mark" {
 
 test "staleness: monotonic red persistence" {
     provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
-        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"mono1\",\"artifactDirectoryPath\":\"/art_mono\",\"initialNumSteps\":405}")?
+        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"mono1\",\"artifactDirectoryPath\":\"/art_mono\",\"initialNumSteps\":1105}")?
         assert evaluate_staleness_banner(r1, e1).contains("[SHIFT_ROTATION_TRIGGER]")
 
         // Subsequent call with low steps (5) and missing transcript STILL stays RED
         let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"mono1\",\"artifactDirectoryPath\":\"/art_mono\",\"initialNumSteps\":5}")?
         let b2 = evaluate_staleness_banner(r2, e2)
         assert b2.contains("[SHIFT_ROTATION_TRIGGER]")
-        assert b2.contains("steps=405 >= 270")
+        assert b2.contains("steps=1105 >= 1050")
     }
 }
 
@@ -300,7 +300,7 @@ test "staleness: real tempdir lock and atomic state persistence" {
         defer { std.r#test.TempDir.close_quiet(move td) }
         let art_dir = td.path()
         let art_dir_json = art_dir.replace("\\", "/")
-        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"td1\",\"artifactDirectoryPath\":\"$art_dir_json\",\"initialNumSteps\":410}")?
+        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"td1\",\"artifactDirectoryPath\":\"$art_dir_json\",\"initialNumSteps\":1110}")?
         let b1 = evaluate_staleness_banner(r1, e1)
         assert b1.contains("[SHIFT_ROTATION_TRIGGER]")
 
@@ -308,18 +308,18 @@ test "staleness: real tempdir lock and atomic state persistence" {
         assert fs_exists(state_file)
         let saved = fs_read_text(state_file) ?? ""
         assert saved.contains("\"zone\":\"red\"")
-        assert saved.contains("\"max_steps\":410")
+        assert saved.contains("\"max_steps\":1110")
 
         // A second RED banner alone would also match a busy or failed lock.
-        let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"td1\",\"artifactDirectoryPath\":\"$art_dir_json\",\"initialNumSteps\":425}")?
-        assert evaluate_staleness_banner(r2, e2).contains("steps=425 >= 270")
-        assert (fs_read_text(state_file) ?? "").contains("\"max_steps\":425")
+        let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"td1\",\"artifactDirectoryPath\":\"$art_dir_json\",\"initialNumSteps\":1125}")?
+        assert evaluate_staleness_banner(r2, e2).contains("steps=1125 >= 1050")
+        assert (fs_read_text(state_file) ?? "").contains("\"max_steps\":1125")
 
         let (r3, e3) = sg_test_parse_event("{\"conversationId\":\"td1\",\"artifactDirectoryPath\":\"$art_dir_json\",\"initialNumSteps\":3}")?
         let b3 = evaluate_staleness_banner(r3, e3)
         assert b3.contains("[SHIFT_ROTATION_TRIGGER]")
-        assert b3.contains("steps=425 >= 270")
-        assert (fs_read_text(state_file) ?? "").contains("\"max_steps\":425")
+        assert b3.contains("steps=1125 >= 1050")
+        assert (fs_read_text(state_file) ?? "").contains("\"max_steps\":1125")
     }
 }
 
@@ -329,7 +329,7 @@ test "staleness: real tempdir lock and atomic state persistence" {
 
 test "staleness: memfs graceful state persistence" {
     provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
-        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"mem1\",\"artifactDirectoryPath\":\"/virtual_art\",\"initialNumSteps\":210}")?
+        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"mem1\",\"artifactDirectoryPath\":\"/virtual_art\",\"initialNumSteps\":910}")?
         assert evaluate_staleness_banner(r1, e1).contains("[SHIFT_STALENESS_YELLOW]")
 
         let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"mem1\",\"artifactDirectoryPath\":\"/virtual_art\",\"initialNumSteps\":5}")?
@@ -381,10 +381,10 @@ test "staleness: banner exact tags" {
         let (rg, eg) = sg_test_parse_event("{\"conversationId\":\"bn_g\",\"initialNumSteps\":10}")?
         assert evaluate_staleness_banner(rg, eg) == ""
 
-        let (ry, ey) = sg_test_parse_event("{\"conversationId\":\"bn_y\",\"initialNumSteps\":220}")?
+        let (ry, ey) = sg_test_parse_event("{\"conversationId\":\"bn_y\",\"initialNumSteps\":920}")?
         assert evaluate_staleness_banner(ry, ey).contains("[SHIFT_STALENESS_YELLOW]")
 
-        let (rr, er) = sg_test_parse_event("{\"conversationId\":\"bn_r\",\"initialNumSteps\":280}")?
+        let (rr, er) = sg_test_parse_event("{\"conversationId\":\"bn_r\",\"initialNumSteps\":1080}")?
         assert evaluate_staleness_banner(rr, er).contains("[SHIFT_ROTATION_TRIGGER]")
     }
 }
@@ -422,7 +422,7 @@ test "staleness: corrupt state file fails closed red" {
 
 test "staleness: empty artifact_dir fallback persists sanitized cid" {
     provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
-        let (r1, e1) = sg_test_parse_event("{\"cwd\":\"/fb_ws\",\"conversationId\":\"../../evil/cid:1\",\"level\":\"L1\",\"initialNumSteps\":400}")?
+        let (r1, e1) = sg_test_parse_event("{\"cwd\":\"/fb_ws\",\"conversationId\":\"../../evil/cid:1\",\"level\":\"L1\",\"initialNumSteps\":1100}")?
         let b1 = evaluate_staleness_banner(r1, e1)
         assert b1.contains("[SHIFT_ROTATION_TRIGGER]")
 
@@ -430,12 +430,12 @@ test "staleness: empty artifact_dir fallback persists sanitized cid" {
         assert fs_exists(expected_path)
         let saved = fs_read_text(expected_path) ?? ""
         assert saved.contains("\"zone\":\"red\"")
-        assert saved.contains("\"max_steps\":400")
+        assert saved.contains("\"max_steps\":1100")
 
         // Subsequent call with low steps STILL reads persisted RED from fallback path.
         let (r2, e2) = sg_test_parse_event("{\"cwd\":\"/fb_ws\",\"conversationId\":\"../../evil/cid:1\",\"level\":\"L1\",\"initialNumSteps\":1,\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/foo.blood\"}}")?
         let result = evaluate_staleness_pre_tool_with_banner(r2, e2, "L1")
-        assert result.banner.contains("steps=400 >= 270")
+        assert result.banner.contains("steps=1100 >= 1050")
         assert !result.decision.allow
     }
 }
@@ -493,7 +493,7 @@ test "staleness: state file and directory failures deny edits" {
         let art = td.path().replace("\\", "/")
         let state = join_path(art, "scratch/.fractalpus_shift_state.json")
         std.sys.Fs.make_dir_all(state)?
-        assert !sg_write_state_atomic(state, "{}")
+        assert !(sg_write_state_atomic(state, "{}") is .Ok)
 
         // Skip directory preparation to force the write itself to fail after
         // a successful missing-state lookup, even with elevated permissions.
@@ -514,14 +514,14 @@ test "staleness: state file and directory failures deny edits" {
         assert blocked.banner.contains("shift state write failed")
         assert (fs_read_text("$art/blocked/scratch") ?? "") == "keep"
 
-        // The 400-step event still has a writable workspace even though its
+        // The 1100-step event still has a writable workspace even though its
         // artifact store is broken. The next event omits the artifact path.
-        let (rh, eh) = sg_test_parse_event("{\"conversationId\":\"blocked\",\"cwd\":\"$art\",\"artifactDirectoryPath\":\"$art/blocked\",\"initialNumSteps\":400}")?
+        let (rh, eh) = sg_test_parse_event("{\"conversationId\":\"blocked\",\"cwd\":\"$art\",\"artifactDirectoryPath\":\"$art/blocked\",\"initialNumSteps\":1100}")?
         assert evaluate_staleness_banner(rh, eh).contains("shift state write failed")
         let (rl, el) = sg_test_parse_event("{\"conversationId\":\"blocked\",\"cwd\":\"$art\",\"initialNumSteps\":1,\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/foo.blood\"}}")?
         let low = evaluate_staleness_pre_tool_with_banner(rl, el, "L1")
         assert !low.decision.allow
-        assert low.banner.contains("steps=400 >= 270")
+        assert low.banner.contains("steps=1100 >= 1050")
     }
 }
 
@@ -537,7 +537,7 @@ test "staleness: RED protects its files and restricts handoff paths" {
             "/ws/.gemini/antigravity/brain/a/brief.md",
         ]
         for path in denied {
-            let (r, e) = sg_test_parse_event("{\"conversationId\":\"a\",\"cwd\":\"/ws\",\"artifactDirectoryPath\":\"/art\",\"initialNumSteps\":400,\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"$path\"}}")?
+            let (r, e) = sg_test_parse_event("{\"conversationId\":\"a\",\"cwd\":\"/ws\",\"artifactDirectoryPath\":\"/art\",\"initialNumSteps\":1100,\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"$path\"}}")?
             assert !evaluate_staleness_pre_tool(r, e, "L1").allow
         }
         let allowed = [
@@ -547,7 +547,7 @@ test "staleness: RED protects its files and restricts handoff paths" {
         for path in allowed {
             let (r, e) = sg_test_parse_event("{\"conversationId\":\"a\",\"cwd\":\"/ws\",\"artifactDirectoryPath\":\"/art\",\"initialNumSteps\":1,\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"$path\"}}")?
             let result = evaluate_staleness_pre_tool_with_banner(r, e, "L1")
-            assert result.banner.contains("steps=400")
+            assert result.banner.contains("steps=1100")
             assert result.decision.allow
         }
     }
@@ -557,7 +557,7 @@ priv fn sg_test_command(cmd: str) -> bool needs { std.sys.Fs, std.sys.Random } f
     let quoted = std.bytes.Bytes.new()
     std.json.push_str(mut quoted, cmd)
     let value = quoted.to_str() ?? ""
-    let (r, e) = sg_test_parse_event("{\"conversationId\":\"git\",\"initialNumSteps\":400,\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":$value}}")?
+    let (r, e) = sg_test_parse_event("{\"conversationId\":\"git\",\"initialNumSteps\":1100,\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":$value}}")?
     evaluate_staleness_pre_tool(r, e, "L1").allow
 }
 
@@ -707,14 +707,14 @@ test "staleness: fallback RED follows the repo across cwd changes but stops at a
     provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/src")?
         std.sys.Fs.make_dir_all("/repo/.git")?
-        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"move\",\"cwd\":\"/repo\",\"level\":\"L1\",\"initialNumSteps\":400}")?
-        assert evaluate_staleness_banner(r1, e1).contains("steps=400")
+        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"move\",\"cwd\":\"/repo\",\"level\":\"L1\",\"initialNumSteps\":1100}")?
+        assert evaluate_staleness_banner(r1, e1).contains("steps=1100")
         assert fs_exists("/repo/.ops/shifts/move.6d6f7665.staleness.json")
 
         let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"move\",\"cwd\":\"/repo/src\",\"level\":\"L1\",\"initialNumSteps\":1,\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"foo.blood\"}}")?
         let res = evaluate_staleness_pre_tool_with_banner(r2, e2, "L1")
         assert !res.decision.allow
-        assert res.banner.contains("steps=400")
+        assert res.banner.contains("steps=1100")
         assert !fs_exists("/repo/src/.ops")
 
         std.sys.write_text("/repo/src/.git", "gitdir: /repo/.git/worktrees/src\n")?
@@ -725,8 +725,8 @@ test "staleness: fallback RED follows the repo across cwd changes but stops at a
 
 test "staleness: conflicting safe CID prefixes keep separate files, keys and edit decisions" {
     provide { std.sys.MemFs(), std.sys.Random.Fixed } {
-        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"team:1\",\"cwd\":\"/repo\",\"initialNumSteps\":400}")?
-        assert evaluate_staleness_banner(r1, e1).contains("steps=400")
+        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"team:1\",\"cwd\":\"/repo\",\"initialNumSteps\":1100}")?
+        assert evaluate_staleness_banner(r1, e1).contains("steps=1100")
         let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"team_1\",\"cwd\":\"/repo\",\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/x\"}}")?
         assert evaluate_staleness_pre_tool(r2, e2, "L1").allow
         let (r3, e3) = sg_test_parse_event("{\"conversationId\":\"team:1\",\"cwd\":\"/repo\",\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/x\"}}")?
@@ -745,27 +745,27 @@ test "staleness: RED established after GREEN artifact evaluation blocks the same
         let (green, incoming) = sg_eval_at_with_state("/art/scratch", ".fractalpus_shift_state", "race", 1, "", th, "L1", false, sg_empty_persisted_state())
         assert green.zone == "green"
         // Interleave a fallback-only writer before this call takes the mirror lock.
-        let (other, writer) = sg_test_parse_event("{\"conversationId\":\"race\",\"cwd\":\"/repo\",\"initialNumSteps\":455}")?
-        assert evaluate_staleness_banner(other, writer).contains("steps=455")
+        let (other, writer) = sg_test_parse_event("{\"conversationId\":\"race\",\"cwd\":\"/repo\",\"initialNumSteps\":1155}")?
+        assert evaluate_staleness_banner(other, writer).contains("steps=1155")
         let key = sg_sanitize_cid("race")
         let merged = sg_finish_with_mirror("/repo/.ops/shifts", "$key.staleness", key, move green, incoming, th)
         assert merged.zone == "red"
         let returned = sg_pre_tool_result(root, event, merged)
         assert !returned.decision.allow
         assert returned.decision.rule == "shift_staleness_red_hard_gate"
-        assert returned.banner.contains("steps=455 >= 270")
+        assert returned.banner.contains("steps=1155 >= 1050")
         assert !evaluate_staleness_pre_tool_with_banner(root, event, "L1").decision.allow
     }
 }
 
 test "staleness: missing artifact directory cannot hide a previous RED" {
     provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
-        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"switch\",\"cwd\":\"/workspace\",\"artifactDirectoryPath\":\"/art\",\"initialNumSteps\":400}")?
-        assert evaluate_staleness_banner(r1, e1).contains("steps=400")
+        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"switch\",\"cwd\":\"/workspace\",\"artifactDirectoryPath\":\"/art\",\"initialNumSteps\":1100}")?
+        assert evaluate_staleness_banner(r1, e1).contains("steps=1100")
         let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"switch\",\"cwd\":\"/workspace\",\"initialNumSteps\":1,\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/foo\"}}")?
         let res = evaluate_staleness_pre_tool_with_banner(r2, e2, "L1")
         assert !res.decision.allow
-        assert res.banner.contains("steps=400")
+        assert res.banner.contains("steps=1100")
 
         // Compaction-driven RED at low step count MUST persist when artifactDirectoryPath is omitted!
         let (rc1, ec1) = sg_test_parse_event("{\"conversationId\":\"comp_switch\",\"cwd\":\"/workspace\",\"artifactDirectoryPath\":\"/art\",\"level\":\"L1\",\"initialNumSteps\":5,\"postCompact\":true}")?
@@ -870,7 +870,7 @@ test "staleness: prefixed shift_handoff and done files allowed at RED while bloc
             "/art/scratch/cos5_done.json",
         ]
         for path in allowed {
-            let (r, e) = sg_test_parse_event("{\"conversationId\":\"pref1\",\"cwd\":\"/ws\",\"artifactDirectoryPath\":\"/art\",\"initialNumSteps\":450,\"tool_name\":\"write_file\",\"tool_input\":{\"Path\":\"$path\"}}")?
+            let (r, e) = sg_test_parse_event("{\"conversationId\":\"pref1\",\"cwd\":\"/ws\",\"artifactDirectoryPath\":\"/art\",\"initialNumSteps\":1150,\"tool_name\":\"write_file\",\"tool_input\":{\"Path\":\"$path\"}}")?
             assert evaluate_staleness_pre_tool(r, e, "L1").allow
         }
 
@@ -882,7 +882,7 @@ test "staleness: prefixed shift_handoff and done files allowed at RED while bloc
             "L1_SHIFT_HANDOFF.md",
         ]
         for path in denied {
-            let (r, e) = sg_test_parse_event("{\"conversationId\":\"pref2\",\"cwd\":\"/ws\",\"artifactDirectoryPath\":\"/art\",\"initialNumSteps\":450,\"tool_name\":\"write_file\",\"tool_input\":{\"Path\":\"$path\"}}")?
+            let (r, e) = sg_test_parse_event("{\"conversationId\":\"pref2\",\"cwd\":\"/ws\",\"artifactDirectoryPath\":\"/art\",\"initialNumSteps\":1150,\"tool_name\":\"write_file\",\"tool_input\":{\"Path\":\"$path\"}}")?
             assert !evaluate_staleness_pre_tool(r, e, "L1").allow
         }
     }
@@ -899,14 +899,103 @@ test "staleness: evaluate_staleness_banner resolves tier from bus_directory.json
             "/bus_ws/.ops/bus_directory.json",
             "{\"l1_slot\":{\"conversation_id\":\"cid-l1-real\",\"level\":\"L1\"},\"cid-l2-direct\":{\"level\":\"L2\"}}",
         )?
-        let (r1, e1) = sg_test_parse_event("{\"cwd\":\"/bus_ws\",\"conversationId\":\"cid-l1-real\",\"initialNumSteps\":280}")?
+        let (r1, e1) = sg_test_parse_event("{\"cwd\":\"/bus_ws\",\"conversationId\":\"cid-l1-real\",\"initialNumSteps\":1080}")?
         let b1 = evaluate_staleness_banner(r1, e1)
         assert b1.contains("level=L1")
         assert !b1.contains("level=L0")
 
-        let (r2, e2) = sg_test_parse_event("{\"cwd\":\"/bus_ws\",\"conversationId\":\"cid-l2-direct\",\"initialNumSteps\":280}")?
+        let (r2, e2) = sg_test_parse_event("{\"cwd\":\"/bus_ws\",\"conversationId\":\"cid-l2-direct\",\"initialNumSteps\":1080}")?
         let b2 = evaluate_staleness_banner(r2, e2)
         assert b2.contains("level=L2")
         assert !b2.contains("level=L0")
+    }
+}
+
+// =========================================================================
+// 18. Transient Windows I/O classification, SgWriteResult, and fail-closed invariants (#3616)
+// =========================================================================
+
+test "staleness: transient IoKind classification distinguishes sharing contention from fatal errors" {
+    assert sg_is_transient_io_kind(.WouldBlock)
+    assert sg_is_transient_io_kind(.Denied)
+    assert sg_is_transient_io_kind(.Exists)
+    assert sg_is_transient_io_kind(.Other { code: 5 })
+    assert sg_is_transient_io_kind(.Other { code: 32 })
+    assert sg_is_transient_io_kind(.Other { code: 33 })
+    assert sg_is_transient_io_kind(.Other { code: 11 })
+    assert sg_is_transient_io_kind(.Other { code: 35 })
+
+    assert !sg_is_transient_io_kind(.NotFound)
+    assert !sg_is_transient_io_kind(.Invalid)
+    assert !sg_is_transient_io_kind(.Other { code: 2 })
+}
+
+test "staleness: sg_write_state_atomic returns Ok on valid path and Failed on non-transient missing parent" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sg_write_cls")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().replace("\\", "/")
+
+        let ok_path = join_path(root, "ok.json")
+        assert sg_write_state_atomic(ok_path, "{\"a\":1}") is .Ok
+
+        let bad_path = join_path(root, "nonexistent_parent_3616/state.json")
+        assert sg_write_state_atomic(bad_path, "{\"a\":1}") is .Failed
+    }
+}
+
+test "staleness: invalid mirror entry and non-transient fatal mirror read remain fail-closed" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sg_mirror_failclosed")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let fb_dir = td.path().replace("\\", "/")
+        let cid = "sniper_3616_fc"
+        let safe = sg_sanitize_cid(cid)
+        let stem = "$safe.staleness"
+        let state_path = join_path(fb_dir, "$stem.json")
+        let th = sg_default_thresholds()
+        let persisted = sg_empty_persisted_state()
+        persisted.max_steps = 12
+        persisted.zone = "green"
+
+        // Invalid mirror entry (non-object value) must fail closed.
+        std.sys.write_text(state_path, "{\"$safe\":\"not_an_object\"}")?
+        assert sg_sync_mirror_state(fb_dir, stem, safe, persisted, th, "L1") is .Failed
+        let healthy = SgEvalResult { zone: "green", reasons: [], level: "L1" }
+        let eval_bad = sg_finish_with_mirror(fb_dir, stem, safe, healthy, persisted, th)
+        assert eval_bad.zone == "red"
+        assert eval_bad.reasons[0] == "shift state mirror write failed"
+
+        // Non-transient lock error (missing parent directory) returns .Failed from sg_try_lock_with_retry.
+        let bad_lock = join_path(fb_dir, "missing_dir_3616/test.lock")
+        match sg_try_lock_with_retry(bad_lock) {
+            .Failed => {}
+            .Busy => { assert false }
+            .Acquired(h) => {
+                release_inbox_lock(move h)
+                assert false
+            }
+        }
+    }
+}
+
+test "staleness: linked worktree resolves primary repo .ops/fractalpus.json budgets" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/primary_repo/.ops")?
+        std.sys.Fs.make_dir_all("/worktrees/wt_3616")?
+        std.sys.write_text(
+            "/primary_repo/.ops/fractalpus.json",
+            "{\"shift_budgets\":{\"yellow_steps\":600,\"red_steps\":700,\"yellow_turns\":120,\"red_turns\":140}}",
+        )?
+        std.sys.write_text(
+            "/worktrees/wt_3616/.git",
+            "gitdir: /primary_repo/.git/worktrees/wt_3616\n",
+        )?
+
+        let th = sg_load_thresholds("/worktrees/wt_3616", "L1")
+        assert th.yellow_steps == 600
+        assert th.red_steps == 700
+        assert th.yellow_turns == 120
+        assert th.red_turns == 140
     }
 }

@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 import hashlib
 import hmac
 import json
@@ -128,6 +129,16 @@ _JEV_GROUNDING_QUESTIONS: tuple[dict[str, str], ...] = (
 )
 
 
+def compute_source_sha256(source_text: str | None) -> str | None:
+    """Compute canonical SHA-256 of normalized effective source text, or None if empty/absent."""
+    if source_text is None:
+        return None
+    normalized = source_text.replace("\r\n", "\n").replace("\r", "\n")
+    if not normalized.strip():
+        return None
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
 def _canonical_receipt_digest(payload: Mapping[str, Any]) -> str:
     body = {k: v for k, v in payload.items() if k != "receipt_sha256"}
     encoded = json.dumps(
@@ -146,6 +157,8 @@ class DeliverableQAReceiptV1:
     content_path: str | None
     content_sha256: str | None
     grounding_provenance: str
+    source_sha256: str | None = None
+    phase: str = "final"
     checks: dict[str, dict[str, Any]] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -166,11 +179,13 @@ class DeliverableQAReceiptV1:
         return {
             "schema_version": self.schema_version,
             "kind": self.kind,
+            "phase": self.phase,
             "ok": self.ok,
             "status": self.status,
             "artifact_path": self.artifact_path,
             "content_path": self.content_path,
             "content_sha256": self.content_sha256,
+            "source_sha256": self.source_sha256,
             "grounding_provenance": self.grounding_provenance,
             "checks": self.checks,
             "errors": self.errors,
@@ -210,7 +225,9 @@ def validate_deliverable_qa_receipt(
     receipt: Mapping[str, Any] | DeliverableQAReceiptV1 | None,
     *,
     expected_content_sha256: str | None = None,
+    expected_source_sha256: str | None = None,
     expected_kind: str | Sequence[str] | None = None,
+    expected_phase: str | None = None,
     max_age_seconds: float | None = 3600.0,
     require_pass: bool = True,
 ) -> tuple[bool, list[str]]:
@@ -293,6 +310,13 @@ def validate_deliverable_qa_receipt(
         if actual_sha != expected_content_sha256.strip().lower():
             errors.append("QA_RECEIPT_CONTENT_MISMATCH")
 
+    if expected_source_sha256 is not None:
+        raw_source_sha = data.get("source_sha256")
+        if not isinstance(raw_source_sha, str) or not raw_source_sha.strip():
+            errors.append("QA_RECEIPT_GROUNDING_MISSING")
+        elif raw_source_sha.strip().lower() != expected_source_sha256.strip().lower():
+            errors.append("QA_RECEIPT_SOURCE_MISMATCH")
+
     if expected_kind is not None:
         if isinstance(expected_kind, str):
             allowed_kinds = {expected_kind}
@@ -300,6 +324,11 @@ def validate_deliverable_qa_receipt(
             allowed_kinds = {str(k) for k in expected_kind}
         if not isinstance(kind, str) or kind not in allowed_kinds:
             errors.append("QA_RECEIPT_KIND_MISMATCH")
+
+    if expected_phase is not None:
+        actual_phase = str(data.get("phase") or "").strip().lower()
+        if actual_phase != expected_phase.strip().lower():
+            errors.append("QA_RECEIPT_PHASE_MISMATCH")
 
     deduped = list(dict.fromkeys(errors))
     return (len(deduped) == 0), deduped
@@ -309,7 +338,9 @@ def load_and_validate_deliverable_qa_receipt(
     receipt_path: str | Path,
     *,
     expected_content_sha256: str | None = None,
+    expected_source_sha256: str | None = None,
     expected_kind: str | Sequence[str] | None = None,
+    expected_phase: str | None = None,
     max_age_seconds: float | None = 3600.0,
     require_pass: bool = True,
 ) -> tuple[bool, list[str], dict[str, Any] | None]:
@@ -326,7 +357,9 @@ def load_and_validate_deliverable_qa_receipt(
     ok, errors = validate_deliverable_qa_receipt(
         loaded,
         expected_content_sha256=expected_content_sha256,
+        expected_source_sha256=expected_source_sha256,
         expected_kind=expected_kind,
+        expected_phase=expected_phase,
         max_age_seconds=max_age_seconds,
         require_pass=require_pass,
     )
@@ -447,14 +480,19 @@ def _check_content_readback(
     content_sha256: str | None = None
     content_text = ""
 
+    def _is_insufficient_content(text: str) -> bool:
+        non_ws_chars = len(re.sub(r"\s+", "", text))
+        word_count = len(re.findall(r"\b\w+\b", text))
+        if kind == "humanizer_report":
+            return word_count < 1
+        return non_ws_chars < 80 or word_count < 15
+
     if content_text_override is not None:
         content_path: Path | None = artifact
         raw_bytes = content_text_override.encode("utf-8")
         content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
         content_text = content_text_override
-        non_ws_chars = len(re.sub(r"\s+", "", content_text))
-        word_count = len(re.findall(r"\b\w+\b", content_text))
-        if non_ws_chars < 80 or word_count < 15:
+        if _is_insufficient_content(content_text):
             errors.append("EMPTY_OR_INSUFFICIENT_CONTENT")
     else:
         content_path = _resolve_content_path(kind, artifact)
@@ -464,9 +502,7 @@ def _check_content_readback(
             raw_bytes = content_path.read_bytes()
             content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
             content_text = raw_bytes.decode("utf-8", errors="replace")
-            non_ws_chars = len(re.sub(r"\s+", "", content_text))
-            word_count = len(re.findall(r"\b\w+\b", content_text))
-            if non_ws_chars < 80 or word_count < 15:
+            if _is_insufficient_content(content_text):
                 errors.append("EMPTY_OR_INSUFFICIENT_CONTENT")
 
     att, att_source = _load_readback_attestation(
@@ -695,6 +731,25 @@ def _run_jev_grounding(
     return "hosted_jev", parsed, failed
 
 
+def _parse_currency_decimal(token: str) -> Decimal | None:
+    m = _CURRENCY_RE.fullmatch(token.strip())
+    if not m:
+        return None
+    raw_num = m.group(1).replace(",", "")
+    try:
+        amount = Decimal(raw_num)
+    except InvalidOperation:
+        return None
+    suf = (m.group(2) or "").lower()
+    if suf == "k":
+        amount *= Decimal("1000")
+    elif suf == "m":
+        amount *= Decimal("1000000")
+    elif suf == "b":
+        amount *= Decimal("1000000000")
+    return amount.normalize()
+
+
 def _metric_token_supported(
     token: str,
     *,
@@ -702,31 +757,37 @@ def _metric_token_supported(
     evidence_no_commas: str,
     evidence_unit_norm: str,
 ) -> bool:
-    tok_lower = token.strip().lower()
+    cleaned = token.strip().rstrip(".,;:!?)'\"")
+    if not cleaned:
+        return True
+
+    # Currency exact magnitude comparison ($58K == $58,000 == $58000; $58 != $58K or $58.99)
+    target_currency = _parse_currency_decimal(cleaned)
+    if target_currency is not None:
+        for m in _CURRENCY_RE.finditer(evidence_lower):
+            ev_amount = _parse_currency_decimal(m.group(0))
+            if ev_amount is not None and ev_amount == target_currency:
+                return True
+        return False
+
+    tok_lower = cleaned.lower()
     tok_no_commas = tok_lower.replace(",", "")
     tok_unit_norm = re.sub(r"(\d)\s+([a-z%])", r"\1\2", tok_no_commas)
 
-    # Exact boundary-aware check against raw/de-comma/unit-normalized evidence
+    # Exact boundary-aware check against raw/de-comma/unit-normalized evidence.
+    # Allow trailing sentence punctuation (e.g. '420ms.', '#3053.', 'v5.2.0.') while
+    # still rejecting fractional/version continuations like 'v5.2' matching 'v5.2.0'.
     for candidate, haystack in (
         (tok_lower, evidence_lower),
         (tok_no_commas, evidence_no_commas),
         (tok_unit_norm, evidence_unit_norm),
     ):
         pat = re.compile(
-            rf"(?<![\w$]){re.escape(candidate)}(?![\w.%])",
+            rf"(?<![\w$]){re.escape(candidate)}(?![\w%]|\.\d)",
             re.IGNORECASE,
         )
         if pat.search(haystack):
             return True
-
-    # Currency equivalence (e.g. $58k <-> $58,000)
-    cur_match = _CURRENCY_RE.fullmatch(token.strip())
-    if cur_match:
-        for variant in _currency_magnitude_variants(cur_match.group(1), cur_match.group(2)):
-            cand = f"${variant.replace(',', '').lower()}"
-            pat = re.compile(rf"(?<!\w){re.escape(cand)}(?![\d])", re.IGNORECASE)
-            if pat.search(evidence_unit_norm):
-                return True
 
     return False
 
@@ -816,7 +877,7 @@ def _check_factual_grounding(
 
     # 2c. Unsupported numeric/metric claims for investigative_brief & humanizer_report
     unsupported_metrics: list[str] = []
-    if kind in _NUMERIC_GROUNDING_KINDS and source_text.strip():
+    if kind in _NUMERIC_GROUNDING_KINDS:
         evidence_lower = (source_text + "\n" + (allowed_evidence_text or "")).lower()
         evidence_no_commas = evidence_lower.replace(",", "")
         evidence_unit_norm = re.sub(r"(\d)\s+([a-z%])", r"\1\2", evidence_no_commas)
@@ -1202,18 +1263,29 @@ def verify_deliverable_qa(
 
     # Resolve source text for Check 2 and Check 4
     effective_source_text = source_text
-    if effective_source_text is None and source_path is not None:
+    if source_path is not None:
         sp = Path(source_path)
-        if sp.is_file():
-            effective_source_text = sp.read_text(encoding="utf-8", errors="replace")
+        if not sp.is_file():
+            all_errors.append("MISSING_SOURCE_PATH")
+        elif effective_source_text is None:
+            try:
+                effective_source_text = sp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                all_errors.append("MISSING_SOURCE_PATH")
     if effective_source_text is None and kind == "podcast_episode" and content_path is not None:
         sibling_briefing = content_path.parent / "source_briefing.md"
         if sibling_briefing.is_file():
             effective_source_text = sibling_briefing.read_text(encoding="utf-8", errors="replace")
 
+    source_sha256 = compute_source_sha256(effective_source_text)
+
     # Check 2: Factual Grounding & Anti-Hallucination Audit
     grounding_provenance = "not_applicable"
-    if effective_source_text is not None or repo_root is not None:
+    if (
+        effective_source_text is not None
+        or repo_root is not None
+        or kind in _NUMERIC_GROUNDING_KINDS
+    ):
         grounding_detail, grounding_errors, grounding_provenance = _check_factual_grounding(
             content_text=resolved_content_text,
             source_text=effective_source_text or "",
@@ -1260,6 +1332,8 @@ def verify_deliverable_qa(
         artifact_path=str(artifact),
         content_path=str(content_path) if content_path else None,
         content_sha256=content_sha256,
+        source_sha256=source_sha256,
+        phase="pre_render" if pre_render else "final",
         grounding_provenance=grounding_provenance,
         checks=checks,
         errors=deduped_errors,

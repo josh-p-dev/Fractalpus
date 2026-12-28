@@ -124,11 +124,13 @@ def test_longform_podcast_portal_blocks_kokoro_before_synthesis(tmp_path: Path) 
     assert blocked_receipt["deliverable_qa_pre_render_ok"] is False
     assert blocked_render_calls == []
 
-    qa_path = blocked_dir / "deliverable_qa_receipt.json"
+    qa_path = blocked_dir / "deliverable_qa_pre_render_receipt.json"
     assert qa_path.is_file()
+    assert not (blocked_dir / "deliverable_qa_receipt.json").exists()
     qa_data = json.loads(qa_path.read_text(encoding="utf-8"))
     assert qa_data["ok"] is False
     assert qa_data["status"] == "fail"
+    assert qa_data["phase"] == "pre_render"
     assert verify_receipt_signature(qa_data) is True
 
     # Passing path: clean grounded dialogue invokes render_fn with signed qa_receipt
@@ -599,3 +601,297 @@ def test_env_var_cannot_disable_gate(
     assert render_res["ok"] is False
     assert "QA_RECEIPT_FAILED" in render_res["deliverable_qa_errors"]
     assert kokoro_calls == []
+
+
+def test_finding1_and_2_no_self_validation_and_empty_prose_on_reject(tmp_path: Path) -> None:
+    """Findings 1 & 2: LLM summary cannot self-validate claims; empty source fails closed; rejected prose is cleared."""
+    def _hallucinating_client(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload.get("tools"):
+            # LLM investigation summary invents $777,000 and fractalpus/fake_mod.py
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "We saved $777,000 in fractalpus/fake_mod.py.",
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+            }
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": (
+                            "Like a busy kitchen, our update saved $777,000 by editing "
+                            "fractalpus/fake_mod.py with zero downtime across the fleet."
+                        ),
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 20},
+        }
+
+    # Empty source_text + hallucinating LLM summary must fail closed AND clear prose to ""
+    res = investigate_and_humanize(
+        topic="Fleet update",
+        source_text="",
+        repo_root=tmp_path,
+        client_fn=_hallucinating_client,
+    )
+    assert res["ok"] is False
+    assert res["blocked"] is True
+    assert res["prose"] == ""
+    assert "FABRICATED_FILE_PATH_DETECTED" in res["deliverable_qa_errors"]
+    assert "UNSUPPORTED_NUMERIC_CLAIM" in res["deliverable_qa_errors"]
+
+
+def test_finding3_podcast_pipeline_toctou_single_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 3: render_episode reads script bytes ONCE so post-validation mutation cannot affect compile_cues."""
+    script_path = tmp_path / "script.md"
+    original_script = _make_script_text(ungrounded=False)
+    script_path.write_bytes(original_script.encode("utf-8"))
+    script_sha = hashlib.sha256(original_script.encode("utf-8")).hexdigest()
+
+    valid_receipt = verify_deliverable_qa(
+        kind="podcast_episode",
+        artifact_path=script_path,
+        source_text=_make_podcast_source(),
+        attested_sha256=script_sha,
+        reviewer="qa_verifier",
+        author="test_author",
+        pre_render=True,
+        deterministic_only=True,
+    )
+
+    compiled_inputs: list[str] = []
+    real_compile = __import__("fractalpus.podcast.pipeline", fromlist=["compile_cues"]).compile_cues
+
+    def _spy_compile(markdown_text: str, **kwargs: Any) -> dict[str, Any]:
+        compiled_inputs.append(markdown_text)
+        return real_compile(markdown_text, **kwargs)
+
+    # Mutate script.md on disk right inside validate_deliverable_qa_receipt
+    real_validate = __import__(
+        "fractalpus.podcast.pipeline", fromlist=["validate_deliverable_qa_receipt"]
+    ).validate_deliverable_qa_receipt
+
+    def _mutating_validate(*args: Any, **kwargs: Any) -> tuple[bool, list[str]]:
+        res = real_validate(*args, **kwargs)
+        script_path.write_text("## MUTATED\n\n**Maya:** TAMPERED CONTENT!\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr("fractalpus.podcast.pipeline.validate_deliverable_qa_receipt", _mutating_validate)
+    monkeypatch.setattr("fractalpus.podcast.pipeline.compile_cues", _spy_compile)
+    monkeypatch.setattr(
+        "fractalpus.podcast.pipeline.run_kokoro_batch",
+        lambda *a, **kw: {"ok": True, "chapters": [], "missing_segments": 0, "silent_chapters": 0},
+    )
+
+    render_episode(
+        script_path,
+        tmp_path / "out_toctou",
+        min_minutes=1,
+        output_format="wav",
+        qa_receipt=valid_receipt,
+        source_text=_make_podcast_source(),
+    )
+    assert len(compiled_inputs) == 1
+    assert compiled_inputs[0] == original_script
+    assert "TAMPERED CONTENT" not in compiled_inputs[0]
+
+
+def test_finding4_and_5_source_grounding_binding_and_phase_separation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Findings 4 & 5: Missing source_path fails closed; source-free receipt cannot bypass grounding; phase separation."""
+    script_path = tmp_path / "script.md"
+    script_path.write_bytes(_make_script_text(ungrounded=False).encode("utf-8"))
+    script_sha = hashlib.sha256(script_path.read_bytes()).hexdigest()
+
+    kokoro_calls: list[Any] = []
+    monkeypatch.setattr(
+        "fractalpus.podcast.pipeline.run_kokoro_batch",
+        lambda *a, **kw: kokoro_calls.append(a) or {"ok": True, "chapters": []},
+    )
+
+    # 4a. Missing explicit source_path -> MISSING_SOURCE_PATH
+    missing_src = tmp_path / "missing_source.md"
+    qa_missing = verify_deliverable_qa(
+        kind="podcast_episode",
+        artifact_path=script_path,
+        source_path=missing_src,
+        attested_sha256=script_sha,
+        reviewer="qa_verifier",
+        author="test_author",
+        pre_render=True,
+        deterministic_only=True,
+    )
+    assert qa_missing.ok is False
+    assert "MISSING_SOURCE_PATH" in qa_missing.errors
+
+    render_missing = render_episode(
+        script_path,
+        tmp_path / "out_missing_src",
+        min_minutes=1,
+        output_format="wav",
+        source_path=missing_src,
+    )
+    assert render_missing["ok"] is False
+    assert "MISSING_SOURCE_PATH" in render_missing["deliverable_qa_errors"]
+    assert kokoro_calls == []
+
+    # 4b. Source-free passing receipt CANNOT bypass grounding when source_text is present
+    source_free_receipt = verify_deliverable_qa(
+        kind="podcast_episode",
+        artifact_path=script_path,
+        source_text=None,
+        attested_sha256=script_sha,
+        reviewer="qa_verifier",
+        author="test_author",
+        pre_render=True,
+        deterministic_only=True,
+    )
+    assert source_free_receipt.ok is True
+    assert source_free_receipt.source_sha256 is None
+
+    bypass_attempt = render_episode(
+        script_path,
+        tmp_path / "out_bypass",
+        min_minutes=1,
+        output_format="wav",
+        qa_receipt=source_free_receipt,
+        source_text=_make_podcast_source(),
+    )
+    assert bypass_attempt["ok"] is False
+    assert "QA_RECEIPT_GROUNDING_MISSING" in bypass_attempt["deliverable_qa_errors"]
+    assert kokoro_calls == []
+
+    # 5. Pre-render receipt is written to deliverable_qa_pre_render_receipt.json, NOT deliverable_qa_receipt.json;
+    #    a 'final' phase receipt is rejected at pre-render (QA_RECEIPT_PHASE_MISMATCH).
+    wrong_phase = _signed_copy_with(source_free_receipt.to_dict(), phase="final")
+    phase_res = render_episode(
+        script_path,
+        tmp_path / "out_wrong_phase",
+        min_minutes=1,
+        output_format="wav",
+        qa_receipt=wrong_phase,
+    )
+    assert phase_res["ok"] is False
+    assert "QA_RECEIPT_PHASE_MISMATCH" in phase_res["deliverable_qa_errors"]
+    assert not (tmp_path / "out_wrong_phase" / "deliverable_qa_receipt.json").exists()
+
+
+def test_finding6_numeric_punctuation_and_currency_magnitude(tmp_path: Path) -> None:
+    """Finding 6: Trailing sentence punctuation matches; $58 does NOT match $58K or $58.99; $58K == $58,000."""
+    source = "Release v5.2.0. Tracked in #3053. Latency is 420ms. Budget is $58K."
+
+    # Exact claims with trailing punctuation + $58,000 equivalence -> PASS
+    good_text = (
+        "Release v5.2.0 shipped under #3053 with 420ms latency and a $58,000 budget cap "
+        "verified end to end with zero regressions across the pipeline."
+    )
+    good_sha = hashlib.sha256(good_text.encode("utf-8")).hexdigest()
+    good_qa = verify_deliverable_qa(
+        kind="investigative_brief",
+        artifact_path=tmp_path / "good.md",
+        content_text=good_text,
+        source_text=source,
+        attested_sha256=good_sha,
+        reviewer="qa_verifier",
+        author="test_author",
+        deterministic_only=True,
+    )
+    assert good_qa.ok is True, f"unexpected errors: {good_qa.errors}"
+
+    # $58 must NOT match $58K -> FAIL
+    bad_text = (
+        "Release v5.2.0 shipped under #3053 with 420ms latency and only a $58 budget cap "
+        "verified end to end with zero regressions across the pipeline."
+    )
+    bad_sha = hashlib.sha256(bad_text.encode("utf-8")).hexdigest()
+    bad_qa = verify_deliverable_qa(
+        kind="investigative_brief",
+        artifact_path=tmp_path / "bad.md",
+        content_text=bad_text,
+        source_text=source,
+        attested_sha256=bad_sha,
+        reviewer="qa_verifier",
+        author="test_author",
+        deterministic_only=True,
+    )
+    assert bad_qa.ok is False
+    assert "UNSUPPORTED_NUMERIC_CLAIM" in bad_qa.errors
+
+
+def test_finding7_and_8_exact_utf8_bytes_and_short_humanizer_report(tmp_path: Path) -> None:
+    """Findings 7 & 8: Exact UTF-8 bytes (no CRLF drift) and short humanizer_report translations pass."""
+    # Finding 7: multiline output bytes match receipt content_sha256 exactly (no \r\n drift)
+    out_file = tmp_path / "report.md"
+    qa_file = tmp_path / "report_qa.json"
+    source = "Line one.\nLine two."
+    rc = _run_humanizer_cli(
+        [
+            "translate",
+            "--text",
+            source,
+            "--deterministic",
+            "--output",
+            str(out_file),
+            "--qa-receipt-out",
+            str(qa_file),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    assert out_file.is_file()
+    qa_data = json.loads(qa_file.read_text(encoding="utf-8"))
+    assert hashlib.sha256(out_file.read_bytes()).hexdigest() == qa_data["content_sha256"]
+
+    # Also verify investigative_engine writes exact LF bytes with no Windows CRLF translation
+    inv_out = tmp_path / "inv_lf.md"
+    inv_qa = tmp_path / "inv_lf_qa.json"
+    lf_prose = (
+        "Release v5.2.0 keeps the $58K budget tied to #3053.\n"
+        "All verification checks passed cleanly with zero regressions across the pipeline."
+    )
+    inv_res = investigate_and_humanize(
+        topic="Release v5.2.0",
+        source_text="Release v5.2.0 keeps the $58K budget tied to #3053.",
+        repo_root=tmp_path,
+        client_fn=_make_llm_stub(lf_prose),
+        output_path=inv_out,
+        qa_receipt_path=inv_qa,
+    )
+    assert inv_res["ok"] is True
+    assert inv_out.is_file()
+    assert b"\r\n" not in inv_out.read_bytes()
+    assert (
+        hashlib.sha256(inv_out.read_bytes()).hexdigest()
+        == inv_res["deliverable_qa_receipt"]["content_sha256"]
+    )
+
+    # Finding 8: short non-empty humanizer_report passes without hitting 80-char/15-word floor
+    short_out = tmp_path / "short.md"
+    short_qa = tmp_path / "short_qa.json"
+    rc_short = _run_humanizer_cli(
+        [
+            "translate",
+            "--text",
+            "Short kitchen update.",
+            "--deterministic",
+            "--output",
+            str(short_out),
+            "--qa-receipt-out",
+            str(short_qa),
+            "--json",
+        ]
+    )
+    assert rc_short == 0
+    assert short_out.is_file()

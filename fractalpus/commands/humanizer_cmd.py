@@ -101,7 +101,7 @@ def _write_output_if_requested(content: str, output_path: str | None) -> None:
         return
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(content, encoding="utf-8")
+    out_path.write_bytes(content.encode("utf-8"))
 
 
 def _gate_humanizer_report(

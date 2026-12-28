@@ -934,7 +934,8 @@ def test_rev79_chunked_grounding_deliverable_qa_prerender_and_multivoice_receipt
     assert failed["ok"] is False
     assert "source_grounding_failed_closed" in str(failed.get("error", ""))
     assert render_called["count"] == 0  # Fail-closed BEFORE audio synthesis!
-    assert (tmp_path / "chunk_fail" / "deliverable_qa_receipt.json").is_file()
+    assert (tmp_path / "chunk_fail" / "deliverable_qa_pre_render_receipt.json").is_file()
+    assert not (tmp_path / "chunk_fail" / "deliverable_qa_receipt.json").exists()
     assert (tmp_path / "chunk_fail" / "podcast_receipt.json").is_file()
 
     # 2. Single-voice collapse ('af_heart' leak) fails closed and is recorded in podcast_receipt.json.

@@ -1456,6 +1456,7 @@ def produce_longform_podcast(
     slop_audit_receipt_path = out / "slop_audit_receipt.json"
     production_receipt_path = out / "production_receipt.json"
     podcast_receipt_path = out / "podcast_receipt.json"
+    deliverable_qa_pre_render_receipt_path = out / "deliverable_qa_pre_render_receipt.json"
     deliverable_qa_receipt_path = out / "deliverable_qa_receipt.json"
 
     script_path.write_text(script, encoding="utf-8")
@@ -1508,11 +1509,12 @@ def produce_longform_podcast(
         deterministic_only=bool(deterministic or jev_fn is None),
         pre_render=True,
     )
-    write_deliverable_qa_receipt(pre_render_qa_receipt, deliverable_qa_receipt_path)
+    write_deliverable_qa_receipt(pre_render_qa_receipt, deliverable_qa_pre_render_receipt_path)
     pre_render_qa_ok, pre_render_qa_errors = validate_deliverable_qa_receipt(
         pre_render_qa_receipt,
         expected_content_sha256=script_sha256,
         expected_kind="podcast_episode",
+        expected_phase="pre_render",
     )
     pre_render_qa_failed = not pre_render_qa_ok
 
@@ -1626,6 +1628,15 @@ def produce_longform_podcast(
             and not pre_render_qa_failed
         )
 
+    final_qa_receipt_path_str = (
+        str(deliverable_qa_receipt_path) if deliverable_qa_receipt_path.is_file() else None
+    )
+    final_qa_receipt_dict = (
+        render_receipt.get("deliverable_qa_receipt")
+        if isinstance(render_receipt, Mapping) and render_receipt.get("deliverable_qa_receipt")
+        else None
+    )
+
     podcast_receipt_payload: dict[str, Any] = {
         "schema_version": "PodcastReceiptV1",
         "ok": ok,
@@ -1645,7 +1656,8 @@ def produce_longform_podcast(
             "final_responder": dyadic_turn_sequence[-1] if dyadic_turn_sequence else "a_2",
             "turn_count": len(dyadic_turn_sequence),
         },
-        "deliverable_qa_receipt_path": str(deliverable_qa_receipt_path),
+        "deliverable_qa_pre_render_receipt_path": str(deliverable_qa_pre_render_receipt_path),
+        "deliverable_qa_receipt_path": final_qa_receipt_path_str,
         "deliverable_qa_pre_render_ok": not pre_render_qa_failed,
         "deliverable_qa_pre_render_errors": pre_render_qa_errors,
         "rendered": render_receipt is not None,
@@ -1666,8 +1678,10 @@ def produce_longform_podcast(
         "slop_audit_receipt_path": str(slop_audit_receipt_path),
         "production_receipt_path": str(production_receipt_path),
         "podcast_receipt_path": str(podcast_receipt_path),
-        "deliverable_qa_receipt_path": str(deliverable_qa_receipt_path),
-        "deliverable_qa_receipt": pre_render_qa_receipt.to_dict(),
+        "deliverable_qa_pre_render_receipt_path": str(deliverable_qa_pre_render_receipt_path),
+        "deliverable_qa_pre_render_receipt": pre_render_qa_receipt.to_dict(),
+        "deliverable_qa_receipt_path": final_qa_receipt_path_str,
+        "deliverable_qa_receipt": final_qa_receipt_dict or pre_render_qa_receipt.to_dict(),
         "deliverable_qa_pre_render_ok": pre_render_qa_ok,
         "deliverable_qa_pre_render_errors": pre_render_qa_errors,
         "chapters": len(outline),

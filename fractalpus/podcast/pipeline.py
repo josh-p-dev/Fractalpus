@@ -17,6 +17,7 @@ import wave
 
 from fractalpus.podcast.kokoro_driver import discover_kokoro_runtime, run_kokoro_batch
 from fractalpus.quality.deliverable_qa_gate import (
+    compute_source_sha256,
     load_and_validate_deliverable_qa_receipt,
     validate_deliverable_qa_receipt,
     verify_deliverable_qa,
@@ -1014,14 +1015,51 @@ def render_episode(
     out.mkdir(parents=True, exist_ok=True)
     voice_list = [v.strip() for v in voices if v and v.strip()] or ["af_heart", "am_michael"]
 
-    script_sha256 = hashlib.sha256(src.read_bytes()).hexdigest()
-    qa_receipt_out_path = out / "deliverable_qa_receipt.json"
+    # Read script ONCE into an immutable byte snapshot to prevent TOCTOU
+    raw_script_bytes = src.read_bytes()
+    script_sha256 = hashlib.sha256(raw_script_bytes).hexdigest()
+    markdown_text = raw_script_bytes.decode("utf-8")
+
+    pre_render_qa_receipt_out_path = out / "deliverable_qa_pre_render_receipt.json"
+    final_qa_receipt_out_path = out / "deliverable_qa_receipt.json"
+
+    # Resolve source grounding fail-closed before validating any receipt
+    effective_source_text = source_text
+    if source_path is not None:
+        sp = Path(source_path)
+        if not sp.is_file():
+            blocked_receipt = {
+                "ok": False,
+                "error": "deliverable_qa_pre_render_blocked: MISSING_SOURCE_PATH",
+                "deliverable_qa_errors": ["MISSING_SOURCE_PATH"],
+                "deliverable_qa_receipt": None,
+                "deliverable_qa_pre_render_receipt_path": str(pre_render_qa_receipt_out_path),
+                "deliverable_qa_receipt_path": None,
+                "script_path": str(src),
+                "out_dir": str(out),
+            }
+            (out / "podcast_receipt.json").write_text(
+                json.dumps(blocked_receipt, indent=2, sort_keys=True),
+                encoding="utf-8",
+            )
+            return blocked_receipt
+        if effective_source_text is None:
+            effective_source_text = sp.read_text(encoding="utf-8", errors="replace")
+    if effective_source_text is None:
+        sibling_briefing = src.parent / "source_briefing.md"
+        if sibling_briefing.is_file():
+            effective_source_text = sibling_briefing.read_text(encoding="utf-8", errors="replace")
+
+    expected_source_sha256 = compute_source_sha256(effective_source_text)
+
     if qa_receipt is not None or qa_receipt_path is not None:
         if qa_receipt is not None:
             qa_ok, qa_errors = validate_deliverable_qa_receipt(
                 qa_receipt,
                 expected_content_sha256=script_sha256,
+                expected_source_sha256=expected_source_sha256,
                 expected_kind="podcast_episode",
+                expected_phase="pre_render",
                 max_age_seconds=max_receipt_age_seconds,
             )
             qa_receipt_dict: dict[str, Any] | None = (
@@ -1033,7 +1071,9 @@ def render_episode(
             qa_ok, qa_errors, loaded = load_and_validate_deliverable_qa_receipt(
                 qa_receipt_path,
                 expected_content_sha256=script_sha256,
+                expected_source_sha256=expected_source_sha256,
                 expected_kind="podcast_episode",
+                expected_phase="pre_render",
                 max_age_seconds=max_receipt_age_seconds,
             )
             qa_receipt_dict = loaded
@@ -1043,9 +1083,12 @@ def render_episode(
                 "error": f"deliverable_qa_pre_render_blocked: {', '.join(qa_errors)}",
                 "deliverable_qa_errors": list(qa_errors),
                 "deliverable_qa_receipt": qa_receipt_dict,
-                "deliverable_qa_receipt_path": (
-                    str(qa_receipt_path) if qa_receipt_path is not None else str(qa_receipt_out_path)
+                "deliverable_qa_pre_render_receipt_path": (
+                    str(qa_receipt_path)
+                    if qa_receipt_path is not None
+                    else str(pre_render_qa_receipt_out_path)
                 ),
+                "deliverable_qa_receipt_path": None,
                 "script_path": str(src),
                 "out_dir": str(out),
             }
@@ -1055,14 +1098,10 @@ def render_episode(
             )
             return blocked_receipt
     else:
-        effective_source_text = source_text
-        if effective_source_text is None and source_path is None:
-            sibling_briefing = src.parent / "source_briefing.md"
-            if sibling_briefing.is_file():
-                effective_source_text = sibling_briefing.read_text(encoding="utf-8")
         generated_receipt = verify_deliverable_qa(
             kind="podcast_episode",
             artifact_path=src,
+            content_text=markdown_text,
             source_text=effective_source_text,
             source_path=source_path,
             attested_sha256=script_sha256,
@@ -1071,11 +1110,13 @@ def render_episode(
             pre_render=True,
             deterministic_only=deterministic_qa,
         )
-        write_deliverable_qa_receipt(generated_receipt, qa_receipt_out_path)
+        write_deliverable_qa_receipt(generated_receipt, pre_render_qa_receipt_out_path)
         qa_ok, qa_errors = validate_deliverable_qa_receipt(
             generated_receipt,
             expected_content_sha256=script_sha256,
+            expected_source_sha256=expected_source_sha256,
             expected_kind="podcast_episode",
+            expected_phase="pre_render",
             max_age_seconds=max_receipt_age_seconds,
         )
         qa_receipt_dict = generated_receipt.to_dict()
@@ -1085,7 +1126,8 @@ def render_episode(
                 "error": f"deliverable_qa_pre_render_blocked: {', '.join(qa_errors)}",
                 "deliverable_qa_errors": list(qa_errors),
                 "deliverable_qa_receipt": qa_receipt_dict,
-                "deliverable_qa_receipt_path": str(qa_receipt_out_path),
+                "deliverable_qa_pre_render_receipt_path": str(pre_render_qa_receipt_out_path),
+                "deliverable_qa_receipt_path": None,
                 "script_path": str(src),
                 "out_dir": str(out),
             }
@@ -1095,7 +1137,6 @@ def render_episode(
             )
             return blocked_receipt
 
-    markdown_text = src.read_text(encoding="utf-8")
     cue_sheet = compile_cues(
         markdown_text,
         min_minutes=min_minutes,
@@ -1200,15 +1241,62 @@ def render_episode(
             reasons.append("missing_audio_artifact")
         verification["reasons"] = reasons
         verification["ok"] = False
+
+    synth_manifest_path = out / "synth_manifest.json"
+    if not synth_manifest_path.is_file() and isinstance(manifest, Mapping):
+        synth_manifest_path.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+
+    post_render_qa_receipt = verify_deliverable_qa(
+        kind="podcast_episode",
+        artifact_path=out,
+        content_text=markdown_text,
+        source_text=effective_source_text,
+        attested_sha256=script_sha256,
+        reviewer="podcast_pipeline_post_render",
+        author="podcast_pipeline",
+        audio_path=final_audio if audio_exists else None,
+        synth_manifest_path=synth_manifest_path,
+        pre_render=False,
+        deterministic_only=deterministic_qa,
+    )
+    post_render_qa_ok, post_render_qa_errors = validate_deliverable_qa_receipt(
+        post_render_qa_receipt,
+        expected_content_sha256=script_sha256,
+        expected_source_sha256=expected_source_sha256,
+        expected_kind="podcast_episode",
+        expected_phase="final",
+        max_age_seconds=max_receipt_age_seconds,
+    )
+    final_qa_written = False
+    if verification["ok"] and post_render_qa_ok:
+        write_deliverable_qa_receipt(post_render_qa_receipt, final_qa_receipt_out_path)
+        final_qa_written = True
+    elif not post_render_qa_ok:
+        reasons = list(verification.get("reasons") or [])
+        for err in post_render_qa_errors:
+            if err not in reasons:
+                reasons.append(err)
+        verification["reasons"] = reasons
+        verification["ok"] = False
+
     receipt = {
         "ok": verification["ok"],
         "script_path": str(src),
         "out_dir": str(out),
         "cue_sheet_path": str(cue_path),
-        "deliverable_qa_receipt_path": (
-            str(qa_receipt_path) if qa_receipt_path is not None else str(qa_receipt_out_path)
+        "deliverable_qa_pre_render_receipt_path": (
+            str(qa_receipt_path)
+            if qa_receipt_path is not None
+            else str(pre_render_qa_receipt_out_path)
         ),
-        "deliverable_qa_receipt": qa_receipt_dict,
+        "deliverable_qa_pre_render_receipt": qa_receipt_dict,
+        "deliverable_qa_receipt_path": (
+            str(final_qa_receipt_out_path) if final_qa_written else None
+        ),
+        "deliverable_qa_receipt": post_render_qa_receipt.to_dict(),
         "podcast_wav": str(podcast_wav) if podcast_wav.is_file() else None,
         "podcast_mp3": str(podcast_mp3) if podcast_mp3.is_file() else None,
         "mastering_engine": mastering_engine,

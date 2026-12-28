@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -89,7 +89,7 @@ _SECRET_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _METRIC_RE = re.compile(
-    r"(?:\$\d+(?:,\d{3})*(?:\.\d+)?|\b\d+(?:\.\d+)?\s*(?:ms|s|sec|min|%|x)\b|\b\d+/\d+\b)"
+    r"(?:\$\d+(?:,\d{3})*(?:\.\d+)?(?:\s*[kKmMbB])?\b|\b\d+(?:\.\d+)?\s*(?:ms|s|sec|min|%|x)\b|\b\d+/\d+\b)"
 )
 _PR_ISSUE_RE = re.compile(r"(?<!\w)#\d+\b")
 _HONESTY_STATE_RE = re.compile(
@@ -212,6 +212,7 @@ class InvestigationDossier:
     rounds_used: int = 0
     used_openrouter: bool = False
     estimated_cost_usd: float = 0.0
+    verified_tool_evidence: tuple[str, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -703,10 +704,17 @@ def run_readonly_investigation(
         mission = read_mission_state(root)
         commits = git_recent_commits(root, limit=5)
         facts: list[str] = []
+        verified_evidence: list[str] = []
         if commits.get("ok") and commits.get("commits"):
-            facts.append(f"Recent commits: {'; '.join(commits['commits'][:3])}")
+            commits_line = f"Recent commits: {'; '.join(commits['commits'][:3])}"
+            facts.append(commits_line)
+            verified_evidence.append(commits_line)
         if mission.get("mission_json"):
-            facts.append(f"Mission state: {json.dumps(mission['mission_json'], sort_keys=True)}")
+            mission_line = f"Mission state: {json.dumps(mission['mission_json'], sort_keys=True)}"
+            facts.append(mission_line)
+            verified_evidence.append(mission_line)
+        if mission.get("current_md_excerpt"):
+            verified_evidence.append(str(mission["current_md_excerpt"]))
         if not facts:
             facts.append(f"Grounded directly in provided source brief for '{safe_topic}'.")
         return InvestigationDossier(
@@ -718,6 +726,7 @@ def run_readonly_investigation(
             rounds_used=0,
             used_openrouter=False,
             estimated_cost_usd=0.0,
+            verified_tool_evidence=tuple(verified_evidence),
         )
 
     messages: list[dict[str, Any]] = [
@@ -737,6 +746,7 @@ def run_readonly_investigation(
 
     files_inspected: list[str] = []
     facts_verified: list[str] = []
+    verified_tool_evidence: list[str] = []
     tool_calls_made = 0
     total_cost = 0.0
     rounds_used = 0
@@ -793,6 +803,9 @@ def run_readonly_investigation(
                         files_inspected.append(fpath)
                 if result_dict.get("ok"):
                     facts_verified.append(f"{fn_name}: ok ({len(inspected)} files)")
+                    verified_tool_evidence.append(
+                        scrub_egress_text(json.dumps(result_dict, sort_keys=True))
+                    )
                 else:
                     facts_verified.append(f"{fn_name}: blocked/error ({result_dict.get('error', '')})")
                 messages.append(
@@ -817,6 +830,7 @@ def run_readonly_investigation(
         rounds_used=rounds_used,
         used_openrouter=True,
         estimated_cost_usd=total_cost,
+        verified_tool_evidence=tuple(verified_tool_evidence),
     )
 
 
@@ -1074,14 +1088,11 @@ def investigate_and_humanize(
         estimated_cost_usd=total_cost,
     )
 
-    # Fail-closed post-composition Deliverable QA emission gate
+    # Fail-closed post-composition Deliverable QA emission gate.
+    # NEVER pass LLM-generated dossier.why_it_matters or final_summary into
+    # allowed_evidence_text — only verified read-only tool outputs.
     prose_sha256 = hashlib.sha256(receipt.prose.encode("utf-8")).hexdigest()
-    allowed_evidence = "\n".join(
-        [
-            *[str(f) for f in dossier.facts_verified],
-            str(dossier.why_it_matters or ""),
-        ]
-    ).strip() or None
+    allowed_evidence = "\n".join(str(ev) for ev in dossier.verified_tool_evidence).strip() or None
     qa_receipt = verify_deliverable_qa(
         kind="investigative_brief",
         artifact_path=Path(repo_root) / "investigative_brief.md",
@@ -1111,11 +1122,12 @@ def investigate_and_humanize(
     if qa_ok and output_path is not None:
         out_p = Path(output_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(receipt.prose, encoding="utf-8")
+        out_p.write_bytes(receipt.prose.encode("utf-8"))
 
     result = receipt.to_dict()
     result.update(
         {
+            "prose": receipt.prose if qa_ok else "",
             "ok": qa_ok,
             "deliverable_qa_ok": qa_ok,
             "deliverable_qa_status": "pass" if qa_ok else "fail",

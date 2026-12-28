@@ -33,7 +33,7 @@ Keep `L0`–`L2` coordinators razor-thin by **autonomously** offloading bulk/mec
 - **L2 -> Mode A L3:** `--level L3 --role chief_of_staff --auto-role-layer --epic <N> --parent-issue <M>`.
 - **L3 -> Mode B Subagent:** `models.l3_subagent`, `workspace:"inherit"`. Hard `L4+` ceiling.
 
-## 3. Pointer Brief (`<=20` lines)
+## 3. Pointer Brief
 ```markdown
 /swarm
 Follow `/chief-of-staff`. Parent: `<PARENT_CID>`.

@@ -121,17 +121,17 @@ def _run_holdout_arena_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return False, f"Holdout/Arena runtime smoke raised {type(exc).__name__}: {exc}", {"error": str(exc), "elapsed_ms": elapsed_ms}
 
-# Rev 64 shift budget ceilings (L0=150/900, sub-L0=75/600, context=0.45/0.65)
-_REV64_MAX_YELLOW_STEPS = 450
-_REV64_MAX_RED_STEPS = 600
+# Shift budget ceilings aligned to Founder mandate (L0-L3=150/175 turns, 900/1050 steps)
+_REV64_MAX_YELLOW_STEPS = 900
+_REV64_MAX_RED_STEPS = 1050
 _REV64_MAX_PCP_COMPACTIONS = 1
 _REV64_MAX_RED_COMPACTIONS = 2
-_REV64_MAX_L0_YELLOW_TURNS = 120
-_REV64_MAX_L0_RED_TURNS = 150
-_REV64_MAX_L0_YELLOW_STEPS = 700
-_REV64_MAX_L0_RED_STEPS = 900
-_REV64_MAX_DEFAULT_YELLOW_TURNS = 60
-_REV64_MAX_DEFAULT_RED_TURNS = 75
+_REV64_MAX_L0_YELLOW_TURNS = 150
+_REV64_MAX_L0_RED_TURNS = 175
+_REV64_MAX_L0_YELLOW_STEPS = 900
+_REV64_MAX_L0_RED_STEPS = 1050
+_REV64_MAX_DEFAULT_YELLOW_TURNS = 150
+_REV64_MAX_DEFAULT_RED_TURNS = 175
 
 
 def _check_shift_budgets(cfg: dict[str, Any], label: str) -> list[str]:
@@ -155,19 +155,21 @@ def _check_shift_budgets(cfg: dict[str, Any], label: str) -> list[str]:
 
     by_level = sb.get("by_level")
     if isinstance(by_level, dict):
-        l0_cfg = by_level.get("L0")
-        if isinstance(l0_cfg, dict):
-            l0_checks = (
-                ("yellow_turns", _REV64_MAX_L0_YELLOW_TURNS),
-                ("red_turns", _REV64_MAX_L0_RED_TURNS),
-                ("yellow_steps", _REV64_MAX_L0_YELLOW_STEPS),
-                ("red_steps", _REV64_MAX_L0_RED_STEPS),
-            )
-            for key, limit in l0_checks:
-                val = l0_cfg.get(key)
+        tier_checks = (
+            ("yellow_turns", _REV64_MAX_L0_YELLOW_TURNS),
+            ("red_turns", _REV64_MAX_L0_RED_TURNS),
+            ("yellow_steps", _REV64_MAX_L0_YELLOW_STEPS),
+            ("red_steps", _REV64_MAX_L0_RED_STEPS),
+        )
+        for raw_lvl, tier_cfg in by_level.items():
+            norm_lvl = str(raw_lvl).strip().upper()
+            if not norm_lvl or not isinstance(tier_cfg, dict):
+                continue
+            for key, limit in tier_checks:
+                val = tier_cfg.get(key)
                 if isinstance(val, (int, float)) and not isinstance(val, bool) and val > limit:
                     violations.append(
-                        f"{label}.shift_budgets.by_level.L0.{key}={val} (max {limit})"
+                        f"{label}.shift_budgets.by_level.{norm_lvl}.{key}={val} (max {limit})"
                     )
     return violations
 

@@ -8,7 +8,10 @@ Guarantees:
   1. Provider selection: auto | claude-code | codex (with claude_code alias normalized).
   2. Graceful degradation: never crash or block if disabled or CLI is unavailable.
   3. Anti-slop hard cap: max_passes_per_pr = 1 enforced via .ops/peer_review_ledger.jsonl.
-  4. Trivial diff auto-skip: diffs under skip_trivial_under_files or doc-only are skipped.
+  4. Blast-radius / doc-only gating: doc-only diffs are skipped; high-blast-radius
+     diffs (core runtime, hooks, bus, workflows, scripts, security/safety paths)
+     always trigger review regardless of file count; low-blast-radius diffs under
+     skip_trivial_under_files are skipped.
   5. Clean config separation: configured in .ops/fractalpus.json (never touches banned_models).
 """
 from __future__ import annotations
@@ -39,16 +42,93 @@ _DEFAULT_CONFIG = {
     "codex": {
         "enabled": False,
         "cli": "codex",
-        "default_model": "gpt-5.3-codex",
+        "default_model": None,
         "effort": "auto",
     },
     "claude_code": {
         "enabled": False,
         "cli": "claude",
-        "default_model": "claude-opus-4-6",
+        "default_model": None,
         "effort": "auto",
     },
 }
+
+_DOC_ONLY_SUFFIXES: frozenset[str] = frozenset({".md", ".txt", ".rst"})
+_DOCS_DIR_SUFFIXES: frozenset[str] = frozenset({".md", ".txt", ".rst", ".adoc"})
+
+_HIGH_BLAST_RADIUS_PREFIXES: tuple[str, ...] = (
+    "hooks/",
+    "fractalpus/hooks/",
+    "fractalpus-native/hooks/",
+    "fractalpus-native/",
+    "fractalpus/bus/",
+    ".github/workflows/",
+    "fractalpus/",
+    "scripts/",
+)
+_HIGH_BLAST_RADIUS_EXACT: frozenset[str] = frozenset({"scripts/org_bus.py"})
+_HIGH_BLAST_RADIUS_KEYWORDS: tuple[str, ...] = (
+    "safety",
+    "guard",
+    "secret",
+    "auth",
+    "sandbox",
+    "redaction",
+    "kill_switch",
+)
+
+
+def _normalize_diff_path(path: str) -> str:
+    norm = str(path).strip().replace("\\", "/").lower()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def classify_diff_blast_radius(files: Sequence[str]) -> dict[str, Any]:
+    """Classify changed files as doc-only and/or high-blast-radius.
+
+    Returns {"is_doc_only": bool, "is_high_blast_radius": bool, "matched_reasons": list[str]}.
+    """
+    normalized = [_normalize_diff_path(f) for f in files if str(f).strip()]
+    if not normalized:
+        return {
+            "is_doc_only": False,
+            "is_high_blast_radius": False,
+            "matched_reasons": [],
+        }
+
+    matched_reasons: list[str] = []
+    seen_reasons: set[str] = set()
+
+    def _add_reason(reason: str) -> None:
+        if reason not in seen_reasons:
+            seen_reasons.add(reason)
+            matched_reasons.append(reason)
+
+    for p in normalized:
+        if p in _HIGH_BLAST_RADIUS_EXACT:
+            _add_reason(f"exact:{p}")
+        for prefix in _HIGH_BLAST_RADIUS_PREFIXES:
+            if p.startswith(prefix):
+                _add_reason(f"prefix:{prefix}")
+                break
+        for kw in _HIGH_BLAST_RADIUS_KEYWORDS:
+            if kw in p:
+                _add_reason(f"keyword:{kw}")
+
+    is_high_blast_radius = bool(matched_reasons)
+    is_doc_only = False if is_high_blast_radius else all(
+        Path(p).suffix in _DOC_ONLY_SUFFIXES
+        or (p.startswith("docs/") and Path(p).suffix in _DOCS_DIR_SUFFIXES)
+        for p in normalized
+    )
+
+    return {
+        "is_doc_only": is_doc_only,
+        "is_high_blast_radius": is_high_blast_radius,
+        "matched_reasons": matched_reasons,
+    }
 
 SUPPORTED_PROVIDERS = ("claude-code", "codex")
 VALID_PROVIDER_INPUTS = ("auto", "claude-code", "claude_code", "claude", "codex")
@@ -216,6 +296,34 @@ def _get_config_loader() -> Any | None:
     return _load_sibling("config_loader")
 
 
+def _resolve_ssot_default_model(provider_key: str) -> str | None:
+    """Resolve SSOT default model slug from config_loader without duplicating literals."""
+    cfg_loader = _get_config_loader()
+    if cfg_loader is None:
+        return None
+    attr_name = (
+        "MODEL_SLUG_CLAUDE_OPUS_4_6"
+        if provider_key == "claude_code"
+        else "MODEL_SLUG_GPT_5_3_CODEX"
+        if provider_key == "codex"
+        else None
+    )
+    if attr_name:
+        val = getattr(cfg_loader, attr_name, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    fallback_defaults = getattr(cfg_loader, "_FALLBACK_DEFAULTS", None)
+    if isinstance(fallback_defaults, dict):
+        pr_cfg = fallback_defaults.get("peer_reviewers")
+        if isinstance(pr_cfg, dict):
+            prov = pr_cfg.get(provider_key)
+            if isinstance(prov, dict):
+                val = prov.get("default_model")
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return None
+
+
 def _get_claude_portable() -> Any | None:
     return _load_sibling("invoke_claude_portable")
 
@@ -322,7 +430,7 @@ def detect_peer_reviewers(cwd: Path | None = None) -> dict[str, Any]:
     codex_cli = str(codex_cfg.get("cli", _DEFAULT_CONFIG["codex"]["cli"]))
     codex_cli_available = bool(shutil.which(codex_cli)) or (Path(codex_cli).is_file() and os.access(codex_cli, os.X_OK))
     codex_available = codex_cli_available or _can_discover_codex()
-    codex_model = str(codex_cfg.get("default_model", _DEFAULT_CONFIG["codex"]["default_model"]))
+    codex_model = codex_cfg.get("default_model") or _resolve_ssot_default_model("codex")
     codex_effort = str(codex_cfg.get("effort", _DEFAULT_CONFIG["codex"]["effort"]))
 
     # Claude Code info
@@ -330,7 +438,7 @@ def detect_peer_reviewers(cwd: Path | None = None) -> dict[str, Any]:
     claude_cli = str(claude_cfg.get("cli", _DEFAULT_CONFIG["claude_code"]["cli"]))
     claude_cli_available = bool(shutil.which(claude_cli)) or (Path(claude_cli).is_file() and os.access(claude_cli, os.X_OK))
     claude_available = claude_cli_available or _can_discover_claude()
-    claude_model = str(claude_cfg.get("default_model", _DEFAULT_CONFIG["claude_code"]["default_model"]))
+    claude_model = claude_cfg.get("default_model") or _resolve_ssot_default_model("claude_code")
     claude_effort = str(claude_cfg.get("effort", _DEFAULT_CONFIG["claude_code"]["effort"]))
 
     providers = {
@@ -567,8 +675,11 @@ def run_peer_review(
     Guarantees:
       - Graceful Degradation: If no enabled+available provider is found, returns
         status='unavailable_fallback_same_harness', exit_code=0, skipped=True.
-      - Trivial Diff Auto-Skip: If not force and diff has < skip_trivial_under_files
-        or is doc-only, returns status='skipped_trivial_diff', exit_code=0, skipped=True.
+      - Blast-Radius / Doc-Only Gating: If not force, doc-only diffs are skipped with
+        status='skipped_trivial_diff'; high-blast-radius diffs (core runtime, hooks, bus,
+        workflows, scripts, security/safety paths) are NEVER auto-skipped regardless of
+        file count; low-blast-radius diffs with < skip_trivial_under_files are skipped
+        with status='skipped_trivial_diff', exit_code=0, skipped=True.
       - Anti-Slop Hard Cap: Enforces max_passes_per_pr = 1 via .ops/peer_review_ledger.jsonl.
       - Dispatches to invoke_claude_portable (for claude-code) or invoke_astra_portable (for codex).
       - Appends record to .ops/peer_review_ledger.jsonl on successful non-dry-run completion.
@@ -646,27 +757,40 @@ def run_peer_review(
         else:
             eff_diff_hash = "empty_diff"
 
-    # 3. Trivial Diff Auto-Skip
-    is_doc_only = bool(files) and all(Path(f).suffix.lower() in {".md", ".txt", ".rst"} for f in files)
-    is_under_threshold = len(files) < skip_trivial_threshold
+    # 3. Blast-Radius / Doc-Only Gating
+    blast_radius = classify_diff_blast_radius(files)
+    is_doc_only = blast_radius["is_doc_only"]
+    is_high_blast_radius = blast_radius["is_high_blast_radius"]
 
-    if not force and (is_under_threshold or is_doc_only):
-        reason = (
-            f"Diff has {len(files)} file(s) (< {skip_trivial_threshold})"
-            if is_under_threshold
-            else "Diff contains only documentation files (.md, .txt, .rst)"
-        )
-        return {
-            "ok": True,
-            "status": "skipped_trivial_diff",
-            "skipped": True,
-            "exit_code": 0,
-            "reason": reason,
-            "files": files,
-            "diff_hash": eff_diff_hash,
-            "provider": chosen_provider,
-            "dry_run": dry_run,
-        }
+    if not force:
+        if is_high_blast_radius:
+            pass
+        elif is_doc_only:
+            return {
+                "ok": True,
+                "status": "skipped_trivial_diff",
+                "skipped": True,
+                "exit_code": 0,
+                "reason": "Diff contains only documentation files (.md, .txt, .rst)",
+                "files": files,
+                "diff_hash": eff_diff_hash,
+                "blast_radius": blast_radius,
+                "provider": chosen_provider,
+                "dry_run": dry_run,
+            }
+        elif len(files) < skip_trivial_threshold:
+            return {
+                "ok": True,
+                "status": "skipped_trivial_diff",
+                "skipped": True,
+                "exit_code": 0,
+                "reason": f"Low-blast-radius diff has {len(files)} file(s) (< {skip_trivial_threshold})",
+                "files": files,
+                "diff_hash": eff_diff_hash,
+                "blast_radius": blast_radius,
+                "provider": chosen_provider,
+                "dry_run": dry_run,
+            }
 
     # 4. Anti-Slop Hard Cap
     ledger_path = eff_cwd / ".ops" / "peer_review_ledger.jsonl"
@@ -687,7 +811,7 @@ def run_peer_review(
         }
 
     # 5. Resolve model, effort, and review prompt
-    eff_model = model or prov_info.get("default_model") or ("claude-opus-4-6" if chosen_provider == "claude-code" else "gpt-5.3-codex")
+    eff_model = model or prov_info.get("default_model") or _resolve_ssot_default_model(provider_key)
     eff_effort = effort or prov_info.get("effort") or "auto"
 
     if prompt and prompt.strip():
@@ -725,6 +849,9 @@ def run_peer_review(
     output_text: str | None = None
     summary_text: str | None = None
     error_msg: str | None = None
+    dispatcher_skipped = False
+    dispatcher_status: str | None = None
+    dispatcher_reason: str | None = None
 
     if chosen_provider == "claude-code":
         claude_mod = _get_claude_portable()
@@ -752,6 +879,10 @@ def run_peer_review(
             output_text = receipt.result_text
             summary_text = receipt.result_text
             error_msg = receipt.error
+            if bool(getattr(receipt, "skipped", False)):
+                dispatcher_skipped = True
+                dispatcher_status = str(getattr(receipt, "status", None) or "skipped")
+                dispatcher_reason = getattr(receipt, "reason", None)
         except Exception as exc:
             exit_code = 1
             error_msg = f"Failed to dispatch Claude review: {exc}"
@@ -792,8 +923,13 @@ def run_peer_review(
                 if meta_file.is_file():
                     try:
                         meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                        if isinstance(meta, dict) and meta.get("error"):
-                            error_msg = str(meta["error"])
+                        if isinstance(meta, dict):
+                            if meta.get("error"):
+                                error_msg = str(meta["error"])
+                            if bool(meta.get("skipped")):
+                                dispatcher_skipped = True
+                                dispatcher_status = str(meta.get("status") or "skipped")
+                                dispatcher_reason = meta.get("reason")
                     except Exception:
                         pass
             except Exception as exc:
@@ -811,7 +947,29 @@ def run_peer_review(
 
     elapsed_s = round(time.monotonic() - t0, 3)
 
-    # 8. Record completed pass in ledger on success
+    # 8. Record completed pass in ledger on success (never for skipped dispatches)
+    if exit_code == 0 and dispatcher_skipped:
+        skipped_result: dict[str, Any] = {
+            "ok": True,
+            "status": dispatcher_status or "skipped",
+            "exit_code": 0,
+            "skipped": True,
+            "provider": chosen_provider,
+            "model": eff_model,
+            "effort": eff_effort,
+            "elapsed_s": elapsed_s,
+            "summary": summary_text,
+            "output": output_text,
+            "error": error_msg,
+            "pr": pr,
+            "diff_hash": eff_diff_hash,
+            "files": files,
+            "dry_run": False,
+        }
+        if dispatcher_reason is not None:
+            skipped_result["reason"] = dispatcher_reason
+        return skipped_result
+
     if exit_code == 0:
         ledger_record = {
             "timestamp": datetime.now(timezone.utc).isoformat(),

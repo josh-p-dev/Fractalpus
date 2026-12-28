@@ -20,6 +20,10 @@ from fractalpus.specialization.constants import (
     _MIN_OVERLAY_CHARS,
 )
 from fractalpus.specialization.firewall import _check_overlay_boundary_firewall
+from fractalpus.squads.personality_chemistry import (
+    get_squad_chemistry,
+    render_chemistry_overlay,
+)
 
 
 __all__ = [
@@ -80,6 +84,7 @@ class _CatalogSpec:
     stack_tokens: tuple[str, ...] = ()
     task_families: tuple[str, ...] = ()
     is_specialist_overlay: bool = False
+    specialist_role: str = ""
 
 
 _RAW_CATALOG_SPECS: tuple[_CatalogSpec, ...] = (
@@ -575,6 +580,107 @@ _RAW_CATALOG_SPECS: tuple[_CatalogSpec, ...] = (
         is_specialist_overlay=True,
     ),
     _CatalogSpec(
+        squad_id="swarm-showrunner-squad",
+        display_name="Swarm Broadcast Showrunner Squad",
+        domain_signature="swarm-showrunner",
+        base_role="builder",
+        specialist_role="showrunner",
+        archetype_id="swarm_showrunner",
+        overlay_id="speciated-swarm-showrunner-v1",
+        instructions_delta=(
+            "Translate raw org reality into vivid 30,000-foot broadcast narratives "
+            "with Maya (a_1) and Leo (a_2 E+ A- C+ N- O+ Synthesizer). Ban spoken PR "
+            "or issue numbers, CLI flags, PATH variables, and hallucinated backstories, "
+            "and audit the full script end-to-end before shipping."
+        ),
+        verification_invariants=(
+            "script contains zero spoken PR/issue numbers, CLI flags, or PATH variables",
+            "dyadic Maya (a_1) and Leo (a_2 E+ A- C+ N- O+) arc verified end-to-end",
+            "broadcast audio/text reviewed against Founder taste bar",
+        ),
+        path_tokens=("podcast", "broadcast", "showrunner", "humanizer", "narrative"),
+        title_tokens=("podcast", "showrunner", "broadcast", "episode", "narrative", "maya", "leo"),
+        stack_tokens=("podcast", "showrunner", "kokoro"),
+        task_families=("swarm_showrunner", "showrunner", "podcast", "broadcast"),
+        is_specialist_overlay=True,
+    ),
+    _CatalogSpec(
+        squad_id="asymmetric-bounty-squad",
+        display_name="Asymmetric Security Strike Squad",
+        domain_signature="asymmetric-bounty",
+        base_role="verifier",
+        specialist_role="bounty_hunter",
+        archetype_id="asymmetric_bounty",
+        overlay_id="speciated-asymmetric-bounty-v1",
+        instructions_delta=(
+            "Hunt <30d fresh diffs, proxy-vs-git bytecode gaps, and cross-contract "
+            "economic seams with an adversarial E+ A- C+ N- O+ stance. Reject "
+            "picked-over boilerplate and informational noise, prove 256-bit invariants "
+            "or honest UNSAT, and ship only failing-to-passing local PoCs."
+        ),
+        verification_invariants=(
+            "every finding ships with a deterministic failing-to-passing local PoC",
+            "exact 256-bit arithmetic and proxy-vs-git bytecode invariants verified",
+            "zero informational noise or inflated severity claims",
+        ),
+        extensions=(".sol", ".vy"),
+        path_tokens=("bounty", "exploit", "contracts", "defi", "solidity", "foundry", "z3"),
+        title_tokens=("bounty", "exploit", "poc", "defi", "solidity", "bytecode", "eip1967", "z3"),
+        stack_tokens=("foundry", "hardhat", "z3", "solidity"),
+        task_families=("asymmetric_bounty", "bounty_hunter", "formal_prover", "defi_security"),
+        is_specialist_overlay=True,
+    ),
+    _CatalogSpec(
+        squad_id="oss-bounty-closer-squad",
+        display_name="OSS Fast-Cash Closer Squad",
+        domain_signature="oss-bounty-closer",
+        base_role="builder",
+        specialist_role="oss_diplomat",
+        archetype_id="oss_bounty_closer",
+        overlay_id="speciated-oss-bounty-closer-v1",
+        instructions_delta=(
+            "Craft minimal, idiomatic, zero-slop upstream fixes that external "
+            "maintainers merge on first sight. Match upstream conventions natively, "
+            "avoid drive-by refactors, and pair every escrowed bounty fix with a "
+            "crisp failing-to-passing regression test."
+        ),
+        verification_invariants=(
+            "failing-to-passing regression test reproduces issue before fix and passes after",
+            "diff stays surgical with zero drive-by refactors or AI boilerplate",
+            "upstream lint and test conventions pass cleanly",
+        ),
+        path_tokens=("upstream", "oss", "contrib", "pr"),
+        title_tokens=("oss", "upstream", "maintainer", "escrowed", "bounty", "closer", "diplomat"),
+        stack_tokens=("oss", "upstream"),
+        task_families=("oss_bounty_closer", "oss_diplomat", "upstream_pr"),
+        is_specialist_overlay=True,
+    ),
+    _CatalogSpec(
+        squad_id="ghost-hands-live-squad",
+        display_name="Ghost Hands Live Actuation Squad",
+        domain_signature="ghost-hands-live",
+        base_role="builder",
+        specialist_role="ghost_hands_operator",
+        archetype_id="ghost_hands_live",
+        overlay_id="speciated-ghost-hands-live-v1",
+        instructions_delta=(
+            "Drive real GhostHands headed browsers and native desktop apps under "
+            "Standing Authority (auto_dual / persistent_swarm) end-to-end. Reject "
+            "static-HTML simulation mockups, keep captures local in .ops/captures/, "
+            "and stop fail-closed only at real CAPTCHA, Turnstile, MFA, KYC, or spend walls."
+        ),
+        verification_invariants=(
+            "real headed-browser or desktop actuation receipt recorded end-to-end",
+            "zero static-HTML simulation mockups substituted for live surfaces",
+            "zero local captures staged in git and Tier B walls respected fail-closed",
+        ),
+        path_tokens=("ghost_hands", "cul", "desktop", "actuation", "headed"),
+        title_tokens=("ghost_hands", "ghost", "hands", "actuation", "desktop", "headed", "turnstile"),
+        stack_tokens=("ghost_hands", "cul", "playwright"),
+        task_families=("ghost_hands_live", "ghost_hands_operator", "desktop_actuation"),
+        is_specialist_overlay=True,
+    ),
+    _CatalogSpec(
         squad_id="polyglot-swe-squad",
         display_name="Polyglot SWE Squad",
         domain_signature="polyglot-swe",
@@ -674,6 +780,7 @@ def _build_validated_catalog() -> tuple[dict[str, Any], ...]:
                 "display_name": spec.display_name,
                 "domain_signature": spec.domain_signature,
                 "base_role": base_role,
+                "specialist_role": spec.specialist_role or base_role,
                 "archetype_id": spec.archetype_id,
                 "overlay_id": spec.overlay_id,
                 "instructions_delta": spec.instructions_delta,
@@ -700,6 +807,7 @@ def _clone_catalog_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
         "display_name": str(entry["display_name"]),
         "domain_signature": str(entry["domain_signature"]),
         "base_role": str(entry["base_role"]),
+        "specialist_role": str(entry.get("specialist_role") or entry["base_role"]),
         "archetype_id": str(entry["archetype_id"]),
         "overlay_id": str(entry["overlay_id"]),
         "instructions_delta": str(entry["instructions_delta"]),
@@ -1058,21 +1166,37 @@ def match_lane_to_speciated_squad(
         match_source: str,
         verification_invariants: Sequence[str] | None = None,
     ) -> dict[str, Any]:
+        squad_id = str(entry["squad_id"])
         base_role = _normalize_base_role(str(entry["base_role"]))
+        specialist_role = str(entry.get("specialist_role") or base_role)
         overlay_id = str(entry["overlay_id"])
-        instructions_delta = str(entry["instructions_delta"])
+        base_delta = str(entry["instructions_delta"]).strip()
+        chemistry = get_squad_chemistry(squad_id)
+        remaining_budget = _MAX_OVERLAY_CHARS - len(base_delta) - 1
+        if remaining_budget >= 140:
+            chem_overlay = render_chemistry_overlay(squad_id, max_chars=remaining_budget)
+            instructions_delta = f"{base_delta} {chem_overlay}"
+        else:
+            compact_chem = (
+                f" Chemistry[{chemistry.squad_id}]: "
+                f"Synthesizer={chemistry.synthesizer_callsign}(E+ A- C+ N- O+)."
+            )
+            if len(base_delta) + len(compact_chem) <= _MAX_OVERLAY_CHARS:
+                instructions_delta = f"{base_delta}{compact_chem}"
+            else:
+                instructions_delta = base_delta[:_MAX_OVERLAY_CHARS].rstrip()
         allowed, violations, receipt_sha = _check_overlay_boundary_firewall(
             overlay_id,
             instructions_delta,
             metadata={
                 "role": base_role,
                 "max_chars": _MAX_OVERLAY_CHARS,
-                "squad_id": str(entry["squad_id"]),
+                "squad_id": squad_id,
             },
         )
         if not allowed:
             raise ValueError(
-                f"Selected squad {entry['squad_id']!r} failed firewall: {violations}"
+                f"Selected squad {squad_id!r} failed firewall: {violations}"
             )
         invariants = (
             list(verification_invariants)
@@ -1084,24 +1208,26 @@ def match_lane_to_speciated_squad(
             consumer_id="squads.lane_matcher_consumer",
             activation_mechanism="fractalpus.squads.catalog:match_lane_to_speciated_squad",
             before=f"unmatched_lane:{lane_title[:48]}",
-            after=f"matched:{entry['squad_id']}:{match_source}",
-            receipt_id=f"match:{entry['squad_id']}:{receipt_sha[:12]}",
+            after=f"matched:{squad_id}:{match_source}",
+            receipt_id=f"match:{squad_id}:{receipt_sha[:12]}",
             effective=True,
             detail={
-                "squad_id": str(entry["squad_id"]),
+                "squad_id": squad_id,
                 "match_source": match_source,
                 "match_score": round(float(match_score), 4),
                 "is_stage0_strangler": bool(is_stage0_strangler),
             },
         )
         return {
-            "squad_id": str(entry["squad_id"]),
+            "squad_id": squad_id,
             "display_name": str(entry["display_name"]),
             "domain_signature": str(entry["domain_signature"]),
             "base_role": base_role,
+            "specialist_role": specialist_role,
             "archetype_id": str(entry["archetype_id"]),
             "overlay_id": overlay_id,
             "instructions_delta": instructions_delta,
+            "personality_chemistry": chemistry.to_dict(),
             "firewall_allowed": True,
             "firewall_receipt_sha256": receipt_sha,
             "match_score": round(float(match_score), 4),

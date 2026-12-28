@@ -133,7 +133,7 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 
 Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x10 (50-pair) with `mutation_verifier` and `blood_worker`.
 - **5 Levels (`pcp/levels/*.md`):** `l0`, `l1`, `l2`, `l3`, `worker`.
-- **10 Core Roles (`pcp/roles/*.md`):** `architect`, `blood_worker`, `builder`, `chief_of_staff`, `coordinator`, `integrator`, `mutation_verifier`, `researcher`, `skeptic`, `verifier`.
+- **16 Core Roles (`pcp/roles/*.md`):** `architect`, `blood_worker`, `bounty_hunter`, `builder`, `chief_of_staff`, `coordinator`, `formal_prover`, `ghost_hands_operator`, `integrator`, `mutation_verifier`, `oss_diplomat`, `researcher`, `showrunner`, `skeptic`, `taste_critic`, `verifier`.
 - **Composition:** `Base + Level + Role + Project + Pins`. `models.role_overrides` defaults to `{}` (Rev 40 QualityMaxx defaults: `l0=gemini-4-neon-xhigh`, `l1=gemini-4-neon-high`, `l2=gemini-4-neon-medium`, `l3=gemini-helium-high`, `l3_subagent`/`worker`/`subagent=gemini-helium-medium`, `peer_sniper=gemini-4-neon-medium`; banned universal: `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`).
 
 <!-- FRACTALPUS:AUTOGEN:START -->

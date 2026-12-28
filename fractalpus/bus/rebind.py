@@ -160,6 +160,10 @@ def rebind_children(
     shifts_dir: str = "",
     repo_root: str = "",
     slot: str = "",
+    rotation_seq: int | None = None,
+    expected_rotation_seq: int | None = None,
+    logical_role: str = "",
+    force: bool = False,
 ) -> tuple[dict[str, Any], int]:
     ob = resolve_org_bus()
     ops_hint = (
@@ -171,6 +175,8 @@ def rebind_children(
     warnings: list[str] = []
     skipped_manifests: list[str] = []
     skipped_invalid_cards: list[dict[str, str]] = []
+    fenced_rotation_seq: int | None = None
+    fenced_logical_role = ""
     for target_cid in (new_parent_cid, from_parent_cid):
         if str(target_cid or "").strip():
             w = ob._warn_non_uuid_cid(target_cid, context="rebind")
@@ -233,6 +239,101 @@ def rebind_children(
                 "skipped_manifests": skipped_manifests,
                 "skipped_invalid_cards": skipped_invalid_cards,
             }, 2
+
+    # Monotonic @l0 / logical role fencing check (fail closed before touching shift cards).
+    clean_logical_role = str(logical_role or "").strip()
+    clean_from_cid = str(from_parent_cid or "").strip()
+    clean_new_cid = str(new_parent_cid or "").strip()
+    try:
+        from fractalpus.comms.directory import (
+            StaleFencingTokenError,
+            load_directory,
+            rebind_logical_role,
+        )
+
+        target_role_key = clean_logical_role
+        dir_snapshot = (
+            load_directory(ops_dir=ops_hint)
+            if (ops_hint is not None or clean_logical_role or clean_from_cid)
+            else None
+        )
+        l0_entry = (
+            dir_snapshot.get("entries", {}).get("@l0")
+            if isinstance(dir_snapshot, dict) and isinstance(dir_snapshot.get("entries"), dict)
+            else None
+        )
+        if not target_role_key and clean_from_cid and isinstance(l0_entry, dict):
+            l0_cid = str(l0_entry.get("conversation_id") or "").strip()
+            l0_prev = [str(c).strip() for c in (l0_entry.get("previous_cids") or []) if str(c).strip()]
+            if clean_from_cid == l0_cid or clean_from_cid in l0_prev:
+                target_role_key = "@l0"
+
+        if target_role_key and clean_new_cid:
+            fenced_logical_role = target_role_key
+            if dry_run:
+                entries = dir_snapshot.get("entries", {}) if isinstance(dir_snapshot, dict) else {}
+                cur_entry = entries.get(target_role_key) if isinstance(entries, dict) else None
+                if isinstance(cur_entry, dict):
+                    cur_cid = str(cur_entry.get("conversation_id") or "").strip()
+                    cur_seq = int(cur_entry.get("rotation_seq") or 0)
+                    cur_prev = [str(c).strip() for c in (cur_entry.get("previous_cids") or []) if str(c).strip()]
+                    if expected_rotation_seq is not None and cur_seq != expected_rotation_seq and not force:
+                        raise StaleFencingTokenError(
+                            f"Expected rotation_seq {expected_rotation_seq} for {target_role_key}, current is {cur_seq}"
+                        )
+                    if rotation_seq is not None and rotation_seq <= cur_seq and not force:
+                        raise StaleFencingTokenError(
+                            f"Stale rotation_seq {rotation_seq} for {target_role_key} (current={cur_seq})"
+                        )
+                    if clean_from_cid and cur_cid and cur_cid != clean_from_cid and not force:
+                        raise StaleFencingTokenError(
+                            f"Active lease mismatch for {target_role_key}: from_parent={clean_from_cid!r}, current={cur_cid!r}"
+                        )
+                    if clean_new_cid in cur_prev and not force:
+                        raise StaleFencingTokenError(
+                            f"Retired/superseded CID {clean_new_cid!r} cannot reclaim {target_role_key} (active={cur_cid!r})"
+                        )
+                    fenced_rotation_seq = rotation_seq if rotation_seq is not None else cur_seq + 1
+                else:
+                    if expected_rotation_seq is not None and not force:
+                        raise StaleFencingTokenError(
+                            f"Expected rotation_seq {expected_rotation_seq} for {target_role_key}, entry does not exist"
+                        )
+                    fenced_rotation_seq = rotation_seq if rotation_seq is not None else 1
+            else:
+                fenced_entry = rebind_logical_role(
+                    target_role_key,
+                    clean_new_cid,
+                    old_cid=(clean_from_cid or None),
+                    slot=(str(slot or "").strip() or None),
+                    rotation_seq=rotation_seq,
+                    expected_rotation_seq=expected_rotation_seq,
+                    force=force,
+                    ops_dir=ops_hint,
+                )
+                raw_rot = fenced_entry.get("rotation_seq")
+                if raw_rot is not None:
+                    fenced_rotation_seq = int(raw_rot)
+    except ValueError as exc:
+        _emit_bus_decision_effect(
+            action="rebind_children",
+            consumer_id="org_bus.rebind_consumer",
+            activation_mechanism="fractalpus.bus.rebind:rebind_children",
+            before=f"from:{clean_from_cid or 'any'}",
+            after="error:fencing_rejected",
+            receipt_id=f"rebind:{clean_new_cid or clean_from_cid or 'unknown'}:fencing",
+            effective=False,
+            ops_dir=ops_hint,
+        )
+        return {
+            "action": "rebind",
+            "error": str(exc),
+            "fencing_error": True,
+            "logical_role": fenced_logical_role or clean_logical_role,
+            "rebound": [],
+            "skipped_manifests": skipped_manifests,
+            "skipped_invalid_cards": skipped_invalid_cards,
+        }, 2
 
     def _check_done_with_active(
         dp: pathlib.Path, *, expected_cid: str, expected_slot: str
@@ -391,6 +492,10 @@ def rebind_children(
     if isinstance(enriched, dict):
         enriched["skipped_manifests"] = skipped_manifests
         enriched["skipped_invalid_cards"] = skipped_invalid_cards
+        if fenced_logical_role:
+            enriched["logical_role"] = fenced_logical_role
+        if fenced_rotation_seq is not None:
+            enriched["rotation_seq"] = fenced_rotation_seq
         if warnings:
             existing_warnings = list(enriched.get("warnings") or [])
             enriched["warnings"] = existing_warnings + warnings
@@ -441,6 +546,10 @@ def cmd_rebind(args: argparse.Namespace) -> int:
         shifts_dir=shifts_dir,
         repo_root=repo_root,
         slot=str(getattr(args, "slot", "") or ""),
+        rotation_seq=getattr(args, "rotation_seq", None),
+        expected_rotation_seq=getattr(args, "expected_rotation_seq", None),
+        logical_role=str(getattr(args, "logical_role", "") or ""),
+        force=bool(getattr(args, "force", False)),
     )
     rebound_list = (
         result.get("rebound")
@@ -724,6 +833,10 @@ def register_rebind_commands(subparsers, org_bus_mod=None):
     p_rebind.add_argument("--shifts-dir", default="")
     p_rebind.add_argument("--repo-root", default="")
     p_rebind.add_argument("--slot", default="")
+    p_rebind.add_argument("--rotation-seq", type=int, default=None, help="Explicit monotonic fencing token (>= 1) for logical role rebind")
+    p_rebind.add_argument("--expected-rotation-seq", type=int, default=None, help="CAS expected current rotation_seq for logical role rebind")
+    p_rebind.add_argument("--logical-role", default="", help="Optional logical directory role key (e.g. @l0) to fence atomically during rebind")
+    p_rebind.add_argument("--force", action="store_true", help="Override fencing token checks during emergency recovery")
     p_rebind.add_argument("--json", action="store_true", help="No-op compat flag; stdout is always JSON")
     p_rebind.set_defaults(func=_cmd_rebind)
 

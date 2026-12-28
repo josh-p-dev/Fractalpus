@@ -493,7 +493,7 @@ test "staleness: state file and directory failures deny edits" {
         let art = td.path().replace("\\", "/")
         let state = join_path(art, "scratch/.fractalpus_shift_state.json")
         std.sys.Fs.make_dir_all(state)?
-        assert !sg_write_state_atomic(state, "{}")
+        assert !(sg_write_state_atomic(state, "{}") is .Ok)
 
         // Skip directory preparation to force the write itself to fail after
         // a successful missing-state lookup, even with elevated permissions.
@@ -908,5 +908,73 @@ test "staleness: evaluate_staleness_banner resolves tier from bus_directory.json
         let b2 = evaluate_staleness_banner(r2, e2)
         assert b2.contains("level=L2")
         assert !b2.contains("level=L0")
+    }
+}
+
+// =========================================================================
+// 18. Transient Windows I/O classification, SgWriteResult, and fail-closed invariants (#3616)
+// =========================================================================
+
+test "staleness: transient IoKind classification distinguishes sharing contention from fatal errors" {
+    assert sg_is_transient_io_kind(.WouldBlock)
+    assert sg_is_transient_io_kind(.Denied)
+    assert sg_is_transient_io_kind(.Exists)
+    assert sg_is_transient_io_kind(.Other { code: 5 })
+    assert sg_is_transient_io_kind(.Other { code: 32 })
+    assert sg_is_transient_io_kind(.Other { code: 33 })
+    assert sg_is_transient_io_kind(.Other { code: 11 })
+    assert sg_is_transient_io_kind(.Other { code: 35 })
+
+    assert !sg_is_transient_io_kind(.NotFound)
+    assert !sg_is_transient_io_kind(.Invalid)
+    assert !sg_is_transient_io_kind(.Other { code: 2 })
+}
+
+test "staleness: sg_write_state_atomic returns Ok on valid path and Failed on non-transient missing parent" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sg_write_cls")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path().replace("\\", "/")
+
+        let ok_path = join_path(root, "ok.json")
+        assert sg_write_state_atomic(ok_path, "{\"a\":1}") is .Ok
+
+        let bad_path = join_path(root, "nonexistent_parent_3616/state.json")
+        assert sg_write_state_atomic(bad_path, "{\"a\":1}") is .Failed
+    }
+}
+
+test "staleness: invalid mirror entry and non-transient fatal mirror read remain fail-closed" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sg_mirror_failclosed")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let fb_dir = td.path().replace("\\", "/")
+        let cid = "sniper_3616_fc"
+        let safe = sg_sanitize_cid(cid)
+        let stem = "$safe.staleness"
+        let state_path = join_path(fb_dir, "$stem.json")
+        let th = sg_default_thresholds()
+        let persisted = sg_empty_persisted_state()
+        persisted.max_steps = 12
+        persisted.zone = "green"
+
+        // Invalid mirror entry (non-object value) must fail closed.
+        std.sys.write_text(state_path, "{\"$safe\":\"not_an_object\"}")?
+        assert sg_sync_mirror_state(fb_dir, stem, safe, persisted, th, "L1") is .Failed
+        let healthy = SgEvalResult { zone: "green", reasons: [], level: "L1" }
+        let eval_bad = sg_finish_with_mirror(fb_dir, stem, safe, healthy, persisted, th)
+        assert eval_bad.zone == "red"
+        assert eval_bad.reasons[0] == "shift state mirror write failed"
+
+        // Non-transient lock error (missing parent directory) returns .Failed from sg_try_lock_with_retry.
+        let bad_lock = join_path(fb_dir, "missing_dir_3616/test.lock")
+        match sg_try_lock_with_retry(bad_lock) {
+            .Failed => {}
+            .Busy => { assert false }
+            .Acquired(h) => {
+                release_inbox_lock(move h)
+                assert false
+            }
+        }
     }
 }

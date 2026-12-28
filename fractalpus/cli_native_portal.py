@@ -17,7 +17,7 @@ NATIVE_HOTPATH_DOMAINS: tuple[str, ...] = (
 )
 CREATE_NO_WINDOW: int = 0x08000000
 
-_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_POLICY: Any = None
 _YIN_YANG_EXACT: frozenset[str] = frozenset(
     {"--verify-live", "--jev", "--openrouter", "--deepseek", "-h", "--help"}
 )
@@ -30,16 +30,40 @@ _BUS_MONKEYPATCH_MODULES: tuple[str, ...] = (
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 
 
+def _policy() -> Any:
+    """Load ``native_cutover/policy.py`` directly without importing heavy package modules."""
+    global _POLICY
+    if _POLICY is not None:
+        return _POLICY
+    mod = sys.modules.get("fractalpus.native_cutover.policy")
+    if mod is not None:
+        _POLICY = mod
+        return mod
+    import importlib.util
+
+    policy_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "native_cutover",
+        "policy.py",
+    )
+    spec = importlib.util.spec_from_file_location("fractalpus.native_cutover.policy", policy_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load native dispatch policy from {policy_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fractalpus.native_cutover.policy"] = mod
+    spec.loader.exec_module(mod)
+    _POLICY = mod
+    return mod
+
+
 def is_native_disabled() -> bool:
     """Return True when native Blood hot-path routing is explicitly disabled."""
-    return os.environ.get("FRACTALPUS_DISABLE_NATIVE_BLOOD", "").strip().lower() in _TRUTHY
+    return bool(_policy().is_native_blood_disabled())
 
 
 def is_native_first_enabled() -> bool:
     """Return True when native-first routing is enabled and not disabled."""
-    return (not is_native_disabled()) and (
-        os.environ.get("FRACTALPUS_NATIVE_FIRST", "").strip().lower() in _TRUTHY
-    )
+    return bool(_policy().is_native_first_enabled())
 
 
 def has_yin_yang_s1_s2_flags(argv: Sequence[str]) -> bool:
@@ -101,7 +125,7 @@ def _candidate_binary_paths(repo_root: Path | None) -> list[Path]:
         else ("fractalpus-native", "fractalpus-native.exe")
     )
     candidates: list[Path] = []
-    env_bin = os.environ.get("FRACTALPUS_NATIVE_BIN", "").strip()
+    env_bin = os.environ.get(_policy().NATIVE_BIN_ENV, "").strip()
     if env_bin:
         p = Path(env_bin).expanduser()
         if p.is_file():
@@ -156,13 +180,14 @@ def resolve_native_binary(repo_root: Path | None = None) -> tuple[Path | None, s
         return (None, "", "binary_unreadable")
 
     sums_path = exe.parent / "SHA256SUMS.txt"
-    if sums_path.is_file():
-        expected = _lookup_sha256sums(sums_path, exe.name)
-        if expected is not None:
-            if expected != actual_sha256:
-                return (None, actual_sha256, "sha256_mismatch")
-            return (exe, actual_sha256, "verified_sha256sums")
-    return (exe, actual_sha256, "verified_unpinned")
+    if not sums_path.is_file():
+        return (None, actual_sha256, "sha256sums_missing")
+    expected = _lookup_sha256sums(sums_path, exe.name)
+    if expected is None:
+        return (None, actual_sha256, "sha256sums_entry_missing")
+    if expected != actual_sha256:
+        return (None, actual_sha256, "sha256_mismatch")
+    return (exe, actual_sha256, "verified_sha256sums")
 
 
 def _normalize_domain(domain: str) -> str:
@@ -349,38 +374,59 @@ def try_native_cli_hotpath(
 
     domain, forward_args = routed
     resolved_ledger = _resolve_ledger_path(repo_root, ledger_path)
+    policy = _policy()
     exe, sha, reason = resolve_native_binary(repo_root)
-    if exe is None:
-        if explicit_native or reason == "sha256_mismatch":
+    gate = policy.evaluate_native_dispatch_gate(
+        verified=exe is not None,
+        has_binary=exe is not None,
+        tampered=(reason == "sha256_mismatch"),
+        verification_reason=reason,
+    )
+    if not gate.allow_native or exe is None:
+        if explicit_native or gate.tampered:
             _best_effort_record(
                 resolved_ledger, domain=domain, used_native=False,
-                elapsed_ms=0.0, binary_sha256=sha, fallback_reason=reason,
+                elapsed_ms=0.0, binary_sha256=sha, fallback_reason=gate.reason,
             )
         return None
 
     import subprocess
 
     t0 = time.perf_counter()
+    proc: subprocess.CompletedProcess[Any] | None = None
+    os_error_msg: str | None = None
     try:
         proc = subprocess.run([str(exe), *forward_args], check=False, **_win_kwargs())
-    except OSError:
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        _best_effort_record(
-            resolved_ledger, domain=domain, used_native=False,
-            elapsed_ms=elapsed_ms, binary_sha256=sha, fallback_reason="os_error",
-        )
-        return None
+    except OSError as exc:
+        os_error_msg = str(exc)
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    if proc.returncode == 0:
+    outcome = policy.classify_native_process_outcome(
+        returncode=proc.returncode if proc is not None else None,
+        os_error=os_error_msg,
+        fallback_on_nonzero=False,
+    )
+    if outcome.used_native:
         _best_effort_record(
             resolved_ledger, domain=domain, used_native=True,
             elapsed_ms=elapsed_ms, binary_sha256=sha,
         )
         return 0
+    if os_error_msg is not None:
+        _best_effort_record(
+            resolved_ledger, domain=domain, used_native=False,
+            elapsed_ms=elapsed_ms, binary_sha256=sha, fallback_reason="os_error",
+        )
+        return None
+    if outcome.should_fallback or proc is None:
+        _best_effort_record(
+            resolved_ledger, domain=domain, used_native=False,
+            elapsed_ms=elapsed_ms, binary_sha256=sha, fallback_reason=outcome.reason,
+        )
+        return None
 
     _best_effort_record(
         resolved_ledger, domain=domain, used_native=False,
-        elapsed_ms=elapsed_ms, binary_sha256=sha, fallback_reason=f"native_exit_{proc.returncode}",
+        elapsed_ms=elapsed_ms, binary_sha256=sha, fallback_reason=outcome.reason,
     )
     return int(proc.returncode)

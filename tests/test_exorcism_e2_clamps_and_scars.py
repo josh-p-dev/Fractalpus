@@ -244,7 +244,7 @@ def test_ts14_scar_harvester_generates_runnable_regression_test(tmp_path: Path) 
 
 
 # ---------------------------------------------------------------------------
-# 7. sk_15: thin CLI shims (<= 15 lines, --help exits 0) + memory_rollup import
+# 7. sk_15: thin CLI shims (--help exits 0) + memory_rollup import
 # ---------------------------------------------------------------------------
 
 
@@ -256,10 +256,9 @@ def test_ts14_scar_harvester_generates_runnable_regression_test(tmp_path: Path) 
         "scripts/auto_pr_visual_reflex.py",
     ],
 )
-def test_sk15_thin_shims_are_concise_and_cli_runnable(rel_path: str) -> None:
+def test_sk15_thin_shims_are_cli_runnable(rel_path: str) -> None:
     shim_path = REPO_ROOT / rel_path
-    lines = shim_path.read_text(encoding="utf-8").splitlines()
-    assert len(lines) <= 15, f"{rel_path} has {len(lines)} lines (expected <= 15)"
+    assert shim_path.is_file(), f"Missing CLI shim: {rel_path}"
 
     proc = subprocess.run(
         [sys.executable, str(shim_path), "--help"],

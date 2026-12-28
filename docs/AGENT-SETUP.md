@@ -184,6 +184,7 @@ Key nested v3 surfaces:
 | `fractalpus blackboard` | `[--state-dir <dir>] [--json]` | Inspect `StigmergicBlackboard` and `CausalGraveyard` state |
 | `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | Jira-grade GitHub Epics, native Sub-Issues, status transitions, self-healing drift audit, and wave plan application |
 | `fractalpus consent-onboarding` | `[options]` | Universal consent-first onboarding discovery CLI |
+| `fractalpus do` | `"<intent>" [--path P ...] [--dry-run] [--no-auto-compose] [--escape-reason R] [--json]` \| `stage --status\|--promote\|--demote` | Thin cellular S0/S1/S2 intent router with HMAC-signed `do.receipt.v1` receipts, circuit-breaker pin rollback, and `<100ms` stage demotion |
 | `fractalpus gh-portal` | `plan`, `screen`, `file-issue`, `mint-epic` | Composable 3-gear GitHub Issues & Mega-Epics organ (Blood S0 scrubber/validator + Jev S1 dedup/atomicity + DeepSeek S2 planner) |
 | `fractalpus hunt-smartscripts` | `scan\|synthesize\|tune-jev\|reflex-check` | Autonomic repo-specific SmartScript hunter, gravity-well composition reflex, and Jev 1.16.0 empirical tuner |
 | `fractalpus intervention-credit` | `[options]` | SS-31 intervention-aware credit attribution CLI |

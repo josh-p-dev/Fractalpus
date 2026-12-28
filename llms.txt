@@ -84,6 +84,7 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 - `fractalpus rsi` | `fractalpus shadow-rsi` — autonomous and shadow RSI cycles.
 - `fractalpus graveyard` | `fractalpus scar` (`triage|draft-repro`) — bi-temporal Causal Graveyard v2 & scar recall.
 - `fractalpus script` (`record|compile|run|list|inspect|heal|rollback|stats`) | `fractalpus smartscripts` — SmartScripts JIT.
+- `fractalpus do` (`"<intent>"`, `stage --status|--promote|--demote`) — thin `<= 250 LOC` S0/S1/S2 cellular router with signed `do.receipt.v1` receipts and atomic rollback.
 - `fractalpus blackboard` | `fractalpus pheromones` | `fractalpus stigmergy` — stigmergic blackboard, decay ledger, and compiler.
 - `fractalpus capsule` | `fractalpus tablets` — proof-carrying capsules and `FederatedRegistry` tablets.
 - `fractalpus discover` — capability discovery and cross-harness bridge export/drift check.

@@ -1,3 +1,4 @@
+# wiring-exempt: reason=Exorcise P4-C disjoint lane (#3613) owns blood_subtractive_parity_gate.py; CI workflow and sovereign/__init__.py wiring queued in post-merge integration wave expiry=2027-03-31
 """Fail-closed subtractive parity gate for Blood cutover PRs.
 
 Ensures that any PR claiming a Blood parity cutover actually deletes or thins

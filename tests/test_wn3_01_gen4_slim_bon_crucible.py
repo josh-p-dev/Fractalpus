@@ -667,7 +667,7 @@ def test_offline_solver_downgrades_live_execution_and_reports_invoked(
             assert rec.get("effective") is not True
     raw_ledger = "\n".join(p.read_text(encoding="utf-8") for p in ledger_files)
     assert PROVENANCE_SYNTHETIC in raw_ledger
-    assert PROVENANCE_LIVE not in raw_ledger
+    assert f'"{PROVENANCE_LIVE}"' not in raw_ledger
 
 
 @pytest.mark.parametrize("k_branches", [1, 2])

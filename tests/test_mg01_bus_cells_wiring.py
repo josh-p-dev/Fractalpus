@@ -396,7 +396,9 @@ def test_cs_transport_cell_wiring(
         )
         ok_resp = cs_transport_cell.call_cs("Ping", {"hello": "world"})
         assert ok_resp == {"ok": True}
-        _assert_paired_effective(
+        # call_cs is classified as RPC plumbing (plumbing_receipt_cannot_earn_credit),
+        # so it emits invoked-only telemetry with operational_credit == 0.0.
+        _assert_invoked_only(
             _events_for(ops_dir, organ, "call_cs"),
             organ_id=organ,
             action="call_cs",

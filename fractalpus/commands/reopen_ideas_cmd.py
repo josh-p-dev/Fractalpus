@@ -9,8 +9,6 @@ import sys
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.pilots.reopen_ideas import scan_and_ingest, status_summary
-from fractalpus.reopen_radar import DEFAULT_STORE_REL
 
 _UNIFIED_HELP = """\
 usage: fractalpus reopen-ideas <subcommand> [options]
@@ -35,6 +33,8 @@ class _ReopenIdeasParser(argparse.ArgumentParser):
 
 
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
+    from fractalpus.reopen_radar.models import DEFAULT_STORE_REL
+
     parser.add_argument(
         "--repo-root",
         default=".",
@@ -53,6 +53,8 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _handle_scan(argv: list[str]) -> int:
+    from fractalpus.pilots.reopen_ideas import scan_and_ingest
+
     parser = _ReopenIdeasParser(prog="fractalpus reopen-ideas scan")
     _add_common_args(parser)
     parser.add_argument(
@@ -89,6 +91,8 @@ def _handle_scan(argv: list[str]) -> int:
 
 
 def _handle_status(argv: list[str]) -> int:
+    from fractalpus.pilots.reopen_ideas import status_summary
+
     parser = _ReopenIdeasParser(prog="fractalpus reopen-ideas status")
     _add_common_args(parser)
     args = parser.parse_args(argv)

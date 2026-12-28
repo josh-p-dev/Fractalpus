@@ -543,10 +543,25 @@ def _try_optional_organ(
     }
 
 
-def _has_explicit_override_module(candidates: tuple[str, ...]) -> bool:
+def _has_explicit_override_module(
+    candidates: tuple[str, ...],
+    *,
+    ignore_real_packages: tuple[str, ...] = (),
+) -> bool:
     import sys
 
-    return any(name in sys.modules for name in candidates)
+    ignored = frozenset(ignore_real_packages)
+    for name in candidates:
+        if name not in sys.modules:
+            continue
+        mod = sys.modules[name]
+        # Treat injected fakes (None or synthetic modules without __file__) as
+        # explicit overrides, but ignore incidental imports of the real package
+        # so global import order cannot silently switch MCP backends/stores.
+        if name in ignored and mod is not None and getattr(mod, "__file__", None):
+            continue
+        return True
+    return False
 
 
 def _handle_epistemic_tablets(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
@@ -636,8 +651,35 @@ def _handle_epistemic_tablets(args: dict[str, Any], repo_root: Path) -> dict[str
 
 def _handle_reopen_radar(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     overrides = ("fractalpus.reopen_radar", "fractalpus.vitals.reopen_radar")
-    if _has_explicit_override_module(overrides):
+    if _has_explicit_override_module(overrides, ignore_real_packages=("fractalpus.reopen_radar",)):
         return _try_optional_organ(overrides, "reopen_radar", args, repo_root)
+
+    action = str(args.get("action") or "status").strip().lower()
+    params = args.get("params") or {}
+    if not isinstance(params, dict):
+        raise MCPToolError("Field 'params' must be a JSON object.")
+
+    # Route explicitly by caller intent / existing repo store rather than
+    # incidental sys.modules import order.
+    effective_action = str(params.get("action") or action).strip().lower()
+    raw_store_arg = params.get("store_path")
+    has_explicit_radar_store = (
+        isinstance(raw_store_arg, str)
+        and Path(raw_store_arg).name == "reopen_radar.jsonl"
+    )
+    wants_radar_engine = (
+        effective_action in {"evaluate", "register", "reopen"}
+        or any(k in params for k in ("hypothesis_id", "metrics", "conditions"))
+        or has_explicit_radar_store
+        or (
+            raw_store_arg is None
+            and (repo_root / ".ops" / "reopen_radar.jsonl").is_file()
+            and not (repo_root / ".ops" / "reopen_triggers.jsonl").is_file()
+        )
+    )
+    if wants_radar_engine:
+        return _try_optional_organ(("fractalpus.reopen_radar",), "reopen_radar", args, repo_root)
+
     try:
         from fractalpus.epistemic.reopen_triggers import ReopenTriggerRegistry
     except ImportError:
@@ -652,10 +694,6 @@ def _handle_reopen_radar(args: dict[str, Any], repo_root: Path) -> dict[str, Any
             "repo_root": str(repo_root),
         }
 
-    action = str(args.get("action") or "status").strip().lower()
-    params = args.get("params") or {}
-    if not isinstance(params, dict):
-        raise MCPToolError("Field 'params' must be a JSON object.")
     raw_store = params.get("store_path", ".ops/reopen_triggers.jsonl")
     store_path = validate_safe_repo_path(raw_store, repo_root, allow_none=False)
     registry = ReopenTriggerRegistry(store_path)

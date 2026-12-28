@@ -9,17 +9,6 @@ import sys
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.reopen_radar import (
-    DEFAULT_STORE_REL,
-    ReopenRadarRegistry,
-    TriggerCondition,
-    challenges as api_challenges,
-    evaluate as api_evaluate,
-    list_hypotheses as api_list,
-    register as api_register,
-    reopen as api_reopen,
-    status as api_status,
-)
 
 _UNIFIED_HELP = """\
 usage: fractalpus reopen-radar <subcommand> [options]
@@ -66,6 +55,8 @@ def _coerce_threshold(raw: str) -> Any:
 
 def _parse_condition(spec: str) -> dict[str, Any]:
     """Parse ``METRIC:OP:VALUE`` into a TriggerCondition dict."""
+    from fractalpus.reopen_radar import TriggerCondition
+
     parts = spec.split(":", 2)
     if len(parts) != 3:
         raise ValueError(
@@ -108,6 +99,8 @@ def _emit(payload: dict[str, Any], as_json: bool) -> None:
 
 
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
+    from fractalpus.reopen_radar import DEFAULT_STORE_REL
+
     parser.add_argument(
         "--repo-root",
         default=".",
@@ -126,6 +119,8 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _handle_status(argv: list[str]) -> int:
+    from fractalpus.reopen_radar import status as api_status
+
     parser = _ReopenRadarParser(prog="fractalpus reopen-radar status")
     _add_common_args(parser)
     args = parser.parse_args(argv)
@@ -135,6 +130,8 @@ def _handle_status(argv: list[str]) -> int:
 
 
 def _handle_list(argv: list[str]) -> int:
+    from fractalpus.reopen_radar import list_hypotheses as api_list
+
     parser = _ReopenRadarParser(prog="fractalpus reopen-radar list")
     _add_common_args(parser)
     parser.add_argument("--status", default=None, help="Filter by status.")
@@ -145,6 +142,8 @@ def _handle_list(argv: list[str]) -> int:
 
 
 def _handle_challenges(argv: list[str]) -> int:
+    from fractalpus.reopen_radar import challenges as api_challenges
+
     parser = _ReopenRadarParser(prog="fractalpus reopen-radar challenges")
     _add_common_args(parser)
     args = parser.parse_args(argv)
@@ -154,6 +153,8 @@ def _handle_challenges(argv: list[str]) -> int:
 
 
 def _handle_register(argv: list[str]) -> int:
+    from fractalpus.reopen_radar import register as api_register
+
     parser = _ReopenRadarParser(prog="fractalpus reopen-radar register")
     _add_common_args(parser)
     parser.add_argument("--id", dest="hypothesis_id", required=True, help="Hypothesis ID.")
@@ -210,6 +211,8 @@ def _handle_register(argv: list[str]) -> int:
 
 
 def _handle_evaluate(argv: list[str]) -> int:
+    from fractalpus.reopen_radar import evaluate as api_evaluate
+
     parser = _ReopenRadarParser(prog="fractalpus reopen-radar evaluate")
     _add_common_args(parser)
     parser.add_argument(
@@ -240,6 +243,8 @@ def _handle_evaluate(argv: list[str]) -> int:
 
 
 def _handle_reopen(argv: list[str]) -> int:
+    from fractalpus.reopen_radar import reopen as api_reopen
+
     parser = _ReopenRadarParser(prog="fractalpus reopen-radar reopen")
     _add_common_args(parser)
     parser.add_argument("--id", dest="hypothesis_id", required=True, help="Hypothesis ID.")
@@ -316,4 +321,12 @@ COMMAND_SPEC = CommandSpec(
     group="intelligence",
 )
 
-__all__ = ["COMMAND_SPEC", "ReopenRadarRegistry", "cmd_reopen_radar", "register_parser"]
+def __getattr__(name: str) -> Any:
+    if name == "ReopenRadarRegistry":
+        from fractalpus.reopen_radar import ReopenRadarRegistry
+
+        return ReopenRadarRegistry
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = ["COMMAND_SPEC", "cmd_reopen_radar", "register_parser"]

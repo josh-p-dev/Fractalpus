@@ -1665,7 +1665,7 @@ def _build_python_graph(
             workers = max(1, os.cpu_count() or 1)
             if sys.platform == "win32":
                 # Windows WaitForMultipleObjects OS limit (_MAX_WINDOWS_WORKERS = 61 in CPython).
-                workers = min(workers, 61)
+                workers = min(workers, 61)  # anti-spoon-exempt: Windows WaitForMultipleObjects OS limit (_MAX_WINDOWS_WORKERS=61)
             # Send the exact parent-captured source snapshot so workers and parent never
             # evaluate mismatched file versions if a file changes mid-audit.
             items_by_size = sorted(items, key=lambda x: len(x[2]), reverse=True)

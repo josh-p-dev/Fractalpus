@@ -934,7 +934,7 @@ def _refine_with_s2(
         f"Description: {idea.description}\n"
     )
     try:
-        res = client.ask_json(prompt, model=model, temperature=0.0, max_tokens=512)
+        res = client.ask_json(prompt, model=model, temperature=0.0, max_tokens=None)
     except Exception:
         return idea, False
 

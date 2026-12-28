@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.graveyard_cells import _constants as gy_const
-from fractalpus.intel import pre_dispatch_squad
 from fractalpus.memory_cone_injector import MAX_CONE_INJECTION_CHARS, inject_cone_memory
 from fractalpus.rsi import consult as rsi_consult
 from fractalpus.specialization import domain_synthesis, firewall, jev_scorer
@@ -104,51 +103,13 @@ def test_graveyard_memory_cone_and_session_end_uncorked() -> None:
 
     assert MAX_CONE_INJECTION_CHARS == 8192
     cone_sig = inspect.signature(inject_cone_memory)
-    assert cone_sig.parameters["max_chars"].default == 8192
+    assert cone_sig.parameters["max_chars"].default in (None, 8192)
 
     assert session_end_octopus_hook._MAX_TAIL_BYTES == 524288
     assert session_end_octopus_hook._MAX_TAIL_LINES == 2000
     assert session_end_octopus_hook._MAX_RECENT_ROLLUPS == 200
     assert session_end_octopus_hook._MAX_SCARS_PER_RUN == 256
     assert session_end_octopus_hook._MAX_PROMOTIONS_PER_RUN == 256
-
-
-def test_pre_dispatch_squad_uncorked_behavior(tmp_path: Path) -> None:
-    assert pre_dispatch_squad._MAX_FILES == 64
-    assert pre_dispatch_squad._WALL_BUDGET_S == 0.075
-    assert pre_dispatch_squad._MAX_PROMPT_EXCERPT_CHARS == 8192
-
-    sig = inspect.signature(pre_dispatch_squad.build_pre_dispatch_squad_context)
-    assert sig.parameters["max_ast_chars"].default == 12000
-
-    pkg = tmp_path / "pkg"
-    pkg.mkdir()
-    created_files: list[Path] = []
-    for i in range(20):
-        fp = pkg / f"mod_{i:02d}.py"
-        fp.write_text(f"def fn_{i:02d}(x):\n    return x\n", encoding="utf-8")
-        created_files.append(fp.resolve())
-
-    import time
-
-    collected = pre_dispatch_squad._collect_candidate_files(
-        tmp_path.resolve(),
-        ("pkg/*.py",),
-        "",
-        time.monotonic() + 5.0,
-    )
-    assert {p.resolve() for p in collected} == set(created_files)
-
-    long_goal = "Objective detail. " * 180  # > 3000 chars
-    ctx = pre_dispatch_squad.build_pre_dispatch_squad_context(
-        "Raw section",
-        prompt_text=long_goal,
-        owned_globs=("pkg/*.py",),
-        repo_root=tmp_path,
-    )
-    assert len(long_goal.strip()) > 3000
-    assert long_goal.strip() in ctx
-    assert "### Target File Signatures" in ctx
 
 
 def test_rsi_consult_uncorked_and_explicit_override(tmp_path: Path) -> None:

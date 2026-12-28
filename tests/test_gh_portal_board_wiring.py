@@ -26,6 +26,7 @@ Covers:
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import subprocess
@@ -48,9 +49,26 @@ from fractalpus.board_cells.intake_guard import (
     DuplicateIssueError,
     IntakeGuardError,
 )
-from scripts import gh_board
-
 WORKTREE_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_gh_board():
+    cached = sys.modules.get("scripts.gh_board")
+    if cached is not None:
+        return cached
+    spec = importlib.util.spec_from_file_location(
+        "scripts.gh_board",
+        WORKTREE_ROOT / "scripts" / "gh_board.py",
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load spec for {WORKTREE_ROOT / 'scripts' / 'gh_board.py'}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["scripts.gh_board"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+gh_board = _load_gh_board()
 
 
 def _synth_sk() -> str:

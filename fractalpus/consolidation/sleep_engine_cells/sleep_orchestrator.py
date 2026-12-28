@@ -580,8 +580,7 @@ def run_sleep_consolidation(
             f"overlays_promoted={overlays_dict.get('promoted_count', 0)}, "
             f"expensive_success={expensive_success_dict['expensive_success_count']}, "
             f"taste_checkpoints={taste_sauce_dict['total_taste_checkpoints']}, "
-            f"semantic_updates={semantic_correction_dict['propagated_count']}; "
-            f"all_stages_executed_no_candidates_dropped=true"
+            f"semantic_updates={semantic_correction_dict['propagated_count']}"
         ),
     )
     (

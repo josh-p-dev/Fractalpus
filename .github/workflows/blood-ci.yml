@@ -3,14 +3,18 @@ name: Blood Native CI
 on:
   pull_request:
     paths:
-      - "fractalpus-native/**"
+      - "fractalpus-native/**/*.blood"
       - ".github/workflows/blood-ci.yml"
   push:
     branches:
       - main
+    tags:
+      - 'v*'
     paths:
       - "fractalpus-native/**"
       - ".github/workflows/blood-ci.yml"
+  schedule:
+    - cron: "0 8 * * *"
   workflow_dispatch:
 
 permissions:
@@ -21,11 +25,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  quarantine-hazard-scan:
-    name: Quarantine & Static Hazard Scan
+  blood-native-pr:
+    name: Blood Native PR (linux-x86_64)
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    env:
+      FP_BLOOD_VERSION: "0.0.23"
+      FP_BLOOD_PLATFORM: "linux-x86_64"
+      FP_BLOOD_ARCHIVE: "blood-0.0.23-linux-x86_64.tar.gz"
+      FP_BLOOD_URL: "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz"
+      FP_BLOOD_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+      FP_BLOOD_BIN_REL: "blood"
+      FP_BLOOD_STD_STORE_REL: "std-store"
+      FP_BLOOD_EXE_EXT: ""
     steps:
+      - name: Record job start timestamp
+        shell: bash
+        run: |
+          set -euo pipefail
+          FP_JOB_STARTED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          FP_JOB_START_EPOCH="$(date +%s)"
+          printf 'FP_JOB_STARTED_UTC=%s\n' "${FP_JOB_STARTED_UTC}" >> "${GITHUB_ENV}"
+          printf 'FP_JOB_START_EPOCH=%s\n' "${FP_JOB_START_EPOCH}" >> "${GITHUB_ENV}"
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -35,68 +57,133 @@ jobs:
           FP_BLOOD_SCAN_ROOT: fractalpus-native
         run: bash fractalpus-native/ci/quarantine.sh
 
-  select-platforms:
-    name: Select Blood platforms
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      matrix: ${{ steps.pick.outputs.matrix }}
-    steps:
-      - name: Build platform matrix
-        id: pick
+      - name: Verify Clang 16+ (Linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+          MAJOR="$(clang --version | sed -n '1s/.*clang version \([0-9][0-9]*\)\..*/\1/p')"
+          if [ "${MAJOR:-0}" -lt 16 ]; then
+            sudo apt-get update
+            sudo apt-get install -y clang-16 || sudo apt-get install -y clang
+            if command -v clang-16 >/dev/null 2>&1; then
+              LLVM_BIN="/usr/lib/llvm-16/bin"
+              if [ -d "${LLVM_BIN}" ]; then
+                printf '%s\n' "${LLVM_BIN}" >> "${GITHUB_PATH}"
+                export PATH="${LLVM_BIN}:${PATH}"
+              fi
+              export CC="clang-16"
+              printf 'CC=clang-16\n' >> "${GITHUB_ENV}"
+            fi
+            clang --version
+            MAJOR="$(clang --version | sed -n '1s/.*clang version \([0-9][0-9]*\)\..*/\1/p')"
+            if [ "${MAJOR:-0}" -lt 16 ]; then
+              echo "ERROR: Clang 16+ required on Linux, found major version ${MAJOR:-unknown}" >&2
+              exit 1
+            fi
+          fi
+          echo "Verified Clang major=${MAJOR} (>= 16)"
+
+      - name: Cache Blood v0.0.23 toolchain
+        id: cache-blood-toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/blood-toolchain
+          key: blood-tc-v2-${{ env.FP_BLOOD_PLATFORM }}-${{ env.FP_BLOOD_SHA256 }}-${{ env.FP_BLOOD_VERSION }}-${{ hashFiles('fractalpus-native/toolchain/BLOOD_VERSION', 'fractalpus-native/toolchain/toolchain.lock.json') }}
+
+      - name: Restore shared Blood build DB
+        id: cache-blood-db
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/blood-db
+          key: ${{ env.FP_BLOOD_PLATFORM }}-blood-db-${{ hashFiles('fractalpus-native/**/*.blood', 'fractalpus-native/**/package.lock', 'fractalpus-native/blood-lint.json') }}
+          restore-keys: |
+            ${{ env.FP_BLOOD_PLATFORM }}-blood-db-
+
+      - name: Install and verify pinned Blood v0.0.23 toolchain
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
+          FP_BLOOD_TOOLCHAIN_DIR: ${{ runner.temp }}/blood-toolchain
+          FP_CACHE_TC_HIT: ${{ steps.cache-blood-toolchain.outputs.cache-hit }}
+        run: bash fractalpus-native/ci/verify_toolchain.sh
 
-          linux = {
-              "os": "ubuntu-latest",
-              "blood_platform": "linux-x86_64",
-              "archive": "blood-0.0.23-linux-x86_64.tar.gz",
-              "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz",
-              "sha256": "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a",
-              "blood_bin_rel": "blood",
-              "std_store_rel": "std-store",
-              "exe_ext": "",
-          }
-          macos = {
-              "os": "macos-latest",
-              "blood_platform": "macos-arm64",
-              "archive": "blood-0.0.23-macos-arm64.tar.gz",
-              "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz",
-              "sha256": "f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355",
-              "blood_bin_rel": "blood",
-              "std_store_rel": "std-store",
-              "exe_ext": "",
-          }
-          windows = {
-              "os": "windows-latest",
-              "blood_platform": "windows-x86_64",
-              "archive": "blood-0.0.23-windows-x86_64.zip",
-              "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip",
-              "sha256": "5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc",
-              "blood_bin_rel": "bin/blood.exe",
-              "std_store_rel": "share/blood/std-store",
-              "exe_ext": ".exe",
-          }
-          include = [linux] if os.environ.get("EVENT_NAME") == "pull_request" else [linux, macos, windows]
-          payload = json.dumps({"include": include}, separators=(",", ":"))
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"matrix={payload}\n")
-          PY
+      - name: Check, lint, test, neg-compile, build, and self-verify
+        shell: bash
+        env:
+          BLOOD_DAEMON: "1"
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+          FP_BLOOD_NEG_DB: ${{ runner.temp }}/blood-neg-db
+          FP_UNIFIED_BIN_OUT: ${{ runner.temp }}/fractalpus-native
+          FP_SMARTSCRIPTS_BIN_OUT: ${{ runner.temp }}/fractalpus-smartscripts
+          FP_CACHE_DB_HIT: ${{ steps.cache-blood-db.outputs.cache-hit }}
+          FP_CACHE_DB_MATCHED_KEY: ${{ steps.cache-blood-db.outputs.cache-matched-key }}
+        run: bash fractalpus-native/ci/run_blood_ci.sh
 
-  blood-native:
+      - name: Clean teardown
+        if: always()
+        shell: bash
+        env:
+          BLOOD_DAEMON: "1"
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+        run: bash fractalpus-native/ci/teardown.sh
+
+      - name: Save shared Blood build DB
+        if: success() && steps.cache-blood-db.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/blood-db
+          key: ${{ env.FP_BLOOD_PLATFORM }}-blood-db-${{ hashFiles('fractalpus-native/**/*.blood', 'fractalpus-native/**/package.lock', 'fractalpus-native/blood-lint.json') }}
+
+      - name: Record E2E budget telemetry
+        if: success()
+        shell: bash
+        env:
+          FP_CACHE_TC_HIT: ${{ steps.cache-blood-toolchain.outputs.cache-hit }}
+          FP_CACHE_DB_HIT: ${{ steps.cache-blood-db.outputs.cache-hit }}
+          FP_CACHE_DB_MATCHED_KEY: ${{ steps.cache-blood-db.outputs.cache-matched-key }}
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+          FP_UNIFIED_BIN_OUT: ${{ runner.temp }}/fractalpus-native
+          FP_SMARTSCRIPTS_BIN_OUT: ${{ runner.temp }}/fractalpus-smartscripts
+        run: bash fractalpus-native/ci/e2e_budget.sh
+
+  blood-native-matrix:
     name: Blood Native (${{ matrix.blood_platform }})
-    needs: select-platforms
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     env:
       FP_BLOOD_VERSION: "0.0.23"
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.select-platforms.outputs.matrix) }}
+      matrix:
+        include:
+          - os: ubuntu-latest
+            blood_platform: linux-x86_64
+            archive: blood-0.0.23-linux-x86_64.tar.gz
+            url: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
+            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+            blood_bin_rel: blood
+            std_store_rel: std-store
+            exe_ext: ""
+          - os: macos-latest
+            blood_platform: macos-arm64
+            archive: blood-0.0.23-macos-arm64.tar.gz
+            url: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz
+            sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+            blood_bin_rel: blood
+            std_store_rel: std-store
+            exe_ext: ""
+          - os: windows-latest
+            blood_platform: windows-x86_64
+            archive: blood-0.0.23-windows-x86_64.zip
+            url: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip
+            sha256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
+            blood_bin_rel: bin/blood.exe
+            std_store_rel: share/blood/std-store
+            exe_ext: ".exe"
 
     steps:
       - name: Record job start timestamp (Unix)
@@ -121,6 +208,13 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Quarantine and static hazard scan (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          FP_BLOOD_SCAN_ROOT: fractalpus-native
+        run: bash fractalpus-native/ci/quarantine.sh
 
       - name: Verify Clang 16+ (Linux)
         if: runner.os == 'Linux'

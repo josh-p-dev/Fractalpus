@@ -83,7 +83,7 @@ def _resolve_default_repo(explicit_repo: str | None) -> str | None:
     try:
         from fractalpus.board_cells._common import resolve_repo
 
-        resolved = resolve_repo(None)
+        resolved = resolve_repo("")
         return resolved.strip() if isinstance(resolved, str) and resolved.strip() else None
     except Exception:
         return None
@@ -139,7 +139,7 @@ def _cmd_file_issue(args: argparse.Namespace) -> int:
         scrubbed.title,
         scrubbed.body,
         labels=labels,
-        repo=args.repo,
+        repo=effective_repo,
         dry_run=args.dry_run,
     )
     link_result: dict[str, Any] | None = None

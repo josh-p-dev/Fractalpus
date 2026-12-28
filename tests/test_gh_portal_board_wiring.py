@@ -965,11 +965,19 @@ def test_gh_link_sub_issue_omitted_repo_resolves_cleanly(monkeypatch: pytest.Mon
     monkeypatch.setattr(
         subissues,
         "link_subissue",
-        lambda *_a, **_kw: {"linked": True, "already_linked": True, "parent_number": None},
+        lambda *_a, **_kw: {"linked": True, "already_linked": True, "parent_number": 999},
     )
     res = gh_link_sub_issue(1, 2, repo=None, dry_run=False)
     assert seen_repo_args == [""]
     assert res["ok"] is False
+
+    monkeypatch.setattr(
+        subissues,
+        "link_subissue",
+        lambda *_a, **_kw: {"linked": True, "already_linked": True, "parent_number": 1},
+    )
+    res_ok = gh_link_sub_issue(1, 2, repo=None, dry_run=False)
+    assert res_ok["ok"] is True
 
 
 def test_gh_board_reload_does_not_recurse() -> None:

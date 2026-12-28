@@ -686,7 +686,7 @@ def gh_link_sub_issue(
             child_number=child_number,
         )
         linked = bool(res.get("linked", False) or res.get("ok", False) or res.get("status") in {"linked", "already_linked"})
-        if res.get("already_linked") and res.get("parent_number") != epic_number:
+        if res.get("already_linked") and res.get("parent_number") is not None and res.get("parent_number") != epic_number:
             linked = False
         return {
             "ok": linked,
@@ -1003,7 +1003,7 @@ def score_atomicity_and_priority_jev(
         avg_probs = {opt: round(val / len(_PRIORITY_PERMUTATIONS), 4) for opt, val in agg.items()}
         best_priority = max(_PRIORITY_CHOICES, key=lambda p: avg_probs[p])
         atom_prob = round(_extract_noul_prob(answers.get("is_atomic")), 4)
-        if file_count > 20:
+        if file_count > 20 or "file_count>20" in bloat_signals:
             atom_prob = min(atom_prob, 0.25)
         is_atomic = atom_prob >= 0.5
         split_recommended = not is_atomic

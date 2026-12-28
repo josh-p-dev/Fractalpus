@@ -222,11 +222,17 @@ def cmd_plan_epic(args: argparse.Namespace) -> int:
             )
             return 2
 
+        effective_repo = repo
+        if not effective_repo:
+            try:
+                effective_repo = _CELLS_MOD.load_cell("_common").resolve_repo("")
+            except Exception:
+                effective_repo = ""
         epic_res = gh_portal.gh_create_issue(
             plan.epic_title,
             plan.epic_body,
             labels=plan.labels,
-            repo=repo or None,
+            repo=effective_repo or None,
             dry_run=False,
         )
         epic_num = epic_res.get("number")
@@ -253,7 +259,7 @@ def cmd_plan_epic(args: argparse.Namespace) -> int:
                 sub_issue.title,
                 sub_issue.body,
                 labels=getattr(sub_issue, "labels", ()),
-                repo=repo or None,
+                repo=effective_repo or None,
                 dry_run=False,
             )
             sub_num = sub_res.get("number")
@@ -265,7 +271,7 @@ def cmd_plan_epic(args: argparse.Namespace) -> int:
                 link_res = gh_portal.gh_link_sub_issue(
                     epic_num,
                     sub_num,
-                    repo=repo or None,
+                    repo=effective_repo or None,
                     dry_run=False,
                 )
                 if not link_res.get("ok"):

@@ -387,9 +387,22 @@ class RoleOutcomeEventV1:
     predicted_confidence: float = 0.5
     utilized_behavior_verified: bool = False
     recorded_utc: str = ""
+    persona_pair_id: str = ""
+    position_slot: str = ""
+    overlay_id: str = ""
+    squad_id: str = ""
+    semantic_task_family: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "task_family", normalize_task_family(self.task_family))
+        overlay_ids = tuple(str(x).strip() for x in self.overlay_ids if str(x).strip())
+        overlay_id = str(self.overlay_id or "").strip()
+        if not overlay_id and overlay_ids:
+            overlay_id = overlay_ids[0]
+        elif not overlay_ids and overlay_id:
+            overlay_ids = (overlay_id,)
+        object.__setattr__(self, "overlay_id", overlay_id)
+        object.__setattr__(self, "overlay_ids", overlay_ids)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -413,6 +426,11 @@ class RoleOutcomeEventV1:
             "predicted_confidence": float(self.predicted_confidence),
             "utilized_behavior_verified": bool(self.utilized_behavior_verified),
             "recorded_utc": self.recorded_utc,
+            "persona_pair_id": self.persona_pair_id,
+            "position_slot": self.position_slot,
+            "overlay_id": self.overlay_id,
+            "squad_id": self.squad_id,
+            "semantic_task_family": self.semantic_task_family,
         }
 
     @classmethod
@@ -438,6 +456,11 @@ class RoleOutcomeEventV1:
             predicted_confidence=_as_float(data.get("predicted_confidence"), 0.5),
             utilized_behavior_verified=data.get("utilized_behavior_verified") is True,
             recorded_utc=str(data.get("recorded_utc", "")),
+            persona_pair_id=str(data.get("persona_pair_id", "")),
+            position_slot=str(data.get("position_slot", "")),
+            overlay_id=str(data.get("overlay_id", "")),
+            squad_id=str(data.get("squad_id", "")),
+            semantic_task_family=str(data.get("semantic_task_family", "")),
         )
 
     def canonical_sha256(self) -> str:

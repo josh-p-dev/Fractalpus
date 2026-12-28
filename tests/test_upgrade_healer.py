@@ -75,6 +75,9 @@ def test_split_brain_and_debris_dry_run_vs_apply(tmp_path: Path) -> None:
     ):
         d.mkdir()
         (d / "METADATA").write_text("Name: fractalpus\n", encoding="utf-8")
+    (current_dist / "METADATA").write_text(
+        "Name: fractalpus\nVersion: 9.9.9\n", encoding="utf-8"
+    )
 
     probed: list[str] = []
 
@@ -1592,6 +1595,167 @@ def test_pass4_p1_6_7_home_dir_rejected_with_non_heal_modes(
     assert rc == 2
     assert payload["ok"] is False
     assert "--home-dir is only supported with --heal" in payload["error"]
+
+
+def test_pass5_p1_1_plugins_parent_not_promoted_and_explicit_repo_rejected(
+    tmp_path: Path,
+) -> None:
+    plugins_dir = tmp_path / "plugins"
+    repo_a = tmp_path / "RepoA"
+    repo_other = tmp_path / "Other"
+    procs = [
+        {
+            "pid": 9201,
+            "command_line": f"python -m fractalpus mcp serve --repo {repo_other}",
+            "started_utc": "2026-06-01T11:00:00Z",
+        },
+        {
+            "pid": 9202,
+            "command_line": f"python -m fractalpus mcp serve --repo {repo_a}",
+            "started_utc": "2026-06-01T11:00:00Z",
+        },
+    ]
+    stale = find_stale_mcp_daemon_pids(
+        process_lister=lambda: procs,
+        activated_utc="2026-06-01T12:00:00Z",
+        repo_root=repo_a,
+        plugins_dir=plugins_dir,
+    )
+    assert [p["pid"] for p in stale] == [9202]
+
+
+def test_pass5_p1_2_empty_target_dist_info_cannot_delete_valid_old_dist_info(
+    tmp_path: Path,
+) -> None:
+    sp = tmp_path / "site-packages"
+    sp.mkdir()
+    pkg = sp / "fractalpus"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+
+    empty_target = sp / "fractalpus-2.0.0.dist-info"
+    empty_target.mkdir()
+    valid_old = sp / "fractalpus-1.0.0.dist-info"
+    valid_old.mkdir()
+    (valid_old / "METADATA").write_text(
+        "Name: fractalpus\nVersion: 1.0.0\n", encoding="utf-8"
+    )
+
+    scan = scan_site_packages_conflicts(
+        site_packages_dirs=[sp],
+        authoritative_version="2.0.0",
+    )
+    assert scan["conflicts"] == []
+    assert valid_old.exists()
+
+
+def test_pass5_p1_3_pth_requires_full_resolved_path_not_basename(
+    tmp_path: Path,
+) -> None:
+    sp = tmp_path / "site-packages"
+    sp.mkdir()
+    egg_dir = sp / "fractalpus-2.0.0.egg"
+    egg_pkg = egg_dir / "fractalpus"
+    egg_pkg.mkdir(parents=True)
+    (egg_pkg / "__init__.py").write_text('__version__ = "2.0.0"\n', encoding="utf-8")
+    (sp / "easy-install.pth").write_text(
+        str(tmp_path / "missing" / "fractalpus-2.0.0.egg") + "\n",
+        encoding="utf-8",
+    )
+    old_dist = sp / "fractalpus-1.0.0.dist-info"
+    old_dist.mkdir()
+    (old_dist / "METADATA").write_text(
+        "Name: fractalpus\nVersion: 1.0.0\n", encoding="utf-8"
+    )
+
+    scan = scan_site_packages_conflicts(
+        site_packages_dirs=[sp],
+        authoritative_version="2.0.0",
+    )
+    assert scan["conflicts"] == []
+    assert old_dist.exists()
+
+
+def test_pass5_p1_4_dry_run_skips_executable_hook_canary_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fractalpus.doctor as doctor_mod
+
+    repo, plugins = _make_temp_repo(tmp_path, version="9.9.9")
+    home = tmp_path / "home"
+    home.mkdir()
+    seen_checks: list[list[str] | None] = []
+
+    def fake_run_doctor(**kwargs: Any) -> dict[str, Any]:
+        seen_checks.append(kwargs.get("checks"))
+        return {"ok": True, "status": "ok", "exit_code": 0, "checks": []}
+
+    monkeypatch.setattr(doctor_mod, "run_doctor", fake_run_doctor)
+
+    res = heal_dirty_install(
+        repo_root=repo,
+        plugins_dir=plugins,
+        home_dir=home,
+        dry_run=True,
+        site_packages_dirs=[],
+        python_prober=lambda p: {"ok": True, "python": str(p), "version": "9.9.9"},
+        process_lister=lambda: [],
+        run_doctor_check=True,
+    )
+    assert res["ok"] is True
+    assert seen_checks and isinstance(seen_checks[0], list)
+    assert not any(str(cid).startswith("hooks.") for cid in seen_checks[0])
+
+
+def test_pass5_p1_5_home_dir_rejected_in_default_upgrade_mode(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    upgrade_cmd.register_parser(sub)
+    home = tmp_path / "sandbox-home"
+    home.mkdir()
+    args = parser.parse_args(["upgrade", "--home-dir", str(home), "--json"])
+    rc = upgrade_cmd.cmd_upgrade(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 2
+    assert payload["ok"] is False
+    assert "--home-dir is only supported with --heal" in payload["error"]
+
+
+def test_pass5_p1_6_concurrent_edit_before_first_write_aborts_hooks_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugins_dir = tmp_path / "plugins"
+    plugin_root = plugins_dir / "fractalpus"
+    plugin_root.mkdir(parents=True)
+    hooks_path = plugin_root / "hooks.json"
+    hooks_path.write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"command": "python hook.py"}]}}),
+        encoding="utf-8",
+    )
+    concurrent_bytes = b'{"hooks": {"PreToolUse": [{"command": "external_edit"}]}}\n'
+    orig_read_bytes = Path.read_bytes
+    calls = {"n": 0}
+
+    def racing_read_bytes(self: Path) -> bytes:
+        if self.resolve() == hooks_path.resolve():
+            calls["n"] += 1
+            if calls["n"] == 2:
+                self.write_bytes(concurrent_bytes)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", racing_read_bytes)
+
+    res = repair_hooks_json(
+        plugins_dir,
+        dry_run=False,
+        hook_canary_runner=lambda _root: {"ok": True},
+    )
+    assert res["ok"] is False
+    assert res["repaired"] is False
+    assert res.get("error") == "concurrent_modification_before_write"
+    assert hooks_path.read_bytes() == concurrent_bytes
 
 
 def test_pass3_p1_7_healer_upgrade_lock_acquires_canonical_and_custom_locks(

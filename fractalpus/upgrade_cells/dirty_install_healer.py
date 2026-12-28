@@ -456,21 +456,31 @@ def _build_ownership_prefixes(
     if site_packages_dirs is not None:
         for sp in site_packages_dirs:
             _add(sp)
-            try:
-                sp_path = Path(sp)
-                parent = sp_path.parent
-                if parent.name.lower() == "lib" and parent.parent != parent:
-                    _add(parent.parent)
-                elif parent != sp_path:
-                    _add(parent)
-            except Exception:
-                pass
     return prefixes
 
 
-def _cmdline_matches_ownership(cmdline: str, ownership_prefixes: list[str]) -> bool:
+_EXPLICIT_REPO_ARG_RE = re.compile(
+    r"""--repo(?:-root)?(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))""",
+    re.IGNORECASE,
+)
+
+
+def _cmdline_matches_ownership(
+    cmdline: str,
+    ownership_prefixes: list[str],
+    *,
+    target_repo_root: Path | str | None = None,
+) -> bool:
     if not ownership_prefixes:
         return True
+    if target_repo_root is not None:
+        target_norm = _normalize_scope_path(target_repo_root)
+        for m in _EXPLICIT_REPO_ARG_RE.finditer(cmdline):
+            raw_repo = m.group(1) or m.group(2) or m.group(3) or ""
+            if raw_repo:
+                arg_norm = _normalize_scope_path(raw_repo)
+                if arg_norm != target_norm:
+                    return False
     norm_cmd = cmdline.replace("\\", "/").lower()
     for prefix in ownership_prefixes:
         idx = norm_cmd.find(prefix)
@@ -528,7 +538,11 @@ def _list_stale_mcp_daemon_pids(
             continue
         if not _is_mcp_serve_cmdline(cmdline_str):
             continue
-        if ownership_prefixes and not _cmdline_matches_ownership(cmdline_str, ownership_prefixes):
+        if ownership_prefixes and not _cmdline_matches_ownership(
+            cmdline_str,
+            ownership_prefixes,
+            target_repo_root=repo_root,
+        ):
             continue
         started_dt = _parse_process_start_utc(raw_start)
         if activated_dt is None or started_dt is None:
@@ -674,20 +688,61 @@ def _egg_referenced_in_easy_install_pth(sp_dir: Path, egg_entry: Path) -> bool:
     pth_file = sp_dir / "easy-install.pth"
     if not pth_file.is_file():
         return False
-    egg_norm = _normalize_scope_path(egg_entry)
-    egg_name = egg_entry.name.lower()
+    try:
+        egg_resolved = egg_entry.resolve()
+    except OSError:
+        return False
     try:
         for line in pth_file.read_text(encoding="utf-8", errors="replace").splitlines():
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
-            cand_norm = _normalize_scope_path(
-                stripped if Path(stripped).is_absolute() else (sp_dir / stripped)
-            )
-            if cand_norm == egg_norm or stripped.replace("\\", "/").lower().endswith("/" + egg_name) or stripped.lower() == egg_name:
+            cand_path = Path(stripped)
+            try:
+                cand_resolved = (
+                    cand_path.resolve()
+                    if cand_path.is_absolute()
+                    else (sp_dir / stripped).resolve()
+                )
+            except OSError:
+                continue
+            if cand_resolved == egg_resolved:
                 return True
     except OSError:
         return False
+    return False
+
+
+def _has_valid_surviving_dist_metadata(
+    surviving_entries: list[Path],
+    expected_version: str,
+) -> bool:
+    """Return True if a surviving ``*.dist-info`` has valid Name/Version METADATA."""
+    exp_ver = str(expected_version or "").strip()
+    for entry in surviving_entries:
+        if entry.suffix.lower() != ".dist-info" or not entry.is_dir():
+            continue
+        meta = entry / "METADATA"
+        if not meta.is_file():
+            continue
+        try:
+            text = meta.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        has_name = False
+        has_ver = False
+        for line in text.splitlines():
+            if ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            kl = k.strip().lower()
+            vs = v.strip()
+            if kl == "name" and vs.lower() == "fractalpus":
+                has_name = True
+            elif kl == "version" and (not exp_ver or vs == exp_ver):
+                has_ver = True
+            if has_name and has_ver:
+                return True
     return False
 
 
@@ -795,6 +850,8 @@ def scan_site_packages_conflicts(
                 continue
             if not _has_surviving_importable_code(sp_dir, surviving_entries):
                 continue
+            if not _has_valid_surviving_dist_metadata(surviving_entries, auth_ver):
+                continue
             for entry, ver in matched_dists:
                 if ver != auth_ver:
                     if _candidate_protects_surviving_code(entry, protected_targets):
@@ -817,6 +874,8 @@ def scan_site_packages_conflicts(
             )
             surviving_entries = [entry for entry, ver in matched_dists if ver == highest_ver]
             if not _has_surviving_importable_code(sp_dir, surviving_entries):
+                continue
+            if not _has_valid_surviving_dist_metadata(surviving_entries, highest_ver):
                 continue
             for entry, ver in matched_dists:
                 if ver != highest_ver:
@@ -1096,6 +1155,32 @@ def repair_hooks_json(
         }
 
     repaired_bytes = (json.dumps(new_data, indent=2) + "\n").encode("utf-8")
+    try:
+        pre_write_bytes = hooks_path.read_bytes()
+    except OSError as exc:
+        return {
+            "ok": False,
+            "present": True,
+            "path": str(hooks_path),
+            "needs_repair": True,
+            "repaired": False,
+            "dry_run": False,
+            "repairs": repairs,
+            "canary": None,
+            "error": str(exc) or type(exc).__name__,
+        }
+    if pre_write_bytes != original_bytes:
+        return {
+            "ok": False,
+            "present": True,
+            "path": str(hooks_path),
+            "needs_repair": True,
+            "repaired": False,
+            "dry_run": False,
+            "repairs": repairs,
+            "canary": None,
+            "error": "concurrent_modification_before_write",
+        }
     try:
         _write_bytes_atomic(hooks_path, repaired_bytes)
     except OSError as exc:
@@ -1473,13 +1558,18 @@ def heal_dirty_install(
     doctor_summary: dict[str, Any] | None = None
     if run_doctor_check:
         try:
-            from fractalpus.doctor import run_doctor
+            from fractalpus.doctor import CHECK_IDS, run_doctor
 
-            doc = run_doctor(
-                repo_root=resolved_repo,
-                plugins_dir=resolved_plugins,
-                fix=False,
-            )
+            doctor_kwargs: dict[str, Any] = {
+                "repo_root": resolved_repo,
+                "plugins_dir": resolved_plugins,
+                "fix": False,
+            }
+            if dry_run:
+                doctor_kwargs["checks"] = [
+                    cid for cid in CHECK_IDS if not str(cid).startswith("hooks.")
+                ]
+            doc = run_doctor(**doctor_kwargs)
             checks = doc.get("checks") if isinstance(doc, dict) else []
             doctor_summary = {
                 "ok": bool(doc.get("ok", False)) if isinstance(doc, dict) else False,

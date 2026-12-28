@@ -22,6 +22,7 @@ import argparse
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import inspect
 import json
 import os
 from pathlib import Path
@@ -34,6 +35,7 @@ import types
 from typing import Any
 import urllib.error
 import urllib.request
+import uuid
 
 from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
@@ -499,6 +501,42 @@ def _invoke_callable(fn: Callable[..., Any], context: Mapping[str, Any]) -> Any:
         return fn()
 
 
+def _invoke_portal_verb_handler(
+    fn: Callable[..., Any],
+    params: Mapping[str, Any],
+    context: Mapping[str, Any],
+) -> Any:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(params, context)
+
+    params_list = list(sig.parameters.values())
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params_list):
+        return fn(params, context)
+    pos_args = [
+        p
+        for p in params_list
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if len(pos_args) >= 2:
+        return fn(params, context)
+    if len(pos_args) == 1:
+        return fn(params)
+    return fn()
+
+
+def _extract_portal_verb_params(spec: Mapping[str, Any]) -> dict[str, Any]:
+    params: dict[str, Any] = {}
+    if isinstance(spec.get("inputs"), Mapping):
+        params.update(spec["inputs"])
+    if isinstance(spec.get("input_bindings"), Mapping):
+        params.update(spec["input_bindings"])
+    if isinstance(spec.get("params"), Mapping):
+        params.update(spec["params"])
+    return params
+
+
 def _extract_g8_verdicts(value: Any) -> list[str]:
     found: list[str] = []
     if isinstance(value, Mapping):
@@ -579,6 +617,9 @@ class HybridDagExecutor:
         conflict_probe: Mapping[str, Any] | None = None,
         gate_exit_codes: Mapping[str, int] | None = None,
         budget_scope: str = "daily_jev",
+        cerebellum_dir: str | Path | None = None,
+        dry_run: bool = False,
+        record_trajectories: bool = True,
     ) -> None:
         self.callables = dict(callables or {})
         self.subplaybook_executor = subplaybook_executor
@@ -622,6 +663,9 @@ class HybridDagExecutor:
         self.conflict_probe = conflict_probe
         self.gate_exit_codes = gate_exit_codes
         self.budget_scope = budget_scope
+        self.cerebellum_dir = Path(cerebellum_dir) if cerebellum_dir is not None else None
+        self.dry_run = bool(dry_run)
+        self.record_trajectories = bool(record_trajectories)
 
     def _run_preflight_breakers(self) -> list[BreakerResult]:
         results: list[BreakerResult] = []
@@ -739,7 +783,117 @@ class HybridDagExecutor:
         )
         if self.receipt_path is not None:
             receipt.write_jsonl(self.receipt_path)
+        if not self.dry_run and status == "ok":
+            target_dir = self._resolve_private_cerebellum_dir()
+            if target_dir is not None:
+                if self.receipt_path is None:
+                    try:
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        with (target_dir / "exec_receipts.jsonl").open("a", encoding="utf-8") as fh:
+                            fh.write(receipt.to_jsonl_line() + "\n")
+                    except Exception:
+                        pass
+                if self.record_trajectories:
+                    try:
+                        from fractalpus.cul.cerebellum_daemon import LiveTrajectoryRecorder
+                        from fractalpus.smartscripts.trajectory_cerebellum import (
+                            ActionTrajectory,
+                            TrajectoryStep,
+                        )
+
+                        steps: list[TrajectoryStep] = []
+                        for idx, nr in enumerate(node_receipts):
+                            if nr.execution_tier == "tier2_jev_s1":
+                                modality, action = "system1_judge", "judge"
+                            elif nr.execution_tier == "tier3_escalate_s2":
+                                modality, action = "system2_escalate", "escalate"
+                            elif nr.execution_tier == "tier_2_5_embedded_s2":
+                                modality, action = "system2_escalate", "solve"
+                            elif nr.node_kind == "call":
+                                modality, action = "smartscript", "call"
+                            else:
+                                # Align with runtime_cells/executor.py so CerebellumDistillerDaemon
+                                # accepts deterministic DAG steps instead of quarantining them.
+                                modality, action = "cli", "exec"
+                            if isinstance(nr.output, Mapping):
+                                outputs_dict = dict(nr.output)
+                            elif nr.output is None:
+                                outputs_dict = {}
+                            else:
+                                outputs_dict = {"result": nr.output}
+                            steps.append(
+                                TrajectoryStep(
+                                    step_index=idx,
+                                    modality=modality,
+                                    action=action,
+                                    params={"node_id": nr.node_id, "node_kind": nr.node_kind, "wave_index": nr.wave_index},
+                                    outputs=outputs_dict,
+                                    latency_ms=float(nr.latency_ms),
+                                    tokens_used=int(nr.tokens_used),
+                                    succeeded=(nr.status in {"ok", "verified_noop"}),
+                                    metadata={"execution_tier": nr.execution_tier},
+                                )
+                            )
+                        traj = ActionTrajectory(
+                            trajectory_id=f"{plan.plan_id}:{str(plan_hash)[:12]}:{uuid.uuid4().hex[:8]}",
+                            workflow_name=str(plan.plan_id),
+                            steps=steps,
+                            verified=True,
+                            provenance="live_execution",
+                            source_tier="hybrid_dag",
+                            total_latency_ms=float(total_latency_ms),
+                            total_tokens=int(total_tokens),
+                            timestamp_utc=receipt.finished_at_utc,
+                            metadata={
+                                "plan_hash": str(plan_hash),
+                                "wave_count": int(wave_count),
+                                "status": status,
+                            },
+                        )
+                        recorder = LiveTrajectoryRecorder(
+                            state_dir=target_dir,
+                            repo_root=self.repo_root,
+                        )
+                        recorder.record_trajectory(traj)
+                    except Exception:
+                        pass
         return receipt
+
+    def _resolve_private_cerebellum_dir(self) -> Path | None:
+        if self.cerebellum_dir is not None:
+            candidate = Path(self.cerebellum_dir)
+        elif self.repo_root is not None:
+            candidate = Path(self.repo_root) / ".ops" / "cerebellum"
+        else:
+            candidate = Path(".ops") / "cerebellum"
+
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+
+        if ".ops" in resolved.parts:
+            return candidate
+
+        repo_base = Path(self.repo_root).resolve() if self.repo_root is not None else Path.cwd().resolve()
+        try:
+            resolved.relative_to(repo_base)
+            return None
+        except ValueError:
+            return candidate
+
+    def _resolve_portal_verb_handler(self, verb_id: str) -> Callable[..., Any] | None:
+        if verb_id in self.callables and callable(self.callables[verb_id]):
+            return self.callables[verb_id]
+        try:
+            from fractalpus.smartscripts.auto_composer import get_portal_verb_handler
+
+            handler = get_portal_verb_handler(verb_id)
+            if callable(handler):
+                return handler
+        except Exception:
+            return None
+        return None
 
     def execute(
         self,
@@ -1235,6 +1389,18 @@ class HybridDagExecutor:
                     "coerced_inputs": receipt.coerced_inputs,
                 }
 
+        explicit_verb = spec.get("portal_verb")
+        verb_id_raw = explicit_verb if explicit_verb is not None else spec.get("target_id")
+        if isinstance(verb_id_raw, str) and verb_id_raw.strip():
+            verb_id = verb_id_raw.strip()
+            handler = self._resolve_portal_verb_handler(verb_id)
+            if handler is not None:
+                return _invoke_portal_verb_handler(
+                    handler, _extract_portal_verb_params(spec), context
+                )
+            if explicit_verb is not None:
+                raise DagExecutionError(f"Portal verb {verb_id!r} not registered")
+
         if "callable" in spec and spec["callable"] is not None:
             name = spec["callable"]
             fn = name if callable(name) else self.callables.get(str(name))
@@ -1267,6 +1433,23 @@ class HybridDagExecutor:
     def _run_call_node(
         self, node: DagNode, context: Mapping[str, Any]
     ) -> tuple[Any, str | None, dict[str, Any]]:
+        spec = node.spec
+        explicit_verb = spec.get("portal_verb")
+        verb_id_raw = explicit_verb if explicit_verb is not None else spec.get("target_id")
+        if isinstance(verb_id_raw, str) and verb_id_raw.strip():
+            verb_id = verb_id_raw.strip()
+            handler = self._resolve_portal_verb_handler(verb_id)
+            if handler is not None:
+                return (
+                    _invoke_portal_verb_handler(
+                        handler, _extract_portal_verb_params(spec), context
+                    ),
+                    None,
+                    {},
+                )
+            if explicit_verb is not None:
+                return None, f"Portal verb {verb_id!r} not registered", {}
+
         if self.subplaybook_executor is not None:
             return self.subplaybook_executor(node, context), None, {}
         if self.subplaybook_composer is not None:

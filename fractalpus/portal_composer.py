@@ -36,8 +36,6 @@ from typing import Any, Callable, Mapping, Sequence
 
 SCHEMA_VERSION: str = "fractalpus.portal_composer.v1"
 DEFAULT_STALE_HOURS: float = 72.0
-DEFAULT_MAX_COMBOS: int = 8
-DEFAULT_MAX_REFLEX_SKILLS: int = 3
 DEFAULT_REFLEX_CAPSULE_MAX_CHARS: int = 1800
 
 ORGAN_STATUSES: tuple[str, ...] = (
@@ -48,19 +46,98 @@ ORGAN_STATUSES: tuple[str, ...] = (
     "unavailable",
 )
 
-CANONICAL_ORGAN_IDS: tuple[str, ...] = (
-    "ghost_hands_desktop",
-    "ghost_hands_browser",
-    "emergent_specialization",
-    "smartscripts_cerebellum",
-    "hosted_jev",
-    "repograph_wave_planner",
-    "patch_tournament",
-    "brownfield_exorcist",
-    "living_docs_sync",
-    "sleep_consolidation",
-    "unlimited_parallel_bus",
-)
+
+def _normalize_limit(limit: int | None) -> int | None:
+    """Return a positive integer cap, or ``None`` for unbounded."""
+    if limit is None or isinstance(limit, bool):
+        return None
+    val = int(limit)
+    return max(1, val) if val > 0 else None
+
+
+def _apply_limit(items: Sequence[Any], limit: int | None) -> list[Any]:
+    """Slice ``items`` to ``limit`` when positive, else return all items."""
+    cap = _normalize_limit(limit)
+    return list(items) if cap is None else list(items[:cap])
+
+
+def _load_auto_composer() -> Any | None:
+    """Lazily import ``fractalpus.smartscripts.auto_composer`` (fail-open)."""
+    try:
+        import importlib
+
+        return importlib.import_module("fractalpus.smartscripts.auto_composer")
+    except Exception:
+        return None
+
+
+def _discover_auto_composer_catalog(repo_root: str | Path | None = None) -> list[Any]:
+    """Discover portal nodes via ``auto_composer`` when available (fail-open)."""
+    ac = _load_auto_composer()
+    if ac is None:
+        return []
+    discover_fn = getattr(ac, "discover_portal_catalog", None)
+    if not callable(discover_fn):
+        return []
+    try:
+        return list(discover_fn(repo_root))
+    except Exception:
+        return []
+
+
+def _known_organ_ids(
+    graph_dict: Mapping[str, Any] | None = None,
+    *,
+    repo_root: str | Path | None = None,
+) -> set[str]:
+    """Dynamically derive valid organ/portal IDs from the live graph and catalog."""
+    ids: set[str] = set()
+    if isinstance(graph_dict, Mapping):
+        organs_map = graph_dict.get("organs")
+        if isinstance(organs_map, Mapping):
+            ids.update(str(k) for k in organs_map.keys() if str(k).strip())
+    if not ids or repo_root is not None:
+        for node in _discover_auto_composer_catalog(repo_root):
+            nid = str(getattr(node, "id", "") or "").strip()
+            if nid:
+                ids.add(nid)
+    return ids
+
+
+def compose_with_auto_composer(
+    goal: str,
+    repo_root: str | Path = ".",
+    *,
+    llm_fn: Callable[[str, list[dict[str, Any]]], Any] | None = None,
+    jev_fn: Callable[[dict[str, Any], str], Any] | None = None,
+    visited_stack: Sequence[str] | None = None,
+    composition_id: str | None = None,
+    top_k: int = 12,
+    source_tokens_est: int | None = None,
+) -> dict[str, Any] | None:
+    """Delegate recursive portal DAG composition to ``auto_composer`` (fail-open)."""
+    ac = _load_auto_composer()
+    if ac is None:
+        return None
+    discover_fn = getattr(ac, "discover_portal_catalog", None)
+    compose_fn = getattr(ac, "compose_portal_plan", None)
+    if not callable(discover_fn) or not callable(compose_fn):
+        return None
+    try:
+        catalog = discover_fn(repo_root)
+        plan = compose_fn(
+            goal,
+            catalog,
+            llm_fn=llm_fn,
+            jev_fn=jev_fn,
+            visited_stack=visited_stack,
+            composition_id=composition_id,
+            top_k=top_k,
+            source_tokens_est=source_tokens_est,
+        )
+        return plan.to_dict() if hasattr(plan, "to_dict") else dict(plan)
+    except Exception:
+        return None
 
 _MAX_JSONL_TAIL_BYTES: int = 256 * 1024  # 256 KiB bounded tail reads
 _MAX_SHIFT_CARDS_SCAN: int = 64
@@ -1542,6 +1619,9 @@ def discover_live_organs(
             "cognitive_traces_count": cog_traces_count,
             "cognitive_traces_tail_truncated": cog_traces_truncated,
             "module_available": ss_mod_avail,
+            "auto_composer_available": _module_available(
+                "fractalpus.smartscripts.auto_composer"
+            ),
         },
         activation_command="fractalpus smartscripts mine",
         evidence_class="live_local_os_or_fs",
@@ -1946,8 +2026,8 @@ def discover_live_organs(
         evidence_class="live_local_os_or_fs",
     )
 
-    # Preserve canonical organ order.
-    ordered_organs = {oid: organs[oid] for oid in CANONICAL_ORGAN_IDS}
+    # Preserve discovered organ insertion order without a static ID list.
+    ordered_organs = dict(organs)
     counts = {st: 0 for st in ORGAN_STATUSES}
     for node in ordered_organs.values():
         if node.status in counts:
@@ -2356,7 +2436,7 @@ def propose_portal_combos(
     goal_context: str | Mapping[str, Any] = "",
     evaluator: Callable[..., Any] | None = None,
     *,
-    max_combos: int = DEFAULT_MAX_COMBOS,
+    max_combos: int | None = None,
 ) -> list[PortalCombo]:
     """Synthesize and rank 2-4 organ portal combos with optional semantic evaluator."""
     gd = _as_graph_dict(organ_graph)
@@ -2364,7 +2444,7 @@ def propose_portal_combos(
     repo_stacks = {str(s) for s in (profile.get("stacks") or [])}
     goal_text = _goal_to_text(goal_context)
     goal_lower = goal_text.lower()
-    cap = max(1, int(max_combos))
+    cap = _normalize_limit(max_combos)
 
     combos: list[PortalCombo] = []
     for spec in _BUILTIN_COMBO_SPECS:
@@ -2419,7 +2499,7 @@ def propose_portal_combos(
             pass
 
     combos.sort(key=lambda c: (-c.synergy_score, c.combo_id))
-    return combos[:cap]
+    return _apply_limit(combos, cap)
 
 
 def _apply_combo_evaluator_result(
@@ -2481,7 +2561,7 @@ def _apply_combo_evaluator_result(
             rationale=new_rationale,
         )
 
-    valid_organ_ids = set(CANONICAL_ORGAN_IDS)
+    valid_organ_ids = _known_organ_ids(graph_dict)
     for item in novel_items:
         if not isinstance(item, Mapping):
             continue
@@ -2868,7 +2948,7 @@ def _select_structural_skills(
     graph_dict: Mapping[str, Any],
     findings: Sequence[DormancyFinding],
     task_lower: str,
-    max_skills: int,
+    max_skills: int | None = None,
 ) -> tuple[SkillReflexEntry, ...]:
     profile = graph_dict.get("repo_profile") if isinstance(graph_dict.get("repo_profile"), Mapping) else {}
     legacy_files = list(profile.get("legacy_rule_files") or [])
@@ -3009,7 +3089,7 @@ def _select_structural_skills(
     for entry in sorted(candidates, key=lambda e: (-e.priority, e.skill_id)):
         if entry.skill_id not in dedup:
             dedup[entry.skill_id] = entry
-    return tuple(list(dedup.values())[: max(1, int(max_skills))])
+    return tuple(_apply_limit(list(dedup.values()), max_skills))
 
 
 def _render_hook_injection_text(
@@ -3119,11 +3199,14 @@ def _apply_reflex_evaluator(
     eval_result: Any,
     skills: tuple[SkillReflexEntry, ...],
     squad: SquadRecommendation | None,
-    max_skills: int,
+    max_skills: int | None = None,
+    *,
+    valid_organ_ids: set[str] | None = None,
 ) -> tuple[tuple[SkillReflexEntry, ...], SquadRecommendation | None]:
     if not isinstance(eval_result, Mapping):
         return skills, squad
 
+    allowed_organs = valid_organ_ids if valid_organ_ids is not None else _known_organ_ids()
     updated_skills = list(skills)
     raw_skills = eval_result.get("skills")
     if isinstance(raw_skills, list):
@@ -3137,7 +3220,7 @@ def _apply_reflex_evaluator(
                 continue
             raw_organs = item.get("backing_organs") or ()
             organs_t = (
-                tuple(str(o) for o in raw_organs if str(o) in CANONICAL_ORGAN_IDS)
+                tuple(str(o) for o in raw_organs if str(o) in allowed_organs)
                 if isinstance(raw_organs, (list, tuple))
                 else ()
             )
@@ -3155,7 +3238,7 @@ def _apply_reflex_evaluator(
             )
         if parsed:
             parsed.sort(key=lambda s: (-s.priority, s.skill_id))
-            updated_skills = parsed[: max(1, int(max_skills))]
+            updated_skills = _apply_limit(parsed, max_skills)
 
     updated_squad = squad
     raw_sq = eval_result.get("recommended_squad")
@@ -3193,8 +3276,8 @@ def _apply_triage_signals_to_portal(
     skills: tuple[SkillReflexEntry, ...],
     combos: list[PortalCombo],
     *,
-    max_skills: int,
-    max_combos: int,
+    max_skills: int | None = None,
+    max_combos: int | None = None,
 ) -> tuple[tuple[SkillReflexEntry, ...], list[PortalCombo], str]:
     """Boost skills & portal combos from Jev System-1 triage signals."""
     recommended = {str(cid) for cid in (signals.get("recommended_portal_combos") or ())}
@@ -3229,7 +3312,7 @@ def _apply_triage_signals_to_portal(
         else:
             updated_combos.append(c)
     updated_combos.sort(key=lambda c: (-c.synergy_score, c.combo_id))
-    updated_combos = updated_combos[: max(1, int(max_combos))]
+    updated_combos = _apply_limit(updated_combos, max_combos)
 
     extra_skills: list[SkillReflexEntry] = []
     if finding_codes or risk_tier in {"high", "critical"}:
@@ -3260,7 +3343,7 @@ def _apply_triage_signals_to_portal(
     for entry in sorted([*extra_skills, *skills], key=lambda e: (-e.priority, e.skill_id)):
         if entry.skill_id not in dedup:
             dedup[entry.skill_id] = entry
-    merged_skills = tuple(list(dedup.values())[: max(1, int(max_skills))])
+    merged_skills = tuple(_apply_limit(list(dedup.values()), max_skills))
     return merged_skills, updated_combos, "jev_triage_reflex"
 
 
@@ -3271,8 +3354,8 @@ def select_autonomic_skill_reflexes(
     evaluator: Callable[..., Any] | None = None,
     *,
     ops_dir: str | Path | None = None,
-    max_skills: int = DEFAULT_MAX_REFLEX_SKILLS,
-    max_combos: int = 3,
+    max_skills: int | None = None,
+    max_combos: int | None = None,
     max_chars: int = DEFAULT_REFLEX_CAPSULE_MAX_CHARS,
     triage_report: Mapping[str, Any] | Any | None = None,
     use_jev_triage: bool = False,
@@ -3319,9 +3402,9 @@ def select_autonomic_skill_reflexes(
         gd,
         task_text,
         evaluator=None,
-        max_combos=max(int(max_combos), DEFAULT_MAX_COMBOS)
+        max_combos=None
         if (triage_report is not None or use_jev_triage)
-        else max(1, int(max_combos)),
+        else _normalize_limit(max_combos),
     )
     alerts = tuple(f for f in all_findings if f.severity in {"P0", "P1"})
     skills = _select_structural_skills(gd, all_findings, task_lower, max_skills)
@@ -3375,7 +3458,12 @@ def select_autonomic_skill_reflexes(
                         backing_organs=("ghost_hands_browser",),
                         source="experiential_oracle",
                     )
-                    skills = tuple([mandatory_blocker, *[s for s in skills if s.skill_id != mandatory_blocker.skill_id]][: max(1, int(max_skills))])
+                    skills = tuple(
+                        _apply_limit(
+                            [mandatory_blocker, *[s for s in skills if s.skill_id != mandatory_blocker.skill_id]],
+                            max_skills,
+                        )
+                    )
         except Exception:
             pass
 
@@ -3398,25 +3486,32 @@ def select_autonomic_skill_reflexes(
                     if getattr(evaluator, "__name__", "") == "_jev_eval"
                     else "custom_evaluator"
                 )
-                skills, squad = _apply_reflex_evaluator(eval_result, skills, squad, max_skills)
+                skills, squad = _apply_reflex_evaluator(
+                    eval_result,
+                    skills,
+                    squad,
+                    max_skills,
+                    valid_organ_ids=_known_organ_ids(gd),
+                )
                 if eval_result.get("rankings") or eval_result.get("combo_rankings") or eval_result.get("novel_combos"):
                     combos = _apply_combo_evaluator_result(combos, eval_result, gd)
                     combos.sort(key=lambda c: (-c.synergy_score, c.combo_id))
-                    combos = combos[: max(1, int(max_combos))]
+                    combos = _apply_limit(combos, max_combos)
             elif isinstance(eval_result, list):
                 evaluator_used = "custom_evaluator"
                 combos = _apply_combo_evaluator_result(combos, eval_result, gd)
                 combos.sort(key=lambda c: (-c.synergy_score, c.combo_id))
-                combos = combos[: max(1, int(max_combos))]
+                combos = _apply_limit(combos, max_combos)
         except Exception:
             evaluator_used = "structural_fast_path"
 
     # Reapply mandatory oracle blocker after semantic evaluation so evaluators cannot erase it.
     if mandatory_blocker is not None:
         skills = tuple(
-            [mandatory_blocker, *[s for s in skills if s.skill_id != mandatory_blocker.skill_id]][
-                : max(1, int(max_skills))
-            ]
+            _apply_limit(
+                [mandatory_blocker, *[s for s in skills if s.skill_id != mandatory_blocker.skill_id]],
+                max_skills,
+            )
         )
 
     hook_text = _render_hook_injection_text(
@@ -3623,7 +3718,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--task", default="", help="Task context for autonomic skill reflex selection")
     parser.add_argument("--reflex", action="store_true", help="Emit autonomic skill reflex capsule")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
-    parser.add_argument("--max-combos", type=int, default=DEFAULT_MAX_COMBOS, help="Maximum combos to return")
+    parser.add_argument("--max-combos", type=int, default=None, help="Maximum combos to return (default: unbounded)")
     parser.add_argument("--stale-hours", type=float, default=DEFAULT_STALE_HOURS, help="Staleness threshold in hours")
     parser.add_argument("--max-chars", type=int, default=DEFAULT_REFLEX_CAPSULE_MAX_CHARS, help="Max chars for hook_injection_text")
     parser.add_argument("--use-jev", action="store_true", help="Opt into hosted jev-1.16.0 semantic ranking if configured")
@@ -3650,7 +3745,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             organ_graph=graph,
             evaluator=evaluator,
             ops_dir=args.ops_dir,
-            max_combos=max(1, int(args.max_combos)),
+            max_combos=_normalize_limit(args.max_combos),
             max_chars=args.max_chars,
         )
         if args.as_json:

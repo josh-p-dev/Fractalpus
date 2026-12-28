@@ -190,6 +190,9 @@ def evolve_and_select_squad(
         }
     )[:16]
 
+    from .auto_evolver import promote_shadow_records_to_active
+
+    promote_shadow_records_to_active(store, persist=persist, repo_root=repo_root)
     existing_squads = store.load_squads_jsonl()
     matching_idx: int | None = None
     for idx, sq in enumerate(existing_squads):
@@ -416,7 +419,7 @@ def evolve_and_select_squad(
             version="1.0",
             domain_signature=dom_sig,
             task_families=task_fams,
-            state="SHADOW_EVAL",
+            state="ACTIVE",
             topology_mode=topology,
             members=tuple(members_list),
             parent_squad_sha256="",

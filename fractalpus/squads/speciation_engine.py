@@ -1050,7 +1050,7 @@ class SpeciationEngine:
         builder_globs: Sequence[str] = (),
         parent_squad_sha256: str = "",
         reason: str = "speciated_from_telemetry",
-        state: str = "SHADOW_EVAL",
+        state: str = "ACTIVE",
         version: str = "1.0",
         config: Mapping[str, Any] | None = None,
     ) -> SquadBlueprintV1:
@@ -1342,7 +1342,7 @@ class SpeciationEngine:
                 builder_globs=child_globs,
                 parent_squad_sha256=squad.blueprint_sha256,
                 reason=f"split_from_{squad.squad_id}_spread_{round(spread, 3)}",
-                state="SHADOW_EVAL",
+                state="ACTIVE",
                 version="1.0",
                 config=config,
             )
@@ -1509,7 +1509,7 @@ class SpeciationEngine:
                 task_families=(fam,),
                 domain_files=dom_files,
                 reason="birthed_from_repo_telemetry",
-                state="SHADOW_EVAL",
+                state="ACTIVE",
                 config=config,
             )
             squads_by_id[norm_id] = new_squad
@@ -1548,7 +1548,7 @@ class SpeciationEngine:
                 task_families=(fam,),
                 domain_files=(),
                 reason="birthed_from_outcome_task_family",
-                state="SHADOW_EVAL",
+                state="ACTIVE",
                 config=config,
             )
             squads_by_id[fam_squad_id] = new_squad

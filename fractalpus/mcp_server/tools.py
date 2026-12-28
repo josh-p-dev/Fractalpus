@@ -7,6 +7,7 @@ and Hard Privacy Rail (secret/credential file) guards.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import json
 import os
 import re
@@ -694,10 +695,132 @@ def get_tool(name: str) -> MCPToolSpec | None:
     return _TOOL_REGISTRY.get(name)
 
 
-def list_tools() -> list[dict[str, Any]]:
-    """Return all registered MCP tools sorted deterministically by name."""
+_STAGE_ESSENTIAL_TAGS = frozenset({"status", "comms", "board"})
+_DO_STAGE_FILENAME = "capability_stages.json"
+
+
+def _extract_stage_int(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return max(0, min(3, val))
+    return None
+
+
+def get_active_do_stage(repo_root: str | Path | None = None) -> int:
+    """Resolve the active Fractalpus `do` progressive-collapse stage (0..3).
+
+    Prefers `fractalpus.do_cells.stage_controller.StageController` when importable,
+    falling back to `<root>/.ops/smartscripts/capability_stages.json`. Defaults to `0`
+    when absent, unreadable, or ambiguous (never invents fake promotion).
+    """
+    root: Path | None
+    if repo_root is not None:
+        try:
+            root = Path(repo_root).expanduser().resolve()
+        except (OSError, ValueError):
+            root = None
+    else:
+        root = discover_workspace_from_cwd()
+
+    # 1. Prefer StageController lazily when available.
+    try:
+        from fractalpus.do_cells.stage_controller import StageController
+
+        if callable(StageController):
+            ctrl = None
+            if root is not None:
+                try:
+                    ctrl = StageController(root)
+                except TypeError:
+                    ctrl = StageController()
+            else:
+                try:
+                    ctrl = StageController()
+                except TypeError:
+                    ctrl = None
+            if ctrl is not None:
+                for attr in ("get_stage", "current_stage", "stage", "state"):
+                    if not hasattr(ctrl, attr):
+                        continue
+                    raw = getattr(ctrl, attr)
+                    val = raw() if callable(raw) else raw
+                    if isinstance(val, dict):
+                        for key in ("stage", "active_stage", "global_stage", "default_stage"):
+                            parsed = _extract_stage_int(val.get(key))
+                            if parsed is not None:
+                                return parsed
+                    else:
+                        parsed = _extract_stage_int(val)
+                        if parsed is not None:
+                            return parsed
+    except Exception:
+        pass
+
+    # 2. Fallback to <root>/.ops/smartscripts/capability_stages.json.
+    if root is None:
+        return 0
+    stages_path = root / ".ops" / "smartscripts" / _DO_STAGE_FILENAME
+    if not stages_path.is_file():
+        return 0
+    try:
+        data = json.loads(stages_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    for key in ("stage", "active_stage", "global_stage", "default_stage"):
+        parsed = _extract_stage_int(data.get(key))
+        if parsed is not None:
+            return parsed
+    cap_stages: list[int] = []
+    for v in data.values():
+        parsed = _extract_stage_int(v)
+        if parsed is not None:
+            cap_stages.append(parsed)
+        elif isinstance(v, dict):
+            parsed = _extract_stage_int(v.get("stage"))
+            if parsed is not None:
+                cap_stages.append(parsed)
+    if cap_stages:
+        return min(cap_stages)
+    return 0
+
+
+def filter_tools_for_stage(tools: list[dict[str, Any]], stage: int) -> list[dict[str, Any]]:
+    """Collapse MCP tool surface progressively at Stage >= 2.
+
+    Stage 0 & 1 are additive (`fractalpus_do` alongside all existing tools).
+    Stage 2 & 3 retain only `fractalpus_do` plus essential status/comms/board tools
+    matched dynamically via registry tags or naming convention.
+    """
+    if stage < 2:
+        return list(tools)
+    retained: list[dict[str, Any]] = []
+    for tool in tools:
+        name = str(tool.get("name") or "")
+        if name == "fractalpus_do":
+            retained.append(tool)
+            continue
+        spec = _TOOL_REGISTRY.get(name)
+        if spec is not None and _STAGE_ESSENTIAL_TAGS.intersection(spec.tags):
+            retained.append(tool)
+            continue
+        if name.startswith(("bus_", "board_")) or "status" in name or "board" in name:
+            retained.append(tool)
+    return retained
+
+
+def list_tools(
+    *,
+    stage: int | None = None,
+    repo_root: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return registered MCP tools sorted deterministically and filtered by active `do` stage."""
     _ensure_default_tools_registered()
-    return [_schema_with_repo_root(_TOOL_REGISTRY[k]) for k in sorted(_TOOL_REGISTRY)]
+    all_tools = [_schema_with_repo_root(_TOOL_REGISTRY[k]) for k in sorted(_TOOL_REGISTRY)]
+    active_stage = get_active_do_stage(repo_root) if stage is None else _extract_stage_int(stage)
+    if active_stage is None:
+        active_stage = 0
+    return filter_tools_for_stage(all_tools, active_stage)
 
 
 def _strip_win_part(part: str, *, is_drive: bool = False) -> str:
@@ -1287,3 +1410,119 @@ def _tool_fractalpus_memory_query(args: dict[str, Any], repo_root: Path) -> dict
         "matches": matches,
         "count": len(matches),
     }
+
+
+@register_mcp_tool(
+    name="fractalpus_do",
+    description="Semantic door to route, compose, or execute Fractalpus intents via fractalpus.do_router.",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "intent": {
+                "type": "string",
+                "description": "Semantic intent to route, compose, or execute via fractalpus.do_router.",
+            },
+            "target_paths": {
+                "type": ["array", "null"],
+                "items": {"type": "string"},
+                "description": "Optional repo-relative target paths (validated against repo_root and Hard Privacy Rail).",
+            },
+            "dry_run": {
+                "type": "boolean",
+                "default": False,
+                "description": "When true, plan/route without executing side effects.",
+            },
+            "allow_auto_compose": {
+                "type": "boolean",
+                "default": True,
+                "description": "Allow S2 in-the-moment SmartScript composition when no existing pack fits.",
+            },
+            "escape_valve_reason": {
+                "type": ["string", "null"],
+                "default": None,
+                "description": "Optional audited reason when requesting an escape lease.",
+            },
+        },
+        "required": ["intent"],
+        "additionalProperties": False,
+    },
+    read_only=False,
+    tags=("do", "smartscripts", "meta"),
+)
+def _tool_fractalpus_do(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
+    """Semantic door delegating to ``fractalpus.do_router.dispatch_do``."""
+    raw_intent = args.get("intent")
+    if not isinstance(raw_intent, str) or not raw_intent.strip():
+        raise MCPToolError("Argument 'intent' must be a non-empty string.")
+    intent = raw_intent.strip()
+
+    raw_paths = args.get("target_paths")
+    validated_paths: list[str] | None = None
+    if raw_paths is not None:
+        if not isinstance(raw_paths, list):
+            raise MCPToolError("Argument 'target_paths' must be a list of strings or null.")
+        validated_paths = []
+        for item in raw_paths:
+            if not isinstance(item, str):
+                raise MCPToolError("Every entry in 'target_paths' must be a string.")
+            validated = validate_safe_repo_path(item, repo_root, allow_none=False)
+            validated_paths.append(str(validated))
+
+    dry_run = args.get("dry_run", False)
+    if not isinstance(dry_run, bool):
+        raise MCPToolError("Argument 'dry_run' must be a boolean.")
+
+    allow_auto_compose = args.get("allow_auto_compose", True)
+    if not isinstance(allow_auto_compose, bool):
+        raise MCPToolError("Argument 'allow_auto_compose' must be a boolean.")
+
+    escape_valve_reason = args.get("escape_valve_reason")
+    if escape_valve_reason is not None and not isinstance(escape_valve_reason, str):
+        raise MCPToolError("Argument 'escape_valve_reason' must be a string or null.")
+
+    try:
+        from fractalpus import do_router
+    except ImportError as exc:
+        return {
+            "ok": False,
+            "available": False,
+            "effective": 0,
+            "status": "unavailable",
+            "code": "DO_ROUTER_UNAVAILABLE",
+            "error": f"fractalpus.do_router is not importable: {exc}",
+            "intent": intent,
+            "repo_root": str(repo_root),
+        }
+
+    dispatch_fn = getattr(do_router, "dispatch_do", None)
+    if not callable(dispatch_fn):
+        return {
+            "ok": False,
+            "available": False,
+            "effective": 0,
+            "status": "unavailable",
+            "code": "DO_ROUTER_UNAVAILABLE",
+            "error": "fractalpus.do_router.dispatch_do is missing or not callable.",
+            "intent": intent,
+            "repo_root": str(repo_root),
+        }
+
+    call_kwargs: dict[str, Any] = {
+        "intent": intent,
+        "repo_root": repo_root,
+        "target_paths": validated_paths,
+        "dry_run": dry_run,
+        "allow_auto_compose": allow_auto_compose,
+        "escape_valve_reason": escape_valve_reason,
+    }
+    sig = inspect.signature(dispatch_fn)
+    has_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    if not has_var_kw:
+        call_kwargs = {k: v for k, v in call_kwargs.items() if k in sig.parameters}
+
+    res = dispatch_fn(**call_kwargs)
+    if isinstance(res, dict):
+        return res
+    return {"ok": True, "result": _json_safe(res)}

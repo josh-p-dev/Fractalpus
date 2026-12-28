@@ -1415,14 +1415,14 @@ def test_pass3_p1_5_hooks_rollback_uses_in_memory_serialized_bytes(
     )
 
     concurrent_bytes = b'{"hooks": {"PreToolUse": [{"command": "concurrent_writer"}]}}\n'
-    orig_write_atomic = dirty_install_healer._write_bytes_atomic
+    orig_replace = os.replace
 
-    def racing_write_atomic(path: Path, data: bytes) -> None:
-        orig_write_atomic(path, data)
-        if path.resolve() == hooks_path.resolve():
-            path.write_bytes(concurrent_bytes)
+    def racing_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        orig_replace(src, dst)
+        if Path(dst).resolve() == hooks_path.resolve():
+            Path(dst).write_bytes(concurrent_bytes)
 
-    monkeypatch.setattr(dirty_install_healer, "_write_bytes_atomic", racing_write_atomic)
+    monkeypatch.setattr(os, "replace", racing_replace)
 
     res = repair_hooks_json(
         plugins_dir,
@@ -1450,12 +1450,11 @@ def test_pass3_p1_6_failed_shadow_eviction_blocks_receipts_in_local_and_github(
         "evict_shadow_plugin_dirs_resilient",
         lambda *_a, **_kw: {"ok": False, "evicted": [], "deferred": [{"name": "s"}]},
     )
-    if hasattr(local_main_sync, "write_activation_receipt"):
-        monkeypatch.setattr(
-            local_main_sync,
-            "write_activation_receipt",
-            lambda *_a, **_kw: receipt_calls.append("local"),
-        )
+    monkeypatch.setattr(
+        local_main_sync,
+        "write_activation_receipts",
+        lambda *_a, **_kw: receipt_calls.append("local") or {},
+    )
 
     args = argparse.Namespace(dry_run=False, json=False, skip_native=True)
     local_res = local_main_sync.run_local_main_with_full_sync(
@@ -1487,6 +1486,112 @@ def test_pass3_p1_6_failed_shadow_eviction_blocks_receipts_in_local_and_github(
     )
     assert gh_res["ok"] is False
     assert gh_res.get("shadow_eviction_failed") is True
+
+
+def test_pass4_p1_1_mcp_ownership_rejects_sibling_prefix(tmp_path: Path) -> None:
+    env_a = tmp_path / "env_a"
+    env_a_backup = tmp_path / "env_a_backup"
+    procs = [
+        {
+            "pid": 9101,
+            "command_line": f"python -m fractalpus mcp serve --repo {env_a}",
+            "started_utc": "2026-06-01T11:00:00Z",
+        },
+        {
+            "pid": 9102,
+            "command_line": f"python -m fractalpus mcp serve --repo {env_a_backup}",
+            "started_utc": "2026-06-01T11:00:00Z",
+        },
+    ]
+    stale = find_stale_mcp_daemon_pids(
+        process_lister=lambda: procs,
+        activated_utc="2026-06-01T12:00:00Z",
+        repo_root=env_a,
+    )
+    assert [p["pid"] for p in stale] == [9101]
+
+
+def test_pass4_p1_2_unreferenced_egg_does_not_authorize_deletion(tmp_path: Path) -> None:
+    sp = tmp_path / "site-packages"
+    sp.mkdir()
+    target_egg = sp / "fractalpus-9.9.9.egg"
+    egg_pkg = target_egg / "fractalpus"
+    egg_pkg.mkdir(parents=True)
+    (egg_pkg / "__init__.py").write_text('__version__ = "9.9.9"\n', encoding="utf-8")
+
+    old_dist = sp / "fractalpus-0.1.0.dist-info"
+    old_dist.mkdir()
+    (old_dist / "METADATA").write_text("Name: fractalpus\nVersion: 0.1.0\n", encoding="utf-8")
+
+    scan = scan_site_packages_conflicts(
+        site_packages_dirs=[sp],
+        authoritative_version="9.9.9",
+    )
+    assert scan["conflicts"] == []
+    assert old_dist.exists()
+
+
+def test_pass4_p1_3_lockfile_does_not_overwrite_commit_sha_without_receipt(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    repo, _plugins = _make_temp_repo(tmp_path, version="9.9.9")
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+    ops = repo / ".ops"
+    ops.mkdir()
+    lock_path = ops / "fractalpus.lock.json"
+    lock_path.write_text(
+        json.dumps({"installed_version": "9.9.9", "commit_sha": "deadbeef1234"}),
+        encoding="utf-8",
+    )
+
+    res = reconcile_ops_lockfile(repo, dry_run=False)
+    assert res["ok"] is True
+    assert res["drifted"] is False
+    assert json.loads(lock_path.read_text(encoding="utf-8"))["commit_sha"] == "deadbeef1234"
+
+
+def test_pass4_p1_5_healer_lock_does_not_unlink_replaced_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.upgrade_cells import dirty_install_healer
+
+    lock_file = tmp_path / "fractalpus-upgrade.lock"
+    monkeypatch.setenv("FRACTALPUS_UPGRADE_LOCK", str(lock_file))
+    replacement = json.dumps({"pid": 999999, "token": "other-owner-token"})
+
+    with dirty_install_healer._healer_upgrade_lock() as (acquired, _lp, err):
+        assert acquired is True
+        assert err is None
+        lock_file.write_text(replacement, encoding="utf-8")
+
+    assert lock_file.exists()
+    assert json.loads(lock_file.read_text(encoding="utf-8"))["token"] == "other-owner-token"
+
+
+@pytest.mark.parametrize("flag", ["--local-main", "--from-github"])
+def test_pass4_p1_6_7_home_dir_rejected_with_non_heal_modes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    flag: str,
+) -> None:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    upgrade_cmd.register_parser(sub)
+    home = tmp_path / "sandbox-home"
+    home.mkdir()
+    args = parser.parse_args(["upgrade", flag, "--home-dir", str(home), "--json"])
+    rc = upgrade_cmd.cmd_upgrade(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 2
+    assert payload["ok"] is False
+    assert "--home-dir is only supported with --heal" in payload["error"]
 
 
 def test_pass3_p1_7_healer_upgrade_lock_acquires_canonical_and_custom_locks(

@@ -313,6 +313,16 @@ def run_local_main_with_full_sync(
     if rc != 0:
         upgrade_ok = False
 
+    extra_calls = evict_ctx.get("calls") or []
+    for call_res in extra_calls:
+        if isinstance(call_res, dict) and not call_res.get("ok", True):
+            shadow_eviction["ok"] = False
+            shadow_eviction["degraded"] = True
+            if not shadow_eviction.get("error"):
+                shadow_eviction["error"] = str(
+                    call_res.get("error") or "shadow eviction failed"
+                )
+
     extra_deferred = evict_ctx.get("deferred") or []
     if extra_deferred:
         existing_deferred = list(shadow_eviction.get("deferred") or [])

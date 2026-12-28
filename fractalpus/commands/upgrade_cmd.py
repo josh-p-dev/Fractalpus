@@ -986,6 +986,19 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 print(f"  ! {err}", file=sys.stderr)
         return 0 if report.get("ok") else 1
 
+    if getattr(args, "home_dir", None) and (
+        getattr(args, "local_main", False)
+        or getattr(args, "from_github", False)
+        or getattr(args, "auto_upgrade", False)
+        or getattr(args, "latest", False)
+    ):
+        msg = "--home-dir is only supported with --heal."
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": msg}, indent=2))
+        else:
+            print(f"[upgrade] ERROR: {msg}", file=sys.stderr)
+        return 2
+
     if getattr(args, "local_main", False):
         if getattr(args, "check", False):
             msg = "--local-main cannot be combined with --check."
@@ -1440,7 +1453,7 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     p_upgrade.add_argument(
         "--home-dir",
         default=None,
-        help="Home directory override for --heal/--local-main (defaults to current user home).",
+        help="Home directory override for --heal (defaults to current user home).",
     )
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)

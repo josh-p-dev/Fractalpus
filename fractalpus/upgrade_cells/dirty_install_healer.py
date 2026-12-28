@@ -472,7 +472,16 @@ def _cmdline_matches_ownership(cmdline: str, ownership_prefixes: list[str]) -> b
     if not ownership_prefixes:
         return True
     norm_cmd = cmdline.replace("\\", "/").lower()
-    return any(prefix in norm_cmd for prefix in ownership_prefixes)
+    for prefix in ownership_prefixes:
+        idx = norm_cmd.find(prefix)
+        while idx != -1:
+            end = idx + len(prefix)
+            before_ok = idx == 0 or norm_cmd[idx - 1] in (' ', '\t', '"', "'", '=')
+            after_ok = end == len(norm_cmd) or norm_cmd[end] in ('/', ' ', '\t', '"', "'", ',', ';')
+            if before_ok and after_ok:
+                return True
+            idx = norm_cmd.find(prefix, idx + 1)
+    return False
 
 
 def _list_stale_mcp_daemon_pids(
@@ -661,6 +670,27 @@ def recycle_mcp_pids(
     return result
 
 
+def _egg_referenced_in_easy_install_pth(sp_dir: Path, egg_entry: Path) -> bool:
+    pth_file = sp_dir / "easy-install.pth"
+    if not pth_file.is_file():
+        return False
+    egg_norm = _normalize_scope_path(egg_entry)
+    egg_name = egg_entry.name.lower()
+    try:
+        for line in pth_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            cand_norm = _normalize_scope_path(
+                stripped if Path(stripped).is_absolute() else (sp_dir / stripped)
+            )
+            if cand_norm == egg_norm or stripped.replace("\\", "/").lower().endswith("/" + egg_name) or stripped.lower() == egg_name:
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def _has_surviving_importable_code(sp_dir: Path, surviving_entries: list[Path]) -> bool:
     """Return True if surviving importable ``fractalpus`` code exists in ``sp_dir``."""
     import zipfile
@@ -670,6 +700,8 @@ def _has_surviving_importable_code(sp_dir: Path, surviving_entries: list[Path]) 
     for entry in surviving_entries:
         try:
             if entry.is_symlink() or entry.suffix.lower() != ".egg":
+                continue
+            if not _egg_referenced_in_easy_install_pth(sp_dir, entry):
                 continue
             if entry.is_dir():
                 if (entry / "fractalpus" / "__init__.py").is_file():
@@ -868,7 +900,11 @@ def reconcile_ops_lockfile(
 
     if is_self_repo:
         auth_version = _read_authoritative_version(root)
-        head_sha = _read_git_head_sha(root)
+        head_sha = (
+            str(receipt.get("activated_commit_sha") or "").strip()
+            if isinstance(receipt, dict)
+            else ""
+        )
     elif isinstance(receipt, dict) and receipt.get("activated_version"):
         auth_version = str(receipt.get("activated_version") or "").strip()
         head_sha = str(receipt.get("activated_commit_sha") or "").strip()
@@ -1146,25 +1182,38 @@ def _healer_upgrade_lock() -> Iterator[tuple[bool, Path, str | None]]:
             lock_paths.append(override_path)
 
     # Acquire in deterministic sorted order to prevent deadlocks.
+    import uuid
+
     lock_paths.sort(key=lambda p: os.path.normcase(os.path.normpath(str(p))))
-    acquired: list[Path] = []
-    meta = json.dumps({"pid": os.getpid(), "started_at": time.time()}).encode("utf-8")
+    acquired: list[tuple[Path, str]] = []
+
+    def _release_if_owned(lp: Path, token: str) -> None:
+        try:
+            raw = json.loads(lp.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return
+        if isinstance(raw, dict) and raw.get("token") == token:
+            try:
+                lp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     for lp in lock_paths:
         fd: int | None = None
+        token = uuid.uuid4().hex
+        meta = json.dumps(
+            {"pid": os.getpid(), "token": token, "started_at": time.time()}
+        ).encode("utf-8")
         try:
             lp.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             os.write(fd, meta)
             os.close(fd)
             fd = None
-            acquired.append(lp)
+            acquired.append((lp, token))
         except FileExistsError:
-            for prev in reversed(acquired):
-                try:
-                    prev.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            for prev_lp, prev_tok in reversed(acquired):
+                _release_if_owned(prev_lp, prev_tok)
             yield False, lp, f"upgrade_lock_busy:{lp}"
             return
         except OSError as exc:
@@ -1173,22 +1222,16 @@ def _healer_upgrade_lock() -> Iterator[tuple[bool, Path, str | None]]:
                     os.close(fd)
                 except OSError:
                     pass
-            for prev in reversed(acquired):
-                try:
-                    prev.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            for prev_lp, prev_tok in reversed(acquired):
+                _release_if_owned(prev_lp, prev_tok)
             yield False, lp, str(exc) or type(exc).__name__
             return
 
     try:
         yield True, lock_paths[0], None
     finally:
-        for lp in reversed(acquired):
-            try:
-                lp.unlink(missing_ok=True)
-            except OSError:
-                pass
+        for lp, tok in reversed(acquired):
+            _release_if_owned(lp, tok)
 
 
 def heal_dirty_install(

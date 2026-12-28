@@ -80,6 +80,7 @@ def _build_test_wheel(wheel_dir: Path) -> Path:
             "dist",
             "*.egg-info",
             "*.pyc",
+            "fractalpus-[0-9]*",
         ),
     )
     primary = subprocess.run(

@@ -20,6 +20,11 @@ from ._shared import (
 )
 
 
+from fractalpus.effective_work import PLUMBING_CS_METHODS
+
+_PLUMBING_CS_METHODS = PLUMBING_CS_METHODS
+
+
 def _emit_cell_decision_effect(
     *,
     action: str,
@@ -29,6 +34,9 @@ def _emit_cell_decision_effect(
     after: Any,
     receipt_id: str,
     effective: bool = True,
+    crashed: bool | None = None,
+    plumbing: bool = False,
+    execution_mode: str = "live",
     ops_dir: pathlib.Path | str | None = None,
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
@@ -38,6 +46,17 @@ def _emit_cell_decision_effect(
         return None
     organ_id = "fractalpus.bus_cells.cs_transport_cell"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    eff_detail: dict[str, Any] = {"action": action, **(detail or {})}
+    if plumbing:
+        effective = False
+        is_crashed = False
+        eff_detail["plumbing"] = True
+        eff_detail["operational_credit"] = 0.0
+    else:
+        is_crashed = (not effective) if crashed is None else bool(crashed)
+    effectiveness_state = "outcome_verified" if effective else "executed"
+    eff_detail["execution_mode"] = execution_mode
+    eff_detail["effectiveness_state"] = effectiveness_state
     contract = {
         "schema_version": "DecisionContractV1",
         "producer_id": organ_id,
@@ -50,7 +69,9 @@ def _emit_cell_decision_effect(
         "producer_id": organ_id,
         "claimed_state": "EFFECTIVE" if effective else "INVOKED",
         "provenance": "live_execution",
-        "crash_count": 0 if effective else 1,
+        "execution_mode": execution_mode,
+        "effectiveness_state": effectiveness_state,
+        "crash_count": 1 if is_crashed else 0,
         "behavioral_delta": {
             "changed": bool(effective),
             "before": str(before),
@@ -67,7 +88,7 @@ def _emit_cell_decision_effect(
             provenance="live_execution",
             decision_contract=contract,
             decision_effect=effect,
-            detail={"action": action, **(detail or {})},
+            detail=eff_detail,
             ops_dir=eff_ops,
         )
     except Exception:
@@ -271,7 +292,6 @@ def call_cs(
     ob = get_org_bus()
     cs_circuit_name = ob._CS_CIRCUIT_NAME
     registry = ob.get_cs_circuit_registry()
-
     refreshed_once = False
     while True:
         req = _build_req(addr, csrf)
@@ -284,6 +304,7 @@ def call_cs(
                 registry.record_success(cs_circuit_name, key=method, permit=permit)
                 outcome_recorded = True
             publish_cs_endpoint(addr, csrf, ops_dir=ops_dir)
+            is_plumbing = method in _PLUMBING_CS_METHODS
             _emit_cell_decision_effect(
                 action="call_cs",
                 consumer_id="org_bus.cs_rpc_consumer",
@@ -291,7 +312,13 @@ def call_cs(
                 before=f"rpc_pending:{method}",
                 after=f"rpc_ok:{method}",
                 receipt_id=f"cs:{method}",
-                effective=True,
+                effective=not is_plumbing,
+                crashed=False,
+                plumbing=is_plumbing,
+                detail={
+                    "method": method,
+                    **({"plumbing": True, "operational_credit": 0.0} if is_plumbing else {}),
+                },
             )
             return parsed
         except urllib.error.HTTPError as exc:

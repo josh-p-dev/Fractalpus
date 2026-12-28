@@ -817,6 +817,7 @@ def _call_openrouter_deepseek(system_prompt: str, user_prompt: str) -> str:
             "model": DEEPSEEK_OPENROUTER_MODEL,
             "temperature": 0.1,
             "response_format": {"type": "json_object"},
+            "provider": {"sort": "price", "allow_fallbacks": True, "require_parameters": True},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},

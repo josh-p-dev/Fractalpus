@@ -118,10 +118,11 @@ def test_openrouter_request_shape_headers_and_models(tmp_path: Path) -> None:
     assert h0["x-title"] == OPENROUTER_TITLE
     assert h0["content-type"] == "application/json"
     assert srv.requests[0]["body"]["model"] == OPENROUTER_DEEPSEEK_V41_1214_MODEL
-    assert "provider" not in srv.requests[0]["body"]
+    assert srv.requests[0]["body"]["provider"] == {"sort": "price", "allow_fallbacks": True}
+    assert "reasoning" not in srv.requests[0]["body"]
     assert srv.requests[1]["body"]["model"] == OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL
-    assert srv.requests[1]["body"]["provider"] == {"sort": "throughput"}
-    assert srv.requests[1]["body"]["reasoning"] == {"effort": "none"}
+    assert srv.requests[1]["body"]["provider"] == {"sort": "price", "allow_fallbacks": True}
+    assert "reasoning" not in srv.requests[1]["body"]
 
 
 def test_mandatory_pre_egress_redaction_before_http(tmp_path: Path) -> None:

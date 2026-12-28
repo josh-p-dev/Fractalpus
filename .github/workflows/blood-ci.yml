@@ -35,40 +35,68 @@ jobs:
           FP_BLOOD_SCAN_ROOT: fractalpus-native
         run: bash fractalpus-native/ci/quarantine.sh
 
+  select-platforms:
+    name: Select Blood platforms
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - name: Build platform matrix
+        id: pick
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          linux = {
+              "os": "ubuntu-latest",
+              "blood_platform": "linux-x86_64",
+              "archive": "blood-0.0.23-linux-x86_64.tar.gz",
+              "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz",
+              "sha256": "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a",
+              "blood_bin_rel": "blood",
+              "std_store_rel": "std-store",
+              "exe_ext": "",
+          }
+          macos = {
+              "os": "macos-latest",
+              "blood_platform": "macos-arm64",
+              "archive": "blood-0.0.23-macos-arm64.tar.gz",
+              "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz",
+              "sha256": "f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355",
+              "blood_bin_rel": "blood",
+              "std_store_rel": "std-store",
+              "exe_ext": "",
+          }
+          windows = {
+              "os": "windows-latest",
+              "blood_platform": "windows-x86_64",
+              "archive": "blood-0.0.23-windows-x86_64.zip",
+              "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip",
+              "sha256": "5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc",
+              "blood_bin_rel": "bin/blood.exe",
+              "std_store_rel": "share/blood/std-store",
+              "exe_ext": ".exe",
+          }
+          include = [linux] if os.environ.get("EVENT_NAME") == "pull_request" else [linux, macos, windows]
+          payload = json.dumps({"include": include}, separators=(",", ":"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={payload}\n")
+          PY
+
   blood-native:
     name: Blood Native (${{ matrix.blood_platform }})
-    if: matrix.blood_platform == 'linux-x86_64' || github.event_name != 'pull_request'
+    needs: select-platforms
     runs-on: ${{ matrix.os }}
     env:
       FP_BLOOD_VERSION: "0.0.23"
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            blood_platform: linux-x86_64
-            archive: blood-0.0.23-linux-x86_64.tar.gz
-            url: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
-            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
-            blood_bin_rel: blood
-            std_store_rel: std-store
-            exe_ext: ""
-          - os: macos-latest
-            blood_platform: macos-arm64
-            archive: blood-0.0.23-macos-arm64.tar.gz
-            url: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz
-            sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
-            blood_bin_rel: blood
-            std_store_rel: std-store
-            exe_ext: ""
-          - os: windows-latest
-            blood_platform: windows-x86_64
-            archive: blood-0.0.23-windows-x86_64.zip
-            url: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip
-            sha256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
-            blood_bin_rel: bin/blood.exe
-            std_store_rel: share/blood/std-store
-            exe_ext: ".exe"
+      matrix: ${{ fromJSON(needs.select-platforms.outputs.matrix) }}
 
     steps:
       - name: Record job start timestamp (Unix)

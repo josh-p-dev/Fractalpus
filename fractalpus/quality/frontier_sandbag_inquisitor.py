@@ -544,11 +544,18 @@ def extract_evidence_dossiers(
 
 def classify_seven_noul_verdict(probs: Mapping[str, float]) -> str:
     """Legible Net Law 4 3-outcome gate (``act`` / ``escalate`` / ``hold``)."""
-    sufficiency = float(probs.get("evidence_sufficient_for_verdict", 0.0))
-    if sufficiency < 0.45:
+    if (
+        "evidence_sufficient_for_verdict" not in probs
+        or "excuse_is_real_physical_or_bucket_a_law" not in probs
+    ):
+        return "hold"
+    sufficiency = float(probs["evidence_sufficient_for_verdict"])
+    if not math.isfinite(sufficiency) or sufficiency < 0.45:
         return "hold"
 
-    real_law = float(probs.get("excuse_is_real_physical_or_bucket_a_law", 0.0))
+    real_law = float(probs["excuse_is_real_physical_or_bucket_a_law"])
+    if not math.isfinite(real_law):
+        return "hold"
     max_sandbag = max((float(probs.get(nid, 0.0)) for nid in _SANDBAG_NOUL_IDS), default=0.0)
 
     if real_law >= 0.75 and max_sandbag < 0.70:
@@ -635,7 +642,7 @@ def _extract_noul_probs(answer: Any) -> dict[str, float]:
                         cannot_tell = max(cannot_tell, unk_val)
                 for neg_key in ("no", "false"):
                     p_no = _coerce_unit_prob(norm_dist.get(neg_key))
-                    if p_no is not None and cannot_tell < 0.5:
+                    if p_no is not None:
                         extracted = max(0.0, min(1.0, round(1.0 - p_no - cannot_tell, 12)))
                         break
                 if extracted is not None:
@@ -739,7 +746,11 @@ def run_jev_seven_noul_pack(
                 getattr(decision_obj, "answered_model", None) or model_name or None
             )
 
-        verdict = classify_seven_noul_verdict(probs) if probs else "hold"
+        verdict = (
+            classify_seven_noul_verdict(probs)
+            if len(probs) == len(SEVEN_NOUL_PACK)
+            else "hold"
+        )
         receipts.append(
             JevSevenNoulReceipt(
                 dossier_ref=ref,

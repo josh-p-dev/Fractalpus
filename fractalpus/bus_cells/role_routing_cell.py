@@ -12,7 +12,6 @@ from typing import Any
 from ._shared import (
     CHEAP_WORKER_ROLES,
     DEFAULT_SNIPER_MAX_FILES,
-    MAX_SNIPER_FILES,
     _PCP_ENGINE_ROLE_FALLBACKS,
     _resolve_tier_model_safe,
     config_loader,
@@ -138,14 +137,12 @@ def _dispatch_wire_mesh_route(
     mesh_tier = _TIER_TO_WIRE_MESH.get(norm_lvl, "L2")
     n_files = max(1, len(owned_globs)) if owned_globs else 1
     n_subsystems = _estimate_subsystems_count(owned_globs)
-    effective_sniper_max = resolve_sniper_max_files(cwd=cwd, cfg=cfg)
     has_explicit_globs = bool(owned_globs)
     is_isolated_single = (
         (has_explicit_globs or norm_lvl not in {"l0", "l1"})
         and n_subsystems <= 1
         and not shared_contracts
         and not risk_high
-        and n_files <= effective_sniper_max
     )
     if is_isolated_single:
         py_topo = "SingleAgent" if n_files <= 2 else "TwoTierLean"
@@ -957,14 +954,16 @@ def validate_sniper_scope(
     max_files: int | None = None,
     cwd: str | pathlib.Path | None = None,
 ) -> list[str]:
-    """Normalize and deduplicate sniper target files. Reject empty or > eff_max files."""
+    """Normalize and deduplicate sniper target files.
+
+    Enforces factual safety & path hygiene invariants only (non-empty list,
+    valid normalized repo-relative paths, no traversal/absolute escapes).
+    Never rejects coherent multi-file snipers based on integer file count
+    (Programs vs Intelligence); ``max_files`` and ``cwd`` are retained for
+    backwards-compatible call signatures.
+    """
+    _ = (max_files, cwd)
     ob = get_org_bus()
-    if max_files is not None:
-        eff_max = int(max_files)
-    elif cwd is not None:
-        eff_max = resolve_sniper_max_files(cwd=cwd)
-    else:
-        eff_max = MAX_SNIPER_FILES
     normalized: list[str] = []
     seen: set[str] = set()
     for raw in files or []:
@@ -975,9 +974,4 @@ def validate_sniper_scope(
             normalized.append(norm)
     if not normalized:
         raise ValueError("Sniper mode requires at least 1 target file via `--sniper-file`.")
-    if len(normalized) > eff_max:
-        raise ValueError(
-            f"Sniper mode is restricted to <={eff_max} files (got {len(normalized)}: {normalized}). "
-            "Use a standard 4-tier L2 shift for broader changes."
-        )
     return normalized

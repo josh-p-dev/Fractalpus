@@ -1534,11 +1534,7 @@ def classify_lane_topology(
     repo_files: Sequence[str] | None = None,
 ) -> tuple[str, str, int]:
     """Classify a lane as ``1-hop_sniper`` or ``strict_4_tier``."""
-    eff_sniper_max = (
-        _load_canonical_sniper_max_files_default()
-        if sniper_max_files is None
-        else int(sniper_max_files)
-    )
+    _ = sniper_max_files
     norm_files = [normalize_repo_glob(f) for f in files if f and f.strip()]
     if not norm_files:
         return ("1-hop_sniper", "Empty scope (0 files)", 0)
@@ -1572,8 +1568,6 @@ def classify_lane_topology(
     reasons: list[str] = []
     if has_broad:
         reasons.append("contains broad multi-subsystem glob")
-    if file_count > eff_sniper_max:
-        reasons.append(f"file_count={file_count} > sniper_max_files={eff_sniper_max}")
     if subsystem_count > 1:
         reasons.append(f"subsystem_count={subsystem_count} > 1")
 
@@ -1581,7 +1575,7 @@ def classify_lane_topology(
         return ("strict_4_tier", "; ".join(reasons), subsystem_count)
     return (
         "1-hop_sniper",
-        f"file_count={file_count} <= {eff_sniper_max} and subsystem_count={subsystem_count} <= 1",
+        f"isolated single-subsystem scope (subsystem_count={subsystem_count} <= 1, files={file_count})",
         subsystem_count,
     )
 

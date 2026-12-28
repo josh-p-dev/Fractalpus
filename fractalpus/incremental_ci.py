@@ -219,7 +219,7 @@ def discover_changed_files_checked(
             stderr = (proc.stderr or "").strip()
             detail = stderr.splitlines()[0] if stderr else f"exit={proc.returncode}"
             return sorted(changed), f"git_diff_error:{' '.join(cmd)}:{detail}"
-        for raw_line in proc.stdout.splitlines():
+        for raw_line in (proc.stdout or "").splitlines():
             norm = normalize_repo_path(raw_line)
             if norm:
                 changed.add(norm)

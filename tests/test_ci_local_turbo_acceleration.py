@@ -39,6 +39,7 @@ def test_pre_pr_parity_runs_static_gates_concurrently_in_deterministic_order(
     _init_mini_repo(tmp_path)
     monkeypatch.setattr(ci_local, "resolve_base_ref", lambda _root, ref: ref)
     monkeypatch.setattr(ci_local, "collect_changed_files", lambda _root, _ref: [])
+    monkeypatch.setattr(ci_local, "discover_changed_files", lambda _root, base_ref="origin/main": [])
     monkeypatch.setattr(
         ci_local,
         "select_pre_pr_impacted_tests",
@@ -161,6 +162,7 @@ def test_pre_pr_parity_static_failure_fails_closed_without_pytest_or_receipt(
     _init_mini_repo(tmp_path)
     monkeypatch.setattr(ci_local, "resolve_base_ref", lambda _root, ref: ref)
     monkeypatch.setattr(ci_local, "collect_changed_files", lambda _root, _ref: [])
+    monkeypatch.setattr(ci_local, "discover_changed_files", lambda _root, base_ref="origin/main": [])
     monkeypatch.setattr(
         ci_local,
         "select_pre_pr_impacted_tests",
@@ -428,6 +430,11 @@ def test_prohibited_cockpit_asset_fails_closed_without_receipt(
         "collect_changed_files",
         lambda _root, _ref: ["fractalpus/cockpit/app.js"],
     )
+    monkeypatch.setattr(
+        ci_local,
+        "discover_changed_files",
+        lambda _root, base_ref="origin/main": ["fractalpus/cockpit/app.js"],
+    )
     monkeypatch.setattr(ci_local, "resolve_head_sha", lambda _root: "c" * 40)
 
     def _no_subprocess(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
@@ -483,6 +490,7 @@ def test_unapproved_media_asset_fails_closed_without_receipt(
 
     monkeypatch.setattr(ci_local, "resolve_base_ref", lambda _root, ref: ref)
     monkeypatch.setattr(ci_local, "collect_changed_files", lambda _root, _ref: ["demo.mp4"])
+    monkeypatch.setattr(ci_local, "discover_changed_files", lambda _root, base_ref="origin/main": ["demo.mp4"])
     monkeypatch.setattr(ci_local, "resolve_head_sha", lambda _root: "d" * 40)
 
     def _no_subprocess(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
@@ -502,6 +510,78 @@ def test_unapproved_media_asset_fails_closed_without_receipt(
         for f in receipt["steps"][0]["findings"]
     ), receipt["steps"][0]["findings"]
     assert not (tmp_path / ".ops" / "pre_pr_receipts" / f"{'d' * 40}.json").exists()
+
+
+def test_changed_text_privacy_and_protected_ops_capture_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    (tmp_path / "scripts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "scripts" / "check_public_hygiene.py").write_text(
+        (repo_root / "scripts" / "check_public_hygiene.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (tmp_path / "scripts" / "ci_router.py").write_text(
+        "def select_impacted_tests(repo_root, changed_files):\n"
+        "    return {'full_matrix_required': False, 'reason': 'stub', 'pytest_targets': []}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "tests" / "test_no_sys_path_mutations.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_no_bare_scripts_import.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+
+    # 1. Text privacy violation (linux_home_path) in an ordinary Python module fails closed.
+    widget = tmp_path / "fractalpus" / "trial_widget.py"
+    widget.parent.mkdir(parents=True, exist_ok=True)
+    widget.write_text("CACHE = '/home/dave/cache'\n", encoding="utf-8")
+    monkeypatch.setattr(ci_local, "resolve_base_ref", lambda _root, ref: ref)
+    monkeypatch.setattr(ci_local, "collect_changed_files", lambda _root, _ref: ["fractalpus/trial_widget.py"])
+    monkeypatch.setattr(ci_local, "discover_changed_files", lambda _root, base_ref="origin/main": ["fractalpus/trial_widget.py"])
+    monkeypatch.setattr(ci_local, "resolve_head_sha", lambda _root: "e" * 40)
+
+    def _no_subprocess(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        pytest.fail("pytest/static subprocesses must not run on changed-path privacy violation")
+
+    monkeypatch.setattr(ci_local.subprocess, "run", _no_subprocess)
+    text_receipt = ci_local.run_fast_gate(
+        tmp_path,
+        base_ref="origin/main",
+        pre_pr_parity=True,
+        write_pre_pr_receipt_flag=True,
+    )
+    assert text_receipt["passed"] is False
+    assert text_receipt["steps"][0]["name"] == "changed_path_hygiene"
+    assert any(
+        f.get("path") == "fractalpus/trial_widget.py" and f.get("rule") == "linux_home_path"
+        for f in text_receipt["steps"][0]["findings"]
+    ), text_receipt["steps"][0]["findings"]
+    assert not (tmp_path / ".ops" / "pre_pr_receipts" / f"{'e' * 40}.json").exists()
+
+    # 2. Protected .ops/captures/** artifact is preserved for privacy check alongside ordinary Python edit.
+    widget.write_text("CACHE = 'ok'\n", encoding="utf-8")
+    capture = tmp_path / ".ops" / "captures" / "session.json"
+    capture.parent.mkdir(parents=True, exist_ok=True)
+    capture.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(
+        ci_local,
+        "discover_changed_files",
+        lambda _root, base_ref="origin/main": ["fractalpus/trial_widget.py", ".ops/captures/session.json"],
+    )
+    monkeypatch.setattr(ci_local, "resolve_head_sha", lambda _root: "f" * 40)
+    capture_receipt = ci_local.run_fast_gate(
+        tmp_path,
+        base_ref="origin/main",
+        pre_pr_parity=True,
+        write_pre_pr_receipt_flag=True,
+    )
+    assert capture_receipt["passed"] is False
+    assert capture_receipt["steps"][0]["name"] == "changed_path_hygiene"
+    assert any(
+        f.get("path") == ".ops/captures/session.json"
+        for f in capture_receipt["steps"][0]["findings"]
+    ), capture_receipt["steps"][0]["findings"]
+    assert not (tmp_path / ".ops" / "pre_pr_receipts" / f"{'f' * 40}.json").exists()
 
 
 def test_dependency_selected_packaging_test_is_preserved_and_receipt_matches(

@@ -1415,7 +1415,7 @@ def _check_changed_paths_hygiene(
     repo_root: Path,
     changed_files: list[str],
 ) -> list[dict[str, Any]]:
-    """Run fast O(len(changed_files)) AG-6.3 UI & media privacy checks on existing changed paths."""
+    """Run fast O(len(changed_files)) public-hygiene checks on existing changed paths."""
     existing_changed = [
         norm
         for raw in changed_files
@@ -1432,15 +1432,52 @@ def _check_changed_paths_hygiene(
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     findings: list[dict[str, Any]] = []
+    denylist_loader = getattr(mod, "_load_private_denylist", None)
+    denylist_patterns = denylist_loader() if callable(denylist_loader) else []
+
     media_checker = getattr(mod, "check_media_privacy_gate", None)
     if callable(media_checker):
         hits = media_checker(repo_root, existing_changed, downstream=False)
         if isinstance(hits, list):
             findings.extend(hits)
+
     ui_checker = getattr(mod, "_check_web_cockpit_ui_bloat", None)
-    if callable(ui_checker):
-        for norm in existing_changed:
+    filename_denylist = getattr(mod, "_scan_filename_for_denylist", None)
+    is_binary = getattr(mod, "_is_known_binary_path", None)
+    read_utf8 = getattr(mod, "_read_text_if_utf8", None)
+    scan_text = getattr(mod, "scan_file_text", None)
+    scan_jev = getattr(mod, "scan_jev_honesty_text", None)
+    scan_denylist = getattr(mod, "_scan_text_for_denylist", None)
+
+    for norm in existing_changed:
+        if callable(ui_checker):
             hits = ui_checker(norm)
+            if isinstance(hits, list):
+                findings.extend(hits)
+        if callable(filename_denylist):
+            hits = filename_denylist(norm, denylist_patterns)
+            if isinstance(hits, list):
+                findings.extend(hits)
+        if _is_ops_runtime_path(norm):
+            continue
+        if callable(is_binary) and is_binary(norm):
+            continue
+        file_path = repo_root / norm
+        if not file_path.is_file() or not callable(read_utf8):
+            continue
+        text = read_utf8(file_path)
+        if text is None:
+            continue
+        if callable(scan_text):
+            hits = scan_text(norm, text)
+            if isinstance(hits, list):
+                findings.extend(hits)
+        if callable(scan_jev):
+            hits = scan_jev(norm, text)
+            if isinstance(hits, list):
+                findings.extend(hits)
+        if callable(scan_denylist):
+            hits = scan_denylist(norm, text, denylist_patterns)
             if isinstance(hits, list):
                 findings.extend(hits)
     return findings
@@ -1599,12 +1636,17 @@ def run_fast_gate(
             )
     elif pre_pr_parity and not external_mode:
         t_hyg = time.monotonic()
-        hygiene_findings = _check_changed_paths_hygiene(repo_root, changed_files)
+        raw_changed_for_hygiene = list(changed_files)
+        for discovered_path in discover_changed_files(repo_root, base_ref=resolved_base):
+            norm_path = normalize_repo_path(discovered_path)
+            if norm_path and norm_path not in raw_changed_for_hygiene:
+                raw_changed_for_hygiene.append(norm_path)
+        hygiene_findings = _check_changed_paths_hygiene(repo_root, raw_changed_for_hygiene)
         if hygiene_findings:
             step_results.append(
                 {
                     "name": "changed_path_hygiene",
-                    "command": ["_check_changed_paths_hygiene", *changed_files],
+                    "command": ["_check_changed_paths_hygiene", *raw_changed_for_hygiene],
                     "exit_code": 1,
                     "passed": False,
                     "duration_seconds": round(time.monotonic() - t_hyg, 3),

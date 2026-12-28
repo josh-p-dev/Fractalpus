@@ -1365,6 +1365,92 @@ prepare_plugin_bundle() {
     PLUGIN_SRC_ROOT="$src_root"
 }
 
+stamp_installed_hooks_json_python() {
+    hooks_json="$1"
+    py_path="${2:-}"
+    if [ ! -f "$hooks_json" ]; then
+        return 0
+    fi
+    if [ -z "$py_path" ]; then
+        if command -v discover_python_interpreters >/dev/null 2>&1; then
+            py_path="$(discover_python_interpreters | head -n 1 || true)"
+        elif command -v python3 >/dev/null 2>&1; then
+            py_path="$(command -v python3)"
+        elif command -v python >/dev/null 2>&1; then
+            py_path="$(command -v python)"
+        fi
+    fi
+    if [ -z "$py_path" ]; then
+        return 0
+    fi
+    "$py_path" -B -c '
+import json, os, re, shlex, sys, tempfile
+
+hooks_path = sys.argv[1]
+py_exe = sys.argv[2]
+if len(py_exe) >= 2 and py_exe[0] == py_exe[-1] and py_exe[0] in ("\"", "\x27"):
+    py_exe = py_exe[1:-1]
+quoted_py = shlex.quote(py_exe) if any(ch.isspace() for ch in py_exe) else py_exe
+py_re = re.compile(r"^python(\d+(\.\d+)*)?(\.exe)?$", re.IGNORECASE)
+
+def rewrite_cmd(cmd):
+    if not isinstance(cmd, str) or not cmd.strip():
+        return cmd
+    lead_len = len(cmd) - len(cmd.lstrip())
+    lead_ws = cmd[:lead_len]
+    trimmed = cmd[lead_len:]
+    if trimmed[0] in ("\"", "\x27"):
+        q = trimmed[0]
+        close = trimmed.find(q, 1)
+        if close < 0:
+            return cmd
+        exe_tok = trimmed[1:close]
+        rest = trimmed[close + 1:]
+    else:
+        m = re.match(r"^(\S+)(.*)$", trimmed, re.DOTALL)
+        if not m:
+            return cmd
+        exe_tok, rest = m.group(1), m.group(2)
+    if not rest or not rest[0].isspace():
+        return cmd
+    leaf = os.path.basename(exe_tok.replace("\\", "/"))
+    if not py_re.fullmatch(leaf):
+        return cmd
+    return lead_ws + quoted_py + rest
+
+changed = False
+def walk(node):
+    global changed
+    if isinstance(node, list):
+        for item in node:
+            walk(item)
+    elif isinstance(node, dict):
+        for k, v in list(node.items()):
+            if k == "command" and isinstance(v, str):
+                nv = rewrite_cmd(v)
+                if nv != v:
+                    node[k] = nv
+                    changed = True
+            else:
+                walk(v)
+
+with open(hooks_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+walk(data)
+if not changed:
+    raise SystemExit(0)
+parent = os.path.dirname(os.path.abspath(hooks_path))
+fd, tmp = tempfile.mkstemp(prefix=".hooks.json.", suffix=".tmp", dir=parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, hooks_path)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+' "$hooks_json" "$py_path"
+}
+
 sync_plugin_assets() {
     local src_root="$1"
     local item
@@ -1385,6 +1471,10 @@ sync_plugin_assets() {
                 || die "Failed to sync plugin file: ${item}"
         fi
     done
+    if [ -f "${PLUGIN_DIR}/hooks.json" ]; then
+        stamp_installed_hooks_json_python "${PLUGIN_DIR}/hooks.json" \
+            || die "Failed to stamp absolute Python path into ${PLUGIN_DIR}/hooks.json"
+    fi
 
     for item in pcp skills; do
         if [ -d "${src_root}/${item}" ]; then

@@ -13,7 +13,6 @@ from .cache_keys import compute_state_digest
 from .transport_retry import (
     DEFAULT_BASE_URL,
     DEFAULT_MODEL,
-    DEFAULT_RECEIPT_LEDGER_PATH,
     JevDecision,
     _CACHEABLE_VERIFICATION_STATES,
     is_configured,
@@ -424,6 +423,19 @@ def _extract_noul_from_answers(answers: Any, qid: str) -> float | None:
     return None
 
 
+JEV_RECEIPTS_LEDGER_PATH: Path = Path(".ops/jev_receipts.jsonl")
+
+
+def _resolve_jev_receipt_ledger_path(path: Path | str | None) -> Path | None:
+    """Ensure done_auditor receipts write to ``jev_receipts.jsonl``, never ``routing_ledger.jsonl``."""
+    if path is None:
+        return None
+    resolved = Path(path)
+    if resolved.name == "routing_ledger.jsonl":
+        return resolved.with_name("jev_receipts.jsonl")
+    return resolved
+
+
 def audit_done_receipt_payload(
     done_payload: Mapping[str, Any],
     *,
@@ -439,11 +451,12 @@ def audit_done_receipt_payload(
     caller_scope: str | None = None,
     parent_event_id: str | None = None,
     conversation_id: str | None = None,
-    receipt_ledger_path: Path | str | None = DEFAULT_RECEIPT_LEDGER_PATH,
+    receipt_ledger_path: Path | str | None = JEV_RECEIPTS_LEDGER_PATH,
     emit_receipt: bool = True,
     require_receipt_ledger: bool = False,
 ) -> dict[str, Any]:
     """Run calibrated done_audit on a DONE.json payload with optional causal mask check."""
+    resolved_ledger_path = _resolve_jev_receipt_ledger_path(receipt_ledger_path)
     resolved_model = _facade_attr("DEFAULT_MODEL", DEFAULT_MODEL) if model is None else model
     resolved_base_url = _facade_attr("DEFAULT_BASE_URL", DEFAULT_BASE_URL) if base_url is None else base_url
     state: dict[str, Any] = {
@@ -486,7 +499,7 @@ def audit_done_receipt_payload(
         caller_scope=caller_scope,
         parent_event_id=parent_event_id,
         conversation_id=conversation_id,
-        receipt_ledger_path=receipt_ledger_path,
+        receipt_ledger_path=resolved_ledger_path,
         emit_receipt=emit_receipt,
         require_receipt_ledger=require_receipt_ledger,
     )
@@ -552,7 +565,7 @@ def audit_done_receipt_payload(
             caller_scope=caller_scope,
             parent_event_id=decision.call_id,
             conversation_id=conversation_id,
-            receipt_ledger_path=receipt_ledger_path,
+            receipt_ledger_path=resolved_ledger_path,
             emit_receipt=emit_receipt,
             require_receipt_ledger=require_receipt_ledger,
         )

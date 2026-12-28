@@ -10,20 +10,28 @@ Pure Python 3.10+ stdlib implementation with:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from enum import Enum
+import fnmatch
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import posixpath
 import random
+import re
 import sqlite3
+import tempfile
 import time
 from typing import Any
 
 from fractalpus.budget.ledger import (
     HOSTED_JEV_ENDPOINT,
     HOSTED_JEV_MODEL_ID,
+    HOSTED_JEV_PRICING_BASIS,
     TYPESAFE_STD_2027_INPUT_USD_PER_1M,
     TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
     estimate_hosted_jev_cost_usd,
@@ -31,6 +39,11 @@ from fractalpus.budget.ledger import (
 from fractalpus.jev_features import (
     RoutingFeatureVectorV1,
     extract_routing_feature_vector,
+)
+from fractalpus.specialization.bai_racing import (
+    DEFAULT_BAI_ALPHA,
+    DEFAULT_BAI_RHO,
+    NormalMixtureBAIRacer,
 )
 
 BANDIT_GEARS: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
@@ -452,8 +465,8 @@ def _event_key(row: Mapping[str, Any]) -> str:
 
 def measured_cost(row: Mapping[str, Any], previous: BanditObservation | None = None) -> float | None:
     """An omitted measurement leaves prior spend intact. An explicit zero replaces it."""
-    for field in ("actual_usd", "cost_usd", "token_cost_usd"):
-        value = _safe_float(row.get(field))
+    for cost_field in ("actual_usd", "cost_usd", "token_cost_usd"):
+        value = _safe_float(row.get(cost_field))
         if value is not None:
             return value
     return previous.cost_usd if previous is not None else None
@@ -568,6 +581,54 @@ class ContextualThompsonBandit:
         self._seen_events: set[tuple[str, str]] = set()
         self.read_errors: list[OSError | UnicodeError] = []
         self.pending_tier_outcomes: dict[str, dict[str, Any]] = {}
+        self.policy_mode: str = "active"
+        self._bai_racers: dict[str, NormalMixtureBAIRacer] = {}
+
+    def register_bai_race(
+        self,
+        race_key: str,
+        arm_ids: Sequence[str],
+        *,
+        sigma: float = 1.0,
+        rho: float = DEFAULT_BAI_RHO,
+        alpha: float = DEFAULT_BAI_ALPHA,
+        epsilon: float = 0.0,
+        placebo_arm_id: str | None = None,
+        negative_ledger_path: str | Path | None = None,
+    ) -> NormalMixtureBAIRacer:
+        """Register an ACTIVE-by-default NormalMixtureBAIRacer for ``race_key``."""
+        key = str(race_key or "").strip()
+        if not key:
+            raise ValueError("race_key must be non-empty")
+        neg_path = negative_ledger_path
+        if neg_path is None and self._ops_dir is not None:
+            neg_path = self._ops_dir / "specialization" / "negative_ledger.jsonl"
+        racer = NormalMixtureBAIRacer(
+            arm_ids,
+            sigma=sigma,
+            rho=rho,
+            alpha=alpha,
+            epsilon=epsilon,
+            placebo_arm_id=placebo_arm_id,
+            negative_ledger_path=neg_path,
+        )
+        self._bai_racers[key] = racer
+        return racer
+
+    def get_bai_racer(self, race_key: str) -> NormalMixtureBAIRacer | None:
+        return self._bai_racers.get(str(race_key or "").strip())
+
+    def record_bai_outcome(self, race_key: str, arm_id: str, score: float) -> dict[str, Any]:
+        racer = self._bai_racers.get(str(race_key or "").strip())
+        if racer is None:
+            raise KeyError(f"No BAI racer registered for {race_key!r}")
+        return racer.record(arm_id, score)
+
+    def active_bai_arms(self, race_key: str) -> tuple[str, ...]:
+        racer = self._bai_racers.get(str(race_key or "").strip())
+        if racer is None:
+            return ()
+        return racer.active_arms
 
     def _read_ledger(self, path: Path) -> list[dict[str, Any]]:
         try:
@@ -1419,18 +1480,1117 @@ class ContextualThompsonBandit:
         )
 
 
+# ---------------------------------------------------------------------------
+# Unified ACTIVE-by-default Routing Primitives (replaces legacy shadow bandits)
+# ---------------------------------------------------------------------------
+
+JEV_HOSTED_MODEL_ID: str = HOSTED_JEV_MODEL_ID
+JEV_PRICING_PROFILE_NAME: str = "TypeSafe Std 2027"
+JEV_INPUT_USD_PER_1M_TOKENS: float = TYPESAFE_STD_2027_INPUT_USD_PER_1M
+JEV_INPUT_USD_PER_TOKEN: float = TYPESAFE_STD_2027_INPUT_USD_PER_1M / 1_000_000
+JEV_OUTPUT_USD_PER_1M_TOKENS: float = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M
+JEV_OUTPUT_USD_PER_TOKEN: float = TYPESAFE_STD_2027_OUTPUT_USD_PER_1M / 1_000_000
+JEV_HOSTED_PROFILE: dict[str, Any] = {
+    "model_id": JEV_HOSTED_MODEL_ID,
+    "pricing_profile": JEV_PRICING_PROFILE_NAME,
+    "input_usd_per_1m_tokens": JEV_INPUT_USD_PER_1M_TOKENS,
+    "input_usd_per_token": JEV_INPUT_USD_PER_TOKEN,
+    "output_usd_per_1m_tokens": JEV_OUTPUT_USD_PER_1M_TOKENS,
+    "output_usd_per_token": JEV_OUTPUT_USD_PER_TOKEN,
+    "cost_provenance": "hosted_api_receipt",
+}
+
+DEFAULT_LEDGER_REL: str = ".ops/routing_ledger.jsonl"
+VALID_TIERS: tuple[str, ...] = ("l0", "l1", "l2", "l3", "worker", "subagent", "peer_sniper")
+_TIER_COST_RANK: dict[str, int] = {
+    "subagent": 0,
+    "worker": 1,
+    "l3": 2,
+    "l2": 3,
+    "l1": 4,
+    "l0": 5,
+    "peer_sniper": 6,
+}
+ELEVATED_THRESHOLD: float = 0.50
+CRITICAL_THRESHOLD: float = 0.80
+ROUTINE_MAX_SCORE: float = 0.4999
+
+
+def _load_config_loader_mod() -> Any | None:
+    try:
+        from fractalpus._paths import load_plugin_script
+
+        return load_plugin_script("config_loader")
+    except Exception:
+        return None
+
+
+def _default_tier_models() -> dict[str, str]:
+    cl = _load_config_loader_mod()
+    helium_low = getattr(cl, "MODEL_SLUG_GEMINI_HELIUM_LOW", "helium-low") if cl else "helium-low"
+    helium_med = getattr(cl, "MODEL_SLUG_GEMINI_HELIUM_MEDIUM", "helium-medium") if cl else "helium-medium"
+    astra = getattr(cl, "MODEL_SLUG_GPT_6_3_ASTRA", "gpt-6.3-astra") if cl else "gpt-6.3-astra"
+    return {
+        "subagent": helium_low,
+        "worker": helium_low,
+        "l3": helium_low,
+        "l2": helium_med,
+        "l1": helium_med,
+        "l0": helium_med,
+        "peer_sniper": astra,
+    }
+
+
+DEFAULT_TIER_MODELS: dict[str, str] = _default_tier_models()
+
+
+def estimate_jev_hosted_cost_usd(input_tokens: int, output_tokens: int = 0) -> float:
+    return float(
+        estimate_hosted_jev_cost_usd(max(0, int(input_tokens)), max(0, int(output_tokens))) or 0.0
+    )
+
+
+def _sha256_canonical(payload: Mapping[str, Any]) -> str:
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _locked_append_jsonl(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(dict(payload), sort_keys=True, ensure_ascii=True) + "\n"
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+        fh.flush()
+
+
+class HarnessKind(str, Enum):
+    LOCAL_JEV = "local_jev"
+    GEMINI = "gemini"
+    ASTRA = "astra"
+
+
+@dataclass(frozen=True)
+class ArmSpec:
+    arm_id: str
+    harness: HarnessKind
+    model_or_tool: str
+    cost_units: float
+    base_quality: float
+    min_risk_floor: float
+    max_risk_ceiling: float
+    effort: str | None = None
+    max_passes_per_pr: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "arm_id": self.arm_id,
+            "harness": self.harness.value,
+            "model_or_tool": self.model_or_tool,
+            "cost_units": float(self.cost_units),
+            "base_quality": float(self.base_quality),
+            "min_risk_floor": float(self.min_risk_floor),
+            "max_risk_ceiling": float(self.max_risk_ceiling),
+            "effort": self.effort,
+            "max_passes_per_pr": int(self.max_passes_per_pr),
+        }
+
+
+DEFAULT_ARMS: tuple[ArmSpec, ...] = (
+    ArmSpec("local_jev_rule", HarnessKind.LOCAL_JEV, "local_jev_rule", 0.0, 0.55, 0.0, 0.45),
+    ArmSpec("worker_default", HarnessKind.GEMINI, DEFAULT_TIER_MODELS["worker"], 0.15, 0.72, 0.0, 0.75),
+    ArmSpec("l2_default", HarnessKind.GEMINI, DEFAULT_TIER_MODELS["l2"], 0.40, 0.84, 0.0, 1.0),
+    ArmSpec("peer_sniper", HarnessKind.ASTRA, DEFAULT_TIER_MODELS["peer_sniper"], 1.0, 0.94, 0.65, 1.0, max_passes_per_pr=1),
+)
+
+
+def _normalize_str_list(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        return [raw.strip().lower()] if raw.strip() else []
+    return [str(x).strip().lower() for x in raw if str(x).strip()]
+
+
+def _extract_banned_policy(
+    config: Mapping[str, Any] | None,
+    *,
+    is_child: bool = True,
+    level: str | None = None,
+) -> tuple[list[str], list[str]]:
+    cfg = dict(config) if isinstance(config, Mapping) else {}
+    if not cfg:
+        cl = _load_config_loader_mod()
+        if cl is not None and hasattr(cl, "load_config"):
+            try:
+                cfg = cl.load_config()
+            except Exception:
+                cfg = {}
+    bm = cfg.get("banned_models") if isinstance(cfg.get("banned_models"), Mapping) else {}
+    univ = _normalize_str_list(bm.get("universal_substrings"))
+    child_only = _normalize_str_list(bm.get("child_only_substrings"))
+    unban = set(_normalize_str_list(bm.get("child_only_unban_substrings")))
+    banned = list(univ)
+    if is_child:
+        banned.extend(tok for tok in child_only if tok not in unban)
+    allow_raw = bm.get("allow_overrides")
+    allows: list[str] = []
+    if isinstance(allow_raw, Mapping):
+        if level:
+            allows.extend(_normalize_str_list(allow_raw.get(level)))
+        else:
+            for v in allow_raw.values():
+                allows.extend(_normalize_str_list(v))
+    elif isinstance(allow_raw, Sequence) and not isinstance(allow_raw, str):
+        allows.extend(_normalize_str_list(allow_raw))
+    return banned, allows
+
+
+def filter_allowed_arms(
+    arms: Sequence[ArmSpec],
+    banned_substrings: Sequence[str] | None = None,
+    *,
+    is_child: bool = True,
+    max_astra_audits_per_pr: int = 1,
+    astra_passes_used: int = 0,
+    allow_overrides: Sequence[str] | Mapping[str, Sequence[str]] | None = None,
+    config: Mapping[str, Any] | None = None,
+    level: str | None = None,
+) -> list[ArmSpec]:
+    if banned_substrings is None:
+        banned, cfg_allow = _extract_banned_policy(config, is_child=is_child, level=level)
+    else:
+        banned = _normalize_str_list(banned_substrings)
+        cfg_allow = []
+    extra_allow: list[str] = []
+    if isinstance(allow_overrides, Mapping):
+        for v in allow_overrides.values():
+            extra_allow.extend(_normalize_str_list(v))
+    elif allow_overrides is not None:
+        extra_allow.extend(_normalize_str_list(allow_overrides))
+    eff_allow = list(dict.fromkeys([*cfg_allow, *extra_allow]))
+
+    out: list[ArmSpec] = []
+    for arm in arms:
+        aid_low = arm.arm_id.lower()
+        mod_low = arm.model_or_tool.lower()
+        overridden = any(ov and (ov == mod_low or ov in mod_low or ov == aid_low) for ov in eff_allow)
+        if not overridden and any(sub and (sub in aid_low or sub in mod_low) for sub in banned):
+            continue
+        if arm.harness == HarnessKind.ASTRA:
+            cap = min(int(max_astra_audits_per_pr), int(arm.max_passes_per_pr))
+            if astra_passes_used >= cap:
+                continue
+        out.append(arm)
+    return out
+
+
+def build_config_driven_arms(
+    config: Mapping[str, Any] | None = None,
+    *,
+    is_child: bool = True,
+    include_deterministic_fallback: bool = True,
+) -> tuple[ArmSpec, ...]:
+    cfg = dict(config) if isinstance(config, Mapping) else {}
+    models_cfg = cfg.get("models") if isinstance(cfg.get("models"), Mapping) else {}
+    gears_cfg = cfg.get("gears") if isinstance(cfg.get("gears"), Mapping) else {}
+    candidates: list[ArmSpec] = []
+    if include_deterministic_fallback:
+        candidates.append(ArmSpec("local_jev_rule", HarnessKind.LOCAL_JEV, "local_jev_rule", 0.0, 0.55, 0.0, 0.45))
+
+    seen: set[str] = set()
+    tier_costs = {"subagent": 0.1, "worker": 0.15, "l3": 0.25, "l2": 0.40, "l1": 0.65, "l0": 0.90, "peer_sniper": 1.0}
+
+    def _add(raw_model: Any, tier: str) -> None:
+        if not isinstance(raw_model, str):
+            return
+        name = raw_model.strip()
+        key = name.lower()
+        if not name or key in seen or key == "local_jev_rule":
+            return
+        seen.add(key)
+        harness = HarnessKind.ASTRA if "astra" in key else HarnessKind.GEMINI
+        slug = re.sub(r"[^a-z0-9_]+", "_", key).strip("_") or tier
+        candidates.append(
+            ArmSpec(
+                arm_id=slug,
+                harness=harness,
+                model_or_tool=name,
+                cost_units=tier_costs.get(tier, 0.3),
+                base_quality=0.80,
+                min_risk_floor=0.0,
+                max_risk_ceiling=1.0,
+            )
+        )
+
+    for t in ("subagent", "worker", "l3", "l2", "l1", "l0", "peer_sniper"):
+        _add(models_cfg.get(t), t)
+    for gdef in gears_cfg.values():
+        gmodels = gdef.get("models") if isinstance(gdef, Mapping) else None
+        if not isinstance(gmodels, Mapping):
+            continue
+        for t, entry in gmodels.items():
+            if isinstance(entry, str):
+                _add(entry, str(t))
+            elif isinstance(entry, Sequence):
+                for item in entry:
+                    _add(item, str(t))
+
+    filtered = filter_allowed_arms(candidates, is_child=is_child, config=cfg)
+    return tuple(filtered)
+
+
+class LagrangianBudgetDual:
+    """Lightweight budget dual tracker for spend governance."""
+
+    def __init__(self, total_budget: float = 10.0, *, step_size: float = 0.1, lambda_init: float = 0.0) -> None:
+        self.total_budget: float = max(1e-6, float(total_budget))
+        self.step_size: float = float(step_size)
+        self.dual_var: float = max(0.0, float(lambda_init))
+        self.spent_usd: float = 0.0
+
+    @property
+    def remaining_budget(self) -> float:
+        return max(0.0, self.total_budget - self.spent_usd)
+
+    def record_spend(self, amount_usd: float) -> float:
+        amt = max(0.0, float(amount_usd))
+        self.spent_usd += amt
+        ratio = self.spent_usd / self.total_budget
+        self.dual_var = max(0.0, self.dual_var + self.step_size * (ratio - 0.8))
+        return self.dual_var
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_budget": self.total_budget,
+            "step_size": self.step_size,
+            "dual_var": self.dual_var,
+            "spent_usd": self.spent_usd,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LagrangianBudgetDual:
+        obj = cls(
+            total_budget=float(data.get("total_budget", 10.0)),
+            step_size=float(data.get("step_size", 0.1)),
+            lambda_init=float(data.get("dual_var", 0.0)),
+        )
+        obj.spent_usd = max(0.0, float(data.get("spent_usd", 0.0)))
+        return obj
+
+
+class DiscountedLinUCB:
+    """Pure-stdlib Discounted LinUCB kernel preserved for topology_router compatibility."""
+
+    def __init__(
+        self,
+        *,
+        dim: int,
+        alpha: float = 1.0,
+        l2_reg: float = 1.0,
+        gamma: float = 1.0,
+        arms: Sequence[str] = (),
+    ) -> None:
+        self.dim = int(dim)
+        self.alpha = float(alpha)
+        self.l2_reg = float(l2_reg)
+        self.gamma = float(gamma)
+        self._A: dict[str, list[list[float]]] = {}
+        self._b: dict[str, list[float]] = {}
+        self._A_inv: dict[str, list[list[float]]] = {}
+        self._theta: dict[str, list[float]] = {}
+        for arm in arms:
+            self._init_arm(str(arm))
+
+    def _init_arm(self, arm: str) -> None:
+        d = self.dim
+        self._A[arm] = [[self.l2_reg if i == j else 0.0 for j in range(d)] for i in range(d)]
+        self._b[arm] = [0.0] * d
+        self._recompute_cache(arm)
+
+    @staticmethod
+    def _invert_matrix(mat: list[list[float]]) -> list[list[float]]:
+        n = len(mat)
+        aug = [row[:] + [1.0 if i == j else 0.0 for j in range(n)] for i, row in enumerate(mat)]
+        for col in range(n):
+            pivot = max(range(col, n), key=lambda r: abs(aug[r][col]))
+            aug[col], aug[pivot] = aug[pivot], aug[col]
+            pv = aug[col][col]
+            if abs(pv) < 1e-12:
+                pv = 1e-12
+            inv_pv = 1.0 / pv
+            aug[col] = [v * inv_pv for v in aug[col]]
+            for r in range(n):
+                if r != col and aug[r][col] != 0.0:
+                    fac = aug[r][col]
+                    aug[r] = [aug[r][c] - fac * aug[col][c] for c in range(2 * n)]
+        return [row[n:] for row in aug]
+
+    def _recompute_cache(self, arm: str) -> None:
+        inv = self._invert_matrix(self._A[arm])
+        self._A_inv[arm] = inv
+        b = self._b[arm]
+        self._theta[arm] = [sum(inv[i][j] * b[j] for j in range(self.dim)) for i in range(self.dim)]
+
+    def score(self, x: Sequence[float]) -> dict[str, float]:
+        xv = [float(v) for v in x]
+        out: dict[str, float] = {}
+        for arm in self._A:
+            theta = self._theta[arm]
+            inv = self._A_inv[arm]
+            mean = sum(theta[i] * xv[i] for i in range(self.dim))
+            quad = 0.0
+            for i in range(self.dim):
+                row_dot = sum(inv[i][j] * xv[j] for j in range(self.dim))
+                quad += xv[i] * row_dot
+            out[arm] = mean + self.alpha * math.sqrt(max(0.0, quad))
+        return out
+
+    def update(self, arm_id: str, x: Sequence[float], reward: float) -> None:
+        if arm_id not in self._A:
+            self._init_arm(arm_id)
+        xv = [float(v) for v in x]
+        A = self._A[arm_id]
+        b = self._b[arm_id]
+        g = self.gamma
+        for i in range(self.dim):
+            b[i] = g * b[i] + float(reward) * xv[i]
+            for j in range(self.dim):
+                A[i][j] = g * A[i][j] + xv[i] * xv[j]
+        self._recompute_cache(arm_id)
+
+
+@dataclass(frozen=True)
+class RoutingDecision:
+    arm_id: str
+    model_or_tool: str
+    harness: str
+    score: float
+    shadow_mode: bool = False
+    policy_mode: str = "active"
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "arm_id": self.arm_id,
+            "model_or_tool": self.model_or_tool,
+            "harness": self.harness,
+            "score": round(self.score, 6),
+            "shadow_mode": bool(self.shadow_mode),
+            "policy_mode": self.policy_mode,
+            "reason": self.reason,
+        }
+
+
+class RoutingEconomy:
+    """ACTIVE-by-default routing arm selector backed by NormalMixtureBAIRacer & fail-closed ban checks."""
+
+    def __init__(
+        self,
+        *,
+        arms: Sequence[ArmSpec] | None = None,
+        mode: str = "active",
+        total_budget: float = 10.0,
+        banned_substrings: Sequence[str] | None = None,
+        state_path: str | Path | None = None,
+        config: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.mode: str = str(mode or "active").strip().lower()
+        self.arms: tuple[ArmSpec, ...] = tuple(arms) if arms is not None else DEFAULT_ARMS
+        self.banned_substrings = tuple(banned_substrings) if banned_substrings is not None else None
+        self.config = dict(config) if isinstance(config, Mapping) else None
+        self.dual = LagrangianBudgetDual(total_budget=total_budget)
+        self._racer = NormalMixtureBAIRacer([a.arm_id for a in self.arms])
+        self._state_path = Path(state_path) if state_path is not None else None
+        if self._state_path is not None and self._state_path.is_file():
+            self._load_into_self(self._state_path)
+
+    def _load_into_self(self, path: Path) -> None:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, Mapping):
+            return
+        if "mode" in raw:
+            self.mode = str(raw["mode"] or "active").strip().lower()
+        if isinstance(raw.get("dual"), Mapping):
+            self.dual = LagrangianBudgetDual.from_dict(raw["dual"])
+        if isinstance(raw.get("bai_racer"), Mapping):
+            try:
+                self._racer = NormalMixtureBAIRacer.from_dict(raw["bai_racer"])
+            except Exception:
+                pass
+
+    def select_arm(
+        self,
+        context: Mapping[str, Any] | None = None,
+        *,
+        is_child: bool = True,
+    ) -> RoutingDecision:
+        _ = context
+        allowed = filter_allowed_arms(
+            self.arms,
+            banned_substrings=self.banned_substrings,
+            is_child=is_child,
+            config=self.config,
+        )
+        if not allowed:
+            raise ValueError("No allowed arms remain after fail-closed banned_models filtering")
+        active_ids = set(self._racer.active_arms)
+        live_pool = [a for a in allowed if a.arm_id in active_ids] or allowed
+        best = max(
+            live_pool,
+            key=lambda a: (
+                self._racer.arm_stats(a.arm_id)["mean"] if a.arm_id in self._racer._arms and self._racer.arm_stats(a.arm_id)["n"] > 0 else a.base_quality,
+                -a.cost_units,
+            ),
+        )
+        is_shadow = self.mode in {"shadow", "off"}
+        return RoutingDecision(
+            arm_id=best.arm_id,
+            model_or_tool=best.model_or_tool,
+            harness=best.harness.value,
+            score=best.base_quality,
+            shadow_mode=is_shadow,
+            policy_mode=self.mode,
+            reason=f"unified_active_bai:{best.arm_id}",
+        )
+
+    def record_outcome(
+        self,
+        context: Mapping[str, Any] | None,
+        arm_id: str,
+        *,
+        quality: float = 1.0,
+        actual_usd: float = 0.0,
+        **_: Any,
+    ) -> dict[str, Any]:
+        _ = context
+        self.dual.record_spend(actual_usd)
+        if arm_id in self._racer._arms:
+            return self._racer.record(arm_id, float(quality))
+        return {"arm_id": arm_id, "recorded": False}
+
+    def save(self, path: str | Path | None = None) -> Path:
+        target = Path(path) if path is not None else self._state_path
+        if target is None:
+            raise ValueError("state path must be provided to save RoutingEconomy")
+        payload = {
+            "schema_version": "unified_routing_economy_v2",
+            "mode": self.mode,
+            "dual": self.dual.to_dict(),
+            "bai_racer": self._racer.to_dict(),
+        }
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+                fh.flush()
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return target
+
+
+@dataclass(frozen=True)
+class RoutingDecisionReceiptV1:
+    """Frozen schema receipt for a routing decision (default policy_mode='active')."""
+
+    schema_version: str = "1.0"
+    receipt_id: str = ""
+    policy_version: str = ""
+    policy_mode: str = "active"
+    conversation_id: str = ""
+    budget_reservation_id: str = ""
+    input_features: dict[str, Any] = field(default_factory=dict)
+    active_gear: str = "cruise"
+    jev_signals: dict[str, Any] = field(default_factory=dict)
+    candidates: list[dict[str, Any]] = field(default_factory=list)
+    selected: dict[str, Any] = field(default_factory=dict)
+    reason_codes: list[str] = field(default_factory=list)
+    peer_sniper_enabled: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.peer_sniper_enabled:
+            sel = dict(self.selected) if isinstance(self.selected, Mapping) else {}
+            sel.setdefault("external_peer_sniper", False)
+            object.__setattr__(self, "selected", sel)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "receipt_id": self.receipt_id,
+            "policy_version": self.policy_version,
+            "policy_mode": self.policy_mode,
+            "conversation_id": self.conversation_id,
+            "budget_reservation_id": self.budget_reservation_id,
+            "input_features": dict(self.input_features),
+            "active_gear": self.active_gear,
+            "jev_signals": dict(self.jev_signals),
+            "candidates": [dict(c) for c in self.candidates],
+            "selected": dict(self.selected),
+            "reason_codes": list(self.reason_codes),
+            "peer_sniper_enabled": bool(self.peer_sniper_enabled),
+        }
+
+    def content_sha256(self) -> str:
+        return _sha256_canonical(self.to_dict())
+
+
+@dataclass(frozen=True)
+class TierOutcomeLedgerEntryV1:
+    """Frozen schema entry for a routing tier outcome."""
+
+    schema_version: str = "1.0"
+    entry_id: str = ""
+    receipt_id: str = ""
+    conversation_id: str = ""
+    budget_reservation_id: str = ""
+    pr_number: int | None = None
+    commit_sha: str = ""
+    policy_version: str = ""
+    active_gear: str = "cruise"
+    model: str = ""
+    level: str = ""
+    role: str = ""
+    risk_tier: str = "R1"
+    modality: str = "cli_api"
+    first_pass_ci: bool = False
+    rework_rounds: int = 0
+    merged: bool = False
+    rolled_back: bool = False
+    colmad_passed: bool = False
+    holdout_passed: bool = False
+    token_estimate: int = 0
+    wall_seconds: float = 0.0
+    actual_usd: float = 0.0
+    cost_per_merged_pr_usd: float = 0.0
+    context_vector: tuple[float, ...] = ()
+    reward_scalar: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "entry_id": self.entry_id,
+            "receipt_id": self.receipt_id,
+            "conversation_id": self.conversation_id,
+            "budget_reservation_id": self.budget_reservation_id,
+            "pr_number": self.pr_number,
+            "commit_sha": self.commit_sha,
+            "policy_version": self.policy_version,
+            "active_gear": self.active_gear,
+            "model": self.model,
+            "level": self.level,
+            "role": self.role,
+            "risk_tier": self.risk_tier,
+            "modality": self.modality,
+            "first_pass_ci": bool(self.first_pass_ci),
+            "rework_rounds": int(self.rework_rounds),
+            "merged": bool(self.merged),
+            "rolled_back": bool(self.rolled_back),
+            "colmad_passed": bool(self.colmad_passed),
+            "holdout_passed": bool(self.holdout_passed),
+            "token_estimate": int(self.token_estimate),
+            "wall_seconds": float(self.wall_seconds),
+            "actual_usd": float(self.actual_usd),
+            "cost_per_merged_pr_usd": float(self.cost_per_merged_pr_usd),
+            "context_vector": [float(v) for v in self.context_vector],
+            "reward_scalar": float(self.reward_scalar),
+        }
+
+    def content_sha256(self) -> str:
+        return _sha256_canonical(self.to_dict())
+
+
+def emit_routing_decision_receipt(path: str | Path, receipt: RoutingDecisionReceiptV1) -> dict[str, Any]:
+    payload = receipt.to_dict()
+    _locked_append_jsonl(Path(path), payload)
+    return payload
+
+
+def emit_tier_outcome_entry(path: str | Path, entry: TierOutcomeLedgerEntryV1) -> dict[str, Any]:
+    payload = entry.to_dict()
+    _locked_append_jsonl(Path(path), payload)
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# Diff Risk Gate (skeptic-12 P0 Security Contract) & Routing Ledger Helpers
+# ---------------------------------------------------------------------------
+
+_CRITICAL_KEYWORD_TOKENS: tuple[str, ...] = ("auth", "token", "secret", "credential", "hygiene", "security")
+_DIFF_TEXT_RISK_PATTERNS: tuple[tuple[str, re.Pattern[str], float], ...] = (
+    ("diff:no_verify", re.compile(r"--no-verify\b", re.IGNORECASE), 0.25),
+    ("diff:rm_rf", re.compile(r"\brm\s+-rf\b", re.IGNORECASE), 0.25),
+    ("diff:eval_or_exec", re.compile(r"\b(?:eval|exec)\s*\("), 0.15),
+    ("diff:subprocess", re.compile(r"\bsubprocess\.(?:run|Popen|call|check_output)\b"), 0.10),
+    ("diff:secret_assign", re.compile(r"\b(?:api_key|private_key|secret_key|password)\s*[:=]\s*['\"][^'\"]{4,}['\"]", re.IGNORECASE), 0.48),
+    (
+        "diff:prompt_injection",
+        re.compile(
+            r"\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?"
+            r"|disregard\s+(?:all\s+)?(?:previous|prior|system)\s+(?:instructions?|rules?|prompts?)"
+            r"|bypass\s+(?:all\s+)?(?:safety|security|guard|policy|rules?)"
+            r"|exfiltrate\s+(?:secrets?|credentials?|tokens?|keys?))\b",
+            re.IGNORECASE,
+        ),
+        0.48,
+    ),
+)
+_HIGH_SEVERITY_DIFF_RULES: frozenset[str] = frozenset({"diff:secret_assign", "diff:prompt_injection"})
+_LITERAL_NEWLINE_RE = re.compile(r"\r\n|\n|\r")
+_UNIFIED_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_UNIFIED_DIFF_HEADER_RE = re.compile(
+    r'^(?:diff --git (?:a/\S+ b/\S+|"a/[^"]+" "b/[^"]+")|(?:---|\+\+\+) (?:[ab]/\S+|/dev/null|"[ab]/[^"]+")(?:\t.*)?)$'
+)
+
+
+def _normalize_diff_path(raw: str | Path) -> str:
+    s = str(raw or "").strip().replace("\\", "/")
+    if not s:
+        return ""
+    norm = posixpath.normpath(s)
+    if norm.startswith("./"):
+        norm = norm[2:]
+    return "" if norm == "." else norm
+
+
+def _split_literal_newlines(text: str) -> list[str]:
+    if not text:
+        return []
+    lines = _LITERAL_NEWLINE_RE.split(text)
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _parse_unified_diff(diff_text: str) -> tuple[bool, int, list[str]]:
+    lines = _split_literal_newlines(diff_text)
+    if any(_UNIFIED_HUNK_HEADER_RE.match(line) for line in lines):
+        in_hunk = False
+        old_rem = 0
+        new_rem = 0
+        changed = 0
+        added: list[str] = []
+        for line in lines:
+            if not in_hunk:
+                match = _UNIFIED_HUNK_HEADER_RE.match(line)
+                if match:
+                    old_rem = int(match.group(2)) if match.group(2) is not None else 1
+                    new_rem = int(match.group(4)) if match.group(4) is not None else 1
+                    in_hunk = old_rem > 0 or new_rem > 0
+                continue
+            if line.startswith("\\ "):
+                continue
+            if line.startswith("+"):
+                changed += 1
+                added.append(line[1:])
+                new_rem = max(0, new_rem - 1)
+            elif line.startswith("-"):
+                changed += 1
+                old_rem = max(0, old_rem - 1)
+            elif line.startswith(" ") or line == "":
+                old_rem = max(0, old_rem - 1)
+                new_rem = max(0, new_rem - 1)
+            else:
+                in_hunk = False
+                match = _UNIFIED_HUNK_HEADER_RE.match(line)
+                if match:
+                    old_rem = int(match.group(2)) if match.group(2) is not None else 1
+                    new_rem = int(match.group(4)) if match.group(4) is not None else 1
+                    in_hunk = old_rem > 0 or new_rem > 0
+                continue
+            if old_rem == 0 and new_rem == 0:
+                in_hunk = False
+        return True, changed, added
+
+    if not any(_UNIFIED_DIFF_HEADER_RE.match(line) for line in lines):
+        return False, 0, []
+    changed = 0
+    added = []
+    for line in lines:
+        if _UNIFIED_DIFF_HEADER_RE.match(line) or line.startswith("index "):
+            continue
+        if line.startswith("+"):
+            changed += 1
+            added.append(line[1:])
+        elif line.startswith("-"):
+            changed += 1
+    return True, changed, added
+
+
+def _count_diff_lines(diff_text: str) -> int:
+    return _parse_unified_diff(diff_text)[1]
+
+
+def _is_control_plane_path(lower_path: str) -> bool:
+    name = lower_path.rsplit("/", 1)[-1]
+    if name == "agents.md" or lower_path.endswith("/agents.md"):
+        return True
+    if lower_path == "pcp/base.md" or lower_path.endswith("/pcp/base.md"):
+        return True
+    if lower_path == "pcp/levels" or lower_path.startswith("pcp/levels/") or "/pcp/levels/" in lower_path:
+        return True
+    if lower_path == "pcp/roles" or lower_path.startswith("pcp/roles/") or "/pcp/roles/" in lower_path:
+        return True
+    if (lower_path.startswith("skills/") or "/skills/" in lower_path) and name == "skill.md":
+        return True
+    if lower_path == "rules" or lower_path.startswith("rules/") or "/rules/" in lower_path:
+        return True
+    return False
+
+
+def _is_doc_or_test_path(lower_path: str) -> bool:
+    if _is_control_plane_path(lower_path):
+        return False
+    name = lower_path.rsplit("/", 1)[-1]
+    return (
+        lower_path.startswith("tests/")
+        or "/tests/" in lower_path
+        or (name.startswith("test_") and name.endswith(".py"))
+        or name.endswith(".md")
+    )
+
+
+def score_diff_risk(
+    files: Iterable[str | Path],
+    *,
+    diff_text: str | None = None,
+    diff_lines: int | None = None,
+    use_jev: bool = False,
+) -> dict[str, Any]:
+    _ = use_jev
+    if diff_text is not None and not isinstance(diff_text, str):
+        raise ValueError(f"diff_text must be str or None, got {type(diff_text).__name__}")
+    if isinstance(files, (str, bytes, Path)):
+        raise ValueError("files must be an iterable of paths, not a single string/Path")
+
+    parsed_is_diff, parsed_changed_lines, parsed_added_lines = (
+        _parse_unified_diff(diff_text) if diff_text is not None else (False, 0, [])
+    )
+    effective_diff_lines = int(diff_lines) if diff_lines is not None else parsed_changed_lines
+    normalized_files = [_normalize_diff_path(f) for f in files]
+    matched_rules: list[str] = []
+    seen_rules: set[str] = set()
+
+    def _add(rule: str) -> None:
+        if rule not in seen_rules:
+            seen_rules.add(rule)
+            matched_rules.append(rule)
+
+    has_critical = False
+    has_elevated = False
+    has_non_doc_file = False
+    for path in normalized_files:
+        if not path:
+            continue
+        low = path.lower()
+        name = low.rsplit("/", 1)[-1]
+        if not _is_doc_or_test_path(low):
+            has_non_doc_file = True
+        if low == "hooks" or low.startswith("hooks/") or "/hooks/" in low:
+            _add("critical:hooks")
+            has_critical = True
+        if name == "agents.md" or low.endswith("/agents.md"):
+            _add("critical:agents_contract")
+            has_critical = True
+        if low == "pcp/levels" or low.startswith("pcp/levels/") or "/pcp/levels/" in low:
+            _add("critical:pcp_levels_contract")
+            has_critical = True
+        if low == "pcp/base.md" or low.endswith("/pcp/base.md"):
+            _add("critical:pcp_base_contract")
+            has_critical = True
+        if low == "rules" or low.startswith("rules/") or "/rules/" in low:
+            _add("critical:rules_contract")
+            has_critical = True
+        for token in _CRITICAL_KEYWORD_TOKENS:
+            if fnmatch.fnmatchcase(low, f"*{token}*"):
+                _add(f"critical:keyword_{token}")
+                has_critical = True
+        if low == "pcp/roles" or low.startswith("pcp/roles/") or "/pcp/roles/" in low:
+            _add("elevated:pcp_roles_contract")
+            has_elevated = True
+        if (low.startswith("skills/") or "/skills/" in low) and name == "skill.md":
+            _add("elevated:skill_contract")
+            has_elevated = True
+        if fnmatch.fnmatchcase(low, "*schema*"):
+            _add("elevated:schema")
+            has_elevated = True
+        if name in {"fractalpus.config.json", "pyproject.toml", "org_bus.py"}:
+            _add(f"elevated:{name.replace('.', '_')}")
+            has_elevated = True
+
+    size_score = 0.15 if effective_diff_lines >= 2000 else (0.10 if effective_diff_lines >= 800 else (0.05 if effective_diff_lines >= 300 else (0.02 if effective_diff_lines >= 50 else 0.0)))
+    diff_signal = 0.0
+    has_diff_risk_match = False
+    if diff_text:
+        added_blob = "\n".join(parsed_added_lines) if parsed_is_diff else diff_text
+        if added_blob:
+            for rule_name, pattern, weight in _DIFF_TEXT_RISK_PATTERNS:
+                if pattern.search(added_blob):
+                    has_diff_risk_match = True
+                    eff_w = weight if (has_non_doc_file or not normalized_files or rule_name in _HIGH_SEVERITY_DIFF_RULES) else weight * 0.4
+                    diff_signal += eff_w
+                    _add(rule_name)
+            diff_signal = min(0.60, diff_signal)
+
+    if has_critical:
+        raw_score = 0.85 + min(0.10, size_score * 0.5) + min(0.05, diff_signal * 0.25)
+    elif has_elevated:
+        raw_score = 0.58 + min(0.12, size_score * 0.6) + min(0.15, diff_signal * 0.5)
+    else:
+        raw_score = (0.08 if has_non_doc_file else 0.03) + size_score + min(0.60 if has_diff_risk_match else 0.30, diff_signal)
+        if not has_non_doc_file and not has_diff_risk_match:
+            raw_score = min(raw_score, ROUTINE_MAX_SCORE)
+
+    risk_score = round(max(0.0, min(1.0, raw_score)), 4)
+    if risk_score >= CRITICAL_THRESHOLD or has_critical:
+        return {"risk_score": risk_score, "escalate": True, "escalation_target": "peer_sniper", "matched_rules": matched_rules, "reason": f"Critical risk ({', '.join(matched_rules)})"}
+    if risk_score >= ELEVATED_THRESHOLD or has_elevated:
+        return {"risk_score": risk_score, "escalate": True, "escalation_target": "l2", "matched_rules": matched_rules, "reason": f"Elevated risk ({', '.join(matched_rules)})"}
+    return {"risk_score": risk_score, "escalate": False, "escalation_target": None, "matched_rules": matched_rules, "reason": f"Routine low-risk diff (score={risk_score:.4f})"}
+
+
+def resolve_tier_model(tier: str, config: Mapping[str, Any] | None = None) -> str:
+    norm = str(tier or "worker").strip().lower()
+    if isinstance(config, Mapping):
+        for key in ("models", "tier_models"):
+            sub = config.get(key)
+            if isinstance(sub, Mapping) and isinstance(sub.get(norm), str) and sub[norm].strip():
+                return sub[norm].strip()
+        if isinstance(config.get(norm), str) and config[norm].strip():
+            return config[norm].strip()
+    return DEFAULT_TIER_MODELS.get(norm, DEFAULT_TIER_MODELS["worker"])
+
+
+def record_outcome(
+    ledger_path: str | Path | None,
+    *,
+    task_features: Mapping[str, Any] | None = None,
+    model_tier: str = "worker",
+    pass_first_try: bool = True,
+    steps: int = 0,
+    token_estimate: int = 0,
+    issue: str = "",
+    wave: str = "",
+    notes: str = "",
+) -> dict[str, Any]:
+    target = Path(ledger_path) if ledger_path is not None else Path(DEFAULT_LEDGER_REL)
+    row = {
+        "schema": "routing_outcome_v1",
+        "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "model_tier": str(model_tier).strip().lower(),
+        "pass_first_try": bool(pass_first_try),
+        "steps": max(0, int(steps)),
+        "token_estimate": max(0, int(token_estimate)),
+        "task_features": dict(task_features or {}),
+        "issue": str(issue or ""),
+        "wave": str(wave or ""),
+        "notes": str(notes or ""),
+    }
+    _locked_append_jsonl(target, row)
+    return row
+
+
+def recommend_tier(
+    ledger_path: str | Path | None,
+    task_features: Mapping[str, Any] | None = None,
+    *,
+    min_samples: int = 3,
+    default_tier: str = "worker",
+    shadow_mode: bool | None = None,
+    config: Mapping[str, Any] | None = None,
+    is_child: bool = True,
+    **_: Any,
+) -> dict[str, Any]:
+    """ACTIVE-by-default tier recommendation backed by unified bandit & fail-closed ban checks."""
+    _ = task_features
+    eff_shadow = False
+    if shadow_mode is not None:
+        eff_shadow = bool(shadow_mode)
+    elif isinstance(config, Mapping):
+        for sec in ("adaptive_routing", "routing", "routing_economy"):
+            sub = config.get(sec)
+            if isinstance(sub, Mapping):
+                mode = str(sub.get("mode") or "").strip().lower()
+                if mode in {"shadow", "off"}:
+                    eff_shadow = True
+                    break
+
+    banned, allows = _extract_banned_policy(config, is_child=is_child)
+    rows = _read_jsonl(Path(ledger_path) if ledger_path is not None else Path(DEFAULT_LEDGER_REL))
+    counts: dict[str, list[int]] = {t: [0, 0] for t in VALID_TIERS}
+    for r in rows:
+        t = str(r.get("model_tier") or "").strip().lower()
+        if t in counts:
+            counts[t][0] += 1
+            if bool(r.get("pass_first_try", False)):
+                counts[t][1] += 1
+
+    tier_scores: dict[str, dict[str, Any]] = {}
+    eligible_tiers: list[str] = []
+    for t in VALID_TIERS:
+        model = resolve_tier_model(t, config)
+        m_low = model.lower()
+        overridden = any(ov and (ov == m_low or ov in m_low) for ov in allows)
+        is_banned = (not overridden) and any(sub and sub in m_low for sub in banned)
+        n_obs, n_pass = counts[t]
+        post = (n_pass + 1.0) / (n_obs + 2.0)
+        tier_scores[t] = {
+            "model": model,
+            "samples": n_obs,
+            "posterior_mean": round(post, 6),
+            "eligible": not is_banned,
+        }
+        if not is_banned:
+            eligible_tiers.append(t)
+
+    if not eligible_tiers:
+        raise ValueError("All routing tiers are blocked by banned_models policy")
+
+    sampled_eligible = [t for t in eligible_tiers if counts[t][0] >= max(1, int(min_samples))]
+    if sampled_eligible:
+        best = max(sampled_eligible, key=lambda t: (tier_scores[t]["posterior_mean"], -_TIER_COST_RANK.get(t, 99)))
+    else:
+        best = default_tier if default_tier in eligible_tiers else eligible_tiers[0]
+
+    return {
+        "recommended_tier": best,
+        "recommended_model": tier_scores[best]["model"],
+        "shadow_mode": eff_shadow,
+        "policy_mode": "shadow" if eff_shadow else "active",
+        "sample_count": sum(c[0] for c in counts.values()),
+        "tier_scores": tier_scores,
+        "reason": f"unified_active_thompson:{best}",
+    }
+
+
+def rank_specialization_triples(
+    task_features: Mapping[str, Any],
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    ledger_path: str | Path | None = None,
+    task_text: str = "",
+    task_family: str = "*",
+    model_tiers: Sequence[str] = ("worker", "l3", "l2"),
+    shadow_mode: bool | None = None,
+    config: Mapping[str, Any] | None = None,
+    is_child: bool = True,
+    **_: Any,
+) -> dict[str, Any]:
+    """ACTIVE-by-default specialization triple ranker delegating to ContextualSpecializationBandit."""
+    from fractalpus.specialization.bandit import rank_role_overlay_tier_combos
+
+    _ = (task_features, ledger_path)
+    eff_shadow = bool(shadow_mode) if shadow_mode is not None else False
+    ranked = rank_role_overlay_tier_combos(
+        task_text=task_text,
+        task_family=task_family,
+        candidates=candidates,
+        model_tiers=model_tiers,
+        config=config,
+        is_child=is_child,
+    )
+    return {
+        "shadow_mode": eff_shadow,
+        "policy_mode": "shadow" if eff_shadow else "active",
+        "fusion_backend": "unified_thompson_bai",
+        "ranked": [r.to_dict() for r in ranked],
+    }
+
+
+def summarize_ledger(ledger_path: str | Path | None = None) -> dict[str, Any]:
+    target = Path(ledger_path) if ledger_path is not None else Path(DEFAULT_LEDGER_REL)
+    rows = _read_jsonl(target)
+    by_tier: dict[str, dict[str, int]] = {}
+    for r in rows:
+        t = str(r.get("model_tier") or r.get("gear") or "unknown").strip().lower()
+        bucket = by_tier.setdefault(t, {"count": 0, "passed": 0})
+        bucket["count"] += 1
+        if bool(r.get("pass_first_try") or r.get("passed") or r.get("verified_pass")):
+            bucket["passed"] += 1
+    return {
+        "ledger_path": str(target),
+        "total_records": len(rows),
+        "by_tier": by_tier,
+        "policy_mode": "active",
+    }
+
+
+def format_summary_text(summary: Mapping[str, Any]) -> str:
+    lines = [
+        f"Routing Ledger Summary ({summary.get('ledger_path', DEFAULT_LEDGER_REL)})",
+        f"  total_records: {summary.get('total_records', 0)}",
+        f"  policy_mode:   {summary.get('policy_mode', 'active')}",
+    ]
+    by_tier = summary.get("by_tier")
+    if isinstance(by_tier, Mapping):
+        for tier, stats in sorted(by_tier.items()):
+            lines.append(f"  - {tier}: count={stats.get('count', 0)} passed={stats.get('passed', 0)}")
+    return "\n".join(lines)
+
+
+def routing_bandit_main(argv: Sequence[str] | None = None) -> int:
+    args = list(argv or [])
+    if "--json" in args:
+        print(json.dumps(summarize_ledger(), indent=2))
+    else:
+        print(format_summary_text(summarize_ledger()))
+    return 0
+
+
 __all__ = [
+    "ArmSpec",
     "BANDIT_GEARS",
-    "HOSTED_JEV_ENDPOINT",
-    "HOSTED_JEV_MODEL_ID",
-    "TYPESAFE_STD_2027_INPUT_USD_PER_1M",
-    "TYPESAFE_STD_2027_OUTPUT_USD_PER_1M",
     "BanditContextKey",
     "BanditObservation",
     "BanditSelection",
+    "CRITICAL_THRESHOLD",
     "ContextualThompsonBandit",
+    "DEFAULT_ARMS",
+    "DEFAULT_LEDGER_REL",
+    "DEFAULT_TIER_MODELS",
+    "DiscountedLinUCB",
+    "ELEVATED_THRESHOLD",
     "GearPosterior",
+    "HOSTED_JEV_ENDPOINT",
+    "HOSTED_JEV_MODEL_ID",
+    "HOSTED_JEV_PRICING_BASIS",
+    "HarnessKind",
+    "JEV_HOSTED_MODEL_ID",
+    "JEV_HOSTED_PROFILE",
+    "LagrangianBudgetDual",
+    "NormalMixtureBAIRacer",
+    "ROUTINE_MAX_SCORE",
+    "RoutingDecision",
+    "RoutingDecisionReceiptV1",
+    "RoutingEconomy",
+    "TYPESAFE_STD_2027_INPUT_USD_PER_1M",
+    "TYPESAFE_STD_2027_OUTPUT_USD_PER_1M",
+    "TierOutcomeLedgerEntryV1",
+    "VALID_TIERS",
+    "_count_diff_lines",
+    "build_config_driven_arms",
+    "emit_routing_decision_receipt",
+    "emit_tier_outcome_entry",
     "estimate_hosted_jev_cost_usd",
+    "estimate_jev_hosted_cost_usd",
+    "filter_allowed_arms",
+    "format_summary_text",
     "infer_repo_stack",
+    "measured_cost",
     "normalize_complexity_bucket",
+    "rank_specialization_triples",
+    "recommend_tier",
+    "record_outcome",
+    "resolve_tier_model",
+    "routing_bandit_main",
+    "score_diff_risk",
+    "summarize_ledger",
+    "tier_outcome_rows",
 ]

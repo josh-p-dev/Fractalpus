@@ -127,7 +127,7 @@ AstraRunner = Callable[[dict[str, Any]], Mapping[str, Any]]
 
 
 _STRUCTURED_SECRET_RE = re.compile(
-    r"""(["'](?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?token|client[_-]?secret)["']\s*[:=]\s*["'])([^"']+)(["'])""",
+    r"""(?P<prefix>["'][A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|credential)[A-Za-z0-9_.-]*["']\s*[:=]\s*(?P<vq>["']))(?:\\.|(?!(?P=vq)).)*(?P=vq)""",
     re.IGNORECASE,
 )
 
@@ -138,7 +138,7 @@ def _redact_grounding_text(text: str) -> str:
         return text
     cleaned = redact_egress_text(text)
     cleaned = redact_secret_text(cleaned, max_len=max(len(cleaned) + 64, 240))
-    return _STRUCTURED_SECRET_RE.sub(r"\1<REDACTED>\3", cleaned)
+    return _STRUCTURED_SECRET_RE.sub(r"\g<prefix><REDACTED>\g<vq>", cleaned)
 
 
 def _has_symlink_in_hierarchy(candidate: Path, root: Path) -> bool:

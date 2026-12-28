@@ -28,7 +28,11 @@ import hashlib
 import hmac
 import json
 import math
+import os
 from pathlib import Path
+import secrets
+import subprocess
+import sys
 from typing import Any
 
 from fractalpus.budget.ledger import (
@@ -41,10 +45,11 @@ from fractalpus.crucible_gen4.holdout_contamination_guard import (
 )
 from fractalpus.crucible_gen4.slim_tablet_bon_solver import (
     CrucibleClusterV2,
+    HoldoutV2SealError,
     _FORBIDDEN_CODE_CALLS,
     _FORBIDDEN_CODE_MODULES,
-    _SAFE_EXEC_BUILTINS,
     build_crucible_v2_corpus,
+    compute_split_v2,
     final_holdout_v2,
     verify_holdout_v2_seal,
 )
@@ -71,7 +76,6 @@ CANONICAL_FIVE_ARMS: tuple[str, ...] = (
 
 _DEFAULT_ALPHA: float = 0.10
 _DEFAULT_P1: float = 0.75
-_DEFAULT_BLIND_SEED: str = "gen4-holdout-24cluster-blind-v1"
 _REQUIRED_SEAL_KEYS: tuple[str, ...] = (
     "schema_version",
     "mode",
@@ -83,6 +87,7 @@ _REQUIRED_SEAL_KEYS: tuple[str, ...] = (
     "cluster_count",
     "arms",
     "per_arm_summary",
+    "train_summary",
     "pairwise_e_values",
     "witness_blinding",
     "cluster_results",
@@ -188,6 +193,12 @@ class PairwiseEValueResult:
     ties: int
     e_value: float
     demotion_e_value: float
+    e_plus: float
+    e_minus: float
+    promote_ready: bool
+    demote_ready: bool
+    alpha: float
+    threshold: float
     confirmed: bool
     falsified: bool
     mean_delta: float
@@ -202,6 +213,12 @@ class PairwiseEValueResult:
             "ties": self.ties,
             "e_value": self.e_value,
             "demotion_e_value": self.demotion_e_value,
+            "e_plus": self.e_plus,
+            "e_minus": self.e_minus,
+            "promote_ready": self.promote_ready,
+            "demote_ready": self.demote_ready,
+            "alpha": self.alpha,
+            "threshold": self.threshold,
             "confirmed": self.confirmed,
             "falsified": self.falsified,
             "mean_delta": self.mean_delta,
@@ -222,6 +239,7 @@ class Holdout24ClusterReceipt:
     cluster_count: int
     arms: tuple[str, ...]
     per_arm_summary: dict[str, dict[str, Any]]
+    train_summary: dict[str, Any]
     pairwise_e_values: dict[str, dict[str, Any]]
     witness_blinding: dict[str, Any]
     cluster_results: tuple[dict[str, Any], ...]
@@ -241,6 +259,7 @@ class Holdout24ClusterReceipt:
             "per_arm_summary": {
                 arm: dict(summary) for arm, summary in self.per_arm_summary.items()
             },
+            "train_summary": dict(self.train_summary),
             "pairwise_e_values": {
                 name: dict(res) for name, res in self.pairwise_e_values.items()
             },
@@ -300,9 +319,137 @@ def verify_24cluster_receipt_seal(
 # ---------------------------------------------------------------------------
 
 
+def _canonical_cluster_digest(cluster: CrucibleClusterV2) -> str:
+    """Compute canonical SHA-256 digest of a cluster including both solutions."""
+    payload = {
+        "cluster": cluster.to_dict(),
+        "canonical_solution": cluster.canonical_solution,
+        "naive_solution": cluster.naive_solution,
+    }
+    return _sha256_text(_canonical_json(payload))
+
+
 def _make_witness_id(blind_seed: str, cluster_id: str, arm_name: str) -> str:
     digest = _sha256_text(f"{blind_seed}:{cluster_id}:{arm_name}")
     return f"w_{digest[:16]}"
+
+
+def _assert_no_arm_label_leak(output_text: str) -> None:
+    """Fail closed if a candidate submission leaks any canonical arm identifier."""
+    for arm in CANONICAL_FIVE_ARMS:
+        if arm in output_text:
+            raise ValueError(
+                f"witness blinding violation: submission contains arm identifier {arm!r}"
+            )
+
+
+def _encode_oracle_value(value: Any) -> Any:
+    """Losslessly encode Python container types (tuples/sets) for JSON transport."""
+    if isinstance(value, tuple):
+        return {"__tuple__": [_encode_oracle_value(v) for v in value]}
+    if isinstance(value, set):
+        return {"__set__": [_encode_oracle_value(v) for v in value]}
+    if isinstance(value, frozenset):
+        return {"__frozenset__": [_encode_oracle_value(v) for v in value]}
+    if isinstance(value, list):
+        return [_encode_oracle_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _encode_oracle_value(v) for k, v in value.items()}
+    return value
+
+
+_SANDBOX_ORACLE_SCRIPT: str = r'''
+import json
+import sys
+
+_SAFE_BUILTINS = {
+    "abs": abs,
+    "all": all,
+    "any": any,
+    "bool": bool,
+    "dict": dict,
+    "enumerate": enumerate,
+    "filter": filter,
+    "float": float,
+    "frozenset": frozenset,
+    "int": int,
+    "isinstance": isinstance,
+    "len": len,
+    "list": list,
+    "map": map,
+    "max": max,
+    "min": min,
+    "ord": ord,
+    "chr": chr,
+    "pow": pow,
+    "range": range,
+    "reversed": reversed,
+    "round": round,
+    "set": set,
+    "sorted": sorted,
+    "str": str,
+    "sum": sum,
+    "tuple": tuple,
+    "type": type,
+    "zip": zip,
+    "ValueError": ValueError,
+    "TypeError": TypeError,
+    "KeyError": KeyError,
+    "IndexError": IndexError,
+    "ZeroDivisionError": ZeroDivisionError,
+}
+
+def _decode(value):
+    if isinstance(value, dict):
+        if len(value) == 1 and "__tuple__" in value:
+            return tuple(_decode(v) for v in value["__tuple__"])
+        if len(value) == 1 and "__set__" in value:
+            return set(_decode(v) for v in value["__set__"])
+        if len(value) == 1 and "__frozenset__" in value:
+            return frozenset(_decode(v) for v in value["__frozenset__"])
+        return {k: _decode(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_decode(v) for v in value]
+    return value
+
+def _main():
+    payload = json.loads(sys.stdin.read())
+    code = payload["code"]
+    entry_point = payload["entry_point"]
+    cases = _decode(payload["cases"])
+    if not cases:
+        sys.stdout.write(json.dumps({"passed": False, "score": 0.0}))
+        return
+    namespace = {"__builtins__": dict(_SAFE_BUILTINS)}
+    try:
+        compiled = compile(code, "<blind_witness_candidate>", "exec")
+        exec(compiled, namespace)
+    except Exception:
+        sys.stdout.write(json.dumps({"passed": False, "score": 0.0}))
+        return
+    fn = namespace.get(entry_point)
+    if not callable(fn):
+        sys.stdout.write(json.dumps({"passed": False, "score": 0.0}))
+        return
+    passed_cases = 0
+    for args, expected in cases:
+        try:
+            safe_args = [
+                list(a) if isinstance(a, list) else (dict(a) if isinstance(a, dict) else (set(a) if isinstance(a, set) else a))
+                for a in args
+            ]
+            actual = fn(*safe_args)
+            if actual == expected and type(actual) is type(expected):
+                passed_cases += 1
+            elif actual == expected and not isinstance(actual, bool) and not isinstance(expected, bool):
+                passed_cases += 1
+        except Exception:
+            continue
+    score = passed_cases / float(len(cases))
+    sys.stdout.write(json.dumps({"passed": passed_cases == len(cases), "score": round(score, 6)}))
+
+_main()
+'''
 
 
 def _is_safe_candidate_ast(source: str) -> bool:
@@ -335,8 +482,10 @@ def _is_safe_candidate_ast(source: str) -> bool:
 def _default_blind_witness_scorer(
     submission: BlindWitnessSubmission,
     cluster: CrucibleClusterV2,
+    *,
+    timeout_s: float = 2.0,
 ) -> dict[str, Any]:
-    """Safely execute de-identified candidate code against cluster oracle cases."""
+    """Safely execute de-identified candidate code in a bounded subprocess sandbox."""
     cases = cluster.oracle_cases
     if not cases:
         return {"passed": False, "score": 0.0}
@@ -345,35 +494,48 @@ def _default_blind_witness_scorer(
     if not _is_safe_candidate_ast(code):
         return {"passed": False, "score": 0.0}
 
-    namespace: dict[str, Any] = {"__builtins__": dict(_SAFE_EXEC_BUILTINS)}
     try:
-        compiled = compile(code, "<blind_witness_candidate>", "exec")
-        exec(compiled, namespace)  # noqa: S102 - AST-filtered restricted builtins
-    except Exception:
+        payload_json = json.dumps(
+            {
+                "code": code,
+                "entry_point": cluster.entry_point,
+                "cases": [
+                    [_encode_oracle_value(list(args)), _encode_oracle_value(expected)]
+                    for args, expected in cases
+                ],
+            }
+        )
+    except (TypeError, ValueError):
         return {"passed": False, "score": 0.0}
 
-    fn = namespace.get(cluster.entry_point)
-    if not callable(fn):
+    popen_kwargs: dict[str, Any] = (
+        {"creationflags": 0x08000000} if os.name == "nt" else {}
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", _SANDBOX_ORACLE_SCRIPT],
+            input=payload_json,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout_s,
+            **popen_kwargs,
+        )
+    except (subprocess.TimeoutExpired, OSError):
         return {"passed": False, "score": 0.0}
 
-    passed_cases = 0
-    for args, expected in cases:
-        try:
-            # Copy mutable inputs (lists/dicts) so one case cannot corrupt another.
-            safe_args = [
-                list(a) if isinstance(a, list) else (dict(a) if isinstance(a, dict) else a)
-                for a in args
-            ]
-            actual = fn(*safe_args)
-            if actual == expected and type(actual) is type(expected):
-                passed_cases += 1
-            elif actual == expected and not isinstance(actual, bool) and not isinstance(expected, bool):
-                passed_cases += 1
-        except Exception:
-            continue
+    if proc.returncode != 0:
+        return {"passed": False, "score": 0.0}
 
-    score = passed_cases / float(len(cases))
-    return {"passed": passed_cases == len(cases), "score": round(score, 6)}
+    try:
+        data = json.loads(proc.stdout)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return {"passed": False, "score": 0.0}
+
+    if not isinstance(data, Mapping):
+        return {"passed": False, "score": 0.0}
+    passed, score = _normalize_witness_score(data)
+    return {"passed": passed, "score": score}
 
 
 def _normalize_witness_score(raw: float | bool | Mapping[str, Any]) -> tuple[bool, float]:
@@ -541,8 +703,14 @@ def _compute_pairwise_e_values(
             ties=ep.ties,
             e_value=e_val,
             demotion_e_value=dem_e_val,
-            confirmed=e_val >= E_VALUE_CONFIRMATION_BAR,
-            falsified=e_val <= (1.0 / E_VALUE_CONFIRMATION_BAR),
+            e_plus=e_val,
+            e_minus=dem_e_val,
+            promote_ready=ep.promote_ready,
+            demote_ready=ep.demote_ready,
+            alpha=ep.alpha,
+            threshold=ep.threshold,
+            confirmed=ep.promote_ready,
+            falsified=ep.demote_ready,
             mean_delta=round(mean_delta, 6),
         )
         results[contrast_name] = res.to_dict()
@@ -565,24 +733,32 @@ def run_24cluster_5arm_crucible(
     blind_witness_scorer: Callable[[BlindWitnessSubmission, CrucibleClusterV2], float | bool | Mapping[str, Any]] | None = None,
     alpha: float = _DEFAULT_ALPHA,
     p1: float = _DEFAULT_P1,
-    blind_seed: str = _DEFAULT_BLIND_SEED,
+    blind_seed: str | None = None,
     contamination_paths: Sequence[Path] | None = None,
 ) -> Holdout24ClusterReceipt:
     """Run the sealed 24-cluster 5-arm crucible with contamination pre-flight.
 
     Execution order (strictly fail-closed):
       1. Validate ``mode`` and pinned ``#368-v2`` holdout seal.
-      2. Resolve the 24-cluster corpus.
+      2. Resolve and verify uniqueness/canonicality of the 24-cluster corpus.
       3. Run ``verify_clean_holdout_preflight(...)`` BEFORE calling any arm
          executor or blind witness scorer.
       4. Execute all 5 canonical arms with matched-budget enforcement.
       5. Blind outputs by salted SHA-256 ``witness_id`` and score via the
          blind witness evaluator with zero arm-name leakage.
-      6. Compute pairwise ``SymmetricEProcess`` e-values.
+      6. Compute pairwise ``SymmetricEProcess`` e-values exclusively over
+         ``holdout_v2`` clusters.
       7. Seal and return ``Holdout24ClusterReceipt``.
     """
     if mode not in ("offline", "live"):
         raise ValueError(f"mode must be 'offline' or 'live', got {mode!r}")
+
+    if blind_seed is None:
+        eff_blind_seed = secrets.token_hex(12)
+    elif isinstance(blind_seed, str) and blind_seed.strip():
+        eff_blind_seed = blind_seed
+    else:
+        raise ValueError("blind_seed must be a non-empty string or None")
 
     eff_budget = budget_spec if budget_spec is not None else MatchedBudgetSpec()
     seal_info = verify_holdout_v2_seal(expected_seal=holdout_seal)
@@ -602,9 +778,36 @@ def run_24cluster_5arm_crucible(
         else _default_blind_witness_scorer
     )
 
-    resolved_clusters = (
-        tuple(clusters) if clusters is not None else tuple(build_crucible_v2_corpus())
+    canonical_corpus = tuple(build_crucible_v2_corpus())
+    _train_ids, holdout_ids = compute_split_v2(canonical_corpus)
+    holdout_id_set = set(holdout_ids)
+    canonical_digests = {
+        c.cluster_id: _canonical_cluster_digest(c) for c in canonical_corpus
+    }
+
+    resolved_clusters = tuple(clusters) if clusters is not None else canonical_corpus
+
+    seen_cluster_ids: set[str] = set()
+    for cluster in resolved_clusters:
+        if cluster.cluster_id in seen_cluster_ids:
+            raise HoldoutV2SealError(
+                f"duplicate cluster_id detected: {cluster.cluster_id}"
+            )
+        seen_cluster_ids.add(cluster.cluster_id)
+
+    is_canonical_corpus = (
+        len(resolved_clusters) == len(canonical_corpus)
+        and seen_cluster_ids == set(canonical_digests.keys())
+        and all(
+            _canonical_cluster_digest(cluster) == canonical_digests[cluster.cluster_id]
+            for cluster in resolved_clusters
+        )
     )
+    if mode == "live" and (clusters is not None or not is_canonical_corpus):
+        raise HoldoutV2SealError(
+            "mode='live' requires the unmodified canonical 24-cluster sealed corpus"
+        )
+
     eff_repo_root = (
         Path(repo_root)
         if repo_root is not None
@@ -627,10 +830,13 @@ def run_24cluster_5arm_crucible(
     }
 
     outcomes_by_cluster: list[dict[str, ArmRunOutcome]] = []
+    train_outcomes: list[dict[str, ArmRunOutcome]] = []
+    holdout_outcomes: list[dict[str, ArmRunOutcome]] = []
     cluster_results: list[dict[str, Any]] = []
     total_submissions = 0
 
     for cluster in resolved_clusters:
+        is_holdout = cluster.cluster_id in holdout_id_set
         raw_by_arm: dict[str, tuple[str, str, int, float]] = {}
         witness_to_arm: dict[str, str] = {}
         submissions: list[BlindWitnessSubmission] = []
@@ -643,8 +849,9 @@ def run_24cluster_5arm_crucible(
                 cluster_id=cluster.cluster_id,
                 budget_spec=eff_budget,
             )
+            _assert_no_arm_label_leak(output_text)
             raw_by_arm[arm_name] = (model_id, output_text, tokens_used, wall_clock_s)
-            wid = _make_witness_id(blind_seed, cluster.cluster_id, arm_name)
+            wid = _make_witness_id(eff_blind_seed, cluster.cluster_id, arm_name)
             witness_to_arm[wid] = arm_name
             submissions.append(
                 BlindWitnessSubmission(
@@ -660,6 +867,7 @@ def run_24cluster_5arm_crucible(
 
         scores_by_arm: dict[str, tuple[bool, float]] = {}
         for sub in submissions:
+            _assert_no_arm_label_leak(sub.output_text)
             raw_score = eff_scorer(sub, cluster)
             arm_name = witness_to_arm[sub.witness_id]
             scores_by_arm[arm_name] = _normalize_witness_score(raw_score)
@@ -689,10 +897,15 @@ def run_24cluster_5arm_crucible(
             }
 
         outcomes_by_cluster.append(cluster_map)
+        if is_holdout:
+            holdout_outcomes.append(cluster_map)
+        else:
+            train_outcomes.append(cluster_map)
         cluster_results.append(
             {
                 "cluster_id": cluster.cluster_id,
                 "pillar": cluster.pillar,
+                "split": "holdout" if is_holdout else "train",
                 "arms": cluster_entry_arms,
             }
         )
@@ -717,8 +930,28 @@ def run_24cluster_5arm_crucible(
             "model_id": eff_budget.model_id,
         }
 
+    n_train = len(train_outcomes)
+    train_summary: dict[str, Any] = {
+        "cluster_count": n_train,
+        "per_arm": {
+            arm_name: {
+                "pass_count": sum(1 for cmap in train_outcomes if cmap[arm_name].passed),
+                "mean_score": (
+                    round(
+                        sum(cmap[arm_name].score for cmap in train_outcomes) / float(n_train),
+                        6,
+                    )
+                    if n_train > 0
+                    else 0.0
+                ),
+            }
+            for arm_name in CANONICAL_FIVE_ARMS
+        },
+    }
+
+    # Confirmatory e-values are computed EXCLUSIVELY over holdout_v2 clusters.
     pairwise_e_values = _compute_pairwise_e_values(
-        outcomes_by_cluster,
+        holdout_outcomes,
         alpha=alpha,
         p1=p1,
     )
@@ -726,13 +959,14 @@ def run_24cluster_5arm_crucible(
     provenance = PROVENANCE_LIVE if mode == "live" else PROVENANCE_SYNTHETIC
     confirmatory_valid = (
         mode == "live"
-        and n_clusters == 24
+        and is_canonical_corpus
+        and len(holdout_outcomes) == len(holdout_ids)
         and preflight_report.status == "CLEAN"
     )
     witness_blinding = {
         "blinded": True,
         "submission_count": total_submissions,
-        "seed_sha256": _sha256_text(blind_seed),
+        "seed_sha256": _sha256_text(eff_blind_seed),
     }
 
     payload: dict[str, Any] = {
@@ -746,6 +980,7 @@ def run_24cluster_5arm_crucible(
         "cluster_count": n_clusters,
         "arms": list(CANONICAL_FIVE_ARMS),
         "per_arm_summary": per_arm_summary,
+        "train_summary": train_summary,
         "pairwise_e_values": pairwise_e_values,
         "witness_blinding": witness_blinding,
         "cluster_results": cluster_results,
@@ -763,6 +998,7 @@ def run_24cluster_5arm_crucible(
         cluster_count=n_clusters,
         arms=CANONICAL_FIVE_ARMS,
         per_arm_summary=per_arm_summary,
+        train_summary=train_summary,
         pairwise_e_values=pairwise_e_values,
         witness_blinding=witness_blinding,
         cluster_results=tuple(cluster_results),
@@ -778,6 +1014,7 @@ __all__ = [
     "BlindWitnessSubmission",
     "Holdout24ClusterReceipt",
     "HoldoutContaminationError",
+    "HoldoutV2SealError",
     "MatchedBudgetSpec",
     "MatchedBudgetViolationError",
     "PairwiseEValueResult",

@@ -351,6 +351,35 @@ def _iter_token_ngram_hashes(
     return out
 
 
+def _extract_decoded_strings(
+    value: Any,
+    out: list[str],
+    *,
+    _depth: int = 0,
+) -> None:
+    if _depth > 16:
+        return
+    if isinstance(value, str):
+        out.append(value)
+        stripped = value.strip()
+        if stripped and stripped[0] in ("{", "[", '"'):
+            try:
+                parsed = json.loads(stripped)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                return
+            if parsed != value:
+                _extract_decoded_strings(parsed, out, _depth=_depth + 1)
+    elif isinstance(value, Mapping):
+        for k, v in value.items():
+            _extract_decoded_strings(k, out, _depth=_depth + 1)
+            _extract_decoded_strings(v, out, _depth=_depth + 1)
+    elif isinstance(value, Sequence) and not isinstance(
+        value, (bytes, bytearray, memoryview)
+    ):
+        for item in value:
+            _extract_decoded_strings(item, out, _depth=_depth + 1)
+
+
 def _scan_text(
     text: str,
     index: _FingerprintIndex,
@@ -359,6 +388,7 @@ def _scan_text(
     store_kind: str,
     seen_keys: set[tuple[str, str, str, str, str, int | None]],
     findings: list[ContaminationFinding],
+    line_number_override: int | None = None,
 ) -> None:
     def _record(
         match_type: str,
@@ -366,13 +396,16 @@ def _scan_text(
         evidence_sha256: str,
         line_number: int | None,
     ) -> None:
+        effective_line = (
+            line_number_override if line_number_override is not None else line_number
+        )
         key = (
             artifact_path,
             store_kind,
             match_type,
             fp.cluster_id,
             evidence_sha256,
-            line_number,
+            effective_line,
         )
         if key in seen_keys:
             return
@@ -385,7 +418,7 @@ def _scan_text(
                 cluster_id=fp.cluster_id,
                 task_id_sha256=fp.task_id_sha256,
                 evidence_sha256=evidence_sha256,
-                line_number=line_number,
+                line_number=effective_line,
             )
         )
 
@@ -434,14 +467,17 @@ def _scan_text(
                     )
 
     # Full-text pass catches prompts/n-grams wrapped across multiple lines.
-    if len(lines) > 1:
+    if len(lines) > 1 or line_number_override is not None:
         if index.by_prompt_hash:
             norm_full = _normalize_text(text)
             if norm_full:
                 full_sha = _sha256_text(norm_full)
                 for fp in index.by_prompt_hash.get(full_sha, ()):
                     triple = ("prompt_hash", fp.cluster_id, full_sha)
-                    if triple not in line_level_matches:
+                    if (
+                        line_number_override is not None
+                        or triple not in line_level_matches
+                    ):
                         _record("prompt_hash", fp, full_sha, None)
 
         if index.by_ngram_hash:
@@ -449,8 +485,77 @@ def _scan_text(
             for ng_hash in full_ngrams:
                 for fp in index.by_ngram_hash.get(ng_hash, ()):
                     triple = ("prompt_ngram_match", fp.cluster_id, ng_hash)
-                    if triple not in line_level_matches:
+                    if (
+                        line_number_override is not None
+                        or triple not in line_level_matches
+                    ):
                         _record("prompt_ngram_match", fp, ng_hash, None)
+
+
+def _scan_text_with_json_decoding(
+    text: str,
+    index: _FingerprintIndex,
+    *,
+    artifact_path: str,
+    store_kind: str,
+    seen_keys: set[tuple[str, str, str, str, str, int | None]],
+    findings: list[ContaminationFinding],
+) -> None:
+    _scan_text(
+        text,
+        index,
+        artifact_path=artifact_path,
+        store_kind=store_kind,
+        seen_keys=seen_keys,
+        findings=findings,
+    )
+
+    lines = text.splitlines()
+    is_multiline = len(lines) > 1
+
+    try:
+        parsed_doc = json.loads(text)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        parsed_doc = None
+        parsed_ok = False
+    else:
+        parsed_ok = True
+
+    if parsed_ok and isinstance(parsed_doc, (dict, list, str)):
+        decoded: list[str] = []
+        _extract_decoded_strings(parsed_doc, decoded)
+        line_override = None if is_multiline else 1
+        for item in decoded:
+            _scan_text(
+                item,
+                index,
+                artifact_path=artifact_path,
+                store_kind=store_kind,
+                seen_keys=seen_keys,
+                findings=findings,
+                line_number_override=line_override,
+            )
+    elif is_multiline:
+        for line_no, line in enumerate(lines, start=1):
+            stripped = line.strip()
+            if not stripped or stripped[0] not in ("{", "[", '"'):
+                continue
+            try:
+                parsed_line = json.loads(stripped)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                continue
+            decoded_line: list[str] = []
+            _extract_decoded_strings(parsed_line, decoded_line)
+            for item in decoded_line:
+                _scan_text(
+                    item,
+                    index,
+                    artifact_path=artifact_path,
+                    store_kind=store_kind,
+                    seen_keys=seen_keys,
+                    findings=findings,
+                    line_number_override=line_no,
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -517,6 +622,14 @@ def discover_rsi_artifact_paths(
         if graveyard.is_file():
             candidates.append((graveyard, "graveyard"))
 
+        graveyard_scars_index = ops_dir / "graveyard_scars_index.json"
+        if graveyard_scars_index.is_file():
+            candidates.append((graveyard_scars_index, "graveyard"))
+
+        causal_memory = ops_dir / "causal_memory.jsonl"
+        if causal_memory.is_file():
+            candidates.append((causal_memory, "causal_memory"))
+
         for pattern in ("scars*.json*", "causal_scars*.json*"):
             for path in sorted(ops_dir.glob(pattern)):
                 if path.is_file():
@@ -531,6 +644,18 @@ def discover_rsi_artifact_paths(
             for path in sorted(ops_dir.glob(pattern)):
                 if path.is_file():
                     candidates.append((path, "memory_cone"))
+
+        pheromones_dir = ops_dir / "pheromones"
+        if pheromones_dir.is_dir():
+            for path in sorted(pheromones_dir.rglob("*")):
+                if path.is_file():
+                    candidates.append((path, "pheromones"))
+
+        rsi_dir = ops_dir / "rsi"
+        if rsi_dir.is_dir():
+            for path in sorted(rsi_dir.rglob("*")):
+                if path.is_file():
+                    candidates.append((path, "rsi"))
 
         for dirname in ("tablets", "slim_tablets"):
             tdir = ops_dir / dirname
@@ -583,22 +708,43 @@ def scan_payload_for_contamination(
     fail_closed: bool = True,
 ) -> ContaminationScanReport:
     """Scan an in-memory string or JSON-serializable payload for holdout leakage."""
-    if isinstance(payload, str):
-        text = payload
-    else:
-        text = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
-
     index = _FingerprintIndex(fingerprints)
     findings: list[ContaminationFinding] = []
     seen_keys: set[tuple[str, str, str, str, str, int | None]] = set()
-    _scan_text(
-        text,
-        index,
-        artifact_path=source_label,
-        store_kind=store_kind,
-        seen_keys=seen_keys,
-        findings=findings,
-    )
+    if isinstance(payload, str):
+        _scan_text_with_json_decoding(
+            payload,
+            index,
+            artifact_path=source_label,
+            store_kind=store_kind,
+            seen_keys=seen_keys,
+            findings=findings,
+        )
+    else:
+        decoded: list[str] = []
+        _extract_decoded_strings(payload, decoded)
+        for item in decoded:
+            _scan_text(
+                item,
+                index,
+                artifact_path=source_label,
+                store_kind=store_kind,
+                seen_keys=seen_keys,
+                findings=findings,
+                line_number_override=1,
+            )
+        fallback_text = json.dumps(
+            payload, sort_keys=True, ensure_ascii=False, default=str
+        )
+        _scan_text(
+            fallback_text,
+            index,
+            artifact_path=source_label,
+            store_kind=store_kind,
+            seen_keys=seen_keys,
+            findings=findings,
+            line_number_override=1,
+        )
 
     report = _build_report(
         holdout_seal_sha256=holdout_seal_sha256,
@@ -645,7 +791,7 @@ def scan_for_holdout_contamination(
         artifact_label = str(path)
         scanned_paths.append(artifact_label)
         text = path.read_text(encoding="utf-8", errors="replace")
-        _scan_text(
+        _scan_text_with_json_decoding(
             text,
             index,
             artifact_path=artifact_label,

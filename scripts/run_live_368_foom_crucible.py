@@ -1266,6 +1266,130 @@ def _collect_organ_readiness() -> dict[str, Any]:
     return organs
 
 
+_PYTHON_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+def _extract_python_code(text: str) -> str:
+    """Extract code from the first markdown code fence, or return stripped text."""
+    raw = text if isinstance(text, str) else str(text or "")
+    match = _PYTHON_FENCE_RE.search(raw)
+    if match:
+        return match.group(1).strip()
+    return raw.strip()
+
+
+def _rev56_view_to_fingerprint_clusters(view: Any) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    for cid in view.cluster_ids:
+        spec = view.spec(cid)
+        items.append(
+            {
+                "cluster_id": str(spec.get("id", cid)),
+                "task_id": str(spec.get("id", cid)),
+                "task_prompt": str(spec.get("task", "")),
+            }
+        )
+    return items
+
+
+def _make_gen4_live_arm_executor(
+    *,
+    call_llm: Callable[..., LLMResponse],
+    call_jev: Callable[..., JevCheckResult],
+    call_blood: Callable[..., BloodCheckResult],
+) -> Callable[[Any, str, Any], dict[str, Any]]:
+    """Build a live Gen-4 5-arm executor backed by OpenRouter, Jev, and Blood."""
+
+    def _executor(cluster: Any, arm_name: str, budget_spec: Any) -> dict[str, Any]:
+        entry_point = str(getattr(cluster, "entry_point", "solve_cluster"))
+        task_prompt = str(getattr(cluster, "task_prompt", ""))
+        prompt_parts: list[str] = [
+            f"Implement Python function `{entry_point}` for the task below. "
+            "Return only valid Python code.",
+            f"Task:\n{task_prompt}",
+        ]
+        if arm_name in ("arm_b_rsi_scars", "arm_c_slim_tablet", "arm_d_bon_mav_jev"):
+            scars = getattr(cluster, "causal_scars", ()) or ()
+            if scars:
+                scar_lines = [
+                    f"- {getattr(s, 'scar_id', 'scar')}: "
+                    f"{_truncate_text(str(getattr(s, 'summary', s)), 160)}"
+                    for s in list(scars)[:3]
+                ]
+                prompt_parts.append("Prior failure lessons:\n" + "\n".join(scar_lines))
+        if arm_name in ("arm_c_slim_tablet", "arm_d_bon_mav_jev"):
+            raw_tablet = getattr(cluster, "raw_tablet", "")
+            if raw_tablet:
+                prompt_parts.append(
+                    "Context tablet snippet:\n"
+                    + _truncate_text(str(raw_tablet), 1800)
+                )
+
+        prompt = "\n\n".join(prompt_parts)
+        max_out = min(2048, int(budget_spec.token_budget_per_cluster))
+        t0 = time.perf_counter()
+
+        resp = call_llm(prompt, model=budget_spec.model_id, max_tokens=max_out)
+        total_tokens = int(getattr(resp, "total_tokens", 0) or 0)
+        output_text = _extract_python_code(str(getattr(resp, "text", "") or ""))
+
+        if arm_name == "arm_d_bon_mav_jev":
+            challenge: dict[str, Any] = {
+                "id": str(getattr(cluster, "cluster_id", "")),
+                "task": task_prompt,
+                "pillar": str(getattr(cluster, "pillar", "")),
+                "observations": _truncate_text(
+                    str(getattr(cluster, "raw_tablet", "") or ""), 1200
+                ),
+                "cases": (),
+            }
+            pillar = str(getattr(cluster, "pillar", ""))
+            call_blood(
+                challenge,
+                (),
+                raw_text=output_text,
+                pillar=pillar,
+            )
+            jev_res = call_jev(
+                challenge,
+                (),
+                raw_text=output_text,
+                pillar=pillar,
+                tag=f"{getattr(cluster, 'cluster_id', '')}:{arm_name}",
+            )
+            jev_tokens = getattr(jev_res, "total_tokens", None)
+            if isinstance(jev_tokens, int) and not isinstance(jev_tokens, bool) and jev_tokens > 0:
+                total_tokens += jev_tokens
+        elif arm_name == "arm_e_matched_best_of_n":
+            remaining_tokens = int(budget_spec.token_budget_per_cluster) - total_tokens
+            if remaining_tokens > 0:
+                resp2 = call_llm(
+                    prompt,
+                    model=budget_spec.model_id,
+                    max_tokens=min(2048, remaining_tokens),
+                )
+                total_tokens += int(getattr(resp2, "total_tokens", 0) or 0)
+                code2 = _extract_python_code(str(getattr(resp2, "text", "") or ""))
+                if code2 and (
+                    not output_text
+                    or (
+                        f"def {entry_point}" in code2
+                        and f"def {entry_point}" not in output_text
+                    )
+                ):
+                    output_text = code2
+
+        elapsed = time.perf_counter() - t0
+        return {
+            "model_id": budget_spec.model_id,
+            "output_text": output_text,
+            "tokens_used": total_tokens,
+            "wall_clock_s": round(elapsed, 6),
+        }
+
+    return _executor
+
+
 def _validate_offline_fixtures(view: Any) -> int:
     verified = 0
     for cid in view.cluster_ids:
@@ -1476,11 +1600,35 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if MatchedBudgetSpec is not None
                 else None
             )
+            shared_spend_guard = SpendGuard(max_usd=args.max_usd)
+            shared_ledger = _open_budget_ledger(
+                _REPO_ROOT / ".ops" / "budget.sqlite",
+                args.max_usd,
+            )
+            call_llm = make_openrouter_caller(
+                default_model=args.model,
+                max_usd=args.max_usd,
+                spend_guard=shared_spend_guard,
+                ledger=shared_ledger,
+            )
+            call_jev = make_jev_caller(
+                model=DEFAULT_JEV_MODEL,
+                max_usd=args.max_usd,
+                spend_guard=shared_spend_guard,
+                ledger=shared_ledger,
+            )
+            call_blood = make_blood_caller()
+            arm_executor = _make_gen4_live_arm_executor(
+                call_llm=call_llm,
+                call_jev=call_jev,
+                call_blood=call_blood,
+            )
             receipt_obj = run_24cluster_5arm_crucible(
                 mode="live",
                 repo_root=_REPO_ROOT,
                 holdout_seal=(args.holdout_seal.strip() if args.holdout_seal else None),
                 budget_spec=budget,
+                arm_executor=arm_executor,
             )
             _emit_receipt(receipt_obj.to_dict(), out=args.out, print_json=args.json)
             return 0
@@ -1488,8 +1636,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.mode == "holdout":
             if not args.holdout_seal or args.holdout_seal.strip() != seal:
                 raise HoldoutLeakError("missing or mismatched --holdout-seal")
-            if verify_clean_holdout_preflight is not None:
-                verify_clean_holdout_preflight(_REPO_ROOT)
+            if verify_clean_holdout_preflight is None:
+                err = {
+                    "mode": "holdout",
+                    "verdict": "INCONCLUSIVE",
+                    "error": "ContaminationGuardUnavailable",
+                }
+                _emit_receipt(err, out=args.out, print_json=args.json)
+                return 2
+            rev56_holdout = final_holdout(args.holdout_seal.strip())
+            verify_clean_holdout_preflight(
+                _REPO_ROOT,
+                clusters=_rev56_view_to_fingerprint_clusters(rev56_holdout),
+                holdout_seal=args.holdout_seal.strip(),
+            )
 
         if not args.live:
             if args.mode == "train":

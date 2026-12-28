@@ -74,6 +74,12 @@ def _extract_prompt_snippet_without_id(cluster: CrucibleClusterV2) -> str:
     return " ".join(words[:12])
 
 
+def _wrap_every_four_words(text: str) -> str:
+    """Wrap *text* onto multiple lines every 4 whitespace-separated words."""
+    words = text.split()
+    return "\n".join(" ".join(words[i : i + 4]) for i in range(0, len(words), 4))
+
+
 def _make_sentinel_cluster() -> CrucibleClusterV2:
     return CrucibleClusterV2(
         cluster_id="sentinel_holdout_cluster_999",
@@ -412,3 +418,244 @@ def test_discover_rsi_artifact_paths_ignores_directories_and_deduplicates(
     assert all(p.is_file() for p, _kind in paths)
     assert nested_dir.resolve() not in resolved
     assert len(resolved) == len(set(resolved))
+
+
+def test_operational_memory_stores_discovered_and_fail_closed(tmp_path: Path) -> None:
+    fingerprints = build_holdout_fingerprints(holdout_seal=HOLDOUT_V2_SEAL_SHA256)
+    fp = fingerprints[0]
+
+    cases = [
+        (
+            ".ops/pheromones/lane.pheromones.json",
+            "pheromones",
+            "task_id_hash",
+            json.dumps({"trails": [{"ref": fp.task_id_sha256}]}),
+        ),
+        (
+            ".ops/rsi/compiled_arrival_tablets.json",
+            "rsi",
+            "prompt_hash",
+            json.dumps({"tablets": [{"prompt_sha256": fp.prompt_sha256}]}),
+        ),
+        (
+            ".ops/causal_memory.jsonl",
+            "causal_memory",
+            "task_id_exact",
+            json.dumps({"note": f"recalled {fp.task_id}"}) + "\n",
+        ),
+        (
+            ".ops/graveyard_scars_index.json",
+            "graveyard",
+            "prompt_hash",
+            json.dumps({"entries": [{"digest": fp.prompt_sha256}]}),
+        ),
+    ]
+
+    for idx, (rel_path, expected_store, expected_match, content) in enumerate(cases):
+        repo_dir = tmp_path / f"ops_store_{idx}"
+        _seed_clean_rsi_stores(repo_dir)
+        target = repo_dir / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+        discovered = {
+            (p.resolve(), kind) for p, kind in discover_rsi_artifact_paths(repo_dir)
+        }
+        assert (target.resolve(), expected_store) in discovered, (
+            f"Expected ({target.resolve()}, {expected_store!r}) in default discovery"
+        )
+
+        with pytest.raises(HoldoutContaminationError) as exc_info:
+            scan_for_holdout_contamination(
+                repo_dir,
+                holdout_seal=HOLDOUT_V2_SEAL_SHA256,
+            )
+
+        report = exc_info.value.report
+        assert report.status == STATUS_CONTAMINATED
+        assert verify_contamination_report_seal(report) is True
+        matching = [
+            f
+            for f in report.findings
+            if Path(f.artifact_path).resolve() == target.resolve()
+            and f.store_kind == expected_store
+            and f.match_type == expected_match
+            and f.cluster_id == fp.cluster_id
+        ]
+        assert matching, (
+            f"Expected finding for {rel_path!r} ({expected_store!r}, "
+            f"{expected_match!r}) in {report.findings!r}"
+        )
+
+
+def test_wrapped_prompt_in_json_and_jsonl_files_detected(tmp_path: Path) -> None:
+    fingerprints = build_holdout_fingerprints(holdout_seal=HOLDOUT_V2_SEAL_SHA256)
+    holdout_view = final_holdout_v2(HOLDOUT_V2_SEAL_SHA256)
+    fp = fingerprints[0]
+    cluster = holdout_view.get(fp.cluster_id)
+
+    wrapped_full = _wrap_every_four_words(cluster.task_prompt)
+    wrapped_snippet = _wrap_every_four_words(
+        _extract_prompt_snippet_without_id(cluster)
+    )
+    assert "\n" in wrapped_full
+    assert "\n" in wrapped_snippet
+
+    cases = [
+        (
+            "json_full_prompt",
+            ".ops/rsi/compiled_arrival_tablets.json",
+            "prompt_hash",
+            json.dumps({"tablets": [{"prompt": wrapped_full}]}),
+        ),
+        (
+            "json_snippet",
+            ".ops/rsi/compiled_arrival_tablets.json",
+            "prompt_ngram_match",
+            json.dumps({"tablets": [{"instruction": wrapped_snippet}]}),
+        ),
+        (
+            "jsonl_full_prompt",
+            ".ops/causal_memory.jsonl",
+            "prompt_hash",
+            "\n".join(
+                [
+                    json.dumps({"lesson": "benign entry"}),
+                    json.dumps({"prompt": wrapped_full}),
+                ]
+            )
+            + "\n",
+        ),
+        (
+            "jsonl_snippet",
+            ".ops/causal_memory.jsonl",
+            "prompt_ngram_match",
+            "\n".join(
+                [
+                    json.dumps({"lesson": "benign entry"}),
+                    json.dumps({"snippet": wrapped_snippet}),
+                ]
+            )
+            + "\n",
+        ),
+    ]
+
+    for label, rel_path, expected_match, content in cases:
+        repo_dir = tmp_path / label
+        _seed_clean_rsi_stores(repo_dir)
+        target = repo_dir / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+        with pytest.raises(HoldoutContaminationError) as exc_info:
+            scan_for_holdout_contamination(
+                repo_dir,
+                holdout_seal=HOLDOUT_V2_SEAL_SHA256,
+                fail_closed=True,
+            )
+
+        report = exc_info.value.report
+        assert report.status == STATUS_CONTAMINATED
+        assert verify_contamination_report_seal(report) is True
+        matching = [
+            f
+            for f in report.findings
+            if Path(f.artifact_path).resolve() == target.resolve()
+            and f.match_type == expected_match
+            and f.cluster_id == fp.cluster_id
+        ]
+        assert matching, (
+            f"[{label}] Expected match_type={expected_match!r} for "
+            f"{fp.cluster_id!r} in {report.findings!r}"
+        )
+
+
+def test_wrapped_prompt_in_memory_payloads_detected() -> None:
+    fingerprints = build_holdout_fingerprints(holdout_seal=HOLDOUT_V2_SEAL_SHA256)
+    holdout_view = final_holdout_v2(HOLDOUT_V2_SEAL_SHA256)
+    fp = fingerprints[0]
+    cluster = holdout_view.get(fp.cluster_id)
+
+    wrapped_full = _wrap_every_four_words(cluster.task_prompt)
+    wrapped_snippet = _wrap_every_four_words(
+        _extract_prompt_snippet_without_id(cluster)
+    )
+    assert "\n" in wrapped_full
+    assert "\n" in wrapped_snippet
+
+    cases = [
+        (
+            "json_str_full",
+            json.dumps({"tablet": {"body": wrapped_full}}),
+            "prompt_hash",
+        ),
+        (
+            "json_str_snippet",
+            json.dumps({"tablet": {"snippet": wrapped_snippet}}),
+            "prompt_ngram_match",
+        ),
+        (
+            "jsonl_str_full",
+            "\n".join(
+                [
+                    json.dumps({"ok": "benign memory line"}),
+                    json.dumps({"body": wrapped_full}),
+                ]
+            ),
+            "prompt_hash",
+        ),
+        (
+            "jsonl_str_snippet",
+            "\n".join(
+                [
+                    json.dumps({"ok": "benign memory line"}),
+                    json.dumps({"snippet": wrapped_snippet}),
+                ]
+            ),
+            "prompt_ngram_match",
+        ),
+        (
+            "nested_dict_full",
+            {"outer": [{"inner": {"prompt": wrapped_full}}]},
+            "prompt_hash",
+        ),
+        (
+            "nested_dict_snippet",
+            {"outer": [{"inner": {"snippet": wrapped_snippet}}]},
+            "prompt_ngram_match",
+        ),
+    ]
+
+    for label, payload, expected_match in cases:
+        with pytest.raises(HoldoutContaminationError) as exc_info:
+            scan_payload_for_contamination(
+                payload,
+                fingerprints,
+                store_kind="memory_write",
+                source_label=label,
+                holdout_seal_sha256=HOLDOUT_V2_SEAL_SHA256,
+                fail_closed=True,
+            )
+
+        raised_report = exc_info.value.report
+        assert raised_report.status == STATUS_CONTAMINATED
+        assert verify_contamination_report_seal(raised_report) is True
+        assert any(
+            f.match_type == expected_match and f.cluster_id == fp.cluster_id
+            for f in raised_report.findings
+        ), f"[{label}] Expected {expected_match!r} in {raised_report.findings!r}"
+
+        report = scan_payload_for_contamination(
+            payload,
+            fingerprints,
+            store_kind="memory_write",
+            source_label=label,
+            holdout_seal_sha256=HOLDOUT_V2_SEAL_SHA256,
+            fail_closed=False,
+        )
+        assert report.status == STATUS_CONTAMINATED
+        assert verify_contamination_report_seal(report) is True
+        assert any(
+            f.match_type == expected_match and f.cluster_id == fp.cluster_id
+            for f in report.findings
+        )

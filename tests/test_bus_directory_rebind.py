@@ -328,3 +328,72 @@ def test_rebind_rotation_journal_survives_unicode_line_separator(tmp_path: Path)
     assert [r["rotation_seq"] for r in journal] == [1, 2]
     assert journal[0]["slot"] == "shift\u20289"
     assert journal[1]["slot"] == "safe"
+
+
+def test_rebind_slot_migration_safety_edge_cases(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+
+    # 1. Direct logical-key ownership (`@lane:direct` registered without `slot`) must not be stolen.
+    register_entry("@lane:direct", "cid-direct-owner", ops_dir=ops_dir)
+    register_entry("@l0", "cid-l0-a", slot="direct", ops_dir=ops_dir)
+    spool_to_inbox(
+        "@lane:direct",
+        {"to": "@lane:direct", "idempotency_key": "idem-direct", "kind": "PR_READY", "message": "keep"},
+        ops_dir=ops_dir,
+    )
+    reb_direct = rebind_logical_role("@l0", "cid-l0-b", old_cid="cid-l0-a", slot="new_slot", ops_dir=ops_dir)
+    assert reb_direct["migrated_count"] == 0
+    assert [m["idempotency_key"] for m in list_inbox(["@lane:direct"], ops_dir=ops_dir)] == ["idem-direct"]
+
+    # 2. Prefixed slot (`@lane:s6`) must NOT consume `@lane:s6` owned by plain slot `s6`.
+    register_entry("@worker", "cid-worker", slot="pref", ops_dir=ops_dir)
+    register_entry("@mgr", "cid-mgr-a", slot="@lane:pref", ops_dir=ops_dir)
+    spool_to_inbox(
+        "@lane:pref",
+        {"to": "@lane:pref", "idempotency_key": "idem-worker-pref", "kind": "PR_READY", "message": "worker"},
+        ops_dir=ops_dir,
+    )
+    reb_pref = rebind_logical_role("@mgr", "cid-mgr-b", old_cid="cid-mgr-a", slot="mgr_next", ops_dir=ops_dir)
+    assert reb_pref["migrated_count"] == 0
+    assert [m["idempotency_key"] for m in list_inbox(["@lane:pref"], ops_dir=ops_dir)] == ["idem-worker-pref"]
+
+    # 3. Filename collision: destination CID `lane_coll` maps to same file as `@lane:coll`.
+    #    Rebind must never unlink the destination inbox file.
+    register_entry("@coll", "cid-coll-old", slot="coll", ops_dir=ops_dir)
+    spool_to_inbox(
+        "@lane:coll",
+        {"to": "@lane:coll", "idempotency_key": "idem-coll", "kind": "PR_READY", "message": "survive"},
+        ops_dir=ops_dir,
+    )
+    rebind_logical_role("@coll", "lane_coll", old_cid="cid-coll-old", slot="coll_new", ops_dir=ops_dir)
+    assert [m["idempotency_key"] for m in list_inbox(["lane_coll"], ops_dir=ops_dir)] == ["idem-coll"]
+
+    # 4. Failed migration retry recovers pending slot migration once destination becomes writable.
+    import builtins
+    import pytest
+
+    register_entry("@retry", "cid-retry-a", slot="r_old", ops_dir=ops_dir)
+    spool_to_inbox(
+        "@lane:r_old",
+        {"to": "@lane:r_old", "idempotency_key": "idem-retry", "kind": "PR_READY", "message": "retry me"},
+        ops_dir=ops_dir,
+    )
+    real_open = builtins.open
+
+    def _fail_dst_open(file, *args, **kwargs):
+        if "cid-retry-b" in str(file) and args and "a" in str(args[0]):
+            raise OSError("simulated disk error")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr(builtins, "open", _fail_dst_open)
+        with pytest.raises(OSError, match="simulated disk error"):
+            rebind_logical_role("@retry", "cid-retry-b", old_cid="cid-retry-a", slot="r_new", ops_dir=ops_dir)
+    finally:
+        monkeypatch.undo()
+
+    reb_retry = rebind_logical_role("@retry", "cid-retry-b", old_cid="cid-retry-a", slot="r_new", ops_dir=ops_dir)
+    assert reb_retry["migrated_count"] == 1
+    assert [m["idempotency_key"] for m in list_inbox(["cid-retry-b"], ops_dir=ops_dir)] == ["idem-retry"]
+    assert "pending_migration_slots" not in load_directory(ops_dir=ops_dir)["entries"]["@retry"]

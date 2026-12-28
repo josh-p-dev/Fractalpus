@@ -73,6 +73,25 @@ def defer_day0_awakening() -> Iterator[None]:
         _DEFER_DAY0_AWAKENING.reset(token)
 
 
+class _HealFlagAction(argparse.Action):
+    """Argparse action for ``--heal`` that also suppresses SmartScripts/Day-0 side effects."""
+
+    def __init__(self, option_strings: Any, dest: str, **kwargs: Any) -> None:
+        kwargs["nargs"] = 0
+        super().__init__(option_strings, dest, **kwargs)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        _ = (parser, values, option_string)
+        setattr(namespace, self.dest, True)
+        setattr(namespace, "no_smartscripts", True)
+
+
 def _refresh_plugin_install(*args: Any, **kwargs: Any) -> Any:
     return get_cli_module()._refresh_plugin_install(*args, **kwargs)
 
@@ -697,7 +716,12 @@ def _finalize_github_activation(
     _ = target_ref
     info: dict[str, Any] = {}
     if plugins_dir.is_dir():
-        info["shadow_eviction"] = evict_shadow_plugin_dirs_resilient(plugins_dir)
+        eviction = evict_shadow_plugin_dirs_resilient(plugins_dir)
+        info["shadow_eviction"] = eviction
+        if not eviction.get("ok", True):
+            info["ok"] = False
+            info["shadow_eviction_failed"] = True
+            return info
 
     plugin_dir = plugins_dir / "fractalpus"
     if plugin_dir.is_dir():
@@ -975,10 +999,12 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         resolved_repo = _resolve_repo_root(args)
         resolved_plugins = _resolve_plugins_dir(args)
         resolved_home = _resolve_home_dir(args)
+        local_args = argparse.Namespace(**vars(args))
+        local_args.plugins_dir = str(resolved_plugins)
         if getattr(args, "json", False):
             with contextlib.redirect_stdout(io.StringIO()):
                 result = _run_local_main_sync_upgrade(
-                    args,
+                    local_args,
                     upgrade_runner=upgrade_cell.cmd_upgrade,
                     repo_root=resolved_repo,
                     plugins_dir=resolved_plugins,
@@ -986,7 +1012,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 )
         else:
             result = _run_local_main_sync_upgrade(
-                args,
+                local_args,
                 upgrade_runner=upgrade_cell.cmd_upgrade,
                 repo_root=resolved_repo,
                 plugins_dir=resolved_plugins,
@@ -1244,6 +1270,10 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 for key, value in activation_info.items():
                     if key not in payload:
                         payload[key] = value
+                if activation_info.get("shadow_eviction_failed") or activation_info.get("ok") is False:
+                    payload["ok"] = False
+                    payload["shadow_eviction_failed"] = True
+                    rc = 1
         if should_awaken:
             payload["day0_awakening"] = _run_day0_awakening(args=effective_args, payload=payload)
         if should_verify_gate:
@@ -1291,6 +1321,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 )
                 if activation_info:
                     print(_format_activation_line(activation_info))
+                    if activation_info.get("shadow_eviction_failed") or activation_info.get("ok") is False:
+                        rc = 1
         if should_awaken:
             day0_info = _run_day0_awakening(args=effective_args, payload=None)
             print(_format_day0_line(day0_info))
@@ -1401,7 +1433,8 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     )
     p_upgrade.add_argument(
         "--heal",
-        action="store_true",
+        action=_HealFlagAction,
+        default=False,
         help="Self-heal dirty installs (split-brain site-packages, stale MCP PIDs, lockfile, hooks.json, shadow plugins).",
     )
     p_upgrade.add_argument(

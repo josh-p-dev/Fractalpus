@@ -426,10 +426,62 @@ def _default_kill_pid(pid: int) -> bool:
         return False
 
 
+def _normalize_scope_path(raw: Path | str) -> str:
+    text = os.path.normcase(os.path.normpath(str(raw))).replace("\\", "/").rstrip("/")
+    return text.lower()
+
+
+def _build_ownership_prefixes(
+    *,
+    repo_root: Path | str | None = None,
+    plugins_dir: Path | str | None = None,
+    site_packages_dirs: list[Path | str] | None = None,
+) -> list[str]:
+    prefixes: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Path | str | None) -> None:
+        if not raw:
+            return
+        norm = _normalize_scope_path(raw)
+        if not norm or norm in seen:
+            return
+        seen.add(norm)
+        prefixes.append(norm)
+
+    if repo_root is not None:
+        _add(repo_root)
+    if plugins_dir is not None:
+        _add(plugins_dir)
+    if site_packages_dirs is not None:
+        for sp in site_packages_dirs:
+            _add(sp)
+            try:
+                sp_path = Path(sp)
+                parent = sp_path.parent
+                if parent.name.lower() == "lib" and parent.parent != parent:
+                    _add(parent.parent)
+                elif parent != sp_path:
+                    _add(parent)
+            except Exception:
+                pass
+    return prefixes
+
+
+def _cmdline_matches_ownership(cmdline: str, ownership_prefixes: list[str]) -> bool:
+    if not ownership_prefixes:
+        return True
+    norm_cmd = cmdline.replace("\\", "/").lower()
+    return any(prefix in norm_cmd for prefix in ownership_prefixes)
+
+
 def _list_stale_mcp_daemon_pids(
     *,
     process_lister: Callable[[], list[dict[str, Any]]] | None = None,
     activated_utc: str = "",
+    repo_root: Path | str | None = None,
+    plugins_dir: Path | str | None = None,
+    site_packages_dirs: list[Path | str] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Return ``(stale_process_dicts, listing_error)`` normalized across Windows/POSIX."""
     from fractalpus.release_activation_gate import (
@@ -445,6 +497,11 @@ def _list_stale_mcp_daemon_pids(
     except Exception as exc:
         return [], str(exc) or type(exc).__name__
 
+    ownership_prefixes = _build_ownership_prefixes(
+        repo_root=repo_root,
+        plugins_dir=plugins_dir,
+        site_packages_dirs=site_packages_dirs,
+    )
     activated_dt = _parse_iso_utc(activated_utc) if activated_utc else None
     protected_pids = {os.getpid(), os.getppid()}
     candidates: list[dict[str, Any]] = []
@@ -461,6 +518,8 @@ def _list_stale_mcp_daemon_pids(
         if _SELF_QUERY_RE.search(cmdline_str):
             continue
         if not _is_mcp_serve_cmdline(cmdline_str):
+            continue
+        if ownership_prefixes and not _cmdline_matches_ownership(cmdline_str, ownership_prefixes):
             continue
         started_dt = _parse_process_start_utc(raw_start)
         if activated_dt is None or started_dt is None:
@@ -484,11 +543,17 @@ def find_stale_mcp_daemon_pids(
     *,
     process_lister: Callable[[], list[dict[str, Any]]] | None = None,
     activated_utc: str = "",
+    repo_root: Path | str | None = None,
+    plugins_dir: Path | str | None = None,
+    site_packages_dirs: list[Path | str] | None = None,
 ) -> list[dict[str, Any]]:
     """Return stale ``fractalpus mcp serve`` process dicts, excluding self and parent PID."""
     candidates, _err = _list_stale_mcp_daemon_pids(
         process_lister=process_lister,
         activated_utc=activated_utc,
+        repo_root=repo_root,
+        plugins_dir=plugins_dir,
+        site_packages_dirs=site_packages_dirs,
     )
     return candidates
 
@@ -621,6 +686,33 @@ def _has_surviving_importable_code(sp_dir: Path, surviving_entries: list[Path]) 
     return False
 
 
+def _surviving_code_targets(sp_dir: Path) -> list[Path]:
+    """Return resolved paths of surviving importable ``fractalpus`` code in ``sp_dir``."""
+    targets: list[Path] = []
+    pkg_dir = sp_dir / "fractalpus"
+    for cand in (pkg_dir / "__init__.py", pkg_dir):
+        try:
+            if cand.exists():
+                targets.append(cand.resolve())
+        except OSError:
+            continue
+    return targets
+
+
+def _candidate_protects_surviving_code(candidate: Path, protected_targets: list[Path]) -> bool:
+    """Return True if ``candidate`` resolves to or contains any surviving package code path."""
+    if not protected_targets:
+        return False
+    try:
+        cand_resolved = candidate.resolve()
+    except OSError:
+        return False
+    for target in protected_targets:
+        if target == cand_resolved or cand_resolved in target.parents:
+            return True
+    return False
+
+
 def scan_site_packages_conflicts(
     *,
     site_packages_dirs: list[Path | str] | None = None,
@@ -661,6 +753,8 @@ def scan_site_packages_conflicts(
         if not matched_dists:
             continue
 
+        protected_targets = _surviving_code_targets(sp_dir)
+
         if auth_ver:
             surviving_entries = [entry for entry, ver in matched_dists if ver == auth_ver]
             # NEVER delete the sole installed Fractalpus distribution or any dist
@@ -671,6 +765,8 @@ def scan_site_packages_conflicts(
                 continue
             for entry, ver in matched_dists:
                 if ver != auth_ver:
+                    if _candidate_protects_surviving_code(entry, protected_targets):
+                        continue
                     conflicts.append(
                         {
                             "name": entry.name,
@@ -692,6 +788,8 @@ def scan_site_packages_conflicts(
                 continue
             for entry, ver in matched_dists:
                 if ver != highest_ver:
+                    if _candidate_protects_surviving_code(entry, protected_targets):
+                        continue
                     conflicts.append(
                         {
                             "name": entry.name,
@@ -788,12 +886,25 @@ def reconcile_ops_lockfile(
 
     changes: dict[str, dict[str, Any]] = {}
     new_data = dict(data)
+    issue = ""
 
     if auth_version:
-        for key in LOCKFILE_VERSION_KEYS:
-            if key in new_data and str(new_data.get(key) or "").strip() != auth_version:
-                changes[key] = {"old": new_data.get(key), "new": auth_version}
-                new_data[key] = auth_version
+        has_nonempty_version_key = any(
+            key in new_data and str(new_data.get(key) or "").strip()
+            for key in LOCKFILE_VERSION_KEYS
+        )
+        if not has_nonempty_version_key:
+            issue = "missing_version"
+            changes["installed_version"] = {
+                "old": new_data.get("installed_version"),
+                "new": auth_version,
+            }
+            new_data["installed_version"] = auth_version
+        else:
+            for key in LOCKFILE_VERSION_KEYS:
+                if key in new_data and str(new_data.get(key) or "").strip() != auth_version:
+                    changes[key] = {"old": new_data.get(key), "new": auth_version}
+                    new_data[key] = auth_version
     if head_sha:
         if "commit_sha" in new_data and str(new_data.get("commit_sha") or "").strip() != head_sha:
             changes["commit_sha"] = {"old": new_data.get("commit_sha"), "new": head_sha}
@@ -801,7 +912,7 @@ def reconcile_ops_lockfile(
 
     drifted = bool(changes)
     if not drifted or dry_run:
-        return {
+        res: dict[str, Any] = {
             "ok": True,
             "present": True,
             "path": str(lock_path),
@@ -812,6 +923,9 @@ def reconcile_ops_lockfile(
             "head_sha": head_sha,
             "changes": changes,
         }
+        if issue:
+            res["issue"] = issue
+        return res
 
     stamp = _utc_now_iso()
     new_data["updated_utc"] = stamp
@@ -819,7 +933,7 @@ def reconcile_ops_lockfile(
     try:
         _write_json_atomic(lock_path, new_data)
     except OSError as exc:
-        return {
+        err_res: dict[str, Any] = {
             "ok": False,
             "present": True,
             "path": str(lock_path),
@@ -831,7 +945,10 @@ def reconcile_ops_lockfile(
             "changes": changes,
             "error": str(exc) or type(exc).__name__,
         }
-    return {
+        if issue:
+            err_res["issue"] = issue
+        return err_res
+    ok_res: dict[str, Any] = {
         "ok": True,
         "present": True,
         "path": str(lock_path),
@@ -842,6 +959,9 @@ def reconcile_ops_lockfile(
         "head_sha": head_sha,
         "changes": changes,
     }
+    if issue:
+        ok_res["issue"] = issue
+    return ok_res
 
 
 def _rewrite_bare_python_command(cmd: str, python_exe: str) -> tuple[str, bool]:
@@ -939,9 +1059,9 @@ def repair_hooks_json(
             "canary": None,
         }
 
+    repaired_bytes = (json.dumps(new_data, indent=2) + "\n").encode("utf-8")
     try:
-        _write_json_atomic(hooks_path, new_data)
-        repaired_bytes = hooks_path.read_bytes()
+        _write_bytes_atomic(hooks_path, repaired_bytes)
     except OSError as exc:
         return {
             "ok": False,
@@ -1008,44 +1128,67 @@ def repair_hooks_json(
 
 @contextlib.contextmanager
 def _healer_upgrade_lock() -> Iterator[tuple[bool, Path, str | None]]:
-    """Acquire an exclusive lockfile aligned with ``scripts/upgrade_lock.py``."""
+    """Acquire exclusive lockfile(s) aligned with ``scripts/upgrade_lock.py``."""
+    try:
+        from scripts.upgrade_lock import default_upgrade_lock_path
+
+        default_lock_path = Path(default_upgrade_lock_path())
+    except Exception:
+        default_lock_path = Path(tempfile.gettempdir()) / DEFAULT_UPGRADE_LOCK_NAME
+
+    lock_paths: list[Path] = [default_lock_path]
     env_override = os.environ.get("FRACTALPUS_UPGRADE_LOCK")
     if env_override:
-        lock_path = Path(env_override)
-    else:
-        try:
-            from scripts.upgrade_lock import default_upgrade_lock_path
+        override_path = Path(env_override)
+        if os.path.normcase(os.path.normpath(str(override_path))) != os.path.normcase(
+            os.path.normpath(str(default_lock_path))
+        ):
+            lock_paths.append(override_path)
 
-            lock_path = Path(default_upgrade_lock_path())
-        except Exception:
-            lock_path = Path(tempfile.gettempdir()) / DEFAULT_UPGRADE_LOCK_NAME
-    fd: int | None = None
+    # Acquire in deterministic sorted order to prevent deadlocks.
+    lock_paths.sort(key=lambda p: os.path.normcase(os.path.normpath(str(p))))
+    acquired: list[Path] = []
+    meta = json.dumps({"pid": os.getpid(), "started_at": time.time()}).encode("utf-8")
+
+    for lp in lock_paths:
+        fd: int | None = None
+        try:
+            lp.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, meta)
+            os.close(fd)
+            fd = None
+            acquired.append(lp)
+        except FileExistsError:
+            for prev in reversed(acquired):
+                try:
+                    prev.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            yield False, lp, f"upgrade_lock_busy:{lp}"
+            return
+        except OSError as exc:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            for prev in reversed(acquired):
+                try:
+                    prev.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            yield False, lp, str(exc) or type(exc).__name__
+            return
+
     try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        meta = json.dumps({"pid": os.getpid(), "started_at": time.time()}).encode("utf-8")
-        os.write(fd, meta)
-        os.close(fd)
-        fd = None
-    except FileExistsError:
-        yield False, lock_path, f"upgrade_lock_busy:{lock_path}"
-        return
-    except OSError as exc:
-        if fd is not None:
+        yield True, lock_paths[0], None
+    finally:
+        for lp in reversed(acquired):
             try:
-                os.close(fd)
+                lp.unlink(missing_ok=True)
             except OSError:
                 pass
-        yield False, lock_path, str(exc) or type(exc).__name__
-        return
-
-    try:
-        yield True, lock_path, None
-    finally:
-        try:
-            lock_path.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def heal_dirty_install(
@@ -1091,9 +1234,16 @@ def heal_dirty_install(
         else ""
     )
 
+    discovered_sp_dirs = _discover_site_packages_dirs(
+        site_packages_dirs,
+        plugins_dir=resolved_plugins,
+    )
     stale_mcp_entries, mcp_list_error = _list_stale_mcp_daemon_pids(
         process_lister=process_lister,
         activated_utc=activated_utc,
+        repo_root=resolved_repo,
+        plugins_dir=resolved_plugins,
+        site_packages_dirs=discovered_sp_dirs,
     )
     candidate_pids = [entry["pid"] for entry in stale_mcp_entries]
     mcp_result: dict[str, Any] = {
@@ -1194,6 +1344,9 @@ def heal_dirty_install(
                     errors.append(
                         f"site_packages_remove_failed:{item['path']}:{res.get('error', '')}"
                     )
+
+        if not dry_run and removed:
+            pythons_probe = probe_all_local_pythons(repo_root=resolved_repo, prober=python_prober)
 
         interpreter_versions: dict[str, str] = {}
         if isinstance(pythons_probe, dict):

@@ -1123,16 +1123,19 @@ def test_pass2_finding_9_healer_upgrade_lock_contends_with_scripts_upgrade_lock(
     spec.loader.exec_module(scripts_upgrade_lock)
 
     lock_file = tmp_path / "shared_upgrade.lock"
+    canonical_lock = Path(dirty_install_healer.tempfile.gettempdir()) / (
+        scripts_upgrade_lock.DEFAULT_LOCK_FILENAME
+    )
     monkeypatch.setenv("FRACTALPUS_UPGRADE_LOCK", str(lock_file))
 
     assert scripts_upgrade_lock.DEFAULT_LOCK_FILENAME == "fractalpus-upgrade.lock"
     with dirty_install_healer._healer_upgrade_lock() as (acquired_first, held_path, err_first):
         assert acquired_first is True
         assert err_first is None
-        assert Path(held_path).resolve() == lock_file.resolve()
+        assert Path(held_path).resolve() in {lock_file.resolve(), canonical_lock.resolve()}
         with dirty_install_healer._healer_upgrade_lock() as (acquired_second, second_path, _err_second):
             assert acquired_second is False
-            assert Path(second_path).resolve() == lock_file.resolve()
+            assert Path(second_path).resolve() in {lock_file.resolve(), canonical_lock.resolve()}
 
 
 def test_pass2_finding_10_pep440_prerelease_keeps_stable_over_rc() -> None:
@@ -1268,3 +1271,319 @@ def test_final_fix_hooks_rollback_skips_when_concurrently_modified(
     assert res["restored"] is False
     assert res.get("rollback_skipped_concurrent_modification") is True
     assert hooks_path.read_text(encoding="utf-8") == concurrent_payload
+
+
+# ---------------------------------------------------------------------------
+# 9. Astra Pass-3 regression tests (P1 #1-#7, P2 #8-#9)
+# ---------------------------------------------------------------------------
+
+
+def test_pass3_p1_1_heal_flag_sets_no_smartscripts_and_skips_day0(
+    tmp_path: Path,
+) -> None:
+    other_repo = tmp_path / "other"
+    other_repo.mkdir()
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    upgrade_cmd.register_parser(sub)
+    args = parser.parse_args(
+        ["upgrade", "--heal", "--repo-root", str(other_repo), "--json"]
+    )
+    assert args.heal is True
+    assert args.no_smartscripts is True
+    assert upgrade_cmd._should_run_day0_awakening(args) is False
+
+
+@pytest.mark.parametrize("use_json", [True, False])
+def test_pass3_p1_2_local_main_home_dir_forwards_plugins_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_json: bool,
+) -> None:
+    from fractalpus.upgrade_cells import local_main_sync
+
+    repo, _plugins = _make_temp_repo(tmp_path, version="9.9.9")
+    home = tmp_path / "custom-home"
+    home.mkdir()
+    expected_plugins = (home / ".gemini" / "config" / "plugins").resolve()
+
+    seen_plugins_dirs: list[str | None] = []
+
+    def fake_upgrade_runner(ns: argparse.Namespace) -> int:
+        seen_plugins_dirs.append(getattr(ns, "plugins_dir", None))
+        return 0
+
+    monkeypatch.setattr(
+        local_main_sync,
+        "evict_shadow_plugin_dirs_resilient",
+        lambda *_a, **_kw: {"ok": True, "evicted": [], "deferred": []},
+    )
+
+    args = argparse.Namespace(
+        dry_run=False,
+        json=use_json,
+        skip_native=True,
+        home_dir=str(home),
+        plugins_dir=None,
+    )
+    result = local_main_sync.run_local_main_with_full_sync(
+        args,
+        upgrade_runner=fake_upgrade_runner,
+        repo_root=repo,
+        plugins_dir=None,
+        home_dir=home,
+        python_prober=lambda p: {"ok": True, "python": str(p), "version": "9.9.9"},
+    )
+    assert seen_plugins_dirs
+    assert Path(seen_plugins_dirs[0] or "").resolve() == expected_plugins
+    assert isinstance(result, dict)
+
+
+def test_pass3_p1_3_symlink_into_egg_protects_egg_from_deletion(
+    tmp_path: Path,
+) -> None:
+    sp = tmp_path / "site-packages"
+    sp.mkdir()
+    egg_dir = sp / "fractalpus-1.0.0.egg"
+    egg_pkg = egg_dir / "fractalpus"
+    egg_pkg.mkdir(parents=True)
+    (egg_pkg / "__init__.py").write_text('__version__ = "1.0.0"\n', encoding="utf-8")
+
+    current_dist = sp / "fractalpus-9.9.9.dist-info"
+    current_dist.mkdir()
+    (current_dist / "METADATA").write_text(
+        "Name: fractalpus\nVersion: 9.9.9\n", encoding="utf-8"
+    )
+
+    pkg_link = sp / "fractalpus"
+    try:
+        pkg_link.symlink_to(egg_pkg, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks not permitted in this environment")
+
+    scan = scan_site_packages_conflicts(
+        site_packages_dirs=[sp],
+        authoritative_version="9.9.9",
+    )
+    conflict_names = {Path(c["path"]).name for c in scan["conflicts"]}
+    assert egg_dir.name not in conflict_names
+    assert egg_dir.exists()
+
+
+def test_pass3_p1_4_mcp_pid_selection_scoped_to_target_env(tmp_path: Path) -> None:
+    env_a = tmp_path / "env_a"
+    env_b = tmp_path / "env_b"
+    env_a.mkdir()
+    env_b.mkdir()
+    base_pid = max(os.getpid(), os.getppid()) + 81000
+    pid_a = base_pid + 1
+    pid_b = base_pid + 2
+
+    procs = [
+        {
+            "pid": pid_a,
+            "cmdline": f'"{env_a / "python.exe"}" -m fractalpus mcp serve --repo "{env_a}"',
+            "started_utc": "2026-06-01T10:00:00Z",
+        },
+        {
+            "pid": pid_b,
+            "cmdline": f'"{env_b / "python.exe"}" -m fractalpus mcp serve --repo "{env_b}"',
+            "started_utc": "2026-06-01T10:00:00Z",
+        },
+    ]
+
+    found = find_stale_mcp_daemon_pids(
+        process_lister=lambda: procs,
+        activated_utc="2026-06-01T12:00:00Z",
+        repo_root=env_a,
+    )
+    assert [p["pid"] for p in found] == [pid_a]
+
+
+def test_pass3_p1_5_hooks_rollback_uses_in_memory_serialized_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.upgrade_cells import dirty_install_healer
+
+    plugins_dir = tmp_path / "plugins"
+    plugin_root = plugins_dir / "fractalpus"
+    plugin_root.mkdir(parents=True)
+    hooks_path = plugin_root / "hooks.json"
+    hooks_path.write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"command": "python hook.py"}]}}),
+        encoding="utf-8",
+    )
+
+    concurrent_bytes = b'{"hooks": {"PreToolUse": [{"command": "concurrent_writer"}]}}\n'
+    orig_write_atomic = dirty_install_healer._write_bytes_atomic
+
+    def racing_write_atomic(path: Path, data: bytes) -> None:
+        orig_write_atomic(path, data)
+        if path.resolve() == hooks_path.resolve():
+            path.write_bytes(concurrent_bytes)
+
+    monkeypatch.setattr(dirty_install_healer, "_write_bytes_atomic", racing_write_atomic)
+
+    res = repair_hooks_json(
+        plugins_dir,
+        dry_run=False,
+        hook_canary_runner=lambda _root: {"ok": False, "error": "canary_failed"},
+    )
+    assert res["ok"] is False
+    assert res["restored"] is False
+    assert res.get("rollback_skipped_concurrent_modification") is True
+    assert hooks_path.read_bytes() == concurrent_bytes
+
+
+def test_pass3_p1_6_failed_shadow_eviction_blocks_receipts_in_local_and_github(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.upgrade_cells import local_main_sync
+
+    repo, plugins = _make_temp_repo(tmp_path, version="9.9.9")
+    home = tmp_path / "home"
+    home.mkdir()
+    receipt_calls: list[str] = []
+
+    monkeypatch.setattr(
+        local_main_sync,
+        "evict_shadow_plugin_dirs_resilient",
+        lambda *_a, **_kw: {"ok": False, "evicted": [], "deferred": [{"name": "s"}]},
+    )
+    if hasattr(local_main_sync, "write_activation_receipt"):
+        monkeypatch.setattr(
+            local_main_sync,
+            "write_activation_receipt",
+            lambda *_a, **_kw: receipt_calls.append("local"),
+        )
+
+    args = argparse.Namespace(dry_run=False, json=False, skip_native=True)
+    local_res = local_main_sync.run_local_main_with_full_sync(
+        args,
+        upgrade_runner=lambda _a: 0,
+        repo_root=repo,
+        plugins_dir=plugins,
+        home_dir=home,
+        python_prober=lambda p: {"ok": True, "python": str(p), "version": "9.9.9"},
+    )
+    assert local_res["ok"] is False
+    assert local_res["rc"] != 0
+    assert receipt_calls == []
+
+    import fractalpus.upgrade_cells as upgrade_cells_pkg
+
+    monkeypatch.setattr(
+        upgrade_cells_pkg,
+        "evict_shadow_plugin_dirs_resilient",
+        lambda *_a, **_kw: {"ok": False, "evicted": [], "deferred": [{"name": "s"}]},
+    )
+    gh_res = upgrade_cmd._finalize_github_activation(
+        repo_root=repo,
+        plugins_dir=plugins,
+        home_dir=home,
+        target_ref="v9.9.9",
+        payload={},
+        cli=None,
+    )
+    assert gh_res["ok"] is False
+    assert gh_res.get("shadow_eviction_failed") is True
+
+
+def test_pass3_p1_7_healer_upgrade_lock_acquires_canonical_and_custom_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+
+    from fractalpus.upgrade_cells import dirty_install_healer
+
+    upgrade_lock_path = (
+        Path(__file__).resolve().parent.parent / "scripts" / "upgrade_lock.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "scripts_upgrade_lock_p3", upgrade_lock_path
+    )
+    assert spec is not None and spec.loader is not None
+    scripts_upgrade_lock = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scripts_upgrade_lock)
+
+    custom_lock = tmp_path / "custom_upgrade.lock"
+    canonical_lock = Path(dirty_install_healer.tempfile.gettempdir()) / (
+        scripts_upgrade_lock.DEFAULT_LOCK_FILENAME
+    )
+    monkeypatch.setenv("FRACTALPUS_UPGRADE_LOCK", str(custom_lock))
+
+    with dirty_install_healer._healer_upgrade_lock() as (acquired, held_path, err):
+        assert acquired is True
+        assert err is None
+        assert Path(held_path).resolve() in {
+            custom_lock.resolve(),
+            canonical_lock.resolve(),
+        }
+        assert custom_lock.exists()
+        assert canonical_lock.exists()
+
+
+def test_pass3_p2_8_heal_dirty_install_reprobes_after_cleanup_removals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.upgrade_cells import dirty_install_healer
+
+    repo, plugins = _make_temp_repo(tmp_path, version="9.9.9")
+    sp = tmp_path / "site-packages"
+    sp.mkdir()
+    pkg_dir = sp / "fractalpus"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text('__version__ = "9.9.9"\n', encoding="utf-8")
+    debris = sp / "~ractalpus-0.1.0.dist-info"
+    debris.mkdir()
+
+    probe_calls = {"n": 0}
+
+    def fake_probe_all(**_kwargs: Any) -> dict[str, dict[str, Any]]:
+        probe_calls["n"] += 1
+        if probe_calls["n"] == 1:
+            return {
+                "/py1": {"ok": True, "version": "1.0.0"},
+                "/py2": {"ok": True, "version": "9.9.9"},
+            }
+        return {
+            "/py1": {"ok": True, "version": "9.9.9"},
+            "/py2": {"ok": True, "version": "9.9.9"},
+        }
+
+    monkeypatch.setattr(dirty_install_healer, "probe_all_local_pythons", fake_probe_all)
+
+    report = heal_dirty_install(
+        repo_root=repo,
+        plugins_dir=plugins,
+        dry_run=False,
+        site_packages_dirs=[sp],
+        process_lister=lambda: [],
+        run_doctor_check=False,
+        retry_delay_s=0.0,
+    )
+    assert probe_calls["n"] >= 2
+    assert report["split_brain"]["removed"]
+    assert report["split_brain"]["version_mismatch"] is False
+    assert report["split_brain"]["ok"] is True
+
+
+def test_pass3_p2_9_empty_ops_lockfile_detected_and_populated(tmp_path: Path) -> None:
+    repo, _plugins = _make_temp_repo(tmp_path, version="9.9.9")
+    ops = repo / ".ops"
+    ops.mkdir()
+    lock_path = ops / "fractalpus.lock.json"
+    lock_path.write_text("{}", encoding="utf-8")
+
+    dry = reconcile_ops_lockfile(repo, dry_run=True)
+    assert dry["ok"] is True
+    assert dry["drifted"] is True
+    assert dry["issue"] == "missing_version"
+    assert "installed_version" in dry["changes"]
+    assert json.loads(lock_path.read_text(encoding="utf-8")) == {}
+
+    applied = reconcile_ops_lockfile(repo, dry_run=False)
+    assert applied["ok"] is True
+    assert applied["updated"] is True
+    updated = json.loads(lock_path.read_text(encoding="utf-8"))
+    assert updated["installed_version"] == "9.9.9"

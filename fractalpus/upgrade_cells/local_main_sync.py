@@ -252,14 +252,15 @@ def run_local_main_with_full_sync(
     )
     root = Path(raw_repo).expanduser().resolve() if raw_repo else Path.cwd().resolve()
 
+    home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
     raw_plugins = plugins_dir if plugins_dir is not None else getattr(args, "plugins_dir", None)
     p_dir = (
         Path(raw_plugins).expanduser().resolve()
         if raw_plugins
-        else (Path.home() / ".gemini" / "config" / "plugins")
+        else (home / ".gemini" / "config" / "plugins")
     )
-
-    home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
+    runner_args = argparse.Namespace(**vars(args))
+    runner_args.plugins_dir = str(p_dir)
     dry_run = bool(getattr(args, "dry_run", False))
 
     # Step 1: Resilient shadow-plugin eviction (no mutation during dry-run).
@@ -273,6 +274,15 @@ def run_local_main_with_full_sync(
         }
     else:
         shadow_eviction = evict_shadow_plugin_dirs_resilient(p_dir)
+        if not shadow_eviction.get("ok", True):
+            return {
+                "ok": False,
+                "rc": 1,
+                "exit_code": 1,
+                "shadow_eviction": shadow_eviction,
+                "error": str(shadow_eviction.get("error") or "shadow eviction failed"),
+                "receipt_paths": {},
+            }
 
     # Step 2: Execute local-main upgrade runner under resilient shadow eviction.
     runner = upgrade_runner or run_local_self_upgrade_cli
@@ -284,7 +294,7 @@ def run_local_main_with_full_sync(
         if capture_json:
             stdout_buf = io.StringIO()
             with contextlib.redirect_stdout(stdout_buf):
-                rc = int(runner(args))
+                rc = int(runner(runner_args))
             captured = stdout_buf.getvalue().strip()
             if captured:
                 try:
@@ -298,7 +308,7 @@ def run_local_main_with_full_sync(
                     else:
                         upgrade_output = captured
         else:
-            rc = int(runner(args))
+            rc = int(runner(runner_args))
 
     if rc != 0:
         upgrade_ok = False

@@ -20,6 +20,8 @@ Verifies Rev 77 Operation Into the Light guarantees for
 from __future__ import annotations
 
 import ast
+import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -207,7 +209,8 @@ def test_promotion_and_hold_require_verified_evidence() -> None:
     )
     assert promoted.auto_retired is False
     assert promoted.reasons == ("all_gates_passed",)
-    assert len(promoted.holdout_receipt_sha256) == 64
+    assert promoted.holdout_receipt_sha256 == promoted.arena_receipt["provenance_sha256"]
+    assert re.fullmatch(r"[0-9a-f]{64}", promoted.holdout_receipt_sha256)
 
     held = run_overlay_shadow_ab_eval(
         _base_proposal(),
@@ -225,50 +228,40 @@ def test_promotion_and_hold_require_verified_evidence() -> None:
 
 def test_closed_loop_cycle_disables_silent_auto_enter_shadow(
     tmp_path: Path,
-    monkeypatch: Any,
 ) -> None:
-    """run_closed_loop_overlay_cycle must pass auto_enter_shadow=False."""
-    import fractalpus.arena.specialization_engine as mod
-
-    captured: dict[str, Any] = {}
-
-    class _FakeRegistry:
-        def list_active(self) -> list[dict[str, Any]]:
-            return []
-
-        def sync_overlays_jsonl(self, _path: Path | str) -> None:
-            return None
-
-    class _FakeController:
-        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-            self.registry = _FakeRegistry()
-
-        def propose_from_clusters(
-            self,
-            _outcomes: Any,
-            *,
-            min_cluster_size: int = 3,
-            auto_enter_shadow: bool = True,
-        ) -> list[dict[str, Any]]:
-            captured["min_cluster_size"] = min_cluster_size
-            captured["auto_enter_shadow"] = auto_enter_shadow
-            return []
-
-    class _FakeRoleOverlayModule:
-        OverlayLifecycleController = _FakeController
-
-    monkeypatch.setattr(mod, "_load_role_overlay_module", lambda: _FakeRoleOverlayModule)
-
+    """Real closed-loop cycle must not silently transition proposed overlays to SHADOW_EVAL."""
+    registry_path = tmp_path / "registry.json"
+    outcomes = [
+        {
+            "task_family": "graph_reasoning",
+            "role_id": "builder",
+            "verified_pass": idx < 2,
+            "rework_cycles": 1,
+        }
+        for idx in range(4)
+    ]
     pack = _build_synthetic_self_test_pack()
     receipt = run_closed_loop_overlay_cycle(
-        outcomes_or_path=[],
-        registry_path=tmp_path / "registry.json",
+        outcomes_or_path=outcomes,
+        registry_path=registry_path,
         pack=pack,
         trials_by_overlay={},
         verifier_votes=_passing_votes(),
+        min_cluster_size=3,
     )
     assert receipt["ok"] is True
-    assert captured["auto_enter_shadow"] is False
+    assert receipt["clusters_proposed"] >= 1
+    assert receipt["evaluated_count"] == 0
+
+    persisted = json.loads(registry_path.read_text(encoding="utf-8"))
+    overlays = persisted.get("emergent_overlays", [])
+    assert overlays, "Expected at least one registered overlay in registry.json"
+    for entry in overlays:
+        overlay_id = entry.get("overlay_id")
+        assert entry.get("state") != "SHADOW_EVAL", (
+            f"Overlay {overlay_id!r} silently entered SHADOW_EVAL purgatory"
+        )
+        assert entry.get("state") == "PROPOSED"
 
 
 def test_specialization_engine_has_zero_shadow_eval_literals() -> None:

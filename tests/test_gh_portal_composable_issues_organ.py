@@ -87,7 +87,14 @@ def test_gh_create_issue_dry_run_scrubs_and_rejects_disallowed_labels() -> None:
     link_dry = gh_link_sub_issue(100, 101, repo="josh-p-dev/Fractalpus", dry_run=True)
     assert link_dry["ok"] is True
     assert link_dry["dry_run"] is True
-    assert link_dry["argv"][:4] == ["gh", "issue", "comment", "100"]
+    assert link_dry["method"] == "native_addSubIssue"
+    assert link_dry["argv"][:5] == [
+        "gh",
+        "api",
+        "graphql",
+        "-H",
+        "GraphQL-Features: sub_issues",
+    ]
 
 
 def test_compute_dedup_candidates_ranks_exact_and_jaccard() -> None:

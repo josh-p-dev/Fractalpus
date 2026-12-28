@@ -30,6 +30,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 from typing import Any, Iterable, Sequence
 import uuid
@@ -42,6 +43,7 @@ EXEMPT_BASENAMES = frozenset(
 _EXCLUDED_BLOOD_DIRS = frozenset(
     {"neg_compile_test", "negative_compile", "target", ".blood-cache"}
 )
+_EXCLUDED_PYTHON_DIRS = frozenset({"__pycache__", ".git"})
 _EXCLUDED_SCAN_DIRS = frozenset(
     {
         ".git",
@@ -58,8 +60,8 @@ _EXCLUDED_SCAN_DIRS = frozenset(
     }
 )
 _IMPORT_STMT_RE = re.compile(
-    r"(?m)^[ \t]*(?:from[ \t]+([A-Za-z0-9_.]+)[ \t]+import[ \t]*(\([^)]*\)|[^\n#\\]*(?:\\\r?\n[^\n#\\]*)*)"
-    r"|import[ \t]+([^\n#\\]*(?:\\\r?\n[^\n#\\]*)*))"
+    r"(?m)(?:^|[;:])[ \t]*(?:from[ \t]+([A-Za-z0-9_.]+)[ \t]+import[ \t]*(\([^)]*\)|[^\n#\\;]*(?:\\\r?\n[^\n#\\;]*)*)"
+    r"|import[ \t]+([^\n#\\;]*(?:\\\r?\n[^\n#\\;]*)*))"
 )
 _IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
 _DYN_IMPORT_LIT_RE = re.compile(
@@ -1389,6 +1391,7 @@ def _build_python_graph(
     *,
     target_organs_hint: set[str] | None = None,
     compute_rule24: bool = False,
+    full_entrypoints_for: set[str] | None = None,
 ) -> dict[str, Any]:
     active_hooks = parse_active_hooks_from_json(repo_root)
     py_organs: dict[str, str] = {}  # module_id -> rel_path
@@ -1401,7 +1404,7 @@ def _build_python_graph(
         base = repo_root / sub
         if not base.is_dir():
             continue
-        for py_file in _iter_files_pruned(base, suffix=".py"):
+        for py_file in _iter_files_pruned(base, suffix=".py", excluded_dirs=_EXCLUDED_PYTHON_DIRS):
             rel = py_file.relative_to(repo_root).as_posix()
             if _is_test_rel_path(rel):
                 continue
@@ -1488,13 +1491,11 @@ def _build_python_graph(
         # candidates on candidate paths until a real consumed live entrypoint
         # (and runtime autonomic entrypoint if applicable) is verified.
         import_index = _build_import_mention_index(sources, rel_paths, all_nodes)
+        need_full_eps = full_entrypoints_for or set()
 
         def _has_verified_consumed_root(org_id: str) -> bool:
-            # 1) Quick BFS over ALREADY-parsed runtime graph edges from org_id backward to roots.
+            # 1) Backward BFS over already-parsed runtime edges to find live entrypoint roots.
             need_runtime = _is_autonomic_organ_path(rel_paths.get(org_id, ""))
-            if org_id in registered_cells or org_id in entrypoint_roots:
-                if not need_runtime:
-                    return True
             back_q: deque[str] = deque([org_id])
             back_seen: set[str] = {org_id}
             found_roots: set[str] = set()
@@ -1512,13 +1513,27 @@ def _build_python_graph(
                 _is_runtime_autonomic_entrypoint(r, rel_paths, active_hooks) for r in found_roots
             ):
                 return False
-            # 2) Verify real downstream consumption along already-parsed consumers reachable from found_roots.
+            # Registered cells and entrypoints themselves do not need a separate consumer statement.
+            if org_id in registered_cells or org_id in entrypoint_roots:
+                return True
+            # 2) Compute the exact forward-reachable consumer set from found_roots so
+            # an unreachable consumer can NEVER falsely satisfy consumption.
+            reachable_from_roots: set[str] = set()
+            fwd_q: deque[str] = deque(found_roots)
+            reachable_from_roots.update(found_roots)
+            while fwd_q:
+                cur_f = fwd_q.popleft()
+                for nxt in graph.get(cur_f, ()):
+                    if nxt in back_seen and nxt not in reachable_from_roots:
+                        reachable_from_roots.add(nxt)
+                        fwd_q.append(nxt)
+            # 3) Verify real downstream consumption along reachable consumers only.
             cq: deque[str] = deque([org_id])
             cseen: set[str] = {org_id}
             while cq:
                 t_n = cq.popleft()
                 for cons in reverse_consumers.get(t_n, ()):
-                    if cons not in back_seen:
+                    if cons not in reachable_from_roots:
                         continue
                     ct = trees.get(cons)
                     if ct is not None and _consumer_uses_target(ct, t_n, bindings_by_consumer.get(cons, {})):
@@ -1530,7 +1545,8 @@ def _build_python_graph(
 
         for org_id in sorted(target_organs_hint & all_nodes):
             _parse_and_link(org_id)
-            if _has_verified_consumed_root(org_id):
+            allow_early_exit = org_id not in need_full_eps
+            if allow_early_exit and _has_verified_consumed_root(org_id):
                 continue
 
             # Shortest-path BFS over regex reverse-import index with lazy AST verification.
@@ -1547,7 +1563,7 @@ def _build_python_graph(
                     continue
                 expanded.add(tgt)
                 if tgt in entrypoint_roots:
-                    if _has_verified_consumed_root(org_id):
+                    if allow_early_exit and _has_verified_consumed_root(org_id):
                         break
                     continue
 
@@ -1580,7 +1596,7 @@ def _build_python_graph(
                     if cand_id == tgt:
                         continue
                     _parse_and_link(cand_id)
-                    if tgt in graph.get(cand_id, ()) and _has_verified_consumed_root(org_id):
+                    if allow_early_exit and tgt in graph.get(cand_id, ()) and _has_verified_consumed_root(org_id):
                         verified_hit = True
                         break
                 if verified_hit:
@@ -1591,7 +1607,7 @@ def _build_python_graph(
                         continue
                     _parse_and_link(cand_id)
                     if tgt in graph.get(cand_id, ()):
-                        if _has_verified_consumed_root(org_id):
+                        if allow_early_exit and _has_verified_consumed_root(org_id):
                             verified_hit = True
                             break
                         if cand_id not in expanded:
@@ -1603,6 +1619,9 @@ def _build_python_graph(
         results = None
         if compute_rule24 and len(items) >= 64:
             workers = max(1, os.cpu_count() or 1)
+            if sys.platform == "win32":
+                # Windows WaitForMultipleObjects OS limit (_MAX_WINDOWS_WORKERS = 61 in CPython).
+                workers = min(workers, 61)
             # Pass file paths (not raw 30MB+ source text) across IPC; balance chunks by size.
             path_items_sized = sorted(
                 ((mid, rel, str(repo_root / rel), len(src)) for mid, rel, src in items),
@@ -1623,7 +1642,7 @@ def _build_python_graph(
                         for chunk_res in pool.map(_analyze_chunk_worker, chunks)
                         for row in chunk_res
                     ]
-            except (OSError, PermissionError, RuntimeError):
+            except (OSError, PermissionError, RuntimeError, ValueError):
                 results = None
 
         if results is not None:
@@ -2159,6 +2178,7 @@ def audit_organ_wiring(
         changed_status, diff_error = _git_changed_files(root, diff_base)
 
     target_hint: set[str] | None = None
+    full_ep_targets: set[str] = set()
     recheck_py_organs: set[str] = set()
     recheck_blood_dirs: set[str] = set()
     has_blood_changes = True
@@ -2176,6 +2196,17 @@ def audit_organ_wiring(
             and _is_static_exempt_python(rel) is None
         }
         changed_py_organs.discard("")
+        # Newly added organs ("A") run Rule 3 against all live entrypoints invoking them.
+        full_ep_targets = {
+            _path_to_module_id(rel)
+            for rel, st in changed_status.items()
+            if st == "A"
+            and rel.startswith("fractalpus/")
+            and rel.endswith(".py")
+            and not _is_test_rel_path(rel)
+            and _is_static_exempt_python(rel) is None
+        }
+        full_ep_targets.discard("")
         target_hint = changed_py_organs | recheck_py_organs
         has_blood_changes = bool(recheck_blood_dirs) or any(
             rel.startswith("fractalpus-native/") and not _is_test_rel_path(rel)
@@ -2187,6 +2218,7 @@ def audit_organ_wiring(
             root,
             target_organs_hint=target_hint,
             compute_rule24=(mode == "full_audit"),
+            full_entrypoints_for=full_ep_targets if mode == "diff_gate" else None,
         )
         if (target_hint is None or target_hint)
         else {

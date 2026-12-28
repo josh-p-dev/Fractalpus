@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,10 +15,11 @@ GATE_SCRIPT = REPO_ROOT / "scripts" / "check_organ_wiring.py"
 
 
 def _load_gate_module():
-    spec = importlib.util.spec_from_file_location("check_organ_wiring_perf_mod", GATE_SCRIPT)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import check_organ_wiring as mod
+
     return mod
 
 
@@ -222,3 +222,157 @@ def test_rule2_and_rule4_tree_reuse_matches_fresh_parse() -> None:
         bad_ledger_src, "fractalpus/emit.py", tree=bad_tree
     )
     assert len(cow.scan_ledger_provenance(bad_ledger_src, "fractalpus/emit.py", tree=bad_tree)) == 1
+
+
+def test_registered_organ_probe_remains_reachable_from_live_root(tmp_path: Path) -> None:
+    cow = _load_gate_module()
+    repo = tmp_path / "repo"
+    _write(repo / "fractalpus" / "__init__.py", "")
+    _write(repo / "fractalpus" / "organ_probes" / "__init__.py", "from . import x\n")
+    _write(
+        repo / "fractalpus" / "organ_probes" / "x.py",
+        "def register_organ_probe(name):\n"
+        "    return lambda fn: fn\n"
+        "@register_organ_probe('x')\n"
+        "def probe():\n"
+        "    return 1\n",
+    )
+    _write(
+        repo / "scripts" / "init_org.py",
+        "from fractalpus.organ_probes import x\n"
+        "def main():\n"
+        "    return x.probe()\n",
+    )
+    g = cow._build_python_graph(repo, target_organs_hint={"fractalpus.organ_probes.x"}, compute_rule24=False)
+    assert g["reachable_from"].get("fractalpus.organ_probes.x"), "registered probe must retain live root"
+
+
+def test_inline_import_after_colon_or_semicolon_is_indexed(tmp_path: Path) -> None:
+    cow = _load_gate_module()
+    repo = tmp_path / "repo"
+    _write(repo / "fractalpus" / "__init__.py", "")
+    _write(repo / "fractalpus" / "inline_target.py", "def go() -> int:\n    return 7\n")
+    _write(
+        repo / "scripts" / "init_org.py",
+        "def run(): from fractalpus.inline_target import go; return go()\n",
+    )
+    g = cow._build_python_graph(repo, target_organs_hint={"fractalpus.inline_target"}, compute_rule24=False)
+    assert g["reachable_from"].get("fractalpus.inline_target") == ["scripts.init_org"]
+
+
+def test_mixed_reachable_and_unreachable_consumers_check_reachable_only(tmp_path: Path) -> None:
+    cow = _load_gate_module()
+    repo = tmp_path / "repo"
+    _write(repo / "fractalpus" / "__init__.py", "")
+    _write(repo / "fractalpus" / "target.py", "def compute(x: int) -> int:\n    return x + 1\n")
+    _write(repo / "fractalpus" / "unused_live.py", "from fractalpus.target import compute\n")
+    _write(
+        repo / "fractalpus" / "inactive_consumer.py",
+        "from fractalpus.target import compute\n"
+        "def run(v: int) -> int:\n"
+        "    return compute(v)\n",
+    )
+    _write(
+        repo / "fractalpus" / "reachable_helper.py",
+        "from fractalpus.target import compute\n"
+        "def run(v: int) -> int:\n"
+        "    return compute(v)\n",
+    )
+    _write(
+        repo / "scripts" / "init_org.py",
+        "from fractalpus.unused_live import *\n"
+        "from fractalpus.reachable_helper import run\n"
+        "def main(v: int) -> int:\n"
+        "    return run(v)\n",
+    )
+    g = cow._build_python_graph(repo, target_organs_hint={"fractalpus.target"}, compute_rule24=False)
+    assert g["reachable_from"].get("fractalpus.target") == ["scripts.init_org"]
+    assert cow._has_real_downstream_consumption("fractalpus.target", g) is True
+
+
+def test_rule3_accepts_test_invoking_second_live_entrypoint(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_synthetic_repo(repo)
+    _write(repo / "scripts" / "init_org.py", "def run() -> int:\n    return 0\n")
+    _write(repo / "scripts" / "upgrade.py", "def run() -> int:\n    return 0\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add scripts")
+
+    _write(repo / "fractalpus" / "dual_organ.py", "def val() -> int:\n    return 11\n")
+    _write(
+        repo / "scripts" / "init_org.py",
+        "from fractalpus.dual_organ import val\n"
+        "def run() -> int:\n"
+        "    return val()\n",
+    )
+    _write(
+        repo / "scripts" / "upgrade.py",
+        "from fractalpus.dual_organ import val\n"
+        "def run() -> int:\n"
+        "    return val() + 1\n",
+    )
+    _write(
+        repo / "tests" / "test_dual_live.py",
+        "from scripts import upgrade\n"
+        "def test_second_entrypoint():\n"
+        "    assert upgrade.run() == 12\n",
+    )
+    rc, rep = _run_gate(repo, "--diff-base", "main", "--strict")
+    assert rc == 0, rep["findings"]
+
+
+def test_nested_production_build_dir_is_still_enforced(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_synthetic_repo(repo)
+    _write(repo / "fractalpus" / "build" / "__init__.py", "")
+    _write(repo / "fractalpus" / "build" / "orphan.py", "def orphan() -> int:\n    return 1\n")
+    rc, rep = _run_gate(repo, "--diff-base", "main", "--strict")
+    assert rc == 1
+    assert any(
+        f["rule"] == "unwired_organ" and f["file"] == "fractalpus/build/orphan.py"
+        for f in rep["findings"]
+    )
+
+
+def test_windows_worker_limit_and_serial_full_audit_equivalence(tmp_path: Path, monkeypatch) -> None:
+    cow = _load_gate_module()
+    repo = tmp_path / "repo"
+    _init_synthetic_repo(repo, noise_modules=70)
+
+    captured_max_workers: list[int] = []
+    real_executor = cow.ProcessPoolExecutor
+
+    class _SpyExecutor:
+        def __init__(self, *, max_workers, initializer=None, initargs=()):
+            captured_max_workers.append(max_workers)
+            self._inner = real_executor(
+                max_workers=min(max_workers, 2),
+                initializer=initializer,
+                initargs=initargs,
+            )
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+        def map(self, fn, iterable):
+            return self._inner.map(fn, iterable)
+
+    monkeypatch.setattr(cow.os, "cpu_count", lambda: 64)
+    monkeypatch.setattr(cow.sys, "platform", "win32")
+    monkeypatch.setattr(cow, "ProcessPoolExecutor", _SpyExecutor)
+
+    par_report = cow.audit_organ_wiring(repo, full_audit=True, emit_ledger=False)
+    assert captured_max_workers and captured_max_workers[0] <= 61
+
+    # Compare against forced serial fallback.
+    def _fail_pool(**_kwargs):
+        raise ValueError("force serial")
+
+    monkeypatch.setattr(cow, "ProcessPoolExecutor", _fail_pool)
+    ser_report = cow.audit_organ_wiring(repo, full_audit=True, emit_ledger=False)
+    assert par_report["counts"] == ser_report["counts"]
+    assert par_report["findings"] == ser_report["findings"]

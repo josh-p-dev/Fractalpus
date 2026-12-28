@@ -60,7 +60,9 @@ def _parse_scalar_stdlib(raw: str) -> Any:
         return True
     if text in {"false", "False", "FALSE"}:
         return False
-    if text.startswith("[") and text.endswith("]"):
+    if text.startswith("["):
+        if not text.endswith("]"):
+            raise ValueError(f"unclosed flow sequence: {text!r}")
         inner = text[1:-1].strip()
         if not inner:
             return []
@@ -84,9 +86,15 @@ def _parse_scalar_stdlib(raw: str) -> Any:
         if buf:
             items.append(_parse_scalar_stdlib("".join(buf)))
         return items
-    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+    if text.startswith("{") and not text.endswith("}"):
+        raise ValueError(f"unclosed flow mapping: {text!r}")
+    if text.startswith('"'):
+        if len(text) < 2 or not text.endswith('"'):
+            raise ValueError(f"unclosed double-quoted string: {text!r}")
         return text[1:-1].replace('\\"', '"').replace("\\\\", "\\")
-    if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+    if text.startswith("'"):
+        if len(text) < 2 or not text.endswith("'"):
+            raise ValueError(f"unclosed single-quoted string: {text!r}")
         return text[1:-1].replace("''", "'")
     if re.fullmatch(r"-?\d+", text):
         return int(text)
@@ -149,7 +157,10 @@ def _parse_yaml_frontmatter_stdlib(raw: str) -> tuple[dict[str, Any] | None, str
                     if saw_dict:
                         return None, f"mixed list and mapping under key {key!r}"
                     saw_list = True
-                    list_items.append(_parse_scalar_stdlib(next_stripped[2:]))
+                    try:
+                        list_items.append(_parse_scalar_stdlib(next_stripped[2:]))
+                    except ValueError as exc:
+                        return None, f"malformed YAML at frontmatter line {idx + 1}: {exc}"
                 elif next_stripped == "-":
                     if saw_dict:
                         return None, f"mixed list and mapping under key {key!r}"
@@ -160,7 +171,10 @@ def _parse_yaml_frontmatter_stdlib(raw: str) -> tuple[dict[str, Any] | None, str
                         return None, f"mixed list and mapping under key {key!r}"
                     saw_dict = True
                     sub_key, sub_val = next_stripped.split(":", 1)
-                    nested_dict[sub_key.strip()] = _parse_scalar_stdlib(sub_val)
+                    try:
+                        nested_dict[sub_key.strip()] = _parse_scalar_stdlib(sub_val)
+                    except ValueError as exc:
+                        return None, f"malformed YAML at frontmatter line {idx + 1}: {exc}"
                 else:
                     return None, f"invalid nested frontmatter line {idx + 1}"
                 idx += 1
@@ -171,7 +185,10 @@ def _parse_yaml_frontmatter_stdlib(raw: str) -> tuple[dict[str, Any] | None, str
             else:
                 data[key] = None
             continue
-        data[key] = _parse_scalar_stdlib(rest_stripped)
+        try:
+            data[key] = _parse_scalar_stdlib(rest_stripped)
+        except ValueError as exc:
+            return None, f"malformed YAML at frontmatter line {idx + 1}: {exc}"
         idx += 1
     return data, None
 

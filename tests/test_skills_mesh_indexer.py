@@ -205,3 +205,35 @@ def test_scans_real_repo_skills_with_non_empty_nodes() -> None:
     assert len(index["nodes"]) == index["node_count"]
     assert all(node["name"] and node["source_path"].endswith("/SKILL.md") for node in index["nodes"])
     assert all(node["scope"] in {"repo", "local_ops"} for node in index["nodes"])
+
+
+def test_skills_mesh_cli_command_writes_and_loads_index(tmp_path: Path, capsys: object) -> None:
+    from fractalpus import cli, commands
+
+    _write_skill(
+        tmp_path / "skills",
+        "cli-skill",
+        """---
+name: cli-skill
+description: CLI wired skill.
+autonomic_hooks: [SessionStart]
+---
+""",
+    )
+
+    commands.discover_commands()
+    spec = commands.get_command_spec("skills-mesh")
+    assert spec is not None
+
+    rc_write = cli.main(["skills-mesh", "--repo-root", str(tmp_path), "--write"])
+    assert rc_write == 0
+    out_write = json.loads(capsys.readouterr().out)  # type: ignore[attr-defined]
+    assert out_write["ok"] is True
+    assert out_write["node_count"] == 1
+    assert (tmp_path / ".ops" / "skills_mesh_index.json").is_file()
+
+    rc_load = cli.main(["skills-mesh", "--repo-root", str(tmp_path), "--load"])
+    assert rc_load == 0
+    out_load = json.loads(capsys.readouterr().out)  # type: ignore[attr-defined]
+    assert out_load["node_count"] == 1
+    assert [n["name"] for n in out_load["nodes"]] == ["cli-skill"]

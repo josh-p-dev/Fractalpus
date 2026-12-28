@@ -409,3 +409,116 @@ def test_execute_captures_exception_into_error_receipt(tmp_path: Path) -> None:
     assert "kaboom" in (receipt.error or "")
     assert after_called == ["error"]
     assert receipt.signature_sha256
+
+
+def test_capability_gap_hook_propagates_across_subclasses(tmp_path: Path) -> None:
+    """Global on_capability_gap hook propagates to all 3 subclasses."""
+    observed: list[tuple[str, str]] = []
+
+    def global_kaizen(script: SmartScript, capability: str, ctx: dict[str, Any]) -> str:
+        observed.append((script.name, capability))
+        return f"composed:{capability}"
+
+    SmartScript.register_global_hook("on_capability_gap", global_kaizen)
+
+    class SubA(SmartScript):
+        name = "sub-a"
+
+        def run(self, ctx: dict[str, Any]) -> dict[str, Any]:
+            return {"gap": self.emit_capability_gap("pdf_table_extract")}
+
+    class SubB(SmartScript):
+        name = "sub-b"
+
+        def run(self, ctx: dict[str, Any]) -> dict[str, Any]:
+            return {"gap": self.emit_capability_gap("cad_mesh_diff")}
+
+    class SubC(SmartScript):
+        name = "sub-c"
+
+        def on_capability_gap(self, capability: str, ctx: dict[str, Any]) -> str:
+            return f"instance:{capability}"
+
+        def run(self, ctx: dict[str, Any]) -> dict[str, Any]:
+            return {"gap": self.emit_capability_gap("audio_diarize")}
+
+    r_a = SubA(repo_root=tmp_path).execute()
+    r_b = SubB(repo_root=tmp_path).execute()
+    r_c = SubC(repo_root=tmp_path).execute()
+
+    assert observed == [
+        ("sub-a", "pdf_table_extract"),
+        ("sub-b", "cad_mesh_diff"),
+        ("sub-c", "audio_diarize"),
+    ]
+    assert r_a.outputs["gap"] == ["composed:pdf_table_extract"]
+    assert r_b.outputs["gap"] == ["composed:cad_mesh_diff"]
+    assert r_c.outputs["gap"] == ["composed:audio_diarize", "instance:audio_diarize"]
+    assert r_a.telemetry["capability_gaps"][0]["capability"] == "pdf_table_extract"
+    assert any("on_capability_gap" in h for h in r_a.hooks_fired)
+
+
+def test_doctrine_wisdom_and_3outcome_alignment_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doctrine_payload = {
+        "version": "1.0",
+        "generator_reasoning": "Expand intent, never flatten to mechanical proxy.",
+        "known_flattening_modes": ["regex_proxy", "stub_wrapper"],
+    }
+    _write_json(tmp_path / "docs" / "DOCTRINE.json", doctrine_payload)
+
+    verdicts_queue = ["ALIGNED", "VIOLATION", "ESCALATE_TO_CURIOUS_S2"]
+    seen_payloads: list[dict[str, Any]] = []
+
+    def fake_ask_s1_pack(state: Any, questions: Any, **kwargs: Any) -> dict[str, Any]:
+        seen_payloads.append(dict(state))
+        return {"status": "ok", "answer": verdicts_queue.pop(0)}
+
+    monkeypatch.setattr(jev_s1_adapter, "ask_s1_pack", fake_ask_s1_pack)
+
+    class GroundedScript(DoctrineGroundedMixin, SmartScript):
+        name = "grounded"
+
+        def run(self, ctx: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "generator_reasoning": ctx.get("generator_reasoning"),
+                "known_flattening_modes": ctx.get("known_flattening_modes"),
+                "v1": self.evaluate_alignment({"action": "expand"}, ctx=ctx),
+                "v2": self.evaluate_alignment({"action": "regex_proxy"}, ctx=ctx),
+                "v3": self.evaluate_alignment({"action": "ambiguous"}, ctx=ctx),
+            }
+
+    receipt = GroundedScript(repo_root=tmp_path).execute()
+    assert receipt.status == "ok"
+    assert receipt.outputs["generator_reasoning"] == doctrine_payload["generator_reasoning"]
+    assert receipt.outputs["known_flattening_modes"] == doctrine_payload["known_flattening_modes"]
+    assert [receipt.outputs["v1"], receipt.outputs["v2"], receipt.outputs["v3"]] == [
+        "ALIGNED",
+        "VIOLATION",
+        "ESCALATE_TO_CURIOUS_S2",
+    ]
+    assert seen_payloads[0]["generator_reasoning"] == doctrine_payload["generator_reasoning"]
+    assert seen_payloads[0]["known_flattening_modes"] == doctrine_payload["known_flattening_modes"]
+
+    # Shipped template metadata confirms caller independence & anti-flattening gate
+    base_data = json.loads(
+        (DEFAULT_BASES_DIR / "base-3gear-core.smartscript.json").read_text(encoding="utf-8")
+    )
+    assert base_data["metadata"]["caller_independent"] is True
+    doc_data = json.loads(
+        (DEFAULT_BASES_DIR / "mixin-doctrine-grounded.smartscript.json").read_text(encoding="utf-8")
+    )
+    assert doc_data["metadata"]["caller_independent"] is True
+    assert doc_data["params"]["anti_flattening_outcomes"] == [
+        "ALIGNED",
+        "VIOLATION",
+        "ESCALATE_TO_CURIOUS_S2",
+    ]
+    gate_nodes = [n for n in doc_data["nodes"] if n["kind"] == "jev_s1"]
+    assert len(gate_nodes) == 1
+    assert gate_nodes[0]["gate"]["outcomes"] == [
+        "ALIGNED",
+        "VIOLATION",
+        "ESCALATE_TO_CURIOUS_S2",
+    ]

@@ -16,13 +16,26 @@ import time
 from typing import Any
 
 __all__ = [
+    "ALIGNMENT_VERDICTS",
     "SmartScript",
     "SmartScriptRunReceipt",
     "VALID_HOOK_STAGES",
 ]
 
 VALID_HOOK_STAGES: frozenset[str] = frozenset(
-    {"before_run", "after_run", "before_step", "after_step"}
+    {
+        "before_run",
+        "after_run",
+        "before_step",
+        "after_step",
+        "on_capability_gap",
+    }
+)
+
+ALIGNMENT_VERDICTS: tuple[str, ...] = (
+    "ALIGNED",
+    "VIOLATION",
+    "ESCALATE_TO_CURIOUS_S2",
 )
 
 
@@ -93,11 +106,18 @@ class SmartScriptRunReceipt:
 
 
 class SmartScript:
-    """Base class for composable 3-gear Fractalpus SmartScripts.
+    """Base class for composable, caller-independent 3-gear Fractalpus SmartScripts.
+
+    Caller independence is foundational: every :class:`SmartScript` executes
+    real work end-to-end via :meth:`execute` regardless of caller (human CLI,
+    Antigravity, Claude Code, Codex, cron, or another SmartScript) with zero
+    dependency on an external orchestrator.
 
     Subclasses implement :meth:`run` and compose deterministic System-0 calls
-    (:meth:`run_s0`), calibrated System-1 Jev packs (:meth:`run_s1`), and
-    System-2 agentic reasoning (:meth:`run_s2`).
+    (:meth:`run_s0`), calibrated System-1 Jev packs (:meth:`run_s1`),
+    built-in doctrine alignment checks (:meth:`check_alignment`), capability
+    gap transmutation (:meth:`emit_capability_gap`), and System-2 agentic
+    reasoning (:meth:`run_s2`).
     """
 
     name: str = "smartscript"
@@ -186,6 +206,48 @@ class SmartScript:
         """Cooperative middleware hook invoked after each gear step."""
         return None
 
+    def on_capability_gap(
+        self,
+        capability: str,
+        ctx: Mapping[str, Any],
+    ) -> Any:
+        """Cooperative kaizen hook invoked when a SmartScript hits a capability gap.
+
+        Subclasses and mixins can override this to compose or widen missing
+        capabilities, use them immediately, and retain gains for future callers.
+        """
+        return None
+
+    def emit_capability_gap(
+        self,
+        capability: str,
+        *,
+        ctx: dict[str, Any] | None = None,
+        details: Mapping[str, Any] | None = None,
+    ) -> list[Any]:
+        """Fire global and instance ``on_capability_gap`` hooks and return results."""
+        active_ctx = self._resolve_ctx(ctx)
+        gap_ctx: dict[str, Any] = {
+            **active_ctx,
+            "capability_gap": capability,
+            "gap_details": dict(details or {}),
+        }
+        telemetry = active_ctx.setdefault("telemetry", {})
+        gaps = telemetry.setdefault("capability_gaps", [])
+        gaps.append({"capability": capability, "details": dict(details or {})})
+
+        results: list[Any] = []
+        hooks = list(SmartScript._global_hooks.get("on_capability_gap", ()))
+        for hook in hooks:
+            hook_name = getattr(hook, "__name__", type(hook).__name__)
+            self._record_hook(active_ctx, f"global:on_capability_gap:{hook_name}")
+            results.append(hook(self, capability, gap_ctx))
+
+        inst_result = self.on_capability_gap(capability, gap_ctx)
+        if inst_result is not None:
+            results.append(inst_result)
+        return results
+
     def _record_hook(self, ctx: dict[str, Any], name: str) -> None:
         """Record a fired hook label on the execution context."""
         hooks = ctx.setdefault("hooks_fired", [])
@@ -213,6 +275,9 @@ class SmartScript:
             elif stage == "after_step":
                 step_id, result = args[0], args[1]
                 hook(self, step_id, result, ctx)
+            elif stage == "on_capability_gap":
+                capability = args[0]
+                hook(self, capability, ctx)
 
     def load_doctrine(self) -> dict[str, Any]:
         """Load ``docs/DOCTRINE.json`` under ``repo_root`` if present and valid."""
@@ -224,6 +289,88 @@ class SmartScript:
         except (OSError, json.JSONDecodeError, ValueError):
             return {}
         return parsed if isinstance(parsed, dict) else {}
+
+    def check_alignment(
+        self,
+        state: Mapping[str, Any],
+        *,
+        doctrine: Mapping[str, Any] | None = None,
+        ctx: dict[str, Any] | None = None,
+        step_id: str = "doctrine_alignment_gate",
+    ) -> str:
+        """Run fast System-1 constituent alignment & anti-flattening check.
+
+        Returns one of ``"ALIGNED"``, ``"VIOLATION"``, or
+        ``"ESCALATE_TO_CURIOUS_S2"``. Uses ``HOSTED_JEV_MODEL_ID`` via
+        :meth:`run_s1` and falls back cleanly to ``"ESCALATE_TO_CURIOUS_S2"``
+        if the hosted API is unavailable offline.
+        """
+        active_ctx = self._resolve_ctx(ctx)
+        doc = dict(doctrine) if doctrine is not None else self.load_doctrine()
+        generator_reasoning = doc.get("generator_reasoning")
+        known_flattening_modes = doc.get("known_flattening_modes")
+        payload: dict[str, Any] = {
+            "script_name": self.name,
+            "state": dict(state),
+            "generator_reasoning": generator_reasoning,
+            "known_flattening_modes": known_flattening_modes,
+        }
+        questions = (
+            {
+                "id": "alignment_verdict",
+                "type": "choice",
+                "options": list(ALIGNMENT_VERDICTS),
+                "prompt": (
+                    "Evaluate constituent doctrine alignment and check for "
+                    "known flattening modes. Return ALIGNED, VIOLATION, or "
+                    "ESCALATE_TO_CURIOUS_S2."
+                ),
+            },
+        )
+        verdict = "ESCALATE_TO_CURIOUS_S2"
+        source = "offline_fallback"
+        try:
+            from fractalpus.smartscripts.jev_s1_adapter import HOSTED_JEV_MODEL_ID
+
+            decision = self.run_s1(
+                step_id,
+                "doctrine_alignment",
+                payload,
+                questions=questions,
+                model=HOSTED_JEV_MODEL_ID,
+                ctx=active_ctx,
+            )
+            source = "hosted_jev"
+            raw_verdict: Any = None
+            tri_state: Any = None
+            if isinstance(decision, Mapping):
+                raw_verdict = decision.get("verdict") or decision.get("answer")
+                tri_state = decision.get("tri_state")
+            else:
+                raw_verdict = getattr(decision, "answer", None)
+                tri_state = getattr(decision, "tri_state", None)
+            if isinstance(raw_verdict, Mapping):
+                raw_verdict = raw_verdict.get("alignment_verdict") or raw_verdict.get("choice")
+            if isinstance(raw_verdict, str) and raw_verdict.upper() in ALIGNMENT_VERDICTS:
+                verdict = raw_verdict.upper()
+            elif tri_state == "act":
+                verdict = "ALIGNED"
+            elif tri_state == "hold":
+                verdict = "VIOLATION"
+            else:
+                verdict = "ESCALATE_TO_CURIOUS_S2"
+        except Exception:
+            verdict = "ESCALATE_TO_CURIOUS_S2"
+            source = "offline_fallback"
+
+        telemetry = active_ctx.setdefault("telemetry", {})
+        telemetry["alignment"] = {
+            "verdict": verdict,
+            "source": source,
+            "has_generator_reasoning": bool(generator_reasoning),
+            "has_known_flattening_modes": bool(known_flattening_modes),
+        }
+        return verdict
 
     def run(self, ctx: dict[str, Any]) -> dict[str, Any]:
         """Execute core SmartScript logic. Subclasses must override."""

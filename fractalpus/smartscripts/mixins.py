@@ -279,13 +279,37 @@ def resolve_smartscript_inheritance(
 
 
 class DoctrineGroundedMixin:
-    """Cooperative mixin that loads project doctrine before running a SmartScript."""
+    """Cooperative mixin grounding execution in project doctrine and anti-flattening wisdom."""
+
+    auto_alignment_check: bool = False
 
     def before_run(self, ctx: dict[str, Any]) -> Any:
         result = super().before_run(ctx)  # type: ignore[misc]
-        ctx["doctrine"] = self.load_doctrine()  # type: ignore[attr-defined]
+        doctrine = self.load_doctrine()  # type: ignore[attr-defined]
+        ctx["doctrine"] = doctrine
+        ctx["generator_reasoning"] = doctrine.get("generator_reasoning")
+        ctx["known_flattening_modes"] = doctrine.get("known_flattening_modes")
         ctx.setdefault("hooks_fired", []).append("mixin:DoctrineGroundedMixin.before_run")
+        if self.auto_alignment_check:
+            ctx["alignment_verdict"] = self.evaluate_alignment(
+                ctx.get("inputs", {}),
+                ctx=ctx,
+            )
         return result
+
+    def evaluate_alignment(
+        self,
+        state: Mapping[str, Any],
+        *,
+        ctx: dict[str, Any] | None = None,
+    ) -> str:
+        """Evaluate 3-outcome constituent alignment against loaded doctrine."""
+        doctrine = ctx.get("doctrine") if isinstance(ctx, Mapping) else None
+        return self.check_alignment(  # type: ignore[attr-defined]
+            state,
+            doctrine=doctrine if isinstance(doctrine, Mapping) else None,
+            ctx=ctx,
+        )
 
 
 class AirgapSafeMixin:

@@ -14,7 +14,8 @@
   },
   "metadata": {
     "template_kind": "base",
-    "gear_count": 3
+    "gear_count": 3,
+    "caller_independent": true
   },
   "nodes": [
     {

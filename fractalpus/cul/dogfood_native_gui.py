@@ -28,14 +28,23 @@ EXIT_DISK_GUARD_FAIL_CLOSED = 4
 EXIT_MISSING_BINARY_OR_PREREQ = 5
 EXIT_JEV_COST_CAP_EXCEEDED = 6
 
+_MANAGED_ARTIFACT_SUBDIR = Path("fractalpus_dogfood") / "native_gui"
+
+
 def _default_artifact_root() -> Path:
     override = os.environ.get("FRACTALPUS_DOGFOOD_ARTIFACT_ROOT", "").strip()
     if override:
-        return Path(override)
-    return Path(tempfile.gettempdir()) / "fractalpus_dogfood" / "native_gui"
+        base = Path(override)
+        if base.name == "native_gui" and base.parent.name == "fractalpus_dogfood":
+            return base
+        return base / _MANAGED_ARTIFACT_SUBDIR
+    return Path(tempfile.gettempdir()) / _MANAGED_ARTIFACT_SUBDIR
 
 
-DEFAULT_ARTIFACT_ROOT: Path = _default_artifact_root()
+def __getattr__(name: str) -> Any:
+    if name == "DEFAULT_ARTIFACT_ROOT":
+        return _default_artifact_root()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 DEFAULT_CODEC = "jpeg:80"
 DEFAULT_MAX_BUNDLE_MB = 500
 DEFAULT_NATIVE_SHARE_MB = 250
@@ -575,8 +584,6 @@ def run_native_gui_gauntlet(
             disk_usage_fn=disk_usage_fn,
         )
         ring.ensure_root()
-        ring.reap_expired()
-        ring.enforce_size_cap()
     except DiskGuardError as exc:
         return _build_summary(EXIT_DISK_GUARD_FAIL_CLOSED, str(exc))
 
@@ -594,6 +601,9 @@ def run_native_gui_gauntlet(
         )
         ring.write_json("run_manifest.json", summary)
         return summary
+
+    ring.reap_expired()
+    ring.enforce_size_cap()
 
     # 4. Lazy import sibling modules
     from fractalpus.cul import dogfood_chaos_probes, dogfood_fixtures

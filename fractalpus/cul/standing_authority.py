@@ -141,7 +141,7 @@ _SECRET_PHRASES = _compile_phrases(
 )
 _SECRET_PATH_RE = re.compile(
     r"(?i)(?:"
-    r"(?:^|[\\/\.])leviathan_wallet[\\/]keystore"
+    r"(?:^|[\\/\.])[a-z0-9_.-]*wallet[\\/]keystore"
     r"|(?:^|[\\/\s'\"=])credentials\.json(?=$|[\s'\";|&(){}])"
     r"|(?:^|[\\/\s'\"=])\.env(?:\.|$|[\s'\";|&(){}])"
     r"|(?:^|[\\/\s'\"=])[^\\/\s'\"=]+\.(?:pem|key|p12|pfx)(?=$|[\s'\";|&(){}])"
@@ -445,6 +445,12 @@ def _collect_context_text(context: Mapping[str, Any]) -> str:
         val = context.get(key)
         if isinstance(val, str) and val.strip():
             parts.append(val)
+    for seq_key in ("argv", "args"):
+        seq_val = context.get(seq_key)
+        if isinstance(seq_val, (list, tuple)):
+            for item in seq_val:
+                if isinstance(item, str) and item.strip():
+                    parts.append(item)
     return " ".join(parts)
 
 

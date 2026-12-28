@@ -27,7 +27,7 @@ from fractalpus.cul.tier_policy import ActionTier, TierPolicy
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-_PUBLIC_EVM_PAYOUT_ADDRESS = "0x6229c343c89e9064E38EbCC24B558fC1EEbE3C88"
+_PUBLIC_EVM_PAYOUT_ADDRESS = "0x1111111111111111111111111111111111111111"
 
 
 def _valid_qa_receipt(**overrides: Any) -> dict[str, Any]:
@@ -296,7 +296,9 @@ def test_hard_wall_3_kyc_identity_verification_always_blocked(
         ("security_portal_submission", "https://billing.example.com/payment", {}),
         ("security_portal_submission", "https://bank.example.com/transfer", {}),
         ("security_portal_submission", "https://rpc.example.com", {"command": "forge script Deploy.s.sol --broadcast"}),
+        ("security_portal_submission", "https://rpc.example.com", {"argv": ["forge", "script", "Deploy.s.sol", "--broadcast"]}),
         ("security_portal_submission", "https://rpc.example.com", {"command": "cast send 0xdeadbeef"}),
+        ("security_portal_submission", "https://rpc.example.com", {"args": ["cast", "send", "0xdeadbeef"]}),
         ("security_portal_submission", "https://rpc.example.com", {"payload": "eth_sendRawTransaction"}),
     ],
 )
@@ -314,7 +316,7 @@ def test_hard_wall_4_outbound_financial_spend_always_blocked(
 @pytest.mark.parametrize(
     ("target", "extra_ctx"),
     [
-        ("https://immunefi.com/submit", {"path": ".leviathan_wallet/keystore/utc.json"}),
+        ("https://immunefi.com/submit", {"path": ".wallet/keystore/utc.json"}),
         ("https://immunefi.com/submit", {"private_key_access": True}),
         ("https://immunefi.com/submit", {"payload": "seed_phrase backup"}),
         ("https://immunefi.com/submit", {"path": "certs/server.pem"}),

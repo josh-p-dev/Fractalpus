@@ -84,9 +84,81 @@ def _emit_rsi_decision_effect(
         return None
 
 MAX_TOTAL_CHARS = 12000
-SCARS_CHAR_BUDGET = 6000
-SMARTSCRIPTS_CHAR_BUDGET = 3500
-PRIOR_ART_CHAR_BUDGET = 2500
+DEFAULT_CONSULT_MAX_CHARS = 2400
+SCARS_CHAR_BUDGET = 1200
+SMARTSCRIPTS_CHAR_BUDGET = 800
+PRIOR_ART_CHAR_BUDGET = 600
+_COORDINATOR_LEVELS = frozenset({"l0", "l1"})
+_COORDINATOR_ROLES = frozenset({"coordinator", "chief_of_staff", "cos", "l0", "l1"})
+_SCAR_ID_RE = re.compile(r"\bscar-[a-z0-9_.-]+", re.IGNORECASE)
+_COORDINATOR_SKIP_SMARTSCRIPT_EXACT = frozenset(
+    {
+        "rust-check",
+        "ts-test",
+        "stack-rust-cargo-verify",
+        "stack-node-ts-verify",
+        "stack-python-pytest-verify",
+        "stack-go-test-verify",
+        "stack-blood-verify",
+        "blood-check",
+        "blood-build",
+        "blood-test",
+    }
+)
+_COORDINATOR_SKIP_SMARTSCRIPT_PREFIXES = (
+    "rust-",
+    "cargo-",
+    "rustc-",
+    "ts-",
+    "tsc-",
+    "node-",
+    "npm-",
+    "pnpm-",
+    "yarn-",
+    "eslint-",
+    "vitest-",
+    "jest-",
+    "go-test",
+    "pytest-",
+    "ruff-",
+    "blood-check",
+    "blood-build",
+    "blood-test",
+    "stack-rust-",
+    "stack-node-",
+    "stack-python-",
+    "stack-go-",
+    "stack-blood-",
+)
+
+
+def _is_language_smartscript(sid: str, entry: dict[str, Any] | None = None) -> bool:
+    """Return True for language/compiler/test SmartScripts irrelevant to L0/L1 coordinators."""
+    sid_low = str(sid or "").strip().lower()
+    if sid_low in _COORDINATOR_SKIP_SMARTSCRIPT_EXACT:
+        return True
+    if sid_low.startswith(_COORDINATOR_SKIP_SMARTSCRIPT_PREFIXES):
+        return True
+    if isinstance(entry, dict):
+        name_low = str(entry.get("name") or entry.get("skill_id") or "").strip().lower()
+        if name_low in _COORDINATOR_SKIP_SMARTSCRIPT_EXACT or name_low.startswith(
+            _COORDINATOR_SKIP_SMARTSCRIPT_PREFIXES
+        ):
+            return True
+    return False
+
+
+def _is_coordinator_lane(level: str, role: str) -> bool:
+    return (
+        str(level or "").strip().lower() in _COORDINATOR_LEVELS
+        or str(role or "").strip().lower() in _COORDINATOR_ROLES
+    )
+
+
+def _extract_existing_scar_ids(text: str) -> set[str]:
+    if not text:
+        return set()
+    return {m.lower() for m in _SCAR_ID_RE.findall(text)}
 DEFAULT_CACHE_TTL_S = 1800
 DEFAULT_BUDGET_MS = 100.0
 _MAX_SMARTSCRIPTS_FALLBACK_DIRS = 512
@@ -764,6 +836,9 @@ def _collect_scars(
     query_text: str = "",
     deadline: float | None = None,
     hipporag_out: dict[str, Any] | None = None,
+    is_coordinator: bool = False,
+    exclude_scar_ids: set[str] | None = None,
+    max_items: int = 5,
 ) -> str:
     if budget <= 0:
         return ""
@@ -814,14 +889,26 @@ def _collect_scars(
         return ""
 
     has_query = bool(query_tokens or owned_globs or role or tags)
+    excluded_lower = {s.lower() for s in (exclude_scar_ids or set())}
     by_label: dict[str, tuple[float, str]] = {}
     for h_score, h_label, h_line in hippo_ranked:
+        h_low = h_label.lower()
+        if h_low in excluded_lower:
+            continue
+        if is_coordinator and h_low.startswith("scar-autophagy-"):
+            continue
         prev = by_label.get(h_label)
         if prev is None or h_score > prev[0]:
             by_label[h_label] = (h_score, h_line)
 
     for key, entry in raw_items:
         if not _is_active_scar(entry):
+            continue
+        label = str(entry.get("id") or entry.get("scar_id") or key).strip()
+        label_low = label.lower()
+        if label_low in excluded_lower:
+            continue
+        if is_coordinator and label_low.startswith("scar-autophagy-"):
             continue
 
         advice = str(entry.get("antibody_advice") or entry.get("advice") or "").strip()
@@ -869,7 +956,7 @@ def _collect_scars(
     if not by_label:
         return ""
 
-    scored = sorted(by_label.values(), key=lambda item: (-item[0], item[1]))
+    scored = sorted(by_label.values(), key=lambda item: (-item[0], item[1]))[: max(1, int(max_items))]
     lines: list[str] = ["### Active Scars"]
     used = len(lines[0])
     for _, line in scored:
@@ -920,6 +1007,9 @@ def _collect_smartscripts(
     role: str,
     tags: list[str],
     budget: int,
+    *,
+    is_coordinator: bool = False,
+    max_items: int = 4,
 ) -> str:
     if budget <= 0:
         return ""
@@ -986,6 +1076,8 @@ def _collect_smartscripts(
         ).strip()
         if _is_ephemeral_jit_smartscript(sid, entry):
             continue
+        if is_coordinator and _is_language_smartscript(sid, entry):
+            continue
 
         name = str(
             entry.get("name") or entry.get("id") or entry.get("skill_id") or key
@@ -1028,6 +1120,7 @@ def _collect_smartscripts(
         return ""
 
     scored.sort(key=lambda item: (-item[0], item[1]))
+    scored = scored[: max(1, int(max_items))]
     lines: list[str] = ["### SmartScripts"]
     used = len(lines[0])
     for _, line in scored:
@@ -1152,7 +1245,7 @@ def consult_context(
     tags: Sequence[str] | str = (),
     brief_text: str = "",
     wave_id: str | None = None,
-    max_chars: int = MAX_TOTAL_CHARS,
+    max_chars: int = DEFAULT_CONSULT_MAX_CHARS,
     budget_ms: float = DEFAULT_BUDGET_MS,
     cache_ttl_s: float = DEFAULT_CACHE_TTL_S,
     use_cache: bool = True,
@@ -1257,6 +1350,8 @@ def consult_context(
                         "hipporag_scars": hippo_meta,
                     }
 
+        is_coord = _is_coordinator_lane(level, role)
+        existing_scar_ids = _extract_existing_scar_ids(brief_text)
         query_tokens = _tokenize(slot, level, role, *globs_list, *tags_list, brief_text)
         query_text = " ".join(
             str(x) for x in (slot, level, role, *globs_list, *tags_list, brief_text) if x
@@ -1273,12 +1368,22 @@ def consult_context(
                 query_text=query_text,
                 deadline=deadline,
                 hipporag_out=hipporag_meta,
+                is_coordinator=is_coord,
+                exclude_scar_ids=existing_scar_ids,
+                max_items=3 if is_coord else 5,
             )
             if include_scars
             else ""
         )
         smartscripts = _collect_smartscripts(
-            ops_path, query_tokens, globs_list, role, tags_list, SMARTSCRIPTS_CHAR_BUDGET
+            ops_path,
+            query_tokens,
+            globs_list,
+            role,
+            tags_list,
+            SMARTSCRIPTS_CHAR_BUDGET,
+            is_coordinator=is_coord,
+            max_items=3 if is_coord else 4,
         )
         prior_art = _collect_prior_art(
             repo_path,

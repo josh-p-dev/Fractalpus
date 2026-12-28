@@ -374,7 +374,9 @@ priv fn tool_mesh_route_task(repo_root: str, args: std.SecureMap<str, std.json.V
         mesh_read_sniper_max_files(repo_root) ?? 20u64
     }
 
-    let is_isolated_single = subsystems <= 1u64
+    let is_coordinator_tier = level == "l0" || level == "l1"
+    let is_isolated_single = !is_coordinator_tier
+        && subsystems <= 1u64
         && !shared_contracts
         && !risk_high
 
@@ -383,17 +385,15 @@ priv fn tool_mesh_route_task(repo_root: str, args: std.SecureMap<str, std.json.V
     let use_sniper = false
     let reason = "multi_subsystem_or_large_epic"
 
-    if is_isolated_single {
+    if is_coordinator_tier {
+        topology = "Heterogeneous4Tier"
+        modality = if risk_high && allow_sys2 { "System2Llm" } else if risk_high { "CulDirtyTileVision" } else { "CliApi" }
+        reason = "multi_subsystem_4tier_hierarchy"
+    } else if is_isolated_single {
         use_sniper = true
-        if files <= 2u64 {
-            topology = "SingleAgent"
-            modality = "CliApi"
-            reason = "isolated_single_subsystem_sniper_small"
-        } else {
-            topology = "TwoTierLean"
-            modality = "CliApi"
-            reason = "isolated_single_subsystem_sniper_scoped"
-        }
+        topology = "TwoTierLean"
+        modality = "CliApi"
+        reason = "isolated_single_subsystem_sniper_scoped"
     } else if subsystems <= 2u64 && !risk_high {
         topology = "FlatPeerGuild"
         modality = if shared_contracts { "BrowserDomUia" } else { "CliApi" }

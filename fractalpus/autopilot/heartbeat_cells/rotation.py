@@ -602,6 +602,46 @@ class _RotationMixin:
             "Continue active Fractalpus mission seamlessly from autonomic RED pre-compaction shift handoff."
         )
 
+        # Collect live Board & Autopilot health (lazy import with minimal fallback).
+        board_audit: dict[str, Any] = {}
+        autopilot_health: dict[str, Any] = {}
+        try:
+            from fractalpus.supervisor.lifecycle import collect_board_and_autopilot_health
+
+            health_snapshot = collect_board_and_autopilot_health(ops_dir)
+            if isinstance(health_snapshot, dict):
+                if isinstance(health_snapshot.get("board_audit"), dict):
+                    board_audit = dict(health_snapshot["board_audit"])
+                ap_snap = health_snapshot.get("autopilot") or health_snapshot.get("autopilot_health")
+                if isinstance(ap_snap, dict):
+                    autopilot_health = dict(ap_snap)
+        except Exception:
+            read_json = _f("_read_json", _read_json)
+            ba_path = ops_dir / "board_audit_cache.json"
+            if ba_path.is_file():
+                ba_raw = read_json(ba_path, None)
+                if isinstance(ba_raw, dict):
+                    try:
+                        age_sec = max(0.0, now - ba_path.stat().st_mtime)
+                    except OSError:
+                        age_sec = -1.0
+                    board_audit = {
+                        "stale_in_progress": ba_raw.get("stale_in_progress", 0),
+                        "starved_mega_epics": ba_raw.get("starved_mega_epics", 0),
+                        "total_findings": ba_raw.get("total_findings", 0),
+                        "cache_age_sec": round(age_sec, 1) if age_sec >= 0 else None,
+                        "fresh": bool(0.0 <= age_sec <= 900.0) if age_sec >= 0 else False,
+                    }
+            ap_path = ops_dir / "autopilot_status.json"
+            if ap_path.is_file():
+                ap_raw = read_json(ap_path, None)
+                if isinstance(ap_raw, dict):
+                    autopilot_health = {
+                        "running": bool(ap_raw.get("running", False)),
+                        "pid": ap_raw.get("pid"),
+                        "subsystems": ap_raw.get("subsystems", {}),
+                    }
+
         handoff_payload: dict[str, Any] = {
             "schema_version": "1.0",
             "source": "autonomic_heartbeat_rotation",
@@ -622,8 +662,28 @@ class _RotationMixin:
             "mission_active": str(mission_data.get("status") or "").strip().lower() == "active",
             "l0_model": self._resolve_l0_successor_model() if lvl == "L0" else "",
             "transcript_tail": transcript_tail,
+            "board_audit": board_audit,
+            "autopilot_health": autopilot_health,
         }
         write_atomic(handoff_json_path, handoff_payload)
+
+        ap_running = autopilot_health.get("running", "unknown")
+        ap_pid = autopilot_health.get("pid") or "none"
+        ap_subsystems = autopilot_health.get("active_subsystems") or autopilot_health.get("subsystems")
+        if isinstance(ap_subsystems, dict):
+            ap_sub_str = ", ".join(f"{k}={v}" for k, v in sorted(ap_subsystems.items())) or "none"
+        elif isinstance(ap_subsystems, list):
+            ap_sub_str = ", ".join(str(x) for x in ap_subsystems) or "none"
+        else:
+            ap_sub_str = str(ap_subsystems) if ap_subsystems else "none"
+        ba_age = board_audit.get("age_seconds")
+        if ba_age is None:
+            ba_age = board_audit.get("cache_age_sec")
+        ba_age_str = f"{ba_age}s" if ba_age is not None else "unknown"
+        if "present" in board_audit and "stale" in board_audit:
+            ba_fresh = "fresh" if (board_audit.get("present") and not board_audit.get("stale")) else "stale/missing"
+        else:
+            ba_fresh = "fresh" if board_audit.get("fresh") else "stale/missing"
 
         line_1 = f"/goal {goal_directive}" if lvl == "L0" else "/swarm"
         md_lines: list[str] = [
@@ -641,15 +701,23 @@ class _RotationMixin:
             f"- **Trigger:** RED ({', '.join(reasons)}; compactions={compactions})",
             f"- **Structured Handoff:** `{handoff_json_path}`",
             "",
+            "## Board & Autopilot Health",
+            f"- **Board Audit:** `stale_in_progress={board_audit.get('stale_in_progress', 'n/a')}`, "
+            f"`starved_mega_epics={board_audit.get('starved_mega_epics', 'n/a')}`, "
+            f"`total_findings={board_audit.get('total_findings', 'n/a')}` "
+            f"(cache age: `{ba_age_str}`, `{ba_fresh}`)",
+            f"- **Autopilot:** `running={ap_running}`, `pid={ap_pid}`, `subsystems={ap_sub_str}`",
+            "",
             "## Immediate Resume Protocol",
             "1. Read `.ops/CURRENT.md`, `.ops/MISSION.json`, and this handoff packet.",
             "2. Resume in-flight work seamlessly without duplicating already-completed commits or PRs.",
+            "3. Use lights-out `fractalpus autopilot` (`heartbeat`, `release_train`, `ci_triage`) rather than spawning manual multi-CoS merge-babysitter farms.",
         ]
         if lvl == "L0":
-            md_lines.append("3. Verify `@l0` binding in `.ops/bus_directory.json` and check active children.")
+            md_lines.append("4. Verify `@l0` binding in `.ops/bus_directory.json` and check active children.")
         elif parent_cid:
             md_lines.append(
-                f"3. Send `[HANDOFF_ACK]` to parent `{parent_cid}` once orientation is complete."
+                f"4. Send `[HANDOFF_ACK]` to parent `{parent_cid}` once orientation is complete."
             )
         if transcript_tail:
             md_lines.extend(["", "## Recent Transcript Tail", transcript_tail])
@@ -672,7 +740,7 @@ class _RotationMixin:
         parent_cid: str,
         ops_dir: Path,
     ) -> list[str]:
-        """Update `@l0`, `@cos*`, and any matching logical directory entries from `old_cid` to `new_cid`."""
+        """Rebind `@l0` and any matching active logical directory handles from `old_cid` to `new_cid` (never spawning CoS farms)."""
         rebound: list[str] = []
         try:
             from fractalpus.comms.directory import load_directory, rebind_logical_role, register_entry
@@ -766,6 +834,97 @@ class _RotationMixin:
                         return True
         return False
 
+    def _find_active_rotation_successor(
+        self,
+        cid: str,
+        card: dict[str, Any],
+        *,
+        lvl: str,
+        all_cards_by_cid: dict[str, dict[str, Any]] | None = None,
+    ) -> tuple[str, str] | None:
+        """Return ``(successor_cid, source)`` if an active successor already exists for ``cid``.
+
+        Prevents duplicate-L0 / duplicate-shift races when a manual or concurrent rotation
+        has already spawned a successor or rebound ``@l0`` in ``bus_directory.json``.
+        """
+        norm_cid = str(cid or "").strip().lower()
+        if not norm_cid:
+            return None
+        cards_map = (
+            all_cards_by_cid
+            if all_cards_by_cid is not None
+            else self._load_all_shift_cards_by_cid()
+        )
+        norm_lvl = str(lvl or "").strip().upper()
+        card_role = str(card.get("role") or card.get("pcp_role") or "").strip().lower()
+
+        for other_cid, other_card in cards_map.items():
+            if not other_cid or other_cid.strip().lower() == norm_cid:
+                continue
+            if self._is_entry_completed_or_inactive(other_card):
+                continue
+            other_lvl = str(other_card.get("level") or "").strip().upper()
+            if other_lvl != norm_lvl:
+                continue
+            other_role = str(
+                other_card.get("role") or other_card.get("pcp_role") or ""
+            ).strip().lower()
+            role_matches = (
+                norm_lvl == "L0"
+                or not card_role
+                or not other_role
+                or other_role == card_role
+            )
+            if not role_matches:
+                continue
+            linked_parents = (
+                other_card.get("parent_cid"),
+                other_card.get("parent_conversation_id"),
+                other_card.get("rotated_from"),
+                other_card.get("from_cid"),
+                other_card.get("predecessor_cid"),
+            )
+            if any(
+                isinstance(p, str) and p.strip().lower() == norm_cid
+                for p in linked_parents
+            ):
+                return other_cid, "active_successor_card"
+
+        if norm_lvl == "L0":
+            read_json = _f("_read_json", _read_json)
+            candidate_ops_dirs: list[Path] = []
+            configured_ops = getattr(self, "ops_dir", None)
+            if configured_ops:
+                candidate_ops_dirs.append(Path(configured_ops))
+            repo_ops = self.repo_root / ".ops"
+            if repo_ops not in candidate_ops_dirs:
+                candidate_ops_dirs.append(repo_ops)
+            for ops_dir in candidate_ops_dirs:
+                dir_path = ops_dir / "bus_directory.json"
+                if not dir_path.is_file():
+                    continue
+                try:
+                    data = read_json(dir_path, None)
+                except Exception:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                entries = data.get("entries")
+                if not isinstance(entries, dict):
+                    continue
+                l0_entry = entries.get("@l0")
+                if not isinstance(l0_entry, dict):
+                    continue
+                l0_cid = str(l0_entry.get("conversation_id") or "").strip()
+                if not l0_cid or l0_cid.lower() == norm_cid:
+                    continue
+                l0_card = cards_map.get(l0_cid)
+                if l0_card is not None and self._is_entry_completed_or_inactive(l0_card):
+                    continue
+                return l0_cid, "bus_directory_l0_rebound"
+
+        return None
+
     def _auto_execute_red_shift_rotation(
         self,
         cid: str,
@@ -777,6 +936,7 @@ class _RotationMixin:
         lane_state: dict[str, Any],
         state: dict[str, Any],
         now: float,
+        all_cards_by_cid: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """Autonomically execute lossless RED shift rotation for any tier (L0..L3), idempotently."""
         write_atomic = _f("_write_json_atomic", _write_json_atomic)
@@ -792,6 +952,39 @@ class _RotationMixin:
             return None
         if self._is_cid_in_bus_directory_previous_cids(cid):
             return None
+
+        # Race guard: skip if an active successor card already exists or @l0 already points elsewhere.
+        existing_successor = self._find_active_rotation_successor(
+            cid,
+            card,
+            lvl=lvl,
+            all_cards_by_cid=all_cards_by_cid,
+        )
+        if existing_successor is not None:
+            existing_cid, match_source = existing_successor
+            role = str(
+                card.get("role") or card.get("pcp_role") or ("coordinator" if lvl == "L0" else "builder")
+            ).strip()
+            already_recorded = lane_state.get("rotation_already_in_progress_cid") == existing_cid
+            if not self.dry_run and not already_recorded:
+                lane_state["rotation_already_in_progress_cid"] = existing_cid
+                lane_state["rotation_already_in_progress_at"] = now
+                write_atomic(self.state_path, state)
+            if already_recorded and not self.dry_run:
+                return None
+            skip_event: dict[str, Any] = {
+                "action": "skip_autonomic_red_shift_rotation",
+                "reason": "rotation_already_in_progress",
+                "match_source": match_source,
+                "cid": cid,
+                "existing_successor_cid": existing_cid,
+                "level": lvl,
+                "role": role,
+                "dry_run": self.dry_run,
+            }
+            self._emit(skip_event)
+            return skip_event
+
         last_attempt = lane_state.get("last_auto_rotation_attempt_at")
         if isinstance(last_attempt, (int, float)) and (now - float(last_attempt)) < retry_cooldown:
             return None
@@ -913,6 +1106,55 @@ class _RotationMixin:
             launch_cmd.extend(["--owned-glob", g])
         if owned_globs:
             launch_cmd.append("--allow-glob-overlap")
+
+        # Non-blocking detached launch when using the real default runner so
+        # heartbeat ticks never block for 30s+ waiting on bus launch-one.
+        if is_default_runner:
+            import subprocess as _sub
+            from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+            try:
+                proc = _sub.Popen(
+                    launch_cmd,
+                    cwd=str(self.repo_root),
+                    stdin=_sub.DEVNULL,
+                    stdout=_sub.DEVNULL,
+                    stderr=_sub.DEVNULL,
+                    **windows_silent_subprocess_kwargs(),
+                )
+                detached_event: dict[str, Any] = {
+                    "action": "autonomic_red_shift_rotation_dispatched",
+                    "cid": cid,
+                    "level": lvl,
+                    "role": role,
+                    "next_slot": next_slot,
+                    "reasons": list(reasons),
+                    "compactions": compactions,
+                    "handoff_md": str(handoff_md_path),
+                    "handoff_json": str(handoff_json_path),
+                    "detached": True,
+                    "pid": proc.pid,
+                    "dry_run": False,
+                }
+                self._emit(detached_event)
+                return detached_event
+            except Exception as exc:
+                lane_state["last_auto_rotation_error"] = f"{type(exc).__name__}: {exc}"
+                write_atomic(self.state_path, state)
+                fail_event: dict[str, Any] = {
+                    "action": "autonomic_red_shift_rotation_failed",
+                    "cid": cid,
+                    "level": lvl,
+                    "role": role,
+                    "reasons": list(reasons),
+                    "launch_rc": 1,
+                    "error": lane_state["last_auto_rotation_error"],
+                    "handoff_md": str(handoff_md_path),
+                    "handoff_json": str(handoff_json_path),
+                    "dry_run": False,
+                }
+                self._emit(fail_event)
+                return fail_event
 
         try:
             launch_proc = self.subprocess_runner(launch_cmd)
@@ -1209,6 +1451,7 @@ class _RotationMixin:
                     lane_state=lane_state,
                     state=state,
                     now=now,
+                    all_cards_by_cid=all_cards_by_cid,
                 )
                 if rot_event is not None:
                     emitted.append(rot_event)

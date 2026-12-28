@@ -1028,6 +1028,7 @@ def _prune_retired_shift_cards(
     *,
     max_age_hours: float,
     dry_run: bool,
+    archive_subdir: str = "archive",
 ) -> dict[str, Any]:
     now_ts = time.time()
     seen_paths: set[str] = set()
@@ -1071,7 +1072,7 @@ def _prune_retired_shift_cards(
             if max_age_hours > 0 and (age_h is None or age_h < max_age_hours):
                 continue
 
-            dest = d / "archived" / p.name
+            dest = d / archive_subdir / p.name
             record = {
                 "file": str(p),
                 "destination": str(dest),

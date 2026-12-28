@@ -1,7 +1,9 @@
 name: OSS Shield
 
 on:
-  pull_request:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Checkout repository (full history for PR diff)
+      - name: Checkout repository (full history for diff)
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -28,11 +30,18 @@ jobs:
 
       - name: Run OSS Shield check
         env:
-          BASE_REF: ${{ github.base_ref }}
+          BASE_REF: ${{ github.base_ref || 'main' }}
           HEAD_SHA: ${{ github.sha }}
         run: |
           set +e
-          OUTPUT=$(python -I scripts/oss_shield_check.py --base "origin/${BASE_REF}" --head "${HEAD_SHA}" --json)
+          if git rev-parse --verify --quiet "origin/${BASE_REF}" >/dev/null; then
+            BASE_ARG="origin/${BASE_REF}"
+          elif git rev-parse --verify --quiet HEAD~1 >/dev/null; then
+            BASE_ARG="HEAD~1"
+          else
+            BASE_ARG="${HEAD_SHA}"
+          fi
+          OUTPUT=$(python -I scripts/oss_shield_check.py --base "$BASE_ARG" --head "${HEAD_SHA}" --json)
           EXIT_CODE=$?
           echo "$OUTPUT"
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then

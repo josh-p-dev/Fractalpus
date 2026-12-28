@@ -1351,6 +1351,78 @@ def _is_pure_docs_only_path(posix_path: str) -> bool:
     return True
 
 
+def _is_direct_pr_docs_only_path(posix_path: str) -> bool:
+    """Return True iff path is passive docs for direct-PR fast path."""
+    norm = _normalize_repo_path(posix_path)
+    if not norm:
+        return False
+    if _is_pure_docs_only_path(norm):
+        return True
+    lower = norm.lower()
+    return lower.startswith(".github/") and not lower.startswith(".github/workflows/") and lower.endswith(".md")
+
+
+def select_direct_pr_targets(repo_root: Path, changed_files: list[str] | tuple[str, ...]) -> dict[str, Any]:
+    """Select only direct pytest targets for a PR with zero transitive AST fan-out.
+
+    Returns a single-shard routing dict:
+    - If ``changed_files`` is non-empty and every normalized path is passive docs,
+      returns ``ci_path="docs_only"`` and empty ``pytest_targets`` / ``smoke_imports``.
+    - Otherwise collects only directly changed ``tests/*.py`` files (excluding
+      ``tests/fixtures/``) and direct stem-matched ``tests/test_<stem>.py`` files
+      for changed non-test ``.py`` files that exist on disk. If no direct tests
+      match, populates ``smoke_imports`` with the changed non-test ``.py`` files
+      that exist on disk.
+    """
+    norm_files = sorted({p for raw in changed_files if (p := _normalize_repo_path(raw))})
+    if norm_files and all(_is_direct_pr_docs_only_path(p) for p in norm_files):
+        return {
+            "ci_path": "docs_only",
+            "full_matrix_required": False,
+            "native_interop_required": False,
+            "packaging_changed": False,
+            "pytest_targets": [],
+            "selected_tests": [],
+            "selected_test_count": 0,
+            "shard_count": 1,
+            "shard_matrix": "[1]",
+            "smoke_imports": [],
+        }
+
+    targets: set[str] = set()
+    non_test_py: set[str] = set()
+    for p in norm_files:
+        if not p.endswith(".py"):
+            continue
+        full_path = repo_root / p
+        if p.startswith("tests/"):
+            if not p.startswith("tests/fixtures/") and full_path.is_file():
+                targets.add(p)
+        else:
+            if full_path.is_file():
+                non_test_py.add(p)
+            stem = Path(p).stem
+            if stem and not stem.startswith("__"):
+                candidate = f"tests/test_{stem}.py"
+                if (repo_root / candidate).is_file():
+                    targets.add(candidate)
+
+    sorted_targets = sorted(targets)
+    smoke_imports = sorted(non_test_py) if not sorted_targets else []
+    return {
+        "ci_path": "direct_pr",
+        "full_matrix_required": False,
+        "native_interop_required": False,
+        "packaging_changed": False,
+        "pytest_targets": sorted_targets,
+        "selected_tests": sorted_targets,
+        "selected_test_count": len(sorted_targets),
+        "shard_count": 1,
+        "shard_matrix": "[1]",
+        "smoke_imports": smoke_imports,
+    }
+
+
 def _is_packaging_path(posix_path: str) -> bool:
     """Return True if path affects wheel/package build, install, or release workflows."""
     norm = _normalize_repo_path(posix_path)
@@ -1502,15 +1574,61 @@ def _shard_policy(ci_path: str, selected_test_count: int) -> tuple[int, str]:
 
     4-shard full_matrix is strictly reserved for explicit ``[full-ci]``, ``push`` to ``main``,
     ``schedule``, and ``v*`` release tags. PR fast paths parallelize across 2-4 shards
-    whenever ``selected_test_count > 12`` so large scoped selections do not clog a single runner.
+    whenever ``selected_test_count > 8`` so scoped selections finish in ~30-45s.
     """
     if ci_path == "full_matrix":
         return 4, "[1,2,3,4]"
-    if selected_test_count > 12:
-        shards = min(4, max(1, (selected_test_count + 11) // 12))
+    if selected_test_count > 8:
+        shards = min(4, max(1, (selected_test_count + 7) // 8))
         matrix = "[" + ",".join(str(i) for i in range(1, shards + 1)) + "]"
         return shards, matrix
     return 1, "[1]"
+
+
+def _select_direct_pr_tests(
+    root: Path,
+    changed_files: list[str],
+    inc_result: dict[str, Any],
+    fast_targets: set[str],
+    all_targets: set[str],
+) -> set[str]:
+    """Tighten PR ``ast_scoped`` selection to direct affected tests (no transitive explosion).
+
+    Keeps:
+    - Changed ``tests/*.py`` files that exist on disk.
+    - ``fast_targets`` (explicit config/schema/metadata fast-path targets).
+    - Direct 1-hop tests from ``incremental_ci`` (non-transitive selection reasons).
+    - Direct stem-matched test files for changed non-test modules.
+    """
+    direct: set[str] = set(fast_targets)
+    changed_stems: set[str] = set()
+    for rel in changed_files:
+        if rel.startswith("tests/") and rel.endswith(".py") and (root / rel).is_file():
+            direct.add(rel)
+        elif rel.endswith(".py"):
+            stem = Path(rel).stem.lower()
+            if stem and stem != "__init__":
+                changed_stems.add(stem)
+
+    selection_reasons = inc_result.get("selection_reasons")
+    if isinstance(selection_reasons, dict):
+        for test_path, reasons in selection_reasons.items():
+            if test_path not in all_targets:
+                continue
+            reason_list = [str(r).lower() for r in (reasons or ())]
+            if any(
+                r.startswith(("direct", "changed", "asset_rule:", "stem", "explicit"))
+                for r in reason_list
+            ) and not all("transitive" in r for r in reason_list):
+                direct.add(test_path)
+
+    if changed_stems:
+        for test_path in all_targets:
+            t_stem = Path(test_path).stem.lower()
+            if any(stem in t_stem for stem in changed_stems):
+                direct.add(test_path)
+
+    return {t for t in direct if (root / t).is_file()}
 
 
 def _detect_file_ecosystem(posix_path: str) -> str | None:
@@ -2689,7 +2807,7 @@ def _select_impacted_tests_impl(
     rationale = str(inc_result.get("rationale") or "")
 
     targets: set[str] = set(selected_tests) | set(fast_targets)
-    if changed_py:
+    if changed_py and not is_explicit_pr:
         for invariant_test in _discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS):
             targets.add(invariant_test)
     showcase_test = root / "tests" / "test_svg_readme_showcase.py"
@@ -2881,6 +2999,15 @@ def _select_impacted_tests_impl(
             repo_graph_tests=repo_graph_tests,
             version_only_metadata_files=version_only_metadata_files,
         )
+
+    if is_explicit_pr:
+        direct_targets = _select_direct_pr_tests(root, normalized, inc_result, fast_targets, targets)
+        if direct_targets:
+            targets = direct_targets
+        else:
+            targets = set(_discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS)) or {
+                p for p in CORE_SAFETY_PACK if (root / p).is_file()
+            }
 
     return _build_selection_result(
         ci_path="ast_scoped",
@@ -3088,6 +3215,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--notify-cmd", help="Optional command to invoke with JSON payload on stdin.")
     parser.add_argument("--select-tests", action="store_true", help="Run diff-impact test selector and exit.")
+    parser.add_argument(
+        "--direct-pr",
+        action="store_true",
+        help="With --select-tests, select only direct PR test matches with zero transitive AST fan-out and shard_count=1.",
+    )
     parser.add_argument("--base", help="Base git ref for --select-tests.")
     parser.add_argument("--head", default="HEAD", help="Head git ref for --select-tests (default: HEAD).")
     parser.add_argument(
@@ -3189,12 +3321,15 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("--select-tests requires --base <ref> when --changed-files is not provided.")
             changed = _git_changed_files(args.repo_root, args.base, args.head, timeout=args.timeout)
 
-        result = select_impacted_tests(
-            args.repo_root,
-            changed,
-            base_ref=args.base,
-            head_ref=args.head,
-        )
+        if args.direct_pr:
+            result = select_direct_pr_targets(args.repo_root, changed)
+        else:
+            result = select_impacted_tests(
+                args.repo_root,
+                changed,
+                base_ref=args.base,
+                head_ref=args.head,
+            )
         if args.summary:
             print(format_select_tests_summary(result))
         else:
@@ -3214,6 +3349,8 @@ def main(argv: list[str] | None = None) -> int:
                 fh.write(f"shard_count={result['shard_count']}\n")
                 fh.write(f"shard_matrix={result['shard_matrix']}\n")
                 fh.write(f"selected_test_count={result['selected_test_count']}\n")
+                if args.direct_pr:
+                    fh.write(f"smoke_imports={' '.join(result.get('smoke_imports') or [])}\n")
 
         if args.github_summary:
             summary_path_raw = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()

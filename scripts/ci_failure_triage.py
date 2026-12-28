@@ -1,14 +1,26 @@
-"""Deterministic CI failure classifier and sniper-brief generator.
+"""3-Gear Composable CI failure triage facade and sniper-brief generator.
 
-Classifies raw CI logs or JSON failure reports into canonical failure classes,
-extracts unique ``file:line`` anchors, and emits either structured JSON or a
-ready-to-launch Markdown sniper brief. Optionally ingests classified failures
-into ``.ops/graveyard.jsonl`` v2.0 and compiles ``.ops/graveyard_scars_index.json``.
+Implements the Founder Axiom: *"Regex is dead, long live Regex."*
+- **Gear 0 (S0, deterministic):** Exact formal invariants only — failing pytest
+  nodeids, section headers, ``E `` lines, error headers, ``file:line`` anchors,
+  and deterministic SHA-256 fingerprint normalization.
+- **Gear 1 (S1, hosted Jev):** Calibrated ``choice`` + ``score`` CI failure
+  family classification replacing brittle semantic classification regexes.
+- **Gear 2 (S2, OpenRouter ``:floor``):** Crisp root-cause compression and
+  actionable fix prescription with full architectural neighborhood context,
+  SHA-256 disk cache, and a curiosity-driven multi-turn read-only exploration
+  tool loop (``read_file``, ``search_code``, ``list_files``, ``git_log``).
+
+Delegates S2 execution to ``fractalpus.smartscripts.agentic_engine.SmartScriptAgenticEngine``
+when importable on ``main``, with one clean thin fallback adapter shim otherwise.
+All public CLI and Python APIs are preserved as thin facades over
+``smartscripts/ci_failure_triage.smartscript.json``.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 import hashlib
 import inspect
@@ -16,6 +28,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,6 +36,8 @@ import time
 from typing import Any
 
 SCHEMA_VERSION = "1.0"
+SMARTSCRIPT_SCHEMA_VERSION = "smartscript.v2"
+SMARTSCRIPT_RELPATH = Path("smartscripts") / "ci_failure_triage.smartscript.json"
 GRAVEYARD_SCHEMA_VERSION = "2.0"
 GRAVEYARD_JSONL_RELPATH = Path(".ops") / "graveyard.jsonl"
 GRAVEYARD_INDEX_RELPATH = Path(".ops") / "graveyard_scars_index.json"
@@ -96,11 +111,29 @@ FAILURE_FAMILY_CATALOG: dict[str, dict[str, Any]] = {
         "recommended_permanent_fix": "Reproduce the failing nodeid(s) locally, fix the root-cause defect, and verify the real behavioral repro exits 0 (delete brittle mock/change-detector tests instead of preserving slop).",
         "target_files": ["tests/"],
     },
+    "module_not_found": {
+        "offending_gap": "A Python module or package import failed during CI execution.",
+        "recommended_permanent_fix": "Verify module packaging, import path, and dependency declaration, then re-run the failing check.",
+        "target_files": ["pyproject.toml"],
+    },
     "unknown": {
-        "offending_gap": "CI failure did not match any known deterministic friction family signature.",
-        "recommended_permanent_fix": "Inspect the raw CI logs manually and add a deterministic signature to FAILURE_FAMILY_CATALOG once the root cause is identified.",
+        "offending_gap": "CI failure could not be classified (offline mode, missing API keys, or unrecognized symptom).",
+        "recommended_permanent_fix": "Run live 3-gear triage (S1 Jev + S2 OpenRouter) or inspect the raw CI logs manually to identify the root cause.",
         "target_files": [],
     },
+}
+
+_FAMILY_TO_LEGACY_CLASS: dict[str, str] = {
+    "oss_shield_hit": "oss_shield_pi001",
+    "bare_scripts_import": "module_not_found",
+    "missing_wheel_package": "module_not_found",
+    "module_not_found": "module_not_found",
+    "sys_path_mutation": "sys_path_mutation",
+    "lint_hygiene": "lint_hygiene",
+    "timeout_flake": "timeout_flake",
+    "test_regression": "test_regression",
+    "stale_worktree_lock": "unknown",
+    "unknown": "unknown",
 }
 
 _FAILING_CHECK_STATES: frozenset[str] = frozenset(
@@ -115,216 +148,10 @@ _FAILING_CHECK_STATES: frozenset[str] = frozenset(
     }
 )
 
-# High-precision family patterns checked before generic classify_failure() fallback.
-_FAMILY_HIGH_PRECISION_RULES: tuple[tuple[str, float, str, re.Pattern[str]], ...] = (
-    (
-        "oss_shield_hit",
-        0.95,
-        "Detected OSS-Shield, PI-001, policy, or secret-scan violation.",
-        re.compile(
-            r"(?:\bPI-001\b|"
-            r"(?:\bOSS[-_\s]?Shield\b|\boss_shield\b)[^\r\n]*"
-            r"(?:\bfail\w*|\berror\b|\bviolat\w*|\bblock\w*|\bdetect\w*|\bhit\b|\bforbidden\b|"
-            r"\bsecret\s+scan\s+fail\w*|\bpolicy\s+violat\w*))",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "bare_scripts_import",
-        0.95,
-        "Detected unguarded bare `scripts` import or test_no_bare_scripts_import failure.",
-        re.compile(
-            r"(?:\btest_no_bare_scripts_import\b|"
-            r"\bbare\s+(?:`?from\s+scripts`?|`?scripts`?)\s+import\b|"
-            r"\bunguarded\s+(?:from|import)\s+scripts\b|"
-            r"No\s+module\s+named\s+['\"]scripts(?:\.[^'\"]*)?['\"]|"
-            r"(?:from\s+scripts(?:\.[A-Za-z0-9_]+)*\s+import\b|import\s+scripts(?:\.[A-Za-z0-9_]+)*\b)"
-            r"[^\r\n]*(?:unguarded|forbidden|violation|bare|ModuleNotFoundError|ImportError))",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "sys_path_mutation",
-        0.95,
-        "Detected forbidden sys.path mutation or test_no_sys_path_mutations failure.",
-        re.compile(
-            r"(?:\btest_no_sys_path_mutations\b|"
-            r"\bsys\.path\.(?:insert|append)\b|"
-            r"\bsys\.path\s+(?:was\s+)?(?:mutat\w*|leak\w*|pollut\w*))",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "missing_wheel_package",
-        0.92,
-        "Detected wheel packaging omission or missing packaged module under PYTHONPATH=\"\".",
-        re.compile(
-            r"(?:\btest_packaging_and_hygiene\b|"
-            r"\bpyproject\.toml\b[^\r\n]*(?:wheel|packag\w*|omit\w*|omission|missing|include)|"
-            r"\bwheel\b[^\r\n]*(?:missing|omit\w*|omission|fail\w*|error|packag\w*|not\s+found|import)|"
-            r"\bmissing\s+packaged\s+module\b|"
-            r"PYTHONPATH=[\"']{2}[^\r\n]*(?:ModuleNotFoundError|No\s+module\s+named|missing|fail\w*)|"
-            r"(?:ModuleNotFoundError|No\s+module\s+named)[^\r\n]*PYTHONPATH=[\"']{2})",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "stale_worktree_lock",
-        0.92,
-        "Detected stale git index.lock, worktree lock contention, or TrainLockHeldError.",
-        re.compile(
-            r"(?:\bindex\.lock\b|"
-            r"\bTrainLockHeldError\b|"
-            r"\bis\s+already\s+used\s+by\s+worktree\b|"
-            r"\bstale\s+(?:worktree\s+)?lock\b|"
-            r"\bworktree\s+lock\b[^\r\n]*(?:stale|held|exist\w*|fail\w*|error|cannot))",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "lint_hygiene",
-        0.90,
-        "Detected lint, typing, public hygiene, stub audit, or anti-theater guard failure.",
-        re.compile(
-            r"(?:(?:[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+:\d+(?::\d+)?\s*:?\s*\b[EFW]\d{3}\b)|"
-            r"(?:\bFAILED\b[^\r\n]*(?:check_public_hygiene|borax_stub_audit|anti_theater_guard|hygiene))|"
-            r"(?:\b(?:check_public_hygiene|borax_stub_audit|anti_theater_guard)\b[^\r\n]*"
-            r"(?:\bfail\w*|\berror\b|\bviolat\w*|\bforbidden\b|\bstub\w*|\btheater\b|\bdetect\w*|\bleak\w*|"
-            r"\bblock\w*|\bfound\s+[1-9]\d*\b|\bexit(?:ed)?\s+(?:with\s+)?(?:code\s+)?[1-9]\d*))|"
-            r"(?:\b(?:ruff|flake8|mypy|eslint|black|isort|hygiene)\b[^\r\n]*"
-            r"(?:\bfail\w*|\berror\b|\bviolat\w*|\bforbidden\b|\bfound\s+\d+\s+(?:error|issue|problem)s?\b)))",
-            re.IGNORECASE,
-        ),
-    ),
-)
-
-_CHECK_NAME_FAMILY_RULES: tuple[tuple[str, float, str, re.Pattern[str]], ...] = (
-    (
-        "oss_shield_hit",
-        0.70,
-        "Failing check name indicates an OSS-Shield / secret-scan check.",
-        re.compile(r"(?:\boss[-_\s]?shield\b|\bpi-?001\b|\bsecret[-_\s]?scan\b)", re.IGNORECASE),
-    ),
-    (
-        "bare_scripts_import",
-        0.70,
-        "Failing check name indicates a bare scripts import check.",
-        re.compile(r"\bbare[-_\s]?scripts\b", re.IGNORECASE),
-    ),
-    (
-        "sys_path_mutation",
-        0.70,
-        "Failing check name indicates a sys.path mutation check.",
-        re.compile(r"\bsys[-_\s]?path\b", re.IGNORECASE),
-    ),
-    (
-        "missing_wheel_package",
-        0.70,
-        "Failing check name indicates a wheel or packaging check.",
-        re.compile(r"(?:\bpackag\w*|\bwheel\b)", re.IGNORECASE),
-    ),
-    (
-        "stale_worktree_lock",
-        0.70,
-        "Failing check name indicates a worktree or lock check.",
-        re.compile(r"(?:worktree[-_\s]?lock|index\.lock|train[-_\s]?lock)", re.IGNORECASE),
-    ),
-    (
-        "lint_hygiene",
-        0.70,
-        "Failing check name indicates a hygiene, lint, or static guard check.",
-        re.compile(
-            r"(?:\bhygiene\b|\blint\b|\bruff\b|\bflake8\b|\bmypy\b|\banti[-_\s]?theater\b|\bborax[-_\s]?stub\b)",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "timeout_flake",
-        0.65,
-        "Failing check name indicates a timeout or flake condition.",
-        re.compile(r"(?:\btimeout\b|\bflake\b)", re.IGNORECASE),
-    ),
-)
-
-_BARE_SCRIPTS_FALLBACK_RE = re.compile(
-    r"No\s+module\s+named\s+['\"]scripts(?:\.[^'\"]*)?['\"]",
-    re.IGNORECASE,
-)
-_WHEEL_PACKAGING_FALLBACK_RE = re.compile(
-    r"(?:\bwheel\b|\bpackaging\b|\bpyproject\.toml\b|PYTHONPATH=[\"']{2}|"
-    r"No\s+module\s+named\s+['\"]fractalpus(?:\.[^'\"]*)?['\"])",
-    re.IGNORECASE,
-)
-
-# Priority-ordered rules: (failure_class, confidence, rule_name, reason, pattern)
-_CLASSIFICATION_RULES: tuple[tuple[str, float, str, str, re.Pattern[str]], ...] = (
-    (
-        "oss_shield_pi001",
-        0.95,
-        "oss_shield_pi001",
-        "Detected OSS-Shield PI-001 prompt-injection fixture violation.",
-        re.compile(
-            r"(?:\bPI-001\b|"
-            r"(?:\bOSS[-_\s]?Shield\b|\boss_shield\b)[^\r\n]*(?:\bfail\w*|\berror\b|\bviolat\w*|\bblock\w*|\bdetect\w*))",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "module_not_found",
-        0.95,
-        "module_not_found",
-        "Detected missing Python module or import failure.",
-        re.compile(
-            r"(?:\bModuleNotFoundError\b|ImportError:\s*No module named\b|No module named\s+['\"][^'\"]+['\"])",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "sys_path_mutation",
-        0.90,
-        "sys_path_mutation",
-        "Detected sys.path mutation or leakage across tests.",
-        re.compile(
-            r"(?:sys\.path\.(?:insert|append)\s*\(|sys\.path\s+(?:was\s+)?(?:mutated|leaked|pollut\w*))",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "lint_hygiene",
-        0.85,
-        "lint_hygiene",
-        "Detected lint, formatting, typing, or repository hygiene failure.",
-        re.compile(
-            r"(?:(?:[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+:\d+(?::\d+)?\s*:?\s*\b[EFW]\d{3}\b)|"
-            r"(?:\b[EFW]\d{3}\b.*(?:lint|style|format|unused|undefined|indentation))|"
-            r"(?:\b(?:ruff|flake8|mypy|eslint|black|isort|hygiene)\b[^\r\n]*"
-            r"(?:\bfail\w*|\berror\b|\bviolat\w*|\bforbidden\b|\bfound\s+\d+\s+(?:error|issue|problem)s?\b)))",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "timeout_flake",
-        0.75,
-        "timeout_flake",
-        "Detected timeout, connection reset, or flaky execution symptom.",
-        re.compile(
-            r"(?:\bTimeoutError\b|\btimed\s+out\b|\btimeout\s+exceeded\b|"
-            r"\bDeadlineExceeded\b|\bflaky\b|\bConnectionResetError\b)",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "test_regression",
-        0.70,
-        "test_regression",
-        "Detected test assertion or pytest failure regression.",
-        re.compile(
-            r"(?:\bAssertionError\b|\bFAILED\s+\S+|^\s*E\s+assert\b|"
-            r"^=+\s*\d+\s+failed\b)",
-            re.IGNORECASE | re.MULTILINE,
-        ),
-    ),
-)
+# ---------------------------------------------------------------------------
+# Deterministic S0 regexes (exact formal invariants ONLY — ZERO semantic
+# classification regexes).
+# ---------------------------------------------------------------------------
 
 _TRACEBACK_ANCHOR_RE = re.compile(
     r'File\s+"([^"\r\n]+)",\s*line\s+(\d+)'
@@ -334,7 +161,7 @@ _PATH_LINE_ANCHOR_RE = re.compile(
 )
 _TEST_ANCHOR_RE = re.compile(r"(?:^|/)tests/test_[^:/\s]+\.py$")
 
-# Pytest/CI failure parsing regexes (folded from scripts/ci_failure_repro_draft.py)
+# Pytest/CI failure parsing regexes (exact log grammar)
 _FAILED_RE = re.compile(r"^\s*FAILED\s+(\S+)(?:\s+-\s+(.*?))?\s*$")
 _SECTION_HEADER_RE = re.compile(r"^\s*_{3,}\s+(.+?)\s+_{3,}\s*$")
 _BANNER_RE = re.compile(r"^\s*={3,}\s+.+?\s+={3,}\s*$")
@@ -347,7 +174,7 @@ _ERROR_LINE_RE = re.compile(
     r":\s*.+?)\s*$"
 )
 
-# Normalization regexes for deterministic fingerprinting
+# Normalization regexes for deterministic SHA-256 fingerprinting
 _HEX_ADDR_RE = re.compile(r"\b0x[0-9a-fA-F]+\b")
 _LONG_HEX_RE = re.compile(r"\b[0-9a-fA-F]{12,}\b")
 _LINE_NUM_WORD_RE = re.compile(r"\bline\s+\d+\b", re.IGNORECASE)
@@ -355,6 +182,120 @@ _COLON_LINE_RE = re.compile(r":\d+(?::\d+)?\b")
 _FOUR_PLUS_DIGITS_RE = re.compile(r"\b\d{4,}\b")
 _SYMBOL_TOKEN_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b")
 _INDEX_TOKEN_RE = re.compile(r"[a-z0-9_]{3,}")
+
+# ---------------------------------------------------------------------------
+# Safety / sandbox constants for S2 read-only exploration tools
+# ---------------------------------------------------------------------------
+
+_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        "node_modules",
+        ".worktrees",
+    }
+)
+
+_FORBIDDEN_PATH_TOKENS: tuple[str, ...] = (
+    ".env",
+    "credentials",
+    "secrets.json",
+    "secret",
+    ".pem",
+    ".key",
+    ".pfx",
+    ".p12",
+    "id_rsa",
+    "id_ed25519",
+    ".ops/captures",
+    "captures/",
+)
+
+_S2_TOOL_MANIFEST: tuple[dict[str, Any], ...] = (
+    {
+        "tool": "read_file",
+        "args": {"path": "repo-relative path", "start_line": "optional int", "end_line": "optional int"},
+        "description": "Read a non-secret file inside repo_root (optionally line-sliced).",
+    },
+    {
+        "tool": "search_code",
+        "args": {"query": "literal substring", "path_prefix": "optional repo-relative prefix"},
+        "description": "Search across fractalpus/, scripts/, and tests/ for references or patterns.",
+    },
+    {
+        "tool": "list_files",
+        "args": {"path_prefix": "optional repo-relative directory prefix"},
+        "description": "List non-secret files under a directory inside repo_root.",
+    },
+    {
+        "tool": "git_log",
+        "args": {"path": "optional repo-relative path", "limit": "optional int (default 5)"},
+        "description": "Read recent git commit one-liners for the repository or a specific file.",
+    },
+)
+
+# ---------------------------------------------------------------------------
+# Model slug SSOT resolution (zero hardcoded model literals)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_jev_model() -> str:
+    """Resolve the hosted Jev S1 model slug from SSOT without hardcoded literals."""
+    try:
+        from scripts import config_loader as _cfg_loader
+
+        slug = getattr(_cfg_loader, "MODEL_SLUG_JEV_1_16_0", None)
+        if isinstance(slug, str) and slug.strip():
+            return slug.strip()
+        load_cfg = getattr(_cfg_loader, "load_config", None)
+        if callable(load_cfg):
+            cfg = load_cfg()
+            if isinstance(cfg, Mapping):
+                jev_cfg = cfg.get("jev")
+                if isinstance(jev_cfg, Mapping):
+                    cfg_model = jev_cfg.get("model")
+                    if isinstance(cfg_model, str) and cfg_model.strip():
+                        return cfg_model.strip()
+    except Exception:
+        pass
+
+    from fractalpus import jev_adapter as _ja
+
+    return str(getattr(_ja, "DEFAULT_MODEL", "")).strip()
+
+
+def _resolve_openrouter_floor_model() -> str:
+    """Resolve the OpenRouter ``:floor`` model slug from the SSOT module."""
+    from fractalpus.intel.openrouter_client import OPENROUTER_DEEPSEEK_V41_1214_MODEL
+
+    base = str(OPENROUTER_DEEPSEEK_V41_1214_MODEL).strip()
+    return base if base.endswith(":floor") else f"{base}:floor"
+
+
+def load_smartscript_spec(repo_root: str | Path | None = None) -> dict[str, Any]:
+    """Load the ``smartscript.v2`` DAG definition for CI failure triage."""
+    candidates: list[Path] = []
+    if repo_root is not None:
+        candidates.append(Path(repo_root).resolve() / SMARTSCRIPT_RELPATH)
+    candidates.append(Path(__file__).resolve().parent.parent / SMARTSCRIPT_RELPATH)
+    for path in candidates:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    raise FileNotFoundError(f"SmartScript spec not found at {candidates[0]}")
+
+
+# ---------------------------------------------------------------------------
+# Deterministic S0 helpers
+# ---------------------------------------------------------------------------
 
 
 def _normalize_path(raw_path: str) -> str:
@@ -665,6 +606,62 @@ def _extract_symbols(failure_class: str, nodeids: list[str], evidence_snippet: s
     return sorted(symbols)[:20]
 
 
+def _extract_error_lines(text: str, limit: int = 20) -> list[str]:
+    """Extract exact deterministic error/E-lines from CI logs."""
+    lines: list[str] = []
+    seen: set[str] = set()
+    for raw_line in text.splitlines():
+        m = _E_LINE_RE.match(raw_line) or _ERROR_LINE_RE.match(raw_line)
+        if not m:
+            continue
+        cleaned = m.group(1).strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            lines.append(cleaned)
+            if len(lines) >= limit:
+                break
+    return lines
+
+
+def _extract_s0_facts(raw_text: str, *, check_name: str = "") -> dict[str, Any]:
+    """Gear 0: extract exact deterministic CI failure facts with zero semantic regexes."""
+    searchable = _prepare_searchable_text(raw_text)
+    anchors = extract_anchors(searchable)
+    pytest_info = parse_pytest_failures(searchable)
+    nodeids = list(pytest_info["nodeids"])
+    error_lines = _extract_error_lines(searchable)
+    file_globs = _extract_file_globs(anchors, nodeids)
+    evidence_snippet = (
+        error_lines[0][:240]
+        if error_lines
+        else (
+            pytest_info["failures"][0]["summary"][:240]
+            if pytest_info["failures"] and pytest_info["failures"][0].get("summary")
+            else (" ".join(searchable.strip().split())[:240] if searchable.strip() else "")
+        )
+    )
+    symptom_source = evidence_snippet or (nodeids[0] if nodeids else (check_name or "unknown"))
+    fingerprint = compute_fingerprint(
+        symptom_source,
+        file_globs=file_globs,
+        tools=["ci_check"],
+        symbols=nodeids[:5],
+        source="ci_failure_s0",
+    )
+    return {
+        "check_name": str(check_name or "").strip(),
+        "anchors": anchors,
+        "nodeids": nodeids,
+        "failures": pytest_info["failures"],
+        "failure_count": pytest_info["failure_count"],
+        "error_lines": error_lines,
+        "file_globs": file_globs,
+        "evidence_snippet": evidence_snippet,
+        "fingerprint": fingerprint,
+        "raw_excerpt": searchable[:8000],
+    }
+
+
 def _build_trigger_matcher(
     failure_class: str,
     verification_command: str,
@@ -929,8 +926,6 @@ def ingest_failure_to_graveyard(
     antibody_advice = f"Check {failure_class}: run `{verification_command}` and verify root cause."[:MAX_ADVICE_CHARS]
     now_iso = _utc_now_iso()
 
-    # Use graveyard_graph v2.0 if it exposes compile_graveyard_index / record_graveyard_scar,
-    # while ALWAYS enforcing fingerprint/scar_id dedup and P2 candidate->active promotion.
     gg = _load_graveyard_graph_module()
     gg_compile = getattr(gg, "compile_graveyard_index", None) if gg is not None else None
     gg_record = getattr(gg, "record_graveyard_scar", None) if gg is not None else None
@@ -1042,8 +1037,6 @@ def ingest_failure_to_graveyard(
                         str(s.get("scar_id") or s.get("id") or "")
                         for s in (idx_data.get("scars") or [])
                     }
-                    # If this scar was promoted to active by a hit event and gg_compile
-                    # didn't include it (because v2.0 hit event didn't update state), use stdlib compiler.
                     if antibody_state == "active" and scar_id not in idx_ids:
                         index_compiled = False
                     else:
@@ -1066,27 +1059,6 @@ def ingest_failure_to_graveyard(
         "nodeids": nodeids,
         "failure_count": failure_count,
     }
-
-
-def _build_evidence_snippet(searchable_text: str, match: re.Match[str] | None) -> str:
-    max_len = 240
-    if not searchable_text.strip():
-        return ""
-
-    if match is None:
-        snippet = " ".join(searchable_text.strip().split())
-        return snippet[:max_len]
-
-    line_start = searchable_text.rfind("\n", 0, match.start()) + 1
-    line_end = searchable_text.find("\n", match.end())
-    if line_end == -1:
-        line_end = len(searchable_text)
-    line = searchable_text[line_start:line_end].strip()
-    if not line:
-        line = searchable_text[max(0, match.start() - 40) : match.end() + 80].strip()
-    if len(line) > max_len:
-        return line[: max_len - 3] + "..."
-    return line
 
 
 def _build_verification_command(failure_class: str, anchors: list[str]) -> str:
@@ -1145,29 +1117,757 @@ def _build_sniper_brief(
     }
 
 
-def classify_failure(text: str) -> dict[str, Any]:
+def _copy_cure_template(family_id: str) -> dict[str, Any]:
+    raw = FAILURE_FAMILY_CATALOG.get(family_id, FAILURE_FAMILY_CATALOG["unknown"])
+    return {
+        "offending_gap": str(raw["offending_gap"]),
+        "recommended_permanent_fix": str(raw["recommended_permanent_fix"]),
+        "target_files": list(raw["target_files"]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Gear 1 (S1): Hosted Jev calibrated CI failure-family classifier
+# ---------------------------------------------------------------------------
+
+
+def _default_s1_jev_client(s0_facts: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Live hosted Jev S1 classification via ``fractalpus.jev_adapter.ask_pack``."""
+    from fractalpus import jev_adapter as _ja
+
+    model_slug = _resolve_jev_model()
+    family_criteria: dict[str, str] = {
+        "oss_shield_hit": "OSS-Shield, PI-001, policy, or secret-scan violation.",
+        "bare_scripts_import": "Unguarded top-level `from scripts` / `import scripts` import failure.",
+        "sys_path_mutation": "Forbidden sys.path.insert/append mutation or leakage.",
+        "missing_wheel_package": "Runtime module/package missing from built wheel under PYTHONPATH=\"\".",
+        "stale_worktree_lock": "Stale git index.lock, worktree lock contention, or TrainLockHeldError.",
+        "lint_hygiene": "Ruff/flake8/mypy/hygiene/anti-theater/stub-audit static check failure.",
+        "timeout_flake": "Timeout, deadline exceeded, connection reset, or transient flake.",
+        "test_regression": "Pytest test assertion failure or runtime regression.",
+        "module_not_found": "Generic ModuleNotFoundError / ImportError not specific to bare scripts or wheel packaging.",
+        "unknown": "Insufficient evidence or unrecognized CI failure.",
+    }
+    class_criteria: dict[str, str] = {
+        "oss_shield_pi001": "OSS-Shield / PI-001 / secret-scan policy failure.",
+        "module_not_found": "Missing Python module or import failure.",
+        "sys_path_mutation": "sys.path mutation or leakage failure.",
+        "lint_hygiene": "Lint, formatting, typing, or repository hygiene failure.",
+        "timeout_flake": "Timeout, connection reset, or flaky execution symptom.",
+        "test_regression": "Test assertion or pytest failure regression.",
+        "unknown": "Insufficient evidence or unrecognized failure class.",
+    }
+    questions = [
+        {
+            "id": "family_id",
+            "type": "choice",
+            "instructions": (
+                "Classify this CI failure into the single most accurate friction family "
+                "using the structured S0 facts, check name, anchors, error lines, and raw log excerpt."
+            ),
+            "criteria": family_criteria,
+        },
+        {
+            "id": "failure_class",
+            "type": "choice",
+            "instructions": "Classify this CI failure into the single most accurate legacy failure_class.",
+            "criteria": class_criteria,
+        },
+        {
+            "id": "confidence_score",
+            "type": "score",
+            "instructions": "Rate confidence in the classification from 0 (no evidence) to 4 (certain).",
+            "criteria": [
+                "0: No actionable evidence; guess only.",
+                "1: Weak signal or ambiguous log.",
+                "2: Moderate signal pointing to a likely family.",
+                "3: Strong signal matching a clear failure signature.",
+                "4: Unambiguous, direct error evidence for this family.",
+            ],
+        },
+    ]
+    decision = _ja.ask_pack(
+        dict(s0_facts),
+        questions,
+        model=model_slug,
+        caller_scope="scripts.ci_failure_triage",
+        emit_receipt=True,
+    )
+    if getattr(decision, "status", None) != "ok":
+        detail = getattr(decision, "fallback_reason", None) or getattr(decision, "error_code", None)
+        suffix = f":{detail}" if detail else ""
+        raise RuntimeError(f"jev_s1_unavailable:{getattr(decision, 'status', 'unknown')}{suffix}")
+    raw_answer_envelope = getattr(decision, "answer", None)
+    if not isinstance(raw_answer_envelope, Mapping):
+        raise RuntimeError("jev_s1_unstructured_answer")
+
+    # Unwrap hosted jev-1.16.0 ask_pack envelope: {"model": ..., "answers": {qid: {...}}, "usage": ...}
+    answers = (
+        raw_answer_envelope["answers"]
+        if isinstance(raw_answer_envelope.get("answers"), Mapping)
+        else raw_answer_envelope
+    )
+
+    def _unwrap_choice(entry: Any) -> tuple[str, float | None]:
+        if isinstance(entry, Mapping):
+            val = entry.get("choice") or entry.get("value") or entry.get("label") or entry.get("selected")
+            conf_raw = entry.get("confidence")
+            conf_val = float(conf_raw) if isinstance(conf_raw, (int, float)) else None
+            return str(val or "").strip(), conf_val
+        return str(entry or "").strip(), None
+
+    def _unwrap_score(entry: Any) -> float | None:
+        if isinstance(entry, Mapping):
+            raw = entry.get("score")
+            if raw is None:
+                raw = entry.get("value")
+            if isinstance(raw, (int, float)):
+                return float(raw)
+            return None
+        if isinstance(entry, (int, float)):
+            return float(entry)
+        return None
+
+    family_id, fam_conf = _unwrap_choice(answers.get("family_id"))
+    if family_id not in FAILURE_FAMILY_CATALOG:
+        family_id = "unknown"
+
+    failure_class, cls_conf = _unwrap_choice(answers.get("failure_class"))
+    if failure_class not in FAILURE_CLASSES:
+        failure_class = _FAMILY_TO_LEGACY_CLASS.get(family_id, "unknown")
+
+    raw_score = _unwrap_score(answers.get("confidence_score"))
+    raw_conf = fam_conf if fam_conf is not None else cls_conf
+    if raw_conf is None:
+        raw_conf = getattr(decision, "confidence", None)
+    if raw_conf is not None:
+        confidence = float(raw_conf)
+    elif raw_score is not None:
+        confidence = max(0.0, min(1.0, raw_score / 4.0))
+    else:
+        confidence = 0.80
+
+    return {
+        "family_id": family_id,
+        "failure_class": failure_class,
+        "confidence": round(confidence, 4),
+        "reason": f"Classified by hosted Jev S1 ({model_slug}) as family `{family_id}` / class `{failure_class}`.",
+        "jev_call_id": getattr(decision, "call_id", None),
+        "jev_model": getattr(decision, "answered_model", model_slug) or model_slug,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Gear 2 (S2): Architectural context + path-jailed read-only tools + shim
+# ---------------------------------------------------------------------------
+
+
+def _is_forbidden_readonly_path(rel_posix: str) -> bool:
+    low = rel_posix.lower().replace("\\", "/")
+    parts = [p for p in low.split("/") if p]
+    if any(p == "env" or p.startswith(".env") for p in parts):
+        return True
+    if any(part in _SKIP_DIRS for part in parts):
+        return True
+    return any(tok in low for tok in _FORBIDDEN_PATH_TOKENS)
+
+
+def _safe_resolve_under_root(repo_root: Path, raw_path: str) -> Path | None:
+    if not raw_path or "\x00" in raw_path:
+        return None
+    root = repo_root.resolve()
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    try:
+        resolved = candidate.resolve()
+        rel = resolved.relative_to(root).as_posix()
+    except (OSError, ValueError):
+        return None
+    if _is_forbidden_readonly_path(rel):
+        return None
+    return resolved
+
+
+def _safe_git_log(repo_root: Path, *, rel_path: str | None = None, limit: int = 8) -> str:
+    n = max(1, int(limit or 8))
+    cmd = ["git", "log", f"-n{n}", "--oneline"]
+    if rel_path:
+        cmd.extend(["--", rel_path])
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except Exception as exc:
+        return f"error: git log failed: {exc}"
+    if proc.returncode != 0:
+        return f"error: git log exited {proc.returncode}: {proc.stderr.strip()}"
+    return proc.stdout.strip() or "(no git history)"
+
+
+def _run_readonly_s2_tool(
+    repo_root: Path,
+    tool_name: str,
+    args: Mapping[str, Any] | None = None,
+) -> str:
+    """Execute a strictly path-jailed read-only exploration tool for System-2."""
+    root = Path(repo_root).resolve()
+    params = dict(args or {})
+    name = str(tool_name or "").strip().lower()
+
+    if name == "read_file":
+        raw_path = str(params.get("path") or "").strip()
+        resolved = _safe_resolve_under_root(root, raw_path)
+        if resolved is None:
+            return f"error: forbidden or invalid path {raw_path!r}"
+        if not resolved.is_file():
+            return f"error: file not found {raw_path!r}"
+        try:
+            lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            return f"error: could not read {raw_path!r}: {exc}"
+        start = params.get("start_line")
+        end = params.get("end_line")
+        if start is not None or end is not None:
+            s_idx = max(0, int(start or 1) - 1)
+            e_idx = int(end) if end is not None else len(lines)
+            lines = lines[s_idx:e_idx]
+        return "\n".join(lines)
+
+    if name == "list_files":
+        raw_prefix = str(params.get("path_prefix") or ".").strip() or "."
+        resolved = _safe_resolve_under_root(root, raw_prefix)
+        if resolved is None:
+            return f"error: forbidden or invalid path {raw_prefix!r}"
+        if not resolved.is_dir():
+            return f"error: directory not found {raw_prefix!r}"
+        entries: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(resolved):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+            for fname in sorted(filenames):
+                full = Path(dirpath) / fname
+                try:
+                    rel = full.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                if _is_forbidden_readonly_path(rel):
+                    continue
+                entries.append(rel)
+                if len(entries) >= 200:
+                    return "\n".join(entries) + "\n... (truncated at 200 entries)"
+        return "\n".join(entries) or "(empty)"
+
+    if name == "search_code":
+        query = str(params.get("query") or "").strip()
+        if not query:
+            return "error: empty search query"
+        prefix = str(params.get("path_prefix") or "").strip()
+        roots = [root / prefix] if prefix else [root / "fractalpus", root / "scripts", root / "tests"]
+        matches: list[str] = []
+        for base in roots:
+            if not base.exists():
+                continue
+            resolved_base = _safe_resolve_under_root(root, str(base))
+            if resolved_base is None:
+                continue
+            walk_paths = (
+                [resolved_base]
+                if resolved_base.is_file()
+                else [
+                    Path(dp) / fn
+                    for dp, dns, fns in os.walk(resolved_base)
+                    if not dns.__setitem__(slice(None), sorted(d for d in dns if d not in _SKIP_DIRS))
+                    for fn in sorted(fns)
+                    if fn.endswith((".py", ".json", ".toml", ".md"))
+                ]
+            )
+            for fpath in walk_paths:
+                try:
+                    rel = fpath.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                if _is_forbidden_readonly_path(rel):
+                    continue
+                try:
+                    for lineno, line in enumerate(
+                        fpath.read_text(encoding="utf-8", errors="replace").splitlines(),
+                        start=1,
+                    ):
+                        if query in line:
+                            matches.append(f"{rel}:{lineno}: {line.strip()[:200]}")
+                            if len(matches) >= 60:
+                                return "\n".join(matches)
+                except OSError:
+                    continue
+        return "\n".join(matches) or "(no matches)"
+
+    if name == "git_log":
+        raw_path = str(params.get("path") or "").strip()
+        rel_path: str | None = None
+        if raw_path:
+            resolved = _safe_resolve_under_root(root, raw_path)
+            if resolved is None:
+                return f"error: forbidden or invalid path {raw_path!r}"
+            rel_path = resolved.relative_to(root).as_posix()
+        limit = int(params.get("limit") or 8)
+        return _safe_git_log(root, rel_path=rel_path, limit=limit)
+
+    return f"error: unknown tool {tool_name!r}"
+
+
+def _collect_architectural_context(
+    repo_root: Path,
+    s0_facts: Mapping[str, Any],
+    s1_verdict: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Gather rich cross-file architectural neighborhood context for S2."""
+    root = Path(repo_root).resolve()
+    context_files: list[str] = []
+    anchor_sources: list[dict[str, Any]] = []
+    seen_files: set[str] = set()
+
+    for rel in list(s0_facts.get("file_globs") or [])[:6]:
+        resolved = _safe_resolve_under_root(root, str(rel))
+        if resolved is None or not resolved.is_file():
+            continue
+        norm_rel = resolved.relative_to(root).as_posix()
+        if norm_rel in seen_files:
+            continue
+        seen_files.add(norm_rel)
+        try:
+            src = resolved.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        anchor_sources.append(
+            {
+                "path": norm_rel,
+                "source": src,
+                "total_chars": len(src),
+            }
+        )
+        context_files.append(norm_rel)
+
+    # Key config & SmartScript metadata
+    configs: list[dict[str, Any]] = []
+    for cfg_rel in ("pyproject.toml", SMARTSCRIPT_RELPATH.as_posix()):
+        resolved = _safe_resolve_under_root(root, cfg_rel)
+        if resolved is None or not resolved.is_file():
+            continue
+        norm_rel = resolved.relative_to(root).as_posix()
+        try:
+            text = resolved.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        configs.append({"path": norm_rel, "content": text})
+        if norm_rel not in context_files:
+            context_files.append(norm_rel)
+
+    # Recent repository git history
+    git_history = _safe_git_log(root, limit=8)
+
+    # Callers referencing the failing anchor file stems
+    callers: list[dict[str, Any]] = []
+    for item in anchor_sources[:3]:
+        stem = Path(item["path"]).stem
+        if not stem or stem.startswith("test_"):
+            continue
+        hits = _run_readonly_s2_tool(root, "search_code", {"query": stem})
+        if hits and not hits.startswith(("error:", "(no matches)")):
+            callers.append({"symbol": stem, "hits": hits.splitlines()[:15]})
+
+    payload: dict[str, Any] = {
+        "s0_facts": dict(s0_facts),
+        "s1_verdict": dict(s1_verdict),
+        "anchor_sources": anchor_sources,
+        "callers": callers,
+        "configs": configs,
+        "git_history": git_history,
+        "available_tools": list(_S2_TOOL_MANIFEST),
+    }
+    payload["context_chars"] = len(json.dumps(payload, ensure_ascii=False, default=str))
+    payload["context_files"] = context_files
+    return payload
+
+
+def _try_run_smartscript_agentic_engine(
+    task: Mapping[str, Any],
+    repo_root: Path,
+    context: Mapping[str, Any],
+    *,
+    system_prompt: str,
+    model: str,
+    max_exploration_turns: int,
+) -> Mapping[str, Any] | None:
+    """Delegate to canonical ``SmartScriptAgenticEngine`` when importable on ``main``."""
+    try:
+        from fractalpus.smartscripts.agentic_engine import SmartScriptAgenticEngine
+    except ImportError:
+        return None
+
+    engine = SmartScriptAgenticEngine(
+        repo_root=repo_root,
+        default_model=model,
+        agent_id="ci_failure_triage",
+        max_exploration_turns=max_exploration_turns,
+    )
+    raw = engine.run(
+        task=dict(task),
+        context=dict(context),
+        system_prompt=system_prompt,
+    )
+    if not isinstance(raw, Mapping):
+        return None
+
+    parsed = raw.get("result") if isinstance(raw.get("result"), Mapping) else raw
+    return {
+        "root_cause_summary": str(parsed.get("root_cause_summary") or parsed.get("explanation") or ""),
+        "fix_prescription": str(parsed.get("fix_prescription") or parsed.get("recommended_permanent_fix") or ""),
+        "target_files": list(parsed.get("target_files") or []),
+        "verification_command": str(parsed.get("verification_command") or ""),
+        "confidence": float(parsed.get("confidence", 0.85) or 0.85),
+        "openrouter_model": str(raw.get("model") or model),
+        "s2_cache_hit": bool(raw.get("cache_hit", False)),
+        "s2_context_chars": int(raw.get("context_chars", context.get("context_chars") or 0) or 0),
+        "s2_context_files": list(raw.get("context_files") or context.get("context_files") or []),
+        "s2_tool_calls": list(raw.get("tool_calls") or []),
+        "s2_exploration_turns": int(raw.get("exploration_turns", 1) or 1),
+    }
+
+
+def _default_s2_openrouter_client(
+    s0_facts: Mapping[str, Any],
+    s1_verdict: Mapping[str, Any],
+    *,
+    repo_root: Path | None = None,
+    max_exploration_turns: int | None = None,
+) -> Mapping[str, Any]:
+    """Live OpenRouter ``:floor`` S2 synthesis with full context and read-only tool loop."""
+    from fractalpus.intel.openrouter_client import OpenRouterClient
+
+    model_slug = _resolve_openrouter_floor_model()
+    resolved_root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+    arch_ctx = _collect_architectural_context(resolved_root, s0_facts, s1_verdict)
+    s2_context_chars = int(arch_ctx.get("context_chars") or 0)
+    s2_context_files = list(arch_ctx.get("context_files") or [])
+
+    if max_exploration_turns is None:
+        env_turns = os.environ.get("FRACTALPUS_S2_MAX_EXPLORATION_TURNS", "").strip()
+        try:
+            turn_budget = int(env_turns) if env_turns else 5
+        except ValueError:
+            turn_budget = 5
+    else:
+        turn_budget = int(max_exploration_turns)
+    turn_budget = max(1, turn_budget)
+
+    system_prompt = (
+        "You are Fractalpus's 3-Gear CI Failure Triage Synthesizer. "
+        "You receive S0 deterministic facts (nodeids, anchors, error lines, SHA-256 fingerprint), "
+        "the calibrated S1 Jev failure-family classification, FULL cross-file architectural context "
+        "(anchor source files, callers, configs, git history), and read-only exploration tools "
+        "(read_file, search_code, list_files, git_log). "
+        "Respond with strict JSON in ONE of two shapes:\n"
+        '1) Explore more: {"action": "explore", "tool_requests": [{"tool": "<name>", "args": {...}}]}\n'
+        '2) Final prescription: {"action": "final", "root_cause_summary": str, '
+        '"fix_prescription": str, "target_files": [str], "verification_command": str, "confidence": 0..1}'
+    )
+
+    # Canonical path: delegate to SmartScriptAgenticEngine when available on main.
+    canonical = _try_run_smartscript_agentic_engine(
+        {"s0_facts": dict(s0_facts), "s1_verdict": dict(s1_verdict)},
+        resolved_root,
+        arch_ctx,
+        system_prompt=system_prompt,
+        model=model_slug,
+        max_exploration_turns=turn_budget,
+    )
+    if canonical is not None:
+        return canonical
+
+    # Thin fallback adapter shim (used only until SmartScriptAgenticEngine lands on main).
+    client = OpenRouterClient(
+        default_model=model_slug,
+        cache_enabled=True,
+        auto_provider_routing=True,
+        fail_open=False,
+        agent_id="ci_failure_triage",
+    )
+    if not client.has_api_key():
+        raise RuntimeError("openrouter_api_key_missing")
+
+    history: list[dict[str, Any]] = [
+        {"role": "initial_architectural_context", "content": arch_ctx},
+    ]
+    executed_tool_calls: list[dict[str, Any]] = []
+    exploration_turns = 0
+    any_cache_hit = False
+    final_parsed: Mapping[str, Any] | None = None
+    answered_model = model_slug
+
+    for turn_idx in range(turn_budget):
+        exploration_turns = turn_idx + 1
+        is_final_turn = turn_idx + 1 >= turn_budget
+        prompt_payload: dict[str, Any] = {
+            "turn": exploration_turns,
+            "max_exploration_turns": turn_budget,
+            "history": history,
+        }
+        if is_final_turn:
+            prompt_payload["final_turn_instruction"] = (
+                "This is your FINAL turn. Do NOT request more tools. "
+                'Respond ONLY with {"action": "final", "root_cause_summary": str, '
+                '"fix_prescription": str, "target_files": [str], '
+                '"verification_command": str, "confidence": 0..1}.'
+            )
+        resp = client.ask_json(
+            json.dumps(prompt_payload, ensure_ascii=False, default=str),
+            system=system_prompt,
+            model=model_slug,
+        )
+        if not getattr(resp, "ok", False):
+            raise RuntimeError(f"openrouter_s2_failed:{getattr(resp, 'error', 'unknown')}")
+        if bool(getattr(resp, "cache_hit", False)):
+            any_cache_hit = True
+        answered_model = str(getattr(resp, "model", None) or model_slug)
+        parsed = getattr(resp, "parsed_json", None)
+        if not isinstance(parsed, Mapping):
+            raise RuntimeError("openrouter_s2_invalid_response")
+
+        action = str(parsed.get("action") or "final").strip().lower()
+        tool_requests = parsed.get("tool_requests")
+        if action == "explore" and isinstance(tool_requests, list) and tool_requests and not is_final_turn:
+            turn_results: list[dict[str, Any]] = []
+            for req in tool_requests:
+                if not isinstance(req, Mapping):
+                    continue
+                t_name = str(req.get("tool") or "").strip()
+                t_args = req.get("args") if isinstance(req.get("args"), Mapping) else {}
+                output = _run_readonly_s2_tool(resolved_root, t_name, t_args)
+                record = {"tool": t_name, "args": dict(t_args), "output_chars": len(output)}
+                executed_tool_calls.append(record)
+                turn_results.append({"tool": t_name, "args": dict(t_args), "output": output})
+            history.append({"role": "tool_results", "turn": exploration_turns, "results": turn_results})
+            continue
+
+        if action == "explore" and is_final_turn:
+            # One clean finalization pass when the model requested more exploration on its last turn.
+            finalize_payload = {
+                "final_only": True,
+                "instruction": (
+                    "Exploration budget ended. Synthesize your final answer NOW strictly as JSON: "
+                    '{"action": "final", "root_cause_summary": str, "fix_prescription": str, '
+                    '"target_files": [str], "verification_command": str, "confidence": 0..1}'
+                ),
+                "history": history,
+            }
+            fin_resp = client.ask_json(
+                json.dumps(finalize_payload, ensure_ascii=False, default=str),
+                system=system_prompt,
+                model=model_slug,
+            )
+            if getattr(fin_resp, "ok", False) and isinstance(getattr(fin_resp, "parsed_json", None), Mapping):
+                parsed = fin_resp.parsed_json
+                if bool(getattr(fin_resp, "cache_hit", False)):
+                    any_cache_hit = True
+                answered_model = str(getattr(fin_resp, "model", None) or answered_model)
+
+        final_parsed = parsed
+        break
+
+    if final_parsed is None:
+        raise RuntimeError("openrouter_s2_no_final_response")
+
+    return {
+        "root_cause_summary": str(final_parsed.get("root_cause_summary") or final_parsed.get("explanation") or ""),
+        "fix_prescription": str(final_parsed.get("fix_prescription") or final_parsed.get("recommended_permanent_fix") or ""),
+        "target_files": [str(f) for f in (final_parsed.get("target_files") or []) if str(f).strip()],
+        "verification_command": str(final_parsed.get("verification_command") or ""),
+        "confidence": float(final_parsed.get("confidence", 0.85) or 0.85),
+        "openrouter_model": answered_model,
+        "s2_cache_hit": any_cache_hit,
+        "s2_context_chars": s2_context_chars,
+        "s2_context_files": s2_context_files,
+        "s2_tool_calls": executed_tool_calls,
+        "s2_exploration_turns": exploration_turns,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3-Gear orchestrator
+# ---------------------------------------------------------------------------
+
+
+def _run_3gear_triage(
+    raw_text: str,
+    *,
+    check_name: str = "",
+    mode: str = "auto",
+    offline: bool = False,
+    repo_root: str | Path | None = None,
+    max_exploration_turns: int | None = None,
+    s1_classifier: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    s2_synthesizer: Callable[..., Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Execute the 3-Gear CI failure triage DAG (S0 -> S1 -> S2 -> S0 report)."""
+    effective_mode = "offline" if offline else str(mode or "auto").strip().lower()
+    if effective_mode not in ("auto", "live", "offline"):
+        raise ValueError(f"Unsupported mode {mode!r}; expected 'auto', 'live', or 'offline'.")
+
+    s0_facts = _extract_s0_facts(raw_text, check_name=check_name)
+    resolved_root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+
+    s1_verdict: dict[str, Any] = {
+        "family_id": "unknown",
+        "failure_class": "unknown",
+        "confidence": 0.0,
+        "reason": "Offline S0-only mode: semantic classification skipped (no regex fallback).",
+        "jev_call_id": None,
+        "jev_model": None,
+    }
+    s2_synthesis: dict[str, Any] = {
+        "root_cause_summary": "",
+        "fix_prescription": "",
+        "target_files": [],
+        "verification_command": "",
+        "confidence": 0.0,
+        "openrouter_model": None,
+        "s2_cache_hit": False,
+        "s2_context_chars": 0,
+        "s2_context_files": [],
+        "s2_tool_calls": [],
+        "s2_exploration_turns": 0,
+    }
+
+    s1_ok = False
+    s2_ok = False
+    errors: list[str] = []
+
+    if effective_mode != "offline" or s1_classifier is not None:
+        # Gear 1: Hosted Jev S1 classification
+        fn_s1 = s1_classifier or _default_s1_jev_client
+        try:
+            raw_s1 = fn_s1(s0_facts)
+            if isinstance(raw_s1, Mapping):
+                fam = str(raw_s1.get("family_id") or "unknown").strip()
+                if fam not in FAILURE_FAMILY_CATALOG:
+                    fam = "unknown"
+                fcls = str(raw_s1.get("failure_class") or "").strip()
+                if fcls not in FAILURE_CLASSES:
+                    fcls = _FAMILY_TO_LEGACY_CLASS.get(fam, "unknown")
+                s1_verdict = {
+                    "family_id": fam,
+                    "failure_class": fcls,
+                    "confidence": float(raw_s1.get("confidence", 0.80) or 0.80),
+                    "reason": str(
+                        raw_s1.get("reason")
+                        or f"Classified as family `{fam}` / class `{fcls}` by S1."
+                    ),
+                    "jev_call_id": raw_s1.get("jev_call_id"),
+                    "jev_model": raw_s1.get("jev_model"),
+                }
+                s1_ok = True
+        except Exception as exc:
+            if effective_mode == "live" and s1_classifier is None:
+                raise
+            errors.append(f"s1:{exc}")
+
+    if effective_mode != "offline" or s2_synthesizer is not None:
+        # Gear 2: OpenRouter :floor S2 synthesis with full context & tool loop
+        fn_s2 = s2_synthesizer or _default_s2_openrouter_client
+        try:
+            try:
+                raw_s2 = fn_s2(
+                    s0_facts,
+                    s1_verdict,
+                    repo_root=resolved_root,
+                    max_exploration_turns=max_exploration_turns,
+                )
+            except TypeError:
+                raw_s2 = fn_s2(s0_facts, s1_verdict)
+            if isinstance(raw_s2, Mapping):
+                s2_synthesis = {
+                    "root_cause_summary": str(raw_s2.get("root_cause_summary") or ""),
+                    "fix_prescription": str(raw_s2.get("fix_prescription") or ""),
+                    "target_files": list(raw_s2.get("target_files") or []),
+                    "verification_command": str(raw_s2.get("verification_command") or ""),
+                    "confidence": float(raw_s2.get("confidence", 0.0) or 0.0),
+                    "openrouter_model": raw_s2.get("openrouter_model"),
+                    "s2_cache_hit": bool(raw_s2.get("s2_cache_hit", False)),
+                    "s2_context_chars": int(raw_s2.get("s2_context_chars", 0) or 0),
+                    "s2_context_files": list(raw_s2.get("s2_context_files") or []),
+                    "s2_tool_calls": list(raw_s2.get("s2_tool_calls") or []),
+                    "s2_exploration_turns": int(raw_s2.get("s2_exploration_turns", 0) or 0),
+                }
+                s2_ok = True
+        except Exception as exc:
+            if effective_mode == "live" and s2_synthesizer is None:
+                raise
+            errors.append(f"s2:{exc}")
+
+    if s1_ok and s2_ok:
+        engine = "3gear_s0_s1_s2"
+    elif s1_ok:
+        engine = "2gear_s0_s1"
+    elif s2_ok:
+        engine = "2gear_s0_s2"
+    elif effective_mode == "offline":
+        engine = "s0_offline"
+    else:
+        engine = "s0_offline_no_keys"
+
+    return {
+        "engine": engine,
+        "mode": effective_mode,
+        "s0_facts": s0_facts,
+        "s1_verdict": s1_verdict,
+        "s2_synthesis": s2_synthesis,
+        "errors": errors,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Public API facades
+# ---------------------------------------------------------------------------
+
+
+def classify_failure(
+    text: str,
+    *,
+    mode: str = "auto",
+    offline: bool = False,
+    check_name: str = "",
+    repo_root: str | Path | None = None,
+    max_exploration_turns: int | None = None,
+    s1_classifier: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    s2_synthesizer: Callable[..., Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Classify a CI failure log or JSON report into a structured triage dict."""
-    searchable = _prepare_searchable_text(text)
-    anchors = extract_anchors(searchable)
+    run = _run_3gear_triage(
+        str(text or ""),
+        check_name=check_name,
+        mode=mode,
+        offline=offline,
+        repo_root=repo_root,
+        max_exploration_turns=max_exploration_turns,
+        s1_classifier=s1_classifier,
+        s2_synthesizer=s2_synthesizer,
+    )
+    s0 = run["s0_facts"]
+    s1 = run["s1_verdict"]
+    s2 = run["s2_synthesis"]
 
-    failure_class = "unknown"
-    confidence = 0.20
-    matched_rule = "fallback_unknown"
-    reason = "No deterministic failure signature matched the provided CI output."
-    matched: re.Match[str] | None = None
-
-    for cls_name, cls_conf, rule_name, cls_reason, pattern in _CLASSIFICATION_RULES:
-        m = pattern.search(searchable)
-        if m is not None:
-            failure_class = cls_name
-            confidence = cls_conf
-            matched_rule = rule_name
-            reason = cls_reason
-            matched = m
-            break
-
-    evidence_snippet = _build_evidence_snippet(searchable, matched)
-    verification_command = _build_verification_command(failure_class, anchors)
+    failure_class = str(s1["failure_class"])
+    anchors = list(s0["anchors"])
+    reason = str(s2["root_cause_summary"] or s1["reason"])
+    verification_command = (
+        str(s2["verification_command"]).strip()
+        or _build_verification_command(failure_class, anchors)
+    )
     sniper_brief = _build_sniper_brief(
         failure_class=failure_class,
         reason=reason,
@@ -1177,23 +1877,30 @@ def classify_failure(text: str) -> dict[str, Any]:
 
     return {
         "schema_version": SCHEMA_VERSION,
+        "engine": run["engine"],
+        "smartscript_id": "ci_failure_triage",
         "failure_class": failure_class,
-        "confidence": confidence,
+        "family_id": str(s1["family_id"]),
+        "confidence": float(s1["confidence"]),
         "reason": reason,
-        "matched_rule": matched_rule,
-        "evidence_snippet": evidence_snippet,
+        "matched_rule": f"{run['engine']}:{s1['family_id']}",
+        "evidence_snippet": str(s0["evidence_snippet"]),
         "anchors": anchors,
+        "nodeids": list(s0["nodeids"]),
+        "error_lines": list(s0["error_lines"]),
+        "fingerprint": str(s0["fingerprint"]),
         "verification_command": verification_command,
+        "fix_prescription": str(s2["fix_prescription"]),
         "sniper_brief": sniper_brief,
-    }
-
-
-def _copy_cure_template(family_id: str) -> dict[str, Any]:
-    raw = FAILURE_FAMILY_CATALOG.get(family_id, FAILURE_FAMILY_CATALOG["unknown"])
-    return {
-        "offending_gap": str(raw["offending_gap"]),
-        "recommended_permanent_fix": str(raw["recommended_permanent_fix"]),
-        "target_files": list(raw["target_files"]),
+        "jev_call_id": s1.get("jev_call_id"),
+        "jev_model": s1.get("jev_model"),
+        "openrouter_model": s2.get("openrouter_model"),
+        "s2_cache_hit": bool(s2.get("s2_cache_hit", False)),
+        "s2_exploration_turns": int(s2.get("s2_exploration_turns", 0) or 0),
+        "s2_tool_calls": list(s2.get("s2_tool_calls") or []),
+        "s2_context_chars": int(s2.get("s2_context_chars", 0) or 0),
+        "s2_context_files": list(s2.get("s2_context_files") or []),
+        "errors": list(run["errors"]),
     }
 
 
@@ -1236,73 +1943,41 @@ def _parse_occurrence_timestamp(record: dict[str, Any]) -> float | None:
     return None
 
 
-def classify_failure_family(text: str, *, check_name: str = "") -> dict[str, Any]:
+def classify_failure_family(
+    text: str,
+    *,
+    check_name: str = "",
+    mode: str = "auto",
+    offline: bool = False,
+    repo_root: str | Path | None = None,
+    max_exploration_turns: int | None = None,
+    s1_classifier: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    s2_synthesizer: Callable[..., Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Classify a CI failure into a canonical friction family with cure template."""
-    raw_text = str(text or "")
-    check_label = str(check_name or "").strip()
-    searchable = _prepare_searchable_text(raw_text)
-    anchors = extract_anchors(searchable)
-    nodeids = parse_pytest_failures(searchable)["nodeids"]
+    run = _run_3gear_triage(
+        str(text or ""),
+        check_name=str(check_name or "").strip(),
+        mode=mode,
+        offline=offline,
+        repo_root=repo_root,
+        max_exploration_turns=max_exploration_turns,
+        s1_classifier=s1_classifier,
+        s2_synthesizer=s2_synthesizer,
+    )
+    s0 = run["s0_facts"]
+    s1 = run["s1_verdict"]
+    s2 = run["s2_synthesis"]
 
-    family_id = "unknown"
-    confidence = 0.20
-    reason = "No deterministic friction family signature matched the provided CI output."
-    matched: re.Match[str] | None = None
-
-    for candidate_id, candidate_conf, candidate_reason, pattern in _FAMILY_HIGH_PRECISION_RULES:
-        m = pattern.search(searchable)
-        if m is not None:
-            family_id = candidate_id
-            confidence = candidate_conf
-            reason = candidate_reason
-            matched = m
-            break
-
-    legacy: dict[str, Any] | None = None
-    if family_id == "unknown":
-        legacy = classify_failure(raw_text)
-        legacy_class = str(legacy.get("failure_class") or "unknown")
-        if legacy_class == "oss_shield_pi001":
-            family_id = "oss_shield_hit"
-            confidence = float(legacy.get("confidence") or 0.95)
-            reason = str(legacy.get("reason") or "Detected OSS-Shield / PI-001 violation.")
-        elif legacy_class == "module_not_found":
-            if _BARE_SCRIPTS_FALLBACK_RE.search(searchable):
-                family_id = "bare_scripts_import"
-                confidence = 0.90
-                reason = "Detected missing `scripts` module import error."
-            elif _WHEEL_PACKAGING_FALLBACK_RE.search(searchable):
-                family_id = "missing_wheel_package"
-                confidence = 0.85
-                reason = "Detected missing packaged module under wheel/packaging/PYTHONPATH context."
-            else:
-                family_id = "module_not_found"
-                confidence = float(legacy.get("confidence") or 0.90)
-                reason = str(legacy.get("reason") or "Detected missing Python module or import failure.")
-        elif legacy_class in ("sys_path_mutation", "lint_hygiene", "timeout_flake", "test_regression"):
-            family_id = legacy_class
-            confidence = float(legacy.get("confidence") or 0.70)
-            reason = str(legacy.get("reason") or f"Mapped from failure class `{legacy_class}`.")
-
-    if family_id == "unknown" and check_label:
-        for candidate_id, candidate_conf, candidate_reason, pattern in _CHECK_NAME_FAMILY_RULES:
-            if pattern.search(check_label):
-                family_id = candidate_id
-                confidence = candidate_conf
-                reason = candidate_reason
-                break
-
-    if matched is not None:
-        symptom = _build_evidence_snippet(searchable, matched)
-    elif legacy is not None and str(legacy.get("evidence_snippet") or "").strip():
-        symptom = str(legacy["evidence_snippet"]).strip()
-    elif nodeids:
-        symptom = nodeids[0]
-    elif check_label:
-        symptom = check_label
-    else:
-        symptom = family_id
-
+    family_id = str(s1["family_id"])
+    anchors = list(s0["anchors"])
+    nodeids = list(s0["nodeids"])
+    symptom = (
+        str(s0["evidence_snippet"]).strip()
+        or (nodeids[0] if nodeids else "")
+        or str(check_name or "").strip()
+        or family_id
+    )
     fingerprint = compute_fingerprint(
         symptom,
         file_globs=_extract_file_globs(anchors, nodeids),
@@ -1310,16 +1985,31 @@ def classify_failure_family(text: str, *, check_name: str = "") -> dict[str, Any
         symbols=[family_id, *nodeids[:5]],
         source="friction_family",
     )
+    cure_template = _copy_cure_template(family_id)
+    if s2.get("fix_prescription"):
+        cure_template["recommended_permanent_fix"] = str(s2["fix_prescription"])
+    if s2.get("target_files"):
+        cure_template["target_files"] = list(s2["target_files"])
 
     return {
+        "engine": run["engine"],
         "family_id": family_id,
-        "confidence": confidence,
-        "check_name": check_label,
-        "reason": reason,
+        "confidence": float(s1["confidence"]),
+        "check_name": str(check_name or "").strip(),
+        "reason": str(s2["root_cause_summary"] or s1["reason"]),
         "anchors": anchors,
         "nodeids": nodeids,
         "fingerprint": fingerprint,
-        "cure_template": _copy_cure_template(family_id),
+        "cure_template": cure_template,
+        "jev_call_id": s1.get("jev_call_id"),
+        "jev_model": s1.get("jev_model"),
+        "openrouter_model": s2.get("openrouter_model"),
+        "s2_cache_hit": bool(s2.get("s2_cache_hit", False)),
+        "s2_exploration_turns": int(s2.get("s2_exploration_turns", 0) or 0),
+        "s2_tool_calls": list(s2.get("s2_tool_calls") or []),
+        "s2_context_chars": int(s2.get("s2_context_chars", 0) or 0),
+        "s2_context_files": list(s2.get("s2_context_files") or []),
+        "errors": list(run["errors"]),
     }
 
 
@@ -1364,7 +2054,17 @@ def _extract_failing_checks(pr_data: dict[str, Any]) -> list[dict[str, str]]:
     return failing
 
 
-def triage_pr_failure(pr_data: dict[str, Any], *, failed_log_text: str = "") -> dict[str, Any]:
+def triage_pr_failure(
+    pr_data: dict[str, Any],
+    *,
+    failed_log_text: str = "",
+    mode: str = "auto",
+    offline: bool = False,
+    repo_root: str | Path | None = None,
+    max_exploration_turns: int | None = None,
+    s1_classifier: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    s2_synthesizer: Callable[..., Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Triage a failing PR payload and optional check log into a friction-family report."""
     pr_obj = pr_data if isinstance(pr_data, dict) else {}
     failing_checks = _extract_failing_checks(pr_obj)
@@ -1395,36 +2095,96 @@ def triage_pr_failure(pr_data: dict[str, Any], *, failed_log_text: str = "") -> 
                 combined_parts.append(val)
     combined_text = "\n".join(combined_parts)
 
-    family_classification = classify_failure_family(combined_text, check_name=primary_check)
-    legacy_classification = classify_failure(combined_text)
+    # Single 3-Gear execution shared by both family & legacy views.
+    run = _run_3gear_triage(
+        combined_text,
+        check_name=primary_check,
+        mode=mode,
+        offline=offline,
+        repo_root=repo_root,
+        max_exploration_turns=max_exploration_turns,
+        s1_classifier=s1_classifier,
+        s2_synthesizer=s2_synthesizer,
+    )
+    s0 = run["s0_facts"]
+    s1 = run["s1_verdict"]
+    s2 = run["s2_synthesis"]
 
-    family_id = str(family_classification["family_id"])
-    fingerprint = str(family_classification["fingerprint"])
-    anchors = list(family_classification["anchors"])
-    failed_nodeids = list(family_classification["nodeids"])
-    cure_template = _copy_cure_template(family_id)
+    family_id = str(s1["family_id"])
+    failure_class = str(s1["failure_class"])
+    anchors = list(s0["anchors"])
+    failed_nodeids = list(s0["nodeids"])
 
     raw_symptom = (
-        str(legacy_classification.get("evidence_snippet") or "").strip()
+        str(s0["evidence_snippet"]).strip()
         or (failed_nodeids[0] if failed_nodeids else "")
         or primary_check
         or family_id
     )
     symptom = _normalize_symptom_text(raw_symptom, max_len=300)
+    fingerprint = compute_fingerprint(
+        symptom,
+        file_globs=_extract_file_globs(anchors, failed_nodeids),
+        tools=["ci_check"],
+        symbols=[family_id, *failed_nodeids[:5]],
+        source="friction_family",
+    )
 
-    verify_cmd = str(legacy_classification.get("verification_command") or "pytest").strip()
+    cure_template = _copy_cure_template(family_id)
+    if s2.get("fix_prescription"):
+        cure_template["recommended_permanent_fix"] = str(s2["fix_prescription"])
+    if s2.get("target_files"):
+        cure_template["target_files"] = list(s2["target_files"])
+
+    verify_cmd = str(s2.get("verification_command") or "").strip() or _build_verification_command(
+        failure_class, anchors
+    )
     perm_fix = str(cure_template.get("recommended_permanent_fix") or "").strip()
     remediation = f"{perm_fix} Verify with `{verify_cmd}`." if perm_fix else f"Verify with `{verify_cmd}`."
 
+    reason = str(s2["root_cause_summary"] or s1["reason"])
+    family_classification = {
+        "engine": run["engine"],
+        "family_id": family_id,
+        "confidence": float(s1["confidence"]),
+        "check_name": primary_check,
+        "reason": reason,
+        "anchors": anchors,
+        "nodeids": failed_nodeids,
+        "fingerprint": fingerprint,
+        "cure_template": cure_template,
+        "jev_call_id": s1.get("jev_call_id"),
+        "jev_model": s1.get("jev_model"),
+        "openrouter_model": s2.get("openrouter_model"),
+    }
+    legacy_classification = {
+        "schema_version": SCHEMA_VERSION,
+        "engine": run["engine"],
+        "failure_class": failure_class,
+        "confidence": float(s1["confidence"]),
+        "reason": reason,
+        "matched_rule": f"{run['engine']}:{family_id}",
+        "evidence_snippet": str(s0["evidence_snippet"]),
+        "anchors": anchors,
+        "verification_command": verify_cmd,
+        "sniper_brief": _build_sniper_brief(
+            failure_class=failure_class,
+            reason=reason,
+            anchors=anchors,
+            verification_command=verify_cmd,
+        ),
+    }
+
     return {
         "schema_version": SCHEMA_VERSION,
+        "engine": run["engine"],
         "pr_number": pr_number,
         "head_sha": head_sha,
         "branch": branch,
         "family_id": family_id,
-        "failure_class": str(legacy_classification.get("failure_class") or "unknown"),
-        "confidence": family_classification["confidence"],
-        "reason": family_classification["reason"],
+        "failure_class": failure_class,
+        "confidence": float(s1["confidence"]),
+        "reason": reason,
         "primary_check": primary_check,
         "failing_checks": failing_checks,
         "anchors": anchors,
@@ -1436,6 +2196,15 @@ def triage_pr_failure(pr_data: dict[str, Any], *, failed_log_text: str = "") -> 
         "cure_template": cure_template,
         "family_classification": family_classification,
         "legacy_classification": legacy_classification,
+        "jev_call_id": s1.get("jev_call_id"),
+        "jev_model": s1.get("jev_model"),
+        "openrouter_model": s2.get("openrouter_model"),
+        "s2_cache_hit": bool(s2.get("s2_cache_hit", False)),
+        "s2_exploration_turns": int(s2.get("s2_exploration_turns", 0) or 0),
+        "s2_tool_calls": list(s2.get("s2_tool_calls") or []),
+        "s2_context_chars": int(s2.get("s2_context_chars", 0) or 0),
+        "s2_context_files": list(s2.get("s2_context_files") or []),
+        "errors": list(run["errors"]),
     }
 
 
@@ -1591,23 +2360,30 @@ def format_markdown(result: dict[str, Any]) -> str:
     anchor_lines = "\n".join(f"- `{anchor}`" for anchor in anchors) if anchors else "- *(none detected)*"
     snippet = result.get("evidence_snippet") or "(empty)"
     launch_command = brief.get("launch_command", "fractalpus bus launch-sniper")
+    prescription = str(result.get("fix_prescription") or "").strip()
 
-    return "\n".join(
+    lines = [
+        f"# {brief.get('title', 'CI Failure Triage')}",
+        "",
+        f"- **Engine:** `{result.get('engine', 'unknown')}`",
+        f"- **Failure Class:** `{result.get('failure_class', 'unknown')}`",
+        f"- **Family ID:** `{result.get('family_id', 'unknown')}`",
+        f"- **Confidence:** `{result.get('confidence', 0.0):.2f}`",
+        f"- **Matched Rule:** `{result.get('matched_rule', 'unknown')}`",
+        f"- **Reason:** {result.get('reason', '')}",
+        "",
+        "## Anchors",
+        anchor_lines,
+        "",
+        "## Evidence",
+        "```text",
+        snippet,
+        "```",
+    ]
+    if prescription:
+        lines.extend(["", "## S2 Fix Prescription", prescription])
+    lines.extend(
         [
-            f"# {brief.get('title', 'CI Failure Triage')}",
-            "",
-            f"- **Failure Class:** `{result.get('failure_class', 'unknown')}`",
-            f"- **Confidence:** `{result.get('confidence', 0.0):.2f}`",
-            f"- **Matched Rule:** `{result.get('matched_rule', 'unknown')}`",
-            f"- **Reason:** {result.get('reason', '')}",
-            "",
-            "## Anchors",
-            anchor_lines,
-            "",
-            "## Evidence",
-            "```text",
-            snippet,
-            "```",
             "",
             "## Verification",
             "```bash",
@@ -1621,11 +2397,12 @@ def format_markdown(result: dict[str, Any]) -> str:
             "",
         ]
     )
+    return "\n".join(lines)
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Classify CI failure logs and emit JSON or a Markdown sniper brief."
+        description="3-Gear Composable CI failure triage (S0 facts -> S1 Jev -> S2 OpenRouter)."
     )
     parser.add_argument(
         "input_file",
@@ -1649,6 +2426,28 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional path to write the rendered output.",
     )
     parser.add_argument(
+        "--check-name",
+        default="",
+        help="Optional failing CI check name.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "live", "offline"),
+        default="auto",
+        help="Triage mode: auto (default, live when keys present), live (fail if no keys), or offline (S0 only).",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Shorthand for --mode offline (deterministic S0 facts only).",
+    )
+    parser.add_argument(
+        "--max-exploration-turns",
+        type=int,
+        default=None,
+        help="Optional max read-only exploration turns for S2 synthesis.",
+    )
+    parser.add_argument(
         "--ingest-graveyard",
         action="store_true",
         help="Ingest the classified failure into <repo-root>/.ops/graveyard.jsonl and compile the scar index.",
@@ -1656,7 +2455,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--repo-root",
         default=None,
-        help="Repository root for .ops/graveyard.jsonl and .ops/graveyard_scars_index.json (default: cwd).",
+        help="Repository root for architectural context and .ops/graveyard.jsonl (default: cwd).",
     )
     return parser
 
@@ -1682,9 +2481,16 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         raw_text = path.read_text(encoding="utf-8", errors="replace")
 
-    result = classify_failure(raw_text)
+    repo_root = Path(args.repo_root) if args.repo_root else Path.cwd()
+    result = classify_failure(
+        raw_text,
+        mode=args.mode,
+        offline=args.offline,
+        check_name=args.check_name,
+        repo_root=repo_root,
+        max_exploration_turns=args.max_exploration_turns,
+    )
     if args.ingest_graveyard:
-        repo_root = Path(args.repo_root) if args.repo_root else Path.cwd()
         ingestion = ingest_failure_to_graveyard(result, raw_text, repo_root)
         result["ingestion"] = ingestion
 

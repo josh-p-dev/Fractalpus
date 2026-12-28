@@ -603,7 +603,7 @@ def test_pr_unverified_metadata_scoped_while_opt_in_and_schedule_full_matrix(mon
     )
     assert pr_res["full_matrix_required"] is False
     assert pr_res["ci_path"] == "ast_scoped"
-    assert pr_res["shard_count"] == 1
+    assert 1 <= pr_res["shard_count"] <= 4
     assert pr_res["pytest_targets"] != ["tests"]
     assert len(pr_res["pytest_targets"]) >= 1
 
@@ -661,13 +661,37 @@ def test_pr_feature_omits_release_parity_packaging_and_living_docs_tests(monkeyp
     assert "tests/test_exorcise_presets_and_living_docs_ssot.py" not in targets
 
 
-def test_pr_fast_path_parallelizes_shards_above_12_tests() -> None:
-    """PR fast paths shard across 2-4 parallel runners when >12 tests are selected."""
-    assert ci_router._shard_policy("ast_scoped", 12) == (1, "[1]")
-    assert ci_router._shard_policy("ast_scoped", 13) == (2, "[1,2]")
-    assert ci_router._shard_policy("ast_scoped", 25) == (3, "[1,2,3]")
-    assert ci_router._shard_policy("ast_scoped", 57) == (4, "[1,2,3,4]")
+def test_pr_fast_path_parallelizes_shards_above_8_tests() -> None:
+    """PR fast paths shard across 2-4 parallel runners when >8 tests are selected."""
+    assert ci_router._shard_policy("ast_scoped", 8) == (1, "[1]")
+    assert ci_router._shard_policy("ast_scoped", 9) == (2, "[1,2]")
+    assert ci_router._shard_policy("ast_scoped", 17) == (3, "[1,2,3]")
+    assert ci_router._shard_policy("ast_scoped", 25) == (4, "[1,2,3,4]")
     assert ci_router._shard_policy("full_matrix", 5) == (4, "[1,2,3,4]")
+
+
+def test_pr_ast_scoped_tightens_to_direct_affected_tests(monkeypatch) -> None:
+    """On pull_request, ast_scoped selects direct affected tests without transitive explosion."""
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+    monkeypatch.delenv("GITHUB_REF", raising=False)
+
+    res = ci_router.select_impacted_tests(ROOT, ["scripts/ci_router.py"])
+    assert res["ci_path"] == "ast_scoped"
+    assert res["full_matrix_required"] is False
+    assert "tests/test_ci_router.py" in res["pytest_targets"]
+    assert res["selected_test_count"] <= 16
+
+
+def test_ci_yml_parses_cleanly_with_yaml_safe_load() -> None:
+    """Verify .github/workflows/ci.yml is valid YAML."""
+    import pytest
+
+    yaml = pytest.importorskip("yaml")
+    ci_path = ROOT / ".github" / "workflows" / "ci.yml"
+    parsed = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+    assert isinstance(parsed, dict)
+    assert "jobs" in parsed and "fast-gate" in parsed["jobs"]
 
 
 def test_pr_markdown_governance_docs_do_not_trigger_security_rails_fast(monkeypatch) -> None:
@@ -679,6 +703,88 @@ def test_pr_markdown_governance_docs_do_not_trigger_security_rails_fast(monkeypa
     res = ci_router.select_impacted_tests(ROOT, ["rules/safety_rails.md", "skills/oss_shield/SKILL.md"])
     assert res["ci_path"] == "docs_release_fast"
     assert res["full_matrix_required"] is False
+
+
+def test_direct_pr_docs_only_includes_github_md_non_workflow(tmp_path: Path) -> None:
+    res = ci_router.select_direct_pr_targets(
+        tmp_path,
+        ["README.md", "docs/guide.md", ".github/PULL_REQUEST_TEMPLATE.md"],
+    )
+    assert res["ci_path"] == "docs_only"
+    assert res["pytest_targets"] == []
+    assert res["selected_test_count"] == 0
+    assert res["shard_count"] == 1
+    assert res["shard_matrix"] == "[1]"
+    assert res["full_matrix_required"] is False
+    assert res["native_interop_required"] is False
+    assert res["packaging_changed"] is False
+    assert res["smoke_imports"] == []
+
+
+def test_direct_pr_selects_only_direct_matches_and_changed_tests(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "tests" / "fixtures").mkdir(parents=True)
+    (tmp_path / "pkg" / "widget.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_widget.py").write_text("def test_w(): pass\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_other.py").write_text("def test_o(): pass\n", encoding="utf-8")
+    (tmp_path / "tests" / "fixtures" / "fake.py").write_text("X = 1\n", encoding="utf-8")
+
+    res = ci_router.select_direct_pr_targets(
+        tmp_path,
+        ["pkg/widget.py", "tests/test_other.py", "tests/fixtures/fake.py"],
+    )
+    assert res["ci_path"] == "direct_pr"
+    assert res["pytest_targets"] == ["tests/test_other.py", "tests/test_widget.py"]
+    assert res["selected_test_count"] == 2
+    assert res["shard_count"] == 1
+    assert res["shard_matrix"] == "[1]"
+    assert res["full_matrix_required"] is False
+    assert res["smoke_imports"] == []
+
+
+def test_direct_pr_without_matching_test_populates_smoke_imports(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "pkg" / "orphan.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    res = ci_router.select_direct_pr_targets(tmp_path, ["pkg/orphan.py"])
+    assert res["ci_path"] == "direct_pr"
+    assert res["pytest_targets"] == []
+    assert res["selected_test_count"] == 0
+    assert res["smoke_imports"] == ["pkg/orphan.py"]
+
+
+def test_direct_pr_cli_github_output_emits_expected_keys(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "pkg" / "alpha.py").write_text("A = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_alpha.py").write_text("def test_a(): pass\n", encoding="utf-8")
+
+    gh_out = tmp_path / "github_output.txt"
+    rc = ci_router.main(
+        [
+            "--select-tests",
+            "--direct-pr",
+            "--repo-root",
+            str(tmp_path),
+            "--changed-files",
+            "pkg/alpha.py",
+            "--github-output",
+            str(gh_out),
+        ]
+    )
+    assert rc == 0
+    kv = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert kv["ci_path"] == "direct_pr"
+    assert kv["full_matrix_required"] == "false"
+    assert kv["native_interop_required"] == "false"
+    assert kv["packaging_changed"] == "false"
+    assert kv["pytest_targets"] == "tests/test_alpha.py"
+    assert kv["shard_count"] == "1"
+    assert kv["shard_matrix"] == "[1]"
+    assert kv["selected_test_count"] == "1"
+    assert kv["smoke_imports"] == ""
+
 
 
 

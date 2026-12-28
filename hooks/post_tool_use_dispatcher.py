@@ -514,6 +514,44 @@ def _infer_tool_succeeded(payload: dict[str, Any]) -> bool:
     return True
 
 
+_NOISY_STIGMERGY_CMD_NAMES: frozenset[str] = frozenset({
+    "set-location",
+    "write-host",
+    "write-output",
+    "get-childitem",
+    "get-content",
+    "get-filehash",
+    "select-string",
+    "git",
+    "gh",
+    "echo",
+    "cd",
+    "ls",
+    "dir",
+    "cat",
+    "rg",
+    "grep",
+    "python",
+    "python3",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "fractalpus",
+})
+
+
+def _is_noisy_stigmergy_attract_key(key: str) -> bool:
+    """Return True for low-signal generic shell/tool keys suppressed as attract pheromones."""
+    if not key:
+        return True
+    if key.startswith("tool:"):
+        return True
+    if key.startswith("cmd:"):
+        cmd_name = key[4:].strip().lower()
+        return not cmd_name or cmd_name in _NOISY_STIGMERGY_CMD_NAMES
+    return False
+
+
 def _record_stigmergic_feedback(
     payload: dict[str, Any],
     event: Any,
@@ -524,14 +562,16 @@ def _record_stigmergic_feedback(
     workspace = _resolve_stigmergy_workspace(payload, event)
     if workspace is None:
         return None
+    key = _extract_stigmergy_feedback_key(tool_lower, event, payload, workspace)
+    succeeded = _infer_tool_succeeded(payload)
+    if succeeded and _is_noisy_stigmergy_attract_key(key):
+        return None
     bridge_mod = _load_stigmergic_bridge_module()
     if bridge_mod is None:
         return None
     bridge_cls = getattr(bridge_mod, "StigmergicBusBridge", None)
     if bridge_cls is None:
         return None
-    key = _extract_stigmergy_feedback_key(tool_lower, event, payload, workspace)
-    succeeded = _infer_tool_succeeded(payload)
     agent_id = _extract_inbox_conv_id(payload, event) or "hook"
     bridge = bridge_cls(workspace / ".ops", repo_id="", enabled=True, use_jev=False)
     res = bridge.record_post_tool_feedback(

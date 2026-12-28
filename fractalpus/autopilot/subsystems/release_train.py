@@ -600,7 +600,9 @@ def _collect_git_snapshot(
             last_tag_epoch = int(tag_ts_proc.stdout.strip())
 
     # Prefer persisted last_released_sha checkpoint so side-branch release tags
-    # (unreachable from origin/main) never cause duplicate cuts of the same version.
+    # (unreachable from origin/main) never cause duplicate cuts of the same version,
+    # UNLESS a newer published git tag exists on target_sha — in which case reconcile
+    # last_released_version & checkpoint_sha forward to the tag's actual commit.
     checkpoint_sha: str | None = None
     last_released_version: str | None = None
     if prev_state:
@@ -612,6 +614,20 @@ def _collect_git_snapshot(
                 checkpoint_sha = raw_sha.strip()
         if isinstance(raw_ver, str) and _semver_tuple(raw_ver) is not None:
             last_released_version = _normalize_tag_version(raw_ver)
+
+    latest_tag_semver = _semver_tuple(latest_tag)
+    last_rel_semver = _semver_tuple(last_released_version)
+    if (
+        latest_tag is not None
+        and latest_tag_semver is not None
+        and last_rel_semver is not None
+        and latest_tag_semver > last_rel_semver
+    ):
+        tag_commit_proc = _run_git(repo_root, ["rev-list", "-n", "1", latest_tag])
+        tag_commit_sha = tag_commit_proc.stdout.strip() if tag_commit_proc.returncode == 0 else ""
+        if _SHA_RE.fullmatch(tag_commit_sha):
+            checkpoint_sha = tag_commit_sha
+            last_released_version = _normalize_tag_version(latest_tag)
 
     commits: list[dict[str, Any]] = []
     if checkpoint_sha is not None:

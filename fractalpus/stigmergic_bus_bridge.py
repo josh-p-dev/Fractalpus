@@ -56,6 +56,42 @@ __all__ = [
 
 _DEFAULT_FREEDOM_THRESHOLD = 0.35
 _SAFE_RUN_ID_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_NOISY_STIGMERGY_CMD_NAMES: frozenset[str] = frozenset({
+    "set-location",
+    "write-host",
+    "write-output",
+    "get-childitem",
+    "get-content",
+    "get-filehash",
+    "select-string",
+    "git",
+    "gh",
+    "echo",
+    "cd",
+    "ls",
+    "dir",
+    "cat",
+    "rg",
+    "grep",
+    "python",
+    "python3",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "fractalpus",
+})
+
+
+def _is_noisy_stigmergy_attract_key(key: str) -> bool:
+    """Return True for low-signal generic shell/tool keys suppressed as attract pheromones."""
+    if not key:
+        return True
+    if key.startswith("tool:"):
+        return True
+    if key.startswith("cmd:"):
+        cmd_name = key[4:].strip().lower()
+        return not cmd_name or cmd_name in _NOISY_STIGMERGY_CMD_NAMES
+    return False
 
 
 @dataclass(frozen=True)
@@ -388,24 +424,38 @@ class StigmergicBusBridge:
             "attract_keys": [],
             "signals": {},
         }
-        if not self.enabled or max_chars <= 0:
+        if not self.enabled or max_chars <= 0 or limit <= 0:
             return empty
         try:
-            signals = self.blackboard.summarize_signals(keys, now=now, limit=limit)
+            # Over-fetch so noisy generic shell/tool attract keys on disk do not
+            # crowd out high-signal file/organ/smartscript/lane or repel entries.
+            fetch_limit = max(int(limit) * 8, 64)
+            raw_signals = self.blackboard.summarize_signals(keys, now=now, limit=fetch_limit)
         except (InsufficientBudgetError, LeakageError):
             raise
         except (OSError, TimeoutError, json.JSONDecodeError, ValueError):
             return empty
-        if not signals:
+        if not raw_signals:
             return empty
         repel_sigs = sorted(
-            (s for s in signals.values() if s.repel > 0.0 and s.repel >= s.attract),
+            (s for s in raw_signals.values() if s.repel > 0.0 and s.repel >= s.attract),
             key=lambda s: (-s.repel, s.key),
         )
         attract_sigs = sorted(
-            (s for s in signals.values() if s.attract > 0.0 and s.attract > s.repel),
+            (
+                s
+                for s in raw_signals.values()
+                if s.attract > 0.0
+                and s.attract > s.repel
+                and not _is_noisy_stigmergy_attract_key(s.key)
+            ),
             key=lambda s: (-s.net_score, s.key),
         )
+        repel_sigs = repel_sigs[:limit]
+        attract_sigs = attract_sigs[: max(0, limit - len(repel_sigs))]
+        signals = {s.key: s for s in (*repel_sigs, *attract_sigs)}
+        if not signals:
+            return empty
         lines: list[str] = ["[STIGMERGY]"]
         used = len(lines[0])
         for label, group in (("repel", repel_sigs), ("attract", attract_sigs)):

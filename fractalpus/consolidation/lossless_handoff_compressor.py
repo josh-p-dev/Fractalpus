@@ -30,6 +30,8 @@ VERIFICATION_SCHEMA_VERSION = "LosslessVerificationResultV1"
 ORGAN_ID = "fractalpus.consolidation.lossless_handoff_compressor"
 DEFAULT_MAX_BYTES = 4096
 DEFAULT_BUDGET_MS = 500.0
+DAG_PATH = "smartscripts/handoff_and_scope_3gear.smartscript.json"
+S2_CACHE_REL_PATH = Path(".ops/cache/handoff_3gear_s2.json")
 
 ANCHOR_CATEGORIES: tuple[str, ...] = (
     "founder_rulings",
@@ -143,9 +145,11 @@ class CompressedHandoffCapsuleV1:
     budget_bytes: int = DEFAULT_MAX_BYTES
     within_budget: bool = True
     elapsed_ms: float = 0.0
+    three_gear_receipt: dict[str, Any] | None = None
+    _serialize_receipt: bool = field(default=False, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "anchors": {cat: list(self.anchors.get(cat, [])) for cat in ANCHOR_CATEGORIES},
             "distilled_summary": self.distilled_summary,
@@ -158,6 +162,9 @@ class CompressedHandoffCapsuleV1:
             "within_budget": bool(self.within_budget),
             "elapsed_ms": float(self.elapsed_ms),
         }
+        if self._serialize_receipt and self.three_gear_receipt is not None:
+            payload["three_gear_receipt"] = dict(self.three_gear_receipt)
+        return payload
 
     def to_json(self, *, indent: int | None = None) -> str:
         if indent is None:
@@ -346,26 +353,580 @@ _EXIT_CODE_RE = re.compile(
     r"(?i)(?:\b(?:exit[_\s]+code|exit\s+status|return[_\s]+code|returncode)(?:\s*[:=]\s*|\s+)|\brc\s*=\s*)(-?\d+)\b"
 )
 
-_FOUNDER_LINE_RE = re.compile(
-    r"(?i)(?:"
-    r"\bstop_condition\s*[:=]"
-    r"|\bfounder\s+(?:ruling|directive|invariant|decision|mandate)\s*[:=]"
-    r"|\bruling\s*[:=]"
-    r"|\bnon[- ]negotiable\s*[:=]"
-    r"|\[FOUNDER_RULING\]"
-    r"|\[STOP_CONDITION\]"
-    r")"
+_FOUNDER_MARKERS: tuple[str, ...] = (
+    "[founder_ruling]",
+    "[stop_condition]",
+    "stop_condition:",
+    "stop_condition=",
+    "founder ruling:",
+    "founder ruling=",
+    "founder directive:",
+    "founder directive=",
+    "founder invariant:",
+    "founder invariant=",
+    "founder decision:",
+    "founder decision=",
+    "founder mandate:",
+    "founder mandate=",
+    "ruling:",
+    "ruling=",
+    "non-negotiable:",
+    "non-negotiable=",
+    "non negotiable:",
+    "non negotiable=",
 )
 
-_TENSION_LINE_RE = re.compile(
-    r"(?i)(?:"
-    r"\b(?:tension|unresolved|disagreement|blocker|blocked by|falsified path|falsified|"
-    r"rejected|caveat|hedge|uncertainty|competing view|dissent|open question|unverified|disputed)\s*[:=]"
-    r"|\bnot yet verified\b"
-    r"|\[(?:TENSION|BLOCKER|FALSIFIED|HEDGE|DISAGREEMENT|UNVERIFIED|OPEN_QUESTION)\]"
-    r"|\b(?:remains contested|cannot confirm|hypothesized but|contradicts|needs live verification|might be)\b"
-    r")"
+_TENSION_MARKERS: tuple[str, ...] = (
+    "[tension]",
+    "[blocker]",
+    "[falsified]",
+    "[hedge]",
+    "[disagreement]",
+    "[unverified]",
+    "[open_question]",
+    "tension:",
+    "tension=",
+    "unresolved:",
+    "unresolved=",
+    "unresolved tension",
+    "disagreement:",
+    "disagreement=",
+    "blocker:",
+    "blocker=",
+    "blocked by:",
+    "blocked by=",
+    "falsified path:",
+    "falsified path=",
+    "falsified:",
+    "falsified=",
+    "rejected:",
+    "rejected=",
+    "caveat:",
+    "caveat=",
+    "hedge:",
+    "hedge=",
+    "uncertainty:",
+    "uncertainty=",
+    "competing view:",
+    "competing view=",
+    "dissent:",
+    "dissent=",
+    "open question:",
+    "open question=",
+    "unverified:",
+    "unverified=",
+    "disputed:",
+    "disputed=",
+    "not yet verified",
+    "remains contested",
+    "cannot confirm",
+    "hypothesized but",
+    "contradicts",
+    "needs live verification",
+    "might be",
+    "trade-off",
 )
+
+
+def _is_founder_ruling_line(line: str) -> bool:
+    low = line.lower()
+    return any(marker in low for marker in _FOUNDER_MARKERS)
+
+
+def _is_tension_or_hedge_line(line: str) -> bool:
+    low = line.lower()
+    return any(marker in low for marker in _TENSION_MARKERS)
+
+
+def _is_3gear_offline(offline: bool) -> bool:
+    if offline:
+        return True
+    raw = os.environ.get("FRACTALPUS_3GEAR_OFFLINE", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _resolve_jev_model() -> str:
+    try:
+        from scripts import config_loader as cfg_mod
+
+        slug = getattr(cfg_mod, "MODEL_SLUG_JEV_1_16_0", None)
+        if isinstance(slug, str) and slug.strip():
+            return slug.strip()
+        if hasattr(cfg_mod, "resolve_jev_config"):
+            cfg = cfg_mod.resolve_jev_config()
+            if isinstance(cfg, Mapping):
+                model = cfg.get("model")
+                if isinstance(model, str) and model.strip():
+                    return model.strip()
+    except Exception:
+        pass
+    try:
+        from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
+
+        return str(HOSTED_JEV_MODEL_ID)
+    except Exception:
+        return ""
+
+
+def _resolve_openrouter_model() -> str:
+    try:
+        from fractalpus.intel.provider_router import RECOMMENDED_MODEL
+
+        if isinstance(RECOMMENDED_MODEL, str) and RECOMMENDED_MODEL.strip():
+            return RECOMMENDED_MODEL.strip()
+    except Exception:
+        pass
+    try:
+        from fractalpus.budget.ledger import OPENROUTER_DEEPSEEK_V41_1214_MODEL
+
+        return str(OPENROUTER_DEEPSEEK_V41_1214_MODEL)
+    except Exception:
+        return ""
+
+
+def _load_s2_cache(cache_path: Path) -> dict[str, str]:
+    try:
+        if cache_path.is_file():
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_s2_cache(cache_path: Path, cache: dict[str, str]) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(
+            json.dumps(cache, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _run_s1_jev_verify(
+    *,
+    anchors: dict[str, list[str]],
+    summary: str,
+    jev_model: str,
+    jev_ask_pack_fn: Any = None,
+) -> tuple[str, str | None, str | None]:
+    """Run hosted Jev S1 verification pack; fail-open on error."""
+    has_key = bool(
+        os.environ.get("JEV_API_KEY", "").strip()
+        or os.environ.get("SYSTEMONE_API_KEY", "").strip()
+    )
+    if jev_ask_pack_fn is None and not has_key:
+        return "skipped_no_key", None, "no_jev_api_key"
+    ask_fn = jev_ask_pack_fn
+    if ask_fn is None:
+        try:
+            from fractalpus.smartscripts.jev_s1_adapter import ask_s1_pack
+
+            ask_fn = ask_s1_pack
+        except Exception as exc:
+            return "fallback", None, f"jev_import_error:{type(exc).__name__}"
+    questions = [
+        {
+            "id": "founder_rulings_preserved",
+            "type": "noul",
+            "instructions": "Are all founder rulings and stop conditions preserved verbatim?",
+        },
+        {
+            "id": "tensions_and_hedges_preserved",
+            "type": "noul",
+            "instructions": "Are unresolved tensions, blockers, and hedges preserved verbatim?",
+        },
+        {
+            "id": "anchors_complete",
+            "type": "score",
+            "instructions": "Rate completeness of the extracted irreducible handoff anchors.",
+        },
+    ]
+    context = {
+        "anchor_counts": {k: len(v) for k, v in anchors.items()},
+        "summary_preview": summary[:1200],
+        "model": jev_model,
+    }
+    try:
+        res = ask_fn(context, questions, model=jev_model)
+        call_id: str | None = None
+        if isinstance(res, Mapping):
+            raw_id = res.get("call_id") or res.get("id") or res.get("receipt_id")
+            if raw_id is not None:
+                call_id = str(raw_id)
+        else:
+            raw_id = getattr(res, "call_id", None) or getattr(res, "request_id", None)
+            if raw_id is not None:
+                call_id = str(raw_id)
+            status = str(getattr(res, "status", "ok") or "ok")
+            if status in {"error", "skipped"}:
+                reason = str(getattr(res, "skipped_reason", None) or f"jev_status:{status}")
+                return "fallback", call_id, reason
+        return "live", call_id, None
+    except Exception as exc:
+        return "fallback", None, f"jev_error:{type(exc).__name__}"
+
+
+_S2_SKIP_DIRS = frozenset({".git", ".ops", "__pycache__", "node_modules", ".venv", "venv"})
+_S2_FORBIDDEN_NAME_TOKENS = (".env", "secret", "credential", "token", "private_key", "id_rsa")
+
+
+def _s2_safe_repo_path(repo_root: Path, raw_path: str) -> Path | None:
+    """Resolve a repo-relative path safely within repo_root, skipping forbidden dirs/files."""
+    try:
+        root = repo_root.resolve()
+        candidate = (root / raw_path).resolve()
+        candidate.relative_to(root)
+    except Exception:
+        return None
+    parts_low = [p.lower() for p in candidate.relative_to(root).parts]
+    if any(p in _S2_SKIP_DIRS for p in parts_low):
+        return None
+    name_low = candidate.name.lower()
+    if any(tok in name_low for tok in _S2_FORBIDDEN_NAME_TOKENS):
+        return None
+    return candidate
+
+
+def _s2_readonly_tools_schema() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a repo-relative file safely (read-only).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "end_line": {"type": "integer"},
+                    },
+                    "required": ["path"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "search_code",
+                "description": "Search for a literal substring across repo source files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_files",
+                "description": "List files under a repo-relative directory.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"directory": {"type": "string"}},
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "git_log",
+                "description": "Return recent git log lines for a repo-relative path or repo.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                },
+            },
+        },
+    ]
+
+
+def _s2_execute_tool(repo_root: Path, name: str, args: Mapping[str, Any]) -> str:
+    import subprocess
+
+    if name == "read_file":
+        target = _s2_safe_repo_path(repo_root, str(args.get("path", "")))
+        if target is None or not target.is_file():
+            return "ERROR: path forbidden or not found"
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        start = max(1, int(args.get("start_line") or 1))
+        end = int(args.get("end_line") or len(lines))
+        return "\n".join(lines[start - 1 : end])
+    if name == "list_files":
+        rel_dir = str(args.get("directory") or ".")
+        target = _s2_safe_repo_path(repo_root, rel_dir)
+        if target is None or not target.is_dir():
+            return "ERROR: directory forbidden or not found"
+        out: list[str] = []
+        for entry in sorted(target.iterdir()):
+            if entry.name.lower() in _S2_SKIP_DIRS:
+                continue
+            rel = entry.relative_to(repo_root.resolve()).as_posix()
+            if _s2_safe_repo_path(repo_root, rel) is not None:
+                out.append(rel + ("/" if entry.is_dir() else ""))
+        return "\n".join(out)
+    if name == "search_code":
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return ""
+        hits: list[str] = []
+        for path in repo_root.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(repo_root).as_posix()
+            safe = _s2_safe_repo_path(repo_root, rel)
+            if safe is None:
+                continue
+            try:
+                content = safe.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            for idx, line in enumerate(content.splitlines(), start=1):
+                if query in line:
+                    hits.append(f"{rel}:{idx}:{line.strip()}")
+                    if len(hits) >= 40:
+                        return "\n".join(hits)
+        return "\n".join(hits)
+    if name == "git_log":
+        raw = str(args.get("path") or "").strip()
+        cmd = ["git", "log", "--oneline", "-n", "10"]
+        if raw:
+            safe = _s2_safe_repo_path(repo_root, raw)
+            if safe is None:
+                return "ERROR: path forbidden"
+            cmd.extend(["--", safe.relative_to(repo_root.resolve()).as_posix()])
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            return (proc.stdout or "").strip()
+        except Exception as exc:
+            return f"ERROR: git_log failed ({type(exc).__name__})"
+    return f"ERROR: unknown tool {name}"
+
+
+def _gather_s2_neighborhood_context(
+    repo_root: Path,
+    anchors: dict[str, list[str]],
+) -> tuple[str, int]:
+    """Gather rich architectural neighborhood context for anchored file_paths."""
+    snippets: list[str] = []
+    seen_files: set[str] = set()
+    for raw_path in anchors.get("file_paths", []):
+        norm = raw_path.replace("\\", "/")
+        safe = _s2_safe_repo_path(repo_root, norm)
+        if safe is None or not safe.is_file():
+            continue
+        rel = safe.relative_to(repo_root.resolve()).as_posix()
+        if rel in seen_files:
+            continue
+        seen_files.add(rel)
+        try:
+            content = safe.read_text(encoding="utf-8", errors="replace")
+            snippets.append(f"### FILE: {rel}\n{content}")
+        except Exception:
+            continue
+    git_summary = _s2_execute_tool(repo_root, "git_log", {})
+    if git_summary and not git_summary.startswith("ERROR:"):
+        snippets.append(f"### RECENT GIT LOG\n{git_summary}")
+    return "\n\n".join(snippets), len(seen_files)
+
+
+def _run_s2_openrouter_distill(
+    *,
+    text: str,
+    anchors: dict[str, list[str]],
+    anchor_digest: str,
+    remaining_bytes: int,
+    openrouter_model: str,
+    openrouter_fn: Any = None,
+) -> tuple[str | None, str, bool, str | None, int, int]:
+    """Run OpenRouter S2 distillation with neighborhood context, read-only tool loop, and SHA-256 disk cache."""
+    if remaining_bytes < 32:
+        return None, "skipped_budget", False, "insufficient_budget", 0, 0
+    has_key = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
+    if openrouter_fn is None and not has_key:
+        return None, "skipped_no_key", False, "no_openrouter_api_key", 0, 0
+    repo_root = Path.cwd()
+    neighborhood, context_files_count = _gather_s2_neighborhood_context(repo_root, anchors)
+    prompt = (
+        f"Distill this handoff context into <= {remaining_bytes} UTF-8 bytes "
+        f"without altering or dropping any anchor ({anchor_digest[:12]}).\n"
+        f"Anchors: {json.dumps(anchors, ensure_ascii=False)}\n"
+        f"Neighborhood Context ({context_files_count} file(s)):\n{neighborhood}\n"
+        f"Full Handoff Context:\n{text}"
+    )
+    digest_key = hashlib.sha256(
+        f"{openrouter_model}\0{prompt}\0{anchor_digest}".encode("utf-8")
+    ).hexdigest()
+    cache = _load_s2_cache(S2_CACHE_REL_PATH)
+    if digest_key in cache:
+        return cache[digest_key], "cache_hit", True, None, 0, context_files_count
+
+    # DRY Delegation Hook: prefer canonical SmartScriptAgenticEngine when available on main.
+    if openrouter_fn is None:
+        try:
+            from fractalpus.smartscripts.agentic_engine import (  # type: ignore[import-not-found]
+                SmartScriptAgenticEngine,
+            )
+
+            engine = SmartScriptAgenticEngine()
+            if hasattr(engine, "explore"):
+                res = engine.explore(
+                    prompt=prompt,
+                    model=openrouter_model,
+                    repo_root=repo_root,
+                    tools=list(_s2_readonly_tools_schema()),
+                )
+                text_out = str(getattr(res, "content", None) or (res.get("content") if isinstance(res, Mapping) else res) or "").strip()
+                tcc = int(getattr(res, "tool_calls_count", 0) or (res.get("tool_calls_count", 0) if isinstance(res, Mapping) else 0))
+                if text_out:
+                    cache[digest_key] = text_out
+                    _save_s2_cache(S2_CACHE_REL_PATH, cache)
+                    return text_out, "live_ok", False, None, tcc, context_files_count
+        except ImportError:
+            pass
+        except Exception:
+            pass
+
+    caller = openrouter_fn
+    if caller is None:
+        try:
+            from urllib import request as _urllib_request
+
+            from fractalpus.intel.openrouter_client import (
+                OPENROUTER_ENDPOINT,
+                OPENROUTER_REFERER,
+                OPENROUTER_TITLE,
+                redact_egress_text,
+                resolve_openrouter_key,
+            )
+
+            api_key = resolve_openrouter_key()
+            if not api_key:
+                return None, "skipped_no_key", False, "no_openrouter_api_key", 0, context_files_count
+
+            def _http_caller(
+                *,
+                prompt: str = "",
+                messages: list[dict[str, Any]] | None = None,
+                tools: list[dict[str, Any]] | None = None,
+                model: str = "",
+                provider: dict[str, Any] | None = None,
+            ) -> dict[str, Any]:
+                msgs = messages if messages is not None else [{"role": "user", "content": prompt}]
+                redacted_msgs = []
+                for m in msgs:
+                    mc = dict(m)
+                    if isinstance(mc.get("content"), str):
+                        mc["content"] = redact_egress_text(mc["content"])
+                    redacted_msgs.append(mc)
+                body: dict[str, Any] = {
+                    "model": model,
+                    "messages": redacted_msgs,
+                    "provider": provider or {"sort": "price", "allow_fallbacks": True},
+                }
+                if tools:
+                    body["tools"] = tools
+                req = _urllib_request.Request(
+                    OPENROUTER_ENDPOINT,
+                    data=json.dumps(body).encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                        "HTTP-Referer": OPENROUTER_REFERER,
+                        "X-Title": OPENROUTER_TITLE,
+                    },
+                    method="POST",
+                )
+                with _urllib_request.urlopen(req, timeout=45.0) as resp:
+                    raw = json.loads(resp.read().decode("utf-8"))
+                choices = raw.get("choices") or []
+                msg = (choices[0].get("message") or {}) if choices else {}
+                return {
+                    "content": msg.get("content") or "",
+                    "tool_calls": msg.get("tool_calls") or [],
+                    "model": raw.get("model") or model,
+                }
+
+            caller = _http_caller
+        except Exception as exc:
+            return None, "fallback", False, f"openrouter_import_error:{type(exc).__name__}", 0, context_files_count
+    try:
+        model_id = openrouter_model
+        if model_id and ":" not in model_id:
+            model_id = f"{model_id}:floor"
+        tools = _s2_readonly_tools_schema()
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a lossless handoff distiller. Output ONLY the distilled summary "
+                    "preserving every irreducible anchor (founder rulings, UUIDs, commit SHAs, "
+                    "issue/PR refs, file paths, exit codes, tensions/hedges). Never echo instructions."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ]
+        tool_calls_count = 0
+        distilled = ""
+        for _turn in range(6):
+            try:
+                res = caller(
+                    prompt=prompt,
+                    messages=messages,
+                    tools=tools,
+                    model=model_id,
+                    provider={"sort": "price"},
+                )
+            except TypeError:
+                res = caller(
+                    prompt=prompt,
+                    model=model_id,
+                    provider={"sort": "price"},
+                )
+            if isinstance(res, str):
+                distilled = res.strip()
+                break
+            if isinstance(res, Mapping):
+                tool_calls = res.get("tool_calls") or []
+                if isinstance(tool_calls, list) and tool_calls:
+                    messages.append({"role": "assistant", "content": res.get("content") or "", "tool_calls": tool_calls})
+                    for tc in tool_calls:
+                        fn = tc.get("function") if isinstance(tc, Mapping) else {}
+                        fn_name = str(fn.get("name") or "") if isinstance(fn, Mapping) else ""
+                        raw_args = fn.get("arguments") if isinstance(fn, Mapping) else {}
+                        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                        out = _s2_execute_tool(repo_root, fn_name, parsed_args if isinstance(parsed_args, Mapping) else {})
+                        tool_calls_count += 1
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": str(tc.get("id") or f"tc_{tool_calls_count}"),
+                                "content": out,
+                            }
+                        )
+                    continue
+                distilled = str(res.get("text") or res.get("content") or "").strip()
+                break
+            break
+        if not distilled:
+            return None, "fallback", False, "openrouter_empty_response", tool_calls_count, context_files_count
+        cache[digest_key] = distilled
+        _save_s2_cache(S2_CACHE_REL_PATH, cache)
+        return distilled, "live_ok", False, None, tool_calls_count, context_files_count
+    except Exception as exc:
+        return None, "fallback", False, f"openrouter_error:{type(exc).__name__}", 0, context_files_count
 
 _TRAILING_PATH_PUNCT = ".,;:!?)'\""
 
@@ -509,12 +1070,12 @@ def _extract_from_free_text(
         line = raw_line.strip()
         if not line:
             continue
-        if _FOUNDER_LINE_RE.search(line):
+        if _is_founder_ruling_line(line):
             normalized = _collapse_ws(line)
             if normalized not in founder_seen:
                 founder_seen.add(normalized)
                 founder_out.append(normalized)
-        if _TENSION_LINE_RE.search(line):
+        if _is_tension_or_hedge_line(line):
             normalized = _collapse_ws(line)
             if normalized not in tension_seen:
                 tension_seen.add(normalized)
@@ -1084,6 +1645,9 @@ def compress_handoff(
     ops_dir: Path | str | None = None,
     dry_run: bool = False,
     explicit_ops_dir: bool = False,
+    offline: bool = False,
+    jev_ask_pack_fn: Any = None,
+    openrouter_fn: Any = None,
 ) -> CompressedHandoffCapsuleV1:
     """Compress ``source`` into a ``CompressedHandoffCapsuleV1`` with 100% anchor retention."""
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
@@ -1176,6 +1740,54 @@ def compress_handoff(
                 capsule.distilled_summary = prev_summary
                 break
 
+    # Optional 3-Gear S1/S2 facade execution when not offline
+    jev_model = ""
+    openrouter_model = ""
+    s1_status = "offline"
+    s2_status = "offline"
+    jev_call_id: str | None = None
+    cache_hit = False
+    fallback_reason: str | None = None
+    tool_calls_count = 0
+    context_files_count = 0
+
+    if not _is_3gear_offline(offline):
+        jev_model = _resolve_jev_model()
+        openrouter_model = _resolve_openrouter_model()
+        s1_status, jev_call_id, s1_fallback = _run_s1_jev_verify(
+            anchors=anchors,
+            summary=capsule.distilled_summary,
+            jev_model=jev_model,
+            jev_ask_pack_fn=jev_ask_pack_fn,
+        )
+        if s1_fallback and fallback_reason is None:
+            fallback_reason = s1_fallback
+
+        remaining_bytes = max(0, max_bytes - capsule.byte_size() - 16)
+        (
+            s2_summary,
+            s2_status,
+            cache_hit,
+            s2_fallback,
+            tool_calls_count,
+            context_files_count,
+        ) = _run_s2_openrouter_distill(
+            text=text,
+            anchors=anchors,
+            anchor_digest=anchor_digest,
+            remaining_bytes=remaining_bytes,
+            openrouter_model=openrouter_model,
+            openrouter_fn=openrouter_fn,
+        )
+        if s2_fallback and fallback_reason is None:
+            fallback_reason = s2_fallback
+        if s2_summary:
+            prev_summary = capsule.distilled_summary
+            capsule.distilled_summary = s2_summary
+            if _converge_capsule_metrics(capsule) > max_bytes:
+                capsule.distilled_summary = prev_summary
+                _converge_capsule_metrics(capsule)
+
     # Final verification & metric convergence
     verif = _verify_anchors_against_capsule(anchors, anchor_digest, capsule, strict=strict)
     capsule.verification = verif.to_dict()
@@ -1193,6 +1805,29 @@ def compress_handoff(
     if final_bytes > max_bytes and capsule.distilled_summary:
         capsule.distilled_summary = ""
         final_bytes = _converge_capsule_metrics(capsule)
+
+    capsule.three_gear_receipt = {
+        "engine": "smartscript.v2",
+        "dag_path": DAG_PATH,
+        "s0_status": "ok",
+        "s1_status": s1_status,
+        "s2_status": s2_status,
+        "jev_call_id": jev_call_id,
+        "jev_model": jev_model,
+        "openrouter_model": openrouter_model,
+        "latency_ms": capsule.elapsed_ms,
+        "cache_hit": cache_hit,
+        "fallback_reason": fallback_reason,
+        "tool_calls_count": tool_calls_count,
+        "context_files_count": context_files_count,
+    }
+    if s1_status in {"live_ok"} or s2_status in {"live_ok", "cache_hit"}:
+        capsule._serialize_receipt = True
+        if _converge_capsule_metrics(capsule) > max_bytes:
+            capsule._serialize_receipt = False
+            final_bytes = _converge_capsule_metrics(capsule)
+        else:
+            final_bytes = capsule.compressed_bytes
 
     capsule.within_budget = final_bytes <= max_bytes
     if strict and not capsule.within_budget:
@@ -1357,6 +1992,7 @@ def run_compression_benchmark(
                 max_bytes=max_bytes,
                 strict=True,
                 dry_run=True,
+                offline=True,
             )
             verif = verify_claim_preservation(payload, capsule, strict=True)
             times_ms.append(capsule.elapsed_ms)

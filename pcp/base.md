@@ -14,7 +14,7 @@ Context truncated. **Summary = fallible history, never authority.** Re-verify li
 - **No Cement Tests:** Ban YAML/`"3.10"`, `__all__`/`len(skills)`, `test_w<N>_*`, mock-tautologies. Test real behavior/security/packaging.
 - **Yin-Yang 4-System:** Blood S0 (<5ms,$0) + Jev S1 (<180ms) + DeepSeek V4.1-1214 S2 ($0.02/1M,1M) + Agentic L0-L4 S2.
 - **Blood/SmartScripts/MCP:** Prefer Blood/MCP/`fractalpus smartscripts run <id> --input K=V`; `--raw-adhoc-reason` logs ticket.
-- **4-Gate Credit:** Needs `DecisionContractV1`/`DecisionEffectV1` `behavioral_delta` (deps->`.ops/integration_backlog.json`). `invoked==0` = `UNREALIZED_POTENTIAL`; wire first.
+- **4-Gate Credit:** Needs `DecisionContractV1`/`DecisionEffectV1` `behavioral_delta` (deps->`.ops/integration_backlog.json`). `invoked == 0` = `UNREALIZED_POTENTIAL` / `INTEGRATION_GAP`; wire first. Retire only after comparative evaluation.
 - **Reason+Expiry & Hedges:** Rules need *why*+*expiry*; keep hedges (`"maybe"`/`"?"`) open.
 - **Rails & Push:** Push `send_message(Recipient=parent_cid)` on done/blocker; end turn, zero polling (`schedule(DurationSeconds=...)` banned; `autopilot`/`heartbeat_supervisor` rescue). Zero secrets; numeric PID kills; `git worktree remove`; no force-push/`main`/unapproved spend.
 - **Efficiency:** Batch parallel ops (PS 5.1: `;`+`$LASTEXITCODE`, no `&&`); skip re-reads & green re-runs.

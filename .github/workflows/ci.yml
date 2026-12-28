@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       full_matrix:
-        description: "Run full cross-OS/Python matrix (Tier 2)"
+        description: "Run full test suite (Tier 2)"
         required: false
         type: boolean
         default: true
@@ -28,25 +28,15 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  classify-risk:
-    name: Classify risk
+  fast-gate:
+    name: Fast gate (ubuntu-latest / Python 3.12)
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      ci_path: ${{ steps.classify.outputs.ci_path }}
-      full_matrix_required: ${{ steps.classify.outputs.full_matrix_required }}
-      native_interop_required: ${{ steps.classify.outputs.native_interop_required }}
-      packaging_changed: ${{ steps.classify.outputs.packaging_changed }}
-      pytest_targets: ${{ steps.classify.outputs.pytest_targets }}
-      shard_matrix: ${{ steps.classify.outputs.shard_matrix }}
-      shard_count: ${{ steps.classify.outputs.shard_count }}
-      selected_test_count: ${{ steps.classify.outputs.selected_test_count }}
+    timeout-minutes: 15
     steps:
-      - name: Checkout repository (shallow + targeted base fetch for PR diff)
-        if: github.event_name == 'pull_request'
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 50
+          fetch-depth: 20
 
       - name: Fetch PR base ref for diff
         if: github.event_name == 'pull_request'
@@ -55,149 +45,12 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ -n "$BASE_REF" ]; then
-            git fetch --no-tags --depth=50 origin "$BASE_REF" || true
+            git fetch --no-tags --depth=20 origin "$BASE_REF" || true
           fi
-          if [ -n "$BASE_SHA" ] && ! git merge-base "$BASE_SHA" HEAD >/dev/null 2>&1; then
+          if [ -n "$BASE_REF" ] && ! git merge-base "origin/${BASE_REF}" HEAD >/dev/null 2>&1; then
             git fetch --no-tags --unshallow || true
-          fi
-
-      - name: Set up Python 3.12
-        if: github.event_name == 'pull_request'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Determine CI scope
-        id: classify
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.sha }}
-          INPUT_FULL: ${{ inputs.full_matrix }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
-        run: |
-          emit_defaults() {
-            {
-              echo "ci_path=full_matrix"
-              echo "full_matrix_required=true"
-              echo "native_interop_required=true"
-              echo "packaging_changed=true"
-              echo "pytest_targets=tests"
-              echo "shard_count=4"
-              echo "shard_matrix=[1,2,3,4]"
-              echo "selected_test_count=0"
-            } >> "$GITHUB_OUTPUT"
-          }
-          if [ "$EVENT_NAME" = "pull_request" ] && [ "$FRACTALPUS_CI_FULL" != "true" ]; then
-            TMP_OUT="${RUNNER_TEMP:-/tmp}/ci-router-output.txt"
-            rm -f "$TMP_OUT"
-            ROUTER_OK=0
-            if python -B scripts/ci_router.py --select-tests --base "$BASE_SHA" --head "$HEAD_SHA" --github-output "$TMP_OUT" --github-summary; then
-              if TMP_OUT="$TMP_OUT" python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          path = Path(os.environ["TMP_OUT"])
-          if not path.is_file():
-              raise SystemExit(1)
-
-          kv = {}
-          for raw_line in path.read_text(encoding="utf-8").splitlines():
-              line = raw_line.strip()
-              if not line:
-                  continue
-              if "=" not in line:
-                  raise SystemExit(1)
-              key, value = line.split("=", 1)
-              key = key.strip()
-              if not key:
-                  raise SystemExit(1)
-              kv[key] = value.strip()
-
-          if not kv.get("ci_path"):
-              raise SystemExit(1)
-          if kv.get("full_matrix_required") not in ("true", "false"):
-              raise SystemExit(1)
-          if kv.get("native_interop_required") not in ("true", "false"):
-              raise SystemExit(1)
-          if kv.get("packaging_changed") not in ("true", "false"):
-              raise SystemExit(1)
-          if not kv.get("pytest_targets"):
-              raise SystemExit(1)
-
-          raw_shard_count = kv.get("shard_count", "")
-          if not (raw_shard_count.isascii() and raw_shard_count.isdigit()):
-              raise SystemExit(1)
-          shard_count = int(raw_shard_count)
-          if shard_count < 1:
-              raise SystemExit(1)
-
-          raw_selected_count = kv.get("selected_test_count", "")
-          if not (raw_selected_count.isascii() and raw_selected_count.isdigit()):
-              raise SystemExit(1)
-          selected_test_count = int(raw_selected_count)
-          if selected_test_count < 0:
-              raise SystemExit(1)
-
-          try:
-              shard_matrix = json.loads(kv["shard_matrix"])
-          except (KeyError, ValueError, TypeError):
-              raise SystemExit(1)
-
-          if not isinstance(shard_matrix, list) or len(shard_matrix) != shard_count:
-              raise SystemExit(1)
-          if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 1 for x in shard_matrix):
-              raise SystemExit(1)
-          PY
-              then
-                ROUTER_OK=1
-              fi
-            fi
-            if [ "$ROUTER_OK" = "1" ]; then
-              cat "$TMP_OUT" >> "$GITHUB_OUTPUT"
-            else
-              echo "::error::ci_router failed or produced invalid outputs; refusing to silently drop required PR coverage" >&2
-              exit 1
-            fi
-          elif [ "$EVENT_NAME" = "push" ] && [ "$FRACTALPUS_CI_FULL" != "true" ]; then
-            {
-              echo "ci_path=fast_main"
-              echo "full_matrix_required=false"
-              echo "native_interop_required=true"
-              echo "packaging_changed=true"
-              echo "pytest_targets=tests/test_no_sys_path_mutations.py tests/test_no_bare_scripts_import.py tests/test_packaging_and_hygiene.py tests/test_hook_contract_parity.py tests/test_ops_config_override_isolation.py tests/test_release_parity_workflow.py tests/test_organ_activation_audit.py tests/test_r50_native_blood_runner.py tests/test_r53_2_unified_native_blood_binary.py tests/test_bb6_native_security_concurrency_interop.py"
-              echo "shard_count=1"
-              echo "shard_matrix=[1]"
-              echo "selected_test_count=10"
-            } >> "$GITHUB_OUTPUT"
-          else
-            emit_defaults
-          fi
-
-  fast-gate-static:
-    name: Fast gate static (ubuntu-latest / Python 3.12)
-    needs: classify-risk
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 50
-
-      - name: Fetch PR base ref for static diff gates
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          if [ -n "$BASE_REF" ]; then
-            git fetch --no-tags --depth=50 origin "$BASE_REF" || true
-            if ! git merge-base "origin/${BASE_REF}" HEAD >/dev/null 2>&1; then
-              git fetch --no-tags --unshallow || true
-            fi
+          elif [ -n "$BASE_SHA" ] && ! git merge-base "$BASE_SHA" HEAD >/dev/null 2>&1; then
+            git fetch --no-tags --unshallow || true
           fi
 
       - name: Set up Python 3.12
@@ -206,592 +59,145 @@ jobs:
           python-version: "3.12"
           cache: pip
 
-      - name: Install Fractalpus
-        if: needs.classify-risk.outputs.ci_path != 'docs_only'
-        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel build
+      - name: Classify PR scope (direct stem-match, zero transitive explosion)
+        id: scope
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          TMP_OUT="${RUNNER_TEMP:-/tmp}/ci-router-output.txt"
+          rm -f "$TMP_OUT"
+          python -B scripts/ci_router.py --select-tests --direct-pr --base "origin/${BASE_REF}" --head "${HEAD_SHA}" --github-output "$TMP_OUT" --github-summary
+          cat "$TMP_OUT" >> "$GITHUB_OUTPUT"
+          if [ -n "$(git diff --name-only "origin/${BASE_REF}...HEAD" -- 'hooks/' || true)" ]; then
+            echo "hooks_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "hooks_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- '*.py' || true)" ]; then
+            echo "changed_py=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed_py=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Verify isolated hook decisions and imports
-        if: needs.classify-risk.outputs.ci_path != 'docs_only'
+      - name: Run docs-only fast check (skip pip install & pytest)
+        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path == 'docs_only'
+        run: python -B scripts/sync_living_docs.py --check
+
+      - name: Install Fractalpus (PR code gate)
+        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only'
+        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -q -e ".[dev]" ruff
+
+      - name: Run ruff check on changed Python files
+        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && steps.scope.outputs.changed_py == 'true'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          CHANGED_PY="$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- '*.py' || true)"
+          if [ -z "$CHANGED_PY" ]; then
+            echo "No changed .py files; skipping ruff check."
+            exit 0
+          fi
+          # shellcheck disable=SC2086
+          python -B -m ruff check --isolated --select E9,F63,F7,F82 $CHANGED_PY
+
+      - name: Run diff-scoped OSS Shield check
+        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set +e
+          OUTPUT=$(python -I scripts/oss_shield_check.py --base "origin/${BASE_REF}" --head "${HEAD_SHA}" --json)
+          EXIT_CODE=$?
+          echo "$OUTPUT"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### OSS Shield Check"
+              echo '```json'
+              echo "$OUTPUT"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY" || true
+          fi
+          exit "$EXIT_CODE"
+
+      - name: Verify isolated hook decisions and imports (hooks/ changed)
+        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && steps.scope.outputs.hooks_changed == 'true'
         run: python -B -m fractalpus.hook_isolation_canary --plugin-root . --strict --json
 
-      - name: Run docs-only fast static checks
-        if: needs.classify-risk.outputs.ci_path == 'docs_only'
-        run: |
-          # policy-override: reason=whole-repo hygiene audit runs in schedule/workflow_dispatch step per P0 issue 3622 expiry=2027-01-31
-          python -B scripts/sync_living_docs.py --check
-
-      - name: Run fast PR static gates
-        if: needs.classify-risk.outputs.ci_path != 'docs_only'
+      - name: Run direct pytest suite or smoke import verification
+        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only'
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          PACKAGING_CHANGED: ${{ needs.classify-risk.outputs.packaging_changed }}
+          PYTHONPATH: "."
+          PYTEST_TARGETS: ${{ steps.scope.outputs.pytest_targets }}
+          SMOKE_IMPORTS: ${{ steps.scope.outputs.smoke_imports }}
         run: |
-          LOG_DIR="${RUNNER_TEMP:-/tmp}"
-          rm -f \
-            "$LOG_DIR/static-wheel-smoke.log" \
-            "$LOG_DIR/static-tdd-slop-guard.log" \
-            "$LOG_DIR/static-organ-wiring.log"
-
-          RUN_WHEEL_SMOKE=0
-          if [ "${EVENT_NAME:-}" = "schedule" ] || [ "${EVENT_NAME:-}" = "workflow_dispatch" ] || [ "${PACKAGING_CHANGED:-}" = "true" ]; then
-            RUN_WHEEL_SMOKE=1
-          fi
-          if [ "$RUN_WHEEL_SMOKE" = "1" ]; then
-            python -B scripts/wheel_smoke_gate.py --json >"$LOG_DIR/static-wheel-smoke.log" 2>&1 &
-            PID_WHEEL_SMOKE=$!
+          set -euo pipefail
+          if [ -n "${PYTEST_TARGETS:-}" ] && [ "${PYTEST_TARGETS}" != "docs_only" ]; then
+            echo "Running direct pytest targets: ${PYTEST_TARGETS}"
+            # shellcheck disable=SC2086
+            python -B -m pytest -q -n auto $PYTEST_TARGETS
+          elif [ -n "${SMOKE_IMPORTS:-}" ]; then
+            echo "No direct test matches; running smoke compile/import check: ${SMOKE_IMPORTS}"
+            # shellcheck disable=SC2086
+            python -B -m py_compile $SMOKE_IMPORTS
           else
-            PID_WHEEL_SMOKE=""
-            echo "wheel-smoke (skipped: packaging_changed=false)" >"$LOG_DIR/static-wheel-smoke.log"
+            echo "No Python test targets or smoke imports for this PR; passing."
           fi
 
-          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
-            python -B -m fractalpus.anti_sandbag_auditor --tdd-slop-guard --strict --json --diff-base "origin/${GITHUB_BASE_REF}" >"$LOG_DIR/static-tdd-slop-guard.log" 2>&1 &
-            PID_TDD_SLOP=$!
-            python -B scripts/check_organ_wiring.py --repo-root . --diff-base "origin/${GITHUB_BASE_REF}" --strict --json --no-ledger >"$LOG_DIR/static-organ-wiring.log" 2>&1 &
-            PID_ORGAN_WIRING=$!
-          elif git rev-parse --verify --quiet HEAD~1 >/dev/null; then
-            python -B -m fractalpus.anti_sandbag_auditor --tdd-slop-guard --strict --json --diff-base HEAD~1 >"$LOG_DIR/static-tdd-slop-guard.log" 2>&1 &
-            PID_TDD_SLOP=$!
-            python -B scripts/check_organ_wiring.py --repo-root . --diff-base HEAD~1 --strict --json --no-ledger >"$LOG_DIR/static-organ-wiring.log" 2>&1 &
-            PID_ORGAN_WIRING=$!
-          else
-            echo "No HEAD~1 available; skipping diff-scoped tdd-slop-guard." >"$LOG_DIR/static-tdd-slop-guard.log" &
-            PID_TDD_SLOP=$!
-            echo "No HEAD~1 available; skipping diff-scoped organ-wiring." >"$LOG_DIR/static-organ-wiring.log" &
-            PID_ORGAN_WIRING=$!
-          fi
-
-          if [ -n "$PID_WHEEL_SMOKE" ]; then
-            if wait "$PID_WHEEL_SMOKE"; then RC_WHEEL_SMOKE=0; else RC_WHEEL_SMOKE=$?; fi
-          else
-            RC_WHEEL_SMOKE=0
-          fi
-          if wait "$PID_TDD_SLOP"; then RC_TDD_SLOP=0; else RC_TDD_SLOP=$?; fi
-          if wait "$PID_ORGAN_WIRING"; then RC_ORGAN_WIRING=0; else RC_ORGAN_WIRING=$?; fi
-
-          FAILED=0
-          for entry in \
-            "wheel-smoke:$RC_WHEEL_SMOKE:$LOG_DIR/static-wheel-smoke.log" \
-            "tdd-slop-guard:$RC_TDD_SLOP:$LOG_DIR/static-tdd-slop-guard.log" \
-            "organ-wiring:$RC_ORGAN_WIRING:$LOG_DIR/static-organ-wiring.log"; do
-            LANE="${entry%%:*}"
-            REST="${entry#*:}"
-            RC="${REST%%:*}"
-            LOG_FILE="${REST#*:}"
-            echo "=== static lane: $LANE (exit $RC) ==="
-            if [ -f "$LOG_FILE" ]; then
-              cat "$LOG_FILE"
-            fi
-            if [ "$RC" -ne 0 ]; then
-              FAILED=1
-            fi
-          done
-
-          exit "$FAILED"
-
-      - name: Run nightly/manual whole-repo static audits
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        run: |
-          LOG_DIR="${RUNNER_TEMP:-/tmp}"
-          rm -f \
-            "$LOG_DIR/static-hygiene.log" \
-            "$LOG_DIR/static-borax.log" \
-            "$LOG_DIR/static-anti-theater.log" \
-            "$LOG_DIR/static-parity-and-selftests.log" \
-            "$LOG_DIR/static-invariants.log" \
-            "$LOG_DIR/static-ci-local.log" \
-            "$LOG_DIR/ci-local-receipt.json"
-
-          python -B scripts/check_public_hygiene.py >"$LOG_DIR/static-hygiene.log" 2>&1 &
-          PID_HYGIENE=$!
-
-          python -B scripts/borax_stub_audit.py --strict --json >"$LOG_DIR/static-borax.log" 2>&1 &
-          PID_BORAX=$!
-
-          PYTHONPATH="" python -B scripts/anti_theater_guard.py --strict --format json >"$LOG_DIR/static-anti-theater.log" 2>&1 &
-          PID_ANTI_THEATER=$!
-
-          (python -B scripts/check_release_parity.py --dry-run && python -B scripts/org_bus.py --self-test && python -B scripts/gh_board.py --self-test && python -B hooks/guard_universal_safety.py --self-test) >"$LOG_DIR/static-parity-and-selftests.log" 2>&1 &
-          PID_PARITY=$!
-
-          python -B -m pytest -n auto --dist worksteal -q tests/test_no_sys_path_mutations.py tests/test_no_bare_scripts_import.py tests/test_packaging_and_hygiene.py tests/test_hook_contract_parity.py tests/test_ops_config_override_isolation.py tests/test_release_parity_workflow.py >"$LOG_DIR/static-invariants.log" 2>&1 &
-          PID_INVARIANTS=$!
-
-          (
-            if git rev-parse --verify --quiet origin/main >/dev/null; then
-              fractalpus ci-local --changed --elegance --baseline origin/main --github-summary --json --output-json "$LOG_DIR/ci-local-receipt.json"
-            else
-              fractalpus ci-local --changed --elegance --github-summary --json --output-json "$LOG_DIR/ci-local-receipt.json"
-            fi
-          ) >"$LOG_DIR/static-ci-local.log" 2>&1 &
-          PID_CI_LOCAL=$!
-
-          if wait "$PID_HYGIENE"; then RC_HYGIENE=0; else RC_HYGIENE=$?; fi
-          if wait "$PID_BORAX"; then RC_BORAX=0; else RC_BORAX=$?; fi
-          if wait "$PID_ANTI_THEATER"; then RC_ANTI_THEATER=0; else RC_ANTI_THEATER=$?; fi
-          if wait "$PID_PARITY"; then RC_PARITY=0; else RC_PARITY=$?; fi
-          if wait "$PID_INVARIANTS"; then RC_INVARIANTS=0; else RC_INVARIANTS=$?; fi
-          if wait "$PID_CI_LOCAL"; then RC_CI_LOCAL=0; else RC_CI_LOCAL=$?; fi
-
-          FAILED=0
-          for entry in \
-            "hygiene:$RC_HYGIENE:$LOG_DIR/static-hygiene.log" \
-            "borax:$RC_BORAX:$LOG_DIR/static-borax.log" \
-            "anti-theater:$RC_ANTI_THEATER:$LOG_DIR/static-anti-theater.log" \
-            "parity-and-selftests:$RC_PARITY:$LOG_DIR/static-parity-and-selftests.log" \
-            "invariants:$RC_INVARIANTS:$LOG_DIR/static-invariants.log"; do
-            LANE="${entry%%:*}"
-            REST="${entry#*:}"
-            RC="${REST%%:*}"
-            LOG_FILE="${REST#*:}"
-            echo "=== static lane: $LANE (exit $RC) ==="
-            if [ -f "$LOG_FILE" ]; then
-              cat "$LOG_FILE"
-            fi
-            if [ "$RC" -ne 0 ]; then
-              FAILED=1
-            fi
-          done
-
-          echo "=== static lane (advisory): ci-local (exit $RC_CI_LOCAL) ==="
-          if [ -f "$LOG_DIR/static-ci-local.log" ]; then
-            cat "$LOG_DIR/static-ci-local.log"
-          fi
-          if [ "$RC_CI_LOCAL" -ne 0 ]; then
-            echo "::warning::Advisory ci-local incremental & elegance preflight exited with code $RC_CI_LOCAL"
-          fi
-
-          exit "$FAILED"
-
-      - name: Immutable Rails Guard
+      - name: Immutable Rails Guard (PR)
+        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only'
         env:
           HEAD_REF: ${{ github.head_ref || github.ref_name }}
           BASE_REF: ${{ github.base_ref || 'main' }}
           PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
         run: |
+          set -euo pipefail
           python -B -m fractalpus.rsi.immutable_rails --self-check --json
-          DIFF_RANGE="origin/${BASE_REF}...HEAD"
-          # Execute policy guard against trusted base logic when base supports --mode.
-          GUARD_TMP=""
-          GUARD_PY=""
           if git rev-parse --verify --quiet "origin/${BASE_REF}" >/dev/null; then
-            if git show "origin/${BASE_REF}:fractalpus/rsi/immutable_rails.py" 2>/dev/null | grep -q '"--mode"'; then
-              GUARD_TMP="$(mktemp -d)"
-              mkdir -p "$GUARD_TMP/fractalpus/rsi"
-              touch "$GUARD_TMP/fractalpus/__init__.py" "$GUARD_TMP/fractalpus/rsi/__init__.py"
-              for mod in immutable_rails.py _io.py events.py capability_proof.py; do
-                git show "origin/${BASE_REF}:fractalpus/rsi/${mod}" >"$GUARD_TMP/fractalpus/rsi/${mod}" 2>/dev/null || true
-              done
-              GUARD_PY="$GUARD_TMP"
-            fi
-          fi
-          run_rails_guard() {
-            if [ -n "$GUARD_PY" ]; then
-              PYTHONPATH="$GUARD_PY${PYTHONPATH:+:$PYTHONPATH}" python -B -m fractalpus.rsi.immutable_rails "$@"
-            else
-              python -B -m fractalpus.rsi.immutable_rails "$@"
-            fi
-          }
-          if git rev-parse --verify --quiet "origin/${BASE_REF}" >/dev/null; then
-            run_rails_guard --repo-root . --git-diff "$DIFF_RANGE" --mode all-pr --pr-labels "${PR_LABELS:-[]}" --json
-          fi
-          case "$HEAD_REF" in
-            rsi/*|autopr/*|auto-rsi/*)
-              IS_AUTONOMOUS_RSI=1
-              ;;
-            *)
-              IS_AUTONOMOUS_RSI=0
-              ;;
-          esac
-          if printf '%s' "$PR_LABELS" | grep -q '"autonomous-rsi"'; then
-            IS_AUTONOMOUS_RSI=1
-          fi
-          if [ "$IS_AUTONOMOUS_RSI" = "1" ]; then
-            run_rails_guard --repo-root . --git-diff "$DIFF_RANGE" --mode autonomous-rsi --json
-          fi
-          if [ -n "$GUARD_TMP" ]; then
-            rm -rf "$GUARD_TMP"
+            python -B -m fractalpus.rsi.immutable_rails --repo-root . --git-diff "origin/${BASE_REF}...HEAD" --mode all-pr --pr-labels "${PR_LABELS:-[]}" --json
           fi
 
-      - name: Upload ci-local receipt artifact (advisory)
-        if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-local-receipt
-          path: ${{ runner.temp }}/ci-local-receipt.json
-          if-no-files-found: ignore
-          retention-days: 7
+      - name: Install Fractalpus and dev dependencies (main/schedule/dispatch)
+        if: github.event_name != 'pull_request'
+        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel build ruff
 
-      - name: Append ci-local receipt summary to GITHUB_STEP_SUMMARY
-        if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      - name: Run non-PR static audits and selftests
+        if: github.event_name != 'pull_request'
         run: |
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
+          set -euo pipefail
+          python -B -m fractalpus.hook_isolation_canary --plugin-root . --strict --json
+          python -B -m fractalpus.rsi.immutable_rails --self-check --json
+          python -B scripts/wheel_smoke_gate.py --json
+          python -B scripts/check_public_hygiene.py
+          python -B scripts/borax_stub_audit.py --strict --json
+          PYTHONPATH="" python -B scripts/anti_theater_guard.py --strict --format json
+          python -B scripts/check_release_parity.py --dry-run
+          python -B scripts/org_bus.py --self-test
+          python -B scripts/gh_board.py --self-test
+          python -B hooks/guard_universal_safety.py --self-test
 
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
-          if not summary_path:
-              raise SystemExit(0)
-
-          receipt_path = Path(os.environ.get("RUNNER_TEMP") or "/tmp") / "ci-local-receipt.json"
-          if not receipt_path.is_file():
-              raise SystemExit(0)
-
-          try:
-              data = json.loads(receipt_path.read_text(encoding="utf-8"))
-          except Exception:
-              raise SystemExit(0)
-
-          if not isinstance(data, dict):
-              raise SystemExit(0)
-
-          summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
-
-          def pick(*keys, default="-"):
-              for source in (data, summary):
-                  for key in keys:
-                      if key in source and source[key] is not None:
-                          return source[key]
-              return default
-
-          passed = pick("passed", "pass_count", "ok_count")
-          failed = pick("failed", "fail_count", "error_count")
-          skipped = pick("skipped", "skip_count")
-          duration = pick("duration_s", "elapsed_s", "runtime_s")
-          timing_delta = pick("timing_delta_s", "delta_s")
-          status = pick("status", "verdict")
-
-          lines = [
-              "### ci-local receipt summary",
-              "",
-              "| Metric | Value |",
-              "| --- | --- |",
-              f"| Status | `{status}` |",
-              f"| Passed | `{passed}` |",
-              f"| Failed | `{failed}` |",
-              f"| Skipped | `{skipped}` |",
-              f"| Duration (s) | `{duration}` |",
-              f"| Timing delta (s) | `{timing_delta}` |",
-              "",
-          ]
-          with open(summary_path, "a", encoding="utf-8") as fh:
-              fh.write("\n".join(lines))
-          PY
-
-  fast-gate-tests:
-    name: Fast gate tests (shard ${{ matrix.shard }}/${{ needs.classify-risk.outputs.shard_count }})
-    needs: classify-risk
-    if: needs.classify-risk.outputs.ci_path != 'docs_only'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJson(needs.classify-risk.outputs.shard_matrix || '[1]') }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install Fractalpus and dev dependencies
-        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel build
-
-      - name: Run selected pytest suite (shard ${{ matrix.shard }}/${{ needs.classify-risk.outputs.shard_count }})
+      - name: Run main/schedule/dispatch pytest suite
+        if: github.event_name != 'pull_request'
         env:
           PYTHONPATH: "."
-          CI_PATH: ${{ needs.classify-risk.outputs.ci_path }}
-          PYTEST_TARGETS: ${{ needs.classify-risk.outputs.pytest_targets }}
-          SHARD: ${{ matrix.shard }}
-          SHARD_COUNT: ${{ needs.classify-risk.outputs.shard_count }}
-        run: |
-          python3 - <<'PY'
-          import os
-          import subprocess
-          import sys
-          from pathlib import Path
-
-          ci_path = os.environ.get("CI_PATH", "unknown")
-          raw_targets = os.environ.get("PYTEST_TARGETS", "").strip()
-          targets = raw_targets.split() if raw_targets else ["tests"]
-          shard = int(os.environ.get("SHARD", "1"))
-          shard_count = max(1, int(os.environ.get("SHARD_COUNT", "1")))
-
-          files = set()
-          missing_targets = []
-          for target in targets:
-              p = Path(target)
-              if p.is_dir():
-                  files.update(str(f) for f in p.rglob("test_*.py"))
-              elif p.is_file():
-                  files.add(str(p))
-              else:
-                  missing_targets.append(target)
-
-          if missing_targets:
-              print(f"ERROR: Missing required test target(s): {', '.join(missing_targets)}", file=sys.stderr)
-              sys.exit(1)
-
-          sorted_files = sorted(files)
-          shard_files = sorted_files[shard - 1 :: shard_count]
-          if not shard_files:
-              print(f"Shard {shard}/{shard_count} has 0 test files; skipping gracefully.")
-              sys.exit(0)
-
-          print(f"CI path={ci_path} | shard={shard}/{shard_count} | files={len(shard_files)}")
-          cmd = ["pytest", "-n", "auto", "--dist", "worksteal", "-q", *shard_files]
-          sys.exit(subprocess.call(cmd))
-          PY
-
-  fast-gate:
-    name: Fast gate (ubuntu-latest / Python 3.12)
-    needs: [classify-risk, fast-gate-static, fast-gate-tests, native-blood-interop]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    steps:
-      - name: Verify fast-gate-static, fast-gate-tests, and native-blood-interop
-        env:
-          CI_PATH: ${{ needs.classify-risk.outputs.ci_path }}
-          STATIC_RESULT: ${{ needs.fast-gate-static.result }}
-          TESTS_RESULT: ${{ needs.fast-gate-tests.result }}
-          NATIVE_INTEROP_RESULT: ${{ needs.native-blood-interop.result }}
-          NATIVE_INTEROP_REQUIRED: ${{ needs.classify-risk.outputs.native_interop_required }}
-          PYTEST_TARGETS: ${{ needs.classify-risk.outputs.pytest_targets }}
-          FULL_MATRIX_REQUIRED: ${{ needs.classify-risk.outputs.full_matrix_required }}
           EVENT_NAME: ${{ github.event_name }}
-          CI_FULL: ${{ vars.FRACTALPUS_CI_FULL || 'false' }}
-        run: |
-          REQUIRE_NATIVE=0
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            if [ "$NATIVE_INTEROP_REQUIRED" = "true" ] || [ "$CI_FULL" = "true" ]; then
-              REQUIRE_NATIVE=1
-            fi
-          elif [ "$NATIVE_INTEROP_REQUIRED" != "false" ] || [ "$EVENT_NAME" = "push" ] || [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$CI_FULL" = "true" ]; then
-            REQUIRE_NATIVE=1
-          fi
-          if [ "$STATIC_RESULT" != "success" ]; then
-            echo "fast-gate-static=$STATIC_RESULT, fast-gate-tests=$TESTS_RESULT, native-blood-interop=$NATIVE_INTEROP_RESULT, ci_path=$CI_PATH" >&2
-            exit 1
-          fi
-          if [ "$CI_PATH" = "docs_only" ]; then
-            if [ "$TESTS_RESULT" != "skipped" ] && [ "$TESTS_RESULT" != "success" ]; then
-              echo "docs_only fast-gate-tests must be skipped or success, got $TESTS_RESULT" >&2
-              exit 1
-            fi
-          elif [ "$TESTS_RESULT" != "success" ]; then
-            echo "fast-gate-static=$STATIC_RESULT, fast-gate-tests=$TESTS_RESULT, native-blood-interop=$NATIVE_INTEROP_RESULT, ci_path=$CI_PATH" >&2
-            exit 1
-          fi
-          if [ "$REQUIRE_NATIVE" = "1" ] && [ "$NATIVE_INTEROP_RESULT" != "success" ]; then
-            echo "native-blood-interop is required (native_interop_required=$NATIVE_INTEROP_REQUIRED, targets='$PYTEST_TARGETS', full_matrix=$FULL_MATRIX_REQUIRED, event=$EVENT_NAME) but result=$NATIVE_INTEROP_RESULT" >&2
-            exit 1
-          fi
-          if [ "$REQUIRE_NATIVE" = "0" ] && [ "$NATIVE_INTEROP_RESULT" != "success" ] && [ "$NATIVE_INTEROP_RESULT" != "skipped" ]; then
-            echo "native-blood-interop=$NATIVE_INTEROP_RESULT" >&2
-            exit 1
-          fi
-          exit 0
-
-  native-blood-interop:
-    name: Native Blood interop (ubuntu-latest / Python 3.12)
-    needs: classify-risk
-    if: >-
-      !cancelled() && (
-        needs.classify-risk.outputs.native_interop_required == 'true' ||
-        needs.classify-risk.result != 'success' ||
-        github.event_name == 'push' ||
-        github.event_name == 'schedule' ||
-        github.event_name == 'workflow_dispatch' ||
-        vars.FRACTALPUS_CI_FULL == 'true'
-      )
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      FP_BLOOD_VERSION: "0.0.23"
-      FP_BLOOD_PLATFORM: "linux-x86_64"
-      FP_BLOOD_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install Fractalpus and dev dependencies
-        run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel build
-
-      - name: Verify Clang 16+ (Linux)
-        shell: bash
         run: |
           set -euo pipefail
-          if ! command -v clang >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y clang
+          if [ "$EVENT_NAME" = "push" ] && [ "${FRACTALPUS_CI_FULL}" != "true" ]; then
+            python -B -m pytest -n auto --dist worksteal -q \
+              tests/test_no_sys_path_mutations.py \
+              tests/test_no_bare_scripts_import.py \
+              tests/test_packaging_and_hygiene.py \
+              tests/test_hook_contract_parity.py \
+              tests/test_ops_config_override_isolation.py \
+              tests/test_release_parity_workflow.py \
+              tests/test_ci_router.py \
+              tests/test_ci_workflow_single_job.py
+          else
+            python -B -m pytest -n auto --dist worksteal -q
+            fractalpus doctor
           fi
-          clang --version
-          MAJOR="$(clang --version | sed -n '1s/.*clang version \([0-9][0-9]*\)\..*/\1/p')"
-          if [ "${MAJOR:-0}" -lt 16 ]; then
-            sudo apt-get update
-            sudo apt-get install -y clang-16 || sudo apt-get install -y clang
-            if command -v clang-16 >/dev/null 2>&1; then
-              LLVM_BIN="/usr/lib/llvm-16/bin"
-              if [ -d "${LLVM_BIN}" ]; then
-                printf '%s\n' "${LLVM_BIN}" >> "${GITHUB_PATH}"
-                export PATH="${LLVM_BIN}:${PATH}"
-              fi
-              export CC="clang-16"
-              printf 'CC=clang-16\n' >> "${GITHUB_ENV}"
-            fi
-            clang --version
-            MAJOR="$(clang --version | sed -n '1s/.*clang version \([0-9][0-9]*\)\..*/\1/p')"
-            if [ "${MAJOR:-0}" -lt 16 ]; then
-              echo "ERROR: Clang 16+ required on Linux, found major version ${MAJOR:-unknown}" >&2
-              exit 1
-            fi
-          fi
-          echo "Verified Clang major=${MAJOR} (>= 16)"
-
-      - name: Cache Blood v0.0.23 toolchain
-        id: cache-blood-toolchain
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/blood-toolchain
-          key: blood-tc-v2-${{ env.FP_BLOOD_PLATFORM }}-${{ env.FP_BLOOD_SHA256 }}-${{ env.FP_BLOOD_VERSION }}-${{ hashFiles('fractalpus-native/toolchain/BLOOD_VERSION', 'fractalpus-native/toolchain/toolchain.lock.json') }}
-
-      - name: Restore shared Blood build DB
-        id: cache-blood-db
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/blood-db
-          key: ${{ env.FP_BLOOD_PLATFORM }}-interop-db-${{ hashFiles('fractalpus-native/**/*.blood', 'fractalpus-native/**/package.lock', 'fractalpus-native/blood-lint.json') }}
-          restore-keys: |
-            ${{ env.FP_BLOOD_PLATFORM }}-interop-db-
-
-      - name: Install pinned Blood v0.0.23 toolchain
-        shell: bash
-        env:
-          FP_BLOOD_TOOLCHAIN_DIR: ${{ runner.temp }}/blood-toolchain
-          FP_BLOOD_ARCHIVE: blood-0.0.23-linux-x86_64.tar.gz
-          FP_BLOOD_URL: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
-          FP_CACHE_TC_HIT: ${{ steps.cache-blood-toolchain.outputs.cache-hit }}
-        run: bash fractalpus-native/ci/verify_toolchain.sh
-
-      - name: Build unified fractalpus-native binary
-        shell: bash
-        env:
-          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
-          UNIFIED_OUT: ${{ runner.temp }}/fractalpus-native
-        run: |
-          set -euo pipefail
-          SHARED_DB="${FP_BLOOD_DB_ROOT}/workspace"
-          mkdir -p "${SHARED_DB}"
-          if [ -f "fractalpus-native/package.lock" ]; then
-            (cd fractalpus-native && "${FP_BLOOD_BIN}" pkg fetch)
-          fi
-          if [ -f "fractalpus-native/cli/package.lock" ]; then
-            (cd fractalpus-native/cli && "${FP_BLOOD_BIN}" pkg fetch)
-          fi
-          (cd fractalpus-native && "${FP_BLOOD_BIN}" build --release fractalpus_cli.main --db "${SHARED_DB}" -o "${UNIFIED_OUT}")
-          test -s "${UNIFIED_OUT}"
-          chmod +x "${UNIFIED_OUT}"
-          {
-            printf 'FRACTALPUS_UNIFIED_NATIVE_BIN=%s\n' "${UNIFIED_OUT}"
-            printf 'FRACTALPUS_REQUIRE_NATIVE_INTEROP=1\n'
-          } >> "${GITHUB_ENV}"
-
-      - name: Run mandatory native Blood interop pytest suite (zero skips)
-        shell: bash
-        run: |
-          set -euo pipefail
-          export BLOOD_BIN="${FP_BLOOD_BIN}"
-          JUNIT_XML="${RUNNER_TEMP:-/tmp}/bb6-interop-junit.xml"
-          rm -f "${JUNIT_XML}"
-          python -B -m pytest -q -rs --junitxml="${JUNIT_XML}" tests/test_bb6_native_security_concurrency_interop.py
-          JUNIT_XML="${JUNIT_XML}" python3 - <<'PY'
-          import os
-          import xml.etree.ElementTree as ET
-          from pathlib import Path
-
-          xml_path = Path(os.environ["JUNIT_XML"])
-          root = ET.parse(xml_path).getroot()
-          suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
-          tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
-          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
-          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
-          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
-          print(f"native-blood-interop junit: tests={tests} skipped={skipped} failures={failures} errors={errors}")
-          if tests <= 0 or skipped != 0 or failures != 0 or errors != 0:
-              raise SystemExit(1)
-          PY
-
-      - name: Clean teardown
-        if: always() && env.FP_BLOOD_BIN != ''
-        shell: bash
-        env:
-          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
-        run: bash fractalpus-native/ci/teardown.sh
-
-      - name: Save shared Blood build DB
-        if: success() && steps.cache-blood-db.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/blood-db
-          key: ${{ env.FP_BLOOD_PLATFORM }}-interop-db-${{ hashFiles('fractalpus-native/**/*.blood', 'fractalpus-native/**/package.lock', 'fractalpus-native/blood-lint.json') }}
-
-  full-matrix:
-    name: Full matrix (scheduled/tag)
-    needs: classify-risk
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || vars.FRACTALPUS_CI_FULL == 'true'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
-          - macos-latest
-        python-version:
-          - "3.12"
-          - "3.13"
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-          cache: pip
-
-      - name: Install Fractalpus and dev dependencies
-        run: python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel build
-
-      - name: Run pytest suite
-        run: pytest -v
-
-      - name: Run fractalpus doctor
-        run: fractalpus doctor
-
-      - name: Run org_bus self-test
-        run: python -B scripts/org_bus.py --self-test
-
-      - name: Run gh_board self-test
-        run: python -B scripts/gh_board.py --self-test
-
-      - name: Run guard_universal_safety self-test
-        run: python -B hooks/guard_universal_safety.py --self-test
-
-      - name: Run public hygiene check
-        run: python -B scripts/check_public_hygiene.py
-

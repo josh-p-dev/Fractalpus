@@ -101,9 +101,9 @@ Before touching any source file, bind institutional memory and compute provably 
    fractalpus recover-intent plan --repo-root . --audit-json .ops/intent_archaeology/audit_report.json --parent-cid <CID> --json
    ```
    - Reuses `fractalpus.architect.wave_compiler.compile_parallel_wave` + AST conflict cones + Stage-0 Strangler-Fig pre-splits + fail-closed disjointness verification (`0` glob overlaps).
-   - Routes automatically by `topology.sniper_max_files` (default `20`):
-     - `<= 20` files & single subsystem -> **1-Hop Sniper (`sniper`)**
-     - `> 20` files or multi-subsystem -> **Strict 4-Tier (`L1 -> L2 -> Mode A L3 -> /swarm`)**
+   - Routes dynamically via 3-Pillar Intelligence (coupling, blast radius, and architectural novelty judged by S1/S2 — zero arbitrary file-count cutoffs, `#3692`):
+     - Isolated single-subsystem or safe disjoint work -> **1-Hop Sniper (`sniper`)**
+     - Coupled multi-subsystem or architecturally novel work -> **Strict 4-Tier (`L1 -> L2 -> Mode A L3 -> /swarm`)**
    - Runs `verify_public_plan_airgap` fail-closed before emitting `.ops/intent_archaeology/ACTION_PLAN.json` and `.ops/intent_archaeology/MANIFEST_EXECUTION_WAVE.json`.
    - **Optional Public-Safe Issue Minting:** Once airgap passes, mint clean first-principles Epics & Sub-Issues via `fractalpus board` / `/gh-portal` (or `fractalpus recover-intent run --mint-issues`) — **ZERO raw prompt leaks**.
 

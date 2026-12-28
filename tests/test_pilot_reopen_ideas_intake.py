@@ -112,21 +112,30 @@ Already implemented and live.
 def test_fixture_repo_ingests_five_hypotheses_idempotently(tmp_path: Path) -> None:
     repo = _build_fixture_repo(tmp_path)
 
+    expected_sources = {
+        "docs/adr/0001-rust-hook-rewrite.md",
+        "docs/adr/0002-batch-reranker.md",
+        "docs/decisions/0003-full-context-indexing.md",
+        "src/cache.py",
+        "src/worker.ts",
+    }
+
     first = scan_and_ingest(repo, use_s2=False)
-    assert first.mined_count == 5
-    assert first.ingested_count == 5
+    assert first.mined_count == len(expected_sources)
+    assert first.ingested_count == len(expected_sources)
     assert first.skipped_existing_count == 0
     assert first.source_counts == {"adr": 3, "todo_blocked": 2, "graveyard": 0}
-    assert len(first.hypothesis_ids) == 5
+    assert {idea.source_path for idea in first.ideas} == expected_sources
+    assert len(set(first.hypothesis_ids)) == len(first.hypothesis_ids)
 
     store_file = repo / DEFAULT_STORE_REL
     assert store_file.is_file()
     first_lines = store_file.read_text(encoding="utf-8").splitlines()
-    assert len(first_lines) == 5
+    assert len(first_lines) == first.ingested_count
 
     reg = ReopenRadarRegistry(repo_root=repo)
     hypotheses = reg.list_all()
-    assert len(hypotheses) == 5
+    assert {h.metadata["source_path"] for h in hypotheses} == expected_sources
     for hyp in hypotheses:
         assert hyp.status == "dormant"
         assert len(hyp.conditions) >= 1
@@ -135,11 +144,11 @@ def test_fixture_repo_ingests_five_hypotheses_idempotently(tmp_path: Path) -> No
 
     # Re-run must be strictly idempotent: zero new records, zero duplicates.
     second = scan_and_ingest(repo, use_s2=False)
-    assert second.mined_count == 5
+    assert second.mined_count == first.mined_count
     assert second.ingested_count == 0
-    assert second.skipped_existing_count == 5
+    assert second.skipped_existing_count == first.ingested_count
     second_lines = store_file.read_text(encoding="utf-8").splitlines()
-    assert len(second_lines) == 5
+    assert len(second_lines) == len(first_lines)
 
 
 def test_mined_numeric_predicate_triggers_reopen_radar_evaluate(tmp_path: Path) -> None:

@@ -29,7 +29,7 @@ from fractalpus import portal_composer
 from fractalpus.cul.cerebellum_daemon import CerebellumDistillerDaemon
 from fractalpus.intel.provider_router import select_provider_route
 from fractalpus.smartscripts import hybrid_workflow_compiler
-from fractalpus.smartscripts import scar_mutant_parity_bench as scar_shim
+from benchmarks.smartscripts import scar_mutant_parity_bench as scar_shim
 from fractalpus.smartscripts._primitives import InputParamSpec
 from fractalpus.smartscripts.auto_composer import (
     compose_portal_plan,

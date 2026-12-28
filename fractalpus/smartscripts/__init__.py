@@ -20,7 +20,6 @@ _SUBMODULES: frozenset[str] = frozenset(
         "jev_s1_adapter",
         "miner",
         "mixins",
-        "ops_autopilot",
         "ops_pack",
         "recorder",
         "runtime",
@@ -192,12 +191,6 @@ _SYMBOL_TO_SUBMODULE: dict[str, str] = {
     "run_merge_train_autopilot": "ops_pack",
     "run_ops_pack_skill": "ops_pack",
     "run_shift_hygiene_reaper": "ops_pack",
-    # ops_autopilot
-    "VALID_MODES": "ops_autopilot",
-    "DEFAULT_LATENCY_BUDGET_MS": "ops_autopilot",
-    "run_milestone_release_check": "ops_autopilot",
-    "run_autopilot_cycle": "ops_autopilot",
-    "build_parser": "ops_autopilot",
     # subplaybook
     "SubPlaybookCache": "subplaybook",
     "SubPlaybookComposer": "subplaybook",

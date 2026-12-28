@@ -17,7 +17,7 @@ import pytest
 
 from fractalpus.commands import discover_commands, get_command_spec
 from fractalpus.commands import smartscript_bench_cmd as bench_cli
-from fractalpus.smartscripts import scar_mutant_parity_bench as bench
+from benchmarks.smartscripts import scar_mutant_parity_bench as bench
 
 
 def _valid_payload(**overrides: Any) -> dict[str, Any]:

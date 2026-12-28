@@ -12,6 +12,8 @@ import tempfile
 import time
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 DEFAULT_COOLDOWN_SECONDS: float = 900.0
 DEFAULT_STATE_REL_PATH: Path = Path(".ops") / "proprioception_state.json"
 DEFAULT_RSI_EVENTS_REL_PATH: Path = Path(".ops") / "rsi" / "events.jsonl"
@@ -279,6 +281,7 @@ def _default_transport(
                 text=True,
                 timeout=30,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             return {
                 "ok": proc.returncode == 0,
@@ -309,6 +312,7 @@ def _default_tidy_runner() -> dict[str, Any]:
             text=True,
             timeout=60,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         return {
             "ok": proc.returncode == 0,

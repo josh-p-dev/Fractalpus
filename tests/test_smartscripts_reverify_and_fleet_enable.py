@@ -589,14 +589,3 @@ def test_schema_default_dry_run_executes_live_and_records_cerebellum_trajectory(
     assert "Users" not in recorded_argv[0]
 
 
-def test_scar_mutant_parity_bench_lazy_shim_delegates_to_benchmarks() -> None:
-    import benchmarks.smartscripts.scar_mutant_parity_bench as real_bench
-    from fractalpus.smartscripts import scar_mutant_parity_bench as shim
-
-    assert shim.DEFAULT_MUTATION_THRESHOLD == real_bench.DEFAULT_MUTATION_THRESHOLD
-    assert shim.evaluate_scar_contract is real_bench.evaluate_scar_contract
-    assert shim.run_scar_mutation_check is real_bench.run_scar_mutation_check
-    assert "evaluate_scar_contract" in dir(shim)
-    assert "run_scar_mutation_check" in dir(shim)
-
-

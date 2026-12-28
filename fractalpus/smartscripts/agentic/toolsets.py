@@ -24,6 +24,7 @@ from fractalpus.smartscripts.jev_s1_adapter import (
     ALLOWED_WIRE_TYPES,
     ask_s1_pack,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "ToolSpec",
@@ -264,6 +265,7 @@ def default_curiosity_toolset(
             text=True,
             timeout=15,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode != 0:
             return {
@@ -297,6 +299,7 @@ def default_curiosity_toolset(
             text=True,
             timeout=15,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode != 0:
             return {

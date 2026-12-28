@@ -7,6 +7,7 @@ optional doctrine grounding, and canonical SHA-256 receipt signing.
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
@@ -119,7 +120,7 @@ class SmartScriptRunReceipt:
         }
 
 
-class SmartScript:
+class SmartScript(ABC):
     """Base class for composable, caller-independent 3-gear Fractalpus SmartScripts.
 
     Caller independence is foundational: every :class:`SmartScript` executes
@@ -394,6 +395,7 @@ class SmartScript:
         }
         return verdict
 
+    @abstractmethod
     def run(self, ctx: dict[str, Any]) -> dict[str, Any]:
         """Execute core SmartScript logic. Subclasses must override."""
         raise NotImplementedError("Subclasses must implement run(ctx)")

@@ -497,14 +497,324 @@ def test_3380_placebo_demotion_despite_high_uncertainty_third_arm(tmp_path: Path
         placebo_arm_id=placebo,
         negative_ledger_path=ledger_path,
     )
+    # Record the noisy third arm FIRST at 0.99 (n=1, wide CS) so it is the global
+    # leader and cannot separate weak, forcing placebo-only elimination.
+    racer.record(noisy, 0.99)
     for _ in range(30):
         racer.record(placebo, 0.92)
         racer.record(weak, 0.08)
-    # Third arm has only 1 high-variance observation; weak must still be demoted by placebo.
-    racer.record(noisy, 0.50)
 
     assert weak in racer.eliminated_arms
     entries = load_negative_ledger(ledger_path, verify=True)
     assert any(e.arm_id == weak and e.beaten_by_placebo for e in entries)
+
+
+def test_p1_1_mixed_legacy_and_8tuple_scorecards_lookup_and_overlays(tmp_path: Path) -> None:
+    from fractalpus.specialization.models import RoleOutcomeEventV1, RoleScorecardV1
+    from fractalpus.specialization.overlays import _overlay_outcome_stats
+    from fractalpus.specialization.selector import _lookup_scorecard
+    from fractalpus.specialization.store import SpecializationStore
+
+    store = SpecializationStore(tmp_path / "spec", resolve_worktree=False, auto_evolve=False)
+    legacy_card = RoleScorecardV1(
+        role_id="builder",
+        prompt_sha256="sha1",
+        task_family="security",
+        n_attempts=2,
+        n_verified=1,
+    )
+    attr_event = RoleOutcomeEventV1(
+        event_id="ev-attr-1",
+        outcome_link_id="link-1",
+        receipt_id="rcpt-1",
+        conversation_id="cid-attr-1",
+        role_id="builder",
+        overlay_ids=("sec-hardening",),
+        prompt_sha256="sha2",
+        task_family="security",
+        verified_pass=True,
+        first_pass_merge=True,
+        ci_passed=True,
+        independent_verifier_passed=True,
+        utilized_behavior_verified=True,
+        persona_pair_id="pairA",
+        position_slot="a_2",
+        overlay_id="sec-hardening",
+        squad_id="sec-squad",
+        semantic_task_family="security",
+    )
+    store.ingest_outcome_event(attr_event)
+    scorecards = store.load_scorecards()
+    scorecards[("builder", "sha1", "security")] = legacy_card
+
+    found = _lookup_scorecard(scorecards, "builder", "sha2", "security")
+    assert found is not None
+    assert found.role_id == "builder"
+
+    n_ov, rate_ov = _overlay_outcome_stats("sec-hardening", [], scorecards)
+    assert n_ov == 1
+    assert rate_ov == 1.0
+
+
+def test_p1_2_multi_squad_replace_role_outcome_preserves_both_squads(tmp_path: Path) -> None:
+    from fractalpus.bus_cells.routing_telemetry_cell import _replace_role_outcome
+    from fractalpus.specialization.models import RoleOutcomeEventV1
+    from fractalpus.specialization.store import SpecializationStore
+
+    store = SpecializationStore(tmp_path / "spec", resolve_worktree=False, auto_evolve=False)
+    ev_a = RoleOutcomeEventV1(
+        event_id="ev-a",
+        outcome_link_id="l-a",
+        receipt_id="r-a",
+        conversation_id="cid-a",
+        role_id="builder",
+        overlay_ids=("ov-a",),
+        prompt_sha256="shared-sha",
+        task_family="security",
+        verified_pass=True,
+        utilized_behavior_verified=True,
+        persona_pair_id="pair-a",
+        position_slot="a_1",
+        overlay_id="ov-a",
+        squad_id="squad-alpha",
+        semantic_task_family="security",
+    )
+    ev_b = RoleOutcomeEventV1(
+        event_id="ev-b",
+        outcome_link_id="l-b",
+        receipt_id="r-b",
+        conversation_id="cid-b",
+        role_id="builder",
+        overlay_ids=("ov-b",),
+        prompt_sha256="shared-sha",
+        task_family="security",
+        verified_pass=False,
+        utilized_behavior_verified=True,
+        persona_pair_id="pair-b",
+        position_slot="a_1",
+        overlay_id="ov-b",
+        squad_id="squad-beta",
+        semantic_task_family="security",
+    )
+    _replace_role_outcome(store, ev_a, {"outcome_verified": True})
+    _replace_role_outcome(store, ev_b, {"outcome_verified": True})
+    cards = store.load_scorecards()
+    squad_ids = {sc.squad_id for sc in cards.values()}
+    assert squad_ids == {"squad-alpha", "squad-beta"}
+
+
+def test_p1_3_lock_timeout_never_overwrites_racer_and_concurrent_rmw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from fractalpus.bus.retire import _record_active_bai_and_specialist_memory_on_retire
+
+    ops_dir = tmp_path / ".ops"
+    racer_path = ops_dir / "specialization" / "bai_racer_state.json"
+    arm = "pair1|a_2|security"
+    initial = NormalMixtureBAIRacer([arm], enforce_placebo=True)
+    for _ in range(5):
+        initial.record(arm, 0.9)
+    initial.save(racer_path)
+
+    def _boom_load(*_args: object, **_kwargs: object) -> NormalMixtureBAIRacer:
+        raise TimeoutError("simulated lock timeout")
+
+    monkeypatch.setattr(NormalMixtureBAIRacer, "_load_unlocked", classmethod(_boom_load))
+    res = _record_active_bai_and_specialist_memory_on_retire(
+        target_ops=ops_dir,
+        cid="cid-timeout",
+        role_val="builder",
+        gear_val="active",
+        task_family="security",
+        overlay_ids=["ov1"],
+        squad_id="sq1",
+        hat_ids=[],
+        specialist_id="builder:ov1",
+        evidence={"outcome_verified": True, "reward_scalar": 0.1},
+        five_state="VERIFIED_PASS",
+        persona_pair_id="pair1",
+        position_slot="a_2",
+    )
+    assert res["bai_racer_updated"] is False
+    monkeypatch.undo()
+    reloaded = NormalMixtureBAIRacer.load(racer_path)
+    assert reloaded._arms[arm].n == 5
+
+    # Concurrent two-writer RMW regression test
+    def _writer(prefix: str) -> None:
+        for i in range(5):
+            NormalMixtureBAIRacer.update_atomic(
+                racer_path,
+                lambda r, idx=i: r.record(arm, 0.8, observation_id=f"{prefix}-{idx}"),
+            )
+
+    t1 = threading.Thread(target=_writer, args=("w1",))
+    t2 = threading.Thread(target=_writer, args=("w2",))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    final = NormalMixtureBAIRacer.load(racer_path)
+    assert final._arms[arm].n == 15
+
+
+def test_p1_4_bai_partitions_comparisons_by_seat_and_task_family() -> None:
+    docs_arm = "pairA|a_2|docs"
+    sec_arm = "pairA|a_2|security"
+    racer = NormalMixtureBAIRacer([docs_arm, sec_arm], sigma=0.1, enforce_placebo=False)
+    for _ in range(20):
+        racer.record(docs_arm, 0.95)
+    racer.record(sec_arm, 0.10)
+    assert sec_arm not in racer.eliminated_arms
+    assert sec_arm in racer.active_arms
+
+
+def test_p1_5_and_6_utilization_veto_and_placebo_precedence(tmp_path: Path) -> None:
+    from fractalpus.bus.retire import (
+        _has_utilization_veto,
+        _record_active_bai_and_specialist_memory_on_retire,
+        _resolve_role_outcome_attribution,
+    )
+
+    assert _has_utilization_veto({"utilized_behavior_verified": False}) is True
+    assert _has_utilization_veto({"done_sentinel_data": {"utilization": {"utilized_behavior_verified": False}}}) is True
+    assert _has_utilization_veto({"utilized_behavior_verified": True}) is False
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    vetoed = _record_active_bai_and_specialist_memory_on_retire(
+        target_ops=ops_dir,
+        cid="cid-veto",
+        role_val="builder",
+        gear_val="active",
+        task_family="security",
+        overlay_ids=["ov1"],
+        squad_id="sq1",
+        hat_ids=[],
+        specialist_id="builder:ov1",
+        evidence={"outcome_verified": True, "reward_scalar": 1.0},
+        five_state="VERIFIED_PASS",
+        persona_pair_id="pair1",
+        position_slot="a_2",
+        utilized_behavior_verified=False,
+    )
+    assert vetoed["bai_racer_updated"] is False
+    assert vetoed["bai_racer_skipped_reason"] == "utilized_behavior_vetoed"
+
+    attr_rejected = _record_active_bai_and_specialist_memory_on_retire(
+        target_ops=ops_dir,
+        cid="cid-rej",
+        role_val="builder",
+        gear_val="active",
+        task_family="general",
+        overlay_ids=[],
+        squad_id="",
+        hat_ids=[],
+        specialist_id="builder",
+        evidence={"outcome_verified": True, "reward_scalar": 1.0},
+        five_state="VERIFIED_PASS",
+        attribution_rejected=True,
+    )
+    assert attr_rejected["bai_racer_updated"] is False
+    assert attr_rejected["bai_racer_skipped_reason"] == "attribution_rejected"
+
+    placebo_attr = _resolve_role_outcome_attribution(
+        card={"selection_arm": "placebo", "task_family": "general"},
+        pre_dispatch_binding={},
+        squad_overlay={},
+        ctx={},
+        done_data=None,
+        owned_globs=(),
+        role_val="builder",
+        level_val="L3",
+        slot="a_2",
+        resolved_wave_id="w1",
+    )
+    assert placebo_attr["is_placebo"] is True
+    assert placebo_attr["persona_pair_id"] == "placebo"
+
+
+def test_p1_7_8_and_p2_oracle_model_honesty_and_case_coverage(tmp_path: Path) -> None:
+    from fractalpus.specialization.live_persona_oracle import (
+        SeededFlawCase,
+        _live_synthesis_call,
+        run_table2_persona_sensitivity_pilot,
+    )
+
+    seen_kwargs: dict[str, object] = {}
+
+    class _FakeClient:
+        def ask_text(self, _prompt: str, **kwargs: object) -> object:
+            seen_kwargs.update(kwargs)
+            return type("R", (), {"ok": True, "text": "ok", "model": "m1"})()
+
+    pairs = stratified_persona_pairs(n_pairs=2)
+    cases = [
+        SeededFlawCase("c1", "security", "auth", "bypass", "p1"),
+        SeededFlawCase("c2", "security", "auth", "bypass", "p2"),
+    ]
+    _live_synthesis_call(
+        _FakeClient(),
+        pairs[0],
+        cases[0],
+        "sys",
+        "usr",
+        target_model="m1",
+    )
+    assert seen_kwargs.get("use_cache") is False
+
+    # Duplicate arm IDs rejected
+    with pytest.raises(ValueError, match="Duplicate arm_id"):
+        run_table2_persona_sensitivity_pilot(
+            pairs=[pairs[0], pairs[0]],
+            cases=cases,
+            k_repeats=2,
+            receipt_path=tmp_path / "dup.json",
+            allow_live_clients=False,
+        )
+
+    # Mixed models without target_model flagged as MODEL_MISMATCH
+    res_mixed = run_table2_persona_sensitivity_pilot(
+        pairs=pairs,
+        cases=cases,
+        k_repeats=2,
+        receipt_path=tmp_path / "mixed.json",
+        allow_live_clients=False,
+        synthesis_runner=lambda p, _c, _s, _u: {
+            "ok": True,
+            "text": "ok",
+            "model": "model-a" if p.arm_id == pairs[0].arm_id else "model-b",
+        },
+        jev_scorer=lambda p, _c, _t: {"ok": True, "score": 0.9 if p.arm_id == pairs[0].arm_id else 0.2},
+    )
+    assert res_mixed["model_mismatch"] is True
+    assert res_mixed["valid"] is False
+
+    # Missing model ID on scored call flagged as MODEL_MISMATCH
+    res_missing = run_table2_persona_sensitivity_pilot(
+        pairs=pairs,
+        cases=cases,
+        k_repeats=2,
+        receipt_path=tmp_path / "missing_model.json",
+        allow_live_clients=False,
+        synthesis_runner=lambda _p, _c, _s, _u: {"ok": True, "text": "ok", "model": ""},
+        jev_scorer=lambda _p, _c, _t: {"ok": True, "score": 0.8},
+    )
+    assert res_missing["model_mismatch"] is True
+    assert res_missing["valid"] is False
+
+
+def test_p2_negative_ledger_rejects_malformed_recognized_schema(tmp_path: Path) -> None:
+    ledger_path = tmp_path / "neg_malformed.jsonl"
+    ledger_path.write_text(
+        '{"schema_version": "unrelated_v1", "foo": "bar"}\n'
+        '{"schema_version": "negative_ledger_entry_v1", "arm_id": "a1"}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="missing required"):
+        load_negative_ledger(ledger_path, verify=True)
+
 
 

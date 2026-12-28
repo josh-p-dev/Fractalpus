@@ -212,13 +212,44 @@ class NegativeLedgerEntryV1:
         )
 
 
+_REQUIRED_BASE_FIELDS: frozenset[str] = frozenset(
+    {
+        "arm_id",
+        "leader_arm_id",
+        "arm_mean",
+        "arm_n",
+        "arm_width",
+        "leader_mean",
+        "leader_n",
+        "leader_width",
+        "ts_utc",
+    }
+)
+_REQUIRED_LEDGER_ENTRY_FIELDS: frozenset[str] = _REQUIRED_BASE_FIELDS | frozenset(
+    {"demotion_key", "reason"}
+)
+
+
 def verify_negative_ledger_entry(entry: NegativeLedgerEntryV1 | Mapping[str, Any]) -> bool:
-    """Verify the canonical SHA-256 digest of a negative ledger entry."""
+    """Verify the schema fields and canonical SHA-256 digest of a negative ledger entry."""
     if isinstance(entry, NegativeLedgerEntryV1):
         payload = entry.to_dict()
     elif isinstance(entry, Mapping):
         payload = dict(entry)
     else:
+        return False
+
+    schema = str(payload.get("schema_version") or "").strip()
+    if schema and schema not in _ENTRY_COMPATIBLE_SCHEMAS:
+        return False
+    required = (
+        _REQUIRED_LEDGER_ENTRY_FIELDS
+        if schema == NEGATIVE_LEDGER_SCHEMA_VERSION
+        else _REQUIRED_BASE_FIELDS
+    )
+    if any(k not in payload or payload[k] is None for k in required):
+        return False
+    if not str(payload.get("arm_id") or "").strip() or not str(payload.get("leader_arm_id") or "").strip():
         return False
 
     recorded = payload.pop("receipt_sha256", None)
@@ -256,9 +287,15 @@ def load_negative_ledger(
                         f"Expected JSON object in {target} line {lineno}, got {type(parsed).__name__}"
                     )
                 schema = parsed.get("schema_version")
-                if schema is not None and str(schema) not in _ENTRY_COMPATIBLE_SCHEMAS:
+                is_recognized = schema is not None and str(schema) in _ENTRY_COMPATIBLE_SCHEMAS
+                if schema is not None and not is_recognized:
                     continue
                 if "arm_id" not in parsed or "leader_arm_id" not in parsed:
+                    if verify and is_recognized:
+                        raise ValueError(
+                            f"Malformed recognized negative ledger entry at {target} line {lineno}: "
+                            "missing required arm_id or leader_arm_id"
+                        )
                     continue
                 if verify and not verify_negative_ledger_entry(parsed):
                     raise ValueError(

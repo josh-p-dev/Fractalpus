@@ -540,6 +540,7 @@ def _live_synthesis_call(
         "system": system_prompt,
         "temperature": 0.2,
         "reasoning": route.get("reasoning"),
+        "use_cache": False,
     }
     if target_model:
         ask_kwargs["model"] = str(target_model)
@@ -1082,12 +1083,20 @@ def run_table2_persona_sensitivity_pilot(
         jev_key, _ = resolve_jev_api_key()
         jev_ready = bool(jev_key)
 
+    seen_arm_ids: set[str] = set()
+    for p in active_pairs:
+        if p.arm_id in seen_arm_ids:
+            raise ValueError(f"Duplicate arm_id in pilot pairs: {p.arm_id!r}")
+        seen_arm_ids.add(p.arm_id)
+
     pair_scores: dict[str, list[float]] = {p.arm_id: [] for p in active_pairs}
+    pair_scored_reps: dict[str, set[tuple[int, str]]] = {p.arm_id: set() for p in active_pairs}
     total_cost_usd = 0.0
     total_calls = 0
     valid_calls = 0
     errors: list[str] = []
     observed_model: str = ""
+    observed_models: set[str] = set()
     model_mismatch = False
     distinct_prompts: set[str] = set()
 
@@ -1125,6 +1134,7 @@ def run_table2_persona_sensitivity_pilot(
                 if syn_model:
                     if not observed_model:
                         observed_model = syn_model
+                    observed_models.add(syn_model.lower())
                     if target_model and syn_model.lower() != str(target_model).strip().lower():
                         model_mismatch = True
 
@@ -1147,7 +1157,10 @@ def run_table2_persona_sensitivity_pilot(
                     errors.append(f"{pair.arm_id}:rep{rep}:{err}")
                     continue
 
+                if not syn_model:
+                    model_mismatch = True
                 pair_scores[pair.arm_id].append(float(jev["score"]))
+                pair_scored_reps[pair.arm_id].add((rep, cur_case.case_id))
                 valid_calls += 1
     else:
         if not (synthesis_runner is not None or openrouter_ready):
@@ -1194,10 +1207,20 @@ def run_table2_persona_sensitivity_pilot(
         else 0.0
     )
 
+    if len(observed_models) > 1:
+        model_mismatch = True
+
+    unmatched_case_coverage = False
+    if len(active_pairs) >= 2 and valid_calls > 0:
+        first_reps = pair_scored_reps[active_pairs[0].arm_id]
+        if any(pair_scored_reps[p.arm_id] != first_reps for p in active_pairs[1:]):
+            unmatched_case_coverage = True
+
     insufficient_obs = (
         valid_calls == 0
         or len(active_pairs) < 2
         or any(per_pair_n.get(p.arm_id, 0) < 2 for p in active_pairs)
+        or unmatched_case_coverage
     )
 
     persona_sd = math.sqrt(max(0.0, v_between - mean_w_over_n))
@@ -1213,6 +1236,8 @@ def run_table2_persona_sensitivity_pilot(
     warnings: list[str] = []
     if insufficient_obs:
         warnings.append("INSUFFICIENT_OBSERVATIONS")
+    if unmatched_case_coverage:
+        warnings.append("UNMATCHED_CASE_COVERAGE")
     if model_mismatch:
         warnings.append("MODEL_MISMATCH")
 

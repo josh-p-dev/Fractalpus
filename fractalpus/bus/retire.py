@@ -899,6 +899,21 @@ def _resolve_role_outcome_attribution(
             break
 
     role_norm = str(role_val or "").strip().lower()
+    is_placebo = bool(
+        card.get("is_placebo") is True
+        or ctx.get("is_placebo") is True
+        or pre_dispatch_binding.get("is_placebo") is True
+        or squad_overlay.get("is_placebo") is True
+        or (done_data or {}).get("is_placebo") is True
+        or str(
+            card.get("selection_arm")
+            or ctx.get("selection_arm")
+            or pre_dispatch_binding.get("selection_arm")
+            or ""
+        ).strip().lower()
+        == "placebo"
+        or explicit_persona_pair_id.strip().lower() == "placebo"
+    )
     has_real_assignment = bool(
         explicit_overlay_id
         or explicit_squad_id
@@ -906,7 +921,8 @@ def _resolve_role_outcome_attribution(
         or explicit_position_slot
     )
     is_unattributed_laundered = (
-        not has_real_assignment
+        not is_placebo
+        and not has_real_assignment
         and (role_norm, raw_task_family) in {("builder", "general"), ("worker", "general")}
     )
 
@@ -934,14 +950,10 @@ def _resolve_role_outcome_attribution(
     )
     if position_slot == "*":
         position_slot = "a_1"
-    persona_pair_id = explicit_persona_pair_id or f"{role_val}:{overlay_id}"
-    is_placebo = bool(
-        card.get("is_placebo") is True
-        or ctx.get("is_placebo") is True
-        or pre_dispatch_binding.get("is_placebo") is True
-        or squad_overlay.get("is_placebo") is True
-        or str(card.get("selection_arm") or ctx.get("selection_arm") or "").strip().lower() == "placebo"
-        or persona_pair_id.strip().lower() == "placebo"
+    persona_pair_id = (
+        "placebo"
+        if is_placebo and not explicit_persona_pair_id
+        else (explicit_persona_pair_id or f"{role_val}:{overlay_id}")
     )
 
     return {
@@ -953,6 +965,35 @@ def _resolve_role_outcome_attribution(
         "semantic_task_family": semantic_task_family,
         "is_placebo": is_placebo,
     }
+
+
+def _has_utilization_veto(*sources: Any) -> bool:
+    """Return True if any top-level or nested source records utilized_behavior_verified=False."""
+    nested_keys = (
+        "done_sentinel_data",
+        "outcome_evidence",
+        "attribution",
+        "utilization",
+        "verification",
+        "metadata",
+        "pre_dispatch_binding",
+        "squad_overlay",
+    )
+    queue: list[Mapping[str, Any]] = [s for s in sources if isinstance(s, Mapping)]
+    seen: set[int] = set()
+    while queue:
+        cur = queue.pop()
+        obj_id = id(cur)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if cur.get("utilized_behavior_verified") is False:
+            return True
+        for k in nested_keys:
+            sub = cur.get(k)
+            if isinstance(sub, Mapping):
+                queue.append(sub)
+    return False
 
 
 def _record_active_bai_and_specialist_memory_on_retire(
@@ -971,6 +1012,9 @@ def _record_active_bai_and_specialist_memory_on_retire(
     persona_pair_id: str = "",
     position_slot: str = "",
     is_placebo: bool = False,
+    utilized_behavior_verified: bool = True,
+    attribution_rejected: bool = False,
+    observation_id: str = "",
 ) -> dict[str, Any]:
     """Forward specialist/persona/placebo identity to ONE live ACTIVE NormalMixtureBAIRacer + specialist_memory.
 
@@ -989,6 +1033,12 @@ def _record_active_bai_and_specialist_memory_on_retire(
     }
     if not target_ops.exists():
         return out
+    if not utilized_behavior_verified or _has_utilization_veto(evidence):
+        out["bai_racer_skipped_reason"] = "utilized_behavior_vetoed"
+        return out
+    if attribution_rejected and not is_placebo:
+        out["bai_racer_skipped_reason"] = "attribution_rejected"
+        return out
 
     eff_reward = float(evidence.get("reward_scalar") or (1.0 if five_state == "VERIFIED_PASS" else 0.0))
     fallback_arm = f"{specialist_id}|{','.join(overlay_ids) or 'base'}|{gear_val or 'active'}"
@@ -1001,10 +1051,14 @@ def _record_active_bai_and_specialist_memory_on_retire(
                 NormalMixtureBAIRacer,
                 format_bai_arm_key,
             )
-            from fractalpus.storage_io import file_lock
 
+            eff_slot = str(position_slot or "").strip().lower() or "a_2"
+            eff_fam = str(task_family or "").strip().lower()
             if is_placebo or str(persona_pair_id or "").strip().lower() == "placebo":
-                eff_arm = DEFAULT_PLACEBO_ARM_ID
+                if eff_fam and eff_fam not in {"general", "placebo", "*"}:
+                    eff_arm = format_bai_arm_key("+++++__+++++", eff_slot, eff_fam)
+                else:
+                    eff_arm = DEFAULT_PLACEBO_ARM_ID
             else:
                 try:
                     eff_arm = format_bai_arm_key(persona_pair_id, position_slot, task_family)
@@ -1013,39 +1067,40 @@ def _record_active_bai_and_specialist_memory_on_retire(
 
             neg_ledger_path = target_ops / "specialization" / "negative_ledger.jsonl"
             racer_path = target_ops / "specialization" / "bai_racer_state.json"
-            racer_rmw_lock = racer_path.parent / ".bai_racer_state.rmw.lock"
             racer_path.parent.mkdir(parents=True, exist_ok=True)
-            with file_lock(racer_rmw_lock):
-                if racer_path.is_file():
-                    try:
-                        racer = NormalMixtureBAIRacer.load(racer_path)
-                        racer.enforce_placebo = True
-                        racer.placebo_arm_id = racer.placebo_arm_id or DEFAULT_PLACEBO_ARM_ID
-                        racer.negative_ledger_path = neg_ledger_path
-                        racer.register_arm(racer.placebo_arm_id)
-                        racer.register_arm(eff_arm)
-                    except Exception:
-                        racer = NormalMixtureBAIRacer(
-                            arm_ids=(eff_arm,),
-                            enforce_placebo=True,
-                            placebo_arm_id=DEFAULT_PLACEBO_ARM_ID,
-                            negative_ledger_path=neg_ledger_path,
-                        )
-                else:
-                    racer = NormalMixtureBAIRacer(
-                        arm_ids=(eff_arm,),
-                        enforce_placebo=True,
-                        placebo_arm_id=DEFAULT_PLACEBO_ARM_ID,
-                        negative_ledger_path=neg_ledger_path,
-                    )
-                racer.record(eff_arm, eff_reward)
-                racer.save(racer_path)
+            obs_id = str(observation_id or f"retire:{cid}").strip()
+
+            def _create_fresh() -> NormalMixtureBAIRacer:
+                return NormalMixtureBAIRacer(
+                    arm_ids=(eff_arm,),
+                    enforce_placebo=True,
+                    placebo_arm_id=DEFAULT_PLACEBO_ARM_ID,
+                    negative_ledger_path=neg_ledger_path,
+                )
+
+            def _apply_observation(racer: NormalMixtureBAIRacer) -> dict[str, Any]:
+                racer.enforce_placebo = True
+                racer.placebo_arm_id = racer.placebo_arm_id or DEFAULT_PLACEBO_ARM_ID
+                racer.negative_ledger_path = neg_ledger_path
+                racer.register_arm(racer.placebo_arm_id)
+                racer.register_arm(eff_arm)
+                return racer.record(eff_arm, eff_reward, observation_id=obs_id)
+
+            racer, _rec_res = NormalMixtureBAIRacer.update_atomic(
+                racer_path,
+                _apply_observation,
+                create_if_missing=_create_fresh,
+            )
             out["bai_racer_updated"] = True
             out["bai_arm_id"] = eff_arm
             out["bai_racer_path"] = str(racer_path)
             out["placebo_arm_id"] = racer.placebo_arm_id
             out["enforce_placebo"] = True
-            out["is_placebo_arm"] = eff_arm == racer.placebo_arm_id
+            out["is_placebo_arm"] = bool(
+                is_placebo
+                or eff_arm == racer.placebo_arm_id
+                or eff_arm.startswith("+++++__+++++|")
+            )
         except Exception as exc:
             _log_degraded_hook("bai_racer_active", exc, ops_dir=target_ops)
 
@@ -2300,6 +2355,10 @@ def _run_post_retire_hooks(
             eff_task_family = attribution["semantic_task_family"]
             eff_overlay_ids = list(attribution["overlay_ids"])
             eff_squad_id = attribution["squad_id"]
+            utilized_behavior_verified = not _has_utilization_veto(
+                ctx, evidence, _done_data, card, _merged_pre_bind, _merged_sq_ov
+            )
+            attribution_rejected = False
             if evidence["outcome_verified"] and target_ops.exists():
                 try:
                     from fractalpus.bus_cells.routing_telemetry_cell import _replace_role_outcome
@@ -2315,13 +2374,6 @@ def _run_post_retire_hooks(
                         auto_evolve=False,
                         repo_root=repo_root,
                     )
-                    if any(
-                        isinstance(src, Mapping) and src.get("utilized_behavior_verified") is False
-                        for src in (ctx, evidence, _done_data or {}, card)
-                    ):
-                        utilized_behavior_verified = False
-                    else:
-                        utilized_behavior_verified = True
                     outcome_event = RoleOutcomeEventV1(
                         event_id=f"retire:{cid}:{resolved_wave_id}",
                         outcome_link_id=str(card.get("outcome_link_id") or ""),
@@ -2362,6 +2414,7 @@ def _run_post_retire_hooks(
                     )
                     result["role_outcomes_emitted"] += 1
                 except ValueError as exc:
+                    attribution_rejected = True
                     _log_degraded_hook("role_outcome_laundering_rejected", exc, ops_dir=target_ops)
                     result.setdefault("role_outcome_rejections", []).append(
                         f"{type(exc).__name__}: {exc}"
@@ -2392,6 +2445,9 @@ def _run_post_retire_hooks(
                 persona_pair_id=attribution["persona_pair_id"],
                 position_slot=attribution["position_slot"],
                 is_placebo=bool(attribution.get("is_placebo", False)),
+                utilized_behavior_verified=utilized_behavior_verified,
+                attribution_rejected=attribution_rejected,
+                observation_id=f"retire:{cid}:{resolved_wave_id}",
             )
             result.setdefault("bai_racer_updates", []).append(bai_mem_res)
             hooks_res = _emit_retire_ss31_reopen_witness_hooks(

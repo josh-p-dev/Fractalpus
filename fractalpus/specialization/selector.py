@@ -318,7 +318,7 @@ def _load_active_overlays(
 
 
 def _lookup_scorecard(
-    scorecards: Mapping[tuple[str, str, str], RoleScorecardV1] | None,
+    scorecards: Mapping[tuple[str, ...], RoleScorecardV1] | None,
     role: str,
     prompt_sha256: str,
     task_family: str,
@@ -332,8 +332,13 @@ def _lookup_scorecard(
     if empty_sha is not None:
         return empty_sha
     best: RoleScorecardV1 | None = None
-    for (r, _sha, fam), sc in scorecards.items():
-        if r == role and fam == task_family:
+    for key, sc in scorecards.items():
+        if not isinstance(key, tuple) or len(key) < 3:
+            continue
+        r = key[0]
+        fam = key[2]
+        sem_fam = key[7] if len(key) >= 8 else ""
+        if r == role and (fam == task_family or sem_fam == task_family):
             if best is None or sc.n_attempts > best.n_attempts:
                 best = sc
     return best

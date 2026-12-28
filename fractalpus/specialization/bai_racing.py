@@ -542,7 +542,7 @@ class NormalMixtureBAIRacer:
         return (leader.mean - w_lead) - (candidate.mean + w_cand) > 0.0
 
     def _evaluate_eliminations(self) -> list[dict[str, Any]]:
-        """Evaluate anytime-valid eliminations across observed ACTIVE arms."""
+        """Evaluate anytime-valid eliminations partitioned by (position_slot, task_family)."""
         newly_eliminated: list[dict[str, Any]] = []
         observed_active = [
             self._arms[aid]
@@ -552,56 +552,113 @@ class NormalMixtureBAIRacer:
         if len(observed_active) < 2:
             return newly_eliminated
 
-        leader = max(observed_active, key=lambda s: (s.mean, s.n, -self._arm_order.index(s.arm_id)))
-        placebo_stats = (
+        placebo_pair = (
+            parse_bai_arm_key(self.placebo_arm_id)[0]
+            if self.placebo_arm_id
+            else ""
+        )
+        global_placebo_stats = (
             self._arms[self.placebo_arm_id]
             if self.placebo_arm_id and self.placebo_arm_id in self._arms
             else None
         )
-        placebo_active = (
-            placebo_stats is not None
-            and placebo_stats.status == "ACTIVE"
-            and placebo_stats.n >= 1
+        global_placebo_active = (
+            global_placebo_stats is not None
+            and global_placebo_stats.status == "ACTIVE"
+            and global_placebo_stats.n >= 1
+        )
+        global_placebo_key = (
+            parse_bai_arm_key(self.placebo_arm_id)
+            if self.placebo_arm_id
+            else ("", "unscoped", "unscoped")
         )
 
-        for cand in list(observed_active):
-            if cand.status != "ACTIVE":
-                continue
-            beaten_by_leader = (
-                cand.arm_id != leader.arm_id and self._is_separated(leader, cand)
-            )
-            beaten_by_placebo = bool(
-                placebo_active
-                and placebo_stats is not None
-                and cand.arm_id != placebo_stats.arm_id
-                and self._is_separated(placebo_stats, cand)
-            )
-            if not (beaten_by_leader or beaten_by_placebo):
+        # Partition observed active arms by (position_slot, task_family) so
+        # unrelated task families or seats never eliminate each other.
+        partitions: dict[tuple[str, str], list[_BAIArmStats]] = {}
+        for st in observed_active:
+            _pair, slot, fam = parse_bai_arm_key(st.arm_id)
+            partitions.setdefault((slot, fam), []).append(st)
+
+        for (slot, fam), part_arms in partitions.items():
+            # Skip the dedicated legacy placebo-only partition as a comparison group
+            # unless multiple arms share it.
+            part_placebo: _BAIArmStats | None = None
+            for st in part_arms:
+                st_pair, _, _ = parse_bai_arm_key(st.arm_id)
+                if st.arm_id == self.placebo_arm_id or (
+                    placebo_pair and st_pair == placebo_pair
+                ):
+                    part_placebo = st
+                    break
+            if (
+                part_placebo is None
+                and global_placebo_active
+                and global_placebo_stats is not None
+                and global_placebo_key[2] == "placebo"
+                and (
+                    global_placebo_key[1] == slot
+                    or global_placebo_key[1] == "unscoped"
+                    or slot == "unscoped"
+                )
+            ):
+                part_placebo = global_placebo_stats
+
+            if len(part_arms) < 2 and part_placebo is None:
                 continue
 
-            cand.status = "ELIMINATED"
-            receipt_leader = leader if beaten_by_leader else placebo_stats
-            assert receipt_leader is not None
-            receipt = BAIEliminationReceiptV1.create(
-                arm_id=cand.arm_id,
-                leader_arm_id=receipt_leader.arm_id,
-                arm_mean=cand.mean,
-                arm_n=cand.n,
-                arm_width=self.width_for(cand.n),
-                leader_mean=receipt_leader.mean,
-                leader_n=receipt_leader.n,
-                leader_width=self.width_for(receipt_leader.n),
-                beaten_by_placebo=beaten_by_placebo,
-                placebo_arm_id=self.placebo_arm_id,
+            leader = max(
+                part_arms,
+                key=lambda s: (s.mean, s.n, -self._arm_order.index(s.arm_id)),
             )
-            self._receipts.append(receipt)
-            newly_eliminated.append(receipt.to_dict())
-            if beaten_by_placebo and self.negative_ledger_path is not None:
-                _append_negative_ledger(self.negative_ledger_path, receipt)
+
+            for cand in list(part_arms):
+                if cand.status != "ACTIVE":
+                    continue
+                beaten_by_leader = (
+                    len(part_arms) >= 2
+                    and cand.arm_id != leader.arm_id
+                    and self._is_separated(leader, cand)
+                )
+                beaten_by_placebo = bool(
+                    part_placebo is not None
+                    and part_placebo.status == "ACTIVE"
+                    and part_placebo.n >= 1
+                    and cand.arm_id != part_placebo.arm_id
+                    and self._is_separated(part_placebo, cand)
+                )
+                if not (beaten_by_leader or beaten_by_placebo):
+                    continue
+
+                cand.status = "ELIMINATED"
+                receipt_leader = leader if beaten_by_leader else part_placebo
+                assert receipt_leader is not None
+                receipt = BAIEliminationReceiptV1.create(
+                    arm_id=cand.arm_id,
+                    leader_arm_id=receipt_leader.arm_id,
+                    arm_mean=cand.mean,
+                    arm_n=cand.n,
+                    arm_width=self.width_for(cand.n),
+                    leader_mean=receipt_leader.mean,
+                    leader_n=receipt_leader.n,
+                    leader_width=self.width_for(receipt_leader.n),
+                    beaten_by_placebo=beaten_by_placebo,
+                    placebo_arm_id=part_placebo.arm_id if part_placebo is not None else self.placebo_arm_id,
+                )
+                self._receipts.append(receipt)
+                newly_eliminated.append(receipt.to_dict())
+                if beaten_by_placebo and self.negative_ledger_path is not None:
+                    _append_negative_ledger(self.negative_ledger_path, receipt)
 
         return newly_eliminated
 
-    def record(self, arm_id: str, score: float) -> dict[str, Any]:
+    def record(
+        self,
+        arm_id: str,
+        score: float,
+        *,
+        observation_id: str | None = None,
+    ) -> dict[str, Any]:
         """Record one live observation for ``arm_id`` and run anytime-valid elimination."""
         if arm_id not in self._arms:
             raise KeyError(f"Unknown arm_id: {arm_id!r}")
@@ -609,8 +666,31 @@ class NormalMixtureBAIRacer:
         if isinstance(score, bool) or not math.isfinite(val):
             raise ValueError(f"score must be a finite float, got {score!r}")
 
+        obs_id = str(observation_id or "").strip()
+        recorded_ids: set[str] = getattr(self, "_recorded_observation_ids", set())
+        if obs_id and obs_id in recorded_ids:
+            arm = self._arms[arm_id]
+            return {
+                "arm_id": arm.arm_id,
+                "status": arm.status,
+                "n": arm.n,
+                "mean": arm.mean,
+                "width": self.width_for(arm.n) if arm.n >= 1 else float("inf"),
+                "delta_prime": self.delta_prime,
+                "newly_eliminated": [],
+                "active_arms": list(self.active_arms),
+                "eliminated_arms": list(self.eliminated_arms),
+                "winner": self._winner,
+                "stopped": self._winner is not None,
+                "deduplicated": True,
+            }
+
         arm = self._arms[arm_id]
         arm.update(val)
+        if obs_id:
+            recorded_ids = set(recorded_ids)
+            recorded_ids.add(obs_id)
+            self._recorded_observation_ids = recorded_ids
 
         newly_eliminated = self._evaluate_eliminations()
 
@@ -641,6 +721,7 @@ class NormalMixtureBAIRacer:
         }
 
     def to_dict(self) -> dict[str, Any]:
+        recorded_ids = sorted(getattr(self, "_recorded_observation_ids", ()))
         return {
             "schema_version": "normal_mixture_bai_racer_v1",
             "sigma": self.sigma,
@@ -656,6 +737,7 @@ class NormalMixtureBAIRacer:
             "arms": {aid: self._arms[aid].to_dict() for aid in self._arm_order},
             "winner": self._winner,
             "receipts": [r.to_dict() for r in self._receipts],
+            "recorded_observation_ids": recorded_ids,
         }
 
     @classmethod
@@ -687,40 +769,77 @@ class NormalMixtureBAIRacer:
                 for r in raw_receipts
                 if isinstance(r, Mapping)
             ]
+        raw_obs_ids = data.get("recorded_observation_ids")
+        if isinstance(raw_obs_ids, Sequence) and not isinstance(raw_obs_ids, (str, bytes)):
+            racer._recorded_observation_ids = {
+                str(x).strip() for x in raw_obs_ids if str(x).strip()
+            }
         return racer
+
+    def _save_unlocked(self, target: Path) -> Path:
+        payload = json.dumps(self.to_dict(), indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return target
+
+    @classmethod
+    def _load_unlocked(cls, target: Path) -> NormalMixtureBAIRacer:
+        raw = json.loads(target.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"Expected JSON object in {target}, got {type(raw).__name__}")
+        return cls.from_dict(raw)
 
     def save(self, path: str | Path) -> Path:
         """Atomically persist racer state to JSON."""
         target = Path(path)
-        payload = json.dumps(self.to_dict(), indent=2, sort_keys=True, ensure_ascii=True) + "\n"
         with _cross_process_path_lock(target):
-            target.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(
-                dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
-            )
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(payload)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp_name, target)
-            except Exception:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
-        return target
+            return self._save_unlocked(target)
 
     @classmethod
     def load(cls, path: str | Path) -> NormalMixtureBAIRacer:
         """Load persisted racer state from JSON."""
         target = Path(path)
         with _cross_process_path_lock(target):
-            raw = json.loads(target.read_text(encoding="utf-8-sig"))
-        if not isinstance(raw, Mapping):
-            raise ValueError(f"Expected JSON object in {target}, got {type(raw).__name__}")
-        return cls.from_dict(raw)
+            return cls._load_unlocked(target)
+
+    @classmethod
+    def update_atomic(
+        cls,
+        path: str | Path,
+        updater: Any,
+        *,
+        create_if_missing: Any | None = None,
+    ) -> tuple[NormalMixtureBAIRacer, Any]:
+        """Atomically read, mutate, and persist racer state under a single cross-process lock.
+
+        Only initializes a fresh racer when the state file is absent (``FileNotFoundError``).
+        Lock timeouts or transient read errors propagate without overwriting existing history.
+        """
+        target = Path(path)
+        with _cross_process_path_lock(target):
+            try:
+                racer = cls._load_unlocked(target)
+            except FileNotFoundError:
+                if not callable(create_if_missing):
+                    raise
+                racer = create_if_missing()
+            result = updater(racer)
+            racer._save_unlocked(target)
+            return racer, result
 
 
 def run_persona_oracle_probe(**kwargs: Any) -> dict[str, Any]:

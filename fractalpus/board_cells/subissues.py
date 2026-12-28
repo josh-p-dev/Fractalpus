@@ -48,32 +48,49 @@ def _is_subissue_parent_conflict_error(message: str) -> bool:
     return "already has a parent" in low or "duplicate sub-issues" in low
 
 
-def _fetch_child_parent_number(parent_node_id: str, child_node_id: str, *, gql=None) -> int | None:
+def _fetch_child_parent_info(
+    parent_node_id: str,
+    child_node_id: str,
+    *,
+    gql=None,
+) -> tuple[int | None, str | None]:
     run_gql = gql or _facade_attr("graphql", graphql)
     query = (
         "query($parentId: ID!, $childId: ID!) {"
-        " parentNode: node(id: $parentId) { ... on Issue { number } }"
-        " childNode: node(id: $childId) { ... on Issue { parent { number } } }"
+        " parentNode: node(id: $parentId) { ... on Issue { id number } }"
+        " childNode: node(id: $childId) { ... on Issue { parent { id number } } }"
         " }"
     )
     try:
         data = run_gql(query, {"parentId": parent_node_id, "childId": child_node_id})
     except RuntimeError as exc:
         if _facade_attr("_is_subissue_parent_conflict_error", _is_subissue_parent_conflict_error)(str(exc)):
-            return None
+            return (None, None)
         raise
     if not isinstance(data, dict) or data.get("errors"):
-        return None
+        return (None, None)
     inner = data.get("data") or {}
     if not isinstance(inner, dict):
-        return None
+        return (None, None)
     node = inner.get("childNode") or inner.get("node")
     if not isinstance(node, dict):
-        return None
+        return (None, None)
     parent = node.get("parent")
     if not isinstance(parent, dict):
-        return None
-    return _resolve("_parse_positive_int")(parent.get("number"))
+        return (None, None)
+    parent_number = _resolve("_parse_positive_int")(parent.get("number"))
+    raw_parent_id = parent.get("id")
+    parent_id = str(raw_parent_id).strip() if isinstance(raw_parent_id, str) and raw_parent_id.strip() else None
+    return (parent_number, parent_id)
+
+
+def _fetch_child_parent_number(parent_node_id: str, child_node_id: str, *, gql=None) -> int | None:
+    parent_number, _parent_id = _fetch_child_parent_info(
+        parent_node_id,
+        child_node_id,
+        gql=gql,
+    )
+    return parent_number
 
 
 def link_subissue(
@@ -108,14 +125,39 @@ def link_subissue(
         else:
             return {"linked": True, "already_linked": False}
 
-    existing_parent = _facade_attr("_fetch_child_parent_number", _fetch_child_parent_number)(
-        parent_node_id,
-        child_node_id,
-        gql=run_gql,
-    )
-    if existing_parent is not None and existing_parent != int(epic_number):
+    fetch_info = _facade_attr("_fetch_child_parent_info", None)
+    if fetch_info is not None:
+        existing_parent_number, existing_parent_id = fetch_info(
+            parent_node_id,
+            child_node_id,
+            gql=run_gql,
+        )
+    else:
+        facade_fetch_num = _facade_attr("_fetch_child_parent_number", None)
+        if facade_fetch_num is not None and facade_fetch_num is not _fetch_child_parent_number:
+            existing_parent_number = facade_fetch_num(
+                parent_node_id,
+                child_node_id,
+                gql=run_gql,
+            )
+            existing_parent_id = None
+        else:
+            existing_parent_number, existing_parent_id = _fetch_child_parent_info(
+                parent_node_id,
+                child_node_id,
+                gql=run_gql,
+            )
+
+    normalized_parent_id = str(parent_node_id or "").strip()
+    if existing_parent_id is not None and existing_parent_id != normalized_parent_id:
         raise RuntimeError(
-            f"Issue #{child_number} already belongs to parent #{existing_parent} "
+            f"Issue #{child_number} already belongs to parent node {existing_parent_id} "
+            f"(requested parent node {normalized_parent_id}, #{epic_number}); "
+            "pass --replace-parent to reparent."
+        )
+    if existing_parent_number is not None and existing_parent_number != int(epic_number):
+        raise RuntimeError(
+            f"Issue #{child_number} already belongs to parent #{existing_parent_number} "
             f"(requested #{epic_number}); pass --replace-parent to reparent."
         )
     return {"linked": True, "already_linked": True}

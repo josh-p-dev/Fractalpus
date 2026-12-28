@@ -1451,6 +1451,33 @@ def test_org_bus_launch_manifest_parent_cid_and_l4_reject(
         return {"conversation": {"id": f"cid-mc-{len(calls)}", "model": payload["model"]}}
 
     monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
+
+    from datetime import datetime, timedelta, timezone
+    from fractalpus.planner_council.contract import default_contract_path, seal_plan_contract
+
+    _contract = seal_plan_contract(
+        work_id="manifest",
+        repo="josh-p-dev/Fractalpus",
+        base_sha="91ede645",
+        owned_globs=["src/l3_inherit.py", "src/l3_explicit.py"],
+        intent="test org_bus launch manifest parent cid inheritance and l4 rejection",
+        alternatives_rejected=["skip"],
+        invariants=["parent cid precedence and l4 fail-closed"],
+        verification=["pytest"],
+        consumer_wiring_proof={
+            "producer_paths": ["scripts/org_bus.py"],
+            "runtime_callers": ["org_bus.main"],
+            "autonomic_trigger": "bus launch",
+        },
+        council_seats=["a1_proposer", "a2_skeptic"],
+        independent_verifier="codex",
+        a2_skeptic_verdict="SEALED",
+        expiry=(datetime.now(timezone.utc) + timedelta(days=7)).isoformat().replace("+00:00", "Z"),
+    )
+    _cpath = default_contract_path(repo, "manifest")
+    _cpath.parent.mkdir(parents=True, exist_ok=True)
+    _cpath.write_text(json.dumps(_contract.to_dict()), encoding="utf-8")
+
     monkeypatch.setattr(
         sys,
         "argv",

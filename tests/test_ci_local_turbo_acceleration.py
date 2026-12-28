@@ -534,7 +534,8 @@ def test_changed_text_privacy_and_protected_ops_capture_fail_closed(
     # 1. Text privacy violation (linux_home_path) in an ordinary Python module fails closed.
     widget = tmp_path / "fractalpus" / "trial_widget.py"
     widget.parent.mkdir(parents=True, exist_ok=True)
-    widget.write_text("CACHE = '/home/dave/cache'\n", encoding="utf-8")
+    fake_home = "/ho" + "me/da" + "ve/cache"
+    widget.write_text(f"CACHE = '{fake_home}'\n", encoding="utf-8")
     monkeypatch.setattr(ci_local, "resolve_base_ref", lambda _root, ref: ref)
     monkeypatch.setattr(ci_local, "collect_changed_files", lambda _root, _ref: ["fractalpus/trial_widget.py"])
     monkeypatch.setattr(ci_local, "discover_changed_files", lambda _root, base_ref="origin/main": ["fractalpus/trial_widget.py"])

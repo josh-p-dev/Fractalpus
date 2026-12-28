@@ -177,7 +177,9 @@ _PATH = re.compile(
     r"|(?<=[/\\])[\w.*?\[\]!-]*[*?][\w.*?\[\]!-]*)",
     re.I,
 )
-_SCOPE_LABEL = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:scope|affected[ _](?:paths?|globs?|files?))\s*[:=]")
+_SCOPE_LABEL = re.compile(
+    r"(?im)^\s*(?:[-*]\s*)?\*{0,2}(?:scope|affected[ _](?:paths?|globs?|files?))\*{0,2}\s*[:=]"
+)
 _VERDICT = re.compile(
     r"^(?:#{1,6}\s*)?(?:[-*>]\s*)?(?:\[[^]\n]+\]\s*)?"
     r"(?:(?:overall\s+)?verdict\s*[:=-]?\s*)?\[?(FAIL|PASS)\b(?![- ]?1\b)",
@@ -194,6 +196,68 @@ _CALL = re.compile(r"\b([a-zA-Z_]\w*(?:\.\w+)*!?)\s*\(")
 _CODE = re.compile(
     r"\b(?:from\s+\w|import\s+\w|except\b|assert\s+False|rm\s+-[rf]+|shell\s*=\s*True)"
 )
+_REMEDIATION_CLAUSE_RE = re.compile(
+    r"(?im)(?:"
+    r"\*{1,2}(?:fix|remediation|recommendation|resolution|expected behavior)\s*:?\*{1,2}"
+    r"|(?:^[ \t]*|[.!?]\s+)(?:[-*]\s*)?(?:#{1,6}\s*)?(?:fix|remediation|recommendation|resolution|expected behavior)\s*:"
+    r"|\b(?:instead,\s*use|replace\s+with)\b"
+    r")[^\n]*(?:\n(?![ \t]*(?:[-*]\s*)?\*{0,2}(?:scope|files?|paths?|affected[ _](?:paths?|globs?|files?)|counterexample|evidence|verdict|title|reason)\*{0,2}\s*[:=])[^\n]*)*"
+)
+
+
+def _split_remediation_clauses(text: str) -> tuple[str, str]:
+    """Return (kept_text, removed_remediation_text) while keeping fenced and inline code opaque."""
+    stashed: list[str] = []
+
+    def _stash(match: re.Match[str]) -> str:
+        stashed.append(match[0])
+        return f"\x01{len(stashed) - 1}\x01"
+
+    def _restore(val: str) -> str:
+        return re.sub(r"\x01(\d+)\x01", lambda m: stashed[int(m[1])], val)
+
+    masked = _FENCE.sub(_stash, text)
+    masked = _INLINE.sub(_stash, masked)
+    removed_parts: list[str] = []
+
+    def _collect(match: re.Match[str]) -> str:
+        removed_parts.append(match[0])
+        return ""
+
+    stripped = _REMEDIATION_CLAUSE_RE.sub(_collect, masked).rstrip()
+    return _restore(stripped), _restore("\n".join(removed_parts))
+
+
+def _strip_remediation_clauses(text: str) -> str:
+    """Truncate fix/remediation sections while keeping fenced and inline code opaque."""
+    return _split_remediation_clauses(text)[0]
+
+
+def _has_self_package_import_inversion(
+    pattern: str, affected_globs: Sequence[str]
+) -> bool:
+    """Return True if an ast:import:<pkg> rule targets files inside <pkg>/."""
+    if not pattern.startswith("ast:import:"):
+        return False
+    pkg = pattern.removeprefix("ast:import:").split(":", 1)[0].strip()
+    if not pkg:
+        return False
+    if not affected_globs:
+        return pkg == "fractalpus"
+    for glob in affected_globs:
+        norm = str(glob).replace("\\", "/").lstrip("./")
+        parts = norm.split("/")
+        if (
+            norm == pkg
+            or norm.startswith(pkg + "/")
+            or f"/{pkg}/" in norm
+            or norm.endswith("/" + pkg)
+            or norm == "**"
+            or norm.startswith("**/")
+            or (len(parts) >= 2 and fnmatchcase(pkg, parts[0]))
+        ):
+            return True
+    return False
 
 
 def _verdict(text: str) -> str:
@@ -250,18 +314,22 @@ def parse_astra_findings(
         if severity not in ("P0", "P1") or not title:
             return
         raw = "\n".join([title, *body])
-        raw = re.split(
-            r"(?im)^\s*(?:[-*]\s*)?\**(?:fix|recommendation|expected behavior)\**:", raw
-        )[0]
-        paths = _paths(raw)
+        scope_lines = [ln for ln in raw.splitlines() if _SCOPE_LABEL.match(ln)]
+        raw = _strip_remediation_clauses(raw)
+        paths = _paths("\n".join([raw, *scope_lines]))
         full = re.sub(r"\x00(\d+)\x00", lambda m: fences[int(m[1])], raw)
         example, language = _example(full)
+        reason_text = (
+            "\n".join([full.strip(), *scope_lines]).strip()
+            if scope_lines and not paths
+            else full.strip()
+        )
         item = dict(
             source_pr=source_pr,
             verdict=verdict,
             severity=severity,
             title=title,
-            reason=full.strip(),
+            reason=reason_text,
             counterexample=example,
             affected_paths=paths,
         )
@@ -649,11 +717,23 @@ def synthesize_candidate_rule(
     if explicit:
         pattern = str(finding[explicit] or "")
     else:
-        context = "\n".join([title, reason, code, *paths])
-        snippet, tag = _example(code)
-        if not snippet and not code:
+        stripped_title, removed_title = _split_remediation_clauses(title)
+        stripped_reason, removed_reason = _split_remediation_clauses(reason)
+        remediation_tail = f"{removed_title}\n{removed_reason}"
+        code_clean = code
+        if (
+            code_clean.strip()
+            and remediation_tail.strip()
+            and code_clean.strip() in remediation_tail
+            and code_clean.strip() not in stripped_reason
+            and code_clean.strip() not in stripped_title
+        ):
+            code_clean = ""
+        context = "\n".join([stripped_title, stripped_reason, code_clean, *paths])
+        snippet, tag = _example(code_clean)
+        if not snippet and not code_clean:
             snippet, tag = _example(context)
-        code = textwrap.dedent(snippet or code).strip()
+        code = textwrap.dedent(snippet or code_clean).strip()
         if tag in _EXTENSIONS:
             language = tag
         if code.startswith("except") and ":" in code:
@@ -674,6 +754,8 @@ def synthesize_candidate_rule(
         and "hook" in (title + reason).lower()
     ):
         paths = ["hooks/**"]
+    if _has_self_package_import_inversion(pattern, paths):
+        return None
     raw_wave_idx = finding.get("created_wave_index")
     effective_wave_index = (
         int(raw_wave_idx) if raw_wave_idx else _derive_wave_index(wave_id, created_wave_index, repo_root)
@@ -753,6 +835,8 @@ def _invalid_pattern(rule: CompiledScarRule) -> str:
     if rule.kind == "ast_predicate":
         if rule.language != "python" or not _PREDICATE.fullmatch(pattern):
             return "invalid Python AST predicate"
+        if _has_self_package_import_inversion(pattern, rule.affected_globs):
+            return "self-package ast:import inversion"
         return ""
     if rule.kind != "regex":
         return "unsupported rule kind"

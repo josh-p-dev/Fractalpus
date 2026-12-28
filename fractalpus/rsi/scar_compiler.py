@@ -197,11 +197,11 @@ _CODE = re.compile(
     r"\b(?:from\s+\w|import\s+\w|except\b|assert\s+False|rm\s+-[rf]+|shell\s*=\s*True)"
 )
 _REMEDIATION_CLAUSE_RE = re.compile(
-    r"(?is)(?:"
+    r"(?im)(?:"
     r"\*{1,2}(?:fix|remediation|recommendation|resolution|expected behavior)\s*:?\*{1,2}"
-    r"|(?:^|\n|[.!?]\s+)(?:[-*]\s*)?(?:#{1,6}\s*)?(?:fix|remediation|recommendation|resolution|expected behavior)\s*:"
+    r"|(?:^|[.!?]\s+)(?:[-*]\s*)?(?:#{1,6}\s*)?(?:fix|remediation|recommendation|resolution|expected behavior)\s*:"
     r"|\b(?:instead,\s*use|replace\s+with)\b"
-    r").*$"
+    r")[^\n]*(?:\n(?![ \t]*(?:[-*]\s*)?\*{0,2}(?:scope|files?|paths?|affected[ _](?:paths?|globs?|files?)|counterexample|evidence|verdict|title|reason)\*{0,2}\s*[:=]|[ \t]*$)[^\n]*)*"
 )
 
 

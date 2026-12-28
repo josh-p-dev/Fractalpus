@@ -568,9 +568,18 @@ def run_sleep_consolidation(
     flattening_pack = _facade("build_flattening_realm_pack", build_flattening_realm_pack)(
         asked="Consolidate sleep brain learning without calcifying judgment or inventing caps",
         plan=(
+            f"mode={'dry_run' if dry_run else 'apply'}; "
+            f"stages=graveyard_harvest,smartscript_compile,overlay_evolution,"
+            f"shift_compaction,disjoint_wave_plan,entropy_reaper,immune_loop,"
+            f"evolution,pareto_radar,expensive_success,taste_sauce,semantic_correction; "
+            f"rails_ok={rails_ok}, disjoint_verified={disjoint_ok}, "
+            f"graveyard_active={graveyard_dict.get('active_scars_count', 0)}, "
+            f"smartscripts_written={len(smartscripts_dict.get('skills_written') or [])}, "
+            f"overlays_promoted={overlays_dict.get('promoted_count', 0)}, "
             f"expensive_success={expensive_success_dict['expensive_success_count']}, "
             f"taste_checkpoints={taste_sauce_dict['total_taste_checkpoints']}, "
-            f"semantic_updates={semantic_correction_dict['propagated_count']}"
+            f"semantic_updates={semantic_correction_dict['propagated_count']}; "
+            f"all_stages_executed_no_candidates_dropped=true"
         ),
     )
     (

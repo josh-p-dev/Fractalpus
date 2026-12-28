@@ -153,6 +153,37 @@ _SENSITIVE_FIELD_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_SENSITIVE_URL_PARAM_KEYS: frozenset[str] = _SENSITIVE_FIELD_KEYS | frozenset(
+    {
+        "code",
+        "token",
+        "access_token",
+        "id_token",
+        "refresh_token",
+        "auth",
+        "key",
+        "api_key",
+        "apikey",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "session",
+        "session_id",
+        "sid",
+        "sig",
+        "signature",
+        "credential",
+        "jwt",
+        "otp",
+        "totp",
+        "passcode",
+        "verification_code",
+    }
+)
+
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+
 _SECRET_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b"), "<REDACTED>"),
     (re.compile(r"\bAIza[A-Za-z0-9_-]{6,}\b"), "<REDACTED>"),
@@ -204,6 +235,56 @@ def _atomic_write_json(target: Path, payload: Mapping[str, Any]) -> Path:
     return target
 
 
+def _redact_query_string(query: str) -> str:
+    if not query or "=" not in query:
+        return query
+    from urllib.parse import parse_qsl, urlencode
+
+    pairs = parse_qsl(query, keep_blank_values=True)
+    changed = False
+    out_pairs: list[tuple[str, str]] = []
+    for k, v in pairs:
+        norm_k = k.strip().lower().replace("-", "_")
+        if norm_k in _SENSITIVE_URL_PARAM_KEYS and v and v != "<REDACTED>":
+            out_pairs.append((k, "<REDACTED>"))
+            changed = True
+        else:
+            out_pairs.append((k, v))
+    if not changed:
+        return query
+    return urlencode(out_pairs, safe="<>")
+
+
+def _redact_single_url(url_text: str) -> str:
+    from urllib.parse import urlsplit, urlunsplit
+
+    try:
+        parts = urlsplit(url_text)
+    except Exception:
+        return url_text
+    new_query = _redact_query_string(parts.query)
+    new_fragment = parts.fragment
+    if new_fragment and "=" in new_fragment:
+        if "?" in new_fragment:
+            frag_prefix, frag_query = new_fragment.split("?", 1)
+            new_fragment = f"{frag_prefix}?{_redact_query_string(frag_query)}"
+        else:
+            new_fragment = _redact_query_string(new_fragment)
+    if new_query == parts.query and new_fragment == parts.fragment:
+        return url_text
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, new_fragment))
+
+
+def _redact_url_params_in_text(text: str) -> str:
+    if "?" not in text and "#" not in text:
+        return text
+    if "://" in text:
+        return _URL_IN_TEXT_RE.sub(lambda m: _redact_single_url(m.group(0)), text)
+    if "=" in text and (text.startswith("/") or text.startswith("?") or text.startswith("#")):
+        return _redact_single_url(text)
+    return text
+
+
 def _redact_string(text: str) -> str:
     if _DATA_IMAGE_RE.search(text):
         return "<REDACTED_IMAGE_DATA_URI>"
@@ -212,6 +293,7 @@ def _redact_string(text: str) -> str:
     out = _LINUX_HOME_PATH_RE.sub("<USER_HOME>", out)
     if _CUL_CAPTURE_RE.search(out):
         out = "<REDACTED_PRIVATE_CAPTURE>"
+    out = _redact_url_params_in_text(out)
     for pattern, repl in _SECRET_TEXT_PATTERNS:
         out = pattern.sub(repl, out)
     return out
@@ -399,32 +481,54 @@ def _file_lock(lock_path: Path, timeout_sec: float = 30.0, stale_sec: float = 30
     """Cross-process exclusive file lock using atomic O_CREAT|O_EXCL with stale reclamation."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + max(0.1, float(timeout_sec))
-    fd: int | None = None
-    while fd is None:
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            payload = f"{os.getpid()}:{time.time()}\n".encode("ascii", errors="ignore")
-            os.write(fd, payload)
-        except FileExistsError:
-            try:
-                age = time.time() - lock_path.stat().st_mtime
-                if age >= stale_sec:
-                    lock_path.unlink(missing_ok=True)
-                    continue
-            except OSError:
-                continue
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Timed out acquiring file lock: {lock_path}")
-            time.sleep(0.01)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+    locked = False
     try:
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"0")
+            except OSError:
+                pass
+            while not locked:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out acquiring file lock: {lock_path}")
+                    time.sleep(0.01)
+        else:
+            import fcntl
+
+            while not locked:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out acquiring file lock: {lock_path}")
+                    time.sleep(0.01)
         yield
     finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
         try:
             os.close(fd)
-        except OSError:
-            pass
-        try:
-            lock_path.unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -525,6 +629,17 @@ def build_cul_trajectory_record(
         norm_steps.append(step_dict)
 
     safe_anchors = redact_sensitive_payload(dom_or_ax_anchors if dom_or_ax_anchors is not None else {})
+    sensitive_step_indices = {i for i, st in enumerate(norm_steps) if st.get("sensitive_redacted") is True}
+    if sensitive_step_indices:
+        if isinstance(safe_anchors, list):
+            safe_anchors = [
+                redact_sensitive_payload(item, redact_all_strings=True)
+                if (idx in sensitive_step_indices or len(norm_steps) == 1)
+                else item
+                for idx, item in enumerate(safe_anchors)
+            ]
+        elif isinstance(safe_anchors, Mapping):
+            safe_anchors = redact_sensitive_payload(safe_anchors, redact_all_strings=True)
     safe_inputs = redact_sensitive_payload(dict(inputs or {}))
     safe_outputs = redact_sensitive_payload(dict(outputs or {}))
     safe_meta = redact_sensitive_payload(dict(metadata or {}))
@@ -860,13 +975,14 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
             step_meta.setdefault("is_local_or_staging", True)
 
         anchor_data: Mapping[str, Any] = {}
-        if isinstance(raw_step.get("anchor"), Mapping):
-            anchor_data = redact_sensitive_payload(dict(raw_step["anchor"]))
-        elif isinstance(safe_anchors, list):
-            if idx < len(safe_anchors) and isinstance(safe_anchors[idx], Mapping):
-                anchor_data = safe_anchors[idx]
-        elif isinstance(safe_anchors, Mapping):
-            anchor_data = safe_anchors
+        if not step_sensitive:
+            if isinstance(raw_step.get("anchor"), Mapping):
+                anchor_data = redact_sensitive_payload(dict(raw_step["anchor"]))
+            elif isinstance(safe_anchors, list):
+                if idx < len(safe_anchors) and isinstance(safe_anchors[idx], Mapping):
+                    anchor_data = safe_anchors[idx]
+            elif isinstance(safe_anchors, Mapping):
+                anchor_data = safe_anchors
 
         try:
             browser_anchor, desktop_anchor, cli_anchor = _build_anchor_for_step(modality, anchor_data, params)
@@ -905,20 +1021,50 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
     ts = str(record.get("timestamp_utc") or _utc_now_iso())
 
     is_dry_run = (
-        record.get("dry_run") is True
-        or meta.get("dry_run") is True
+        bool(record.get("dry_run"))
+        or bool(meta.get("dry_run"))
         or str(provenance).strip().lower() == "dry_run"
+        or (isinstance(outputs, Mapping) and bool(outputs.get("dry_run")))
+        or any(
+            (isinstance(s.outputs, Mapping) and bool(s.outputs.get("dry_run")))
+            or (isinstance(s.metadata, Mapping) and bool(s.metadata.get("dry_run")))
+            for s in steps
+        )
     )
     has_failed_step = any(
         (not s.succeeded)
         or (
             isinstance(s.outputs, Mapping)
-            and (s.outputs.get("ok") is False or s.outputs.get("succeeded") is False)
+            and (
+                s.outputs.get("ok") is False
+                or s.outputs.get("succeeded") is False
+                or s.outputs.get("dispatched") is False
+                or s.outputs.get("executed") is False
+            )
+        )
+        or (
+            isinstance(s.metadata, Mapping)
+            and (
+                s.metadata.get("dispatched") is False
+                or s.metadata.get("executed") is False
+            )
         )
         for s in steps
     )
-    has_failed_output = isinstance(outputs, Mapping) and (
-        outputs.get("ok") is False or outputs.get("succeeded") is False
+    has_failed_output = (
+        record.get("dispatched") is False
+        or meta.get("dispatched") is False
+        or record.get("executed") is False
+        or meta.get("executed") is False
+        or (
+            isinstance(outputs, Mapping)
+            and (
+                outputs.get("ok") is False
+                or outputs.get("succeeded") is False
+                or outputs.get("dispatched") is False
+                or outputs.get("executed") is False
+            )
+        )
     )
     effective_verified = False if (is_dry_run or has_failed_step or has_failed_output) else raw_outcome_verified
 
@@ -2183,7 +2329,11 @@ class CerebellumDistillerDaemon:
 
         eligible: list[ActionTrajectory] = []
         quarantined_ids: list[str] = []
+        seen_traj_ids: set[str] = set()
         for traj in all_trajectories:
+            if traj.trajectory_id in seen_traj_ids:
+                continue
+            seen_traj_ids.add(traj.trajectory_id)
             if self._is_quarantined_trajectory(traj):
                 quarantined_ids.append(traj.trajectory_id)
                 continue

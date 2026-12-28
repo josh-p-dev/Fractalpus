@@ -2802,3 +2802,269 @@ def test_p1_11_dry_run_and_failed_steps_rejected_and_unverified() -> None:
         assert validate_cul_trajectory_record(rec)["valid"] is False
         traj = outcome_record_to_trajectory(rec)
         assert traj is None or traj.outcome_verified is False
+
+
+def test_p1_cure_01_sensitive_url_query_and_fragment_params_scrubbed_and_rejected(tmp_path: Path) -> None:
+    """Cure P1 #1: Sensitive URL query & fragment params are redacted and rejected if unredacted."""
+    dirty_url = "https://example.local/auth?verification_code=123456&passcode=987654&safe=ok#access_token=tok999&sid=sess888"
+    redacted = redact_sensitive_payload({"url": dirty_url})
+    dumped = json.dumps(redacted)
+    for secret in ("123456", "987654", "tok999", "sess888"):
+        assert secret not in dumped
+    assert "safe=ok" in dumped
+
+    rec = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="cure.url.redact",
+        trajectory_id="cure-p1-01-built",
+        action_sequence=[{"action": "navigate", "params": {"url": dirty_url}, "succeeded": True}],
+        dom_or_ax_anchors=[{"url_pattern": dirty_url}],
+        outcome_verified=True,
+    )
+    rec_dump = json.dumps(rec)
+    for secret in ("123456", "987654", "tok999", "sess888"):
+        assert secret not in rec_dump
+    assert validate_cul_trajectory_record(rec)["valid"] is True
+
+    raw_unredacted = {
+        "schema_version": "cul_trajectory.v1",
+        "trajectory_id": "cure-p1-01-raw",
+        "surface": "browser",
+        "workflow_name": "cure.url.raw",
+        "action_sequence": [{"action": "navigate", "params": {"url": dirty_url}, "succeeded": True}],
+        "dom_or_ax_anchors": [{"url_pattern": dirty_url}],
+        "outcome_verified": True,
+    }
+    res = validate_cul_trajectory_record(raw_unredacted)
+    assert res["valid"] is False
+    assert any("unredacted_sensitive_url_param" in e for e in res["errors"])
+
+
+def test_p1_cure_02_sensitive_redacted_step_scrubs_dom_or_ax_anchors() -> None:
+    """Cure P1 #2: sensitive_redacted=True steps never retain private desktop/DOM anchors."""
+    rec = build_cul_trajectory_record(
+        surface="desktop",
+        workflow_name="cure.sensitive.anchor",
+        trajectory_id="cure-p1-02-anchor",
+        action_sequence=[
+            {
+                "action": "type",
+                "params": {"text": "secret-val"},
+                "sensitive_redacted": True,
+                "succeeded": True,
+            }
+        ],
+        dom_or_ax_anchors=[{"uia_name": "Private Label", "window_title": "Vault"}],
+        outcome_verified=True,
+    )
+    assert "Private Label" not in json.dumps(rec)
+    assert "Vault" not in json.dumps(rec)
+
+    raw_rec = {
+        "schema_version": "cul_trajectory.v1",
+        "trajectory_id": "cure-p1-02-raw",
+        "surface": "desktop",
+        "workflow_name": "cure.sensitive.anchor.raw",
+        "action_sequence": [
+            {
+                "action": "click",
+                "params": {},
+                "sensitive_redacted": True,
+                "succeeded": True,
+            }
+        ],
+        "dom_or_ax_anchors": [{"uia_name": "Private Label"}],
+        "outcome_verified": True,
+    }
+    traj = outcome_record_to_trajectory(raw_rec)
+    assert traj is not None
+    assert "Private Label" not in json.dumps(traj.to_dict())
+
+
+def test_p1_cure_03_nested_restrictive_metadata_overrides_permissive_outer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cure P1 #3: Nested requires_tier2=True and tier='BLOCKED' override permissive outer fields."""
+    from fractalpus.cul import browser_executor as be_mod
+    from fractalpus.cul.browser_executor import BrowserExecutor, BrowserExecutorConfig, BrowserTask
+
+    monkeypatch.setattr(
+        be_mod,
+        "validate_headless_browse_url",
+        lambda url, **kwargs: (url, "example.local", 443, "https"),
+    )
+
+    class _NestedRestrictiveTransport:
+        name = "nested_restrictive"
+
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        async def fetch(self, url: str, *, headers: Any = None, timeout_seconds: float = 30.0) -> dict[str, Any]:
+            return dict(self._payload, url=url)
+
+        async def action(self, url: str, *, action: str, selector: str | None = None, value: str | None = None, timeout_seconds: float = 30.0) -> dict[str, Any]:
+            return dict(self._payload, url=url)
+
+        async def close(self) -> None:
+            return None
+
+    ops1 = tmp_path / "ops1"
+    exec1 = BrowserExecutor(
+        transport=_NestedRestrictiveTransport(
+            {
+                "status_code": 200,
+                "headers": {},
+                "body": "<html><body>OK</body></html>",
+                "requires_tier2": False,
+                "metadata": {"requires_tier2": True},
+            }
+        ),
+        config=BrowserExecutorConfig(ops_dir=ops1),
+    )
+    res1 = asyncio.run(exec1.execute_task(BrowserTask(url="https://example.local/t2", action="extract")))
+    assert res1.metadata.get("requires_tier2") is True
+    outcomes1 = ops1 / "cul_outcomes.jsonl"
+    assert not outcomes1.exists()
+
+    ops2 = tmp_path / "ops2"
+    exec2 = BrowserExecutor(
+        transport=_NestedRestrictiveTransport(
+            {
+                "status_code": 200,
+                "headers": {},
+                "body": "<html><body>OK</body></html>",
+                "tier": "TIER_A_AUTONOMOUS",
+                "metadata": {"tier": "BLOCKED"},
+            }
+        ),
+        config=BrowserExecutorConfig(ops_dir=ops2),
+    )
+    res2 = asyncio.run(exec2.execute_task(BrowserTask(url="https://example.local/blk", action="extract")))
+    assert res2.metadata.get("tier") == "BLOCKED"
+    outcomes2 = ops2 / "cul_outcomes.jsonl"
+    if outcomes2.exists():
+        rows = [json.loads(line) for line in outcomes2.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert all(r.get("outcome_verified") is False for r in rows)
+
+
+def test_p1_cure_04_dom_save_failed_not_marked_postcondition_verified() -> None:
+    """Cure P1 #4: Clicking Save that mutates DOM to 'Save failed' sets postcondition_verified=False."""
+    from fractalpus.cul.browser_executor import CDPLiveTransport
+
+    class _FakeTab:
+        session_id = "tab-1"
+
+    class _FakeChannel:
+        async def create_tab(self, url: str = "about:blank", timeout: float = 30.0) -> Any:
+            return _FakeTab()
+
+        async def navigate(self, session_id: str, url: str, timeout: float = 30.0) -> dict[str, Any]:
+            return {"status": 200}
+
+        async def evaluate(self, session_id: str, expression: str, return_by_value: bool = True, timeout: float = 30.0) -> Any:
+            if "el.click()" in expression:
+                return {
+                    "found": True,
+                    "disabled": False,
+                    "clicked": True,
+                    "pre_url": "https://example.local/form",
+                    "post_url": "https://example.local/form",
+                    "pre_snap": "10:Form ready:",
+                    "post_snap": "22:Form ready Save failed:",
+                    "pre_text": "Form ready",
+                    "post_text": "Form ready Save failed",
+                    "aria_invalid": False,
+                    "alert_text": "Save failed",
+                }
+            return {"title": "Form", "html": "<html><body>Form ready Save failed</body></html>", "url": "https://example.local/form"}
+
+        async def close_tab(self, session_id: str) -> None:
+            return None
+
+    transport = CDPLiveTransport()
+    transport._channel = _FakeChannel()  # type: ignore[assignment]
+    res = asyncio.run(transport.action("https://example.local/form", action="click", selector="#save"))
+    assert res["dom_changed"] is True
+    assert res["error_detected"] is True
+    assert res["postcondition_verified"] is False
+
+
+def test_p1_cure_05_step_outputs_dry_run_undispatched_rejected_and_unverified(tmp_path: Path) -> None:
+    """Cure P1 #5: Step outputs={'dry_run': True, 'dispatched': False} fails validation and cannot compile."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    for i in range(2):
+        rec = {
+            "schema_version": "cul_trajectory.v1",
+            "trajectory_id": f"cure-p1-05-dry-{i}",
+            "surface": "browser",
+            "workflow_name": "cure.dryrun.step",
+            "action_sequence": [
+                {
+                    "action": "click",
+                    "params": {"url": "https://example.local/submit"},
+                    "outputs": {"dry_run": True, "dispatched": False},
+                    "succeeded": True,
+                }
+            ],
+            "dom_or_ax_anchors": [{"url_pattern": "https://example.local/submit"}],
+            "outcome_verified": True,
+        }
+        assert validate_cul_trajectory_record(rec)["valid"] is False
+        traj = outcome_record_to_trajectory(rec)
+        assert traj is None or traj.verified is False
+        append_cul_outcome_record(outcomes_path, rec)
+
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=2,
+    )
+    report = daemon.run_distillation_cycle()
+    assert report.playbooks_compiled == []
+    assert daemon.store.count() == 0
+
+
+def test_p1_cure_06_os_file_lock_no_stale_theft_and_dedup_support(tmp_path: Path) -> None:
+    """Cure P1 #6: Live OS file lock cannot be stolen by stale_sec=0, and duplicate trajectory_ids never yield support 2."""
+    from fractalpus.cul.cerebellum_daemon import _file_lock
+
+    lock_file = tmp_path / ".test.lock"
+    with _file_lock(lock_file, timeout_sec=1.0, stale_sec=0.0):
+        with pytest.raises(TimeoutError):
+            with _file_lock(lock_file, timeout_sec=0.15, stale_sec=0.0):
+                pass
+
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    rec = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="cure.dedup.support",
+        trajectory_id="cure-p1-06-dup-id",
+        action_sequence=[{"action": "click", "params": {"url": "https://example.local/x"}, "succeeded": True}],
+        dom_or_ax_anchors=[{"url_pattern": "https://example.local/x"}],
+        outcome_verified=True,
+    )
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=2,
+    )
+    traj = outcome_record_to_trajectory(rec)
+    assert traj is not None
+    # Force duplicate appends of the exact same trajectory_id into the recorder
+    daemon.recorder.record_trajectory(traj)
+    daemon.recorder.record_trajectory(traj)
+    report = daemon.run_distillation_cycle()
+    assert report.playbooks_compiled == []
+    assert daemon.store.count() == 0

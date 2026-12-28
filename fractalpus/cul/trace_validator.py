@@ -596,9 +596,39 @@ _TRAJ_SENSITIVE_FIELD_KEYS: frozenset[str] = frozenset(
         "verification_code",
     }
 )
+_TRAJ_SENSITIVE_URL_PARAM_KEYS: frozenset[str] = _TRAJ_SENSITIVE_FIELD_KEYS | frozenset(
+    {
+        "code",
+        "token",
+        "access_token",
+        "id_token",
+        "refresh_token",
+        "auth",
+        "key",
+        "api_key",
+        "apikey",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "session",
+        "session_id",
+        "sid",
+        "sig",
+        "signature",
+        "credential",
+        "jwt",
+        "otp",
+        "totp",
+        "passcode",
+        "verification_code",
+    }
+)
+_TRAJ_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 _REDACTED_SENTINELS: frozenset[str] = frozenset(
     {
         "<REDACTED>",
+        "%3CREDACTED%3E",
         "<REDACTED_BYTES>",
         "<REDACTED_IMAGE_DATA_URI>",
         "<REDACTED_PRIVATE_CAPTURE>",
@@ -653,6 +683,43 @@ def _find_unredacted_sensitive_fields(
                 violations.append(path)
         else:
             violations.append(path)
+    return violations
+
+
+def _find_unredacted_sensitive_url_params(value: Any, path: str = "$") -> list[str]:
+    from urllib.parse import parse_qsl, urlsplit
+
+    violations: list[str] = []
+    if isinstance(value, Mapping):
+        for raw_k, raw_v in value.items():
+            violations.extend(_find_unredacted_sensitive_url_params(raw_v, f"{path}.{raw_k}"))
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            violations.extend(_find_unredacted_sensitive_url_params(item, f"{path}[{idx}]"))
+    elif isinstance(value, str) and ("?" in value or "#" in value) and "=" in value:
+        candidates: list[str] = []
+        if "://" in value:
+            candidates.extend(m.group(0) for m in _TRAJ_URL_RE.finditer(value))
+        elif value.startswith("/") or value.startswith("?") or value.startswith("#"):
+            candidates.append(value)
+        for url_str in candidates:
+            try:
+                parts = urlsplit(url_str)
+            except Exception:
+                continue
+            query_blocks: list[str] = []
+            if parts.query and "=" in parts.query:
+                query_blocks.append(parts.query)
+            if parts.fragment and "=" in parts.fragment:
+                if "?" in parts.fragment:
+                    query_blocks.append(parts.fragment.split("?", 1)[1])
+                else:
+                    query_blocks.append(parts.fragment)
+            for block in query_blocks:
+                for k, v in parse_qsl(block, keep_blank_values=True):
+                    norm_k = k.strip().lower().replace("-", "_")
+                    if norm_k in _TRAJ_SENSITIVE_URL_PARAM_KEYS and v and v not in _REDACTED_SENTINELS:
+                        violations.append(f"{path}:{k}")
     return violations
 
 
@@ -719,27 +786,68 @@ def validate_cul_trajectory_record(record: Mapping[str, Any]) -> dict[str, Any]:
     claims_verified = (outcome_verified is True) or (record.get("verified") is True)
     if claims_verified:
         metadata = record.get("metadata")
+        rec_outputs = record.get("outputs")
         is_dry_run = (
-            record.get("dry_run") is True
-            or (isinstance(metadata, Mapping) and metadata.get("dry_run") is True)
+            bool(record.get("dry_run"))
+            or (isinstance(metadata, Mapping) and bool(metadata.get("dry_run")))
+            or (isinstance(rec_outputs, Mapping) and bool(rec_outputs.get("dry_run")))
             or str(record.get("provenance") or "").strip().lower() == "dry_run"
         )
         if is_dry_run:
             errors.append(
                 "contradictory verification: dry-run record cannot be marked verified/outcome_verified"
             )
+        if (
+            record.get("dispatched") is False
+            or record.get("executed") is False
+            or (isinstance(metadata, Mapping) and (metadata.get("dispatched") is False or metadata.get("executed") is False))
+            or (
+                isinstance(rec_outputs, Mapping)
+                and (
+                    rec_outputs.get("ok") is False
+                    or rec_outputs.get("succeeded") is False
+                    or rec_outputs.get("dispatched") is False
+                    or rec_outputs.get("executed") is False
+                )
+            )
+        ):
+            errors.append(
+                "contradictory verification: undispatched/failed record cannot be marked verified/outcome_verified"
+            )
         if isinstance(action_seq, list):
             for idx, step in enumerate(action_seq):
                 if not isinstance(step, Mapping):
                     continue
                 outputs = step.get("outputs")
-                step_failed = step.get("succeeded") is False or (
-                    isinstance(outputs, Mapping)
-                    and (outputs.get("ok") is False or outputs.get("succeeded") is False)
+                step_meta = step.get("metadata")
+                step_dry_run = (
+                    bool(step.get("dry_run"))
+                    or (isinstance(outputs, Mapping) and bool(outputs.get("dry_run")))
+                    or (isinstance(step_meta, Mapping) and bool(step_meta.get("dry_run")))
+                )
+                step_failed = (
+                    step.get("succeeded") is False
+                    or step_dry_run
+                    or (
+                        isinstance(outputs, Mapping)
+                        and (
+                            outputs.get("ok") is False
+                            or outputs.get("succeeded") is False
+                            or outputs.get("dispatched") is False
+                            or outputs.get("executed") is False
+                        )
+                    )
+                    or (
+                        isinstance(step_meta, Mapping)
+                        and (
+                            step_meta.get("dispatched") is False
+                            or step_meta.get("executed") is False
+                        )
+                    )
                 )
                 if step_failed:
                     errors.append(
-                        f"contradictory verification: action_sequence[{idx}] failed "
+                        f"contradictory verification: action_sequence[{idx}] failed or was dry-run/undispatched "
                         "but record claims verified/outcome_verified"
                     )
 
@@ -756,6 +864,9 @@ def validate_cul_trajectory_record(record: Mapping[str, Any]) -> dict[str, Any]:
 
     for field_path in _find_unredacted_sensitive_fields(record):
         errors.append(f"privacy violation: unredacted_sensitive_field:{field_path}")
+
+    for url_param_path in _find_unredacted_sensitive_url_params(record):
+        errors.append(f"privacy violation: unredacted_sensitive_url_param:{url_param_path}")
 
     return {
         "valid": len(errors) == 0,

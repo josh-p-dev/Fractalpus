@@ -1,42 +1,132 @@
-"""Red-zone shift rotation evaluation and urgent handoff alert helpers."""
+"""Pre-compaction 4-tier (L0..L3) shift rotation evaluation, alerting, and autonomic execution."""
 
 from __future__ import annotations
 
 import json
+import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
+
+from fractalpus.bus.reap_orphans import card_worktree
 
 from ._common import (
     RED_ROTATION_ALERT_COOLDOWN_SEC,
     _f,
     _read_json,
     _safe_inbox_cid,
+    _utc_iso,
     _write_json_atomic,
 )
 
+ALL_ROTATION_LEVELS: tuple[str, ...] = ("L0", "L1", "L2", "L3")
+YELLOW_ROTATION_ALERT_COOLDOWN_SEC: float = 300.0
+RED_AUTO_ROTATION_GRACE_SEC: float = 60.0
+AUTO_ROTATION_RETRY_COOLDOWN_SEC: float = 120.0
+_SLOT_SHIFT_NUM_RE = re.compile(r"^(.*?)(_s|_shift)(\d+)$", re.IGNORECASE)
+
+
+def _extract_launched_cid(stdout_text: str) -> str:
+    """Parse conversation_id from `fractalpus bus launch-one` JSON stdout."""
+    raw = str(stdout_text or "").strip()
+    if not raw:
+        return ""
+    candidates: list[str] = [raw]
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if len(lines) > 1:
+        candidates.extend(reversed(lines))
+    for chunk in candidates:
+        try:
+            parsed = json.loads(chunk)
+        except Exception:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        for key in ("conversation_id", "cid", "new_cid", "id"):
+            val = parsed.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        conv = parsed.get("conversation")
+        if isinstance(conv, dict):
+            for key in ("id", "conversation_id", "cid"):
+                val = conv.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return ""
+
+
+def _read_transcript_tail_summary(tr_path: Path | None, *, max_items: int = 8, max_chars: int = 1800) -> str:
+    """Extract a bounded tail summary of recent transcript records (pure stdlib, fail-open)."""
+    if tr_path is None or not tr_path.is_file():
+        return ""
+    try:
+        size = tr_path.stat().st_size
+        read_bytes = min(size, 65536)
+        with tr_path.open("rb") as fh:
+            if size > read_bytes:
+                fh.seek(size - read_bytes)
+            tail_raw = fh.read(read_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+    entries: list[str] = []
+    for line in tail_raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            rec = json.loads(stripped)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        src = str(rec.get("source") or rec.get("role") or "").strip().upper()
+        rtype = str(rec.get("type") or "").strip().upper()
+        content = rec.get("content") or rec.get("text") or rec.get("message") or ""
+        if isinstance(content, list):
+            parts = [
+                str(item.get("text") or item.get("content") or "")
+                for item in content
+                if isinstance(item, dict)
+            ]
+            content = " ".join(p for p in parts if p)
+        text = " ".join(str(content).split()).strip()
+        if not text:
+            continue
+        if len(text) > 220:
+            text = text[:217] + "..."
+        label = f"{src}:{rtype}" if rtype else (src or "EVENT")
+        entries.append(f"- [{label}] {text}")
+    if not entries:
+        return ""
+    joined = "\n".join(entries[-max_items:])
+    return joined[:max_chars]
+
 
 class _RotationMixin:
-    """Shift budget evaluation and rate-limited RED rotation alerting."""
+    """4-tier (L0..L3) shift budget evaluation, YELLOW/RED alerting, and autonomic RED rotation."""
 
     def _resolve_shift_budgets_for_level(self, level: str) -> dict[str, float]:
+        norm_lvl = str(level or "").strip().upper() or "L1"
+        is_l0 = norm_lvl == "L0"
         defaults: dict[str, float] = {
-            "yellow_steps": 160.0,
-            "red_steps": 280.0,
-            "yellow_turns": 150.0,
-            "red_turns": 240.0,
-            "yellow_context_pct": 0.65,
-            "red_context_pct": 0.85,
+            "yellow_steps": 200.0 if is_l0 else 180.0,
+            "red_steps": 270.0 if is_l0 else 250.0,
+            "yellow_turns": 38.0 if is_l0 else 36.0,
+            "red_turns": 50.0 if is_l0 else 48.0,
+            "yellow_context_pct": 0.32,
+            "red_context_pct": 0.40,
             "context_window_tokens": 1_000_000.0,
             "yellow_transcript_mb": 4.0,
-            "red_transcript_mb": 10.0,
-            "pcp_rotation_compactions": 2.0,
-            "red_compactions": 4.0,
+            "red_transcript_mb": 8.0,
+            "pcp_rotation_compactions": 1.0,
+            "red_compactions": 1.0,
         }
         try:
             from fractalpus.config_loader import resolve_shift_budgets
 
-            loaded = resolve_shift_budgets(self.repo_root, level=level)
+            loaded = resolve_shift_budgets(self.repo_root, level=norm_lvl)
             if isinstance(loaded, dict):
                 defaults.update({k: float(v) for k, v in loaded.items() if isinstance(v, (int, float))})
                 return defaults
@@ -45,7 +135,7 @@ class _RotationMixin:
         try:
             from scripts.config_loader import resolve_shift_budgets
 
-            loaded = resolve_shift_budgets(self.repo_root, level=level)
+            loaded = resolve_shift_budgets(self.repo_root, level=norm_lvl)
             if isinstance(loaded, dict):
                 defaults.update({k: float(v) for k, v in loaded.items() if isinstance(v, (int, float))})
         except Exception:
@@ -70,30 +160,44 @@ class _RotationMixin:
                     return entry
         return {}
 
-    def _evaluate_card_red_zone(
+    def _evaluate_card_zone(
         self,
         cid: str,
         card: dict[str, Any],
-    ) -> tuple[str, list[str]]:
-        """Evaluate whether an active L0/L1 shift card is in RED staleness (pure stdlib)."""
+    ) -> tuple[str, list[str], int]:
+        """Evaluate whether an active shift card (L0..L3) is in GREEN, YELLOW, or RED staleness."""
+        explicit_yellow_reasons: list[str] = []
         for zkey in ("watchdog_zone", "staleness_zone", "zone"):
             raw_z = str(card.get(zkey) or "").strip().upper()
             if raw_z == "RED":
-                return "RED", [f"{zkey}=RED"]
+                comp = int(card.get("compactions") or 0) if isinstance(card.get("compactions"), (int, float)) and not isinstance(card.get("compactions"), bool) else 0
+                return "RED", [f"{zkey}=RED"], max(0, comp)
+            if raw_z == "YELLOW":
+                explicit_yellow_reasons.append(f"{zkey}=YELLOW")
 
         lvl = str(card.get("level") or "").strip().upper() or "L1"
         thresholds = self._resolve_shift_budgets_for_level(lvl)
         persisted = self._read_persisted_shift_state(cid, card)
 
         red_reasons: list[str] = []
-        if str(persisted.get("level") or "").strip().lower() == "red" or str(
-            persisted.get("last_zone") or ""
-        ).strip().lower() == "red":
-            prev_reasons = persisted.get("last_reasons")
+        yellow_reasons: list[str] = list(explicit_yellow_reasons)
+
+        persisted_zones = {
+            str(persisted.get("level") or "").strip().lower(),
+            str(persisted.get("last_zone") or "").strip().lower(),
+            str(persisted.get("zone") or "").strip().lower(),
+        }
+        prev_reasons = persisted.get("last_reasons") or persisted.get("reasons")
+        if "red" in persisted_zones:
             if isinstance(prev_reasons, list) and prev_reasons:
                 red_reasons.extend(str(r) for r in prev_reasons if str(r).strip())
             else:
                 red_reasons.append("persisted_state=red")
+        elif "yellow" in persisted_zones:
+            if isinstance(prev_reasons, list) and prev_reasons:
+                yellow_reasons.extend(str(r) for r in prev_reasons if str(r).strip())
+            else:
+                yellow_reasons.append("persisted_state=yellow")
 
         def _nonneg_int(val: Any) -> int:
             if isinstance(val, bool):
@@ -109,6 +213,7 @@ class _RotationMixin:
         compactions = max(
             _nonneg_int(card.get("compactions")),
             _nonneg_int(persisted.get("compactions")),
+            _nonneg_int(persisted.get("max_compactions")),
         )
         has_transcript = False
         real_turns = _nonneg_int(card.get("turns") or card.get("real_turns"))
@@ -122,70 +227,100 @@ class _RotationMixin:
                 st = tr_path.stat()
                 has_transcript = True
                 size_mb = st.st_size / (1024.0 * 1024.0)
-                red_tr_mb = float(thresholds.get("red_transcript_mb", 10.0))
+                red_tr_mb = float(thresholds.get("red_transcript_mb", 8.0))
+                yellow_tr_mb = float(thresholds.get("yellow_transcript_mb", 4.0))
                 if size_mb >= red_tr_mb:
                     red_reasons.append(f"transcript={size_mb:.1f}MB >= {red_tr_mb:.1f}MB")
-                else:
-                    planner_responses = 0
-                    user_inputs = 0
-                    tr_compactions = 0
-                    with tr_path.open("rb") as fh:
-                        for raw_bytes in fh:
-                            total_text_bytes += len(raw_bytes)
-                            line = raw_bytes.decode("utf-8", errors="replace").strip()
-                            if not line:
-                                continue
-                            try:
-                                rec = json.loads(line)
-                            except Exception:
-                                continue
-                            if not isinstance(rec, dict):
-                                continue
-                            src = rec.get("source")
-                            rtype = rec.get("type")
-                            role = rec.get("role")
-                            if src == "SYSTEM" and rtype == "CHECKPOINT" and rec.get("status") == "DONE":
-                                tr_compactions += 1
-                            elif (src == "MODEL" and rtype == "PLANNER_RESPONSE") or role == "assistant":
-                                planner_responses += 1
-                                in_tok = rec.get("input_tokens")
-                                cache_tok = rec.get("cache_read_tokens")
-                                out_tok = rec.get("output_tokens")
-                                if any(isinstance(v, (int, float)) for v in (in_tok, cache_tok, out_tok)):
-                                    latest_token_total = sum(
-                                        float(v) for v in (in_tok, cache_tok, out_tok) if isinstance(v, (int, float))
-                                    )
-                            elif (src in ("USER", "USER_EXPLICIT") and rtype == "USER_INPUT") or role == "user":
-                                user_inputs += 1
-                    tr_turns = planner_responses if planner_responses > 0 else user_inputs
-                    real_turns = max(real_turns, tr_turns)
-                    compactions = max(compactions, tr_compactions)
+                elif size_mb >= yellow_tr_mb:
+                    yellow_reasons.append(f"transcript={size_mb:.1f}MB >= {yellow_tr_mb:.1f}MB")
+
+                planner_responses = 0
+                user_inputs = 0
+                tr_compactions = 0
+                with tr_path.open("rb") as fh:
+                    for raw_bytes in fh:
+                        total_text_bytes += len(raw_bytes)
+                        line = raw_bytes.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except Exception:
+                            continue
+                        if not isinstance(rec, dict):
+                            continue
+                        src = rec.get("source")
+                        rtype = rec.get("type")
+                        role = rec.get("role")
+                        if src == "SYSTEM" and rtype == "CHECKPOINT" and rec.get("status") == "DONE":
+                            tr_compactions += 1
+                        elif (src == "MODEL" and rtype == "PLANNER_RESPONSE") or role == "assistant":
+                            planner_responses += 1
+                            in_tok = rec.get("input_tokens")
+                            cache_tok = rec.get("cache_read_tokens")
+                            out_tok = rec.get("output_tokens")
+                            if any(isinstance(v, (int, float)) for v in (in_tok, cache_tok, out_tok)):
+                                latest_token_total = sum(
+                                    float(v) for v in (in_tok, cache_tok, out_tok) if isinstance(v, (int, float))
+                                )
+                        elif (src in ("USER", "USER_EXPLICIT") and rtype == "USER_INPUT") or role == "user":
+                            user_inputs += 1
+                tr_turns = planner_responses if planner_responses > 0 else user_inputs
+                real_turns = max(real_turns, tr_turns)
+                compactions = max(compactions, tr_compactions)
             except OSError:
                 pass
 
-        red_turns = float(thresholds.get("red_turns", 240.0))
+        red_turns = float(thresholds.get("red_turns", 50.0))
+        yellow_turns = float(thresholds.get("yellow_turns", 38.0))
         if real_turns >= red_turns:
             red_reasons.append(f"turns={real_turns} >= {int(red_turns)}")
+        elif real_turns >= yellow_turns:
+            yellow_reasons.append(f"turns={real_turns} >= {int(yellow_turns)}")
 
         if has_transcript:
             ctx_window = float(thresholds.get("context_window_tokens", 1_000_000.0))
             approx_tokens = latest_token_total if latest_token_total is not None else (total_text_bytes / 4.0)
             ctx_pct = (approx_tokens / ctx_window) if ctx_window > 0 else 0.0
-            red_ctx = float(thresholds.get("red_context_pct", 0.85))
+            red_ctx = float(thresholds.get("red_context_pct", 0.40))
+            yellow_ctx = float(thresholds.get("yellow_context_pct", 0.32))
             if ctx_pct >= red_ctx:
                 red_reasons.append(f"context={ctx_pct * 100:.0f}% >= {red_ctx * 100:.0f}%")
+            elif ctx_pct >= yellow_ctx:
+                yellow_reasons.append(f"context={ctx_pct * 100:.0f}% >= {yellow_ctx * 100:.0f}%")
 
-        eff_red_steps = max(float(thresholds.get("red_steps", 280.0)), 400.0) if has_transcript else float(thresholds.get("red_steps", 280.0))
+        # Honor configured step thresholds directly with ZERO hidden 360/400 clamps.
+        eff_red_steps = float(thresholds.get("red_steps", 270.0))
+        eff_yellow_steps = float(thresholds.get("yellow_steps", 200.0))
         if eff_steps >= eff_red_steps:
             red_reasons.append(f"steps={eff_steps} >= {int(eff_red_steps)}")
+        elif eff_steps >= eff_yellow_steps:
+            yellow_reasons.append(f"steps={eff_steps} >= {int(eff_yellow_steps)}")
 
-        red_compactions = float(thresholds.get("red_compactions", 4.0))
+        red_compactions = float(thresholds.get("red_compactions", 1.0))
+        pcp_compactions = float(thresholds.get("pcp_rotation_compactions", 1.0))
         if compactions >= red_compactions:
             red_reasons.append(f"compactions={compactions} >= {int(red_compactions)}")
+        elif lvl in ("L0", "L1") and compactions >= pcp_compactions:
+            red_reasons.append(f"compactions={compactions} >= {int(pcp_compactions)}")
 
         if red_reasons:
             deduped = list(dict.fromkeys(red_reasons))
-            return "RED", deduped
+            return "RED", deduped, compactions
+        if yellow_reasons:
+            deduped = list(dict.fromkeys(yellow_reasons))
+            return "YELLOW", deduped, compactions
+        return "GREEN", [], compactions
+
+    def _evaluate_card_red_zone(
+        self,
+        cid: str,
+        card: dict[str, Any],
+    ) -> tuple[str, list[str]]:
+        """Backward-compatible RED-zone evaluator returning ``('RED', reasons)`` or ``('GREEN', [])``."""
+        zone, reasons, _ = self._evaluate_card_zone(cid, card)
+        if zone == "RED":
+            return "RED", reasons
         return "GREEN", []
 
     def _deliver_urgent_handoff_alert(
@@ -196,15 +331,25 @@ class _RotationMixin:
         sender_cid: str,
         now: float,
     ) -> str:
-        """Deliver an URGENT HANDOFF envelope to ``recipient_cid``'s durable bus inbox."""
+        """Deliver an URGENT HANDOFF envelope to ``recipient_cid`` via live Comms v2 / durable inbox."""
         safe_cid_fn = _f("_safe_inbox_cid", _safe_inbox_cid)
-        msg_text = (
-            f"[RED-ZONE ROTATION ALERT] Shift {alert_payload['cid']} ({alert_payload['level']}) "
-            f"is in RED ({', '.join(alert_payload['reasons'])}). "
-            "Invoke /shift-handoff and rotate cleanly to Shift N+1."
-        )
+        zone = str(alert_payload.get("watchdog_zone") or "RED").strip().upper()
+        if zone == "YELLOW":
+            msg_text = (
+                f"[YELLOW PRE-COMPACTION ROTATION TRIGGER] Shift {alert_payload['cid']} ({alert_payload['level']}) "
+                f"reached YELLOW pre-compaction threshold ({', '.join(alert_payload['reasons'])}). "
+                "Finish your current atomic step and rotate cleanly via /shift-handoff BEFORE hitting 400K/500K tokens."
+            )
+            env_prefix = "yellow-rot"
+        else:
+            msg_text = (
+                f"[RED-ZONE ROTATION ALERT] Shift {alert_payload['cid']} ({alert_payload['level']}) "
+                f"is in RED ({', '.join(alert_payload['reasons'])}). "
+                "Invoke /shift-handoff and rotate cleanly to Shift N+1."
+            )
+            env_prefix = "red-rot"
         ops_dir = self.repo_root / ".ops"
-        env_id = f"red-rot-{safe_cid_fn(sender_cid)}-{safe_cid_fn(recipient_cid)}-{now}"
+        env_id = f"{env_prefix}-{safe_cid_fn(sender_cid)}-{safe_cid_fn(recipient_cid)}-{now}"
         message = {
             "to": recipient_cid,
             "kind": "HANDOFF",
@@ -215,6 +360,16 @@ class _RotationMixin:
             "sender_role": "heartbeat_supervisor",
             "idempotency_key": env_id,
         }
+        try:
+            from fractalpus.bus_cells.cs_transport_cell import load_fresh_cs_endpoint
+
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                f_addr, f_csrf = load_fresh_cs_endpoint(ops_dir=ops_dir)
+                if f_addr and f_csrf:
+                    os.environ["ANTIGRAVITY_LS_ADDRESS"] = f_addr
+                    os.environ["ANTIGRAVITY_CSRF_TOKEN"] = f_csrf
+        except Exception:
+            pass
         try:
             from fractalpus.comms.router import send_comms_message
 
@@ -234,35 +389,581 @@ class _RotationMixin:
         spool_to_inbox(recipient_cid, make_envelope(**message), ops_dir=ops_dir)
         return "inbox_jsonl_fallback"
 
+    def _resolve_l0_successor_model(self) -> str:
+        """Resolve configured default L0 model (default ``gemini-4-neon-xhigh``)."""
+        for mod_name in ("fractalpus.config_loader", "scripts.config_loader"):
+            try:
+                import importlib
+
+                cl = importlib.import_module(mod_name)
+                resolved = str(cl.resolve_model("l0", cwd=self.repo_root) or "").strip()
+                if resolved:
+                    return resolved
+            except Exception:
+                continue
+        return "gemini-4-neon-xhigh"
+
+    def _next_rotated_slot(self, card: dict[str, Any], cid: str, lvl: str) -> str:
+        safe_cid_fn = _f("_safe_inbox_cid", _safe_inbox_cid)
+        raw_slot = str(card.get("slot") or "").strip()
+        if raw_slot:
+            m = _SLOT_SHIFT_NUM_RE.match(raw_slot)
+            if m:
+                prefix, sep, num_s = m.groups()
+                return f"{prefix}{sep}{int(num_s) + 1}"
+            return f"{raw_slot}_rot"
+        return f"{lvl.lower()}_{safe_cid_fn(cid)[:12]}_rot"
+
+    def _synthesize_auto_handoff(
+        self,
+        cid: str,
+        card: dict[str, Any],
+        *,
+        lvl: str,
+        reasons: list[str],
+        compactions: int,
+        now: float,
+    ) -> tuple[Path, Path, dict[str, Any]]:
+        """Synthesize lossless SHIFT_HANDOFF.md + SHIFT_HANDOFF.json for autonomic RED rotation."""
+        safe_cid_fn = _f("_safe_inbox_cid", _safe_inbox_cid)
+        write_atomic = _f("_write_json_atomic", _write_json_atomic)
+        utc_iso = _f("_utc_iso", _utc_iso)
+        cw_fn = _f("card_worktree", card_worktree)
+
+        ops_dir = self.repo_root / ".ops"
+        handoff_dir = ops_dir / "shifts" / f"auto_handoff_{safe_cid_fn(cid)}"
+        handoff_dir.mkdir(parents=True, exist_ok=True)
+        handoff_md_path = handoff_dir / "SHIFT_HANDOFF.md"
+        handoff_json_path = handoff_dir / "SHIFT_HANDOFF.json"
+
+        role = str(card.get("role") or card.get("pcp_role") or ("coordinator" if lvl == "L0" else "builder")).strip()
+        slot = str(card.get("slot") or "").strip()
+        workspace_root = str(
+            cw_fn(card) or card.get("workspace_root") or card.get("repo_root") or self.repo_root
+        ).strip()
+        epic_issue = str(card.get("epic_issue") or card.get("epic") or "").strip()
+        ticket_issue = str(card.get("ticket_issue") or card.get("issue") or "").strip()
+        parent_cid = str(card.get("parent_cid") or card.get("parent_conversation_id") or "").strip()
+        owned_globs = [str(g) for g in (card.get("owned_globs") or []) if isinstance(g, str) and g.strip()]
+
+        tr_path = self._resolve_transcript_path(cid, card)
+        transcript_tail = _read_transcript_tail_summary(tr_path)
+
+        current_md_excerpt = ""
+        current_md_path = ops_dir / "CURRENT.md"
+        if current_md_path.is_file():
+            try:
+                raw_cur = current_md_path.read_text(encoding="utf-8", errors="replace").strip()
+                current_md_excerpt = raw_cur[:2400]
+            except OSError:
+                pass
+
+        mission_data: dict[str, Any] = {}
+        mission_path = ops_dir / "MISSION.json"
+        if mission_path.is_file():
+            loaded_m = _f("_read_json", _read_json)(mission_path, None)
+            if isinstance(loaded_m, dict):
+                mission_data = loaded_m
+
+        goal_directive = ""
+        if str(mission_data.get("status") or "").strip().lower() == "active":
+            goal_directive = str(
+                mission_data.get("stop_condition")
+                or mission_data.get("goal")
+                or mission_data.get("title")
+                or ""
+            ).strip()
+        goal_directive = " ".join(goal_directive.split())[:220] or (
+            "Continue active Fractalpus mission seamlessly from autonomic RED pre-compaction shift handoff."
+        )
+
+        handoff_payload: dict[str, Any] = {
+            "schema_version": "1.0",
+            "source": "autonomic_heartbeat_rotation",
+            "from_cid": cid,
+            "level": lvl,
+            "role": role,
+            "slot": slot,
+            "next_slot": self._next_rotated_slot(card, cid, lvl),
+            "workspace_root": workspace_root,
+            "epic_issue": epic_issue,
+            "ticket_issue": ticket_issue,
+            "parent_cid": parent_cid,
+            "owned_globs": owned_globs,
+            "trigger_zone": "RED",
+            "trigger_reasons": list(reasons),
+            "compactions": compactions,
+            "created_utc": utc_iso(now),
+            "mission_active": str(mission_data.get("status") or "").strip().lower() == "active",
+            "l0_model": self._resolve_l0_successor_model() if lvl == "L0" else "",
+            "transcript_tail": transcript_tail,
+        }
+        write_atomic(handoff_json_path, handoff_payload)
+
+        line_1 = f"/goal {goal_directive}" if lvl == "L0" else "/swarm"
+        md_lines: list[str] = [
+            line_1,
+            "",
+            f"# Autonomic RED Shift Handoff ({lvl} / {role})",
+            "",
+            f"- **From CID:** `{cid}`",
+            f"- **Level / Role:** `{lvl}` / `{role}`",
+            f"- **Previous Slot:** `{slot or 'unnamed'}`",
+            f"- **Workspace Root:** `{workspace_root}`",
+            f"- **Parent CID:** `{parent_cid or 'none'}`",
+            f"- **Epic / Issue:** `{epic_issue or 'none'}` / `{ticket_issue or 'none'}`",
+            f"- **Owned Globs:** `{', '.join(owned_globs) if owned_globs else 'none'}`",
+            f"- **Trigger:** RED ({', '.join(reasons)}; compactions={compactions})",
+            f"- **Structured Handoff:** `{handoff_json_path}`",
+            "",
+            "## Immediate Resume Protocol",
+            "1. Read `.ops/CURRENT.md`, `.ops/MISSION.json`, and this handoff packet.",
+            "2. Resume in-flight work seamlessly without duplicating already-completed commits or PRs.",
+        ]
+        if lvl == "L0":
+            md_lines.append("3. Verify `@l0` binding in `.ops/bus_directory.json` and check active children.")
+        elif parent_cid:
+            md_lines.append(
+                f"3. Send `[HANDOFF_ACK]` to parent `{parent_cid}` once orientation is complete."
+            )
+        if transcript_tail:
+            md_lines.extend(["", "## Recent Transcript Tail", transcript_tail])
+        if current_md_excerpt:
+            md_lines.extend(["", "## `.ops/CURRENT.md` Snapshot", current_md_excerpt])
+
+        tmp_md = handoff_md_path.with_suffix(".md.tmp")
+        tmp_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+        tmp_md.replace(handoff_md_path)
+        return handoff_md_path, handoff_json_path, handoff_payload
+
+    def _rebind_bus_directory_after_rotation(
+        self,
+        old_cid: str,
+        new_cid: str,
+        *,
+        lvl: str,
+        role: str,
+        slot: str,
+        parent_cid: str,
+        ops_dir: Path,
+    ) -> list[str]:
+        """Update `@l0`, `@cos*`, and any matching logical directory entries from `old_cid` to `new_cid`."""
+        rebound: list[str] = []
+        try:
+            from fractalpus.comms.directory import load_directory, rebind_logical_role, register_entry
+
+            directory = load_directory(ops_dir)
+            entries = directory.get("entries") if isinstance(directory, dict) else {}
+            matching_keys: list[str] = []
+            if isinstance(entries, dict):
+                for rk, entry in entries.items():
+                    if isinstance(entry, dict) and str(entry.get("conversation_id") or "").strip() == old_cid:
+                        matching_keys.append(str(rk))
+            if lvl == "L0" and "@l0" not in matching_keys:
+                matching_keys.insert(0, "@l0")
+            for rk in matching_keys:
+                if isinstance(entries, dict) and rk in entries:
+                    rebind_logical_role(rk, new_cid, old_cid=old_cid, ops_dir=ops_dir)
+                else:
+                    register_entry(
+                        rk,
+                        new_cid,
+                        slot=slot,
+                        role=role,
+                        level=lvl,
+                        parent_cid=parent_cid,
+                        ops_dir=ops_dir,
+                    )
+                rebound.append(rk)
+        except Exception:
+            pass
+        return rebound
+
+    def _patch_old_card_successor(self, card: dict[str, Any], new_cid: str, now: float) -> None:
+        raw_path = card.get("_card_path")
+        if not raw_path:
+            return
+        card_path = Path(str(raw_path))
+        if not card_path.is_file():
+            return
+        read_json = _f("_read_json", _read_json)
+        write_atomic = _f("_write_json_atomic", _write_json_atomic)
+        utc_iso = _f("_utc_iso", _utc_iso)
+        data = read_json(card_path, None)
+        if not isinstance(data, dict):
+            return
+        data["successor_cid"] = new_cid
+        data["auto_rotated_to_cid"] = new_cid
+        data["auto_rotated_utc"] = utc_iso(now)
+        try:
+            write_atomic(card_path, data)
+        except Exception:
+            pass
+
+    def _auto_execute_red_shift_rotation(
+        self,
+        cid: str,
+        card: dict[str, Any],
+        *,
+        lvl: str,
+        reasons: list[str],
+        compactions: int,
+        lane_state: dict[str, Any],
+        state: dict[str, Any],
+        now: float,
+    ) -> dict[str, Any] | None:
+        """Autonomically execute lossless RED shift rotation for any tier (L0..L3), idempotently."""
+        write_atomic = _f("_write_json_atomic", _write_json_atomic)
+        read_json = _f("_read_json", _read_json)
+        retry_cooldown = float(
+            _f("AUTO_ROTATION_RETRY_COOLDOWN_SEC", AUTO_ROTATION_RETRY_COOLDOWN_SEC)
+        )
+
+        # Idempotent guard: NEVER double-rotate a CID.
+        if lane_state.get("auto_rotated_to_cid") or card.get("successor_cid") or card.get("auto_rotated_to_cid"):
+            return None
+        last_attempt = lane_state.get("last_auto_rotation_attempt_at")
+        if isinstance(last_attempt, (int, float)) and (now - float(last_attempt)) < retry_cooldown:
+            return None
+
+        # Re-read card from disk to avoid rotating a lane that already retired or rotated.
+        raw_card_path = card.get("_card_path")
+        if raw_card_path:
+            fresh = read_json(Path(str(raw_card_path)), None)
+            if isinstance(fresh, dict):
+                if (
+                    self._is_entry_completed_or_inactive(fresh)
+                    or fresh.get("successor_cid")
+                    or fresh.get("auto_rotated_to_cid")
+                ):
+                    return None
+
+        next_slot = self._next_rotated_slot(card, cid, lvl)
+        role = str(card.get("role") or card.get("pcp_role") or ("coordinator" if lvl == "L0" else "builder")).strip()
+        cw_fn = _f("card_worktree", card_worktree)
+        workspace_root = str(
+            cw_fn(card) or card.get("workspace_root") or card.get("repo_root") or self.repo_root
+        ).strip()
+        epic_issue = str(card.get("epic_issue") or card.get("epic") or "").strip()
+        ticket_issue = str(card.get("ticket_issue") or card.get("issue") or "").strip()
+        parent_cid = str(card.get("parent_cid") or card.get("parent_conversation_id") or "").strip()
+        owned_globs = [str(g) for g in (card.get("owned_globs") or []) if isinstance(g, str) and g.strip()]
+
+        if self.dry_run:
+            event: dict[str, Any] = {
+                "action": "autonomic_red_shift_rotation",
+                "cid": cid,
+                "new_cid": "",
+                "level": lvl,
+                "role": role,
+                "next_slot": next_slot,
+                "reasons": list(reasons),
+                "compactions": compactions,
+                "dry_run": True,
+                "would_rotate": True,
+            }
+            self._emit(event)
+            return event
+
+        assert self.state_path is not None
+        assert self.subprocess_runner is not None
+        ops_dir = self.repo_root / ".ops"
+
+        # Fail-closed guard: NEVER spawn live Antigravity conversations under pytest
+        # when using the real default subprocess runner (prevents test leakage into
+        # the host Antigravity sidebar). Tests must inject a fake `subprocess_runner`
+        # (or explicitly opt in via FRACTALPUS_ALLOW_PYTEST_LIVE_ROTATION=1).
+        is_default_runner = (
+            getattr(self.subprocess_runner, "__func__", None)
+            is getattr(type(self), "_default_run_cmd", None)
+        )
+        allow_pytest_live = os.environ.get("FRACTALPUS_ALLOW_PYTEST_LIVE_ROTATION", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        if os.environ.get("PYTEST_CURRENT_TEST") and is_default_runner and not allow_pytest_live:
+            return None
+
+        # Mark attempt timestamp atomically before spawning so concurrent ticks never double-spawn.
+        lane_state["last_auto_rotation_attempt_at"] = now
+        write_atomic(self.state_path, state)
+
+        handoff_md_path, handoff_json_path, _handoff_data = self._synthesize_auto_handoff(
+            cid,
+            card,
+            lvl=lvl,
+            reasons=reasons,
+            compactions=compactions,
+            now=now,
+        )
+
+        orig_title = str(card.get("title") or "").strip()
+        base_title = re.sub(r"^\[(?:L[0-3]|AUTO-ROTATE)\]\s*", "", orig_title, flags=re.IGNORECASE).strip()
+        new_title = f"[{lvl}] {base_title or next_slot} (Auto-Rotated)"
+
+        launch_cmd: list[str] = [
+            "fractalpus",
+            "bus",
+            "launch-one",
+            "--slot",
+            next_slot,
+            "--title",
+            new_title,
+            "--level",
+            lvl,
+            "--role",
+            role,
+            "--brief-file",
+            str(handoff_md_path),
+            "--handoff-file",
+            str(handoff_json_path),
+            "--repo-root",
+            workspace_root,
+        ]
+        if self.shifts_dir is not None:
+            launch_cmd.extend(["--shifts-dir", str(self.shifts_dir)])
+        if lvl == "L0":
+            l0_model = self._resolve_l0_successor_model()
+            launch_cmd.extend(["--model", l0_model, "--allow-l0-model", "--goal", "--no-gh-issue"])
+        else:
+            launch_cmd.append("--auto-role-layer")
+            if parent_cid and parent_cid != cid:
+                launch_cmd.extend(["--parent-cid", parent_cid])
+            if epic_issue and ticket_issue:
+                launch_cmd.extend(["--epic", epic_issue, "--issue", ticket_issue])
+            elif ticket_issue:
+                launch_cmd.extend(["--standalone-issue", ticket_issue])
+            elif epic_issue:
+                launch_cmd.extend(["--parent-issue", epic_issue])
+            else:
+                launch_cmd.append("--no-gh-issue")
+        for g in owned_globs:
+            launch_cmd.extend(["--owned-glob", g])
+        if owned_globs:
+            launch_cmd.append("--allow-glob-overlap")
+
+        try:
+            launch_proc = self.subprocess_runner(launch_cmd)
+            launch_rc = int(getattr(launch_proc, "returncode", 1))
+            launch_stdout = str(getattr(launch_proc, "stdout", "") or "")
+            launch_stderr = str(getattr(launch_proc, "stderr", "") or "")
+        except Exception as exc:
+            launch_rc = 1
+            launch_stdout = ""
+            launch_stderr = f"{type(exc).__name__}: {exc}"
+
+        new_cid = _extract_launched_cid(launch_stdout) if launch_rc == 0 else ""
+        if launch_rc != 0 or not new_cid or new_cid == cid:
+            lane_state["last_auto_rotation_error"] = (
+                launch_stderr.strip()[:240] or f"launch_rc={launch_rc},new_cid={new_cid!r}"
+            )
+            write_atomic(self.state_path, state)
+            fail_event: dict[str, Any] = {
+                "action": "autonomic_red_shift_rotation_failed",
+                "cid": cid,
+                "level": lvl,
+                "role": role,
+                "reasons": list(reasons),
+                "launch_rc": launch_rc,
+                "error": lane_state["last_auto_rotation_error"],
+                "handoff_md": str(handoff_md_path),
+                "handoff_json": str(handoff_json_path),
+                "dry_run": False,
+            }
+            self._emit(fail_event)
+            return fail_event
+
+        # Commit idempotency marker immediately before rebind/retire.
+        lane_state["auto_rotated_to_cid"] = new_cid
+        lane_state["auto_rotated_at"] = now
+        lane_state.pop("last_auto_rotation_error", None)
+        write_atomic(self.state_path, state)
+        self._patch_old_card_successor(card, new_cid, now)
+
+        # Rebind active children for coordinator tiers (L0, L1, L2).
+        rebind_rc: int | None = None
+        if lvl in ("L0", "L1", "L2"):
+            rebind_cmd = [
+                "fractalpus",
+                "bus",
+                "rebind",
+                "--all-active",
+                "--from-parent",
+                cid,
+                "--to-parent",
+                new_cid,
+                "--repo-root",
+                workspace_root,
+            ]
+            if self.shifts_dir is not None:
+                rebind_cmd.extend(["--shifts-dir", str(self.shifts_dir)])
+            try:
+                rebind_proc = self.subprocess_runner(rebind_cmd)
+                rebind_rc = int(getattr(rebind_proc, "returncode", 1))
+            except Exception:
+                rebind_rc = 1
+
+        # Rebind logical handles in bus_directory.json (@l0, @cos*, etc.).
+        rebound_keys = self._rebind_bus_directory_after_rotation(
+            cid,
+            new_cid,
+            lvl=lvl,
+            role=role,
+            slot=next_slot,
+            parent_cid=parent_cid,
+            ops_dir=ops_dir,
+        )
+
+        # Non-recursively retire & archive the old shift (never kill live children or worktrees).
+        retire_cmd = [
+            "fractalpus",
+            "bus",
+            "retire",
+            "--conversation-id",
+            cid,
+            "--archive",
+            "--no-recursive",
+            "--no-reap-orphans",
+            "--no-worktree-cleanup",
+            "--repo-root",
+            workspace_root,
+        ]
+        if self.shifts_dir is not None:
+            retire_cmd.extend(["--shifts-dir", str(self.shifts_dir)])
+        try:
+            retire_proc = self.subprocess_runner(retire_cmd)
+            retire_rc = int(getattr(retire_proc, "returncode", 1))
+        except Exception:
+            retire_rc = 1
+
+        event = {
+            "action": "autonomic_red_shift_rotation",
+            "cid": cid,
+            "new_cid": new_cid,
+            "level": lvl,
+            "role": role,
+            "next_slot": next_slot,
+            "reasons": list(reasons),
+            "compactions": compactions,
+            "handoff_md": str(handoff_md_path),
+            "handoff_json": str(handoff_json_path),
+            "launch_rc": launch_rc,
+            "rebind_rc": rebind_rc,
+            "retire_rc": retire_rc,
+            "rebound_directory_keys": rebound_keys,
+            "dry_run": False,
+        }
+        record_merkle = getattr(self, "_record_merkle", None)
+        if callable(record_merkle):
+            try:
+                record_merkle(event)
+            except Exception:
+                pass
+        self._emit(event)
+        return event
+
     def _check_red_zone_shift_rotations(
         self,
         all_cards_by_cid: dict[str, dict[str, Any]],
         state: dict[str, Any],
         now: float,
     ) -> list[dict[str, Any]]:
-        """Proactively alert active L0/L1 shifts in RED zone (rate-limited 1 per 15 min per CID)."""
-        cooldown = _f("RED_ROTATION_ALERT_COOLDOWN_SEC", RED_ROTATION_ALERT_COOLDOWN_SEC)
+        """Monitor all 4 tiers (L0..L3): alert on YELLOW/RED and autonomically rotate stale RED shifts."""
+        red_cooldown = _f("RED_ROTATION_ALERT_COOLDOWN_SEC", RED_ROTATION_ALERT_COOLDOWN_SEC)
+        yellow_cooldown = _f("YELLOW_ROTATION_ALERT_COOLDOWN_SEC", YELLOW_ROTATION_ALERT_COOLDOWN_SEC)
+        grace_sec = float(
+            getattr(
+                self,
+                "red_auto_rotation_grace_sec",
+                _f("RED_AUTO_ROTATION_GRACE_SEC", RED_AUTO_ROTATION_GRACE_SEC),
+            )
+        )
         write_atomic = _f("_write_json_atomic", _write_json_atomic)
         emitted: list[dict[str, Any]] = []
         assert self.state_path is not None
         lanes = state["lanes"]
+
         for cid, card in sorted(all_cards_by_cid.items()):
             lvl = str(card.get("level") or "").strip().upper()
-            if lvl not in ("L0", "L1"):
+            if lvl not in ALL_ROTATION_LEVELS:
                 continue
             if self._is_entry_completed_or_inactive(card):
                 continue
-            zone, reasons = self._evaluate_card_red_zone(cid, card)
-            if zone != "RED":
+            existing_lane = lanes.get(cid)
+            if (
+                (isinstance(existing_lane, dict) and existing_lane.get("auto_rotated_to_cid"))
+                or card.get("successor_cid")
+                or card.get("auto_rotated_to_cid")
+            ):
                 continue
+
+            zone, reasons, compactions = self._evaluate_card_zone(cid, card)
+            if zone not in ("YELLOW", "RED"):
+                continue
+
             lane_state = lanes.setdefault(cid, {})
             parent_cid = str(
                 card.get("parent_cid") or card.get("parent_conversation_id") or ""
             ).strip()
             recipients: list[str] = [cid]
-            if lvl == "L1" and parent_cid and parent_cid != cid:
+            if lvl in ("L1", "L2", "L3") and parent_cid and parent_cid != cid:
                 recipients.append(parent_cid)
 
+            if zone == "YELLOW":
+                delivered_y = lane_state.setdefault("yellow_rotation_delivered_at", {})
+                pending_y = lane_state.setdefault("yellow_rotation_pending_since", {})
+                due_y = [
+                    rec for rec in recipients
+                    if rec not in delivered_y or now - delivered_y[rec] >= yellow_cooldown
+                ]
+                if not due_y:
+                    continue
+                alert_payload: dict[str, Any] = {
+                    "event": "yellow_zone_rotation_alert",
+                    "cid": cid,
+                    "level": lvl,
+                    "watchdog_zone": "YELLOW",
+                    "reasons": reasons,
+                    "recommended_action": "finish current atomic step and rotate cleanly via /shift-handoff before 400K tokens",
+                }
+                transports_y: dict[str, str] = {}
+                errors_y: dict[str, str] = {}
+                if not self.dry_run:
+                    for rec_cid in due_y:
+                        pending_y.setdefault(rec_cid, now)
+                    write_atomic(self.state_path, state)
+                    for rec_cid in due_y:
+                        try:
+                            transports_y[rec_cid] = self._deliver_urgent_handoff_alert(
+                                rec_cid, alert_payload, sender_cid=cid, now=pending_y[rec_cid],
+                            )
+                        except Exception as exc:
+                            errors_y[rec_cid] = type(exc).__name__
+                            continue
+                        delivered_y[rec_cid] = now
+                        del pending_y[rec_cid]
+                        write_atomic(self.state_path, state)
+                else:
+                    for rec_cid in due_y:
+                        transports_y[rec_cid] = "dry_run"
+                y_event: dict[str, Any] = {
+                    "action": "yellow_zone_rotation_alert",
+                    "cid": cid,
+                    "level": lvl,
+                    "watchdog_zone": "YELLOW",
+                    "reasons": reasons,
+                    "recipients": list(transports_y),
+                    "errors": errors_y,
+                    "transports": transports_y,
+                    "dry_run": self.dry_run,
+                }
+                self._emit(y_event)
+                emitted.append(y_event)
+                continue
+
+            # RED zone: 1) rate-limited urgent handoff alert
             if "red_rotation_delivered_at" not in lane_state:
                 legacy = lane_state.pop("red_rotation_alert_at", None)
                 lane_state["red_rotation_delivered_at"] = (
@@ -270,55 +971,75 @@ class _RotationMixin:
                 )
             delivered = lane_state["red_rotation_delivered_at"]
             pending = lane_state.setdefault("red_rotation_pending_since", {})
-            recipients = [
+            due_red = [
                 rec for rec in recipients
-                if rec not in delivered or now - delivered[rec] >= cooldown
+                if rec not in delivered or now - delivered[rec] >= red_cooldown
             ]
-            if not recipients:
-                continue
-
-            alert_payload: dict[str, Any] = {
-                "event": "red_zone_rotation_alert",
-                "cid": cid,
-                "level": lvl,
-                "watchdog_zone": "RED",
-                "reasons": reasons,
-                "recommended_action": "invoke /shift-handoff and rotate to Shift N+1",
-            }
-            transports: dict[str, str] = {}
-            errors: dict[str, str] = {}
-            if not self.dry_run:
-                for rec_cid in recipients:
-                    pending.setdefault(rec_cid, now)
-                write_atomic(self.state_path, state)
-                for rec_cid in recipients:
-                    try:
-                        transports[rec_cid] = self._deliver_urgent_handoff_alert(
-                            rec_cid, alert_payload, sender_cid=cid, now=pending[rec_cid],
-                        )
-                    except Exception as exc:
-                        errors[rec_cid] = type(exc).__name__
-                        continue
-                    delivered[rec_cid] = now
-                    del pending[rec_cid]
+            if due_red:
+                alert_payload = {
+                    "event": "red_zone_rotation_alert",
+                    "cid": cid,
+                    "level": lvl,
+                    "watchdog_zone": "RED",
+                    "reasons": reasons,
+                    "recommended_action": "invoke /shift-handoff and rotate to Shift N+1",
+                }
+                transports: dict[str, str] = {}
+                errors: dict[str, str] = {}
+                if not self.dry_run:
+                    for rec_cid in due_red:
+                        pending.setdefault(rec_cid, now)
                     write_atomic(self.state_path, state)
-                if transports:
-                    lane_state["red_rotation_alert_count"] = int(lane_state.get("red_rotation_alert_count", 0)) + 1
-            else:
-                for rec_cid in recipients:
-                    transports[rec_cid] = "dry_run"
+                    for rec_cid in due_red:
+                        try:
+                            transports[rec_cid] = self._deliver_urgent_handoff_alert(
+                                rec_cid, alert_payload, sender_cid=cid, now=pending[rec_cid],
+                            )
+                        except Exception as exc:
+                            errors[rec_cid] = type(exc).__name__
+                            continue
+                        delivered[rec_cid] = now
+                        del pending[rec_cid]
+                        write_atomic(self.state_path, state)
+                    if transports:
+                        lane_state["red_rotation_alert_count"] = int(lane_state.get("red_rotation_alert_count", 0)) + 1
+                else:
+                    for rec_cid in due_red:
+                        transports[rec_cid] = "dry_run"
 
-            event: dict[str, Any] = {
-                "action": "red_zone_rotation_alert",
-                "cid": cid,
-                "level": lvl,
-                "watchdog_zone": "RED",
-                "reasons": reasons,
-                "recipients": list(transports),
-                "errors": errors,
-                "transports": transports,
-                "dry_run": self.dry_run,
-            }
-            self._emit(event)
-            emitted.append(event)
+                event = {
+                    "action": "red_zone_rotation_alert",
+                    "cid": cid,
+                    "level": lvl,
+                    "watchdog_zone": "RED",
+                    "reasons": reasons,
+                    "recipients": list(transports),
+                    "errors": errors,
+                    "transports": transports,
+                    "dry_run": self.dry_run,
+                }
+                self._emit(event)
+                emitted.append(event)
+
+            # RED zone: 2) autonomic lossless shift rotation after 60s grace (or immediately on compaction >= 1)
+            red_first_seen = lane_state.get("red_first_seen_ts")
+            if not isinstance(red_first_seen, (int, float)):
+                red_first_seen = now
+                if not self.dry_run:
+                    lane_state["red_first_seen_ts"] = now
+                    write_atomic(self.state_path, state)
+            elapsed_red = max(0.0, now - float(red_first_seen))
+            if compactions >= 1 or elapsed_red >= grace_sec:
+                rot_event = self._auto_execute_red_shift_rotation(
+                    cid,
+                    card,
+                    lvl=lvl,
+                    reasons=reasons,
+                    compactions=compactions,
+                    lane_state=lane_state,
+                    state=state,
+                    now=now,
+                )
+                if rot_event is not None:
+                    emitted.append(rot_event)
         return emitted

@@ -284,35 +284,35 @@ def test_pre_invocation_emits_live_red_pulse_never_green(tmp_path: Path) -> None
     assert "| RED (" in pc_msg and "ROTATE IMMEDIATELY via /shift-handoff" in pc_msg, pc_msg
 
 
-def test_pre_invocation_reemits_red_every_turn_and_debounces_yellow_per_epoch(tmp_path: Path) -> None:
+def test_pre_invocation_reemits_red_and_yellow_every_turn_start(tmp_path: Path) -> None:
     _write_repo_shift_config(tmp_path)
     art = tmp_path / "art"
     tr = _write_transcript(tmp_path / "transcript.jsonl", turns=5, checkpoints=0)
     cid = "reemit-conv"
 
-    # YELLOW fires once, debounces within same compaction epoch.
+    # YELLOW fires on configured yellow_steps=160 and RE-EMITS on every subsequent turn start until rotation.
     y1 = ssg.handle_pre_invocation(
-        {"invocationNum": 0, "initialNumSteps": 310, "conversationId": cid, "level": "L1", "cwd": str(tmp_path), "artifactDirectoryPath": str(art), "transcriptPath": str(tr)},
+        {"invocationNum": 0, "initialNumSteps": 180, "conversationId": cid, "level": "L1", "cwd": str(tmp_path), "artifactDirectoryPath": str(art), "transcriptPath": str(tr)},
         now=1000.0,
     )
     assert "YELLOW" in _extract_msg_text(y1)
     y2 = ssg.handle_pre_invocation(
-        {"invocationNum": 0, "initialNumSteps": 320, "conversationId": cid, "level": "L1", "cwd": str(tmp_path), "artifactDirectoryPath": str(art), "transcriptPath": str(tr)},
+        {"invocationNum": 0, "initialNumSteps": 190, "conversationId": cid, "level": "L1", "cwd": str(tmp_path), "artifactDirectoryPath": str(art), "transcriptPath": str(tr)},
         now=1010.0,
     )
-    assert y2 == {}, f"YELLOW should debounce inside same compaction epoch: {y2}"
+    assert "YELLOW" in _extract_msg_text(y2), f"YELLOW must re-emit on every turn start until rotated: {y2}"
 
-    # New compaction epoch re-emits YELLOW cleanly.
+    # New compaction epoch continues to emit YELLOW cleanly.
     _write_transcript(tr, turns=5, checkpoints=1)
     y3 = ssg.handle_pre_invocation(
-        {"invocationNum": 0, "initialNumSteps": 325, "conversationId": cid, "level": "L1", "cwd": str(tmp_path), "artifactDirectoryPath": str(art), "transcriptPath": str(tr)},
+        {"invocationNum": 0, "initialNumSteps": 195, "conversationId": cid, "level": "L1", "cwd": str(tmp_path), "artifactDirectoryPath": str(art), "transcriptPath": str(tr)},
         now=1020.0,
     )
     assert "YELLOW" in _extract_msg_text(y3)
 
-    # RED fires AND re-emits on EVERY subsequent turn start even if payload steps drop/omit.
+    # RED fires at configured red_steps=280 AND re-emits on EVERY subsequent turn start even if payload steps drop/omit.
     r1 = ssg.handle_pre_invocation(
-        {"invocationNum": 0, "initialNumSteps": 420, "conversationId": cid, "level": "L1", "cwd": str(tmp_path), "artifactDirectoryPath": str(art), "transcriptPath": str(tr)},
+        {"invocationNum": 0, "initialNumSteps": 290, "conversationId": cid, "level": "L1", "cwd": str(tmp_path), "artifactDirectoryPath": str(art), "transcriptPath": str(tr)},
         now=1030.0,
     )
     assert "RED — SHIFT ROTATION REQUIRED" in _extract_msg_text(r1)
@@ -492,7 +492,7 @@ def test_dispatcher_allows_normal_calls_in_green_and_yellow(tmp_path: Path) -> N
     art = tmp_path / "art"
     tr = _write_transcript(tmp_path / "transcript.jsonl", turns=5, checkpoints=0)
 
-    for label, steps in (("green", 20), ("yellow", 310)):
+    for label, steps in (("green", 20), ("yellow", 200)):
         edit_resp = disp.dispatch_pre_tool_use(
             {
                 "conversationId": f"ok-edit-{label}",
@@ -728,6 +728,7 @@ def test_red_rotation_retry_survives_restart_and_bucket_boundary(
         daemon = HeartbeatSupervisorDaemon(
             repo_root=tmp_path, shifts_dir=shifts, brain_dir=tmp_path / "brain",
             use_jev=False, dry_run=False, clock=lambda: now,
+            subprocess_runner=lambda cmd: subprocess.CompletedProcess(cmd, 1, "", "offline"),
             governor=DynamicResourceGovernor(
                 repo_root=tmp_path, ram_probe=lambda: 32.0, cpu_probe=lambda: 10.0,
                 worktree_probe=lambda: 1, clock=lambda: now,

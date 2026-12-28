@@ -102,20 +102,20 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
 | **Version** | `v5.2.0` | `pyproject.toml` |
-| **Top-Level CLI Commands** | `133` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
+| **Top-Level CLI Commands** | `134` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `28` | `skills/*/SKILL.md` |
 | **PCP Matrix** | `5 × 16` (`5` levels × `16` core roles) | `pcp/levels/` × `pcp/roles/` |
-| **Live Scripts** | `77` | `scripts/*.py` |
-| **Core Python Modules** | `939` | `fractalpus/**/*.py` |
+| **Live Scripts** | `78` | `scripts/*.py` |
+| **Core Python Modules** | `952` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `19` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
-| **Model Defaults (Rev 40)** | L0 `gemini-4-carbon-high` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` | `fractalpus.config.json` (`models`) |
-| **Shift Budgets (Turns)** | L0 `75/95` · L1–L3 `45/60` | `fractalpus.config.json` (`shift_budgets`) |
+| **Model Defaults (Rev 40)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
+| **Shift Budgets (Turns)** | L0 `38/50` · L1–L3 `36/48` | `fractalpus.config.json` (`shift_budgets`) |
 | **Gear & Auto-Transmission** | `cruise` (`auto_transmission: true`) | `fractalpus.config.json` (`gear_state`) |
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · `sniper_max_files: 20` | `fractalpus.config.json` (`topology`) |
 
 <details>
-<summary>Live Inventory (133 CLI commands · 16 PCP roles · 28 skills · 19 Blood crates)</summary>
+<summary>Live Inventory (134 CLI commands · 16 PCP roles · 28 skills · 19 Blood crates)</summary>
 
 - **Native Blood Crates (19):** `architect` · `autopilot` · `board_ship` · `bus_comms` · `cli` · `hooks` · `humanizer` · `intel` · `kernel` · `lifecycle` · `mcp` · `memory` · `octopus_brain` · `oracle_rsi` · `podcast`
   `quality_gates` · `smartscripts` · `sys_ffi` · `wire_mesh`
@@ -123,7 +123,7 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
 - **Skills (28):** `/astra-sniper` · `/auto-composer` · `/blood` · `/borax-party` · `/chief-of-staff` · `/compose-now` · `/cul` · `/exorcise` · `/gh-board` · `/gh-portal` · `/humanizer` · `/hunt-smartscripts`
   `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3` · `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/podcast` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shift-handoff` · `/upgrade`
-- **CLI Commands (133):** `fractalpus arch-svg` · `fractalpus architect` · `fractalpus auction` · `fractalpus autocurriculum` · `fractalpus autophagy-bot` · `fractalpus autopilot` · `fractalpus autopilot-verify`
+- **CLI Commands (134):** `fractalpus arch-svg` · `fractalpus architect` · `fractalpus auction` · `fractalpus autocurriculum` · `fractalpus autophagy-bot` · `fractalpus autopilot` · `fractalpus autopilot-verify`
   `fractalpus benchmark` · `fractalpus blackboard` · `fractalpus board` · `fractalpus bon-mav` · `fractalpus bus` · `fractalpus capabilities` · `fractalpus capsule` · `fractalpus cartridge` · `fractalpus causal-replay`
   `fractalpus ci` · `fractalpus ci-local` · `fractalpus ci-triage` · `fractalpus ci-watcher` · `fractalpus compose` · `fractalpus config` · `fractalpus consent-onboarding` · `fractalpus contribute`
   `fractalpus crosscheck` · `fractalpus crucible-gen4` · `fractalpus crucible-gen4-live` · `fractalpus crystallize` · `fractalpus cul` · `fractalpus cul-backends` · `fractalpus daemon-watchdog`
@@ -133,13 +133,13 @@ Every claim in Fractalpus follows the **Honesty Ladder** (*Intended* != *Impleme
   `fractalpus hardware-probe` · `fractalpus headless-audit` · `fractalpus hemorrhage-audit` · `fractalpus humanizer` · `fractalpus hunt-smartscripts` · `fractalpus init` · `fractalpus install` · `fractalpus intel`
   `fractalpus intervention-credit` · `fractalpus jev` · `fractalpus jev-craft` · `fractalpus jit` · `fractalpus keys` · `fractalpus leaderboard` · `fractalpus lifecycle-audit` · `fractalpus live-probes`
   `fractalpus mcp` · `fractalpus meld-sync` · `fractalpus memory` · `fractalpus merkle` · `fractalpus metrics` · `fractalpus models` · `fractalpus native-cutover` · `fractalpus neuro-pbt` · `fractalpus octopus-census`
-  `fractalpus onboard` · `fractalpus oss-shield` · `fractalpus peer-review` · `fractalpus perturbation` · `fractalpus pheromones` · `fractalpus playbook` · `fractalpus podcast` · `fractalpus podcast-bench`
-  `fractalpus preset` · `fractalpus profile` · `fractalpus prompt-audit` · `fractalpus proof-verify` · `fractalpus quorum` · `fractalpus race` · `fractalpus recover-intent` · `fractalpus reopen-radar`
-  `fractalpus route` · `fractalpus rsi` · `fractalpus rubric-antibodies` · `fractalpus sale-dala` · `fractalpus scar` · `fractalpus screenspot-bench` · `fractalpus script` · `fractalpus shadow-rsi` · `fractalpus ship`
-  `fractalpus ship-sharded` · `fractalpus smartscript-bench` · `fractalpus smartscript-compile` · `fractalpus smartscripts` · `fractalpus specialization` · `fractalpus stack-profile` · `fractalpus status`
-  `fractalpus stigmergic-board` · `fractalpus stigmergy` · `fractalpus supervisor-daemon` · `fractalpus tablets` · `fractalpus team` · `fractalpus top` · `fractalpus topology` · `fractalpus train` · `fractalpus upgrade`
-  `fractalpus v3-doctor` · `fractalpus v3-status` · `fractalpus verify-falsify` · `fractalpus vitals` · `fractalpus voi-plan` · `fractalpus wal-motif` · `fractalpus watch` · `fractalpus wire` · `fractalpus wire-mesh`
-  `fractalpus witness-audit` · `fractalpus work-market` · `fractalpus worktree`
+  `fractalpus onboard` · `fractalpus oss-shield` · `fractalpus peer-review` · `fractalpus perturbation` · `fractalpus pheromones` · `fractalpus plan-council` · `fractalpus playbook` · `fractalpus podcast`
+  `fractalpus podcast-bench` · `fractalpus preset` · `fractalpus profile` · `fractalpus prompt-audit` · `fractalpus proof-verify` · `fractalpus quorum` · `fractalpus race` · `fractalpus recover-intent`
+  `fractalpus reopen-radar` · `fractalpus route` · `fractalpus rsi` · `fractalpus rubric-antibodies` · `fractalpus sale-dala` · `fractalpus scar` · `fractalpus screenspot-bench` · `fractalpus script`
+  `fractalpus shadow-rsi` · `fractalpus ship` · `fractalpus ship-sharded` · `fractalpus smartscript-bench` · `fractalpus smartscript-compile` · `fractalpus smartscripts` · `fractalpus specialization`
+  `fractalpus stack-profile` · `fractalpus status` · `fractalpus stigmergic-board` · `fractalpus stigmergy` · `fractalpus supervisor-daemon` · `fractalpus tablets` · `fractalpus team` · `fractalpus top`
+  `fractalpus topology` · `fractalpus train` · `fractalpus upgrade` · `fractalpus v3-doctor` · `fractalpus v3-status` · `fractalpus verify-falsify` · `fractalpus vitals` · `fractalpus voi-plan` · `fractalpus wal-motif`
+  `fractalpus watch` · `fractalpus wire` · `fractalpus wire-mesh` · `fractalpus witness-audit` · `fractalpus work-market` · `fractalpus worktree`
 
 </details>
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->

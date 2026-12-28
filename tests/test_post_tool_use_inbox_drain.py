@@ -86,11 +86,25 @@ def test_drains_urgent_and_high_jsonl_while_preserving_digest_and_normal(tmp_pat
     with inbox_file.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(high_record) + "\n")
 
-    payload = {
+    # On Antigravity, PostToolUse must NOT drain urgent envelopes (preserved for PreInvocation injectSteps).
+    ag_payload = {
         "conversationId": cid,
         "cwd": str(tmp_path),
-        # Non-write tool (read_file) to prove drain runs on ALL tools.
         "toolCall": {"name": "read_file", "arguments": {"Path": "foo.py"}},
+    }
+    ag_res = dispatch_post_tool_use(ag_payload)
+    assert "[COMMS-V2-INBOX]" not in ag_res.get("additionalContext", "")
+    assert len(list_inbox(cid, ops_dir=ops_dir)) == 4
+
+    # On Codex/Claude (where PostToolUse additionalContext is preserved), PostToolUse drains URGENT/HIGH.
+    payload = {
+        "hook_event_name": "PostToolUse",
+        "codex": True,
+        "session_id": cid,
+        "cwd": str(tmp_path),
+        # Non-write tool (Read) to prove drain runs on ALL tools.
+        "tool_name": "Read",
+        "tool_input": {"file_path": "foo.py"},
     }
     res1 = dispatch_post_tool_use(payload)
     ctx = res1.get("additionalContext", "")
@@ -129,10 +143,23 @@ def test_drains_legacy_urgent_json_and_marks_delivered(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    payload = {
+    # Antigravity PostToolUse preserves legacy urgent file untouched for PreInvocation.
+    ag_payload = {
         "conversationId": cid,
         "cwd": str(tmp_path),
         "toolCall": {"name": "list_dir", "arguments": {}},
+    }
+    assert dispatch_post_tool_use(ag_payload) == {}
+    assert json.loads(msg_file.read_text(encoding="utf-8"))["status"] == "queued"
+
+    # Codex/Claude PostToolUse drains legacy urgent message and marks delivered.
+    payload = {
+        "hook_event_name": "PostToolUse",
+        "codex": True,
+        "session_id": cid,
+        "cwd": str(tmp_path),
+        "tool_name": "list_dir",
+        "tool_input": {},
     }
     res1 = dispatch_post_tool_use(payload)
     ctx = res1.get("additionalContext", "")

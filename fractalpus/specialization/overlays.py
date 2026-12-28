@@ -43,6 +43,11 @@ from .firewall import (
     _check_overlay_boundary_firewall,
     _fw_normalize_text,
 )
+from .specialist_memory import (
+    evaluate_promotion_eligibility,
+    evaluate_regression_demotion,
+    record_lifecycle_receipt,
+)
 from .models import (
     RoleOutcomeEventV1,
     RoleScorecardV1,
@@ -860,16 +865,107 @@ def resolve_auto_overlay(
             )
             overlays_dirty = True
             continue
+        ov_role = _read_overlay_base_role(rec)
+        base_events = [
+            e
+            for e in outcomes
+            if normalize_core_role(
+                getattr(e, "role_id", "") or getattr(e, "base_role", "")
+            )
+            == ov_role
+            and ov_id not in e.overlay_ids
+        ]
+        computed_base_rate = (
+            sum(1 for e in base_events if e.verified_pass) / len(base_events)
+            if base_events
+            else None
+        )
+        baseline_rate = rec.get("baseline_pass_rate")
+        if baseline_rate is None:
+            baseline_rate = computed_base_rate
+
+        # Automatic regression demotion for ACTIVE overlays regressing below base-role baseline
+        if state == "ACTIVE" and n_att >= promote_min_attempts:
+            regressed, reg_reason = evaluate_regression_demotion(
+                baseline_rate,
+                pass_rate,
+                n_post_outcomes=n_att,
+                min_post_outcomes=promote_min_attempts,
+            )
+            if regressed:
+                rec["state"] = "DEMOTED"
+                rec["updated_utc"] = now_iso
+                rec["demotion_reason"] = reg_reason
+                auto_retired.append(ov_id)
+                retired_records.append(
+                    {
+                        "kind": "overlay_demoted",
+                        "overlay_id": ov_id,
+                        "reason": reg_reason,
+                        "n_attempts": n_att,
+                        "pass_rate": round(pass_rate, 6),
+                        "baseline_pass_rate": baseline_rate,
+                        "recorded_utc": now_iso,
+                    }
+                )
+                if persist:
+                    record_lifecycle_receipt(
+                        specialist_id=ov_id,
+                        base_role=ov_role,
+                        status="DEMOTED",
+                        reason=reg_reason,
+                        evidence_refs=rec.get("evidence_refs") or (),
+                        measured_delta=(
+                            round(pass_rate - float(baseline_rate), 6)
+                            if baseline_rate is not None
+                            else None
+                        ),
+                        baseline_pass_rate=baseline_rate,
+                        post_promotion_pass_rate=round(pass_rate, 6),
+                        store_dir=store_dir,
+                    )
+                overlays_dirty = True
+                continue
+
         if (
             state != "ACTIVE"
             and n_att >= promote_min_attempts
             and pass_rate >= promote_min_pass_rate
         ):
-            rec["state"] = "ACTIVE"
-            rec["updated_utc"] = now_iso
-            rec["promotion_reason"] = f"pass_rate:{pass_rate:.4f}>={promote_min_pass_rate:.4f}"
-            auto_promoted.append(ov_id)
-            overlays_dirty = True
+            # Anti-LARP Gate: require verifiable evidence_refs[] AND independent positive uplift
+            ev_refs = list(rec.get("evidence_refs") or ())
+            raw_delta = rec.get("measured_delta")
+            if raw_delta is None and baseline_rate is not None:
+                measured_delta = round(pass_rate - float(baseline_rate), 6)
+            else:
+                measured_delta = raw_delta
+            eligible, gate_reason = evaluate_promotion_eligibility(ev_refs, measured_delta)
+            if eligible:
+                rec["state"] = "ACTIVE"
+                rec["updated_utc"] = now_iso
+                rec["measured_delta"] = float(measured_delta)
+                if baseline_rate is not None:
+                    rec["baseline_pass_rate"] = float(baseline_rate)
+                rec["promotion_reason"] = (
+                    f"pass_rate:{pass_rate:.4f}>={promote_min_pass_rate:.4f}|{gate_reason}"
+                )
+                auto_promoted.append(ov_id)
+                if persist:
+                    record_lifecycle_receipt(
+                        specialist_id=ov_id,
+                        base_role=ov_role,
+                        status="ACTIVE",
+                        reason=rec["promotion_reason"],
+                        evidence_refs=ev_refs,
+                        measured_delta=float(measured_delta),
+                        baseline_pass_rate=baseline_rate,
+                        post_promotion_pass_rate=round(pass_rate, 6),
+                        store_dir=store_dir,
+                    )
+                overlays_dirty = True
+            else:
+                rec["promotion_blocked_reason"] = gate_reason
+                overlays_dirty = True
 
     if persist and overlays_dirty:
         store.save_overlays_jsonl(overlays)
@@ -1062,12 +1158,14 @@ def resolve_auto_overlay(
                 "reason": reason,
                 "expiry_utc": default_expiry_iso,
                 "version": "1.0",
-                "state": "ACTIVE",
+                "state": "SHADOW_EVAL",
                 "updated_utc": now_iso,
                 "created_utc": now_iso,
                 "keywords": list(top_dom["tokens"]),
                 "stack_signals": list(top_dom["stack_signals"]),
                 "evidence_basis": evidence_basis,
+                "evidence_refs": [],
+                "measured_delta": None,
                 "archetype_id": "",
                 "domain_id": top_dom["domain_id"],
                 "domain_signature": dom_sig,
@@ -1088,7 +1186,7 @@ def resolve_auto_overlay(
                 base_role=role,
                 archetype_id="",
                 domain_signature=dom_sig,
-                state="ACTIVE",
+                state="SHADOW_EVAL",
                 instructions=synth_inst,
                 instructions_sha256=inst_sha,
                 firewall_allowed=True,

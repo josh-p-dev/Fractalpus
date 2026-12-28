@@ -1263,7 +1263,7 @@ priv fn bb1_replay_quarter(first: u64) -> bool needs { std.sys.Random } fails { 
                     allow_count += 1
                     bb1_json_decision_matches(resp, true)
                 } else if slot == 42 {
-                    let resp = evaluate_pre_tool_payload("{\"cwd\":\"/sg_yellow\",\"conversationId\":\"cid-y\",\"level\":\"L1\",\"initialNumSteps\":320,\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}")
+                    let resp = evaluate_pre_tool_payload("{\"cwd\":\"/sg_yellow\",\"conversationId\":\"cid-y\",\"level\":\"L1\",\"initialNumSteps\":220,\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git status\"}}")
                     allow_count += 1
                     bb1_json_decision_matches(resp, true) && resp.contains("SHIFT_STALENESS_YELLOW")
                 } else if slot == 43 {
@@ -1955,6 +1955,8 @@ test "p2_18: live clock propagates through run_cli_args" {
 test "p2_19: single postCompact true increments once and L1 stays below RED" {
     provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/p2_19/scratch")?
+        std.sys.Fs.make_dir_all("/p2_19/.ops")?
+        std.sys.write_text("/p2_19/.ops/fractalpus.json", "{\"shift_budgets\":{\"pcp_rotation_compactions\":2,\"red_compactions\":4}}")?
         let out = evaluate_pre_tool_payload("{\"cwd\":\"/p2_19\",\"artifactDirectoryPath\":\"/p2_19\",\"conversationId\":\"cid-pc\",\"level\":\"L1\",\"postCompact\":true,\"tool_name\":\"write_to_file\",\"tool_input\":{\"TargetFile\":\".ops/CURRENT.md\"}}")
         assert bb1_parse_decision(out) is .Some("allow")
         assert !out.contains("SHIFT_ROTATION_TRIGGER")

@@ -50,7 +50,33 @@ Always use isolated `persistent_profile` / isolated desktops (never attach to th
 - **L0** spawns ONLY `L1` (`fractalpus bus launch-one --level L1 --role <role>`); **L1** spawns ONLY `L2`; **L2** spawns Mode A `L3` (`--level L3 --role <role> --auto-role-layer`; `l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`); **ONLY L3** spawns native `/swarm` workers & leaf subagents (`L4+` ceiling).
 - Children push reactively via `send_message` / `fractalpus bus send` (logical `@l0`, `@cos`, `@parent`, `#pr-ready`, durable `.ops/bus_inbox/`). Parents end their turn with zero polling loops; singleton `fractalpus autopilot` (`supervisor-daemon`) rescues stalled/dead children.
 
-## 3. Pre-Phase-2 Gate (Fail-Closed)
+## 3. Enforced 2-Tier Planning Gravity Well, `PlanContractV1` & Pre-Phase-2 Gate (Fail-Closed)
+
+### Founder Branch 2 Threshold (`fractalpus/planner_council/contract.py`)
+`requires_plan_contract(touched_paths, planned_globs, is_multi_lane, touches_architecture)` enforces a deterministic 2-tier boundary:
+- **Fast-Path (No Contract Required):** `<= 5` cumulative files inside an existing single module (no new package/organ, not multi-lane, not architectural).
+- **Contract-Gated (Sealed `PlanContractV1` Mandatory):** `> 5` cumulative files across parallel children (tracked atomically in `.ops/plan_contracts/scope_<work_id>.json` to prevent scope-laundering), **OR** any new package/organ under `fractalpus/` or `fractalpus-native/`, **OR** any multi-lane wave, **OR** any edit touching `hooks/`, `bus/`, `autopilot/`, or `ci.yml`.
+
+### AmbitionMaxxing Planner Council (`fractalpus/planner_council/council.py`)
+Before sealing a contract for gated work, run the multi-mind council (`fractalpus plan-council seal`):
+- **`a_1` Bold Proposer (`E+ A+ C+ N- O+`)**: proposes ambitious architecture, concrete alternatives rejected, hard behavioral invariants, live verification commands, and `consumer_wiring_proof`.
+- **`a_2` Antagonistic Skeptic (`E+ A- C+ N- O+`)**: stress-tests `a_1` for premise breaks, unwired shelfware, proxy substitutions, and weak verification; emits `"SEALED"` or `"CONTESTED"`.
+- **Cross-Family Red-Team Trigger:** Whenever `hooks/`, `bus/`, `fractalpus-native/`, or security rails are in scope, `scripts/invoke_astra_portable.py` runs an independent red-team review and binds its `cross_family_sha256` into the receipt.
+
+### Canonical `PlanContractV1` Fields (Pure Stdlib, `<5ms` Fail-Closed Verification)
+- `schema_version`: `"PlanContractV1"`
+- `work_id`, `repo`, `base_sha`, `owned_globs`, `scope_digest` (SHA-256 of canonical sorted `owned_globs` + `work_id` + `base_sha`)
+- `intent`, `alternatives_rejected` (`>=1`), `invariants` (`>=1`), `verification` (`>=1`)
+- `consumer_wiring_proof`: `{"producer_paths": [...], "runtime_callers": [...], "autonomic_trigger": "..."}`
+- `approval_receipt`: `{"council_seats": [...] (>=2 distinct), "independent_verifier": str, "a2_skeptic_verdict": "SEALED", "cross_family_sha256": str|None, "sealed_utc": str, "contract_sha256": str}` — rejects self-issued single-seat decorative approvals and detects any post-seal tampering.
+- `expiry`: UTC ISO-8601 timestamp (fail-closed once elapsed).
+
+```bash
+fractalpus plan-council seal --work-id <id> --repo <owner/name> --base-sha <sha> --owned-glob "<glob>" --intent "<objective>"
+fractalpus plan-council verify --contract .ops/plan_contracts/<id>.json --repo <owner/name> --base-sha <sha> --target-path "<path>"
+fractalpus plan-council status
+```
+
 1. **AST Disjointness:** Every file/symbol cone appears in at most one lane in `plan.md` (`fractalpus architect cones`).
 2. **Graveyard & Scars Cleared:** Active scars and uninvalidated graveyard entries addressed explicitly.
 3. **Falsifiable Live Oracles (Zero `TDD_THEATER`):** Lock real CLI/E2E repro commands, hosted `jev-1.16.0` 3-outcome (`act`/`escalate`/`hold`) + `SS-09..SS-11` perturbation checks (`fractalpus perturbation audit`), and `DeliverableQAGate` (`fractalpus deliverable-qa verify`) — ban mock-tautologies, stub self-certification, and LOC-ceiling cement tests.

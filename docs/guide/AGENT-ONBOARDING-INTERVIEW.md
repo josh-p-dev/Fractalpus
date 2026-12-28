@@ -38,15 +38,15 @@ Present a brief summary of what Phase 0 detected, then offer **3 clear paths**:
 - **C) Explore Capabilities** *(point to [`CAPABILITIES-AND-ROADMAP.md`](../CAPABILITIES-AND-ROADMAP.md) and [`../fractalpus.config.json`](../../fractalpus.config.json) before committing)*
 
 ### Decision 1: Flagship Model Tiering & Auto-Transmission (`fractalpus config`)
-Interview the user about their preferred **gearing ratio & budget**, and explain clearly how Fractalpus pairs the flagship **`L0 = Orchestrator · Carbon High`** (`Orchestrator (Carbon)` / `gemini-4-carbon-high`) executive tier with high-throughput Neon/Helium workers. **`#unlimited` parallelism** (`topology.max_parallel_*: null` across all tiers), `sniper_max_files: 20`, and **Auto-Transmission** (`gear_state.auto_transmission: true`, default `"cruise"`, range `"eco"`..`"overdrive"`) are ON by default and configured via `fractalpus config models|gear|preset`:
-- `L0 = gemini-4-carbon-high` (`Orchestrator (Carbon)` — recommended flagship executive orchestrator)
+Interview the user about their preferred **gearing ratio & budget**, and explain clearly how Fractalpus pairs the flagship **`L0 = Gemini Neon (XHigh)`** (`gemini-4-neon-xhigh` / `Orchestrator (Neon)`) executive tier with high-throughput Neon/Helium workers. **`#unlimited` parallelism** (`topology.max_parallel_*: null` across all tiers), `sniper_max_files: 20`, and **Auto-Transmission** (`gear_state.auto_transmission: true`, default `"cruise"`, range `"eco"`..`"overdrive"`) are ON by default and configured via `fractalpus config models|gear|preset`:
+- `L0 = gemini-4-neon-xhigh` (`Gemini Neon (XHigh)` — recommended flagship executive orchestrator)
 - `L1 = gemini-4-neon-high`
 - `L2 = gemini-4-neon-medium`
 - `L3 = gemini-helium-high`
 - `L3 subagent / worker / subagent = gemini-helium-medium`
 
 Offer these options:
-- **Flagship Default (Recommended):** `L0=gemini-4-carbon-high` (`Orchestrator (Carbon)`), `L1=gemini-4-neon-high`, `L2=gemini-4-neon-medium`, `L3=gemini-helium-high`, `L3 subagent / worker / subagent=gemini-helium-medium` (Auto-Transmission `cruise`, `#unlimited` parallelism, `sniper_max_files: 20`).
+- **Flagship Default (Recommended — Rev 80 Helium-First Lean `cruise`):** `L0=gemini-4-neon-xhigh` (`Gemini Neon (XHigh)`), `L1=gemini-helium-high` (ceiling `gemini-4-neon-high`), `L2=gemini-helium-medium` (ceiling `gemini-4-neon-medium`), `L3=gemini-helium-medium` (ceiling `gemini-4-neon-low`), `L3 subagent / worker / subagent=gemini-helium-low` (ceiling `gemini-helium-medium`), Auto-Transmission `cruise`, `#unlimited` parallelism, `sniper_max_files: 20`.
 - **High-Throughput / Value:** Maximum worker parallelism at lower token cost (`fractalpus config gear eco` or `fractalpus config preset`).
 - **Overdrive / Frontier Research:** Frontier-heavy reasoning for complex architecture/research (`fractalpus config gear high` / `overdrive`).
 - **Custom:** User-specified tier slugs and gearing ratio via `fractalpus config models` / `.ops/fractalpus.json` (see [`AGENT-SETUP.md`](../AGENT-SETUP.md)).

@@ -2952,7 +2952,7 @@ def register_launch_commands(subparsers, org_bus_mod=None):
     p_one.add_argument("--auto-role-layer", action="store_true", help="Auto-prepend DRY pcp/levels/<level>.md + pcp/roles/<role>.md layers ahead of brief")
     p_one.add_argument("--sniper", action="store_true", help=f"Direct sniper mode for <={DEFAULT_SNIPER_MAX_FILES}-file hotfixes (configurable via topology.sniper_max_files; defaults to L2/builder)")
     p_one.add_argument("--sniper-file", action="append", default=[], help=f"Target file for sniper mode (1..{DEFAULT_SNIPER_MAX_FILES} files by default, configurable via topology.sniper_max_files; repeatable)")
-    p_one.add_argument("--allow-l0-model", action="store_true", help="Allow configured L0 model (e.g. gemini-4-carbon-high) strictly for L0 shift rotation (--level L0 required)")
+    p_one.add_argument("--allow-l0-model", action="store_true", help="Allow configured L0 model (e.g. gemini-4-neon-xhigh) strictly for L0 shift rotation (--level L0 required)")
     p_one.add_argument("--goal", nargs="?", const=True, default=None, help="For L0 only: invoke real `/goal` on line 1 of CreateConversation prompt (optional directive string; also auto-activated from active .ops/MISSION.json)")
     p_one.add_argument("--retire-old-cid", default="", help="For L0 shift rotation (--level L0): non-recursively retire & archive the previous L0 CID after launch succeeds")
     p_one.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")

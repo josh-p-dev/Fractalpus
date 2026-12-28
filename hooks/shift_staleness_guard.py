@@ -77,15 +77,15 @@ pcp_engine = _with_config_fallback(_hook_envelope.load_script_module, "pcp_engin
 
 
 _EXTRA_BUDGET_DEFAULTS: dict[str, float] = {
-    "yellow_turns": 45.0,
-    "red_turns": 60.0,
-    "yellow_steps": 240.0,
-    "red_steps": 320.0,
-    "yellow_context_pct": 0.28,
-    "red_context_pct": 0.36,
+    "yellow_turns": 38.0,
+    "red_turns": 50.0,
+    "yellow_steps": 200.0,
+    "red_steps": 270.0,
+    "yellow_context_pct": 0.32,
+    "red_context_pct": 0.40,
     "context_window_tokens": 1_000_000.0,
-    "yellow_transcript_mb": 0.55,
-    "red_transcript_mb": 0.72,
+    "yellow_transcript_mb": 4.0,
+    "red_transcript_mb": 8.0,
     "red_compactions": 1.0,
     "pcp_rotation_compactions": 1.0,
 }
@@ -228,11 +228,193 @@ def _load_thresholds(cwd: str | None, level: str | None = None) -> dict[str, flo
     return thresholds
 
 
+_CID_PAYLOAD_KEYS: tuple[str, ...] = (
+    "conversationId",
+    "conversation_id",
+    "cascadeId",
+    "cascade_id",
+    "trajectoryId",
+    "trajectory_id",
+    "sessionId",
+    "session_id",
+    "composer_id",
+    "chatId",
+    "chat_id",
+    "threadId",
+    "thread_id",
+)
+
+_CID_ENV_VARS: tuple[str, ...] = (
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "FRACTALPUS_CONVERSATION_ID",
+    "CLAUDE_SESSION_ID",
+    "CODEX_SESSION_ID",
+)
+
+_BRAIN_CID_RE = re.compile(
+    r"[/\\]brain[/\\]([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:[/\\]|$)"
+)
+
+_INACTIVE_SHIFT_STATUSES: frozenset[str] = frozenset(
+    {"done", "retired", "archived", "completed", "closed"}
+)
+
+
+def _resolve_brain_dir() -> Path:
+    override = os.environ.get("FRACTALPUS_BRAIN_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".gemini" / "antigravity" / "brain"
+
+
+def _extract_explicit_conv_id(payload: dict[str, Any]) -> str:
+    """Extract CID from any known payload key, nested metadata, brain path, or env var."""
+    for key in _CID_PAYLOAD_KEYS:
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for container_key in ("metadata", "context", "conversation", "session"):
+        sub = payload.get(container_key)
+        if isinstance(sub, dict):
+            for key in _CID_PAYLOAD_KEYS + ("id",):
+                val = sub.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    for path_key in ("artifactDirectoryPath", "artifact_dir", "transcriptPath", "transcript_path"):
+        pval = payload.get(path_key)
+        if isinstance(pval, str) and pval.strip():
+            m = _BRAIN_CID_RE.search(pval)
+            if m:
+                return m.group(1)
+    for env_key in _CID_ENV_VARS:
+        ev = os.environ.get(env_key, "").strip()
+        if ev:
+            return ev
+    return ""
+
+
+def _discover_active_conv_id_from_shifts(payload: dict[str, Any]) -> str:
+    """Fallback when Antigravity omits CID/transcript: match most-recently-active shift card transcript for cwd."""
+    brain_dir = _resolve_brain_dir()
+    if not brain_dir.is_dir():
+        return ""
+    cwd_candidates: list[Path] = []
+    raw_cwd = payload.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        cwd_candidates.append(Path(raw_cwd.strip()))
+    for ws_key in ("workspacePaths", "workspace_paths"):
+        vals = payload.get(ws_key)
+        if isinstance(vals, list):
+            for item in vals:
+                if isinstance(item, str) and item.strip():
+                    cwd_candidates.append(Path(item.strip()))
+    if not cwd_candidates:
+        return ""
+
+    shift_dirs: list[Path] = []
+    norm_cwds: set[str] = set()
+    for c in cwd_candidates:
+        try:
+            resolved_c = c.resolve()
+        except OSError:
+            resolved_c = c
+        norm_cwds.add(os.path.normcase(str(resolved_c)))
+        sd = resolved_c / ".ops" / "shifts"
+        if sd.is_dir() and sd not in shift_dirs:
+            shift_dirs.append(sd)
+        # Also check primary repo .ops/shifts when cwd is a sibling git worktree
+        git_marker = resolved_c / ".git"
+        if git_marker.is_file():
+            try:
+                gtxt = git_marker.read_text(encoding="utf-8", errors="ignore").strip()
+                if gtxt.lower().startswith("gitdir:"):
+                    gd = Path(gtxt.split(":", 1)[1].strip())
+                    if not gd.is_absolute():
+                        gd = (resolved_c / gd).resolve()
+                    # <main_repo>/.git/worktrees/<wt_name> -> <main_repo>
+                    if gd.parent.name.lower() == "worktrees" and gd.parent.parent.name.lower() == ".git":
+                        main_sd = gd.parent.parent.parent / ".ops" / "shifts"
+                        if main_sd.is_dir() and main_sd not in shift_dirs:
+                            shift_dirs.append(main_sd)
+            except OSError:
+                pass
+
+    if not shift_dirs:
+        return ""
+
+    best_exact_cid = ""
+    best_exact_mtime = -1.0
+    best_any_cid = ""
+    best_any_mtime = -1.0
+
+    for sd in shift_dirs:
+        try:
+            entries = list(sd.glob("*.json"))
+        except OSError:
+            continue
+        for card_path in entries:
+            try:
+                card = json.loads(card_path.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if not isinstance(card, dict):
+                continue
+            status = str(card.get("status") or "").strip().lower()
+            if (
+                status in _INACTIVE_SHIFT_STATUSES
+                or bool(card.get("retired"))
+                or bool(card.get("archived"))
+                or bool(card.get("done"))
+                or card.get("active") is False
+            ):
+                continue
+            cid = str(card.get("cid") or card.get("conversation_id") or "").strip()
+            if not cid:
+                continue
+            tr_cand = brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            try:
+                if not tr_cand.is_file():
+                    continue
+                mtime = tr_cand.stat().st_mtime
+            except OSError:
+                continue
+            card_wt_matched = False
+            for wk in ("worktree", "workspace_root", "repo_root", "cwd"):
+                raw_w = card.get(wk)
+                if isinstance(raw_w, str) and raw_w.strip():
+                    try:
+                        nw = os.path.normcase(str(Path(raw_w.strip()).resolve()))
+                    except OSError:
+                        nw = os.path.normcase(raw_w.strip())
+                    if nw in norm_cwds:
+                        card_wt_matched = True
+                        break
+            if card_wt_matched and mtime > best_exact_mtime:
+                best_exact_mtime = mtime
+                best_exact_cid = cid
+            elif mtime > best_any_mtime:
+                best_any_mtime = mtime
+                best_any_cid = cid
+
+    return best_exact_cid or best_any_cid
+
+
+def _resolve_conv_id(payload: dict[str, Any]) -> str:
+    """Resolve conversation/session identifier consistently across hook handlers."""
+    explicit = _extract_explicit_conv_id(payload)
+    if explicit:
+        return explicit
+    discovered = _discover_active_conv_id_from_shifts(payload)
+    if discovered:
+        return discovered
+    return "default"
+
+
 def _find_transcript_path(payload: dict[str, Any]) -> str | None:
     p = payload.get("transcriptPath") or payload.get("transcript_path")
     if isinstance(p, str) and p.strip() and Path(p).is_file():
         return p
-    art = payload.get("artifactDirectoryPath")
+    art = payload.get("artifactDirectoryPath") or payload.get("artifact_dir")
     if isinstance(art, str) and art.strip():
         art_path = Path(art)
         candidates = [
@@ -243,9 +425,9 @@ def _find_transcript_path(payload: dict[str, Any]) -> str | None:
         for c in candidates:
             if c.is_file():
                 return str(c)
-    cid = str(payload.get("conversationId") or payload.get("session_id") or payload.get("conversation_id") or "").strip()
-    if cid:
-        c = Path.home() / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    cid = _resolve_conv_id(payload)
+    if cid and cid != "default":
+        c = _resolve_brain_dir() / cid / ".system_generated" / "logs" / "transcript.jsonl"
         try:
             if c.is_file():
                 return str(c)
@@ -254,22 +436,19 @@ def _find_transcript_path(payload: dict[str, Any]) -> str | None:
     return p if isinstance(p, str) and p.strip() else None
 
 
-def _resolve_conv_id(payload: dict[str, Any]) -> str:
-    """Resolve conversation/session identifier consistently across hook handlers."""
-    cid = str(
-        payload.get("conversationId")
-        or payload.get("session_id")
-        or payload.get("conversation_id")
-        or ""
-    ).strip()
-    return cid or "default"
-
-
 def _state_path(payload: dict[str, Any]) -> Path:
-    art = payload.get("artifactDirectoryPath")
+    art = payload.get("artifactDirectoryPath") or payload.get("artifact_dir")
     if isinstance(art, str) and art.strip():
         return Path(art) / "scratch" / ".fractalpus_shift_state.json"
-    safe = _hook_envelope.safe_cid(_resolve_conv_id(payload))
+    cid = _resolve_conv_id(payload)
+    if cid and cid != "default":
+        brain_cid_dir = _resolve_brain_dir() / cid
+        try:
+            if brain_cid_dir.is_dir():
+                return brain_cid_dir / "scratch" / ".fractalpus_shift_state.json"
+        except OSError:
+            pass
+    safe = _hook_envelope.safe_cid(cid)
     return Path(tempfile.gettempdir()) / f"fractalpus_shift_state_{safe}.json"
 
 
@@ -435,11 +614,10 @@ def evaluate_staleness(
         elif context_pct >= yellow_ctx:
             yellow_reasons.append(f"context={context_pct * 100:.0f}% >= {yellow_ctx * 100:.0f}%")
 
-    # Step watchdog is a separate safeguard (not an else clause!)
-    # When real transcript turns are available, raise the step floor so micro-events
-    # (e.g. 185 steps for 14 real turns) do not false-trigger on lower repo yellow_steps.
-    eff_red_steps = max(thresholds["red_steps"], 360.0) if has_transcript else thresholds["red_steps"]
-    eff_yellow_steps = max(thresholds["yellow_steps"], 280.0) if has_transcript else thresholds["yellow_steps"]
+    # Step watchdog honors configured thresholds directly without hidden floor clamps,
+    # ensuring shifts warn & rotate cleanly BEFORE Antigravity's ~500K compaction ceiling.
+    eff_red_steps = thresholds["red_steps"]
+    eff_yellow_steps = thresholds["yellow_steps"]
     if initial_num_steps >= eff_red_steps:
         red_reasons.append(f"steps={initial_num_steps} >= {int(eff_red_steps)}")
     elif initial_num_steps >= eff_yellow_steps:
@@ -1000,10 +1178,8 @@ def _evaluate_shift(
                 zone = previous
                 reasons = entry.get("last_reasons") or [f"persisted_state={zone}"]
 
-        emit = zone == "red"
-        if turn_start and zone == "yellow" and entry.get("yellow_compaction_epoch") != comp:
-            entry["yellow_compaction_epoch"] = comp
-            emit = True
+        # Emit RED always, and re-emit YELLOW on every turn start once crossed until rotation.
+        emit = (zone == "red") or (turn_start and zone == "yellow")
         entry["level"] = zone
         _update_entry_telemetry(entry, eff_steps=steps, tstats=stats, zone=zone, reasons=reasons)
         _atomic_write(sf, state)
@@ -1199,17 +1375,18 @@ def _run_self_test() -> int:
         # 3. Wall-clock idle age (e.g. 24h overnight sleep at 50 steps) MUST stay GREEN (no time-based rotation!)
         r_age = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 50, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 24.0 * 3600)
         assert r_age == {}, f"Expected green on 24h idle wall-clock age: {r_age}"
-        # Yellow triggers on real step load (305 steps >= 300), then debounces at 315 within same compaction epoch
-        r_y = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 305, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 24.1 * 3600)
-        assert "YELLOW" in r_y["injectSteps"][0]["systemMessage"]["systemMessage"] and "steps=305" in r_y["injectSteps"][0]["systemMessage"]["systemMessage"], r_y
-        assert handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 315, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 24.2 * 3600) == {}
+        # Yellow triggers on configured yellow_steps (160) with no hidden floor clamp, and RE-EMITS on subsequent turn starts!
+        r_y = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 165, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 24.1 * 3600)
+        assert "YELLOW" in r_y["injectSteps"][0]["systemMessage"]["systemMessage"] and "steps=165" in r_y["injectSteps"][0]["systemMessage"]["systemMessage"], r_y
+        r_y2 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 175, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 24.2 * 3600)
+        assert "YELLOW" in r_y2["injectSteps"][0]["systemMessage"]["systemMessage"] and "steps=175" in r_y2["injectSteps"][0]["systemMessage"]["systemMessage"], r_y2
 
-        # 4. Escalation to Red at 405 steps fires AND RE-EMITS on every subsequent turn start even if payload steps drop!
-        r_r1 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 405, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 5.1 * 3600)
+        # 4. Escalation to Red at 285 steps (>= red_steps=280) fires AND RE-EMITS on every subsequent turn start even if payload steps drop!
+        r_r1 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 285, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 5.1 * 3600)
         assert "RED" in r_r1["injectSteps"][0]["systemMessage"]["systemMessage"], r_r1
-        r_r2 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 310, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 5.2 * 3600)
+        r_r2 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 210, "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr)}, now=t0 + 5.2 * 3600)
         assert "RED — SHIFT ROTATION REQUIRED" in r_r2["injectSteps"][0]["systemMessage"]["systemMessage"], r_r2
-        # PreToolUse omitting initialNumSteps MUST still see persisted max_steps=405 and hard-block non-handoff edits!
+        # PreToolUse omitting initialNumSteps MUST still see persisted max_steps=285 and hard-block non-handoff edits!
         ptu_block = handle_pre_tool_use({
             "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr),
             "toolCall": {"name": "edit_file", "args": {"Path": str(Path(td) / "src" / "app.py")}},
@@ -1245,7 +1422,7 @@ def _run_self_test() -> int:
         live_z, live_reasons = get_live_staleness_status({
             "conversationId": "c1", "cwd": td, "artifactDirectoryPath": str(art), "transcriptPath": str(tr),
         })
-        assert live_z == "red" and any("steps=405" in r for r in live_reasons), (live_z, live_reasons)
+        assert live_z == "red" and any("steps=285" in r for r in live_reasons), (live_z, live_reasons)
 
         # 5. Hard Red compaction ceiling (>= 4 real DONE checkpoints) triggers Red
         art2 = Path(td) / "art2"
@@ -1257,18 +1434,21 @@ def _run_self_test() -> int:
         r_cp4 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 50, "conversationId": "c2", "cwd": td, "artifactDirectoryPath": str(art2), "transcriptPath": str(tr2)}, now=t0)
         assert "compactions=4 >= 4" in r_cp4["injectSteps"][0]["systemMessage"]["systemMessage"], r_cp4
 
-        # 6. Transcript with 14 real turns + 170 micro-steps (initialNumSteps=185) MUST stay GREEN
+        # 6. Transcript with 14 real turns + 120 micro-steps (below yellow_steps=160) stays GREEN,
+        #    while crossing configured yellow_steps=160 fires YELLOW without hidden floor clamps!
         art3 = Path(td) / "art3"
         tr3 = Path(td) / "tr3.jsonl"
         lines3 = []
         for i in range(14):
             lines3.append(json.dumps({"source": "USER", "type": "USER_INPUT", "content": f"turn {i}"}))
             lines3.append(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"resp {i}", "input_tokens": 1000, "cache_read_tokens": 5000, "output_tokens": 500}))
-        for i in range(170):
+        for i in range(100):
             lines3.append(json.dumps({"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": f"micro {i}"}))
         tr3.write_text("\n".join(lines3) + "\n", encoding="utf-8")
-        r_micro = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 185, "conversationId": "c3", "cwd": td, "artifactDirectoryPath": str(art3), "transcriptPath": str(tr3)}, now=t0)
-        assert r_micro == {}, f"Expected green for 14 real turns + 170 micro-steps: {r_micro}"
+        r_micro = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 120, "conversationId": "c3", "cwd": td, "artifactDirectoryPath": str(art3), "transcriptPath": str(tr3)}, now=t0)
+        assert r_micro == {}, f"Expected green below yellow_steps=160: {r_micro}"
+        r_micro_y = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 165, "conversationId": "c3", "cwd": td, "artifactDirectoryPath": str(art3), "transcriptPath": str(tr3)}, now=t0)
+        assert "YELLOW" in r_micro_y["injectSteps"][0]["systemMessage"]["systemMessage"] and "steps=165 >= 160" in r_micro_y["injectSteps"][0]["systemMessage"]["systemMessage"], r_micro_y
 
         # 7. Transcript exceeding default lower-tier yellow_turns (150) triggers YELLOW for L1,
         #    while default L0 stays GREEN at 150 turns (by_level.L0.yellow_turns=300).

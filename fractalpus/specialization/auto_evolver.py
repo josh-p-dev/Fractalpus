@@ -38,6 +38,11 @@ from .domain_synthesis import (
 )
 from .firewall import _check_overlay_boundary_firewall
 from .models import SquadBlueprintV1, SquadMemberV1
+from .specialist_memory import (
+    evaluate_promotion_eligibility,
+    evaluate_regression_demotion,
+    record_lifecycle_receipt,
+)
 
 
 __all__ = [
@@ -522,6 +527,7 @@ def promote_shadow_records_to_active(
     persist: bool = True,
     now_utc: str | None = None,
     repo_root: Path | str | None = None,
+    require_evidence: bool = False,
 ) -> dict[str, Any]:
     """Idempotently migrate firewall-clean SHADOW_EVAL/PROPOSED overlays & squads to ACTIVE.
 
@@ -569,15 +575,44 @@ def promote_shadow_records_to_active(
 
     migrated_overlay_ids: list[str] = []
     blocked_overlay_ids: list[str] = []
+    blocked_larp_overlay_ids: list[str] = []
+    demoted_overlay_ids: list[str] = []
     overlays_dirty = False
     updated_overlays: list[dict[str, Any]] = []
+    store_dir_for_receipts = getattr(store, "store_dir", None)
 
     for raw_ov in existing_overlays:
         ov = dict(raw_ov)
         oid = str(ov.get("overlay_id") or "").strip()
         state = str(ov.get("state") or "").strip().upper()
-        if oid and state in ("SHADOW_EVAL", "PROPOSED"):
-            role = normalize_core_role(str(ov.get("base_role_affinity") or ov.get("base_role") or "builder"))
+        role = normalize_core_role(str(ov.get("base_role_affinity") or ov.get("base_role") or "builder"))
+
+        if oid and state == "ACTIVE":
+            n_post = int(ov.get("post_promotion_outcomes") or 0)
+            regressed, reg_reason = evaluate_regression_demotion(
+                ov.get("baseline_pass_rate"),
+                ov.get("post_promotion_pass_rate"),
+                n_post_outcomes=n_post,
+            )
+            if regressed:
+                ov["state"] = "DEMOTED"
+                ov["updated_utc"] = now_iso
+                ov["demotion_reason"] = reg_reason
+                demoted_overlay_ids.append(oid)
+                overlays_dirty = True
+                if persist and store_dir_for_receipts is not None:
+                    record_lifecycle_receipt(
+                        specialist_id=oid,
+                        base_role=role,
+                        status="DEMOTED",
+                        reason=reg_reason,
+                        evidence_refs=ov.get("evidence_refs") or (),
+                        measured_delta=ov.get("measured_delta"),
+                        baseline_pass_rate=ov.get("baseline_pass_rate"),
+                        post_promotion_pass_rate=ov.get("post_promotion_pass_rate"),
+                        store_dir=store_dir_for_receipts,
+                    )
+        elif oid and state in ("SHADOW_EVAL", "PROPOSED"):
             inst = str(ov.get("instructions") or "")
             fw_ok, fw_viols, fw_sha = _check_overlay_boundary_firewall(
                 oid,
@@ -585,13 +620,52 @@ def promote_shadow_records_to_active(
                 metadata={"role": role, "max_chars": _HARD_MAX_OVERLAY_CHARS},
             )
             if fw_ok:
-                ov["state"] = "ACTIVE"
-                ov["updated_utc"] = now_iso
-                if fw_sha:
-                    ov["firewall_receipt_sha256"] = fw_sha
-                    ov["boundary_firewall_receipt_sha256"] = fw_sha
-                migrated_overlay_ids.append(oid)
-                overlays_dirty = True
+                # Anti-LARP Gate:
+                # - When require_evidence=True (or overlay opts in via anti_larp_required,
+                #   or carries an explicit non-positive measured_delta), enforce concrete
+                #   evidence_refs[] + positive measured_delta before promotion.
+                # - Default legacy WN6-11 migration (require_evidence=False) unsticks
+                #   firewall-clean zero-outcome SHADOW_EVAL/PROPOSED records so they can
+                #   enter live racing and be empirically promoted/demoted by outcomes.
+                has_explicit_delta = ov.get("measured_delta") is not None
+                enforce_larp = bool(
+                    require_evidence
+                    or ov.get("anti_larp_required")
+                    or (has_explicit_delta and float(ov.get("measured_delta") or 0.0) <= 0.0)
+                )
+                if enforce_larp:
+                    eligible, gate_reason = evaluate_promotion_eligibility(
+                        ov.get("evidence_refs") or (),
+                        ov.get("measured_delta"),
+                    )
+                else:
+                    eligible, gate_reason = (True, "legacy_zero_outcome_migration")
+                if eligible:
+                    ov["state"] = "ACTIVE"
+                    ov["updated_utc"] = now_iso
+                    ov["promotion_reason"] = gate_reason
+                    if fw_sha:
+                        ov["firewall_receipt_sha256"] = fw_sha
+                        ov["boundary_firewall_receipt_sha256"] = fw_sha
+                    migrated_overlay_ids.append(oid)
+                    overlays_dirty = True
+                    if persist and store_dir_for_receipts is not None and enforce_larp:
+                        record_lifecycle_receipt(
+                            specialist_id=oid,
+                            base_role=role,
+                            status="ACTIVE",
+                            reason=gate_reason,
+                            evidence_refs=ov.get("evidence_refs") or (),
+                            measured_delta=ov.get("measured_delta"),
+                            baseline_pass_rate=ov.get("baseline_pass_rate"),
+                            post_promotion_pass_rate=ov.get("post_promotion_pass_rate"),
+                            store_dir=store_dir_for_receipts,
+                        )
+                else:
+                    if ov.get("promotion_blocked_reason") != gate_reason:
+                        ov["promotion_blocked_reason"] = gate_reason
+                        overlays_dirty = True
+                    blocked_larp_overlay_ids.append(oid)
             else:
                 ov["state"] = "RETIRED"
                 ov["updated_utc"] = now_iso
@@ -604,6 +678,7 @@ def promote_shadow_records_to_active(
     migrated_squad_ids: list[str] = []
     deduped_squad_ids: list[str] = []
     blocked_squad_ids: list[str] = []
+    blocked_larp_squad_ids: list[str] = []
     squads_dirty = False
     updated_squads: list[SquadBlueprintV1] = []
 
@@ -637,12 +712,19 @@ def promote_shadow_records_to_active(
                 else:
                     member_receipts.append(fw_sha)
             if all_ok:
-                new_state = "ACTIVE"
-                new_fw_sha = canonical_json_sha256(
-                    {"squad_id": sq.squad_id, "member_receipts": member_receipts}
-                )
-                migrated_squad_ids.append(sq.squad_id)
-                sq_mutated = True
+                # When require_evidence=True, require positive uplift over solo baseline
+                # AND verified evidence_count > 0. Default legacy WN6-11 migration
+                # unsticks firewall-clean zero-outcome SHADOW_EVAL/PROPOSED squads.
+                synergy = float(sq.squad_pass_rate) - float(sq.solo_baseline_pass_rate)
+                if not require_evidence or (int(sq.evidence_count) > 0 and synergy > 0.0):
+                    new_state = "ACTIVE"
+                    new_fw_sha = canonical_json_sha256(
+                        {"squad_id": sq.squad_id, "member_receipts": member_receipts}
+                    )
+                    migrated_squad_ids.append(sq.squad_id)
+                    sq_mutated = True
+                else:
+                    blocked_larp_squad_ids.append(sq.squad_id)
             else:
                 new_state = "RETIRED"
                 new_reason = f"{sq.reason} | firewall_blocked_migration".strip(" |")
@@ -689,6 +771,9 @@ def promote_shadow_records_to_active(
         "deduped_squad_ids": deduped_squad_ids,
         "blocked_overlay_ids": blocked_overlay_ids,
         "blocked_squad_ids": blocked_squad_ids,
+        "blocked_larp_overlay_ids": blocked_larp_overlay_ids,
+        "blocked_larp_squad_ids": blocked_larp_squad_ids,
+        "demoted_overlay_ids": demoted_overlay_ids,
         "mutated": bool(overlays_dirty or squads_dirty),
     }
 
@@ -716,12 +801,15 @@ def evolve_store_live(
     now_iso = _format_utc(now_dt)
     expiry_iso = _expiry_from_now(now_dt, ttl_days)
 
+    raw_outcomes = _load_raw_outcomes(store)
+    raw_scorecards = _load_raw_scorecards(store)
     effective_repo_root = repo_root if repo_root is not None else getattr(store, "repo_root", None)
     migration = promote_shadow_records_to_active(
         store,
         persist=True,
         now_utc=now_iso,
         repo_root=effective_repo_root,
+        require_evidence=bool(raw_outcomes),
     )
     repo_signals: list[PolyglotStackSignal] = []
     if effective_repo_root is not None:
@@ -729,8 +817,6 @@ def evolve_store_live(
         if root_path.exists() and root_path.is_dir():
             repo_signals = probe_repo_stack(root_path)
 
-    raw_outcomes = _load_raw_outcomes(store)
-    raw_scorecards = _load_raw_scorecards(store)
     existing_overlays = list(store.load_overlays_jsonl())
     existing_squads = list(store.load_squads_jsonl())
     neg_records = _load_negative_ledger(store)
@@ -873,15 +959,22 @@ def evolve_store_live(
             ci_low, ci_high = wilson_ci_95(n_ver, n_att)
             if pass_rate >= min_pass_rate:
                 if built["state"] in ("PROPOSED", "SHADOW_EVAL"):
-                    built["state"] = "ACTIVE"
-                    built["updated_utc"] = now_iso
-                    built["expiry_utc"] = expiry_iso
-                    built["evidence_basis"] = evidence_basis
-                    built["reason"] = (
-                        f"Promoted via {evidence_basis} "
-                        f"({n_ver}/{n_att}, pass_rate={pass_rate:.2f}, wilson_low={ci_low:.2f})"
-                    )
-                    promoted_ids.append(oid)
+                    # Anti-LARP gate: require concrete evidence_refs[] + positive measured_delta
+                    ev_refs = list(built.get("evidence_refs") or ())
+                    m_delta = built.get("measured_delta")
+                    eligible, gate_reason = evaluate_promotion_eligibility(ev_refs, m_delta)
+                    if eligible:
+                        built["state"] = "ACTIVE"
+                        built["updated_utc"] = now_iso
+                        built["expiry_utc"] = expiry_iso
+                        built["evidence_basis"] = evidence_basis
+                        built["reason"] = (
+                            f"Promoted via {evidence_basis} "
+                            f"({n_ver}/{n_att}, pass_rate={pass_rate:.2f}, wilson_low={ci_low:.2f}, {gate_reason})"
+                        )
+                        promoted_ids.append(oid)
+                    else:
+                        built["promotion_blocked_reason"] = gate_reason
             elif ci_high < min_pass_rate:
                 if built["state"] != "RETIRED":
                     built["state"] = "RETIRED"

@@ -225,4 +225,4 @@ def test_all_rendered_pcp_combos_under_max_chars_with_rev64_invariants() -> None
             assert "UNREALIZED_POTENTIAL" in txt and "Retire only after comparative evaluation" in txt
             assert "DecisionContractV1" in txt and "DecisionEffectV1" in txt, f"{level}+{role}"
             if level == "l0":
-                assert "/goal " in txt and "gemini-4-carbon-high" in txt
+                assert "/goal " in txt and "gemini-4-neon-xhigh" in txt

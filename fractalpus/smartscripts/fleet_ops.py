@@ -547,10 +547,29 @@ def _fleet_merge_squash_and_pull(
         return err
     assert root is not None
 
+    # Resolve base_branch tracking target from git config (independent of local
+    # remote-tracking ref presence); fall back to origin/<base_branch> only when
+    # tracking config is absent.
+    rc_rem, out_rem, _ = _run_cmd(
+        ["git", "config", "--get", f"branch.{base_branch}.remote"], cwd=root
+    )
+    rc_mrg, out_mrg, _ = _run_cmd(
+        ["git", "config", "--get", f"branch.{base_branch}.merge"], cwd=root
+    )
+    cfg_remote = out_rem.strip() if rc_rem == 0 else ""
+    cfg_merge = out_mrg.strip() if rc_mrg == 0 else ""
+    if cfg_remote and cfg_merge:
+        pull_remote = cfg_remote
+        pull_branch = cfg_merge.removeprefix("refs/heads/")
+    elif cfg_remote:
+        pull_remote, pull_branch = cfg_remote, base_branch
+    else:
+        pull_remote, pull_branch = "origin", base_branch
+
     planned = [
         f"gh pr merge {pr_number} --squash",
         f"git checkout {base_branch}",
-        f"git pull --ff-only origin {base_branch}",
+        f"git pull --ff-only {pull_remote} {pull_branch}",
     ]
     if dry_run:
         return {
@@ -653,17 +672,18 @@ def _fleet_merge_squash_and_pull(
                                 head_ref_name = str(vdata.get("headRefName") or "").strip()
                             if not expected_wt_sha:
                                 expected_wt_sha = v_head_oid
-                            if confirmed_merged and expected:
+                            recovery_expected_sha = expected or resolved_head_sha
+                            if confirmed_merged and recovery_expected_sha:
                                 if not v_head_oid:
                                     return {
                                         "exit_code": 1,
                                         "error": "missing headRefOid in gh pr view response during merge recovery",
                                         "dry_run": False,
                                     }
-                                if v_head_oid.lower() != expected.lower():
+                                if v_head_oid.lower() != recovery_expected_sha.lower():
                                     return {
                                         "exit_code": 1,
-                                        "error": f"headRefOid_mismatch: expected {expected}, got {v_head_oid}",
+                                        "error": f"headRefOid_mismatch: expected {recovery_expected_sha}, got {v_head_oid}",
                                         "dry_run": False,
                                     }
                     except json.JSONDecodeError:
@@ -701,18 +721,6 @@ def _fleet_merge_squash_and_pull(
     if rc_co != 0:
         return {"exit_code": rc_co, "error": err_co or out_co, "dry_run": False}
 
-    # Prefer the configured tracking upstream for base_branch so checkouts tracking
-    # a non-origin remote (e.g. upstream/main) never silently pull a stale fork;
-    # fall back to origin/<base_branch> when no upstream is configured.
-    rc_up, out_up, _ = _run_cmd(
-        ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", f"{base_branch}@{{upstream}}"],
-        cwd=root,
-    )
-    upstream_ref = out_up.strip() if rc_up == 0 else ""
-    if upstream_ref and "/" in upstream_ref:
-        pull_remote, pull_branch = upstream_ref.split("/", 1)
-    else:
-        pull_remote, pull_branch = "origin", base_branch
     rc_pull, out_pull, err_pull = _run_cmd(
         ["git", "pull", "--ff-only", pull_remote, pull_branch], cwd=root
     )

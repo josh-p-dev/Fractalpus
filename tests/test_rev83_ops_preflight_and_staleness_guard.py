@@ -468,3 +468,69 @@ def test_release_train_build_and_attest_uses_strict_wiring_not_strict(
     assert captured[0]["strict_wiring"] is True
     assert captured[0]["include_downstream_init"] is True
 
+
+def test_release_train_canary_env_isolates_host_python_and_preserves_tools(
+    tmp_path: Path,
+) -> None:
+    """canary_env must isolate VIRTUAL_ENV/PATH from host Python/conda while keeping git/gh dirs."""
+    venv_dir = tmp_path / "canary-venv"
+    bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+    canary_home = tmp_path / "canary-home"
+    host_conda = tmp_path / "miniconda3"
+    host_conda_scripts = host_conda / "Scripts"
+    host_extra_py = tmp_path / "other-python"
+    tool_dir = tmp_path / "tools-bin"
+    os_dir = tmp_path / "system-bin"
+    for d in (bin_dir, canary_home, host_conda, host_conda_scripts, host_extra_py, tool_dir, os_dir):
+        d.mkdir(parents=True)
+
+    py_name = "python.exe" if os.name == "nt" else "python3"
+    git_name = "git.exe" if os.name == "nt" else "git"
+    gh_name = "gh.exe" if os.name == "nt" else "gh"
+    (host_conda / py_name).write_text("", encoding="utf-8")
+    (host_extra_py / py_name).write_text("", encoding="utf-8")
+    (tool_dir / git_name).write_text("", encoding="utf-8")
+    (tool_dir / gh_name).write_text("", encoding="utf-8")
+
+    # Even if a dir under CONDA_PREFIX happens to contain git, it must be stripped.
+    (host_conda_scripts / git_name).write_text("", encoding="utf-8")
+
+    base_env = {
+        "PATH": os.pathsep.join(
+            [str(host_conda), str(host_conda_scripts), str(host_extra_py), str(tool_dir), str(os_dir)]
+        ),
+        "CONDA_PREFIX": str(host_conda),
+        "CONDA_PREFIX_1": str(host_conda / "envs" / "base"),
+        "CONDA_DEFAULT_ENV": "base",
+        "CONDA_PYTHON_EXE": str(host_conda / py_name),
+        "CONDA_SHLVL": "1",
+        "PYTHONPATH": str(tmp_path / "host-site"),
+        "PYTHONHOME": str(host_conda),
+        "VIRTUAL_ENV": str(tmp_path / "old-venv"),
+    }
+    env = release_train._build_canary_env(venv_dir, bin_dir, canary_home, base_env=base_env)
+
+    assert env["VIRTUAL_ENV"] == str(venv_dir)
+    assert env["HOME"] == str(canary_home)
+    assert env["USERPROFILE"] == str(canary_home)
+    assert env["FRACTALPUS_REGISTRY_PATH"] == str(canary_home / "registry.json")
+    for stripped in (
+        "CONDA_PREFIX",
+        "CONDA_PREFIX_1",
+        "CONDA_DEFAULT_ENV",
+        "CONDA_PYTHON_EXE",
+        "CONDA_SHLVL",
+        "PYTHONPATH",
+        "PYTHONHOME",
+    ):
+        assert stripped not in env
+
+    parts = env["PATH"].split(os.pathsep)
+    assert parts[0] == str(bin_dir)
+    assert str(host_conda) not in parts
+    assert str(host_conda_scripts) not in parts
+    assert str(host_extra_py) not in parts
+    assert str(tool_dir) in parts
+    assert str(os_dir) in parts
+
+

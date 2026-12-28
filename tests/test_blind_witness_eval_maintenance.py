@@ -317,6 +317,28 @@ def test_perturbation_suite_ss09_ss11_passes_on_both_entry_points() -> None:
     assert fault_report.violations == ()
 
 
+def test_allow_live_clients_auto_default_respects_pytest_and_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fractalpus.eval.blind_witness_grader import _should_use_live_clients
+
+    # Default under pytest is off even if keys are set
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "test_auto")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-placeholder")
+    assert _should_use_live_clients("auto") is False
+    assert _should_use_live_clients(True) is True
+    assert _should_use_live_clients(False) is False
+
+    # Outside pytest, "auto" activates live clients whenever keys are configured
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    assert _should_use_live_clients("auto") is True
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.delenv("JEV_API_KEY", raising=False)
+    assert _should_use_live_clients("auto") is False
+
+
 def test_cli_witness_audit_command_cell_registers_and_runs(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

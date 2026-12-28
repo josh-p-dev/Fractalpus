@@ -817,6 +817,29 @@ def _default_s2_openrouter_client(witness_payload: dict[str, Any]) -> Mapping[st
     return result
 
 
+def _should_use_live_clients(allow_live_clients: bool | str) -> bool:
+    """Resolve live S1/S2 activation policy (``"auto"`` enables live when not under pytest and keys exist)."""
+    if allow_live_clients is True:
+        return True
+    if allow_live_clients is False:
+        return False
+    mode = str(allow_live_clients).strip().lower()
+    if mode in {"true", "1", "yes", "on"}:
+        return True
+    if mode in {"false", "0", "no", "off"}:
+        return False
+    # "auto": active by default in production when API credentials are configured,
+    # never making accidental network calls during pytest runs without explicit opt-in.
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    has_jev = bool(
+        os.environ.get("TYPESAFE_API_KEY", "").strip()
+        or os.environ.get("JEV_API_KEY", "").strip()
+    )
+    has_or = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
+    return has_jev or has_or
+
+
 def audit_contested_failure(
     *,
     original_spec: Mapping[str, Any] | str,
@@ -829,7 +852,7 @@ def audit_contested_failure(
     s2_client: TriageClientFn | None = None,
     force_s2: bool = False,
     strict_isolation: bool = False,
-    allow_live_clients: bool = False,
+    allow_live_clients: bool | str = "auto",
     emit_quarantine: bool = True,
     defective_grader_confidence_threshold: float = DEFAULT_DEFECTIVE_GRADER_CONFIDENCE,
 ) -> FaultAttributionResult:
@@ -890,11 +913,12 @@ def audit_contested_failure(
             triage_path="s0_fail_closed",
         )
 
-    active_s1 = s1_client if s1_client is not None else (_default_s1_jev_client if allow_live_clients else None)
+    use_live = _should_use_live_clients(allow_live_clients)
+    active_s1 = s1_client if s1_client is not None else (_default_s1_jev_client if use_live else None)
     active_s2 = (
         s2_client
         if s2_client is not None
-        else (_default_s2_openrouter_client if allow_live_clients else None)
+        else (_default_s2_openrouter_client if use_live else None)
     )
 
     if active_s1 is None and active_s2 is None:

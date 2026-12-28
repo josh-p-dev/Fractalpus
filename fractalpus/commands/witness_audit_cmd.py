@@ -88,11 +88,21 @@ def register_parser(
         default=False,
         help="Force escalation to OpenRouter :floor S2 client.",
     )
-    parser.add_argument(
+    live_group = parser.add_mutually_exclusive_group()
+    live_group.add_argument(
         "--live",
-        action="store_true",
-        default=False,
-        help="Allow live S1 (jev-1.16.0) / S2 (OpenRouter :floor) API calls.",
+        dest="live_mode",
+        action="store_const",
+        const=True,
+        default="auto",
+        help="Force live S1 (jev-1.16.0) / S2 (OpenRouter :floor) API calls.",
+    )
+    live_group.add_argument(
+        "--no-live",
+        dest="live_mode",
+        action="store_const",
+        const=False,
+        help="Disable live API calls (fail closed if no client is injected).",
     )
     parser.add_argument(
         "--no-quarantine",
@@ -176,7 +186,7 @@ def cmd_witness_audit(args: argparse.Namespace) -> int:
             ledger_path=args.ledger,
             force_s2=bool(args.force_s2),
             strict_isolation=bool(args.strict_isolation),
-            allow_live_clients=bool(args.live),
+            allow_live_clients=args.live_mode,
             emit_quarantine=not bool(args.no_quarantine),
         )
     except IsolationViolationError as exc:

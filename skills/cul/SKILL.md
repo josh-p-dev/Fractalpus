@@ -15,6 +15,11 @@ description: >-
   cerebellum_daemon distillation, fail-closed DeliverableQAGate
   (DeliverableQAReceiptV1), Dad-Proof R7 static reports, fail-closed safety
   rails, and outcome telemetry.
+autonomic_hooks: ["pre_tool_use", "qa_gate", "live_verify"]
+produces: ["TruthCheckReceiptV1"]
+consumes: ["ShatterSlicePlanV1", "SquadForgeManifestV1"]
+triggers: ["cul", "ghost-hands", "desktop-actuation", "visual-qa"]
+cli_verb: "fractalpus cul"
 ---
 
 # `/cul` — Project Ghost Hands (`MAX CUL v4`, Rev-76/79)

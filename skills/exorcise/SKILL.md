@@ -4,6 +4,11 @@ description: >-
   AI-native 5-phase brownfield repo exorcism council: harvest neutral facts,
   separate real invariants from AI-invented dogma, recover the original vision,
   losslessly compost cruft, and launch disjoint rescue lanes.
+autonomic_hooks: ["session_start", "brownfield_detect"]
+produces: ["UnhollowPlanV1"]
+consumes: ["IntentGapBundleV1"]
+triggers: ["exorcise", "brownfield-rescue", "compost-cruft", "unhollow"]
+cli_verb: "fractalpus exorcise"
 ---
 
 # `/exorcise` — Holistic Brownfield Repo Exorcism Council

@@ -138,6 +138,10 @@ def _load_hook_accelerators() -> Any | None:
 DEFAULT_THRESHOLD_BYTES = 16384
 DEFAULT_SPOOL_DIR = Path(".ops") / "tool_spools"
 DEFAULT_LEDGER_PATH = Path(".ops") / "routing_ledger.jsonl"
+DEFAULT_JEV_BUDGET_TILES = 16
+MAX_JEV_BUDGET_TILES = 256
+DEFAULT_JEV_BUDGET_INPUT_BYTES = 131072
+MAX_JEV_BUDGET_INPUT_BYTES = 16 * 1024 * 1024
 MAX_JEV_BUDGET_TIMEOUT_S = 2.5
 MAX_JEV_THREAD_JOIN_S = 2.8
 DEFAULT_KEEP_CRITERIA = (
@@ -402,6 +406,7 @@ def _load_raw_jev_overlay(
 
     merged: dict[str, Any] = {}
     merged_hooks: dict[str, bool] = {}
+    merged_budget: dict[str, Any] = {}
     has_effective_hook = False
     effective_hook_enabled = False
     for path in candidates:
@@ -454,11 +459,85 @@ def _load_raw_jev_overlay(
             elif layer_alias is not None:
                 effective_hook_enabled = layer_alias
                 has_effective_hook = True
+        raw_budget = jev_raw.get("budget")
+        if isinstance(raw_budget, Mapping):
+            for bk, bv in raw_budget.items():
+                if isinstance(bk, str) and bk.strip() and bv is not None:
+                    merged_budget[bk.strip()] = bv
     if merged_hooks:
         merged["live_hooks"] = merged_hooks
+    if merged_budget:
+        merged["budget"] = merged_budget
     if has_effective_hook:
         merged["effective_hook_enabled"] = effective_hook_enabled
     return merged
+
+
+def _coerce_positive_int(raw: Any, default: int, ceiling: int) -> int:
+    import math as _math
+
+    if isinstance(raw, bool) or raw is None:
+        return default
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, float):
+        if not _math.isfinite(raw):
+            return default
+        val = int(raw)
+    elif isinstance(raw, str):
+        try:
+            fval = float(raw.strip())
+            if not _math.isfinite(fval):
+                return default
+            val = int(fval)
+        except ValueError:
+            return default
+    else:
+        return default
+    if val < 1:
+        return default
+    return min(ceiling, val)
+
+
+def _coerce_nonneg_int(raw: Any, default: int, ceiling: int) -> int:
+    if isinstance(raw, bool):
+        return default
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        val = int(raw.strip())
+    else:
+        return default
+    if val < 0:
+        return 0
+    return min(ceiling, val)
+
+
+def _coerce_float_range(raw: Any, default: float, lo: float, hi: float) -> float:
+    import math as _math
+
+    if isinstance(raw, bool) or raw is None:
+        return min(hi, max(lo, default))
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return min(hi, max(lo, default))
+    if not _math.isfinite(val):
+        return min(hi, max(lo, default))
+    return min(hi, max(lo, val))
+
+
+def _default_jev_model_slug() -> str:
+    if config_loader is not None:
+        slug = getattr(config_loader, "MODEL_SLUG_JEV_1_16_0", None)
+        if isinstance(slug, str) and slug.strip():
+            return slug.strip()
+        defaults = getattr(config_loader, "_FALLBACK_DEFAULTS", None)
+        if isinstance(defaults, Mapping):
+            jev_def = defaults.get("jev")
+            if isinstance(jev_def, Mapping) and isinstance(jev_def.get("model"), str) and jev_def["model"].strip():
+                return jev_def["model"].strip()
+    return "jev-1.16.0"
 
 
 def _resolve_live_filter_settings(
@@ -479,13 +558,19 @@ def _resolve_live_filter_settings(
         try:
             resolve_fn = getattr(config_loader, "resolve_jev_config", None)
             if callable(resolve_fn):
-                loaded = resolve_fn()
+                try:
+                    loaded = resolve_fn(cwd=repo_root) if repo_root is not None else resolve_fn()
+                except TypeError:
+                    loaded = resolve_fn()
                 if isinstance(loaded, Mapping):
                     jev_cfg = dict(loaded)
             else:
                 load_fn = getattr(config_loader, "load_config", None)
                 if callable(load_fn):
-                    loaded = load_fn()
+                    try:
+                        loaded = load_fn(repo_root) if repo_root is not None else load_fn()
+                    except TypeError:
+                        loaded = load_fn()
                     if isinstance(loaded, Mapping) and isinstance(loaded.get("jev"), Mapping):
                         jev_cfg = dict(loaded["jev"])
         except Exception:
@@ -580,14 +665,28 @@ def _resolve_live_filter_settings(
     else:
         live, reason = True, "live_enabled"
 
-    budget_cfg = jev_cfg.get("budget") if isinstance(jev_cfg.get("budget"), Mapping) else {}
-    max_tiles = min(16, max(1, int(budget_cfg.get("max_tiles_per_call", 16))))
-    max_input_bytes = min(131072, max(1, int(budget_cfg.get("max_input_bytes", 131072))))
-    timeout_s = min(
-        MAX_JEV_BUDGET_TIMEOUT_S,
-        max(0.1, float(budget_cfg.get("timeout_s", MAX_JEV_BUDGET_TIMEOUT_S))),
+    budget_cfg: dict[str, Any] = {}
+    if isinstance(jev_cfg.get("budget"), Mapping):
+        budget_cfg.update(jev_cfg["budget"])
+    if isinstance(raw_overlay.get("budget"), Mapping):
+        budget_cfg.update(raw_overlay["budget"])
+    max_tiles = _coerce_positive_int(
+        budget_cfg.get("max_tiles_per_call"),
+        DEFAULT_JEV_BUDGET_TILES,
+        MAX_JEV_BUDGET_TILES,
     )
-    model = str(jev_cfg.get("model") or budget_cfg.get("model") or "jev-1.16.0")
+    max_input_bytes = _coerce_positive_int(
+        budget_cfg.get("max_input_bytes"),
+        DEFAULT_JEV_BUDGET_INPUT_BYTES,
+        MAX_JEV_BUDGET_INPUT_BYTES,
+    )
+    timeout_s = _coerce_float_range(
+        budget_cfg.get("timeout_s"),
+        MAX_JEV_BUDGET_TIMEOUT_S,
+        0.1,
+        MAX_JEV_BUDGET_TIMEOUT_S,
+    )
+    model = str(jev_cfg.get("model") or budget_cfg.get("model") or _default_jev_model_slug())
 
     budget: Any | None = None
     budget_cls = getattr(jev_tile_search, "SearchBudget", None) if jev_tile_search is not None else None
@@ -603,13 +702,13 @@ def _resolve_live_filter_settings(
             if "max_input_bytes" in params:
                 kwargs["max_input_bytes"] = max_input_bytes
             elif "max_tokens" in params:
-                kwargs["max_tokens"] = min(64000, max_input_bytes)
+                kwargs["max_tokens"] = max(1, (max_input_bytes + 3) // 4)
             if "timeout_s" in params:
                 kwargs["timeout_s"] = timeout_s
             elif "max_seconds" in params:
                 kwargs["max_seconds"] = timeout_s
             if "max_retries" in params and "max_retries" in budget_cfg:
-                kwargs["max_retries"] = int(budget_cfg["max_retries"])
+                kwargs["max_retries"] = _coerce_nonneg_int(budget_cfg["max_retries"], 1, 10)
             if "verify_order" in params and "verify_order" in budget_cfg:
                 kwargs["verify_order"] = bool(budget_cfg["verify_order"])
             budget = budget_cls(**kwargs)
@@ -629,6 +728,7 @@ def _resolve_live_filter_settings(
         "host_replacement_acknowledged": host_replacement_acknowledged,
         "allow_unreplaced_spool_jev": allow_unreplaced_spool_jev,
         "budget": budget,
+        "max_input_bytes": max_input_bytes,
         "model": model,
         "caller_scope": "hook:tool_output_filter",
         "reason": reason,
@@ -730,10 +830,15 @@ def classify_keep_filter(
     has_binding = bool(receipts.get("shas") or receipts.get("pr_urls"))
     has_secret = bool(receipts.get("has_secret_risk"))
 
+    input_truncated_by_budget = False
+
     def _offline_fallback(fallback_reason: str, failure_reasons: list[str] | None = None) -> dict[str, Any]:
+        eff_reasons = list(failure_reasons or ())
+        if input_truncated_by_budget and "input_truncated_to_max_input_bytes" not in eff_reasons:
+            eff_reasons.append("input_truncated_to_max_input_bytes")
         if has_secret:
             fb_action = "keep_verbatim"
-        elif has_failure or has_binding or bool(failure_reasons):
+        elif has_failure or has_binding or bool(eff_reasons):
             fb_action = "compress_to_receipt"
         else:
             fb_action = "evict_to_graveyard"
@@ -747,9 +852,9 @@ def classify_keep_filter(
                 "tiles_total": None,
                 "tiles_succeeded": 0,
                 "tiles_failed": None,
-                "partial_coverage": False,
+                "partial_coverage": bool(input_truncated_by_budget),
             },
-            "failure_reasons": list(failure_reasons or ()),
+            "failure_reasons": eff_reasons,
         }
 
     search_fn = getattr(jev_tile_search, "search_haystack", None) if jev_tile_search is not None else None
@@ -779,11 +884,20 @@ def classify_keep_filter(
     if caller_scope is not None and "caller_scope" in search_params:
         search_kwargs["caller_scope"] = caller_scope
 
+    search_text = raw_text
+    input_truncated_by_budget = False
+    raw_max_bytes = getattr(budget, "max_input_bytes", None) if budget is not None else None
+    if isinstance(raw_max_bytes, int) and not isinstance(raw_max_bytes, bool) and raw_max_bytes > 0:
+        encoded_raw = raw_text.encode("utf-8", errors="replace")
+        if len(encoded_raw) > raw_max_bytes:
+            search_text = encoded_raw[:raw_max_bytes].decode("utf-8", errors="ignore")
+            input_truncated_by_budget = True
+
     box: dict[str, Any] = {}
 
     def _run_search() -> None:
         try:
-            box["result"] = search_fn(raw_text, query, **search_kwargs)
+            box["result"] = search_fn(search_text, query, **search_kwargs)
         except Exception as exc:
             box["exc"] = exc
 
@@ -805,6 +919,10 @@ def classify_keep_filter(
     fallback_reason = getattr(search_res, "fallback_reason", None)
     status = getattr(search_res, "status", None)
     coverage, failure_reasons = _extract_search_coverage(search_res)
+    if input_truncated_by_budget:
+        coverage["partial_coverage"] = True
+        if "input_truncated_to_max_input_bytes" not in failure_reasons:
+            failure_reasons.append("input_truncated_to_max_input_bytes")
     tiles_succeeded = coverage["tiles_succeeded"]
     tiles_failed = coverage["tiles_failed"]
     partial_coverage = coverage["partial_coverage"]

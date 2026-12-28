@@ -3,36 +3,61 @@ name: blood
 description: Write, test and ship Blood code, or work on the Blood compiler. Use when a task touches `.blood` files, a `package.blood` or `workspace.blood`, a Blood store directory, `@derive`, the compiler under `compiler/`, or a Blood diagnostic that needs decoding.
 ---
 
-# Blood
+# `/blood` — Unified 20-Crate Native Blood S0 Substrate
 
-Store-backed `.blood` language (store in the user cache; `--db DIR` / `$BLOOD_DB`). Verdicts auto-sync disk edits on the default branch unless `--frozen`.
+Store-backed `.blood` language (`v0.0.23`, store in user cache; always pass `--db DIR` / `$BLOOD_DB`). Verdicts auto-sync disk edits on the default branch unless `--frozen`.
 
-- **Inner loop:** edit, run `blood test` (skip `check`/`lint`; checks selected tests & what they reach; may skip untested `main()`).
-- **Finish gate (once at end):** `blood check` + `blood lint` (plus `blood build` for binaries).
-- **Compiler/repo work:** see `AGENTS.md`, `docs/compiler-workflow.md`, `docs/style.md`, `docs/invariants.md`.
+- **Inner loop:** edit, run `blood --db <iso> test` (checks selected tests & what they reach; may skip untested `main()`).
+- **Finish gate (once at end):** `blood --db <iso> check` + `blood --db <iso> lint` (0 findings) + `blood --db <iso> build --release` + `blood cache prune`.
+- **Compiler/repo work:** see `AGENTS.md`, `pcp/roles/blood_worker.md`, `docs/compiler-workflow.md`, `docs/style.md`, `docs/invariants.md`.
 
 > **Pre-alpha:** No back-compat before 1.0. Crypto (`std.crypto`, `std.hash` BLAKE3, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`) and TLS (`pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited — **not for production**.
-
-The `v0.0.23` snapshot matches the syntax below.
 
 ## Upstream MIT Attribution
 
 Vendored from [`anomalyco/blood`](https://github.com/anomalyco/blood) **`v0.0.23`**, commit **`f7deca4`**, under the **MIT License** (`Copyright (c) 2026 Anomaly`). See [`skills/blood/LICENSE.MIT`](LICENSE.MIT) for the verbatim license text and provenance notice. All 16 `.blood` examples and 3 `references/*.md` files are preserved byte-for-byte; the generated `guide-std` block below is verbatim upstream.
 
-## Fractalpus Wave-1 Mandatory Pre-Alpha Blood Hazard Guards (All 10 Laws)
+## Unified 20-Crate `fractalpus-native` Blood S0 Architecture
+
+`fractalpus-native/workspace.blood` compiles the organism's `<5ms` deterministic S0 hot-path into a single SHA-256-verified `fractalpus-native` binary spanning 20 crates (plus nested sub-packages):
+`sys_ffi`, `cli`, `kernel`, `hooks`, `bus_comms`, `autopilot`, `smartscripts` (`packs`, `miner`, `verify_proofs`), `architect`, `memory` (`verify`), `mcp` (`federation`), `oracle_rsi`, `board_ship` (`lease`, `disjoint`, `browser_mcp`), `octopus_brain`, `quality_gates`, `wire_mesh`, `humanizer`, `podcast`, and `intel`.
+
+### Cross-Organism S0 / S1 / S2 Division of Labor (Zero Judgment Cosplay)
+- **Pure S0 Facts & Safety ONLY:** Blood S0 owns `<5ms` deterministic parsing, schema validation, SHA-256 integrity, Bucket-A safety guards, AST/file slicing, and receipt serialization. **NEVER** write keyword-regex judgment cosplay in `.blood` to simulate semantic reasoning!
+- **Hand Meaning to S1 & S2:** Route ambiguity, nuance, and calibrated decisions to hosted `jev-1.16.0` S1 (`https://api.typesafe.ai`, 3-outcome `act` / `escalate` / `hold`, `SS-09..SS-11` perturbation checks) and uncapped OpenRouter Embedded S2 (`deepseek/deepseek-v4.1-flash-1214:floor`, `provider.sort="price"`).
+- **Auto-Composer Crystallization:** When `fractalpus compose` / Auto-Composer (`smartscript.v2` DAGs) detects repeated `>= 2x` hot paths, crystallize deterministic sub-stages into pipeable Blood S0 (or Mojo) kernels (`$0` local execution) scoped by `fractalpus architect cones` disjoint file slices.
+- **Python/Blood Lockstep Parity (Anti-Hardcoding Law):** NEVER hardcode stale byte/node caps (such as legacy `799` caps in `ppr.blood`) or frozen role sets inside `.blood`. Derive limits, role matrices (`pcp/roles/*.md`), and policy patterns dynamically from shared config/manifests in lockstep with Python.
+- **Explicit Context & Receipt Integrity:** In `hooks/guards_extended.blood`, always verify PR heads against the explicit target SHA and explicit repository (never silently accept optional/stale receipts or share one checkout's receipt across multiple PR commands), and honor explicit command working directories rather than blindly assuming `event.cwd`.
+
+### Paired Python-vs-Blood Latency, Differential I/O Parity & Honest Receipts
+Before activating any native cutover, run the paired Python-vs-Blood benchmark & `OracleCutoverGate` (`e_value >= 20.0`, 100% Bucket-A vector parity):
+
+```bash
+fractalpus blood-bench --verify --compile --prune-cache --json
+fractalpus native-cutover status --json
+fractalpus native-cutover evaluate --binary hooks=fractalpus-native/target/release/fractalpus-native --json
+fractalpus native-cutover activate --json          # fail-closed; rolls back to python_fallback on parity/SHA mismatch
+fractalpus native-cutover rollback --reason "<why>" --json
+fractalpus-native self-test --json
+```
+
+- **Honest Parity Law:** NEVER stamp `dispatch_native_verified` or claim `effective=true` when `verdict_verified_parity` is `false`, when `SHA256SUMS.txt` mismatches, or when execution fell back to Python. Always emit exact `used_native`, `verdict_verified_parity`, `binary_sha256`, and `fallback_reason` into `.ops/capability_ledger.jsonl`.
+- **Zero-Mock Blood Testing:** Use typed effects (`provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic }`) and `std.Tape` — ban mock-tautology `TDD_THEATER`.
+
+## Mandatory Pre-Alpha Blood Hazard Guards (All 10 Laws)
 
 Every Fractalpus worker authoring, testing, or reviewing `.blood` code MUST enforce all 10 guards:
 
 1. **Per-worker isolated `--db`:** Pass `--db <worktree_isolated_db>` on EVERY `blood` invocation to prevent store contention across parallel workers.
 2. **Worktree teardown pruning:** Run `blood cache prune` on worktree teardown to mitigate the `v0.0.23` `v1/ws/` cache leak.
-3. **Single-writer Windows `pkg/bsqlite`:** SQLite access via `pkg/bsqlite` is strictly owned by the Lane 1D singleton daemon (Windows `LockFileEx` refuses shared cross-process WAL).
+3. **Single-writer Windows `pkg/bsqlite`:** SQLite access via `pkg/bsqlite` is strictly owned by the singleton daemon (Windows `LockFileEx` refuses shared cross-process WAL).
 4. **Mandatory `std.SecureMap` on untrusted payloads:** Use `std.SecureMap` for all untrusted JSON, hook, MCP, and comms payloads. Unseeded `std.Map`, `std.Set`, and `std.OrderedMap` are banned on untrusted keys (HashDoS protection).
 5. **Zero unaudited Blood crypto/TLS:** Do NOT use `std.crypto`, BLAKE3, `pkg/tls`, `pkg/merkle`, `pkg/jwt`, `pkg/bls`, `pkg/kzg`, or `pkg/secp256k1` for production secrets, HTTPS, or SLSA signing.
-6. **Zero `std.Unsafe` in restricted crates:** Zero `std.Unsafe` in `kernel/` (`caps: []`), `hooks/`, and non-FFI Wave-1 crates.
+6. **Zero `std.Unsafe` in restricted crates (Zero-Unsafe Ring-Fence):** Zero `std.Unsafe` in `kernel/` (`caps: []`), `hooks/`, and all non-FFI crates (isolate FFI strictly to `sys_ffi/`).
 7. **Windows preflight:** Verify `VCRUNTIME140.dll`, Clang 16+, `blood --version`, and a 1-second `blood check` — **NEVER run `blood doctor`**, which exits `2` on Windows!
-8. **Keep Rust `crates/fractalpus-cul/` intact:** Retain `crates/fractalpus-cul/` across Waves 1–3 behind Lane 1A's Blood Tier-A/B Effect Handler.
-9. **Preserve pure-Python fallback:** Keep `hooks/*.py` / `fractalpus.cli` intact behind `scripts/dual_mode_dispatch.py` (with fail-closed SHA-256 verification) until Singularity Arena Pareto dominance is verified.
-10. **`BLOOD_CALLS` telemetry & `4×` circuit breaker:** Log `BLOOD_CALLS` retry telemetry on every Wave-1 lane. Wave-2 expansion pauses automatically if retry ratio exceeds `4×` vs. the Python baseline, Windows CI remains broken `>72h`, or any ownership-soundness memory corruption is observed.
+8. **Keep Rust `crates/fractalpus-cul/` intact:** Retain `crates/fractalpus-cul/` behind the Blood Tier-A/B Effect Handler for Ghost Hands (`cul`).
+9. **Preserve pure-Python fallback:** Keep `hooks/*.py` / `fractalpus.cli` intact behind `scripts/dual_mode_dispatch.py` and `fractalpus/native_cutover/dispatcher.py` (with fail-closed SHA-256 verification) so broken/mismatched binaries fail closed to verified Python parity.
+10. **`BLOOD_CALLS` telemetry & `4×` circuit breaker:** Log `BLOOD_CALLS` retry telemetry on every lane. Pause expansion automatically if retry ratio exceeds `4×` vs. Python baseline, Windows CI stays red `>72h`, or any ownership-soundness memory corruption is observed.
 
 ## Lookup-First Discipline & Toolchain Bootstrap
 
@@ -180,58 +205,6 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 - **macOS 15+ arm64 / Linux x86-64-v3 (glibc 2.27+):** check [Releases](https://github.com/anomalyco/blood/releases) for a matching latest-release archive, then download, inspect, and run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh` (`sh install.sh`). It installs `blood` and its precompiled `std-store` into `~/.blood` (SHA-256 verified, atomic staging). Then run `export PATH="$HOME/.blood/bin:$PATH"` and `blood --version`. Update later with `blood update` (`blood update --check` only checks; manages installs under `~/.blood/toolchains`).
 - **Linux arm64 (glibc 2.27+):** `install.sh`, `blood update`, and downloads of missing pinned versions use the `linux-arm64` archive when a release has one.
 - **Windows 10/11 x86-64-v3 (experimental in `0.x`):** native builds need Clang 16+, `lld-link`, MSVC C++ Build Tools, Windows SDK. If [Releases](https://github.com/anomalyco/blood/releases) has a Windows ZIP, download, inspect, and run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1` in PowerShell 5.1 or 7 (`powershell -File install.ps1` or `pwsh -File install.ps1`); it adds `$env:LOCALAPPDATA\Programs\Blood\bin` to user `PATH`. Open a new terminal and run `blood --version`. Otherwise see `docs/windows-bootstrap.md` in the Blood repo.
-
-**Manual verified archive install (into `~/.local/blood`):** one archive per host plus `SHA256SUMS.txt`; each archive holds `blood` and its precompiled `std-store`, which must stay together in `~/.local/blood`. No GitHub account or `gh` is needed:
-
-```sh
-(
-  set -eu
-  ver=0.0.23
-  platform=$(uname -sm) || exit 1
-  case "$platform" in
-    "Darwin arm64") host=macos-arm64 ;;
-    "Linux x86_64") host=linux-x86_64 ;;
-    "Linux aarch64") host=linux-arm64 ;;
-    *) echo "no prebuilt blood $ver for $platform" >&2; exit 1 ;;
-  esac
-  [ -n "$HOME" ] || exit 1
-  dir="$HOME/.local/blood"
-  if [ -e "$dir" ] || [ -L "$dir" ]; then echo "$dir already exists" >&2; exit 1; fi
-  mkdir -p "$HOME/.local" || exit 1
-  tmp=$(mktemp -d "$HOME/.local/blood.XXXXXX") || exit 1
-  [ -n "$tmp" ] || exit 1
-  cleanup() {
-    rc=$?
-    if [ ! -L "$tmp" ] && [ ! -L "$tmp/install" ] &&
-       [ ! -L "$tmp/install/std-store" ] && [ -d "$tmp/install/std-store" ]; then
-      find -P "$tmp/install/std-store" -type d -exec chmod u+w {} + || :
-    fi
-    rm -rf "$tmp" || :
-    return "$rc"
-  }
-  trap cleanup EXIT
-  archive="blood-$ver-$host.tar.gz"
-  base="https://github.com/anomalyco/blood/releases/download/v$ver"
-  curl -fsSL "$base/$archive" -o "$tmp/$archive" || exit 1
-  curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" || exit 1
-  (
-    cd -- "$tmp" || exit 1
-    grep "  $archive\$" SHA256SUMS.txt > archive.sha256 || exit 1
-    if command -v sha256sum >/dev/null; then sha256sum -c archive.sha256 || exit 1
-    else shasum -a 256 -c archive.sha256 || exit 1; fi
-  ) || exit 1
-  mkdir "$tmp/install" || exit 1
-  tar -xzf "$tmp/$archive" -C "$tmp/install" || exit 1
-  if [ ! -x "$tmp/install/blood" ] ||
-     [ ! -s "$tmp/install/std-store/sysroot.k2" ]; then
-    echo "expected blood and its standard library at the archive root" >&2
-    exit 1
-  fi
-  mv "$tmp/install" "$dir" || exit 1
-); [ $? -eq 0 ] && export PATH="$HOME/.local/blood:$PATH" && "$HOME/.local/blood/blood" --version
-```
-
-Intel macOS is cross-compile only. `blood guide` prints a minimal package, workflow and core laws.
 
 ## Where to read next
 

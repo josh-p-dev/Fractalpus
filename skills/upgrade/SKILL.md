@@ -46,6 +46,16 @@ fractalpus upgrade --all-repos --dry-run --json
 fractalpus upgrade --all-repos --verify-live-release
 ```
 
+### C. Opt-In Downstream Auto-Upgrade (`auto-upgrade`, default `enabled: false`)
+Downstream repos can opt into automatic background release upgrades (`v5.3.0 -> v5.3.1 -> ...`) with ETag caching, semver major-version guard (`allow_major: false`), cross-process `auto_upgrade.lock`, self-repo skip, 5/5 isolation canary, rollback receipts, and a `<20ms` non-blocking `SessionStart` trigger:
+```bash
+fractalpus auto-upgrade enable                       # repo-scoped (.ops/fractalpus.json)
+fractalpus auto-upgrade enable --global --interval-minutes 15
+fractalpus auto-upgrade status --json
+fractalpus auto-upgrade run --dry-run --json
+fractalpus auto-upgrade disable
+```
+
 ## 3. 1-Command Split-Brain Rescue (Multi-Python / Stale MCP / WinError 3/32)
 
 When an older or broken environment shadows working interpreters (`miniconda3` vs `Python311` vs `Python310` split-brain or locked Windows files):

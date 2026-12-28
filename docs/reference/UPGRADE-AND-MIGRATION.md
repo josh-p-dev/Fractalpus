@@ -99,6 +99,37 @@ fractalpus upgrade --all-repos --dry-run --json
 fractalpus upgrade --all-repos
 ```
 
+### Opt-In Downstream Auto-Upgrade (`auto_upgrade`)
+Downstream repositories consuming Fractalpus releases can opt into automatic background upgrades (strictly opt-in, default `enabled: false` in `.ops/fractalpus.json` or `~/.fractalpus/config.json`):
+
+```json
+{
+  "auto_upgrade": {
+    "enabled": false,
+    "channel": "latest",
+    "check_interval_minutes": 15,
+    "allow_major": false,
+    "verify_canary": true,
+    "rollback_on_failure": true,
+    "notify_on_upgrade": true
+  }
+}
+```
+
+```bash
+fractalpus auto-upgrade enable --interval-minutes 15
+fractalpus auto-upgrade enable --global --interval-minutes 15
+fractalpus auto-upgrade status --json
+fractalpus auto-upgrade run --dry-run --json
+fractalpus auto-upgrade disable
+```
+
+- Uses HTTP `ETag` caching (`auto_upgrade_state.json`) respecting `check_interval_minutes`.
+- Enforces the semver major-version guard (`v5.x -> v6.0` skipped unless `allow_major: true`).
+- Uses cross-process `auto_upgrade.lock`, skips self-repo checkouts (`josh-p-dev/Fractalpus`), and never dirties `git status`.
+- Delegates installation to `fractalpus upgrade --from-github --ref <tag> --json` (SHA-256 verification, 5/5 `python -I -S -B` hook isolation canary, and rollback on failure).
+- Non-blocking `SessionStart` hook (`hooks/guards/session_auto_upgrade.py`, pure stdlib, `<20ms`, zero synchronous network) prints a 1-line notice once after a completed upgrade and spawns a detached silent background worker when stale.
+
 ---
 
 ## Step 3: Manual Verification Checklist (All Organs Awake)

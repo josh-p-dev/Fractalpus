@@ -725,6 +725,20 @@
         "immune_loop": { "type": "boolean", "default": true },
         "signed_leaderboard": { "type": "boolean", "default": true }
       }
+    },
+    "auto_upgrade": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Opt-in downstream automatic Fractalpus release upgrade policy (default enabled: false).",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "channel": { "type": "string", "enum": ["latest", "main"], "default": "latest" },
+        "check_interval_minutes": { "type": "integer", "minimum": 1, "default": 15 },
+        "allow_major": { "type": "boolean", "default": false },
+        "verify_canary": { "type": "boolean", "default": true },
+        "rollback_on_failure": { "type": "boolean", "default": true },
+        "notify_on_upgrade": { "type": "boolean", "default": true }
+      }
     }
   }
 }

@@ -102,6 +102,18 @@ Onboarding stamps `ghost_hands` enabled by default in `.ops/fractalpus.json` and
 - **Tier B (`tier_b_require_human_confirm: true`):** Fail-closed human confirmation before payments, external posts/messages, destructive mutations, or login/MFA/CAPTCHA walls.
 - **Hosted-Jev Honesty:** `jev-1.16.0` invokes Typesafe's hosted HTTPS API (`https://api.typesafe.ai`) with verifiable receipts; only local deterministic tiers (Blood S0/UIA/DXGI/DOM/SmartScripts) run at `$0` local.
 
+## Opt-In Automatic Downstream Upgrades (`auto_upgrade`) — Ask During Onboarding
+During `/init-org` onboarding for downstream repos (never self-hosting `josh-p-dev/Fractalpus`), explicitly ask:
+> *"Enable automatic background Fractalpus upgrades on new releases? [Recommended: Yes]"*
+
+`auto_upgrade.enabled` defaults to `false` (strictly opt-in). If the user opts in:
+```bash
+fractalpus auto-upgrade enable --interval-minutes 15
+# Or globally across repos:
+fractalpus auto-upgrade enable --global --interval-minutes 15
+```
+Major semver bumps (`v5.x -> v6.0`) remain blocked unless `--allow-major` is explicitly enabled.
+
 ## 4-System Yin-Yang Keys (`/setup-keys`) — `[HIGHLY RECOMMENDED]`
 Configure OpenRouter (`deepseek/deepseek-v4.1-flash-1214:floor`) + hosted Jev (`jev-1.16.0`) echo-free in one cross-OS command (`getpass.getpass()`, zero shell `read -s` traps, zero-nag persistence in `~/.fractalpus/config.json`):
 

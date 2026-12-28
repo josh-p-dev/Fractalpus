@@ -31,6 +31,22 @@ def _make_mini_repo(root: Path, *, version: str = "4.0.0") -> Path:
         (root / d / "marker.py").write_text(f"# {d}\n", encoding="utf-8")
     (root / "pyproject.toml").write_text(f'[project]\nname = "fractalpus"\nversion = "{version}"\n', encoding="utf-8")
     (root / "plugin.json").write_text(json.dumps({"name": "fractalpus", "version": version}) + "\n", encoding="utf-8")
+    (root / "hooks.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "*",
+                            "hooks": [{"type": "command", "command": "python3 hooks/pre_tool_use_dispatcher.py"}],
+                        }
+                    ]
+                }
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     (root / "fractalpus.config.json").write_text("{}\n", encoding="utf-8")
     (root / "fractalpus.config.schema.json").write_text("{}\n", encoding="utf-8")
     (root / "README.md").write_text("# Fractalpus\n", encoding="utf-8")

@@ -1348,7 +1348,9 @@ def _run_skills_mesh_pre_tool_use(
             or tool_input.get("file_path")
             or ""
         )
-        from fractalpus.skills_mesh import autonomic_dispatcher  # noqa: PLC0415
+        import importlib  # noqa: PLC0415
+
+        autonomic_dispatcher = importlib.import_module("fractalpus.skills_mesh.autonomic_dispatcher")
 
         receipt = autonomic_dispatcher.dispatch_event(
             "PreToolUse",

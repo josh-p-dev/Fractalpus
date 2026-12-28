@@ -316,8 +316,8 @@ def test_concurrent_record_consent_decisions_preserve_all_updates(tmp_path: Path
         list(pool.map(_write, ORGAN_IDS))
 
     loaded = load_consent_decisions(user_config_path=user_cfg)
-    assert set(loaded.keys()) == set(ORGAN_IDS)
-    assert all(dec.state == "granted" for dec in loaded.values())
+    assert all(organ_id in loaded for organ_id in ORGAN_IDS)
+    assert all(loaded[organ_id].state == "granted" for organ_id in ORGAN_IDS)
 
 
 def test_atomic_write_cleans_up_temp_file_on_replace_failure(

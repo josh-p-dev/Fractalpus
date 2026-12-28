@@ -117,7 +117,7 @@ def test_pre_invocation_runs_shift_staleness_guard_even_when_native_certified_s0
         "cwd": str(tmp_path),
         "artifactDirectoryPath": str(artifact_dir),
         "transcriptPath": str(transcript),
-        "initialNumSteps": 320,
+        "initialNumSteps": 1200,
     }
     resp = pre_invocation_dispatcher.dispatch_pre_invocation(payload, allow_native=True)
     rendered = json.dumps(resp)

@@ -7,6 +7,7 @@ Discovered automatically via ``SUBSYSTEM_SPEC`` with zero edits to
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 import importlib
 import inspect
@@ -29,11 +30,11 @@ _DEPENDENCY_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
     (
         "fractalpus.autopilot.proprioception.critic",
-        ("evaluate_proprioception", "critique_snapshot"),
+        ("evaluate_snapshot", "evaluate_proprioception", "critique_snapshot"),
     ),
     (
         "fractalpus.autopilot.proprioception.reflexes",
-        ("execute_reflexes", "apply_reflexes"),
+        ("apply_reflexes", "execute_reflexes"),
     ),
 )
 
@@ -156,10 +157,41 @@ def _call_adapted(
     return fn(*primary_args, **primary_kwargs)
 
 
+def _to_mapping(obj: Any) -> dict[str, Any] | None:
+    """Normalize a ``Mapping`` or dataclass/object exposing ``.to_dict()``."""
+    if isinstance(obj, Mapping):
+        return dict(obj)
+    to_dict = getattr(obj, "to_dict", None)
+    if callable(to_dict):
+        converted = to_dict()
+        if isinstance(converted, Mapping):
+            return dict(converted)
+    return None
+
+
+def _to_jsonable(obj: Any) -> Any:
+    """Recursively convert nested dataclass/``to_dict()`` outputs to JSON-safe values."""
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    to_dict = getattr(obj, "to_dict", None)
+    if callable(to_dict):
+        converted = to_dict()
+        if isinstance(converted, Mapping):
+            return {str(k): _to_jsonable(v) for k, v in converted.items()}
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return _to_jsonable(asdict(obj))
+    if isinstance(obj, Mapping):
+        return {str(k): _to_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_to_jsonable(item) for item in obj]
+    return str(obj)
+
+
 def _extract_classification(verdict: Any) -> str:
-    if isinstance(verdict, Mapping):
-        for key in ("classification", "status", "state"):
-            value = verdict.get(key)
+    data = _to_mapping(verdict)
+    if data is not None:
+        for key in ("health_state", "classification", "status", "state"):
+            value = data.get(key)
             if isinstance(value, str) and value.strip():
                 return value.strip()
     elif isinstance(verdict, str) and verdict.strip():
@@ -167,34 +199,45 @@ def _extract_classification(verdict: Any) -> str:
     return "unknown"
 
 
-def _extract_founder_interventions(snapshot: Any, verdict: Any) -> float | int | None:
-    for source in (verdict, snapshot):
-        if not isinstance(source, Mapping):
+def _extract_founder_interventions(
+    snapshot: Any,
+    verdict: Any,
+    reflexes: Any = None,
+) -> int | float | None:
+    for source in (verdict, snapshot, reflexes):
+        data = _to_mapping(source)
+        if data is None:
             continue
-        val = source.get("founder_interventions_per_shift")
+        val = data.get("founder_interventions_per_shift")
         if isinstance(val, (int, float)) and not isinstance(val, bool):
-            return val
-        metrics = source.get("metrics")
+            return int(val) if isinstance(val, float) and val.is_integer() else val
+        metrics = data.get("metrics")
         if isinstance(metrics, Mapping):
             nested = metrics.get("founder_interventions_per_shift")
             if isinstance(nested, (int, float)) and not isinstance(nested, bool):
-                return nested
+                return (
+                    int(nested)
+                    if isinstance(nested, float) and nested.is_integer()
+                    else nested
+                )
     return None
 
 
 def _extract_signals_count(snapshot: Any, verdict: Any) -> int:
     for source in (verdict, snapshot):
-        if not isinstance(source, Mapping):
+        data = _to_mapping(source)
+        if data is None:
             continue
-        count = source.get("signals_count")
+        count = data.get("signals_count")
         if isinstance(count, int) and not isinstance(count, bool):
             return count
         if isinstance(count, float) and not isinstance(count, bool):
             return int(count)
     for source in (snapshot, verdict):
-        if not isinstance(source, Mapping):
+        data = _to_mapping(source)
+        if data is None:
             continue
-        signals = source.get("signals")
+        signals = data.get("signals")
         if isinstance(signals, (list, tuple, set, Mapping)):
             return len(signals)
     return 0
@@ -203,9 +246,10 @@ def _extract_signals_count(snapshot: Any, verdict: Any) -> int:
 def _extract_actions_taken(reflexes: Any) -> list[Any]:
     if isinstance(reflexes, (list, tuple)):
         return list(reflexes)
-    if isinstance(reflexes, Mapping):
+    data = _to_mapping(reflexes)
+    if data is not None:
         for key in ("actions_taken", "actions", "executed"):
-            value = reflexes.get(key)
+            value = data.get(key)
             if isinstance(value, (list, tuple)):
                 return list(value)
     return []
@@ -214,12 +258,61 @@ def _extract_actions_taken(reflexes: Any) -> list[Any]:
 def _extract_latencies(snapshot: Any, verdict: Any, reflexes: Any) -> dict[str, Any]:
     merged: dict[str, Any] = {}
     for source in (snapshot, verdict, reflexes):
-        if not isinstance(source, Mapping):
+        data = _to_mapping(source)
+        if data is None:
             continue
-        latencies = source.get("latencies")
+        latencies = data.get("latencies")
         if isinstance(latencies, Mapping):
             merged.update(latencies)
+        elif isinstance(latencies, (list, tuple)):
+            for item in latencies:
+                entry = _to_mapping(item)
+                if entry is None:
+                    continue
+                op = entry.get("operation")
+                if isinstance(op, str) and op.strip():
+                    merged[op.strip()] = entry
     return merged
+
+
+def _extract_model_receipts(verdict: Any) -> list[dict[str, Any]]:
+    data = _to_mapping(verdict)
+    if data is None:
+        return []
+    existing = data.get("model_receipts")
+    if isinstance(existing, (list, tuple)):
+        return [dict(item) for item in existing if isinstance(item, Mapping)]
+    receipts: list[dict[str, Any]] = []
+    model_s1 = data.get("model_s1")
+    if isinstance(model_s1, str) and model_s1.strip():
+        receipts.append(
+            {
+                "stage": "s1",
+                "model": model_s1.strip(),
+                "confidence": data.get("confidence"),
+                "degraded_reason": data.get("degraded_reason"),
+            }
+        )
+    model_s2 = data.get("model_s2")
+    if isinstance(model_s2, str) and model_s2.strip():
+        receipts.append(
+            {
+                "stage": "s2",
+                "model": model_s2.strip(),
+                "cache_hit": bool(data.get("cache_hit", False)),
+            }
+        )
+    return receipts
+
+
+def _extract_degraded_reason(verdict: Any) -> str | None:
+    data = _to_mapping(verdict)
+    if data is None:
+        return None
+    reason = data.get("degraded_reason")
+    if isinstance(reason, str) and reason.strip():
+        return reason.strip()
+    return None
 
 
 def run_proprioception(
@@ -285,6 +378,10 @@ def run_proprioception(
             reflexes_fn,
             (
                 (
+                    (snapshot, verdict),
+                    {"ops_dir": repo_path / ".ops", "dry_run": effective_dry_run},
+                ),
+                (
                     (verdict, snapshot),
                     {"repo_root": repo_path, "dry_run": effective_dry_run},
                 ),
@@ -294,21 +391,25 @@ def run_proprioception(
             ),
         )
 
+        classification = _extract_classification(verdict)
         receipt = {
             "status": "ok",
-            "classification": _extract_classification(verdict),
+            "classification": classification,
+            "health_state": classification,
             "probe_elapsed_ms": probe_elapsed_ms,
             "founder_interventions_per_shift": _extract_founder_interventions(
-                snapshot, verdict
+                snapshot, verdict, reflexes_result
             ),
             "signals_count": _extract_signals_count(snapshot, verdict),
             "actions_taken": _extract_actions_taken(reflexes_result),
             "latencies": _extract_latencies(snapshot, verdict, reflexes_result),
+            "model_receipts": _extract_model_receipts(verdict),
+            "degraded_reason": _extract_degraded_reason(verdict),
             "timestamp_utc": _utc_iso(),
             "dry_run": effective_dry_run,
-            "snapshot": snapshot,
-            "verdict": verdict,
-            "reflexes": reflexes_result,
+            "snapshot": _to_jsonable(snapshot),
+            "verdict": _to_jsonable(verdict),
+            "reflexes": _to_jsonable(reflexes_result),
         }
     except Exception as exc:
         receipt = {

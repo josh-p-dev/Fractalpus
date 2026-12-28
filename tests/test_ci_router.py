@@ -545,6 +545,18 @@ def test_wheel_smoke_target_scoped_to_packaging_changes(monkeypatch) -> None:
     assert wheel_test in backend_res["pytest_targets"]
 
 
+def _fake_non_version_pyproject_runner(cmd, cwd):
+    """Return realistic CompletedProcess TOML payloads with a non-version change."""
+    import subprocess
+
+    target = cmd[-1] if cmd else ""
+    if "HEAD~1:" in target:
+        body = '[project]\nname = "fractalpus"\nversion = "5.3.2"\nrequires-python = ">=3.11"\n'
+    else:
+        body = '[project]\nname = "fractalpus"\nversion = "5.3.2"\nrequires-python = ">=3.12"\n'
+    return subprocess.CompletedProcess(cmd, 0, stdout=body, stderr="")
+
+
 def test_pr_3623_regression_no_full_matrix_escalation(monkeypatch) -> None:
     """PR #3623 shape (deleted mojo + py + test + non-version pyproject.toml) stays 1-shard scoped."""
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
@@ -553,10 +565,6 @@ def test_pr_3623_regression_no_full_matrix_escalation(monkeypatch) -> None:
     monkeypatch.delenv("PR_TITLE", raising=False)
     monkeypatch.delenv("PR_BODY", raising=False)
     monkeypatch.delenv("PR_LABELS", raising=False)
-
-    def _non_version_runner(cmd, cwd):
-        # Simulate a non-version pyproject.toml diff.
-        return 0, "-requires-python = '>=3.11'\n+requires-python = '>=3.12'\n", ""
 
     res = ci_router.select_impacted_tests(
         ROOT,
@@ -568,7 +576,7 @@ def test_pr_3623_regression_no_full_matrix_escalation(monkeypatch) -> None:
         ],
         base_ref="HEAD~1",
         head_ref="HEAD",
-        runner=_non_version_runner,
+        runner=_fake_non_version_pyproject_runner,
     )
     assert res["full_matrix_required"] is False
     assert res["ci_path"] == "ast_scoped"
@@ -585,16 +593,13 @@ def test_pr_unverified_metadata_scoped_while_opt_in_and_schedule_full_matrix(mon
     monkeypatch.delenv("PR_BODY", raising=False)
     monkeypatch.delenv("PR_LABELS", raising=False)
 
-    def _non_version_runner(cmd, cwd):
-        return 0, "-name = 'a'\n+name = 'b'\n", ""
-
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
     pr_res = ci_router.select_impacted_tests(
         ROOT,
         ["pyproject.toml"],
         base_ref="HEAD~1",
         head_ref="HEAD",
-        runner=_non_version_runner,
+        runner=_fake_non_version_pyproject_runner,
     )
     assert pr_res["full_matrix_required"] is False
     assert pr_res["ci_path"] == "ast_scoped"
@@ -608,7 +613,7 @@ def test_pr_unverified_metadata_scoped_while_opt_in_and_schedule_full_matrix(mon
         ["pyproject.toml"],
         base_ref="HEAD~1",
         head_ref="HEAD",
-        runner=_non_version_runner,
+        runner=_fake_non_version_pyproject_runner,
     )
     assert opt_in_res["full_matrix_required"] is True
     assert opt_in_res["ci_path"] == "full_matrix"
@@ -621,7 +626,7 @@ def test_pr_unverified_metadata_scoped_while_opt_in_and_schedule_full_matrix(mon
         ["pyproject.toml"],
         base_ref="HEAD~1",
         head_ref="HEAD",
-        runner=_non_version_runner,
+        runner=_fake_non_version_pyproject_runner,
     )
     assert sched_res["full_matrix_required"] is True
     assert sched_res["ci_path"] == "full_matrix"
@@ -629,7 +634,7 @@ def test_pr_unverified_metadata_scoped_while_opt_in_and_schedule_full_matrix(mon
 
 
 def test_pr_polyglot_pure_non_python_skips_whole_repo_pytest(monkeypatch) -> None:
-    """Pure non-Python polyglot PR runs 1-shard ast_scoped with empty pytest_targets, not ['tests']."""
+    """Pure non-Python polyglot PR runs 1-shard ast_scoped with non-empty Core Safety Pack, not ['tests']."""
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
     monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
     monkeypatch.delenv("GITHUB_REF", raising=False)
@@ -638,6 +643,8 @@ def test_pr_polyglot_pure_non_python_skips_whole_repo_pytest(monkeypatch) -> Non
     assert res["full_matrix_required"] is False
     assert res["ci_path"] == "ast_scoped"
     assert res["shard_count"] == 1
-    assert res["pytest_targets"] == []
+    assert res["pytest_targets"] != ["tests"]
+    assert len(res["pytest_targets"]) >= 1
+
 
 

@@ -6,6 +6,7 @@ Pure Python 3.10+ stdlib, ``python -I`` compatible.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import importlib.util
 import json
 import os
@@ -24,10 +25,12 @@ if __name__ == "__main__":
 
 from fractalpus.incremental_ci import (
     ALWAYS_ON_INVARIANT_TESTS,
+    PACKAGING_HYGIENE_TEST,
     discover_changed_files,
     is_full_suite_env_enabled,
     normalize_repo_path,
     select_pre_pr_impacted_tests,
+    should_run_packaging_hygiene,
 )
 
 RECEIPT_SCHEMA_VERSION = "2.0"
@@ -574,9 +577,10 @@ def build_fast_gate_steps(
     """Build the 8-step Fast gate command sequence."""
     py = sys.executable
     targets = _filter_existing_targets(repo_root, pytest_targets) or ["tests"]
-    if len(targets) == 1 and (repo_root / targets[0]).is_file():
-        pytest_cmd = [py, "-m", "pytest", "-q", targets[0]]
-    elif has_xdist():
+    use_xdist = has_xdist() and (
+        len(targets) > 4 or any((repo_root / t).is_dir() for t in targets)
+    )
+    if use_xdist:
         workers = compute_dynamic_pytest_workers(repo_root)
         pytest_cmd = [py, "-m", "pytest", "-n", str(workers), "--dist", "loadfile", "-q", *targets]
     else:
@@ -647,50 +651,102 @@ def build_pre_pr_parity_steps(
     *,
     base_ref: str = "origin/main",
     head_ref: str = "HEAD",
+    full_audit: bool = False,
 ) -> list[dict[str, Any]]:
-    """Build the 9-step GitHub Actions parity pre-PR gate command sequence."""
+    """Build the pre-PR gate command sequence.
+
+    By default (``full_audit=False``) runs only the 4 fast diff-scoped security/quality
+    gates concurrently (``oss_shield``, ``immutable_rails``, ``tdd_slop_guard``,
+    ``organ_wiring_gate``) plus scoped ``pytest`` (<15s typical).
+
+    When ``full_audit=True`` (``--full-audit``), includes the 5 heavy whole-repo/self-test
+    gates (``public_hygiene``, ``borax_stub_audit``, ``anti_theater_guard``,
+    ``guard_universal_safety_self_test``, ``null_work_probe``) for nightly/release runs.
+    """
     py = sys.executable
     targets = _merge_invariant_and_targets(repo_root, pytest_targets)
-    if has_xdist() and (len(targets) > 1 or any((repo_root / t).is_dir() for t in targets)):
+    use_xdist = has_xdist() and (
+        len(targets) > 4 or any((repo_root / t).is_dir() for t in targets)
+    )
+    if use_xdist:
         workers = compute_dynamic_pytest_workers(repo_root)
         pytest_cmd = [py, "-B", "-m", "pytest", "-n", str(workers), "--dist", "worksteal", "-q", *targets]
     else:
         pytest_cmd = [py, "-B", "-m", "pytest", "-q", *targets]
 
+    oss_shield_step: dict[str, Any] = {
+        "name": "oss_shield",
+        "command": [
+            py,
+            "-B",
+            "scripts/oss_shield_check.py",
+            "--base",
+            base_ref,
+            "--head",
+            head_ref,
+            "--json",
+            "--repo",
+            str(repo_root),
+        ],
+    }
+    immutable_rails_step: dict[str, Any] = {
+        "name": "immutable_rails",
+        "command": [
+            py,
+            "-B",
+            "-m",
+            "fractalpus.rsi.immutable_rails",
+            "--self-check",
+            "--json",
+        ],
+    }
+    tdd_slop_guard_step: dict[str, Any] = {
+        "name": "tdd_slop_guard",
+        "command": [
+            py,
+            "-B",
+            "-m",
+            "fractalpus.anti_sandbag_auditor",
+            "--tdd-slop-guard",
+            "--strict",
+            "--json",
+            "--diff-base",
+            base_ref,
+        ],
+    }
+    organ_wiring_step: dict[str, Any] = {
+        "name": "organ_wiring_gate",
+        "command": [
+            py,
+            "-B",
+            "scripts/check_organ_wiring.py",
+            "--repo-root",
+            str(repo_root),
+            "--diff-base",
+            base_ref,
+            "--strict",
+            "--json",
+            "--no-ledger",
+        ],
+    }
+    pytest_step: dict[str, Any] = {"name": "pytest", "command": pytest_cmd}
+
+    if not full_audit:
+        return [
+            oss_shield_step,
+            immutable_rails_step,
+            tdd_slop_guard_step,
+            organ_wiring_step,
+            pytest_step,
+        ]
+
     return [
-        {
-            "name": "oss_shield",
-            "command": [
-                py,
-                "-B",
-                "scripts/oss_shield_check.py",
-                "--base",
-                base_ref,
-                "--head",
-                head_ref,
-                "--json",
-                "--repo",
-                str(repo_root),
-            ],
-        },
+        oss_shield_step,
         {
             "name": "public_hygiene",
             "command": [py, "-B", "scripts/check_public_hygiene.py", "--repo", str(repo_root)],
         },
-        {
-            "name": "tdd_slop_guard",
-            "command": [
-                py,
-                "-B",
-                "-m",
-                "fractalpus.anti_sandbag_auditor",
-                "--tdd-slop-guard",
-                "--strict",
-                "--json",
-                "--diff-base",
-                base_ref,
-            ],
-        },
+        tdd_slop_guard_step,
         {
             "name": "borax_stub_audit",
             "command": [
@@ -719,32 +775,8 @@ def build_pre_pr_parity_steps(
             ],
             "env": {"PYTHONPATH": ""},
         },
-        {
-            "name": "organ_wiring_gate",
-            "command": [
-                py,
-                "-B",
-                "scripts/check_organ_wiring.py",
-                "--repo-root",
-                str(repo_root),
-                "--diff-base",
-                base_ref,
-                "--strict",
-                "--json",
-                "--no-ledger",
-            ],
-        },
-        {
-            "name": "immutable_rails",
-            "command": [
-                py,
-                "-B",
-                "-m",
-                "fractalpus.rsi.immutable_rails",
-                "--self-check",
-                "--json",
-            ],
-        },
+        organ_wiring_step,
+        immutable_rails_step,
         {
             "name": "guard_universal_safety_self_test",
             "command": [py, "-I", "hooks/guard_universal_safety.py", "--self-test"],
@@ -760,7 +792,7 @@ def build_pre_pr_parity_steps(
                 "--json",
             ],
         },
-        {"name": "pytest", "command": pytest_cmd},
+        pytest_step,
     ]
 
 
@@ -1337,6 +1369,39 @@ def format_comparison_markdown(comparison: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _execute_step(repo_root: Path, step: dict[str, Any]) -> dict[str, Any]:
+    """Execute a single gate step subprocess and return its structured result dict."""
+    cmd: list[str] = step["command"]
+    use_shell = bool(step.get("shell", False))
+    run_target: str | list[str] = cmd[0] if (use_shell and len(cmd) == 1) else cmd
+    t0 = time.monotonic()
+    step_env = step.get("env")
+    if isinstance(step_env, dict) and step_env:
+        proc = subprocess.run(
+            run_target,
+            cwd=str(repo_root),
+            env={**os.environ, **step_env},
+            shell=use_shell,
+            check=False,
+        )
+    else:
+        proc = subprocess.run(
+            run_target,
+            cwd=str(repo_root),
+            shell=use_shell,
+            check=False,
+        )
+    elapsed = round(time.monotonic() - t0, 3)
+    return {
+        "name": step["name"],
+        "command": cmd,
+        "exit_code": proc.returncode,
+        "passed": proc.returncode == 0,
+        "duration_seconds": elapsed,
+        "dry_run": False,
+    }
+
+
 def run_fast_gate(
     repo_root: Path,
     base_ref: str = "origin/main",
@@ -1350,6 +1415,7 @@ def run_fast_gate(
     test_timeout: float = 60.0,
     pre_pr_parity: bool = False,
     write_pre_pr_receipt_flag: bool | None = None,
+    full_audit: bool = False,
 ) -> dict[str, Any]:
     """Run (or dry-run) the local Fast gate sequence and return a structured receipt."""
     workflow_meta = parse_ci_workflow(repo_root / ".github" / "workflows" / "ci.yml")
@@ -1411,11 +1477,20 @@ def run_fast_gate(
                 repo_root,
                 raw_targets,
             )
+        if (
+            not force_all
+            and should_run_packaging_hygiene(changed_files)
+            and (repo_root / PACKAGING_HYGIENE_TEST).is_file()
+            and PACKAGING_HYGIENE_TEST not in pytest_targets
+            and "tests" not in pytest_targets
+        ):
+            pytest_targets.append(PACKAGING_HYGIENE_TEST)
         steps = build_pre_pr_parity_steps(
             repo_root,
             pytest_targets,
             base_ref=resolved_base,
             head_ref="HEAD",
+            full_audit=full_audit,
         )
     else:
         selection = select_tests_with_pcp_rule(repo_root, changed_files, force_all=force_all)
@@ -1427,59 +1502,52 @@ def run_fast_gate(
     all_passed = True
     probe_failed = False
 
-    for step in steps:
-        cmd: list[str] = step["command"]
-        use_shell = bool(step.get("shell", False))
-        run_target: str | list[str] = cmd[0] if (use_shell and len(cmd) == 1) else cmd
-        if dry_run:
+    if dry_run:
+        for step in steps:
             step_results.append(
                 {
                     "name": step["name"],
-                    "command": cmd,
+                    "command": step["command"],
                     "exit_code": 0,
                     "passed": True,
                     "duration_seconds": 0.0,
                     "dry_run": True,
                 }
             )
-            continue
-
-        t0 = time.monotonic()
-        step_env = step.get("env")
-        if isinstance(step_env, dict) and step_env:
-            proc = subprocess.run(
-                run_target,
-                cwd=str(repo_root),
-                env={**os.environ, **step_env},
-                shell=use_shell,
-                check=False,
-            )
-        else:
-            proc = subprocess.run(
-                run_target,
-                cwd=str(repo_root),
-                shell=use_shell,
-                check=False,
-            )
-        elapsed = round(time.monotonic() - t0, 3)
-        if proc.returncode != 0:
-            all_passed = False
-        step_results.append(
-            {
-                "name": step["name"],
-                "command": cmd,
-                "exit_code": proc.returncode,
-                "passed": proc.returncode == 0,
-                "duration_seconds": elapsed,
-                "dry_run": False,
-            }
-        )
-        if step["name"] == "null_work_probe" and proc.returncode != 0:
-            probe_failed = True
-            break
-        if pre_pr_parity and step["name"] != "pytest" and proc.returncode != 0:
-            probe_failed = True
-            break
+    elif pre_pr_parity and not external_mode:
+        static_steps = [s for s in steps if s["name"] != "pytest"]
+        pytest_steps = [s for s in steps if s["name"] == "pytest"]
+        if static_steps:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=len(static_steps)
+            ) as executor:
+                futures = [
+                    executor.submit(_execute_step, repo_root, step)
+                    for step in static_steps
+                ]
+                static_results = [fut.result() for fut in futures]
+            step_results.extend(static_results)
+            if any(not res["passed"] for res in static_results):
+                all_passed = False
+                probe_failed = True
+        if not probe_failed:
+            for step in pytest_steps:
+                res = _execute_step(repo_root, step)
+                if not res["passed"]:
+                    all_passed = False
+                step_results.append(res)
+    else:
+        for step in steps:
+            res = _execute_step(repo_root, step)
+            if not res["passed"]:
+                all_passed = False
+            step_results.append(res)
+            if step["name"] == "null_work_probe" and not res["passed"]:
+                probe_failed = True
+                break
+            if pre_pr_parity and step["name"] != "pytest" and not res["passed"]:
+                probe_failed = True
+                break
 
     elegance_summary: dict[str, Any] | None = None
     if not probe_failed and (elegance or elegance_strict):
@@ -1683,8 +1751,9 @@ def run_pre_pr_parity(
     dry_run: bool = False,
     force_all: bool = False,
     write_receipt: bool = True,
+    full_audit: bool = False,
 ) -> dict[str, Any]:
-    """Run the 7-step GitHub Actions parity pre-PR gate and optionally write a SHA-bound receipt."""
+    """Run the fast pre-PR parity gate (or full 10-step audit when full_audit=True)."""
     return run_fast_gate(
         repo_root=repo_root,
         base_ref=base_ref,
@@ -1692,6 +1761,7 @@ def run_pre_pr_parity(
         force_all=force_all,
         pre_pr_parity=True,
         write_pre_pr_receipt_flag=write_receipt,
+        full_audit=full_audit,
     )
 
 
@@ -1856,10 +1926,26 @@ def run_self_test() -> int:
         assert any(s["name"] == "organ_wiring_gate" for s in steps), "Missing organ_wiring_gate step"
 
         pre_pr_steps = build_pre_pr_parity_steps(tmp_root, [PCP_REGRESSION_TESTS[0]])
-        assert len(pre_pr_steps) == 10, f"Expected 10 pre-PR parity steps, got {len(pre_pr_steps)}"
+        assert len(pre_pr_steps) == 5, f"Expected 5 fast pre-PR parity steps, got {len(pre_pr_steps)}"
         assert pre_pr_steps[-1]["name"] == "pytest", "Expected pytest to run last after fast static gates"
-        assert any(s["name"] == "tdd_slop_guard" for s in pre_pr_steps), "Missing tdd_slop_guard step"
-        assert any(s["name"] == "organ_wiring_gate" for s in pre_pr_steps), "Missing organ_wiring_gate step"
+        assert [s["name"] for s in pre_pr_steps] == [
+            "oss_shield",
+            "immutable_rails",
+            "tdd_slop_guard",
+            "organ_wiring_gate",
+            "pytest",
+        ]
+
+        full_audit_steps = build_pre_pr_parity_steps(
+            tmp_root, [PCP_REGRESSION_TESTS[0]], full_audit=True
+        )
+        assert len(full_audit_steps) == 10, (
+            f"Expected 10 full-audit pre-PR parity steps, got {len(full_audit_steps)}"
+        )
+        assert full_audit_steps[-1]["name"] == "pytest"
+        assert any(s["name"] == "public_hygiene" for s in full_audit_steps)
+        assert any(s["name"] == "borax_stub_audit" for s in full_audit_steps)
+        assert any(s["name"] == "anti_theater_guard" for s in full_audit_steps)
 
         fallback_steps = build_fast_gate_steps(tmp_root, ["tests/test_nonexistent_deleted.py"])
         assert fallback_steps[-1]["command"][-1] == "tests", (
@@ -2076,7 +2162,12 @@ def main(argv: list[str] | None = None) -> int:
         "--pre-pr",
         dest="pre_pr_parity",
         action="store_true",
-        help="Run the 8-step GitHub Actions parity pre-PR gate (writes SHA-bound receipt on pass).",
+        help="Run the 4 fast diff-scoped pre-PR gates concurrently plus scoped pytest (<15s typical; writes SHA-bound receipt on pass).",
+    )
+    parser.add_argument(
+        "--full-audit",
+        action="store_true",
+        help="With --pre-pr-parity, also run the 5 heavy whole-repo/self-test audit gates (nightly/release opt-in).",
     )
     parser.add_argument(
         "--write-pre-pr-receipt",
@@ -2215,6 +2306,7 @@ def main(argv: list[str] | None = None) -> int:
         test_timeout=args.test_timeout,
         pre_pr_parity=args.pre_pr_parity,
         write_pre_pr_receipt_flag=True if args.write_pre_pr_receipt else None,
+        full_audit=args.full_audit,
     )
     comp_ok = True
     if args.compare_receipt:

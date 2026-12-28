@@ -259,7 +259,7 @@ def test_ci_local_runs_null_work_probe_before_pytest(tmp_path: Path) -> None:
     assert "null_work_probe" in fast_names
     assert fast_names.index("null_work_probe") < fast_names.index("pytest")
 
-    parity_steps = ci_local.build_pre_pr_parity_steps(tmp_path, ["tests"])
+    parity_steps = ci_local.build_pre_pr_parity_steps(tmp_path, ["tests"], full_audit=True)
     parity_names = [s["name"] for s in parity_steps]
     assert "null_work_probe" in parity_names
     assert parity_names.index("null_work_probe") < parity_names.index("pytest")
@@ -283,6 +283,8 @@ def test_failed_null_work_probe_stops_before_any_pytest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parity: bool,
 ) -> None:
     (tmp_path / "tests").mkdir()
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "ci_router.py").write_text("# stub\n", encoding="utf-8")
     monkeypatch.setattr(ci_local, "resolve_base_ref", lambda root, ref: ref)
     monkeypatch.setattr(ci_local, "collect_changed_files", lambda root, ref: [])
     monkeypatch.setenv("FRACTALPUS_PYTEST_WORKERS", "2")
@@ -296,14 +298,16 @@ def test_failed_null_work_probe_stops_before_any_pytest(
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(ci_local, "run_changed_unit_tests",
                         lambda *a, **kw: pytest.fail("changed tests ran after failed probe"))
-    receipt = ci_local.run_fast_gate(tmp_path, force_all=True, pre_pr_parity=parity, run_tests=True)
+    receipt = ci_local.run_fast_gate(
+        tmp_path, force_all=True, pre_pr_parity=parity, run_tests=True, full_audit=parity
+    )
     assert receipt["status"] == "fail"
     assert receipt["passed"] is False
     last = receipt["steps"][-1]
     assert last["name"] == "null_work_probe"
     assert last["exit_code"] == 2
     assert last["passed"] is False
-    assert executed[-1] == last["command"]
+    assert last["command"] in executed
     assert all("pytest" not in cmd for cmd in executed)
 
 

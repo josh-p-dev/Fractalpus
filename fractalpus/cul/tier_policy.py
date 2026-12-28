@@ -23,6 +23,7 @@ from fractalpus.cul.errors import (
     KillSwitchError,
     PermissionDeniedError,
 )
+from fractalpus.cul.standing_authority import StandingAuthorityEnvelope
 
 
 class AuthCredentialRejectedError(PermissionDeniedError):
@@ -1440,8 +1441,19 @@ class TierPolicy:
         kill_switch_path: Path | str | None = None,
         allowlisted_origins: Iterable[str] = (),
         extra_local_hosts: Iterable[str] = (),
+        standing_authority: StandingAuthorityEnvelope | Mapping[str, Any] | None = None,
     ) -> None:
         self.repo_root = Path(repo_root)
+        if standing_authority is None:
+            self.standing_authority = StandingAuthorityEnvelope.load(self.repo_root)
+        elif isinstance(standing_authority, StandingAuthorityEnvelope):
+            self.standing_authority = standing_authority
+        elif isinstance(standing_authority, Mapping):
+            self.standing_authority = StandingAuthorityEnvelope.load(
+                self.repo_root, config_override=standing_authority
+            )
+        else:
+            self.standing_authority = StandingAuthorityEnvelope.load(self.repo_root)
         if kill_switch_path is None:
             self.kill_switch_path = self.repo_root / ".ops" / "cul_kill_switch"
         else:
@@ -1622,6 +1634,28 @@ class TierPolicy:
                 )
             )
 
+        # 1b. Immutable Hard Wall: Secret keystore / private key access (always BLOCKED).
+        hard_wall = self.standing_authority.check_immutable_hard_walls(
+            action_str, target_str, ctx
+        )
+        if hard_wall.blocked and hard_wall.wall_id == "secret_keystore_or_private_key_access":
+            return self._record_decision(
+                PolicyDecision(
+                    tier=ActionTier.BLOCKED.value,
+                    allowed=False,
+                    requires_human_handoff=True,
+                    reason=hard_wall.reason,
+                    rule_id="SECRET_KEYSTORE_OR_PRIVATE_KEY_BLOCKED",
+                    action=action_str,
+                    target=target_str,
+                    surface=surface_str,
+                    scope_isolated=True,
+                    kill_switch_engaged=False,
+                    handoff_hint=hard_wall.handoff_hint,
+                    denial_reason="secret_keystore_or_private_key_access",
+                )
+            )
+
         action_tokens = _tokenize(action_str)
         action_token_set = frozenset(action_tokens)
         action_key = "_".join(action_tokens)
@@ -1676,12 +1710,29 @@ class TierPolicy:
             _matches_any_phrase(action_tokens, action_token_set, _AUTH_PHRASES)
             or _matches_any_phrase(target_tokens, target_token_set, _AUTH_PATH_PHRASES)
         )
-        if active_auth_flags or (auth_match is not None and action_security_match is None):
+        hard_wall_auth = (
+            hard_wall.blocked
+            and hard_wall.wall_id in {"captcha_or_turnstile", "missing_login_or_mfa"}
+            and action_security_match is None
+        )
+        if active_auth_flags or (auth_match is not None and action_security_match is None) or hard_wall_auth:
             detail = (
                 f"context flags {','.join(active_auth_flags)}"
                 if active_auth_flags
-                else f"matched '{auth_match}'"
+                else (f"matched '{auth_match}'" if auth_match is not None else hard_wall.reason)
             )
+            is_captcha_wall = (
+                (hard_wall.blocked and hard_wall.wall_id == "captcha_or_turnstile")
+                or any(f in {"captcha_detected", "challenge_detected"} for f in active_auth_flags)
+                or (
+                    auth_match is not None
+                    and any(
+                        tok in auth_match
+                        for tok in ("captcha", "turnstile", "challenge", "verify_human")
+                    )
+                )
+            )
+            auth_denial_reason = "BLOCKED_BY_CAPTCHA" if is_captcha_wall else "AUTH_REQUIRED"
             return self._record_decision(
                 PolicyDecision(
                     tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
@@ -1695,6 +1746,26 @@ class TierPolicy:
                     scope_isolated=True,
                     kill_switch_engaged=False,
                     handoff_hint="Complete login, MFA, or verification directly in the visible window.",
+                    denial_reason=auth_denial_reason,
+                )
+            )
+
+        # 2b. Immutable Hard Wall: KYC / Identity verification (never bypassed).
+        if hard_wall.blocked and hard_wall.wall_id == "kyc_identity_verification":
+            return self._record_decision(
+                PolicyDecision(
+                    tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
+                    allowed=False,
+                    requires_human_handoff=True,
+                    reason=hard_wall.reason,
+                    rule_id="KYC_IDENTITY_VERIFICATION",
+                    action=action_str,
+                    target=target_str,
+                    surface=surface_str,
+                    scope_isolated=True,
+                    kill_switch_engaged=False,
+                    handoff_hint=hard_wall.handoff_hint,
+                    denial_reason="kyc_identity_verification",
                 )
             )
 
@@ -1716,6 +1787,24 @@ class TierPolicy:
                     scope_isolated=True,
                     kill_switch_engaged=False,
                     handoff_hint="Confirm and complete financial transactions directly as a human.",
+                    denial_reason="outbound_financial_spend",
+                )
+            )
+        if hard_wall.blocked and hard_wall.wall_id == "outbound_financial_spend":
+            return self._record_decision(
+                PolicyDecision(
+                    tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
+                    allowed=False,
+                    requires_human_handoff=True,
+                    reason=hard_wall.reason,
+                    rule_id="OUTBOUND_FINANCIAL_SPEND",
+                    action=action_str,
+                    target=target_str,
+                    surface=surface_str,
+                    scope_isolated=True,
+                    kill_switch_engaged=False,
+                    handoff_hint=hard_wall.handoff_hint,
+                    denial_reason="outbound_financial_spend",
                 )
             )
 
@@ -1996,6 +2085,46 @@ class TierPolicy:
                 )
             )
 
+        # 8b. Standing Authority vetted submissions (after all hard walls & Bucket-A guards).
+        if self.standing_authority.resolve_submission_category(action_str, ctx):
+            sa_decision = self.standing_authority.evaluate_vetted_submission(
+                action_str,
+                target_str,
+                surface=surface_str,
+                context=ctx,
+            )
+            if sa_decision.authorized:
+                return self._record_decision(
+                    PolicyDecision(
+                        tier=ActionTier.TIER_A_AUTONOMOUS.value,
+                        allowed=True,
+                        requires_human_handoff=False,
+                        reason=sa_decision.reason,
+                        rule_id="standing_authority_vetted_submission",
+                        action=action_str,
+                        target=target_str,
+                        surface=surface_str,
+                        scope_isolated=True,
+                        kill_switch_engaged=False,
+                    )
+                )
+            return self._record_decision(
+                PolicyDecision(
+                    tier=sa_decision.tier,
+                    allowed=False,
+                    requires_human_handoff=True,
+                    reason=sa_decision.reason,
+                    rule_id=sa_decision.rule_id,
+                    action=action_str,
+                    target=target_str,
+                    surface=surface_str,
+                    scope_isolated=True,
+                    kill_switch_engaged=False,
+                    handoff_hint=sa_decision.handoff_hint,
+                    denial_reason=sa_decision.denial_reason,
+                )
+            )
+
         # 9. Fail-closed default for unknown or external mutating actions.
         return self._record_decision(
             PolicyDecision(
@@ -2034,8 +2163,14 @@ class TierPolicy:
         if decision.kill_switch_engaged:
             raise KillSwitchError(decision.reason, details=decision.to_dict())
         if raise_on_tier_b and decision.tier == ActionTier.TIER_B_HUMAN_CONFIRM.value:
-            if decision.rule_id == "AUTH_OR_CHALLENGE_WALL":
+            if decision.rule_id in {
+                "AUTH_OR_CHALLENGE_WALL",
+                "BLOCKED_BY_CAPTCHA",
+                "AUTH_REQUIRED",
+            }:
                 raise AuthGateError(decision.reason, details=decision.to_dict())
+            raise PermissionDeniedError(decision.reason, details=decision.to_dict())
+        if raise_on_tier_b and decision.tier == ActionTier.BLOCKED.value:
             raise PermissionDeniedError(decision.reason, details=decision.to_dict())
         return decision
 
@@ -2048,6 +2183,7 @@ __all__ = [
     "PolicyDecision",
     "SignedLoopbackGrant",
     "SsrfBlockedError",
+    "StandingAuthorityEnvelope",
     "TierPolicy",
     "fence_untrusted_web_content",
     "fence_web_content_with_telemetry",

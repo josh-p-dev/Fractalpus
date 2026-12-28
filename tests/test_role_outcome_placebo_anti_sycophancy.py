@@ -618,10 +618,10 @@ def test_p1_3_lock_timeout_never_overwrites_racer_and_concurrent_rmw(
         initial.record(arm, 0.9)
     initial.save(racer_path)
 
-    def _boom_load(*_args: object, **_kwargs: object) -> NormalMixtureBAIRacer:
+    def _boom_update(*_args: object, **_kwargs: object) -> tuple[NormalMixtureBAIRacer, dict[str, object]]:
         raise TimeoutError("simulated lock timeout")
 
-    monkeypatch.setattr(NormalMixtureBAIRacer, "_load_unlocked", classmethod(_boom_load))
+    monkeypatch.setattr(NormalMixtureBAIRacer, "update_atomic", classmethod(_boom_update))
     res = _record_active_bai_and_specialist_memory_on_retire(
         target_ops=ops_dir,
         cid="cid-timeout",

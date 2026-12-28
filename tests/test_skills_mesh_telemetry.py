@@ -411,3 +411,88 @@ def test_validation_errors_for_invalid_enums(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError):
         record_stage_transition("unhollow", "not_a_real_stage", path=path)
+
+
+def test_handoff_explicit_source_and_no_over_100_percent_rates(tmp_path: Path) -> None:
+    path = _ledger_path(tmp_path)
+    ledger = SkillsMeshTelemetryLedger(path=path)
+
+    # Two sources deliver to target C without trace IDs.
+    ledger.record_handoff("A", "C", stage="delivered")
+    ledger.record_handoff("B", "C", stage="delivered")
+    # Explicit source A must only credit A->C, never B->C.
+    ledger.record_stage_transition("C", "consumed", source_capability="A")
+    # Extra duplicate consume without trace_id must not exceed 100%.
+    ledger.record_stage_transition("C", "consumed", source_capability="A")
+    ledger.record_stage_transition("C", "consumed", source_capability="A")
+
+    summary = ledger.summarize()
+    assert summary.handoff_conversions["A->C"]["handed_off"] == 1
+    assert summary.handoff_conversions["A->C"]["consumed"] == 1
+    assert summary.handoff_conversions["A->C"]["consume_rate"] == 1.0
+    assert summary.handoff_conversions["B->C"]["handed_off"] == 1
+    assert summary.handoff_conversions["B->C"]["consumed"] == 0
+    assert summary.handoff_conversions["B->C"]["consume_rate"] == 0.0
+
+    # Ambiguous consume (no source, no trace) credits exactly one outstanding edge.
+    ledger.record_stage_transition("C", "consumed")
+    summary2 = ledger.summarize()
+    assert summary2.handoff_conversions["B->C"]["consumed"] == 1
+    assert summary2.handoff_conversions["B->C"]["consume_rate"] == 1.0
+
+
+def test_truncated_tail_and_invalid_utf8_do_not_lose_next_event(tmp_path: Path) -> None:
+    path = _ledger_path(tmp_path)
+    ledger = SkillsMeshTelemetryLedger(path=path)
+
+    ledger.record_dispatch("alpha", stage="attempted", trace_id="t-1")
+    # Append invalid UTF-8 line and an unterminated JSON tail.
+    with path.open("ab") as handle:
+        handle.write(b"\xff\xfeinvalid-utf8\n")
+        handle.write(b'{"schema_version": "SkillsMeshTelemetryV1", "capability": "trunc')
+
+    # Next acknowledged event must be delimited onto a fresh line and recovered cleanly.
+    ledger.record_dispatch("beta", stage="attempted", trace_id="t-2")
+
+    summary = ledger.summarize()
+    assert summary.total_events == 2
+    assert summary.malformed_line_count == 2
+    assert set(summary.by_capability) == {"alpha", "beta"}
+    assert any("UTF-8" in warning for warning in summary.warnings)
+
+
+def test_trigger_precision_counts_only_dispatches_and_preserves_jev_model(
+    tmp_path: Path,
+) -> None:
+    path = _ledger_path(tmp_path)
+    ledger = SkillsMeshTelemetryLedger(path=path)
+
+    ledger.record_dispatch(
+        "unhollow",
+        stage="attempted",
+        trigger_mode="manual_override",
+        jev_outcome="escalate",
+        jev_model="custom-eval-model-v1",
+        trace_id="t-cal",
+    )
+    # Ordinary stage transition defaults to autonomic trigger_mode and must NOT
+    # inflate autonomic dispatch precision.
+    ledger.record_stage_transition(
+        "unhollow",
+        "executed",
+        trigger_mode="autonomic",
+        trace_id="t-cal",
+    )
+
+    summary = ledger.summarize()
+    assert summary.trigger_precision["total"] == 1
+    assert summary.trigger_precision["manual_override"] == 1
+    assert summary.trigger_precision["autonomic"] == 0
+    assert summary.trigger_precision["autonomic_precision"] == 0.0
+    assert summary.trigger_precision["override_rate"] == 1.0
+    assert summary.jev_distribution["model"] == "custom-eval-model-v1"
+    assert summary.jev_distribution["models"] == {"custom-eval-model-v1": 1}
+
+    tune_export = ledger.export_tune_jev_feedback()
+    assert tune_export["jev_model"] == "custom-eval-model-v1"
+    assert tune_export["jev_models"] == {"custom-eval-model-v1": 1}

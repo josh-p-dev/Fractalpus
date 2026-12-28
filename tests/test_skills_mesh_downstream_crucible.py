@@ -1029,3 +1029,30 @@ class TestRouterPortalsAndRecoverIntentBridge:
         assert held_targets == []
         assert all(h.status == "held" for h in receipt_hold.handoffs)
         assert _git(repo, "status", "--porcelain") == ""
+
+
+class TestShippedManifestCompatibility:
+    """Integration regression against the real bundled repository skill manifests."""
+
+    def test_shipped_repo_manifests_index_cleanly_without_mutation(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        index = manifest_indexer.build_skills_mesh_index(repo_root)
+        assert index["diagnostics"] == []
+        assert index["node_count"] >= 1
+        rules, errors = autonomic_dispatcher.parse_index_payload(index)
+        assert errors == []
+        assert isinstance(rules, list)
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason=(
+            "Pre-existing outside #3492 6-file cone: skills/*/SKILL.md declare snake_case "
+            "autonomic_hooks (e.g. session_start, pre_invocation) ignored by "
+            "autonomic_dispatcher.normalize_boundary."
+        ),
+    )
+    def test_shipped_repo_manifests_yield_nonzero_dispatch_rules(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        index = manifest_indexer.build_skills_mesh_index(repo_root)
+        rules, _errors = autonomic_dispatcher.parse_index_payload(index)
+        assert len(rules) > 0

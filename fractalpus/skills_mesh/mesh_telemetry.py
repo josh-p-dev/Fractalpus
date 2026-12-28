@@ -15,6 +15,7 @@ import json
 import os
 import threading
 import uuid
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -315,11 +316,23 @@ class SkillsMeshTelemetryLedger:
         return self._path
 
     def append(self, event: TelemetryEvent) -> TelemetryEvent:
-        """Append a validated ``TelemetryEvent`` with flush + fsync durability."""
-        payload = json.dumps(event.to_dict(), ensure_ascii=False, sort_keys=True) + "\n"
+        """Append a validated ``TelemetryEvent`` with flush + fsync durability.
+
+        If an existing ledger file ends mid-line (e.g., from a prior truncated
+        write), prepend a newline delimiter so the new event is never lost by
+        concatenation onto the damaged tail.
+        """
+        payload = (json.dumps(event.to_dict(), ensure_ascii=False, sort_keys=True) + "\n").encode(
+            "utf-8"
+        )
         with self._lock:
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self._path, "a", encoding="utf-8", newline="\n") as fh:
+            with open(self._path, "a+b") as fh:
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() > 0:
+                    fh.seek(-1, os.SEEK_END)
+                    if fh.read(1) != b"\n":
+                        fh.write(b"\n")
                 fh.write(payload)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -332,27 +345,31 @@ class SkillsMeshTelemetryLedger:
         with self._lock:
             if not self._path.exists():
                 return events, warnings
-            with open(self._path, "r", encoding="utf-8") as fh:
-                for line_no, raw_line in enumerate(fh, start=1):
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    try:
-                        parsed = json.loads(line)
-                    except json.JSONDecodeError as exc:
-                        warnings.append(f"line {line_no}: malformed JSON ({exc.msg})")
-                        continue
-                    if not isinstance(parsed, dict):
-                        warnings.append(
-                            f"line {line_no}: expected JSON object, got {type(parsed).__name__}"
-                        )
-                        continue
-                    try:
-                        event = TelemetryEvent.from_dict(parsed)
-                    except (ValueError, TypeError) as exc:
-                        warnings.append(f"line {line_no}: invalid TelemetryEvent ({exc})")
-                        continue
-                    events.append(event)
+            raw_bytes = self._path.read_bytes()
+            for line_no, raw_line in enumerate(raw_bytes.splitlines(), start=1):
+                if not raw_line.strip():
+                    continue
+                try:
+                    line = raw_line.decode("utf-8").strip()
+                except UnicodeDecodeError as exc:
+                    warnings.append(f"line {line_no}: invalid UTF-8 ({exc.reason})")
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    warnings.append(f"line {line_no}: malformed JSON ({exc.msg})")
+                    continue
+                if not isinstance(parsed, dict):
+                    warnings.append(
+                        f"line {line_no}: expected JSON object, got {type(parsed).__name__}"
+                    )
+                    continue
+                try:
+                    event = TelemetryEvent.from_dict(parsed)
+                except (ValueError, TypeError) as exc:
+                    warnings.append(f"line {line_no}: invalid TelemetryEvent ({exc})")
+                    continue
+                events.append(event)
         return events, warnings
 
     def record_dispatch(
@@ -474,12 +491,20 @@ class SkillsMeshTelemetryLedger:
         stage_counts = _empty_stage_counts()
         global_triggers: dict[str, int] = {mode: 0 for mode in TRIGGER_MODES}
         global_jev_counts: dict[str, int] = {outcome: 0 for outcome in JEV_OUTCOMES}
+        global_jev_models: dict[str, int] = {}
 
         cap_accum: dict[str, dict[str, Any]] = {}
         handoff_edges: dict[str, dict[str, Any]] = {}
         active_edges_by_trace: dict[tuple[str, str], list[str]] = {}
-        active_edges_no_trace: dict[str, list[str]] = {}
+        outstanding_no_trace: dict[tuple[str, str], deque[str]] = {}
         credited_by_trace: set[tuple[str, str, str]] = set()
+
+        def _resolve_model_label(model_counts: Mapping[str, int]) -> str:
+            if not model_counts:
+                return HOSTED_JEV_MODEL_ID
+            if len(model_counts) == 1:
+                return next(iter(model_counts))
+            return "mixed"
 
         def _ensure_edge(source: str, target: str) -> str:
             edge_key = f"{source}->{target}"
@@ -493,21 +518,28 @@ class SkillsMeshTelemetryLedger:
                 }
             return edge_key
 
-        def _credit_edge_stage(edge_key: str, stage: str, trace_id: str | None) -> None:
+        def _credit_edge_stage(edge_key: str, stage: str, trace_id: str | None) -> bool:
             if stage not in ("consumed", "outcome_improved"):
-                return
+                return False
             if trace_id is not None:
                 dedupe_key = (trace_id, edge_key, stage)
                 if dedupe_key in credited_by_trace:
-                    return
+                    return False
                 credited_by_trace.add(dedupe_key)
-            handoff_edges[edge_key][stage] += 1
+            edge = handoff_edges[edge_key]
+            if edge["handed_off"] > 0 and edge[stage] >= edge["handed_off"]:
+                return False
+            edge[stage] += 1
+            return True
 
         for event in events:
             stage_counts[event.stage] += 1
-            global_triggers[event.trigger_mode] += 1
+            if event.event_kind == "dispatch":
+                global_triggers[event.trigger_mode] += 1
             if event.jev_outcome is not None:
                 global_jev_counts[event.jev_outcome] += 1
+                model_key = event.jev_model or "unspecified"
+                global_jev_models[model_key] = global_jev_models.get(model_key, 0) + 1
 
             cap = cap_accum.get(event.capability)
             if cap is None:
@@ -517,13 +549,17 @@ class SkillsMeshTelemetryLedger:
                     "stage_counts": _empty_stage_counts(),
                     "trigger_counts": {mode: 0 for mode in TRIGGER_MODES},
                     "jev_outcomes": {outcome: 0 for outcome in JEV_OUTCOMES},
+                    "jev_models": {},
                 }
                 cap_accum[event.capability] = cap
             cap["event_count"] += 1
             cap["stage_counts"][event.stage] += 1
-            cap["trigger_counts"][event.trigger_mode] += 1
+            if event.event_kind == "dispatch":
+                cap["trigger_counts"][event.trigger_mode] += 1
             if event.jev_outcome is not None:
                 cap["jev_outcomes"][event.jev_outcome] += 1
+                model_key = event.jev_model or "unspecified"
+                cap["jev_models"][model_key] = cap["jev_models"].get(model_key, 0) + 1
 
             if (
                 event.event_kind == "handoff"
@@ -538,22 +574,41 @@ class SkillsMeshTelemetryLedger:
                     if edge_key not in bucket:
                         bucket.append(edge_key)
                 else:
-                    bucket = active_edges_no_trace.setdefault(event.target_capability, [])
-                    if edge_key not in bucket:
-                        bucket.append(edge_key)
-                _credit_edge_stage(edge_key, event.stage, event.trace_id)
+                    for pending_stage in ("consumed", "outcome_improved"):
+                        outstanding_no_trace.setdefault(
+                            (event.target_capability, pending_stage), deque()
+                        ).append(edge_key)
+                if event.stage in ("consumed", "outcome_improved"):
+                    if _credit_edge_stage(edge_key, event.stage, event.trace_id):
+                        if event.trace_id is None:
+                            q = outstanding_no_trace.get((event.target_capability, event.stage))
+                            if q:
+                                try:
+                                    q.remove(edge_key)
+                                except ValueError:
+                                    pass
             elif event.event_kind in ("stage_transition", "dispatch"):
-                if event.source_capability is not None and event.target_capability is not None:
-                    edge_key = _ensure_edge(event.source_capability, event.target_capability)
-                    _credit_edge_stage(edge_key, event.stage, event.trace_id)
+                if event.source_capability is not None:
+                    target_cap = event.target_capability or event.capability
+                    edge_key = _ensure_edge(event.source_capability, target_cap)
+                    if _credit_edge_stage(edge_key, event.stage, event.trace_id):
+                        if event.trace_id is None and event.stage in ("consumed", "outcome_improved"):
+                            q = outstanding_no_trace.get((target_cap, event.stage))
+                            if q:
+                                try:
+                                    q.remove(edge_key)
+                                except ValueError:
+                                    pass
                 elif event.trace_id is not None:
                     matched = active_edges_by_trace.get((event.trace_id, event.capability), [])
                     for edge_key in matched:
                         _credit_edge_stage(edge_key, event.stage, event.trace_id)
-                else:
-                    matched = active_edges_no_trace.get(event.capability, [])
-                    for edge_key in matched:
-                        _credit_edge_stage(edge_key, event.stage, None)
+                elif event.stage in ("consumed", "outcome_improved"):
+                    q = outstanding_no_trace.get((event.capability, event.stage))
+                    while q:
+                        edge_key = q.popleft()
+                        if _credit_edge_stage(edge_key, event.stage, None):
+                            break
 
         by_capability: dict[str, dict[str, Any]] = {}
         for capability in sorted(cap_accum):
@@ -561,6 +616,7 @@ class SkillsMeshTelemetryLedger:
             c_stages = raw["stage_counts"]
             c_triggers = raw["trigger_counts"]
             c_jev = raw["jev_outcomes"]
+            c_jev_models = raw["jev_models"]
             highest_idx = max(
                 (_STAGE_INDEX[stage] for stage, count in c_stages.items() if count > 0),
                 default=-1,
@@ -582,7 +638,8 @@ class SkillsMeshTelemetryLedger:
                 "jev_outcomes": c_jev,
                 "jev_outcome_ratios": j_ratios,
                 "jev_distribution": {
-                    "model": HOSTED_JEV_MODEL_ID,
+                    "model": _resolve_model_label(c_jev_models),
+                    "models": dict(sorted(c_jev_models.items())),
                     "counts": dict(c_jev),
                     "ratios": dict(j_ratios),
                     "total": j_total,
@@ -601,7 +658,8 @@ class SkillsMeshTelemetryLedger:
 
         jev_total = sum(global_jev_counts.values())
         jev_distribution = {
-            "model": HOSTED_JEV_MODEL_ID,
+            "model": _resolve_model_label(global_jev_models),
+            "models": dict(sorted(global_jev_models.items())),
             "counts": global_jev_counts,
             "total": jev_total,
             "ratios": {
@@ -697,7 +755,8 @@ class SkillsMeshTelemetryLedger:
         return {
             "schema_version": SCHEMA_VERSION,
             "target_skill": "tune-jev",
-            "jev_model": HOSTED_JEV_MODEL_ID,
+            "jev_model": summary.jev_distribution["model"],
+            "jev_models": dict(summary.jev_distribution["models"]),
             "total_events": summary.total_events,
             "malformed_line_count": summary.malformed_line_count,
             "global_jev_distribution": dict(summary.jev_distribution),

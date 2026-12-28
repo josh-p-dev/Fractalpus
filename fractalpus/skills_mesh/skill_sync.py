@@ -12,6 +12,9 @@ import json
 import os
 import re
 import tempfile
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -26,6 +29,9 @@ START_MARKER = "<!-- FRACTALPUS:AUTOGEN:SLASH_COMMANDS:START -->"
 END_MARKER = "<!-- FRACTALPUS:AUTOGEN:SLASH_COMMANDS:END -->"
 
 _SLASH_COMMAND_ENTRY_RE = re.compile(r"`(/[^`\s]+)`")
+_VALID_COMMAND_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.Lock] = {}
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -100,6 +106,32 @@ class SkillSyncDriftReport:
         }
 
 
+def _lock_for_path(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _target_write_lock(path: Path) -> Iterator[None]:
+    """Serialize cooperating in-process writers for ``path``."""
+    lock = _lock_for_path(path)
+    with lock:
+        yield
+
+
+def _validate_command_names(names: Sequence[str]) -> str | None:
+    """Return an error string if any bare command/skill name is unsafe."""
+    for name in names:
+        if not _VALID_COMMAND_NAME_RE.fullmatch(name):
+            return f"invalid skill/command name: {name!r}"
+    return None
+
+
 def _normalize_bare_names(entries: Sequence[str]) -> tuple[str, ...]:
     """Normalize skill or command names into sorted unique bare names."""
     normalized: set[str] = set()
@@ -110,8 +142,17 @@ def _normalize_bare_names(entries: Sequence[str]) -> tuple[str, ...]:
     return tuple(sorted(normalized))
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
-    """Atomically write UTF-8 text preserving exact embedded line endings."""
+def _atomic_write_text(
+    path: Path,
+    content: str,
+    *,
+    expected_bytes: bytes | None = None,
+) -> None:
+    """Atomically write UTF-8 text preserving exact embedded line endings.
+
+    If ``expected_bytes`` is supplied, verify the target file has not changed
+    since it was read before replacing it.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
@@ -123,6 +164,15 @@ def _atomic_write_text(path: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        if expected_bytes is not None:
+            try:
+                current_bytes = path.read_bytes()
+            except OSError as exc:
+                raise RuntimeError(f"concurrent modification detected: {exc}") from exc
+            if current_bytes != expected_bytes:
+                raise RuntimeError(
+                    "concurrent modification detected: target changed since read"
+                )
         os.replace(tmp_name, str(path))
     except Exception:
         try:
@@ -176,6 +226,15 @@ def _discover_skills_with_diagnostics(
             skill_name = skill_path.parent.name.strip()
 
         if skill_name:
+            if not _VALID_COMMAND_NAME_RE.fullmatch(skill_name):
+                diagnostics.append(
+                    {
+                        "source_path": rel_path,
+                        "scope": scope,
+                        "error": f"invalid skill name: {skill_name!r}",
+                    }
+                )
+                continue
             names.add(skill_name)
 
     bare_skills = sorted(names)
@@ -200,6 +259,9 @@ def discover_slash_commands(
 def render_slash_commands_block(commands: Sequence[str]) -> str:
     """Render slash commands as a deterministic inline markdown list."""
     bare_names = _normalize_bare_names(commands)
+    name_error = _validate_command_names(bare_names)
+    if name_error is not None:
+        raise ValueError(name_error)
     return " · ".join(f"`/{name}`" for name in bare_names)
 
 
@@ -213,134 +275,145 @@ def sync_agents_slash_commands(
     target = Path(agents_path)
     target_str = str(target)
     bare_names = _normalize_bare_names(commands)
+    name_error = _validate_command_names(bare_names)
+    if name_error is not None:
+        return SkillSyncResult(
+            target_path=target_str,
+            kind="agents_md",
+            changed=False,
+            ok=False,
+            error=name_error,
+            entries_count=len(bare_names),
+        )
     expected_entries = tuple(f"/{name}" for name in bare_names)
     expected_line = " · ".join(f"`{cmd}`" for cmd in expected_entries)
 
-    if not target.is_file():
-        return SkillSyncResult(
-            target_path=target_str,
-            kind="agents_md",
-            changed=False,
-            ok=False,
-            error=f"file not found: {target_str}",
-            entries_count=len(expected_entries),
-            expected_entries=expected_entries,
+    with _target_write_lock(target):
+        if not target.is_file():
+            return SkillSyncResult(
+                target_path=target_str,
+                kind="agents_md",
+                changed=False,
+                ok=False,
+                error=f"file not found: {target_str}",
+                entries_count=len(expected_entries),
+                expected_entries=expected_entries,
+            )
+
+        try:
+            raw_bytes = target.read_bytes()
+            text = raw_bytes.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return SkillSyncResult(
+                target_path=target_str,
+                kind="agents_md",
+                changed=False,
+                ok=False,
+                error=f"unable to read file: {exc}",
+                entries_count=len(expected_entries),
+                expected_entries=expected_entries,
+            )
+
+        start_count = text.count(START_MARKER)
+        end_count = text.count(END_MARKER)
+        if start_count == 0 or end_count == 0:
+            missing: list[str] = []
+            if start_count == 0:
+                missing.append("START_MARKER")
+            if end_count == 0:
+                missing.append("END_MARKER")
+            return SkillSyncResult(
+                target_path=target_str,
+                kind="agents_md",
+                changed=False,
+                ok=False,
+                error=f"missing marker(s): {', '.join(missing)}",
+                entries_count=len(expected_entries),
+                expected_entries=expected_entries,
+            )
+        if start_count > 1 or end_count > 1:
+            return SkillSyncResult(
+                target_path=target_str,
+                kind="agents_md",
+                changed=False,
+                ok=False,
+                error=(
+                    f"duplicate markers found (start={start_count}, end={end_count})"
+                ),
+                entries_count=len(expected_entries),
+                expected_entries=expected_entries,
+            )
+
+        start_idx = text.find(START_MARKER)
+        end_idx = text.find(END_MARKER)
+        if end_idx < start_idx:
+            return SkillSyncResult(
+                target_path=target_str,
+                kind="agents_md",
+                changed=False,
+                ok=False,
+                error="END_MARKER appears before START_MARKER",
+                entries_count=len(expected_entries),
+                expected_entries=expected_entries,
+            )
+
+        inner_start = start_idx + len(START_MARKER)
+        inner_text = text[inner_start:end_idx]
+        actual_entries = tuple(_SLASH_COMMAND_ENTRY_RE.findall(inner_text))
+
+        newline = "\r\n" if "\r\n" in text else "\n"
+        expected_inner = (
+            f"{newline}{expected_line}{newline}" if expected_line else newline
         )
 
-    try:
-        raw_bytes = target.read_bytes()
-        text = raw_bytes.decode("utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+        drifted = inner_text.strip() != expected_line
+        if not drifted:
+            return SkillSyncResult(
+                target_path=target_str,
+                kind="agents_md",
+                changed=False,
+                ok=True,
+                entries_count=len(expected_entries),
+                expected_entries=expected_entries,
+                actual_entries=actual_entries,
+            )
+
+        if check_only:
+            return SkillSyncResult(
+                target_path=target_str,
+                kind="agents_md",
+                changed=True,
+                ok=False,
+                error="slash commands block drift detected",
+                entries_count=len(expected_entries),
+                expected_entries=expected_entries,
+                actual_entries=actual_entries,
+            )
+
+        updated = f"{text[:inner_start]}{expected_inner}{text[end_idx:]}"
+        try:
+            _atomic_write_text(target, updated, expected_bytes=raw_bytes)
+        except (OSError, RuntimeError) as exc:
+            return SkillSyncResult(
+                target_path=target_str,
+                kind="agents_md",
+                changed=False,
+                ok=False,
+                error=f"failed to write file: {exc}",
+                entries_count=len(expected_entries),
+                expected_entries=expected_entries,
+                actual_entries=actual_entries,
+            )
+
         return SkillSyncResult(
             target_path=target_str,
             kind="agents_md",
-            changed=False,
-            ok=False,
-            error=f"unable to read file: {exc}",
-            entries_count=len(expected_entries),
-            expected_entries=expected_entries,
-        )
-
-    start_count = text.count(START_MARKER)
-    end_count = text.count(END_MARKER)
-    if start_count == 0 or end_count == 0:
-        missing: list[str] = []
-        if start_count == 0:
-            missing.append("START_MARKER")
-        if end_count == 0:
-            missing.append("END_MARKER")
-        return SkillSyncResult(
-            target_path=target_str,
-            kind="agents_md",
-            changed=False,
-            ok=False,
-            error=f"missing marker(s): {', '.join(missing)}",
-            entries_count=len(expected_entries),
-            expected_entries=expected_entries,
-        )
-    if start_count > 1 or end_count > 1:
-        return SkillSyncResult(
-            target_path=target_str,
-            kind="agents_md",
-            changed=False,
-            ok=False,
-            error=(
-                f"duplicate markers found (start={start_count}, end={end_count})"
-            ),
-            entries_count=len(expected_entries),
-            expected_entries=expected_entries,
-        )
-
-    start_idx = text.find(START_MARKER)
-    end_idx = text.find(END_MARKER)
-    if end_idx < start_idx:
-        return SkillSyncResult(
-            target_path=target_str,
-            kind="agents_md",
-            changed=False,
-            ok=False,
-            error="END_MARKER appears before START_MARKER",
-            entries_count=len(expected_entries),
-            expected_entries=expected_entries,
-        )
-
-    inner_start = start_idx + len(START_MARKER)
-    inner_text = text[inner_start:end_idx]
-    actual_entries = tuple(_SLASH_COMMAND_ENTRY_RE.findall(inner_text))
-
-    newline = "\r\n" if "\r\n" in text else "\n"
-    expected_inner = (
-        f"{newline}{expected_line}{newline}" if expected_line else newline
-    )
-
-    drifted = inner_text.strip() != expected_line
-    if not drifted:
-        return SkillSyncResult(
-            target_path=target_str,
-            kind="agents_md",
-            changed=False,
+            changed=True,
             ok=True,
             entries_count=len(expected_entries),
             expected_entries=expected_entries,
             actual_entries=actual_entries,
         )
-
-    if check_only:
-        return SkillSyncResult(
-            target_path=target_str,
-            kind="agents_md",
-            changed=True,
-            ok=False,
-            error="slash commands block drift detected",
-            entries_count=len(expected_entries),
-            expected_entries=expected_entries,
-            actual_entries=actual_entries,
-        )
-
-    updated = f"{text[:inner_start]}{expected_inner}{text[end_idx:]}"
-    try:
-        _atomic_write_text(target, updated)
-    except OSError as exc:
-        return SkillSyncResult(
-            target_path=target_str,
-            kind="agents_md",
-            changed=False,
-            ok=False,
-            error=f"failed to write file: {exc}",
-            entries_count=len(expected_entries),
-            expected_entries=expected_entries,
-            actual_entries=actual_entries,
-        )
-
-    return SkillSyncResult(
-        target_path=target_str,
-        kind="agents_md",
-        changed=True,
-        ok=True,
-        entries_count=len(expected_entries),
-        expected_entries=expected_entries,
-        actual_entries=actual_entries,
-    )
 
 
 def _validate_str_list_field(
@@ -365,188 +438,204 @@ def sync_plugin_manifest(
     target = Path(plugin_path)
     target_str = str(target)
     expected_bare = _normalize_bare_names(skills)
+    name_error = _validate_command_names(expected_bare)
+    if name_error is not None:
+        return SkillSyncResult(
+            target_path=target_str,
+            kind="plugin_manifest",
+            changed=False,
+            ok=False,
+            error=name_error,
+            entries_count=len(expected_bare),
+        )
     expected_slash = tuple(f"/{name}" for name in expected_bare)
 
-    if not target.is_file():
-        return SkillSyncResult(
-            target_path=target_str,
-            kind="plugin_manifest",
-            changed=False,
-            ok=False,
-            error=f"file not found: {target_str}",
-            entries_count=len(expected_bare),
-            expected_entries=expected_bare,
-        )
-
-    try:
-        raw_text = target.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        return SkillSyncResult(
-            target_path=target_str,
-            kind="plugin_manifest",
-            changed=False,
-            ok=False,
-            error=f"unable to read file: {exc}",
-            entries_count=len(expected_bare),
-            expected_entries=expected_bare,
-        )
-
-    try:
-        loaded = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
-        return SkillSyncResult(
-            target_path=target_str,
-            kind="plugin_manifest",
-            changed=False,
-            ok=False,
-            error=f"invalid JSON: {exc}",
-            entries_count=len(expected_bare),
-            expected_entries=expected_bare,
-        )
-
-    if not isinstance(loaded, dict):
-        return SkillSyncResult(
-            target_path=target_str,
-            kind="plugin_manifest",
-            changed=False,
-            ok=False,
-            error=f"manifest root must be a JSON object, got {type(loaded).__name__}",
-            entries_count=len(expected_bare),
-            expected_entries=expected_bare,
-        )
-
-    has_skills = "skills" in loaded
-    has_commands = "commands" in loaded
-
-    if not has_skills and not has_commands:
-        if check_only or not create_skills_key:
+    with _target_write_lock(target):
+        if not target.is_file():
             return SkillSyncResult(
                 target_path=target_str,
                 kind="plugin_manifest",
                 changed=False,
+                ok=False,
+                error=f"file not found: {target_str}",
+                entries_count=len(expected_bare),
+                expected_entries=expected_bare,
+            )
+
+        try:
+            raw_bytes = target.read_bytes()
+            raw_text = raw_bytes.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return SkillSyncResult(
+                target_path=target_str,
+                kind="plugin_manifest",
+                changed=False,
+                ok=False,
+                error=f"unable to read file: {exc}",
+                entries_count=len(expected_bare),
+                expected_entries=expected_bare,
+            )
+
+        try:
+            loaded = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            return SkillSyncResult(
+                target_path=target_str,
+                kind="plugin_manifest",
+                changed=False,
+                ok=False,
+                error=f"invalid JSON: {exc}",
+                entries_count=len(expected_bare),
+                expected_entries=expected_bare,
+            )
+
+        if not isinstance(loaded, dict):
+            return SkillSyncResult(
+                target_path=target_str,
+                kind="plugin_manifest",
+                changed=False,
+                ok=False,
+                error=f"manifest root must be a JSON object, got {type(loaded).__name__}",
+                entries_count=len(expected_bare),
+                expected_entries=expected_bare,
+            )
+
+        has_skills = "skills" in loaded
+        has_commands = "commands" in loaded
+
+        if not has_skills and not has_commands:
+            if check_only or not create_skills_key:
+                return SkillSyncResult(
+                    target_path=target_str,
+                    kind="plugin_manifest",
+                    changed=False,
+                    ok=True,
+                    entries_count=len(expected_bare),
+                    expected_entries=expected_bare,
+                    actual_entries=(),
+                )
+            loaded["skills"] = list(expected_bare)
+            serialized = (
+                json.dumps(loaded, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
+            )
+            try:
+                _atomic_write_text(target, serialized, expected_bytes=raw_bytes)
+            except (OSError, RuntimeError) as exc:
+                return SkillSyncResult(
+                    target_path=target_str,
+                    kind="plugin_manifest",
+                    changed=False,
+                    ok=False,
+                    error=f"failed to write file: {exc}",
+                    entries_count=len(expected_bare),
+                    expected_entries=expected_bare,
+                )
+            return SkillSyncResult(
+                target_path=target_str,
+                kind="plugin_manifest",
+                changed=True,
                 ok=True,
                 entries_count=len(expected_bare),
                 expected_entries=expected_bare,
                 actual_entries=(),
             )
-        loaded["skills"] = list(expected_bare)
-        serialized = json.dumps(loaded, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
+
+        changed = False
+        actual_entries: tuple[str, ...] = ()
+        expected_entries: tuple[str, ...] = expected_bare
+
+        if has_skills:
+            current_skills, field_error = _validate_str_list_field(loaded, "skills")
+            if field_error is not None or current_skills is None:
+                return SkillSyncResult(
+                    target_path=target_str,
+                    kind="plugin_manifest",
+                    changed=False,
+                    ok=False,
+                    error=field_error,
+                    entries_count=len(expected_bare),
+                    expected_entries=expected_bare,
+                )
+            actual_entries = tuple(current_skills)
+            expected_entries = expected_bare
+            expected_skills_list = list(expected_bare)
+            if current_skills != expected_skills_list:
+                changed = True
+                loaded["skills"] = expected_skills_list
+
+        if has_commands:
+            current_commands, field_error = _validate_str_list_field(loaded, "commands")
+            if field_error is not None or current_commands is None:
+                return SkillSyncResult(
+                    target_path=target_str,
+                    kind="plugin_manifest",
+                    changed=False,
+                    ok=False,
+                    error=field_error,
+                    entries_count=len(expected_slash),
+                    expected_entries=expected_slash,
+                )
+            use_bare_commands = bool(current_commands) and not any(
+                item.startswith("/") for item in current_commands
+            )
+            expected_commands = expected_bare if use_bare_commands else expected_slash
+            if not has_skills:
+                actual_entries = tuple(current_commands)
+                expected_entries = expected_commands
+            expected_commands_list = list(expected_commands)
+            if current_commands != expected_commands_list:
+                changed = True
+                loaded["commands"] = expected_commands_list
+
+        if not changed:
+            return SkillSyncResult(
+                target_path=target_str,
+                kind="plugin_manifest",
+                changed=False,
+                ok=True,
+                entries_count=len(expected_entries),
+                expected_entries=expected_entries,
+                actual_entries=actual_entries,
+            )
+
+        if check_only:
+            return SkillSyncResult(
+                target_path=target_str,
+                kind="plugin_manifest",
+                changed=True,
+                ok=False,
+                error="plugin manifest drift detected",
+                entries_count=len(expected_entries),
+                expected_entries=expected_entries,
+                actual_entries=actual_entries,
+            )
+
+        serialized = (
+            json.dumps(loaded, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
+        )
         try:
-            _atomic_write_text(target, serialized)
-        except OSError as exc:
+            _atomic_write_text(target, serialized, expected_bytes=raw_bytes)
+        except (OSError, RuntimeError) as exc:
             return SkillSyncResult(
                 target_path=target_str,
                 kind="plugin_manifest",
                 changed=False,
                 ok=False,
                 error=f"failed to write file: {exc}",
-                entries_count=len(expected_bare),
-                expected_entries=expected_bare,
+                entries_count=len(expected_entries),
+                expected_entries=expected_entries,
+                actual_entries=actual_entries,
             )
+
         return SkillSyncResult(
             target_path=target_str,
             kind="plugin_manifest",
             changed=True,
             ok=True,
-            entries_count=len(expected_bare),
-            expected_entries=expected_bare,
-            actual_entries=(),
-        )
-
-    changed = False
-    actual_entries: tuple[str, ...] = ()
-    expected_entries: tuple[str, ...] = expected_bare
-
-    if has_skills:
-        current_skills, field_error = _validate_str_list_field(loaded, "skills")
-        if field_error is not None or current_skills is None:
-            return SkillSyncResult(
-                target_path=target_str,
-                kind="plugin_manifest",
-                changed=False,
-                ok=False,
-                error=field_error,
-                entries_count=len(expected_bare),
-                expected_entries=expected_bare,
-            )
-        actual_entries = tuple(current_skills)
-        expected_entries = expected_bare
-        expected_skills_list = list(expected_bare)
-        if current_skills != expected_skills_list:
-            changed = True
-            loaded["skills"] = expected_skills_list
-
-    if has_commands:
-        current_commands, field_error = _validate_str_list_field(loaded, "commands")
-        if field_error is not None or current_commands is None:
-            return SkillSyncResult(
-                target_path=target_str,
-                kind="plugin_manifest",
-                changed=False,
-                ok=False,
-                error=field_error,
-                entries_count=len(expected_slash),
-                expected_entries=expected_slash,
-            )
-        use_bare_commands = bool(current_commands) and not any(
-            item.startswith("/") for item in current_commands
-        )
-        expected_commands = expected_bare if use_bare_commands else expected_slash
-        if not has_skills:
-            actual_entries = tuple(current_commands)
-            expected_entries = expected_commands
-        expected_commands_list = list(expected_commands)
-        if current_commands != expected_commands_list:
-            changed = True
-            loaded["commands"] = expected_commands_list
-
-    if not changed:
-        return SkillSyncResult(
-            target_path=target_str,
-            kind="plugin_manifest",
-            changed=False,
-            ok=True,
             entries_count=len(expected_entries),
             expected_entries=expected_entries,
             actual_entries=actual_entries,
         )
-
-    if check_only:
-        return SkillSyncResult(
-            target_path=target_str,
-            kind="plugin_manifest",
-            changed=True,
-            ok=False,
-            error="plugin manifest drift detected",
-            entries_count=len(expected_entries),
-            expected_entries=expected_entries,
-            actual_entries=actual_entries,
-        )
-
-    serialized = json.dumps(loaded, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
-    try:
-        _atomic_write_text(target, serialized)
-    except OSError as exc:
-        return SkillSyncResult(
-            target_path=target_str,
-            kind="plugin_manifest",
-            changed=False,
-            ok=False,
-            error=f"failed to write file: {exc}",
-            entries_count=len(expected_entries),
-            expected_entries=expected_entries,
-            actual_entries=actual_entries,
-        )
-
-    return SkillSyncResult(
-        target_path=target_str,
-        kind="plugin_manifest",
-        changed=True,
-        ok=True,
-        entries_count=len(expected_entries),
-        expected_entries=expected_entries,
-        actual_entries=actual_entries,
-    )
 
 
 def sync_skills_surface(
@@ -555,15 +644,46 @@ def sync_skills_surface(
     check_only: bool = False,
     agents_paths: Sequence[Path | str] | None = None,
     plugin_path: Path | str | None = None,
-    include_local_ops: bool = True,
-    create_skills_key: bool = True,
+    include_local_ops: bool = False,
+    create_skills_key: bool = False,
 ) -> SkillSyncDriftReport:
-    """Sync or check all discovered skill surfaces for ``repo_root``."""
+    """Sync or check all discovered skill surfaces for ``repo_root``.
+
+    Aborts publication without modifying targets if ``repo_root`` is missing
+    or if skill discovery reports any read, parse, or validation diagnostics.
+    """
     root = Path(repo_root)
+    if not root.is_dir():
+        return SkillSyncDriftReport(
+            schema_version=SCHEMA_VERSION,
+            repo_root=str(root),
+            ok=False,
+            drifted=False,
+            check_only=check_only,
+            errors=(f"repo_root not found or not a directory: {root}",),
+        )
+
     bare_skills, slash_commands, diagnostics = _discover_skills_with_diagnostics(
         root,
         include_local_ops=include_local_ops,
     )
+
+    if diagnostics:
+        diag_errors = tuple(
+            f"{diag['source_path']}: {diag['error']}" for diag in diagnostics
+        )
+        return SkillSyncDriftReport(
+            schema_version=SCHEMA_VERSION,
+            repo_root=str(root),
+            ok=False,
+            drifted=False,
+            check_only=check_only,
+            discovered_skills=tuple(bare_skills),
+            discovered_commands=tuple(slash_commands),
+            results=(),
+            errors=diag_errors,
+            diagnostics=tuple(diagnostics),
+        )
 
     resolved_agents: list[Path]
     if agents_paths is None:
@@ -625,7 +745,7 @@ def verify_skills_sync_drift(
     *,
     agents_paths: Sequence[Path | str] | None = None,
     plugin_path: Path | str | None = None,
-    include_local_ops: bool = True,
+    include_local_ops: bool = False,
 ) -> SkillSyncDriftReport:
     """Verify skill surface sync without modifying files on disk."""
     return sync_skills_surface(

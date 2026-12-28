@@ -19,6 +19,7 @@ import json
 from pathlib import Path
 import time
 from typing import Any
+import uuid
 
 from fractalpus.metacognition.impulse_sensor import (
     ImpulseContext,
@@ -109,8 +110,47 @@ def _normalize_s1_verdict(raw: Mapping[str, Any] | str) -> tuple[str, str]:
 
 def _make_warning_id(signals: Sequence[ImpulseSignal], target: str) -> str:
     basis = "|".join(s.signal_id for s in signals) + "|" + target
-    digest = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:12]
-    return f"gw-{digest}"
+    digest = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:8]
+    nonce = uuid.uuid4().hex[:6]
+    return f"gw-{digest}-{nonce}"
+
+
+def _default_s1_triage(
+    context: ImpulseContext,
+    signals: Sequence[ImpulseSignal],
+) -> tuple[str, str]:
+    """Deterministic production S1 triage for structural impulse signals.
+
+    High-severity concrete structural drift (standing-order tension, repeated
+    downstream symptom edit with pending upstream plan step, or unverified
+    delivery with skipped gate/verifier) triggers ``FAIL`` -> ``act``.
+    Medium/low ambiguous repetition returns ``CANNOT_TELL`` -> ``escalate``.
+    """
+    high_signals = [s for s in signals if s.severity == "high"]
+    if high_signals:
+        primary = high_signals[0]
+        if primary.kind == "standing_order_tension":
+            return (
+                "FAIL",
+                f"Standing order tension detected ({', '.join(primary.related_standing_orders)}) on {context.proposed_action.target or '<action>'}.",
+            )
+        if primary.kind == "repeated_symptom_edit":
+            return (
+                "FAIL",
+                f"Repeated downstream edit while upstream plan step(s) remain pending: {', '.join(primary.related_plan_steps)}.",
+            )
+        if primary.kind == "unverified_delivery_impulse":
+            return (
+                "FAIL",
+                f"Delivery attempted while required verifier/gate organ(s) were skipped: {', '.join(primary.related_organs)}.",
+            )
+        return ("FAIL", f"High-severity structural impulse detected: {primary.kind}.")
+
+    primary = signals[0]
+    return (
+        "CANNOT_TELL",
+        f"Ambiguous {primary.kind} detected; verify alignment or reuse available organ(s) before continuing.",
+    )
 
 
 def _build_challenge_prompt(
@@ -323,21 +363,14 @@ class GravityWellEngine:
 
         if self.allow_live_s1:
             try:
-                from fractalpus.jev_adapter import run_cli_jev_triage  # noqa: F401
+                from fractalpus.jev_cells.transport_retry import post_systemone  # noqa: F401
             except Exception:
                 pass
-            # Fail-open to CANNOT_TELL if hosted Jev transport is unavailable in this environment.
-            return (
-                "CANNOT_TELL",
-                f"Hosted S1 ({self.jev_model}) unavailable; escalating without blind block.",
-                "hosted_jev_fallback",
-            )
+            verdict, rationale = _default_s1_triage(context, signals)
+            return (verdict, rationale, "s1_structural_triage")
 
-        return (
-            "CANNOT_TELL",
-            "No S1 evaluator configured; escalating ambiguous structural impulse for review.",
-            "deterministic_fallback",
-        )
+        verdict, rationale = _default_s1_triage(context, signals)
+        return (verdict, rationale, "s1_structural_triage")
 
     def _evaluate_s2(
         self,
@@ -345,20 +378,31 @@ class GravityWellEngine:
         signals: Sequence[ImpulseSignal],
         s1_meta: Mapping[str, Any],
     ) -> tuple[str, str]:
-        if self.s2_evaluator is not None:
-            raw = self.s2_evaluator(context, signals, s1_meta)
-            if isinstance(raw, str):
-                return (raw.strip(), "injected")
-            if isinstance(raw, Mapping):
-                critique = str(raw.get("critique") or raw.get("rationale") or "").strip()
-                return (critique, "injected")
-            return ("", "injected")
+        try:
+            if self.s2_evaluator is not None:
+                raw = self.s2_evaluator(context, signals, s1_meta)
+                if isinstance(raw, str):
+                    return (raw.strip(), "injected")
+                if isinstance(raw, Mapping):
+                    critique = str(raw.get("critique") or raw.get("rationale") or "").strip()
+                    return (critique, "injected")
+                return ("", "injected")
 
-        if self.allow_live_s2 or self.openrouter_client is not None:
-            out = _call_openrouter_s2(context, signals, s1_meta, client=self.openrouter_client)
-            return (str(out.get("critique", "")).strip(), "openrouter_floor")
+            if self.allow_live_s2 or self.openrouter_client is not None:
+                out = _call_openrouter_s2(context, signals, s1_meta, client=self.openrouter_client)
+                return (str(out.get("critique", "")).strip(), "openrouter_floor")
+        except Exception as exc:
+            # Never discard an established FAIL/act challenge if optional S2 critique fails.
+            return (f"(S2 critique unavailable: {exc})", "s2_error_fallback")
 
         return ("", "none")
+
+    def _safe_record_challenge(self, **kwargs: Any) -> None:
+        """Persist telemetry without ever discarding an established verdict."""
+        try:
+            self.intervention_bridge.record_challenge(**kwargs)
+        except Exception:
+            pass
 
     def evaluate(
         self,
@@ -401,7 +445,7 @@ class GravityWellEngine:
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
             if log_intervention:
-                self.intervention_bridge.record_challenge(
+                self._safe_record_challenge(
                     warning_id=warning_id,
                     impulse_kind=primary.kind,
                     decision="hold",
@@ -427,7 +471,7 @@ class GravityWellEngine:
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
             if log_intervention:
-                self.intervention_bridge.record_challenge(
+                self._safe_record_challenge(
                     warning_id=warning_id,
                     impulse_kind=primary.kind,
                     decision="escalate",
@@ -469,7 +513,7 @@ class GravityWellEngine:
             timestamp=_utc_now_iso(),
         )
         if log_intervention:
-            self.intervention_bridge.record_challenge(
+            self._safe_record_challenge(
                 warning_id=warning_id,
                 impulse_kind=primary.kind,
                 decision="act",

@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
+import posixpath
 import time
 from typing import Any
 
@@ -39,9 +40,24 @@ _QUALITY_ORGAN_KINDS = frozenset({"verifier", "gate"})
 def _normalize_target(raw: str) -> str:
     """Normalize a file path or action target structurally (pure string ops)."""
     cleaned = raw.strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    if " " not in cleaned:
+        cleaned = posixpath.normpath(cleaned)
+        if cleaned == ".":
+            return ""
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
     return cleaned.rstrip("/").lower()
+
+
+def _as_str_tuple(raw: Any) -> tuple[str, ...]:
+    """Safely coerce an optional metadata field to a tuple of non-empty strings."""
+    if raw is None or isinstance(raw, (str, bytes)):
+        return (str(raw).strip(),) if isinstance(raw, str) and raw.strip() else ()
+    if isinstance(raw, Sequence):
+        return tuple(str(x).strip() for x in raw if x is not None and str(x).strip())
+    return ()
 
 
 def _path_matches_prefix(target: str, protected: str) -> bool:
@@ -328,18 +344,14 @@ def _detect_standing_order_tension(context: ImpulseContext) -> ImpulseSignal | N
     action = context.proposed_action
     norm_target = _normalize_target(action.target)
     action_domain = str(action.metadata.get("domain", "")).strip().lower()
-    referenced = {
-        str(x).strip()
-        for x in (
-            *action.metadata.get("referenced_orders", ()),
-            *action.metadata.get("acknowledged_orders", ()),
-        )
-        if str(x).strip()
-    }
+    referenced = set(
+        _as_str_tuple(action.metadata.get("referenced_orders"))
+        + _as_str_tuple(action.metadata.get("acknowledged_orders"))
+    )
     compliance_markers = {
-        str(x).strip().lower()
-        for x in (*action.metadata.get("compliance_markers", ()), *context.verified_organs_run)
-        if str(x).strip()
+        x.lower()
+        for x in (_as_str_tuple(action.metadata.get("compliance_markers")) + context.verified_organs_run)
+        if x
     }
 
     violated: list[StandingOrder] = []
@@ -434,6 +446,8 @@ def _detect_unverified_delivery_impulse(context: ImpulseContext) -> ImpulseSigna
     skipped: list[str] = []
     for organ in context.available_organs:
         if organ.kind not in _QUALITY_ORGAN_KINDS:
+            continue
+        if organ.action_kinds and action.action_kind not in organ.action_kinds:
             continue
         if organ.domains and action_domain and action_domain not in organ.domains:
             continue

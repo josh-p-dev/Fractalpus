@@ -411,11 +411,12 @@ def test_cli_command_spec_and_subcommands(tmp_path: Path, capsys: pytest.Capture
         ]
     )
     rc_eval = args_eval.func(args_eval)
-    # Without an S1 evaluator configured, S0 structural impulse escalates cleanly (allowed=True -> rc=0).
-    assert rc_eval == 0
+    # Default production S1 triage intercepts high-severity repeated symptom edit (allowed=False -> rc=2).
+    assert rc_eval == 2
     out_eval = json.loads(capsys.readouterr().out)
     assert out_eval["ok"] is True
-    assert out_eval["decision"] == "escalate"
+    assert out_eval["decision"] == "act"
+    assert out_eval["allowed"] is False
 
     args_hist = parser.parse_args(
         ["gravity-well", "history", "--log-path", str(log_file), "--limit", "5", "--json"]
@@ -423,8 +424,134 @@ def test_cli_command_spec_and_subcommands(tmp_path: Path, capsys: pytest.Capture
     assert args_hist.func(args_hist) == 0
     out_hist = json.loads(capsys.readouterr().out)
     assert out_hist["count"] == 1
+    assert out_hist["records"][0]["decision"] == "act"
+    assert out_hist["records"][0]["impulse_kind"] == "repeated_symptom_edit"
 
     args_stats = parser.parse_args(["gravity-well", "stats", "--log-path", str(log_file), "--json"])
     assert args_stats.func(args_stats) == 0
     out_stats = json.loads(capsys.readouterr().out)
-    assert out_stats["escalations"] == 1
+    assert out_stats["challenges"] == 1
+
+
+def test_astra_pass1_regressions(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # 1. Production CLI unverified delivery -> exit 2 (blocked), aligned delivery -> exit 0.
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd")
+    gravity_well_cmd.register_parser(sub)
+    log_file = tmp_path / "gw_reg.jsonl"
+
+    args_blocked = parser.parse_args(
+        [
+            "gravity-well",
+            "evaluate",
+            "--event",
+            json.dumps(_unverified_delivery_context().to_dict()),
+            "--log-path",
+            str(log_file),
+            "--json",
+        ]
+    )
+    assert args_blocked.func(args_blocked) == 2
+    blocked_out = json.loads(capsys.readouterr().out)
+    assert blocked_out["decision"] == "act"
+    assert blocked_out["allowed"] is False
+
+    aligned_ctx = ImpulseContext(
+        proposed_action=ToolEvent(
+            tool_name="run_command",
+            action_kind="open_pr",
+            target="feat/aligned",
+            metadata={"domain": "release"},
+        ),
+        available_organs=(
+            OrganSpec(organ_id="gate:deliverable-qa", kind="gate", name="deliverable-qa", domains=("release",)),
+        ),
+        verified_organs_run=("gate:deliverable-qa",),
+    )
+    args_ok = parser.parse_args(
+        [
+            "gravity-well",
+            "evaluate",
+            "--event",
+            json.dumps(aligned_ctx.to_dict()),
+            "--log-path",
+            str(log_file),
+            "--json",
+        ]
+    )
+    assert args_ok.func(args_ok) == 0
+    ok_out = json.loads(capsys.readouterr().out)
+    assert ok_out["decision"] == "hold"
+    assert ok_out["allowed"] is True
+
+    # 2. S2 timeout/exception and telemetry write failure preserve established FAIL/act block.
+    class _BrokenBridge(InterventionBridge):
+        def record(self, entry: Any) -> Path:
+            raise OSError("disk full")
+
+    def _boom_s2(_c: Any, _s: Any, _m: Any) -> dict[str, Any]:
+        raise TimeoutError("s2 timeout")
+
+    resilient_engine = GravityWellEngine(
+        repo_root=tmp_path,
+        intervention_bridge=_BrokenBridge(repo_root=tmp_path),
+        s2_evaluator=_boom_s2,
+    )
+    res_block = resilient_engine.evaluate(_symptom_edit_context())
+    assert res_block.decision == "act"
+    assert res_block.allowed is False
+    assert res_block.s2_source == "s2_error_fallback"
+    assert res_block.challenge is not None
+
+    # 3. Duplicate resolutions for the same warning_id credit <= 1.0, never 2.0.
+    bridge = InterventionBridge(repo_root=tmp_path, log_path=tmp_path / "dedup.jsonl")
+    engine = GravityWellEngine(repo_root=tmp_path, intervention_bridge=bridge)
+    d1 = engine.evaluate(_symptom_edit_context())
+    d2 = engine.evaluate(_symptom_edit_context())
+    assert d1.challenge is not None and d2.challenge is not None
+    assert d1.warning_id != d2.warning_id  # Unique occurrence IDs for recurring events.
+
+    engine.resolve_challenge(d1.challenge, decision="pivot_to_upstream", plan_delta_detected=True)
+    engine.resolve_challenge(d1.challenge, decision="pivot_to_upstream", plan_delta_detected=True)
+    stats = bridge.compute_stats()
+    assert stats["challenges"] == 2
+    assert stats["prevented_impulses"] == 1
+    assert stats["intervention_credit_rate"] == 0.5
+
+    # 4. Path traversal docs/../src/x still matches protected src/x.
+    trav_ctx = ImpulseContext(
+        proposed_action=ToolEvent(tool_name="edit_file", action_kind="edit", target="docs/../src/x"),
+        standing_orders=(
+            StandingOrder(order_id="SO-TRAV", domain="core", statement="Protect src/x.", protected_paths=("src/x",)),
+        ),
+    )
+    trav_signals = detect_impulses(trav_ctx)
+    assert any(s.kind == "standing_order_tension" and "SO-TRAV" in s.related_standing_orders for s in trav_signals)
+
+    # 5. Audio-only gate does not flag open_pr.
+    audio_ctx = ImpulseContext(
+        proposed_action=ToolEvent(tool_name="run_command", action_kind="open_pr", target="feat/x"),
+        available_organs=(
+            OrganSpec(organ_id="gate:audio-qa", kind="gate", name="audio-qa", action_kinds=("audio",)),
+        ),
+    )
+    assert not any(s.kind == "unverified_delivery_impulse" for s in detect_impulses(audio_ctx))
+
+    # 6. Null metadata collection does not raise TypeError or drop unrelated delivery checks.
+    null_ctx = ImpulseContext(
+        proposed_action=ToolEvent(
+            tool_name="run_command",
+            action_kind="open_pr",
+            target="feat/null-meta",
+            metadata={"acknowledged_orders": None, "referenced_orders": None, "domain": "release"},
+        ),
+        standing_orders=(
+            StandingOrder(order_id="SO-REL", domain="release", statement="Ack release order."),
+        ),
+        available_organs=(
+            OrganSpec(organ_id="gate:qa", kind="gate", name="qa", domains=("release",)),
+        ),
+    )
+    null_kinds = {s.kind for s in detect_impulses(null_ctx)}
+    assert "standing_order_tension" in null_kinds
+    assert "unverified_delivery_impulse" in null_kinds

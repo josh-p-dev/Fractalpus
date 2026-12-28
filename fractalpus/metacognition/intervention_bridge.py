@@ -185,7 +185,7 @@ class InterventionBridge:
         return rows
 
     def compute_stats(self) -> dict[str, Any]:
-        """Compute SS-31 intervention effectiveness statistics."""
+        """Compute SS-31 intervention effectiveness statistics (one credit per challenge)."""
         rows = self.load_history()
         challenges = 0
         escalations = 0
@@ -194,8 +194,11 @@ class InterventionBridge:
         overrides = 0
         prevented_impulses = 0
         by_kind: dict[str, dict[str, int]] = {}
+        outstanding_challenges: set[str] = set()
+        consumed_challenges: set[str] = set()
 
         for row in rows:
+            warning_id = str(row.get("warning_id", "")).strip()
             decision = str(row.get("decision", ""))
             outcome = str(row.get("outcome", ""))
             kind = str(row.get("impulse_kind", "unknown"))
@@ -207,6 +210,8 @@ class InterventionBridge:
             if decision == "act" and outcome == "challenged":
                 challenges += 1
                 bucket["challenges"] += 1
+                if warning_id:
+                    outstanding_challenges.add(warning_id)
             elif decision == "escalate" and outcome == "escalated":
                 escalations += 1
                 bucket["escalations"] += 1
@@ -216,13 +221,21 @@ class InterventionBridge:
                 pivots += 1
                 bucket["pivots"] += 1
                 if plan_delta:
-                    prevented_impulses += 1
-                    bucket["prevented"] += 1
+                    if warning_id:
+                        if warning_id in outstanding_challenges and warning_id not in consumed_challenges:
+                            consumed_challenges.add(warning_id)
+                            prevented_impulses += 1
+                            bucket["prevented"] += 1
+                    else:
+                        prevented_impulses += 1
+                        bucket["prevented"] += 1
             elif decision == OVERRIDE_DECISION:
                 overrides += 1
                 bucket["overrides"] += 1
+                if warning_id and warning_id in outstanding_challenges:
+                    consumed_challenges.add(warning_id)
 
-        credit_rate = round(prevented_impulses / challenges, 4) if challenges > 0 else 0.0
+        credit_rate = min(1.0, round(prevented_impulses / challenges, 4)) if challenges > 0 else 0.0
         return {
             "log_path": str(self.log_path),
             "total_records": len(rows),

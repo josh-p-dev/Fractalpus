@@ -496,3 +496,192 @@ def test_specialization_overlays_installed_wheel_bus_cells_resolution(tmp_path: 
     stub_bus = stub_repo / "scripts" / "org_bus.py"
     stub_bus.write_text("# repo-local stub without bus_cells\n", encoding="utf-8")
     assert _find_bus_cells_dir(stub_repo, plugin_root, stub_bus) is None
+
+
+def test_census_rejects_missing_or_invalid_operational_credit_from_verified_effective(
+    tmp_path: Path,
+) -> None:
+    from fractalpus.octopus_ledger.census import run_organ_census
+
+    pkg = tmp_path / "fractalpus"
+    pkg.mkdir(parents=True)
+    for name in ("verified_ok", "missing_credit", "bool_credit", "zero_credit"):
+        (pkg / f"{name}.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    rows = [
+        {"organ_id": "fractalpus.verified_ok", "state": "invoked", "provenance": "live_execution", "execution_mode": "live"},
+        {"organ_id": "fractalpus.verified_ok", "state": "effective", "provenance": "live_execution", "execution_mode": "live", "detail": {"operational_credit": 1.0}},
+        {"organ_id": "fractalpus.missing_credit", "state": "invoked", "provenance": "live_execution", "execution_mode": "live"},
+        {"organ_id": "fractalpus.missing_credit", "state": "effective", "provenance": "live_execution", "execution_mode": "live", "detail": {}},
+        {"organ_id": "fractalpus.bool_credit", "state": "invoked", "provenance": "live_execution", "execution_mode": "live"},
+        {"organ_id": "fractalpus.bool_credit", "state": "effective", "provenance": "live_execution", "execution_mode": "live", "detail": {"operational_credit": True}},
+        {"organ_id": "fractalpus.zero_credit", "state": "invoked", "provenance": "live_execution", "execution_mode": "live"},
+        {"organ_id": "fractalpus.zero_credit", "state": "effective", "provenance": "live_execution", "execution_mode": "live", "detail": {"operational_credit": 0.0}},
+        # Duplicate legacy rows without event_id: row 1 synthetic_test must NOT bypass filter.
+        {"organ_id": "fractalpus.zero_credit", "state": "effective", "provenance": "synthetic_test"},
+        {"organ_id": "fractalpus.zero_credit", "state": "effective"},
+    ]
+    (ops_dir / "capability_ledger.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+
+    report = run_organ_census(tmp_path)
+    by_id = {row["organ_id"]: row for row in report["organs"]}
+    assert by_id["fractalpus.verified_ok"]["operational_credit"] == 1.0
+    assert by_id["fractalpus.missing_credit"]["operational_credit"] == 0.0
+    assert by_id["fractalpus.bool_credit"]["operational_credit"] == 0.0
+    assert by_id["fractalpus.zero_credit"]["operational_credit"] == 0.0
+    assert by_id["fractalpus.zero_credit"]["effective"] == 2
+
+
+def test_plumbing_receipts_and_zero_seeded_day0_do_not_inflate_effectiveness(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import io
+    import sys
+
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import org_bus
+
+    # Warm up lazy circuit registration before pointing FRACTALPUS_OPS_DIR at ops_dir
+    # so only permit acquire, plumbing GetConversation RPC, and 0-seed day0 receipts are captured.
+    org_bus.get_cs_circuit_registry()
+
+    from fractalpus.bus_cells import cs_transport_cell
+    from fractalpus.infra.resilience import CircuitRegistry
+    from fractalpus.octopus_bootstrap import day0
+    from fractalpus.octopus_ledger.census import run_organ_census
+    from fractalpus.octopus_ledger.emitter import read_ledger_events
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    # 1. CircuitRegistry permit acquisition is plumbing, never effective.
+    reg = CircuitRegistry()
+    permit = reg.acquire("conversation_service", key="GetConversation")
+    assert permit is not None
+
+    # 2. Pure plumbing RPC read (GetConversation) is non-effective and NOT a crash.
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:9")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "test-csrf-placeholder")
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: Any) -> bool:
+            return False
+
+    monkeypatch.setattr(
+        cs_transport_cell.urllib.request,
+        "urlopen",
+        lambda *_a, **_kw: _FakeResp(b'{"conversation": {}}'),
+    )
+    resp = cs_transport_cell.call_cs("GetConversation", {"conversationId": "00000000-0000-0000-0000-000000000001"})
+    assert resp == {"conversation": {}}
+
+    # 3. 0-seeded smartscripts_seed in day0 emits honest non-effective receipts only.
+    written = day0._emit_ledger_receipts(
+        tmp_path,
+        "day0-zero-seed",
+        [("smartscripts_seed", "smartscript", 1.5, {"seeded": [], "preserved": ["pulse"]})],
+    )
+    assert written == 2
+
+    events = read_ledger_events(ops_dir=ops_dir)
+    assert events
+    assert [e for e in events if e["event_type"] == "effective"] == []
+
+    permit_events = [
+        e for e in events
+        if e["organ_id"] == "fractalpus.infra.resilience"
+        and e["detail"].get("action") == "acquire_permit"
+    ]
+    assert permit_events
+    assert permit_events[0]["event_type"] != "effective"
+    assert permit_events[0]["detail"]["operational_credit"] == 0.0
+    assert permit_events[0]["detail"]["plumbing"] is True
+    assert permit_events[0]["execution_mode"] == "live"
+
+    rpc_events = [
+        e for e in events
+        if e["organ_id"] == "fractalpus.bus_cells.cs_transport_cell"
+        and e["detail"].get("action") == "call_cs"
+    ]
+    assert rpc_events
+    assert rpc_events[0]["event_type"] != "effective"
+    assert rpc_events[0]["detail"]["operational_credit"] == 0.0
+    assert rpc_events[0]["detail"]["plumbing"] is True
+    assert rpc_events[0]["detail"]["decision_effect"]["crash_count"] == 0
+
+    seed_events = [e for e in events if e["capability_id"] == "smartscripts_seed"]
+    assert {e["state"] for e in seed_events} == {"available", "enabled"}
+    assert all(e["effectiveness_state"] == "attempted" for e in seed_events)
+    assert all(e["operational_credit"] == 0.0 for e in seed_events)
+
+    # 4. Census ignores plumbing receipts for effectiveness uplift.
+    report = run_organ_census(tmp_path)
+    assert report["ledger_summary"]["effective_events"] == 0
+    assert report["counts"]["effective_live"] == 0
+
+
+def test_private_helpers_excluded_from_backlog_and_active_organs_reconcile_closed(
+    tmp_path: Path,
+) -> None:
+    from fractalpus.effective_work import load_integration_backlog, upsert_integration_backlog
+    from fractalpus.octopus_ledger.census import run_organ_census
+
+    for rel in (
+        "fractalpus/_private_helper.py",
+        "fractalpus/sub_private/_internal.py",
+        "fractalpus/active_organ.py",
+        "fractalpus/invoked_organ.py",
+        "fractalpus/open_organ.py",
+    ):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("VALUE = 1\n", encoding="utf-8")
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    upsert_integration_backlog(
+        ops_dir,
+        [
+            {"organ_id": "fractalpus._private_helper", "kind": "python_module", "rel_path": "fractalpus/_private_helper.py"},
+            {"organ_id": "fractalpus.active_organ", "kind": "python_module", "rel_path": "fractalpus/active_organ.py"},
+            {"organ_id": "fractalpus.invoked_organ", "kind": "python_module", "rel_path": "fractalpus/invoked_organ.py"},
+            {"item_id": "subsystem:fractalpus.sub_private", "organ_id": "fractalpus.sub_private", "kind": "subsystem"},
+        ],
+        source="census",
+    )
+    ledger_rows = [
+        {"organ_id": "fractalpus.active_organ", "state": "invoked", "provenance": "live_execution", "execution_mode": "live"},
+        {"organ_id": "fractalpus.active_organ", "state": "effective", "provenance": "live_execution", "execution_mode": "live", "detail": {"operational_credit": 1.0}},
+        {"organ_id": "fractalpus.invoked_organ", "state": "invoked", "provenance": "live_execution", "execution_mode": "live"},
+    ]
+    (ops_dir / "capability_ledger.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in ledger_rows) + "\n", encoding="utf-8"
+    )
+
+    report = run_organ_census(tmp_path)
+    gap_ids = {g["organ_id"] for g in report["integration_gaps"]}
+    assert "fractalpus._private_helper" not in gap_ids
+    assert "fractalpus.sub_private._internal" not in gap_ids
+    sub_gap_ids = {g["item_id"] for g in report["unwired_subsystem_gaps"]}
+    assert "subsystem:fractalpus.sub_private" not in sub_gap_ids
+
+    backlog = load_integration_backlog(ops_dir)["entries"]
+    assert "fractalpus._private_helper" not in backlog
+    assert "fractalpus.sub_private._internal" not in backlog
+    assert backlog["subsystem:fractalpus.sub_private"]["status"] == "resolved"
+    assert backlog["fractalpus.active_organ"]["status"] == "resolved"
+    assert backlog["fractalpus.invoked_organ"]["status"] == "resolved"
+    assert backlog["fractalpus.open_organ"]["status"] == "open"
+    assert backlog["fractalpus.open_organ"]["operational_credit"] == 0.0
+    assert backlog["fractalpus.open_organ"]["compost_eligible"] is False

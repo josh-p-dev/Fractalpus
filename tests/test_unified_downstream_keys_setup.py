@@ -192,42 +192,53 @@ def test_select_provider_route_all_five_modes() -> None:
     # 1. floor
     floor = select_provider_route(task_kind="bulk_logs")
     assert floor["mode"] == "floor"
-    assert floor["provider"]["sort"] == "price"
-    assert floor["provider"]["max_price"] == {"prompt": 0.05, "completion": 0.30}
-    assert floor["reasoning"] == {"effort": "none"}
+    assert floor["provider"] == {"sort": "price", "allow_fallbacks": True}
+    assert floor["reasoning"] is None
     assert floor["base_url"] == OPENROUTER_BASE_URL
 
-    # 2. balanced (default) with Ultrafast spike guard
+    # 2. balanced (default) — price-sorted with zero reasoning or max_price caps
     balanced = select_provider_route(task_kind="humanizer")
     assert balanced["mode"] == "balanced"
-    assert balanced["provider"]["require_parameters"] is True
-    assert balanced["provider"]["max_price"] == {"prompt": 0.16, "completion": 0.65}
-    assert balanced["reasoning"] == {"effort": "none"}
+    assert balanced["provider"] == {"sort": "price", "allow_fallbacks": True}
+    assert balanced["reasoning"] is None
 
-    # 3. nitro (by task kind and by latency budget <= 600ms)
-    nitro_task = select_provider_route(task_kind="interactive_hook")
-    assert nitro_task["mode"] == "nitro"
-    assert nitro_task["provider"]["sort"] == "throughput"
-    nitro_lat = select_provider_route(task_kind="general", latency_budget_ms=500)
-    assert nitro_lat["mode"] == "nitro"
+    # 3. interactive_hook & low latency budget default to price-sorted floor;
+    # nitro requires explicit_nitro_override
+    hook_task = select_provider_route(task_kind="interactive_hook")
+    assert hook_task["mode"] == "floor"
+    assert hook_task["provider"] == {"sort": "price", "allow_fallbacks": True}
+    assert hook_task["reasoning"] is None
+    lat_task = select_provider_route(task_kind="general", latency_budget_ms=500)
+    assert lat_task["mode"] == "floor"
+    assert lat_task["provider"] == {"sort": "price", "allow_fallbacks": True}
+    explicit_nitro = select_provider_route(task_kind="explicit_nitro_override")
+    assert explicit_nitro["mode"] == "nitro"
+    assert explicit_nitro["provider"] == {"sort": "throughput", "allow_fallbacks": True}
+    assert explicit_nitro["reasoning"] is None
 
     # 4. deep_reasoning
     deep = select_provider_route(task_kind="root_cause_forensics")
     assert deep["mode"] == "deep_reasoning"
     assert deep["reasoning"] == {"effort": "high"}
+    assert deep["provider"]["sort"] == "price"
     assert deep["provider"]["require_parameters"] is True
     deep_flag = select_provider_route(task_kind="general", needs_reasoning=True)
     assert deep_flag["mode"] == "deep_reasoning"
+    assert deep_flag["provider"]["sort"] == "price"
 
     # 5. privacy_strict & eu_in_region
     priv = select_provider_route(task_kind="general", privacy_mode="privacy_strict")
     assert priv["mode"] == "privacy_strict"
+    assert priv["provider"]["sort"] == "price"
     assert priv["provider"]["data_collection"] == "deny"
+    assert priv["reasoning"] is None
     assert priv["base_url"] == OPENROUTER_BASE_URL
 
     eu = select_provider_route(task_kind="general", privacy_mode="eu_in_region")
     assert eu["mode"] == "eu_in_region"
+    assert eu["provider"]["sort"] == "price"
     assert eu["provider"]["data_collection"] == "deny"
+    assert eu["reasoning"] is None
     assert eu["base_url"] == EU_OPENROUTER_BASE_URL
 
 

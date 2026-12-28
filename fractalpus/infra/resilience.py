@@ -266,6 +266,8 @@ def _emit_resilience_decision_effect(
     receipt_id: str,
     effective: bool = True,
     crashed: bool = False,
+    plumbing: bool = False,
+    execution_mode: str = "live",
     consumer_id: str = _CONSUMER_ID,
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
@@ -274,6 +276,14 @@ def _emit_resilience_decision_effect(
         from fractalpus.octopus_ledger.emitter import record_organ_activation
     except Exception:
         return None
+    eff_detail: dict[str, Any] = {"action": action, **(detail or {})}
+    if plumbing:
+        effective = False
+        eff_detail["plumbing"] = True
+        eff_detail["operational_credit"] = 0.0
+    effectiveness_state = "outcome_verified" if effective else "executed"
+    eff_detail["execution_mode"] = execution_mode
+    eff_detail["effectiveness_state"] = effectiveness_state
     contract = {
         "schema_version": "DecisionContractV1",
         "producer_id": _ORGAN_ID,
@@ -286,6 +296,8 @@ def _emit_resilience_decision_effect(
         "producer_id": _ORGAN_ID,
         "claimed_state": "EFFECTIVE" if effective else "INVOKED",
         "provenance": "live_execution",
+        "execution_mode": execution_mode,
+        "effectiveness_state": effectiveness_state,
         "crash_count": 1 if crashed else 0,
         "behavioral_delta": {
             "changed": bool(effective),
@@ -303,7 +315,7 @@ def _emit_resilience_decision_effect(
             provenance="live_execution",
             decision_contract=contract,
             decision_effect=effect,
-            detail={"action": action, **(detail or {})},
+            detail=eff_detail,
             ops_dir=None,
         )
     except Exception:
@@ -681,12 +693,15 @@ class CircuitRegistry:
             before=prev_state.value,
             after=f"permit:{permit.state_at_acquire.value}",
             receipt_id=f"permit:{name}:{permit.state_at_acquire.value}",
-            effective=True,
+            effective=False,
+            plumbing=True,
             detail={
                 "circuit": name,
                 "key": key,
                 "state": permit.state_at_acquire.value,
                 "transitioned": prev_state is not permit.state_at_acquire,
+                "plumbing": True,
+                "operational_credit": 0.0,
             },
         )
         return permit

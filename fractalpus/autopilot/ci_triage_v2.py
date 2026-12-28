@@ -10,6 +10,7 @@ a focused 1-hop ``ci-triage-sniper`` on the PR's existing worktree.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -21,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from fractalpus.bus_io import file_lock
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 FAILURE_FAMILIES: tuple[str, ...] = (
@@ -30,6 +32,43 @@ FAILURE_FAMILIES: tuple[str, ...] = (
     "merge_conflict",
     "infra_flake",
 )
+
+FAILURE_FAMILY_CRITERIA: dict[str, str] = {
+    "isolated_test_failure": (
+        "Failing unit/integration test, assertion error, or broken import/module path."
+    ),
+    "static_lint_or_guard": (
+        "Static analysis failure: ruff/flake8/black lint, mypy/pyright/tsc type error, "
+        "hygiene check, or anti-theater guard violation."
+    ),
+    "missing_env_unkeyed_ci": (
+        "Missing API key, secret, or required environment variable in unkeyed CI."
+    ),
+    "merge_conflict": (
+        "Git merge conflict markers or automatic merge failure against target branch."
+    ),
+    "infra_flake": (
+        "Transient CI runner, network, TLS, rate-limit, or 502/503 infrastructure flake."
+    ),
+}
+
+_FAMILY_DIRECTIVES: dict[str, str] = {
+    "isolated_test_failure": (
+        "Reproduce the failing pytest/test case locally, fix the root cause, and push a clean commit."
+    ),
+    "static_lint_or_guard": (
+        "Fix the reported lint, type, formatting, hygiene, or anti-theater guard violation and re-verify locally."
+    ),
+    "missing_env_unkeyed_ci": (
+        "Ensure tests/code gracefully skip or fall back when optional secrets are absent in unkeyed CI."
+    ),
+    "merge_conflict": (
+        "Rebase or merge origin/main into the PR branch and resolve all conflict markers."
+    ),
+    "infra_flake": (
+        "Confirm transient CI runner/network flake; rerun failed job if no code regression exists."
+    ),
+}
 
 DETERMINISTIC_CI_CATEGORIES: tuple[str, ...] = (
     "lint",
@@ -298,11 +337,185 @@ def extract_run_and_job_ids(details_url: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _extract_jev_family_choice(answer: Any) -> str | None:
+    """Extract the chosen CI failure family from a ``JevDecision.answer`` payload."""
+    if not isinstance(answer, Mapping):
+        return None
+    answers_node = answer.get("answers")
+    if answers_node is None:
+        answers_node = answer
+
+    entry: Any = None
+    if isinstance(answers_node, Mapping):
+        entry = answers_node.get("family")
+    elif isinstance(answers_node, Sequence) and not isinstance(answers_node, (str, bytes)):
+        for item in answers_node:
+            if isinstance(item, Mapping) and str(item.get("id") or "") == "family":
+                entry = item
+                break
+
+    pick: Any = None
+    if isinstance(entry, str):
+        pick = entry
+    elif isinstance(entry, Mapping):
+        if "choice" in entry:
+            pick = entry["choice"]
+        elif "answer" in entry:
+            pick = entry["answer"]
+        elif isinstance(entry.get("probabilities"), Mapping) and entry["probabilities"]:
+            numeric_probs = [
+                (str(k), float(v))
+                for k, v in entry["probabilities"].items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            ]
+            if numeric_probs:
+                pick = max(numeric_probs, key=lambda kv: kv[1])[0]
+
+    if isinstance(pick, str):
+        candidate = pick.strip()
+        if candidate in FAILURE_FAMILIES:
+            return candidate
+    return None
+
+
+def _is_accepted_dispatch_entry(entry: Any) -> bool:
+    """Return True only for persisted dispatch records whose launch actually succeeded."""
+    if not isinstance(entry, Mapping):
+        return False
+    if entry.get("launch_accepted") is False:
+        return False
+    rc = entry.get("returncode", 0)
+    return not isinstance(rc, bool) and rc == 0
+
+
+def _emit_ci_triage_decision_effect(
+    *,
+    before: str,
+    after: str,
+    changed: bool,
+    receipt_id: str,
+    check_name: str,
+    ops_dir: Path | None = None,
+) -> None:
+    """Record a fail-open DecisionEffectV1 receipt when Jev classification runs."""
+    if ops_dir is None:
+        return
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return
+    organ_id = "fractalpus.autopilot.ci_triage_v2"
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": "autopilot.ci_triage_v2.dispatch",
+        "activation_mechanism": "fractalpus.autopilot.ci_triage_v2:classify_failure",
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if changed else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 0,
+        "behavioral_delta": {
+            "changed": bool(changed),
+            "before": str(before),
+            "after": str(after),
+            "receipt_id": str(receipt_id),
+        },
+    }
+    try:
+        record_organ_activation(
+            organ_id,
+            phase="ci_triage:jev_classify",
+            invoked=True,
+            effective=bool(changed),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail={"check_name": check_name, "before": before, "after": after},
+            ops_dir=ops_dir,
+        )
+    except Exception:
+        pass
+
+
+def _sanitize_sniper_files(
+    suspect_files: Sequence[str],
+    *,
+    max_files: int = 20,
+) -> list[str]:
+    """Sanitize suspect paths into 1..max_files valid repo-relative POSIX paths."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    limit = max(1, int(max_files))
+    for raw_path in suspect_files:
+        norm = str(raw_path).strip().replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if not norm or norm.startswith("/") or ".." in Path(norm).parts:
+            continue
+        if len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha():
+            continue
+        norm = norm.rstrip("/")
+        if not norm or norm.lower() in seen:
+            continue
+        seen.add(norm.lower())
+        cleaned.append(norm)
+        if len(cleaned) >= limit:
+            break
+    return cleaned or ["README.md"]
+
+
+def build_ci_triage_sniper_cmd(
+    *,
+    pr_number: Any,
+    head_sha: str,
+    check_name: str,
+    brief_md_path: Path,
+    repo_root: Path,
+    worktree: str | None = None,
+    suspect_files: Sequence[str] = (),
+    sniper_max_files: int = 20,
+    parent_cid: str = "",
+) -> list[str]:
+    """Build a parser-valid ``fractalpus bus launch-sniper`` argv matching ``rescue.py``."""
+    safe_sha = re.sub(r"[^A-Za-z0-9_.-]+", "", str(head_sha)[:12]) or "unknown"
+    safe_pr = re.sub(r"[^A-Za-z0-9_.-]+", "", str(pr_number)) or "0"
+    slot = f"ci-triage-pr-{safe_pr}-{safe_sha}"[:48]
+    title = f"[CI-TRIAGE-SNIPER] PR #{pr_number} ({check_name})"
+    target_root = str(worktree) if worktree else str(repo_root)
+    sniper_files = _sanitize_sniper_files(suspect_files, max_files=sniper_max_files)
+
+    cmd = [
+        "fractalpus",
+        "bus",
+        "launch-sniper",
+        "--slot",
+        slot,
+        "--title",
+        title,
+        "--brief-file",
+        str(brief_md_path),
+        "--repo-root",
+        target_root,
+    ]
+    for sf in sniper_files:
+        cmd.extend(["--sniper-file", sf])
+    cmd.append("--no-gh-issue")
+    clean_parent = str(parent_cid or "").strip()
+    if clean_parent:
+        cmd.extend(["--parent-cid", clean_parent])
+    return cmd
+
+
 def classify_failure(
     log_text: str,
     *,
     check_name: str = "",
     use_jev: bool = True,
+    ops_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Classify a CI failure log into canonical failure family and deterministic category.
 
@@ -408,14 +621,15 @@ def classify_failure(
         directive = "Reproduce the failing pytest/test case locally, fix the root cause, and push a clean commit."
 
     used_jev = False
-    if use_jev and os.environ.get("JEV_API_KEY"):
+    deterministic_family = family
+    if use_jev and (os.environ.get("JEV_API_KEY") or os.environ.get("SYSTEMONE_API_KEY")):
         try:
             from fractalpus import jev_adapter
 
             state = {
                 "task": "ci_failure_classification",
                 "check_name": check_name,
-                "deterministic_family": family,
+                "deterministic_family": deterministic_family,
                 "deterministic_category": deterministic_category,
                 "log_tail": log_text[-1500:],
             }
@@ -423,8 +637,10 @@ def classify_failure(
                 {
                     "id": "family",
                     "type": "choice",
-                    "choices": list(FAILURE_FAMILIES),
-                    "instructions": "Select the most accurate root-cause failure family for this CI log.",
+                    "criteria": dict(FAILURE_FAMILY_CRITERIA),
+                    "instructions": (
+                        "Select the most accurate root-cause failure family for this CI log."
+                    ),
                 }
             ]
             decision = jev_adapter.ask_pack(
@@ -435,11 +651,23 @@ def classify_failure(
                 emit_receipt=True,
             )
             if getattr(decision, "status", None) == "ok":
-                answers = getattr(decision, "answers", {}) or {}
-                jev_family = answers.get("family")
+                jev_family = _extract_jev_family_choice(getattr(decision, "answer", None))
                 if jev_family in FAILURE_FAMILIES:
-                    family = str(jev_family)
+                    jev_changed = jev_family != family
+                    if jev_changed:
+                        family = jev_family
+                        directive = _FAMILY_DIRECTIVES.get(family, directive)
                     used_jev = True
+                    _emit_ci_triage_decision_effect(
+                        before=deterministic_family,
+                        after=family,
+                        changed=jev_changed,
+                        receipt_id=str(
+                            getattr(decision, "call_id", None) or f"jev:{check_name or 'ci'}"
+                        ),
+                        check_name=check_name,
+                        ops_dir=ops_dir,
+                    )
         except Exception:
             used_jev = False
 
@@ -490,7 +718,9 @@ class CITriageSniperV2:
             check=False,
         )
 
-    def _find_worktree_for_branch(self, branch_name: str) -> str | None:
+    def _find_worktree_for_branch(
+        self, branch_name: str, *, expected_head_sha: str = ""
+    ) -> str | None:
         assert self.subprocess_runner is not None
         if not branch_name:
             return None
@@ -500,11 +730,20 @@ class CITriageSniperV2:
         if proc.returncode != 0:
             return None
         current_wt: str | None = None
+        current_head: str = ""
         target_ref = f"refs/heads/{branch_name}"
+        want_sha = expected_head_sha.strip().lower()
         for line in proc.stdout.splitlines():
             if line.startswith("worktree "):
                 current_wt = line.split(" ", 1)[1].strip()
+                current_head = ""
+            elif line.startswith("HEAD "):
+                current_head = line.split(" ", 1)[1].strip().lower()
             elif line.startswith("branch ") and line.split(" ", 1)[1].strip() == target_ref:
+                if want_sha and current_head and not (
+                    current_head.startswith(want_sha) or want_sha.startswith(current_head)
+                ):
+                    continue
                 return current_wt
         return None
 
@@ -672,7 +911,20 @@ class CITriageSniperV2:
         assert self.state_path is not None
         assert self.subprocess_runner is not None
 
+        lock_ctx = (
+            contextlib.nullcontext()
+            if self.dry_run
+            else file_lock(self.state_path, timeout_s=30.0)
+        )
+        with lock_ctx:
+            return self._run_once_locked()
+
+    def _run_once_locked(self) -> dict[str, Any]:
+        assert self.state_path is not None
+        assert self.subprocess_runner is not None
+
         now = self.clock()
+        effect_ops_dir: Path | None = None if self.dry_run else (self.repo_root / ".ops")
         state: dict[str, Any] = _read_json(
             self.state_path,
             {"dispatched": {}, "open_incidents": {}, "mttg_history": []},
@@ -711,7 +963,7 @@ class CITriageSniperV2:
             check_name = str(first_fail.get("name") or first_fail.get("context") or "ci-check")
             dedupe_key = f"{pr_number}:{head_sha}"
 
-            if dedupe_key in dispatched:
+            if dedupe_key in dispatched and _is_accepted_dispatch_entry(dispatched.get(dedupe_key)):
                 if pr_key not in open_incidents:
                     details_url = str(first_fail.get("detailsUrl") or first_fail.get("targetUrl") or "")
                     run_id, job_id = extract_run_and_job_ids(details_url)
@@ -720,6 +972,7 @@ class CITriageSniperV2:
                         log_snippet,
                         check_name=check_name,
                         use_jev=self.use_jev,
+                        ops_dir=effect_ops_dir,
                     )
                     open_incidents[pr_key] = {
                         "pr_number": pr_number,
@@ -738,6 +991,7 @@ class CITriageSniperV2:
                 log_snippet,
                 check_name=check_name,
                 use_jev=self.use_jev,
+                ops_dir=effect_ops_dir,
             )
             if pr_key not in open_incidents:
                 open_incidents[pr_key] = {
@@ -749,7 +1003,7 @@ class CITriageSniperV2:
                     "check_name": check_name,
                 }
 
-            worktree = self._find_worktree_for_branch(branch)
+            worktree = self._find_worktree_for_branch(branch, expected_head_sha=head_sha)
             sniper_max_files = resolve_sniper_max_files(self.repo_root)
             suspect_files, truncated_count = extract_suspect_files(
                 log_snippet,
@@ -773,29 +1027,19 @@ class CITriageSniperV2:
                 "created_at": _utc_iso(now),
             }
 
-            suspect_summary = ", ".join(suspect_files) if suspect_files else "none detected"
-            prompt = (
-                f"[CI-TRIAGE-SNIPER] PR #{pr_number} ({branch} @ {head_sha[:12]}) "
-                f"failed check '{check_name}' "
-                f"[{classification['family']} / {classification['deterministic_category']}].\n"
-                f"Directive: {classification['directive']}\n"
-                f"Brief: {brief_md_path}\n"
-                f"Suspect files (<= {sniper_max_files}): {suspect_summary}\n"
-                f"Failure trace:\n{log_excerpt}"
+            cmd = build_ci_triage_sniper_cmd(
+                pr_number=pr_number,
+                head_sha=head_sha,
+                check_name=check_name,
+                brief_md_path=brief_md_path,
+                repo_root=self.repo_root,
+                worktree=worktree,
+                suspect_files=suspect_files,
+                sniper_max_files=sniper_max_files,
             )
-            cmd = [
-                "fractalpus",
-                "bus",
-                "launch-sniper",
-                "--role",
-                "ci-triage-sniper",
-                "--prompt",
-                prompt,
-            ]
-            if worktree:
-                cmd.extend(["--worktree", worktree])
 
             rc = 0
+            launch_accepted = False
             comms_receipts: list[dict[str, Any]] = []
             if not self.dry_run:
                 self._write_sniper_brief(
@@ -804,29 +1048,31 @@ class CITriageSniperV2:
                     payload=brief_payload,
                 )
                 rc = self.subprocess_runner(cmd).returncode
-                comms_receipts = self._emit_comms_alerts(
-                    pr_number=pr_number,
-                    head_sha=head_sha,
-                    branch=branch,
-                    check_name=check_name,
-                    family=classification["family"],
-                    deterministic_category=classification["deterministic_category"],
-                    brief_path=str(brief_md_path),
-                    suspect_files=suspect_files,
-                    sniper_max_files=sniper_max_files,
-                )
-                dispatched[dedupe_key] = {
-                    "pr_number": pr_number,
-                    "head_sha": head_sha,
-                    "family": classification["family"],
-                    "deterministic_category": classification["deterministic_category"],
-                    "check_name": check_name,
-                    "brief_path": str(brief_md_path),
-                    "suspect_files": suspect_files,
-                    "sniper_max_files": sniper_max_files,
-                    "dispatched_at": _utc_iso(now),
-                    "returncode": rc,
-                }
+                launch_accepted = rc == 0
+                if launch_accepted:
+                    comms_receipts = self._emit_comms_alerts(
+                        pr_number=pr_number,
+                        head_sha=head_sha,
+                        branch=branch,
+                        check_name=check_name,
+                        family=classification["family"],
+                        deterministic_category=classification["deterministic_category"],
+                        brief_path=str(brief_md_path),
+                        suspect_files=suspect_files,
+                        sniper_max_files=sniper_max_files,
+                    )
+                    dispatched[dedupe_key] = {
+                        "pr_number": pr_number,
+                        "head_sha": head_sha,
+                        "family": classification["family"],
+                        "deterministic_category": classification["deterministic_category"],
+                        "check_name": check_name,
+                        "brief_path": str(brief_md_path),
+                        "suspect_files": suspect_files,
+                        "sniper_max_files": sniper_max_files,
+                        "dispatched_at": _utc_iso(now),
+                        "returncode": rc,
+                    }
                 self._record_merkle(
                     {
                         "action": "dispatch_ci_triage_sniper",
@@ -841,6 +1087,7 @@ class CITriageSniperV2:
                         "sniper_max_files": sniper_max_files,
                         "used_jev": bool(classification["used_jev"]),
                         "returncode": rc,
+                        "launch_accepted": launch_accepted,
                     }
                 )
 
@@ -862,6 +1109,8 @@ class CITriageSniperV2:
                 "used_jev": classification["used_jev"],
                 "dry_run": self.dry_run,
                 "returncode": rc,
+                "launch_accepted": launch_accepted,
+                "cmd": cmd,
             }
             self._emit(event)
             actions.append(event)

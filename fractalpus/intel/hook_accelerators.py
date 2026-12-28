@@ -14,11 +14,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import hashlib
-import importlib
 import json
 import os
 from pathlib import Path
 import re
+import tempfile
 import urllib.error
 import urllib.request
 import uuid
@@ -306,6 +306,57 @@ def redact_for_egress(text: str) -> str:
     return out
 
 
+def _resolve_default_cache_dir(ops_dir: str | Path | None = None) -> Path | None:
+    """Resolve persistent SHA-256 disk cache dir across short-lived hook subprocesses."""
+    explicit_ops: Path | None = None
+    if ops_dir is not None:
+        try:
+            cand = Path(ops_dir)
+            if cand.is_dir():
+                explicit_ops = cand
+        except Exception:
+            pass
+    if explicit_ops is None:
+        env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+        if env_ops:
+            try:
+                cand = Path(env_ops)
+                if cand.is_dir():
+                    explicit_ops = cand
+            except Exception:
+                pass
+    if explicit_ops is not None:
+        return explicit_ops / "intel_cache" / "hook_accelerators"
+
+    # Hermetic isolation inside pytest unless caller provided ops_dir / cache_dir / opt-in env.
+    if (
+        os.environ.get("PYTEST_CURRENT_TEST")
+        and os.environ.get("FRACTALPUS_ALLOW_GLOBAL_DISK_CACHE_IN_PYTEST", "").strip() != "1"
+    ):
+        return None
+
+    resolved_ops = _resolve_existing_ops_dir(None)
+    if resolved_ops is not None:
+        return resolved_ops / "intel_cache" / "hook_accelerators"
+    return Path(tempfile.gettempdir()) / "fractalpus_hook_acc_cache"
+
+
+def _default_floor_provider() -> dict[str, Any]:
+    """Return universal price-sorted OpenRouter provider routing config."""
+    try:
+        from fractalpus.intel.provider_router import select_provider_route
+
+        provider = select_provider_route(
+            task_kind="interactive_hook",
+            auto_provider_routing=True,
+        ).get("provider")
+        if isinstance(provider, Mapping):
+            return dict(provider)
+    except Exception:
+        pass
+    return {"sort": "price", "allow_fallbacks": True}
+
+
 def _call_embedded_openrouter(
     prompt: str,
     *,
@@ -318,72 +369,22 @@ def _call_embedded_openrouter(
     ops_dir: str | Path | None = None,
     action: str = "hook_accelerator",
 ) -> str | None:
-    """Invoke embedded OpenRouter via optional ``openrouter_client`` or pure-stdlib HTTP."""
+    """Invoke embedded OpenRouter with universal price-sorted provider routing (zero caps)."""
     if not api_key or is_embedded_llm_disabled():
         return None
 
     resolved_ops = _resolve_existing_ops_dir(ops_dir)
     base_url_custom = bool(base_url)
 
-    # Optional dynamic integration with Y-1's openrouter_client when no custom base_url override.
-    if base_url is None:
-        try:
-            client_mod = importlib.import_module("fractalpus.intel.openrouter_client")
-            chat_fn = getattr(client_mod, "chat_completion", None) or getattr(
-                client_mod, "complete_text", None
-            )
-            if callable(chat_fn):
-                res = chat_fn(
-                    prompt=prompt,
-                    system_prompt=system_prompt,
-                    model=model,
-                    api_key=api_key,
-                    timeout_seconds=timeout_seconds,
-                    max_tokens=max_tokens,
-                )
-                txt_out = ""
-                in_tok: int | None = None
-                out_tok: int | None = None
-                if isinstance(res, str) and res.strip():
-                    txt_out = res.strip()
-                elif isinstance(res, Mapping):
-                    txt = res.get("text") or res.get("content")
-                    if isinstance(txt, str) and txt.strip():
-                        txt_out = txt.strip()
-                    usage = res.get("usage")
-                    if isinstance(usage, Mapping):
-                        raw_in = usage.get("prompt_tokens")
-                        if raw_in is None:
-                            raw_in = usage.get("input_tokens")
-                        raw_out = usage.get("completion_tokens")
-                        if raw_out is None:
-                            raw_out = usage.get("output_tokens")
-                        if isinstance(raw_in, int) and raw_in >= 0:
-                            in_tok = raw_in
-                        if isinstance(raw_out, int) and raw_out >= 0:
-                            out_tok = raw_out
-                if txt_out:
-                    if resolved_ops is not None:
-                        _meter_embedded_openrouter_call(
-                            resolved_ops,
-                            action=action,
-                            model=model,
-                            input_tokens=in_tok if in_tok is not None else max(1, len(prompt) // 4),
-                            output_tokens=out_tok if out_tok is not None else max(1, len(txt_out) // 4),
-                            base_url_custom=False,
-                        )
-                    return txt_out
-        except Exception:
-            pass
-
     url = (base_url or os.environ.get("FRACTALPUS_OPENROUTER_URL") or DEFAULT_OPENROUTER_URL).strip()
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ],
         "temperature": 0.1,
+        "provider": _default_floor_provider(),
     }
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
@@ -534,8 +535,16 @@ def summarize_spooled_output(
         return out
 
     disk_cache_path: Path | None = None
-    if cache_dir is not None:
-        disk_cache_path = Path(cache_dir) / f"{sha256}.semantic.json"
+    effective_cache_dir: Path | None
+    if cache_dir is None:
+        effective_cache_dir = _resolve_default_cache_dir(ops_dir)
+    elif isinstance(cache_dir, str) and not cache_dir.strip():
+        effective_cache_dir = None
+    else:
+        effective_cache_dir = Path(cache_dir)
+
+    if effective_cache_dir is not None:
+        disk_cache_path = effective_cache_dir / f"{sha256}.semantic.json"
         if disk_cache_path.is_file():
             try:
                 cached = json.loads(disk_cache_path.read_text(encoding="utf-8"))
@@ -591,7 +600,11 @@ def summarize_spooled_output(
             if disk_cache_path is not None:
                 try:
                     disk_cache_path.parent.mkdir(parents=True, exist_ok=True)
-                    disk_cache_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+                    tmp_path = disk_cache_path.with_name(
+                        f"{disk_cache_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+                    )
+                    tmp_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+                    os.replace(tmp_path, disk_cache_path)
                 except OSError:
                     pass
             return result

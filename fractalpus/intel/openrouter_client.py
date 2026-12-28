@@ -405,7 +405,7 @@ class OpenRouterClient:
         self.daily_budget_usd: float | None = normalize_daily_budget_usd(daily_budget_usd)
         self._auto_provider_routing_explicit: bool = auto_provider_routing is not None
         self.auto_provider_routing: bool = (
-            bool(auto_provider_routing) if auto_provider_routing is not None else False
+            bool(auto_provider_routing) if auto_provider_routing is not None else True
         )
         self._accounting_lock = threading.Lock()
         self._reserved_usd: float = 0.0
@@ -644,6 +644,7 @@ class OpenRouterClient:
             provider = select_provider_route(
                 daily_budget_usd=self.daily_budget_usd,
                 auto_provider_routing=True,
+                require_parameters=bool(tools or response_format or reasoning),
             )["provider"]
         if provider is not None:
             payload["provider"] = dict(provider)
@@ -797,14 +798,13 @@ class OpenRouterClient:
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
-        eff_reasoning = reasoning if reasoning is not None else ({"effort": "none"} if fast else None)
         res, _ = self._execute_completion(
             messages,
             model=resolved_model,
             temperature=temperature,
             max_tokens=max_tokens,
-            provider={"sort": "throughput"} if fast else None,
-            reasoning=eff_reasoning,
+            provider=None,
+            reasoning=reasoning,
             use_cache=use_cache,
         )
         return res
@@ -827,15 +827,14 @@ class OpenRouterClient:
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
-        eff_reasoning = reasoning if reasoning is not None else ({"effort": "none"} if fast else None)
         res, _ = self._execute_completion(
             messages,
             model=resolved_model,
             temperature=temperature,
             max_tokens=max_tokens,
             response_format={"type": "json_object"},
-            provider={"sort": "throughput"} if fast else None,
-            reasoning=eff_reasoning,
+            provider=None,
+            reasoning=reasoning,
             use_cache=use_cache,
         )
         if not res.ok:
@@ -914,7 +913,7 @@ class OpenRouterClient:
                 model=resolved_model,
                 temperature=0.0,
                 tools=schemas,
-                provider={"sort": "throughput"} if fast else None,
+                provider=None,
                 use_cache=False,
             )
             total_in += res.input_tokens
@@ -1063,7 +1062,7 @@ def openrouter_pricing_info() -> dict[str, Any]:
         "endpoint": OPENROUTER_ENDPOINT,
         "default_model": OPENROUTER_DEEPSEEK_V41_1214_MODEL,
         "fast_model": OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
-        "fast_provider_sort": "throughput",
+        "fast_provider_sort": "price",
         "batch_model": OPENROUTER_DEEPSEEK_V41_1214_BATCH_MODEL,
         "tee_model": OPENROUTER_DEEPSEEK_V41_1214_TEE_MODEL,
         "fallback_alias": OPENROUTER_DEEPSEEK_V41_1214_ALIAS,

@@ -301,23 +301,27 @@ def _is_managed_session(payload: dict[str, Any]) -> bool:
             resolved_c = c.resolve()
         except OSError:
             resolved_c = c
-        sd = resolved_c / ".ops" / "shifts"
-        if sd.is_dir() and sd not in shift_dirs:
-            shift_dirs.append(sd)
-        git_marker = resolved_c / ".git"
-        if git_marker.is_file():
-            try:
-                gtxt = git_marker.read_text(encoding="utf-8", errors="ignore").strip()
-                if gtxt.lower().startswith("gitdir:"):
-                    gd = Path(gtxt.split(":", 1)[1].strip())
-                    if not gd.is_absolute():
-                        gd = (resolved_c / gd).resolve()
-                    if gd.parent.name.lower() == "worktrees" and gd.parent.parent.name.lower() == ".git":
-                        main_sd = gd.parent.parent.parent / ".ops" / "shifts"
-                        if main_sd.is_dir() and main_sd not in shift_dirs:
-                            shift_dirs.append(main_sd)
-            except OSError:
-                pass
+        # Walk upward so subdirectories inside a repo/worktree still detect managed shifts.
+        for anc in (resolved_c, *resolved_c.parents):
+            sd = anc / ".ops" / "shifts"
+            if sd.is_dir() and sd not in shift_dirs:
+                shift_dirs.append(sd)
+            git_marker = anc / ".git"
+            if git_marker.is_file():
+                try:
+                    gtxt = git_marker.read_text(encoding="utf-8", errors="ignore").strip()
+                    if gtxt.lower().startswith("gitdir:"):
+                        gd = Path(gtxt.split(":", 1)[1].strip())
+                        if not gd.is_absolute():
+                            gd = (anc / gd).resolve()
+                        if gd.parent.name.lower() == "worktrees" and gd.parent.parent.name.lower() == ".git":
+                            main_sd = gd.parent.parent.parent / ".ops" / "shifts"
+                            if main_sd.is_dir() and main_sd not in shift_dirs:
+                                shift_dirs.append(main_sd)
+                except OSError:
+                    pass
+            if (anc / ".git").exists() or (anc / ".ops").is_dir():
+                break
 
     for sd in shift_dirs:
         try:
@@ -1098,8 +1102,9 @@ def _evaluate_shift(
         return "unknown", ["identity_unavailable"], tier, False
 
     cid = ident.cid
+    cid_key = _hook_envelope._normalize_cid_for_cmp(cid)
     thresholds = _load_thresholds(payload.get("cwd"), level=tier)
-    sf = _state_path(payload, cid=cid)
+    sf = _state_path(payload, cid=cid_key)
     if sf is None:
         return "unknown", ["identity_unavailable"], tier, False
     tr_path = _find_transcript_path(payload, cid=cid)
@@ -1107,17 +1112,47 @@ def _evaluate_shift(
 
     with _state_lock(sf):
         state = _load_state_file(sf)
-        # Keep strictly per-CID high-water state (never share a 'default' bucket).
-        raw_entry = state.get(cid)
-        entry: dict[str, Any] = dict(raw_entry) if isinstance(raw_entry, dict) else {}
+        # Merge any case-variant entry for this CID while preserving sibling CIDs in shared artifact dirs.
+        entry: dict[str, Any] = {}
+        matched_keys = [
+            k for k in list(state.keys())
+            if isinstance(k, str) and _hook_envelope._normalize_cid_for_cmp(k) == cid_key
+        ]
+        best_prev_rank = -1
+        for mk in matched_keys:
+            raw_entry = state.get(mk)
+            if not isinstance(raw_entry, dict):
+                continue
+            mk_rank = max(
+                _ZONE_RANK.get(str(raw_entry.get("level") or "").strip().lower(), -1),
+                _ZONE_RANK.get(str(raw_entry.get("last_zone") or "").strip().lower(), -1),
+            )
+            prev_steps = _safe_nonneg_int(entry.get("max_steps"))
+            cand_steps = _safe_nonneg_int(raw_entry.get("max_steps"))
+            prev_comp = _safe_nonneg_int(entry.get("compactions"))
+            cand_comp = _safe_nonneg_int(raw_entry.get("compactions"))
+            if not entry or mk_rank >= best_prev_rank:
+                entry = dict(raw_entry)
+                best_prev_rank = mk_rank
+            entry["max_steps"] = max(prev_steps, cand_steps)
+            entry["compactions"] = max(prev_comp, cand_comp)
+            if mk != cid_key:
+                state.pop(mk, None)
+        state.pop("default", None)
+
         stats, scan = _inspect_transcript(tr_path, time.time() if now is None else now, entry)
         entry["scan"] = scan
         steps = max(steps, _safe_nonneg_int(entry.get("max_steps")))
+        # Do NOT let a manufactured/empty persisted "green" defeat UNKNOWN; require affirmative
+        # telemetry (transcript or steps > 0) or restrictive high-water evidence (yellow/red).
+        has_restrictive_persisted = any(
+            str(entry.get(zf) or "").strip().lower() in ("yellow", "red")
+            for zf in ("level", "last_zone")
+        )
         has_any_telemetry = (
             bool(stats.get("has_transcript"))
             or steps > 0
-            or str(entry.get("last_zone") or "").strip().lower() in ("green", "yellow", "red")
-            or str(entry.get("level") or "").strip().lower() in ("green", "yellow", "red")
+            or has_restrictive_persisted
         )
         if not has_any_telemetry:
             return "unknown", ["telemetry_unavailable"], tier, False
@@ -1143,7 +1178,7 @@ def _evaluate_shift(
         emit = (zone == "red") or (turn_start and zone == "yellow")
         entry["level"] = zone
         _update_entry_telemetry(entry, eff_steps=steps, tstats=stats, zone=zone, reasons=reasons)
-        state = {cid: entry}
+        state[cid_key] = entry
         _atomic_write(sf, state)
         return zone, reasons, tier, emit
 

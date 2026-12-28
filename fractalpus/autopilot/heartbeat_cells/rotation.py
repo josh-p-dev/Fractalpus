@@ -248,7 +248,8 @@ class _RotationMixin:
         if not clean_cid or clean_cid.lower() in ("default", "unknown"):
             return "UNKNOWN", ["identity_unavailable"], 0
 
-        # Canonical identity conflict check against card artifact/transcript paths
+        # Canonical identity conflict check against card artifact/transcript paths AND resolved transcript path
+        resolved_tr = self._resolve_transcript_path(clean_cid, card)
         try:
             from hooks import _hook_envelope as _env_mod
 
@@ -256,6 +257,20 @@ class _RotationMixin:
             for pk in ("artifactDirectoryPath", "artifact_dir", "transcriptPath", "transcript_path"):
                 if isinstance(card.get(pk), str) and str(card.get(pk)).strip():
                     check_payload[pk] = card[pk]
+            if isinstance(card.get("transcript"), str) and str(card.get("transcript")).strip():
+                ident_t = _env_mod.resolve_canonical_identity(
+                    {"conversationId": clean_cid, "transcriptPath": card["transcript"]},
+                    allow_session_binding=False,
+                )
+                if ident_t.status == "conflict":
+                    return "UNKNOWN", [f"identity_conflict: {ident_t.reason}"], 0
+            if resolved_tr is not None:
+                ident_r = _env_mod.resolve_canonical_identity(
+                    {"conversationId": clean_cid, "transcriptPath": str(resolved_tr)},
+                    allow_session_binding=False,
+                )
+                if ident_r.status == "conflict":
+                    return "UNKNOWN", [f"identity_conflict: {ident_r.reason}"], 0
             ident = _env_mod.resolve_canonical_identity(check_payload, allow_session_binding=False)
             if ident.status == "conflict":
                 return "UNKNOWN", [f"identity_conflict: {ident.reason}"], 0

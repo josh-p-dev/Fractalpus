@@ -211,6 +211,59 @@ def _candidate_workspace_roots(payload: dict[str, Any] | None) -> list[Path]:
     return roots
 
 
+@contextmanager
+def _strict_file_lock(lock_path: Path, timeout_s: float = 0.5) -> Iterator[None]:
+    """Exclusive cross-platform file lock that raises TimeoutError instead of entering unlocked."""
+    target = Path(lock_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    fh = open(target, "a+b")
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt  # type: ignore[import-not-found]
+
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"failed to acquire exclusive lock: {target}") from exc
+                    time.sleep(0.01)
+            yield
+            return
+        import fcntl  # type: ignore[import-not-found]
+
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"failed to acquire exclusive lock: {target}") from exc
+                time.sleep(0.01)
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt  # type: ignore[import-not-found]
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl  # type: ignore[import-not-found]
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+
+
 def record_session_start_binding(
     ws_root: str | Path,
     cid: str,
@@ -218,10 +271,16 @@ def record_session_start_binding(
     *,
     host_instance_id: str | None = None,
 ) -> bool:
-    """Persist a trusted SessionStart host-instance + workspace -> CID binding under `.ops/`."""
+    """Persist a trusted SessionStart host-instance + workspace -> CID binding under `.ops/`.
+
+    Fails closed when exclusive locking cannot be acquired, and marks concurrent reuse of the
+    same host-instance + workspace by a different CID as ``ambiguous`` instead of silently
+    reassigning CID-less events to the newest session.
+    """
     clean_cid = str(cid or "").strip()
     if not clean_cid or clean_cid.lower() in ("default", "unknown"):
         return False
+    norm_cid = _normalize_cid_for_cmp(clean_cid)
     host_id = str(host_instance_id or extract_host_instance_id(payload) or "").strip()
     if not host_id:
         return False
@@ -236,12 +295,42 @@ def record_session_start_binding(
     lock_path = ops_dir / f".{_SESSION_BINDINGS_FILENAME}.lock"
     norm_ws = _norm_workspace_path(root_path)
     try:
-        with file_lock(lock_path, timeout_s=0.5):
+        with _strict_file_lock(lock_path, timeout_s=0.5):
             existing = read_json_file(binding_path, default={})
             data = dict(existing) if isinstance(existing, dict) else {}
             bindings = dict(data.get("bindings")) if isinstance(data.get("bindings"), dict) else {}
+            prev = bindings.get(host_id)
+            if isinstance(prev, dict):
+                prev_ws = str(prev.get("workspace_root") or "").strip()
+                prev_cid = str(prev.get("cid") or "").strip()
+                prev_status = str(prev.get("status") or "ok").strip().lower()
+                same_ws = bool(prev_ws) and _norm_workspace_path(prev_ws) == norm_ws
+                if same_ws and (
+                    prev_status == "ambiguous"
+                    or (prev_cid and _normalize_cid_for_cmp(prev_cid) != norm_cid)
+                ):
+                    seen_cids = {
+                        str(c).strip()
+                        for c in (prev.get("cids") or [])
+                        if isinstance(c, str) and c.strip()
+                    }
+                    if prev_cid:
+                        seen_cids.add(prev_cid)
+                    seen_cids.add(clean_cid)
+                    bindings[host_id] = {
+                        "cid": "",
+                        "status": "ambiguous",
+                        "cids": sorted(seen_cids),
+                        "workspace_root": norm_ws,
+                        "updated_epoch": time.time(),
+                    }
+                    data["schema_version"] = 1
+                    data["bindings"] = bindings
+                    atomic_write_json(binding_path, data)
+                    return False
             bindings[host_id] = {
                 "cid": clean_cid,
+                "status": "ok",
                 "workspace_root": norm_ws,
                 "updated_epoch": time.time(),
             }
@@ -249,7 +338,7 @@ def record_session_start_binding(
             data["bindings"] = bindings
             atomic_write_json(binding_path, data)
         return True
-    except OSError:
+    except (OSError, TimeoutError):
         return False
 
 
@@ -258,7 +347,7 @@ def resolve_session_start_binding(
     *,
     host_instance_id: str | None = None,
 ) -> str:
-    """Resolve CID strictly via trusted SessionStart (host_instance_id + workspace_root) binding."""
+    """Resolve CID strictly via unambiguous SessionStart (host_instance_id + workspace_root) binding."""
     if not isinstance(payload, dict):
         return ""
     host_id = str(host_instance_id or extract_host_instance_id(payload) or "").strip()
@@ -279,6 +368,8 @@ def resolve_session_start_binding(
         entry = bindings.get(host_id)
         if not isinstance(entry, dict):
             continue
+        if str(entry.get("status") or "ok").strip().lower() == "ambiguous":
+            return ""
         entry_ws = str(entry.get("workspace_root") or "").strip()
         entry_cid = str(entry.get("cid") or "").strip()
         if not entry_ws or not entry_cid or entry_cid.lower() in ("default", "unknown"):

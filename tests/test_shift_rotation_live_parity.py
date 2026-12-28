@@ -15,6 +15,7 @@ Covers:
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import http.client
 import json
 import os
 from pathlib import Path
@@ -29,15 +30,18 @@ import urllib.error
 
 import pytest
 
-from fractalpus.autopilot.heartbeat_cells import rotation as rotation_mod
-from fractalpus.bus_cells import cs_transport_cell
-from hooks import _hook_envelope
-from hooks import pre_tool_use_dispatcher as dispatcher
-from hooks import session_start
-from hooks import shift_staleness_guard as ssg
-from scripts import org_bus  # noqa: F401  (registers org_bus for cs_transport_cell)
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from fractalpus.autopilot.heartbeat_cells import rotation as rotation_mod  # noqa: E402
+from fractalpus.bus_cells import cs_transport_cell  # noqa: E402
+from hooks import _hook_envelope  # noqa: E402
+from hooks import pre_tool_use_dispatcher as dispatcher  # noqa: E402
+from hooks import session_start  # noqa: E402
+from hooks import shift_staleness_guard as ssg  # noqa: E402
+from scripts import org_bus  # noqa: E402, F401  (registers org_bus for cs_transport_cell)
+
 DISPATCHER_PATH = REPO_ROOT / "hooks" / "pre_tool_use_dispatcher.py"
 STALENESS_PATH = REPO_ROOT / "hooks" / "shift_staleness_guard.py"
 WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
@@ -563,3 +567,134 @@ def test_hook_cold_and_warm_p95_latency_isolated_python(tmp_path: Path) -> None:
     print(f"\n[W0-03 LATENCY] cold_ms={cold_ms:.1f} warm_p95_ms={warm_p95_ms:.1f} samples={[round(x, 1) for x in warm_samples]}")
     assert cold_ms < 10_000.0
     assert warm_p95_ms < 10_000.0
+
+
+def test_astra_p1_regressions_all_6(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Targeted regression coverage for all 6 Astra 1-pass P1 findings on PR #3512."""
+    import errno
+
+    brain_dir = tmp_path / "brain"
+    ws = tmp_path / "repo"
+    sub = ws / "src" / "nested"
+    shifts_dir = ws / ".ops" / "shifts"
+    sub.mkdir(parents=True, exist_ok=True)
+    shifts_dir.mkdir(parents=True, exist_ok=True)
+
+    env = _clean_env(tmp_path, brain_dir)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    for k in (
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "FRACTALPUS_CONVERSATION_ID",
+        "CLAUDE_SESSION_ID",
+        "CODEX_SESSION_ID",
+        "FRACTALPUS_HOST_INSTANCE_ID",
+        "ANTIGRAVITY_HOST_INSTANCE_ID",
+        "ANTIGRAVITY_LS_ADDRESS",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    # P1 #1: Second conversation sharing artifact dir MUST NOT erase sibling RED state; UUID case canonicalized
+    shared_art = tmp_path / "shared_art"
+    cid_red = "bbbbbbbb-1111-4111-8111-111111111111"
+    cid_green = "cccccccc-2222-4222-8222-222222222222"
+    ssg._evaluate_shift({
+        "conversationId": cid_red.upper(),
+        "cwd": str(ws),
+        "level": "L0",
+        "initialNumSteps": 300,
+        "artifactDirectoryPath": str(shared_art),
+    })
+    ssg._evaluate_shift({
+        "conversationId": cid_green,
+        "cwd": str(ws),
+        "level": "L0",
+        "initialNumSteps": 5,
+        "artifactDirectoryPath": str(shared_art),
+    })
+    shared_state = json.loads((shared_art / "scratch" / ".fractalpus_shift_state.json").read_text(encoding="utf-8"))
+    assert cid_red in shared_state and shared_state[cid_red]["last_zone"] == "red"
+    assert cid_green in shared_state and shared_state[cid_green]["last_zone"] == "green"
+
+    # P1 #2: Manufactured persisted "green" with 0 steps & no transcript MUST NOT defeat UNKNOWN
+    cid_mfg = "dddddddd-3333-4333-8333-333333333333"
+    mfg_art = tmp_path / "mfg_art"
+    (mfg_art / "scratch").mkdir(parents=True, exist_ok=True)
+    (mfg_art / "scratch" / ".fractalpus_shift_state.json").write_text(
+        json.dumps({cid_mfg: {"level": "green", "last_zone": "green", "max_steps": 0, "compactions": 0}}),
+        encoding="utf-8",
+    )
+    z_mfg, _ = ssg.get_live_staleness_status({
+        "conversationId": cid_mfg,
+        "cwd": str(ws),
+        "level": "L0",
+        "artifactDirectoryPath": str(mfg_art),
+    })
+    assert z_mfg == "unknown"
+
+    # P1 #3: rotation.py validates card["transcript"] and resolved transcript path against card CID
+    host = _make_dummy_rotation_host(ws, brain_dir)
+    other_cid = "eeeeeeee-4444-4444-8444-444444444444"
+    other_tr = brain_dir / other_cid / ".system_generated" / "logs" / "transcript.jsonl"
+    _write_transcript(other_tr, turns=6, input_tokens=523_000)
+    z_rot, r_rot, _ = host._evaluate_card_zone(
+        cid_green,
+        {"cid": cid_green, "level": "L0", "transcript": str(other_tr)},
+    )
+    assert z_rot == "UNKNOWN" and any("identity_conflict" in r for r in r_rot)
+
+    # P1 #4: Managed enforcement persists inside nested repo subdirectories
+    (shifts_dir / f"{cid_red}.json").write_text(
+        json.dumps({"cid": cid_red, "level": "L0", "status": "active", "workspace_root": str(ws)}),
+        encoding="utf-8",
+    )
+    assert ssg._is_managed_session({"cwd": str(sub)}) is True
+    sub_deny = ssg.handle_pre_tool_use({
+        "cwd": str(sub),
+        "toolCall": {"name": "edit_file", "args": {"Path": str(sub / "app.py")}},
+    })
+    assert sub_deny.get("decision") == "deny"
+
+    # P1 #5: Host-instance binding reuse by a second CID marks it ambiguous instead of reassigning
+    assert _hook_envelope.record_session_start_binding(ws, cid_red, {"hostInstanceId": "shared-win"}) is True
+    assert _hook_envelope.record_session_start_binding(ws, cid_green, {"hostInstanceId": "shared-win"}) is False
+    assert _hook_envelope.resolve_session_start_binding({"cwd": str(ws), "hostInstanceId": "shared-win"}) == ""
+
+    # P1 #6: IncompleteRead and EHOSTUNREACH after connect are NOT retried and marked uncertain_delivery=True
+    assert not cs_transport_cell._is_definite_pre_delivery_error(http.client.IncompleteRead(b"part", 10))
+    assert not cs_transport_cell._is_definite_pre_delivery_error(
+        OSError(errno.EHOSTUNREACH, "host unreachable")
+    )
+    ops_dir = ws / ".ops"
+    ep_file = ops_dir / ".cs_endpoint.json"
+    monkeypatch.setenv("FRACTALPUS_CS_ENDPOINT_FILE", str(ep_file))
+    cs_transport_cell.publish_cs_endpoint("127.0.0.1:59999", "fresh-tok", ops_dir=ops_dir)
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:59998")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "old-tok")
+
+    attempts = {"n": 0}
+
+    class _PartialResp:
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def read(self) -> bytes:
+            raise http.client.IncompleteRead(b'{"partial":', 20)
+
+    def _partial_urlopen(*_a: Any, **_kw: Any) -> Any:
+        attempts["n"] += 1
+        return _PartialResp()
+
+    monkeypatch.setattr(cs_transport_cell.urllib.request, "urlopen", _partial_urlopen)
+    with pytest.raises(http.client.IncompleteRead) as inc_exc:
+        cs_transport_cell.call_cs(
+            "SendMessage",
+            {"conversationId": cid_red, "message": [{"text": "once"}]},
+            timeout=1.0,
+            ops_dir=ops_dir,
+        )
+    assert attempts["n"] == 1
+    assert getattr(inc_exc.value, "uncertain_delivery", False) is True

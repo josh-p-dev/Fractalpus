@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import http.client
 import socket
 
 from ._shared import (
@@ -175,21 +176,21 @@ def check_cs_backpressure(*, ops_dir: pathlib.Path | str | None = None) -> float
 
 
 def _is_definite_pre_delivery_error(exc: BaseException) -> bool:
-    """Return True strictly when a failure occurred before the server could process the request."""
+    """Return True strictly on connection-establishment failures or explicit auth rejection.
+
+    Never classifies response-read errors (IncompleteRead, TimeoutError, EHOSTUNREACH/ENETUNREACH
+    after connect, ConnectionResetError, BrokenPipeError) as retryable pre-delivery failures.
+    """
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code in (401, 403)
+    if isinstance(exc, http.client.IncompleteRead):
+        return False
     if isinstance(exc, (ConnectionRefusedError, socket.gaierror)):
         return True
     if isinstance(exc, OSError):
         err_no = getattr(exc, "errno", None)
         winerr = getattr(exc, "winerror", None)
-        if err_no in (
-            errno.ECONNREFUSED,
-            getattr(errno, "EHOSTUNREACH", -1),
-            getattr(errno, "ENETUNREACH", -1),
-        ):
-            return True
-        if winerr in (10061, 10065, 10051):
+        if err_no == errno.ECONNREFUSED or winerr == 10061:
             return True
     if isinstance(exc, urllib.error.URLError):
         reason = getattr(exc, "reason", None)
@@ -241,8 +242,10 @@ def call_cs(
         req = _build_req(addr, csrf)
         permit = registry.acquire(cs_circuit_name, key=method) if registry is not None else None
         outcome_recorded = False
+        response_received = False
         try:
             with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+                response_received = True
                 parsed = json.loads(resp.read().decode("utf-8"))
             if registry is not None:
                 registry.record_success(cs_circuit_name, key=method, permit=permit)
@@ -321,8 +324,8 @@ def call_cs(
                 method=method,
                 body=body,
             ) from exc
-        except (TimeoutError, urllib.error.URLError, OSError) as exc:
-            definite_pre_delivery = _is_definite_pre_delivery_error(exc)
+        except (TimeoutError, urllib.error.URLError, http.client.IncompleteRead, http.client.HTTPException, OSError) as exc:
+            definite_pre_delivery = (not response_received) and _is_definite_pre_delivery_error(exc)
             if (
                 definite_pre_delivery
                 and not refreshed_once

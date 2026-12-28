@@ -22,18 +22,16 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import difflib
 import hashlib
-import importlib.util
 import json
 import math
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import subprocess
 import sys
 import tempfile
-import threading
 from typing import Any
-import unittest
 
 from fractalpus.arena_v2.procedural_mutator import (
     BUG_KINDS,
@@ -75,7 +73,22 @@ _DIFF_HEADER_RE = re.compile(
     r'^(?:---|\+\+\+)\s+(?:"(?:[ab]/)?([^"\t\r\n]+)"|(?:[ab]/)?([^\t\r\n]+))',
     re.MULTILINE,
 )
-_ORACLE_IMPORT_LOCK = threading.Lock()
+_ORACLE_SUBPROCESS_SCRIPT = (
+    "import importlib.util, sys, unittest\n"
+    "root, oracle_path, mod_name = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    "sys.path.insert(0, root)\n"
+    "spec = importlib.util.spec_from_file_location(mod_name, oracle_path)\n"
+    "if spec is None or spec.loader is None:\n"
+    "    sys.exit(2)\n"
+    "module = importlib.util.module_from_spec(spec)\n"
+    "sys.modules[mod_name] = module\n"
+    "spec.loader.exec_module(module)\n"
+    "suite = unittest.defaultTestLoader.loadTestsFromModule(module)\n"
+    "result = unittest.TestResult()\n"
+    "suite.run(result)\n"
+    "sys.exit(0 if (result.testsRun > 0 and result.wasSuccessful()) else 1)\n"
+)
+_ORACLE_TIMEOUT_SECONDS = 30.0
 _PLACEHOLDER_ACTORS = frozenset(
     {"", "none", "n/a", "na", "null", "unknown", "self", "producer", "tbd"}
 )
@@ -551,7 +564,7 @@ def _build_oracle_probe_fn(
     entrypoint from the evaluated target and force-overlays ``oracle_source`` so
     the target cannot spoof or suppress oracle checks.
     """
-    pkg_prefix = f"{package_name}."
+    del package_name
     norm_oracle_entry = _normalize_posix_path(oracle_entrypoint)
     if (
         not norm_oracle_entry
@@ -627,42 +640,32 @@ def _build_oracle_probe_fn(
                 return False
 
             mod_name = f"_shadow_oracle_{hashlib.sha256(str(root).encode('utf-8')).hexdigest()[:12]}"
-            with _ORACLE_IMPORT_LOCK:
-                saved_sys_path = list(sys.path)
-                saved_modules = {
-                    name: mod
-                    for name, mod in sys.modules.items()
-                    if name == package_name
-                    or name.startswith(pkg_prefix)
-                    or name == mod_name
-                }
-                for name in list(saved_modules):
-                    sys.modules.pop(name, None)
-                sys.path.insert(0, str(resolved_root))
-                try:
-                    importlib.invalidate_caches()
-                    spec = importlib.util.spec_from_file_location(mod_name, oracle_path)
-                    if spec is None or spec.loader is None:
-                        return False
-                    module = importlib.util.module_from_spec(spec)
-                    existing_mod = sys.modules.get(mod_name)
-                    if existing_mod is None:
-                        sys.modules[mod_name] = module
-                    spec.loader.exec_module(module)
-                    suite = unittest.defaultTestLoader.loadTestsFromModule(module)
-                    result = unittest.TestResult()
-                    suite.run(result)
-                    return result.testsRun > 0 and result.wasSuccessful()
-                finally:
-                    for name in list(sys.modules):
-                        if (
-                            name == package_name
-                            or name.startswith(pkg_prefix)
-                            or name == mod_name
-                        ):
-                            sys.modules.pop(name, None)
-                    sys.modules.update(saved_modules)
-                    sys.path[:] = saved_sys_path
+            env = os.environ.copy()
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            try:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-c",
+                        _ORACLE_SUBPROCESS_SCRIPT,
+                        str(resolved_root),
+                        str(oracle_path),
+                        mod_name,
+                    ],
+                    cwd=str(resolved_root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=_ORACLE_TIMEOUT_SECONDS,
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                return False
+            return proc.returncode == 0
 
     _run_oracle._bound_oracle_source = oracle_source  # type: ignore[attr-defined]
     _run_oracle._oracle_entrypoint = norm_oracle_entry  # type: ignore[attr-defined]

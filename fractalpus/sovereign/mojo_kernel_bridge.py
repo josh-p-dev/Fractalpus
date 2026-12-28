@@ -20,7 +20,9 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 import ctypes
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -78,6 +80,7 @@ _WHITESPACE_BYTES: frozenset[int] = frozenset({ord(" "), ord("\n"), ord("\t")})
 _JARGON_BYTES: frozenset[int] = frozenset({ord("_"), ord(":"), ord("/"), ord("["), ord("{")})
 _LIB_EXTENSIONS: tuple[str, ...] = (".so", ".dylib", ".dll")
 _PROB_EPS: float = 1e-6
+DEFAULT_PROVENANCE_LOG_RELPATH: Path = Path(".ops") / "sovereign" / "kernel_provenance.jsonl"
 
 
 class SovereignKernelError(RuntimeError):
@@ -104,6 +107,36 @@ class KernelExecutionReceipt:
     input_count: int
     native_cdll_verified: bool = False
 
+    def __post_init__(self) -> None:
+        if self.hardware_accelerated and not (
+            self.engine == "mojo_cabi" and self.native_cdll_verified
+        ):
+            raise ValueError(
+                "hardware_accelerated=True requires engine=='mojo_cabi' and native_cdll_verified=True"
+            )
+
+    @property
+    def tier(self) -> EngineKind:
+        """Canonical 3-tier provenance label (``mojo_cabi`` | ``blood_native`` | ``python_ref``)."""
+        return self.engine
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize receipt to a JSON-safe provenance record."""
+        return {
+            "kind": "kernel_receipt",
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "abi_version": self.abi_version,
+            "operation": self.operation,
+            "tier": self.engine,
+            "engine": self.engine,
+            "hardware_accelerated": self.hardware_accelerated,
+            "native_cdll_verified": self.native_cdll_verified,
+            "library_path": self.library_path,
+            "fallback_reason": self.fallback_reason,
+            "elapsed_ms": self.elapsed_ms,
+            "input_count": self.input_count,
+        }
+
 
 @dataclass(frozen=True)
 class MojoEnvironmentProbe:
@@ -119,6 +152,71 @@ class MojoEnvironmentProbe:
     capabilities_mask: int
     active_engine: EngineKind
     fallback_reason: str | None
+    native_cdll_verified: bool = False
+    hardware_accelerated: bool = False
+
+    def __post_init__(self) -> None:
+        if self.hardware_accelerated and not (
+            self.active_engine == "mojo_cabi" and self.native_cdll_verified
+        ):
+            raise ValueError(
+                "hardware_accelerated=True requires active_engine=='mojo_cabi' and native_cdll_verified=True"
+            )
+
+    @property
+    def tier(self) -> EngineKind:
+        """Canonical 3-tier provenance label (``mojo_cabi`` | ``blood_native`` | ``python_ref``)."""
+        return self.active_engine
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize probe snapshot to a JSON-safe provenance record."""
+        return {
+            "kind": "environment_probe",
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "os_name": self.os_name,
+            "platform": self.platform,
+            "mojo_on_path": self.mojo_on_path,
+            "pixi_on_path": self.pixi_on_path,
+            "candidate_library_paths": list(self.candidate_library_paths),
+            "loaded_library_path": self.loaded_library_path,
+            "loaded_abi_version": self.loaded_abi_version,
+            "capabilities_mask": self.capabilities_mask,
+            "tier": self.active_engine,
+            "active_engine": self.active_engine,
+            "native_cdll_verified": self.native_cdll_verified,
+            "hardware_accelerated": self.hardware_accelerated,
+            "fallback_reason": self.fallback_reason,
+        }
+
+
+def resolve_provenance_log_path(
+    repo_root: str | Path | None = None,
+    *,
+    telemetry_path: str | Path | None = None,
+) -> Path:
+    """Resolve the JSONL provenance telemetry path under ``.ops/sovereign/``."""
+    if telemetry_path is not None:
+        return Path(telemetry_path)
+    base = Path(repo_root) if repo_root is not None else _repo_root()
+    return base / DEFAULT_PROVENANCE_LOG_RELPATH
+
+
+def append_provenance_event(
+    event: KernelExecutionReceipt | MojoEnvironmentProbe,
+    *,
+    repo_root: str | Path | None = None,
+    telemetry_path: str | Path | None = None,
+) -> Path | None:
+    """Append an honest provenance event JSONL line; returns path written or None on OS error."""
+    target = resolve_provenance_log_path(repo_root, telemetry_path=telemetry_path)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(event.to_dict(), sort_keys=True)
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+        return target
+    except OSError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -739,9 +837,17 @@ class SovereignKernelBridge:
         cdll: Any | None = None,
         blood_runner: Callable[[str, dict[str, Any]], Any] | None = None,
         strict_cabi_errors: bool = True,
+        telemetry_path: str | Path | None = None,
+        emit_telemetry: bool | None = None,
     ) -> None:
         self._blood_runner = blood_runner
         self._strict_cabi_errors = bool(strict_cabi_errors)
+        self._telemetry_path: Path | None = Path(telemetry_path) if telemetry_path is not None else None
+        if emit_telemetry is None:
+            env_flag = os.environ.get("FRACTALPUS_MOJO_TELEMETRY", "").strip().lower()
+            self._emit_telemetry = (self._telemetry_path is not None) or env_flag in ("1", "true", "yes")
+        else:
+            self._emit_telemetry = bool(emit_telemetry)
         self._candidate_paths = _default_candidate_paths(library_path)
         self._cdll: Any | None = None
         self._symbols: dict[str, Any] = {}
@@ -822,12 +928,13 @@ class SovereignKernelBridge:
         self._active_engine = "mojo_cabi"
         self._fallback_reason = None if is_native_cdll else "injected_test_double_not_native_cdll"
 
-    def probe_environment(self) -> MojoEnvironmentProbe:
+    def probe_environment(self, *, emit_telemetry: bool | None = None) -> MojoEnvironmentProbe:
         """Inspect Mojo/Pixi availability and the active bridge engine."""
         fallback_reason = self._fallback_reason
         if self._active_engine == "mojo_cabi" and not self._native_cdll_verified:
             fallback_reason = "injected_test_double_not_native_cdll"
-        return MojoEnvironmentProbe(
+        is_verified_native = self._active_engine == "mojo_cabi" and self._native_cdll_verified
+        probe = MojoEnvironmentProbe(
             os_name=os.name,
             platform=_platform.platform(),
             mojo_on_path=shutil.which("mojo") is not None,
@@ -838,7 +945,13 @@ class SovereignKernelBridge:
             capabilities_mask=self._capabilities_mask,
             active_engine=self._active_engine,
             fallback_reason=fallback_reason,
+            native_cdll_verified=is_verified_native,
+            hardware_accelerated=is_verified_native,
         )
+        should_emit = self._emit_telemetry if emit_telemetry is None else bool(emit_telemetry)
+        if should_emit:
+            append_provenance_event(probe, telemetry_path=self._telemetry_path)
+        return probe
 
     def _make_receipt(
         self,
@@ -859,7 +972,7 @@ class SovereignKernelBridge:
                 else None
             )
         )
-        return KernelExecutionReceipt(
+        receipt = KernelExecutionReceipt(
             abi_version=SOVEREIGN_KERNEL_ABI_VERSION,
             operation=operation,
             engine=engine,
@@ -870,6 +983,9 @@ class SovereignKernelBridge:
             input_count=input_count,
             native_cdll_verified=is_verified_native,
         )
+        if self._emit_telemetry:
+            append_provenance_event(receipt, telemetry_path=self._telemetry_path)
+        return receipt
 
     def _can_use_cabi(self, cap_bit: int) -> tuple[bool, str | None]:
         if self._active_engine != "mojo_cabi":
@@ -1571,6 +1687,7 @@ __all__ = [
     "CAP_SIMD_JARGON_DENSITY",
     "CAP_SIMD_SCAN_SECRETS",
     "CAP_SIMD_TOKEN_ESTIMATE",
+    "DEFAULT_PROVENANCE_LOG_RELPATH",
     "EngineKind",
     "FNV1A_64_OFFSET",
     "FNV1A_64_PRIME",
@@ -1591,4 +1708,6 @@ __all__ = [
     "SovereignKernelBridge",
     "SovereignKernelError",
     "TokenEstimateResult",
+    "append_provenance_event",
+    "resolve_provenance_log_path",
 ]

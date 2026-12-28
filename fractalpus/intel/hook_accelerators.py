@@ -71,6 +71,87 @@ _ROOT_FAILURE_RE = re.compile(
     r"FAILED\s+|ERROR:|Traceback \(most recent call last\)|^E\s{2,})",
     re.MULTILINE,
 )
+_NEGATION_RE = re.compile(
+    r"(?i)(?:\bdon['’]?t\b|\bnever\b|\bdo\s+not\b|\bmust\s+not\b|\binstead\b)"
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?;])\s+")
+
+
+def extract_negations(text: str) -> list[str]:
+    """Extract user prohibitions/negations verbatim in chronological order."""
+    if not text:
+        return []
+    candidates: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or not _NEGATION_RE.search(line):
+            continue
+        if len(line) > 400:
+            parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(line) if p.strip()]
+            matched_parts = [p for p in parts if _NEGATION_RE.search(p)]
+            candidates.extend(matched_parts if matched_parts else [line])
+        else:
+            candidates.append(line)
+    # Deduplicate keeping the newest (last) chronological occurrence.
+    seen: set[str] = set()
+    kept_rev: list[str] = []
+    for item in reversed(candidates):
+        if item not in seen:
+            seen.add(item)
+            kept_rev.append(item)
+    kept_rev.reverse()
+    return kept_rev
+
+
+def truncate_preserving_negations(
+    text: str,
+    max_chars: int,
+    *,
+    head_chars: int | None = None,
+    tail_chars: int | None = None,
+    marker: str = "\n...[middle omitted]...\n",
+) -> tuple[str, bool]:
+    """Truncate *text* while preserving prohibitions/negations in chronological order.
+
+    Returns ``(truncated_text, history_was_truncated)``. Newest negations are kept
+    verbatim when the preserved block must be trimmed, and truncated output is tagged
+    with ``history_was_truncated=True``.
+    """
+    if len(text) <= max_chars:
+        return text, False
+
+    negations = extract_negations(text)
+    if head_chars is None and tail_chars is None:
+        head_len = max_chars // 2
+        tail_len = max_chars - head_len
+    else:
+        head_len = max(0, int(head_chars if head_chars is not None else max_chars // 2))
+        tail_len = max(0, int(tail_chars if tail_chars is not None else max_chars - head_len))
+
+    if tail_len > 0:
+        truncated_body = text[:head_len] + marker + text[-tail_len:]
+    else:
+        truncated_body = text[:head_len] + marker
+
+    if not negations:
+        header = "[history_was_truncated=True]"
+        return f"{header}\n{truncated_body}", True
+
+    header = "[history_was_truncated=True | preserved_negations (chronological, newest last)]"
+    # Reserve space for newest negations verbatim; only trim oldest if block is huge.
+    neg_budget = max(max_chars // 2, 1024)
+    chosen_rev: list[str] = []
+    used = 0
+    for item in reversed(negations):
+        entry = f"- {item}"
+        cost = len(entry) + 1
+        if chosen_rev and used + cost > neg_budget:
+            break
+        chosen_rev.append(entry)
+        used += cost
+    chosen_rev.reverse()
+    preserved_block = f"{header}\n" + "\n".join(chosen_rev)
+    return f"{truncated_body}\n{preserved_block}", True
 
 
 def is_embedded_llm_disabled() -> bool:
@@ -560,10 +641,16 @@ def summarize_spooled_output(
 
     s0 = _extract_s0_log_signals(raw_text)
     resolved_key = resolve_openrouter_api_key(api_key)
+    history_was_truncated = False
     if enabled and not is_embedded_llm_disabled() and resolved_key:
         redacted_body = redact_for_egress(raw_text)
-        if len(redacted_body) > 20000:
-            redacted_body = redacted_body[:10000] + "\n...[middle omitted]...\n" + redacted_body[-10000:]
+        redacted_body, history_was_truncated = truncate_preserving_negations(
+            redacted_body,
+            20000,
+            head_chars=10000,
+            tail_chars=10000,
+            marker="\n...[middle omitted]...\n",
+        )
         sys_prompt = (
             "You are a terse engineering log distiller. Extract exact root failure, "
             "file:line references, failing test/command names, and a crisp <=8-line "
@@ -590,6 +677,7 @@ def summarize_spooled_output(
                 "below_threshold": False,
                 "cache_hit": False,
                 "redacted": True,
+                "history_was_truncated": history_was_truncated,
                 "root_failure": s0["root_failure"] or (llm_lines[0] if llm_lines else ""),
                 "file_line_refs": s0["file_line_refs"],
                 "failing_targets": s0["failing_targets"],
@@ -617,6 +705,7 @@ def summarize_spooled_output(
         "below_threshold": False,
         "cache_hit": False,
         "redacted": True,
+        "history_was_truncated": history_was_truncated,
         **s0,
     }
 
@@ -652,10 +741,16 @@ def synthesize_lane_briefing(
         }
 
     resolved_key = resolve_openrouter_api_key(api_key)
+    history_was_truncated = False
     if enabled and not is_embedded_llm_disabled() and resolved_key:
         redacted = redact_for_egress(cleaned)
-        if len(redacted) > 16000:
-            redacted = redacted[:16000]
+        redacted, history_was_truncated = truncate_preserving_negations(
+            redacted,
+            16000,
+            head_chars=16000,
+            tail_chars=0,
+            marker="\n...[truncated]...\n",
+        )
         sys_prompt = (
             f"Compress this pre-dispatch engineering context (AST conflict cones, "
             f"Arrival Tablets, PPR memory scars, shift capsule) into a surgical "
@@ -680,6 +775,7 @@ def synthesize_lane_briefing(
                 "engine": ENGINE_EMBEDDED_S2,
                 "word_count": len(clamped.split()),
                 "compressed": True,
+                "history_was_truncated": history_was_truncated,
             }
 
     clamped = _clamp_words(redact_for_egress(cleaned), max_words)
@@ -793,9 +889,11 @@ __all__ = [
     "ENGINE_S0_COMPACT",
     "ENGINE_S0_DETERMINISTIC",
     "distill_trace_candidates",
+    "extract_negations",
     "is_embedded_llm_disabled",
     "redact_for_egress",
     "resolve_openrouter_api_key",
     "summarize_spooled_output",
     "synthesize_lane_briefing",
+    "truncate_preserving_negations",
 ]

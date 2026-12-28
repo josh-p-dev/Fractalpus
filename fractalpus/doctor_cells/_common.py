@@ -89,6 +89,7 @@ CHECK_IDS: tuple[str, ...] = (
     "smartscripts.integrity",
     "prereq.toolchains",
     "organ.runtime_activation",
+    "sovereign.mojo_provenance",
 )
 
 _RUN_CACHE: ContextVar[dict[str, Any] | None] = ContextVar(

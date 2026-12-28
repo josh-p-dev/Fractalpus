@@ -946,7 +946,12 @@ def run_overlay_shadow_ab_eval(
     proposal_id = str(_extract_proposal_field(proposal_or_dict, "proposal_id", ""))
     instructions = _extract_proposal_field(proposal_or_dict, "instructions", "")
     max_chars = _extract_proposal_field(proposal_or_dict, "max_chars", 800)
-    state = str(_extract_proposal_field(proposal_or_dict, "state", "SHADOW_EVAL"))
+    raw_state = _extract_proposal_field(proposal_or_dict, "state", None)
+    state = (
+        str(raw_state).strip()
+        if raw_state is not None and str(raw_state).strip()
+        else "ACTIVE"
+    )
     raw_parent_sha = _extract_proposal_field(proposal_or_dict, "parent_overlay_sha256", "")
     parent_overlay_sha256 = "" if raw_parent_sha is None else str(raw_parent_sha)
 
@@ -1132,7 +1137,7 @@ def run_closed_loop_overlay_cycle(
     proposed = controller.propose_from_clusters(
         outcomes_or_path,
         min_cluster_size=min_cluster_size,
-        auto_enter_shadow=True,
+        auto_enter_shadow=False,
     )
 
     promoted_ids: list[str] = []

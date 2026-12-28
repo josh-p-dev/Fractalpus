@@ -1879,6 +1879,101 @@ class MergeTrainDaemonV2:
             return False, f"indexless_merge_tree_failed:{str(probe.get('output') or '')[:200]}", False
         return True, "", False
 
+    def _remove_pr_eval_worktree(
+        self,
+        wt_dir: Path,
+        *,
+        max_attempts: int = 3,
+        retry_delay_s: float = 0.15,
+    ) -> bool:
+        """Remove an ephemeral PR eval worktree with retry + prune fallback for Windows locks."""
+        attempts = max(1, int(max_attempts))
+        removed = False
+        for attempt in range(1, attempts + 1):
+            rm_proc = self.runner(
+                ["git", "worktree", "remove", "--force", str(wt_dir)],
+                cwd=self.repo_dir,
+                timeout=15.0,
+            )
+            if rm_proc.returncode == 0:
+                removed = True
+                break
+            if attempt < attempts and retry_delay_s > 0:
+                time.sleep(retry_delay_s * attempt)
+        if wt_dir.exists():
+            shutil.rmtree(wt_dir, ignore_errors=True)
+        if not removed or wt_dir.exists():
+            self.runner(["git", "worktree", "prune"], cwd=self.repo_dir, timeout=15.0)
+        return removed
+
+    def _reap_stale_pr_eval_worktrees(
+        self,
+        *,
+        open_pr_numbers: set[int] | None = None,
+        max_age_seconds: float = 1800.0,
+    ) -> list[str]:
+        """Reap leaked detached worktrees under ``.ops/autopilot/pr_eval_worktrees/``."""
+        if self.dry_run or not (self.repo_dir / ".git").exists():
+            return []
+        wt_parent = (self.repo_dir / ".ops" / "autopilot" / "pr_eval_worktrees").resolve()
+        if not wt_parent.exists():
+            return []
+
+        candidates: dict[Path, bool] = {}
+        list_proc = self.runner(["git", "worktree", "list", "--porcelain"], cwd=self.repo_dir, timeout=15.0)
+        if list_proc.returncode == 0:
+            for raw_line in (list_proc.stdout or "").splitlines():
+                if not raw_line.startswith("worktree "):
+                    continue
+                wt_path = Path(raw_line[len("worktree ") :].strip()).resolve()
+                try:
+                    wt_path.relative_to(wt_parent)
+                except ValueError:
+                    continue
+                if wt_path != wt_parent:
+                    candidates[wt_path] = True
+
+        for child in wt_parent.iterdir():
+            resolved_child = child.resolve()
+            if resolved_child.is_dir():
+                candidates.setdefault(resolved_child, False)
+
+        if not candidates:
+            return []
+
+        now = time.time()
+        reaped: list[str] = []
+        pruned_needed = False
+        for wt_path, is_registered in candidates.items():
+            match = re.match(r"^pr-(\d+)-", wt_path.name)
+            pr_num = int(match.group(1)) if match else None
+            is_closed_pr = (
+                pr_num is not None
+                and open_pr_numbers is not None
+                and pr_num not in open_pr_numbers
+            )
+            if not wt_path.exists():
+                is_stale = is_registered
+            else:
+                try:
+                    age_s = max(0.0, now - wt_path.stat().st_mtime)
+                except OSError:
+                    age_s = max_age_seconds
+                is_stale = is_closed_pr or age_s >= max_age_seconds
+            if not is_stale:
+                continue
+            if not wt_path.exists():
+                pruned_needed = True
+                reaped.append(str(wt_path))
+                continue
+            self._remove_pr_eval_worktree(wt_path)
+            pruned_needed = True
+            reaped.append(str(wt_path))
+
+        if pruned_needed:
+            self.runner(["git", "worktree", "prune"], cwd=self.repo_dir, timeout=15.0)
+        return reaped
+
     def _evaluate_pr_in_isolated_worktree(
         self,
         pr_ev: PREligibilityResult,
@@ -1904,8 +1999,7 @@ class MergeTrainDaemonV2:
                 )
             return eval_fn(wt_dir)
         finally:
-            self.runner(["git", "worktree", "remove", "--force", str(wt_dir)], cwd=self.repo_dir, timeout=15.0)
-            shutil.rmtree(wt_dir, ignore_errors=True)
+            self._remove_pr_eval_worktree(wt_dir)
 
     def _cleanup_worktrees_for_branch(self, branch_name: str) -> list[str]:
         if not branch_name:
@@ -1964,6 +2058,11 @@ class MergeTrainDaemonV2:
             return result
 
         result.scanned_count = len(open_prs)
+        if not self.dry_run:
+            open_pr_numbers = {
+                int(pr["number"]) for pr in open_prs if pr.get("number") is not None
+            }
+            self._reap_stale_pr_eval_worktrees(open_pr_numbers=open_pr_numbers)
         forbidden_patterns = _load_repo_forbidden_patterns(self.repo_dir)
 
         eligible: list[PREligibilityResult] = []

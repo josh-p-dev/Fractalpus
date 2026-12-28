@@ -482,7 +482,7 @@ def test_3389_bloated_five_subsystem_ticket_fails_with_split_recommendation() ->
     assert s0_rec["recommended"] is True
     assert isinstance(s0_rec["reason"], str) and s0_rec["reason"]
     assert isinstance(s0_rec["suggested_action"], str) and s0_rec["suggested_action"]
-    assert {"auth", "billing", "cli", "database", "frontend", "file_count>20"}.issubset(
+    assert {"auth", "billing", "cli", "database", "frontend"}.issubset(
         set(s0_rec["detected_subsystems"])
     )
 
@@ -837,10 +837,10 @@ def test_mint_epic_aborts_on_parent_failure_and_reports_child_or_link_failure(
     assert out2["ok"] is False
 
 
-def test_mint_epic_blocks_21_disjoint_files_and_scrubs_rejected_title(
+def test_mint_epic_blocks_multi_subsystem_bloat_and_scrubs_rejected_title(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """21 disjoint_files must trigger atomicity_gate, and rejection JSON must scrub PII paths."""
+    """Multi-subsystem bloated sub-issues trigger atomicity_gate and scrub PII paths; 21 files alone does not."""
     import argparse
     import json
     from fractalpus.commands import gh_portal_cmd
@@ -853,15 +853,15 @@ def test_mint_epic_blocks_21_disjoint_files_and_scrubs_rejected_title(
         "labels": ["type:mega-epic"],
         "sub_issues": [
             {
-                "title": f"Fix {synthetic_home}/secret.py",
-                "body": "Short body with acceptance criteria.",
+                "title": f"Fix {synthetic_home}/secret.py across auth, billing, cli, database, frontend",
+                "body": "Rewrite auth, billing, cli, database, and frontend in one issue.",
                 "priority": "p2",
                 "labels": ["status:ready"],
                 "disjoint_files": [f"file_{i}.py" for i in range(21)],
             }
         ],
     }
-    plan_file = tmp_path / "plan21.json"
+    plan_file = tmp_path / "plan_bloat.json"
     plan_file.write_text(json.dumps(plan), encoding="utf-8")
 
     args = argparse.Namespace(
@@ -1515,20 +1515,21 @@ def test_score_atomicity_ignores_arbitrary_prose_file_counts() -> None:
     assert res.is_atomic is True
     assert res.split_recommended is False
 
-    # Explicit large change scope must still cap atomicity.
-    res_bloated = gh_portal.score_atomicity_and_priority_jev(
-        "Massive refactor",
-        "Refactor across 35 files in core modules.",
+    # Cohesive 50-file mechanical refactor must NOT be artificially clamped to <= 0.25 (#3692).
+    res_cohesive_50 = gh_portal.score_atomicity_and_priority_jev(
+        "Mechanical rename across 50 files",
+        "Rename legacy helper across 50 files in a single subsystem with full unit test verification.",
+        disjoint_files=[f"fractalpus/mod_{i}.py" for i in range(50)],
         jev_fn=lambda _s, _q: {
             "priority_perm_0": {"answer": "p1"},
             "priority_perm_1": {"answer": "p1"},
             "priority_perm_2": {"answer": "p1"},
-            "is_atomic": 0.99,
+            "is_atomic": 0.92,
         },
     )
-    assert res_bloated.atomicity_probability == 0.25
-    assert res_bloated.is_atomic is False
-    assert res_bloated.split_recommended is True
+    assert res_cohesive_50.atomicity_probability == 0.92
+    assert res_cohesive_50.is_atomic is True
+    assert res_cohesive_50.split_recommended is False
 
 
 def test_board_cells_create_honors_no_dedup_and_force_in_cli(
@@ -1684,7 +1685,7 @@ def test_score_atomicity_maps_positional_probability_vectors_and_over_20_files()
             "is_atomic": 0.95,
         },
     )
-    assert res_over_20.atomicity_probability == 0.25
-    assert res_over_20.is_atomic is False
-    assert res_over_20.split_recommended is True
+    assert res_over_20.atomicity_probability == 0.95
+    assert res_over_20.is_atomic is True
+    assert res_over_20.split_recommended is False
 

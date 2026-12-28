@@ -332,6 +332,23 @@ def _is_len_of_org_target(node: ast.AST) -> str | None:
     return None
 
 
+def _is_set_expr(node: ast.AST) -> bool:
+    if isinstance(node, ast.Set):
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"set", "frozenset"}:
+        return True
+    return False
+
+
+def _is_bounds_check(comp: ast.Compare) -> bool:
+    """Return True for chained range/bounds checks like ``1 <= line_no <= len(lines)``."""
+    if len(comp.ops) < 2:
+        return False
+    all_lt = all(isinstance(op, (ast.Lt, ast.LtE)) for op in comp.ops)
+    all_gt = all(isinstance(op, (ast.Gt, ast.GtE)) for op in comp.ops)
+    return all_lt or all_gt
+
+
 def _compare_uses_org_cutoff(comp: ast.Compare) -> tuple[bool, str]:
     """Return (is_org_cutoff, description) when an AST Compare checks a numeric org/strategy cutoff."""
     if not comp.ops or not comp.comparators:
@@ -339,8 +356,26 @@ def _compare_uses_org_cutoff(comp: ast.Compare) -> tuple[bool, str]:
     if not any(isinstance(op, (ast.Gt, ast.GtE, ast.Lt, ast.LtE)) for op in comp.ops):
         return False, ""
 
+    # Exclude chained bounds checks (e.g. ``1 <= line_no <= len(lines)``).
+    if _is_bounds_check(comp):
+        return False, ""
+
     all_nodes = [comp.left, *comp.comparators]
-    has_numeric = any(_extract_numeric_constant(n) is not None for n in all_nodes)
+
+    # Exclude set subset/superset comparisons (e.g. ``set(a) <= set(b)``).
+    if any(_is_set_expr(n) for n in all_nodes):
+        return False, ""
+
+    numeric_vals = [
+        val for n in all_nodes if (val := _extract_numeric_constant(n)) is not None
+    ]
+    # Exclude non-positive/empty sanity guards (<= 0, < 1, == 0) and trivial
+    # single-vs-multi cardinality checks (<= 1, > 1). Require N >= 2 when
+    # comparing against a numeric literal.
+    if numeric_vals and not any(v >= 2 for v in numeric_vals):
+        return False, ""
+
+    has_numeric = bool(numeric_vals)
     all_names: set[str] = set()
     len_desc: str | None = None
     for n in all_nodes:
@@ -561,8 +596,11 @@ def _has_jev_key() -> bool:
 
 
 def _default_s1_jev_client(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Live hosted ``jev-1.16.0`` S1 gate via ``fractalpus.jev_adapter.ask_pack``."""
-    from fractalpus import jev_adapter as _ja
+    """Live hosted ``jev-1.16.0`` S1 gate via ``fractalpus.intel.jev_adapter.ask_pack``."""
+    try:
+        from fractalpus.intel import jev_adapter as _ja
+    except ImportError:
+        from fractalpus import jev_adapter as _ja
 
     model_slug = (
         os.environ.get("FRACTALPUS_PHILOSOPHY_JEV_MODEL", "").strip()
@@ -704,7 +742,7 @@ def audit_philosophy_diff(
             continue
         if fpath.endswith(".py"):
             if re.search(
-                r"\bif\b[^:\n]*(?:len\(\s*(?:files|changed_files|workers|tasks)\s*\)|sniper_max_files|diff_lines|max_workers)\s*(?:>|>=|<|<=)\s*\d+",
+                r"\bif\b[^:\n]*(?:len\(\s*(?:files|changed_files|workers|tasks)\s*\)|sniper_max_files|diff_lines|max_workers)\s*(?:>|>=|<|<=)\s*(?:[2-9]|\d{2,})\b",
                 stripped,
             ):
                 violations.append(
@@ -763,12 +801,24 @@ def audit_philosophy_violations(
     constitution_candidates, constitution_files_count = _extract_constitution_clauses(root)
     raw_candidates.extend(constitution_candidates)
 
+    in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST", "").strip())
+    allow_live_in_pytest = os.environ.get("FRACTALPUS_ALLOW_LIVE_JEV_IN_PYTEST", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    auto_live_allowed = (not in_pytest) or allow_live_in_pytest
+
     use_s1 = s1_client is not None or (
-        norm_mode != "offline" and (norm_mode == "live" or _has_jev_key())
+        norm_mode == "live" or (norm_mode == "auto" and auto_live_allowed and _has_jev_key())
     )
     use_s2 = s2_client is not None or (
-        norm_mode != "offline"
-        and (norm_mode == "live" or bool(os.environ.get("OPENROUTER_API_KEY", "").strip()))
+        norm_mode == "live"
+        or (
+            norm_mode == "auto"
+            and auto_live_allowed
+            and bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
+        )
     )
     active_s1 = s1_client if s1_client is not None else (_default_s1_jev_client if use_s1 else None)
     active_s2 = s2_client if s2_client is not None else (_default_s2_openrouter_client if use_s2 else None)

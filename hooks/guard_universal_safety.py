@@ -1489,6 +1489,44 @@ def _has_rev60_one_pass_astra_receipt(
     return False, detail
 
 
+def _explicit_require_create_receipt(cfg: dict[str, Any] | None) -> bool | None:
+    """Return explicit boolean policy from `pr_verify_gate` / `bon_mav`, or `None` if unset."""
+    if not isinstance(cfg, dict):
+        return None
+    explicit: list[bool] = []
+    for section in ("pr_verify_gate", "bon_mav"):
+        sec = cfg.get(section)
+        if isinstance(sec, dict):
+            val = sec.get("require_create_receipt")
+            if isinstance(val, bool):
+                explicit.append(val)
+    if not explicit:
+        return None
+    return any(explicit)
+
+
+def _resolve_require_create_receipt(cfg: dict[str, Any] | None, resolved_cwd: str) -> bool:
+    """Resolve whether `.ops/pre_pr_receipts/<head_sha>.json` is required on `gh pr create`.
+
+    Defaults to `True` when neither `pr_verify_gate` nor `bon_mav` explicitly sets a
+    boolean. When running inside a linked git worktree (and inheritance is not disabled),
+    an explicit `True` on the primary repo cannot be weakened by a worktree-local `False`.
+    """
+    explicit = _explicit_require_create_receipt(cfg)
+    effective = True if explicit is None else explicit
+    if not effective and not _is_truthy_env_value(os.environ.get("FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT", "")):
+        try:
+            primary_root = config_loader.resolve_primary_repo_root(resolved_cwd)
+            if primary_root is not None:
+                primary_cfg = config_loader.load_config(primary_root, inherit_worktree_config=False)
+                if _explicit_require_create_receipt(primary_cfg) is True:
+                    return True
+        except Exception as exc:
+            _log_degraded("pre_pr_primary_config", exc)
+            return True
+    return effective
+
+
 # Reason+Expiry: prevents blind red PRs failing 7s local gates; valid while GitHub PRs are created via gh pr create.
 def _check_pre_pr_receipt_guard(
     text: str, cwd: str | None, rails: dict[str, Any], cfg: dict[str, Any] | None = None,
@@ -1498,7 +1536,8 @@ def _check_pre_pr_receipt_guard(
     if _is_truthy_env_value(os.environ.get(_PRE_PR_BYPASS_ENV, "")):
         return None
 
-    effective_cwd = cwd or os.getcwd()
+    initial_cwd = cwd or os.getcwd()
+    effective_cwd = initial_cwd
     segment_env_bypass = False
     pending_cd_targets: list[str] = []
 
@@ -1606,7 +1645,20 @@ def _check_pre_pr_receipt_guard(
         if fallback_path not in candidates:
             candidates.append(fallback_path)
 
-        if not _has_valid_pre_pr_receipt(candidates, head_sha):
+        active_cfg = cfg if isinstance(cfg, dict) else {}
+        active_rails = rails
+        if os.path.normcase(os.path.abspath(resolved_cwd)) != os.path.normcase(os.path.abspath(initial_cwd)):
+            try:
+                loaded_target_cfg = config_loader.load_config(resolved_cwd)
+                if isinstance(loaded_target_cfg, dict):
+                    active_cfg = loaded_target_cfg
+                    target_sr = active_cfg.get("safety_rails")
+                    active_rails = target_sr if isinstance(target_sr, dict) else {}
+            except Exception as exc:
+                _log_degraded("pre_pr_target_config", exc)
+
+        require_create_receipt = _resolve_require_create_receipt(active_cfg, resolved_cwd)
+        if require_create_receipt and not _has_valid_pre_pr_receipt(candidates, head_sha):
             return (
                 f"Blocked: missing valid Pre-PR verification receipt for HEAD {head_sha[:8]} "
                 f"(.ops/pre_pr_receipts/{head_sha}.json). Run "
@@ -1615,10 +1667,13 @@ def _check_pre_pr_receipt_guard(
                 "`FRACTALPUS_SKIP_PRE_PR_GATE=1` for emergency hotfixes."
             )
 
-        pre_pr_cfg = (cfg or {}).get("pre_pr") if isinstance(cfg, dict) else {}
+        pre_pr_cfg = active_cfg.get("pre_pr")
         if not isinstance(pre_pr_cfg, dict):
             pre_pr_cfg = {}
-        require_astra = pre_pr_cfg.get("require_shift_left_astra", rails.get("require_shift_left_astra", True))
+        require_astra = pre_pr_cfg.get(
+            "require_shift_left_astra",
+            active_rails.get("require_shift_left_astra", True),
+        )
         min_code_loc = pre_pr_cfg.get("shift_left_astra_min_code_loc", 30)
         if type(min_code_loc) is not int or min_code_loc < 0:
             min_code_loc = 30

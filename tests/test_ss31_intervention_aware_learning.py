@@ -368,3 +368,69 @@ def test_autonomic_bridges_bandit_cone_and_retire(tmp_path: Path) -> None:
     reloaded = load_trust_store(ops_dir=ops_dir)
     assert reloaded["scar-cone-win"].prevented_disaster_count == 1
     assert reloaded["scar-cone-win"].trust_weight == store["scar-cone-win"].trust_weight
+
+
+def test_live_cli_command_entrypoint_record_metrics_and_trust(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+
+    from fractalpus.commands import discover_commands, get_command_spec
+
+    discover_commands()
+    spec = get_command_spec("intervention-credit")
+    assert spec is not None
+    assert spec.name == "intervention-credit"
+    assert spec.handler is not None
+    handler = spec.handler
+
+    ops_dir = tmp_path / ".ops"
+
+    rc = handler(
+        argparse.Namespace(
+            intervention_cmd="record",
+            warning_id="scar-cli-save",
+            warning_source="hook",
+            warning_issued=True,
+            plan_delta_detected=True,
+            outcome="pass",
+            lane_cid="cli-lane-1",
+            predicted_risk=0.9,
+            update_trust=True,
+            ops_dir=str(ops_dir),
+            json=False,
+        )
+    )
+    assert rc == 0
+    rec_payload = json.loads(capsys.readouterr().out)
+    assert rec_payload["record"]["credit_class"] == "prevented_failure_positive_intervention"
+    assert rec_payload["credit_update"]["trust_weight_after"] > 1.0
+
+    rc_metrics = handler(
+        argparse.Namespace(
+            intervention_cmd="metrics",
+            warning_id=None,
+            warning_source=None,
+            ops_dir=str(ops_dir),
+            json=False,
+        )
+    )
+    assert rc_metrics == 0
+    metrics_payload = json.loads(capsys.readouterr().out)
+    assert metrics_payload["metrics"]["prevented_disasters"] == 1
+    assert metrics_payload["metrics"]["false_positives_no_intervention"] == 0
+    assert metrics_payload["metrics"]["intervention_effectiveness"] == 1.0
+
+    rc_trust = handler(
+        argparse.Namespace(
+            intervention_cmd="trust",
+            replay=True,
+            ops_dir=str(ops_dir),
+            json=False,
+        )
+    )
+    assert rc_trust == 0
+    trust_payload = json.loads(capsys.readouterr().out)
+    assert trust_payload["replay_count"] == 1
+    assert trust_payload["warnings"]["scar-cli-save"]["prevented_disaster_count"] == 1

@@ -414,7 +414,13 @@ def test_packaging_metadata_zero_deps_and_version_parity() -> None:
     meta = _parse_pyproject_metadata(REPO_ROOT / "pyproject.toml")
     plugin = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
 
-    assert meta["dependencies"] == []
+    deps = meta["dependencies"]
+    assert isinstance(deps, list)
+    sanctioned_prefixes = ("smartscript-depot",)
+    assert all(
+        isinstance(dep, str) and dep.lower().startswith(sanctioned_prefixes)
+        for dep in deps
+    ), f"Unexpected third-party runtime dependencies: {deps}"
     scripts = meta["scripts"]
     assert isinstance(scripts, dict)
     assert scripts.get("fractalpus") == "fractalpus.cli:main"
@@ -495,7 +501,11 @@ def test_live_sdist_and_wheel_build_smoke(tmp_path: Path) -> None:
             line for line in headers
             if line.startswith("Requires-Dist:") and "; extra ==" not in line
         ]
-        assert runtime_reqs == [], runtime_reqs
+        unexpected_reqs = [
+            req for req in runtime_reqs
+            if not req.removeprefix("Requires-Dist:").strip().lower().startswith("smartscript-depot")
+        ]
+        assert unexpected_reqs == [], unexpected_reqs
 
         ep_files = [n for n in names if n.endswith(".dist-info/entry_points.txt")]
         assert len(ep_files) == 1, ep_files

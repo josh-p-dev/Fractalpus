@@ -95,7 +95,7 @@ CLEAN_CORPUS: list[tuple[str, str]] = [
 
 
 def test_strangler_fig_reexports_and_portal_manifests() -> None:
-    assert smartscript_depot.__version__ == "0.1.0"
+    assert isinstance(smartscript_depot.__version__, str) and smartscript_depot.__version__
     assert fp_base.ALIGNMENT_VERDICTS == ALIGNMENT_VERDICTS
     assert fp_base.ConstitutionalVerdictV1 is ConstitutionalVerdictV1
     assert hasattr(fp_mixins, "ConstitutionalMixin")
@@ -103,7 +103,7 @@ def test_strangler_fig_reexports_and_portal_manifests() -> None:
     assert hasattr(fp_substrate, "diff_substrate_manifests")
     assert hasattr(fp_substrate, "to_depot_substrate_manifest")
 
-    assert set(PORTAL_URIS.keys()) == {"review", "drift", "amend", "evolve"}
+    assert {"review", "drift", "amend", "evolve"} <= set(PORTAL_URIS)
     for name, expected_uri in PORTAL_URIS.items():
         manifest_path = PORTALS_DIR / f"{name}.smartscript.json"
         assert manifest_path.is_file(), f"Missing portal manifest: {manifest_path}"

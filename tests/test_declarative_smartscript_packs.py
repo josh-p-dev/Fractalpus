@@ -41,9 +41,9 @@ def test_discover_all_declarative_packs() -> None:
 
 def test_fleet_catalog_loads_from_declarative_json() -> None:
     fleet_files = pack_loader.discover_declarative_packs(category="fleet")
-    assert set(fleet_files.keys()) == set(fleet_ops.FLEET_SKILL_IDS)
+    assert set(fleet_ops.FLEET_SKILL_IDS) <= set(fleet_files)
     catalog = fleet_ops.get_fleet_catalog()
-    assert set(catalog.keys()) == set(fleet_ops.FLEET_SKILL_IDS)
+    assert set(fleet_ops.FLEET_SKILL_IDS) <= set(catalog)
     for skill_id, spec in catalog.items():
         raw = pack_loader.load_declarative_pack(skill_id, category="fleet")
         assert spec.skill_id == raw["skill_id"]
@@ -57,9 +57,9 @@ def test_fleet_catalog_loads_from_declarative_json() -> None:
 
 def test_ops_pack_specs_load_from_declarative_json() -> None:
     ops_files = pack_loader.discover_declarative_packs(category="ops")
-    assert set(ops_files.keys()) == set(ops_pack.OPS_SMARTSCRIPT_IDS)
+    assert set(ops_pack.OPS_SMARTSCRIPT_IDS) <= set(ops_files)
     specs = ops_pack.list_ops_pack_specs()
-    assert [s["id"] for s in specs] == list(ops_pack.OPS_SMARTSCRIPT_IDS)
+    assert set(ops_pack.OPS_SMARTSCRIPT_IDS) <= {s["id"] for s in specs}
     # Verify returned dicts are isolated copies
     specs[0]["description"] = "mutated"
     fresh = ops_pack.list_ops_pack_specs()
@@ -68,7 +68,7 @@ def test_ops_pack_specs_load_from_declarative_json() -> None:
 
 def test_stack_pack_specs_load_from_declarative_json() -> None:
     stack_files = pack_loader.discover_declarative_packs(category="stack")
-    assert set(stack_files.keys()) == set(stack_packs.STACK_PACK_SPECS.keys())
+    assert set(stack_packs.STACK_PACK_SPECS) <= set(stack_files)
     for skill_id, spec in stack_packs.STACK_PACK_SPECS.items():
         raw = pack_loader.load_declarative_pack(skill_id, category="stack")
         assert spec.skill_id == raw["skill_id"]

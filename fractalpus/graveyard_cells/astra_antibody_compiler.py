@@ -24,6 +24,9 @@ DEFAULT_TTL_DAYS = 90
 _VALID_SOURCES = frozenset({"astra", "graveyard"})
 _VALID_SEVERITIES = frozenset({"P0", "P1", "P2"})
 _VALID_KINDS = frozenset({"ast", "regex"})
+_INACTIVE_LIFECYCLE_STATES = frozenset(
+    {"inactive", "retired", "expired", "superseded", "archived", "resolved", "closed"}
+)
 
 _SEVERITY_ALIASES: dict[str, str] = {
     "P0": "P0",
@@ -130,9 +133,37 @@ def _merge_rule_globs(
     existing: AntibodyRuleV1, incoming: AntibodyRuleV1
 ) -> AntibodyRuleV1:
     merged_globs = tuple(sorted(set(existing.file_globs) | set(incoming.file_globs)))
-    if merged_globs == existing.file_globs:
+    merged_excludes = tuple(
+        sorted(set(existing.exclude_files) | set(incoming.exclude_files))
+    )
+    if (
+        merged_globs == existing.file_globs
+        and merged_excludes == existing.exclude_files
+    ):
         return existing
-    return replace(existing, file_globs=merged_globs)
+    return replace(existing, file_globs=merged_globs, exclude_files=merged_excludes)
+
+
+def _strip_file_line(value: Any) -> str:
+    """Strip optional trailing ':lineno' from a file_line string and normalize to posix."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip().replace("\\", "/")
+    if not text:
+        return ""
+    return re.sub(r":\d+$", "", text)
+
+
+def _build_ssot_literal_regex(literal: str, *, is_url: bool = False) -> str:
+    """Build a 0%-FP escaped literal regex with appropriate boundary guards."""
+    escaped = re.escape(literal)
+    if is_url or literal.startswith(("http://", "https://")):
+        prefix = r"(?<![\w./-])" if literal[0].isalnum() or literal[0] in "_./-" else ""
+        suffix = r"(?![\w./-])" if literal[-1].isalnum() or literal[-1] in "_./-" else ""
+        return f"{prefix}{escaped}{suffix}"
+    prefix = r"(?<![\w.-])" if literal[0].isalnum() or literal[0] in "_." else ""
+    suffix = r"(?![\w.-])" if literal[-1].isalnum() or literal[-1] in "_." else ""
+    return f"{prefix}{escaped}{suffix}"
 
 
 _FILE_PATH_EXTENSIONS = (".json", ".jsonl", ".md", ".txt", ".yaml", ".yml")
@@ -185,6 +216,9 @@ class AntibodyRuleV1:
     expires_at: str = ""
     file_globs: tuple[str, ...] = ("*.py",)
     exclude_comments: bool = True
+    ttl_waves: int | None = None
+    tags: tuple[str, ...] = ()
+    exclude_files: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         norm_source = str(self.source).strip().lower()
@@ -202,6 +236,28 @@ class AntibodyRuleV1:
 
         norm_globs = _normalize_globs(self.file_globs)
         object.__setattr__(self, "file_globs", norm_globs)
+
+        norm_tags = tuple(
+            str(t).strip() for t in (self.tags or ()) if str(t).strip()
+        )
+        object.__setattr__(self, "tags", norm_tags)
+
+        norm_excludes = tuple(
+            str(f).replace("\\", "/").strip()
+            for f in (self.exclude_files or ())
+            if str(f).strip()
+        )
+        object.__setattr__(self, "exclude_files", norm_excludes)
+
+        if (
+            self.ttl_waves is not None
+            and isinstance(self.ttl_waves, int)
+            and not isinstance(self.ttl_waves, bool)
+            and self.ttl_waves > 0
+        ):
+            object.__setattr__(self, "ttl_waves", int(self.ttl_waves))
+        else:
+            object.__setattr__(self, "ttl_waves", None)
 
         created_str, expires_str = _resolve_timestamps(
             self.created_at,
@@ -224,6 +280,9 @@ class AntibodyRuleV1:
             "expires_at": self.expires_at,
             "file_globs": list(self.file_globs),
             "exclude_comments": self.exclude_comments,
+            "ttl_waves": self.ttl_waves,
+            "tags": list(self.tags),
+            "exclude_files": list(self.exclude_files),
         }
 
     def is_expired(self, now: datetime | None = None) -> bool:
@@ -616,42 +675,173 @@ def compile_graveyard_scars(
         if isinstance(nested, dict):
             merged.update(nested)
 
-        ast_predicate_raw = merged.get("ast_predicate")
-        pattern_raw = merged.get("pattern") or merged.get("anti_pattern")
-        if not ast_predicate_raw and not pattern_raw:
+        # Lifecycle & expiry filtering (0 false inclusion of dead/superseded scars)
+        if merged.get("active") is False:
             continue
 
-        severity = _normalize_severity(merged.get("severity"), default="P1")
-        ast_predicate = (
-            str(ast_predicate_raw).strip()
-            if isinstance(ast_predicate_raw, str) and ast_predicate_raw.strip()
+        status_raw = merged.get("status")
+        if isinstance(status_raw, str):
+            status_norm = status_raw.strip().lower()
+            if status_norm in _INACTIVE_LIFECYCLE_STATES:
+                if status_norm == "expired":
+                    expired_skipped += 1
+                continue
+
+        ab_state_raw = merged.get("antibody_state")
+        if isinstance(ab_state_raw, str):
+            ab_state_norm = ab_state_raw.strip().lower()
+            if ab_state_norm in _INACTIVE_LIFECYCLE_STATES:
+                if ab_state_norm == "expired":
+                    expired_skipped += 1
+                continue
+
+        if merged.get("superseded_by"):
+            continue
+
+        invalid_at_raw = merged.get("invalid_at")
+        if invalid_at_raw:
+            invalid_dt = _parse_iso_utc(str(invalid_at_raw))
+            if invalid_dt is not None and invalid_dt <= ref_now:
+                expired_skipped += 1
+            continue
+
+        raw_tags = merged.get("tags")
+        tags: tuple[str, ...] = (
+            tuple(str(t).strip() for t in raw_tags if str(t).strip())
+            if isinstance(raw_tags, (list, tuple, set))
+            else ()
+        )
+
+        raw_ttl_days = merged.get("ttl_days")
+        if (
+            isinstance(raw_ttl_days, (int, float))
+            and not isinstance(raw_ttl_days, bool)
+            and raw_ttl_days > 0
+        ):
+            entry_ttl_days = max(1, int(raw_ttl_days))
+        else:
+            entry_ttl_days = default_ttl_days
+
+        raw_ttl_waves = merged.get("ttl_waves")
+        if raw_ttl_waves is None:
+            raw_ttl_waves = merged.get("expires_after_waves")
+        ttl_waves: int | None = (
+            int(raw_ttl_waves)
+            if isinstance(raw_ttl_waves, int)
+            and not isinstance(raw_ttl_waves, bool)
+            and raw_ttl_waves > 0
             else None
         )
-        pattern = str(pattern_raw or "").strip()
-        explicit_kind = str(merged.get("kind") or "").strip().lower()
 
-        if ast_predicate:
-            kind = "ast"
-            if not pattern:
-                pattern = ast_predicate
-        elif explicit_kind == "ast":
-            inferred_pred, inferred_pat = _infer_ast_predicate(pattern)
-            if inferred_pred:
-                ast_predicate = inferred_pred
+        # Glob extraction (file_globs / owned_globs / globs / trigger_matcher.file_globs)
+        trigger_matcher = merged.get("trigger_matcher")
+        raw_globs = (
+            merged.get("file_globs")
+            or merged.get("owned_globs")
+            or merged.get("globs")
+        )
+        if not raw_globs and isinstance(trigger_matcher, dict):
+            raw_globs = trigger_matcher.get("file_globs")
+        file_globs = _normalize_globs(raw_globs)
+
+        ast_predicate_raw = merged.get("ast_predicate")
+        pattern_raw = merged.get("pattern") or merged.get("anti_pattern")
+        exclude_files: tuple[str, ...] = ()
+        exclude_comments = bool(merged.get("exclude_comments", True))
+
+        if ast_predicate_raw or pattern_raw:
+            ast_predicate = (
+                str(ast_predicate_raw).strip()
+                if isinstance(ast_predicate_raw, str) and ast_predicate_raw.strip()
+                else None
+            )
+            pattern = str(pattern_raw or "").strip()
+            explicit_kind = str(merged.get("kind") or "").strip().lower()
+
+            if ast_predicate:
                 kind = "ast"
                 if not pattern:
-                    pattern = inferred_pat
+                    pattern = ast_predicate
+            elif explicit_kind == "ast":
+                inferred_pred, inferred_pat = _infer_ast_predicate(pattern)
+                if inferred_pred:
+                    ast_predicate = inferred_pred
+                    kind = "ast"
+                    if not pattern:
+                        pattern = inferred_pat
+                else:
+                    kind = "regex"
             else:
                 kind = "regex"
-        else:
+
+            if kind == "regex" and not _is_valid_regex(pattern):
+                malformed_skipped += 1
+                continue
+        elif (
+            isinstance(trigger_matcher, str)
+            and trigger_matcher.strip().startswith("ssot_drift:")
+        ) or ("ssot_drift" in tags):
+            if isinstance(trigger_matcher, str) and trigger_matcher.strip().startswith(
+                "ssot_drift:"
+            ):
+                literal = trigger_matcher.strip()[len("ssot_drift:") :].strip()
+            else:
+                literal = str(merged.get("symptom_pattern") or "").strip()
+            if not literal:
+                continue
+
+            ssot_file = _strip_file_line(merged.get("file_line"))
+            if ssot_file:
+                exclude_files = (ssot_file,)
+                filtered_globs = tuple(
+                    g for g in file_globs if g.replace("\\", "/") != ssot_file
+                )
+                file_globs = filtered_globs if filtered_globs else file_globs
+
+            is_url = "url" in tags or literal.startswith(("http://", "https://"))
+            pattern = _build_ssot_literal_regex(literal, is_url=is_url)
+            if not _is_valid_regex(pattern):
+                malformed_skipped += 1
+                continue
+
+            ast_predicate = None
             kind = "regex"
+            exclude_comments = True
+        else:
+            # Non-ssot_drift v2.0 scars (e.g. cement_test / astra prose scars):
+            # Never emit raw file paths or prose as regexes; only accept deterministic AST predicates.
+            tm_text = (
+                trigger_matcher.strip()
+                if isinstance(trigger_matcher, str)
+                and not trigger_matcher.strip().startswith("cement_test:")
+                else ""
+            )
+            combined_text = "\n".join(
+                str(part).strip()
+                for part in (
+                    tm_text,
+                    merged.get("title") or "",
+                    merged.get("reason") or "",
+                    merged.get("antibody_advice") or "",
+                    merged.get("do_instead") or "",
+                    merged.get("symptom") or "",
+                )
+                if part and str(part).strip()
+            )
+            inferred_pred, inferred_pat = _infer_ast_predicate(combined_text)
+            if inferred_pred is None:
+                continue
+            ast_predicate = inferred_pred
+            pattern = inferred_pat
+            kind = "ast"
+            exclude_comments = True
 
-        if kind == "regex" and not _is_valid_regex(pattern):
-            malformed_skipped += 1
-            continue
-
+        severity = _normalize_severity(merged.get("severity"), default="P1")
         reason = str(
-            merged.get("reason")
+            merged.get("antibody_advice")
+            or merged.get("do_instead")
+            or merged.get("reason")
+            or merged.get("title")
             or merged.get("summary")
             or merged.get("lesson")
             or merged.get("description")
@@ -667,13 +857,8 @@ def compile_graveyard_scars(
             or merged.get("expires_utc")
             or merged.get("valid_to"),
             now=ref_now,
-            default_ttl_days=default_ttl_days,
+            default_ttl_days=entry_ttl_days,
         )
-
-        file_globs = _normalize_globs(
-            merged.get("file_globs") or merged.get("owned_globs")
-        )
-        exclude_comments = bool(merged.get("exclude_comments", True))
 
         rule_id = str(
             merged.get("rule_id") or merged.get("scar_id") or merged.get("id") or ""
@@ -695,6 +880,9 @@ def compile_graveyard_scars(
             expires_at=expires_at,
             file_globs=file_globs,
             exclude_comments=exclude_comments,
+            ttl_waves=ttl_waves,
+            tags=tags,
+            exclude_files=exclude_files,
         )
 
         if rule.is_expired(ref_now):
@@ -1096,7 +1284,12 @@ def evaluate_antibodies(
 
         masked_text: str | None = None
 
+        rel_posix_norm = rel_posix.replace("\\", "/")
         for rule in active_rules:
+            if rule.exclude_files and any(
+                rel_posix_norm == ef.replace("\\", "/") for ef in rule.exclude_files
+            ):
+                continue
             if not _matches_globs(rel_posix, resolved.name, rule.file_globs):
                 continue
 

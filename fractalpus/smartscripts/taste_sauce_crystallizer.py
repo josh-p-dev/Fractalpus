@@ -323,6 +323,23 @@ def _extract_io_vectors(row: Mapping[str, Any], steps: Sequence[Mapping[str, Any
             if "candidate_output" in step:
                 step_entry["candidate_output"] = redact_payload(step["candidate_output"])
             vectors.append(step_entry)
+    if not vectors:
+        sources: list[Mapping[str, Any]] = [s for s in steps if isinstance(s, Mapping)]
+        if not sources:
+            sources = [row]
+        input_keys = ("tool_name", "signature", "command_skeleton", "argv_template", "cwd_rel", "fingerprint", "metadata")
+        output_keys = ("status", "exit_code", "duration_ms", "fingerprint")
+        for src in sources:
+            obs_input = {k: src[k] for k in input_keys if k in src and src[k] is not None}
+            obs_output = {k: src[k] for k in output_keys if k in src and src[k] is not None}
+            if obs_input and obs_output:
+                vectors.append(
+                    {
+                        "input": redact_payload(obs_input),
+                        "output": redact_payload(obs_output),
+                        "source": "observed_trace_v2",
+                    }
+                )
     return vectors
 
 
@@ -384,7 +401,7 @@ def _reconstruct_step_from_event(event: Mapping[str, Any]) -> dict[str, Any]:
         "duration_ms": event.get("duration_ms"),
         "metadata": event.get("metadata") if isinstance(event.get("metadata"), Mapping) else {},
     }
-    for passthrough in ("code", "source", "expression", "input", "output", "input_schema", "output_schema", "side_effects", "kind"):
+    for passthrough in ("code", "source", "expression", "input", "output", "input_schema", "output_schema", "side_effects", "kind", "cwd_rel", "fingerprint", "event_type"):
         if passthrough in event:
             step[passthrough] = event[passthrough]
     return redact_payload(step)
@@ -646,7 +663,17 @@ def _analyze_python_ast_determinism(code: str) -> dict[str, Any]:
 
 
 def _is_hosted_jev_configured() -> bool:
-    return bool(os.environ.get("JEV_API_KEY") or os.environ.get("JEV_ENDPOINT"))
+    if os.environ.get("JEV_API_KEY") or os.environ.get("JEV_ENDPOINT") or os.environ.get("JEV_API_KEY_FILE"):
+        return True
+    try:
+        from fractalpus.smartscripts import jev_s1_adapter
+
+        is_configured = jev_s1_adapter._resolve_adapter_helper("is_configured")
+        if callable(is_configured):
+            return bool(is_configured())
+    except Exception:
+        return False
+    return False
 
 
 def _build_jev_partition_questions(step_summary: str) -> list[dict[str, Any]]:
@@ -655,20 +682,30 @@ def _build_jev_partition_questions(step_summary: str) -> list[dict[str, Any]]:
             {
                 "id": "rung_choice",
                 "type": "choice",
-                "question": f"Select execution rung for step: {step_summary}",
-                "choices": list(ALL_RUNGS),
+                "instructions": f"Select execution rung for step: {step_summary}",
+                "criteria": {
+                    RUNG_0_BLOOD_DETERMINISTIC: "Pure deterministic computation or idempotent tool call with zero semantic judgment needed.",
+                    RUNG_1_JEV_CALIBRATED_GATE: "Bounded classification, verification, or safety gate suited for a calibrated hosted Jev S1 decision.",
+                    RUNG_2_EMBEDDED_DEEPSEEK_S2: "Structured synthesis, extraction, or bounded multi-step reasoning suited for embedded S2.",
+                    RUNG_3_FRONTIER_AGENTIC_S2: "Open-ended, high-risk, destructive, or cross-file agentic work requiring frontier S2 escalation.",
+                },
             },
             {
                 "id": "determinism_score",
                 "type": "score",
-                "question": f"Confidence [0..1] that step can safely execute at its assigned rung without frontier escalation: {step_summary}",
-                "min": 0.0,
-                "max": 1.0,
+                "instructions": f"Score confidence that this step can safely execute at its assigned rung without frontier escalation: {step_summary}",
+                "criteria": [
+                    "0: unsafe, destructive, or requires full frontier agentic reasoning",
+                    "1: low confidence; ambiguous or significant side-effects",
+                    "2: moderate confidence; bounded judgment or partial nondeterminism",
+                    "3: high confidence; mostly deterministic with clear schema/contract",
+                    "4: very high confidence; pure, idempotent, and fully deterministic",
+                ],
             },
             {
                 "id": "safety_veto",
                 "type": "noul",
-                "question": f"Does this step pose a destructive or policy safety veto risk? {step_summary}",
+                "instructions": f"Does this step pose a destructive or policy safety veto risk? {step_summary}",
             },
         ]
     )
@@ -679,19 +716,90 @@ def _extract_jev_fields(answer: Any) -> tuple[str | None, float | None, bool, bo
     if not isinstance(answer, Mapping):
         return None, None, False, True
 
+    answers_map: Mapping[str, Any] = (
+        answer["answers"] if isinstance(answer.get("answers"), Mapping) else answer
+    )
+
     rung_hint: str | None = None
-    raw_rung = answer.get("rung_choice") or answer.get("rung") or answer.get("choice")
+    raw_rung = answers_map.get("rung_choice") or answers_map.get("rung") or answers_map.get("choice")
+    if raw_rung is None:
+        raw_rung = answer.get("rung_choice") or answer.get("rung") or answer.get("choice")
     if isinstance(raw_rung, str) and raw_rung in ALL_RUNGS:
         rung_hint = raw_rung
+    elif isinstance(raw_rung, Mapping):
+        for rkey in ("choice", "answer", "pick"):
+            rv = raw_rung.get(rkey)
+            if isinstance(rv, str) and rv in ALL_RUNGS:
+                rung_hint = rv
+                break
+        if rung_hint is None and isinstance(raw_rung.get("probabilities"), Mapping):
+            probs_map = raw_rung["probabilities"]
+            best_k: str | None = None
+            best_v: float = -1.0
+            for pk, pv in probs_map.items():
+                if pk in ALL_RUNGS and isinstance(pv, (int, float)) and not isinstance(pv, bool):
+                    if float(pv) > best_v:
+                        best_v = float(pv)
+                        best_k = pk
+            if best_k is not None:
+                rung_hint = best_k
 
     confidence: float | None = None
-    for key in ("determinism_score", "confidence", "score", "probability", "p"):
-        val = answer.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            confidence = float(val)
-            break
+    det_entry = answers_map.get("determinism_score")
+    if isinstance(det_entry, (int, float)) and not isinstance(det_entry, bool):
+        val = float(det_entry)
+        if 1.0 < val <= 4.0:
+            val = val / 4.0
+        confidence = max(0.0, min(1.0, val))
+    elif isinstance(det_entry, Mapping):
+        raw_val: float | None = None
+        is_ordinal_rubric = False
+        probs = det_entry.get("probabilities")
+        if isinstance(probs, Mapping) and (
+            len(probs) == 5 or all(str(i) in probs for i in range(5))
+        ):
+            is_ordinal_rubric = True
+        for key in ("score", "probability", "p", "value", "noul"):
+            v = det_entry.get(key)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                raw_val = float(v)
+                if key == "score" and (is_ordinal_rubric or raw_val > 1.0):
+                    raw_val = raw_val / 4.0
+                break
+        if raw_val is None and isinstance(probs, Mapping) and probs:
+            total_p = 0.0
+            expected = 0.0
+            for pk, pv in probs.items():
+                if isinstance(pv, (int, float)) and not isinstance(pv, bool):
+                    try:
+                        k_num = float(pk)
+                    except (TypeError, ValueError):
+                        continue
+                    expected += k_num * float(pv)
+                    total_p += float(pv)
+            if total_p > 0.0:
+                raw_val = expected / total_p
+                if is_ordinal_rubric or raw_val > 1.0:
+                    raw_val = raw_val / 4.0
+        if raw_val is not None:
+            confidence = max(0.0, min(1.0, raw_val))
 
-    veto_raw = answer.get("safety_veto")
+    if confidence is None:
+        for src_map in (answers_map, answer):
+            for key in ("confidence", "score", "probability", "p"):
+                val = src_map.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    fval = float(val)
+                    if 1.0 < fval <= 4.0:
+                        fval = fval / 4.0
+                    confidence = max(0.0, min(1.0, fval))
+                    break
+            if confidence is not None:
+                break
+
+    veto_raw = answers_map.get("safety_veto")
+    if veto_raw is None:
+        veto_raw = answer.get("safety_veto")
     safety_veto = False
     uncertain = False
     if isinstance(veto_raw, bool):
@@ -702,11 +810,38 @@ def _extract_jev_fields(answer: Any) -> tuple[str | None, float | None, bool, bo
             safety_veto = True
         elif low in {"cannot-tell", "cannot_tell", "uncertain"}:
             uncertain = True
+    elif isinstance(veto_raw, (int, float)) and not isinstance(veto_raw, bool):
+        if float(veto_raw) >= 0.70:
+            safety_veto = True
+    elif isinstance(veto_raw, Mapping):
+        for vkey in ("noul", "probability", "p", "value"):
+            vv = veto_raw.get(vkey)
+            if isinstance(vv, bool):
+                safety_veto = vv
+                break
+            if isinstance(vv, (int, float)):
+                if float(vv) >= 0.70:
+                    safety_veto = True
+                break
+            if isinstance(vv, str):
+                low = vv.strip().lower()
+                if low in {"yes", "true", "hold", "veto"}:
+                    safety_veto = True
+                    break
+                if low in {"cannot-tell", "cannot_tell", "uncertain"}:
+                    uncertain = True
+                    break
 
-    for key in ("verdict", "status", "rung_choice"):
-        v = answer.get(key)
-        if isinstance(v, str) and v.strip().lower() in {"cannot-tell", "cannot_tell", "uncertain"}:
-            uncertain = True
+    for src_map in (answers_map, answer):
+        for key in ("verdict", "status", "rung_choice"):
+            v = src_map.get(key)
+            if isinstance(v, str) and v.strip().lower() in {"cannot-tell", "cannot_tell", "uncertain"}:
+                uncertain = True
+            elif isinstance(v, Mapping):
+                for nk in ("choice", "answer", "pick", "verdict", "status"):
+                    nv = v.get(nk)
+                    if isinstance(nv, str) and nv.strip().lower() in {"cannot-tell", "cannot_tell", "uncertain"}:
+                        uncertain = True
 
     return rung_hint, confidence, safety_veto, uncertain
 

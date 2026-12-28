@@ -506,6 +506,9 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
     receipt_ledger_path = work_dir / "jev_receipts.jsonl"
 
     archive = ParetoArchive(work_dir, max_archive_size=config.max_archive_size)
+    existing_archive_hashes: dict[str, str] = {
+        node.candidate_id: node.patch_sha256 for node in archive.nodes()
+    }
     rejected_hashes = load_rejected_patch_hashes(negative_ledger_path)
 
     baseline_receipt = (
@@ -576,9 +579,12 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
         def _make_outcome(
             verdict_str: str, *, evaluated: bool, e_value: float | None = None,
             metrics_dict: dict[str, Any] | None = None,
+            candidate_id: str | None = None,
         ) -> GenerationOutcome:
             return GenerationOutcome(
-                generation=gen, candidate_id=proposal.proposal_id, parent_id=parent_id,
+                generation=gen,
+                candidate_id=proposal.proposal_id if candidate_id is None else candidate_id,
+                parent_id=parent_id,
                 target_path=proposal.target_path, artifact_kind=proposal.artifact_kind,
                 patch_sha256=proposal.patch_sha256, verdict=verdict_str, evaluated=evaluated,
                 e_value=e_value, jev_evidence_class=refl.evidence_class, jev_call_id=refl.call_id,
@@ -603,6 +609,39 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
             outcomes.append(_make_outcome("DUPLICATE_SKIPPED", evaluated=False))
             continue
 
+        effective_candidate_id = proposal.proposal_id
+        if effective_candidate_id in existing_archive_hashes:
+            if existing_archive_hashes[effective_candidate_id] == proposal.patch_sha256:
+                duplicate_skipped_count += 1
+                outcomes.append(
+                    _make_outcome(
+                        "DUPLICATE_SKIPPED",
+                        evaluated=False,
+                        candidate_id=effective_candidate_id,
+                    )
+                )
+                continue
+            disambiguated = f"{proposal.proposal_id}-g{gen}-{proposal.patch_sha256[:8]}"
+            suffix_idx = 1
+            skip_disambiguated = False
+            while disambiguated in existing_archive_hashes:
+                if existing_archive_hashes[disambiguated] == proposal.patch_sha256:
+                    duplicate_skipped_count += 1
+                    outcomes.append(
+                        _make_outcome(
+                            "DUPLICATE_SKIPPED",
+                            evaluated=False,
+                            candidate_id=disambiguated,
+                        )
+                    )
+                    skip_disambiguated = True
+                    break
+                disambiguated = f"{proposal.proposal_id}-g{gen}-{proposal.patch_sha256[:8]}-{suffix_idx}"
+                suffix_idx += 1
+            if skip_disambiguated:
+                continue
+            effective_candidate_id = disambiguated
+
         cand_receipt = evaluate_candidate_on_holdout(
             proposal, generation=gen, base_receipt=baseline_receipt,
             evaluator=config.evaluator, repo_root=repo_root,
@@ -619,12 +658,12 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
             record_negative_ledger_entry(
                 negative_ledger_path, patch_sha256=proposal.patch_sha256, target_path=proposal.target_path,
                 reason=f"AUTO_REVERT e_value={e_value} regressions={comparison.get('critical_regressions', [])}",
-                verdict=verdict, e_value=e_value, candidate_id=proposal.proposal_id,
+                verdict=verdict, e_value=e_value, candidate_id=effective_candidate_id,
                 metadata={"generation": gen, "axis_deltas": comparison.get("axis_deltas", {}), "receipt_sha256": cand_receipt.receipt_sha256},
             )
             rejected_hashes.add(proposal.patch_sha256)
             failed_diagnostics.append({
-                "generation": gen, "candidate_id": proposal.proposal_id, "target_path": proposal.target_path,
+                "generation": gen, "candidate_id": effective_candidate_id, "target_path": proposal.target_path,
                 "verdict": verdict, "e_value": e_value,
                 "critical_regressions": comparison.get("critical_regressions", []),
                 "axis_deltas": comparison.get("axis_deltas", {}),
@@ -638,12 +677,21 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
             node_status = "archived_frontier"
 
         archive.add_node(
-            candidate_id=proposal.proposal_id, parent_id=parent_id, artifact_kind=proposal.artifact_kind,
+            candidate_id=effective_candidate_id, parent_id=parent_id, artifact_kind=proposal.artifact_kind,
             target_path=proposal.target_path, patch_sha256=proposal.patch_sha256, metrics=pareto_metrics,
             status=node_status, jev_call_id=refl.call_id, rationale=proposal.rationale,
             generation=gen, metadata=node_meta,
         )
-        outcomes.append(_make_outcome(verdict, evaluated=True, e_value=e_value, metrics_dict=pareto_metrics.to_dict()))
+        existing_archive_hashes[effective_candidate_id] = proposal.patch_sha256
+        outcomes.append(
+            _make_outcome(
+                verdict,
+                evaluated=True,
+                e_value=e_value,
+                metrics_dict=pareto_metrics.to_dict(),
+                candidate_id=effective_candidate_id,
+            )
+        )
 
     if config.dominated_ttl_seconds is not None:
         archive.prune_stale_dominated(

@@ -489,6 +489,7 @@ def _emit_error(message: str, *, json_out: bool, start: float) -> int:
         "files_scanned": [],
         "active_antibodies": 0,
         "expired_antibodies_skipped": 0,
+        "compiled_antibodies": [],
         "findings": [],
         "probe_results": [],
     }
@@ -542,6 +543,7 @@ def cmd_verify_falsify(args: argparse.Namespace) -> int:
 
     active_antibodies = 0
     expired_antibodies_skipped = 0
+    compiled_antibodies: list[dict[str, Any]] = []
     antibody_findings: list[dict[str, Any]] = []
 
     if compile_graveyard or graveyard_path is not None or findings_path is not None:
@@ -563,6 +565,20 @@ def cmd_verify_falsify(args: argparse.Namespace) -> int:
             int(compilation.expired_rules_skipped)
             + int(evaluation.get("expired_rules_skipped", 0))
         )
+        compiled_antibodies = [
+            {
+                "rule_id": rule.rule_id,
+                "source": rule.source,
+                "severity": rule.severity,
+                "kind": rule.kind,
+                "expires_at": rule.expires_at,
+                "ttl_waves": rule.ttl_waves,
+                "file_globs": list(rule.file_globs),
+                "exclude_files": list(rule.exclude_files),
+                "reason": rule.reason,
+            }
+            for rule in compilation.active_rules
+        ]
         antibody_findings = list(evaluation.get("findings", []))
 
     probe_results = run_counterfactual_probes(files, repo_root=repo_root)
@@ -595,6 +611,7 @@ def cmd_verify_falsify(args: argparse.Namespace) -> int:
         "files_scanned": files_scanned,
         "active_antibodies": active_antibodies,
         "expired_antibodies_skipped": expired_antibodies_skipped,
+        "compiled_antibodies": compiled_antibodies,
         "findings": antibody_findings,
         "probe_results": probe_results,
         "decision_contract": decision_contract,

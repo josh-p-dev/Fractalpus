@@ -1926,7 +1926,9 @@ class HybridDagExecutor:
                     error=f"agentic_engine_unavailable: {exc}",
                 )
 
-            engine_kwargs: dict[str, Any] = {"repo_root": self.repo_root}
+            engine_kwargs: dict[str, Any] = {
+                "repo_root": self.repo_root if self.repo_root is not None else "."
+            }
             for key, val in (
                 ("toolset", toolset),
                 ("system_prompt", system_prompt),

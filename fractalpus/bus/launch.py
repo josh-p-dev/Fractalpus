@@ -39,7 +39,7 @@ __all__ = [
 
 _PUSH_CLOSEOUT_MARKER = "## Closeout Protocol (PUSH — NEVER POLL)"
 _READ_ONLY_SCOUT_ROLES = frozenset(
-    {"researcher", "verifier", "mutation_verifier", "skeptic", "taste_critic"}
+    {"researcher", "verifier", "skeptic", "taste_critic"}
 )
 
 
@@ -73,7 +73,7 @@ def _enforce_plan_contract_gate(
     lane_count: int = 1,
     role: str = "",
     contract_path: str | pathlib.Path | None = None,
-    read_only: bool = False,
+    read_only: bool | None = None,
     red_handoff: bool = False,
     touches_architecture: bool = False,
 ) -> dict[str, Any]:
@@ -93,20 +93,28 @@ def _enforce_plan_contract_gate(
         verify_plan_contract,
     )
 
+    norm_paths = sorted({normalize_repo_path(p) for p in (*target_paths, *planned_globs) if str(p).strip()})
     norm_role = str(role or "").strip().lower()
-    is_read_only_scout = bool(read_only) or (lane_count <= 1 and norm_role in _READ_ONLY_SCOUT_ROLES and not touches_architecture)
-    is_red_handoff = bool(red_handoff)
+    explicit_not_read_only = read_only is False
+    is_single_lane_scout = (
+        (not explicit_not_read_only)
+        and lane_count <= 1
+        and norm_role in _READ_ONLY_SCOUT_ROLES
+        and touches_architecture is not True
+    )
+    is_read_only_manifest = (read_only is True) and not norm_paths and touches_architecture is not True
+    is_read_only_scout = is_single_lane_scout or is_read_only_manifest
+    is_red_handoff = red_handoff is True
     if is_read_only_scout:
         return {"ok": True, "skipped": True, "reason": "read_only_scout"}
     if is_red_handoff:
         return {"ok": True, "skipped": True, "reason": "red_shift_handoff"}
 
-    norm_paths = sorted({normalize_repo_path(p) for p in (*target_paths, *planned_globs) if str(p).strip()})
     is_multi_lane = int(lane_count) > 1
     exceeds_file_threshold = len(norm_paths) > FAST_PATH_MAX_CUMULATIVE_FILES
     has_repo_tree = (repo_root / "fractalpus").is_dir() or (repo_root / ".git").exists()
     has_new_organ = any(is_new_package_or_organ(p, repo_root=repo_root) for p in norm_paths) if has_repo_tree else False
-    needs_contract = is_multi_lane or exceeds_file_threshold or has_new_organ or bool(touches_architecture)
+    needs_contract = is_multi_lane or exceeds_file_threshold or has_new_organ or (touches_architecture is True)
     if not needs_contract:
         return {"ok": True, "skipped": True, "reason": "fast_path_within_threshold"}
 
@@ -1264,7 +1272,15 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             snap_manifest.get("parent_conversation_id") or snap_manifest.get("parent_cid") or ""
         )
         for idx in snap_target_indices:
-            entry = copy.deepcopy(snap_pruned[idx])
+            snap_raw_entry = snap_pruned[idx]
+            lane_contract_key = (
+                snap_raw_entry.get("role"),
+                tuple(snap_raw_entry.get("owned_globs") or ()),
+                snap_raw_entry.get("read_only"),
+                tuple(snap_raw_entry.get("tags") or ()),
+                snap_raw_entry.get("touches_architecture"),
+            )
+            entry = copy.deepcopy(snap_raw_entry)
             slot_name = str(entry["slot"])
             out_dir, done_sentinel_str = ob._validate_and_resolve_output_dir(
                 str(entry.get("output_dir") or ""),
@@ -1460,6 +1476,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             verified_preflight[slot_name] = {
                 "gh_key": gh_key,
                 "goal_key": (entry.get("goal_directive"), entry.get("goal"), entry.get("goal_mode")),
+                "lane_contract_key": lane_contract_key,
                 "entry": entry,
                 "out_dir": out_dir,
                 "brief_path": brief_path_str,
@@ -1482,6 +1499,21 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         needs_retry = False
         with ob._manifest_file_lock(spec_path):
             manifest = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+            reloaded_schema_err = ob._validate_launch_manifest_schema(manifest)
+            if reloaded_schema_err is not None:
+                _emit_bus_decision_effect(
+                    action="cmd_launch",
+                    consumer_id="org_bus.batch_launch_consumer",
+                    activation_mechanism="fractalpus.bus.launch:cmd_launch",
+                    before=f"manifest:{spec_path.stem}:pending",
+                    after="blocked:schema_error",
+                    receipt_id=f"launch:{spec_path.stem}:schema_error",
+                    effective=False,
+                    ops_dir=(resolved_cwd / ".ops") if resolved_cwd else None,
+                    detail={"reason": "reloaded_schema_error"},
+                )
+                print(json.dumps(reloaded_schema_err), file=sys.stderr, flush=True)
+                return 2
             proj_id = ob.resolve_project_id(args.project_id, manifest=manifest, cwd=resolved_cwd) if not snap_proj_id else (
                 str(manifest.get("project_id") or "").strip() or snap_proj_id
             )
@@ -1529,11 +1561,19 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     live_entry.get("goal"),
                     live_entry.get("goal_mode"),
                 )
+                live_contract_key = (
+                    live_entry.get("role"),
+                    tuple(live_entry.get("owned_globs") or ()),
+                    live_entry.get("read_only"),
+                    tuple(live_entry.get("tags") or ()),
+                    live_entry.get("touches_architecture"),
+                )
                 if (
                     pf is None
                     or pf["gh_key"] != live_gh_key
                     or pf["brief_path"] != live_brief_path
                     or pf.get("goal_key") != live_goal_key
+                    or pf.get("lane_contract_key") != live_contract_key
                 ):
                     needs_retry = True
                     break
@@ -1691,6 +1731,69 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 print(json.dumps(summary_payload), flush=True)
                 return 0
 
+            # Enforce PlanContractV1 BEFORE persisting reserving entries to spec_path.
+            effective_repo_root = (
+                resolved_cwd
+                or (pathlib.Path(str(manifest["repo_root"])) if str(manifest.get("repo_root") or "").strip() else pathlib.Path.cwd())
+            )
+            budget_ops_dir = effective_repo_root / ".ops"
+            _all_manifest_globs: list[str] = []
+            for _ln in prepared_lanes:
+                _ent = _ln.get("entry") if isinstance(_ln.get("entry"), dict) else {}
+                for _g in (_ent.get("owned_globs") or ()):
+                    _gs = str(_g).strip()
+                    if _gs and _gs not in _all_manifest_globs:
+                        _all_manifest_globs.append(_gs)
+            _manifest_work_id = str(
+                manifest.get("work_id")
+                or manifest.get("wave_id")
+                or getattr(args, "wave_id", "")
+                or spec_path.stem
+            ).strip()
+            _manifest_contract_path = manifest.get("plan_contract_path") or getattr(args, "plan_contract", None)
+            _manifest_red_handoff = (manifest.get("red_handoff") is True) or (getattr(args, "red_handoff", False) is True)
+            _manifest_touches_arch = manifest.get("touches_architecture") is True
+            raw_tags = manifest.get("tags")
+            manifest_tags = (
+                {str(t).strip().lower() for t in raw_tags if str(t).strip()}
+                if isinstance(raw_tags, list)
+                else set()
+            )
+            all_scout_roles = bool(prepared_lanes) and all(
+                str(ln.get("pcp_role") or "").strip().lower() in _READ_ONLY_SCOUT_ROLES for ln in prepared_lanes
+            )
+            raw_read_only = manifest.get("read_only")
+            if len(prepared_lanes) > 1:
+                effective_read_only: bool | None = (
+                    (raw_read_only is True or ("read-only" in manifest_tags))
+                    and (raw_read_only is not False)
+                    and all_scout_roles
+                    and not _all_manifest_globs
+                    and not _manifest_touches_arch
+                )
+            elif raw_read_only is None:
+                effective_read_only = None
+            else:
+                effective_read_only = (
+                    (raw_read_only is True)
+                    and all_scout_roles
+                    and not _all_manifest_globs
+                    and not _manifest_touches_arch
+                )
+            _enforce_plan_contract_gate(
+                repo_root=effective_repo_root,
+                ops_dir=budget_ops_dir,
+                work_id=_manifest_work_id,
+                target_paths=_all_manifest_globs,
+                planned_globs=_all_manifest_globs,
+                lane_count=len(prepared_lanes),
+                role=str(prepared_lanes[0].get("pcp_role", "")) if len(prepared_lanes) == 1 else "",
+                contract_path=_manifest_contract_path,
+                read_only=effective_read_only,
+                red_handoff=_manifest_red_handoff,
+                touches_architecture=_manifest_touches_arch,
+            )
+
             # Persist pending reservations atomically in original manifest order before releasing lock.
             reserved_convs = list(pruned_convs)
             for lane in prepared_lanes:
@@ -1724,40 +1827,6 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     for slot_name, cid_val in skipped_slots:
         print(f"[skip] {slot_name} already active -> {cid_val}", flush=True)
 
-    effective_repo_root = (
-        resolved_cwd
-        or (pathlib.Path(str(manifest["repo_root"])) if str(manifest.get("repo_root") or "").strip() else pathlib.Path.cwd())
-    )
-    budget_ops_dir = effective_repo_root / ".ops"
-    _all_manifest_globs: list[str] = []
-    for _ln in prepared_lanes:
-        _ent = _ln.get("entry") if isinstance(_ln.get("entry"), dict) else {}
-        for _g in (_ent.get("owned_globs") or ()):
-            _gs = str(_g).strip()
-            if _gs and _gs not in _all_manifest_globs:
-                _all_manifest_globs.append(_gs)
-    _manifest_work_id = str(
-        manifest.get("work_id")
-        or manifest.get("wave_id")
-        or getattr(args, "wave_id", "")
-        or spec_path.stem
-    ).strip()
-    _manifest_contract_path = manifest.get("plan_contract_path") or getattr(args, "plan_contract", None)
-    _manifest_red_handoff = bool(manifest.get("red_handoff", False)) or bool(getattr(args, "red_handoff", False))
-    _manifest_touches_arch = bool(manifest.get("touches_architecture", False))
-    _enforce_plan_contract_gate(
-        repo_root=effective_repo_root,
-        ops_dir=budget_ops_dir,
-        work_id=_manifest_work_id,
-        target_paths=_all_manifest_globs,
-        planned_globs=_all_manifest_globs,
-        lane_count=len(prepared_lanes),
-        role=str(prepared_lanes[0].get("pcp_role", "")) if len(prepared_lanes) == 1 else "",
-        contract_path=_manifest_contract_path,
-        read_only=bool(manifest.get("read_only", False)),
-        red_handoff=_manifest_red_handoff,
-        touches_architecture=_manifest_touches_arch,
-    )
     architect_cones_summary = _run_preflight_architect_cones(effective_repo_root, prepared_lanes)
     _launch_attempt_id = uuid.uuid4().hex[:12]
     _launch_exec_id = f"launch:{spec_path.stem}:{_launch_attempt_id}"
@@ -2702,9 +2771,9 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         lane_count=1,
         role=pcp_role,
         contract_path=getattr(args, "plan_contract", None),
-        read_only=bool(getattr(args, "read_only", False)),
-        red_handoff=bool(getattr(args, "red_handoff", False)),
-        touches_architecture=bool(getattr(args, "touches_architecture", False)),
+        read_only=raw_ro if isinstance(raw_ro := getattr(args, "read_only", None), bool) else None,
+        red_handoff=getattr(args, "red_handoff", False) is True,
+        touches_architecture=getattr(args, "touches_architecture", False) is True,
     )
     budget_ledger = ob.get_budget_ledger(budget_ops_dir)
     budget_handle: Any | None = None

@@ -716,6 +716,7 @@ def emit_council_manifest(
         "conversations": conversations,
         "no_gh_issue": bool(no_gh_issue),
         "auto_role_layer": True,
+        "read_only": True,
         "tags": ["exorcise", "council", "read-only"],
         "metadata": {
             "generator": "fractalpus.exorcist",

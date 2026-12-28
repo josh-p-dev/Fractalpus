@@ -79,6 +79,11 @@ def test_split_brain_and_debris_dry_run_vs_apply(tmp_path: Path) -> None:
     (current_dist / "METADATA").write_text(
         "Name: fractalpus\nVersion: 9.9.9\n", encoding="utf-8"
     )
+    (current_dist / "RECORD").write_text(
+        "fractalpus/__init__.py,,\nfractalpus/cli.py,,\n", encoding="utf-8"
+    )
+    (pkg_dir / "__init__.py").write_text('__version__ = "9.9.9"\n', encoding="utf-8")
+    (pkg_dir / "cli.py").write_text("# cli\n", encoding="utf-8")
 
     probed: list[str] = []
 
@@ -1358,7 +1363,6 @@ def test_pass3_p1_3_symlink_into_egg_protects_egg_from_deletion(
     (current_dist / "METADATA").write_text(
         "Name: fractalpus\nVersion: 9.9.9\n", encoding="utf-8"
     )
-
     pkg_link = sp / "fractalpus"
     try:
         pkg_link.symlink_to(egg_pkg, target_is_directory=True)
@@ -2220,3 +2224,110 @@ def test_pass8_p1_6_local_main_sync_nested_eviction_failure_blocks_receipts(
     assert res["ok"] is False
     assert res["rc"] != 0
     assert receipt_calls == []
+
+
+def test_pass9_p1_1_incomplete_record_blocks_deleting_working_egg(tmp_path: Path) -> None:
+    sp = tmp_path / "site-packages"
+    sp.mkdir()
+    pkg = sp / "fractalpus"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text('__version__ = "2.0.0"\n', encoding="utf-8")
+    (pkg / "cli.py").write_text("# cli\n", encoding="utf-8")
+
+    target_dist = sp / "fractalpus-2.0.0.dist-info"
+    target_dist.mkdir()
+    (target_dist / "METADATA").write_text(
+        "Name: fractalpus\nVersion: 2.0.0\n", encoding="utf-8"
+    )
+    (target_dist / "RECORD").write_text(
+        "fractalpus/__init__.py,,\nfractalpus/cli.py,,\nfractalpus/cli_native_portal.py,,\n",
+        encoding="utf-8",
+    )
+    old_egg = sp / "fractalpus-1.0.0.egg"
+    egg_pkg = old_egg / "fractalpus"
+    egg_pkg.mkdir(parents=True)
+    (egg_pkg / "__init__.py").write_text('__version__ = "1.0.0"\n', encoding="utf-8")
+    (egg_pkg / "cli.py").write_text("# cli\n", encoding="utf-8")
+    (egg_pkg / "cli_native_portal.py").write_text("# portal\n", encoding="utf-8")
+    (sp / "easy-install.pth").write_text(str(old_egg) + "\n", encoding="utf-8")
+
+    scan = scan_site_packages_conflicts(site_packages_dirs=[sp], authoritative_version="2.0.0")
+    assert scan["conflicts"] == []
+    assert old_egg.exists()
+
+
+def test_pass9_p1_2_dir_symlink_commands_into_egg_protects_egg(tmp_path: Path) -> None:
+    sp = tmp_path / "site-packages"
+    sp.mkdir()
+    old_egg = sp / "fractalpus-1.0.0.egg"
+    egg_cmds = old_egg / "fractalpus" / "commands"
+    egg_cmds.mkdir(parents=True)
+    (egg_cmds / "__init__.py").write_text("# cmds\n", encoding="utf-8")
+
+    pkg = sp / "fractalpus"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text('__version__ = "2.0.0"\n', encoding="utf-8")
+    (pkg / "cli.py").write_text("# cli\n", encoding="utf-8")
+    try:
+        (pkg / "commands").symlink_to(egg_cmds, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks not permitted in this environment")
+
+    target_dist = sp / "fractalpus-2.0.0.dist-info"
+    target_dist.mkdir()
+    (target_dist / "METADATA").write_text(
+        "Name: fractalpus\nVersion: 2.0.0\n", encoding="utf-8"
+    )
+    (target_dist / "RECORD").write_text(
+        "fractalpus/__init__.py,,\nfractalpus/cli.py,,\n", encoding="utf-8"
+    )
+    scan = scan_site_packages_conflicts(site_packages_dirs=[sp], authoritative_version="2.0.0")
+    conflict_names = {Path(c["path"]).name for c in scan["conflicts"]}
+    assert old_egg.name not in conflict_names
+    assert old_egg.exists()
+
+
+def test_pass9_p1_3_allowlist_rejects_arbitrary_nested_env_name(tmp_path: Path) -> None:
+    work_root = tmp_path / "work"
+    other_dot_env_py = work_root / "other" / ".env" / "Scripts" / "python.exe"
+    procs = [
+        {
+            "pid": 9501,
+            "command_line": f"{other_dot_env_py} -m fractalpus mcp serve",
+            "started_utc": "2026-06-01T11:00:00Z",
+        },
+        {
+            "pid": 9502,
+            "command_line": f"python -m fractalpus mcp serve --repo {work_root}",
+            "started_utc": "2026-06-01T11:00:00Z",
+        },
+    ]
+    stale = find_stale_mcp_daemon_pids(
+        process_lister=lambda: procs,
+        activated_utc="2026-06-01T12:00:00Z",
+        repo_root=work_root,
+    )
+    assert [p["pid"] for p in stale] == [9502]
+
+
+def test_pass9_p1_4_custom_home_dir_excludes_real_user_site_packages(
+    tmp_path: Path,
+) -> None:
+    from fractalpus.upgrade_cells import dirty_install_healer
+
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    dirs = dirty_install_healer._discover_site_packages_dirs(
+        None,
+        plugins_dir=fake_home / ".gemini" / "config" / "plugins",
+        home_dir=fake_home,
+        repo_root=tmp_path / "repo",
+    )
+    real_home = Path.home().resolve()
+    for d in dirs:
+        try:
+            dr = d.resolve()
+        except OSError:
+            continue
+        assert dr == fake_home.resolve() or fake_home.resolve() in dr.parents or dr == (tmp_path / "repo").resolve() or (tmp_path / "repo").resolve() in dr.parents
+        assert dr != real_home or fake_home.resolve() == real_home

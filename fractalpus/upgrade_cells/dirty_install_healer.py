@@ -259,19 +259,50 @@ def _read_git_head_sha(repo_root: Path) -> str:
     return ""
 
 
+def _is_path_under(child: Path, parent: Path) -> bool:
+    try:
+        child_r = child.resolve()
+        parent_r = parent.resolve()
+    except OSError:
+        return False
+    return child_r == parent_r or parent_r in child_r.parents
+
+
 def _discover_site_packages_dirs(
     site_packages_dirs: list[Path | str] | None,
     plugins_dir: Path | str | None = None,
+    *,
+    home_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
 ) -> list[Path]:
     if site_packages_dirs is not None:
         return [Path(p) for p in site_packages_dirs]
     seen: set[str] = set()
     out: list[Path] = []
+    isolate_home = False
+    resolved_home: Path | None = None
+    if home_dir is not None:
+        try:
+            resolved_home = Path(home_dir).expanduser().resolve()
+            isolate_home = resolved_home != Path.home().resolve()
+        except OSError:
+            isolate_home = False
+
+    allowed_roots: list[Path] = []
+    if isolate_home and resolved_home is not None:
+        allowed_roots.append(resolved_home)
+        if plugins_dir is not None:
+            allowed_roots.append(Path(plugins_dir))
+        if repo_root is not None:
+            allowed_roots.append(Path(repo_root))
 
     def _add(raw: str | Path | None) -> None:
         if not raw:
             return
         p = Path(raw)
+        if isolate_home and allowed_roots:
+            if not any(_is_path_under(p, root) for root in allowed_roots):
+                return
         key = os.path.normcase(str(p))
         if key in seen:
             return
@@ -469,46 +500,56 @@ _EXPLICIT_REPO_ARG_RE = re.compile(
 )
 
 
+def _extract_exe_token(cmdline: str) -> str:
+    text = str(cmdline or "").strip()
+    if not text:
+        return ""
+    if text[0] in ('"', "'"):
+        quote = text[0]
+        end = text.find(quote, 1)
+        if end != -1:
+            return text[1:end]
+        return text[1:]
+    return text.split(None, 1)[0]
+
+
 def _cmdline_matches_ownership(
     cmdline: str,
     ownership_prefixes: list[str],
     *,
     target_repo_root: Path | str | None = None,
+    interpreter_paths: list[str] | None = None,
+    proc_cwd: str = "",
 ) -> bool:
-    if not ownership_prefixes:
-        return True
-    if target_repo_root is not None:
-        target_norm = _normalize_scope_path(target_repo_root)
-        for m in _EXPLICIT_REPO_ARG_RE.finditer(cmdline):
+    """Fail-closed allowlist ownership check (no parent-prefix/substring matching).
+
+    A process is owned ONLY if:
+    (a) an explicit ``--repo`` / ``--repo-root`` flag resolves to exact ``target_repo_root``, OR
+    (b) its executable token matches an explicit verified target interpreter path, OR
+    (c) its explicit working directory (if known) resolves to exact ``target_repo_root``.
+    """
+    target_norm = _normalize_scope_path(target_repo_root) if target_repo_root is not None else ""
+    explicit_repos = list(_EXPLICIT_REPO_ARG_RE.finditer(cmdline))
+    if explicit_repos:
+        if not target_norm:
+            return False
+        for m in explicit_repos:
             raw_repo = m.group(1) or m.group(2) or m.group(3) or ""
-            if raw_repo:
-                arg_norm = _normalize_scope_path(raw_repo)
-                if arg_norm != target_norm:
-                    return False
-    norm_cmd = cmdline.replace("\\", "/")
-    if os.name == "nt":
-        norm_cmd = norm_cmd.lower()
-    for prefix in ownership_prefixes:
-        idx = norm_cmd.find(prefix)
-        while idx != -1:
-            end = idx + len(prefix)
-            before_ok = idx == 0 or norm_cmd[idx - 1] in (' ', '\t', '"', "'", '=')
-            after_ok = end == len(norm_cmd) or norm_cmd[end] in ('/', ' ', '\t', '"', "'", ',', ';')
-            if before_ok and after_ok:
-                rest = norm_cmd[end:]
-                # Never match a nested Conda/venv environment (e.g. miniconda3/envs/OTHER/...
-                # or C:/dev/other/.venv/Scripts/python.exe) via a parent directory prefix.
-                rest_l = rest.lower() if os.name != "nt" else rest
-                if (
-                    rest_l.startswith("/envs/")
-                    or "/.venv/" in rest_l
-                    or "/venv/" in rest_l
-                    or "/envs/" in rest_l
-                ):
-                    idx = norm_cmd.find(prefix, idx + 1)
-                    continue
-                return True
-            idx = norm_cmd.find(prefix, idx + 1)
+            if not raw_repo or _normalize_scope_path(raw_repo) != target_norm:
+                return False
+        return True
+
+    if proc_cwd and target_norm:
+        if _normalize_scope_path(proc_cwd) == target_norm:
+            return True
+
+    exe_tok = _extract_exe_token(cmdline)
+    if exe_tok and interpreter_paths:
+        exe_norm = _normalize_scope_path(exe_tok)
+        allowed_exes = {_normalize_scope_path(ip) for ip in interpreter_paths if ip}
+        if exe_norm in allowed_exes:
+            return True
+
     return False
 
 
@@ -556,12 +597,24 @@ def _list_stale_mcp_daemon_pids(
             continue
         if not _is_mcp_serve_cmdline(cmdline_str):
             continue
-        if ownership_prefixes and not _cmdline_matches_ownership(
-            cmdline_str,
-            ownership_prefixes,
-            target_repo_root=repo_root,
-        ):
-            continue
+        if ownership_prefixes or repo_root is not None or site_packages_dirs is not None:
+            proc_cwd = str(proc.get("cwd") or proc.get("working_dir") or "").strip()
+            interp_exes: list[str] = []
+            if site_packages_dirs:
+                for sp_raw in site_packages_dirs:
+                    sp_p = Path(sp_raw)
+                    for rel in ("python.exe", "Scripts/python.exe", "bin/python", "bin/python3"):
+                        cand_exe = sp_p / rel
+                        if cand_exe.name in ("python.exe", "python", "python3"):
+                            interp_exes.append(str(cand_exe))
+            if not _cmdline_matches_ownership(
+                cmdline_str,
+                ownership_prefixes,
+                target_repo_root=repo_root,
+                interpreter_paths=interp_exes,
+                proc_cwd=proc_cwd,
+            ):
+                continue
         started_dt = _parse_process_start_utc(raw_start)
         if activated_dt is None or started_dt is None:
             # Require positive staleness evidence: both timestamps must be parseable.
@@ -773,6 +826,39 @@ def _declared_payload_version(init_file: Path) -> str:
     return m.group(1).strip() if m else ""
 
 
+def _verify_record_manifest_complete(sp_dir: Path, surviving_entries: list[Path]) -> bool:
+    """Fail-closed check: if a surviving ``*.dist-info`` lists ``RECORD`` entries,
+    every ``.py`` file under ``fractalpus/`` must exist and be readable/non-empty.
+    """
+    checked_any = False
+    for entry in surviving_entries:
+        if entry.suffix.lower() != ".dist-info" or not entry.is_dir():
+            continue
+        record_file = entry / "RECORD"
+        if not record_file.is_file():
+            continue
+        try:
+            lines = record_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return False
+        if not lines:
+            return False
+        checked_any = True
+        for raw in lines:
+            rel = raw.split(",", 1)[0].strip()
+            if not rel:
+                continue
+            norm_rel = rel.replace("\\", "/")
+            if norm_rel.startswith("fractalpus/") and norm_rel.endswith(".py"):
+                target = sp_dir / norm_rel
+                try:
+                    if not target.is_file() or target.stat().st_size == 0:
+                        return False
+                except OSError:
+                    return False
+    return checked_any or not any(e.suffix.lower() == ".dist-info" for e in surviving_entries)
+
+
 def _has_surviving_importable_code(
     sp_dir: Path,
     surviving_entries: list[Path],
@@ -786,6 +872,8 @@ def _has_surviving_importable_code(
     if pkg_init.is_file():
         # Require positive evidence of a complete target package payload, not just __init__.py.
         if not (sp_dir / "fractalpus" / "cli.py").is_file():
+            return False
+        if not _verify_record_manifest_complete(sp_dir, surviving_entries):
             return False
         declared = _declared_payload_version(pkg_init)
         if declared and exp_ver and declared != exp_ver:
@@ -847,8 +935,12 @@ def _surviving_code_targets(sp_dir: Path) -> list[Path]:
     _add(pkg_dir)
     if pkg_dir.is_dir():
         try:
-            for root_dir, _dirnames, filenames in os.walk(pkg_dir, followlinks=False):
+            for root_dir, dirnames, filenames in os.walk(pkg_dir, followlinks=False):
                 root_path = Path(root_dir)
+                for dname in dirnames:
+                    dpath = root_path / dname
+                    if dpath.is_symlink():
+                        _add(dpath)
                 for fname in filenames:
                     fpath = root_path / fname
                     if fpath.is_symlink():
@@ -859,7 +951,7 @@ def _surviving_code_targets(sp_dir: Path) -> list[Path]:
 
 
 def _candidate_protects_surviving_code(candidate: Path, protected_targets: list[Path]) -> bool:
-    """Return True if ``candidate`` resolves to or contains any surviving package code path."""
+    """Return True if ``candidate`` resolves to, contains, or is inside any surviving code path."""
     if not protected_targets:
         return False
     try:
@@ -867,7 +959,11 @@ def _candidate_protects_surviving_code(candidate: Path, protected_targets: list[
     except OSError:
         return False
     for target in protected_targets:
-        if target == cand_resolved or cand_resolved in target.parents:
+        if (
+            target == cand_resolved
+            or cand_resolved in target.parents
+            or target in cand_resolved.parents
+        ):
             return True
     return False
 
@@ -986,39 +1082,45 @@ def reconcile_ops_lockfile(
         if dry_run:
             yield
             return
-        sibling = path.with_name(path.name + ".lock")
-        sibling.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(sibling, "a+b")
         try:
-            if os.name == "nt":
-                import msvcrt
+            from fractalpus.doctor_cells.env_parity import sibling_lock as _shared_lock
 
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
+            with _shared_lock(path):
                 yield
-            finally:
+        except Exception:
+            sibling = path.with_name(path.name + ".lock")
+            sibling.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(sibling, "a+b")
+            try:
                 if os.name == "nt":
                     import msvcrt
 
-                    try:
-                        fh.seek(0)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                    except OSError:
-                        pass
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
                 else:
                     import fcntl
 
-                    try:
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                    except OSError:
-                        pass
-        finally:
-            fh.close()
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        try:
+                            fh.seek(0)
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                        except OSError:
+                            pass
+                    else:
+                        import fcntl
+
+                        try:
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+            finally:
+                fh.close()
 
     with _sibling_lock(lock_path):
         return _reconcile_ops_lockfile_unlocked(
@@ -1624,8 +1726,14 @@ def heal_dirty_install(
         # 2. Split-brain multi-Python & site-packages conflict/debris scan + repair
         pythons_probe = probe_all_local_pythons(repo_root=resolved_repo, prober=python_prober)
         auth_version = _read_authoritative_version(resolved_repo)
+        effective_sp_dirs = _discover_site_packages_dirs(
+            site_packages_dirs,
+            plugins_dir=resolved_plugins,
+            home_dir=resolved_home if home_dir is not None else None,
+            repo_root=resolved_repo,
+        )
         sp_scan = scan_site_packages_conflicts(
-            site_packages_dirs=site_packages_dirs,
+            site_packages_dirs=effective_sp_dirs,
             authoritative_version=auth_version,
             plugins_dir=resolved_plugins,
         )

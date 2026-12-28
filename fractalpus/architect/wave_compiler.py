@@ -1747,7 +1747,8 @@ def compile_parallel_wave(
             a_barrel = _is_barrel(a)
             b_barrel = _is_barrel(b)
             if a_barrel or b_barrel:
-                if posixpath.dirname(a) == posixpath.dirname(b):
+                pkg_dir = posixpath.dirname(a)
+                if pkg_dir not in ("", ".") and pkg_dir == posixpath.dirname(b):
                     if a_barrel and not b_barrel:
                         barrel_same_pkg_members[a].append(b)
                     elif b_barrel and not a_barrel:
@@ -1769,13 +1770,15 @@ def compile_parallel_wave(
         for rel in non_hot_files:
             if not _is_barrel(rel):
                 continue
+            parent = posixpath.dirname(rel)
+            if parent in ("", "."):
+                continue
             members = barrel_same_pkg_members.get(rel)
             if members:
                 distinct_roots = {uf.find(m) for m in members}
                 if len(distinct_roots) == 1:
                     uf.union(rel, sorted(members)[0])
             else:
-                parent = posixpath.dirname(rel)
                 siblings = non_barrel_by_dir.get(parent)
                 if siblings:
                     uf.union(rel, sorted(siblings)[0])
@@ -1906,10 +1909,15 @@ def compile_parallel_wave(
         tgt_slot = file_to_micro_slot.get(tgt)
         if not src_slot or not tgt_slot or src_slot == tgt_slot:
             continue
-        if (
+        src_is_barrel = (
             posixpath.basename(src).lower() in BARREL_BASENAMES
-            or posixpath.basename(tgt).lower() in BARREL_BASENAMES
-        ):
+            and posixpath.dirname(src) not in ("", ".")
+        )
+        tgt_is_barrel = (
+            posixpath.basename(tgt).lower() in BARREL_BASENAMES
+            and posixpath.dirname(tgt) not in ("", ".")
+        )
+        if src_is_barrel or tgt_is_barrel:
             if not _would_create_cycle(src_slot, tgt_slot):
                 micro_deps[src_slot].add(tgt_slot)
 

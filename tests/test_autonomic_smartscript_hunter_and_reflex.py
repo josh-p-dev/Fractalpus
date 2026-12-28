@@ -10,7 +10,7 @@ import subprocess
 import pytest
 
 from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID, OPENROUTER_DEEPSEEK_V41_1214_MODEL
-from fractalpus.commands.hunt_smartscripts_cmd import COMMAND_SPEC
+import fractalpus.commands as fractalpus_commands
 from fractalpus.smartscripts_hunter import (
     ComposableRegistry,
     ComposableTool,
@@ -318,15 +318,19 @@ def test_dropin_cli_cell_registers_and_runs(tmp_path: Path, capsys: pytest.Captu
         encoding="utf-8",
     )
 
+    fractalpus_commands.discover_commands()
+    spec = fractalpus_commands.get_command_spec("hunt-smartscripts")
+    assert spec is not None
+    assert spec.name == "hunt-smartscripts"
+
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
-    assert COMMAND_SPEC.register_parser is not None
-    COMMAND_SPEC.register_parser(sub)
+    fractalpus_commands.register_all_commands(sub)
 
     args = parser.parse_args(
         ["hunt-smartscripts", "reflex-check", "--repo-root", str(repo), "--input", str(events_file), "--json"]
     )
-    rc = COMMAND_SPEC.handler(args) if COMMAND_SPEC.handler else 2
+    rc = spec.handler(args) if spec.handler else 2
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
     assert out["action"] == "compose_now"

@@ -153,7 +153,10 @@ _ENV_FILE_REF_RE = re.compile(
 _FALLBACK_FORBIDDEN_PATTERNS: list[re.Pattern[str]] = [
     _ENV_FILE_REF_RE,
     re.compile(r"(?:^|[\\/\s'\"=])(?:id_rsa|id_ed25519|id_ecdsa|id_dsa)(?=$|[\s'\";|&(){}])", re.IGNORECASE),
-    re.compile(r"(?:^|[\\/\s'\"=])[^\\/\s'\"=]+\.(?:pem|key|p12|pfx)(?=$|[\s'\";|&(){}])", re.IGNORECASE),
+    re.compile(
+        r"(?:^|[\\/\s'\"=])(?!\$[A-Za-z_][A-Za-z0-9_]*\.(?:pem|key|p12|pfx)(?=$|[\s'\";|&(){}]))[^\\/\s'\"=]+\.(?:pem|key|p12|pfx)(?=$|[\s'\";|&(){}])",
+        re.IGNORECASE,
+    ),
     re.compile(r"(?:^|[\\/\s'\"=])\.aws[\\/]credentials(?=$|[\s'\";|&(){}])", re.IGNORECASE),
     re.compile(r"(?:^|[\\/\s'\"=])(?:application_default_credentials|credentials)\.json(?=$|[\s'\";|&(){}])", re.IGNORECASE),
 ]
@@ -202,6 +205,14 @@ _SAFE_CMD_BASENAMES = frozenset({
     "write-output",
 })
 _READONLY_GIT_SUBCOMMANDS = frozenset({"diff", "grep", "log", "show", "status", "ls-files", "rev-parse"})
+_READONLY_SEARCH_CMDS = frozenset({"rg", "grep", "select-string", "findstr"})
+_GREP_RG_VALUE_FLAGS = frozenset({
+    "-A", "-B", "-C", "-m", "-t", "-T", "-g", "-j", "-O",
+    "--glob", "--type", "--type-not", "--max-count", "--color", "--encoding", "--threads",
+})
+_SELECT_STRING_VALUE_FLAGS = frozenset({
+    "-path", "-literalpath", "-context", "-include", "-exclude", "-encoding",
+})
 _FILE_TOOL_NAMES = frozenset({
     "read_file",
     "view_file",
@@ -274,6 +285,11 @@ def _log_degraded(context: str, exc: BaseException) -> None:
         pass
 
 
+_LEGACY_KEY_EXT_PATTERN = (
+    r'''(?:^|[\\/\s'"=])[^\\/\s'"=]+\.(?:pem|key|p12|pfx)(?=$|[\s'";|&(){}])'''
+)
+
+
 def _load_project_forbidden_patterns(cwd: str | None) -> list[re.Pattern[str]]:
     merged: list[re.Pattern[str]] = []
     seen: set[tuple[str, int]] = set()
@@ -288,6 +304,8 @@ def _load_project_forbidden_patterns(cwd: str | None) -> list[re.Pattern[str]]:
         _add(pat)
     try:
         for pat in config_loader.resolve_forbidden_patterns(cwd):
+            if pat.pattern == _LEGACY_KEY_EXT_PATTERN:
+                continue
             _add(pat)
     except Exception as exc:
         _log_degraded("forbidden_patterns", exc)
@@ -2050,6 +2068,153 @@ def _has_destructive_or_wrapper_hint(seg: str, tokens: list[str]) -> bool:
     return False
 
 
+def _strip_readonly_search_pattern_args(text: str) -> str:
+    """Strip only the search pattern arg token(s) from read-only search commands.
+
+    File paths and malformed/unrecognized segments are kept untouched (fail-closed).
+    """
+    segments = _shell_split.split_shell_segments(text)
+    if not segments:
+        return text
+    rebuilt: list[str] = []
+    for seg in segments:
+        tokens, ok = _shell_split.tokenize_shell_segment(seg)
+        if not ok or not tokens:
+            rebuilt.append(seg)
+            continue
+        rem = _skip_leading_env_assignments(tokens)
+        if not rem:
+            rebuilt.append(seg)
+            continue
+        cmd_idx = len(tokens) - len(rem)
+        head = _cmd_basename(tokens[cmd_idx])
+        is_git_grep = False
+        arg_start = cmd_idx + 1
+
+        if head == "git":
+            i = cmd_idx + 1
+            n = len(tokens)
+            while i < n:
+                tok_clean = _strip_outer_quotes(tokens[i])
+                if tok_clean in ("-C", "-c", "--git-dir", "--work-tree") and i + 1 < n:
+                    i += 2
+                    continue
+                if tok_clean.startswith("-"):
+                    i += 1
+                    continue
+                if tok_clean.lower() == "grep":
+                    is_git_grep = True
+                    arg_start = i + 1
+                break
+            if not is_git_grep:
+                rebuilt.append(seg)
+                continue
+        elif head not in _READONLY_SEARCH_CMDS:
+            rebuilt.append(seg)
+            continue
+
+        out = list(tokens)
+        n = len(out)
+        has_explicit_pattern = False
+        stripped_positional = False
+        i = arg_start
+
+        if is_git_grep or head in ("rg", "grep"):
+            after_double_dash = False
+            while i < n:
+                tok_clean = _strip_outer_quotes(out[i])
+                if after_double_dash:
+                    if not has_explicit_pattern and not stripped_positional:
+                        out[i] = ""
+                        stripped_positional = True
+                    break
+                if tok_clean == "--":
+                    after_double_dash = True
+                    i += 1
+                    continue
+                if tok_clean in ("-e", "--regexp"):
+                    has_explicit_pattern = True
+                    if i + 1 < n:
+                        out[i + 1] = ""
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+                if tok_clean.startswith("--regexp="):
+                    has_explicit_pattern = True
+                    out[i] = ""
+                    i += 1
+                    continue
+                if tok_clean in ("-f", "--file"):
+                    has_explicit_pattern = True
+                    i += 2
+                    continue
+                if tok_clean.startswith("--file="):
+                    has_explicit_pattern = True
+                    i += 1
+                    continue
+                if tok_clean in _GREP_RG_VALUE_FLAGS:
+                    i += 2
+                    continue
+                if tok_clean.startswith("-"):
+                    i += 1
+                    continue
+                if not has_explicit_pattern and not stripped_positional:
+                    out[i] = ""
+                    stripped_positional = True
+                i += 1
+        elif head == "select-string":
+            while i < n:
+                tok_clean = _strip_outer_quotes(out[i])
+                tok_lower = tok_clean.lower()
+                if tok_lower == "-pattern":
+                    has_explicit_pattern = True
+                    if i + 1 < n:
+                        out[i + 1] = ""
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+                if tok_lower.startswith("-pattern:"):
+                    has_explicit_pattern = True
+                    out[i] = ""
+                    i += 1
+                    continue
+                if tok_lower in _SELECT_STRING_VALUE_FLAGS:
+                    i += 2
+                    continue
+                if tok_clean.startswith("-"):
+                    i += 1
+                    continue
+                if not has_explicit_pattern and not stripped_positional:
+                    out[i] = ""
+                    stripped_positional = True
+                i += 1
+        elif head == "findstr":
+            while i < n:
+                tok_clean = _strip_outer_quotes(out[i])
+                tok_lower = tok_clean.lower()
+                if tok_lower.startswith("/c:"):
+                    has_explicit_pattern = True
+                    out[i] = ""
+                    i += 1
+                    continue
+                if tok_lower.startswith("/g:"):
+                    has_explicit_pattern = True
+                    i += 1
+                    continue
+                if tok_clean.startswith("/"):
+                    i += 1
+                    continue
+                if not has_explicit_pattern and not stripped_positional:
+                    out[i] = ""
+                    stripped_positional = True
+                i += 1
+
+        rebuilt.append(" ".join(t for t in out if t))
+    return "; ".join(rebuilt)
+
+
 def _evaluate_single_command(
     text: str,
     cwd: str | None,
@@ -2057,8 +2222,9 @@ def _evaluate_single_command(
     rails: dict[str, Any],
     forbidden_patterns: list[re.Pattern[str]],
 ) -> dict[str, str] | None:
+    pattern_text = _strip_readonly_search_pattern_args(text)
     for pat in forbidden_patterns:
-        if pat.search(text):
+        if pat.search(pattern_text):
             return {
                 "decision": "deny",
                 "reason": f"Blocked by Fractalpus safety hook: command matches project forbidden_path_pattern `{pat.pattern}`.",
@@ -2165,9 +2331,10 @@ def evaluate_command(cmd: str, cwd: str | None = None) -> dict[str, str]:
     rails = sr if isinstance(sr, dict) else {}
     forbidden_patterns = _load_project_forbidden_patterns(cwd)
 
-    # Check raw text against forbidden path patterns before normalization.
+    # Check pattern-stripped text against forbidden path patterns before normalization.
+    pattern_text = _strip_readonly_search_pattern_args(raw_text)
     for pat in forbidden_patterns:
-        if pat.search(raw_text):
+        if pat.search(pattern_text):
             return {
                 "decision": "deny",
                 "reason": f"Blocked by Fractalpus safety hook: command matches project forbidden_path_pattern `{pat.pattern}`.",

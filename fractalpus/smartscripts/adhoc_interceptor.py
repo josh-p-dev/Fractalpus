@@ -1240,9 +1240,135 @@ def _check_explicit_bypass(
     return None
 
 
+_READONLY_SEARCH_CMDS: frozenset[str] = frozenset(
+    {"rg", "grep", "select-string", "findstr"}
+)
+_READONLY_GIT_SUBCMDS: frozenset[str] = frozenset({"grep", "log", "diff", "show"})
+_GIT_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--config-env",
+        "--attr-source",
+    }
+)
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _is_readonly_search_or_inspect_command(command: str) -> bool:
+    """Return True for standalone read-only search/inspect commands (non-memory).
+
+    Quote-aware scanning rejects unquoted chaining separators (``;``, ``&&``,
+    ``||``, ``\\r``, ``\\n``) while permitting ``|`` inside quotes (regex
+    alternation) and single-pipe inspection chains. Memory/graveyard paths are
+    excluded so ``fractalpus-memory-query`` rules continue to evaluate.
+    """
+    if not command or _MEMORY_PATH_RE.search(command):
+        return False
+
+    n = len(command)
+    quote: str | None = None
+    first_seg_end = n
+    i = 0
+    while i < n:
+        ch = command[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch in (";", "\r", "\n"):
+            return False
+        if ch == "&" and i + 1 < n and command[i + 1] == "&":
+            return False
+        if ch == "|":
+            if i + 1 < n and command[i + 1] == "|":
+                return False
+            if first_seg_end == n:
+                first_seg_end = i
+        i += 1
+
+    if quote is not None:
+        return False
+
+    # Tokenize the leading command segment before any unquoted pipe.
+    tokens: list[str] = []
+    seg = command[:first_seg_end]
+    m = len(seg)
+    j = 0
+    while j < m:
+        while j < m and seg[j].isspace():
+            j += 1
+        if j >= m:
+            break
+        buf: list[str] = []
+        tok_quote: str | None = None
+        while j < m:
+            ch = seg[j]
+            if tok_quote is not None:
+                if tok_quote == '"' and ch == "\\" and j + 1 < m:
+                    buf.append(seg[j + 1])
+                    j += 2
+                    continue
+                if ch == tok_quote:
+                    tok_quote = None
+                else:
+                    buf.append(ch)
+                j += 1
+                continue
+            if ch.isspace():
+                break
+            if ch in ("'", '"'):
+                tok_quote = ch
+                j += 1
+                continue
+            buf.append(ch)
+            j += 1
+        tokens.append("".join(buf))
+
+    idx = 0
+    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    if idx >= len(tokens):
+        return False
+
+    exe = tokens[idx].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if exe.endswith(".exe"):
+        exe = exe[:-4]
+
+    if exe in _READONLY_SEARCH_CMDS:
+        return True
+
+    if exe == "git":
+        k = idx + 1
+        while k < len(tokens):
+            tok = tokens[k]
+            if tok in _GIT_VALUE_FLAGS:
+                k += 2
+                continue
+            if tok.startswith("-"):
+                k += 1
+                continue
+            return tok.lower() in _READONLY_GIT_SUBCMDS
+    return False
+
+
 def _is_fast_allowed(command: str) -> bool:
     if _CANONICAL_FRACTALPUS_RE.match(command):
         return not _CHAIN_SEP_RE.search(command)
+    if _is_readonly_search_or_inspect_command(command):
+        return True
     if not _CHAIN_OR_LOOP_RE.search(command):
         if _SIMPLE_EVERYDAY_CMD_RE.match(command):
             return True

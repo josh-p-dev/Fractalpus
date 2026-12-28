@@ -202,6 +202,98 @@ priv fn topo_has_forbidden_l4_plus_flag(cmd: str) -> bool {
     }
 }
 
+priv fn topo_is_bus_cmd(lo: str) -> bool {
+    lo.contains("org_bus.py")
+        || lo.contains("fractalpus bus")
+        || lo.contains("fractalpus.exe bus")
+        || lo.contains("fractalpus_cli.py bus")
+        || lo.contains("-m scripts.org_bus")
+        || lo.contains("-m fractalpus.cli bus")
+}
+
+priv fn topo_is_help_invocation(lo: str) -> bool {
+    lo.contains(" --help") || lo.contains(" -h ") || lo.ends_with(" -h") || lo.ends_with("--help")
+}
+
+priv fn topo_has_flag_word(lo: str, flag: str) -> bool {
+    let n = lo.len()
+    let fn_len = flag.len()
+    if n < fn_len {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i + fn_len > n {
+            break false
+        }
+        let matched = true
+        loop (j: u64 = 0) {
+            if j >= fn_len {
+                break
+            }
+            if lo.byte(i + j) != flag.byte(j) {
+                matched = false
+                break
+            }
+            continue(j + 1)
+        }
+        if matched {
+            let left_ok = i == 0 || !is_word_byte(lo.byte(i - 1))
+            let end_pos = i + fn_len
+            let right_ok = end_pos >= n || !is_word_byte(lo.byte(end_pos))
+            if left_ok && right_ok {
+                break true
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn topo_has_role_chief_of_staff(lo: str) -> bool {
+    lo.contains("--role chief_of_staff")
+        || lo.contains("--role=chief_of_staff")
+        || lo.contains("--role \"chief_of_staff\"")
+        || lo.contains("--role 'chief_of_staff'")
+}
+
+priv fn topo_has_emergency_no_gh_issue_inline(lo: str) -> bool {
+    lo.contains("fractalpus_emergency_no_gh_issue=1")
+        || lo.contains("fractalpus_emergency_no_gh_issue='1'")
+        || lo.contains("fractalpus_emergency_no_gh_issue=\"1\"")
+}
+
+priv fn topo_should_block_no_gh_issue(
+    cmd: str,
+    level: str,
+    has_github_repo: bool,
+    emergency_env: bool,
+) -> bool {
+    if !has_github_repo || emergency_env {
+        return false
+    }
+    let lvl = topo_normalize_level(level)
+    if lvl != "L0" && lvl != "L1" && lvl != "L2" {
+        return false
+    }
+    let lo = ascii_lower(cmd)
+    if !topo_is_bus_cmd(lo) || topo_is_help_invocation(lo) {
+        return false
+    }
+    if !(topo_has_flag_word(lo, "launch") || topo_has_flag_word(lo, "launch-one")) {
+        return false
+    }
+    if !lo.contains("--no-gh-issue") {
+        return false
+    }
+    if lo.contains("rotate-shift")
+        || lo.contains("--read-only")
+        || topo_has_role_chief_of_staff(lo)
+        || topo_has_emergency_no_gh_issue_inline(lo)
+    {
+        return false
+    }
+    true
+}
+
 priv fn evaluate_topology_pre_tool(event: HookEvent, level: str, topo: TopoConfig) -> PolicyDecision {
     if !topo.enforce_topology_hook || event.tool_name.is_empty() {
         return allow_decision()
@@ -250,6 +342,17 @@ priv fn evaluate_topology_pre_tool(event: HookEvent, level: str, topo: TopoConfi
             return deny_decision(
                 "topology_l4_plus_ceiling",
                 "[FRACTAL-TOPOLOGY GUARD] Hard L4+ ceiling violated (--level L4..L9 is forbidden).",
+            )
+        }
+        let lo_cmd = ascii_lower(event.command_line)
+        if lvl == "L0"
+            && topo_is_bus_cmd(lo_cmd)
+            && !topo_is_help_invocation(lo_cmd)
+            && topo_has_flag_word(lo_cmd, "launch-sniper")
+        {
+            return deny_decision(
+                "topology_l0_sniper_forbidden",
+                "[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: L0 cannot call launch-sniper directly; spawn ONLY L1s via fractalpus bus launch-one --level L1.",
             )
         }
     }

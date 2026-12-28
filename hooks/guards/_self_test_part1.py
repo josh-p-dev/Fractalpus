@@ -117,12 +117,11 @@ def run_part1(ftg: Any, *, td: str, repo: Path, cwd: str) -> None:
     (ops_dir / "fractalpus.json").unlink()
 
     # 9. PreInvocation 1-line pulse (invocationNum=0) & full reminder on postCompaction; invocationNum=1 or L3/worker -> {}
-    sniper_max = int(ftg._load_topology(repo).get("sniper_max_files", ftg._DEFAULT_TOPOLOGY.get("sniper_max_files", 20)))
     for lvl, expected_pulse in (
         ("L0", "[FRACTAL-TOPOLOGY GUARD] L0 | GREEN | delegate via fractalpus bus launch-one --level L1"),
         (
             "L1",
-            f"[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >={sniper_max + 1} files: launch-one --level L2 | 1-{sniper_max} files: launch-sniper --sniper-file <f>",
+            "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | multi-subsystem: launch-one --level L2 | isolated disjoint lane: launch-sniper --sniper-file <f>",
         ),
     ):
         r9 = ftg.handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 0})
@@ -141,7 +140,7 @@ def run_part1(ftg: Any, *, td: str, repo: Path, cwd: str) -> None:
         "invocationNum": 0,
     })
     msg9_l2 = r9_l2["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert msg9_l2 == f"[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >={sniper_max + 1} files: launch-one --level L3 | 1-{sniper_max} files: launch-sniper --sniper-file <f>", msg9_l2
+    assert msg9_l2 == "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | multi-subsystem: launch-one --level L3 | isolated disjoint lane: launch-sniper --sniper-file <f>", msg9_l2
     assert "\n" not in msg9_l2, msg9_l2
     r9_l2_pc = ftg.handle_payload({
         "cwd": cwd,

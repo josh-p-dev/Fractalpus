@@ -2,30 +2,26 @@
 
 from __future__ import annotations
 
+import os
+import re
 from pathlib import Path
 from typing import Any
 
 from . import GuardContext, register_guard
 from ._context import (
     _extract_command_text,
+    _get_config_loader,
     _is_command_tool,
     _is_invoke_subagent,
     _is_swarm_add,
 )
-from ._paths import _glob_top_level_pkg, _is_critical_governance_path, _matches_any_glob
+from ._paths import _glob_top_level_pkg, _matches_any_glob
 from ._responses import _build_l4_block_message
 from ._roles import _resolve_shift_card_dict
 from ._shell import (
     _DEPTH_LEVEL_RE,
-    _LAUNCH_SNIPER_RE,
-    _ROTATE_SHIFT_RE,
-    _dequote_segment_tokens,
-    _expand_command_candidates,
-    _is_non_exec_segment,
     _iter_bus_launch_events,
     _iter_bus_launch_level_values,
-    _parse_ps_variables,
-    _split_segments,
 )
 from ._topology import _DEFAULT_TOPOLOGY, _normalize_level
 from .lease_escalation import _deny_with_lease_escalation
@@ -40,13 +36,51 @@ def _detect_forbidden_depth_launch(cmd_text: str) -> str | None:
     return None
 
 
+_NO_GH_ISSUE_FLAG_RE = re.compile(r"(?:^|\s)--no-gh-issue(?=$|\s|=)", re.IGNORECASE)
+_READ_ONLY_FLAG_RE = re.compile(r"(?:^|\s)--read-only(?=$|\s|=)", re.IGNORECASE)
+_CHIEF_OF_STAFF_ROLE_RE = re.compile(
+    r"(?:^|\s)--role(?:=|\s+)[\"']?chief_of_staff[\"']?(?=$|\s)",
+    re.IGNORECASE,
+)
+_EMERGENCY_NO_GH_ISSUE_INLINE_RE = re.compile(
+    r"(?:\$env:)?FRACTALPUS_EMERGENCY_NO_GH_ISSUE\s*=\s*[\"']?1[\"']?(?=$|[\s;&|])",
+    re.IGNORECASE,
+)
+
+
+def _has_configured_github_repo(ws_root: Path | None) -> bool:
+    """Return True when `github.repo` is configured for `ws_root`."""
+    if ws_root is None:
+        return False
+    try:
+        cfg_loader = _get_config_loader()
+        cfg = cfg_loader.load_config(str(ws_root))
+        if isinstance(cfg, dict):
+            gh = cfg.get("github")
+            if isinstance(gh, dict):
+                repo = gh.get("repo")
+                if isinstance(repo, str) and repo.strip():
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_emergency_no_gh_issue_set(cmd_text: str) -> bool:
+    if os.environ.get("FRACTALPUS_EMERGENCY_NO_GH_ISSUE", "").strip() == "1":
+        return True
+    return bool(_EMERGENCY_NO_GH_ISSUE_INLINE_RE.search(cmd_text or ""))
+
+
 def _detect_illegal_tier_launch(
     caller_level: str,
     cmd_text: str,
     *,
     allow_l1_to_l3: bool = False,
+    has_github_repo: bool = False,
+    emergency_no_gh_issue: bool = False,
 ) -> tuple[str, str] | None:
-    """Enforce exact tier-adjacency launch physics.
+    """Enforce exact tier-adjacency launch physics and V16 structural launch gates.
 
     Returns `(error_code, reason)` on violation, or `None` when allowed.
     Checks L4+ depth > L3 at ANY level first.
@@ -65,7 +99,12 @@ def _detect_illegal_tier_launch(
     for ev in events:
         subcmd = str(ev["subcmd"])
         is_rotate = bool(ev["is_rotate"])
+        is_help = bool(ev.get("is_help"))
+        is_sniper = bool(ev.get("is_sniper")) or subcmd == "launch-sniper"
         raw_levels = list(ev["levels"])
+
+        if is_help:
+            continue
 
         if caller in ("L3", "worker"):
             target_desc = f"--level {raw_levels[0]}" if raw_levels else f"`{subcmd}`"
@@ -74,6 +113,32 @@ def _detect_illegal_tier_launch(
                 f"[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: {caller} must not call bus `{subcmd}` "
                 f"(attempted {target_desc}). {caller} delegates strictly via "
                 '`swarm{action:"add", workspace:"inherit"}` or `invoke_subagent`.',
+            )
+
+        if caller == "L0" and is_sniper:
+            return (
+                "L0_SNIPER_FORBIDDEN",
+                "[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: L0 cannot call `launch-sniper` directly "
+                "(L0 spawns ONLY L1s: `L0 -> L1 -> L2 -> L3 -> /swarm`). "
+                "Replace with: `fractalpus bus launch-one --level L1 ...`.",
+            )
+
+        if (
+            has_github_repo
+            and caller in ("L0", "L1", "L2")
+            and subcmd in ("launch", "launch-one")
+            and not is_rotate
+            and _NO_GH_ISSUE_FLAG_RE.search(cmd_text)
+            and not _CHIEF_OF_STAFF_ROLE_RE.search(cmd_text)
+            and not _READ_ONLY_FLAG_RE.search(cmd_text)
+            and not (emergency_no_gh_issue or _is_emergency_no_gh_issue_set(cmd_text))
+        ):
+            return (
+                "NO_GH_ISSUE_FORBIDDEN",
+                f"[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: `--no-gh-issue` is forbidden on `bus {subcmd}` "
+                f"at {caller} when `github.repo` is configured. "
+                "Bind `--epic <N> --issue <M>` (exempt: `rotate-shift`, `--role chief_of_staff`, "
+                "`--read-only`, or `FRACTALPUS_EMERGENCY_NO_GH_ISSUE=1`).",
             )
 
         for raw_val in raw_levels:
@@ -261,6 +326,7 @@ def check_illegal_tier_launch(ctx: GuardContext) -> dict[str, Any] | None:
         ctx.level,
         ctx.cmd_text,
         allow_l1_to_l3=(ctx.velocity_tier == "M"),
+        has_github_repo=_has_configured_github_repo(ctx.ws_root),
     )
     if tier_block is not None:
         _tier_code, tier_reason = tier_block

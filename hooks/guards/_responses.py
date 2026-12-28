@@ -13,12 +13,12 @@ def _build_pre_invocation_pulse(
     level: str,
     pulse_msg: str = "",
     *,
-    sniper_max_files: int = 10,
+    sniper_max_files: int | None = None,
     zone: str = "GREEN",
     zone_reason: str = "",
 ) -> str:
     """Return a crisp single-line PreInvocation pulse (zero newlines)."""
-    cap = max(1, int(sniper_max_files))
+    del sniper_max_files
     norm_zone = str(zone or "GREEN").strip().upper()
     if norm_zone not in ("GREEN", "YELLOW", "RED"):
         norm_zone = "UNKNOWN"
@@ -36,15 +36,9 @@ def _build_pre_invocation_pulse(
     if level == "L0":
         tail = "delegate via fractalpus bus launch-one --level L1"
     elif level == "L1":
-        tail = (
-            f">={cap + 1} files: launch-one --level L2 | "
-            f"1-{cap} files: launch-sniper --sniper-file <f>"
-        )
+        tail = "multi-subsystem: launch-one --level L2 | isolated disjoint lane: launch-sniper --sniper-file <f>"
     else:
-        tail = (
-            f">={cap + 1} files: launch-one --level L3 | "
-            f"1-{cap} files: launch-sniper --sniper-file <f>"
-        )
+        tail = "multi-subsystem: launch-one --level L3 | isolated disjoint lane: launch-sniper --sniper-file <f>"
     if action_prefix:
         base = f"[FRACTAL-TOPOLOGY GUARD] {level} | {zone_tag} | {action_prefix} | {tail}"
     else:
@@ -121,12 +115,11 @@ def _build_l4_block_message(bad_level: str) -> str:
 def _build_l2_pre_invocation_reminder(topo: dict[str, Any]) -> str:
     max_l3 = topo.get("max_parallel_l3_per_l2")
     max_sub = topo.get("max_subagents_per_l3")
-    soft = topo.get("l2_direct_edit_soft_limit", 2)
     return (
         "[FRACTAL-TOPOLOGY GUARD] L2->L3 Decomposition Contract:\n"
-        f"- Sniper escape hatch: 1-file single-concern edit (< {soft} files) may stay direct at L2.\n"
-        f'- Mode B (atomic subagents): >= {soft} files or >= 2 concerns -> `invoke_subagent` / `swarm{{action:"add"}}` {_format_max_suffix(max_sub, "per L3")}.\n'
-        f"- Mode A (independent L3): >= 5 files or deep slices -> `fractalpus bus launch-one --level L3 ...` {_format_max_suffix(max_l3, 'per L2')}. "
+        "- Isolated single-concern lane: may use `fractalpus bus launch-sniper` or stay direct when policy permits.\n"
+        f'- Mode B (atomic subagents): orthogonal concerns -> `invoke_subagent` / `swarm{{action:"add"}}` {_format_max_suffix(max_sub, "per L3")}.\n'
+        f"- Mode A (independent L3): multi-subsystem or deep slices -> `fractalpus bus launch-one --level L3 ...` {_format_max_suffix(max_l3, 'per L2')}. "
         "Mandatory read-only verifier separation (builder never grades own homework)."
     )
 
@@ -138,10 +131,10 @@ def _build_l2_pending_nudge(state: dict[str, Any], topo: dict[str, Any]) -> str:
     return (
         f"[FRACTAL-TOPOLOGY L2->L3 NUDGE] Direct L2 edits crossed threshold "
         f"(files={len(files)}: {', '.join(files[:5])}; concerns={', '.join(buckets) or 'none'}; l3_delegations=0).\n"
-        f"Mode A (deep / >=5-file slice): fractalpus bus launch-one --level L3 "
+        f"Mode A (multi-subsystem / deep slice): fractalpus bus launch-one --level L3 "
         f"--role builder --auto-role-layer --slot <slot> --title \"<title>\" --epic <N> --issue <M> "
         f"--brief-file <brief.md> --output-dir <dir> {_format_max_suffix(max_l3)}\n"
-        'Mode B (2-4 files / orthogonal concerns): `invoke_subagent` or `swarm{action:"add", '
+        'Mode B (isolated / orthogonal concerns): `invoke_subagent` or `swarm{action:"add", '
         'workspace:"inherit", name:"l3-impl|l3-test|l3-docs|l3-verifier", ...}`\n'
         "Independent verifier rule: spawn a read-only `verifier` / `skeptic` subagent — the builder never grades its own homework."
     )

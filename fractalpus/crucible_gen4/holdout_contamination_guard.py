@@ -708,6 +708,18 @@ def discover_rsi_artifact_paths(
         if prior_art_pyramid.is_file():
             candidates.append((prior_art_pyramid, "prior_art"))
 
+        for db_rel in (
+            Path("fractalpus_stigmergy") / "board.sqlite3",
+            Path("stigmergy") / "board.sqlite3",
+            Path("pheromones.sqlite3"),
+        ):
+            db_path = ops_dir / db_rel
+            if db_path.is_file():
+                candidates.append((db_path, "pheromones"))
+            wal_path = db_path.with_name(db_path.name + "-wal")
+            if wal_path.is_file():
+                candidates.append((wal_path, "pheromones"))
+
         for pattern in ("scars*.json*", "causal_scars*.json*"):
             for path in sorted(ops_dir.glob(pattern)):
                 if path.is_file():

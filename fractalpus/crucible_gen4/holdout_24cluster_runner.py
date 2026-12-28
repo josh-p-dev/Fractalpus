@@ -999,11 +999,33 @@ def run_24cluster_5arm_crucible(
         "receipt_sha256": preflight_report.receipt_sha256,
     }
 
-    # Single-use holdout_v2 atomic burn lock in live mode (exact dir & filename shared with live_llm_368_v2_runner).
+    # Single-use holdout_v2 atomic burn lock in live mode (exact dir & filename shared
+    # across linked worktrees and with live_llm_368_v2_runner).
+    def _canonical_burn_root(root: Path) -> Path:
+        git_entry = root / ".git"
+        if git_entry.is_file():
+            try:
+                content = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
+                if content.lower().startswith("gitdir:"):
+                    git_dir = Path(content.split(":", 1)[1].strip())
+                    if not git_dir.is_absolute():
+                        git_dir = (root / git_dir).resolve()
+                    commondir_file = git_dir / "commondir"
+                    if commondir_file.is_file():
+                        common_rel = commondir_file.read_text(
+                            encoding="utf-8", errors="ignore"
+                        ).strip()
+                        common_dir = (git_dir / common_rel).resolve()
+                        if common_dir.name == ".git":
+                            return common_dir.parent
+            except OSError:
+                pass
+        return root
+
     eff_burn_dir = (
         Path(burn_dir)
         if burn_dir is not None
-        else (eff_repo_root / "benchmarks" / "rev75_gen4_crucible_v2")
+        else (_canonical_burn_root(eff_repo_root) / "benchmarks" / "rev75_gen4_crucible_v2")
     )
     burn_lock_path = eff_burn_dir / f".holdout_v2_burn_{verified_seal[:16]}.lock"
     if mode == "live":
@@ -1028,18 +1050,27 @@ def run_24cluster_5arm_crucible(
     for cluster in ordered_clusters:
         is_holdout = cluster.cluster_id in holdout_id_set
         if is_holdout and mode == "live" and not holdout_lock_acquired:
-            # Training qualification gate: when running real live arms, require at least one
-            # training pass before acquiring the burn lock or calling any holdout arms.
+            # Training qualification gate: when running real live arms, require the
+            # arm_d_bon_mav_jev vs arm_a_frozen_baseline training e-value >= 20.0
+            # (matching live_llm_368_v2_runner.py) before acquiring the burn lock or
+            # calling any holdout arms.
             if all_arms_live_provenance and train_outcomes:
-                any_train_pass = any(
-                    o.passed for cmap in train_outcomes for o in cmap.values()
+                train_e_vals = _compute_pairwise_e_values(
+                    train_outcomes, alpha=alpha, p1=p1
                 )
-                if not any_train_pass:
+                d_vs_a = train_e_vals.get(
+                    "arm_d_bon_mav_jev_vs_arm_a_frozen_baseline", {}
+                )
+                if float(d_vs_a.get("e_value", 0.0)) < 20.0:
                     raise HoldoutBurnLockError(
-                        "Training qualification gate failed: zero training passes before holdout evaluation."
+                        "Training qualification gate failed: arm_d_bon_mav_jev vs "
+                        "arm_a_frozen_baseline training e-value below threshold (20.0)."
                     )
-            _acquire_24cluster_burn_lock(burn_lock_path, holdout_seal=verified_seal)
-            holdout_lock_acquired = True
+            if all_arms_live_provenance or any(
+                o.passed for cmap in train_outcomes for o in cmap.values()
+            ):
+                _acquire_24cluster_burn_lock(burn_lock_path, holdout_seal=verified_seal)
+                holdout_lock_acquired = True
         raw_by_arm: dict[str, tuple[str, str, int, float]] = {}
         witness_to_arm: dict[str, str] = {}
         submissions: list[BlindWitnessSubmission] = []

@@ -688,8 +688,8 @@ def make_openrouter_caller(
             except Exception:
                 pass
 
-        resp_model = str(raw_resp.get("model") or resolved_model)
-        provider = str(raw_resp.get("provider") or "openrouter")
+        resp_model = str(raw_resp.get("model") or "").strip()
+        provider = str(raw_resp.get("provider") or "").strip()
 
         return LLMResponse(
             text=text,

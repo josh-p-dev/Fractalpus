@@ -678,11 +678,15 @@ def read_status(
         import concurrent.futures
 
         max_workers = _compute_status_reader_workers(total_files)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            shift_futs = [pool.submit(_read_json_file, item[1], cache=cache) for item in shift_files]
-            jsonl_futs = [pool.submit(_read_jsonl_tail, sp, cache=cache) for sp in stream_paths]
-            shift_reads = [f.result() for f in shift_futs]
-            jsonl_results = [f.result() for f in jsonl_futs]
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                shift_futs = [pool.submit(_read_json_file, item[1], cache=cache) for item in shift_files]
+                jsonl_futs = [pool.submit(_read_jsonl_tail, sp, cache=cache) for sp in stream_paths]
+                shift_reads = [f.result() for f in shift_futs]
+                jsonl_results = [f.result() for f in jsonl_futs]
+        except RuntimeError:
+            shift_reads = [_read_json_file(fpath, cache=cache) for _k, fpath in shift_files]
+            jsonl_results = [_read_jsonl_tail(sp, cache=cache) for sp in stream_paths]
     else:
         shift_reads = [_read_json_file(fpath, cache=cache) for _k, fpath in shift_files]
         jsonl_results = [_read_jsonl_tail(sp, cache=cache) for sp in stream_paths]

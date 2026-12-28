@@ -1,12 +1,16 @@
 """Behavioral tests for Gen-2 Shift 3 R3 cures:
 1. Windows transient PermissionError / WinError 5/32 retry in airgap.safe_write_json
+   (with concurrent-writer staleness guard so retries never silently overwrite newer writes)
 2. Dynamic CPU-scaled worker sizing in status_reader (no hardcoded 16 cap)
+   with RuntimeError thread-exhaustion serial fallback
 3. Pricing SSOT binding in jev_cells.transport_retry from fractalpus.budget.ledger
 """
 
 from __future__ import annotations
 
+import concurrent.futures
 import errno
+import importlib
 import json
 import os
 from pathlib import Path
@@ -48,6 +52,28 @@ def test_safe_write_json_retries_transient_permission_error_and_succeeds(tmp_pat
     assert list(tmp_path.glob(".tmp-*.json")) == []
 
 
+def test_safe_write_json_does_not_overwrite_concurrent_writer_during_retry(tmp_path: Path) -> None:
+    target = tmp_path / "composable_registry.json"
+    target.write_text('{"entries": []}\n', encoding="utf-8")
+
+    def concurrent_write_on_sleep(_delay: float) -> None:
+        # Simulate Writer B completing a newer write while Writer A sleeps.
+        target.write_text('{"entries": ["B"]}\n', encoding="utf-8")
+
+    def fail_first_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        raise PermissionError(errno.EACCES, "Access is denied", str(src), 5, str(dst))
+
+    with (
+        mock.patch.object(airgap.os, "replace", side_effect=fail_first_replace),
+        mock.patch.object(airgap.time, "sleep", side_effect=concurrent_write_on_sleep),
+    ):
+        with pytest.raises(PermissionError):
+            airgap.safe_write_json(target, {"entries": ["A"]}, repo_root=tmp_path)
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {"entries": ["B"]}
+    assert list(tmp_path.glob(".tmp-*.json")) == []
+
+
 def test_safe_write_json_cleans_up_tmp_file_on_persistent_permission_error(tmp_path: Path) -> None:
     target = tmp_path / "composable_registry.json"
     attempts = {"count": 0}
@@ -82,6 +108,38 @@ def test_status_reader_workers_scale_dynamically_without_hardcoded_16_cap() -> N
         assert status_reader._compute_status_reader_workers(10) == 10
 
 
-def test_transport_retry_pricing_caps_match_budget_ledger_ssot() -> None:
-    assert transport_retry.DEFAULT_DOGFOOD_RUN_CAP_USD == budget_ledger.DEFAULT_DOGFOOD_RUN_CAP_USD
-    assert transport_retry.DEFAULT_DAILY_JEV_CAP_USD == budget_ledger.DEFAULT_DAILY_JEV_CAP_USD
+def test_status_reader_recovers_from_thread_creation_failure(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+    shifts_dir = ops_dir / "shifts"
+    shifts_dir.mkdir(parents=True)
+    for idx in range(status_reader.THREADPOOL_MIN_FILES):
+        (shifts_dir / f"shift_{idx:03d}.json").write_text(
+            json.dumps({"status": "done", "shift_id": f"s-{idx}"}),
+            encoding="utf-8",
+        )
+
+    class FailingThreadPoolExecutor(concurrent.futures.ThreadPoolExecutor):
+        def submit(self, fn, /, *args, **kwargs):  # type: ignore[override]
+            raise RuntimeError("can't start new thread")
+
+    with mock.patch.object(concurrent.futures, "ThreadPoolExecutor", FailingThreadPoolExecutor):
+        view = status_reader.read_status(
+            tmp_path,
+            ops_dir=ops_dir,
+            shifts_dir=shifts_dir,
+            include_telemetry=False,
+        )
+
+    assert view["schema_version"] == status_reader.SCHEMA_VERSION
+
+
+def test_transport_retry_pricing_caps_follow_budget_ledger_ssot(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(budget_ledger, "DEFAULT_DOGFOOD_RUN_CAP_USD", 0.123)
+    monkeypatch.setattr(budget_ledger, "DEFAULT_DAILY_JEV_CAP_USD", 9.876)
+    try:
+        reloaded = importlib.reload(transport_retry)
+        assert reloaded.DEFAULT_DOGFOOD_RUN_CAP_USD == 0.123
+        assert reloaded.DEFAULT_DAILY_JEV_CAP_USD == 9.876
+    finally:
+        monkeypatch.undo()
+        importlib.reload(transport_retry)

@@ -165,6 +165,16 @@ def _is_retryable_replace_error(exc: OSError) -> bool:
     return exc.errno == errno.EACCES
 
 
+def _target_fingerprint(target: Path) -> tuple[int, int, int] | None:
+    try:
+        st = target.stat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
 def safe_write_json(
     path: Path,
     payload: Any,
@@ -182,6 +192,7 @@ def safe_write_json(
         clean_payload, redacted_count = scrub_structure(payload)
     target.parent.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(clean_payload, indent=2, sort_keys=True) + "\n"
+    initial_fingerprint = _target_fingerprint(target)
     fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".tmp-", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -194,6 +205,8 @@ def safe_write_json(
                 if not _is_retryable_replace_error(exc) or attempt + 1 >= _REPLACE_MAX_ATTEMPTS:
                     raise
                 time.sleep(_REPLACE_BASE_DELAY_SECONDS * (2**attempt))
+                if _target_fingerprint(target) != initial_fingerprint:
+                    raise
     except Exception:
         try:
             os.unlink(tmp_name)

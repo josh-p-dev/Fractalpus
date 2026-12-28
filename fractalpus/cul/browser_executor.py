@@ -23,6 +23,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import html
+import inspect
+import json
 import logging
 import os
 from pathlib import Path
@@ -88,7 +90,7 @@ _CHALLENGE_BODY_MARKERS: tuple[tuple[str, str], ...] = (
 
 _IMMUTABLE_WALL_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("captcha_or_turnstile", ("recaptcha", "hcaptcha", "cf-turnstile", "turnstile", "verify you are human", "captcha")),
-    ("missing_login_or_mfa", ("two-factor authentication", "enter your verification code", "one-time passcode", "sign in to continue", "mfa required", "totp code", "login required")),
+    ("missing_login_or_mfa", ("two-factor authentication", "enter your verification code", "one-time passcode", "sign in to continue", "mfa required", "totp code", "login required", "/mfa")),
     ("kyc_identity_verification", ("kyc verification", "verify your identity", "upload government id", "passport or driver", "identity verification required", "know your customer")),
     ("outbound_financial_spend", ("confirm payment", "authorize payment", "complete purchase", "credit card number", "wire transfer", "place your order", "submit payment")),
     ("secret_keystore_or_private_key_access", ("seed phrase", "mnemonic phrase", "private key", "keystore password", "wallet password", "id_rsa", "id_ed25519", "recovery phrase")),
@@ -348,13 +350,22 @@ class DynamicConcurrencyGovernor:
         if pending_tasks <= 0:
             return 0
         headroom = probe_live_host_headroom()
-        avail_ram_mb = float(
-            getattr(headroom, "available_ram_mb", None)
-            or (headroom.get("available_ram_mb") if isinstance(headroom, Mapping) else None)
-            or 4096.0
+        ram_available_bytes = (
+            headroom.get("ram_available_bytes")
+            if isinstance(headroom, Mapping)
+            else getattr(headroom, "ram_available_bytes", None)
         )
-        ram_budget = max(1, int(avail_ram_mb // self.per_tab_ram_mb))
-        return max(1, min(pending_tasks, ram_budget))
+        if ram_available_bytes is not None:
+            avail_ram_mb = float(ram_available_bytes) / (1024.0 * 1024.0)
+            budget = max(1, int(avail_ram_mb // self.per_tab_ram_mb))
+        else:
+            cpu_count = (
+                headroom.get("cpu_count")
+                if isinstance(headroom, Mapping)
+                else getattr(headroom, "cpu_count", None)
+            )
+            budget = max(1, int(cpu_count or os.cpu_count() or 1))
+        return max(1, min(pending_tasks, budget))
 
 
 @dataclass(frozen=True)
@@ -368,7 +379,7 @@ class BrowserTask:
     value: str | None = None
     headers: Mapping[str, str] | None = None
     context: Mapping[str, Any] | None = None
-    max_retries: int = 2
+    max_retries: int | None = None
 
 
 @dataclass
@@ -511,31 +522,94 @@ class LoopbackHttpTransport:
         timeout_seconds: float = 30.0,
         validate: bool = True,
     ) -> dict[str, Any]:
-        result = await self.fetch(url, timeout_seconds=timeout_seconds, validate=validate)
-        result["action_executed"] = action
-        result["selector"] = selector
-        result["value"] = value
-        return result
+        return {
+            "url": url,
+            "status_code": None,
+            "headers": {},
+            "body": "",
+            "error": f"unsupported_action: {action!r} is not supported by {self.name}",
+        }
 
     async def close(self) -> None:
         return None
 
 
 class CDPLiveTransport:
-    """Default-live GhostHands CDP transport (``auto_dual``: attach_user -> persistent_swarm)."""
+    """Default-live GhostHands CDP transport (``auto``: attach_user -> persistent_profile)."""
 
-    name: str = "cdp_live_auto_dual"
+    name: str = "cdp_live_auto"
 
-    def __init__(self, *, mode: str = "auto_dual") -> None:
-        self.mode = mode
+    def __init__(self, *, mode: str = "auto") -> None:
+        normalized = (mode or "auto").strip().lower()
+        self.mode = "auto" if normalized == "auto_dual" else normalized
         self._session: Any = None
+        self._transport: Any = None
+        self._channel: Any = None
 
-    async def _ensure_session(self) -> Any:
+    async def _ensure_channel(self) -> Any:
+        if self._channel is not None:
+            return self._channel
         if self._session is None:
             from fractalpus.cul.real_browser_bridge import acquire_real_browser
 
             self._session = acquire_real_browser(mode=self.mode)
-        return self._session
+        if self._session is None:
+            raise BridgeError("No live CDP browser session available for CDPLiveTransport.")
+        ws_url = getattr(self._session, "browser_ws_url", None)
+        if not ws_url:
+            raise BridgeError("Live CDP browser session does not expose browser_ws_url.")
+        from fractalpus.cul.cdp_channel import CDPChannelManager, WebSocketCDPTransport
+
+        self._transport = WebSocketCDPTransport(ws_url)
+        await self._transport.connect()
+        self._channel = CDPChannelManager(self._transport)
+        return self._channel
+
+    async def _extract_page_snapshot(
+        self, channel: Any, session_id: str, fallback_url: str, nav_resp: Any, timeout_seconds: float
+    ) -> dict[str, Any]:
+        error_text = None
+        status_code: int | None = None
+        if isinstance(nav_resp, Mapping):
+            res = nav_resp.get("result") if isinstance(nav_resp.get("result"), Mapping) else nav_resp
+            raw_err = res.get("errorText") if isinstance(res, Mapping) else None
+            if raw_err:
+                error_text = str(raw_err)
+            raw_status = res.get("status") if isinstance(res, Mapping) else None
+            if isinstance(raw_status, int):
+                status_code = raw_status
+
+        body = await channel.evaluate(
+            session_id,
+            "document.documentElement ? document.documentElement.outerHTML : ''",
+            return_by_value=True,
+            timeout=timeout_seconds,
+        )
+        final_url = await channel.evaluate(
+            session_id,
+            "location.href",
+            return_by_value=True,
+            timeout=timeout_seconds,
+        )
+        if status_code is None:
+            nav_status = await channel.evaluate(
+                session_id,
+                "(function(){try{var e=performance.getEntriesByType('navigation')[0];return e&&typeof e.responseStatus==='number'?e.responseStatus:null;}catch(_){return null;}})()",
+                return_by_value=True,
+                timeout=timeout_seconds,
+            )
+            if isinstance(nav_status, int) and nav_status > 0:
+                status_code = nav_status
+
+        payload: dict[str, Any] = {
+            "url": str(final_url or fallback_url),
+            "status_code": status_code,
+            "headers": {},
+            "body": str(body or ""),
+        }
+        if error_text:
+            payload["error"] = error_text
+        return payload
 
     async def fetch(
         self,
@@ -544,22 +618,13 @@ class CDPLiveTransport:
         headers: Mapping[str, str] | None = None,
         timeout_seconds: float = 30.0,
     ) -> dict[str, Any]:
-        session = await self._ensure_session()
-        if session is None:
-            raise BridgeError("No live CDP browser session available for CDPLiveTransport.")
-        tab = await asyncio.to_thread(session.open_tab, url)
+        channel = await self._ensure_channel()
+        tab = await channel.create_tab(url="about:blank", timeout=timeout_seconds)
         try:
-            body = await asyncio.to_thread(getattr(tab, "get_content", lambda: ""))
-            return {
-                "url": url,
-                "status_code": 200,
-                "headers": {},
-                "body": str(body or ""),
-            }
+            nav_resp = await channel.navigate(tab.session_id, url, timeout=timeout_seconds)
+            return await self._extract_page_snapshot(channel, tab.session_id, url, nav_resp, timeout_seconds)
         finally:
-            close_fn = getattr(tab, "close", None)
-            if callable(close_fn):
-                await asyncio.to_thread(close_fn)
+            await channel.close_tab(tab.session_id)
 
     async def action(
         self,
@@ -570,17 +635,83 @@ class CDPLiveTransport:
         value: str | None = None,
         timeout_seconds: float = 30.0,
     ) -> dict[str, Any]:
-        res = await self.fetch(url, timeout_seconds=timeout_seconds)
-        res["action_executed"] = action
-        res["selector"] = selector
-        res["value"] = value
-        return res
+        act = (action or "").strip().lower()
+        if act not in ("click", "type", "fill"):
+            return {
+                "url": url,
+                "status_code": None,
+                "headers": {},
+                "body": "",
+                "error": f"unsupported_action: {action!r} is not supported by {self.name}",
+            }
+        if not selector:
+            return {
+                "url": url,
+                "status_code": None,
+                "headers": {},
+                "body": "",
+                "error": f"missing_selector: action {action!r} requires a selector",
+            }
+        channel = await self._ensure_channel()
+        tab = await channel.create_tab(url="about:blank", timeout=timeout_seconds)
+        try:
+            nav_resp = await channel.navigate(tab.session_id, url, timeout=timeout_seconds)
+            sel_json = json.dumps(selector)
+            if act == "click":
+                clicked = await channel.evaluate(
+                    tab.session_id,
+                    f"(function(){{var el=document.querySelector({sel_json});if(!el)return false;el.scrollIntoView({{block:'center'}});el.click();return true;}})()",
+                    return_by_value=True,
+                    timeout=timeout_seconds,
+                )
+                if not clicked:
+                    return {
+                        "url": url,
+                        "status_code": None,
+                        "headers": {},
+                        "body": "",
+                        "error": f"selector_not_found: {selector!r}",
+                    }
+            else:
+                clear_js = "if('value' in el){el.value='';el.dispatchEvent(new Event('input',{bubbles:true}));}" if act == "fill" else ""
+                focused = await channel.evaluate(
+                    tab.session_id,
+                    f"(function(){{var el=document.querySelector({sel_json});if(!el)return false;el.focus();{clear_js}return true;}})()",
+                    return_by_value=True,
+                    timeout=timeout_seconds,
+                )
+                if not focused:
+                    return {
+                        "url": url,
+                        "status_code": None,
+                        "headers": {},
+                        "body": "",
+                        "error": f"selector_not_found: {selector!r}",
+                    }
+                await channel.insert_text(tab.session_id, str(value or ""), timeout=timeout_seconds)
+            res = await self._extract_page_snapshot(channel, tab.session_id, url, nav_resp, timeout_seconds)
+            res["action_executed"] = action
+            res["selector"] = selector
+            res["value"] = value
+            return res
+        finally:
+            await channel.close_tab(tab.session_id)
 
     async def close(self) -> None:
+        if self._transport is not None:
+            close_fn = getattr(self._transport, "close", None)
+            if callable(close_fn):
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    await res
+            self._transport = None
+        self._channel = None
         if self._session is not None:
             close_fn = getattr(self._session, "close", None)
             if callable(close_fn):
-                await asyncio.to_thread(close_fn)
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    await res
             self._session = None
 
 
@@ -607,14 +738,29 @@ class BloodBrowserTransport:
         timeout_seconds: float = 30.0,
     ) -> dict[str, Any]:
         adapter = self._get_adapter()
-        result = await asyncio.to_thread(adapter.fetch, url, headers=headers)
+        result = await asyncio.to_thread(adapter.fetch, url, headers=headers, timeout_s=timeout_seconds)
         if isinstance(result, Mapping):
             return dict(result)
+        raw_html = str(getattr(result, "html", "") or "")
+        raw_md = str(getattr(result, "markdown", "") or "")
+        raw_status = getattr(result, "status_code", None)
+        status_code = int(raw_status) if isinstance(raw_status, int) else None
+        escalation_reason = getattr(result, "escalation_reason", None)
+        if escalation_reason is not None and hasattr(escalation_reason, "value"):
+            escalation_reason = escalation_reason.value
         return {
-            "url": getattr(result, "url", url),
-            "status_code": int(getattr(result, "status_code", 200)),
+            "url": str(getattr(result, "final_url", None) or getattr(result, "url", None) or url),
+            "status_code": status_code,
             "headers": dict(getattr(result, "headers", {}) or {}),
-            "body": str(getattr(result, "body", "") or ""),
+            "body": raw_html or raw_md,
+            "html": raw_html,
+            "markdown": raw_md,
+            "title": str(getattr(result, "title", "") or ""),
+            "ok": getattr(result, "ok", None),
+            "requires_tier2": getattr(result, "requires_tier2", None),
+            "escalation_reason": escalation_reason,
+            "backend_kind": getattr(result, "backend_kind", None),
+            "error": getattr(result, "error", None),
         }
 
     async def action(
@@ -626,11 +772,13 @@ class BloodBrowserTransport:
         value: str | None = None,
         timeout_seconds: float = 30.0,
     ) -> dict[str, Any]:
-        res = await self.fetch(url, timeout_seconds=timeout_seconds)
-        res["action_executed"] = action
-        res["selector"] = selector
-        res["value"] = value
-        return res
+        return {
+            "url": url,
+            "status_code": None,
+            "headers": {},
+            "body": "",
+            "error": f"unsupported_action: {action!r} is not supported by {self.name}",
+        }
 
     async def close(self) -> None:
         if self._adapter is not None:
@@ -703,7 +851,55 @@ class BrowserExecutor:
         if task.headers:
             validate_unauthenticated_headers(task.headers)
 
-        # 4. Pre-flight immutable hard-wall check from task context
+        # 4. Pre-flight TierPolicy / StandingAuthority / immutable hard-wall checks
+        if self.policy is not None:
+            decision = self.policy.evaluate(
+                task.action or "extract",
+                validated_url,
+                surface="browser",
+                context=task.context,
+            )
+            if decision.kill_switch_engaged:
+                raise KillSwitchError(
+                    decision.reason,
+                    details={"rule_id": decision.rule_id, "url": validated_url},
+                )
+            if not decision.allowed:
+                canonical_wall = detect_immutable_wall(
+                    decision.reason,
+                    url=validated_url,
+                    context=task.context,
+                )
+                result.metadata["policy_rule_id"] = decision.rule_id
+                if decision.requires_human_handoff or canonical_wall is not None:
+                    wall_id = canonical_wall or decision.denial_reason or decision.rule_id
+                    result.status = TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF
+                    result.wall = wall_id
+                    result.error = decision.reason
+                    result.elapsed_ms = (time.monotonic() - t0) * 1000.0
+                    if self.config.fail_on_immutable_wall:
+                        raise TerminalUIError(result.error, code=wall_id, details={"url": validated_url})
+                    return result
+                result.status = TAB_STATUS_FAILED
+                result.error = decision.reason
+                result.elapsed_ms = (time.monotonic() - t0) * 1000.0
+                return result
+
+        if self.authority is not None:
+            hw = self.authority.check_immutable_hard_walls(
+                task.action or "extract",
+                validated_url,
+                task.context,
+            )
+            if hw.blocked:
+                result.status = TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF
+                result.wall = hw.wall_id
+                result.error = hw.reason
+                result.elapsed_ms = (time.monotonic() - t0) * 1000.0
+                if self.config.fail_on_immutable_wall:
+                    raise TerminalUIError(result.error, code=hw.wall_id, details={"url": validated_url})
+                return result
+
         ctx_wall = detect_immutable_wall("", url=validated_url, context=task.context)
         if ctx_wall is not None:
             result.status = TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF
@@ -718,6 +914,7 @@ class BrowserExecutor:
         origin = self._origin(validated_url)
         max_attempts = max(1, int(task.max_retries if task.max_retries is not None else self.config.max_retries) + 1)
         payload: dict[str, Any] = {}
+        raw_status: Any = None
         for attempt in range(1, max_attempts + 1):
             check_kill_switch(self.config.ops_dir)
             wait_s = self.backoff.remaining_delay(origin)
@@ -738,7 +935,8 @@ class BrowserExecutor:
                     timeout_seconds=self.config.timeout_seconds, **extra_kw,
                 )
 
-            status_code = int(payload.get("status_code", 0) or 0)
+            raw_status = payload.get("status_code")
+            status_code = int(raw_status) if isinstance(raw_status, int) else 0
             result.status_code = status_code
             headers = {str(k).lower(): str(v) for k, v in (payload.get("headers") or {}).items()}
             if status_code in (429, 503):
@@ -752,11 +950,21 @@ class BrowserExecutor:
                 result.elapsed_ms = (time.monotonic() - t0) * 1000.0
                 return result
 
-            self.backoff.record_success(origin)
+            if status_code and 200 <= status_code < 400 and not payload.get("error") and payload.get("ok") is not False:
+                self.backoff.record_success(origin)
             break
+
+        if payload.get("requires_tier2") is not None:
+            result.metadata["requires_tier2"] = bool(payload.get("requires_tier2"))
+        if payload.get("escalation_reason") is not None:
+            result.metadata["escalation_reason"] = str(payload.get("escalation_reason"))
 
         raw_body = str(payload.get("body", "") or "")
         title, text = extract_title_and_text(raw_body)
+        if not title and payload.get("title"):
+            title = str(payload.get("title") or "")
+        if not text and payload.get("markdown"):
+            text = str(payload.get("markdown") or "")
         result.title = title
         result.content = text
         result.fenced_content = fence_untrusted_web_content(text, source_url=validated_url)
@@ -777,6 +985,31 @@ class BrowserExecutor:
                 raise TerminalUIError(result.error, code=page_wall, details={"url": validated_url})
             return result
 
+        # 7. Fail-closed checks for transport errors, ok=False, missing status, or HTTP error status
+        if payload.get("error"):
+            result.status = TAB_STATUS_FAILED
+            result.error = str(payload.get("error"))
+            result.elapsed_ms = (time.monotonic() - t0) * 1000.0
+            return result
+
+        if payload.get("ok") is False:
+            result.status = TAB_STATUS_FAILED
+            result.error = str(payload.get("error") or "Transport reported ok=False")
+            result.elapsed_ms = (time.monotonic() - t0) * 1000.0
+            return result
+
+        if raw_status is None:
+            result.status = TAB_STATUS_FAILED
+            result.error = "Missing HTTP status code from transport"
+            result.elapsed_ms = (time.monotonic() - t0) * 1000.0
+            return result
+
+        if result.status_code <= 0 or result.status_code >= 400:
+            result.status = TAB_STATUS_FAILED
+            result.error = f"HTTP {result.status_code} response"
+            result.elapsed_ms = (time.monotonic() - t0) * 1000.0
+            return result
+
         result.status = TAB_STATUS_COMPLETED
         result.elapsed_ms = (time.monotonic() - t0) * 1000.0
         return result
@@ -791,7 +1024,18 @@ class BrowserExecutor:
 
         async def _run(task: BrowserTask) -> TabExecutionResult:
             async with sem:
-                return await self.execute_task(task)
+                try:
+                    return await self.execute_task(task)
+                except (asyncio.CancelledError, KillSwitchError):
+                    raise
+                except Exception as exc:
+                    return TabExecutionResult(
+                        task_id=task.task_id or f"tab-{abs(hash(task.url)) % 10_000_000}",
+                        url=task.url,
+                        status=TAB_STATUS_FAILED,
+                        error=f"{type(exc).__name__}: {exc}",
+                        transport_name=getattr(self.transport, "name", type(self.transport).__name__),
+                    )
 
         return list(await asyncio.gather(*(_run(t) for t in tasks)))
 

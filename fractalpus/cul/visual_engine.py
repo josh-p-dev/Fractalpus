@@ -184,20 +184,43 @@ def _emit_ab_diff_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
     return _emit_visual_decision_effect(organ_id="fractalpus.cul.ab_diff_runner", **kwargs)
 
 
-def _assert_kill_switch_clear(ops_dir: Path | str | None = None) -> None:
+def _assert_kill_switch_clear(
+    ops_dir: Path | str | None = None,
+    kill_switch_path: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> None:
     """Fail-closed check for the ``.ops/cul_kill_switch`` file or env var."""
-    env_val = str(os.environ.get("CUL_KILL_SWITCH", "")).strip().lower()
-    if env_val in {"1", "true", "yes", "on", "engaged"}:
-        raise KillSwitchError("CUL_KILL_SWITCH environment variable is engaged")
-    base = Path(ops_dir) if ops_dir is not None else Path(os.environ.get("FRACTALPUS_OPS_DIR", ".ops"))
-    ks_path = base / "cul_kill_switch"
-    if ks_path.exists():
-        try:
-            content = ks_path.read_text(encoding="utf-8", errors="ignore").strip().lower()
-        except OSError:
-            raise KillSwitchError(f"Unable to read kill switch file: {ks_path}")
-        if content != "0" and content != "false" and content != "off":
-            raise KillSwitchError(f"CUL kill switch engaged: {ks_path}")
+    for env_name in ("FRACTALPUS_CUL_KILL_SWITCH", "CUL_KILL_SWITCH"):
+        env_val = str(os.environ.get(env_name, "")).strip().lower()
+        if env_val in {"1", "true", "yes", "on", "engaged"}:
+            raise KillSwitchError(f"{env_name} environment variable is engaged")
+
+    candidates: list[Path] = []
+    if kill_switch_path is not None:
+        p = Path(kill_switch_path)
+        candidates.append(p / "cul_kill_switch" if p.is_dir() else p)
+    if ops_dir is not None:
+        p = Path(ops_dir)
+        if p.is_dir():
+            candidates.append(p / "cul_kill_switch")
+        elif p.exists():
+            candidates.append(p)
+    if repo_root is not None:
+        candidates.append(Path(repo_root) / ".ops" / "cul_kill_switch")
+    candidates.append(Path(os.environ.get("FRACTALPUS_OPS_DIR", ".ops")) / "cul_kill_switch")
+
+    seen: set[Path] = set()
+    for ks_path in candidates:
+        if ks_path in seen:
+            continue
+        seen.add(ks_path)
+        if ks_path.exists():
+            try:
+                content = ks_path.read_text(encoding="utf-8", errors="ignore").strip().lower()
+            except OSError:
+                raise KillSwitchError(f"Unable to read kill switch file: {ks_path}")
+            if content not in {"0", "false", "off"}:
+                raise KillSwitchError(f"CUL kill switch engaged: {ks_path}")
 
 
 # --- Visual PR Gate ---
@@ -3209,11 +3232,6 @@ async def _run_tab_journey(
             screenshot_dhash = compute_dhash_64(raw)
         except (ValueError, OSError):
             try:
-                from fractalpus.cul.visual_pr_gate import (
-                    _decode_image_rgb_from_bytes,
-                    encode_png_rgb,
-                )
-
                 w, h, rgb = _decode_image_rgb_from_bytes(raw)
                 screenshot_dhash = compute_dhash_64(encode_png_rgb(w, h, rgb))
             except (ValueError, OSError):
@@ -5031,9 +5049,10 @@ def run_visual_qa(
                 json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
             )
     except Exception as exc:
-        _emit_cul_decision_effect(
+        _emit_visual_decision_effect(
+            organ_id="fractalpus.cul.visual_qa_runner",
             action="run_visual_qa",
-            consumer_id="fractalpus.cul.visual_pr_gate",
+            consumer_id="fractalpus.cul.visual_qa_runner",
             activation_mechanism="visual_qa_pipeline_audit",
             before=f"target={target_digest}:mode={vision_mode}",
             after=f"exception:{type(exc).__name__}",
@@ -5048,9 +5067,10 @@ def run_visual_qa(
         )
         raise
 
-    _emit_cul_decision_effect(
+    _emit_visual_decision_effect(
+        organ_id="fractalpus.cul.visual_qa_runner",
         action="run_visual_qa",
-        consumer_id="fractalpus.cul.visual_pr_gate",
+        consumer_id="fractalpus.cul.visual_qa_runner",
         activation_mechanism="visual_qa_pipeline_audit",
         before=f"target={target_digest}:mode={vision_mode}",
         after=f"ok={ok}:backend={capture_backend}:defects={len(defects)}",
@@ -5084,19 +5104,28 @@ class VisualVerificationEngine:
         _assert_kill_switch_clear(ops_dir if ops_dir is not None else self.ops_dir)
 
     def ab_diff(self, **kwargs: Any) -> Any:
-        self.assert_kill_switch_clear(kwargs.get("ops_dir"))
-        return run_ab_diff(**kwargs)
+        call_kwargs = dict(kwargs)
+        ops_dir = call_kwargs.pop("ops_dir", None)
+        self.assert_kill_switch_clear(ops_dir)
+        return run_ab_diff(**call_kwargs)
 
     def pr_gate(self, **kwargs: Any) -> Any:
-        self.assert_kill_switch_clear(kwargs.get("ops_dir"))
-        return run_visual_pr_gate(**kwargs)
+        call_kwargs = dict(kwargs)
+        ops_dir = call_kwargs.pop("ops_dir", None)
+        self.assert_kill_switch_clear(ops_dir)
+        return run_visual_pr_gate(**call_kwargs)
 
     def pr_gate_safe(self, **kwargs: Any) -> Any:
-        return run_visual_pr_gate_safe(**kwargs)
+        call_kwargs = dict(kwargs)
+        ops_dir = call_kwargs.pop("ops_dir", None)
+        self.assert_kill_switch_clear(ops_dir)
+        return run_visual_pr_gate_safe(**call_kwargs)
 
     def visual_qa(self, **kwargs: Any) -> Any:
-        self.assert_kill_switch_clear(kwargs.get("ops_dir"))
-        return run_visual_qa(**kwargs)
+        call_kwargs = dict(kwargs)
+        ops_dir = call_kwargs.pop("ops_dir", None)
+        self.assert_kill_switch_clear(ops_dir)
+        return run_visual_qa(**call_kwargs)
 
     def verify_r7(self, **kwargs: Any) -> Any:
         return verify_r7_before_after(**kwargs)

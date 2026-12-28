@@ -1245,6 +1245,12 @@ class WebSwarmOrchestrator:
         transport, owns_t, browser, mode, honesty, swarm_tids = await self._acquire_transport_and_browser()
         try:
             results, par_s = await self._run_batch(task_list, transport=transport, manager=CDPChannelManager(transport, allowlist=self._allowlist), effective_max_tabs=max_tabs, jev_distill=jev_distill, jev_live=jev_live, swarm_target_ids=swarm_tids, preserved_handoff_target_ids=preserved)
+            if measure_serial:
+                _, ser_s = await self._run_batch(task_list, transport=transport, manager=CDPChannelManager(transport, allowlist=self._allowlist), effective_max_tabs=1, jev_distill=jev_distill, jev_live=jev_live, swarm_target_ids=swarm_tids, preserved_handoff_target_ids=preserved)
+                serial_mode = "measured"
+            else:
+                ser_s = sum(r.elapsed_s for r in results)
+                serial_mode = "estimated_sum"
         finally:
             if owns_t and hasattr(transport, "close"):
                 try:
@@ -1256,9 +1262,9 @@ class WebSwarmOrchestrator:
         after_hwnd = self._probe_focus()
         theft = int(before_hwnd is not None and after_hwnd is not None and before_hwnd != after_hwnd)
         ok, ho = sum(1 for r in results if r.status == STATUS_OK), sum(1 for r in results if r.status == STATUS_HUMAN_HANDOFF_REQUIRED)
-        fail, ser_s = len(results) - ok - ho, sum(r.elapsed_s for r in results)
+        fail = len(results) - ok - ho
         self._emit("run_tasks_with_max_tabs", "fractalpus.cul.web_swarm.WebSwarmOrchestrator.run_tasks_async", "WebSwarmOrchestrator._run_tasks_with_max_tabs", f"tasks={len(task_list)},max_tabs={max_tabs}", f"ok={ok},handoff={ho},failed={fail}", f"swarm-run:{mode}:{len(task_list)}:{ok}:{ho}:{fail}", effective=(fail == 0 and ho == 0 and ok > 0), mode=mode, tabs_requested=len(task_list), tabs_succeeded=ok, tabs_handoff_required=ho, tabs_failed=fail, max_tabs=max_tabs)
-        return WebSwarmReport(mode, honesty, len(task_list), ok, ho, fail, max_tabs, self.max_per_domain, round(par_s, 4), round(ser_s, 4), "estimated_sum", round(ser_s / par_s, 3) if par_s > 0 else 0.0, theft, before_hwnd, after_hwnd, tuple(results), tuple(sorted(preserved)))
+        return WebSwarmReport(mode, honesty, len(task_list), ok, ho, fail, max_tabs, self.max_per_domain, round(par_s, 4), round(ser_s, 4), serial_mode, round(ser_s / par_s, 3) if par_s > 0 else 0.0, theft, before_hwnd, after_hwnd, tuple(results), tuple(sorted(preserved)))
 
     async def run_tasks_async(self, tasks: Sequence[TabTaskSpec], *, jev_distill: bool = False, jev_live: bool | None = None, measure_serial: bool = False) -> WebSwarmReport:
         return await self._run_tasks_with_max_tabs(tasks, effective_max_tabs=self.max_tabs, jev_distill=jev_distill, jev_live=jev_live, measure_serial=measure_serial)

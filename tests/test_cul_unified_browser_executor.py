@@ -14,13 +14,16 @@ import pytest
 from fractalpus.cul.browser_executor import (
     AIMDBackoffController,
     BLOCKED_SSRF_MARKER,
+    BloodBrowserTransport,
     BrowserExecutor,
     BrowserExecutorConfig,
     BrowserTask,
+    CDPLiveTransport,
     DynamicConcurrencyGovernor,
     IMMUTABLE_HARD_WALLS,
     LoopbackHttpTransport,
     TAB_STATUS_COMPLETED,
+    TAB_STATUS_FAILED,
     TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF,
     check_kill_switch,
     detect_immutable_wall,
@@ -29,7 +32,13 @@ from fractalpus.cul.browser_executor import (
     validate_navigation_url,
 )
 from fractalpus.cul.errors import KillSwitchError
-from fractalpus.cul.tier_policy import SignedLoopbackGrant, SsrfBlockedError, is_fenced_web_content
+from fractalpus.cul.tier_policy import (
+    ActionTier,
+    PolicyDecision,
+    SignedLoopbackGrant,
+    SsrfBlockedError,
+    is_fenced_web_content,
+)
 
 
 class _LoopbackTestServer:
@@ -192,14 +201,19 @@ def test_multi_tab_extract_and_action_are_fenced(tmp_path: Path) -> None:
 
         results = asyncio.run(_run_all())
         assert len(results) == 7
-        for res in results:
+        extract_results = [r for r in results if r.task_id != "tab-click"]
+        click_result = next(r for r in results if r.task_id == "tab-click")
+        assert len(extract_results) == 6
+        for res in extract_results:
             assert res.status == TAB_STATUS_COMPLETED
             assert res.status_code == 200
             assert res.wall is None
             assert is_fenced_web_content(res.fenced_content)
             assert "[UNTRUSTED_WEB_CONTENT" in res.fenced_content
             assert "[/UNTRUSTED_WEB_CONTENT]" in res.fenced_content
-        assert any("Payload for /page-0" in r.content for r in results)
+        assert any("Payload for /page-0" in r.content for r in extract_results)
+        assert click_result.status == TAB_STATUS_FAILED
+        assert "unsupported_action" in (click_result.error or "")
 
 
 @pytest.mark.parametrize(
@@ -432,3 +446,497 @@ def test_emit_cul_decision_effect_fail_safe_on_error(
     )
 
     assert result is None
+
+
+def test_finding1_cdp_live_transport_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    import inspect
+    from fractalpus.cul import cdp_channel, real_browser_bridge
+
+    assert CDPLiveTransport().mode == "auto"
+    assert CDPLiveTransport(mode="auto_dual").mode == "auto"
+
+    sig = inspect.signature(real_browser_bridge.acquire_real_browser)
+    assert "mode" in sig.parameters
+    mode_param = sig.parameters["mode"]
+    assert "auto_dual" not in str(mode_param.annotation)
+
+    calls: list[tuple[str, Any]] = []
+
+    class _FakeSession:
+        browser_ws_url = "ws://127.0.0.1:9222/devtools/browser/fake"
+
+        def close(self) -> None:
+            calls.append(("session.close", None))
+
+    class _FakeTab:
+        session_id = "sess-1"
+
+    class _FakeWsTransport:
+        def __init__(self, ws_url: str) -> None:
+            calls.append(("ws.init", ws_url))
+
+        async def connect(self) -> None:
+            calls.append(("ws.connect", None))
+
+        async def close(self) -> None:
+            calls.append(("ws.close", None))
+
+    class _FakeChannelManager:
+        def __init__(self, transport: Any) -> None:
+            calls.append(("mgr.init", type(transport).__name__))
+
+        async def create_tab(self, url: str = "about:blank", timeout: float = 30.0) -> _FakeTab:
+            calls.append(("create_tab", url))
+            return _FakeTab()
+
+        async def navigate(self, session_id: str, url: str, timeout: float = 30.0) -> dict[str, Any]:
+            calls.append(("navigate", (session_id, url)))
+            return {"result": {}}
+
+        async def evaluate(
+            self, session_id: str, expression: str, *, return_by_value: bool = True, timeout: float = 30.0
+        ) -> Any:
+            calls.append(("evaluate", expression))
+            if "outerHTML" in expression:
+                return "<html><head><title>CDP</title></head><body>Hello CDP</body></html>"
+            if expression == "location.href":
+                return "https://example.com/final"
+            if "responseStatus" in expression:
+                return None
+            return None
+
+        async def close_tab(self, session_id: str) -> None:
+            calls.append(("close_tab", session_id))
+
+    monkeypatch.setattr(real_browser_bridge, "acquire_real_browser", lambda mode="auto": _FakeSession())
+    monkeypatch.setattr(cdp_channel, "WebSocketCDPTransport", _FakeWsTransport)
+    monkeypatch.setattr(cdp_channel, "CDPChannelManager", _FakeChannelManager)
+
+    async def _run() -> dict[str, Any]:
+        t = CDPLiveTransport(mode="auto_dual")
+        try:
+            return await t.fetch("https://example.com/page")
+        finally:
+            await t.close()
+
+    res = asyncio.run(_run())
+    assert res["status_code"] is None
+    assert res["url"] == "https://example.com/final"
+    assert "Hello CDP" in res["body"]
+    call_names = [name for name, _ in calls]
+    assert "create_tab" in call_names
+    assert "navigate" in call_names
+    assert "evaluate" in call_names
+    assert "close_tab" in call_names
+    assert "open_tab" not in call_names
+
+
+def test_finding2_action_safety_transports(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fractalpus.cul import cdp_channel, real_browser_bridge
+
+    with _LoopbackTestServer() as server:
+        t = LoopbackHttpTransport(loopback_grant=SignedLoopbackGrant.mint("127.0.0.1", _server_port(server)))
+        res = asyncio.run(t.action(f"{server.base_url}/submit", action="click", selector="#go"))
+        assert "unsupported_action" in (res.get("error") or "")
+        assert "action_executed" not in res
+        assert server.hits == {}
+
+    adapter_called = {"count": 0}
+
+    class _FakeAdapter:
+        def fetch(self, *args: Any, **kwargs: Any) -> Any:
+            adapter_called["count"] += 1
+            raise AssertionError("adapter.fetch must not be called for action()")
+
+    bb = BloodBrowserTransport(adapter=_FakeAdapter())
+    bb_res = asyncio.run(bb.action("https://example.com/submit", action="click", selector="#go"))
+    assert "unsupported_action" in (bb_res.get("error") or "")
+    assert adapter_called["count"] == 0
+
+    eval_calls: list[str] = []
+
+    class _FakeSession:
+        browser_ws_url = "ws://127.0.0.1:9222/devtools/browser/fake"
+
+    class _FakeTab:
+        session_id = "sess-act"
+
+    class _FakeWsTransport:
+        def __init__(self, ws_url: str) -> None:
+            pass
+
+        async def connect(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+    class _FakeChannelManager:
+        def __init__(self, transport: Any) -> None:
+            pass
+
+        async def create_tab(self, url: str = "about:blank", timeout: float = 30.0) -> _FakeTab:
+            return _FakeTab()
+
+        async def navigate(self, session_id: str, url: str, timeout: float = 30.0) -> dict[str, Any]:
+            return {"result": {"status": 200}}
+
+        async def evaluate(
+            self, session_id: str, expression: str, *, return_by_value: bool = True, timeout: float = 30.0
+        ) -> Any:
+            eval_calls.append(expression)
+            if ".click()" in expression:
+                return True
+            if "outerHTML" in expression:
+                return "<html><body>Clicked</body></html>"
+            if expression == "location.href":
+                return "https://example.com/after"
+            return None
+
+        async def close_tab(self, session_id: str) -> None:
+            pass
+
+    monkeypatch.setattr(real_browser_bridge, "acquire_real_browser", lambda mode="auto": _FakeSession())
+    monkeypatch.setattr(cdp_channel, "WebSocketCDPTransport", _FakeWsTransport)
+    monkeypatch.setattr(cdp_channel, "CDPChannelManager", _FakeChannelManager)
+
+    cdp = CDPLiveTransport()
+    click_res = asyncio.run(cdp.action("https://example.com/form", action="click", selector="#submit"))
+    assert click_res["action_executed"] == "click"
+    assert click_res["selector"] == "#submit"
+    assert any("#submit" in expr and ".click()" in expr for expr in eval_calls)
+
+    bad_res = asyncio.run(cdp.action("https://example.com/form", action="drag_and_drop", selector="#a"))
+    assert "unsupported_action" in (bad_res.get("error") or "")
+
+
+def test_finding3_policy_and_authority_enforced_before_dispatch(tmp_path: Path) -> None:
+    dispatches = {"count": 0}
+
+    class _CountingTransport:
+        name = "counting"
+
+        async def fetch(self, url: str, **kwargs: Any) -> dict[str, Any]:
+            dispatches["count"] += 1
+            return {"url": url, "status_code": 200, "headers": {}, "body": "ok"}
+
+        async def action(self, url: str, **kwargs: Any) -> dict[str, Any]:
+            dispatches["count"] += 1
+            return {"url": url, "status_code": 200, "headers": {}, "body": "ok"}
+
+        async def close(self) -> None:
+            return None
+
+    class _FakePolicy:
+        def __init__(self, decision: PolicyDecision) -> None:
+            self._decision = decision
+
+        def evaluate(self, *args: Any, **kwargs: Any) -> PolicyDecision:
+            return self._decision
+
+    ops_dir = tmp_path / ".ops"
+    cfg = BrowserExecutorConfig(ops_dir=ops_dir)
+    task = BrowserTask(url="https://example.com/page", task_id="t1")
+
+    ks_policy = _FakePolicy(
+        PolicyDecision(
+            action="extract",
+            allowed=False,
+            tier=ActionTier.BLOCKED,
+            rule_id="kill_switch",
+            reason="kill switch active",
+            requires_human_handoff=True,
+            kill_switch_engaged=True,
+        )
+    )
+    with pytest.raises(KillSwitchError):
+        asyncio.run(BrowserExecutor(transport=_CountingTransport(), config=cfg, policy=ks_policy).execute_task(task))
+    assert dispatches["count"] == 0
+
+    handoff_policy = _FakePolicy(
+        PolicyDecision(
+            action="extract",
+            allowed=False,
+            tier=ActionTier.TIER_B_HUMAN_CONFIRM,
+            rule_id="human_gate",
+            reason="needs approval",
+            requires_human_handoff=True,
+            kill_switch_engaged=False,
+        )
+    )
+    ho_res = asyncio.run(
+        BrowserExecutor(transport=_CountingTransport(), config=cfg, policy=handoff_policy).execute_task(task)
+    )
+    assert ho_res.status == TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF
+    assert ho_res.wall == "human_gate"
+    assert dispatches["count"] == 0
+
+    deny_policy = _FakePolicy(
+        PolicyDecision(
+            action="extract",
+            allowed=False,
+            tier=ActionTier.BLOCKED,
+            rule_id="policy_deny",
+            reason="blocked by policy",
+            requires_human_handoff=False,
+            kill_switch_engaged=False,
+        )
+    )
+    deny_res = asyncio.run(
+        BrowserExecutor(transport=_CountingTransport(), config=cfg, policy=deny_policy).execute_task(task)
+    )
+    assert deny_res.status == TAB_STATUS_FAILED
+    assert "blocked by policy" in (deny_res.error or "")
+    assert dispatches["count"] == 0
+
+    class _FakeHWResult:
+        blocked = True
+        wall_id = "outbound_financial_spend"
+        reason = "financial spend blocked"
+
+    class _FakeAuthority:
+        def check_immutable_hard_walls(self, *args: Any, **kwargs: Any) -> _FakeHWResult:
+            return _FakeHWResult()
+
+    auth_res = asyncio.run(
+        BrowserExecutor(
+            transport=_CountingTransport(),
+            config=cfg,
+            authority=_FakeAuthority(),
+        ).execute_task(task)
+    )
+    assert auth_res.status == TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF
+    assert auth_res.wall == "outbound_financial_spend"
+    assert dispatches["count"] == 0
+
+
+def test_finding4_blood_browser_fetch_result_contract(tmp_path: Path) -> None:
+    from fractalpus.cul.blood_browser_adapter import BloodBrowserFetchResult
+
+    ok_result = BloodBrowserFetchResult(
+        url="https://example.com/bb",
+        title="BB",
+        html="<html><head><title>BB</title></head><body>Extracted</body></html>",
+        markdown="Extracted",
+        final_url="https://example.com/bb",
+        status_code=200,
+        ok=True,
+        requires_tier2=True,
+        escalation_reason="js_rendered",
+        fenced_content="[UNTRUSTED_WEB_CONTENT]Extracted[/UNTRUSTED_WEB_CONTENT]",
+        telemetry={},
+        backend_kind="blood_browser",
+        elapsed_ms=12.5,
+    )
+
+    class _FakeAdapter:
+        def __init__(self, result: BloodBrowserFetchResult) -> None:
+            self._result = result
+
+        def fetch(self, *args: Any, **kwargs: Any) -> BloodBrowserFetchResult:
+            return self._result
+
+    cfg = BrowserExecutorConfig(ops_dir=tmp_path / ".ops")
+    res_ok = asyncio.run(
+        BrowserExecutor(transport=BloodBrowserTransport(_FakeAdapter(ok_result)), config=cfg).execute_task(
+            BrowserTask(url="https://example.com/bb", task_id="bb-ok")
+        )
+    )
+    assert res_ok.status == TAB_STATUS_COMPLETED
+    assert "Extracted" in res_ok.content
+    assert res_ok.metadata.get("requires_tier2") is True
+    assert res_ok.metadata.get("escalation_reason") == "js_rendered"
+
+    fail_result = BloodBrowserFetchResult(
+        url="https://example.com/bb-fail",
+        title="",
+        html="",
+        markdown="",
+        final_url="https://example.com/bb-fail",
+        status_code=0,
+        ok=False,
+        requires_tier2=False,
+        escalation_reason=None,
+        fenced_content="",
+        telemetry={},
+        backend_kind="blood_browser",
+        elapsed_ms=1.0,
+        error="binary unavailable",
+    )
+    res_fail = asyncio.run(
+        BrowserExecutor(transport=BloodBrowserTransport(_FakeAdapter(fail_result)), config=cfg).execute_task(
+            BrowserTask(url="https://example.com/bb-fail", task_id="bb-fail")
+        )
+    )
+    assert res_fail.status == TAB_STATUS_FAILED
+    assert "binary unavailable" in (res_fail.error or "")
+
+
+def test_finding5_dynamic_concurrency_governor_ram_available_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fractalpus.cul.browser_executor as be_mod
+
+    gov = DynamicConcurrencyGovernor(per_tab_ram_mb=32.0)
+
+    monkeypatch.setattr(
+        be_mod,
+        "probe_live_host_headroom",
+        lambda: {"ram_available_bytes": 32 * 1024 * 1024, "cpu_count": 8},
+    )
+    assert gov.compute_concurrency(12) == 1
+
+    monkeypatch.setattr(
+        be_mod,
+        "probe_live_host_headroom",
+        lambda: {"ram_available_bytes": 256 * 1024 * 1024, "cpu_count": 8},
+    )
+    assert gov.compute_concurrency(12) == 8
+
+    monkeypatch.setattr(
+        be_mod,
+        "probe_live_host_headroom",
+        lambda: {"ram_available_bytes": None, "cpu_count": 4},
+    )
+    assert gov.compute_concurrency(12) <= 4
+
+
+def test_finding6_max_retries_zero_honored(tmp_path: Path) -> None:
+    assert BrowserTask(url="https://example.com").max_retries is None
+    with _LoopbackTestServer() as server:
+        executor = _make_loopback_executor(tmp_path / ".ops", _server_port(server), max_retries=0)
+        res = asyncio.run(
+            executor.execute_task(BrowserTask(url=f"{server.base_url}/rate-limited", task_id="rl-0"))
+        )
+        assert res.attempts == 1
+        assert server.hits["/rate-limited"] == 1
+        assert res.status == TAB_STATUS_FAILED
+
+
+def test_finding7_http_error_and_missing_status_fail(tmp_path: Path) -> None:
+    class _StaticTransport:
+        name = "static"
+
+        def __init__(self, status_code: int | None) -> None:
+            self._status = status_code
+
+        async def fetch(self, url: str, **kwargs: Any) -> dict[str, Any]:
+            return {"url": url, "status_code": self._status, "headers": {}, "body": "<html><body>x</body></html>"}
+
+        async def action(self, url: str, **kwargs: Any) -> dict[str, Any]:
+            return {"url": url, "status_code": self._status, "headers": {}, "body": ""}
+
+        async def close(self) -> None:
+            return None
+
+    cfg = BrowserExecutorConfig(ops_dir=tmp_path / ".ops")
+    res_500 = asyncio.run(
+        BrowserExecutor(transport=_StaticTransport(500), config=cfg).execute_task(
+            BrowserTask(url="https://example.com/500", task_id="s-500")
+        )
+    )
+    assert res_500.status == TAB_STATUS_FAILED
+
+    res_none = asyncio.run(
+        BrowserExecutor(transport=_StaticTransport(None), config=cfg).execute_task(
+            BrowserTask(url="https://example.com/none", task_id="s-none")
+        )
+    )
+    assert res_none.status == TAB_STATUS_FAILED
+
+
+def test_finding8_execute_tasks_isolates_exceptions_and_propagates_kill_switch(tmp_path: Path) -> None:
+    class _FlakyTransport:
+        name = "flaky"
+
+        async def fetch(self, url: str, **kwargs: Any) -> dict[str, Any]:
+            if "/boom" in url:
+                raise TimeoutError("boom")
+            return {"url": url, "status_code": 200, "headers": {}, "body": "<html><body>ok</body></html>"}
+
+        async def action(self, url: str, **kwargs: Any) -> dict[str, Any]:
+            raise TimeoutError("boom")
+
+        async def close(self) -> None:
+            return None
+
+    cfg = BrowserExecutorConfig(ops_dir=tmp_path / ".ops")
+    executor = BrowserExecutor(transport=_FlakyTransport(), config=cfg)
+    results = asyncio.run(
+        executor.execute_tasks(
+            [
+                BrowserTask(url="https://example.com/boom", task_id="t-boom"),
+                BrowserTask(url="https://example.com/ok", task_id="t-ok"),
+            ]
+        )
+    )
+    assert len(results) == 2
+    assert results[0].status == TAB_STATUS_FAILED
+    assert "TimeoutError" in (results[0].error or "")
+    assert results[1].status == TAB_STATUS_COMPLETED
+
+    class _KillTransport:
+        name = "kill"
+
+        async def fetch(self, url: str, **kwargs: Any) -> dict[str, Any]:
+            raise KillSwitchError("halt")
+
+        async def action(self, url: str, **kwargs: Any) -> dict[str, Any]:
+            raise KillSwitchError("halt")
+
+        async def close(self) -> None:
+            return None
+
+    with pytest.raises(KillSwitchError):
+        asyncio.run(
+            BrowserExecutor(transport=_KillTransport(), config=cfg).execute_tasks(
+                [BrowserTask(url="https://example.com/ks", task_id="t-ks")]
+            )
+        )
+
+
+def test_finding9_web_swarm_measure_serial_runs_serial_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fractalpus.cul.web_swarm import TabTaskResult, TabTaskSpec, WebSwarmOrchestrator
+
+    class _DummyTransport:
+        async def send(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {}
+
+        async def close(self) -> None:
+            return None
+
+    orch = WebSwarmOrchestrator(transport=_DummyTransport(), browser_mode="cdp")
+    seen_max_tabs: list[int] = []
+
+    async def _fake_run_batch(
+        task_list: Any, *, effective_max_tabs: int, **kwargs: Any
+    ) -> tuple[list[TabTaskResult], float]:
+        seen_max_tabs.append(effective_max_tabs)
+        return (
+            [
+                TabTaskResult(
+                    tab_id=t.tab_id,
+                    url=t.url,
+                    final_url=t.url,
+                    title="OK",
+                    status="OK",
+                    elapsed_s=0.01,
+                    steps_completed=1,
+                    extracted_text="ok",
+                    fenced_content="",
+                )
+                for t in task_list
+            ],
+            0.02,
+        )
+
+    monkeypatch.setattr(orch, "_run_batch", _fake_run_batch)
+    tasks = [
+        TabTaskSpec(tab_id="t1", url="https://example.com/1"),
+        TabTaskSpec(tab_id="t2", url="https://example.com/2"),
+    ]
+    report = asyncio.run(orch.run_tasks_async(tasks, measure_serial=True))
+    assert report.serial_mode == "measured"
+    assert report.serial_elapsed_s >= 0.0
+    assert 1 in seen_max_tabs
+    assert len(seen_max_tabs) == 2

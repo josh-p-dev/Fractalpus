@@ -217,3 +217,206 @@ def test_live_cli_visual_gate_and_review_ux_entrypoints(
 
     assert same_payload["metrics"] != diff_payload["metrics"]
 
+
+def test_run_visual_qa_missing_target_does_not_raise_typeerror() -> None:
+    from fractalpus.cul.visual_engine import run_visual_qa
+
+    try:
+        res = run_visual_qa(target="missing.html")
+        assert isinstance(res, dict)
+    except TypeError as exc:
+        pytest.fail(f"run_visual_qa raised unexpected TypeError: {exc}")
+    except (FileNotFoundError, ValueError, RuntimeError):
+        pass
+
+
+def test_assert_kill_switch_clear_signals_and_sentinels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.cul.visual_engine import _assert_kill_switch_clear
+
+    monkeypatch.delenv("FRACTALPUS_CUL_KILL_SWITCH", raising=False)
+    monkeypatch.delenv("CUL_KILL_SWITCH", raising=False)
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(tmp_path / "default_ops"))
+
+    # Env vars
+    monkeypatch.setenv("FRACTALPUS_CUL_KILL_SWITCH", "1")
+    with pytest.raises(KillSwitchError, match="FRACTALPUS_CUL_KILL_SWITCH"):
+        _assert_kill_switch_clear()
+    monkeypatch.delenv("FRACTALPUS_CUL_KILL_SWITCH", raising=False)
+
+    monkeypatch.setenv("CUL_KILL_SWITCH", "1")
+    with pytest.raises(KillSwitchError, match="CUL_KILL_SWITCH"):
+        _assert_kill_switch_clear()
+    monkeypatch.delenv("CUL_KILL_SWITCH", raising=False)
+
+    # Explicit kill_switch_path file sentinel
+    ks_explicit = tmp_path / "explicit_ks"
+    ks_explicit.write_text("engaged", encoding="utf-8")
+    with pytest.raises(KillSwitchError):
+        _assert_kill_switch_clear(kill_switch_path=ks_explicit)
+
+    # ops_dir directory sentinel containing cul_kill_switch
+    ops_dir = tmp_path / "ops_dir"
+    ops_dir.mkdir()
+    ops_ks = ops_dir / "cul_kill_switch"
+    ops_ks.write_text("1", encoding="utf-8")
+    with pytest.raises(KillSwitchError):
+        _assert_kill_switch_clear(ops_dir=ops_dir)
+
+    # repo_root .ops/cul_kill_switch
+    repo_root = tmp_path / "repo"
+    (repo_root / ".ops").mkdir(parents=True)
+    repo_ks = repo_root / ".ops" / "cul_kill_switch"
+    repo_ks.write_text("yes", encoding="utf-8")
+    with pytest.raises(KillSwitchError):
+        _assert_kill_switch_clear(repo_root=repo_root)
+
+    # Disengaged values do not raise
+    for val in ("0", "false", "off"):
+        ks_explicit.write_text(val, encoding="utf-8")
+        ops_ks.write_text(val, encoding="utf-8")
+        repo_ks.write_text(val, encoding="utf-8")
+        _assert_kill_switch_clear(
+            ops_dir=ops_dir,
+            kill_switch_path=ks_explicit,
+            repo_root=repo_root,
+        )
+
+
+def test_capture_tab_snapshot_dhash_fallback_uses_in_module_decoder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import base64
+
+    import fractalpus.cul.visual_engine as ve
+
+    png_bytes = encode_png_rgb(8, 8, _make_rgb(8, 8))
+    b64 = base64.b64encode(png_bytes).decode("ascii")
+
+    calls = {"dhash": 0}
+    real_dhash = ve.compute_dhash_64
+
+    def _flaky_dhash(data: bytes) -> str:
+        calls["dhash"] += 1
+        if calls["dhash"] == 1:
+            raise ValueError("forced first dhash failure")
+        return real_dhash(data)
+
+    monkeypatch.setattr(ve, "compute_dhash_64", _flaky_dhash)
+
+    class _FakeManager:
+        async def send_command(
+            self,
+            session_id: str,
+            method: str,
+            params: dict | None = None,
+            timeout: float = 10.0,
+        ) -> dict:
+            if method == "Page.captureScreenshot":
+                return {"result": {"data": b64}}
+            if method == "Runtime.evaluate":
+                return {"result": {"result": {"value": {"title": "ok", "url": "https://example.local"}}}}
+            return {"result": {}}
+
+    snap = asyncio.run(
+        ve._run_tab_journey(
+            _FakeManager(),
+            "sess-1",
+            "https://example.local",
+            "primary",
+            [],
+            timeout=5.0,
+            browser_pid=None,
+            initial_hwnd=None,
+        )
+    )
+    assert calls["dhash"] == 2
+    assert snap.screenshot_dhash != ""
+
+
+def test_run_visual_qa_emits_visual_qa_runner_organ_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fractalpus.cul.visual_engine as ve
+
+    emitted: list[dict] = []
+
+    def _capture_emit(**kwargs):
+        emitted.append(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(ve, "_emit_visual_decision_effect", _capture_emit)
+
+    # Exception path
+    with pytest.raises(Exception):
+        ve.run_visual_qa(target=str(tmp_path / "does_not_exist.html"))
+    assert emitted
+    assert emitted[-1]["organ_id"] == "fractalpus.cul.visual_qa_runner"
+    assert emitted[-1]["consumer_id"] == "fractalpus.cul.visual_qa_runner"
+
+    # Success / non-exception path
+    emitted.clear()
+    html_path = tmp_path / "page.html"
+    html_path.write_text("<html><body><h1>ok</h1></body></html>", encoding="utf-8")
+    shot_bytes = encode_png_rgb(16, 16, _make_rgb(16, 16))
+
+    def _fake_capture(target_url: str, screenshot_file: Path, **kwargs):
+        screenshot_file.parent.mkdir(parents=True, exist_ok=True)
+        screenshot_file.write_bytes(shot_bytes)
+        return (
+            str(screenshot_file),
+            "a" * 64,
+            {
+                "viewport": {"width": 800, "height": 600},
+                "document_scroll": {"width": 800, "height": 600},
+                "defects": [],
+                "elements": [],
+            },
+        )
+
+    monkeypatch.setattr(ve, "_capture_with_playwright", _fake_capture)
+    monkeypatch.setattr(ve, "_run_vision_audit", lambda *a, **kw: ({}, []))
+    ve.run_visual_qa(target=str(html_path), out_path=tmp_path / "out.json")
+    assert emitted
+    assert emitted[-1]["organ_id"] == "fractalpus.cul.visual_qa_runner"
+    assert emitted[-1]["consumer_id"] == "fractalpus.cul.visual_qa_runner"
+
+
+def test_facade_consumes_ops_dir_and_enforces_kill_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fractalpus.cul.visual_engine as ve
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir()
+    monkeypatch.delenv("FRACTALPUS_CUL_KILL_SWITCH", raising=False)
+    monkeypatch.delenv("CUL_KILL_SWITCH", raising=False)
+
+    seen_kwargs: dict[str, dict] = {}
+    for name, fn_name in (
+        ("ab_diff", "run_ab_diff"),
+        ("pr_gate", "run_visual_pr_gate"),
+        ("pr_gate_safe", "run_visual_pr_gate_safe"),
+        ("visual_qa", "run_visual_qa"),
+    ):
+        def _make_stub(key: str):
+            def _stub(**kwargs):
+                seen_kwargs[key] = kwargs
+                return {"ok": True, "runner": key}
+            return _stub
+        monkeypatch.setattr(ve, fn_name, _make_stub(name))
+
+    engine = ve.VisualVerificationEngine(ops_dir=ops_dir)
+    for name in ("ab_diff", "pr_gate", "pr_gate_safe", "visual_qa"):
+        res = getattr(engine, name)(ops_dir=ops_dir, extra="val")
+        assert res["ok"] is True
+        assert "ops_dir" not in seen_kwargs[name]
+        assert seen_kwargs[name]["extra"] == "val"
+
+    # pr_gate_safe must enforce kill-switch preflight
+    (ops_dir / "cul_kill_switch").write_text("1", encoding="utf-8")
+    with pytest.raises(KillSwitchError):
+        engine.pr_gate_safe(ops_dir=ops_dir)
+

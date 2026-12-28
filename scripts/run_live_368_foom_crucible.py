@@ -1372,9 +1372,18 @@ def _make_gen4_live_arm_executor(
         if arm_name in ("arm_c_slim_tablet", "arm_d_bon_mav_jev"):
             raw_tablet = getattr(cluster, "raw_tablet", "")
             if raw_tablet:
+                tablet_str = str(raw_tablet)
+                # Compress tablet by stripping noisy telemetry/filler lines before truncation.
+                kept_lines = [
+                    ln
+                    for ln in tablet_str.splitlines()
+                    if ln.strip()
+                    and not ln.strip().startswith(("[telemetry]", "telemetry:", "DEBUG:", "TRACE:"))
+                ]
+                slim_tablet = "\n".join(kept_lines) if kept_lines else tablet_str
                 prompt_parts.append(
-                    "Context tablet snippet:\n"
-                    + _truncate_text(str(raw_tablet), 1800)
+                    "Slim context tablet:\n"
+                    + _truncate_text(slim_tablet, 1400)
                 )
 
         prompt = "\n\n".join(prompt_parts)
@@ -1389,30 +1398,34 @@ def _make_gen4_live_arm_executor(
         observed_models: list[str] = [returned_model]
         observed_providers: list[str] = [returned_provider]
 
+        jev_verified = True
         if arm_name == "arm_d_bon_mav_jev":
-            challenge: dict[str, Any] = {
-                "id": str(getattr(cluster, "cluster_id", "")),
-                "task": task_prompt,
-                "pillar": str(getattr(cluster, "pillar", "")),
-                "observations": _truncate_text(
-                    str(getattr(cluster, "raw_tablet", "") or ""), 1200
-                ),
-                "cases": (),
-            }
             pillar = str(getattr(cluster, "pillar", ""))
 
-            def _verify_candidate(cand_code: str) -> tuple[bool, int, str]:
+            def _verify_candidate(cand_code: str) -> tuple[bool, int, str, bool]:
                 nonlocal total_tokens
                 ast_ok, ast_rank = _score_candidate_ast(cand_code, entry_point)
+                cand_challenge: dict[str, Any] = {
+                    "id": str(getattr(cluster, "cluster_id", "")),
+                    "task": task_prompt,
+                    "pillar": pillar,
+                    "candidate_code": _truncate_text(cand_code, 1600),
+                    "observations": (
+                        f"Candidate `{entry_point}` (ast_ok={ast_ok}, ast_rank={ast_rank}):\n"
+                        + _truncate_text(cand_code, 1200)
+                    ),
+                    "cases": (entry_point,),
+                }
+                cand_outputs = (cand_code,)
                 blood_res = call_blood(
-                    challenge,
-                    (),
+                    cand_challenge,
+                    cand_outputs,
                     raw_text=cand_code,
                     pillar=pillar,
                 )
                 jev_res = call_jev(
-                    challenge,
-                    (),
+                    cand_challenge,
+                    cand_outputs,
                     raw_text=cand_code,
                     pillar=pillar,
                     tag=f"{getattr(cluster, 'cluster_id', '')}:{arm_name}",
@@ -1421,18 +1434,20 @@ def _make_gen4_live_arm_executor(
                 if isinstance(jev_tokens, int) and not isinstance(jev_tokens, bool) and jev_tokens > 0:
                     total_tokens += jev_tokens
                 blood_ok = bool(getattr(blood_res, "ok", False))
-                jev_ok = bool(getattr(jev_res, "ok", False)) and str(
-                    getattr(jev_res, "verdict", "accept")
-                ).lower() != "reject"
+                jev_verdict = str(getattr(jev_res, "verdict", "") or "").strip().lower()
+                jev_available = jev_verdict not in ("", "unavailable", "skipped", "error", "stub")
+                jev_ok = bool(getattr(jev_res, "ok", False)) and jev_available and jev_verdict != "reject"
                 all_ok = ast_ok and blood_ok and jev_ok
                 rank = (100 if all_ok else 0) + (30 if blood_ok else 0) + (30 if jev_ok else 0) + ast_rank
                 feedback = (
                     f"ast_ok={ast_ok}, blood_ok={blood_ok} ({getattr(blood_res, 'details', '')}), "
-                    f"jev_ok={jev_ok} (verdict={getattr(jev_res, 'verdict', '')})"
+                    f"jev_ok={jev_ok} (verdict={jev_verdict})"
                 )
-                return all_ok, rank, feedback
+                return all_ok, rank, feedback, jev_available
 
-            best_ok, best_rank, feedback = _verify_candidate(output_text)
+            best_ok, best_rank, feedback, jev_avail = _verify_candidate(output_text)
+            if not jev_avail:
+                jev_verified = False
             remaining_tokens = int(budget_spec.token_budget_per_cluster) - total_tokens
             repair_prompt = (
                 f"{prompt}\n\n"
@@ -1453,18 +1468,25 @@ def _make_gen4_live_arm_executor(
                     str(getattr(resp_fix, "provider", "") or "").strip().lower()
                 )
                 cand_fix = _extract_python_code(str(getattr(resp_fix, "text", "") or ""))
-                fix_ok, fix_rank, _ = _verify_candidate(cand_fix)
+                fix_ok, fix_rank, _, fix_jev_avail = _verify_candidate(cand_fix)
+                if not fix_jev_avail:
+                    jev_verified = False
                 if fix_rank > best_rank or (fix_ok and not best_ok):
                     output_text = cand_fix
         elif arm_name == "arm_e_matched_best_of_n":
             best_ok, best_rank = _score_candidate_ast(output_text, entry_point)
             est_prompt_tokens = max(64, len(prompt) // 4)
-            for _attempt in range(1, eff_best_of_n):
+            for attempt_idx in range(1, eff_best_of_n):
                 remaining_tokens = int(budget_spec.token_budget_per_cluster) - total_tokens
                 if remaining_tokens <= est_prompt_tokens + 16:
                     break
+                diverse_prompt = (
+                    f"{prompt}\n\n"
+                    f"Attempt {attempt_idx + 1}/{eff_best_of_n}: provide an independent, "
+                    "clean alternative implementation."
+                )
                 resp_n = call_llm(
-                    prompt,
+                    diverse_prompt,
                     model=budget_spec.model_id,
                     max_tokens=min(2048, remaining_tokens - est_prompt_tokens),
                 )
@@ -1487,7 +1509,7 @@ def _make_gen4_live_arm_executor(
                 reported_model = obs_m
                 break
 
-        is_synthetic_provider = any(
+        is_synthetic_provider = (not jev_verified) or any(
             (not p) or p in ("mock", "synthetic", "offline", "fixture", "stub")
             for p in observed_providers
         )

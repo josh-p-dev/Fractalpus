@@ -443,32 +443,45 @@ _SAFE_BUILTINS = {
     "abs": abs,
     "all": all,
     "any": any,
+    "ascii": ascii,
+    "bin": bin,
     "bool": bool,
+    "bytearray": bytearray,
+    "bytes": bytes,
     "classmethod": classmethod,
     "dict": dict,
+    "divmod": divmod,
     "enumerate": enumerate,
     "Exception": Exception,
     "filter": filter,
     "float": float,
+    "format": format,
     "frozenset": frozenset,
+    "hex": hex,
     "int": int,
     "isinstance": isinstance,
+    "iter": iter,
     "len": len,
     "list": list,
     "map": map,
     "max": max,
     "min": min,
+    "next": next,
     "object": object,
+    "oct": oct,
     "ord": ord,
     "chr": chr,
     "pow": pow,
     "property": property,
     "range": range,
+    "repr": repr,
     "reversed": reversed,
     "round": round,
     "set": set,
+    "slice": slice,
     "sorted": sorted,
     "staticmethod": staticmethod,
+    "StopIteration": StopIteration,
     "str": str,
     "sum": sum,
     "super": super,
@@ -497,6 +510,26 @@ def _decode(value):
     if isinstance(value, list):
         return [_decode(v) for v in value]
     return value
+
+def _typed_equal(a, b):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_typed_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        return len(a) == len(b) and all(_typed_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        if len(a) != len(b):
+            return False
+        for k, v in a.items():
+            if k not in b or not _typed_equal(v, b[k]):
+                return False
+        return True
+    if isinstance(a, (set, frozenset)) and type(a) is type(b):
+        return len(a) == len(b) and a == b
+    if type(a) is type(b):
+        return a == b
+    return a == b and not isinstance(a, bool) and not isinstance(b, bool)
 
 def _main():
     payload = json.loads(sys.stdin.read())
@@ -531,9 +564,7 @@ def _main():
             actual = fn(*safe_args)
             if safe_args != orig_args:
                 continue
-            if actual == expected and type(actual) is type(expected):
-                passed_cases += 1
-            elif actual == expected and not isinstance(actual, bool) and not isinstance(expected, bool):
+            if _typed_equal(actual, expected):
                 passed_cases += 1
         except Exception:
             continue
@@ -965,15 +996,24 @@ def run_24cluster_5arm_crucible(
         "receipt_sha256": preflight_report.receipt_sha256,
     }
 
-    # Single-use holdout_v2 atomic burn lock in live mode (shared filename with live_llm_368_v2_runner).
+    # Single-use holdout_v2 atomic burn lock in live mode (exact filename shared with live_llm_368_v2_runner).
+    eff_burn_dir = (
+        Path(burn_dir)
+        if burn_dir is not None
+        else (eff_repo_root / ".ops" / "crucible_gen4")
+    )
+    burn_lock_path = eff_burn_dir / f".holdout_v2_burn_{verified_seal[:16]}.lock"
     if mode == "live":
-        eff_burn_dir = (
-            Path(burn_dir)
-            if burn_dir is not None
-            else (eff_repo_root / ".ops" / "crucible_gen4")
-        )
-        burn_lock_path = eff_burn_dir / f".holdout_v2_burned.{verified_seal[:16]}.lock"
-        _acquire_24cluster_burn_lock(burn_lock_path, holdout_seal=verified_seal)
+        if burn_lock_path.exists():
+            raise HoldoutBurnLockError(
+                f"Single-use holdout_v2 burn guard: holdout already consumed ({burn_lock_path})"
+            )
+
+    # Always evaluate training clusters before holdout clusters so training qualification runs first.
+    ordered_clusters = tuple(
+        sorted(resolved_clusters, key=lambda c: 1 if c.cluster_id in holdout_id_set else 0)
+    )
+    holdout_lock_acquired = False
 
     outcomes_by_cluster: list[dict[str, ArmRunOutcome]] = []
     train_outcomes: list[dict[str, ArmRunOutcome]] = []
@@ -982,8 +1022,19 @@ def run_24cluster_5arm_crucible(
     total_submissions = 0
     all_arms_live_provenance = mode == "live" and blind_witness_scorer is None
 
-    for cluster in resolved_clusters:
+    for cluster in ordered_clusters:
         is_holdout = cluster.cluster_id in holdout_id_set
+        if is_holdout and mode == "live" and not holdout_lock_acquired:
+            # Training qualification gate: require at least one training pass before consuming holdout
+            # (or downgrade confirmatory_valid if running synthetic/unqualified mock).
+            if train_outcomes:
+                any_train_pass = any(
+                    o.passed for cmap in train_outcomes for o in cmap.values()
+                )
+                if not any_train_pass:
+                    all_arms_live_provenance = False
+            _acquire_24cluster_burn_lock(burn_lock_path, holdout_seal=verified_seal)
+            holdout_lock_acquired = True
         raw_by_arm: dict[str, tuple[str, str, int, float]] = {}
         witness_to_arm: dict[str, str] = {}
         submissions: list[BlindWitnessSubmission] = []

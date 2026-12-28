@@ -305,8 +305,9 @@ class _FingerprintIndex:
 
         for fp in fingerprints:
             if fp.task_id:
+                boundary = r"[A-Za-z0-9]" if "-" in fp.task_id else r"[A-Za-z0-9_-]"
                 pattern = re.compile(
-                    rf"(?<![A-Za-z0-9_-]){re.escape(fp.task_id)}(?![A-Za-z0-9_-])",
+                    rf"(?<!{boundary}){re.escape(fp.task_id)}(?!{boundary})",
                     re.IGNORECASE,
                 )
                 self.task_id_patterns.append((pattern, fp))
@@ -698,6 +699,14 @@ def discover_rsi_artifact_paths(
         causal_graveyard = ops_dir / "causal_graveyard.json"
         if causal_graveyard.is_file():
             candidates.append((causal_graveyard, "graveyard"))
+
+        blackboard_g1 = ops_dir / "blackboard_g1.json"
+        if blackboard_g1.is_file():
+            candidates.append((blackboard_g1, "blackboard"))
+
+        prior_art_pyramid = ops_dir / "research" / "prior_art_pyramid.jsonl"
+        if prior_art_pyramid.is_file():
+            candidates.append((prior_art_pyramid, "prior_art"))
 
         for pattern in ("scars*.json*", "causal_scars*.json*"):
             for path in sorted(ops_dir.glob(pattern)):

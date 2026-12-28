@@ -929,6 +929,24 @@ class ReleaseTrainController:
                 raise RuntimeError(
                     f"sync_living_docs.py --write failed (rc={sync_res.returncode}): {detail}"
                 )
+            verify_res = self._run_cmd(
+                [
+                    sys.executable,
+                    "-B",
+                    str(living_docs_script),
+                    "--check",
+                    "--repo-root",
+                    str(root),
+                    "--expected-version",
+                    version,
+                ],
+                cwd=root,
+            )
+            if verify_res.returncode != 0:
+                detail = verify_res.stderr.strip() or verify_res.stdout.strip()
+                raise RuntimeError(
+                    f"sync_living_docs.py --check failed (rc={verify_res.returncode}): {detail}"
+                )
             living_docs_synced = True
 
         hygiene_script = root / "scripts" / "check_public_hygiene.py"

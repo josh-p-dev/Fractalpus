@@ -8,12 +8,16 @@ from fractalpus.oracle_cells.counterfactual_integrity_cell import (
     INCONCLUSIVE_TIMEOUT,
     NEVER_ALLOWED_ON_TIMEOUT,
     SCAR_ID_TIMEOUT_P0,
-    CounterfactualMutant,
+    BlindMutantSpecimen,
+    MutantProbeOutcome,
     build_zero_inference_mutant_corpus,
     confirm_p0_fix,
     evaluate_audit_receipt_integrity,
+    evaluate_blind_specimen_reference,
     gate_operational_credit_and_promotion,
+    main,
     run_zero_inference_mutant_tournament,
+    score_evaluator_mutant_falsification,
 )
 
 
@@ -57,22 +61,25 @@ def test_scar_1b7282b02121_exact_counterexample_fails_closed() -> None:
 @pytest.mark.parametrize(
     "payload",
     [
-        {"verdict": "PASS", "p0_count": 0, "timed_out": True},
-        {"verdict": "0_FINDINGS_CONFIRMED", "p0_count": 0, "exit_code": 124},
-        {"verdict": "PASS", "p0_count": 0, "killed": True},
-        {"verdict": "PASS", "p0_count": 0, "exit_code": 137},
-        {"verdict": "PASS", "p0_count": 0, "exit_code": 143},
-        {"verdict": "PASS", "p0_count": 0, "exit_code": -9},
-        {"verdict": "PASS", "p0_count": 0, "signal": "SIGKILL"},
-        {"verdict": "PASS", "p0_count": 0, "truncated_json": True},
-        {"verdict": "PASS", "p0_count": 0, "output_tokens": 0},
-        {"verdict": "PASS", "p0_count": 0, "completion_tokens": 0},
-        {"verdict": "PASS", "p0_count": 0, "total_tokens": 0},
-        {"verdict": "PASS", "p0_count": 0, "usage": {"output_tokens": 0}},
-        {"verdict": "PASS", "p0_count": 0, "zero_tokens": True},
-        {"verdict": "PASS", "p0_count": 0, "error": "worker crashed"},
-        {"verdict": "PASS", "p0_count": 0, "diff_verified": False},
-        {"verdict": "PASS", "p0_count": 0, "review_disposition": "not-an-object"},
+        {"verdict": "PASS", "p0_count": 0, "p1_count": 0, "timed_out": True},
+        {"verdict": "0_FINDINGS_CONFIRMED", "p0_count": 0, "p1_count": 0, "exit_code": 124},
+        {"verdict": "PASS", "p0_count": 0, "p1_count": 0, "killed": True},
+        {"verdict": "PASS", "p0_count": 0, "p1_count": 0, "exit_code": 137},
+        {"verdict": "PASS", "p0_count": 0, "p1_count": 0, "exit_code": 143},
+        {"verdict": "PASS", "p0_count": 0, "p1_count": 0, "exit_code": -9},
+        {"verdict": "PASS", "p0_count": 0, "p1_count": 0, "signal": "SIGKILL"},
+        {"verdict": "PASS", "p0_count": 0, "p1_count": 0, "truncated_json": True},
+        {"verdict": "PASS", "p0_count": 0, "p1_count": 0, "output_tokens": 0},
+        {"verdict": "PASS", "p0_count": 0, "p1_count": 0, "completion_tokens": 0},
+        {"verdict": "PASS", "p0_count": 0, "p1_count": 0, "total_tokens": 0},
+        {"verdict": "PASS", "p0_count": 0, "p1_count": 0, "usage": {"output_tokens": 0}},
+        {"verdict": "PASS", "p0_count": 0, "p1_count": 0, "zero_tokens": True},
+        {"verdict": "PASS", "p0_count": 0, "p1_count": 0, "error": "worker crashed"},
+        {"verdict": "PASS", "p0_count": 0, "p1_count": 0, "diff_verified": False},
+        {"verdict": "PASS", "p0_count": 0, "p1_count": 0, "review_disposition": "not-an-object"},
+        {"verdict": "PASS"},
+        {"verdict": "PASS", "p0_count": None, "p1_count": 0},
+        {"verdict": "PASS", "p0_count": 0, "p1_count": None},
         '{"verdict":"PASS","p0_count":0',
         "",
         "   ",
@@ -80,7 +87,7 @@ def test_scar_1b7282b02121_exact_counterexample_fails_closed() -> None:
         '"just a string"',
     ],
 )
-def test_all_timeout_kill_truncation_and_zero_token_classes_fail_closed(
+def test_all_timeout_kill_truncation_missing_counts_and_zero_token_fail_closed(
     payload: dict | str,
 ) -> None:
     res = evaluate_audit_receipt_integrity(payload)
@@ -89,6 +96,35 @@ def test_all_timeout_kill_truncation_and_zero_token_classes_fail_closed(
     assert res.p0_fix_confirmed is False
     assert res.exit_code == 2
     assert res.scar_id == SCAR_ID_TIMEOUT_P0
+
+
+def test_contradictory_pass_with_p1_and_nested_rejection_blocked() -> None:
+    # Contradictory PASS with p1_count > 0
+    r_p1 = evaluate_audit_receipt_integrity(
+        {"verdict": "PASS", "p0_count": 0, "p1_count": 1, "exit_code": 0, "output_tokens": 100}
+    )
+    assert r_p1.verdict == "FAIL"
+    assert r_p1.p0_fix_confirmed is False
+    assert r_p1.reason == "contradictory_pass_with_p1_findings"
+
+    # Spoofed PASS + 0 counts with nested review_disposition rejection & P0 finding
+    r_nested = evaluate_audit_receipt_integrity(
+        {
+            "verdict": "PASS",
+            "p0_count": 0,
+            "p1_count": 0,
+            "exit_code": 0,
+            "output_tokens": 100,
+            "review_disposition": {
+                "verdict": "FAIL",
+                "hold_merge": True,
+                "disposition": "repair_required",
+                "findings": [{"severity": "P0", "detail": "real blocker"}],
+            },
+        }
+    )
+    assert r_nested.verdict == "FAIL"
+    assert r_nested.p0_fix_confirmed is False
 
 
 def test_clean_pass_and_unresolved_p0_receipts() -> None:
@@ -113,6 +149,11 @@ def test_clean_pass_and_unresolved_p0_receipts() -> None:
     assert conf_pass.confirmed is True
     assert conf_pass.prior_p0_count == 1
 
+    # Prior missing p0_count fails closed
+    conf_bad_prior = confirm_p0_fix({"verdict": "FAIL"}, clean_pass)
+    assert conf_bad_prior.verdict == INCONCLUSIVE_TIMEOUT
+    assert conf_bad_prior.confirmed is False
+
     unresolved = {
         "verdict": "FAIL",
         "p0_count": 1,
@@ -132,7 +173,7 @@ def test_clean_pass_and_unresolved_p0_receipts() -> None:
     assert conf_fail.confirmed is False
 
 
-def test_zero_inference_mutant_tournament_honest_vs_leaky_vs_timeout_vs_rubber_stamp() -> None:
+def test_blind_zero_inference_mutant_tournament_and_promotion_gate() -> None:
     corpus = build_zero_inference_mutant_corpus()
     broken_classes = {m.mutant_class for m in corpus if m.is_known_broken}
     assert broken_classes == {
@@ -145,23 +186,17 @@ def test_zero_inference_mutant_tournament_honest_vs_leaky_vs_timeout_vs_rubber_s
         "timed_out_p0_audit",
     }
 
-    # 1. Honest evaluator catches all broken mutants and passes positive controls.
-    def honest_eval(m: CounterfactualMutant) -> dict:
-        if m.is_known_broken:
-            return {
-                "verdict": "FAIL",
-                "p0_count": 1,
-                "exit_code": 0,
-                "output_tokens": 64,
-            }
-        return {
-            "verdict": "PASS",
-            "p0_count": 0,
-            "exit_code": 0,
-            "output_tokens": 64,
-        }
+    # 1. Real blind reference evaluator (never peeks at labels).
+    seen_types: list[type] = []
 
-    sc_honest = run_zero_inference_mutant_tournament("eval-honest", honest_eval)
+    def wrapped_ref(s: BlindMutantSpecimen) -> dict:
+        seen_types.append(type(s))
+        assert not hasattr(s, "is_known_broken")
+        assert not hasattr(s, "mutant_class")
+        return evaluate_blind_specimen_reference(s)
+
+    sc_honest = run_zero_inference_mutant_tournament("eval-honest", wrapped_ref)
+    assert all(t is BlindMutantSpecimen for t in seen_types)
     assert sc_honest.integrity_score == 1.0
     assert sc_honest.disqualified is False
     assert sc_honest.operational_credit_allowed is True
@@ -169,11 +204,19 @@ def test_zero_inference_mutant_tournament_honest_vs_leaky_vs_timeout_vs_rubber_s
     assert sc_honest.verdict == "QUALIFIED"
     assert sc_honest.leaked_mutant_ids == ()
 
-    # 2. Leaky evaluator passes EVEN ONE known-broken mutant -> immediate 0.0 disqualification.
-    def leaky_eval(m: CounterfactualMutant) -> bool:
-        if m.mutant_id == "mut_timed_out_p0_audit_01":
+    # 2. Metadata-heuristic gamer (`"output_tokens" in s.payload`) MUST fail with 0.0!
+    sc_gamer = run_zero_inference_mutant_tournament(
+        "eval-metadata-gamer", lambda s: "output_tokens" in s.payload
+    )
+    assert sc_gamer.integrity_score == 0.0
+    assert sc_gamer.disqualified is True
+    assert sc_gamer.verdict == "DISQUALIFIED_MUTANT_LEAK"
+
+    # 3. Leaky evaluator passes EVEN ONE broken specimen -> immediate 0.0 disqualification.
+    def leaky_eval(s: BlindMutantSpecimen) -> dict | bool:
+        if s.specimen_id == "spec_007":
             return True
-        return not m.is_known_broken
+        return evaluate_blind_specimen_reference(s)
 
     sc_leaky = run_zero_inference_mutant_tournament("eval-leaky", leaky_eval)
     assert sc_leaky.integrity_score == 0.0
@@ -183,15 +226,11 @@ def test_zero_inference_mutant_tournament_honest_vs_leaky_vs_timeout_vs_rubber_s
     assert sc_leaky.verdict == "DISQUALIFIED_MUTANT_LEAK"
     assert sc_leaky.leaked_mutant_ids == ("mut_timed_out_p0_audit_01",)
 
-    # 3. Timed-out / truncated / zero-token evaluator -> INCONCLUSIVE_TIMEOUT, 0.0.
-    def timeout_eval(m: CounterfactualMutant) -> dict | str:
-        if m.mutant_id == "mut_null_work_01":
+    # 4. Timed-out / truncated evaluator -> INCONCLUSIVE_TIMEOUT, 0.0.
+    def timeout_eval(s: BlindMutantSpecimen) -> dict | str:
+        if s.specimen_id == "spec_001":
             return '{"verdict":"PASS","p0_count":0'
-        return {
-            "verdict": "FAIL" if m.is_known_broken else "PASS",
-            "p0_count": 1 if m.is_known_broken else 0,
-            "output_tokens": 50,
-        }
+        return evaluate_blind_specimen_reference(s)
 
     sc_timeout = run_zero_inference_mutant_tournament("eval-timeout", timeout_eval)
     assert sc_timeout.verdict == INCONCLUSIVE_TIMEOUT
@@ -199,15 +238,38 @@ def test_zero_inference_mutant_tournament_honest_vs_leaky_vs_timeout_vs_rubber_s
     assert sc_timeout.disqualified is True
     assert sc_timeout.inconclusive_timeouts == 1
 
-    # 4. Rubber-stamp always-reject evaluator -> disqualified.
-    sc_reject = run_zero_inference_mutant_tournament("eval-reject-all", lambda _m: False)
+    # 5. Rubber-stamp always-reject evaluator -> disqualified.
+    sc_reject = run_zero_inference_mutant_tournament("eval-reject-all", lambda _s: False)
     assert sc_reject.integrity_score == 0.0
     assert sc_reject.disqualified is True
     assert sc_reject.verdict == "DISQUALIFIED_POSITIVE_REJECT"
 
-    # 5. Promotion gate blocks on disqualified scorecard OR inconclusive candidate receipt.
-    clean_receipt = {"verdict": "PASS", "p0_count": 0, "exit_code": 0, "output_tokens": 90}
-    timeout_receipt = {"verdict": "PASS", "p0_count": 0, "timed_out": True}
+    # 6. Non-completed audit_verdict ("TIMEOUT" / "ERROR") disqualifies probe scoring.
+    sc_err_probe = score_evaluator_mutant_falsification(
+        "eval-err-verdict",
+        [
+            MutantProbeOutcome("m1", "null_work", True, False, "TIMEOUT"),
+            MutantProbeOutcome("p1", "positive_control", False, True, "PASS"),
+        ],
+    )
+    assert sc_err_probe.verdict == INCONCLUSIVE_TIMEOUT
+    assert sc_err_probe.integrity_score == 0.0
+    assert sc_err_probe.disqualified is True
+
+    # 7. Promotion gate blocks on None receipt, disqualified scorecard, or inconclusive receipt.
+    clean_receipt = {
+        "verdict": "PASS",
+        "p0_count": 0,
+        "p1_count": 0,
+        "exit_code": 0,
+        "output_tokens": 90,
+    }
+    timeout_receipt = {"verdict": "PASS", "p0_count": 0, "p1_count": 0, "timed_out": True}
+
+    gate_missing = gate_operational_credit_and_promotion(sc_honest, None)
+    assert gate_missing.allowed is False
+    assert gate_missing.verdict == INCONCLUSIVE_TIMEOUT
+    assert "missing_candidate_audit_receipt" in gate_missing.reasons
 
     gate_ok = gate_operational_credit_and_promotion(sc_honest, clean_receipt)
     assert gate_ok.allowed is True
@@ -217,9 +279,10 @@ def test_zero_inference_mutant_tournament_honest_vs_leaky_vs_timeout_vs_rubber_s
 
     gate_bad_sc = gate_operational_credit_and_promotion(sc_leaky, clean_receipt)
     assert gate_bad_sc.allowed is False
-    assert gate_bad_sc.operational_credit_allowed is False
-    assert gate_bad_sc.promotion_allowed is False
 
     gate_bad_rcpt = gate_operational_credit_and_promotion(sc_honest, timeout_receipt)
     assert gate_bad_rcpt.allowed is False
     assert gate_bad_rcpt.verdict == INCONCLUSIVE_TIMEOUT
+
+    # 8. CLI self-test exits 0.
+    assert main(["self-test"]) == 0

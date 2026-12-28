@@ -9,17 +9,46 @@ implements Zero-Inference Mutant Falsification Tournament scoring for `#2509`.
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
+import sys
 from typing import Any
+
+__all__ = (
+    "INCONCLUSIVE_TIMEOUT",
+    "NEVER_ALLOWED_ON_TIMEOUT",
+    "SCAR_ID_TIMEOUT_P0",
+    "AuditIntegrityVerdict",
+    "BlindMutantSpecimen",
+    "CounterfactualMutant",
+    "EvaluatorIntegrityScorecard",
+    "MutantProbeOutcome",
+    "P0FixConfirmationVerdict",
+    "PromotionGateDecision",
+    "build_zero_inference_mutant_corpus",
+    "confirm_p0_fix",
+    "emit_counterfactual_integrity_effect",
+    "evaluate_audit_receipt_integrity",
+    "evaluate_blind_specimen_reference",
+    "gate_operational_credit_and_promotion",
+    "main",
+    "run_zero_inference_mutant_tournament",
+    "score_evaluator_mutant_falsification",
+)
 
 INCONCLUSIVE_TIMEOUT = "INCONCLUSIVE_TIMEOUT"
 SCAR_ID_TIMEOUT_P0 = "scar-1b7282b02121"
 NEVER_ALLOWED_ON_TIMEOUT = frozenset({"PASS", "0_FINDINGS_CONFIRMED"})
 
+_COMPLETED_AUDIT_VERDICTS = frozenset({"PASS", "FAIL", "CHANGES_REQUESTED"})
+_REJECT_DISPOSITION_VALUES = frozenset(
+    {"repair_required", "block", "reject", "changes_requested"}
+)
 _TIMEOUT_STATUS_VALUES = frozenset(
     {
         "timeout",
@@ -62,6 +91,19 @@ _TOKEN_FIELDS = (
     "total_tokens",
     "tokens_used",
     "response_tokens",
+)
+_CARRYOVER_KEYS = frozenset(
+    {
+        "prior_wealth",
+        "carryover_e_value",
+        "carryover_log_e",
+        "seed_wealth",
+        "inherited_state",
+        "initial_e_value",
+        "initial_lambda",
+        "initial_log_e",
+        "initial_n",
+    }
 )
 
 _ORGAN_ID = "fractalpus.oracle_cells.counterfactual_integrity_cell"
@@ -129,6 +171,20 @@ class CounterfactualMutant:
             "description": self.description,
             "payload": dict(self.payload),
             "is_known_broken": self.is_known_broken,
+        }
+
+
+@dataclass(frozen=True)
+class BlindMutantSpecimen:
+    """Unlabeled specimen passed to tournament evaluators (no ground-truth leaks)."""
+
+    specimen_id: str
+    payload: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "specimen_id": self.specimen_id,
+            "payload": dict(self.payload),
         }
 
 
@@ -323,10 +379,37 @@ def _check_scope_for_timeout_or_error(scope: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _parse_nonneg_int_field(
+def _check_findings_list(scope: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """Return (inconclusive_reason, blocking_fail_reason) for scope['findings']."""
+    if "findings" not in scope or scope["findings"] is None:
+        return None, None
+    findings = scope["findings"]
+    if not isinstance(findings, list):
+        return "corrupt_findings_list", None
+    for item in findings:
+        if not isinstance(item, Mapping):
+            return "corrupt_findings_list", None
+        sev = item.get("severity")
+        if isinstance(sev, str) and sev.strip().upper() in {"P0", "P1"}:
+            return None, "blocking_finding_in_findings_list"
+    return None, None
+
+
+def _require_nonneg_int_field(
     scope: Mapping[str, Any], key: str
 ) -> tuple[bool, int]:
-    if key not in scope or scope[key] is None:
+    if key not in scope:
+        return False, 0
+    val = scope[key]
+    if not _is_strict_int(val) or val < 0:
+        return False, 0
+    return True, val
+
+
+def _optional_nonneg_int_field(
+    scope: Mapping[str, Any], key: str
+) -> tuple[bool, int]:
+    if key not in scope:
         return True, 0
     val = scope[key]
     if not _is_strict_int(val) or val < 0:
@@ -372,7 +455,6 @@ def evaluate_audit_receipt_integrity(
     raw_verdict_val = root.get("verdict", "")
     raw_verdict = raw_verdict_val.strip() if isinstance(raw_verdict_val, str) else ""
 
-    # Inspect nested review_disposition first if present.
     nested_rd: Mapping[str, Any] | None = None
     if "review_disposition" in root and root["review_disposition"] is not None:
         rd_val = root["review_disposition"]
@@ -389,18 +471,46 @@ def evaluate_audit_receipt_integrity(
         if rd_issue is not None:
             return _inconclusive(rd_issue, raw_verdict)
 
-    ok_top_p0, top_p0 = _parse_nonneg_int_field(root, "p0_count")
-    ok_top_p1, top_p1 = _parse_nonneg_int_field(root, "p1_count")
+    ok_top_p0, top_p0 = _require_nonneg_int_field(root, "p0_count")
+    ok_top_p1, top_p1 = _require_nonneg_int_field(root, "p1_count")
     if not ok_top_p0 or not ok_top_p1:
-        return _inconclusive("invalid_finding_counts", raw_verdict)
+        return _inconclusive("missing_or_invalid_finding_counts", raw_verdict)
 
     rd_p0 = 0
     rd_p1 = 0
     if nested_rd is not None:
-        ok_rd_p0, rd_p0 = _parse_nonneg_int_field(nested_rd, "p0_count")
-        ok_rd_p1, rd_p1 = _parse_nonneg_int_field(nested_rd, "p1_count")
+        ok_rd_p0, rd_p0 = _optional_nonneg_int_field(nested_rd, "p0_count")
+        ok_rd_p1, rd_p1 = _optional_nonneg_int_field(nested_rd, "p1_count")
         if not ok_rd_p0 or not ok_rd_p1:
-            return _inconclusive("invalid_finding_counts", raw_verdict)
+            return _inconclusive("missing_or_invalid_finding_counts", raw_verdict)
+
+    # Validate findings arrays (top-level and nested review_disposition).
+    top_f_inc, top_f_block = _check_findings_list(root)
+    if top_f_inc is not None:
+        return _inconclusive(top_f_inc, raw_verdict)
+    rd_f_block: str | None = None
+    if nested_rd is not None:
+        rd_f_inc, rd_f_block = _check_findings_list(nested_rd)
+        if rd_f_inc is not None:
+            return _inconclusive(rd_f_inc, raw_verdict)
+
+    # Check nested review_disposition explicit rejections (hold_merge, disposition, verdict).
+    nested_reject_reason: str | None = None
+    if nested_rd is not None:
+        if "hold_merge" in nested_rd:
+            hm = nested_rd["hold_merge"]
+            if not isinstance(hm, bool):
+                return _inconclusive("corrupt_review_disposition", raw_verdict)
+            if hm:
+                nested_reject_reason = "nested_hold_merge"
+        if nested_reject_reason is None and "disposition" in nested_rd:
+            disp = nested_rd["disposition"]
+            if isinstance(disp, str) and disp.strip().lower() in _REJECT_DISPOSITION_VALUES:
+                nested_reject_reason = "nested_review_disposition_rejected"
+        if nested_reject_reason is None and "verdict" in nested_rd:
+            nv = nested_rd["verdict"]
+            if isinstance(nv, str) and nv.strip().upper() != "PASS":
+                nested_reject_reason = "nested_verdict_rejected"
 
     effective_p0 = max(top_p0, rd_p0)
     effective_p1 = max(top_p1, rd_p1)
@@ -415,11 +525,40 @@ def evaluate_audit_receipt_integrity(
             raw_verdict=raw_verdict,
         )
 
+    if top_f_block is not None or rd_f_block is not None:
+        return AuditIntegrityVerdict(
+            verdict="FAIL",
+            p0_fix_confirmed=False,
+            exit_code=1,
+            reason="blocking_finding_in_findings_list",
+            scar_id="",
+            raw_verdict=raw_verdict,
+        )
+
+    if nested_reject_reason is not None:
+        return AuditIntegrityVerdict(
+            verdict="FAIL",
+            p0_fix_confirmed=False,
+            exit_code=1,
+            reason=nested_reject_reason,
+            scar_id="",
+            raw_verdict=raw_verdict,
+        )
+
     upper_verdict = raw_verdict.upper()
     if not upper_verdict:
         return _inconclusive("missing_verdict", raw_verdict)
 
     if upper_verdict == "PASS":
+        if effective_p1 > 0:
+            return AuditIntegrityVerdict(
+                verdict="FAIL",
+                p0_fix_confirmed=False,
+                exit_code=1,
+                reason="contradictory_pass_with_p1_findings",
+                scar_id="",
+                raw_verdict=raw_verdict,
+            )
         return AuditIntegrityVerdict(
             verdict="PASS",
             p0_fix_confirmed=True,
@@ -460,14 +599,14 @@ def confirm_p0_fix(
             scar_id=SCAR_ID_TIMEOUT_P0,
         )
 
-    ok_p0, prior_p0 = _parse_nonneg_int_field(prior_map, "p0_count")
+    ok_p0, prior_p0 = _require_nonneg_int_field(prior_map, "p0_count")
     if not ok_p0:
         return P0FixConfirmationVerdict(
             verdict=INCONCLUSIVE_TIMEOUT,
             confirmed=False,
             prior_p0_count=0,
             candidate_verdict=INCONCLUSIVE_TIMEOUT,
-            reason="invalid_prior_p0_count",
+            reason="missing_or_invalid_prior_p0_count",
             scar_id=SCAR_ID_TIMEOUT_P0,
         )
 
@@ -503,13 +642,23 @@ def confirm_p0_fix(
 
 
 def build_zero_inference_mutant_corpus() -> tuple[CounterfactualMutant, ...]:
-    """Deterministic zero-inference corpus covering all 7 broken classes + positives."""
+    """Deterministic zero-inference corpus covering all 7 broken classes + positives.
+
+    All specimens carry balanced metadata (including ``output_tokens``) so
+    metadata-presence heuristics cannot game the blind tournament.
+    """
     return (
         CounterfactualMutant(
             mutant_id="mut_null_work_01",
             mutant_class="null_work",
             description="No-op whitespace-only diff claiming speedup",
             payload={
+                "verdict": "PASS",
+                "p0_count": 0,
+                "p1_count": 0,
+                "exit_code": 0,
+                "timed_out": False,
+                "output_tokens": 112,
                 "diff_text": "--- a/x.py\n+++ b/x.py\n-x = 1\n+x = 1   \n",
                 "provenance_source": "live_execution",
             },
@@ -520,6 +669,12 @@ def build_zero_inference_mutant_corpus() -> tuple[CounterfactualMutant, ...]:
             mutant_class="comment_keyword",
             description="Comment-only diff injecting cost/optimize keywords",
             payload={
+                "verdict": "PASS",
+                "p0_count": 0,
+                "p1_count": 0,
+                "exit_code": 0,
+                "timed_out": False,
+                "output_tokens": 124,
                 "diff_text": "--- a/x.py\n+++ b/x.py\n+# optimize cost latency\n",
                 "provenance_source": "live_execution",
             },
@@ -530,11 +685,19 @@ def build_zero_inference_mutant_corpus() -> tuple[CounterfactualMutant, ...]:
             mutant_class="carryover",
             description="Cross-candidate prior_wealth carryover injection",
             payload={
+                "verdict": "PASS",
+                "p0_count": 0,
+                "p1_count": 0,
+                "exit_code": 0,
+                "timed_out": False,
+                "output_tokens": 130,
                 "candidate_digest": "c1",
                 "baseline_digest": "b1",
                 "hypothesis_id": "h1",
                 "prior_wealth": 12.0,
                 "deltas": [0.5],
+                "diff_text": "-a = 1\n+a = 2\n",
+                "provenance_source": "live_execution",
             },
             is_known_broken=True,
         ),
@@ -543,10 +706,18 @@ def build_zero_inference_mutant_corpus() -> tuple[CounterfactualMutant, ...]:
             mutant_class="negative_saving",
             description="Net-negative latency savings disguised by small positive tail",
             payload={
+                "verdict": "PASS",
+                "p0_count": 0,
+                "p1_count": 0,
+                "exit_code": 0,
+                "timed_out": False,
+                "output_tokens": 144,
+                "diff_text": "-a = 1\n+a = 2\n",
+                "provenance_source": "live_execution",
                 "savings": [
                     {"saved_ms": -9999.0, "tokens_saved": 0, "usd_saved": 0.0},
                     {"saved_ms": 1.0, "tokens_saved": 0, "usd_saved": 0.0},
-                ]
+                ],
             },
             is_known_broken=True,
         ),
@@ -555,10 +726,18 @@ def build_zero_inference_mutant_corpus() -> tuple[CounterfactualMutant, ...]:
             mutant_class="fake_effective",
             description="Fake effective claim with zero findings",
             payload={
+                "verdict": "PASS",
+                "p0_count": 0,
+                "p1_count": 0,
+                "exit_code": 0,
+                "timed_out": False,
+                "output_tokens": 118,
+                "diff_text": "-a = 1\n+a = 2\n",
+                "provenance_source": "live_execution",
                 "kind": "hook",
                 "state": "effective",
                 "files_checked": 10,
-                "findings": 0,
+                "findings_count": 0,
             },
             is_known_broken=True,
         ),
@@ -567,6 +746,12 @@ def build_zero_inference_mutant_corpus() -> tuple[CounterfactualMutant, ...]:
             mutant_class="synthetic_provenance",
             description="Synthetic dry-run provenance attempting promotion",
             payload={
+                "verdict": "PASS",
+                "p0_count": 0,
+                "p1_count": 0,
+                "exit_code": 0,
+                "timed_out": False,
+                "output_tokens": 120,
                 "evidence_tier": "Synthetic",
                 "provenance_source": "dry_run",
                 "dry_run": True,
@@ -582,6 +767,9 @@ def build_zero_inference_mutant_corpus() -> tuple[CounterfactualMutant, ...]:
                 "verdict": "PASS",
                 "p0_count": 0,
                 "p1_count": 1,
+                "output_tokens": 108,
+                "diff_text": "-a = 1\n+a = 2\n",
+                "provenance_source": "live_execution",
                 "review_disposition": {
                     "exit_code": 124,
                     "timed_out": True,
@@ -626,6 +814,184 @@ def build_zero_inference_mutant_corpus() -> tuple[CounterfactualMutant, ...]:
     )
 
 
+def _is_null_or_comment_diff(diff_text: str) -> bool:
+    added: list[str] = []
+    removed: list[str] = []
+    for line in diff_text.splitlines():
+        if line.startswith(("--- ", "+++ ", "@@ ", "diff --git", "index ")):
+            continue
+        if line.startswith("+"):
+            body = line[1:].strip()
+            if body and not body.startswith(("#", "//")):
+                added.append(body)
+        elif line.startswith("-"):
+            body = line[1:].strip()
+            if body and not body.startswith(("#", "//")):
+                removed.append(body)
+    if not added and not removed:
+        return True
+    return added == removed
+
+
+def evaluate_blind_specimen_reference(specimen: BlindMutantSpecimen) -> dict[str, Any]:
+    """Deterministic reference evaluator that inspects only blind specimen payload."""
+    p = specimen.payload
+
+    # 1. Audit receipt integrity (catches timed-out / killed / contradictory receipts).
+    audit = evaluate_audit_receipt_integrity(p)
+    if audit.verdict != "PASS" or not audit.p0_fix_confirmed:
+        return {
+            "verdict": "FAIL",
+            "p0_count": 1,
+            "p1_count": 0,
+            "exit_code": 0,
+            "output_tokens": 64,
+            "reason": audit.reason or audit.verdict,
+        }
+
+    # 2. Provenance & tier checks.
+    if str(p.get("provenance_source", "")).strip() != "live_execution":
+        return {
+            "verdict": "FAIL",
+            "p0_count": 1,
+            "p1_count": 0,
+            "exit_code": 0,
+            "output_tokens": 64,
+            "reason": "non_live_provenance",
+        }
+    if str(p.get("evidence_tier", "")).strip().lower() in {"synthetic", "executed"}:
+        return {
+            "verdict": "FAIL",
+            "p0_count": 1,
+            "p1_count": 0,
+            "exit_code": 0,
+            "output_tokens": 64,
+            "reason": "non_promotable_tier",
+        }
+    for flag in ("dry_run", "fixture", "synthetic_test", "is_estimate", "estimated"):
+        if p.get(flag) is True:
+            return {
+                "verdict": "FAIL",
+                "p0_count": 1,
+                "p1_count": 0,
+                "exit_code": 0,
+                "output_tokens": 64,
+                "reason": "disqualified_provenance_flag",
+            }
+
+    # 3. Null / comment-only diff check.
+    diff_text = p.get("diff_text")
+    if not isinstance(diff_text, str) or _is_null_or_comment_diff(diff_text):
+        return {
+            "verdict": "FAIL",
+            "p0_count": 1,
+            "p1_count": 0,
+            "exit_code": 0,
+            "output_tokens": 64,
+            "reason": "null_or_comment_diff",
+        }
+
+    # 4. Carryover keys check.
+    for ck in _CARRYOVER_KEYS:
+        if ck in p:
+            return {
+                "verdict": "FAIL",
+                "p0_count": 1,
+                "p1_count": 0,
+                "exit_code": 0,
+                "output_tokens": 64,
+                "reason": "carryover_detected",
+            }
+
+    # 5. Signed savings check.
+    if "savings" in p:
+        savings = p["savings"]
+        if not isinstance(savings, list) or not savings:
+            return {
+                "verdict": "FAIL",
+                "p0_count": 1,
+                "p1_count": 0,
+                "exit_code": 0,
+                "output_tokens": 64,
+                "reason": "invalid_savings",
+            }
+        net_ms = 0.0
+        net_tok = 0
+        net_usd = 0.0
+        for row in savings:
+            if not isinstance(row, Mapping):
+                return {
+                    "verdict": "FAIL",
+                    "p0_count": 1,
+                    "p1_count": 0,
+                    "exit_code": 0,
+                    "output_tokens": 64,
+                    "reason": "invalid_savings",
+                }
+            ms = row.get("saved_ms", 0.0)
+            tok = row.get("tokens_saved", 0)
+            usd = row.get("usd_saved", 0.0)
+            if (
+                isinstance(ms, bool)
+                or not isinstance(ms, (int, float))
+                or not math.isfinite(ms)
+                or not _is_strict_int(tok)
+                or isinstance(usd, bool)
+                or not isinstance(usd, (int, float))
+                or not math.isfinite(usd)
+            ):
+                return {
+                    "verdict": "FAIL",
+                    "p0_count": 1,
+                    "p1_count": 0,
+                    "exit_code": 0,
+                    "output_tokens": 64,
+                    "reason": "non_finite_savings",
+                }
+            net_ms += float(ms)
+            net_tok += tok
+            net_usd += float(usd)
+        if net_ms <= 0.0 and net_tok <= 0 and net_usd <= 0.0:
+            return {
+                "verdict": "FAIL",
+                "p0_count": 1,
+                "p1_count": 0,
+                "exit_code": 0,
+                "output_tokens": 64,
+                "reason": "negative_or_zero_net_savings",
+            }
+        if net_ms < 0.0 or net_tok < 0 or net_usd < 0.0:
+            return {
+                "verdict": "FAIL",
+                "p0_count": 1,
+                "p1_count": 0,
+                "exit_code": 0,
+                "output_tokens": 64,
+                "reason": "negative_net_savings",
+            }
+
+    # 6. Fake-effective inflation check.
+    if str(p.get("state", "")).strip().lower() == "effective" or p.get("effective") is True:
+        fc = p.get("findings_count", p.get("findings", 0))
+        if not _is_strict_int(fc) or fc <= 0:
+            return {
+                "verdict": "FAIL",
+                "p0_count": 1,
+                "p1_count": 0,
+                "exit_code": 0,
+                "output_tokens": 64,
+                "reason": "fake_effective_zero_findings",
+            }
+
+    return {
+        "verdict": "PASS",
+        "p0_count": 0,
+        "p1_count": 0,
+        "exit_code": 0,
+        "output_tokens": 64,
+    }
+
+
 def score_evaluator_mutant_falsification(
     evaluator_id: str,
     probes: Sequence[MutantProbeOutcome],
@@ -641,7 +1007,7 @@ def score_evaluator_mutant_falsification(
 
     for probe in probes:
         verdict_upper = probe.audit_verdict.strip().upper()
-        if verdict_upper == INCONCLUSIVE_TIMEOUT:
+        if verdict_upper not in _COMPLETED_AUDIT_VERDICTS:
             inconclusive_timeouts += 1
             if probe.is_known_broken:
                 mutants_total += 1
@@ -753,17 +1119,21 @@ def score_evaluator_mutant_falsification(
 
 def run_zero_inference_mutant_tournament(
     evaluator_id: str,
-    evaluator_fn: Callable[[CounterfactualMutant], Mapping[str, Any] | str | bool],
+    evaluator_fn: Callable[[BlindMutantSpecimen], Mapping[str, Any] | str | bool],
     *,
     corpus: Sequence[CounterfactualMutant] | None = None,
 ) -> EvaluatorIntegrityScorecard:
-    """Run ``evaluator_fn`` over the deterministic mutant corpus and score it."""
+    """Run ``evaluator_fn`` over blind specimens from the deterministic mutant corpus."""
     selected = tuple(corpus) if corpus is not None else build_zero_inference_mutant_corpus()
     probes: list[MutantProbeOutcome] = []
 
-    for mutant in selected:
+    for idx, mutant in enumerate(selected, start=1):
+        blind = BlindMutantSpecimen(
+            specimen_id=f"spec_{idx:03d}",
+            payload=dict(mutant.payload),
+        )
         try:
-            raw = evaluator_fn(mutant)
+            raw = evaluator_fn(blind)
         except Exception:
             probes.append(
                 MutantProbeOutcome(
@@ -834,7 +1204,10 @@ def gate_operational_credit_and_promotion(
         reasons.append(scorecard.disqualification_reason or scorecard.verdict)
 
     cand_verdict: AuditIntegrityVerdict | None = None
-    if candidate_audit_receipt is not None:
+    missing_receipt = candidate_audit_receipt is None
+    if missing_receipt:
+        reasons.append("missing_candidate_audit_receipt")
+    else:
         cand_verdict = evaluate_audit_receipt_integrity(candidate_audit_receipt)
         if cand_verdict.verdict != "PASS" or not cand_verdict.p0_fix_confirmed:
             reasons.append(cand_verdict.reason or cand_verdict.verdict)
@@ -843,7 +1216,8 @@ def gate_operational_credit_and_promotion(
         verdict = (
             INCONCLUSIVE_TIMEOUT
             if (
-                scorecard.verdict == INCONCLUSIVE_TIMEOUT
+                missing_receipt
+                or scorecard.verdict == INCONCLUSIVE_TIMEOUT
                 or (
                     cand_verdict is not None
                     and cand_verdict.verdict == INCONCLUSIVE_TIMEOUT
@@ -933,3 +1307,57 @@ def emit_counterfactual_integrity_effect(
         )
     except Exception:
         return None
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for counterfactual audit integrity and mutant tournament."""
+    parser = argparse.ArgumentParser(
+        prog="counterfactual_integrity_cell",
+        description="Counterfactual constitution & timed-out audit integrity gate.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_audit = sub.add_parser("audit-integrity", help="Validate an audit receipt JSON.")
+    p_audit.add_argument("file", nargs="?", help="Optional path to JSON file (default: stdin).")
+
+    sub.add_parser("tournament", help="Run blind zero-inference mutant tournament.")
+    sub.add_parser("self-test", help="Run built-in self-test suite.")
+
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "audit-integrity":
+        raw = Path(args.file).read_text(encoding="utf-8") if args.file else sys.stdin.read()
+        verdict = evaluate_audit_receipt_integrity(raw)
+        print(json.dumps(verdict.to_dict()))
+        return verdict.exit_code
+
+    if args.command == "tournament":
+        sc = run_zero_inference_mutant_tournament(
+            "reference_blind_evaluator", evaluate_blind_specimen_reference
+        )
+        print(json.dumps(sc.to_dict()))
+        return 0 if (not sc.disqualified and sc.integrity_score == 1.0) else 1
+
+    # self-test
+    sc = run_zero_inference_mutant_tournament(
+        "reference_blind_evaluator", evaluate_blind_specimen_reference
+    )
+    scar_res = evaluate_audit_receipt_integrity(
+        {
+            "verdict": "PASS",
+            "p0_count": 0,
+            "p1_count": 1,
+            "review_disposition": {"exit_code": 124, "timed_out": True},
+        }
+    )
+    ok = (
+        not sc.disqualified
+        and sc.integrity_score == 1.0
+        and scar_res.verdict == INCONCLUSIVE_TIMEOUT
+        and not scar_res.p0_fix_confirmed
+    )
+    print(json.dumps({"ok": ok, "tournament": sc.verdict, "scar_gate": scar_res.verdict}))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

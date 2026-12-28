@@ -1638,19 +1638,73 @@ priv fn check_scope_timeout_or_error(
     .None
 }
 
-priv fn parse_nonneg_count(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<i64> {
+priv fn require_nonneg_count(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<i64> {
+    let .Some(v) = m.get_view_str(key) else {
+        return .None
+    }
+    let .Some(n) = strict_parse_i64(v) else {
+        return .None
+    }
+    if n < 0i64 { .None } else { .Some(n) }
+}
+
+priv fn optional_nonneg_count(m: std.SecureMap<str, std.json.Value>, key: str) -> Option<i64> {
     let .Some(v) = m.get_view_str(key) else {
         return .Some(0i64)
     }
-    match v {
-        .Null => .Some(0i64),
-        _ => {
-            let .Some(n) = strict_parse_i64(v) else {
-                return .None
-            }
-            if n < 0i64 { .None } else { .Some(n) }
-        }
+    let .Some(n) = strict_parse_i64(v) else {
+        return .None
     }
+    if n < 0i64 { .None } else { .Some(n) }
+}
+
+priv fn is_reject_disposition_str(s: str) -> bool {
+    let lo = ascii_lower(s.trim())
+    lo == "repair_required"
+        || lo == "block"
+        || lo == "reject"
+        || lo == "changes_requested"
+}
+
+priv fn check_findings_array(
+    m: std.SecureMap<str, std.json.Value>,
+) -> str needs { std.sys.Random } {
+    // Returns "" if ok, "corrupt" if malformed, "blocking" if P0/P1 finding present.
+    let .Some(fv) = m.get_view_str("findings") else {
+        return ""
+    }
+    match fv {
+        .Null => return "",
+        _ => {}
+    }
+    if !fv.is_array() {
+        return "corrupt"
+    }
+    let n = fv.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let .Some(item) = fv.at_view(i) else {
+            return "corrupt"
+        }
+        let im_opt: Option<std.SecureMap<str, std.json.Value>> = try {
+            val_to_secure_map(item)?
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(im) = im_opt else {
+            return "corrupt"
+        }
+        if smap_get_str(im, "severity") is .Some(sev) {
+            let slo = ascii_lower(sev.trim())
+            if slo == "p0" || slo == "p1" {
+                return "blocking"
+            }
+        }
+        continue(i + 1u64)
+    }
+    ""
 }
 
 pub fn evaluate_audit_receipt_integrity(input_json: str) -> AuditReceiptVerdict needs { std.sys.Random } {
@@ -1698,23 +1752,60 @@ pub fn evaluate_audit_receipt_integrity(input_json: str) -> AuditReceiptVerdict 
         }
     }
 
-    let .Some(top_p0) = parse_nonneg_count(root, "p0_count") else {
-        return audit_inconclusive("invalid_finding_counts")
+    let .Some(top_p0) = require_nonneg_count(root, "p0_count") else {
+        return audit_inconclusive("missing_or_invalid_finding_counts")
     }
-    let .Some(top_p1) = parse_nonneg_count(root, "p1_count") else {
-        return audit_inconclusive("invalid_finding_counts")
+    let .Some(top_p1) = require_nonneg_count(root, "p1_count") else {
+        return audit_inconclusive("missing_or_invalid_finding_counts")
     }
     let rd_p0 = 0i64
     let rd_p1 = 0i64
     if nested_rd is .Some(rd_map) {
-        let .Some(rp0) = parse_nonneg_count(rd_map, "p0_count") else {
-            return audit_inconclusive("invalid_finding_counts")
+        let .Some(rp0) = optional_nonneg_count(rd_map, "p0_count") else {
+            return audit_inconclusive("missing_or_invalid_finding_counts")
         }
-        let .Some(rp1) = parse_nonneg_count(rd_map, "p1_count") else {
-            return audit_inconclusive("invalid_finding_counts")
+        let .Some(rp1) = optional_nonneg_count(rd_map, "p1_count") else {
+            return audit_inconclusive("missing_or_invalid_finding_counts")
         }
         rd_p0 = rp0
         rd_p1 = rp1
+    }
+
+    let top_f = check_findings_array(root)
+    if top_f == "corrupt" {
+        return audit_inconclusive("corrupt_findings_list")
+    }
+    let rd_f = "".clone()
+    let nested_reject = "".clone()
+    if nested_rd is .Some(rd_map) {
+        rd_f = check_findings_array(rd_map).clone()
+        if rd_f == "corrupt" {
+            return audit_inconclusive("corrupt_findings_list")
+        }
+        if rd_map.get_view_str("hold_merge") is .Some(hmv) {
+            match hmv {
+                .Bool { value } => {
+                    if value {
+                        nested_reject = "nested_hold_merge".clone()
+                    }
+                }
+                _ => return audit_inconclusive("corrupt_review_disposition"),
+            }
+        }
+        if nested_reject.is_empty() {
+            if smap_get_str(rd_map, "disposition") is .Some(ds) {
+                if is_reject_disposition_str(ds) {
+                    nested_reject = "nested_review_disposition_rejected".clone()
+                }
+            }
+        }
+        if nested_reject.is_empty() {
+            if smap_get_str(rd_map, "verdict") is .Some(nvs) {
+                if ascii_lower(nvs.trim()) != "pass" {
+                    nested_reject = "nested_verdict_rejected".clone()
+                }
+            }
+        }
     }
 
     let eff_p0 = if top_p0 >= rd_p0 { top_p0 } else { rd_p0 }
@@ -1730,11 +1821,40 @@ pub fn evaluate_audit_receipt_integrity(input_json: str) -> AuditReceiptVerdict 
         }
     }
 
+    if top_f == "blocking" || rd_f == "blocking" {
+        return AuditReceiptVerdict {
+            verdict: "FAIL",
+            p0_fix_confirmed: false,
+            exit_code: 1u64,
+            reason: "blocking_finding_in_findings_list",
+            scar_id: "",
+        }
+    }
+
+    if !nested_reject.is_empty() {
+        return AuditReceiptVerdict {
+            verdict: "FAIL",
+            p0_fix_confirmed: false,
+            exit_code: 1u64,
+            reason: nested_reject,
+            scar_id: "",
+        }
+    }
+
     let raw_v = ascii_lower(map_get_str(root, "verdict").trim())
     if raw_v.is_empty() {
         return audit_inconclusive("missing_verdict")
     }
     if raw_v == "pass" {
+        if eff_p1 > 0i64 {
+            return AuditReceiptVerdict {
+                verdict: "FAIL",
+                p0_fix_confirmed: false,
+                exit_code: 1u64,
+                reason: "contradictory_pass_with_p1_findings",
+                scar_id: "",
+            }
+        }
         return AuditReceiptVerdict {
             verdict: "PASS",
             p0_fix_confirmed: true,

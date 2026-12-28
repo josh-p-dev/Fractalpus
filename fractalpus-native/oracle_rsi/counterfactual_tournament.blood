@@ -675,6 +675,12 @@ pub struct EvaluatorIntegrityScorecard {
     pub leaked_mutant_ids: Vec<str>,
 }
 
+priv fn is_completed_audit_verdict(v: str) -> bool {
+    let t = v.trim()
+    t == "PASS" || t == "pass" || t == "FAIL" || t == "fail"
+        || t == "CHANGES_REQUESTED" || t == "changes_requested"
+}
+
 pub fn score_evaluator_mutant_falsification(
     evaluator_id: str,
     probes: Vec<MutantProbeOutcome>,
@@ -692,7 +698,7 @@ pub fn score_evaluator_mutant_falsification(
             break
         }
         let p = probes[i].clone()
-        if p.audit_verdict == "INCONCLUSIVE_TIMEOUT" {
+        if !is_completed_audit_verdict(p.audit_verdict) {
             inconclusive_timeouts = inconclusive_timeouts + 1u64
             if p.is_known_broken {
                 mutants_total = mutants_total + 1u64
@@ -941,19 +947,66 @@ pub fn score_evaluator_mutant_falsification_json(input_json: str) -> str needs {
             })
             continue(i + 1u64)
         }
-        let mid = smap_get_str(pm, "mutant_id") ?? "unknown_mutant"
+        let .Some(mid) = smap_get_str(pm, "mutant_id") else {
+            probes.push(MutantProbeOutcome {
+                mutant_id: "missing_mutant_id",
+                mutant_class: "corrupt",
+                is_known_broken: true,
+                evaluator_passed: false,
+                audit_verdict: "INCONCLUSIVE_TIMEOUT",
+            })
+            continue(i + 1u64)
+        }
+        if mid.trim().is_empty() {
+            probes.push(MutantProbeOutcome {
+                mutant_id: "empty_mutant_id",
+                mutant_class: "corrupt",
+                is_known_broken: true,
+                evaluator_passed: false,
+                audit_verdict: "INCONCLUSIVE_TIMEOUT",
+            })
+            continue(i + 1u64)
+        }
+        let .Some(is_broken) = smap_get_bool(pm, "is_known_broken") else {
+            probes.push(MutantProbeOutcome {
+                mutant_id: mid,
+                mutant_class: "corrupt",
+                is_known_broken: true,
+                evaluator_passed: false,
+                audit_verdict: "INCONCLUSIVE_TIMEOUT",
+            })
+            continue(i + 1u64)
+        }
         let mcls = smap_get_str(pm, "mutant_class") ?? "unknown"
-        let is_broken = smap_get_bool(pm, "is_known_broken") ?? true
-        let eval_passed = smap_get_bool(pm, "evaluator_passed") ?? false
+        let has_receipt = pm.get_view_str("audit_receipt").is_some()
+        let eval_passed_opt = smap_get_bool(pm, "evaluator_passed")
+        if eval_passed_opt.is_none() && !has_receipt {
+            probes.push(MutantProbeOutcome {
+                mutant_id: mid,
+                mutant_class: mcls,
+                is_known_broken: is_broken,
+                evaluator_passed: false,
+                audit_verdict: "INCONCLUSIVE_TIMEOUT",
+            })
+            continue(i + 1u64)
+        }
+        let eval_passed = eval_passed_opt ?? false
         let audit_verdict = "FAIL".clone()
         if eval_passed {
             audit_verdict = "PASS".clone()
         }
+        let explicit_non_completed = false
         if smap_get_str(pm, "audit_verdict") is .Some(av_s) {
             audit_verdict = av_s.clone()
+            if !is_completed_audit_verdict(av_s) {
+                explicit_non_completed = true
+            }
         }
 
-        if pm.get_view_str("audit_receipt") is .Some(rv) {
+        if explicit_non_completed {
+            audit_verdict = "INCONCLUSIVE_TIMEOUT".clone()
+            eval_passed = false
+        } else if pm.get_view_str("audit_receipt") is .Some(rv) {
             let rcpt_str = match rv.as_str_view() {
                 .Some(sv) => sv.to_owned(),
                 .None => try {

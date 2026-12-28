@@ -454,3 +454,37 @@ test "cli audit-integrity and evaluator-integrity via MemFs and Stdio.Capture" {
         assert out_ev.contains("\"disqualified\":false")
     }
 }
+
+test "pass-1 astra fixes: missing counts, contradictory PASS+P1, nested rejection, malformed probes, and timeout verdict preservation" {
+    provide { std.sys.Random.Live } {
+        // #4: Missing or null p0_count / p1_count -> INCONCLUSIVE_TIMEOUT
+        let mc1 = evaluate_audit_receipt_integrity("{\"verdict\":\"PASS\"}")
+        assert mc1.verdict == "INCONCLUSIVE_TIMEOUT"
+        assert !mc1.p0_fix_confirmed
+
+        let mc2 = evaluate_audit_receipt_integrity("{\"verdict\":\"PASS\",\"p0_count\":null,\"p1_count\":0}")
+        assert mc2.verdict == "INCONCLUSIVE_TIMEOUT"
+        assert !mc2.p0_fix_confirmed
+
+        // #5: Contradictory PASS with p1_count > 0 -> FAIL
+        let cp1 = evaluate_audit_receipt_integrity("{\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":1,\"exit_code\":0,\"output_tokens\":100}")
+        assert cp1.verdict == "FAIL"
+        assert !cp1.p0_fix_confirmed
+        assert cp1.reason == "contradictory_pass_with_p1_findings"
+
+        // #6: Explicit nested rejection & P0 findings in review_disposition -> FAIL
+        let nr = evaluate_audit_receipt_integrity("{\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":0,\"exit_code\":0,\"output_tokens\":100,\"review_disposition\":{\"verdict\":\"FAIL\",\"hold_merge\":true,\"disposition\":\"repair_required\",\"findings\":[{\"severity\":\"P0\"}]}}")
+        assert nr.verdict == "FAIL"
+        assert !nr.p0_fix_confirmed
+
+        // #7: Malformed/incomplete probe {} must NOT manufacture a catch
+        let mp = score_evaluator_mutant_falsification_json("{\"evaluator_id\":\"x\",\"probes\":[{},{\"mutant_id\":\"p1\",\"is_known_broken\":false,\"evaluator_passed\":true,\"audit_verdict\":\"PASS\"}]}")
+        assert mp.contains("\"verdict\":\"INCONCLUSIVE_TIMEOUT\"")
+        assert mp.contains("\"disqualified\":true")
+
+        // #8: Non-completed audit_verdict ("TIMEOUT") disqualifies AND cannot be overwritten by PASS audit_receipt
+        let tv = score_evaluator_mutant_falsification_json("{\"evaluator_id\":\"x\",\"probes\":[{\"mutant_id\":\"m1\",\"is_known_broken\":true,\"evaluator_passed\":false,\"audit_verdict\":\"TIMEOUT\",\"audit_receipt\":{\"verdict\":\"PASS\",\"p0_count\":0,\"p1_count\":0,\"exit_code\":0,\"output_tokens\":100}},{\"mutant_id\":\"p1\",\"is_known_broken\":false,\"evaluator_passed\":true,\"audit_verdict\":\"PASS\"}]}")
+        assert tv.contains("\"verdict\":\"INCONCLUSIVE_TIMEOUT\"")
+        assert tv.contains("\"disqualified\":true")
+    }
+}

@@ -454,7 +454,12 @@ def build_wheel_once(
     python_exe: str | None = None,
     timeout: float = 180.0,
 ) -> dict[str, Any]:
-    """Build a single wheel once via ``pip wheel --no-deps --no-build-isolation``."""
+    """Build a single wheel once via ``pip wheel --no-deps --no-build-isolation``.
+
+    Uses an isolated per-invocation temporary ``build-base`` and ``bdist-dir``
+    via ``DIST_EXTRA_CONFIG`` so concurrent or interrupted builds on Windows
+    never collide on ``build\\bdist.win-amd64\\wheel\\*.dist-info`` (WinError 183).
+    """
     root = Path(repo_root).expanduser().resolve()
     out_dir = Path(wheel_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -462,26 +467,39 @@ def build_wheel_once(
 
     before = {p.name for p in out_dir.glob("*.whl")}
     t0 = time.perf_counter()
-    proc = subprocess.run(
-        [
-            exe,
-            "-m",
-            "pip",
-            "wheel",
-            "--no-deps",
-            "--no-build-isolation",
-            "--wheel-dir",
-            str(out_dir),
-            str(root),
-        ],
-        cwd=str(root),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        shell=False,
-        creationflags=_NO_WINDOW_FLAGS,
-        check=False,
-    )
+    with tempfile.TemporaryDirectory(prefix="fractalpus-wheel-build-") as build_tmp:
+        build_base = Path(build_tmp) / "build"
+        bdist_dir = Path(build_tmp) / "bdist"
+        build_base.mkdir(parents=True, exist_ok=True)
+        bdist_dir.mkdir(parents=True, exist_ok=True)
+        extra_cfg = Path(build_tmp) / "dist_extra.cfg"
+        extra_cfg.write_text(
+            f"[build]\nbuild-base = {build_base}\n\n[bdist_wheel]\nbdist-dir = {bdist_dir}\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ)
+        env["DIST_EXTRA_CONFIG"] = str(extra_cfg)
+        proc = subprocess.run(
+            [
+                exe,
+                "-m",
+                "pip",
+                "wheel",
+                "--no-deps",
+                "--no-build-isolation",
+                "--wheel-dir",
+                str(out_dir),
+                str(root),
+            ],
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+            creationflags=_NO_WINDOW_FLAGS,
+            check=False,
+        )
     elapsed_s = round(time.perf_counter() - t0, 3)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[-800:]
@@ -2199,6 +2217,13 @@ def run_local_self_upgrade(
                 act_receipt,
                 repo_root=root,
                 plugins_dir=target_plugins_dir if receipt.get("slot_mode") == "copy" else None,
+            )
+            from fractalpus.upgrade_cells.local_main_sync import sync_ops_lockfile
+
+            receipt["lockfile_sync"] = sync_ops_lockfile(
+                root,
+                installed_version=version,
+                commit_sha=merge_sha,
             )
         except Exception as act_exc:
             receipt["activation_receipt_error"] = f"{type(act_exc).__name__}: {act_exc}"

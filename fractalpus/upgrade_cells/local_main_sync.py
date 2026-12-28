@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from datetime import datetime, timezone
 import io
 import json
 import os
@@ -40,6 +41,64 @@ from fractalpus.upgrade_cells.shadow_eviction import (
     evict_shadow_plugin_dirs_resilient,
     resilient_shadow_eviction_context,
 )
+
+
+def sync_ops_lockfile(
+    repo_root: Path | str,
+    *,
+    installed_version: str,
+    commit_sha: str = "",
+) -> dict[str, Any]:
+    """Update ``.ops/fractalpus.lock.json`` when present so doctor parity stays green."""
+    root = Path(repo_root).expanduser().resolve()
+    lock_path = root / ".ops" / "fractalpus.lock.json"
+    if not lock_path.is_file():
+        return {
+            "ok": True,
+            "updated": False,
+            "reason": "lockfile_not_present",
+            "path": str(lock_path),
+        }
+    norm_ver = str(installed_version or "").strip().lstrip("v")
+    if not norm_ver:
+        return {
+            "ok": False,
+            "updated": False,
+            "reason": "empty_installed_version",
+            "path": str(lock_path),
+        }
+    try:
+        raw = json.loads(lock_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        raw = {}
+    data: dict[str, Any] = dict(raw) if isinstance(raw, dict) else {}
+    prev_ver = str(data.get("installed_version") or "").strip().lstrip("v")
+    if prev_ver and prev_ver != norm_ver:
+        data["previous_version"] = prev_ver
+    data.setdefault("schema_version", "1.0")
+    data["installed_version"] = norm_ver
+    data["ref"] = f"v{norm_ver}"
+    if commit_sha:
+        data["commit_sha"] = str(commit_sha).strip()
+    data["updated_utc"] = (
+        datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    )
+    try:
+        _atomic_write_bytes(lock_path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+    except OSError as exc:
+        return {
+            "ok": False,
+            "updated": False,
+            "path": str(lock_path),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    return {
+        "ok": True,
+        "updated": True,
+        "path": str(lock_path),
+        "installed_version": norm_ver,
+        "commit_sha": str(data.get("commit_sha") or ""),
+    }
 
 
 def default_user_local_bin_native_path(*, home_dir: Path | None = None) -> Path:
@@ -492,11 +551,17 @@ def run_local_main_with_full_sync(
     )
     receipt_paths: dict[str, Any] = {}
     write_errors: Any = None
+    lockfile_sync: dict[str, Any] = {"ok": True, "updated": False, "reason": "skipped"}
     if not dry_run and overall_ok:
         receipt_paths = write_activation_receipts(receipt, repo_root=root, plugins_dir=p_dir)
         if receipt_paths.get("write_errors"):
             write_errors = receipt_paths["write_errors"]
             overall_ok = False
+        lockfile_sync = sync_ops_lockfile(
+            root,
+            installed_version=target_version,
+            commit_sha=target_sha,
+        )
 
     rc_out = 0 if overall_ok else (rc if rc != 0 else 1)
     result: dict[str, Any] = {
@@ -506,6 +571,7 @@ def run_local_main_with_full_sync(
         "shadow_eviction": shadow_eviction,
         "wheel_sync": wheel_sync,
         "native_sync": native_sync,
+        "lockfile_sync": lockfile_sync,
         "python_site_packages": python_site_packages,
         "receipt": receipt,
         "receipt_paths": receipt_paths,

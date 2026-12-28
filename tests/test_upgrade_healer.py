@@ -33,6 +33,23 @@ def _make_os_error(winerror: int, msg: str = "os error") -> OSError:
     return err
 
 
+@pytest.fixture(autouse=True)
+def _isolate_canonical_upgrade_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Isolate the canonical upgrade lock path per test under pytest-xdist."""
+    from scripts import upgrade_lock as scripts_upgrade_lock
+
+    lock_dir = tmp_path / "_canonical_upgrade_lock"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    isolated_lock = lock_dir / scripts_upgrade_lock.DEFAULT_LOCK_FILENAME
+    monkeypatch.setattr(
+        scripts_upgrade_lock,
+        "default_upgrade_lock_path",
+        lambda: isolated_lock,
+    )
+
+
 def _make_temp_repo(tmp_path: Path, version: str = "9.9.9") -> tuple[Path, Path]:
     repo = tmp_path / "repo"
     plugins = tmp_path / "plugins"
@@ -1132,9 +1149,9 @@ def test_pass2_finding_9_healer_upgrade_lock_contends_with_scripts_upgrade_lock(
     spec.loader.exec_module(scripts_upgrade_lock)
 
     lock_file = tmp_path / "shared_upgrade.lock"
-    canonical_lock = Path(dirty_install_healer.tempfile.gettempdir()) / (
-        scripts_upgrade_lock.DEFAULT_LOCK_FILENAME
-    )
+    from scripts import upgrade_lock as _canon_ul
+
+    canonical_lock = Path(_canon_ul.default_upgrade_lock_path())
     monkeypatch.setenv("FRACTALPUS_UPGRADE_LOCK", str(lock_file))
 
     assert scripts_upgrade_lock.DEFAULT_LOCK_FILENAME == "fractalpus-upgrade.lock"
@@ -1569,8 +1586,11 @@ def test_pass4_p1_5_healer_lock_does_not_unlink_replaced_token(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from fractalpus.upgrade_cells import dirty_install_healer
+    import scripts.upgrade_lock as upgrade_lock_mod
 
     lock_file = tmp_path / "fractalpus-upgrade.lock"
+    default_lock_file = tmp_path / "default-fractalpus-upgrade.lock"
+    monkeypatch.setattr(upgrade_lock_mod, "default_upgrade_lock_path", lambda: default_lock_file)
     monkeypatch.setenv("FRACTALPUS_UPGRADE_LOCK", str(lock_file))
     replacement = json.dumps({"pid": 999999, "token": "other-owner-token"})
 
@@ -1781,9 +1801,9 @@ def test_pass3_p1_7_healer_upgrade_lock_acquires_canonical_and_custom_locks(
     spec.loader.exec_module(scripts_upgrade_lock)
 
     custom_lock = tmp_path / "custom_upgrade.lock"
-    canonical_lock = Path(dirty_install_healer.tempfile.gettempdir()) / (
-        scripts_upgrade_lock.DEFAULT_LOCK_FILENAME
-    )
+    from scripts import upgrade_lock as _canon_ul
+
+    canonical_lock = Path(_canon_ul.default_upgrade_lock_path())
     monkeypatch.setenv("FRACTALPUS_UPGRADE_LOCK", str(custom_lock))
 
     with dirty_install_healer._healer_upgrade_lock() as (acquired, held_path, err):

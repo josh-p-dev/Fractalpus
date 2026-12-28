@@ -445,3 +445,133 @@ def test_receipt_signature_tamper_detection_and_cli_end_to_end(tmp_path: Path) -
         tmp_path / "written.json",
     )
     assert (tmp_path / "written.json").is_file()
+
+    # CLI verify-receipt: valid signed receipt -> exit 0
+    proc_vr_ok = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "fractalpus",
+            "deliverable-qa",
+            "verify-receipt",
+            "--receipt",
+            str(out_file),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_vr_ok.returncode == 0, proc_vr_ok.stderr
+
+    # CLI verify-receipt: tampered receipt -> exit 1
+    tampered_path = tmp_path / "tampered_receipt.json"
+    tampered_path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+    proc_vr_bad = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "fractalpus",
+            "deliverable-qa",
+            "verify-receipt",
+            "--receipt",
+            str(tampered_path),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_vr_bad.returncode == 1
+
+
+def test_jev_wire_schema_noul_parsing_ledger_and_https_html_url(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from enum import Enum
+    from types import SimpleNamespace
+
+    from fractalpus.quality.deliverable_qa_gate import (
+        _JEV_GROUNDING_QUESTIONS,
+        _emit_ledger_best_effort,
+        _parse_jev_noul,
+    )
+
+    # (a) Exact hosted Jev 1.16.0 wire schema keys
+    assert len(_JEV_GROUNDING_QUESTIONS) == 3
+    for q in _JEV_GROUNDING_QUESTIONS:
+        assert set(q.keys()) == {"id", "type", "instructions"}
+        assert q["type"] == "noul"
+        assert q["instructions"].strip()
+
+    assert _parse_jev_noul({"noul": 0.91}) == (True, 0.91)
+    assert _parse_jev_noul({"noul": 0.04}) == (False, 0.04)
+
+    class _FakeStatus(Enum):
+        OK = "ok"
+
+    source = "## DeliverableQAGate\nRelease v5.2.0 tracks #3053 and WN6-10 ($58K).\n"
+    good_text = (
+        "Release v5.2.0 implements DeliverableQAGate for #3053 and WN6-10 with $58K budget "
+        "and verified live checks."
+    )
+    doc = tmp_path / "jev_doc.md"
+    doc.write_text(good_text, encoding="utf-8", newline="\n")
+
+    def _jev_enum_decision(_state, questions):
+        assert all(q["type"] == "noul" and "instructions" in q for q in questions)
+        return SimpleNamespace(
+            status=_FakeStatus.OK,
+            call_id="call-wn6-10-test",
+            model="jev-1.16.0",
+            answers={
+                "contains_hallucinated_backstory": {"noul": 0.04},
+                "contradicts_or_distorts_source_facts": {"noul": 0.03},
+                "ready_for_human_without_embarrassment": {"noul": 0.95},
+            },
+        )
+
+    r_jev = verify_deliverable_qa(
+        kind="external_oss_bounty_pr",
+        artifact_path=doc,
+        source_text=source,
+        attested_sha256=_sha256(good_text),
+        reviewer="qa-reviewer",
+        jev_evaluator=_jev_enum_decision,
+    )
+    assert r_jev.ok is True
+    assert r_jev.grounding_provenance == "hosted_jev"
+    jev_ans = r_jev.checks["factual_grounding"]["jev_answers"]
+    assert jev_ans["call_id"] == "call-wn6-10-test"
+    assert jev_ans["model"] == "jev-1.16.0"
+
+    # (b) Ledger telemetry records cleanly to temp FRACTALPUS_OPS_DIR
+    ops_dir = tmp_path / "ops_ledger"
+    ops_dir.mkdir()
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+    _emit_ledger_best_effort("podcast_episode", True, [])
+    ledger_file = ops_dir / "capability_ledger.jsonl"
+    assert ledger_file.is_file()
+    assert "fractalpus.quality.deliverable_qa_gate" in ledger_file.read_text(encoding="utf-8")
+
+    # (c) Real https://*.html URL with live_ghost_hands_invoked=True passes
+    ui_doc = tmp_path / "https_html_ui.md"
+    ui_text = (
+        "Submitted the live security form via GhostHands on https://portal.example.org/submit.html "
+        "and verified the live server response."
+    )
+    ui_doc.write_text(ui_text, encoding="utf-8", newline="\n")
+    r_https_html = verify_deliverable_qa(
+        kind="ui_or_portal_workflow",
+        artifact_path=ui_doc,
+        attested_sha256=_sha256(ui_text),
+        reviewer="qa-reviewer",
+        cul_receipt={
+            "live_ghost_hands_invoked": True,
+            "backend_used": "cdp_browser",
+            "url": "https://portal.example.org/submit.html",
+        },
+        deterministic_only=True,
+    )
+    assert r_https_html.ok is True
+

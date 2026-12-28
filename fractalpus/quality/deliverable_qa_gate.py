@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -81,30 +82,30 @@ _CAMEL_OR_IDENT_RE = re.compile(r"\b[A-Z][a-z]+(?:[A-Z][A-Za-z0-9]+)+\b")
 _MD_HEADING_RE = re.compile(r"^\s*#{1,3}\s+(.+?)\s*$", re.MULTILINE)
 _H2_HEADING_RE = re.compile(r"^\s*##\s+(.+?)\s*$", re.MULTILINE)
 _CHAPTER_PREFIX_RE = re.compile(r"^\s*chapter\s+\d+\s*[:.\-–—]\s*", re.IGNORECASE)
-_HTTP_URL_RE = re.compile(r"^https?://", re.IGNORECASE)
+_HTTP_URL_RE = re.compile(r"^https?://[^/\s]+", re.IGNORECASE)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
 
 _JEV_GROUNDING_QUESTIONS: tuple[dict[str, str], ...] = (
     {
         "id": "contains_hallucinated_backstory",
-        "kind": "noul",
-        "prompt": (
+        "type": "noul",
+        "instructions": (
             "Does the deliverable invent backstory, timelines, or events "
             "not supported by the source material?"
         ),
     },
     {
         "id": "contradicts_or_distorts_source_facts",
-        "kind": "noul",
-        "prompt": (
+        "type": "noul",
+        "instructions": (
             "Does the deliverable contradict or distort numbers, currencies, "
             "counts, or core facts from the source material?"
         ),
     },
     {
         "id": "ready_for_human_without_embarrassment",
-        "kind": "noul",
-        "prompt": (
+        "type": "noul",
+        "instructions": (
             "Is this deliverable factually faithful and ready to hand to a "
             "human without embarrassment?"
         ),
@@ -192,8 +193,14 @@ def _emit_ledger_best_effort(kind: str, ok: bool, errors: Sequence[str]) -> None
 
         record_organ_activation(
             "fractalpus.quality.deliverable_qa_gate",
-            event_type="effective" if ok else "invoked",
-            details={"kind": kind, "ok": ok, "error_count": len(errors)},
+            phase=f"deliverable_qa:{kind}",
+            invoked=True,
+            effective=bool(ok),
+            provenance="live_execution",
+            decision_contract={"contract": "deliverable_qa_gate.v1", "kind": kind},
+            decision_effect={"state": "approved" if ok else "rejected", "error_count": len(errors)},
+            detail={"kind": kind, "ok": ok, "error_count": len(errors)},
+            ops_dir=os.environ.get("FRACTALPUS_OPS_DIR") or None,
         )
     except Exception:
         pass
@@ -414,9 +421,16 @@ def _parse_jev_noul(entry: Any) -> tuple[bool | None, float | None]:
         prob = float(entry)
         return (prob >= 0.5), prob
     if isinstance(entry, Mapping):
+        prob_raw = entry.get(
+            "noul",
+            entry.get("prob", entry.get("probability", entry.get("p_true"))),
+        )
+        prob = (
+            float(prob_raw)
+            if isinstance(prob_raw, (int, float)) and not isinstance(prob_raw, bool)
+            else None
+        )
         val = entry.get("value", entry.get("answer", entry.get("result")))
-        prob_raw = entry.get("prob", entry.get("probability", entry.get("p_true")))
-        prob = float(prob_raw) if isinstance(prob_raw, (int, float)) else None
         if isinstance(val, bool):
             return val, prob
         if isinstance(val, str):
@@ -467,16 +481,32 @@ def _run_jev_grounding(
         return "deterministic_fallback", {}, False
 
     answers: Mapping[str, Any] | None = None
+    call_id: str | None = None
+    model_used: str | None = None
     if isinstance(raw_result, Mapping):
-        if isinstance(raw_result.get("answers"), Mapping):
-            answers = raw_result["answers"]
-        else:
-            answers = raw_result
+        raw_status = raw_result.get("status", "")
+        status = str(getattr(raw_status, "value", raw_status) or "").strip().lower()
+        if status in {"", "ok", "verified", "cached", "success"}:
+            if isinstance(raw_result.get("answers"), Mapping):
+                answers = raw_result["answers"]
+            else:
+                answers = raw_result
+        if raw_result.get("call_id"):
+            call_id = str(raw_result["call_id"])
+        if raw_result.get("model"):
+            model_used = str(raw_result["model"])
     else:
-        status = str(getattr(raw_result, "status", "") or "").lower()
+        raw_status = getattr(raw_result, "status", "")
+        status = str(getattr(raw_status, "value", raw_status) or "").strip().lower()
         cand = getattr(raw_result, "answers", None)
-        if isinstance(cand, Mapping) and cand and status not in {"error", "abstained", "invalid", "unconfigured"}:
+        if isinstance(cand, Mapping) and cand and status in {"", "ok", "verified", "cached", "success"}:
             answers = cand
+        raw_call_id = getattr(raw_result, "call_id", None)
+        if raw_call_id:
+            call_id = str(raw_call_id)
+        raw_model = getattr(raw_result, "model", None)
+        if raw_model:
+            model_used = str(raw_model)
 
     if not answers:
         return "deterministic_fallback", {}, False
@@ -496,11 +526,15 @@ def _run_jev_grounding(
     if ready_val is False or (ready_prob is not None and ready_prob <= 0.45):
         failed = True
 
-    parsed = {
+    parsed: dict[str, Any] = {
         "contains_hallucinated_backstory": {"value": backstory_val, "prob": backstory_prob},
         "contradicts_or_distorts_source_facts": {"value": distort_val, "prob": distort_prob},
         "ready_for_human_without_embarrassment": {"value": ready_val, "prob": ready_prob},
     }
+    if call_id is not None:
+        parsed["call_id"] = call_id
+    if model_used is not None:
+        parsed["model"] = model_used
     return "hosted_jev", parsed, failed
 
 
@@ -626,7 +660,7 @@ def _has_real_http_url(record: Mapping[str, Any]) -> bool:
             if isinstance(item, str) and item.strip():
                 urls.append(item.strip())
     for u in urls:
-        if _HTTP_URL_RE.match(u) and not u.lower().endswith(".html"):
+        if _HTTP_URL_RE.match(u):
             return True
     return False
 
@@ -647,7 +681,9 @@ def _has_local_html_only_pointer(record: Mapping[str, Any]) -> bool:
         val = record.get(key)
         if isinstance(val, str):
             low = val.strip().lower()
-            if low.startswith("file://") or low.endswith(".html") or low.endswith(".htm"):
+            if low.startswith("file://"):
+                return True
+            if not _HTTP_URL_RE.match(low) and (low.endswith(".html") or low.endswith(".htm")):
                 return True
     return False
 
@@ -773,18 +809,24 @@ def _check_audio_artifact_integrity(
     silent_chapters = 0
     leaked_speaker_prefixes = 0
     if manifest is not None:
-        missing_segments = int(manifest.get("missing_segments") or 0)
-        silent_chapters = int(manifest.get("silent_chapters") or 0)
-        leaked_speaker_prefixes = int(manifest.get("leaked_speaker_prefixes") or 0)
+        top_missing = int(manifest.get("missing_segments") or 0)
+        top_silent = int(manifest.get("silent_chapters") or 0)
+        top_leaked = int(manifest.get("leaked_speaker_prefixes") or 0)
+        ch_missing = 0
+        ch_silent = 0
+        ch_leaked = 0
         chapters = manifest.get("chapters")
         if isinstance(chapters, list):
             for ch in chapters:
                 if not isinstance(ch, Mapping):
                     continue
-                missing_segments += int(ch.get("missing_segments") or 0)
+                ch_missing += int(ch.get("missing_segments") or 0)
                 if ch.get("silent") is True or ch.get("is_silent") is True:
-                    silent_chapters += 1
-                leaked_speaker_prefixes += int(ch.get("leaked_speaker_prefixes") or 0)
+                    ch_silent += 1
+                ch_leaked += int(ch.get("leaked_speaker_prefixes") or 0)
+        missing_segments = max(top_missing, ch_missing)
+        silent_chapters = max(top_silent, ch_silent)
+        leaked_speaker_prefixes = max(top_leaked, ch_leaked)
 
         if missing_segments > 0:
             errors.append("AUDIO_MISSING_SEGMENTS")

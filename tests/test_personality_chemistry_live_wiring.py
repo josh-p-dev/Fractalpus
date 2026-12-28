@@ -235,28 +235,12 @@ def test_bus_launch_resolves_chemistry_from_accepted_squad_overlay(tmp_path: Pat
     assert meta["squad_id"] == "asymmetric-bounty-squad"
 
 
-def test_routing_telemetry_forwards_squad_id_to_selector(
-    tmp_path: Path, monkeypatch: object
-) -> None:
+def test_routing_telemetry_forwards_squad_id_to_selector(tmp_path: Path) -> None:
     """Finding #2: routing_telemetry_cell passes canonical squad_id into select_specialist."""
     from fractalpus.bus_cells import routing_telemetry_cell as rtc
-    from fractalpus.specialization import selector as selector_mod
 
     ops_dir = tmp_path / ".ops"
     ops_dir.mkdir(parents=True, exist_ok=True)
-    captured: dict[str, object] = {}
-    real_select = selector_mod.select_specialist
-    real_ob_attr = rtc._ob_attr
-
-    def _spy_select(*args: object, **kwargs: object) -> SelectionReceiptV1:
-        captured.update(kwargs)
-        return real_select(*args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(  # type: ignore[attr-defined]
-        rtc,
-        "_ob_attr",
-        lambda name, default=None: _spy_select if name == "select_specialist" else real_ob_attr(name, default),
-    )
 
     info = rtc._record_launch_specialization(
         ops_dir=ops_dir,
@@ -271,8 +255,16 @@ def test_routing_telemetry_forwards_squad_id_to_selector(
         repo_root=tmp_path,
     )
 
-    assert captured.get("squad_id") == "asymmetric-bounty-squad"
     assert info.get("squad_id") == "asymmetric-bounty-squad"
+    receipts_path = ops_dir / "specialization" / "selection_receipts.jsonl"
+    assert receipts_path.is_file()
+    rows = [
+        json.loads(line)
+        for line in receipts_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert rows
+    assert "[chemistry=asymmetric-bounty-squad:Viper]" in rows[-1]["rationale"]
 
 
 def test_bus_retire_defers_non_decisive_outcomes(tmp_path: Path) -> None:

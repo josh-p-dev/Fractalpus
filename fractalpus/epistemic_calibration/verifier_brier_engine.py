@@ -1088,6 +1088,7 @@ def build_decision_envelope(
     receipt_id: str,
     provenance: str = "live_execution",
     effective: bool = True,
+    conformal_decision: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build a 4-gate DecisionContractV1 and DecisionEffectV1 pair."""
     changed = bool(effective)
@@ -1111,6 +1112,8 @@ def build_decision_envelope(
             "receipt_id": str(receipt_id),
         },
     }
+    if conformal_decision is not None:
+        decision_effect["conformal_decision"] = dict(conformal_decision)
     return decision_contract, decision_effect
 
 
@@ -1496,6 +1499,10 @@ def weighted_verifier_vote(
     weights: Mapping[str, float],
     *,
     block_threshold: float = 0.5,
+    conformal_crc: Any | None = None,
+    domain: str = "verifier_vote",
+    record_activation: bool = False,
+    ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Compute a quorum-weighted vote across any set of dynamically observed verifiers."""
     thresh = _validate_probability(block_threshold, "block_threshold")
@@ -1539,13 +1546,28 @@ def weighted_verifier_vote(
     else:
         weighted_p_bug = weighted_sum / total_weight
 
+    weighted_p_pass = 1.0 - weighted_p_bug
     verdict = "block" if weighted_p_bug >= thresh else "pass"
-    return {
+    result: dict[str, Any] = {
         "weighted_p_bug": weighted_p_bug,
-        "weighted_p_pass": 1.0 - weighted_p_bug,
+        "weighted_p_pass": weighted_p_pass,
         "verdict": verdict,
         "block_threshold": thresh,
         "total_weight": total_weight,
         "voters": sorted(vote_probs),
         "contributions": contributions,
     }
+    if conformal_crc is not None:
+        decision = conformal_crc.calibrate_jev_outcome(
+            weighted_p_pass,
+            domain=domain,
+            execution_kind="verifier_quorum_vote",
+            consumer_id="verifier_brier_engine.weighted_verifier_vote",
+            record_activation=record_activation,
+            ops_dir=ops_dir,
+        )
+        result["conformal_decision"] = decision.to_dict()
+        result["conformal_tau"] = decision.tau
+        result["grapa_log_wealth"] = decision.log_wealth
+        result["grapa_alarm"] = decision.alarm_triggered
+    return result

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -38,6 +39,7 @@ from fractalpus.specialization.bai_racing import (
 )
 from fractalpus.specialization.bandit import ContextualSpecializationBandit
 from fractalpus.specialization.personas import (
+    BIG_FIVE_AXES,
     CONTRACT_SAFE_LEAF_BUILDER,
     MAKINO_SAKAI_A2_ORION,
     RLHF_AGREEABLE_BASELINE,
@@ -56,24 +58,26 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_32_persona_space_and_1024_dyads_exact_enumeration() -> None:
+    expected_personas = 2 ** len(BIG_FIVE_AXES)
     personas = enumerate_32_personas()
-    assert len(personas) == 32
-    assert [p.persona_index for p in personas] == list(range(32))
-    assert len({p.pole_code for p in personas}) == 32
+    assert len(personas) == expected_personas
+    assert [p.persona_index for p in personas] == list(range(expected_personas))
+    assert len({p.pole_code for p in personas}) == expected_personas
 
     assert MAKINO_SAKAI_A2_ORION.pole_code == "+-+-+"
     assert MAKINO_SAKAI_A2_ORION.pole_label == "E+ A- C+ N- O+"
     assert MAKINO_SAKAI_A2_ORION.persona_index == 21
 
     assert RLHF_AGREEABLE_BASELINE.pole_code == "+++++"
-    assert RLHF_AGREEABLE_BASELINE.persona_index == 31
+    assert RLHF_AGREEABLE_BASELINE.persona_index == expected_personas - 1
 
     assert CONTRACT_SAFE_LEAF_BUILDER == BigFiveVector(E=1.0, A=0.0, C=1.0, N=-1.0, O=0.5)
 
+    expected_dyads = len(personas) * len(personas)
     dyads = enumerate_1024_dyads()
-    assert len(dyads) == 1024
-    assert [d.pair_index for d in dyads] == list(range(1024))
-    assert len({d.pair_id for d in dyads}) == 1024
+    assert len(dyads) == expected_dyads
+    assert [d.pair_index for d in dyads] == list(range(expected_dyads))
+    assert len({d.pair_id for d in dyads}) == expected_dyads
     orion_dyad = [d for d in dyads if d.pair_id == "+++++__+-+-+"]
     assert len(orion_dyad) == 1
     assert orion_dyad[0].a_1 == RLHF_AGREEABLE_BASELINE
@@ -222,7 +226,9 @@ def test_bai_racer_starts_active_eliminates_placebo_beaten_and_persists(tmp_path
     assert bad_receipts[0].previous_status == "ACTIVE"
     assert bad_receipts[0].new_status == "ELIMINATED"
     assert bad_receipts[0].beaten_by_placebo is True
-    assert len(bad_receipts[0].receipt_sha256) == 64
+    expected_sha_len = len(hashlib.sha256(b"").hexdigest())
+    assert len(bad_receipts[0].receipt_sha256) == expected_sha_len
+    int(bad_receipts[0].receipt_sha256, 16)
 
     assert neg_ledger.is_file()
     neg_rows = [json.loads(ln) for ln in neg_ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -246,10 +252,15 @@ def test_bai_racer_starts_active_eliminates_placebo_beaten_and_persists(tmp_path
 def test_unified_bandits_active_default_and_thin_shims(tmp_path: Path) -> None:
     tb = ContextualThompsonBandit(ops_dir=tmp_path / ".ops")
     assert tb.policy_mode == "active"
-    racer = tb.register_bai_race("race_1", ["arm_a", "arm_b"], sigma=0.1)
-    assert set(racer.active_arms) == {"arm_a", "arm_b"}
-    tb.record_bai_outcome("race_1", "arm_a", 0.9)
+    orion_arm = format_bai_arm_key("+++++__+-+-+", "a_2", "divergent")
+    placebo_arm = format_bai_arm_key("+++++__+++++", "a_2", "divergent")
+    racer = tb.register_bai_race("race_1", [orion_arm, placebo_arm], sigma=0.1)
+    assert set(racer.active_arms) == {orion_arm, placebo_arm}
+    tb.record_bai_outcome("race_1", orion_arm, 0.95)
     assert tb.get_bai_racer("race_1") is racer
+    compiled_dyad = tb.select_persona_dyad_prompt("race_1", seat="a_2", regime="divergent")
+    assert compiled_dyad["pole_code"] in {"+-+-+", "+++++"}
+    assert "You are a character who is" in compiled_dyad["prompt"]
 
     spec_bandit = ContextualSpecializationBandit(algorithm="bai_race")
     assert spec_bandit.policy_mode == "active"
@@ -288,7 +299,6 @@ def test_unified_bandits_active_default_and_thin_shims(tmp_path: Path) -> None:
 
 def test_done_auditor_repoints_ledger_strictly_to_jev_receipts(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert done_auditor.JEV_RECEIPTS_LEDGER_PATH == Path(".ops/jev_receipts.jsonl")
 
@@ -320,12 +330,11 @@ def test_done_auditor_repoints_ledger_strictly_to_jev_receipts(
         captured_paths.append(kwargs.get("receipt_ledger_path"))
         return _FakeDecision()
 
-    monkeypatch.setattr(done_auditor, "_resolve_ask_pack", lambda: _fake_ask_pack)
-
     # Default call writes to .ops/jev_receipts.jsonl
     res_default = done_auditor.audit_done_receipt_payload(
         {"status": "completed", "exit_code": 0},
         live=True,
+        ask_pack_fn=_fake_ask_pack,
     )
     assert res_default["jev_status"] == "ok"
     assert captured_paths[-1] == Path(".ops/jev_receipts.jsonl")
@@ -336,6 +345,7 @@ def test_done_auditor_repoints_ledger_strictly_to_jev_receipts(
         {"status": "completed", "exit_code": 0},
         live=True,
         receipt_ledger_path=legacy_path,
+        ask_pack_fn=_fake_ask_pack,
     )
     assert captured_paths[-1] == tmp_path / ".ops" / "jev_receipts.jsonl"
     assert not legacy_path.exists()

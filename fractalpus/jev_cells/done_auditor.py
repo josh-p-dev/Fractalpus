@@ -262,8 +262,8 @@ def shadow_judge(
         }
 
     questions = _build_shadow_questions(normalized_kind)
-    ask_pack_fn = _resolve_ask_pack()
-    decision = ask_pack_fn(
+    resolved_ask_pack = _resolve_ask_pack()
+    decision = resolved_ask_pack(
         payload,
         questions,
         model=resolved_model,
@@ -454,6 +454,7 @@ def audit_done_receipt_payload(
     receipt_ledger_path: Path | str | None = JEV_RECEIPTS_LEDGER_PATH,
     emit_receipt: bool = True,
     require_receipt_ledger: bool = False,
+    ask_pack_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run calibrated done_audit on a DONE.json payload with optional causal mask check."""
     resolved_ledger_path = _resolve_jev_receipt_ledger_path(receipt_ledger_path)
@@ -488,8 +489,8 @@ def audit_done_receipt_payload(
             "causal_mask": None,
         }
 
-    ask_pack_fn = _resolve_ask_pack()
-    decision = ask_pack_fn(
+    resolved_ask_pack = ask_pack_fn if ask_pack_fn is not None else _resolve_ask_pack()
+    decision = resolved_ask_pack(
         state,
         questions,
         model=resolved_model,
@@ -555,7 +556,7 @@ def audit_done_receipt_payload(
             "task": "done_receipt_audit",
             "done_json": mask_receipt_evidence(done_payload),
         }
-        masked_decision = ask_pack_fn(
+        masked_decision = resolved_ask_pack(
             masked_state,
             questions,
             model=resolved_model,

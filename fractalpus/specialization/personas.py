@@ -11,7 +11,8 @@ from dataclasses import dataclass
 import math
 from typing import Any
 
-_AXES: tuple[str, ...] = ("E", "A", "C", "N", "O")
+BIG_FIVE_AXES: tuple[str, ...] = ("E", "A", "C", "N", "O")
+_AXES: tuple[str, ...] = BIG_FIVE_AXES
 _PROFILE_ATTR_MAP: tuple[tuple[str, str], ...] = (
     ("E", "extraversion"),
     ("A", "agreeableness"),
@@ -297,6 +298,7 @@ def compile_persona_prompt(
 
 
 __all__ = [
+    "BIG_FIVE_AXES",
     "BigFiveVector",
     "CONTRACT_SAFE_LEAF_BUILDER",
     "DyadicPersonaPairV1",

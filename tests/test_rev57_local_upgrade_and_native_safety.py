@@ -106,6 +106,7 @@ def _init_mini_plugin_repo(repo_dir: Path, *, branch: str = "main", version: str
         json.dumps({"name": "fractalpus", "version": version}) + "\n",
         encoding="utf-8",
     )
+    shutil.copy2(REPO_ROOT / "hooks.json", repo_dir / "hooks.json")
     (repo_dir / "fractalpus.config.json").write_text(
         json.dumps({"safety_rails": {"forbidden_path_patterns": [r"\.env$"]}}) + "\n",
         encoding="utf-8",
@@ -146,6 +147,12 @@ def _copy_known_good_plugin(source_repo: Path, live_plugin: Path, *, marker_text
         json.dumps({"name": "fractalpus", "version": "3.9.0"}) + "\n",
         encoding="utf-8",
     )
+    shutil.copy2(source_repo / "hooks.json", live_plugin / "hooks.json")
+    stamp_res = lsu.stamp_installed_hooks_json_python(
+        live_plugin / "hooks.json",
+        python_exe=sys.executable,
+    )
+    assert stamp_res.get("ok"), f"Failed to stamp fixture live hooks.json: {stamp_res}"
     (live_plugin / "GOOD_MARKER.txt").write_text(marker_text, encoding="utf-8")
     (live_plugin / ".fractalpus-managed").write_text(json.dumps({"managed": True}) + "\n", encoding="utf-8")
 
@@ -180,6 +187,10 @@ def test_native_hook_dispatch_argv_unified_vs_standalone(
     monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
     monkeypatch.setenv("FRACTALPUS_NATIVE_HOOK_BIN", str(shim))
     monkeypatch.setenv("FRACTALPUS_NATIVE_HOOK_SHA256", digest)
+    # Isolate synthetic workspace from any leaked ancestor .ops/shifts in host %TEMP%.
+    isolated_ops = tmp_path / ".ops"
+    isolated_ops.mkdir(exist_ok=True)
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(isolated_ops))
 
     caps = pre_disp.check_native_hook_binary_capabilities(shim)
     assert caps["argv"][1:] == expected_tokens
@@ -225,6 +236,10 @@ def test_buggy_allow_all_native_binary_cannot_bypass_bucket_a_safety(
     monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
     monkeypatch.setenv("FRACTALPUS_NATIVE_HOOK_BIN", str(shim))
     monkeypatch.setenv("FRACTALPUS_NATIVE_HOOK_SHA256", digest)
+    # Isolate synthetic workspace from any leaked ancestor .ops/shifts in host %TEMP%.
+    isolated_ops = tmp_path / ".ops"
+    isolated_ops.mkdir(exist_ok=True)
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(isolated_ops))
 
     dangerous_cases = [
         ("run_command", {"CommandLine": "echo ghp_" + "a" * 36}),
@@ -286,6 +301,10 @@ def test_native_deny_blocks_immediately_fail_closed(
     monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
     monkeypatch.setenv("FRACTALPUS_NATIVE_HOOK_BIN", str(shim))
     monkeypatch.setenv("FRACTALPUS_NATIVE_HOOK_SHA256", digest)
+    # Isolate synthetic workspace from any leaked ancestor .ops/shifts in host %TEMP%.
+    isolated_ops = tmp_path / ".ops"
+    isolated_ops.mkdir(exist_ok=True)
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(isolated_ops))
 
     resp = pre_disp.dispatch_pre_tool_use(
         {

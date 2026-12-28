@@ -211,37 +211,39 @@ def test_corrupt_jsonl_lines_are_quarantined_without_crashing(tmp_path: Path) ->
         "expiry_utc": "2027-06-01T00:00:00Z",
     }
 
-    dag_path.write_text(
-        "\n".join(
-            [
-                "{not valid json",
-                "[]",
-                json.dumps(valid_1),
-                json.dumps(missing_reason),
-                json.dumps(bad_expiry),
-                json.dumps(valid_2),
-                json.dumps(cyclic_edge),
-                "",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    raw_lines = [
+        "{not valid json",
+        "[]",
+        json.dumps(valid_1),
+        json.dumps(missing_reason),
+        json.dumps(bad_expiry),
+        json.dumps(valid_2),
+        json.dumps(cyclic_edge),
+        "",
+    ]
+    expected_bad_line_numbers = [1, 2, 4, 5, 7]
+    expected_valid_edges = [valid_1, valid_2]
+    dag_path.write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
 
     graph = BeliefSupersessionGraph(dag_path)
     status = graph.status(now_utc="2027-01-01T00:00:00Z")
-    assert status["total_valid_edges"] == 2
-    assert status["active_edges"] == 2
-    assert status["quarantined_count"] == 5
+    assert status["total_valid_edges"] == len(expected_valid_edges)
+    assert status["active_edges"] == len(expected_valid_edges)
+    assert status["quarantined_count"] == len(expected_bad_line_numbers)
+    assert [q["line_number"] for q in status["quarantined"]] == expected_bad_line_numbers
     assert graph.resolve_active_belief("B1", now_utc="2027-01-01T00:00:00Z") == "B3"
 
     # Persist quarantine sidecar idempotently
     first = graph.quarantine_corrupt()
     second = graph.quarantine_corrupt()
-    assert len(first) == 5
-    assert len(second) == 5
-    q_lines = graph.quarantine_path.read_text(encoding="utf-8").splitlines()
-    assert len(q_lines) == 5
+    assert [q.line_number for q in first] == expected_bad_line_numbers
+    assert second == first
+    q_records = [
+        json.loads(line)
+        for line in graph.quarantine_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [rec["line_number"] for rec in q_records] == expected_bad_line_numbers
+    assert [rec["digest"] for rec in q_records] == [q.digest for q in first]
 
 
 def test_cli_discovery_and_end_to_end_subcommands(

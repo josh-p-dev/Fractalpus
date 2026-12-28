@@ -162,23 +162,23 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "allow_overrides": [],
     },
     "shift_budgets": {
-        "yellow_steps": 200,
-        "red_steps": 270,
-        "yellow_turns": 38,
-        "red_turns": 50,
+        "yellow_steps": 180,
+        "red_steps": 250,
+        "yellow_turns": 36,
+        "red_turns": 48,
         "yellow_context_pct": 0.32,
         "red_context_pct": 0.40,
         "context_window_tokens": 1_000_000,
         "yellow_age_hours": 4.0,
         "red_age_hours": 8.0,
-        "yellow_transcript_mb": 4.0,
-        "red_transcript_mb": 8.0,
+        "yellow_transcript_mb": 1.5,
+        "red_transcript_mb": 2.5,
         "pcp_rotation_compactions": 1,
         "red_compactions": 1,
-        "max_pcp_chars": 8192,
-        "max_single_pin_chars": 400,
-        "max_pins_block_chars": 1600,
-        "max_current_chars": 4096,
+        "max_pcp_chars": 16384,
+        "max_single_pin_chars": 800,
+        "max_pins_block_chars": 3200,
+        "max_current_chars": 8192,
     },
     "operational_caps": copy.deepcopy(DEFAULT_OPERATIONAL_CAPS),
     "paths": {
@@ -249,7 +249,7 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "l2_enforce_mode": "strict",
     },
     "adaptive_topology": {
-        "sniper_max_files": 10,
+        "sniper_max_files": 20,
         "direct_l1_cos_ops": True,
     },
     "antigravity_project_id": "",
@@ -267,22 +267,22 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
     "chief_of_staff": {
         "enabled": True,
         "role": "chief_of_staff",
-        "default_model_tier": "worker",
+        "default_model_tier": "l1",
         "allow_at_levels": ["L0", "L1", "L2", "L3"],
     },
     "supervisor": {
         "enabled": True,
         "stall_seconds": 420,
         "loop_threshold": 3,
-        "max_restarts": 1,
+        "max_restarts": 10,
         "restart_policy": "one_for_one",
         "auto_escalate_model": True,
     },
     "graveyard": {
         "enabled": True,
         "path": ".ops/graveyard.jsonl",
-        "inject_max_scars": 3,
-        "inject_max_chars": 800,
+        "inject_max_scars": 32,
+        "inject_max_chars": 16384,
         "require_receipt_verified": True,
     },
     "contract_lock": {
@@ -2631,6 +2631,188 @@ def validate_effective_config(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# Repo-specific, machine-local, private, and opt-in keys excluded when comparing
+# plugin defaults (`fractalpus.config.json`) against a host repo override (`.ops/fractalpus.json`).
+REPO_SPECIFIC_PARITY_EXCLUDED_KEYS: tuple[str, ...] = (
+    "$schema",
+    "antigravity_project_id",
+    "auto_upgrade",
+    "banned_models.allow_overrides",
+    "banned_models.mode",
+    "communication_profile",
+    "federation",
+    "github.peer_swarms",
+    "github.repo",
+    "jev.live_hooks",
+    "models.peer_sniper_enabled",
+    "paths.ops_runtime_dir",
+    "paths.shifts_dir",
+    "paths.worktree_root",
+    "peer_reviewers",
+    "planning.require_issue_plan",
+    "release_train",
+    "shift_budgets.red_age_hours",
+    "shift_budgets.yellow_age_hours",
+    "standing_authority",
+    "topology.allowed_coordinator_edit_globs",
+    "topology.direct_l1_cos_ops",
+)
+
+CANONICAL_DEFAULT_INVARIANTS: dict[str, Any] = {
+    "chief_of_staff.default_model_tier": "l1",
+    "embedded_llm.fast_provider_sort": "price",
+    "evolution.sleep_autophagy": False,
+    "shift_budgets.max_current_chars": 8192,
+    "shift_budgets.max_pcp_chars": 16384,
+    "shift_budgets.max_pins_block_chars": 3200,
+    "shift_budgets.max_single_pin_chars": 800,
+    "shift_budgets.pcp_rotation_compactions": 1,
+    "shift_budgets.red_steps": 250,
+    "shift_budgets.red_transcript_mb": 2.5,
+    "shift_budgets.red_turns": 48,
+    "shift_budgets.yellow_steps": 180,
+    "shift_budgets.yellow_transcript_mb": 1.5,
+    "shift_budgets.yellow_turns": 36,
+    "topology.l2_enforce_mode": "strict",
+    "topology.sniper_max_files": 20,
+}
+
+
+def _get_nested_value(data: dict[str, Any], dotted_key: str) -> tuple[bool, Any]:
+    cur: Any = data
+    for part in dotted_key.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return False, None
+        cur = cur[part]
+    return True, cur
+
+
+def _is_parity_excluded(dotted_key: str, excluded_prefixes: tuple[str, ...]) -> bool:
+    for prefix in excluded_prefixes:
+        if dotted_key == prefix or dotted_key.startswith(prefix + "."):
+            return True
+    return False
+
+
+def _flatten_shared_leaves(
+    default_cfg: dict[str, Any],
+    reference_cfg: dict[str, Any],
+    excluded_prefixes: tuple[str, ...],
+    prefix: str = "",
+) -> tuple[list[dict[str, Any]], int, int]:
+    drifts: list[dict[str, Any]] = []
+    checked = 0
+    excluded = 0
+    for key in sorted(set(default_cfg.keys()) & set(reference_cfg.keys())):
+        dotted = f"{prefix}.{key}" if prefix else key
+        if _is_parity_excluded(dotted, excluded_prefixes):
+            excluded += 1
+            continue
+        def_val = default_cfg[key]
+        ref_val = reference_cfg[key]
+        if isinstance(def_val, dict) and isinstance(ref_val, dict):
+            sub_drifts, sub_checked, sub_excluded = _flatten_shared_leaves(
+                def_val, ref_val, excluded_prefixes, dotted
+            )
+            drifts.extend(sub_drifts)
+            checked += sub_checked
+            excluded += sub_excluded
+            continue
+        # Skip prose rationale and environment-specific glob extensions inside gear definitions.
+        if dotted.startswith("gears.") and (
+            dotted.endswith(".rationale")
+            or dotted.endswith(".shift_up_when.risk_globs")
+            or dotted.endswith(".intelligence_range")
+            or dotted.endswith(".models.native_verifier")
+        ):
+            excluded += 1
+            continue
+        checked += 1
+        if def_val != ref_val:
+            drifts.append(
+                {
+                    "key": dotted,
+                    "kind": "reference_drift",
+                    "default": def_val,
+                    "expected": ref_val,
+                }
+            )
+    return drifts, checked, excluded
+
+
+def check_config_defaults_parity(
+    default_cfg: dict[str, Any],
+    reference_cfg: dict[str, Any] | None = None,
+    *,
+    excluded_prefixes: tuple[str, ...] = REPO_SPECIFIC_PARITY_EXCLUDED_KEYS,
+) -> dict[str, Any]:
+    """Detect drifted or stale defaults in `fractalpus.config.json`.
+
+    Validates canonical non-repo-specific default invariants (including uncapped
+    OpenRouter routing) and, when `reference_cfg` is provided, checks shared
+    non-excluded leaf values against the reference config.
+    """
+    drifts: list[dict[str, Any]] = []
+    checked = 0
+    excluded = 0
+
+    for dotted, expected in sorted(CANONICAL_DEFAULT_INVARIANTS.items()):
+        checked += 1
+        found, actual = _get_nested_value(default_cfg, dotted)
+        if not found or actual != expected:
+            drifts.append(
+                {
+                    "key": dotted,
+                    "kind": "stale_invariant",
+                    "default": actual if found else "<missing>",
+                    "expected": expected,
+                }
+            )
+
+    for llm_key in ("embedded_llm.default_model", "embedded_llm.fast_model"):
+        checked += 1
+        found, actual = _get_nested_value(default_cfg, llm_key)
+        if not found or not isinstance(actual, str) or not actual.endswith(":floor"):
+            drifts.append(
+                {
+                    "key": llm_key,
+                    "kind": "missing_floor_routing",
+                    "default": actual if found else "<missing>",
+                    "expected": "*:floor",
+                }
+            )
+
+    checked += 1
+    found_budget, budget_val = _get_nested_value(default_cfg, "embedded_llm.daily_budget_usd")
+    if found_budget and (
+        isinstance(budget_val, bool)
+        or (isinstance(budget_val, (int, float)) and budget_val < 1000.0)
+    ):
+        drifts.append(
+            {
+                "key": "embedded_llm.daily_budget_usd",
+                "kind": "invented_budget_cap",
+                "default": budget_val,
+                "expected": ">= 1000.0 (uncapped)",
+            }
+        )
+
+    if reference_cfg is not None:
+        ref_drifts, ref_checked, ref_excluded = _flatten_shared_leaves(
+            default_cfg, reference_cfg, excluded_prefixes
+        )
+        drifts.extend(ref_drifts)
+        checked += ref_checked
+        excluded += ref_excluded
+
+    return {
+        "ok": len(drifts) == 0,
+        "drifts": drifts,
+        "checked_keys": checked,
+        "excluded_count": excluded,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -2654,11 +2836,42 @@ def main(argv: list[str] | None = None) -> int:
         help="Emit compact single-line summary output.",
     )
     parser.add_argument(
+        "--check-parity",
+        action="store_true",
+        help="Validate plugin default config parity invariants and exit non-zero on drift.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit compact sorted JSON when used with --summary.",
+        help="Emit compact sorted JSON when used with --summary or --check-parity.",
     )
     args = parser.parse_args(argv)
+    if args.check_parity:
+        plugin_root = resolve_plugin_root()
+        default_cfg = _read_json_dict(plugin_root / "fractalpus.config.json")
+        repo_root = find_repo_root(args.cwd) if args.cwd is not None else find_repo_root()
+        ref_cfg: dict[str, Any] | None = None
+        if repo_root is not None:
+            cand = _read_json_dict(repo_root / ".ops" / "fractalpus.json")
+            if cand:
+                ref_cfg = cand
+        report = check_config_defaults_parity(default_cfg, ref_cfg)
+        if args.json:
+            emit_summary(report)
+        else:
+            if report["ok"]:
+                print(
+                    f"PASS: config defaults parity clean "
+                    f"(checked={report['checked_keys']}, excluded={report['excluded_count']})"
+                )
+            else:
+                print(f"FAIL: config defaults parity drift ({len(report['drifts'])} issue(s)):")
+                for d in report["drifts"]:
+                    print(
+                        f"  [{d['kind']}] {d['key']}: "
+                        f"default={d['default']!r} expected={d['expected']!r}"
+                    )
+        return 0 if report["ok"] else 1
     if args.summary:
         cfg = load_config(cwd=args.cwd)
         overrides = collect_config_overrides(cwd=args.cwd)

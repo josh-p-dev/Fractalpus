@@ -283,7 +283,9 @@ class TestScarRelevanceGate:
         assert "BUS_LAUNCH_RACE" in included_ids
         assert "SEMVER_V3_4_0" not in included_ids
 
-    def test_local_only_enforces_zero_network_invariant(self, tmp_path: Path) -> None:
+    def test_local_only_enforces_zero_network_invariant(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         cone = self._make_bus_cone(tmp_path)
         relevant = ScarCandidate(
             scar_id="BUS_LAUNCH_RACE",
@@ -293,9 +295,11 @@ class TestScarRelevanceGate:
         )
         called = {"count": 0}
 
-        def _spy_scorer(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        def _spy_ask_pack(*_args: Any, **_kwargs: Any) -> Any:
             called["count"] += 1
-            return {"score": 0.99, "call_id": "jev-should-not-run"}
+            raise AssertionError("network ask_pack must not be called in local_only mode")
+
+        monkeypatch.setattr("fractalpus.jev_adapter.ask_pack", _spy_ask_pack)
 
         res = gate_scars_for_cone(
             (relevant,),
@@ -303,9 +307,10 @@ class TestScarRelevanceGate:
             decision="fix launch_worker",
             enable_jev=True,
             processing="local_only",
-            jev_scorer=_spy_scorer,
+            jev_scorer=None,
         )
         assert called["count"] == 0
+        assert res.s1_status == "skipped_local_only"
         assert tuple(res.jev_call_ids) == ()
         assert res.jev_live_verified is False
 
@@ -314,6 +319,11 @@ class TestScarRelevanceGate:
     ) -> None:
         monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
         monkeypatch.delenv("JEV_API_KEY", raising=False)
+
+        def _offline_ask_pack(*_args: Any, **_kwargs: Any) -> Any:
+            raise OSError("offline")
+
+        monkeypatch.setattr("fractalpus.jev_adapter.ask_pack", _offline_ask_pack)
 
         cone = self._make_bus_cone(tmp_path)
         relevant = ScarCandidate(
@@ -658,9 +668,14 @@ class TestConeContextInvariants:
         assert ready_slice.status == "ready"
         assert len(ready_slice.signals) >= 1
 
-        # 2. partial: e.g. offline Jev on scars + ast_cone produces partial with signals
+        # 2. partial: offline Jev on scars + ast_cone produces partial with signals
         monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
         monkeypatch.delenv("JEV_API_KEY", raising=False)
+
+        def _offline_ask_pack(*_args: Any, **_kwargs: Any) -> Any:
+            raise OSError("offline")
+
+        monkeypatch.setattr("fractalpus.jev_adapter.ask_pack", _offline_ask_pack)
         partial_slice = build_cone_context(
             ContextNeedV1(
                 decision="inspect run_pipeline",

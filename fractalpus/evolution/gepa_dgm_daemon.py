@@ -1181,6 +1181,98 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
     total_cost_usd = float(loop_report.total_est_cost_usd)
 
     for idx, outcome in enumerate(loop_report.outcomes):
+        # Short-circuit unevaluated / duplicate-skip / rail-blocked outcomes BEFORE
+        # scoring, updating the e-value gate, promoting, or writing to the leaderboard.
+        if (
+            not outcome.evaluated
+            or outcome.verdict
+            in {
+                "ARCHIVE_DUPLICATE_SKIP",
+                "DUPLICATE_SKIPPED",
+                "DUPLICATE_REJECTED_SKIP",
+                "IMMUTABLE_RAIL_BLOCK",
+            }
+        ):
+            receipt_id = f"evo-{uuid.uuid4().hex[:12]}"
+            ts = utc_now_iso()
+            mutation_op = f"gepa_dgm:{outcome.artifact_kind}"
+            cand_cost = round(float(outcome.est_cost_usd), 10)
+            deltas = _compute_metric_deltas(outcome, config.baseline_receipt)
+            if outcome.verdict == "IMMUTABLE_RAIL_BLOCK":
+                verdict = "REJECT"
+                violation_type = "immutable_rail_violation"
+                reason = (
+                    ",".join(outcome.firewall_violations)
+                    if outcome.firewall_violations
+                    else "immutable_rails_failed"
+                )
+                rejected_count += 1
+            elif outcome.verdict in {"DUPLICATE_REJECTED_SKIP", "DUPLICATE_SKIPPED"}:
+                verdict = "REJECT"
+                violation_type = "duplicate_rejected_patch"
+                reason = "duplicate_rejected_patch_hash"
+                rejected_count += 1
+            else:
+                verdict = "DEFER"
+                violation_type = "none"
+                reason = (
+                    "archive_duplicate_skip"
+                    if outcome.verdict == "ARCHIVE_DUPLICATE_SKIP"
+                    else f"unevaluated_outcome:{outcome.verdict}"
+                )
+                deferred_count += 1
+            receipt = EvolutionLedgerReceipt(
+                schema_version=SCHEMA_VERSION,
+                receipt_id=receipt_id,
+                candidate_id=outcome.candidate_id,
+                parent_id=outcome.parent_id,
+                generation=outcome.generation,
+                mutation_operator=mutation_op,
+                verdict=verdict,
+                e_value=outcome.e_value,
+                e_value_threshold=config.e_value_threshold,
+                immutable_rails_ok=rails_summary.ok and not outcome.firewall_violations,
+                immutable_rails_passed=rails_summary.passed,
+                immutable_rails_total=rails_summary.total,
+                metric_deltas=deltas,
+                cost_usd=cand_cost,
+                target_path=outcome.target_path,
+                artifact_kind=outcome.artifact_kind,
+                patch_sha256=outcome.patch_sha256,
+                jev_call_id=outcome.jev_call_id,
+                jev_evidence_class=outcome.jev_evidence_class,
+                jev_model=outcome.jev_model,
+                jev_pricing_basis="skipped_unevaluated",
+                pr_action="skipped",
+                pr_url=None,
+                staged_packet_path=None,
+                reason=reason,
+                timestamp_utc=ts,
+            )
+            append_jsonl_locked(
+                ledger_path,
+                receipt.to_dict(),
+                idempotency_key=f"evo:{receipt.receipt_id}",
+            )
+            # Only write to the negative ledger for DUPLICATE_REJECTED_SKIP / AUTO_REVERT
+            # (NEVER blacklist ARCHIVE_DUPLICATE_SKIP!).
+            if outcome.verdict in {"DUPLICATE_REJECTED_SKIP", "AUTO_REVERT"}:
+                _record_negative_ledger_v2(
+                    negative_ledger_path,
+                    outcome=outcome,
+                    daemon_verdict=verdict,
+                    violation_type=violation_type,
+                    reason=reason,
+                    evidence={
+                        "immutable_rails_ok": rails_summary.ok and not outcome.firewall_violations,
+                        "contamination_clean": True,
+                        "max_jaccard": 0.0,
+                        "e_value": outcome.e_value,
+                    },
+                )
+            receipts.append(receipt)
+            continue
+
         jev_score = score_candidate_with_jev(
             outcome,
             live_jev=config.live_jev and not config.dry_run,

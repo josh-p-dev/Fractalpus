@@ -68,8 +68,95 @@ _PROHIBITION_CUE_RE = re.compile(
     r"\b(?:avoid|never|ban|banned|forbid|forbidden|do\s+not|don't|disallow|disallowed|prohibit|prohibited|must\s+not|no)\b",
     re.IGNORECASE,
 )
+_POSITIVE_RECOMMENDATION_CUE_RE = re.compile(
+    r"^\s*(?:use|prefer|replace\s+with|switch\s+to|migrate\s+to)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_SPLIT_RE = re.compile(r"[.!?;:\n]+")
+_SHA256_HEX_RE = re.compile(r"^(?:sha256:)?[0-9a-fA-F]{64}$")
+_RECEIPT_EXIT_RE = re.compile(r"\b(?:exit|rc|returncode)\s*[:=]?\s*[1-9]\d*\b", re.IGNORECASE)
+_RECEIPT_CMD_FAIL_RE = re.compile(
+    r"\b(?:failed|failure|error|traceback|assertionerror|pytest|ruff|mypy|p0|p1)\b",
+    re.IGNORECASE,
+)
+_RECEIPT_JSON_KEY_HINTS = ("exit", "status", "error", "sha256", "receipt", "cmd", "command")
+_FILENAME_TUPLE_ITEM_RE = re.compile(r"^[a-zA-Z0-9_.\-/]+$")
 _TREG_MIN_FIRINGS = 10
 _TREG_MAX_OVERRIDE_RATIO = 0.15
+
+
+def _is_valid_sha256_digest(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA256_HEX_RE.match(value.strip()))
+
+
+def _is_valid_receipt_value(val: str) -> bool:
+    s = str(val or "").strip()
+    if not s:
+        return False
+    if _SHA256_HEX_RE.match(s):
+        return True
+    if s.startswith("{"):
+        try:
+            parsed = json.loads(s)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            if any(
+                any(hint in str(k).lower() for hint in _RECEIPT_JSON_KEY_HINTS)
+                for k in parsed.keys()
+            ):
+                return True
+    try:
+        if len(s) < 1024 and Path(s).is_file():
+            return True
+    except (OSError, ValueError):
+        pass
+    if _RECEIPT_EXIT_RE.search(s) or _RECEIPT_CMD_FAIL_RE.search(s):
+        return True
+    return False
+
+
+def _has_valid_v2_receipt_provenance(rec: dict[str, Any]) -> bool:
+    """Validate v2 scar receipt provenance consistently with scar_store._is_active_verified_scar."""
+    if "falsifying_receipt_sha256" in rec and rec["falsifying_receipt_sha256"] is not None:
+        return _is_valid_sha256_digest(rec["falsifying_receipt_sha256"])
+
+    is_v2_verified = (
+        str(rec.get("trust_tier") or "").strip().lower() == "receipt_verified"
+        or rec.get("receipt_verified") is True
+        or str(rec.get("schema_version") or "").strip().startswith("2")
+    )
+    if not is_v2_verified:
+        return True
+
+    receipt_items: list[str] = []
+    for k in ("falsifying_receipt", "falsified_by"):
+        v = rec.get(k)
+        if isinstance(v, str) and v.strip():
+            receipt_items.append(v.strip())
+        elif isinstance(v, list):
+            for item in v:
+                if isinstance(item, str) and item.strip():
+                    receipt_items.append(item.strip())
+    if not receipt_items:
+        return False
+    return any(_is_valid_receipt_value(item) for item in receipt_items)
+
+
+def _parse_filename_tuple_literal(literal: str, tags: tuple[str, ...]) -> tuple[str, ...] | None:
+    """Detect ssot_drift comma-joined sorted filename-tuple literals."""
+    if "," not in literal:
+        return None
+    parts = [p.strip() for p in literal.split(",") if p.strip()]
+    if len(parts) < 2:
+        return None
+    if "filename_tuple" in tags:
+        return tuple(sorted(set(parts)))
+    if len(parts) >= 3 and parts == sorted(set(parts)) and all(
+        _FILENAME_TUPLE_ITEM_RE.match(p) and ("." in p or "/" in p) for p in parts
+    ):
+        return tuple(parts)
+    return None
 
 
 def _safe_nonneg_int(value: Any, default: int = 0) -> int:
@@ -408,13 +495,24 @@ def _infer_ast_predicate(
         return "call:eval", "eval("
     if re.search(r"\bexec\s*\(", text):
         return "call:exec", "exec("
-    imp_match = _IMPORT_TEXT_RE.search(text)
-    if imp_match:
-        if require_prohibition_for_import and not _PROHIBITION_CUE_RE.search(text):
-            return None, ""
-        mod = imp_match.group(1) or imp_match.group(2)
-        if mod:
-            return f"import:{mod}", f"import {mod}"
+    if require_prohibition_for_import:
+        for clause in _CLAUSE_SPLIT_RE.split(text):
+            imp_match = _IMPORT_TEXT_RE.search(clause)
+            if not imp_match:
+                continue
+            if _POSITIVE_RECOMMENDATION_CUE_RE.search(clause):
+                continue
+            if not _PROHIBITION_CUE_RE.search(clause):
+                continue
+            mod = imp_match.group(1) or imp_match.group(2)
+            if mod:
+                return f"import:{mod}", f"import {mod}"
+    else:
+        imp_match = _IMPORT_TEXT_RE.search(text)
+        if imp_match:
+            mod = imp_match.group(1) or imp_match.group(2)
+            if mod:
+                return f"import:{mod}", f"import {mod}"
     return None, ""
 
 
@@ -587,10 +685,18 @@ def compile_astra_findings(
             if not pattern:
                 pattern = ast_predicate
         else:
-            inferred_pred, inferred_pat = _infer_ast_predicate(
-                combined_text,
-                require_prohibition_for_import=True,
-            )
+            inferred_pred: str | None = None
+            inferred_pat = ""
+            if explicit_pattern and kind != "regex":
+                inferred_pred, inferred_pat = _infer_ast_predicate(
+                    explicit_pattern,
+                    require_prohibition_for_import=False,
+                )
+            if inferred_pred is None:
+                inferred_pred, inferred_pat = _infer_ast_predicate(
+                    combined_text,
+                    require_prohibition_for_import=(explicit_kind != "ast"),
+                )
             if inferred_pred is not None and kind != "regex":
                 ast_predicate = inferred_pred
                 kind = "ast"
@@ -854,6 +960,8 @@ def compile_graveyard_scars(
         trust_tier_norm = str(merged.get("trust_tier") or "").strip().lower()
         if trust_tier_norm == "unverified_note" or merged.get("receipt_verified") is False:
             continue
+        if not _has_valid_v2_receipt_provenance(merged):
+            continue
 
         status_raw = merged.get("status")
         if isinstance(status_raw, str):
@@ -985,15 +1093,22 @@ def compile_graveyard_scars(
                 )
                 file_globs = filtered_globs if filtered_globs else file_globs
 
-            is_url = "url" in tags or literal.startswith(("http://", "https://"))
-            pattern = _build_ssot_literal_regex(literal, is_url=is_url)
-            if not _is_valid_regex(pattern):
-                malformed_skipped += 1
-                continue
+            filename_tuple = _parse_filename_tuple_literal(literal, tags)
+            if filename_tuple is not None:
+                ast_predicate = f"string_collection:{','.join(filename_tuple)}"
+                pattern = literal
+                kind = "ast"
+                exclude_comments = True
+            else:
+                is_url = "url" in tags or literal.startswith(("http://", "https://"))
+                pattern = _build_ssot_literal_regex(literal, is_url=is_url)
+                if not _is_valid_regex(pattern):
+                    malformed_skipped += 1
+                    continue
 
-            ast_predicate = None
-            kind = "regex"
-            exclude_comments = True
+                ast_predicate = None
+                kind = "regex"
+                exclude_comments = True
         else:
             # Non-ssot_drift v2.0 scars (e.g. cement_test / astra prose scars):
             # Never emit raw file paths or prose as regexes; only accept deterministic AST predicates.
@@ -1293,6 +1408,27 @@ def _evaluate_ast_predicate(
                             f"Disallowed from-import '{mod}'",
                         )
                     )
+        return hits
+
+    if pred.startswith("string_collection:"):
+        raw_items = pred[len("string_collection:") :].strip()
+        target_items = tuple(sorted({p.strip() for p in raw_items.split(",") if p.strip()}))
+        if not target_items:
+            return hits
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+                if all(
+                    isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    for elt in node.elts
+                ):
+                    distinct = tuple(sorted({elt.value for elt in node.elts}))
+                    if distinct == target_items:
+                        hits.append(
+                            (
+                                getattr(node, "lineno", 1),
+                                f"Duplicated string collection ({', '.join(target_items)})",
+                            )
+                        )
         return hits
 
     if pred.startswith("call:"):

@@ -35,6 +35,7 @@ from fractalpus.arena.frontier_tasks import (
     get_axis_names,
 )
 from fractalpus.arena.pareto_archive import (
+    DuplicateContentError,
     ParetoArchive,
     ParetoArchiveNode,
     ParetoMetrics,
@@ -505,13 +506,24 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
     negative_ledger_path = work_dir / "negative_ledger.jsonl"
     receipt_ledger_path = work_dir / "jev_receipts.jsonl"
 
+    eval_provenance = "real" if config.evaluator is not None else "synthetic"
+
+    def _node_eval_provenance(node: ParetoArchiveNode) -> str:
+        prov = str(node.metadata.get("eval_provenance", "")).strip()
+        return prov if prov else "synthetic"
+
     archive = ParetoArchive(work_dir, max_archive_size=config.max_archive_size)
     existing_nodes = archive.nodes()
     existing_archive_hashes: dict[str, str] = {
         node.candidate_id: node.patch_sha256 for node in existing_nodes
     }
-    existing_archive_content_keys: dict[tuple[str, str, str], str] = {
-        (node.artifact_kind, node.target_path, node.patch_sha256): node.candidate_id
+    existing_archive_content_keys: dict[tuple[str, str, str, str], str] = {
+        (
+            node.artifact_kind,
+            node.target_path,
+            node.patch_sha256,
+            _node_eval_provenance(node),
+        ): node.candidate_id
         for node in existing_nodes
         if node.patch_sha256
     }
@@ -618,26 +630,27 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
         def _resolve_candidate_id(
             cand_id: str,
             patch_sha256: str,
-            content_key: tuple[str, str, str],
+            content_key: tuple[str, str, str, str],
             generation_idx: int,
         ) -> tuple[str | None, str]:
             """Return (resolved_id, skip_id). resolved_id is None if duplicate."""
             if patch_sha256 and content_key in existing_archive_content_keys:
                 return None, existing_archive_content_keys[content_key]
             if cand_id in existing_archive_hashes:
-                if existing_archive_hashes[cand_id] == patch_sha256:
-                    return None, cand_id
                 disambiguated = f"{cand_id}-g{generation_idx}-{patch_sha256[:8]}"
                 suffix_idx = 1
                 while disambiguated in existing_archive_hashes:
-                    if existing_archive_hashes[disambiguated] == patch_sha256:
-                        return None, disambiguated
                     disambiguated = f"{cand_id}-g{generation_idx}-{patch_sha256[:8]}-{suffix_idx}"
                     suffix_idx += 1
                 return disambiguated, ""
             return cand_id, ""
 
-        content_key = (proposal.artifact_kind, proposal.target_path, proposal.patch_sha256)
+        content_key = (
+            proposal.artifact_kind,
+            proposal.target_path,
+            proposal.patch_sha256,
+            eval_provenance,
+        )
         effective_candidate_id, dup_id = _resolve_candidate_id(
             proposal.proposal_id,
             proposal.patch_sha256,
@@ -664,7 +677,12 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
         raw_e_value = comparison.get("e_value")
         e_value = None if raw_e_value is None else float(raw_e_value)
         pareto_metrics = receipt_to_pareto_metrics(cand_receipt, char_budget_delta=proposal.char_budget_delta)
-        node_meta = {"e_value": e_value, "verdict": verdict, "receipt_sha256": cand_receipt.receipt_sha256}
+        node_meta = {
+            "e_value": e_value,
+            "verdict": verdict,
+            "receipt_sha256": cand_receipt.receipt_sha256,
+            "eval_provenance": eval_provenance,
+        }
 
         if verdict == "AUTO_REVERT":
             node_status = "auto_reverted"
@@ -682,7 +700,12 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
                 node.candidate_id: node.patch_sha256 for node in refreshed_pre
             }
             existing_archive_content_keys = {
-                (node.artifact_kind, node.target_path, node.patch_sha256): node.candidate_id
+                (
+                    node.artifact_kind,
+                    node.target_path,
+                    node.patch_sha256,
+                    _node_eval_provenance(node),
+                ): node.candidate_id
                 for node in refreshed_pre
                 if node.patch_sha256
             }
@@ -708,9 +731,19 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
                     candidate_id=effective_candidate_id, parent_id=parent_id, artifact_kind=proposal.artifact_kind,
                     target_path=proposal.target_path, patch_sha256=proposal.patch_sha256, metrics=pareto_metrics,
                     status=node_status, jev_call_id=refl.call_id, rationale=proposal.rationale,
-                    generation=gen, metadata=node_meta,
+                    generation=gen, metadata=node_meta, dedup_content_key=content_key,
                 )
                 inserted = True
+            except DuplicateContentError as exc:
+                duplicate_skipped_count += 1
+                outcomes.append(
+                    _make_outcome(
+                        "ARCHIVE_DUPLICATE_SKIP",
+                        evaluated=False,
+                        candidate_id=exc.existing_candidate_id or effective_candidate_id,
+                    )
+                )
+                break
             except ValueError as exc:
                 if "Duplicate candidate_id in archive" not in str(exc):
                     raise
@@ -719,7 +752,12 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
                     node.candidate_id: node.patch_sha256 for node in refreshed_nodes
                 }
                 existing_archive_content_keys = {
-                    (node.artifact_kind, node.target_path, node.patch_sha256): node.candidate_id
+                    (
+                        node.artifact_kind,
+                        node.target_path,
+                        node.patch_sha256,
+                        _node_eval_provenance(node),
+                    ): node.candidate_id
                     for node in refreshed_nodes
                     if node.patch_sha256
                 }

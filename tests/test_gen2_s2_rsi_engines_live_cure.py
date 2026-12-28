@@ -369,7 +369,7 @@ def test_extract_io_vectors_v2_and_fail_closed_equivalence() -> None:
         "cwd_rel": ".",
         "status": "ok",
         "exit_code": 0,
-        "fingerprint": "fp-abc123",
+        "stdout_sha256": "deadbeef",
         "metadata": {"trace_kind": "shell", "stdout_sha256": "deadbeef", "exit_code": 0},
     }
     vectors = _extract_io_vectors(v2_row, [v2_row])
@@ -383,7 +383,7 @@ def test_extract_io_vectors_v2_and_fail_closed_equivalence() -> None:
         assert forbidden_key not in vec["input"].get("metadata", {})
     assert vec["output"]["status"] == "ok"
     assert vec["output"]["exit_code"] == 0
-    assert vec["output"]["fingerprint"] == "fp-abc123"
+    assert vec["output"]["stdout_sha256"] == "deadbeef"
     assert "candidate_output" not in vec
 
     # PreToolUse and outcome-free records must be rejected.
@@ -799,6 +799,7 @@ def test_antibody_compiler_candidate_treg_prose_globs_nested_id_and_malformed_co
             "antibody_state": "active",
             "trust_tier": "receipt_verified",
             "receipt_verified": True,
+            "falsifying_receipt_sha256": "a" * 64,
             "created_at": "2026-05-01T00:00:00Z",
         },
         {
@@ -807,6 +808,7 @@ def test_antibody_compiler_candidate_treg_prose_globs_nested_id_and_malformed_co
             "antibody_state": "active",
             "trust_tier": "receipt_verified",
             "receipt_verified": True,
+            "falsifying_receipt_sha256": "b" * 64,
             "created_at": "2026-05-01T00:00:00Z",
         },
         # P1 #10: Positive remediation prose must NOT become forbidden import:pathlib
@@ -816,6 +818,7 @@ def test_antibody_compiler_candidate_treg_prose_globs_nested_id_and_malformed_co
             "antibody_state": "active",
             "trust_tier": "receipt_verified",
             "receipt_verified": True,
+            "falsifying_receipt_sha256": "c" * 64,
             "created_at": "2026-05-01T00:00:00Z",
         },
         # P2 #11: Repeated rule IDs union file_globs
@@ -887,3 +890,436 @@ def test_antibody_compiler_candidate_treg_prose_globs_nested_id_and_malformed_co
     graveyard_rev.write_text("\n".join(json.dumps(r) for r in rows_rev) + "\n", encoding="utf-8")
     compiled_rev = compile_graveyard_scars(graveyard_rev, now=now)
     assert set(compiled_rev.active_rules[0].file_globs) == {"src/*.py", "lib/*.py"}
+
+
+# ---------------------------------------------------------------------------
+# Astra Pass-2 Counterexample Regressions: 9 P1s + 1 P2 (#3607)
+# ---------------------------------------------------------------------------
+
+
+def _make_frontier_receipt(score: float, *, latency: float = 80.0, cost: float = 0.0) -> Any:
+    from fractalpus.arena.frontier_tasks import (
+        FrontierAxisResult,
+        FrontierSuiteReceipt,
+        SCHEMA_VERSION as FRONTIER_SCHEMA_VERSION,
+    )
+    from fractalpus.rsi._io import utc_now_iso
+
+    axes = [
+        FrontierAxisResult(
+            axis_id=aid,
+            axis_name=name,
+            passed=score >= 0.5,
+            score=score,
+            latency_ms=latency,
+            cost_usd=cost,
+            critical_ok=score >= 0.3,
+            metrics={"test": True},
+        )
+        for aid, name in (
+            (1, "polyglot_swe"),
+            (2, "ghost_hands_smartscripts"),
+            (3, "anti_fossilization_cellular"),
+        )
+    ]
+    return FrontierSuiteReceipt(
+        schema_version=FRONTIER_SCHEMA_VERSION,
+        target_root=".",
+        evaluated_utc=utc_now_iso(),
+        axes=axes,
+        composite_pareto_score=score * 10.0,
+        all_critical_ok=all(a.critical_ok for a in axes),
+        total_latency_ms=sum(a.latency_ms for a in axes),
+        total_cost_usd=sum(a.cost_usd for a in axes),
+    )
+
+
+def test_p1_1_daemon_duplicate_proposal_promotes_once_no_blacklist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.evolution.gepa_dgm_daemon import EvolutionDaemonConfig, run_evolution_daemon
+    from fractalpus.rsi._io import read_jsonl_safe
+
+    ops_dir = tmp_path / ".ops"
+    state_dir = ops_dir / "evolution_daemon"
+    ledger_path = ops_dir / "evolution_daemon_ledger.jsonl"
+    after_text = "guidance: promote once, skip duplicate cleanly\n"
+    prop = _make_stub_proposal(proposal_id="prop-daemon-dup", after_text=after_text)
+
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", lambda *a, **kw: prop)
+
+    base_receipt = _make_frontier_receipt(0.60, latency=100.0, cost=0.05)
+    fav_receipt = _make_frontier_receipt(0.95, latency=50.0, cost=0.01)
+
+    cfg = EvolutionDaemonConfig(
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        state_dir=state_dir,
+        ledger_path=ledger_path,
+        generations=1,
+        e_value_threshold=1.0,
+        dry_run=True,
+        no_jev=True,
+        evaluator=lambda *a, **kw: fav_receipt,
+        baseline_receipt=base_receipt,
+        rails_checker=lambda: {"ok": True, "passed": 5, "total": 5, "details": {}},
+        target_path="pcp/roles/builder.md",
+        candidate_after_texts=(after_text,),
+        candidate_paired_samples=(
+            tuple({"baseline_score": 0.6, "candidate_score": 0.95} for _ in range(12)),
+        ),
+    )
+
+    first = run_evolution_daemon(cfg)
+    second = run_evolution_daemon(cfg)
+
+    assert first.promoted_count == 1
+    assert second.promoted_count == 0
+    assert second.deferred_count == 1
+    assert second.receipts[0].verdict == "DEFER"
+    assert second.receipts[0].reason == "archive_duplicate_skip"
+
+    lb_entries = read_jsonl_safe(state_dir / "pareto_leaderboard.jsonl")
+    assert len(lb_entries) == 1
+
+    neg_entries = read_jsonl_safe(state_dir / "negative_ledger.jsonl")
+    assert all(e.get("patch_sha256") != prop.patch_sha256 for e in neg_entries)
+
+
+def test_p1_2_atomic_content_dedup_under_archive_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.arena.pareto_archive import DuplicateContentError
+
+    work_dir = tmp_path / "gepa_atomic_lock_dedup"
+    same_text = "guidance: race between pre-check refresh and lock acquisition\n"
+    prop = _make_stub_proposal(proposal_id="prop-writer-b", after_text=same_text)
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", lambda *a, **kw: prop)
+
+    real_add_node = ParetoArchive.add_node
+    race_state = {"injected": False}
+
+    def _interleaved_add_node(self: ParetoArchive, *args: Any, **kwargs: Any) -> Any:
+        if not race_state["injected"]:
+            race_state["injected"] = True
+            rival_kwargs = dict(kwargs)
+            rival_kwargs["candidate_id"] = "prop-writer-a"
+            rival_kwargs["rationale"] = "writerA won lock before writerB"
+            real_add_node(self, *args, **rival_kwargs)
+        return real_add_node(self, *args, **kwargs)
+
+    monkeypatch.setattr(ParetoArchive, "add_node", _interleaved_add_node)
+
+    report = run_gepa_evolve_loop(
+        GepaEvolveConfig(
+            work_dir=work_dir,
+            repo_root=tmp_path,
+            generations=1,
+            no_jev=True,
+            dry_run=True,
+            target_path="pcp/roles/builder.md",
+            candidate_after_texts=(same_text,),
+        )
+    )
+    assert report.integrity_ok is True
+    assert report.duplicate_skipped_count == 1
+    assert report.outcomes[0].verdict == "ARCHIVE_DUPLICATE_SKIP"
+    assert report.outcomes[0].candidate_id == "prop-writer-a"
+
+    archive = ParetoArchive(work_dir)
+    nodes = archive.nodes()
+    assert len(nodes) == 1
+    assert nodes[0].candidate_id == "prop-writer-a"
+
+    # Direct archive contract raises DuplicateContentError on matching content+provenance key.
+    with pytest.raises(DuplicateContentError) as exc_info:
+        archive.add_node(
+            candidate_id="prop-writer-c",
+            parent_id=None,
+            artifact_kind=prop.artifact_kind,
+            target_path=prop.target_path,
+            patch_sha256=prop.patch_sha256,
+            metrics=nodes[0].metrics,
+            status="archived_frontier",
+            generation=0,
+            metadata={"eval_provenance": "synthetic"},
+            dedup_content_key=(prop.artifact_kind, prop.target_path, prop.patch_sha256, "synthetic"),
+        )
+    assert exc_info.value.existing_candidate_id == "prop-writer-a"
+
+
+def test_p1_3_synthetic_dry_run_does_not_suppress_real_evaluator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work_dir = tmp_path / "gepa_provenance_split"
+    same_text = "guidance: same content evaluated synthetically then with real holdout\n"
+    prop_syn = _make_stub_proposal(proposal_id="prop-syn-1", after_text=same_text)
+    prop_real = _make_stub_proposal(proposal_id="prop-real-2", after_text=same_text)
+
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", lambda *a, **kw: prop_syn)
+    first = run_gepa_evolve_loop(
+        GepaEvolveConfig(
+            work_dir=work_dir,
+            repo_root=tmp_path,
+            generations=1,
+            no_jev=True,
+            dry_run=True,
+            evaluator=None,
+            target_path="pcp/roles/builder.md",
+            candidate_after_texts=(same_text,),
+        )
+    )
+    assert first.outcomes[0].evaluated is True
+    assert ParetoArchive(work_dir).nodes()[0].metadata["eval_provenance"] == "synthetic"
+
+    eval_calls = {"count": 0}
+    real_receipt = _make_frontier_receipt(0.88, latency=70.0, cost=0.01)
+
+    def _custom_eval(*args: Any, **kwargs: Any) -> Any:
+        eval_calls["count"] += 1
+        return real_receipt
+
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", lambda *a, **kw: prop_real)
+    second = run_gepa_evolve_loop(
+        GepaEvolveConfig(
+            work_dir=work_dir,
+            repo_root=tmp_path,
+            generations=1,
+            no_jev=True,
+            dry_run=True,
+            evaluator=_custom_eval,
+            target_path="pcp/roles/builder.md",
+            candidate_after_texts=(same_text,),
+        )
+    )
+    assert eval_calls["count"] >= 1
+    assert second.outcomes[0].evaluated is True
+    assert second.outcomes[0].verdict != "ARCHIVE_DUPLICATE_SKIP"
+    provs = {n.metadata.get("eval_provenance") for n in ParetoArchive(work_dir).nodes()}
+    assert provs == {"synthetic", "real"}
+
+
+def test_p1_4_fingerprint_only_traces_cannot_establish_equivalence() -> None:
+    fp_only = {
+        "tool_name": "run_command",
+        "command_skeleton": "pytest tests/unit",
+        "argv_template": ["pytest", "tests/unit"],
+        "status": "ok",
+        "exit_code": 0,
+        "fingerprint": "fp-only-no-stdout-sha",
+    }
+    vectors = _extract_io_vectors(fp_only, [fp_only])
+    assert vectors == []
+
+    ver = verify_portal_equivalence(recorded_io_vectors=vectors)
+    assert ver.total_vectors == 0
+    assert ver.auto_promoted is False
+    assert ver.promotion_status == "candidate_unverified"
+
+
+def test_p1_5_crystallize_traces_preserves_stdout_sha256_and_rejects_divergence() -> None:
+    from fractalpus.smartscripts.taste_sauce_crystallizer import crystallize_traces
+
+    events = [
+        {
+            "trace_id": "t-div-1",
+            "tool_name": "run_command",
+            "command_skeleton": "python -m tool check",
+            "status": "ok",
+            "exit_code": 0,
+            "stdout_sha256": "aaa111",
+            "result": {"summary": "alpha"},
+            "cost_usd": 1.0,
+            "tokens_total": 5000,
+        },
+        {
+            "trace_id": "t-div-2",
+            "tool_name": "run_command",
+            "command_skeleton": "python -m tool check",
+            "status": "ok",
+            "exit_code": 0,
+            "stdout_sha256": "bbb222",
+            "result": {"summary": "beta"},
+            "cost_usd": 1.0,
+            "tokens_total": 5000,
+        },
+    ]
+
+    report = crystallize_traces(
+        traces_path=None,
+        records=events,
+        min_occurrences=2,
+        offline=True,
+        promote=True,
+        candidate_fn=lambda inp: {"status": "ok", "exit_code": 0, "stdout_sha256": "aaa111", "result": {"summary": "alpha"}},
+    )
+    assert report.auto_promoted_count == 0
+    if report.portals:
+        for portal in report.portals:
+            assert portal["verification"]["auto_promoted"] is False
+
+
+def test_p1_6_hosted_ordinal_score_normalization_and_out_of_range_rejection() -> None:
+    from fractalpus.smartscripts.taste_sauce_crystallizer import partition_step_to_rung
+
+    scalar_one = {
+        "answers": {
+            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
+            "determinism_score": 1,
+            "safety_veto": {"noul": 0.05},
+        }
+    }
+    _, conf_scalar, veto_scalar, unc_scalar = _extract_jev_fields(scalar_one)
+    assert conf_scalar == pytest.approx(0.25)
+    assert veto_scalar is False
+    assert unc_scalar is False
+    assign_scalar = partition_step_to_rung(
+        {"tool_name": "run_command", "command_skeleton": "echo 1"},
+        ask_pack_fn=lambda *a, **kw: {"answer": scalar_one},
+    )
+    assert assign_scalar.gate_decision == "hold"
+
+    dict_one = {
+        "answers": {
+            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
+            "determinism_score": {"score": 1},
+            "safety_veto": {"noul": 0.05},
+        }
+    }
+    _, conf_dict, veto_dict, unc_dict = _extract_jev_fields(dict_one)
+    assert conf_dict == pytest.approx(0.25)
+    assert veto_dict is False
+    assert unc_dict is False
+    assign_dict = partition_step_to_rung(
+        {"tool_name": "run_command", "command_skeleton": "echo 1"},
+        ask_pack_fn=lambda *a, **kw: {"answer": dict_one},
+    )
+    assert assign_dict.gate_decision == "hold"
+
+    invalid_five = {
+        "answers": {
+            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
+            "determinism_score": {"score": 5},
+            "safety_veto": {"noul": 0.05},
+        }
+    }
+    _, conf_inv, _, unc_inv = _extract_jev_fields(invalid_five)
+    assert conf_inv is None
+    assert unc_inv is True
+    assign_inv = partition_step_to_rung(
+        {"tool_name": "run_command", "command_skeleton": "echo 5"},
+        ask_pack_fn=lambda *a, **kw: {"answer": invalid_five},
+    )
+    assert assign_inv.gate_decision == "escalate"
+    assert assign_inv.gate_decision != "act"
+
+
+def test_p1_7_explicit_ast_import_prohibition_catches_from_import_and_cli_exit_1(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    findings_file = tmp_path / "findings.json"
+    findings_file.write_text(
+        json.dumps([{"severity": "P1", "kind": "ast", "anti_pattern": "import telnetlib"}]),
+        encoding="utf-8",
+    )
+    bad_py = tmp_path / "legacy_net.py"
+    bad_py.write_text("from telnetlib import Telnet\n", encoding="utf-8")
+
+    args = argparse.Namespace(
+        json_out=True,
+        repo_root=str(tmp_path),
+        diff_base="origin/main",
+        paths=[str(bad_py)],
+        compile_graveyard=False,
+        graveyard_path=None,
+        findings_json=str(findings_file),
+    )
+    rc = cmd_verify_falsify(args)
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["passed"] is False
+    assert len(payload["findings"]) >= 1
+    assert any(f["file_path"] == "legacy_net.py" for f in payload["findings"])
+
+
+def test_p1_8_clause_scoped_prohibition_vs_positive_remediation(tmp_path: Path) -> None:
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    graveyard = tmp_path / ".ops" / "graveyard.jsonl"
+    graveyard.parent.mkdir(parents=True, exist_ok=True)
+    graveyard.write_text(
+        json.dumps(
+            {
+                "scar_id": "scar-clause-scope",
+                "antibody_state": "active",
+                "trust_tier": "receipt_verified",
+                "receipt_verified": True,
+                "falsifying_receipt_sha256": "d" * 64,
+                "reason": "Avoid hardcoded paths. Use import pathlib instead.",
+                "created_at": "2026-05-01T00:00:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    compiled = compile_graveyard_scars(graveyard, now=now)
+    assert all(r.ast_predicate != "import:pathlib" for r in compiled.active_rules)
+
+
+def test_p1_9_invalid_v2_receipt_provenance_rejected(tmp_path: Path) -> None:
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    graveyard = tmp_path / ".ops" / "graveyard.jsonl"
+    graveyard.parent.mkdir(parents=True, exist_ok=True)
+    graveyard.write_text(
+        json.dumps(
+            {
+                "scar_id": "scar-bad-receipt-sha",
+                "antibody_state": "active",
+                "trust_tier": "receipt_verified",
+                "receipt_verified": True,
+                "falsifying_receipt_sha256": "bad",
+                "reason": "Avoid import pathlib",
+                "created_at": "2026-05-01T00:00:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    compiled = compile_graveyard_scars(graveyard, now=now)
+    assert "scar-bad-receipt-sha" not in {r.rule_id for r in compiled.active_rules}
+
+
+def test_p2_10_filename_tuple_drift_ast_matching(tmp_path: Path) -> None:
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    graveyard = tmp_path / ".ops" / "graveyard.jsonl"
+    graveyard.parent.mkdir(parents=True, exist_ok=True)
+    graveyard.write_text(
+        json.dumps(
+            {
+                "scar_id": "scar-ssot-filename-tuple",
+                "trigger_matcher": "ssot_drift:requirements.txt,setup.cfg,setup.py",
+                "tags": ["ssot_drift"],
+                "reason": "Duplicated packaging filename tuple",
+                "created_at": "2026-05-01T00:00:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    compiled = compile_graveyard_scars(graveyard, now=now)
+    by_id = {r.rule_id: r for r in compiled.active_rules}
+    assert "scar-ssot-filename-tuple" in by_id
+    rule = by_id["scar-ssot-filename-tuple"]
+    assert rule.kind == "ast"
+    assert rule.ast_predicate == "string_collection:requirements.txt,setup.cfg,setup.py"
+
+    sample_py = tmp_path / "pkg_check.py"
+    sample_py.write_text(
+        "A = ('setup.py', 'setup.cfg', 'requirements.txt')\n"
+        "B = ['requirements.txt', 'setup.py', 'setup.cfg']\n"
+        "C = {'setup.cfg', 'setup.py', 'requirements.txt'}\n",
+        encoding="utf-8",
+    )
+    res = evaluate_antibodies([sample_py], compiled.active_rules, repo_root=tmp_path, now=now)
+    hit_lines = sorted(f["line_number"] for f in res["findings"])
+    assert hit_lines == [1, 2, 3]
+

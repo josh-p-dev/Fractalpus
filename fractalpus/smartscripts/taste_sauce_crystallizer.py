@@ -332,12 +332,14 @@ def _extract_io_vectors(row: Mapping[str, Any], steps: Sequence[Mapping[str, Any
                 "fingerprint",
                 "stdout_sha256",
                 "stderr_sha256",
+                "output_sha256",
                 "exit_code",
                 "status",
                 "duration_ms",
                 "outcome",
                 "stdout",
                 "stderr",
+                "output",
                 "result",
                 "digest",
             }
@@ -346,10 +348,10 @@ def _extract_io_vectors(row: Mapping[str, Any], steps: Sequence[Mapping[str, Any
             {"input_keys", "workspace_present", "trace_kind"}
         )
         payload_output_keys = frozenset(
-            {"fingerprint", "stdout_sha256", "stderr_sha256", "digest", "result"}
+            {"stdout_sha256", "stderr_sha256", "output_sha256", "digest", "result", "stdout", "output"}
         )
         input_keys = ("tool_name", "signature", "command_skeleton", "argv_template", "cwd_rel", "metadata")
-        output_keys = ("status", "exit_code", "duration_ms", "fingerprint", "stdout_sha256", "stderr_sha256", "digest", "result")
+        output_keys = ("status", "exit_code", "duration_ms", "stdout_sha256", "stderr_sha256", "output_sha256", "digest", "result", "stdout", "stderr", "output")
         for src in sources:
             event_type = str(src.get("event_type") or "").strip().lower()
             if event_type.startswith("pre"):
@@ -461,7 +463,27 @@ def _reconstruct_step_from_event(event: Mapping[str, Any]) -> dict[str, Any]:
         "duration_ms": event.get("duration_ms"),
         "metadata": event.get("metadata") if isinstance(event.get("metadata"), Mapping) else {},
     }
-    for passthrough in ("code", "source", "expression", "input", "output", "input_schema", "output_schema", "side_effects", "kind", "cwd_rel", "fingerprint", "event_type"):
+    for passthrough in (
+        "code",
+        "source",
+        "expression",
+        "input",
+        "output",
+        "input_schema",
+        "output_schema",
+        "side_effects",
+        "kind",
+        "cwd_rel",
+        "fingerprint",
+        "event_type",
+        "stdout_sha256",
+        "stderr_sha256",
+        "output_sha256",
+        "digest",
+        "result",
+        "stdout",
+        "stderr",
+    ):
         if passthrough in event:
             step[passthrough] = event[passthrough]
     return redact_payload(step)
@@ -780,9 +802,8 @@ def _extract_jev_fields(answer: Any) -> tuple[str | None, float | None, bool, bo
     if not isinstance(answer, Mapping):
         return None, None, False, True
 
-    answers_map: Mapping[str, Any] = (
-        answer["answers"] if isinstance(answer.get("answers"), Mapping) else answer
-    )
+    is_hosted_nested = isinstance(answer.get("answers"), Mapping)
+    answers_map: Mapping[str, Any] = answer["answers"] if is_hosted_nested else answer
 
     rung_hint: str | None = None
     raw_rung = answers_map.get("rung_choice") or answers_map.get("rung") or answers_map.get("choice")
@@ -809,20 +830,23 @@ def _extract_jev_fields(answer: Any) -> tuple[str | None, float | None, bool, bo
                 rung_hint = best_k
 
     confidence: float | None = None
+    invalid_score = False
     det_entry = answers_map.get("determinism_score")
     if isinstance(det_entry, (int, float)) and not isinstance(det_entry, bool):
         val = float(det_entry)
-        if 1.0 < val <= 4.0:
-            val = val / 4.0
-        confidence = max(0.0, min(1.0, val))
+        if is_hosted_nested:
+            if val < 0.0 or val > _DETERMINISM_SCORE_MAX:
+                invalid_score = True
+            else:
+                confidence = val / _DETERMINISM_SCORE_MAX
+        else:
+            if val < 0.0 or val > 1.0:
+                invalid_score = True
+            else:
+                confidence = val
     elif isinstance(det_entry, Mapping):
         raw_val: float | None = None
-        is_ordinal_rubric = False
         probs = det_entry.get("probabilities")
-        if isinstance(probs, Mapping) and (
-            len(probs) == 5 or all(str(i) in probs for i in range(5))
-        ):
-            is_ordinal_rubric = True
         for key in ("score", "probability", "p", "value", "noul"):
             v = det_entry.get(key)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -830,9 +854,17 @@ def _extract_jev_fields(answer: Any) -> tuple[str | None, float | None, bool, bo
                 if key == "score":
                     # Structured ordinal score responses follow the 0..(N-1) rubric
                     # regardless of whether a probabilities map is present.
-                    raw_val = raw_val / _DETERMINISM_SCORE_MAX
+                    if raw_val < 0.0 or raw_val > _DETERMINISM_SCORE_MAX:
+                        invalid_score = True
+                        raw_val = None
+                    else:
+                        raw_val = raw_val / _DETERMINISM_SCORE_MAX
+                else:
+                    if raw_val < 0.0 or raw_val > 1.0:
+                        invalid_score = True
+                        raw_val = None
                 break
-        if raw_val is None and isinstance(probs, Mapping) and probs:
+        if raw_val is None and not invalid_score and isinstance(probs, Mapping) and probs:
             total_p = 0.0
             expected = 0.0
             for pk, pv in probs.items():
@@ -846,21 +878,32 @@ def _extract_jev_fields(answer: Any) -> tuple[str | None, float | None, bool, bo
             if total_p > 0.0:
                 # Always normalize ordinal probability expectations against the
                 # rubric maximum (len(rubric) - 1), regardless of sparsity.
-                raw_val = (expected / total_p) / _DETERMINISM_SCORE_MAX
+                cand_val = (expected / total_p) / _DETERMINISM_SCORE_MAX
+                if cand_val < 0.0 or cand_val > 1.0:
+                    invalid_score = True
+                else:
+                    raw_val = cand_val
         if raw_val is not None:
-            confidence = max(0.0, min(1.0, raw_val))
+            confidence = raw_val
 
-    if confidence is None:
+    if confidence is None and not invalid_score:
         for src_map in (answers_map, answer):
             for key in ("confidence", "score", "probability", "p"):
                 val = src_map.get(key)
                 if isinstance(val, (int, float)) and not isinstance(val, bool):
                     fval = float(val)
-                    if 1.0 < fval <= 4.0:
-                        fval = fval / 4.0
-                    confidence = max(0.0, min(1.0, fval))
+                    if key == "score" and is_hosted_nested:
+                        if fval < 0.0 or fval > _DETERMINISM_SCORE_MAX:
+                            invalid_score = True
+                            break
+                        confidence = fval / _DETERMINISM_SCORE_MAX
+                    else:
+                        if fval < 0.0 or fval > 1.0:
+                            invalid_score = True
+                            break
+                        confidence = fval
                     break
-            if confidence is not None:
+            if confidence is not None or invalid_score:
                 break
 
     veto_raw = answers_map.get("safety_veto")
@@ -868,7 +911,7 @@ def _extract_jev_fields(answer: Any) -> tuple[str | None, float | None, bool, bo
         veto_raw = answer.get("safety_veto")
     safety_veto = False
     veto_present = False
-    uncertain = False
+    uncertain = invalid_score
     if isinstance(veto_raw, bool):
         safety_veto = veto_raw
         veto_present = True

@@ -71,9 +71,13 @@ PCP_REGRESSION_TESTS = (
     "tests/test_research_and_planning.py",
     "tests/test_wave6_l3_config_pcp.py",
 )
-ALWAYS_ON_INVARIANT_TESTS: tuple[str, ...] = (
+PRE_PR_FAST_INVARIANT_TESTS: tuple[str, ...] = (
     "tests/test_no_sys_path_mutations.py",
     "tests/test_no_bare_scripts_import.py",
+)
+ALWAYS_ON_INVARIANT_TESTS: tuple[str, ...] = (
+    *PRE_PR_FAST_INVARIANT_TESTS,
+    "tests/test_packaging_and_hygiene.py",
 )
 DOCS_ASSET_TESTS = (
     "tests/test_svg_readme_showcase.py",
@@ -1239,11 +1243,17 @@ def select_pre_pr_impacted_tests(
     base_ref: str = "origin/main",
     *,
     include_invariants: bool = True,
+    include_packaging_invariants: bool = False,
 ) -> dict[str, Any]:
-    """Select impacted tests for pre-PR checks with always-on invariant tests first."""
+    """Select impacted tests for pre-PR checks with fast always-on invariant tests first."""
     changed_files, base_ref_error = discover_changed_files_checked(repo_root, base_ref=base_ref)
+    inv_pool = (
+        ALWAYS_ON_INVARIANT_TESTS
+        if include_packaging_invariants
+        else PRE_PR_FAST_INVARIANT_TESTS
+    )
     existing_invariants = (
-        [t for t in ALWAYS_ON_INVARIANT_TESTS if (repo_root / t).is_file()]
+        [t for t in inv_pool if (repo_root / t).is_file()]
         if include_invariants
         else []
     )

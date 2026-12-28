@@ -24,8 +24,8 @@ if __name__ == "__main__":
         sys.path.insert(0, _repo_root)
 
 from fractalpus.incremental_ci import (
-    ALWAYS_ON_INVARIANT_TESTS,
     PACKAGING_HYGIENE_TEST,
+    PRE_PR_FAST_INVARIANT_TESTS,
     discover_changed_files,
     is_full_suite_env_enabled,
     normalize_repo_path,
@@ -634,7 +634,7 @@ def _merge_invariant_and_targets(repo_root: Path, pytest_targets: list[str]) -> 
         return ["tests"]
     merged: list[str] = []
     seen: set[str] = set()
-    for inv in ALWAYS_ON_INVARIANT_TESTS:
+    for inv in PRE_PR_FAST_INVARIANT_TESTS:
         if inv not in seen and (repo_root / inv).is_file():
             seen.add(inv)
             merged.append(inv)
@@ -1415,14 +1415,12 @@ def _check_changed_paths_hygiene(
     repo_root: Path,
     changed_files: list[str],
 ) -> list[dict[str, Any]]:
-    """Run fast O(len(changed_files)) public-hygiene checks on existing changed paths."""
+    """Run fast O(len(changed_files)) public-hygiene checks on existing changed paths and staged index."""
     existing_changed = [
         norm
         for raw in changed_files
         if (norm := normalize_repo_path(str(raw), strip_whitespace=False)) and (repo_root / norm).exists()
     ]
-    if not existing_changed:
-        return []
     hygiene_path = repo_root / "scripts" / "check_public_hygiene.py"
     if not hygiene_path.is_file():
         return []
@@ -1435,51 +1433,52 @@ def _check_changed_paths_hygiene(
     denylist_loader = getattr(mod, "_load_private_denylist", None)
     denylist_patterns = denylist_loader() if callable(denylist_loader) else []
 
-    media_checker = getattr(mod, "check_media_privacy_gate", None)
-    if callable(media_checker):
-        hits = media_checker(repo_root, existing_changed, downstream=False)
-        if isinstance(hits, list):
-            findings.extend(hits)
+    if existing_changed:
+        media_checker = getattr(mod, "check_media_privacy_gate", None)
+        if callable(media_checker):
+            hits = media_checker(repo_root, existing_changed, downstream=False)
+            if isinstance(hits, list):
+                findings.extend(hits)
 
-    ui_checker = getattr(mod, "_check_web_cockpit_ui_bloat", None)
-    filename_denylist = getattr(mod, "_scan_filename_for_denylist", None)
-    is_binary = getattr(mod, "_is_known_binary_path", None)
-    read_utf8 = getattr(mod, "_read_text_if_utf8", None)
-    scan_text = getattr(mod, "scan_file_text", None)
-    scan_jev = getattr(mod, "scan_jev_honesty_text", None)
-    scan_denylist = getattr(mod, "_scan_text_for_denylist", None)
+        ui_checker = getattr(mod, "_check_web_cockpit_ui_bloat", None)
+        filename_denylist = getattr(mod, "_scan_filename_for_denylist", None)
+        is_binary = getattr(mod, "_is_known_binary_path", None)
+        read_utf8 = getattr(mod, "_read_text_if_utf8", None)
+        scan_text = getattr(mod, "scan_file_text", None)
+        scan_jev = getattr(mod, "scan_jev_honesty_text", None)
+        scan_denylist = getattr(mod, "_scan_text_for_denylist", None)
 
-    for norm in existing_changed:
-        if callable(ui_checker):
-            hits = ui_checker(norm)
-            if isinstance(hits, list):
-                findings.extend(hits)
-        if callable(filename_denylist):
-            hits = filename_denylist(norm, denylist_patterns)
-            if isinstance(hits, list):
-                findings.extend(hits)
-        if _is_ops_runtime_path(norm):
-            continue
-        if callable(is_binary) and is_binary(norm):
-            continue
-        file_path = repo_root / norm
-        if not file_path.is_file() or not callable(read_utf8):
-            continue
-        text = read_utf8(file_path)
-        if text is None:
-            continue
-        if callable(scan_text):
-            hits = scan_text(norm, text)
-            if isinstance(hits, list):
-                findings.extend(hits)
-        if callable(scan_jev):
-            hits = scan_jev(norm, text)
-            if isinstance(hits, list):
-                findings.extend(hits)
-        if callable(scan_denylist):
-            hits = scan_denylist(norm, text, denylist_patterns)
-            if isinstance(hits, list):
-                findings.extend(hits)
+        for norm in existing_changed:
+            if callable(ui_checker):
+                hits = ui_checker(norm)
+                if isinstance(hits, list):
+                    findings.extend(hits)
+            if callable(filename_denylist):
+                hits = filename_denylist(norm, denylist_patterns)
+                if isinstance(hits, list):
+                    findings.extend(hits)
+            if _is_ops_runtime_path(norm):
+                continue
+            if callable(is_binary) and is_binary(norm):
+                continue
+            file_path = repo_root / norm
+            if not file_path.is_file() or not callable(read_utf8):
+                continue
+            text = read_utf8(file_path)
+            if text is None:
+                continue
+            if callable(scan_text):
+                hits = scan_text(norm, text)
+                if isinstance(hits, list):
+                    findings.extend(hits)
+            if callable(scan_jev):
+                hits = scan_jev(norm, text)
+                if isinstance(hits, list):
+                    findings.extend(hits)
+            if callable(scan_denylist):
+                hits = scan_denylist(norm, text, denylist_patterns)
+                if isinstance(hits, list):
+                    findings.extend(hits)
     staged_denylist = getattr(mod, "_scan_staged_diff_for_denylist", None)
     if callable(staged_denylist):
         hits = staged_denylist(repo_root, denylist_patterns)

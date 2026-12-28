@@ -144,15 +144,17 @@ def test_pre_pr_parity_default_strips_heavy_whole_repo_bloat(tmp_path: Path) -> 
 
 
 def test_anti_creep_always_on_invariant_tests_locked() -> None:
-    invariants = incremental_ci.ALWAYS_ON_INVARIANT_TESTS
-    assert len(invariants) <= 2
+    fast_invariants = incremental_ci.PRE_PR_FAST_INVARIANT_TESTS
+    assert len(fast_invariants) <= 2
     for forbidden in (
         "tests/test_packaging_and_hygiene.py",
         "tests/test_fractalpus_config_and_cli.py",
         "tests/test_hook_contract_parity.py",
         "tests/test_ops_config_override_isolation.py",
     ):
-        assert forbidden not in invariants
+        assert forbidden not in fast_invariants
+    # Phase 4 continues to receive full hygiene coverage via ALWAYS_ON_INVARIANT_TESTS.
+    assert "tests/test_packaging_and_hygiene.py" in incremental_ci.ALWAYS_ON_INVARIANT_TESTS
 
 
 def test_pre_pr_parity_static_failure_fails_closed_without_pytest_or_receipt(
@@ -632,6 +634,14 @@ def test_unicode_filename_discovery_and_staged_denylist_enforcement(
     mod_file.write_text("X = 'clean'\n", encoding="utf-8")
     staged_hits = ci_local._check_changed_paths_hygiene(tmp_path, ["fractalpus/widget.py"])
     assert any("denylist" in str(f.get("kind", "")).lower() or "denylist" in str(f.get("rule", "")).lower() for f in staged_hits), staged_hits
+
+    # 2b. Staged denylisted file deleted from working tree (no existing changed files) must STILL be caught.
+    mod_file.unlink()
+    deleted_staged_hits = ci_local._check_changed_paths_hygiene(tmp_path, ["fractalpus/widget.py"])
+    assert any(
+        "denylist" in str(f.get("kind", "")).lower() or "denylist" in str(f.get("rule", "")).lower()
+        for f in deleted_staged_hits
+    ), deleted_staged_hits
 
     # 3. Leading-space filename preserved under -z discovery and caught by media privacy gate.
     leading_space = tmp_path / " recording.mp4"

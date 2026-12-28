@@ -479,10 +479,8 @@ priv fn ge_update_l2_locked(path: str, targets: Vec<str>, update: GeL2Update, cf
     // A refused sniper edit is never counted. Ordinary threshold crossings
     // persist even when strict mode denies, matching Python's _track_edit.
     let result = allow_decision()
-    if update is .Sniper(cap) {
-        if files.len() > cap {
-            return deny_decision("topology_sniper_cap", "Sniper L2 edit cap exceeded ($cap files). Delegate via fractalpus bus launch-one --level L3.")
-        }
+    if update is .Sniper(_) {
+        // #3692: System-0 hooks enforce scope/role/safety rails, not arbitrary file-count caps.
     } else if update == .Delegate {
         delegations = sg_sat_add_u64(delegations, 1)
         pending = false
@@ -529,8 +527,7 @@ priv fn ge_check_sniper_edits(event: HookEvent, targets: Vec<str>, scope: Vec<st
             if !matched { return deny_decision("topology_sniper_scope", "Sniper L2 edit '$target' is not in declared sniper_files.") }
         }
     }
-    let cap: u64 = if scope.is_empty() && cfg.sniper_max_files > 3 { 3 } else { cfg.sniper_max_files }
-    ge_update_l2(event, targets, .Sniper(cap), cfg)
+    ge_update_l2(event, targets, .Sniper(cfg.sniper_max_files), cfg)
 }
 
 priv fn ge_l2_state_path(event: HookEvent) -> str {

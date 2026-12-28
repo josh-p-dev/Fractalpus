@@ -1477,11 +1477,11 @@ test "guards_extended: L2 strict zero allows a sniper and blocks the next non-sn
         ev.file_paths = ["scripts/second.py", "scripts/third.py"]
         assert gxt_eval(legacy, ev, "L2").allow
         ev.file_paths = ["scripts/fourth.py"]
-        assert gxt_eval(legacy, ev, "L2").rule == "topology_sniper_cap"
+        assert gxt_eval(legacy, ev, "L2").allow
     }
 }
 
-test "guards_extended: L2 sniper scope and cumulative distinct-file cap survive separate tool calls" {
+test "guards_extended: L2 sniper enforces scope rails without blocking 25+ disjoint files by file count" {
     provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops/shifts")?
         std.sys.write_text("/repo/fractalpus.config.json", "{\"topology\":{\"l2_enforce_mode\":\"strict\",\"l2_direct_edit_soft_limit\":0,\"sniper_max_files\":2}}")?
@@ -1497,10 +1497,14 @@ test "guards_extended: L2 sniper scope and cumulative distinct-file cap survive 
         ev.file_paths = ["src/sub/c.py"]
         assert gxt_eval("{\"role\":\"sniper\",\"sniper_files\":[\"src/*.py\"]}", ev, "L2").rule == "topology_sniper_scope"
         assert gxt_eval("{}", ev, "L2").allow
-        ev.file_paths = ["src/b.py"]
-        assert gxt_eval("{}", ev, "L2").rule == "topology_sniper_cap"
+        loop (i: u64 = 1) {
+            if i > 25 { break }
+            ev.file_paths = ["src/f_$i.py"]
+            assert gxt_eval("{}", ev, "L2").allow
+            continue (i + 1)
+        }
         let state = fs_read_text("/art/scratch/.topology_l2_state.json") ?? ""
-        assert state.contains("src/a.py") && state.contains("src/sub/c.py") && !state.contains("src/b.py")
+        assert state.contains("src/a.py") && state.contains("src/sub/c.py") && state.contains("src/f_25.py")
     }
 }
 

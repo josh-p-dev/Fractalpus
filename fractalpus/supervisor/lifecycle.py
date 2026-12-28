@@ -8,6 +8,7 @@ from typing import Callable
 from typing import Iterable
 import argparse
 import collections
+import datetime
 import fnmatch
 import inspect
 import json
@@ -61,6 +62,180 @@ from fractalpus.supervisor.cards import (
 from fractalpus.supervisor.watch import (
     _normalize_registry_payload,
 )
+
+def _parse_iso_epoch(raw: Any) -> float | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.timestamp()
+
+
+def _is_pid_alive_safe(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            process_query_limited_information = 0x1000
+            still_active = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(process_query_limited_information, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                return int(exit_code.value) == still_active
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def collect_board_and_autopilot_health(
+    ops_dir: pathlib.Path | None,
+    *,
+    now_epoch: float | None = None,
+    stale_after_sec: float = 3600.0,
+) -> dict[str, Any]:
+    """Fail-open pure-stdlib reader for board audit cache and autopilot daemon health."""
+    now_ts = float(now_epoch) if now_epoch is not None else time.time()
+    board_audit: dict[str, Any] = {
+        "present": False,
+        "stale": True,
+        "age_seconds": None,
+        "generated_at": "",
+        "stale_in_progress": 0,
+        "starved_mega_epics": 0,
+        "total_findings": 0,
+        "mega_epic_unlinked_epic": 0,
+        "schema": "",
+    }
+    autopilot: dict[str, Any] = {
+        "present": False,
+        "running": False,
+        "alive": False,
+        "status": "stopped",
+        "pid": None,
+        "last_tick_utc": "",
+        "tick_count": 0,
+        "active_subsystems": [],
+    }
+    if ops_dir is None:
+        return {"board_audit": board_audit, "autopilot": autopilot}
+
+    base = pathlib.Path(ops_dir)
+    cache_path = base / "board_audit_cache.json"
+    if cache_path.is_file():
+        cache_data = _read_json_dict_quiet(cache_path)
+        if isinstance(cache_data, dict):
+            board_audit["present"] = True
+            generated_at = str(cache_data.get("generated_at") or "").strip()
+            board_audit["generated_at"] = generated_at
+            board_audit["schema"] = str(cache_data.get("schema") or "").strip()
+            gen_epoch: float | None = None
+            raw_epoch = cache_data.get("generated_at_epoch")
+            if isinstance(raw_epoch, (int, float)) and not isinstance(raw_epoch, bool):
+                gen_epoch = float(raw_epoch)
+            if gen_epoch is None:
+                gen_epoch = _parse_iso_epoch(generated_at)
+            if gen_epoch is None:
+                try:
+                    gen_epoch = cache_path.stat().st_mtime
+                except OSError:
+                    gen_epoch = None
+            if gen_epoch is not None:
+                age_sec = max(0.0, now_ts - gen_epoch)
+                board_audit["age_seconds"] = round(age_sec, 1)
+                board_audit["stale"] = age_sec > float(stale_after_sec)
+            counts = cache_data.get("counts") if isinstance(cache_data.get("counts"), dict) else {}
+            summary = cache_data.get("summary") if isinstance(cache_data.get("summary"), dict) else {}
+            for key in (
+                "stale_in_progress",
+                "starved_mega_epics",
+                "total_findings",
+                "mega_epic_unlinked_epic",
+            ):
+                raw_val = cache_data.get(key)
+                if raw_val is None:
+                    raw_val = counts.get(key)
+                if raw_val is None:
+                    raw_val = summary.get(key)
+                try:
+                    board_audit[key] = int(raw_val or 0)
+                except (TypeError, ValueError):
+                    board_audit[key] = 0
+
+    status_path = base / "autopilot_status.json"
+    pid_path = base / "autopilot.pid"
+    status_data = _read_json_dict_quiet(status_path) if status_path.is_file() else None
+    pid_val: int | None = None
+    if isinstance(status_data, dict):
+        autopilot["present"] = True
+        raw_pid = status_data.get("pid")
+        try:
+            if raw_pid is not None and str(raw_pid).strip():
+                pid_val = int(raw_pid)
+        except (TypeError, ValueError):
+            pid_val = None
+        autopilot["last_tick_utc"] = str(
+            status_data.get("last_tick_utc") or status_data.get("updated_utc") or ""
+        ).strip()
+        try:
+            autopilot["tick_count"] = int(status_data.get("tick_count") or 0)
+        except (TypeError, ValueError):
+            autopilot["tick_count"] = 0
+        raw_sub = status_data.get("active_subsystems") or status_data.get("subsystems")
+        if isinstance(raw_sub, list):
+            autopilot["active_subsystems"] = [str(s).strip() for s in raw_sub if str(s).strip()]
+        elif isinstance(raw_sub, dict):
+            autopilot["active_subsystems"] = [str(k).strip() for k, v in raw_sub.items() if v and str(k).strip()]
+        raw_status = str(status_data.get("status") or "").strip().lower()
+        if raw_status:
+            autopilot["status"] = raw_status
+
+    if pid_val is None and pid_path.is_file():
+        autopilot["present"] = True
+        try:
+            text_pid = pid_path.read_text(encoding="utf-8-sig").strip()
+            if text_pid:
+                pid_val = int(text_pid)
+        except (OSError, ValueError):
+            pid_val = None
+
+    autopilot["pid"] = pid_val
+    alive = _is_pid_alive_safe(pid_val) if pid_val is not None else False
+    autopilot["alive"] = alive
+    if alive:
+        autopilot["running"] = True
+        if autopilot["status"] in ("", "stopped", "unknown"):
+            autopilot["status"] = "running"
+    elif isinstance(status_data, dict):
+        if autopilot["status"] == "running":
+            autopilot["status"] = "stale_pid" if pid_val is not None else "stopped"
+        autopilot["running"] = False
+
+    return {"board_audit": board_audit, "autopilot": autopilot}
+
 
 def collect_live_shift_snapshot(
     *,
@@ -204,6 +379,10 @@ def collect_live_shift_snapshot(
         )
     except Exception:
         pass
+    health = collect_board_and_autopilot_health(ops_dir)
+    board_audit = health["board_audit"]
+    autopilot_health = health["autopilot"]
+
     return {
         "collected_utc": _utc_now_iso(),
         "repo_root": str(resolved_root),
@@ -214,6 +393,8 @@ def collect_live_shift_snapshot(
         "open_prs": open_prs,
         "open_issues": open_issues,
         "children": children,
+        "board_audit": board_audit,
+        "autopilot_health": autopilot_health,
     }
 
 
@@ -252,6 +433,35 @@ def render_shift_handoff_md(handoff: dict[str, Any]) -> str:
         "```json",
         json.dumps(handoff.get("active_state") or {}, indent=2),
         "```",
+        "",
+        "## Live Board & Autopilot Health",
+    ])
+    ba = handoff.get("board_audit")
+    if not isinstance(ba, dict):
+        ba = ((handoff.get("active_state") or {}).get("board_audit")) if isinstance(handoff.get("active_state"), dict) else {}
+    ba = ba if isinstance(ba, dict) else {}
+    ap = handoff.get("autopilot_health")
+    if not isinstance(ap, dict):
+        ap = ((handoff.get("active_state") or {}).get("autopilot_health")) if isinstance(handoff.get("active_state"), dict) else {}
+    ap = ap if isinstance(ap, dict) else {}
+    ba_freshness = "missing" if not ba.get("present") else ("stale" if ba.get("stale") else "fresh")
+    ba_age = ba.get("age_seconds")
+    ba_age_str = f"{ba_age}s" if ba_age is not None else "n/a"
+    ap_subs = ", ".join(str(s) for s in (ap.get("active_subsystems") or [])) or "none"
+    lines.extend([
+        (
+            f"- **Board Audit:** `{ba_freshness}` (age `{ba_age_str}`) — "
+            f"total_findings=`{ba.get('total_findings', 0)}`, "
+            f"stale_in_progress=`{ba.get('stale_in_progress', 0)}`, "
+            f"starved_mega_epics=`{ba.get('starved_mega_epics', 0)}`"
+        ),
+        (
+            f"- **Autopilot:** status=`{ap.get('status', 'unknown')}`, "
+            f"running=`{bool(ap.get('running', False))}`, "
+            f"pid=`{ap.get('pid')}`, "
+            f"subsystems=`{ap_subs}`"
+        ),
+        "- Use lights-out `fractalpus autopilot` (`heartbeat`, `release_train`, `ci_triage`); do NOT propagate manual multi-CoS merge-babysitter farms across shifts.",
         "",
         "## Rejected Paths",
     ])
@@ -1556,11 +1766,22 @@ def _run_lifecycle_action(
     if not clean_reasons:
         clean_reasons = [f"{action}:{safe_id}"]
     clean_moves = [str(m).strip() for m in next_moves if str(m).strip()]
-    default_moves = [
-        f"Review git HEAD `{snapshot['git_head']}` and live status before editing.",
-        "Inspect open PRs/issues and remaining unresolved tensions.",
-        "Launch next wave or shift from this validated SHIFT_HANDOFF.json.",
-    ]
+    board_audit = snapshot.get("board_audit") if isinstance(snapshot.get("board_audit"), dict) else {}
+    autopilot_health = (
+        snapshot.get("autopilot_health") if isinstance(snapshot.get("autopilot_health"), dict) else {}
+    )
+    if action == "rotate-shift":
+        default_moves = [
+            f"Review git HEAD `{snapshot['git_head']}` and live status before editing.",
+            "Verify lights-out `fractalpus autopilot` (`heartbeat`, `release_train`, `ci_triage`) and board drift check; do NOT propagate manual multi-CoS merge-babysitter farms.",
+            "Launch next wave or shift from this validated SHIFT_HANDOFF.json.",
+        ]
+    else:
+        default_moves = [
+            f"Review git HEAD `{snapshot['git_head']}` and live status before editing.",
+            "Inspect open PRs/issues and remaining unresolved tensions.",
+            "Launch next wave or shift from this validated SHIFT_HANDOFF.json.",
+        ]
     for dm in default_moves:
         if len(clean_moves) >= 3:
             break
@@ -1572,12 +1793,28 @@ def _run_lifecycle_action(
         f"child {c.get('slot') or c.get('conversation_id')} not DONE (state={c.get('done_state')})"
         for c in pending_children
     ]
+    if board_audit:
+        if not board_audit.get("present") or board_audit.get("stale"):
+            tensions.append(
+                f"board_audit cache stale/missing (present={bool(board_audit.get('present'))}, age_seconds={board_audit.get('age_seconds')})"
+            )
+        if int(board_audit.get("stale_in_progress") or 0) > 0:
+            tensions.append(f"board_audit stale_in_progress={int(board_audit.get('stale_in_progress') or 0)}")
+        if int(board_audit.get("starved_mega_epics") or 0) > 0:
+            tensions.append(f"board_audit starved_mega_epics={int(board_audit.get('starved_mega_epics') or 0)}")
+    if autopilot_health and str(autopilot_health.get("status") or "") != "running":
+        tensions.append(f"autopilot not running (status={autopilot_health.get('status') or 'unknown'})")
     receipts = [
         f"git_head={snapshot['git_head']}",
         f"worktrees={len(snapshot['worktrees'])}",
         f"open_prs={len(snapshot['open_prs'])}",
         f"open_issues={len(snapshot['open_issues'])}",
         f"children_done={len(done_children)}/{len(snapshot['children'])}",
+        f"board_audit_findings={int(board_audit.get('total_findings') or 0)}",
+        f"board_stale_in_progress={int(board_audit.get('stale_in_progress') or 0)}",
+        f"board_starved_mega_epics={int(board_audit.get('starved_mega_epics') or 0)}",
+        f"autopilot_status={autopilot_health.get('status') or 'unknown'}",
+        f"autopilot_pid={autopilot_health.get('pid')}",
     ]
 
     handoff: dict[str, Any] = {
@@ -1591,6 +1828,8 @@ def _run_lifecycle_action(
         "trigger_reasons": clean_reasons,
         "original_intent_verbatim": str(intent or f"{action} {safe_id}").strip(),
         "verified_receipts": receipts,
+        "board_audit": board_audit,
+        "autopilot_health": autopilot_health,
         "active_state": {
             "git_head": snapshot["git_head"],
             "git_status": snapshot["git_status"],
@@ -1599,6 +1838,8 @@ def _run_lifecycle_action(
             "open_issues_count": len(snapshot["open_issues"]),
             "children_done": [c.get("slot") for c in done_children],
             "children_pending": [c.get("slot") for c in pending_children],
+            "board_audit": board_audit,
+            "autopilot_health": autopilot_health,
         },
         "rejected_paths": [],
         "unresolved_tensions": tensions,
@@ -1938,7 +2179,7 @@ def cmd_rotate_shift(
         no_retire=bool(args.no_retire),
         dry_run=bool(args.dry_run),
         archive=bool(getattr(args, "archive", True)),
-        recursive=bool(getattr(args, "recursive", True)),
+        recursive=bool(getattr(args, "recursive", False)),
         new_conversation_id=str(getattr(args, "new_conversation_id", "") or ""),
         shifts_dir_arg=str(getattr(args, "shifts_dir", "") or ""),
         artifact_dir=str(getattr(args, "artifact_dir", "") or ""),

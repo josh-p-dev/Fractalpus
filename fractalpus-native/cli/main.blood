@@ -263,7 +263,9 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys
     match cmd {
         "self-test" => run_self_test(has_flag(args, "--json"))?,
         "status" => run_status_cmd(tail.view_of())?,
-        "hooks" => fractalpus_hooks.run_cli_args(tail.view_of()),
+        "hooks" => fractalpus_hooks.run_cli_args_with_env(tail.view_of()),
+        "do-kernel" => fractalpus_hooks.run_do_kernel_cli(tail.view_of()),
+        "merkle-check" => fractalpus_hooks.run_merkle_check_cli(tail.view_of()),
         "hook-pre" => {
             let fwd: Vec<str> = ["pre-tool-use"]
             for i in 1u64..args.len() { fwd.push(args[i].clone()) }

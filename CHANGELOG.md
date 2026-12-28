@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.4.0] - 2026-12-28
+
+Minor release **Fractalpus v5.4.0 — "Inline-6 -> V16: Getting the Sand Out"**.
+
+### Added, Changed & Fixed (Since v5.3.7)
+- **Fast 1-Job PR CI & Hygiene Parity (`#3836`, `#3864`, `#3894`, `#3896`, `#3899`):** Single-job PR CI, wheel smoke with bundled `smartscripts/packs`, lazy catalog loading, `borax_stub_audit = 0`, and full living-docs/hygiene parity.
+- **Gen-3 Bus Fast-Spawn & Self-Cleaning Leases (`#3887`, `#3875`, `#3890`):** Added persistent local bus `fast-spawn` pool, self-cleaning lease cascade lifecycle with atomic shift-card archival, and single-pass `scandir` `orphan_reaper` perf upgrade.
+- **Gen-3 SmartScript Nozzles & `fractalpus_do` MCP (`#3866`, `#3881`, `#3886`, `#3882`, `#3867`):** Shipped `board-batch`, `blind-council`, `verify/slice` + cellular `fractalpus nozzle` CLI, 5 safety/stage `do_cells`, and stage-gated `fractalpus_do` MCP facade.
+- **Native Blood S0 Guards & `bloodshot` (`#3891`, `#3731`):** Added native Blood S0 `do_kernel` + `merkle_freshness` guards (`<5ms`) and native Blood `bloodshot` CLI (`unsafe_free: true`, Blood `0.0.23`).
+- **Upstream `smartscript-depot`, Constitution & Autopilot Cures (`#3806`, `#3807`, `#3808`, `#3828`, `#3837`, `#3846`, `#3856`, `#3889`, `#3897`):** Integrated upstream `smartscript-depot v0.1.0`, unified `dag_executor` (`-1,117 LOC`), slimmed `constitution_kernel` (`662->160 LOC`), enshrined the 12-line Core SmartScripts Mantra, cured autopilot timeouts/thread pileup, added 5m `release_stall_probe`, V16 live crucible bench, `delta_auditor`, and `compounding_index`.
+- **Synced Living Docs & Version Bump:** Bumped `pyproject.toml` and `plugin.json` from `5.3.7` -> `5.4.0` and regenerated all living docs via `sync_living_docs.py --write`.
+
 ## [5.3.7] - 2026-12-28
 
 Immutable append-only SemVer patch release **Fractalpus v5.3.7 — "Downstream Unblock, Gen-2 Living Docs & Autonomic Release Parity"**.

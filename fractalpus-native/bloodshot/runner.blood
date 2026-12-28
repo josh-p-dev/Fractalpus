@@ -41,17 +41,49 @@ priv fn runner_is_windows() -> bool needs { std.sys.Env } {
     std.sys.Env.var("LOCALAPPDATA") is .Some(_)
 }
 
+priv fn bs_path_flavor(is_win: bool) -> std.path.PathFlavor needs {} {
+    if is_win {
+        std.path.PathFlavor.Windows
+    } else {
+        std.path.PathFlavor.Posix
+    }
+}
+
+priv fn bs_path_norm(p: str, is_win: bool) -> str needs {} {
+    std.path.normalize_in(bs_path_flavor(is_win), p)
+}
+
+priv fn bs_path_join(base: str, child: str, is_win: bool) -> str needs {} {
+    let flavor = bs_path_flavor(is_win)
+    std.path.normalize_in(flavor, std.path.join_in(flavor, base, child))
+}
+
 priv fn runner_find_git_bash() -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("BLOOD_BASH") is .Some(v) {
-        if !v.is_empty() && fs_exists(v) { return v }
+        if !v.is_empty() {
+            let norm = bs_path_norm(v, true)
+            if fs_exists(norm) { return norm }
+        }
     }
     if std.sys.Env.var("ProgramFiles") is .Some(pf) {
-        let p = std.path.join(pf, "Git/bin/bash.exe")
+        let p = bs_path_join(pf, "Git\\bin\\bash.exe", true)
+        if fs_exists(p) { return p }
+    }
+    if std.sys.Env.var("ProgramFiles(x86)") is .Some(pf86) {
+        let p = bs_path_join(pf86, "Git\\bin\\bash.exe", true)
+        if fs_exists(p) { return p }
+    }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+        let p = bs_path_join(la, "Programs\\Git\\bin\\bash.exe", true)
         if fs_exists(p) { return p }
     }
     let fallback = "C:\\Program Files\\Git\\bin\\bash.exe"
     if fs_exists(fallback) {
         return fallback
+    }
+    let from_path = doc_find_in_path_env(["bash.exe"], true)
+    if !from_path.is_empty() {
+        return bs_path_norm(from_path, true)
     }
     "bash"
 }
@@ -75,9 +107,9 @@ priv fn build_run_plan(
 ) -> RunPlan needs { std.sys.Env, std.sys.Fs } {
     let is_win = runner_is_windows()
     let bs_dir = if !bs_dir_override.is_empty() {
-        bs_dir_override.clone()
+        bs_path_norm(bs_dir_override, is_win)
     } else {
-        std.path.join(std.path.join(repo, "vendor"), "bloodshot")
+        bs_path_join(bs_path_join(repo, "vendor", is_win), "bloodshot", is_win)
     }
     let warnings: Vec<str> = []
     let env_keys: Vec<str> = ["BLOOD_DB", "BLOOD_BIN", "BLOOD_STD_STORE", "BLOOD_CC"]
@@ -91,7 +123,7 @@ priv fn build_run_plan(
             ok: false,
             subcommand: subcommand.clone(),
             dry_run: dry_run,
-            cwd: repo.clone(),
+            cwd: bs_path_norm(repo, is_win),
             executable: "",
             args: [],
             env_keys: env_keys,
@@ -107,15 +139,15 @@ priv fn build_run_plan(
         warnings.push("Windows/Linux --crop renders the full frame then slices; avoid --crop --scale 2 (renders full 4K before slicing).")
     }
 
-    // Spitfire P0-2 fix: route `measure` directly to vendor/bloodshot/scripts/measure via Git Bash on Windows
+    // Spitfire P0-2 fix: route `measure` directly to scripts/measure via Git Bash on Windows.
+    // Pass script path relative to `cmd.cwd = bs_dir` so relative bs_dir is never double-prefixed.
     if subcommand == "measure" {
-        let measure_script = std.path.join(bs_dir, "scripts/measure")
         let argv: Vec<str> = []
         let exe = if is_win {
-            argv.push(measure_script)
+            argv.push("scripts/measure")
             runner_find_git_bash()
         } else {
-            measure_script
+            bs_path_join(bs_dir, "scripts/measure", false)
         }
         for i in 0u64..forward_args.len() {
             argv.push(forward_args[i].clone())
@@ -135,20 +167,29 @@ priv fn build_run_plan(
         }
     }
 
-    let exe = if is_win {
-        let cmd_path = std.path.join(bs_dir, "scripts/bloodshot.cmd")
+    let argv: Vec<str> = []
+    let routed_bash: bool = false
+    let exe: str = ""
+    if is_win {
+        let cmd_path = bs_path_join(bs_dir, "scripts\\bloodshot.cmd", true)
         if fs_exists(cmd_path) {
-            cmd_path
+            let comspec = match std.sys.Env.var("ComSpec") {
+                .Some(cs) => if cs.is_empty() { "cmd.exe" } else { bs_path_norm(cs, true) },
+                .None => "cmd.exe",
+            }
+            exe = comspec
+            argv.push("/d")
+            argv.push("/c")
+            argv.push("scripts\\bloodshot.cmd")
+            routed_bash = false
         } else {
-            runner_find_git_bash()
+            exe = runner_find_git_bash()
+            argv.push("scripts/bloodshot")
+            routed_bash = true
         }
     } else {
-        std.path.join(bs_dir, "scripts/bloodshot")
-    }
-    let argv: Vec<str> = []
-    let routed_bash = is_win && !exe.ends_with(".cmd")
-    if routed_bash {
-        argv.push(std.path.join(bs_dir, "scripts/bloodshot"))
+        exe = bs_path_join(bs_dir, "scripts/bloodshot", false)
+        routed_bash = false
     }
     if subcommand != "run" {
         argv.push(subcommand.clone())
@@ -203,20 +244,25 @@ pub fn format_run_plan_text(plan: RunPlan) -> str needs {} {
 
 priv fn runner_find_blood_bin(bs_dir: str, is_win: bool) -> str needs { std.sys.Env, std.sys.Fs } {
     let cands: Vec<str> = []
-    if std.sys.Env.var("BLOOD_BIN") is .Some(v) { cands.push(v) }
-    if std.sys.Env.var("FRACTALPUS_BLOOD_BIN") is .Some(v) { cands.push(v) }
+    if std.sys.Env.var("BLOOD_BIN") is .Some(v) {
+        if !v.is_empty() { cands.push(bs_path_norm(v, is_win)) }
+    }
+    if std.sys.Env.var("FRACTALPUS_BLOOD_BIN") is .Some(v) {
+        if !v.is_empty() { cands.push(bs_path_norm(v, is_win)) }
+    }
     if is_win {
-        cands.push(std.path.join(bs_dir, "target/win/bin/blood.exe"))
+        cands.push(bs_path_join(bs_dir, "target/win/bin/blood.exe", true))
         if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
-            cands.push(std.path.join(la, "Programs/Blood/bin/blood.exe"))
+            cands.push(bs_path_join(la, "Programs/Blood/bin/blood.exe", true))
         }
     }
     let found = doc_first_existing(cands.view_of())
     if !found.is_empty() {
-        return found
+        return bs_path_norm(found, is_win)
     }
     let names: Vec<str> = if is_win { ["blood.exe", "blood"] } else { ["blood"] }
-    doc_find_in_path_env(names.view_of(), is_win)
+    let from_path = doc_find_in_path_env(names.view_of(), is_win)
+    if !from_path.is_empty() { bs_path_norm(from_path, is_win) } else { "" }
 }
 
 priv fn runner_parent_opt(path: str) -> Option<str> needs {} {
@@ -226,25 +272,35 @@ priv fn runner_parent_opt(path: str) -> Option<str> needs {} {
     }
 }
 
+priv fn runner_parent_opt_in(path: str, is_win: bool) -> Option<str> needs {} {
+    match try std.path.parent_in(bs_path_flavor(is_win), path) {
+        .Ok(p) => .Some(p),
+        .Err(_) => .None,
+    }
+}
+
 priv fn runner_find_blood_std_store(found_blood: str, is_win: bool) -> str needs { std.sys.Env, std.sys.Fs } {
     let cands: Vec<str> = []
-    if std.sys.Env.var("BLOOD_STD_STORE") is .Some(v) { cands.push(v) }
+    if std.sys.Env.var("BLOOD_STD_STORE") is .Some(v) {
+        if !v.is_empty() { cands.push(bs_path_norm(v, is_win)) }
+    }
     if !found_blood.is_empty() {
-        if runner_parent_opt(found_blood) is .Some(bin_dir) {
-            if runner_parent_opt(bin_dir) is .Some(prefix) {
-                cands.push(std.path.join(prefix, "share/blood/std-store"))
-                cands.push(std.path.join(prefix, "std-store"))
+        if runner_parent_opt_in(found_blood, is_win) is .Some(bin_dir) {
+            if runner_parent_opt_in(bin_dir, is_win) is .Some(prefix) {
+                cands.push(bs_path_join(prefix, "share/blood/std-store", is_win))
+                cands.push(bs_path_join(prefix, "std-store", is_win))
             }
-            cands.push(std.path.join(bin_dir, "std-store"))
+            cands.push(bs_path_join(bin_dir, "std-store", is_win))
         }
     }
     if is_win {
         if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
-            cands.push(std.path.join(la, "Programs/Blood/share/blood/std-store"))
-            cands.push(std.path.join(la, "Programs/Blood/std-store"))
+            cands.push(bs_path_join(la, "Programs/Blood/share/blood/std-store", true))
+            cands.push(bs_path_join(la, "Programs/Blood/std-store", true))
         }
     }
-    doc_first_existing(cands.view_of())
+    let found = doc_first_existing(cands.view_of())
+    if !found.is_empty() { bs_path_norm(found, is_win) } else { "" }
 }
 
 priv fn runner_find_clang_bin(is_win: bool) -> str needs { std.sys.Env, std.sys.Fs } {
@@ -255,7 +311,8 @@ priv fn runner_find_clang_bin(is_win: bool) -> str needs { std.sys.Env, std.sys.
         }
     }
     let names: Vec<str> = if is_win { ["clang.exe", "clang"] } else { ["clang"] }
-    doc_find_in_path_env(names.view_of(), is_win)
+    let from_path = doc_find_in_path_env(names.view_of(), is_win)
+    if !from_path.is_empty() { bs_path_norm(from_path, is_win) } else { "" }
 }
 
 priv fn env_key_matches(k: str, target: str, is_win: bool) -> bool needs {} {
@@ -291,19 +348,19 @@ pub fn runner_build_process_env(
 
     let prepend: Vec<str> = []
     if is_win {
-        let win_bin = std.path.join(bs_dir, "target/win/bin")
+        let win_bin = bs_path_join(bs_dir, "target/win/bin", true)
         if fs_exists(win_bin) {
             prepend.push(win_bin)
         }
     }
     if !found_blood.is_empty() {
-        if runner_parent_opt(found_blood) is .Some(bp) {
-            prepend.push(bp)
+        if runner_parent_opt_in(found_blood, is_win) is .Some(bp) {
+            prepend.push(bs_path_norm(bp, is_win))
         }
     }
     if !found_clang.is_empty() {
-        if runner_parent_opt(found_clang) is .Some(cp) {
-            prepend.push(cp)
+        if runner_parent_opt_in(found_clang, is_win) is .Some(cp) {
+            prepend.push(bs_path_norm(cp, is_win))
         }
     }
 
@@ -312,6 +369,10 @@ pub fn runner_build_process_env(
     let saw_path = false
     for i in 0u64..current.len() {
         let (k, v) = current[i]
+        // Skip empty keys and Windows drive-cwd pseudo-vars (=C:, =D:) that break Process.run_status
+        if k.is_empty() || k.starts_with("=") || k.contains("=") {
+            continue
+        }
         if env_key_matches(k, "PATH", is_win) {
             if saw_path {
                 continue
@@ -335,16 +396,19 @@ pub fn runner_build_process_env(
         out.push("PATH=$p")
     }
     if !found_blood.is_empty() && !env_list_has_key(out.view_of(), "BLOOD_BIN", is_win) {
-        out.push("BLOOD_BIN=$found_blood")
+        let b_norm = bs_path_norm(found_blood, is_win)
+        out.push("BLOOD_BIN=$b_norm")
     }
     if !found_store.is_empty() && !env_list_has_key(out.view_of(), "BLOOD_STD_STORE", is_win) {
-        out.push("BLOOD_STD_STORE=$found_store")
+        let s_norm = bs_path_norm(found_store, is_win)
+        out.push("BLOOD_STD_STORE=$s_norm")
     }
     if !found_clang.is_empty() && !env_list_has_key(out.view_of(), "BLOOD_CC", is_win) {
-        out.push("BLOOD_CC=$found_clang")
+        let c_norm = bs_path_norm(found_clang, is_win)
+        out.push("BLOOD_CC=$c_norm")
     }
     if !env_list_has_key(out.view_of(), "BLOOD_DB", is_win) {
-        let iso_db = std.path.join(repo, ".ops/tmp/blood-db-bloodshot")
+        let iso_db = bs_path_join(repo, ".ops/tmp/blood-db-bloodshot", is_win)
         out.push("BLOOD_DB=$iso_db")
     }
     if require_gpu {
@@ -449,6 +513,11 @@ pub fn run_subcmd_cli(subcommand: str, args: [str]) -> u8 needs { std.sys.Env, s
         }
     }
 
+    if !fs_exists(plan.cwd) {
+        std.sys.Stdio.eprintln("bloodshot $subcommand: bloodshot directory not found: '${plan.cwd}'")
+        return 1u8
+    }
+
     let cmd = std.sys.command(plan.executable)
     cmd.cwd = plan.cwd.clone()
     cmd.env = .Some(runner_build_process_env(repo, plan.cwd, require_gpu))
@@ -456,8 +525,8 @@ pub fn run_subcmd_cli(subcommand: str, args: [str]) -> u8 needs { std.sys.Env, s
         cmd.args.push(plan.args[ai].clone())
     }
     let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("bloodshot $subcommand: failed to spawn '${plan.executable}'")
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bloodshot $subcommand: failed to spawn '${plan.executable}' (kind=${std.text.show(kind)}, path='$path', cwd='${plan.cwd}')")
             return 1u8
         }
     }

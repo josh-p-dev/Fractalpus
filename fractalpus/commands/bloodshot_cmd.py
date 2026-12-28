@@ -8,6 +8,7 @@ to the pure-stdlib Python runtime (``fractalpus.bloodshot_runtime``).
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -15,27 +16,86 @@ from pathlib import Path
 from fractalpus.bloodshot_runtime import dispatch_python
 from fractalpus.commands import CommandSpec
 
+_EXIT_NOT_YET_LINKED = 78
+
+
+def _is_unified_binary(path: Path) -> bool:
+    return "bloodshot" not in path.stem.lower()
+
 
 def _resolve_native_binary() -> tuple[Path, bool] | None:
     """Return ``(binary_path, is_unified)`` if a compiled native binary exists."""
+    # Priority 1: explicit FRACTALPUS_NATIVE_BIN env var (path or bare command name)
     env_bin = os.environ.get("FRACTALPUS_NATIVE_BIN", "").strip()
     if env_bin:
-        p = Path(env_bin)
+        p = Path(env_bin).expanduser()
         if p.is_file():
-            is_unified = "bloodshot" not in p.stem.lower()
-            return (p, is_unified)
+            return (p, _is_unified_binary(p))
+        which_env = shutil.which(env_bin)
+        if which_env:
+            wp = Path(which_env)
+            if wp.is_file():
+                return (wp, _is_unified_binary(wp))
 
-    repo_root = Path(__file__).resolve().parents[2]
     suffix = ".exe" if os.name == "nt" else ""
-    candidates = [
-        (repo_root / ".ops" / "native_bin" / f"fractalpus-native{suffix}", True),
-        (repo_root / ".ops" / "native_bin" / f"fractalpus_bloodshot{suffix}", False),
-        (repo_root / "fractalpus-native" / "target" / "release" / f"fractalpus-native{suffix}", True),
-        (repo_root / "fractalpus-native" / "target" / "release" / f"fractalpus_bloodshot{suffix}", False),
+
+    # Priority 2: repo-local and CWD-local build/staging paths
+    roots: list[Path] = []
+    repo_root = Path(__file__).resolve().parents[2]
+    roots.append(repo_root)
+    try:
+        cwd_root = Path.cwd().resolve()
+        if cwd_root != repo_root:
+            roots.append(cwd_root)
+    except OSError:
+        pass
+
+    for root in roots:
+        local_candidates = [
+            (root / ".ops" / "native_bin" / f"fractalpus-native{suffix}", True),
+            (root / ".ops" / "native_bin" / f"fractalpus_bloodshot{suffix}", False),
+            (root / ".ops" / "bin" / f"fractalpus-native{suffix}", True),
+            (root / "fractalpus-native" / "target" / "release" / f"fractalpus-native{suffix}", True),
+            (root / "fractalpus-native" / "target" / "release" / f"fractalpus_bloodshot{suffix}", False),
+        ]
+        for path, is_unified in local_candidates:
+            if path.is_file():
+                return (path, is_unified)
+
+    # Priority 3: PATH discovery
+    path_names: list[tuple[str, bool]] = [("fractalpus-native", True)]
+    if os.name == "nt":
+        path_names.append(("fractalpus-native.exe", True))
+    path_names.append(("fractalpus_bloodshot", False))
+    if os.name == "nt":
+        path_names.append(("fractalpus_bloodshot.exe", False))
+    for cmd_name, is_unified in path_names:
+        found = shutil.which(cmd_name)
+        if found:
+            fp = Path(found)
+            if fp.is_file():
+                return (fp, is_unified)
+
+    # Priority 4: standard user / interpreter install directories
+    home = Path.home()
+    py_dir = Path(sys.executable).resolve().parent
+    std_candidates: list[tuple[Path, bool]] = [
+        (home / ".local" / "bin" / f"fractalpus-native{suffix}", True),
+        (home / ".local" / "bin" / f"fractalpus_bloodshot{suffix}", False),
+        (home / ".fractalpus" / "bin" / f"fractalpus-native{suffix}", True),
+        (py_dir / f"fractalpus-native{suffix}", True),
     ]
-    for path, is_unified in candidates:
+    if os.name == "nt":
+        std_candidates.append((py_dir / "Scripts" / "fractalpus-native.exe", True))
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            std_candidates.append(
+                (Path(local_app_data) / "Programs" / "Fractalpus" / "bin" / "fractalpus-native.exe", True)
+            )
+    for path, is_unified in std_candidates:
         if path.is_file():
             return (path, is_unified)
+
     return None
 
 
@@ -74,6 +134,8 @@ def dispatch_bloodshot(argv: list[str]) -> int:
             cmd = [str(exe), *(["bloodshot"] if is_unified else []), *forwarded]
             try:
                 proc = subprocess.run(cmd, check=False)
+                if engine == "auto" and proc.returncode == _EXIT_NOT_YET_LINKED:
+                    return dispatch_python(forwarded)
                 return int(proc.returncode)
             except OSError as exc:
                 if engine == "native":

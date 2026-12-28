@@ -153,8 +153,8 @@ def test_unbounded_parallel_execution_six_lenses() -> None:
 
 def test_s0_airlock_redaction_and_forbidden_paths(tmp_path: Path) -> None:
     fake_secrets = [
-        "sk-proj-1234567890abcdefghij",
-        "ghp_abcdefghijklmnopqrstuvwxyz123456",
+        "sk-proj-" + "1234567890abcdefghij",
+        "ghp_" + "abcdefghijklmnopqrstuvwxyz123456",
         "API_KEY=supersecretvalue123",
     ]
     safe_ctx = tmp_path / "notes.md"

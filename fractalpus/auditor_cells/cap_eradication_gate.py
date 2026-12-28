@@ -24,8 +24,15 @@ import re
 from typing import Any
 
 from fractalpus.auditor_cells._constants import _ANTI_SPOON_EXEMPT_RE, _SKIP_DIRS
-from fractalpus.auditor_cells.config_and_io import _display_path, _read_text_safe
-from fractalpus.auditor_cells.hard_cap_ast import extract_hard_cap_ast_evidence
+from fractalpus.auditor_cells.config_and_io import (
+    _display_path,
+    _iter_pruned_files,
+    _read_text_safe,
+)
+from fractalpus.auditor_cells.hard_cap_ast import (
+    extract_hard_cap_ast_evidence,
+    parse_python_ast_quiet,
+)
 
 CAP_ERADICATION_DETECTOR = "INVENTED_CAP"
 
@@ -289,7 +296,7 @@ def _scan_python_source(
     if not source.strip():
         return [], None
     try:
-        tree = ast.parse(source, filename=path)
+        tree = parse_python_ast_quiet(source, filename=path)
     except (SyntaxError, ValueError) as exc:
         return [], {
             "path": path,
@@ -770,16 +777,20 @@ def _collect_source_files(
             if p.is_file():
                 _maybe_add(p)
             elif p.is_dir():
-                for child in sorted(p.rglob("*")):
-                    if any(part in _SKIP_DIRS for part in child.parts):
-                        continue
+                for child in _iter_pruned_files(
+                    p,
+                    _SKIP_DIRS,
+                    suffixes=frozenset({".py", ".blood"}),
+                ):
                     _maybe_add(child)
         return sorted(files)
 
     skip = _SKIP_DIRS | frozenset({"tests"})
-    for child in sorted(root.rglob("*")):
-        if any(part in skip for part in child.relative_to(root).parts):
-            continue
+    for child in _iter_pruned_files(
+        root,
+        skip,
+        suffixes=frozenset({".py", ".blood"}),
+    ):
         _maybe_add(child)
     return sorted(files)
 

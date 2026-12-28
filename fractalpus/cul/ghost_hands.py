@@ -38,7 +38,9 @@ from fractalpus.cul.browser_farm_v2 import (
 from fractalpus.cul.cdp_channel import CDPChannelManager
 from fractalpus.cul.cerebellum_daemon import (
     LiveTrajectoryRecorder,
+    build_cul_trajectory_record,
     redact_sensitive_payload,
+    resolve_outcomes_log_path,
 )
 from fractalpus.cul.choreographer import (
     _normalize_trajectory_action,
@@ -173,7 +175,204 @@ def to_gh2_browser_mode(mode: str | None) -> str:
     return "auto"
 
 
+def _safe_int_count(value: Any) -> int:
+    """Safely parse a numeric counter value; return 0 on None/bool/malformed strings."""
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else 0
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0
+        try:
+            return int(text)
+        except ValueError:
+            return 0
+    return 0
+
+
 _FAILED_STATUS_VALUES = frozenset({"failed", "error", "blocked", "blocked_ssrf"})
+_RESTRICTIVE_BUCKET_VALUES = frozenset({"A", "BUCKET_A", "QUARANTINED"})
+_SENSITIVE_DESKTOP_FIELDS = frozenset({
+    "name",
+    "uia_name",
+    "target",
+    "text",
+    "value",
+    "automation_id",
+    "uia_automation_id",
+})
+
+
+def _resolve_quarantine_meta(
+    base_context: Mapping[str, Any],
+    *,
+    paused_tier_b_count: int,
+    extra_contexts: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Propagate restrictive quarantine markers across all contexts into trajectory metadata."""
+    contexts: list[Mapping[str, Any]] = [base_context]
+    if extra_contexts:
+        for ctx in extra_contexts:
+            if isinstance(ctx, Mapping):
+                contexts.append(ctx)
+
+    meta: dict[str, Any] = {}
+    first_bucket: str | None = None
+    restrictive_bucket: str | None = None
+    requires_handoff = False
+    tier_b_quarantined = False
+    first_tier: str | None = None
+    restrictive_tier: str | None = None
+
+    for ctx in contexts:
+        raw_bucket = ctx.get("bucket")
+        if raw_bucket is not None and str(raw_bucket).strip():
+            b_str = str(raw_bucket).strip()
+            if first_bucket is None:
+                first_bucket = b_str
+            if b_str.upper() in _RESTRICTIVE_BUCKET_VALUES and restrictive_bucket is None:
+                restrictive_bucket = "A" if b_str.upper() == "A" else b_str
+        if ctx.get("requires_human_handoff") is True:
+            requires_handoff = True
+        if ctx.get("tier_b_quarantined") is True:
+            tier_b_quarantined = True
+        raw_tier = ctx.get("tier")
+        if raw_tier is not None and str(raw_tier).strip():
+            t_str = str(raw_tier).strip()
+            if first_tier is None:
+                first_tier = t_str
+            t_upper = t_str.upper()
+            if t_upper.startswith("TIER_B"):
+                if t_upper == "TIER_B_QUARANTINED" or restrictive_tier is None:
+                    restrictive_tier = t_str
+
+    chosen_bucket = restrictive_bucket or first_bucket
+    if chosen_bucket is not None:
+        meta["bucket"] = chosen_bucket
+    if requires_handoff:
+        meta["requires_human_handoff"] = True
+    if tier_b_quarantined:
+        meta["tier_b_quarantined"] = True
+
+    if restrictive_tier is not None:
+        tier = restrictive_tier
+        meta["tier"] = tier
+    elif paused_tier_b_count > 0 or tier_b_quarantined or requires_handoff:
+        tier = "TIER_B_HUMAN_CONFIRM"
+        if first_tier is not None:
+            meta["tier"] = tier
+    elif first_tier is not None:
+        tier = first_tier
+        meta["tier"] = tier
+    else:
+        tier = "TIER_A_AUTONOMOUS"
+    return tier, meta
+
+
+def _propagate_restrictive_quarantine_markers(
+    target: dict[str, Any],
+    *sources: Any,
+) -> None:
+    """Copy restrictive quarantine markers from source mappings onto target."""
+    flat_sources: list[Mapping[str, Any]] = []
+    for src in sources:
+        if isinstance(src, Mapping):
+            flat_sources.append(src)
+            nested_ctx = src.get("context")
+            if isinstance(nested_ctx, Mapping):
+                flat_sources.append(nested_ctx)
+    if not flat_sources:
+        return
+    _, resolved = _resolve_quarantine_meta(
+        {},
+        paused_tier_b_count=0,
+        extra_contexts=flat_sources,
+    )
+    raw_bucket = str(resolved.get("bucket") or "").strip()
+    if raw_bucket and raw_bucket.upper() in _RESTRICTIVE_BUCKET_VALUES:
+        target["bucket"] = raw_bucket
+    if resolved.get("tier_b_quarantined") is True:
+        target["tier_b_quarantined"] = True
+    if resolved.get("requires_human_handoff") is True:
+        target["requires_human_handoff"] = True
+    raw_tier = str(resolved.get("tier") or "").strip()
+    if raw_tier and raw_tier.upper().startswith("TIER_B"):
+        target["tier"] = raw_tier
+
+
+def _payload_has_affirmative_browser_success(
+    raw_payload: Any,
+    *,
+    action: str = "",
+) -> tuple[bool, str | None]:
+    """Require affirmative execution evidence for browser receipts."""
+    if raw_payload is None:
+        return False, "missing browser receipt"
+    failed, fail_err = _payload_indicates_failure(raw_payload)
+    if failed:
+        return False, fail_err
+    if isinstance(raw_payload, Mapping):
+        status = str(raw_payload.get("status", "") or "").strip().lower()
+        has_positive = (
+            raw_payload.get("ok") is True
+            or status in _POSITIVE_DESKTOP_STATUS_VALUES
+            or _safe_int_count(raw_payload.get("executed_count")) > 0
+            or _safe_int_count(raw_payload.get("succeeded")) > 0
+            or _safe_int_count(raw_payload.get("tabs_succeeded")) > 0
+        )
+        if not has_positive:
+            return False, "missing affirmative browser receipt"
+        if action.strip().lower() == "click":
+            candidate_dicts: list[Mapping[str, Any]] = [raw_payload]
+            for nested_key in ("metadata", "result"):
+                nested_val = raw_payload.get(nested_key)
+                if isinstance(nested_val, Mapping):
+                    candidate_dicts.append(nested_val)
+            for cand in candidate_dicts:
+                if cand.get("dry_run") is True:
+                    return False, "click action was dry_run"
+                if cand.get("dispatched") is False:
+                    return False, "click action was not dispatched"
+                if "steps" in cand and not cand.get("steps"):
+                    return False, "click action had no executed steps"
+                for step_key in (
+                    "completed_steps",
+                    "executed_steps",
+                    "steps_executed",
+                    "steps_completed",
+                ):
+                    if step_key in cand and _safe_int_count(cand.get(step_key)) <= 0:
+                        return False, f"click action reported {step_key}=0"
+        return True, None
+    if isinstance(raw_payload, (str, bytes, bytearray)):
+        return False, "missing affirmative browser receipt"
+    status = str(getattr(raw_payload, "status", "") or "").strip().lower()
+    has_positive = (
+        getattr(raw_payload, "ok", None) is True
+        or status in _POSITIVE_DESKTOP_STATUS_VALUES
+        or _safe_int_count(getattr(raw_payload, "executed_count", 0)) > 0
+        or _safe_int_count(getattr(raw_payload, "succeeded", 0)) > 0
+        or _safe_int_count(getattr(raw_payload, "tabs_succeeded", 0)) > 0
+    )
+    if not has_positive:
+        return False, "missing affirmative browser receipt"
+    if action.strip().lower() == "click":
+        for step_attr in (
+            "completed_steps",
+            "executed_steps",
+            "steps_executed",
+            "steps_completed",
+        ):
+            if hasattr(raw_payload, step_attr) and _safe_int_count(getattr(raw_payload, step_attr)) <= 0:
+                return False, f"click action reported {step_attr}=0"
+    return True, None
+
+
+_POSITIVE_DESKTOP_STATUS_VALUES = frozenset({"ok", "completed", "success", "succeeded"})
 
 
 def _payload_indicates_failure(raw_payload: Any) -> tuple[bool, str | None]:
@@ -185,13 +384,44 @@ def _payload_indicates_failure(raw_payload: Any) -> tuple[bool, str | None]:
         if raw_payload.get("ok") is False:
             err = raw_payload.get("error") or raw_payload.get("reason")
             return True, str(err) if err is not None else "ok=False"
+        if raw_payload.get("error") and raw_payload.get("ok") is not True:
+            return True, str(raw_payload.get("error"))
         if raw_payload.get("abstained") is True:
             err = raw_payload.get("error") or raw_payload.get("reason")
             return True, str(err) if err is not None else "abstained=True"
+        if raw_payload.get("dry_run") is True:
+            return True, "dry_run=True"
+        if raw_payload.get("dispatched") is False:
+            err = raw_payload.get("error") or raw_payload.get("reason")
+            return True, str(err) if err is not None else "dispatched=False"
+        failed_count = _safe_int_count(raw_payload.get("failed_count"))
+        tabs_failed = _safe_int_count(raw_payload.get("tabs_failed"))
+        error_count = _safe_int_count(raw_payload.get("error_count"))
+        if failed_count > 0 or tabs_failed > 0 or error_count > 0:
+            err = raw_payload.get("error") or raw_payload.get("reason")
+            if err is not None:
+                return True, str(err)
+            for seq_key in ("results", "reports", "tabs"):
+                seq = raw_payload.get(seq_key)
+                if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes, bytearray)):
+                    for item in seq:
+                        item_failed, item_err = _payload_indicates_failure(item)
+                        if item_failed:
+                            return True, item_err
+            return True, (
+                f"failed_count={failed_count or tabs_failed}, error_count={error_count}"
+            )
         status = str(raw_payload.get("status", "") or "").strip().lower()
         if status in _FAILED_STATUS_VALUES:
             err = raw_payload.get("error") or raw_payload.get("reason")
             return True, str(err) if err is not None else f"status={status}"
+        for seq_key in ("results", "reports", "tabs"):
+            seq = raw_payload.get(seq_key)
+            if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes, bytearray)):
+                for item in seq:
+                    item_failed, item_err = _payload_indicates_failure(item)
+                    if item_failed:
+                        return True, item_err
         return False, None
 
     if isinstance(raw_payload, (str, bytes, bytearray)):
@@ -203,9 +433,9 @@ def _payload_indicates_failure(raw_payload: Any) -> tuple[bool, str | None]:
     if getattr(raw_payload, "abstained", None) is True:
         err = getattr(raw_payload, "error", None) or getattr(raw_payload, "reason", None)
         return True, str(err) if err is not None else "abstained=True"
-    failed_count = int(getattr(raw_payload, "failed_count", 0) or 0)
-    tabs_failed = int(getattr(raw_payload, "tabs_failed", 0) or 0)
-    error_count = int(getattr(raw_payload, "error_count", 0) or 0)
+    failed_count = _safe_int_count(getattr(raw_payload, "failed_count", 0))
+    tabs_failed = _safe_int_count(getattr(raw_payload, "tabs_failed", 0))
+    error_count = _safe_int_count(getattr(raw_payload, "error_count", 0))
     if failed_count > 0 or tabs_failed > 0 or error_count > 0:
         err = getattr(raw_payload, "error", None) or getattr(raw_payload, "reason", None)
         if err is not None:
@@ -232,6 +462,158 @@ def _payload_indicates_failure(raw_payload: Any) -> tuple[bool, str | None]:
                 if item_failed:
                     return True, item_err
     return False, None
+
+
+_HANDOFF_STATUS_VALUES = frozenset(
+    {
+        "human_handoff_required",
+        "paused_for_human_handoff",
+        "paused_tier_b",
+        "paused_handoff",
+        "handoff_required",
+    }
+)
+
+
+def _payload_indicates_handoff(raw_payload: Any) -> tuple[bool, str | None]:
+    """Detect human handoff states across both mapping payloads and report objects."""
+    if raw_payload is None or isinstance(raw_payload, (str, bytes, bytearray)):
+        return False, None
+
+    if isinstance(raw_payload, Mapping):
+        status = str(raw_payload.get("status", "") or "").strip().lower()
+        if status in _HANDOFF_STATUS_VALUES:
+            reason = raw_payload.get("reason") or raw_payload.get("error")
+            return True, str(reason) if reason is not None else f"status={status}"
+        if raw_payload.get("requires_human_handoff") is True:
+            reason = raw_payload.get("reason") or raw_payload.get("error")
+            return True, str(reason) if reason is not None else "requires_human_handoff=True"
+        for count_key in ("paused_handoff_count", "handoff_count", "paused_tier_b_count"):
+            if _safe_int_count(raw_payload.get(count_key)) > 0:
+                reason = raw_payload.get("reason") or raw_payload.get("error")
+                return True, str(reason) if reason is not None else f"{count_key}>0"
+        handoffs = raw_payload.get("handoffs")
+        if (
+            isinstance(handoffs, Sequence)
+            and not isinstance(handoffs, (str, bytes, bytearray))
+            and len(handoffs) > 0
+        ):
+            reason = raw_payload.get("reason") or raw_payload.get("error")
+            return True, str(reason) if reason is not None else "handoffs non-empty"
+        for seq_key in ("results", "reports", "tabs"):
+            seq = raw_payload.get(seq_key)
+            if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes, bytearray)):
+                for item in seq:
+                    item_handoff, item_reason = _payload_indicates_handoff(item)
+                    if item_handoff:
+                        return True, item_reason
+        return False, None
+
+    status = str(getattr(raw_payload, "status", "") or "").strip().lower()
+    if status in _HANDOFF_STATUS_VALUES:
+        reason = getattr(raw_payload, "reason", None) or getattr(raw_payload, "error", None)
+        return True, str(reason) if reason is not None else f"status={status}"
+    if getattr(raw_payload, "requires_human_handoff", None) is True:
+        reason = getattr(raw_payload, "reason", None) or getattr(raw_payload, "error", None)
+        return True, str(reason) if reason is not None else "requires_human_handoff=True"
+    for count_attr in ("paused_handoff_count", "handoff_count", "paused_tier_b_count"):
+        if _safe_int_count(getattr(raw_payload, count_attr, 0)) > 0:
+            reason = getattr(raw_payload, "reason", None) or getattr(raw_payload, "error", None)
+            return True, str(reason) if reason is not None else f"{count_attr}>0"
+    handoffs = getattr(raw_payload, "handoffs", None)
+    if (
+        isinstance(handoffs, Sequence)
+        and not isinstance(handoffs, (str, bytes, bytearray))
+        and len(handoffs) > 0
+    ):
+        reason = getattr(raw_payload, "reason", None) or getattr(raw_payload, "error", None)
+        return True, str(reason) if reason is not None else "handoffs non-empty"
+    for seq_attr in ("results", "reports", "tabs"):
+        seq = getattr(raw_payload, seq_attr, None)
+        if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes, bytearray)):
+            for item in seq:
+                item_handoff, item_reason = _payload_indicates_handoff(item)
+                if item_handoff:
+                    return True, item_reason
+    return False, None
+
+
+def _desktop_output_verifies_dispatch(output: Any) -> tuple[bool, str | None]:
+    """Verify a desktop backend output represents a dispatched, non-failed step."""
+    if output is None:
+        return False, "missing_dispatch_output"
+
+    handoff, handoff_reason = _payload_indicates_handoff(output)
+    if handoff:
+        return False, handoff_reason or "human_handoff_required"
+
+    if isinstance(output, Mapping):
+        if output.get("ok") is False:
+            err = output.get("error") or output.get("reason")
+            return False, str(err) if err is not None else "ok=False"
+        if output.get("abstained") is True:
+            err = output.get("error") or output.get("reason")
+            return False, str(err) if err is not None else "abstained=True"
+        if output.get("dry_run") is True:
+            return False, "dry_run=True"
+        if output.get("dispatched") is False:
+            err = output.get("error") or output.get("reason")
+            return False, str(err) if err is not None else "dispatched=False"
+        status = str(output.get("status", "") or "").strip().lower()
+        if status in _FAILED_STATUS_VALUES:
+            err = output.get("error") or output.get("reason")
+            return False, str(err) if err is not None else f"status={status}"
+        failed, fail_err = _payload_indicates_failure(output)
+        if failed:
+            return False, fail_err
+        has_positive = (
+            output.get("dispatched") is True
+            or output.get("ok") is True
+            or status in _POSITIVE_DESKTOP_STATUS_VALUES
+        )
+        if not has_positive:
+            return False, "missing positive dispatch evidence"
+        return True, None
+
+    if isinstance(output, bool):
+        return (True, None) if output else (False, "dispatch returned False")
+
+    if isinstance(output, (str, bytes, bytearray)):
+        text = (
+            output.decode("utf-8", errors="ignore")
+            if isinstance(output, (bytes, bytearray))
+            else output
+        ).strip().lower()
+        if text in _POSITIVE_DESKTOP_STATUS_VALUES:
+            return True, None
+        return False, f"non-positive dispatch result: {text!r}"
+
+    if getattr(output, "ok", None) is False:
+        err = getattr(output, "error", None) or getattr(output, "reason", None)
+        return False, str(err) if err is not None else "ok=False"
+    if getattr(output, "abstained", None) is True:
+        err = getattr(output, "error", None) or getattr(output, "reason", None)
+        return False, str(err) if err is not None else "abstained=True"
+    if getattr(output, "dry_run", None) is True:
+        return False, "dry_run=True"
+    if getattr(output, "dispatched", None) is False:
+        err = getattr(output, "error", None) or getattr(output, "reason", None)
+        return False, str(err) if err is not None else "dispatched=False"
+    status = str(getattr(output, "status", "") or "").strip().lower()
+    if status in _FAILED_STATUS_VALUES:
+        err = getattr(output, "error", None) or getattr(output, "reason", None)
+        return False, str(err) if err is not None else f"status={status}"
+    failed, fail_err = _payload_indicates_failure(output)
+    if failed:
+        return False, fail_err
+    has_positive = (
+        getattr(output, "dispatched", None) is True
+        or getattr(output, "ok", None) is True
+        or status in _POSITIVE_DESKTOP_STATUS_VALUES
+    )
+    if not has_positive:
+        return False, "missing positive dispatch evidence"
+    return True, None
 
 
 def _validate_max_tabs(max_tabs: int | None) -> int | None:
@@ -551,9 +933,17 @@ class GhostHands:
         self._kill_switch_path = _resolve_repo_path(
             self.config.kill_switch_path, self.repo_root
         )
-        self._outcomes_log_path = _resolve_repo_path(
-            self.config.outcomes_log_path, self.repo_root
-        )
+        if (
+            str(self.config.outcomes_log_path) == ".ops/cul_outcomes.jsonl"
+            and os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+        ):
+            self._outcomes_log_path = resolve_outcomes_log_path(
+                repo_root=self.repo_root,
+            )
+        else:
+            self._outcomes_log_path = _resolve_repo_path(
+                self.config.outcomes_log_path, self.repo_root
+            )
         self.policy = (
             policy
             if policy is not None
@@ -650,32 +1040,172 @@ class GhostHands:
         steps: Sequence[Mapping[str, Any]],
         inputs: Mapping[str, Any] | None = None,
         outputs: Mapping[str, Any] | None = None,
+        verified: bool = True,
+        desktop_anchor: Mapping[str, Any] | None = None,
+        metadata: Mapping[str, Any] | None = None,
     ) -> str | None:
         """Record a successful execution trajectory for Cerebellum distillation."""
         if not steps:
             return None
         try:
+            built_desktop_anchor = None
+            if desktop_anchor is not None and modality == "desktop":
+                from fractalpus.smartscripts.trajectory_cerebellum import DesktopAnchor
+
+                built_desktop_anchor = DesktopAnchor(
+                    window_title_pattern=str(
+                        desktop_anchor.get("window_title_pattern") or ""
+                    ),
+                    process_name=str(desktop_anchor.get("process_name") or ""),
+                    app_id=str(desktop_anchor.get("app_id") or ""),
+                    uia_automation_id=str(
+                        desktop_anchor.get("uia_automation_id")
+                        or desktop_anchor.get("automation_id")
+                        or ""
+                    ),
+                    uia_name=str(
+                        desktop_anchor.get("uia_name")
+                        or desktop_anchor.get("name")
+                        or desktop_anchor.get("target")
+                        or ""
+                    ),
+                    uia_control_type=str(
+                        desktop_anchor.get("uia_control_type")
+                        or desktop_anchor.get("control_type")
+                        or ""
+                    ),
+                )
+            start_kwargs: dict[str, Any] = {
+                "inputs": redact_sensitive_payload(dict(inputs or {})),
+                "provenance": "live_execution",
+                "source_tier": "ghost_hands_facade",
+            }
+            if metadata:
+                try:
+                    sig_params = inspect.signature(
+                        self.trajectory_recorder.start_trajectory
+                    ).parameters
+                    if "metadata" in sig_params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig_params.values()
+                    ):
+                        start_kwargs["metadata"] = redact_sensitive_payload(dict(metadata))
+                except (TypeError, ValueError):
+                    pass
             tid = self.trajectory_recorder.start_trajectory(
                 workflow_name,
-                inputs=redact_sensitive_payload(dict(inputs or {})),
-                provenance="live_execution",
-                source_tier="ghost_hands_facade",
+                **start_kwargs,
             )
             for step in steps:
                 raw_act = str(step.get("action") or "invoke")
                 norm_act = _normalize_trajectory_action(modality, raw_act)
-                self.trajectory_recorder.record_step(
-                    tid,
-                    modality=modality,
-                    action=norm_act,
-                    params=redact_sensitive_payload(dict(step.get("params") or {})),
-                    outputs=redact_sensitive_payload(dict(step.get("outputs") or {})),
-                    succeeded=bool(step.get("succeeded", True)),
+                step_params = dict(step.get("params") or {})
+                step_anchor_src = step.get("anchor")
+                step_redacted = bool(
+                    step.get("sensitive_redacted") is True
+                    or step_params.get("sensitive_redacted") is True
+                    or (
+                        isinstance(step_anchor_src, Mapping)
+                        and step_anchor_src.get("sensitive_redacted") is True
+                    )
                 )
+                step_desktop_anchor = built_desktop_anchor
+                if isinstance(step_anchor_src, Mapping) and modality == "desktop":
+                    from fractalpus.smartscripts.trajectory_cerebellum import DesktopAnchor
+
+                    step_desktop_anchor = DesktopAnchor(
+                        window_title_pattern=str(
+                            step_anchor_src.get("window_title_pattern") or ""
+                        ),
+                        process_name=str(step_anchor_src.get("process_name") or ""),
+                        app_id=str(step_anchor_src.get("app_id") or ""),
+                        uia_automation_id=(
+                            "[REDACTED]"
+                            if step_redacted
+                            else str(
+                                step_anchor_src.get("uia_automation_id")
+                                or step_anchor_src.get("automation_id")
+                                or ""
+                            )
+                        ),
+                        uia_name=(
+                            "[REDACTED]"
+                            if step_redacted
+                            else str(
+                                step_anchor_src.get("uia_name")
+                                or step_anchor_src.get("name")
+                                or step_anchor_src.get("target")
+                                or ""
+                            )
+                        ),
+                        uia_control_type=str(
+                            step_anchor_src.get("uia_control_type")
+                            or step_anchor_src.get("control_type")
+                            or ""
+                        ),
+                    )
+                    for id_key in (
+                        "uia_name",
+                        "name",
+                        "uia_control_type",
+                        "control_type",
+                        "uia_automation_id",
+                        "automation_id",
+                        "target",
+                    ):
+                        val = step_anchor_src.get(id_key)
+                        if val is not None and str(val).strip() and id_key not in step_params:
+                            step_params[id_key] = (
+                                "[REDACTED]"
+                                if step_redacted and id_key in _SENSITIVE_DESKTOP_FIELDS
+                                else str(val).strip()
+                            )
+                if step_redacted:
+                    for s_key in _SENSITIVE_DESKTOP_FIELDS:
+                        if s_key in step_params:
+                            step_params[s_key] = "[REDACTED]"
+                    step_params["sensitive_redacted"] = True
+                record_kwargs: dict[str, Any] = {
+                    "modality": modality,
+                    "action": norm_act,
+                    "params": redact_sensitive_payload(step_params),
+                    "desktop_anchor": step_desktop_anchor,
+                    "outputs": redact_sensitive_payload(dict(step.get("outputs") or {})),
+                    "succeeded": bool(step.get("succeeded", True)),
+                }
+                if step_redacted:
+                    try:
+                        r_sig_params = inspect.signature(
+                            self.trajectory_recorder.record_step
+                        ).parameters
+                        if "sensitive_redacted" in r_sig_params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in r_sig_params.values()
+                        ):
+                            record_kwargs["sensitive_redacted"] = True
+                    except (TypeError, ValueError):
+                        pass
+                self.trajectory_recorder.record_step(tid, **record_kwargs)
+            finish_outputs = redact_sensitive_payload(dict(outputs or {}))
+            finish_kwargs: dict[str, Any] = {
+                "outputs": finish_outputs,
+                "verified": bool(verified),
+            }
+            if metadata:
+                try:
+                    f_sig_params = inspect.signature(
+                        self.trajectory_recorder.finish_trajectory
+                    ).parameters
+                    if "metadata" in f_sig_params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in f_sig_params.values()
+                    ):
+                        finish_kwargs["metadata"] = redact_sensitive_payload(dict(metadata))
+                except (TypeError, ValueError):
+                    pass
             self.trajectory_recorder.finish_trajectory(
                 tid,
-                outputs=redact_sensitive_payload(dict(outputs or {})),
-                verified=True,
+                **finish_kwargs,
             )
             return tid
         except OSError as exc:
@@ -684,7 +1214,8 @@ class GhostHands:
 
     def _append_outcome(self, record: Mapping[str, Any]) -> None:
         """Append a JSONL outcome receipt without failing callers on logging errors."""
-        line = json.dumps(dict(record), ensure_ascii=False, default=str) + "\n"
+        scrubbed = redact_sensitive_payload(dict(record))
+        line = json.dumps(scrubbed, ensure_ascii=False, default=str) + "\n"
         with self._log_lock:
             try:
                 self._outcomes_log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1180,9 +1711,34 @@ class GhostHands:
                     True,
                 )
 
+            needs_handoff, handoff_reason = _payload_indicates_handoff(raw_payload)
+            if needs_handoff:
+                return (
+                    idx,
+                    backend_name,
+                    {
+                        "index": idx,
+                        "target": target,
+                        "url": tab.get("url", target),
+                        "action": tab["action"],
+                        "status": "paused_tier_b",
+                        "allowed": False,
+                        "requires_human_handoff": True,
+                        "scope_isolated": True,
+                        "tier": ActionTier.TIER_B_HUMAN_CONFIRM.value,
+                        "rule_id": "HUMAN_HANDOFF_REQUIRED",
+                        "reason": handoff_reason,
+                        "backend_used": backend_name,
+                        "policy": decision.to_dict(),
+                    },
+                    False,
+                    False,
+                )
+
             fenced = _ensure_fenced_content(raw_payload, source_url=target)
-            tab_failed, tab_error = _payload_indicates_failure(raw_payload)
-            tab_ok = not tab_failed
+            tab_ok, tab_error = _payload_has_affirmative_browser_success(
+                raw_payload, action=str(tab.get("action") or "")
+            )
             entry: dict[str, Any] = {
                 "index": idx,
                 "target": target,
@@ -1203,6 +1759,7 @@ class GhostHands:
                     entry["title"] = raw_payload["title"]
                 if "error" in raw_payload and raw_payload["error"] is not None:
                     entry["error"] = raw_payload["error"]
+            _propagate_restrictive_quarantine_markers(entry, tab, raw_payload)
             if not tab_ok and tab_error is not None and "error" not in entry:
                 entry["error"] = tab_error
             return idx, backend_name, entry, False, not tab_ok
@@ -1274,20 +1831,40 @@ class GhostHands:
             ok = True
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        if not _skip_outcome_log:
-            self._append_outcome(
-                {
-                    "timestamp_utc": _utc_now_iso(),
-                    "method": "browse_swarm",
-                    "mode": effective_mode,
-                    "max_tabs": effective_max_tabs,
-                    "executed_count": executed_count,
-                    "paused_tier_b_count": paused_tier_b_count,
-                    "abstained": abstained,
-                    "backend_used": backend_used,
-                    "latency_ms": latency_ms,
-                }
-            )
+        _prep_only_browser_backends = {
+            "local_dispatch",
+            "cdp_manager",
+            "none",
+            "policy_paused",
+            "kill_switch",
+        }
+        browser_extra_contexts: list[Mapping[str, Any]] = []
+        for tab_item in final_tabs:
+            if isinstance(tab_item, Mapping):
+                browser_extra_contexts.append(tab_item)
+                tab_ctx = tab_item.get("context")
+                if isinstance(tab_ctx, Mapping):
+                    browser_extra_contexts.append(tab_ctx)
+        traj_tier, traj_meta = _resolve_quarantine_meta(
+            base_context,
+            paused_tier_b_count=paused_tier_b_count,
+            extra_contexts=browser_extra_contexts,
+        )
+        is_quarantined = bool(
+            traj_meta.get("tier_b_quarantined")
+            or traj_meta.get("requires_human_handoff")
+            or str(traj_meta.get("bucket") or "").upper() in _RESTRICTIVE_BUCKET_VALUES
+            or traj_tier.upper().startswith("TIER_B")
+        )
+        outcome_verified = bool(
+            ok
+            and executed_count > 0
+            and paused_tier_b_count == 0
+            and not is_quarantined
+            and bool(backends_seen)
+            and all(b not in _prep_only_browser_backends for b in backends_seen)
+        )
+        traj_steps: list[dict[str, Any]] = []
         trajectory_id: str | None = None
         if ok and executed_count > 0:
             traj_steps = [
@@ -1300,13 +1877,68 @@ class GhostHands:
                 for t in final_tabs
                 if t.get("status") == "ok"
             ]
-            trajectory_id = self._record_live_trajectory(
-                workflow_name="ghost_hands.browse_swarm",
-                modality="browser",
-                steps=traj_steps,
-                inputs={"mode": effective_mode, "tab_count": len(final_tabs)},
-                outputs={"executed_count": executed_count},
-            )
+            if _skip_outcome_log:
+                trajectory_id = self._record_live_trajectory(
+                    workflow_name="ghost_hands.browse_swarm",
+                    modality="browser",
+                    steps=traj_steps,
+                    inputs={"mode": effective_mode, "tab_count": len(final_tabs)},
+                    outputs={"executed_count": executed_count},
+                    verified=outcome_verified,
+                    metadata=traj_meta,
+                )
+
+        if not _skip_outcome_log:
+            outcome_payload: dict[str, Any] = {
+                "timestamp_utc": _utc_now_iso(),
+                "method": "browse_swarm",
+                "mode": effective_mode,
+                "max_tabs": effective_max_tabs,
+                "executed_count": executed_count,
+                "paused_tier_b_count": paused_tier_b_count,
+                "abstained": abstained,
+                "backend_used": backend_used,
+                "latency_ms": latency_ms,
+            }
+            if traj_steps:
+                dom_or_ax_anchors = [
+                    {
+                        "url_pattern": str(t.get("url") or t.get("target") or ""),
+                        "action": str(t.get("action") or "navigate"),
+                    }
+                    for t in final_tabs
+                    if t.get("status") == "ok"
+                ]
+                traj_tier, traj_meta = _resolve_quarantine_meta(
+                    base_context,
+                    paused_tier_b_count=paused_tier_b_count,
+                    extra_contexts=browser_extra_contexts,
+                )
+                if (
+                    base_context.get("is_local_or_staging")
+                    and paused_tier_b_count == 0
+                    and not traj_meta.get("tier_b_quarantined")
+                    and not traj_meta.get("requires_human_handoff")
+                ):
+                    traj_meta["is_local_or_staging"] = True
+                traj_record = build_cul_trajectory_record(
+                    surface="browser",
+                    action_sequence=traj_steps,
+                    dom_or_ax_anchors=dom_or_ax_anchors,
+                    outcome_verified=outcome_verified,
+                    trajectory_id=trajectory_id,
+                    workflow_name="ghost_hands.browse_swarm",
+                    tier=traj_tier,
+                    provenance="live_execution",
+                    source_tier="ghost_hands_facade",
+                    inputs={"mode": effective_mode, "tab_count": len(final_tabs)},
+                    outputs={"executed_count": executed_count},
+                    metadata=traj_meta,
+                    latency_ms=latency_ms,
+                )
+                trajectory_id = str(traj_record["trajectory_id"])
+                outcome_payload = {**traj_record, **outcome_payload}
+            self._append_outcome(outcome_payload)
 
         result: dict[str, Any] = {
             "ok": ok,
@@ -1933,7 +2565,10 @@ class GhostHands:
                 if backend is None and vision_grounding is not None:
                     backend_name = "jev_vision_pyramid"
                     output: Any = {
-                        "ok": not bool(vision_grounding.get("abstained", False)),
+                        "ok": False,
+                        "dispatched": False,
+                        "grounding_only": True,
+                        "vision_only": True,
                         "app_or_hwnd": app_or_hwnd,
                         "action": act_name,
                         "desktop_tier": effective_tier,
@@ -2131,13 +2766,58 @@ class GhostHands:
                 step_ok = False
                 step_status = "abstained"
             else:
-                step_ok = not (isinstance(output, Mapping) and output.get("ok") is False)
-                if step_ok:
+                output_handoff, output_handoff_reason = _payload_indicates_handoff(output)
+                if output_handoff:
+                    handoff_msg = output_handoff_reason or "Human handoff required"
+                    paused_tier_b_count += 1
+                    handoffs.append(
+                        {
+                            "rule_id": "HUMAN_HANDOFF_REQUIRED",
+                            "reason": handoff_msg,
+                            "requires_human_handoff": True,
+                            "scope_isolated": True,
+                            "action": act_name,
+                            "target": str(app_or_hwnd),
+                        }
+                    )
+                    handoff_step_entry: dict[str, Any] = {
+                        "index": idx,
+                        "action": act_name,
+                        "status": "paused_tier_b",
+                        "allowed": False,
+                        "requires_human_handoff": True,
+                        "scope_isolated": True,
+                        "tier": ActionTier.TIER_B_HUMAN_CONFIRM.value,
+                        "rule_id": "HUMAN_HANDOFF_REQUIRED",
+                        "reason": handoff_msg,
+                        "backend_used": backend_name,
+                        "modality_selected": step_modality,
+                        "output": output,
+                        "policy": decision.to_dict(),
+                    }
+                    if vision_grounding is not None:
+                        handoff_step_entry["vision_grounding"] = vision_grounding
+                    results.append(handoff_step_entry)
+                    break
+                step_ok, dispatch_err = _desktop_output_verifies_dispatch(output)
+                output_abstained = (
+                    output.get("abstained") is True
+                    if isinstance(output, Mapping)
+                    else getattr(output, "abstained", None) is True
+                )
+                if output_abstained:
+                    abstained = True
+                    reason = str(dispatch_err or "DESKTOP_ABSTAINED")
+                    step_ok = False
+                    step_status = "abstained"
+                elif step_ok:
                     executed_count += 1
                     step_status = "ok"
                 else:
                     error_count += 1
                     step_status = "error"
+                    if dispatch_err is not None and reason is None:
+                        reason = dispatch_err
             step_entry: dict[str, Any] = {
                 "index": idx,
                 "action": act_name,
@@ -2152,6 +2832,7 @@ class GhostHands:
                 "output": output,
                 "policy": decision.to_dict(),
             }
+            _propagate_restrictive_quarantine_markers(step_entry, output)
             if vision_grounding is not None:
                 step_entry["vision_grounding"] = vision_grounding
             if vision_abstained and reason is not None:
@@ -2223,42 +2904,190 @@ class GhostHands:
         ok = (not abstained) and (paused_tier_b_count == 0) and (error_count == 0)
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
+        traj_steps: list[dict[str, Any]] = []
+        desktop_anchors: list[dict[str, Any]] = []
         trajectory_id: str | None = None
         if ok and executed_count > 0:
-            traj_steps = [
-                {
+            for r in results:
+                if r.get("status") != "ok":
+                    continue
+                step_params: dict[str, Any] = {
+                    "app_or_hwnd": str(app_or_hwnd),
+                    "desktop_tier": effective_tier,
+                }
+                step_anchor: dict[str, Any] = {
+                    "window_title_pattern": str(app_or_hwnd),
+                    "desktop_tier": effective_tier,
+                }
+                r_idx = r.get("index")
+                is_sensitive_redacted = False
+                if isinstance(r_idx, int) and 0 <= r_idx < len(actions):
+                    orig_spec = actions[r_idx]
+                    if isinstance(orig_spec, Mapping):
+                        orig_meta = orig_spec.get("metadata")
+                        is_sensitive_redacted = bool(
+                            orig_spec.get("sensitive_redacted") is True
+                            or (
+                                isinstance(orig_meta, Mapping)
+                                and orig_meta.get("sensitive_redacted") is True
+                            )
+                        )
+                        for src_keys, dst_key in (
+                            (("uia_name", "name"), "uia_name"),
+                            (("uia_control_type", "control_type"), "uia_control_type"),
+                            (("uia_automation_id", "automation_id"), "uia_automation_id"),
+                            (("target",), "target"),
+                        ):
+                            for src_key in src_keys:
+                                val = orig_spec.get(src_key)
+                                if val is not None and str(val).strip():
+                                    redacted_val = (
+                                        "[REDACTED]"
+                                        if is_sensitive_redacted
+                                        and dst_key in _SENSITIVE_DESKTOP_FIELDS
+                                        else str(val).strip()
+                                    )
+                                    step_params[dst_key] = redacted_val
+                                    step_anchor[dst_key] = redacted_val
+                                    break
+                        if is_sensitive_redacted:
+                            for s_key in ("text", "value"):
+                                if s_key in orig_spec:
+                                    step_params[s_key] = "[REDACTED]"
+                                    step_anchor[s_key] = "[REDACTED]"
+                            step_params["sensitive_redacted"] = True
+                            step_anchor["sensitive_redacted"] = True
+                step_entry: dict[str, Any] = {
                     "action": str(r.get("action") or "invoke"),
-                    "params": {"app_or_hwnd": str(app_or_hwnd), "desktop_tier": effective_tier},
+                    "params": step_params,
+                    "anchor": step_anchor,
                     "outputs": {"status": r.get("status")},
                     "succeeded": True,
                 }
-                for r in results
-                if r.get("status") == "ok"
-            ]
+                if is_sensitive_redacted:
+                    step_entry["sensitive_redacted"] = True
+                traj_steps.append(step_entry)
+                desktop_anchors.append(step_anchor)
+            _prep_only_desktop_backends = {
+                "local_dispatch",
+                "none",
+                "policy_paused",
+                "kill_switch",
+                "jev_vision_pyramid",
+            }
+            desktop_extra_contexts: list[Mapping[str, Any]] = []
+            for act_item in actions:
+                if isinstance(act_item, Mapping):
+                    desktop_extra_contexts.append(act_item)
+                    act_ctx = act_item.get("context")
+                    if isinstance(act_ctx, Mapping):
+                        desktop_extra_contexts.append(act_ctx)
+            for res_item in results:
+                if isinstance(res_item, Mapping):
+                    desktop_extra_contexts.append(res_item)
+                    res_ctx = res_item.get("context")
+                    if isinstance(res_ctx, Mapping):
+                        desktop_extra_contexts.append(res_ctx)
+                    res_out = res_item.get("output")
+                    if isinstance(res_out, Mapping):
+                        desktop_extra_contexts.append(res_out)
+                        res_out_ctx = res_out.get("context")
+                        if isinstance(res_out_ctx, Mapping):
+                            desktop_extra_contexts.append(res_out_ctx)
+            desktop_traj_tier, desktop_traj_meta = _resolve_quarantine_meta(
+                base_context,
+                paused_tier_b_count=paused_tier_b_count,
+                extra_contexts=desktop_extra_contexts,
+            )
+            desktop_is_quarantined = bool(
+                desktop_traj_meta.get("tier_b_quarantined")
+                or desktop_traj_meta.get("requires_human_handoff")
+                or str(desktop_traj_meta.get("bucket") or "").upper()
+                in _RESTRICTIVE_BUCKET_VALUES
+                or desktop_traj_tier.upper().startswith("TIER_B")
+            )
+            outcome_verified = bool(
+                ok
+                and executed_count > 0
+                and paused_tier_b_count == 0
+                and not desktop_is_quarantined
+                and bool(backends_seen)
+                and all(b not in _prep_only_desktop_backends for b in backends_seen)
+            )
             trajectory_id = self._record_live_trajectory(
                 workflow_name=f"ghost_hands.{_method_name}",
                 modality="desktop",
                 steps=traj_steps,
                 inputs={"app_or_hwnd": str(app_or_hwnd), "desktop_tier": effective_tier},
                 outputs={"executed_count": executed_count},
+                verified=outcome_verified,
+                desktop_anchor=(
+                    desktop_anchors[0]
+                    if desktop_anchors
+                    else {"window_title_pattern": str(app_or_hwnd)}
+                ),
+                metadata=desktop_traj_meta,
             )
 
         if not _skip_outcome_log:
-            self._append_outcome(
-                {
-                    "timestamp_utc": _utc_now_iso(),
-                    "method": _method_name,
-                    "desktop_tier": effective_tier,
-                    "modality_selected": modality_selected,
-                    "modality_cascade_attempted": list(modality_cascade_attempted),
-                    "zero_axtree_fallback_used": zero_axtree_fallback_used,
-                    "executed_count": executed_count,
-                    "paused_tier_b_count": paused_tier_b_count,
-                    "abstained": abstained,
-                    "backend_used": backend_used,
-                    "latency_ms": latency_ms,
+            outcome_payload: dict[str, Any] = {
+                "timestamp_utc": _utc_now_iso(),
+                "method": _method_name,
+                "desktop_tier": effective_tier,
+                "modality_selected": modality_selected,
+                "modality_cascade_attempted": list(modality_cascade_attempted),
+                "zero_axtree_fallback_used": zero_axtree_fallback_used,
+                "executed_count": executed_count,
+                "paused_tier_b_count": paused_tier_b_count,
+                "abstained": abstained,
+                "backend_used": backend_used,
+                "latency_ms": latency_ms,
+            }
+            if traj_steps:
+                _prep_only_desktop_backends = {
+                    "local_dispatch",
+                    "none",
+                    "policy_paused",
+                    "kill_switch",
+                    "jev_vision_pyramid",
                 }
-            )
+                desktop_outcome_verified = bool(
+                    ok
+                    and executed_count > 0
+                    and paused_tier_b_count == 0
+                    and not desktop_is_quarantined
+                    and bool(backends_seen)
+                    and all(b not in _prep_only_desktop_backends for b in backends_seen)
+                )
+                desktop_traj_tier, desktop_traj_meta = _resolve_quarantine_meta(
+                    base_context,
+                    paused_tier_b_count=paused_tier_b_count,
+                    extra_contexts=desktop_extra_contexts,
+                )
+                traj_record = build_cul_trajectory_record(
+                    surface="desktop",
+                    action_sequence=traj_steps,
+                    dom_or_ax_anchors=desktop_anchors
+                    or [
+                        {
+                            "window_title_pattern": str(app_or_hwnd),
+                            "desktop_tier": effective_tier,
+                        }
+                    ],
+                    outcome_verified=desktop_outcome_verified,
+                    trajectory_id=trajectory_id,
+                    workflow_name=f"ghost_hands.{_method_name}",
+                    tier=desktop_traj_tier,
+                    provenance="live_execution",
+                    source_tier="ghost_hands_facade",
+                    inputs={"app_or_hwnd": str(app_or_hwnd), "desktop_tier": effective_tier},
+                    outputs={"executed_count": executed_count},
+                    metadata=desktop_traj_meta,
+                    latency_ms=latency_ms,
+                )
+                trajectory_id = str(traj_record["trajectory_id"])
+                outcome_payload = {**traj_record, **outcome_payload}
+            self._append_outcome(outcome_payload)
         out: dict[str, Any] = {
             "ok": ok,
             "app_or_hwnd": app_or_hwnd,

@@ -142,20 +142,97 @@ def _is_finite_number(value: Any) -> bool:
     )
 
 
+_UNIFIED_FILE_HEADER_RE = re.compile(r"^(?:---|\+\+\+)\s+(?:a/|b/|/dev/null)")
+
+
 def _extract_added_diff_lines(diff_text: str | None) -> list[str]:
     if not diff_text:
         return []
     added: list[str] = []
+    in_hunk = False
     for line in diff_text.splitlines():
-        if line.startswith("+") and not line.startswith("+++"):
+        if line.startswith("diff --git "):
+            in_hunk = False
+            continue
+        if line.startswith("@@ "):
+            in_hunk = True
+            continue
+        if _UNIFIED_FILE_HEADER_RE.match(line):
+            in_hunk = False
+            continue
+        if not in_hunk and (line.startswith("+++ ") or line.startswith("--- ")):
+            continue
+        if line.startswith("+"):
             added.append(line[1:])
     return added
 
 
+def _extract_changed_diff_lines(diff_text: str | None) -> list[str]:
+    if not diff_text:
+        return []
+    changed: list[str] = []
+    in_hunk = False
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+            continue
+        if line.startswith("@@ "):
+            in_hunk = True
+            continue
+        if _UNIFIED_FILE_HEADER_RE.match(line):
+            in_hunk = False
+            continue
+        if not in_hunk and (line.startswith("+++ ") or line.startswith("--- ")):
+            continue
+        if line.startswith("+") or line.startswith("-"):
+            changed.append(line[1:])
+    return changed
+
+
+_NORMALIZED_CORE_HINTS: frozenset[str] = frozenset(
+    hint.strip("/").lower() for hint in _CORE_PATH_HINTS if hint.strip("/")
+)
+
+
+def _is_core_security_path(rel_path: str) -> bool:
+    """Component-aware matcher for core/security paths (avoids substring false positives)."""
+    norm = rel_path.replace("\\", "/").lstrip("./").lower()
+    for seg in norm.split("/"):
+        if not seg:
+            continue
+        stem = seg.rsplit(".", 1)[0] if "." in seg else seg
+        if seg in _NORMALIZED_CORE_HINTS or stem in _NORMALIZED_CORE_HINTS:
+            return True
+        tokens = [tok for tok in re.split(r"[_-]+", stem) if tok]
+        if any(tok in _NORMALIZED_CORE_HINTS for tok in tokens):
+            return True
+    return False
+
+
+def _derive_diff_nonconformity_score(
+    rel_paths: Sequence[str],
+    diff_text: str | None,
+) -> float:
+    """Derive an uncalibrated diff nonconformity score in ``[0.0, 1.0]``.
+
+    Calibrated against the baseline conformal threshold (``q_hat = 0.28``):
+    - Benign small non-core diffs (e.g. 1-3 files, <= 80 changed lines) remain
+      below ``0.28`` and pass without escalation.
+    - Risky diffs touching core/security paths (``_CORE_PATH_HINTS``), large
+      multi-file changes, or high line churn cleanly exceed ``0.28`` and
+      escalate instead of being rubber-stamped.
+    """
+    n_files = len(rel_paths)
+    n_lines = len(_extract_changed_diff_lines(diff_text))
+    n_core = sum(1 for p in rel_paths if _is_core_security_path(p))
+    core_weight = (0.22 + 0.08 * (n_core - 1)) if n_core > 0 else 0.0
+    raw_score = 0.05 + 0.025 * n_files + 0.0012 * n_lines + core_weight
+    return round(min(1.0, max(0.0, raw_score)), 4)
+
+
 def _resolve_risk_tier(rel_paths: Sequence[str]) -> str:
     for p in rel_paths:
-        low = p.lower()
-        if any(hint in low for hint in _CORE_PATH_HINTS):
+        if _is_core_security_path(p):
             return "core_bus_hooks_security"
     return "unit_fix"
 
@@ -452,8 +529,7 @@ def _run_conformal_organ(
         elif finite_scores:
             eval_score = finite_scores[-1]
         else:
-            n_lines = len(_extract_added_diff_lines(diff_text))
-            eval_score = round(min(0.24, 0.05 + 0.01 * min(len(rel_paths), 10) + 0.0005 * min(n_lines, 180)), 4)
+            eval_score = _derive_diff_nonconformity_score(rel_paths, diff_text)
         decision = gate.evaluate(tier, eval_score)
     elif has_invalid:
         for base_score in _BASELINE_CALIBRATION_SCORES:
@@ -473,9 +549,7 @@ def _run_conformal_organ(
     else:
         for base_score in _BASELINE_CALIBRATION_SCORES:
             gate.update(tier, base_score, is_error=False)
-        n_lines = len(_extract_added_diff_lines(diff_text))
-        n_files = len(rel_paths)
-        eval_score = round(min(0.24, 0.05 + 0.01 * min(n_files, 10) + 0.0005 * min(n_lines, 180)), 4)
+        eval_score = _derive_diff_nonconformity_score(rel_paths, diff_text)
         decision = gate.evaluate(tier, eval_score)
 
     calib_residuals = list(gate._get_tier(tier).scores)

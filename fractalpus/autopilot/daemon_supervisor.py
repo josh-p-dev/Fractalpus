@@ -49,6 +49,10 @@ SUBSYSTEM_NAMES: tuple[str, ...] = (
     "cerebellum",
     "local_self_upgrade",
     "smartscript_canary",
+    "reopen_radar",
+    "blind_witness",
+    "faculty_formation",
+    "smartscripts_hunter",
 )
 
 DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
@@ -60,6 +64,10 @@ DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
     "cerebellum": 120.0,
     "local_self_upgrade": 60.0,
     "smartscript_canary": 900.0,
+    "reopen_radar": 300.0,
+    "blind_witness": 600.0,
+    "faculty_formation": 900.0,
+    "smartscripts_hunter": 600.0,
 }
 
 DEFAULT_SUBSYSTEM_TIMEOUT_SECONDS: float = 30.0
@@ -830,6 +838,223 @@ class AutopilotDaemonSupervisor:
                 res = fn(self.repo_dir)
         return res if isinstance(res, dict) else {"status": "ok", "result": res}
 
+    def _run_reopen_radar(self, *, dry_run: bool) -> dict[str, Any]:
+        if dry_run:
+            return {
+                "dry_run": True,
+                "status": "dry_run_fast_path",
+                "organ": "reopen_radar",
+                "reopened_count": 0,
+            }
+        from fractalpus.reopen_radar import evaluate as evaluate_reopen_radar
+
+        return evaluate_reopen_radar(self.repo_dir, dry_run=False)
+
+    def _run_blind_witness(self, *, dry_run: bool) -> dict[str, Any]:
+        from fractalpus.eval.blind_witness_grader import (
+            _should_use_live_clients,
+            audit_contested_failure,
+        )
+        from fractalpus.eval.grader_quarantine import resolve_quarantine_ledger_path
+
+        ledger_path = resolve_quarantine_ledger_path(repo_root=self.repo_dir)
+        contested_path = self.repo_dir / ".ops" / "eval" / "contested_failures.jsonl"
+        live_enabled = _should_use_live_clients("auto")
+        if dry_run:
+            return {
+                "dry_run": True,
+                "status": "dry_run_fast_path",
+                "organ": "blind_witness",
+                "live_clients_enabled": live_enabled,
+                "quarantine_ledger": str(ledger_path),
+                "quarantine_ledger_exists": ledger_path.is_file(),
+                "contested_queue_exists": contested_path.is_file(),
+            }
+
+        quarantine_entries = 0
+        ledger_error: str | None = None
+        if ledger_path.is_file():
+            try:
+                for raw in ledger_path.read_text(encoding="utf-8").splitlines():
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    json.loads(line)
+                    quarantine_entries += 1
+            except (OSError, json.JSONDecodeError) as exc:
+                ledger_error = f"{type(exc).__name__}: {exc}"
+
+        checked = 0
+        quarantined_count = 0
+        verdicts: list[dict[str, Any]] = []
+        if contested_path.is_file():
+            for raw in contested_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                spec = item.get("original_spec") or item.get("spec")
+                evidence = item.get("raw_observed_evidence") or item.get("evidence")
+                if spec is None or not isinstance(evidence, dict):
+                    continue
+                result = audit_contested_failure(
+                    original_spec=spec,
+                    raw_observed_evidence=evidence,
+                    failing_builder_cid=str(item.get("failing_builder_cid") or "unknown_builder"),
+                    test_targets=item.get("test_targets") or (),
+                    repo_root=self.repo_dir,
+                    ledger_path=ledger_path,
+                    allow_live_clients="auto",
+                    emit_quarantine=True,
+                )
+                checked += 1
+                if result.quarantined:
+                    quarantined_count += 1
+                verdicts.append(
+                    {
+                        "classification": result.classification,
+                        "decision": result.decision,
+                        "quarantined": result.quarantined,
+                        "triage_path": result.triage_path,
+                    }
+                )
+
+        return {
+            "dry_run": False,
+            "status": "degraded" if ledger_error else "ok",
+            "organ": "blind_witness",
+            "live_clients_enabled": live_enabled,
+            "quarantine_ledger": str(ledger_path),
+            "quarantine_entries": quarantine_entries,
+            "ledger_error": ledger_error,
+            "contested_checked": checked,
+            "quarantined_count": quarantined_count,
+            "verdicts": verdicts,
+        }
+
+    def _run_faculty_formation(self, *, dry_run: bool) -> dict[str, Any]:
+        from fractalpus.eval.faculty_registry import FacultyRegistry
+
+        registry_path = self.repo_dir / ".ops" / "eval" / "faculty_registry.jsonl"
+        episodes_path = self.repo_dir / ".ops" / "eval" / "faculty_episodes.jsonl"
+        if dry_run:
+            return {
+                "dry_run": True,
+                "status": "dry_run_fast_path",
+                "organ": "faculty_formation",
+                "registry_path": str(registry_path),
+                "registry_exists": registry_path.is_file(),
+                "episodes_queue_exists": episodes_path.is_file(),
+            }
+
+        registry = FacultyRegistry(path=registry_path)
+        chain = registry.verify_chain()
+        active_families = sorted(registry.list_active().keys()) if chain.get("ok") else []
+
+        pending_by_family: dict[str, list[dict[str, Any]]] = {}
+        clean_by_family: dict[str, list[dict[str, Any]]] = {}
+        if episodes_path.is_file():
+            for raw in episodes_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(item, dict) or not item.get("family"):
+                    continue
+                fam = str(item["family"]).strip()
+                if item.get("is_clean"):
+                    clean_by_family.setdefault(fam, []).append(item)
+                else:
+                    pending_by_family.setdefault(fam, []).append(item)
+
+        formed: list[dict[str, Any]] = []
+        if pending_by_family and chain.get("ok"):
+            from fractalpus.eval.faculty_formation import form_autonomous_faculty
+
+            for fam, fail_eps in sorted(pending_by_family.items()):
+                try:
+                    res = form_autonomous_faculty(
+                        fam,
+                        fail_eps,
+                        clean_episodes=clean_by_family.get(fam, ()),
+                        registry=registry,
+                        allow_live_network=True,
+                    )
+                    formed.append(
+                        {
+                            "family": fam,
+                            "status": res.faculty.status,
+                            "faculty_id": res.faculty.faculty_id,
+                            "registry_entry_id": res.registry_entry_id,
+                        }
+                    )
+                except Exception as exc:
+                    formed.append(
+                        {
+                            "family": fam,
+                            "status": "error",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
+
+        return {
+            "dry_run": False,
+            "status": "ok" if chain.get("ok") else "degraded",
+            "organ": "faculty_formation",
+            "registry_path": str(registry_path),
+            "chain_ok": bool(chain.get("ok")),
+            "entries": int(chain.get("entries") or 0),
+            "chain_reason": str(chain.get("reason") or ""),
+            "active_families": active_families,
+            "formed_count": len(formed),
+            "formed": formed,
+        }
+
+    def _run_smartscripts_hunter(self, *, dry_run: bool) -> dict[str, Any]:
+        import importlib
+
+        try:
+            mod = importlib.import_module("fractalpus.smartscripts_hunter")
+        except ImportError:
+            return {
+                "status": "skipped",
+                "reason": "organ_not_yet_installed",
+                "dry_run": dry_run,
+                "organ": "smartscripts_hunter",
+            }
+        if dry_run:
+            return {
+                "dry_run": True,
+                "status": "dry_run_fast_path",
+                "organ": "smartscripts_hunter",
+                "available": True,
+            }
+        fn = (
+            getattr(mod, "run_hunt_cycle", None)
+            or getattr(mod, "hunt", None)
+            or getattr(mod, "run_hunter", None)
+            or getattr(mod, "run", None)
+        )
+        if not callable(fn):
+            return {
+                "status": "unavailable",
+                "reason": "smartscripts_hunter_entrypoint_missing",
+                "organ": "smartscripts_hunter",
+            }
+        try:
+            res = fn(repo_root=self.repo_dir, dry_run=False)
+        except TypeError:
+            res = fn(self.repo_dir)
+        return res if isinstance(res, dict) else {"status": "ok", "result": res}
+
     def _subsystem_handlers(self) -> dict[str, Callable[..., dict[str, Any]]]:
         return {
             "merge_train": self._run_merge_train,
@@ -840,6 +1065,10 @@ class AutopilotDaemonSupervisor:
             "cerebellum": self._run_cerebellum,
             "local_self_upgrade": self._run_local_self_upgrade,
             "smartscript_canary": self._run_smartscript_canary,
+            "reopen_radar": self._run_reopen_radar,
+            "blind_witness": self._run_blind_witness,
+            "faculty_formation": self._run_faculty_formation,
+            "smartscripts_hunter": self._run_smartscripts_hunter,
         }
 
     def _timeout_for_subsystem(self, name: str) -> float:

@@ -399,10 +399,29 @@ def test_immutable_rails_step_inspects_git_diff(tmp_path: Path) -> None:
 
 
 def test_prohibited_cockpit_asset_fails_closed_without_receipt(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     assert incremental_ci.should_run_packaging_hygiene(["fractalpus/cockpit/app.js"]) is True
+    # Copy scripts/check_public_hygiene.py pointer via real repo root and create the added asset.
+    cockpit_file = tmp_path / "fractalpus" / "cockpit" / "app.js"
+    cockpit_file.parent.mkdir(parents=True, exist_ok=True)
+    cockpit_file.write_text("console.log('bad');\n", encoding="utf-8")
+    (tmp_path / "scripts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "scripts" / "check_public_hygiene.py").write_text(
+        (repo_root / "scripts" / "check_public_hygiene.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (tmp_path / "scripts" / "ci_router.py").write_text(
+        "def select_impacted_tests(repo_root, changed_files):\n"
+        "    return {'full_matrix_required': False, 'reason': 'stub', 'pytest_targets': []}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "tests" / "test_no_sys_path_mutations.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_no_bare_scripts_import.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+
     monkeypatch.setattr(ci_local, "resolve_base_ref", lambda _root, ref: ref)
     monkeypatch.setattr(
         ci_local,
@@ -416,7 +435,7 @@ def test_prohibited_cockpit_asset_fails_closed_without_receipt(
 
     monkeypatch.setattr(ci_local.subprocess, "run", _no_subprocess)
     receipt = ci_local.run_fast_gate(
-        repo_root,
+        tmp_path,
         base_ref="origin/main",
         pre_pr_parity=True,
         write_pre_pr_receipt_flag=True,
@@ -429,7 +448,60 @@ def test_prohibited_cockpit_asset_fails_closed_without_receipt(
         f.get("rule") == "AG-6.3" and f.get("path") == "fractalpus/cockpit/app.js"
         for f in receipt["steps"][0]["findings"]
     )
-    assert not (repo_root / ".ops" / "pre_pr_receipts" / f"{'c' * 40}.json").exists()
+    assert not (tmp_path / ".ops" / "pre_pr_receipts" / f"{'c' * 40}.json").exists()
+
+    # Deleted prohibited asset (absent on disk) must NOT fail hygiene check.
+    cockpit_file.unlink()
+    assert ci_local._check_changed_paths_hygiene(tmp_path, ["fractalpus/cockpit/app.js"]) == []
+
+
+def test_unapproved_media_asset_fails_closed_without_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    (tmp_path / "demo.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    allowlist = tmp_path / "assets" / "approved_media_allowlist.json"
+    allowlist.parent.mkdir(parents=True, exist_ok=True)
+    allowlist.write_text(
+        (repo_root / "assets" / "approved_media_allowlist.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (tmp_path / "scripts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "scripts" / "check_public_hygiene.py").write_text(
+        (repo_root / "scripts" / "check_public_hygiene.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (tmp_path / "scripts" / "ci_router.py").write_text(
+        "def select_impacted_tests(repo_root, changed_files):\n"
+        "    return {'full_matrix_required': False, 'reason': 'stub', 'pytest_targets': []}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "tests" / "test_no_sys_path_mutations.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_no_bare_scripts_import.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+
+    monkeypatch.setattr(ci_local, "resolve_base_ref", lambda _root, ref: ref)
+    monkeypatch.setattr(ci_local, "collect_changed_files", lambda _root, _ref: ["demo.mp4"])
+    monkeypatch.setattr(ci_local, "resolve_head_sha", lambda _root: "d" * 40)
+
+    def _no_subprocess(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        pytest.fail("pytest/static subprocesses must not run on unapproved media asset")
+
+    monkeypatch.setattr(ci_local.subprocess, "run", _no_subprocess)
+    receipt = ci_local.run_fast_gate(
+        tmp_path,
+        base_ref="origin/main",
+        pre_pr_parity=True,
+        write_pre_pr_receipt_flag=True,
+    )
+    assert receipt["passed"] is False
+    assert receipt["steps"][0]["name"] == "changed_path_hygiene"
+    assert any(
+        f.get("rule") == "unallowlisted_media_asset" and f.get("path") == "demo.mp4"
+        for f in receipt["steps"][0]["findings"]
+    ), receipt["steps"][0]["findings"]
+    assert not (tmp_path / ".ops" / "pre_pr_receipts" / f"{'d' * 40}.json").exists()
 
 
 def test_dependency_selected_packaging_test_is_preserved_and_receipt_matches(

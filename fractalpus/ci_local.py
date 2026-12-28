@@ -1415,8 +1415,13 @@ def _check_changed_paths_hygiene(
     repo_root: Path,
     changed_files: list[str],
 ) -> list[dict[str, Any]]:
-    """Run fast O(len(changed_files)) AG-6.3 cockpit/UI asset hygiene check on changed paths."""
-    if not changed_files:
+    """Run fast O(len(changed_files)) AG-6.3 UI & media privacy checks on existing changed paths."""
+    existing_changed = [
+        norm
+        for raw in changed_files
+        if (norm := normalize_repo_path(str(raw))) and (repo_root / norm).exists()
+    ]
+    if not existing_changed:
         return []
     hygiene_path = repo_root / "scripts" / "check_public_hygiene.py"
     if not hygiene_path.is_file():
@@ -1426,17 +1431,18 @@ def _check_changed_paths_hygiene(
         return []
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    checker = getattr(mod, "_check_web_cockpit_ui_bloat", None)
-    if not callable(checker):
-        return []
     findings: list[dict[str, Any]] = []
-    for raw in changed_files:
-        norm = normalize_repo_path(str(raw))
-        if not norm:
-            continue
-        hits = checker(norm)
+    media_checker = getattr(mod, "check_media_privacy_gate", None)
+    if callable(media_checker):
+        hits = media_checker(repo_root, existing_changed, downstream=False)
         if isinstance(hits, list):
             findings.extend(hits)
+    ui_checker = getattr(mod, "_check_web_cockpit_ui_bloat", None)
+    if callable(ui_checker):
+        for norm in existing_changed:
+            hits = ui_checker(norm)
+            if isinstance(hits, list):
+                findings.extend(hits)
     return findings
 
 

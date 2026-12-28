@@ -232,6 +232,36 @@ def file_lock(path: Path | str, timeout_s: float = 5.0) -> Iterator[Path]:
             pass
 
 
+_RETRYABLE_WINDOWS_REPLACE_ERRORS = frozenset({5, 32})
+
+
+def _is_retryable_windows_replace_error(exc: OSError) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    return getattr(exc, "winerror", None) in _RETRYABLE_WINDOWS_REPLACE_ERRORS
+
+
+def _replace_with_windows_retry(
+    src: str,
+    dst: str,
+    *,
+    max_attempts: int = 12,
+    base_delay_s: float = 0.015,
+    max_delay_s: float = 0.25,
+) -> None:
+    """Replace ``dst`` with ``src``, retrying transient Windows WinError 5/32 collisions."""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if not _is_retryable_windows_replace_error(exc) or attempt + 1 >= attempts:
+                raise
+            delay = min(max_delay_s, base_delay_s * (2**attempt)) * (0.5 + random.random())
+            time.sleep(delay)
+
+
 def atomic_write_text(
     path: Path | str,
     text: str,
@@ -256,7 +286,7 @@ def atomic_write_text(
             tmp.write(text)
             tmp.flush()
             os.fsync(tmp.fileno())
-        os.replace(tmp_path, str(target))
+        _replace_with_windows_retry(tmp_path, str(target))
         tmp_path = None
         _maybe_emit_io_ready_once(target, via="atomic_write_text", ops_dir=ops_dir)
         return target

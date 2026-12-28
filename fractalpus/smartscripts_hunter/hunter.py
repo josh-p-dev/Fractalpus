@@ -19,9 +19,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+import time
 from typing import Any
 
 from fractalpus.smartscripts_hunter.airgap import (
@@ -42,6 +44,10 @@ _CMD_RE = re.compile(
     r"\b(?:pytest|ruff|cargo|npm|pnpm|yarn|vitest|jest|tsc|mypy|flake8|blood|git|gh|docker|make|fractalpus)\b[^\n`'\"]{0,60}",
     re.IGNORECASE,
 )
+
+DEFAULT_MAX_BYTES_PER_FILE: int = 2 * 1024 * 1024  # 2 MiB tail window
+DEFAULT_MAX_LINES_PER_FILE: int = 4000
+DEFAULT_MAX_SCAN_SECONDS: float = 15.0
 
 
 def _detect_repo_stacks(repo_root: Path) -> list[str]:
@@ -69,13 +75,28 @@ def _normalize_command_pattern(raw_cmd: str) -> str:
 def _extract_existing_organ_ids(repo_root: Path, registry: ComposableRegistry) -> list[str]:
     ids = [t.tool_id for t in registry.list_tools()]
     try:
-        from fractalpus.smartscripts.auto_composer import discover_portal_catalog
+        import fractalpus.smartscripts.auto_composer as ac
 
-        catalog = discover_portal_catalog(repo_root)
-        ids.extend(str(node.id) for node in catalog)
+        for node in ac._load_smartscripts_from_index(repo_root):
+            ids.append(str(node.id))
+        for node in ac._load_graduated_portals(repo_root):
+            ids.append(str(node.id))
+        for raw in ac._NATIVE_BLOOD_VERBS:
+            ids.append(str(raw.get("id", "")))
+        for spec in ac.list_registered_portal_verbs():
+            ids.append(str(spec.verb_id))
+        for raw in ac._BUILTIN_COGNITIVE_PORTALS:
+            ids.append(str(raw.get("id", "")))
     except Exception:
         pass
-    return sorted(set(ids))
+    try:
+        import fractalpus.commands as fractalpus_commands
+
+        for name in getattr(fractalpus_commands, "_COMMAND_SPECS", ()):
+            ids.append(f"cli:{name}")
+    except Exception:
+        pass
+    return sorted({i for i in ids if i})
 
 
 @dataclass
@@ -113,6 +134,9 @@ class HuntScanReport:
     existing_organs: list[str]
     clusters: list[WorkflowCluster]
     harnesses_seen: list[str]
+    files_truncated: int = 0
+    files_skipped_budget: int = 0
+    budget_exceeded: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,6 +148,9 @@ class HuntScanReport:
             "secrets_redacted": self.secrets_redacted,
             "existing_organs": self.existing_organs,
             "harnesses_seen": self.harnesses_seen,
+            "files_truncated": self.files_truncated,
+            "files_skipped_budget": self.files_skipped_budget,
+            "budget_exceeded": self.budget_exceeded,
             "clusters": [c.to_dict() for c in self.clusters],
         }
 
@@ -181,14 +208,57 @@ def _iter_candidate_log_files(repo_root: Path, log_roots: Sequence[Path] | None)
     return files
 
 
+def _read_tail_lines(
+    fp: Path,
+    *,
+    max_bytes: int = DEFAULT_MAX_BYTES_PER_FILE,
+    max_lines: int = DEFAULT_MAX_LINES_PER_FILE,
+) -> tuple[list[str], bool]:
+    """Read up to the most recent ``max_lines`` lines within ``max_bytes`` of EOF.
+
+    When seeking past byte 0, discards the partial leading line so JSON/regex
+    parsing never operates on a truncated prefix. Returns ``(lines, truncated)``.
+    """
+    if max_bytes <= 0 or max_lines <= 0:
+        return [], False
+    truncated = False
+    with fp.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        file_size = fh.tell()
+        if file_size == 0:
+            return [], False
+        if file_size > max_bytes:
+            fh.seek(file_size - max_bytes, os.SEEK_SET)
+            raw = fh.read(max_bytes)
+            truncated = True
+            newline_idx = raw.find(b"\n")
+            if newline_idx != -1:
+                raw = raw[newline_idx + 1 :]
+            else:
+                raw = b""
+        else:
+            fh.seek(0, os.SEEK_SET)
+            raw = fh.read()
+    raw_lines = raw.splitlines()
+    if len(raw_lines) > max_lines:
+        raw_lines = raw_lines[-max_lines:]
+        truncated = True
+    return [line.decode("utf-8", errors="replace") for line in raw_lines], truncated
+
+
 def scan_repo(
     repo_root: Path,
     *,
     log_roots: Sequence[Path] | None = None,
     max_git_commits: int = 50,
     write_report: bool = True,
+    max_bytes_per_file: int = DEFAULT_MAX_BYTES_PER_FILE,
+    max_lines_per_file: int = DEFAULT_MAX_LINES_PER_FILE,
+    max_scan_seconds: float | None = DEFAULT_MAX_SCAN_SECONDS,
 ) -> HuntScanReport:
     """Scan local repo-scoped chat logs, ``.ops/`` receipts, and git history."""
+    started_at = time.monotonic()
+    deadline = (started_at + max_scan_seconds) if (max_scan_seconds is not None and max_scan_seconds >= 0) else None
     root = repo_root.resolve()
     root_norm = str(root).replace("\\", "/").lower().rstrip("/")
     ensure_git_info_exclude(root)
@@ -204,19 +274,48 @@ def scan_repo(
     records_ingested = 0
     records_skipped = 0
     secrets_redacted = 0
+    files_scanned = 0
+    files_truncated = 0
+    files_skipped_budget = 0
+    budget_exceeded = False
 
-    for fp in files:
+    for idx, fp in enumerate(files):
+        if deadline is not None and time.monotonic() >= deadline:
+            budget_exceeded = True
+            files_skipped_budget = len(files) - idx
+            break
         harness = _classify_harness(fp)
         try:
-            text = fp.read_text(encoding="utf-8", errors="replace")
+            tail_lines, was_truncated = _read_tail_lines(
+                fp,
+                max_bytes=max_bytes_per_file,
+                max_lines=max_lines_per_file,
+            )
         except OSError:
             continue
-        # Scrub before any analysis or storage
-        scrubbed_text, n_red = scrub_secrets(text)
+        files_scanned += 1
+        if was_truncated:
+            files_truncated += 1
+        if not tail_lines:
+            continue
+        # Pre-filter to lines that can possibly yield a command candidate, then
+        # scrub BEFORE any parsing, analysis, or storage.
+        candidate_lines = [
+            line
+            for line in tail_lines
+            if '"command"' in line or '"cmd"' in line or _CMD_RE.search(line)
+        ]
+        if not candidate_lines:
+            continue
+        scrubbed_text, n_red = scrub_secrets("\n".join(candidate_lines))
         secrets_redacted += n_red
 
         lines = scrubbed_text.splitlines()
-        for line in lines:
+        for line_idx, line in enumerate(lines):
+            if deadline is not None and line_idx and (line_idx & 255) == 0 and time.monotonic() >= deadline:
+                budget_exceeded = True
+                files_skipped_budget = len(files) - (idx + 1)
+                break
             stripped = line.strip()
             if not stripped:
                 continue
@@ -233,8 +332,10 @@ def scan_repo(
                     for k in ("command", "cmd", "tool", "action", "message", "text"):
                         v = obj.get(k)
                         if isinstance(v, str) and v.strip():
-                            cmd_candidates.extend(_CMD_RE.findall(v))
-                            if k in {"command", "cmd"} and not _CMD_RE.findall(v):
+                            matches = _CMD_RE.findall(v)
+                            if matches:
+                                cmd_candidates.extend(matches)
+                            elif k in {"command", "cmd"}:
                                 cmd_candidates.append(v.strip())
                 else:
                     cmd_candidates.extend(_CMD_RE.findall(stripped))
@@ -252,16 +353,19 @@ def scan_repo(
                     pattern_harnesses[pat].add(harness)
                     if len(pattern_samples[pat]) < 3 and cmd not in pattern_samples[pat]:
                         pattern_samples[pat].append(cmd[:120])
+        if budget_exceeded:
+            break
 
     # Lightweight git history scan for recurring CI/workflow prefixes
-    if max_git_commits > 0 and (root / ".git").exists():
+    remaining = (deadline - time.monotonic()) if deadline is not None else 10.0
+    if max_git_commits > 0 and (root / ".git").exists() and not budget_exceeded and remaining > 0:
         try:
             proc = subprocess.run(
                 ["git", "log", f"-n{max_git_commits}", "--pretty=%s"],
                 cwd=str(root),
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=max(0.5, min(10.0, remaining)),
                 check=False,
             )
             if proc.returncode == 0 and proc.stdout:
@@ -283,7 +387,7 @@ def scan_repo(
 
     generic_verbs = {"pytest", "ruff", "cargo", "npm", "pnpm", "tsc", "mypy", "git"}
     clusters: list[WorkflowCluster] = []
-    for pat, freq in pattern_counts.most_common():
+    for pat, freq in sorted(pattern_counts.items(), key=lambda kv: (-kv[1], kv[0])):
         first_tok = pat.split("-", 1)[0]
         clusters.append(
             WorkflowCluster(
@@ -299,13 +403,16 @@ def scan_repo(
     report = HuntScanReport(
         repo_root=str(root),
         stacks=stacks,
-        files_scanned=len(files),
+        files_scanned=files_scanned,
         records_ingested=records_ingested,
         records_skipped_other_repo=records_skipped,
         secrets_redacted=secrets_redacted,
         existing_organs=existing_organs,
         clusters=clusters,
         harnesses_seen=sorted(harnesses_seen),
+        files_truncated=files_truncated,
+        files_skipped_budget=files_skipped_budget,
+        budget_exceeded=budget_exceeded,
     )
     if write_report:
         report_path = root / ".ops" / "smartscripts_hunter" / "latest_scan.json"

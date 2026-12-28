@@ -557,6 +557,7 @@ def design_jev_pack(
                 {"role": "user", "content": prompt},
             ],
             "response_format": {"type": "json_object"},
+            "provider": {"sort": "price", "allow_fallbacks": True, "require_parameters": True},
         }
         req = urllib_request.Request(
             "https://openrouter.ai/api/v1/chat/completions",

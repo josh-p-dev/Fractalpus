@@ -214,6 +214,7 @@ def _invoke_openrouter_embedded_s2(
         messages.append({"role": "system", "content": redacted_system})
     messages.append({"role": "user", "content": redacted_prompt})
 
+    provider_cfg: dict[str, Any] = {"sort": "price", "allow_fallbacks": True}
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -224,6 +225,8 @@ def _invoke_openrouter_embedded_s2(
         payload["temperature"] = float(temperature)
     if output_schema == "json_object" or isinstance(output_schema, Mapping):
         payload["response_format"] = {"type": "json_object"}
+        provider_cfg["require_parameters"] = True
+    payload["provider"] = provider_cfg
 
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(

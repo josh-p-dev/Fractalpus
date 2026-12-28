@@ -430,6 +430,7 @@ def _call_openrouter_escalation(prompt: str, system_prompt: str, timeout_s: floa
             {"role": "user", "content": prompt},
         ],
         "temperature": 0.3,
+        "provider": {"sort": "price", "allow_fallbacks": True},
     }
     req = urllib.request.Request(
         _OPENROUTER_URL,

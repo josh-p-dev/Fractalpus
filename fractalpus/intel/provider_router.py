@@ -39,6 +39,7 @@ VALID_ROUTING_MODES: tuple[str, ...] = (
     "eu_in_region",
 )
 
+_EXPLICIT_NITRO_OVERRIDE = "explicit_nitro_override"
 _FLOOR_TASKS = frozenset({
     "bulk_logs",
     "sleep_consolidation",
@@ -132,28 +133,37 @@ def select_provider_route(
     model: str = RECOMMENDED_MODEL,
     daily_budget_usd: float | str | None = None,
     auto_provider_routing: bool = True,
+    require_parameters: bool = False,
 ) -> dict[str, Any]:
     """Select the optimal OpenRouter provider routing configuration.
 
+    All standard routes default to least-expensive OpenRouter providers
+    (``"sort": "price"``, ``"allow_fallbacks": auto_routing``) with zero
+    artificial token, price, or reasoning caps.
+
     Modes:
     - ``privacy_strict`` / ``eu_in_region``: fail-closed zero-data-retention
-      (``data_collection="deny"``), plus ``https://eu.openrouter.ai/api/v1``
-      when ``privacy_mode == "eu_in_region"``.
+      (``data_collection="deny"`` + ``"sort": "price"``), plus
+      ``https://eu.openrouter.ai/api/v1`` when ``privacy_mode == "eu_in_region"``.
     - ``deep_reasoning``: ``auto_composer``, ``decision_compiler``,
-      ``root_cause_forensics``, or ``needs_reasoning=True`` -> high reasoning
-      effort with parameter enforcement.
-    - ``nitro``: ``hyper_squad``, ``sovereign_sweep``, ``high_throughput``
-      (no ``max_price`` throttling so all 59+ healthy OpenRouter providers stay
-      eligible), plus ``interactive_hook``, ``pre_tool_use``, ``live_triage``, or
-      ``latency_budget_ms <= 600`` -> throughput-sorted low-TTFT routing.
+      ``root_cause_forensics``, or ``needs_reasoning=True`` -> price-sorted
+      routing with ``reasoning={"effort": "high"}`` and ``require_parameters=True``.
+    - ``nitro``: ONLY when a caller explicitly passes
+      ``task_kind="explicit_nitro_override"`` -> throughput-sorted routing.
     - ``floor``: ``bulk_logs``, ``sleep_consolidation``, ``trace_mining``,
-      ``batch_summarize`` -> price-sorted with strict ``max_price`` guard.
-    - ``balanced`` (default): ``humanizer``, ``dialogue``, ``gh_portal``,
-      ``context_membrane``, ``smartscript_json``, etc. -> high-uptime balanced
-      routing that blocks ``$0.90/$3.65`` Ultrafast price spikes.
+      ``batch_summarize``, ``hyper_squad``, ``sovereign_sweep``,
+      ``high_throughput``, ``interactive_hook``, ``pre_tool_use``,
+      ``live_triage``, or low ``latency_budget_ms`` -> price-sorted routing
+      across all healthy OpenRouter providers with no artificial caps.
+    - ``balanced`` (default): ``general``, ``humanizer``, ``dialogue``,
+      ``gh_portal``, ``context_membrane``, ``smartscript_json``, etc. ->
+      price-sorted routing across all healthy OpenRouter providers;
+      ``require_parameters=True`` is attached only when requested via
+      ``require_parameters=True``.
     """
     budget_policy = normalize_budget_policy(daily_budget_usd)
     auto_routing = bool(auto_provider_routing)
+    req_params = bool(require_parameters)
     norm_task = str(task_kind or "general").strip().lower()
     norm_privacy = str(privacy_mode or "standard").strip().lower()
     base_url = OPENROUTER_BASE_URL
@@ -163,75 +173,73 @@ def select_provider_route(
         if norm_privacy == "eu_in_region":
             base_url = EU_OPENROUTER_BASE_URL
         provider: dict[str, Any] = {
+            "sort": "price",
             "data_collection": "deny",
             "allow_fallbacks": auto_routing,
         }
-        reasoning: dict[str, Any] = {
-            "effort": "high" if needs_reasoning else "none",
-        }
+        if req_params or needs_reasoning:
+            provider["require_parameters"] = True
+        reasoning: dict[str, Any] | None = {"effort": "high"} if needs_reasoning else None
         rationale = (
-            "Fail-closed EU in-region zero-data-retention routing via eu.openrouter.ai."
+            "Fail-closed EU in-region zero-data-retention price-sorted routing via eu.openrouter.ai."
             if norm_privacy == "eu_in_region"
-            else "Strict privacy routing with data_collection='deny' and automatic fallbacks."
+            else "Strict privacy price-sorted routing with data_collection='deny' and automatic fallbacks."
         )
     elif needs_reasoning or norm_task in _DEEP_REASONING_TASKS:
         mode = "deep_reasoning"
         provider = {
+            "sort": "price",
             "require_parameters": True,
             "allow_fallbacks": auto_routing,
         }
         reasoning = {"effort": "high"}
         rationale = (
-            "Deep reasoning mode with effort='high' and require_parameters=True "
+            "Deep reasoning price-sorted mode with effort='high' and require_parameters=True "
             "for complex synthesis, decision compilation, or root-cause forensics."
         )
-    elif norm_task in _HYPER_SQUAD_TASKS:
+    elif norm_task == _EXPLICIT_NITRO_OVERRIDE:
         mode = "nitro"
         provider = {
             "sort": "throughput",
             "allow_fallbacks": auto_routing,
         }
-        reasoning = {"effort": "none"}
+        if req_params:
+            provider["require_parameters"] = True
+        reasoning = None
         rationale = (
-            "Hyper-squad throughput-sorted nitro mode with no max_price throttling "
-            "so all 59+ healthy OpenRouter providers stay eligible."
+            "Explicit nitro override requested by caller: throughput-sorted routing "
+            "with automatic fallbacks and zero reasoning caps."
         )
-    elif norm_task in _NITRO_TASKS or (
-        latency_budget_ms is not None and int(latency_budget_ms) <= 600
+    elif (
+        norm_task in _FLOOR_TASKS
+        or norm_task in _HYPER_SQUAD_TASKS
+        or norm_task in _NITRO_TASKS
+        or (latency_budget_ms is not None and int(latency_budget_ms) <= 600)
     ):
-        mode = "nitro"
-        provider = {
-            "sort": "throughput",
-            "allow_fallbacks": auto_routing,
-        }
-        reasoning = {"effort": "none"}
-        rationale = (
-            "Low-latency nitro mode (0.19-0.27s TTFT, 222-808 tok/s) sorted by "
-            "throughput for interactive hooks and live triage."
-        )
-    elif norm_task in _FLOOR_TASKS:
         mode = "floor"
         provider = {
             "sort": "price",
             "allow_fallbacks": auto_routing,
-            "max_price": {"prompt": 0.05, "completion": 0.30},
         }
-        reasoning = {"effort": "none"}
+        if req_params:
+            provider["require_parameters"] = True
+        reasoning = None
         rationale = (
-            "Lowest-cost floor mode targeting KV-cache winners (Fireworks SpotFlex, "
-            "ModelRun, Pareto Inference, PrimaLabs, Cloudflare) with max_price guard."
+            "Universal price-sorted floor mode routing to the least expensive healthy "
+            "OpenRouter providers with automatic fallbacks and zero reasoning/token caps."
         )
     else:
         mode = "balanced"
         provider = {
+            "sort": "price",
             "allow_fallbacks": auto_routing,
-            "require_parameters": True,
-            "max_price": {"prompt": 0.16, "completion": 0.65},
         }
-        reasoning = {"effort": "none"}
+        if req_params:
+            provider["require_parameters"] = True
+        reasoning = None
         rationale = (
-            "Balanced default mode targeting 183-215 tok/s, 0.38-0.50s latency, and "
-            "100% uptime while blocking $0.90/$3.65 Ultrafast price spikes."
+            "Default price-sorted balanced mode routing to the least expensive healthy "
+            "OpenRouter providers with automatic fallbacks and zero reasoning/token caps."
         )
 
     return {

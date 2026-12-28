@@ -253,6 +253,7 @@ def _call_openrouter_yin_yang(
             {"role": "user", "content": prompt},
         ],
         "temperature": 0.4,
+        "provider": {"sort": "price", "allow_fallbacks": True},
     }
     req = urllib.request.Request(
         _OPENROUTER_URL,

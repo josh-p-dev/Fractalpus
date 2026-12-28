@@ -205,6 +205,13 @@ def _utc_now_iso() -> str:
 
 _EXCLUDE_COMMENT = "# Fractalpus local runtime state (zero-touch)"
 _EXCLUDE_ENTRY = ".ops/"
+_OPS_EXCLUDE_ALIASES: frozenset[str] = frozenset({".ops/", ".ops", "/.ops/", "/.ops"})
+RUNTIME_GIT_EXCLUDE_ENTRIES: tuple[str, ...] = (
+    ".ops/",
+    "*.cul-capture.png",
+    "*.cul-capture.mp4",
+    "*.local.json",
+)
 ARRIVAL_TABLET_MAX_BYTES = 4096
 
 
@@ -261,8 +268,13 @@ def resolve_git_common_dir(repo_root: Path) -> Path | None:
     return gitdir_path
 
 
-def ensure_ops_git_excluded(repo_root: Path) -> dict[str, Any]:
-    """Idempotently append ``.ops/`` to ``<git_common_dir>/info/exclude`` before writing ``.ops/*``."""
+def ensure_ops_git_excluded(
+    repo_root: Path,
+    *,
+    extra_patterns: tuple[str, ...] = (),
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Idempotently register ``.ops/`` and local runtime artifacts in ``<git_common_dir>/info/exclude``."""
     common_dir = resolve_git_common_dir(repo_root)
     if common_dir is None:
         return {
@@ -271,35 +283,72 @@ def ensure_ops_git_excluded(repo_root: Path) -> dict[str, Any]:
             "already_present": False,
             "added": False,
             "exclude_path": None,
+            "patterns_added": [],
+            "dry_run": bool(dry_run),
             "reason": "not_a_git_repo",
         }
 
     exclude_path = common_dir / "info" / "exclude"
     try:
-        exclude_path.parent.mkdir(parents=True, exist_ok=True)
         existing_text = (
             exclude_path.read_text(encoding="utf-8-sig", errors="replace")
             if exclude_path.is_file()
             else ""
         )
-        for line in existing_text.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if stripped in (".ops/", ".ops", "/.ops/", "/.ops"):
-                return {
-                    "ok": True,
-                    "excluded": True,
-                    "already_present": True,
-                    "added": False,
-                    "exclude_path": str(exclude_path),
-                    "reason": "already_excluded",
-                }
+        existing_lines = {
+            line.strip()
+            for line in existing_text.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        }
+        has_ops_alias = bool(existing_lines & _OPS_EXCLUDE_ALIASES)
 
+        desired: list[str] = []
+        for pattern in (*RUNTIME_GIT_EXCLUDE_ENTRIES, *extra_patterns):
+            clean = str(pattern).strip()
+            if clean and clean not in desired:
+                desired.append(clean)
+
+        patterns_added: list[str] = []
+        for pattern in desired:
+            if pattern in _OPS_EXCLUDE_ALIASES and has_ops_alias:
+                continue
+            if pattern in existing_lines:
+                continue
+            patterns_added.append(pattern)
+
+        if not patterns_added:
+            return {
+                "ok": True,
+                "excluded": True,
+                "already_present": True,
+                "added": False,
+                "exclude_path": str(exclude_path),
+                "patterns_added": [],
+                "dry_run": bool(dry_run),
+                "reason": "already_excluded",
+            }
+
+        if dry_run:
+            return {
+                "ok": True,
+                "excluded": False,
+                "already_present": False,
+                "added": False,
+                "exclude_path": str(exclude_path),
+                "patterns_added": patterns_added,
+                "dry_run": True,
+                "reason": "dry_run",
+            }
+
+        exclude_path.parent.mkdir(parents=True, exist_ok=True)
         prefix = ""
         if existing_text and not existing_text.endswith("\n"):
             prefix = "\n"
-        addition = f"{prefix}{_EXCLUDE_COMMENT}\n{_EXCLUDE_ENTRY}\n"
+        lines_to_write: list[str] = []
+        if _EXCLUDE_COMMENT not in existing_text:
+            lines_to_write.append(_EXCLUDE_COMMENT)
+        lines_to_write.extend(patterns_added)
+        addition = f"{prefix}" + "\n".join(lines_to_write) + "\n"
         with exclude_path.open("a", encoding="utf-8", newline="\n") as fh:
             fh.write(addition)
             fh.flush()
@@ -309,6 +358,8 @@ def ensure_ops_git_excluded(repo_root: Path) -> dict[str, Any]:
             "already_present": False,
             "added": True,
             "exclude_path": str(exclude_path),
+            "patterns_added": patterns_added,
+            "dry_run": False,
             "reason": "added",
         }
     except OSError as exc:
@@ -318,6 +369,8 @@ def ensure_ops_git_excluded(repo_root: Path) -> dict[str, Any]:
             "already_present": False,
             "added": False,
             "exclude_path": str(exclude_path),
+            "patterns_added": [],
+            "dry_run": bool(dry_run),
             "reason": f"os_error:{exc}",
         }
 

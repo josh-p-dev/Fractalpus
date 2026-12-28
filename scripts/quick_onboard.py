@@ -642,6 +642,66 @@ def _ensure_ghost_hands_gitignore(
     return _fallback_ensure_ghost_hands_gitignore(repo_path, dry_run=dry_run)
 
 
+def _load_day0_module() -> Any | None:
+    """Load sibling ``fractalpus/octopus_bootstrap/day0.py`` (fallback: installed package)."""
+    mod_path = (
+        Path(__file__).resolve().parent.parent
+        / "fractalpus"
+        / "octopus_bootstrap"
+        / "day0.py"
+    )
+    if mod_path.is_file():
+        spec = importlib.util.spec_from_file_location("fractalpus._day0_runtime", mod_path)
+        if spec is not None and spec.loader is not None:
+            module = importlib.util.module_from_spec(spec)
+            try:
+                spec.loader.exec_module(module)
+                return module
+            except Exception:
+                pass
+    try:
+        from fractalpus.octopus_bootstrap import day0 as module
+        return module
+    except ImportError:
+        return None
+
+
+def _ensure_ops_git_exclude(
+    repo_path: Path,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Idempotently register ``.ops/`` runtime artifacts in ``<git_common_dir>/info/exclude``."""
+    mod = _load_day0_module()
+    ensurer = getattr(mod, "ensure_ops_git_excluded", None)
+    if callable(ensurer):
+        try:
+            return ensurer(repo_path, dry_run=dry_run)
+        except TypeError:
+            if dry_run:
+                return {
+                    "ok": True,
+                    "excluded": False,
+                    "already_present": False,
+                    "added": False,
+                    "exclude_path": None,
+                    "patterns_added": [],
+                    "dry_run": True,
+                    "reason": "dry_run_legacy_day0",
+                }
+            return ensurer(repo_path)
+    return {
+        "ok": False,
+        "excluded": False,
+        "already_present": False,
+        "added": False,
+        "exclude_path": None,
+        "patterns_added": [],
+        "dry_run": bool(dry_run),
+        "reason": "day0_module_unavailable",
+    }
+
+
 def _ghost_hands_config(enabled: bool = True) -> dict[str, Any]:
     mod = _load_polyglot_onboard()
     default_cfg = getattr(mod, "DEFAULT_GHOST_HANDS_CONFIG", None)
@@ -918,6 +978,7 @@ def quick_onboard_repo(
     max_workers_per_l2: int | str | None = None,
     default_max_l2_per_l1: int | str | None = None,
     ghost_hands_enabled: bool = True,
+    mutate_gitignore: bool = False,
     interactive: bool = False,
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], Any] = print,
@@ -1027,6 +1088,22 @@ def quick_onboard_repo(
     created_files: list[str] = []
     warnings: list[str] = []
 
+    if init_git and not dry_run and not (repo_root / ".git").exists():
+        repo_root.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            ["git", "init"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            warnings.append(f"git init failed (exit {proc.returncode}): {proc.stderr.strip()}")
+
+    # Register local .ops/ runtime artifacts in <git_common_dir>/info/exclude
+    # BEFORE writing any .ops/* file; never mutate tracked .gitignore without consent.
+    git_exclude_result = _ensure_ops_git_exclude(repo_root, dry_run=dry_run)
+
     if not dry_run:
         repo_root.mkdir(parents=True, exist_ok=True)
         (repo_root / ".ops").mkdir(parents=True, exist_ok=True)
@@ -1039,20 +1116,13 @@ def quick_onboard_repo(
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8", newline="\n")
 
-    gitignore_result = _ensure_ghost_hands_gitignore(repo_root, dry_run=dry_run)
-    gitignore_updated = bool(gitignore_result.get("updated", False))
-    gitignore_patterns_added = list(gitignore_result.get("patterns_added", []))
-
-    if init_git and not dry_run and not (repo_root / ".git").exists():
-        proc = subprocess.run(
-            ["git", "init"],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            warnings.append(f"git init failed (exit {proc.returncode}): {proc.stderr.strip()}")
+    if mutate_gitignore:
+        gitignore_result = _ensure_ghost_hands_gitignore(repo_root, dry_run=dry_run)
+        gitignore_updated = bool(gitignore_result.get("updated", False))
+        gitignore_patterns_added = list(gitignore_result.get("patterns_added", []))
+    else:
+        gitignore_updated = False
+        gitignore_patterns_added = []
 
     head_unborn = False
     bootstrapped_main = False
@@ -1114,6 +1184,7 @@ def quick_onboard_repo(
         "airgap": airgap,
         "schema_version": effective_schema,
         "created_files": created_files,
+        "git_exclude": git_exclude_result,
         "gitignore_updated": gitignore_updated,
         "gitignore_patterns_added": gitignore_patterns_added,
         "jev_api_key_configured": jev_api_key_configured,
@@ -1151,6 +1222,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--bootstrap-main",
         action="store_true",
         help="Create an initial empty baseline commit if HEAD is unborn",
+    )
+    parser.add_argument(
+        "--mutate-gitignore",
+        action="store_true",
+        help="Explicitly consent to adding Ghost Hands patterns to tracked .gitignore (default: use .git/info/exclude only)",
     )
     parser.add_argument(
         "--interactive",
@@ -1201,6 +1277,7 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=args.dry_run,
         init_git=args.init_git,
         bootstrap_main=args.bootstrap_main,
+        mutate_gitignore=args.mutate_gitignore,
         interactive=args.interactive,
         max_parallel_l1=args.max_parallel_l1,
         max_parallel_l2_per_l1=args.max_parallel_l2_per_l1,

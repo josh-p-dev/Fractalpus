@@ -140,6 +140,16 @@ def test_hygiene_and_jev_honesty_clean(skill_name: str) -> None:
 
 
 @pytest.mark.parametrize("skill_name", OWNED_SKILLS)
+def test_rev82_autonomic_brain_zero_babysitting_embedded(skill_name: str) -> None:
+    text = _read_skill(skill_name)
+    assert "Rev 82" in text, f"{skill_name} missing Rev 82 Autonomic Brain contract"
+    assert "Zero Babysitting" in text, f"{skill_name} missing Zero Babysitting directive"
+    assert "Blood S0" in text, f"{skill_name} missing Blood S0 autonomic trigger layer"
+    assert JEV_HOSTED_MODEL_ID in text, f"{skill_name} missing hosted {JEV_HOSTED_MODEL_ID} S1 layer"
+    assert ":floor" in text, f"{skill_name} missing DeepSeek :floor S2 layer"
+
+
+@pytest.mark.parametrize("skill_name", OWNED_SKILLS)
 def test_no_shadow_mode_or_invented_cap_endorsements(skill_name: str) -> None:
     text = _read_skill(skill_name)
     # Must never instruct callers to enable shadow mode or artificial budget/tab caps

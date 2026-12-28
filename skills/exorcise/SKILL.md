@@ -10,7 +10,8 @@ description: >-
 
 Works on any polyglot repo (Python, Blood, JS/TS, Rust, Go) regardless of doc length — tiny 3-line instruction files with subtle laundered hedges, sprawling brownfield trees, or zero docs. Composes `/recover-intent`, `architect scan/cones`, `octopus-census`, the 4-System Frontier Sandbag Inquisitor (`UNCORK-03`), `#unlimited` bus councils, and Dual-Engine `astra-pool` rescue waves.
 
-## Core Laws — Programs vs. Intelligence, Bucket-A & Rev-62 Pillar-4
+## Core Laws — Rev 82 Autonomic Brain, Programs vs. Intelligence, Bucket-A & Rev-62 Pillar-4
+- **Rev 82 Autonomic Brain (Zero Babysitting):** Never wait on a shelf for a human to type `/exorcise`. Brownfield onboarding, `octopus-census` `UNWIRED`/`WIRED_IDLE` shelfware spikes, `UNCORK-03` sandbag flags, or repeated intent-erosion friction autonomously trigger Phases 0–2 (harvest, `/recover-intent`, 4-System Inquisition, council diagnosis) via **Blood S0** AST sensors + hosted **`jev-1.16.0` S1** 7-Noul 3-outcome gating + **`$0.02/1M` DeepSeek `:floor` S2** Vesper micro-minds. (Explicit human confirmation remains strictly enforced at the Phase 3/4 Bucket-B composting mutation gate.)
 - **Programs** (`fractalpus.exorcist`, AST scanners, census) harvest neutral facts (`file:line`) and archive losslessly.
 - **AI Intelligence** (blind council investigators, embedded OpenRouter `:floor` S2, hosted `jev-1.16.0` S1 3-outcome gates, frontier S2) owns semantic judgment.
 - **Forbidden:** Invented file-size/bloat caps, deterministic regex/keyword policing of meaning (`INTENT_META_SUBSTITUTION`), shadow-mode neutering, and single-layer patching that leaves Python/Blood/tests cemented out of lockstep.

@@ -11,7 +11,8 @@ description: >-
 
 High-trust, truth-obsessed engineering beats checkbox theater. Canonical Honesty Ladder, Bucket-A safety rails, and anti-slop laws: `pcp/base.md`, `rules/AGENTS.md`.
 
-## 1. "There Is No Spoon" Loop
+## 1. Rev 82 Autonomic Brain & "There Is No Spoon" Loop
+0. **Rev 82 Autonomic Triggering (Zero Babysitting):** Borax Hunts fire automatically at Pre-PR, wave verification, and post-merge boundaries whenever **Blood S0** structural probes + hosted **`jev-1.16.0` S1** 7-Noul 3-outcome gates + **`$0.02/1M` DeepSeek `:floor` S2** Vesper micro-minds detect hollow pass-throughs, `TDD_THEATER`, invented caps, or `INTENT_META_SUBSTITUTION` — never sitting on a shelf waiting for a human `/borax-party` command.
 1. **Ascend Prior-Art First:** Inspect live repo capabilities (`fractalpus octopus-census --live`), `.ops/GRAVEYARD.md`, active scars (`fractalpus memory scar`), `GeniusCapsule`s (`fractalpus genius-capsule`), and adjacent SOTA via Ghost Hands Web RAG (`python -B -m fractalpus.research_swarm`) before building.
 2. **Expand the Intent Stack:** Infer all 3 levels (*Surface Ask -> Structural Issue-Family Under-Intent -> Extensible Box A+Z Frontier Unlock*) — pair with `/recover-intent` on brownfield repos; treat rigorous going-above-and-beyond as a first-class engineering virtue.
 3. **Think With Portals (Live Organ Recombination):** Recombine ALL live organs — Ghost Hands (`fractalpus hands`), Auto-Composer (`fractalpus compose` / `fractalpus crystallize`), hosted `jev-1.16.0` S1 3-outcome gates, uncapped embedded OpenRouter `:floor` S2 (`fractalpus intel`), Sovereign 1,000-mind `HyperSquadRunner`, Dual-Engine `fractalpus astra-pool`, and `#unlimited` swarms — never leave superpowers on the shelf or walk up stairs manually while holding portal guns.

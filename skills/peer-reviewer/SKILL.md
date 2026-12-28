@@ -51,7 +51,8 @@ python -X utf8 "<PLUGIN_ROOT>/scripts/peer_reviewer.py" --status --json
 python -X utf8 "<PLUGIN_ROOT>/scripts/peer_reviewer.py" --scope pr --pr <PR_NUM> --base origin/main --json
 ```
 
-## 3. Rev-60 Hard Policy, Adversarial Lens & Cross-Organism Wiring
+## 3. Rev-82 Autonomic Triggering, Rev-60 Hard Policy & Cross-Organism Wiring
+0. **Rev 82 Autonomic Brain (Zero Babysitting):** When enabled, peer review triggers automatically at Pre-PR (`>= 4` non-doc files), architectural planning, concurrency/security diff, and forensics signals via **Blood S0** diff/blast-radius checks + hosted **`jev-1.16.0` S1** `needs_astra_sniper` gating + **`$0.02/1M` DeepSeek `:floor` S2** triage — auto-enforcing the Rev-60 1-pass cap and Auto-Scar immune compilation without waiting for a human `/peer-reviewer` command.
 1. **Strict Rev-60 1-Pass-Per-PR Cap (`max_passes_per_pr = 1`, ledger `.ops/peer_review_ledger.jsonl`):**
    - Fix confirmed **P0** + **Pass-1 functional P1** findings with real CLI/E2E repros and **SHIP**.
    - **NEVER** block PR open or merge on Ali-round Pass-2..5 nitpick loops. Only re-invoke when a genuinely new **Bucket-A** security/safety/correctness boundary is introduced.

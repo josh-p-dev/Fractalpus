@@ -7,7 +7,8 @@ description: "Thinking With Portals: recursively compose SmartScripts, embedded 
 
 Recursively compose ALL live Fractalpus organs — deterministic SmartScripts, self-registering CLI cells, native Blood S0 verbs, hosted `jev-1.16.0` S1 calibrated 3-outcome gates, uncapped embedded OpenRouter S2 reasoning, Ghost Hands visual/browser swarms, Sovereign 1,000-mind `HyperSquadRunner` sweeps, and `DeliverableQAGate` — into graduated `smartscript.v2` Hybrid DAGs (`PortalCompositionV1`).
 
-## 1. Yin-Yang 4-System Portal Stack (Zero Caps, Zero Ossification)
+## 1. Rev 82 Autonomic Brain & Yin-Yang 4-System Portal Stack (Zero Caps, Zero Ossification)
+- **Rev 82 Autonomic Triggering (Zero Babysitting):** Auto-Composer triggers automatically from runtime/wave/tool streams whenever `.ops/cognitive_traces.jsonl` or hook telemetry shows `>=2x` recurring workflows — **Blood S0** motif mining + hosted **`jev-1.16.0` S1** 3-outcome appraisal + **`$0.02/1M` DeepSeek `:floor` S2** portal synthesis compile, verify, and graduate `smartscript.v2` portals autonomously rather than sitting idle waiting for a human `/auto-composer` slash command.
 
 | Gear / Organ | Runtime & Contract | Role in Composed Portals |
 | :--- | :--- | :--- |

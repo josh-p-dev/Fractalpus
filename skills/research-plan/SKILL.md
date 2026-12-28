@@ -10,7 +10,8 @@ description: >-
 Freeze a strictly disjoint, AST-verified, falsifiable contract on `plan.md` before repo edits, composing the full **4-System Yin-Yang Organism** (Blood S0 deterministic facts + hosted `jev-1.16.0` S1 3-outcome gates + uncapped embedded OpenRouter `:floor` S2 + frontier Agentic S2), **Living RSI**, and hash-chained receipts. Canonical rules: `pcp/base.md`, `rules/AGENTS.md`.
 Preflight via Living CLI: `fractalpus status`, `fractalpus doctor --fix`, `fractalpus config`, and `fractalpus capabilities --verify-live`.
 
-## 1. Entry Topology & Brownfield Pre-Flight
+## 1. Rev 82 Autonomic Brain (Zero Babysitting) & Entry Topology
+- **Autonomic-First Triggering (Rev 82):** Never sit on a shelf waiting for a human to type `/research-plan`. Runtime/wave/tool signals — multi-subsystem scope, `> topology.sniper_max_files` diffs, brownfield session entry, or active scar/graveyard collisions — autonomously trigger Phase 1 planning via **Blood S0** structural/cone detection + hosted **`jev-1.16.0` S1** 3-outcome gating + **`$0.02/1M` DeepSeek `:floor` S2** synthesis.
 - **Brownfield Rule (`/recover-intent` + `/exorcise` First):** On any existing/brownfield codebase, invoke **`/recover-intent`** first to mine the human's dropped, repeated, or diluted prompts from repo history/transcripts, and pair with `/exorcise` when legacy drift or sandbagging is suspected — never freeze a plan that ossifies shrunken legacy assumptions.
 - **Unified Dispatch Threshold (`topology.sniper_max_files`, default `20` in `fractalpus.config.json`):**
   - **Focused / isolated single-subsystem (`<= topology.sniper_max_files` files):** May use `fractalpus bus launch-sniper`.

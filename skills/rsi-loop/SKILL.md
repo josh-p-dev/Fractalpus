@@ -11,8 +11,9 @@ description: >-
 Convert real harvested wave friction into compounding upgrades across `hooks/`, `scripts/`, `fractalpus/`, `pcp/roles/`, `skills/`, SmartScripts, and tests using **Living RSI** (Immutable Rails, Bi-Temporal Graveyard & Scars, Live `ACTIVE` BAI Racing, Auto-Composer Crystallization, and `<3m` Local Self-Assimilation). Canonical invariants: `pcp/base.md`, `rules/AGENTS.md`.
 Quick health probes: `fractalpus status`, `fractalpus doctor --fix`, `fractalpus config`, and `fractalpus capabilities --verify-live`.
 
-## 1. Ethos & 5-State Effectiveness Honesty
+## 1. Ethos, Rev 82 Autonomic Brain & 5-State Effectiveness Honesty
 *Creed:* **"Friction is a gift."** · **"Physics, not wishes."** · **"There's a guy for that."** · **"Reduce, Reuse, Recycle."**
+- **Rev 82 Autonomic Brain (Zero Babysitting):** RSI runs autonomously from live runtime/wave/tool signals (`bus retire`, wave closeout, `>=2x` cognitive-trace motif repetition, CI/hook friction spikes, `SS-09..SS-11` drift) via **Blood S0** trace/receipt harvesting + hosted **`jev-1.16.0` S1** 3-outcome gating + **`$0.02/1M` DeepSeek `:floor` S2** diagnosis — auto-crystallizing portals, evolving `ACTIVE` BAI traits, compiling scars, and running `<3m` `upgrade --local-main` assimilation without waiting for a human to invoke `/rsi-loop`.
 - **Real Harvested Outcomes Only (NEVER Empty-Record Dry Cycles!):** Never run empty-record RSI dry cycles or claim effectiveness on `attempted` alone. Every organ, patch, and evolution step is graded on the **5-State Effectiveness Contract**:
   `attempted -> executed -> delivered -> consumed -> outcome_verified`.
 - **Zero `SHADOW_EVAL` Purgatory:** Hardcoded `shadow_mode=True` and `SHADOW_EVAL` purgatory are abolished. Every `bus retire` drives **live `ACTIVE` BAI racing** and **Makino-Sakai `E+ A- C+ N- O+` specialist trait/squad evolution** (`fractalpus.specialization.auto_evolver.evolve_store_live`, `fractalpus.squads.personality_chemistry`, `fractalpus evo-daemon`), promoting winners via anytime-valid sequential e-values (`>= 20.0`) with automatic rollback on immutable-rail regressions.

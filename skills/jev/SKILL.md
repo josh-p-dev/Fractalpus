@@ -25,7 +25,8 @@ MIT-licensed TypeSafe AI documentation vendored in [`docs/reference/jev/`](../..
 | [`docs/reference/jev/vision-search-playbook.md`](../../docs/reference/jev/vision-search-playbook.md) | Images-in-Criteria `Choice`, Single-Request `Noul` fan-out, Hierarchical Tile Beam Search |
 | [`docs/reference/jev/llms.txt`](../../docs/reference/jev/llms.txt) | Full upstream `docs.typesafe.ai` page index |
 
-## 2. Core Law: LLM Proposes · Jev Judges · Blood S0 Counts/Verifies
+## 2. Rev 82 Autonomic Brain & Core Law: LLM Proposes · Jev Judges · Blood S0 Counts/Verifies
+- **Rev 82 Autonomic Triggering (Zero Babysitting):** Hosted `jev-1.16.0` S1 gates fire autonomously at runtime/wave/tool boundaries (hooks, routing, PR triage, visual QA, 7-Noul sandbag inquisition, and `SS-09..SS-11` CI audits) paired with **Blood S0** pre-filtering/counting and **`$0.02/1M` DeepSeek `:floor` S2** proposals/escalations — never waiting on a shelf for a human `/jev` command.
 1. **LLM / parser / CV proposes** candidates deterministically or via uncapped embedded OpenRouter `:floor` S2 (`fractalpus intel` / `HyperSquadRunner`).
 2. **Hosted `jev-1.16.0` judges** narrow, atomic questions batched in parallel over shared `state` (paying for `state` once) and returns RLCD-calibrated probabilities.
 3. **Blood S0 / Python code counts, thresholds, permutes, and verifies** all arithmetic, dates, geometry, and side effects.

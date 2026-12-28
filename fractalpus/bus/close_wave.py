@@ -462,6 +462,80 @@ def _record_wave_scorecard(
         }
 
 
+def _run_wave_frontier_inquisition(
+    args: argparse.Namespace,
+    *,
+    repo_root: pathlib.Path | str | None = None,
+    ops_dir: pathlib.Path | str | None = None,
+    wave_id: str | None = None,
+    dry_run: bool | None = None,
+) -> dict[str, Any]:
+    """Run ``frontier_sandbag_inquisitor`` at wave closeout with SHA-256 receipt."""
+    raw_wave = wave_id if wave_id is not None else getattr(args, "wave", "")
+    resolved_wave = str(raw_wave or "").strip() or "wave-current"
+    resolved_dry_run = (
+        bool(dry_run)
+        if dry_run is not None
+        else bool(getattr(args, "dry_run", False))
+    )
+    if resolved_dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "skipped": True,
+            "wave_id": resolved_wave,
+            "gate": "wave_closeout",
+        }
+
+    resolved_ops: pathlib.Path | None = None
+    try:
+        from fractalpus.quality.wave_inquisition_runner import run_wave_inquisition
+
+        resolved_repo, resolved_ops = _resolve_repo_and_ops(
+            args, repo_root=repo_root, ops_dir=ops_dir
+        )
+        receipt = run_wave_inquisition(
+            resolved_repo,
+            wave_id=resolved_wave,
+            gate="wave_closeout",
+            ops_dir=resolved_ops,
+        )
+        return {
+            "ok": receipt.ok,
+            "status": receipt.status,
+            "exit_code": receipt.exit_code,
+            "p0_count": receipt.p0_count,
+            "scanned_files": receipt.scanned_files,
+            "intelligence_tier": receipt.intelligence_tier,
+            "degraded": receipt.degraded,
+            "wave_id": receipt.wave_id,
+            "gate": receipt.gate,
+            "sha256": receipt.sha256,
+            "receipt_path": receipt.receipt_path,
+        }
+    except Exception as exc:
+        try:
+            from fractalpus.bus_cells._deps import record_degraded_organ
+
+            record_degraded_organ(
+                "fractalpus.quality.wave_inquisition_runner",
+                exc,
+                context=f"close_wave:{resolved_wave}",
+                ops_dir=resolved_ops,
+                emit_stderr=True,
+            )
+        except Exception:
+            pass
+        return {
+            "ok": False,
+            "status": "error",
+            "error": f"{type(exc).__name__}: {exc}",
+            "wave_id": resolved_wave,
+            "gate": "wave_closeout",
+            "dry_run": resolved_dry_run,
+        }
+
+
 def cmd_close_wave(args: argparse.Namespace) -> int:
     """Execute close-wave and run bounded post-wave sleep consolidation on rc == 0."""
     t0 = time.perf_counter()
@@ -473,6 +547,7 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
 
     sleep_receipt: dict[str, Any] | None
     scorecard_receipt: dict[str, Any] | None = None
+    inquisition_receipt: dict[str, Any] | None = None
     if rc == 0:
         if bool(getattr(args, "no_sleep", False)):
             sleep_receipt = {"skipped": True, "reason": "disabled_by_flag", "ok": True}
@@ -494,6 +569,7 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
                     "dry_run": bool(getattr(args, "dry_run", False)),
                 }
         scorecard_receipt = _record_wave_scorecard(args)
+        inquisition_receipt = _run_wave_frontier_inquisition(args)
     else:
         sleep_receipt = None
 
@@ -514,6 +590,8 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
                     parsed["semantic_state_digest"] = sleep_receipt["semantic_state_digest"]
             if scorecard_receipt is not None:
                 parsed["wave_scorecard"] = scorecard_receipt
+            if inquisition_receipt is not None:
+                parsed["frontier_inquisition"] = inquisition_receipt
             print(json.dumps(parsed, indent=2), flush=True)
         else:
             sys.stdout.write(raw_stdout)
@@ -549,6 +627,9 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
         ),
         "scorecard_ok": bool(
             isinstance(scorecard_receipt, dict) and scorecard_receipt.get("ok")
+        ),
+        "inquisition_ok": bool(
+            isinstance(inquisition_receipt, dict) and inquisition_receipt.get("ok")
         ),
         "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
     }

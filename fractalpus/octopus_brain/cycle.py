@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 from typing import Any
 import uuid
 
@@ -179,6 +180,7 @@ def run_self_tooling_cycle(
         **kwargs: Any,
     ) -> dict[str, Any]:
         # The cycle owns all six receipts. Read ROI before recording its own invocation.
+        t0 = time.perf_counter()
         try:
             result = hook(repo_path, execution_id=exec_id, emit_ledger=False, **kwargs)
         except Exception:
@@ -187,9 +189,15 @@ def run_self_tooling_cycle(
                 capability_id=name,
                 execution_id=exec_id,
                 effective=False,
+                detail={
+                    "elapsed_ms": max(
+                        0.01, round((time.perf_counter() - t0) * 1000.0, 3)
+                    )
+                },
                 wave_id=active_wave_id,
             )
             raise
+        elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))
         result["source"] = f"{hook.__module__}.{hook.__name__}"
         result["effective"] = has_work and result["effective"] is True
         if credit_savings and result["effective"]:
@@ -202,7 +210,7 @@ def run_self_tooling_cycle(
             effective=result["effective"],
             tokens_saved_est=result["tokens_saved_est"] if credit_savings else 0,
             ms_saved=result["ms_saved"] if credit_savings else 0.0,
-            detail={"source": result["source"]},
+            detail={"source": result["source"], "elapsed_ms": elapsed_ms},
             wave_id=active_wave_id,
         )
         organs[name] = result

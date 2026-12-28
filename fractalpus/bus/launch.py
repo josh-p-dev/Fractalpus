@@ -7,6 +7,8 @@ import contextlib
 import copy
 from datetime import datetime, timezone
 import hashlib
+import importlib
+import inspect
 import json
 import os
 import pathlib
@@ -2815,6 +2817,9 @@ def synthesize_and_attach_handoff_from_cid(
     out_dir: pathlib.Path,
     repo_root: pathlib.Path | None = None,
     shifts_dir: str = "",
+    transcript_dir: pathlib.Path | str | None = None,
+    live_s2: bool | None = None,
+    live_s1: bool | None = None,
 ) -> dict[str, Any]:
     """Synthesize a lossless shift handoff capsule from an outgoing conversation ID.
 
@@ -2840,12 +2845,35 @@ def synthesize_and_attach_handoff_from_cid(
         }
 
     # 1. Primary path: full_session_handoff_organ
+    # Use importlib.import_module so sys.modules overrides/monkeypatches are honored
+    # even when the module was already imported earlier in the same Python process.
     try:
-        from fractalpus.consolidation import full_session_handoff_organ as _organ
+        _organ = importlib.import_module("fractalpus.consolidation.full_session_handoff_organ")
 
         fn = getattr(_organ, "synthesize_lossless_shift_handoff")
+        call_kwargs: dict[str, Any] = {"outgoing_cid": cid}
         try:
-            res = fn(outgoing_cid=cid, out_dir=target_dir, repo_root=repo_root)
+            params = inspect.signature(fn).parameters
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if "output_dir" in params:
+                call_kwargs["output_dir"] = target_dir
+            elif "out_dir" in params or accepts_var_kw:
+                call_kwargs["out_dir"] = target_dir
+            if "repo_root" in params or accepts_var_kw:
+                call_kwargs["repo_root"] = repo_root
+            if transcript_dir is not None and ("transcript_dir" in params or accepts_var_kw):
+                call_kwargs["transcript_dir"] = transcript_dir
+            if live_s2 is not None and ("live_s2" in params or accepts_var_kw):
+                call_kwargs["live_s2"] = live_s2
+            if live_s1 is not None and ("live_s1" in params or accepts_var_kw):
+                call_kwargs["live_s1"] = live_s1
+        except (TypeError, ValueError):
+            call_kwargs = {"outgoing_cid": cid}
+
+        try:
+            res = fn(**call_kwargs)
         except TypeError:
             res = fn(outgoing_cid=cid)
 
@@ -2853,7 +2881,8 @@ def synthesize_and_attach_handoff_from_cid(
         payload: dict[str, Any] = {}
         if isinstance(res, dict):
             markdown = str(
-                res.get("markdown")
+                res.get("handoff_markdown")
+                or res.get("markdown")
                 or res.get("handoff_md")
                 or res.get("SHIFT_HANDOFF_MD")
                 or ""
@@ -2862,7 +2891,7 @@ def synthesize_and_attach_handoff_from_cid(
                 res_md_path = str(res.get("handoff_md_path") or "").strip()
                 if res_md_path and pathlib.Path(res_md_path).is_file():
                     markdown = pathlib.Path(res_md_path).read_text(encoding="utf-8")
-            raw_json = res.get("handoff_json") or res.get("capsule")
+            raw_json = res.get("handoff_payload") or res.get("handoff_json") or res.get("capsule")
             if isinstance(raw_json, dict):
                 payload = raw_json
             else:

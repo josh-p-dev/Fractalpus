@@ -1268,6 +1268,107 @@ def _run_post_native_autonomic_guards(
     return merged_adv
 
 
+def _extract_skills_mesh_index(
+    payload: dict[str, Any],
+    event: Any | None = None,
+) -> tuple[Path, Path] | None:
+    """Locate ``(ws_root, index_path)`` if ``.ops/skills_mesh_index.json`` exists; pure stdlib."""
+    for raw in _extract_workspace_candidates(payload, event=event):
+        base = Path(raw)
+        candidate = base / ".ops" / "skills_mesh_index.json"
+        try:
+            if candidate.is_file():
+                return base, candidate
+        except OSError:
+            continue
+    return None
+
+
+def _format_skills_mesh_receipt(boundary: str, receipt: Any) -> str:
+    """Format a concise advisory line from a ``DispatchReceipt`` with matched rules."""
+    if receipt is None:
+        return ""
+    matched = tuple(getattr(receipt, "matched_skills", ()) or ())
+    if not matched:
+        return ""
+    status = str(getattr(receipt, "status", "") or "ok").strip()
+    jev_verdict = getattr(receipt, "jev_verdict", None)
+    outcome = str(getattr(jev_verdict, "outcome", "") or "").strip() if jev_verdict is not None else ""
+    parts = [f"[SKILLS-MESH:{boundary}] matched={','.join(str(s) for s in matched)}"]
+    if status:
+        parts.append(f"status={status}")
+    if outcome:
+        parts.append(f"jev={outcome}")
+    advisory = " | ".join(parts)
+    if len(advisory) > 1000:
+        advisory = advisory[:997] + "..."
+    return advisory
+
+
+def _run_skills_mesh_pre_tool_use(
+    payload: dict[str, Any],
+    event: Any | None = None,
+) -> str:
+    """Fail-open fast-path PreToolUse dispatch into ``fractalpus.skills_mesh.autonomic_dispatcher``.
+
+    Fast-paths out (<1ms, zero ``fractalpus.*`` import) when ``.ops/skills_mesh_index.json``
+    is absent or contains no ``PreToolUse`` token. Never hits live network Jev APIs.
+    """
+    try:
+        found = _extract_skills_mesh_index(payload, event=event)
+        if found is None:
+            return ""
+        ws_root, index_path = found
+        try:
+            raw_index = index_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return ""
+        if "pretooluse" not in raw_index.casefold():
+            return ""
+        tool_input = getattr(event, "tool_input", None) if event is not None else None
+        if not isinstance(tool_input, dict):
+            tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+        tool_name = str(
+            (getattr(event, "tool_name", "") if event is not None else "")
+            or payload.get("tool_name")
+            or payload.get("toolName")
+            or ""
+        )
+        command = str(
+            tool_input.get("CommandLine")
+            or tool_input.get("command")
+            or tool_input.get("cmd")
+            or payload.get("command")
+            or ""
+        )
+        target_path = str(
+            tool_input.get("Path")
+            or tool_input.get("TargetFile")
+            or tool_input.get("path")
+            or tool_input.get("file_path")
+            or ""
+        )
+        from fractalpus.skills_mesh import autonomic_dispatcher  # noqa: PLC0415
+
+        receipt = autonomic_dispatcher.dispatch_event(
+            "PreToolUse",
+            {
+                "event_type": "PreToolUse",
+                "tool_name": tool_name,
+                "command": command,
+                "path": target_path,
+                "workspace_root": str(ws_root),
+            },
+            repo_root=ws_root,
+            index_path=index_path,
+            enable_jev=False,
+        )
+        return _format_skills_mesh_receipt("PreToolUse", receipt)
+    except Exception as exc:
+        _log_stderr("skills_mesh_dispatcher degraded", f"{type(exc).__name__}: {exc}")
+        return ""
+
+
 def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True) -> dict[str, Any]:
     """Dispatch a parsed PreToolUse payload through all active guards in-process."""
     env = _get_envelope()
@@ -1302,6 +1403,9 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                     return _sanitize_pre_tool_use_response(auto_res, event.harness)
                 if auto_res is not None:
                     _merge_advisory_into_response(native_resp, auto_res, event=event)
+                sm_ctx = _run_skills_mesh_pre_tool_use(payload, event=event)
+                if sm_ctx:
+                    _merge_advisory_into_response(native_resp, {"additionalContext": sm_ctx}, event=event)
                 if (
                     _harness_preserves_tool_context(event.harness, env)
                     and not _response_has_inbox_marker(native_resp)
@@ -1400,6 +1504,11 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                 _collect_advisories(parsed_adv, additional_contexts, system_messages, extras)
         except Exception as exc:
             _log_stderr("dogfood_telemetry_hook degraded", f"{type(exc).__name__}: {exc}")
+
+    # 4.5 Skills Reflex Mesh autonomic dispatch (fail-open, <5ms fast-path skip when unindexed)
+    sm_ctx = _run_skills_mesh_pre_tool_use(payload, event=event)
+    if sm_ctx and sm_ctx not in additional_contexts:
+        additional_contexts.append(sm_ctx)
 
     # 5. Durable file-inbox mid-session URGENT/HIGH drain (Codex/Claude ONLY;
     # on Antigravity, strict protojson PreToolUseHookResult strips additionalContext,

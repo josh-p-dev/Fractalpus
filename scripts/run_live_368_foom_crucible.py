@@ -146,6 +146,52 @@ except ImportError:  # pragma: no cover - optional fallback in stripped installs
     BudgetLedgerError = Exception  # type: ignore[assignment,misc]
     InsufficientBudgetError = Exception  # type: ignore[assignment,misc]
 
+def _load_local_module(mod_name: str, file_path: Path) -> Any:
+    """Load a repo-local module directly by file path without mutating sys.path."""
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(mod_name, file_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {mod_name} from {file_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+try:
+    from fractalpus.crucible_gen4.holdout_contamination_guard import (
+        HoldoutContaminationError,
+        verify_clean_holdout_preflight,
+    )
+    from fractalpus.crucible_gen4.holdout_24cluster_runner import (
+        MatchedBudgetSpec,
+        run_24cluster_5arm_crucible,
+    )
+except ImportError:  # pragma: no cover - worktree / non-editable fallback
+    _gen4_dir = _REPO_ROOT / "fractalpus" / "crucible_gen4"
+    _guard_file = _gen4_dir / "holdout_contamination_guard.py"
+    _runner_file = _gen4_dir / "holdout_24cluster_runner.py"
+    if _guard_file.is_file() and _runner_file.is_file():
+        _guard_mod = _load_local_module(
+            "fractalpus.crucible_gen4.holdout_contamination_guard",
+            _guard_file,
+        )
+        _runner_mod = _load_local_module(
+            "fractalpus.crucible_gen4.holdout_24cluster_runner",
+            _runner_file,
+        )
+        HoldoutContaminationError = _guard_mod.HoldoutContaminationError
+        verify_clean_holdout_preflight = _guard_mod.verify_clean_holdout_preflight
+        MatchedBudgetSpec = _runner_mod.MatchedBudgetSpec
+        run_24cluster_5arm_crucible = _runner_mod.run_24cluster_5arm_crucible
+    else:
+        HoldoutContaminationError = None  # type: ignore[assignment,misc]
+        verify_clean_holdout_preflight = None  # type: ignore[assignment]
+        MatchedBudgetSpec = None  # type: ignore[assignment,misc]
+        run_24cluster_5arm_crucible = None  # type: ignore[assignment]
+
 try:
     from fractalpus import jev_adapter as _jev_adapter
 except ImportError:  # pragma: no cover - optional fallback in stripped installs
@@ -1248,7 +1294,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mode",
         required=True,
-        choices=("preflight", "train", "holdout"),
+        choices=("preflight", "train", "holdout", "offline", "live"),
         help="Evaluation phase to run.",
     )
     parser.add_argument(
@@ -1375,9 +1421,75 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit_receipt(receipt, out=args.out, print_json=args.json)
             return 0 if receipt["passed"] else 1
 
+        if args.mode == "offline":
+            if run_24cluster_5arm_crucible is None:
+                err = {
+                    "mode": "offline",
+                    "live": False,
+                    "confirmatory_valid": False,
+                    "verdict": "INCONCLUSIVE",
+                    "error": "Holdout24ClusterRunnerUnavailable",
+                }
+                _emit_receipt(err, out=args.out, print_json=args.json)
+                return 2
+            budget = (
+                MatchedBudgetSpec(token_budget_per_cluster=args.budget_tokens)
+                if MatchedBudgetSpec is not None
+                else None
+            )
+            receipt_obj = run_24cluster_5arm_crucible(
+                mode="offline",
+                repo_root=_REPO_ROOT,
+                holdout_seal=(args.holdout_seal.strip() if args.holdout_seal else None),
+                budget_spec=budget,
+            )
+            _emit_receipt(receipt_obj.to_dict(), out=args.out, print_json=args.json)
+            return 0
+
+        if args.mode == "live":
+            if run_24cluster_5arm_crucible is None:
+                err = {
+                    "mode": "live",
+                    "live": True,
+                    "confirmatory_valid": False,
+                    "verdict": "INCONCLUSIVE",
+                    "error": "Holdout24ClusterRunnerUnavailable",
+                }
+                _emit_receipt(err, out=args.out, print_json=args.json)
+                return 2
+            if not resolve_openrouter_key():
+                err = {
+                    "mode": "live",
+                    "live": True,
+                    "confirmatory_valid": False,
+                    "verdict": "INCONCLUSIVE",
+                    "error": "OpenRouterKeyMissing",
+                    "message": "OpenRouter API key is required for --mode live execution",
+                }
+                _emit_receipt(err, out=args.out, print_json=args.json)
+                return 2
+            budget = (
+                MatchedBudgetSpec(
+                    model_id=args.model,
+                    token_budget_per_cluster=args.budget_tokens,
+                )
+                if MatchedBudgetSpec is not None
+                else None
+            )
+            receipt_obj = run_24cluster_5arm_crucible(
+                mode="live",
+                repo_root=_REPO_ROOT,
+                holdout_seal=(args.holdout_seal.strip() if args.holdout_seal else None),
+                budget_spec=budget,
+            )
+            _emit_receipt(receipt_obj.to_dict(), out=args.out, print_json=args.json)
+            return 0
+
         if args.mode == "holdout":
             if not args.holdout_seal or args.holdout_seal.strip() != seal:
                 raise HoldoutLeakError("missing or mismatched --holdout-seal")
+            if verify_clean_holdout_preflight is not None:
+                verify_clean_holdout_preflight(_REPO_ROOT)
 
         if not args.live:
             if args.mode == "train":
@@ -1462,6 +1574,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     except Exception as exc:
+        if HoldoutContaminationError is not None and isinstance(exc, HoldoutContaminationError):
+            err = {
+                "mode": args.mode,
+                "verdict": "CONTAMINATED",
+                "error": "HoldoutContaminationError",
+                "findings_count": len(exc.report.findings),
+                "receipt_sha256": exc.report.receipt_sha256,
+            }
+            _emit_receipt(err, out=args.out, print_json=args.json)
+            return 2
         err = {
             "mode": args.mode,
             "verdict": "INCONCLUSIVE",

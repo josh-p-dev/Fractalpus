@@ -974,7 +974,7 @@ class SquadBlueprintV1:
             version=str(data.get("version", "1.0")),
             domain_signature=str(data.get("domain_signature", "")),
             task_families=_as_str_tuple(data.get("task_families")),
-            state=str(data.get("state", "SHADOW_EVAL")),
+            state=str(data.get("state", "ACTIVE")),
             topology_mode=str(data.get("topology_mode", "horizontal_vertical")),
             members=members,
             parent_squad_sha256=str(data.get("parent_squad_sha256", "")),

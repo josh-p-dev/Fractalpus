@@ -23,6 +23,7 @@ from typing import Any
 from fractalpus.humanizer.anti_slop_prose_gate import (
     ProseSlopAuditor,
     audit_prose_slop,
+    audit_source_grounding,
     repair_slop_deterministic,
 )
 from fractalpus.humanizer.investigative_engine import (
@@ -54,6 +55,16 @@ _FILE_PATH_RE = re.compile(
 )
 _HEX_SHA_RE = re.compile(r"\b(?=[0-9a-f]{7,40}\b)[0-9a-f]*\d[0-9a-f]*\b", re.IGNORECASE)
 _HEX_WORD_RE = re.compile(r"\b(?:deadbeef|cafebabe|feedface|badc0de)\b", re.IGNORECASE)
+_PR_ISSUE_REF_RE = re.compile(r"\b(?:PR|pull\s+request|issue|ticket)\s*#?\d{2,6}\b", re.IGNORECASE)
+_CLI_FLAG_RE = re.compile(r"(?<!\w)--[a-z][a-z0-9-]{1,}\b")
+_ENV_VAR_RE = re.compile(
+    r"(?:\$PATH\b|%PATH%|\b(?:PYTHONPATH|LD_LIBRARY_PATH|DYLD_LIBRARY_PATH|CONDA_PREFIX|VIRTUAL_ENV)\b"
+    r"|\b(?:on|in)\s+PATH\b|\bPATH\s+(?:variable|env(?:ironment)?)\b)"
+)
+_PKG_MANAGER_PATH_RE = re.compile(
+    r"(?:/opt/homebrew(?:/[^\s\"'`]+)*|/usr/local/bin(?:/[^\s\"'`]+)*"
+    r"|\bsite-packages\b|\bnode_modules\b|\b(?:miniforge3|miniconda3)/envs(?:/[^\s\"'`]+)*)"
+)
 _SPEAKER_LINE_RE = re.compile(r"^\*\*([^:*]+):\*\*\s*(.+)$")
 _METAPHOR_FAMILY_DETAIL_RE = re.compile(r"Metaphor family '([^']+)' reused", re.IGNORECASE)
 _MULTISPACE_RE = re.compile(r"[ \t]+")
@@ -62,7 +73,7 @@ _CHAPTER_BLUEPRINTS: tuple[tuple[str, str, str], ...] = (
     (
         "Why This Problem Refuses to Stay Quiet",
         "frame the operational pain point, failure signals, and why simple patches stopped holding",
-        "Which failure mode breaks first when traffic doubles or assumptions shift overnight?",
+        "Which failure mode breaks first when real workloads diverge from assumptions?",
     ),
     (
         "Tracing the Real Data Path",
@@ -97,25 +108,25 @@ _CHAPTER_BLUEPRINTS: tuple[tuple[str, str, str], ...] = (
     (
         "Operating It Without Heroics",
         "review observability receipts, rollback speed, and what on-call engineers actually read",
-        "When an alert fires at two in the morning, which single number points straight at the cause?",
+        "When an alert fires during an incident, which single number points straight at the cause?",
     ),
     (
         "What We Would Cut or Rebuild Next",
         "weigh remaining technical debt, candid open risks, and next measurable milestones",
-        "If we had to trim half the complexity tomorrow, which piece survives and why?",
+        "If we had to trim half the complexity next, which piece survives and why?",
     ),
 )
 
 _DETERMINISTIC_HOST_A_ANGLES: tuple[str, ...] = (
-    "Focusing on {topic}: when {beat}, teams often discover that silent defaults hide regressions until production exposes them.",
+    "Focusing on {topic}: when {beat}, teams often discover that silent defaults hide regressions until real runs expose them.",
     "One recurring tension around {topic} is how {beat} behaves under load, where tail latency and retry churn show up before error counters climb.",
     "Skipping explicit receipts around {topic} makes post-incident review guesswork. Engineers need direct measurements tied to actual runs.",
-    "Think about maintenance cost six months out. Whenever {beat} depends on unwritten conventions, new contributors can break invariants unintentionally.",
+    "Think about long-term maintenance cost. Whenever {beat} depends on unwritten conventions, new contributors can break invariants unintentionally.",
     "Tighter boundaries around {topic} reduce edge-case surprises because explicit preconditions surface invalid assumptions early.",
     "That brings us to the central question here: {question} Answering that with direct traces usually clarifies the design faster than another planning meeting.",
     "Partial success can quietly corrupt downstream state. Recording clear pass or fail status at every handoff keeps recovery straightforward.",
     "Notice how {claim_phrase} anchors this discussion. Without concrete baselines like that, optimization debates drift into pure opinion.",
-    "Speed matters, yet predictable failure behavior matters more during crunch weeks. Clean rollback beats clever tuning when inputs behave unexpectedly.",
+    "Speed matters, yet predictable failure behavior matters more during high-pressure releases. Clean rollback beats clever tuning when inputs behave unexpectedly.",
     "When auditing a system built around {topic}, the key check is whether an engineer can inspect the raw output artifact directly without trusting summary prose.",
 )
 
@@ -128,7 +139,7 @@ _DETERMINISTIC_HOST_B_ANGLES: tuple[str, ...] = (
     "Keep an eye on {claim_phrase} as volume climbs. Early wins can look clear in isolation while memory pressure and lock wait time tell a different story later.",
     "Good engineering prose and good telemetry share the same rule: state what actually ran, state what skipped, and leave zero room for wishful thinking.",
     "Teams sometimes over-engineer speculative scaling paths while ignoring malformed inputs right at the front door. Validation at entry pays off faster.",
-    "Every extra abstraction layer charges a debugging tax at the worst possible hour. Direct, readable flow wins whenever performance stays within budget.",
+    "Every extra abstraction layer charges a debugging tax during incident triage. Direct, readable flow wins whenever performance stays within budget.",
     "Before moving past {beat}, worth flagging one open risk: assumptions baked into today's schema deserve an explicit expiry date and owner.",
 )
 
@@ -158,6 +169,10 @@ def _sanitize_for_speech(text: str) -> str:
     cleaned = _FILE_PATH_RE.sub("", cleaned)
     cleaned = _HEX_SHA_RE.sub("", cleaned)
     cleaned = _HEX_WORD_RE.sub("", cleaned)
+    cleaned = _PR_ISSUE_REF_RE.sub("", cleaned)
+    cleaned = _CLI_FLAG_RE.sub("", cleaned)
+    cleaned = _ENV_VAR_RE.sub("the environment", cleaned)
+    cleaned = _PKG_MANAGER_PATH_RE.sub("the local environment", cleaned)
     cleaned = cleaned.replace("`", "").replace("*", "")
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
@@ -196,15 +211,249 @@ def _make_llm_caller(
     return None
 
 
+_MD_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
+_MD_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+
+
+def _scrub_source_briefing(source_text: str) -> str:
+    """Scrub secrets, URLs, and local user paths from source_text while keeping facts & currency."""
+    raw = str(source_text or "").strip()
+    if not raw:
+        return ""
+    cleaned_lines: list[str] = []
+    for line in raw.splitlines():
+        scrubbed = scrub_egress_text(line)
+        scrubbed = _URL_RE.sub("", scrubbed)
+        scrubbed = _WIN_PATH_RE.sub("", scrubbed)
+        scrubbed = _UNIX_USER_PATH_RE.sub("", scrubbed)
+        scrubbed = _MULTISPACE_RE.sub(" ", scrubbed).rstrip()
+        cleaned_lines.append(scrubbed)
+    return "\n".join(cleaned_lines).strip()
+
+
+def _extract_source_points(raw_section: str) -> list[str]:
+    points: list[str] = []
+    in_fence = False
+    for raw_line in (raw_section or "").splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not stripped:
+            continue
+        if _MD_HEADING_RE.match(stripped):
+            heading_text = _MD_HEADING_RE.match(stripped)
+            if heading_text:
+                cleaned_h = _sanitize_for_speech(heading_text.group(2))
+                if cleaned_h:
+                    points.append(cleaned_h)
+            continue
+        no_bullet = _MD_BULLET_PREFIX_RE.sub("", stripped)
+        cleaned = _sanitize_for_speech(no_bullet)
+        if cleaned:
+            points.append(cleaned)
+    return points
+
+
+def _parse_source_sections(source_text: str) -> list[dict[str, Any]]:
+    """Parse markdown headings and section bodies directly from source_text."""
+    raw = str(source_text or "")
+    if not raw.strip():
+        return []
+
+    lines = raw.splitlines()
+    headings: list[tuple[int, int, str]] = []
+    in_fence = False
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = _MD_HEADING_RE.match(stripped)
+        if m:
+            headings.append((idx, len(m.group(1)), m.group(2).strip()))
+
+    if not headings:
+        return []
+
+    levels = {lvl for _, lvl, _ in headings}
+    if 2 in levels:
+        split_level = 2
+    elif 1 in levels:
+        split_level = 1
+    else:
+        split_level = 3
+
+    chapter_markers = [(idx, title) for idx, lvl, title in headings if lvl == split_level]
+    if not chapter_markers:
+        return []
+
+    sections: list[dict[str, Any]] = []
+    for pos, (start_idx, raw_title) in enumerate(chapter_markers):
+        end_idx = chapter_markers[pos + 1][0] if pos + 1 < len(chapter_markers) else len(lines)
+        body_lines = lines[start_idx + 1 : end_idx]
+        raw_section = "\n".join(body_lines).strip()
+        title = _sanitize_for_speech(raw_title) or f"Section {pos + 1}"
+        scrubbed_section = _scrub_source_briefing(raw_section)
+        source_points = _extract_source_points(raw_section)
+        section_anchors = anchor_factual_claims(raw_section)
+        anchored_claims = [
+            _sanitize_for_speech(a.raw)
+            for a in section_anchors
+            if _sanitize_for_speech(a.raw)
+        ]
+        sections.append(
+            {
+                "title": title,
+                "source_section": scrubbed_section,
+                "source_points": source_points,
+                "anchored_claims": anchored_claims,
+            }
+        )
+    return sections
+
+
 def _build_outline(
     topic: str,
     chapter_count: int,
     sanitized_claims: Sequence[str],
     sanitized_facts: Sequence[str],
+    *,
+    source_text: str = "",
+    parsed_sections: Sequence[Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     outline: list[dict[str, Any]] = []
     safe_topic = _sanitize_for_speech(topic) or "modern systems engineering"
     pool = list(sanitized_claims) + list(sanitized_facts)
+    source_briefing = _scrub_source_briefing(source_text)
+    sections = (
+        [dict(s) for s in parsed_sections]
+        if parsed_sections is not None
+        else _parse_source_sections(source_text)
+    )
+
+    if sections:
+        normalized: list[dict[str, Any]] = []
+        if chapter_count == len(sections):
+            normalized = sections
+        elif chapter_count < len(sections):
+            # Group contiguous sections across chapter_count buckets so zero source material is dropped.
+            base, rem = divmod(len(sections), chapter_count)
+            cursor = 0
+            for b in range(chapter_count):
+                size = base + (1 if b < rem else 0)
+                bucket = sections[cursor : cursor + size]
+                cursor += size
+                combined_title = " / ".join(str(s.get("title") or "") for s in bucket if s.get("title"))
+                combined_body = "\n\n".join(
+                    f"{s.get('title', '')}\n{s.get('source_section', '')}".strip()
+                    for s in bucket
+                ).strip()
+                combined_points: list[str] = []
+                combined_claims: list[str] = []
+                for s in bucket:
+                    combined_points.extend(list(s.get("source_points") or []))
+                    combined_claims.extend(list(s.get("anchored_claims") or []))
+                normalized.append(
+                    {
+                        "title": combined_title or f"Section {b + 1}",
+                        "source_section": combined_body,
+                        "source_points": combined_points,
+                        "anchored_claims": combined_claims,
+                    }
+                )
+        else:
+            # Map all sections first, then subdivide the longest sections.
+            normalized = [dict(s) for s in sections]
+            part_counts: dict[str, int] = {str(s.get("title") or ""): 1 for s in normalized}
+            while len(normalized) < chapter_count:
+                longest_idx = max(
+                    range(len(normalized)),
+                    key=lambda i: len(normalized[i].get("source_points") or [])
+                    + len(str(normalized[i].get("source_section") or "")) // 200,
+                )
+                parent = normalized[longest_idx]
+                base_title = re.sub(r"\s*\(Part \d+\)$", "", str(parent.get("title") or "Section"))
+                part_num = part_counts.get(base_title, 1) + 1
+                part_counts[base_title] = part_num
+                pts = list(parent.get("source_points") or [])
+                mid = max(1, len(pts) // 2) if len(pts) > 1 else len(pts)
+                sub_pts = pts[mid:] if len(pts) > 1 else pts
+                if len(pts) > 1:
+                    parent["source_points"] = pts[:mid]
+                normalized.append(
+                    {
+                        "title": f"{base_title} (Part {part_num})",
+                        "source_section": str(parent.get("source_section") or ""),
+                        "source_points": sub_pts,
+                        "anchored_claims": list(parent.get("anchored_claims") or []),
+                    }
+                )
+
+        for idx, sec in enumerate(normalized):
+            sec_title = str(sec.get("title") or f"Chapter {idx + 1}")
+            sec_points = [str(p) for p in (sec.get("source_points") or []) if str(p).strip()]
+            sec_claims = [str(c) for c in (sec.get("anchored_claims") or []) if str(c).strip()]
+            if not sec_claims and pool:
+                sec_claims = [pool[idx % len(pool)]]
+            beat = sec_points[0] if sec_points else f"unpack the verified facts and mechanics of {sec_title}"
+            question = f"What do the verified numbers and evidence in {sec_title} actually prove?"
+            outline.append(
+                {
+                    "index": idx + 1,
+                    "title": sec_title,
+                    "topic": safe_topic,
+                    "beat": beat,
+                    "question": question,
+                    "anchored_claims": sec_claims,
+                    "source_section": str(sec.get("source_section") or ""),
+                    "source_points": sec_points,
+                    "source_briefing": source_briefing,
+                }
+            )
+        return outline
+
+    if source_briefing:
+        # Non-empty source_text without markdown headings: attach scrubbed briefing and paragraph slices.
+        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", source_briefing) if p.strip()]
+        if not paragraphs:
+            paragraphs = [source_briefing]
+        for idx in range(chapter_count):
+            start = (idx * len(paragraphs)) // chapter_count
+            end = max(start + 1, ((idx + 1) * len(paragraphs)) // chapter_count)
+            slice_paras = paragraphs[start:end] if start < len(paragraphs) else [paragraphs[-1]]
+            sec_body = "\n\n".join(slice_paras)
+            sec_points = [_sanitize_for_speech(p) for p in slice_paras if _sanitize_for_speech(p)]
+            sec_anchors = [
+                _sanitize_for_speech(a.raw)
+                for a in anchor_factual_claims(sec_body)
+                if _sanitize_for_speech(a.raw)
+            ]
+            if not sec_anchors and pool:
+                sec_anchors = [pool[idx % len(pool)]]
+            title = (
+                f"{safe_topic} — Part {idx + 1}"
+                if chapter_count > 1
+                else safe_topic
+            )
+            beat = sec_points[0] if sec_points else f"examine {safe_topic} based on the source briefing"
+            question = f"Which concrete facts in this section of {safe_topic} matter most?"
+            outline.append(
+                {
+                    "index": idx + 1,
+                    "title": title,
+                    "topic": safe_topic,
+                    "beat": beat,
+                    "question": question,
+                    "anchored_claims": sec_anchors,
+                    "source_section": sec_body,
+                    "source_points": sec_points,
+                    "source_briefing": source_briefing,
+                }
+            )
+        return outline
 
     for idx in range(chapter_count):
         base_title, beat, question = _CHAPTER_BLUEPRINTS[idx % len(_CHAPTER_BLUEPRINTS)]
@@ -230,6 +479,9 @@ def _build_outline(
                 "beat": beat,
                 "question": question,
                 "anchored_claims": assigned,
+                "source_section": "",
+                "source_points": [],
+                "source_briefing": "",
             }
         )
     return outline
@@ -239,12 +491,37 @@ def _build_chapter_system_prompt(
     host_a: str,
     host_b: str,
     retired_metaphors: set[str],
+    *,
+    has_source_briefing: bool = False,
 ) -> str:
     retired_text = ", ".join(sorted(retired_metaphors)) if retired_metaphors else "none yet"
+    grounding_rule = (
+        "- CLOSED-WORLD SOURCE GROUNDING (MANDATORY): Discuss ONLY facts, figures, timelines, "
+        "hardware, architectures, and events explicitly present in the Source Briefing and "
+        "Chapter Source Material. NEVER invent facts, multi-week/month/year timelines "
+        "('for weeks', 'for months', 'six months out', 'crunch weeks'), hardware specs, SSD swaps, "
+        "fake traffic/request counts, or anecdotes absent from the Source Briefing. "
+        "NEVER distort currency/dollar amounts (e.g. '$21,500', '$58,000', '$58K') into item, "
+        "bounty, or request counts ('58K bounties', '58,000 items'); always keep '$', 'USD', "
+        "or 'dollars' attached to currency amounts.\n"
+        if has_source_briefing
+        else "- Stay strictly grounded in the provided facts and numbers; NEVER invent fake timelines, "
+        "hardware anecdotes, or distort currency amounts into item counts.\n"
+    )
     return (
         f"You are writing a sharp, natural, dry-witted technical podcast dialogue between "
         f"{host_a} and {host_b} in the style of Dwarkesh, Acquired, and oxide and friends.\n"
+        f"Showrunner Law (Helicopter-Over-the-Forest / Anti-Tree-Simulator):\n"
+        f"A Humanizer podcast is a helicopter ride over the forest with two witty, candid friends "
+        f"representing the swarm — NEVER a tree simulator or spoken changelog. Convey big-picture "
+        f"strategic arcs, vivid mental models, candid self-critique, and memorable takeaways that "
+        f"the listener's brain retains and enjoys, while remaining 100% grounded in the real source "
+        f"facts (zero invented backstories/timelines).\n"
         f"Rules:\n"
+        f"{grounding_rule}"
+        f"- NEVER recite raw PR/issue numbers (e.g. 'PR #3045', 'issue 3035'), CLI flags ('--flag'), "
+        f"environment variable names ('PATH', 'PYTHONPATH'), or package-manager path lists; "
+        f"translate technical receipts into macro strategic cause-and-effect.\n"
         f"- Format every spoken turn strictly as `**{host_a}:** ...` or `**{host_b}:** ...`.\n"
         f"- Alternate turns with roughly balanced 50/50 speaking time.\n"
         f"- Hosts disagree constructively, ask blunt skeptical engineering questions, and cite concrete numbers.\n"
@@ -264,6 +541,7 @@ def _generate_chapter_deterministic(
 ) -> str:
     idx = int(chapter.get("index") or 1)
     safe_topic = _sanitize_for_speech(str(chapter.get("topic") or "this system"))
+    safe_title = _sanitize_for_speech(str(chapter.get("title") or safe_topic))
     beat = _sanitize_for_speech(str(chapter.get("beat") or "tracing core behavior"))
     question = _sanitize_for_speech(
         str(chapter.get("question") or "which invariant fails first under load?")
@@ -273,12 +551,52 @@ def _generate_chapter_deterministic(
         for c in (chapter.get("anchored_claims") or [])
         if _sanitize_for_speech(str(c))
     ]
+    source_points = [
+        _sanitize_for_speech(str(p))
+        for p in (chapter.get("source_points") or [])
+        if _sanitize_for_speech(str(p))
+    ]
+    if not source_points and str(chapter.get("source_section") or "").strip():
+        source_points = _extract_source_points(str(chapter.get("source_section") or ""))
+
     claim_phrase = claims[0] if claims else f"the baseline target for {safe_topic}"
 
     lines: list[str] = []
     words = 0
     turn = 0
     min_words = max(1, target_words)
+
+    if source_points:
+        host_a_frames = (
+            "Looking directly at {title}: {point}.",
+            "The verified briefing for {title} notes that {point}.",
+            "One concrete detail in {title} stands out: {point}.",
+            "On the evidence side for {title}, {point}.",
+        )
+        host_b_frames = (
+            "That matters for {title} because {point}.",
+            "Pushing on that detail in {title}: {point}.",
+            "Keeping the numbers exact for {title}, {point}.",
+            "The practical takeaway in {title} is clear: {point}.",
+        )
+        while words < min_words:
+            speaker = host_a if turn % 2 == 0 else host_b
+            frames = host_a_frames if turn % 2 == 0 else host_b_frames
+            pt1 = source_points[turn % len(source_points)]
+            pt2 = source_points[(turn + 1) % len(source_points)]
+            s1 = frames[turn % len(frames)].format(title=safe_title, point=pt1)
+            if len(source_points) > 1:
+                s2 = frames[(turn + 1) % len(frames)].format(title=safe_title, point=pt2)
+                body = _sanitize_for_speech(f"{s1} {s2}")
+            else:
+                body = _sanitize_for_speech(s1)
+            line = f"**{speaker}:** {body}"
+            lines.append(line)
+            words += _count_words(body)
+            turn += 1
+            if turn > 400:
+                break
+        return "\n\n".join(lines)
 
     while words < min_words:
         speaker = host_a if turn % 2 == 0 else host_b
@@ -318,17 +636,36 @@ def _generate_chapter_llm(
     retired_metaphors: set[str],
     caller: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> str:
-    sys_prompt = _build_chapter_system_prompt(host_a, host_b, retired_metaphors)
+    source_section = str(chapter.get("source_section") or "").strip()
+    source_briefing = str(chapter.get("source_briefing") or "").strip()
+    has_source_briefing = bool(source_section or source_briefing)
+    sys_prompt = _build_chapter_system_prompt(
+        host_a,
+        host_b,
+        retired_metaphors,
+        has_source_briefing=has_source_briefing,
+    )
     claims_text = "; ".join(str(c) for c in (chapter.get("anchored_claims") or [])) or "none"
-    user_prompt = (
-        f"Chapter {chapter['index']}: {chapter['title']}\n"
-        f"Topic: {chapter['topic']}\n"
-        f"Beat: {chapter['beat']}\n"
-        f"Skeptical question to debate: {chapter['question']}\n"
-        f"Concrete facts/numbers to weave in naturally: {claims_text}\n"
-        f"Target length: approximately {target_words} words.\n"
+    prompt_parts = [
+        f"Chapter {chapter['index']}: {chapter['title']}",
+        f"Topic: {chapter['topic']}",
+        f"Beat: {chapter['beat']}",
+        f"Skeptical question to debate: {chapter['question']}",
+        f"Concrete facts/numbers to weave in naturally: {claims_text}",
+    ]
+    if source_section:
+        prompt_parts.append(
+            f"\n=== CHAPTER SOURCE MATERIAL (STRICT CLOSED-WORLD GROUNDING) ===\n{source_section[:8000]}"
+        )
+    if source_briefing:
+        prompt_parts.append(
+            f"\n=== FULL EPISODE SOURCE BRIEFING (CONTEXT ONLY — DO NOT INVENT FACTS OUTSIDE THIS) ===\n{source_briefing[:8000]}"
+        )
+    prompt_parts.append(
+        f"\nTarget length: approximately {target_words} words.\n"
         f"Start immediately with **{host_a}:** or **{host_b}:**."
     )
+    user_prompt = "\n".join(prompt_parts)
 
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": sys_prompt},
@@ -340,7 +677,7 @@ def _generate_chapter_llm(
             {
                 "model": OPENROUTER_MODEL,
                 "messages": messages,
-                "temperature": 0.7,
+                "temperature": 0.35,
             }
         )
         chapter_text = _extract_llm_content(resp)
@@ -363,7 +700,9 @@ def _generate_chapter_llm(
                 "role": "user",
                 "content": (
                     f"Continue this exact conversation naturally for about {remaining} more words "
-                    f"using **{host_a}:** and **{host_b}:** turns. Do not repeat earlier points, "
+                    f"using **{host_a}:** and **{host_b}:** turns. Stay strictly closed-world "
+                    f"grounded in the Source Briefing with zero invented timelines, hardware, "
+                    f"or currency-to-count distortions. Do not repeat earlier points, "
                     f"contrast clichés, sycophant openers, code, URLs, paths, or retired metaphors."
                 ),
             }
@@ -373,7 +712,7 @@ def _generate_chapter_llm(
                 {
                     "model": OPENROUTER_MODEL,
                     "messages": messages,
-                    "temperature": 0.7,
+                    "temperature": 0.35,
                 }
             )
             addition = _extract_llm_content(cont_resp)
@@ -570,6 +909,35 @@ def _repair_metaphor_repetition_lines(
     return "\n".join(lines) + trailing
 
 
+def _extract_jev_grounding_signal(payload: Any) -> tuple[Any, bool]:
+    """Extract invents_unsupported_facts_or_timelines value and boolean flag from Jev output."""
+    if not isinstance(payload, Mapping):
+        return None, False
+
+    raw_val: Any = None
+    if "invents_unsupported_facts_or_timelines" in payload:
+        raw_val = payload["invents_unsupported_facts_or_timelines"]
+    elif isinstance(payload.get("answers"), Mapping) and (
+        "invents_unsupported_facts_or_timelines" in payload["answers"]
+    ):
+        raw_val = payload["answers"]["invents_unsupported_facts_or_timelines"]
+
+    if raw_val is None:
+        return None, False
+
+    if isinstance(raw_val, Mapping):
+        for key in ("noul", "probability", "p", "value"):
+            if key in raw_val:
+                raw_val = raw_val[key]
+                break
+
+    if isinstance(raw_val, bool):
+        return raw_val, raw_val
+    if isinstance(raw_val, (int, float)):
+        return float(raw_val), float(raw_val) >= 0.70
+    return raw_val, False
+
+
 def _run_jev_listenability_check(
     script: str,
     topic: str,
@@ -577,15 +945,26 @@ def _run_jev_listenability_check(
     *,
     deterministic: bool,
     jev_fn: Callable[..., Any] | None,
+    source_text: str = "",
 ) -> dict[str, Any]:
+    has_source = bool((source_text or "").strip())
+    source_excerpt = _scrub_source_briefing(source_text[:3500]) if has_source else ""
+
     if jev_fn is not None:
         try:
-            raw = jev_fn(script, {"topic": topic, "chapters": chapter_count})
+            meta: dict[str, Any] = {"topic": topic, "chapters": chapter_count}
+            if has_source:
+                meta["source_excerpt"] = source_excerpt
+            raw = jev_fn(script, meta)
+            result_obj = dict(raw) if isinstance(raw, Mapping) else raw
+            g_val, g_flagged = _extract_jev_grounding_signal(result_obj)
             return {
                 "status": "ok",
                 "backend": "custom_jev_fn",
                 "hosted_jev_invoked": True,
-                "result": dict(raw) if isinstance(raw, Mapping) else raw,
+                "result": result_obj,
+                "grounding_noul_value": g_val,
+                "grounding_flagged": g_flagged,
             }
         except Exception as exc:
             return {
@@ -593,6 +972,8 @@ def _run_jev_listenability_check(
                 "backend": "custom_jev_fn",
                 "hosted_jev_invoked": False,
                 "reason": f"{type(exc).__name__}: {exc}",
+                "grounding_noul_value": None,
+                "grounding_flagged": False,
             }
 
     if deterministic:
@@ -601,38 +982,64 @@ def _run_jev_listenability_check(
             "backend": "offline_deterministic",
             "reason": "deterministic_mode",
             "hosted_jev_invoked": False,
+            "grounding_noul_value": None,
+            "grounding_flagged": False,
         }
 
     try:
         from fractalpus.smartscripts.jev_s1_adapter import ask_s1_pack
 
         excerpt = scrub_egress_text(script[:3500])
-        decision = ask_s1_pack(
-            {"topic": scrub_egress_text(topic), "excerpt": excerpt, "chapters": chapter_count},
-            [
+        state: dict[str, Any] = {
+            "topic": scrub_egress_text(topic),
+            "excerpt": excerpt,
+            "chapters": chapter_count,
+        }
+        questions: list[dict[str, Any]] = [
+            {
+                "id": "listenability",
+                "type": "score",
+                "instructions": (
+                    "Rate the spoken listenability, natural pacing, and freedom from "
+                    "cliché phrasing of this two-host technical podcast excerpt."
+                ),
+            }
+        ]
+        if has_source:
+            state["source_excerpt"] = source_excerpt
+            questions.append(
                 {
-                    "id": "listenability",
-                    "type": "score",
+                    "id": "invents_unsupported_facts_or_timelines",
+                    "type": "noul",
                     "instructions": (
-                        "Rate the spoken listenability, natural pacing, and freedom from "
-                        "cliché phrasing of this two-host technical podcast excerpt."
+                        "Compare excerpt against source_excerpt. Does the podcast script excerpt "
+                        "invent unsupported facts, multi-week or multi-month timelines, hardware specs, "
+                        "fake incidents, or distort currency amounts into item counts absent from "
+                        "source_excerpt? True means hallucinated/ungrounded; False means grounded."
                     ),
                 }
-            ],
+            )
+        decision = ask_s1_pack(
+            state,
+            questions,
             caller_scope="fractalpus.humanizer.longform_podcast_portal",
         )
         status = str(getattr(decision, "status", "error"))
         answered_model = getattr(decision, "answered_model", None)
         estimated_cost = getattr(decision, "estimated_cost_usd", None)
         skipped_reason = getattr(decision, "skipped_reason", None)
+        answer = getattr(decision, "answer", None)
+        g_val, g_flagged = _extract_jev_grounding_signal(answer)
         return {
             "status": status,
             "backend": "hosted_jev",
             "answered_model": answered_model,
             "estimated_cost_usd": estimated_cost,
             "reason": skipped_reason,
-            "answer": getattr(decision, "answer", None),
+            "answer": answer,
             "hosted_jev_invoked": status == "ok",
+            "grounding_noul_value": g_val,
+            "grounding_flagged": g_flagged,
         }
     except Exception as exc:
         return {
@@ -640,6 +1047,8 @@ def _run_jev_listenability_check(
             "backend": "hosted_jev",
             "reason": f"{type(exc).__name__}: {exc}",
             "hosted_jev_invoked": False,
+            "grounding_noul_value": None,
+            "grounding_flagged": False,
         }
 
 
@@ -672,7 +1081,7 @@ def produce_longform_podcast(
     source_text: str = "",
     repo_root: Path | str = ".",
     min_minutes: int = 45,
-    chapters: int = 9,
+    chapters: int | None = None,
     wpm: int = 148,
     hosts: Sequence[str] = ("Maya", "Leo"),
     voices: Sequence[str] = ("af_heart", "am_michael"),
@@ -704,12 +1113,17 @@ def produce_longform_podcast(
     sanitized_facts = [
         _sanitize_for_speech(f) for f in dossier.facts_verified if _sanitize_for_speech(f)
     ]
+    parsed_sections = _parse_source_sections(source_text)
+    if chapters is None:
+        effective_chapters = len(parsed_sections) if parsed_sections else 9
+    else:
+        effective_chapters = max(1, int(chapters))
 
     # Stage 2 — Showrunner Multi-Chapter Outline
     plan = plan_episode(
         min_minutes=min_minutes,
         wpm=wpm,
-        chapters=chapters,
+        chapters=effective_chapters,
         buffer_minutes=5,
     )
     raw_chapters = plan.get("chapters")
@@ -722,14 +1136,21 @@ def produce_longform_podcast(
     elif isinstance(raw_chapters, int) and not isinstance(raw_chapters, bool):
         chapter_count = max(1, int(raw_chapters))
     else:
-        chapter_count = max(1, int(chapters))
+        chapter_count = max(1, int(effective_chapters))
 
     target_total_words = int(plan.get("target_total_words", (min_minutes + 5) * wpm))
     if plan.get("target_words_per_chapter") is not None:
         target_words_per_chapter = max(1, int(plan["target_words_per_chapter"]))
     else:
         target_words_per_chapter = max(1, target_total_words // chapter_count)
-    outline = _build_outline(topic, chapter_count, sanitized_claims, sanitized_facts)
+    outline = _build_outline(
+        topic,
+        chapter_count,
+        sanitized_claims,
+        sanitized_facts,
+        source_text=source_text,
+        parsed_sections=parsed_sections,
+    )
     for idx, ch in enumerate(outline):
         if idx < len(plan_chapters) and isinstance(plan_chapters[idx], Mapping):
             ch_target = plan_chapters[idx].get("target_words")
@@ -836,14 +1257,46 @@ def produce_longform_podcast(
     )
     completeness_failed = completeness_gate.get("ok") is not True
 
-    # Stage 5 — Hosted Jev 1.16.0 S1 Listenability Check (fail-open)
+    # Stage 4.5 — Fail-Closed Source Grounding Gate
+    source_grounding_gate = audit_source_grounding(script, source_text, outline=outline)
+
+    # Stage 5 — Hosted Jev 1.16.0 S1 Listenability + Grounding Check (fail-open on API errors)
     jev_listenability = _run_jev_listenability_check(
         script,
         topic,
         len(outline),
         deterministic=deterministic,
         jev_fn=jev_fn,
+        source_text=source_text,
     )
+    if (
+        jev_listenability.get("status") == "ok"
+        and jev_listenability.get("grounding_noul_value") is not None
+    ):
+        source_grounding_gate["jev_grounding_checked"] = True
+        source_grounding_gate["jev_invents_unsupported_facts_or_timelines"] = (
+            jev_listenability.get("grounding_noul_value")
+        )
+        if jev_listenability.get("grounding_flagged"):
+            source_grounding_gate["ok"] = False
+            g_val = jev_listenability.get("grounding_noul_value")
+            source_grounding_gate["findings"].append(
+                {
+                    "kind": "jev_s1_ungrounded_facts_or_timelines",
+                    "line_number": 1,
+                    "chapter": "Overall",
+                    "snippet": f"invents_unsupported_facts_or_timelines={g_val}",
+                    "detail": (
+                        f"Hosted Jev S1 flagged unsupported facts or timelines "
+                        f"(invents_unsupported_facts_or_timelines={g_val})."
+                    ),
+                }
+            )
+            source_grounding_gate["reasons"].append(
+                f"jev_s1_ungrounded_facts_or_timelines: {g_val}"
+            )
+
+    source_grounding_failed = source_grounding_gate.get("ok") is not True
 
     # Stage 6 — Artifacts, Render & Fail-Closed Receipt
     script_path = out / "script.md"
@@ -866,6 +1319,7 @@ def produce_longform_podcast(
     slop_receipt_payload = {
         "audit": slop_audit,
         "repair_passes": repair_passes,
+        "source_grounding_gate": source_grounding_gate,
     }
     slop_audit_receipt_path.write_text(
         json.dumps(slop_receipt_payload, indent=2, sort_keys=True),
@@ -878,6 +1332,13 @@ def produce_longform_podcast(
         ok = False
         reasons = ", ".join(str(r) for r in (slop_audit.get("reasons") or [])) or "slop_audit_failed"
         error = f"slop_audit_failed_closed: {reasons}"
+    elif source_grounding_failed:
+        ok = False
+        reasons = (
+            ", ".join(str(r) for r in (source_grounding_gate.get("reasons") or []))
+            or "source_grounding_failed"
+        )
+        error = f"source_grounding_failed_closed: {reasons}"
     elif completeness_failed:
         ok = False
         reasons = (
@@ -909,7 +1370,7 @@ def produce_longform_podcast(
             ok = False
             error = f"render_exception: {type(exc).__name__}: {exc}"
     else:
-        ok = bool(slop_audit.get("ok"))
+        ok = bool(slop_audit.get("ok")) and bool(source_grounding_gate.get("ok"))
 
     receipt: dict[str, Any] = {
         "ok": ok,
@@ -933,6 +1394,7 @@ def produce_longform_podcast(
         "retired_metaphors": sorted(retired_metaphors),
         "claims_anchored_count": len(anchors),
         "slop_audit": slop_audit,
+        "source_grounding_gate": source_grounding_gate,
         "completeness_gate": completeness_gate,
         "repair_passes": repair_passes,
         "jev_listenability": jev_listenability,

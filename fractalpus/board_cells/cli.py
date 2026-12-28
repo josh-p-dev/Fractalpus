@@ -54,7 +54,9 @@ def cmd_create(args: argparse.Namespace) -> int:
         args.allow_duplicate = True
     if not getattr(args, "no_dedup", False):
         return _BASE_CMD_CREATE(args)
-    _lifecycle = sys.modules.get("fractalpus.board_cells.lifecycle")
+    import importlib
+
+    _lifecycle = importlib.import_module("fractalpus.board_cells.lifecycle")
     if _lifecycle is not None and hasattr(_lifecycle, "check_duplicate_before_create"):
         _lifecycle.check_duplicate_before_create = _wrap_dedup_guard(
             _lifecycle.check_duplicate_before_create

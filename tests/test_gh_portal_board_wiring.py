@@ -1546,20 +1546,17 @@ def test_board_cells_create_honors_no_dedup_and_force_in_cli(
         seen_allow_dup.append(bool(kw.get("allow_duplicate", False)))
         return {"is_duplicate": False}
 
+    def fake_run_gh(argv: list[str], **_kw: Any) -> str:
+        import json
+
+        if "view" in argv:
+            return json.dumps({"id": "I_99", "number": 99, "url": "https://github.com/o/r/issues/99"})
+        return "https://github.com/o/r/issues/99"
+
     monkeypatch.setattr(lifecycle, "check_duplicate_before_create", fake_check)
     monkeypatch.setattr(gh_board, "check_duplicate_before_create", fake_check)
-    monkeypatch.setattr(lifecycle, "run_gh", lambda *_a, **_kw: "https://github.com/o/r/issues/99")
-    monkeypatch.setattr(gh_board, "run_gh", lambda *_a, **_kw: "https://github.com/o/r/issues/99")
-    monkeypatch.setattr(
-        lifecycle,
-        "_get_issue_node",
-        lambda _repo, num: {"id": f"I_{num}", "url": f"https://github.com/o/r/issues/{num}"},
-    )
-    monkeypatch.setattr(
-        gh_board,
-        "_get_issue_node",
-        lambda _repo, num: {"id": f"I_{num}", "url": f"https://github.com/o/r/issues/{num}"},
-    )
+    monkeypatch.setattr(lifecycle, "run_gh", fake_run_gh)
+    monkeypatch.setattr(gh_board, "run_gh", fake_run_gh)
 
     # --no-dedup skips duplicate checker completely
     ns_no_dedup = argparse.Namespace(

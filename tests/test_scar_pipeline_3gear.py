@@ -15,11 +15,12 @@ def test_smartscript_dag_artifact_valid() -> None:
     assert dag_path.is_file(), f"Missing {dag_path}"
     data = json.loads(dag_path.read_text(encoding="utf-8"))
     assert data["schema_version"] == "smartscript.v2"
+    assert data["extends"] == "base-3gear-core"
     nodes = data["composition"]["nodes"]
     kinds = [n["kind"] for n in nodes]
     assert "call" in kinds
     assert "jev_s1" in kinds
-    assert "embedded_s2" in kinds
+    assert "agentic_explore" in kinds
     ids = [n["id"] for n in nodes]
     assert ids == [
         "s0_structural_extract",

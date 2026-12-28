@@ -1,5 +1,6 @@
 {
   "schema_version": "smartscript.v2",
+  "extends": "base-3gear-core",
   "composition": {
     "composition_id": "scar-pipeline-3gear",
     "composition_depth": 1,
@@ -112,7 +113,7 @@
       },
       {
         "id": "s2_openrouter_synthesize",
-        "kind": "embedded_s2",
+        "kind": "agentic_explore",
         "target_id": "portal:embedded_s2",
         "depends_on": ["s1_jev_signal_gate"],
         "fallback_node": "s1_jev_signal_gate",

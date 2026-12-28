@@ -1429,6 +1429,42 @@ def _default_s2_openrouter_synthesize(
     from fractalpus.intel.openrouter_client import OpenRouterClient
 
     t0 = time.perf_counter()
+    # DRY delegation: prefer canonical SmartScriptAgenticEngine when available on main.
+    try:
+        from fractalpus.smartscripts.agentic_engine import SmartScriptAgenticEngine
+    except ImportError:
+        SmartScriptAgenticEngine = None  # type: ignore[assignment]
+
+    if SmartScriptAgenticEngine is not None and repo_root is not None:
+        try:
+            engine = SmartScriptAgenticEngine(repo_root=Path(repo_root), model=model_slug)
+            eng_res = engine.explore_json(
+                goal="Classify whether this finding is noise or a genuine recurring scar and synthesize a 1-line rule.",
+                context=dict(candidate),
+                max_turns=max_tool_turns,
+            )
+            if isinstance(eng_res, Mapping) and isinstance(eng_res.get("result"), Mapping):
+                parsed_eng = eng_res["result"]
+                cat = str(parsed_eng.get("category") or candidate.get("s1_category") or "general").strip()
+                if cat not in SCAR_CATEGORIES:
+                    cat = "general"
+                return {
+                    "is_noise": bool(parsed_eng.get("is_noise", False)),
+                    "one_line_summary": str(parsed_eng.get("one_line_summary") or candidate.get("title") or "").strip(),
+                    "category": cat,
+                    "dedupe_signature": str(parsed_eng.get("dedupe_signature") or "").strip(),
+                    "expected_behavior": str(parsed_eng.get("expected_behavior") or "").strip(),
+                    "root_cause_scope": str(parsed_eng.get("root_cause_scope") or "").strip(),
+                    "tool_calls_count": int(eng_res.get("tool_calls_count", 0) or 0),
+                    "tool_trace": list(eng_res.get("tool_trace") or []),
+                    "context_chars": int(eng_res.get("context_chars", 0) or 0),
+                    "model": str(eng_res.get("model") or model_slug),
+                    "cache_hit": bool(eng_res.get("cache_hit", False)),
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+        except Exception:
+            pass
+
     client = OpenRouterClient(
         default_model=model_slug,
         cache_enabled=cache_enabled,

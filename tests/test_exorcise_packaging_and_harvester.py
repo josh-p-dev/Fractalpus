@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import fnmatch
-import importlib
 import json
 import os
 from pathlib import Path
@@ -30,9 +29,9 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
         tomllib = None  # type: ignore[assignment]
 
 from fractalpus.bus_cells import _shared as bus_shared
-from fractalpus.bus_cells import role_routing_cell
 from fractalpus.exorcist_cells import harvest_repo_evidence, models as exorcist_models
 from fractalpus.frontier import wave_planner
+from scripts import org_bus
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -238,15 +237,84 @@ def test_wave_planner_uses_active_plugin_root_and_matches_bus(
     assert plan.lanes[0].topology_route == "strict_4_tier"
 
     with pytest.raises(ValueError, match="<=10"):
-        role_routing_cell.validate_sniper_scope(eleven_files, cwd=repo_dir)
+        org_bus.validate_sniper_scope(eleven_files, cwd=repo_dir)
 
-    # Module import itself must also honor the active plugin root.
-    reloaded = importlib.reload(wave_planner)
-    try:
-        assert reloaded.SNIPER_MAX_FILES_DEFAULT == 10
-    finally:
-        monkeypatch.undo()
-        importlib.reload(wave_planner)
+    # Deferred module attribute must also honor the active plugin root.
+    assert wave_planner.SNIPER_MAX_FILES_DEFAULT == 10
+
+
+def test_wave_planner_honors_runtime_fractalpus_config_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    override_cfg = tmp_path / "override.json"
+    override_cfg.write_text(
+        json.dumps({"topology": {"sniper_max_files": 10}}),
+        encoding="utf-8",
+    )
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    eleven_files = [f"fractalpus/mod_{i}.py" for i in range(11)]
+
+    monkeypatch.setenv("FRACTALPUS_CONFIG", str(override_cfg))
+    monkeypatch.delenv("FRACTALPUS_ROOT", raising=False)
+    monkeypatch.delenv("PLUGIN_ROOT", raising=False)
+
+    assert wave_planner._resolve_sniper_max_files(repo_dir, None) == 10
+    plan = wave_planner.plan_wave(
+        repo_dir,
+        [{"task_id": "t1", "title": "11 files", "files": eleven_files}],
+    )
+    assert len(plan.lanes) == 1
+    assert plan.lanes[0].topology_route == "strict_4_tier"
+    with pytest.raises(ValueError, match="<=10"):
+        org_bus.validate_sniper_scope(eleven_files, cwd=repo_dir)
+
+
+def test_wave_planner_import_tolerates_bom_and_empty_plugin_config(
+    tmp_path: Path,
+) -> None:
+    bom_plugin = tmp_path / "bom_plugin"
+    bom_plugin.mkdir()
+    stock = (REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8")
+    (bom_plugin / "fractalpus.config.json").write_bytes(b"\xef\xbb\xbf" + stock.encode("utf-8"))
+
+    env_bom = os.environ.copy()
+    env_bom["FRACTALPUS_ROOT"] = str(bom_plugin)
+    env_bom.pop("PLUGIN_ROOT", None)
+    proc_bom = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import fractalpus.astra_pool, fractalpus.frontier.wave_planner as wp; "
+            "assert wp.SNIPER_MAX_FILES_DEFAULT == 20; print('BOM_OK')",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env_bom,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bom.returncode == 0, f"stdout={proc_bom.stdout!r} stderr={proc_bom.stderr!r}"
+
+    empty_plugin = tmp_path / "empty_plugin"
+    empty_plugin.mkdir()
+    (empty_plugin / "fractalpus.config.json").write_text("{}", encoding="utf-8")
+    env_empty = os.environ.copy()
+    env_empty["FRACTALPUS_ROOT"] = str(empty_plugin)
+    env_empty.pop("PLUGIN_ROOT", None)
+    proc_empty = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import fractalpus.astra_pool, fractalpus.frontier.wave_planner; print('IMPORT_OK')",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env_empty,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_empty.returncode == 0, f"stdout={proc_empty.stdout!r} stderr={proc_empty.stderr!r}"
 
 
 def test_wave_planner_raises_on_invalid_plugin_config(

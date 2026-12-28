@@ -33,13 +33,9 @@ from typing import Any, Mapping, Sequence
 SCHEMA_VERSION = "fractalpus.frontier.wave_plan.v1"
 
 
-def _load_canonical_sniper_max_files_default() -> int:
-    from fractalpus._paths import get_plugin_root
-
-    cfg_path = get_plugin_root() / "fractalpus.config.json"
-    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+def _extract_sniper_max_files(data: Any) -> int | None:
     if not isinstance(data, dict):
-        raise ValueError(f"Expected JSON object in {cfg_path}, got {type(data).__name__}")
+        return None
     for section in ("topology", "adaptive_topology"):
         sec = data.get(section)
         if (
@@ -49,13 +45,29 @@ def _load_canonical_sniper_max_files_default() -> int:
             and sec["sniper_max_files"] >= 1
         ):
             return int(sec["sniper_max_files"])
+    return None
+
+
+def _load_canonical_sniper_max_files_default() -> int:
+    from fractalpus._paths import get_plugin_root
+
+    cfg_path = get_plugin_root() / "fractalpus.config.json"
+    data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {cfg_path}, got {type(data).__name__}")
+    val = _extract_sniper_max_files(data)
+    if val is not None:
+        return val
     raise ValueError(
         f"Missing or invalid positive integer sniper_max_files in {cfg_path} "
         "(expected under 'topology' or 'adaptive_topology')."
     )
 
 
-SNIPER_MAX_FILES_DEFAULT = _load_canonical_sniper_max_files_default()
+def __getattr__(name: str) -> Any:
+    if name == "SNIPER_MAX_FILES_DEFAULT":
+        return _load_canonical_sniper_max_files_default()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _IGNORED_WALK_DIRS: frozenset[str] = frozenset(
     {
@@ -1511,10 +1523,15 @@ def _expand_lane_files(files: Sequence[str], repo_files: Sequence[str] | None) -
 def classify_lane_topology(
     files: Sequence[str],
     *,
-    sniper_max_files: int = SNIPER_MAX_FILES_DEFAULT,
+    sniper_max_files: int | None = None,
     repo_files: Sequence[str] | None = None,
 ) -> tuple[str, str, int]:
     """Classify a lane as ``1-hop_sniper`` or ``strict_4_tier``."""
+    eff_sniper_max = (
+        _load_canonical_sniper_max_files_default()
+        if sniper_max_files is None
+        else int(sniper_max_files)
+    )
     norm_files = [normalize_repo_glob(f) for f in files if f and f.strip()]
     if not norm_files:
         return ("1-hop_sniper", "Empty scope (0 files)", 0)
@@ -1532,8 +1549,8 @@ def classify_lane_topology(
     reasons: list[str] = []
     if has_broad:
         reasons.append("contains broad multi-subsystem glob")
-    if file_count > sniper_max_files:
-        reasons.append(f"file_count={file_count} > sniper_max_files={sniper_max_files}")
+    if file_count > eff_sniper_max:
+        reasons.append(f"file_count={file_count} > sniper_max_files={eff_sniper_max}")
     if subsystem_count > 2:
         reasons.append(f"subsystem_count={subsystem_count} > 2")
 
@@ -1541,7 +1558,7 @@ def classify_lane_topology(
         return ("strict_4_tier", "; ".join(reasons), subsystem_count)
     return (
         "1-hop_sniper",
-        f"file_count={file_count} <= {sniper_max_files} and subsystem_count={subsystem_count} <= 2",
+        f"file_count={file_count} <= {eff_sniper_max} and subsystem_count={subsystem_count} <= 2",
         subsystem_count,
     )
 
@@ -1742,25 +1759,16 @@ def build_bus_manifest(
 def _resolve_sniper_max_files(repo_root: Path, explicit: int | None) -> int:
     if explicit is not None and explicit >= 1:
         return int(explicit)
-    for rel in (".ops/fractalpus.json", "fractalpus.config.json"):
-        cfg_path = repo_root / rel
-        if not cfg_path.is_file():
-            continue
-        try:
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, ValueError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        for section in ("topology", "adaptive_topology"):
-            sec = data.get(section)
-            if (
-                isinstance(sec, dict)
-                and isinstance(sec.get("sniper_max_files"), int)
-                and not isinstance(sec.get("sniper_max_files"), bool)
-                and sec["sniper_max_files"] >= 1
-            ):
-                return int(sec["sniper_max_files"])
+    try:
+        from scripts import config_loader
+    except ImportError:
+        from fractalpus._paths import load_plugin_script
+
+        config_loader = load_plugin_script("config_loader")
+    merged_cfg = config_loader.load_config(str(repo_root))
+    val = _extract_sniper_max_files(merged_cfg)
+    if val is not None:
+        return val
     return _load_canonical_sniper_max_files_default()
 
 

@@ -711,11 +711,57 @@ class ReleaseTrainController:
             _atomic_write_text(changelog_path, changelog_text)
             notes_drafted = True
 
-        if not self.config.dry_run:
-            stage_res = self._run_cmd(
-                ["git", "add", "pyproject.toml", "plugin.json", "CHANGELOG.md"],
+        living_docs_script = root / "scripts" / "sync_living_docs.py"
+        living_docs_synced = False
+        if living_docs_script.is_file():
+            sync_res = self._run_cmd(
+                [
+                    sys.executable,
+                    "-B",
+                    str(living_docs_script),
+                    "--write",
+                    "--repo-root",
+                    str(root),
+                    "--expected-version",
+                    version,
+                ],
                 cwd=root,
             )
+            if sync_res.returncode != 0:
+                detail = sync_res.stderr.strip() or sync_res.stdout.strip()
+                raise RuntimeError(
+                    f"sync_living_docs.py --write failed (rc={sync_res.returncode}): {detail}"
+                )
+            living_docs_synced = True
+
+        hygiene_script = root / "scripts" / "check_public_hygiene.py"
+        hygiene_checked = False
+        if hygiene_script.is_file():
+            hygiene_res = self._run_cmd(
+                [
+                    sys.executable,
+                    "-B",
+                    str(hygiene_script),
+                    "--repo",
+                    str(root),
+                    "--strict",
+                ],
+                cwd=root,
+            )
+            if hygiene_res.returncode != 0:
+                detail = hygiene_res.stderr.strip() or hygiene_res.stdout.strip()
+                raise RuntimeError(
+                    f"check_public_hygiene.py --strict failed (rc={hygiene_res.returncode}): {detail}"
+                )
+            hygiene_checked = True
+
+        if not self.config.dry_run:
+            stage_cmd = (
+                ["git", "add", "-u"]
+                if living_docs_synced
+                else ["git", "add", "pyproject.toml", "plugin.json", "CHANGELOG.md"]
+            )
+            stage_res = self._run_cmd(stage_cmd, cwd=root)
             if stage_res.returncode != 0:
                 raise RuntimeError(
                     f"Failed to stage version bump files: {stage_res.stderr.strip()}"
@@ -739,9 +785,16 @@ class ReleaseTrainController:
             "sync_versions",
             f"Synced pyproject.toml and plugin.json to {version}",
             notes_drafted=notes_drafted,
+            living_docs_synced=living_docs_synced,
+            hygiene_checked=hygiene_checked,
             commit_sha=self.commit_sha,
         )
-        return {"version": version, "notes_drafted": notes_drafted}
+        return {
+            "version": version,
+            "notes_drafted": notes_drafted,
+            "living_docs_synced": living_docs_synced,
+            "hygiene_checked": hygiene_checked,
+        }
 
     def build_and_attest(self) -> dict[str, Any]:
         """Build wheel + sdist, write SHA256SUMS.txt, and emit SLSA v1.0-style provenance."""

@@ -43,7 +43,7 @@ __all__ = [
     "main",
 ]
 
-MAX_CONE_INJECTION_CHARS: int = 600
+MAX_CONE_INJECTION_CHARS: int = 8192
 TARGET_LATENCY_MS: float = 10.0
 CONE_HEADER: str = "[Cone Memory & Pheromones]"
 CAPABILITY_ID: str = "memory_cone_injector"

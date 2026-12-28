@@ -1,6 +1,7 @@
 """Fast-spawn orchestration, receipt schema, and non-blocking async enrichment queue."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
@@ -17,7 +18,10 @@ __all__ = [
     "FastSpawnReceipt",
     "fast_spawn",
     "handle_launch_one_fast_spawn",
+    "is_fast_spawn_enabled",
 ]
+
+_FAST_SPAWN_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
 _STOP_SENTINEL = object()
 _DEFAULT_QUEUE_LOCK = threading.Lock()
@@ -171,16 +175,34 @@ def _enrich_gh_label_sync(payload: dict[str, Any]) -> dict[str, Any]:
         return {"task": "gh_label_sync", "ok": False, "error": str(exc)}
 
 
+def is_fast_spawn_enabled(args: Any = None, *, env: Mapping[str, str] | None = None) -> bool:
+    """Return True unless disabled via ``--no-fast-spawn`` or ``FRACTALPUS_FAST_SPAWN``."""
+    if args is not None:
+        if bool(getattr(args, "no_fast_spawn", False)):
+            return False
+        if getattr(args, "fast_spawn", None) is False:
+            return False
+    source_env = os.environ if env is None else env
+    raw = source_env.get("FRACTALPUS_FAST_SPAWN")
+    if raw is not None and str(raw).strip().lower() in _FAST_SPAWN_FALSE_VALUES:
+        return False
+    return True
+
+
 def _enrich_shift_card_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
-    """Fail-open async enrichment: emit minimal shift-card telemetry if writable."""
+    """Fail-open async enrichment: emit minimal shift-card telemetry under shifts/active/."""
     try:
         repo_root = payload.get("repo_root")
         cid = str(payload.get("conversation_id") or "").strip()
         if not repo_root or not cid:
             return {"task": "shift_card_telemetry", "ok": True, "written": False}
         shifts_dir = Path(repo_root) / ".ops" / "shifts"
-        shifts_dir.mkdir(parents=True, exist_ok=True)
-        out_path = shifts_dir / f"{cid}.fast_spawn.json"
+        from fractalpus.bus.self_cleaning_lease import active_shift_card_path
+
+        base_card_path = active_shift_card_path(shifts_dir, cid)
+        active_dir = base_card_path.parent
+        active_dir.mkdir(parents=True, exist_ok=True)
+        out_path = active_dir / f"{base_card_path.stem}.fast_spawn.json"
         card = {
             "schema_version": "1.0",
             "conversation_id": cid,
@@ -237,23 +259,26 @@ def fast_spawn(
     resolved_root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
 
     if use_daemon:
-        from fractalpus.bus.daemon import is_daemon_alive, send_daemon_request
+        try:
+            from fractalpus.bus.daemon import is_daemon_alive, send_daemon_request
 
-        if is_daemon_alive(state_path=state_path, repo_root=resolved_root):
-            resp = send_daemon_request(
-                "fast_spawn",
-                {
-                    "slot": slot,
-                    "title": title,
-                    "prompt": prompt,
-                    "branch_name": branch_name,
-                },
-                state_path=state_path,
-                repo_root=resolved_root,
-                timeout_s=timeout_s,
-            )
-            if isinstance(resp, dict) and resp.get("ok") and isinstance(resp.get("receipt"), dict):
-                return FastSpawnReceipt(**resp["receipt"])
+            if is_daemon_alive(state_path=state_path, repo_root=resolved_root):
+                resp = send_daemon_request(
+                    "fast_spawn",
+                    {
+                        "slot": slot,
+                        "title": title,
+                        "prompt": prompt,
+                        "branch_name": branch_name,
+                    },
+                    state_path=state_path,
+                    repo_root=resolved_root,
+                    timeout_s=timeout_s,
+                )
+                if isinstance(resp, dict) and resp.get("ok") and isinstance(resp.get("receipt"), dict):
+                    return FastSpawnReceipt(**resp["receipt"])
+        except Exception:
+            pass
 
     cold_start_ms = 0.0
     active_pool = pool
@@ -330,7 +355,10 @@ def handle_launch_one_fast_spawn(args: Any, *, ob: Any = None) -> int:
     if brief_file:
         bf_path = Path(brief_file)
         if bf_path.is_file():
-            prompt = bf_path.read_text(encoding="utf-8")
+            try:
+                prompt = bf_path.read_text(encoding="utf-8")
+            except OSError:
+                prompt = ""
     branch_name = str(getattr(args, "branch_name", "") or "").strip() or None
     state_path = str(getattr(args, "daemon_state", "") or "").strip() or None
     receipt = fast_spawn(

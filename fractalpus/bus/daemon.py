@@ -200,6 +200,11 @@ def send_daemon_request(
     if state is None:
         return {"ok": False, "error": "daemon_not_running"}
 
+    pid = state.get("pid")
+    if isinstance(pid, int) and not _is_pid_alive(pid):
+        _unlink_quietly(path)
+        return {"ok": False, "error": "daemon_not_running"}
+
     host = str(state.get("host") or "127.0.0.1")
     port = state.get("port")
     if not isinstance(port, int) or port <= 0:
@@ -211,8 +216,9 @@ def send_daemon_request(
         "nonce": nonce,
         "payload": payload if payload is not None else {},
     }
+    effective_timeout = max(0.01, float(timeout_s))
     try:
-        return _json_send_recv(host, port, request_body, timeout_s=timeout_s)
+        return _json_send_recv(host, port, request_body, timeout_s=effective_timeout)
     except OSError as exc:
         return {"ok": False, "error": f"connection_failed: {exc}"}
 
@@ -234,12 +240,16 @@ class _DaemonTCPServer(socketserver.ThreadingTCPServer):
 class _DaemonRequestHandler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         try:
+            self.request.settimeout(30.0)
             self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             pass
 
         daemon: BusDaemon = self.server.bus_daemon  # type: ignore[attr-defined]
-        raw_line = self.rfile.readline(_MAX_REQUEST_LINE_BYTES)
+        try:
+            raw_line = self.rfile.readline(_MAX_REQUEST_LINE_BYTES)
+        except OSError:
+            return
         if not raw_line:
             return
 
@@ -442,7 +452,10 @@ class BusDaemon:
             return {"ok": True, "pool": self.pool.status()}, False
 
         if action == "fast_spawn":
-            return self._handle_fast_spawn(payload), False
+            try:
+                return self._handle_fast_spawn(payload), False
+            except Exception as exc:
+                return {"ok": False, "error": f"fast_spawn_failed: {exc}"}, False
 
         if action == "release_slot":
             released = self.pool.release_slot(

@@ -375,6 +375,7 @@ class SessionPool:
                 result = self._run_git(["checkout", "-B", branch], cwd=Path(worktree_path))
             if result.returncode != 0:
                 detail = (result.stderr or result.stdout or "").strip()
+                self.release_slot(worktree_path=worktree_path, conversation_id=conversation_id)
                 raise RuntimeError(f"git checkout -B {branch} failed in {worktree_path}: {detail}")
 
         slot_id = _sanitize_segment(slot_name, default="") if slot_name.strip() else ""

@@ -44,14 +44,14 @@ priv struct SgPersistedState {
 
 priv fn sg_default_thresholds() -> SgThresholds {
     SgThresholds {
-        yellow_steps: 200,
-        red_steps: 270,
+        yellow_steps: 900,
+        red_steps: 1050,
         yellow_transcript_mb: 4.0,
         red_transcript_mb: 8.0,
         yellow_compactions: 1,
         red_compactions: 1,
-        yellow_turns: 38,
-        red_turns: 50,
+        yellow_turns: 150,
+        red_turns: 175,
         yellow_context_pct: 0.32,
         red_context_pct: 0.40,
         context_window_tokens: 1000000.0,
@@ -212,12 +212,41 @@ priv fn sg_apply_budget_object(mut th: SgThresholds, obj: std.json.Value) {
     }
 }
 
+priv fn sg_resolve_primary_repo_from_worktree(cwd: str) -> str needs { std.sys.Fs } {
+    let git_file = join_path(cwd, ".git")
+    let .Some(raw) = fs_read_text(git_file) else { return "" }
+    let first_line = raw.trim()
+    if !first_line.starts_with("gitdir:") {
+        return ""
+    }
+    let rest_view: view str = first_line[7..]
+    let gitdir = rest_view.to_owned().trim().replace("\\", "/")
+    let wt_pos: Option<u64> = try {
+        .Some(gitdir.find("/.git/worktrees/")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    if wt_pos is .Some(pos) {
+        if pos > 0 {
+            let repo_view: view str = gitdir[0..pos]
+            return repo_view.to_owned()
+        }
+    }
+    ""
+}
+
 priv fn sg_load_thresholds(cwd: str, level: str) -> SgThresholds needs { std.sys.Fs, std.sys.Random } {
     let th = sg_default_thresholds()
     if cwd.is_empty() {
         return th
     }
     let cfg_path = join_path(cwd, ".ops/fractalpus.json")
+    if !fs_exists(cfg_path) {
+        let primary_repo = sg_resolve_primary_repo_from_worktree(cwd)
+        if !primary_repo.is_empty() {
+            cfg_path = join_path(primary_repo, ".ops/fractalpus.json")
+        }
+    }
     if !fs_exists(cfg_path) {
         return th
     }
@@ -860,7 +889,6 @@ priv fn sg_try_lock_with_retry(lock_path: str) -> SgLockResult needs { std.sys.F
     loop (attempt: u64 = 0) {
         if attempt >= 16 { break .Busy }
         let unsupported = false
-        let transient = false
         let fatal = false
         let acquired: Option<std.sys.Fs.Lock> = try {
             std.sys.Fs.try_lock_path(lock_path, .Exclusive)?
@@ -870,9 +898,7 @@ priv fn sg_try_lock_with_retry(lock_path: str) -> SgLockResult needs { std.sys.F
                     .Invalid => { unsupported = true }
                     .WouldBlock => {}
                     _ => {
-                        if sg_is_transient_io_kind(kind) {
-                            transient = true
-                        } else {
+                        if !sg_is_transient_io_kind(kind) {
                             fatal = true
                         }
                     }
@@ -886,7 +912,9 @@ priv fn sg_try_lock_with_retry(lock_path: str) -> SgLockResult needs { std.sys.F
                 if unsupported { break .Acquired(.None) }
                 if fatal { break .Failed }
                 if attempt + 1 >= 16 {
-                    if transient { break .Failed }
+                    // Exhausted retries on transient I/O contention (WouldBlock,
+                    // Denied, Exists, WinError 5/32/33) is lock contention, not
+                    // a fatal error.
                     break .Busy
                 }
                 sg_retry_backoff(attempt)
@@ -896,10 +924,36 @@ priv fn sg_try_lock_with_retry(lock_path: str) -> SgLockResult needs { std.sys.F
     }
 }
 
-priv fn sg_write_state_atomic(state_path: str, json: str) -> bool needs { std.sys.Fs } {
+@derive(Copy)
+priv enum SgWriteResult {
+    Ok,
+    TransientBusy,
+    Failed,
+}
+
+priv enum SgReadTextResult {
+    Ok(str),
+    NotFound,
+    TransientBusy,
+    Failed,
+}
+
+priv fn sg_read_text_classified(path: str) -> SgReadTextResult needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => .NotFound
+            _ => if sg_is_transient_io_kind(kind) { .TransientBusy } else { .Failed }
+        }
+        std.Malformed { .. } => .Failed
+    }
+}
+
+priv fn sg_write_state_atomic(state_path: str, json: str) -> SgWriteResult needs { std.sys.Fs } {
     let data = std.bytes.of_str(json)
     loop (attempt: u64 = 0) {
-        if attempt >= 8 { break false }
+        if attempt >= 8 { break .TransientBusy }
         let retry = false
         let fallback_write = false
         let ok: bool = try {
@@ -919,9 +973,19 @@ priv fn sg_write_state_atomic(state_path: str, json: str) -> bool needs { std.sy
                 }
             }
         }
-        if ok { break true }
-        if fallback_write { break fs_write_text(state_path, json) }
-        if !retry || attempt + 1 >= 8 { break false }
+        if ok { break .Ok }
+        if fallback_write {
+            break try {
+                std.sys.write_text(state_path, json)?
+                .Ok
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if sg_is_transient_io_kind(kind) { .TransientBusy } else { .Failed }
+                }
+            }
+        }
+        if !retry { break .Failed }
+        if attempt + 1 >= 8 { break .TransientBusy }
         sg_retry_backoff(attempt)
         continue(sg_sat_add_u64(attempt, 1))
     }
@@ -1006,25 +1070,31 @@ priv fn sg_merge_persisted_high_water(mut dst: SgPersistedState, src: SgPersiste
     }
 }
 
-priv fn sg_read_valid_state_opt(
+priv enum SgMirrorReadResult {
+    Ok(SgPersistedState),
+    TransientBusy,
+    Corrupt,
+}
+
+priv fn sg_read_valid_state_classified(
     state_path: str,
     cid_key: str,
-) -> Option<SgPersistedState> needs { std.sys.Fs, std.sys.Random } {
-    match fs_presence(state_path) {
-        .Absent => { return .Some(sg_empty_persisted_state()) }
-        .Unknown => { return .None }
-        .Present => {}
+) -> SgMirrorReadResult needs { std.sys.Fs, std.sys.Random } {
+    let raw_state: str = match sg_read_text_classified(state_path) {
+        .NotFound => { return .Ok(sg_empty_persisted_state()) }
+        .TransientBusy => { return .TransientBusy }
+        .Failed => { return .Corrupt }
+        .Ok(s) => s
     }
-    let .Some(raw_state) = fs_read_text(state_path) else { return .None }
-    let .Some(parsed) = parse_json_opt(raw_state) else { return .None }
+    let .Some(parsed) = parse_json_opt(raw_state) else { return .Corrupt }
     let out = sg_empty_persisted_state()
     for key in parsed.keys_view() {
         if parsed.get_view_str(key) is .Some(ev) {
-            if !sg_valid_state_entry(ev) { return .None }
+            if !sg_valid_state_entry(ev) { return .Corrupt }
             if key == cid_key { out = sg_parse_persisted_entry(ev) }
         }
     }
-    .Some(out)
+    .Ok(out)
 }
 
 priv enum SgMirrorSyncResult {
@@ -1049,38 +1119,34 @@ priv fn sg_sync_mirror_state(
         .Busy => { return .LockBusy }
         .Failed => { return .Failed }
     }
-    let existing_root: Option<std.SecureMap<str, std.json.Value>> = match fs_presence(state_path) {
-        .Absent => .None,
-        .Unknown => {
+    let existing_root: Option<std.SecureMap<str, std.json.Value>> = match sg_read_text_classified(state_path) {
+        .NotFound => .None,
+        .TransientBusy => {
+            release_inbox_lock(move held)
+            return .LockBusy
+        }
+        .Failed => {
             release_inbox_lock(move held)
             return .Failed
         }
-        .Present => {
-            match fs_read_text(state_path) {
-                .Some(raw) => match parse_json_opt(raw) {
-                    .Some(m) => {
-                        let all_ok = for key in m.keys_view() {
-                            if m.get_view_str(key) is .Some(ev) {
-                                if !sg_valid_state_entry(ev) { break false }
-                            }
-                        } else {
-                            true
-                        }
-                        if !all_ok {
-                            release_inbox_lock(move held)
-                            return .Failed
-                        }
-                        .Some(m)
+        .Ok(raw) => match parse_json_opt(raw) {
+            .Some(m) => {
+                let all_ok = for key in m.keys_view() {
+                    if m.get_view_str(key) is .Some(ev) {
+                        if !sg_valid_state_entry(ev) { break false }
                     }
-                    .None => {
-                        release_inbox_lock(move held)
-                        return .Failed
-                    }
+                } else {
+                    true
                 }
-                .None => {
+                if !all_ok {
                     release_inbox_lock(move held)
                     return .Failed
                 }
+                .Some(m)
+            }
+            .None => {
+                release_inbox_lock(move held)
+                return .Failed
             }
         }
     }
@@ -1098,9 +1164,13 @@ priv fn sg_sync_mirror_state(
         }
     }
     let encoded = sg_encode_state_file(existing_root, cid_key, final_state)
-    let ok = sg_write_state_atomic(state_path, encoded)
+    let write_res = sg_write_state_atomic(state_path, encoded)
     release_inbox_lock(move held)
-    if ok { .Synced(final_state) } else { .Failed }
+    match write_res {
+        .Ok => .Synced(final_state)
+        .TransientBusy => .LockBusy
+        .Failed => .Failed
+    }
 }
 
 priv fn sg_finish_with_mirror(
@@ -1217,11 +1287,14 @@ priv fn sg_update_state_body_full(
         prev.reasons.push(r.clone())
     }
     let encoded = sg_encode_state_file(existing_root, cid_key, prev)
-    if !sg_write_state_atomic(state_path, encoded) {
-        return (
-            SgEvalResult { zone: "red", reasons: ["shift state write failed"], level: eff_level.clone() },
-            prev,
-        )
+    match sg_write_state_atomic(state_path, encoded) {
+        .Ok => {}
+        .TransientBusy | .Failed => {
+            return (
+                SgEvalResult { zone: "red", reasons: ["shift state write failed"], level: eff_level.clone() },
+                prev,
+            )
+        }
     }
 
     (
@@ -1283,9 +1356,14 @@ priv fn sg_eval_with_state(
     let mirror_seed = sg_empty_persisted_state()
     if has_mirror {
         let fb_path = join_path(fallback_dir, "$fallback_stem.json")
-        match sg_read_valid_state_opt(fb_path, safe) {
-            .Some(ms) => { mirror_seed = ms }
-            .None => {
+        match sg_read_valid_state_classified(fb_path, safe) {
+            .Ok(ms) => { mirror_seed = ms }
+            .TransientBusy => {
+                // Transient Windows read contention on the mirror file must not
+                // brick a healthy session as "corrupt"; sg_sync_mirror_state
+                // will merge under lock or degrade to LockBusy.
+            }
+            .Corrupt => {
                 return SgEvalResult {
                     zone: "red",
                     reasons: ["shift mirror state corrupt"],

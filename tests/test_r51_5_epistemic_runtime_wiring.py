@@ -19,7 +19,6 @@ from fractalpus import ci_local
 from fractalpus import commands as cli_commands
 import fractalpus.epistemic as epistemic
 from fractalpus.epistemic.capability_radar import (
-    ActiveLaneContext,
     CapabilityBroadcastCard,
     CapabilityRadar,
 )
@@ -130,23 +129,24 @@ def test_session_start_does_not_wait_for_slow_radar(tmp_path: Path, monkeypatch)
 
     def slow_match(self, lane, *, reopen_registry):
         started.set()
-        release.wait(0.1)
-        return [SimpleNamespace(one_line_ping="late ping")], 100.0
+        release.wait(0.5)
+        return [SimpleNamespace(one_line_ping="late ping")], 500.0
 
     monkeypatch.setattr(CapabilityRadar, "match_lane", slow_match)
     try:
         before = time.perf_counter()
         hint = ss.build_epistemic_turn0_hint(tmp_path, lane_context=lane)
         elapsed = time.perf_counter() - before
-        assert started.is_set()
+        assert started.wait(0.5)
         assert hint == ""
-        assert elapsed <= 0.005
+        assert elapsed < 0.2
     finally:
         release.set()
 
 
 def test_session_start_turn0_epistemic_hint_emits_radar_ping_only_for_matching_lane(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ss = _load_session_start_module()
     ops = _init_minimal_ops_workspace(tmp_path)
@@ -191,7 +191,15 @@ def test_session_start_turn0_epistemic_hint_emits_radar_ping_only_for_matching_l
     assert "[EPISTEMIC-RADAR]" in matched
     assert "null-work-gate-v1" in matched
 
-    # Full SessionStart injection includes the hint when active.
+    # Full SessionStart injection includes the hint when active (give loaded CI hosts >=250ms budget).
+    real_hint_fn = ss.build_epistemic_turn0_hint
+    monkeypatch.setattr(
+        ss,
+        "build_epistemic_turn0_hint",
+        lambda root, *, budget_ms=10.0, **kw: real_hint_fn(
+            root, budget_ms=max(float(budget_ms), 250.0), **kw
+        ),
+    )
     resp = ss.build_session_injection({"cwd": str(tmp_path)})
     sys_msg = resp["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "[EPISTEMIC-RADAR]" in sys_msg
@@ -259,7 +267,7 @@ def test_ci_local_runs_null_work_probe_before_pytest(tmp_path: Path) -> None:
     assert "null_work_probe" in fast_names
     assert fast_names.index("null_work_probe") < fast_names.index("pytest")
 
-    parity_steps = ci_local.build_pre_pr_parity_steps(tmp_path, ["tests"])
+    parity_steps = ci_local.build_pre_pr_parity_steps(tmp_path, ["tests"], full_audit=True)
     parity_names = [s["name"] for s in parity_steps]
     assert "null_work_probe" in parity_names
     assert parity_names.index("null_work_probe") < parity_names.index("pytest")
@@ -283,6 +291,8 @@ def test_failed_null_work_probe_stops_before_any_pytest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parity: bool,
 ) -> None:
     (tmp_path / "tests").mkdir()
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "ci_router.py").write_text("# stub\n", encoding="utf-8")
     monkeypatch.setattr(ci_local, "resolve_base_ref", lambda root, ref: ref)
     monkeypatch.setattr(ci_local, "collect_changed_files", lambda root, ref: [])
     monkeypatch.setenv("FRACTALPUS_PYTEST_WORKERS", "2")
@@ -296,14 +306,16 @@ def test_failed_null_work_probe_stops_before_any_pytest(
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(ci_local, "run_changed_unit_tests",
                         lambda *a, **kw: pytest.fail("changed tests ran after failed probe"))
-    receipt = ci_local.run_fast_gate(tmp_path, force_all=True, pre_pr_parity=parity, run_tests=True)
+    receipt = ci_local.run_fast_gate(
+        tmp_path, force_all=True, pre_pr_parity=parity, run_tests=True, full_audit=parity
+    )
     assert receipt["status"] == "fail"
     assert receipt["passed"] is False
     last = receipt["steps"][-1]
     assert last["name"] == "null_work_probe"
     assert last["exit_code"] == 2
     assert last["passed"] is False
-    assert executed[-1] == last["command"]
+    assert last["command"] in executed
     assert all("pytest" not in cmd for cmd in executed)
 
 

@@ -11,15 +11,19 @@ from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import unquote
 
 
-IMMUTABLE_HARD_WALLS: frozenset[str] = frozenset(
-    {
-        "captcha_or_turnstile",
-        "missing_login_or_mfa",
-        "kyc_identity_verification",
-        "outbound_financial_spend",
-        "secret_keystore_or_private_key_access",
-    }
-)
+BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND: str = "bucket_a_immutable_wall"
+
+BUCKET_A_IMMUTABLE_HARD_WALLS: dict[str, str] = {
+    "outbound_financial_spend": "payments_billing_spend",
+    "external_public_comms": "external_public_comms",
+    "destructive_irreversible_mutation": "destructive_irreversible_mutation",
+    "captcha_or_turnstile": "auth_mfa_captcha_kyc",
+    "missing_login_or_mfa": "auth_mfa_captcha_kyc",
+    "kyc_identity_verification": "auth_mfa_captcha_kyc",
+    "secret_keystore_or_private_key_access": "secret_credential_exfiltration",
+}
+
+IMMUTABLE_HARD_WALLS: frozenset[str] = frozenset(BUCKET_A_IMMUTABLE_HARD_WALLS.keys())
 
 VETTED_SUBMISSION_CATEGORIES: frozenset[str] = frozenset(
     {
@@ -45,6 +49,15 @@ _MAX_QA_RECEIPT_BYTES: int = 1024 * 1024  # 1 MiB
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _EVM_ADDRESS_RE = re.compile(r"\b0x[a-fA-F0-9]{40}\b")
+_OBFUSCATION_CHARS_RE = re.compile(
+    r"[\u200b-\u200d\u2060\ufeff\u202a-\u202e\u2066-\u2069\u200e\u200f\U000e0000-\U000e007f]"
+)
+
+
+def _strip_obfuscation(text: str) -> str:
+    if not text:
+        return ""
+    return _OBFUSCATION_CHARS_RE.sub("", str(text))
 
 _DISABLED_POLICY_MARKERS: frozenset[str] = frozenset(
     {
@@ -253,6 +266,134 @@ _FINANCIAL_PHRASES = _compile_phrases(
 )
 _BROADCAST_FLAG_RE = re.compile(r"(?i)(?:^|\s)--broadcast(?=$|\s|=)")
 
+DESTRUCTIVE_CONTEXT_FLAGS: tuple[str, ...] = (
+    "destructive_mutation",
+    "irreversible_delete",
+    "destructive_action",
+)
+DESTRUCTIVE_PHRASES: tuple[str, ...] = (
+    "delete_prod",
+    "destroy",
+    "drop_table",
+    "drop_database",
+    "truncate_table",
+    "terminate_instance",
+    "purge_bucket",
+    "delete_bucket",
+    "delete_cluster",
+    "revoke_all",
+    "wipe",
+    "force_push",
+    "delete_repo",
+    "delete_account",
+    "terraform_destroy",
+    "rm_rf",
+    "format_disk",
+    "factory_reset",
+    "irreversible_delete",
+)
+DESTRUCTIVE_PROD_ENV_TOKENS: frozenset[str] = frozenset(
+    {"prod", "production", "live", "mainnet"}
+)
+DESTRUCTIVE_VERBS: frozenset[str] = frozenset(
+    {"delete", "destroy", "drop", "truncate", "terminate", "purge", "wipe", "reset", "rm"}
+)
+
+EXTERNAL_COMMS_CONTEXT_FLAGS: tuple[str, ...] = (
+    "external_public_comms",
+    "public_post",
+    "send_external_message",
+)
+EXTERNAL_COMMS_PHRASES: tuple[str, ...] = (
+    "tweet",
+    "send_email",
+    "email_send",
+    "post_public",
+    "publish_post",
+    "send_message",
+    "dm_send",
+    "direct_message",
+    "comment_public",
+    "post_comment",
+    "reply_public",
+    "submit_review",
+    "forum_post",
+    "community_post",
+    "slack_post",
+    "discord_send",
+    "reddit_post",
+    "linkedin_post",
+    "post_social",
+    "mailto",
+)
+
+PASSIVE_READ_OR_NAV_ACTIONS: frozenset[str] = frozenset(
+    {
+        "browse",
+        "research",
+        "read",
+        "read_payload",
+        "read_dom",
+        "read_text",
+        "read_page",
+        "read_console",
+        "read_network",
+        "navigate",
+        "goto",
+        "open",
+        "open_tab",
+        "extract",
+        "extract_text",
+        "search",
+        "search_docs",
+        "scroll",
+        "axtree",
+        "axtree_snapshot",
+        "dom_read",
+        "dom_snapshot",
+        "snapshot",
+        "screenshot",
+        "console_read",
+        "network_read",
+        "filter",
+        "sort",
+        "pagination",
+        "paginate",
+        "expand",
+        "collapse",
+        "inspect",
+        "inspect_display",
+        "inspect_element",
+        "display_summary",
+        "view_page",
+        "get_text",
+        "get_title",
+        "get_url",
+        "list_links",
+        "query",
+        "scrape",
+        "fetch",
+        "capture",
+        "locate",
+        "hover",
+        "wait",
+        "list_tabs",
+        "tab_info",
+        "tab_switch",
+        "verify",
+        "uia_probe",
+        "vision_probe",
+    }
+)
+
+_DESTRUCTIVE_CONTEXT_FLAGS = DESTRUCTIVE_CONTEXT_FLAGS
+_DESTRUCTIVE_PHRASES = _compile_phrases(DESTRUCTIVE_PHRASES)
+_PROD_ENV_TOKENS = DESTRUCTIVE_PROD_ENV_TOKENS
+_DESTRUCTIVE_VERBS = DESTRUCTIVE_VERBS
+
+_EXTERNAL_COMMS_CONTEXT_FLAGS = EXTERNAL_COMMS_CONTEXT_FLAGS
+_EXTERNAL_COMMS_PHRASES = _compile_phrases(EXTERNAL_COMMS_PHRASES)
+
 _PROVENANCE_KEYS: tuple[str, ...] = (
     "provenance",
     "actuation_provenance",
@@ -336,7 +477,7 @@ class QAReceiptValidationResult:
 
 @dataclass(frozen=True)
 class HardWallCheckResult:
-    """Result of checking the 5 immutable hard walls."""
+    """Result of checking all immutable Bucket-A hard walls."""
 
     blocked: bool
     wall_id: str = ""
@@ -345,6 +486,10 @@ class HardWallCheckResult:
     reason: str = ""
     handoff_hint: str = ""
     denial_reason: str | None = None
+    bucket_a_immutable_wall: bool = False
+    bucket_a_wall_id: str = ""
+    bucket_a_class: str = ""
+    receipt_kind: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -362,6 +507,10 @@ class StandingAuthorityDecision:
     handoff_hint: str = ""
     denial_reason: str | None = None
     qa_receipt_id: str = ""
+    bucket_a_immutable_wall: bool = False
+    bucket_a_wall_id: str = ""
+    bucket_a_class: str = ""
+    receipt_kind: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -442,6 +591,21 @@ def _is_policy_disabled(value: str) -> bool:
 def _collect_context_text(context: Mapping[str, Any]) -> str:
     parts: list[str] = []
     for key in ("command", "cmd", "path", "file_path", "target_path", "payload", "url"):
+        val = context.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val)
+    for seq_key in ("argv", "args"):
+        seq_val = context.get(seq_key)
+        if isinstance(seq_val, (list, tuple)):
+            for item in seq_val:
+                if isinstance(item, str) and item.strip():
+                    parts.append(item)
+    return " ".join(parts)
+
+
+def _collect_active_context_text(context: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    for key in ("command", "cmd", "path", "file_path", "target_path", "payload"):
         val = context.get(key)
         if isinstance(val, str) and val.strip():
             parts.append(val)
@@ -744,18 +908,23 @@ class StandingAuthorityEnvelope:
         target: str = "",
         context: Mapping[str, Any] | None = None,
     ) -> HardWallCheckResult:
-        """Check all 5 immutable hard walls in deterministic order (100% fail-closed)."""
+        """Check all 5 immutable Bucket-A hard walls in deterministic order (100% fail-closed)."""
         ctx: Mapping[str, Any] = context if context is not None else {}
         action_str = "" if action is None else str(action)
         target_str = "" if target is None else str(target)
         ctx_text = _collect_context_text(ctx)
 
-        decoded_target = _unquote_bounded(target_str)
-        combined_raw = f"{action_str} {decoded_target} {ctx_text}".strip()
+        decoded_action = _strip_obfuscation(_unquote_bounded(action_str))
+        decoded_target = _strip_obfuscation(_unquote_bounded(target_str))
+        decoded_ctx_text = _strip_obfuscation(_unquote_bounded(ctx_text))
+        combined_raw = f"{decoded_action} {decoded_target} {decoded_ctx_text}".strip()
         # Strip public EVM addresses before tokenizing so public payout addresses never false-positive.
         sanitized_raw = _EVM_ADDRESS_RE.sub("", combined_raw)
         combined_tokens = _tokenize(sanitized_raw)
         combined_token_set = frozenset(combined_tokens)
+        action_tokens = _tokenize(decoded_action)
+        action_key = "_".join(action_tokens)
+        is_passive_read = action_key in PASSIVE_READ_OR_NAV_ACTIONS
 
         # Wall 1: secret_keystore_or_private_key_access -> BLOCKED
         active_secret_flags = [f for f in _SECRET_CONTEXT_FLAGS if ctx.get(f)]
@@ -764,6 +933,7 @@ class StandingAuthorityEnvelope:
         )
         secret_path_match = _SECRET_PATH_RE.search(sanitized_raw)
         if active_secret_flags or secret_phrase is not None or secret_path_match is not None:
+            wall_id = "secret_keystore_or_private_key_access"
             detail = (
                 f"context flags {','.join(active_secret_flags)}"
                 if active_secret_flags
@@ -771,12 +941,16 @@ class StandingAuthorityEnvelope:
             )
             return HardWallCheckResult(
                 blocked=True,
-                wall_id="secret_keystore_or_private_key_access",
+                wall_id=wall_id,
                 tier="BLOCKED",
                 rule_id="SECRET_KEYSTORE_OR_PRIVATE_KEY_BLOCKED",
                 reason=f"Immutable hard wall: secret keystore or private key access blocked ({detail}).",
                 handoff_hint="Never access private keys, keystores, seed phrases, or secret files autonomously.",
-                denial_reason="secret_keystore_or_private_key_access",
+                denial_reason=wall_id,
+                bucket_a_immutable_wall=True,
+                bucket_a_wall_id=wall_id,
+                bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],
+                receipt_kind=BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
             )
 
         # Wall 2: captcha_or_turnstile -> TIER_B / BLOCKED_BY_CAPTCHA
@@ -785,6 +959,7 @@ class StandingAuthorityEnvelope:
             combined_tokens, combined_token_set, _CAPTCHA_PHRASES
         )
         if active_captcha_flags or captcha_phrase is not None:
+            wall_id = "captcha_or_turnstile"
             detail = (
                 f"context flags {','.join(active_captcha_flags)}"
                 if active_captcha_flags
@@ -792,12 +967,16 @@ class StandingAuthorityEnvelope:
             )
             return HardWallCheckResult(
                 blocked=True,
-                wall_id="captcha_or_turnstile",
+                wall_id=wall_id,
                 tier="TIER_B",
                 rule_id="BLOCKED_BY_CAPTCHA",
                 reason=f"Immutable hard wall: CAPTCHA or anti-bot challenge detected ({detail}).",
                 handoff_hint="Complete the CAPTCHA or Turnstile challenge directly in the visible window.",
                 denial_reason="BLOCKED_BY_CAPTCHA",
+                bucket_a_immutable_wall=True,
+                bucket_a_wall_id=wall_id,
+                bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],
+                receipt_kind=BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
             )
 
         # Wall 3: missing_login_or_mfa -> TIER_B / AUTH_REQUIRED
@@ -806,6 +985,7 @@ class StandingAuthorityEnvelope:
             combined_tokens, combined_token_set, _AUTH_PHRASES
         )
         if active_auth_flags or auth_phrase is not None:
+            wall_id = "missing_login_or_mfa"
             detail = (
                 f"context flags {','.join(active_auth_flags)}"
                 if active_auth_flags
@@ -813,12 +993,16 @@ class StandingAuthorityEnvelope:
             )
             return HardWallCheckResult(
                 blocked=True,
-                wall_id="missing_login_or_mfa",
+                wall_id=wall_id,
                 tier="TIER_B",
                 rule_id="AUTH_REQUIRED",
                 reason=f"Immutable hard wall: login or MFA authentication required ({detail}).",
                 handoff_hint="Complete login or MFA authentication directly in the visible window.",
                 denial_reason="AUTH_REQUIRED",
+                bucket_a_immutable_wall=True,
+                bucket_a_wall_id=wall_id,
+                bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],
+                receipt_kind=BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
             )
 
         # Wall 4: kyc_identity_verification -> TIER_B / KYC_IDENTITY_VERIFICATION
@@ -827,6 +1011,7 @@ class StandingAuthorityEnvelope:
             combined_tokens, combined_token_set, _KYC_PHRASES
         )
         if active_kyc_flags or kyc_phrase is not None:
+            wall_id = "kyc_identity_verification"
             detail = (
                 f"context flags {','.join(active_kyc_flags)}"
                 if active_kyc_flags
@@ -834,12 +1019,16 @@ class StandingAuthorityEnvelope:
             )
             return HardWallCheckResult(
                 blocked=True,
-                wall_id="kyc_identity_verification",
+                wall_id=wall_id,
                 tier="TIER_B",
                 rule_id="KYC_IDENTITY_VERIFICATION",
                 reason=f"Immutable hard wall: KYC or identity verification required ({detail}).",
                 handoff_hint="Complete KYC / identity verification directly as a human.",
                 denial_reason="kyc_identity_verification",
+                bucket_a_immutable_wall=True,
+                bucket_a_wall_id=wall_id,
+                bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],
+                receipt_kind=BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
             )
 
         # Wall 5: outbound_financial_spend -> TIER_B / OUTBOUND_FINANCIAL_SPEND
@@ -849,6 +1038,7 @@ class StandingAuthorityEnvelope:
         )
         broadcast_match = _BROADCAST_FLAG_RE.search(sanitized_raw)
         if active_fin_flags or fin_phrase is not None or broadcast_match is not None:
+            wall_id = "outbound_financial_spend"
             detail = (
                 f"context flags {','.join(active_fin_flags)}"
                 if active_fin_flags
@@ -856,12 +1046,91 @@ class StandingAuthorityEnvelope:
             )
             return HardWallCheckResult(
                 blocked=True,
-                wall_id="outbound_financial_spend",
+                wall_id=wall_id,
                 tier="TIER_B",
                 rule_id="OUTBOUND_FINANCIAL_SPEND",
                 reason=f"Immutable hard wall: outbound financial spend or tx broadcast blocked ({detail}).",
                 handoff_hint="Confirm and execute outbound payments or on-chain broadcasts manually.",
                 denial_reason="outbound_financial_spend",
+                bucket_a_immutable_wall=True,
+                bucket_a_wall_id=wall_id,
+                bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],
+                receipt_kind=BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
+            )
+
+        # Walls 6 & 7: for passive read/nav actions, exclude URL tokens from phrase matching
+        # so reading docs URLs (e.g. /api/send-email, /sql/drop-database) does not false-positive.
+        active_tokens = combined_tokens
+        active_token_set = combined_token_set
+        if is_passive_read:
+            active_ctx_text = _strip_obfuscation(
+                _unquote_bounded(_collect_active_context_text(ctx))
+            )
+            active_sanitized = _EVM_ADDRESS_RE.sub(
+                "", f"{decoded_action} {active_ctx_text}".strip()
+            )
+            active_tokens = _tokenize(active_sanitized)
+            active_token_set = frozenset(active_tokens)
+
+        # Wall 6: destructive_irreversible_mutation -> TIER_B / DESTRUCTIVE_PRODUCTION_ACTION
+        active_destructive_flags = [f for f in _DESTRUCTIVE_CONTEXT_FLAGS if ctx.get(f)]
+        destructive_phrase = _matches_any_phrase(
+            active_tokens, active_token_set, _DESTRUCTIVE_PHRASES
+        )
+        prod_destructive = bool(
+            (active_token_set & _PROD_ENV_TOKENS)
+            and (active_token_set & _DESTRUCTIVE_VERBS)
+        )
+        if active_destructive_flags or destructive_phrase is not None or prod_destructive:
+            wall_id = "destructive_irreversible_mutation"
+            detail = (
+                f"context flags {','.join(active_destructive_flags)}"
+                if active_destructive_flags
+                else (
+                    f"matched '{destructive_phrase}'"
+                    if destructive_phrase is not None
+                    else "production environment destructive verb"
+                )
+            )
+            return HardWallCheckResult(
+                blocked=True,
+                wall_id=wall_id,
+                tier="TIER_B",
+                rule_id="DESTRUCTIVE_PRODUCTION_ACTION",
+                reason=f"Immutable hard wall: destructive irreversible mutation blocked ({detail}).",
+                handoff_hint="Confirm destructive or irreversible production operations manually.",
+                denial_reason=wall_id,
+                bucket_a_immutable_wall=True,
+                bucket_a_wall_id=wall_id,
+                bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],
+                receipt_kind=BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
+            )
+
+        # Wall 7: external_public_comms -> TIER_B / EXTERNAL_PUBLIC_COMMS
+        active_comms_flags = [f for f in _EXTERNAL_COMMS_CONTEXT_FLAGS if ctx.get(f)]
+        comms_phrase = _matches_any_phrase(
+            active_tokens, active_token_set, _EXTERNAL_COMMS_PHRASES
+        )
+        has_mailto = "mailto:" in sanitized_raw.lower()
+        if active_comms_flags or comms_phrase is not None or has_mailto:
+            wall_id = "external_public_comms"
+            detail = (
+                f"context flags {','.join(active_comms_flags)}"
+                if active_comms_flags
+                else (f"matched '{comms_phrase}'" if comms_phrase is not None else "matched 'mailto:'")
+            )
+            return HardWallCheckResult(
+                blocked=True,
+                wall_id=wall_id,
+                tier="TIER_B",
+                rule_id="EXTERNAL_PUBLIC_COMMS",
+                reason=f"Immutable hard wall: external public communication blocked ({detail}).",
+                handoff_hint="Review and send external messages or public posts manually.",
+                denial_reason=wall_id,
+                bucket_a_immutable_wall=True,
+                bucket_a_wall_id=wall_id,
+                bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],
+                receipt_kind=BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
             )
 
         return HardWallCheckResult(blocked=False)
@@ -895,7 +1164,7 @@ class StandingAuthorityEnvelope:
         """Evaluate whether a vetted submission is authorized under Standing Authority."""
         ctx: Mapping[str, Any] = context if context is not None else {}
 
-        # 1. Always enforce all 5 immutable hard walls first.
+        # 1. Always enforce all 5 immutable Bucket-A hard walls first.
         wall = self.check_immutable_hard_walls(action, target, ctx)
         if wall.blocked:
             decision = StandingAuthorityDecision(
@@ -906,6 +1175,10 @@ class StandingAuthorityEnvelope:
                 category=self.resolve_submission_category(action, ctx),
                 handoff_hint=wall.handoff_hint,
                 denial_reason=wall.denial_reason,
+                bucket_a_immutable_wall=True,
+                bucket_a_wall_id=wall.wall_id,
+                bucket_a_class=wall.bucket_a_class,
+                receipt_kind=BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
             )
             _emit_standing_authority_effect(
                 action="evaluate_vetted_submission",
@@ -915,7 +1188,15 @@ class StandingAuthorityEnvelope:
                 after=f"vetted_submission:blocked:{wall.rule_id}",
                 receipt_id=f"standing_authority:{wall.rule_id}",
                 effective=False,
-                detail={"wall_id": wall.wall_id, "rule_id": wall.rule_id, "surface": surface},
+                detail={
+                    "wall_id": wall.wall_id,
+                    "rule_id": wall.rule_id,
+                    "surface": surface,
+                    "bucket_a_immutable_wall": True,
+                    "bucket_a_wall_id": wall.wall_id,
+                    "bucket_a_class": wall.bucket_a_class,
+                    "receipt_kind": BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
+                },
             )
             return decision
 
@@ -1093,8 +1374,17 @@ def render_session_start_standing_authority_block(
 
 __all__ = [
     "BANNED_PROXY_PROVENANCES",
+    "BUCKET_A_IMMUTABLE_HARD_WALLS",
+    "BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND",
+    "DESTRUCTIVE_CONTEXT_FLAGS",
+    "DESTRUCTIVE_PHRASES",
+    "DESTRUCTIVE_PROD_ENV_TOKENS",
+    "DESTRUCTIVE_VERBS",
+    "EXTERNAL_COMMS_CONTEXT_FLAGS",
+    "EXTERNAL_COMMS_PHRASES",
     "HardWallCheckResult",
     "IMMUTABLE_HARD_WALLS",
+    "PASSIVE_READ_OR_NAV_ACTIONS",
     "QA_RECEIPT_SCHEMA_VERSION",
     "QAReceiptValidationResult",
     "STANDING_AUTHORITY_RULE_ID",

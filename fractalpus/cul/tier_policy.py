@@ -23,7 +23,18 @@ from fractalpus.cul.errors import (
     KillSwitchError,
     PermissionDeniedError,
 )
-from fractalpus.cul.standing_authority import StandingAuthorityEnvelope
+from fractalpus.cul.standing_authority import (
+    BUCKET_A_IMMUTABLE_HARD_WALLS,
+    BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
+    DESTRUCTIVE_PHRASES,
+    DESTRUCTIVE_PROD_ENV_TOKENS,
+    DESTRUCTIVE_VERBS,
+    EXTERNAL_COMMS_CONTEXT_FLAGS,
+    EXTERNAL_COMMS_PHRASES,
+    PASSIVE_READ_OR_NAV_ACTIONS,
+    StandingAuthorityEnvelope,
+    _strip_obfuscation,
+)
 
 
 class AuthCredentialRejectedError(PermissionDeniedError):
@@ -117,6 +128,10 @@ class PolicyDecision:
     kill_switch_engaged: bool = False
     handoff_hint: str = ""
     denial_reason: str | None = None
+    bucket_a_immutable_wall: bool = False
+    bucket_a_wall_id: str = ""
+    bucket_a_class: str = ""
+    receipt_kind: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -1063,39 +1078,12 @@ _ACCOUNT_SECURITY_PHRASES = _compile_phrases(
     )
 )
 
-_DESTRUCTIVE_PROD_PHRASES = _compile_phrases(
-    (
-        "delete_prod",
-        "destroy",
-        "drop_table",
-        "terminate_instance",
-        "purge_bucket",
-        "revoke_all",
-        "wipe",
-        "force_push",
-        "delete_repo",
-        "delete_account",
-    )
-)
+_DESTRUCTIVE_PROD_PHRASES = _compile_phrases(DESTRUCTIVE_PHRASES)
 
-_PROD_ENV_TOKENS = frozenset({"prod", "production"})
-_DESTRUCTIVE_VERBS = frozenset({"delete", "destroy", "drop", "purge", "terminate", "wipe"})
+_PROD_ENV_TOKENS = DESTRUCTIVE_PROD_ENV_TOKENS
+_DESTRUCTIVE_VERBS = DESTRUCTIVE_VERBS
 
-_EXTERNAL_COMMS_PHRASES = _compile_phrases(
-    (
-        "send_email",
-        "email_send",
-        "post_public",
-        "publish_post",
-        "tweet",
-        "send_message",
-        "dm_send",
-        "comment_public",
-        "submit_review",
-        "slack_post",
-        "discord_send",
-    )
-)
+_EXTERNAL_COMMS_PHRASES = _compile_phrases(EXTERNAL_COMMS_PHRASES)
 
 _CANONICAL_DESKTOP_TIERS = frozenset(
     {"isolated_hdesk", "watchable_os_desktop", "foreground_copilot"}
@@ -1196,64 +1184,7 @@ _DESKTOP_ACTIONS = frozenset(
     }
 )
 
-_BROWSER_READ_OR_NAV_ACTIONS = frozenset(
-    {
-        "browse",
-        "research",
-        "read",
-        "read_payload",
-        "read_dom",
-        "read_text",
-        "read_page",
-        "read_console",
-        "read_network",
-        "navigate",
-        "goto",
-        "open",
-        "open_tab",
-        "extract",
-        "extract_text",
-        "search",
-        "search_docs",
-        "scroll",
-        "axtree",
-        "axtree_snapshot",
-        "dom_read",
-        "dom_snapshot",
-        "snapshot",
-        "screenshot",
-        "console_read",
-        "network_read",
-        "filter",
-        "sort",
-        "pagination",
-        "paginate",
-        "expand",
-        "collapse",
-        "inspect",
-        "inspect_display",
-        "inspect_element",
-        "display_summary",
-        "view_page",
-        "get_text",
-        "get_title",
-        "get_url",
-        "list_links",
-        "query",
-        "scrape",
-        "fetch",
-        "capture",
-        "locate",
-        "hover",
-        "wait",
-        "list_tabs",
-        "tab_info",
-        "tab_switch",
-        "verify",
-        "uia_probe",
-        "vision_probe",
-    }
-)
+_BROWSER_READ_OR_NAV_ACTIONS = PASSIVE_READ_OR_NAV_ACTIONS
 
 _LOCAL_SAFE_UI_ACTIONS = frozenset(
     {
@@ -1545,6 +1476,10 @@ class TierPolicy:
                 "surface": decision.surface,
                 "requires_human_handoff": decision.requires_human_handoff,
                 "kill_switch_engaged": decision.kill_switch_engaged,
+                "bucket_a_immutable_wall": decision.bucket_a_immutable_wall,
+                "bucket_a_wall_id": decision.bucket_a_wall_id,
+                "bucket_a_class": decision.bucket_a_class,
+                "receipt_kind": decision.receipt_kind,
             },
         )
         return decision
@@ -1639,6 +1574,7 @@ class TierPolicy:
             action_str, target_str, ctx
         )
         if hard_wall.blocked and hard_wall.wall_id == "secret_keystore_or_private_key_access":
+            wall_id = "secret_keystore_or_private_key_access"
             return self._record_decision(
                 PolicyDecision(
                     tier=ActionTier.BLOCKED.value,
@@ -1652,22 +1588,28 @@ class TierPolicy:
                     scope_isolated=True,
                     kill_switch_engaged=False,
                     handoff_hint=hard_wall.handoff_hint,
-                    denial_reason="secret_keystore_or_private_key_access",
+                    denial_reason=wall_id,
+                    bucket_a_immutable_wall=True,
+                    bucket_a_wall_id=wall_id,
+                    bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],
+                    receipt_kind=BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
                 )
             )
 
-        action_tokens = _tokenize(action_str)
+        action_tokens = _tokenize(_strip_obfuscation(_unquote_bounded(action_str)))
         action_token_set = frozenset(action_tokens)
         action_key = "_".join(action_tokens)
 
-        is_url, scheme, hostname, path, query, fragment, port, authority_invalid = _parse_target(target_str)
+        is_url, scheme, hostname, path, query, fragment, port, authority_invalid = _parse_target(
+            _strip_obfuscation(target_str)
+        )
         if is_url:
-            decoded_path = _unquote_bounded(path).lower()
-            decoded_query = _unquote_bounded(query).lower()
-            decoded_fragment = _unquote_bounded(fragment).lower()
+            decoded_path = _strip_obfuscation(_unquote_bounded(path)).lower()
+            decoded_query = _strip_obfuscation(_unquote_bounded(query)).lower()
+            decoded_fragment = _strip_obfuscation(_unquote_bounded(fragment)).lower()
             target_tokens = _tokenize(f"{hostname} {decoded_path} {decoded_query} {decoded_fragment}")
         else:
-            decoded_target = _unquote_bounded(target_str).lower()
+            decoded_target = _strip_obfuscation(_unquote_bounded(target_str)).lower()
             target_tokens = _tokenize(decoded_target)
         target_token_set = frozenset(target_tokens)
 
@@ -1733,6 +1675,7 @@ class TierPolicy:
                 )
             )
             auth_denial_reason = "BLOCKED_BY_CAPTCHA" if is_captcha_wall else "AUTH_REQUIRED"
+            auth_wall_id = "captcha_or_turnstile" if is_captcha_wall else "missing_login_or_mfa"
             return self._record_decision(
                 PolicyDecision(
                     tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
@@ -1747,11 +1690,16 @@ class TierPolicy:
                     kill_switch_engaged=False,
                     handoff_hint="Complete login, MFA, or verification directly in the visible window.",
                     denial_reason=auth_denial_reason,
+                    bucket_a_immutable_wall=True,
+                    bucket_a_wall_id=auth_wall_id,
+                    bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[auth_wall_id],
+                    receipt_kind=BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
                 )
             )
 
         # 2b. Immutable Hard Wall: KYC / Identity verification (never bypassed).
         if hard_wall.blocked and hard_wall.wall_id == "kyc_identity_verification":
+            wall_id = "kyc_identity_verification"
             return self._record_decision(
                 PolicyDecision(
                     tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
@@ -1765,7 +1713,11 @@ class TierPolicy:
                     scope_isolated=True,
                     kill_switch_engaged=False,
                     handoff_hint=hard_wall.handoff_hint,
-                    denial_reason="kyc_identity_verification",
+                    denial_reason=wall_id,
+                    bucket_a_immutable_wall=True,
+                    bucket_a_wall_id=wall_id,
+                    bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],
+                    receipt_kind=BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
                 )
             )
 
@@ -1774,6 +1726,7 @@ class TierPolicy:
             combined_tokens, combined_token_set, _FINANCIAL_PHRASES
         )
         if financial_match is not None:
+            wall_id = "outbound_financial_spend"
             return self._record_decision(
                 PolicyDecision(
                     tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
@@ -1787,10 +1740,15 @@ class TierPolicy:
                     scope_isolated=True,
                     kill_switch_engaged=False,
                     handoff_hint="Confirm and complete financial transactions directly as a human.",
-                    denial_reason="outbound_financial_spend",
+                    denial_reason=wall_id,
+                    bucket_a_immutable_wall=True,
+                    bucket_a_wall_id=wall_id,
+                    bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],
+                    receipt_kind=BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
                 )
             )
         if hard_wall.blocked and hard_wall.wall_id == "outbound_financial_spend":
+            wall_id = "outbound_financial_spend"
             return self._record_decision(
                 PolicyDecision(
                     tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
@@ -1804,7 +1762,11 @@ class TierPolicy:
                     scope_isolated=True,
                     kill_switch_engaged=False,
                     handoff_hint=hard_wall.handoff_hint,
-                    denial_reason="outbound_financial_spend",
+                    denial_reason=wall_id,
+                    bucket_a_immutable_wall=True,
+                    bucket_a_wall_id=wall_id,
+                    bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],
+                    receipt_kind=BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
                 )
             )
 
@@ -1829,19 +1791,31 @@ class TierPolicy:
                 )
             )
 
-        # 5. Destructive cloud / production deletes.
-        destructive_match = _matches_any_phrase(
-            combined_tokens, combined_token_set, _DESTRUCTIVE_PROD_PHRASES
+        # 5. Destructive cloud / production deletes (Bucket-A immutable hard wall).
+        is_passive_read = action_key in PASSIVE_READ_OR_NAV_ACTIONS
+        destructive_match = (
+            None
+            if is_passive_read
+            else _matches_any_phrase(
+                combined_tokens, combined_token_set, _DESTRUCTIVE_PROD_PHRASES
+            )
         )
-        prod_destructive = bool(
-            (combined_token_set & _PROD_ENV_TOKENS)
-            and (combined_token_set & _DESTRUCTIVE_VERBS)
+        prod_destructive = (
+            False
+            if is_passive_read
+            else bool(
+                (combined_token_set & _PROD_ENV_TOKENS)
+                and (combined_token_set & _DESTRUCTIVE_VERBS)
+            )
         )
-        if destructive_match is not None or prod_destructive:
+        if destructive_match is not None or prod_destructive or (
+            hard_wall.blocked and hard_wall.wall_id == "destructive_irreversible_mutation"
+        ):
+            wall_id = "destructive_irreversible_mutation"
             reason_detail = (
                 f"matched '{destructive_match}'"
                 if destructive_match is not None
-                else "production environment destructive verb"
+                else ("production environment destructive verb" if prod_destructive else hard_wall.reason)
             )
             return self._record_decision(
                 PolicyDecision(
@@ -1856,20 +1830,36 @@ class TierPolicy:
                     scope_isolated=True,
                     kill_switch_engaged=False,
                     handoff_hint="Confirm destructive or production operations manually.",
+                    denial_reason=wall_id,
+                    bucket_a_immutable_wall=True,
+                    bucket_a_wall_id=wall_id,
+                    bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],
+                    receipt_kind=BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
                 )
             )
 
-        # 6. External public posts / comms (non-local only; NEVER bypassed on staging.*).
+        # 6. External public posts / comms (Bucket-A immutable hard wall; NEVER bypassed on localhost or staging.*).
+        active_comms_flags = [flag for flag in EXTERNAL_COMMS_CONTEXT_FLAGS if ctx.get(flag)]
         comms_match = _matches_any_phrase(
             action_tokens, action_token_set, _EXTERNAL_COMMS_PHRASES
         )
-        if comms_match is not None and not is_strict_local:
+        hard_wall_comms = hard_wall.blocked and hard_wall.wall_id == "external_public_comms"
+        if active_comms_flags or comms_match is not None or hard_wall_comms:
+            wall_id = "external_public_comms"
             return self._record_decision(
                 PolicyDecision(
                     tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
                     allowed=False,
                     requires_human_handoff=True,
-                    reason=f"External public communication detected (matched '{comms_match}').",
+                    reason=(
+                        f"External public communication detected (context flags {','.join(active_comms_flags)})."
+                        if active_comms_flags
+                        else (
+                            f"External public communication detected (matched '{comms_match}')."
+                            if comms_match is not None
+                            else hard_wall.reason
+                        )
+                    ),
                     rule_id="EXTERNAL_PUBLIC_COMMS",
                     action=action_str,
                     target=target_str,
@@ -1877,6 +1867,11 @@ class TierPolicy:
                     scope_isolated=True,
                     kill_switch_engaged=False,
                     handoff_hint="Review and send external messages or public posts manually.",
+                    denial_reason=wall_id,
+                    bucket_a_immutable_wall=True,
+                    bucket_a_wall_id=wall_id,
+                    bucket_a_class=BUCKET_A_IMMUTABLE_HARD_WALLS[wall_id],
+                    receipt_kind=BUCKET_A_IMMUTABLE_WALL_RECEIPT_KIND,
                 )
             )
 

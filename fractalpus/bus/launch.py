@@ -40,6 +40,7 @@ __all__ = [
     "cmd_launch",
     "cmd_launch_one",
     "register_launch_commands",
+    "synthesize_and_attach_handoff_from_cid",
 ]
 
 _PUSH_CLOSEOUT_MARKER = "## Closeout Protocol (PUSH — NEVER POLL)"
@@ -2808,6 +2809,173 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     return 0
 
 
+def synthesize_and_attach_handoff_from_cid(
+    outgoing_cid: str,
+    *,
+    out_dir: pathlib.Path,
+    repo_root: pathlib.Path | None = None,
+    shifts_dir: str = "",
+) -> dict[str, Any]:
+    """Synthesize a lossless shift handoff capsule from an outgoing conversation ID.
+
+    Tries ``fractalpus.consolidation.full_session_handoff_organ.synthesize_lossless_shift_handoff``
+    first, and falls back to ``fractalpus.consolidation.lossless_handoff_compressor.compress_handoff``
+    on the outgoing CID's transcript when the full organ is not yet installed.
+    Always preserves the full synthesized markdown with zero 60-line truncation cliff.
+    """
+    cid = str(outgoing_cid or "").strip()
+    target_dir = pathlib.Path(out_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    md_path = target_dir / "SHIFT_HANDOFF.md"
+    json_path = target_dir / "SHIFT_HANDOFF.json"
+
+    if not cid:
+        return {
+            "ok": False,
+            "source": "none",
+            "markdown": "",
+            "handoff_md_path": "",
+            "handoff_json_path": "",
+            "reason": "empty_outgoing_cid",
+        }
+
+    # 1. Primary path: full_session_handoff_organ
+    try:
+        from fractalpus.consolidation import full_session_handoff_organ as _organ
+
+        fn = getattr(_organ, "synthesize_lossless_shift_handoff")
+        try:
+            res = fn(outgoing_cid=cid, out_dir=target_dir, repo_root=repo_root)
+        except TypeError:
+            res = fn(outgoing_cid=cid)
+
+        markdown = ""
+        payload: dict[str, Any] = {}
+        if isinstance(res, dict):
+            markdown = str(
+                res.get("markdown")
+                or res.get("handoff_md")
+                or res.get("SHIFT_HANDOFF_MD")
+                or ""
+            )
+            if not markdown:
+                res_md_path = str(res.get("handoff_md_path") or "").strip()
+                if res_md_path and pathlib.Path(res_md_path).is_file():
+                    markdown = pathlib.Path(res_md_path).read_text(encoding="utf-8")
+            raw_json = res.get("handoff_json") or res.get("capsule")
+            if isinstance(raw_json, dict):
+                payload = raw_json
+            else:
+                payload = dict(res)
+            if not res.get("handoff_md_path") and not md_path.is_file() and markdown:
+                md_path.write_text(markdown, encoding="utf-8")
+            if not res.get("handoff_json_path") and not json_path.is_file():
+                json_path.write_text(json.dumps(payload, indent=2, default=str) + "\n", encoding="utf-8")
+            eff_md = pathlib.Path(str(res.get("handoff_md_path") or md_path))
+            eff_json = pathlib.Path(str(res.get("handoff_json_path") or json_path))
+        elif isinstance(res, str):
+            markdown = res
+            payload = {"outgoing_cid": cid, "source": "full_session_handoff_organ", "markdown_bytes": len(markdown.encode("utf-8"))}
+            if not md_path.is_file():
+                md_path.write_text(markdown, encoding="utf-8")
+            if not json_path.is_file():
+                json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            eff_md = md_path
+            eff_json = json_path
+        else:
+            markdown = str(res or "")
+            payload = {"outgoing_cid": cid, "source": "full_session_handoff_organ", "raw_type": type(res).__name__}
+            if not md_path.is_file() and markdown:
+                md_path.write_text(markdown, encoding="utf-8")
+            if not json_path.is_file():
+                json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            eff_md = md_path
+            eff_json = json_path
+
+        return {
+            "ok": bool(markdown),
+            "source": "full_session_handoff_organ",
+            "markdown": markdown,
+            "handoff_md_path": str(eff_md) if eff_md.is_file() else "",
+            "handoff_json_path": str(eff_json) if eff_json.is_file() else "",
+            "reason": "synthesized" if markdown else "empty_organ_output",
+        }
+    except (ImportError, AttributeError):
+        pass
+
+    # 2. Fallback path: locate transcript and run lossless_handoff_compressor.compress_handoff
+    candidate_roots: list[pathlib.Path] = []
+    env_brain = str(os.environ.get("FRACTALPUS_BRAIN_DIR", "") or "").strip()
+    if env_brain:
+        candidate_roots.append(pathlib.Path(env_brain))
+    candidate_roots.append(pathlib.Path.home() / ".gemini" / "antigravity" / "brain")
+    if shifts_dir:
+        candidate_roots.append(pathlib.Path(shifts_dir))
+
+    transcript_path: pathlib.Path | None = None
+    for root in candidate_roots:
+        p = root / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if p.is_file():
+            transcript_path = p
+            break
+
+    if transcript_path is None:
+        return {
+            "ok": False,
+            "source": "fallback_missing_transcript",
+            "markdown": "",
+            "handoff_md_path": "",
+            "handoff_json_path": "",
+            "reason": f"transcript_not_found_for_{cid}",
+        }
+
+    raw_text = transcript_path.read_text(encoding="utf-8", errors="replace")
+    compressed_md = ""
+    compressor_meta: dict[str, Any] = {}
+    try:
+        from fractalpus.consolidation.lossless_handoff_compressor import compress_handoff
+
+        max_bytes = max(65536, len(raw_text.encode("utf-8")) + 4096)
+        comp_res = compress_handoff(raw_text, strict=False, max_bytes=max_bytes)
+        if isinstance(comp_res, str):
+            compressed_md = comp_res
+        elif isinstance(comp_res, dict):
+            compressed_md = str(
+                comp_res.get("markdown")
+                or comp_res.get("compressed")
+                or comp_res.get("text")
+                or ""
+            )
+            compressor_meta = {k: v for k, v in comp_res.items() if k not in ("markdown", "compressed", "text")}
+        else:
+            compressed_md = str(comp_res or "")
+    except Exception as exc:
+        compressor_meta = {"compressor_error": f"{type(exc).__name__}: {exc}"}
+
+    if not compressed_md:
+        compressed_md = f"# Lossless Shift Handoff ({cid})\n\n{raw_text}\n"
+
+    md_path.write_text(compressed_md, encoding="utf-8")
+    payload = {
+        "schema_version": "1.0",
+        "outgoing_cid": cid,
+        "source": "lossless_handoff_compressor",
+        "transcript_path": str(transcript_path),
+        "raw_bytes": len(raw_text.encode("utf-8")),
+        "markdown_bytes": len(compressed_md.encode("utf-8")),
+        **compressor_meta,
+    }
+    json_path.write_text(json.dumps(payload, indent=2, default=str) + "\n", encoding="utf-8")
+    return {
+        "ok": True,
+        "source": "lossless_handoff_compressor",
+        "markdown": compressed_md,
+        "handoff_md_path": str(md_path),
+        "handoff_json_path": str(json_path),
+        "reason": "synthesized_from_transcript",
+    }
+
+
 def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     ob = resolve_org_bus(org_bus_mod)
     with _launch_io_memo_scope(ob):
@@ -2876,7 +3044,48 @@ def _cmd_launch_one_impl(args: argparse.Namespace, *, ob: Any) -> int:
         shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
     )
     out_dir.mkdir(parents=True, exist_ok=True)
-    brief_text = pathlib.Path(args.brief_file).read_text(encoding="utf-8")
+    brief_file_str = str(getattr(args, "brief_file", "") or "").strip()
+    handoff_from_cid = str(getattr(args, "handoff_from_cid", "") or "").strip()
+    if not brief_file_str and not handoff_from_cid:
+        raise ValueError("Either --brief-file or --handoff-from-cid is required for launch-one.")
+    brief_text = pathlib.Path(brief_file_str).read_text(encoding="utf-8") if brief_file_str else ""
+    handoff_synthesis_summary: dict[str, Any] = {}
+    if handoff_from_cid:
+        _syn = synthesize_and_attach_handoff_from_cid(
+            handoff_from_cid,
+            out_dir=out_dir,
+            repo_root=resolved_cwd,
+            shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+        )
+        handoff_synthesis_summary = {
+            "ok": bool(_syn.get("ok")),
+            "source": str(_syn.get("source") or ""),
+            "handoff_md_path": str(_syn.get("handoff_md_path") or ""),
+            "handoff_json_path": str(_syn.get("handoff_json_path") or ""),
+            "reason": str(_syn.get("reason") or ""),
+        }
+        if _syn.get("handoff_md_path") and not str(getattr(args, "handoff_file", "") or "").strip():
+            args.handoff_file = str(_syn["handoff_md_path"])
+        _syn_md = str(_syn.get("markdown") or "")
+        if _syn_md:
+            _prev_brief = brief_text
+            _section = f"## Incoming Lossless Shift Handoff\n\n{_syn_md}\n"
+            brief_text = f"{_prev_brief.rstrip()}\n\n{_section}" if _prev_brief.strip() else _section
+            brief_text = preserve_leading_slash_command_across(_prev_brief, brief_text)
+    explicit_handoff_file = str(getattr(args, "handoff_file", "") or "").strip()
+    if explicit_handoff_file and not handoff_from_cid:
+        _hf_path = pathlib.Path(explicit_handoff_file)
+        _is_same_as_brief = bool(brief_file_str) and (
+            os.path.normcase(os.path.abspath(str(_hf_path)))
+            == os.path.normcase(os.path.abspath(brief_file_str))
+        )
+        if not _is_same_as_brief and _hf_path.is_file() and _hf_path.suffix.lower() in (".md", ".txt"):
+            _hf_md = _hf_path.read_text(encoding="utf-8", errors="replace")
+            if _hf_md:
+                _prev_brief = brief_text
+                _section = f"## Incoming Lossless Shift Handoff\n\n{_hf_md}\n"
+                brief_text = f"{_prev_brief.rstrip()}\n\n{_section}" if _prev_brief.strip() else _section
+                brief_text = preserve_leading_slash_command_across(_prev_brief, brief_text)
     tags = [t.strip() for t in args.tags.split(",") if t.strip()]
 
     inferred_lvl, inferred_role = ob._infer_level_and_role(slot=args.slot, tags=tags, title=args.title)
@@ -3374,6 +3583,10 @@ def _cmd_launch_one_impl(args: argparse.Namespace, *, ob: Any) -> int:
     if l0_goal_meta:
         rec["goal_mode"] = True
         rec["l0_goal_line_1"] = l0_goal_meta["line_1"]
+    if handoff_from_cid:
+        rec["handoff_from_cid"] = handoff_from_cid
+    if handoff_synthesis_summary:
+        rec["handoff_synthesis"] = dict(handoff_synthesis_summary)
     if reg_path is not None:
         ob._commit_reservation_record_locked(
             reg_path,
@@ -3395,7 +3608,11 @@ def _cmd_launch_one_impl(args: argparse.Namespace, *, ob: Any) -> int:
         title=args.title,
         parent_conversation_id=pcp_parent,
         workspace_root=str(worker_root) if worker_root else None,
-        brief_file=str(pathlib.Path(args.brief_file).resolve()),
+        brief_file=(
+            str(pathlib.Path(args.brief_file).resolve())
+            if str(getattr(args, "brief_file", "") or "").strip()
+            else (str(pathlib.Path(args.handoff_file).resolve()) if str(getattr(args, "handoff_file", "") or "").strip() else "")
+        ),
         child_manifest=args.child_manifest,
         deliverable_path=str(out_dir / "deliverable.md"),
         done_sentinel=str(out_dir / "DONE.json"),
@@ -3529,6 +3746,10 @@ def _cmd_launch_one_impl(args: argparse.Namespace, *, ob: Any) -> int:
     if l0_goal_meta:
         card_extra["goal_mode"] = True
         card_extra["l0_goal_line_1"] = l0_goal_meta["line_1"]
+    if handoff_from_cid:
+        card_extra["handoff_from_cid"] = handoff_from_cid
+    if handoff_synthesis_summary:
+        card_extra["handoff_synthesis"] = dict(handoff_synthesis_summary)
     ob._patch_written_shift_cards(written_cards, card_extra)
 
     rec["pcp_level"] = pcp_level
@@ -3679,7 +3900,8 @@ def register_launch_commands(subparsers, org_bus_mod=None):
     p_one.add_argument("--title", required=True)
     p_one.add_argument("--model", default="", help="Model slug; defaults from fractalpus.config.json / .ops/fractalpus.json tier routing")
     p_one.add_argument("--tags", default="")
-    p_one.add_argument("--brief-file", required=True)
+    p_one.add_argument("--brief-file", default="")
+    p_one.add_argument("--handoff-from-cid", default="", help="Synthesize and attach a lossless shift handoff capsule from an outgoing conversation ID")
     p_one.add_argument("--output-dir", default="", help="Child-writable output directory (defaults to .ops/shifts/<slot>/ or ops_runtime_dir/runs/<slot>/)")
     p_one.add_argument("--registry-json", default="")
     p_one.add_argument("--project-id", default="")

@@ -90,6 +90,7 @@ _EXTRA_BUDGET_DEFAULTS: dict[str, float] = {
     "pcp_rotation_compactions": 1.0,
 }
 
+# Kept for backwards compatibility; `send_message` is unconditionally allowed at RED.
 _ROTATION_SEND_MESSAGE_MARKERS: tuple[str, ...] = (
     "[HANDOFF_ACK]",
     "[L0-REBIND]",
@@ -767,14 +768,14 @@ def _is_valid_launch_one_rotation_args(args: list[tuple[str, str]]) -> bool:
         if "=" in raw_tok:
             raw_flag, raw_value = raw_tok.split("=", 1)
             val = _shell_split.strip_shell_quotes(raw_value).strip()
-            if raw_flag in ("--handoff-file", "--retire-old-cid"):
+            if raw_flag in ("--handoff-file", "--handoff-from-cid", "--retire-old-cid"):
                 if val and not val.startswith("-"):
                     has_valid_handoff_flag = True
             elif raw_flag == "--brief-file":
                 brief_files.append(val)
             i += 1
             continue
-        if raw_tok in ("--handoff-file", "--retire-old-cid"):
+        if raw_tok in ("--handoff-file", "--handoff-from-cid", "--retire-old-cid"):
             if i + 1 < n:
                 val = args[i + 1][1].strip()
                 if val and not val.startswith("-"):
@@ -1044,10 +1045,24 @@ def _is_allowed_command_segment(segment: str) -> bool:
     if _is_allowed_closeout_git_segment(tokens):
         return True
 
-    # 2. sync_github_board_status.py
+    # 2. sync_github_board_status.py and lossless handoff synthesizer scripts/modules
     idx = _python_target_index(tokens)
-    if idx < len(tokens) and _basename_lower(_shell_split.strip_shell_quotes(tokens[idx])) == "sync_github_board_status.py":
-        return True
+    if idx < len(tokens):
+        py_target = _shell_split.strip_shell_quotes(tokens[idx])
+        py_base = _basename_lower(py_target)
+        if py_base in (
+            "sync_github_board_status.py",
+            "full_session_handoff_organ.py",
+            "lossless_handoff_compressor.py",
+        ):
+            return True
+        if py_target == "-m" and idx + 1 < len(tokens):
+            mod_name = _shell_split.strip_shell_quotes(tokens[idx + 1]).lower()
+            if mod_name in (
+                "fractalpus.consolidation.full_session_handoff_organ",
+                "fractalpus.consolidation.lossless_handoff_compressor",
+            ):
+                return True
 
     # 3. gh issue list, view, comment
     if re.match(r"^gh(?:\.exe)?\s+issue\s+(list|view|comment)(?:\s+.*)?$", seg, re.IGNORECASE):
@@ -1057,32 +1072,44 @@ def _is_allowed_command_segment(segment: str) -> bool:
     if re.match(r"^(?:python3?\s+(?:\S+[/\\])?)?fractalpus(?:\.exe)?\s+board\s+(comment|transition)(?:\s+.*)?$", seg, re.IGNORECASE):
         return True
 
-    # 5. fractalpus bus status, watch, inbox, rotate, rotate-shift, retire, rebind, validate, done, send
-    if re.match(r"^(?:python3?\s+(?:\S+[/\\])?)?fractalpus(?:\.exe)?\s+bus\s+(status|watch|inbox|rotate|rotate-shift|retire|rebind|validate|done|send)(?:\s+.*)?$", seg, re.IGNORECASE):
+    # 5. fractalpus bus status, watch, inbox, rotate, rotate-shift, retire, rebind, validate, done, send, handoff
+    if re.match(r"^(?:python3?\s+(?:\S+[/\\])?)?fractalpus(?:\.exe)?\s+bus\s+(status|watch|inbox|rotate|rotate-shift|retire|rebind|validate|done|send|handoff)(?:\s+.*)?$", seg, re.IGNORECASE):
+        return True
+
+    # 5b. fractalpus handoff-compress
+    if re.match(r"^(?:python3?\s+(?:\S+[/\\])?)?fractalpus(?:\.exe)?\s+handoff-compress(?:\s+.*)?$", seg, re.IGNORECASE):
         return True
 
     cli_args = _extract_fractalpus_cli_args(seg)
-    if cli_args is not None and len(cli_args) >= 2:
+    if cli_args is not None and len(cli_args) >= 1:
         subcmd = cli_args[0][1].lower()
-        verb = cli_args[1][1].lower()
-        if subcmd == "board" and verb in ("comment", "transition"):
+        if subcmd == "handoff-compress":
             return True
-        if subcmd == "bus" and verb in (
-            "status",
-            "watch",
-            "inbox",
-            "rotate",
-            "rotate-shift",
-            "retire",
-            "rebind",
-            "validate",
-            "done",
-            "send",
-        ):
-            return True
-        # 6. fractalpus bus launch-one (must specify --handoff-file, --retire-old-cid, or --brief-file <SHIFT_HANDOFF.md>)
-        if subcmd == "bus" and verb == "launch-one":
-            return _is_valid_launch_one_rotation_args(cli_args[2:])
+        if len(cli_args) >= 2:
+            verb = cli_args[1][1].lower()
+            if subcmd == "board" and verb in ("comment", "transition"):
+                return True
+            if subcmd == "bus" and verb in (
+                "status",
+                "watch",
+                "inbox",
+                "rotate",
+                "rotate-shift",
+                "retire",
+                "rebind",
+                "validate",
+                "done",
+                "send",
+                "handoff",
+            ):
+                return True
+            if subcmd == "smartscripts" and verb == "run" and len(cli_args) >= 3:
+                script_name = cli_args[2][1].lower()
+                if script_name in ("shift-rotate", "shift_rotate", "shift-handoff", "shift_handoff") or "shift_handoff" in script_name or "shift-handoff" in script_name:
+                    return True
+            # 6. fractalpus bus launch-one (must specify --handoff-file, --handoff-from-cid, --retire-old-cid, or --brief-file <SHIFT_HANDOFF.md>)
+            if subcmd == "bus" and verb == "launch-one":
+                return _is_valid_launch_one_rotation_args(cli_args[2:])
 
     return False
 
@@ -1259,10 +1286,7 @@ def _is_allowed_diagnostic_or_handoff_action(tool_name_lower: str, tool_args: di
     if tool_name_lower in ("read_file", "view_file"):
         return True
     if tool_name_lower == "send_message":
-        msg_body = str(tool_args.get("Message") or tool_args.get("message") or "")
-        msg_upper = msg_body.upper()
-        if any(marker in msg_upper for marker in _ROTATION_SEND_MESSAGE_MARKERS):
-            return True
+        return True
     if tool_name_lower == "manage_task":
         action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
         if action in ("list", "status"):
@@ -1353,13 +1377,15 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         f"[FRACTALPUS SHIFT-STALENESS WATCHDOG: RED — SHIFT ROTATION REQUIRED]\n"
         f"Tool {tool_name!r} blocked: your shift has reached RED staleness ({', '.join(reasons)}).\n"
         "Non-handoff product edits, new feature waves, and arbitrary commands are hard-blocked. "
-        "Allowed operations: inspect files (read_file), send handoff/completion notifications "
+        "Allowed operations: inspect files (read_file), send notifications/directives unconditionally "
         "(send_message), monitor tasks/subagents (manage_task list/status, manage_subagents list), "
         "drain swarm (swarm status/kill), write handoff continuity files (.ops/shifts/*/SHIFT_HANDOFF.*, "
         ".ops/CURRENT.md, .ops/MISSION.json, bus_directory.json, *_brief.md, DONE.json, deliverable.md), "
-        "and run safe inspection/rotation commands (git status/diff/log/branch/rev-parse, "
-        "fractalpus bus status/watch/inbox/rebind/retire/rotate/rotate-shift/validate/done/send, or "
-        "fractalpus bus launch-one with --handoff-file, --retire-old-cid, "
+        "and run safe inspection/rotation/handoff synthesizer commands (git status/diff/log/branch/rev-parse, "
+        "fractalpus bus status/watch/inbox/rebind/retire/rotate/rotate-shift/validate/done/send/handoff, "
+        "fractalpus handoff-compress, fractalpus smartscripts run shift-rotate/shift_handoff, "
+        "full_session_handoff_organ, lossless_handoff_compressor, or "
+        "fractalpus bus launch-one with --handoff-file, --handoff-from-cid, --retire-old-cid, "
         "or --brief-file <path-to-*SHIFT_HANDOFF*.md>)."
     )
     return _hook_envelope.format_hook_response(

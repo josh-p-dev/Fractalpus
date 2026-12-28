@@ -701,8 +701,20 @@ def _fleet_merge_squash_and_pull(
     if rc_co != 0:
         return {"exit_code": rc_co, "error": err_co or out_co, "dry_run": False}
 
+    # Prefer the configured tracking upstream for base_branch so checkouts tracking
+    # a non-origin remote (e.g. upstream/main) never silently pull a stale fork;
+    # fall back to origin/<base_branch> when no upstream is configured.
+    rc_up, out_up, _ = _run_cmd(
+        ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", f"{base_branch}@{{upstream}}"],
+        cwd=root,
+    )
+    upstream_ref = out_up.strip() if rc_up == 0 else ""
+    if upstream_ref and "/" in upstream_ref:
+        pull_remote, pull_branch = upstream_ref.split("/", 1)
+    else:
+        pull_remote, pull_branch = "origin", base_branch
     rc_pull, out_pull, err_pull = _run_cmd(
-        ["git", "pull", "--ff-only", "origin", base_branch], cwd=root
+        ["git", "pull", "--ff-only", pull_remote, pull_branch], cwd=root
     )
     if rc_pull != 0:
         return {"exit_code": rc_pull, "error": err_pull or out_pull, "dry_run": False}

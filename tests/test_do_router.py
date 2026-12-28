@@ -159,6 +159,9 @@ def test_offline_missing_keys_fail_closed(monkeypatch: pytest.MonkeyPatch, tmp_p
     monkeypatch.delenv("JEV_API_KEY", raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
 
+    # Warm cell discovery once so CI measures steady-state S0 dispatch latency, not cold module imports.
+    dispatch_do("git status", ops_dir=tmp_path, receipt_secret="k")
+
     t0 = time.perf_counter()
     s0 = dispatch_do("git status", ops_dir=tmp_path, receipt_secret="k")
     elapsed_ms = (time.perf_counter() - t0) * 1000.0

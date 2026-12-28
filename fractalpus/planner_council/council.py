@@ -126,12 +126,19 @@ LLMRunner = Callable[[str, str, str], Mapping[str, Any]]
 AstraRunner = Callable[[dict[str, Any]], Mapping[str, Any]]
 
 
+_STRUCTURED_SECRET_RE = re.compile(
+    r"""(["'](?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?token|client[_-]?secret)["']\s*[:=]\s*["'])([^"']+)(["'])""",
+    re.IGNORECASE,
+)
+
+
 def _redact_grounding_text(text: str) -> str:
-    """Apply both egress and envelope secret redactors without truncating text."""
+    """Apply egress, envelope, and structured-key secret redactors without truncating text."""
     if not text:
         return text
     cleaned = redact_egress_text(text)
-    return redact_secret_text(cleaned, max_len=max(len(cleaned) + 64, 240))
+    cleaned = redact_secret_text(cleaned, max_len=max(len(cleaned) + 64, 240))
+    return _STRUCTURED_SECRET_RE.sub(r"\1<REDACTED>\3", cleaned)
 
 
 def _has_symlink_in_hierarchy(candidate: Path, root: Path) -> bool:
@@ -151,7 +158,7 @@ def _has_symlink_in_hierarchy(candidate: Path, root: Path) -> bool:
 def _load_forbidden_path_regexes(repo_root: Path) -> list[re.Pattern[str]] | None:
     """Load configured safety_rails.forbidden_path_patterns; return None on error (fail-closed)."""
     try:
-        from scripts import config_loader
+        from fractalpus import config_loader
 
         patterns = config_loader.resolve_forbidden_patterns(cwd=repo_root)
         if isinstance(patterns, list):

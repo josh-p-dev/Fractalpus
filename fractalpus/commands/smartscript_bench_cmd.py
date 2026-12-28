@@ -8,16 +8,40 @@ import sys
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.smartscripts.scar_mutant_parity_bench import (
-    DEFAULT_BENCH_ITERATIONS,
-    DEFAULT_MUTATION_THRESHOLD,
-    build_combined_report,
-    format_combined_summary,
-    format_mutation_summary,
-    format_parity_summary,
-    run_native_vs_python_parity_bench,
-    run_scar_mutation_check,
-)
+
+try:
+    from benchmarks.smartscripts.scar_mutant_parity_bench import (
+        DEFAULT_BENCH_ITERATIONS,
+        DEFAULT_MUTATION_THRESHOLD,
+        build_combined_report,
+        format_combined_summary,
+        format_mutation_summary,
+        format_parity_summary,
+        run_native_vs_python_parity_bench,
+        run_scar_mutation_check,
+    )
+except ModuleNotFoundError as _exc:
+    if _exc.name != "benchmarks" and not (_exc.name or "").startswith("benchmarks."):
+        raise
+    DEFAULT_BENCH_ITERATIONS = 25
+    DEFAULT_MUTATION_THRESHOLD = 0.85
+
+    def _benchmarks_unavailable(name: str) -> Any:
+        def _fn(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError(
+                f"'benchmarks.smartscripts.scar_mutant_parity_bench.{name}' requires a source checkout "
+                "(the 'benchmarks' package is not included in installed wheels)."
+            )
+
+        _fn.__name__ = name
+        return _fn
+
+    build_combined_report = _benchmarks_unavailable("build_combined_report")
+    format_combined_summary = _benchmarks_unavailable("format_combined_summary")
+    format_mutation_summary = _benchmarks_unavailable("format_mutation_summary")
+    format_parity_summary = _benchmarks_unavailable("format_parity_summary")
+    run_native_vs_python_parity_bench = _benchmarks_unavailable("run_native_vs_python_parity_bench")
+    run_scar_mutation_check = _benchmarks_unavailable("run_scar_mutation_check")
 
 ORGAN_ID = "fractalpus.smartscripts.scar_mutant_bench.cli"
 

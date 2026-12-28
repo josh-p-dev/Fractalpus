@@ -1759,7 +1759,6 @@ def test_invoke_astra_portable_standalone_fallback(monkeypatch: pytest.MonkeyPat
         "fractalpus/hook_isolation_canary.py",
         "fractalpus/doctor.py",
         "fractalpus/worktree_ops.py",
-        "fractalpus/smartscripts/ops_autopilot.py",
     ],
 )
 def test_standalone_entrypoints_isolated_help_and_fallback(

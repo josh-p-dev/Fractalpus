@@ -9,7 +9,6 @@ from typing import Any
 
 import pytest
 
-from fractalpus.smartscripts import ops_autopilot
 from fractalpus.smartscripts.jev_s1_adapter import JevS1Decision
 from fractalpus.smartscripts.ops_pack import (
     _assert_no_delete_branch,
@@ -456,89 +455,6 @@ def test_shift_hygiene_reaper_shift_card_protection_and_archive(tmp_path: Path) 
 
 
 # ---------------------------------------------------------------------------
-# 5. ops_autopilot
-# ---------------------------------------------------------------------------
-
-
-def test_ops_autopilot_cycle_and_cli_json(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo = _init_git_repo(
-        tmp_path / "auto_repo",
-        remote_url="https://github.com/org/repo.git",
-    )
-    report = ops_autopilot.run_autopilot_cycle(
-        mode="all",
-        repo_root=repo,
-        apply=False,
-        runner=lambda cmd, **kwargs: (0, "[]", ""),
-    )
-    assert isinstance(report, dict)
-    assert "within_5s_budget" in report
-    assert report["dry_run"] is True
-    assert report["mode"] == "all"
-
-    real_run = subprocess.run
-
-    def _cli_subprocess_run(
-        args: Any, *posargs: Any, **kwargs: Any
-    ) -> subprocess.CompletedProcess[Any]:
-        if isinstance(args, (list, tuple)) and args and args[0] == "gh":
-            return subprocess.CompletedProcess(
-                args=list(args), returncode=0, stdout="[]", stderr=""
-            )
-        return real_run(args, *posargs, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", _cli_subprocess_run)
-    exit_code = ops_autopilot.main(
-        ["--mode", "all", "--repo-root", str(repo), "--json", "--no-jev"]
-    )
-    captured = capsys.readouterr()
-    parsed = json.loads(captured.out)
-    assert exit_code == 0
-    assert "within_5s_budget" in parsed
-
-
-def test_milestone_release_refuses_retag_and_never_forces(tmp_path: Path) -> None:
-    repo = _init_git_repo(
-        tmp_path / "rel_repo",
-        remote_url="https://github.com/org/repo.git",
-    )
-    scripts_dir = repo / "scripts"
-    scripts_dir.mkdir()
-    (scripts_dir / "check_release_parity.py").write_text(
-        "print('{\"ok\": true}')\n", encoding="utf-8"
-    )
-    recorded: list[list[str]] = []
-
-    def runner(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
-        recorded.append(list(cmd))
-        if cmd[:3] == ["git", "tag", "-l"]:
-            return 0, "v1.2.3\n", ""
-        if "check_release_parity.py" in " ".join(cmd):
-            return 0, json.dumps({"ok": True, "version": "1.2.3"}), ""
-        if "organ_activation_audit" in " ".join(cmd):
-            return 0, json.dumps({"ok": True}), ""
-        return 0, "", ""
-
-    result = ops_autopilot.run_milestone_release_check(
-        repo_root=repo,
-        apply=True,
-        expected_version="1.2.3",
-        runner=runner,
-    )
-    assert result["tag_exists"] is True
-    assert result["ready_to_release"] is False
-    assert result["executed"] == []
-    for cmd in recorded + result["planned_commands"]:
-        if cmd[:2] == ["git", "tag"]:
-            assert "--force" not in cmd
-            assert "-f" not in cmd
-
-
-# ---------------------------------------------------------------------------
 # 6. w10-1b behavioral regressions
 # ---------------------------------------------------------------------------
 
@@ -805,44 +721,6 @@ def test_merge_train_head_ref_oid_guard(tmp_path: Path) -> None:
     assert by_num[12][idx + 1] == "abc123def456"
 
 
-def test_ops_autopilot_dry_run_all_runs_steps_concurrently(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import threading
-    from fractalpus.smartscripts import ops_pack
-
-    repo = _init_git_repo(
-        tmp_path / "concurrent_repo",
-        remote_url="https://github.com/org/repo.git",
-    )
-    barrier = threading.Barrier(3, timeout=3.0)
-    entered: list[str] = []
-    lock = threading.Lock()
-
-    def _make_step(name: str) -> Any:
-        def _step(**kwargs: Any) -> dict[str, Any]:
-            with lock:
-                entered.append(name)
-            barrier.wait()
-            return {"mode": "dry_run", "errors": []}
-
-        return _step
-
-    monkeypatch.setattr(ops_pack, "run_merge_train_autopilot", _make_step("merge-train"))
-    monkeypatch.setattr(ops_pack, "run_ci_triage_sniper", _make_step("ci-triage"))
-    monkeypatch.setattr(ops_pack, "run_shift_hygiene_reaper", _make_step("hygiene-reap"))
-
-    report = ops_autopilot.run_autopilot_cycle(
-        mode="all",
-        repo_root=repo,
-        apply=False,
-    )
-    assert set(entered) == {"merge-train", "ci-triage", "hygiene-reap"}
-    assert report["within_5s_budget"] is True
-    assert report["errors"] == []
-
-
 def test_shift_hygiene_protects_omitted_status_bus_cards_and_archives_retired_flag(
     tmp_path: Path,
 ) -> None:
@@ -875,42 +753,19 @@ def test_shift_hygiene_protects_omitted_status_bus_cards_and_archives_retired_fl
     assert (shifts_dir / "archive" / "l3_retired.json").exists()
 
 
-def test_smartscripts_module_invocation_has_no_runpy_runtime_warning() -> None:
-    import sys
-
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            "-W",
-            "error::RuntimeWarning",
-            "-m",
-            "fractalpus.smartscripts.ops_autopilot",
-            "--help",
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
-    assert "RuntimeWarning" not in proc.stderr
-
-
 def test_smartscripts_pep562_lazy_exports_resolve() -> None:
     import fractalpus.smartscripts as ss
     from fractalpus.smartscripts import (
         CerebellumAutoCompiler,
         HybridDagExecutor,
         SmartScriptCompiler,
-        ops_autopilot as imported_ops_autopilot,
+        ops_pack as imported_ops_pack,
     )
 
-    assert ss.ops_autopilot is imported_ops_autopilot
+    assert ss.ops_pack is imported_ops_pack
     assert ss.SmartScriptCompiler is SmartScriptCompiler
     assert ss.HybridDagExecutor is HybridDagExecutor
     assert ss.CerebellumAutoCompiler is CerebellumAutoCompiler
-    assert "ops_autopilot" in dir(ss)
+    assert "ops_pack" in dir(ss)
     with pytest.raises(AttributeError):
         _ = getattr(ss, "does_not_exist_symbol_xyz")

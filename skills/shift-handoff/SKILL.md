@@ -25,7 +25,7 @@ Thresholds live exclusively in `fractalpus.config.json` under `shift_budgets.*` 
 Write BOTH `<shift_dir>/SHIFT_HANDOFF.md` and `SHIFT_HANDOFF.json` plus a SHA-256 verified **`ShiftCapsuleV1`** (`fractalpus/shift_capsule.py` / `fractalpus handoff-compress`, 5-gate freshness proof) hydrated with C5 Arrival Tablets (`fractalpus epistemic` / `fractalpus genius-capsule`) and bi-temporal cone memory (`fractalpus memory query`):
 1. **Intent (Verbatim):** Exact human directive, `/goal` state, Standing Authority constraints, and Bucket-A invariants.
 2. **Receipts:** File paths, SHAs/PRs, exit codes, Honesty Ladder rung (`unit_verified` != `live_verified`), `DeliverableQAReceiptV1` / `DecisionEffectV1` pointers, and unverified items.
-3. **Active Work:** Exact numeric PIDs, ports/GPUs, branches/worktrees, child CIDs (`fractalpus bus status --manifest <m> --tree`), manifests, active `@cos-1..@cos-N` PR leases (`fractalpus ship-sharded status`), and `0` zombie `/swarm` workers.
+3. **Active Work:** Exact numeric PIDs, ports/GPUs, branches/worktrees, child CIDs (`fractalpus bus status --manifest <m> --tree`), manifests, lights-out `fractalpus autopilot` status (`heartbeat`, `release_train`, `ci_triage`), live GitHub Board health from `.ops/board_audit_cache.json` (`stale_in_progress`, `starved_mega_epics`, `total_findings`, cache age/freshness), and `0` zombie `/swarm` workers. **Do NOT propagate manual multi-CoS merge-babysitter farms across shifts; `fractalpus autopilot` is the default merge/release/rescue engine.**
 4. **Rejected Paths:** Dead ends, gotchas, falsified hypotheses + WHY (prevents Shift N+1 re-litigation).
 5. **Open Tensions (Never Sanitize):** Flaky tests, half-wired seams, rival hypotheses, pending `SS-09..SS-11` or `DeliverableQAGate` findings, unresolved decisions.
 6. **First-3-Moves:** Move 1 = Cold-Start Verification (`git status`, SHAs/PIDs/`ShiftCapsuleV1` freshness, `fractalpus status`); Moves 2–3 = immediate high-leverage parallel dispatches (SmartScripts / `bus launch --manifest` / `astra-pool`).
@@ -35,16 +35,16 @@ Write BOTH `<shift_dir>/SHIFT_HANDOFF.md` and `SHIFT_HANDOFF.json` plus a SHA-25
    ```bash
    fractalpus bus validate --kind handoff --file "<shift_dir>/SHIFT_HANDOFF.json"
    ```
-   Push reactively via `send_message` / `fractalpus bus send` (logical `@parent` / `@l0` / `@cos` via `fractalpus bus directory`; durable `.ops/bus_inbox/` via `fractalpus bus inbox`; `hooks/stop_push_hook.py`) with path, trigger (`yellow`/`red`/`phase_boundary`), and top 3 tensions. **ZERO polling background tasks or `schedule(DurationSeconds=...)` polling timers** (singleton `fractalpus autopilot` / `supervisor-daemon` rescues stalls).
+   Push reactively via `send_message` / `fractalpus bus send` (logical `@parent` / `@l0` via `fractalpus bus directory`; durable `.ops/bus_inbox/` via `fractalpus bus inbox`; `hooks/stop_push_hook.py`) with path, trigger (`yellow`/`red`/`phase_boundary`), and top 3 tensions. **ZERO polling background tasks or `schedule(DurationSeconds=...)` polling timers** (singleton `fractalpus autopilot` / `supervisor-daemon` rescues stalls).
 2. **Parent Audits:** Verify raw receipts, verbatim intent, unsanitized tensions, `ShiftCapsuleV1` freshness, and `fractalpus bus status --manifest <m> --tree`.
 3. **Spawn Shift N+1 (Auto-Pin Active `L0`/`L1`):**
    ```bash
-   fractalpus bus rotate-shift --archive
+   fractalpus bus rotate-shift --archive --no-recursive
    # or explicit tier spawn:
    fractalpus bus launch-one --level <L0|L1|L2|L3> --role <role> --auto-role-layer
    ```
-   `L0` spawns on `models.l0` with `/goal` continuity; `L0`/`L1` auto-pin (`annotations.pinned = true`); `L2`/`L3` remain unpinned; hard `L4+` ceiling. Dynamic `pcp/roles/*.md` + active `E+ A- C+ N- O+` / `C+` specialist overlays hydrate automatically (live `ACTIVE` BAI, zero `SHADOW_EVAL`). Move #1 is Cold-Start Audit.
-4. **Ack, Live `bus rebind` & Logical Directory Transfer:** Shift N+1 sends `[HANDOFF_ACK]` (or `[HANDOFF_DISCREPANCY]`), then rebind live manifests and transfer logical `@l0` / `@cos` aliases (`fractalpus bus directory`):
+   Rotation defaults to **non-recursive** (`recursive=False` / `--no-recursive`) so active children keep running uninterrupted; recursive retirement runs ONLY when `--recursive` is explicitly passed or via `fractalpus bus close-wave`. `L0` spawns on `models.l0` with `/goal` continuity; `L0`/`L1` auto-pin (`annotations.pinned = true`); `L2`/`L3` remain unpinned; hard `L4+` ceiling. Dynamic `pcp/roles/*.md` + active `E+ A- C+ N- O+` / `C+` specialist overlays hydrate automatically (live `ACTIVE` BAI, zero `SHADOW_EVAL`). Move #1 is Cold-Start Audit.
+4. **Ack, Live `bus rebind` & Logical Directory Transfer:** Shift N+1 sends `[HANDOFF_ACK]` (or `[HANDOFF_DISCREPANCY]`), then rebind live manifests and transfer logical `@l0` / lights-out `autopilot` directory bindings (`fractalpus bus directory`):
    ```bash
    fractalpus bus rebind --manifest "<manifest.json>" --parent-cid "<SHIFT_N+1_CID>"
    ```

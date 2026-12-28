@@ -86,6 +86,10 @@ def test_frontmatter_and_truth_hygiene_invariants(skill_name: str) -> None:
             f"{skill_name}/SKILL.md leaked host-local path matching {pattern.pattern}"
         )
 
+    # Rev-82 Autonomic Brain — Zero Babysitting contract across all 8 owned skills
+    assert "autonomic" in text.lower(), f"{skill_name}/SKILL.md must wire Rev-82 autonomic defaults"
+    assert "babysit" in text.lower(), f"{skill_name}/SKILL.md must enforce zero-babysitting posture"
+
 
 def test_blood_skill_holistic_native_s0_contract() -> None:
     text = _read_skill("blood")

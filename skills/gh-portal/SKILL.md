@@ -20,7 +20,8 @@ Pipe wave friction, sanitized `/recover-intent` blueprints, `/exorcise` rescue p
   - `plan_mega_epic`: decomposes messy intent or sanitized `/recover-intent` blueprints into a validated `MegaEpicPlanV1` JSON tree with native sub-issues and disjoint file slices.
   - Uses `deepseek/deepseek-v4.1-flash-1214:floor` (`provider.sort="price"`, **ZERO `max_tokens`**, **ZERO `effort="none"` reasoning caps**, **ZERO artificial `$1`/`$25` USD caps** — never `:nitro`/`sort="throughput"` cost sabotage). Offline deterministic `S0_fallback` is always honestly labeled and never misrepresented as S2 synthesis.
 
-## End-to-End Cross-Organism Pipeline
+## End-to-End Autonomic Cross-Organism Pipeline (Rev 82 — Zero Babysitting)
+`gh-portal` self-triggers across wave friction, CI bottleneck sensors (`ci_bottleneck_sensor`), `/exorcise` rescue plans, and sanitized `/recover-intent` blueprints so the user never babysits manual ticket grooming:
 1. **Sanitized Intake:** Feed `/recover-intent` sanitized blueprints, `/exorcise` rescue slices, or raw wave friction into `fractalpus gh-portal plan --input - --repo <owner/repo> --json`.
 2. **AST Disjointness Check:** Run `fractalpus architect cones` on planned `disjoint_files` to guarantee `#unlimited` conflict-free parallel execution (zero invented `MAX_WORKERS` caps).
 3. **Dry-Run Airlock Preview & Mint:** Inspect scrubbed JSON and argv via `fractalpus gh-portal mint-epic --input - --dry-run --json`, then mint live native GitHub Epics & Sub-Issues (`fractalpus board link` semantics, non-clobbering `replace_parent=False`).

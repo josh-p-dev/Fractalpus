@@ -10,7 +10,7 @@ description: >-
 
 Configure **both** **OpenRouter** (`deepseek/deepseek-v4.1-flash-1214:floor`) and **hosted Jev System-1** (`jev-1.16.0`) — **`[HIGHLY RECOMMENDED]`** together — echo-free across Windows, macOS, and Linux, without leaking secrets into chat, git, or shell history.
 
-Once configured, **Fractalpus automatically lights up** all 6 Jev live hooks and uncapped Embedded S2 `:floor` routing across hooks, SmartScripts (`smartscript.v2`), Auto-Composer, `gh-portal`, `humanizer`, `podcast`, `DeliverableQAGate`, `HyperSquadRunner`, and sleep distillation — with zero-crash offline fail-open fallback if unkeyed or air-gapped.
+Once configured (Rev 82 **Autonomic Brain — Zero Babysitting**), **Fractalpus autonomically self-triggers and routes** across all 6 hosted `jev-1.16.0` live hooks and uncapped OpenRouter `:floor` S2 organs — SmartScripts (`smartscript.v2`), Auto-Composer, `gh-portal`, `humanizer`, `podcast`, `DeliverableQAGate`, `HyperSquadRunner`, and sleep distillation — with zero per-command babysitting and zero-crash offline fail-open fallback if unkeyed or air-gapped.
 
 ## 10-Second Cross-OS Echo-Free Workflow
 

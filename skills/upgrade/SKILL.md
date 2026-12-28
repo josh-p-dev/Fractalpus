@@ -7,7 +7,7 @@ description: >-
 
 # `/upgrade` — `<3m` Canary-Shielded Self-Upgrade & Split-Brain Rescue
 
-**Organism Freshness Law:** Fractalpus must **NEVER** run generations behind its own `main` source code or suffer multi-Python / stale-MCP split-brain (`broken installations shadowing working interpreters`). Run canary-shielded self-upgrade so every local Python interpreter, plugin installation, `fractalpus-native` Blood binary, MCP server, and SmartScript stays in verified lockstep.
+**Organism Freshness Law (Rev 82 Autonomic Brain — Zero Babysitting):** Fractalpus must **NEVER** run generations behind its own `main` source code or suffer multi-Python / stale-MCP split-brain (`broken installations shadowing working interpreters`). Self-upgrade defaults are autonomic and self-healing — monotonic anti-downgrade protection, automatic A/B `python -I -S -B` 5/5 canary rollback on fault, automatic shadow-plugin eviction, multi-Python sync, stale MCP PID recycling, SmartScript canary healing, and `verify-live-release` gating keep every organ in verified lockstep without manual babysitting.
 
 ## 1. Check Current State & Preview (Read-Only)
 

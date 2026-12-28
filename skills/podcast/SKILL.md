@@ -27,7 +27,8 @@ Compose Fractalpus's handwritten specialist roles before writing a single word o
 - **macOS Apple Silicon:** Ranks `mlx_audio` Metal GPU (`mlx.core.metal`, `rank 4`, `FRACTALPUS_KOKORO_MLX_MODEL`) -> PyTorch `mps` (`PYTORCH_ENABLE_MPS_FALLBACK=1`, `rank 3`) -> `kokoro_onnx` (`FRACTALPUS_KOKORO_ONNX_MODEL` + `FRACTALPUS_KOKORO_ONNX_VOICES`), automatically discovering Homebrew/local binaries (`/opt/homebrew/bin`, `/usr/local/bin`) and `libespeak-ng.dylib`.
 - **Overrides:** Honors `FRACTALPUS_KOKORO_PYTHON`, active virtualenvs, Conda/Miniforge/Mamba envs, `uv`/`pipx` tools, and `pyenv`. Govern `--workers` by real VRAM/RAM headroom, never arbitrary caps.
 
-## End-to-End Workflow (`fractalpus podcast` + `deliverable-qa`)
+## End-to-End Autonomic Workflow (`fractalpus podcast` + `deliverable-qa` — Rev 82 Zero Babysitting)
+`fractalpus podcast produce` wires the full autonomic showrunner loop — auto-discovering the strongest CUDA/Apple Silicon Kokoro runtime, auto-chunking cues & checkpoint-resuming chapters, auto-running `ProseSlopAuditor` targeted repair + full-episode chunked hosted `jev-1.16.0` grounding + EBU R128 mastering + fail-closed verification — so only verified, Founder-ready episodes surface for L0 personal readback:
 
 ```bash
 # 1. Deep-probe GPU / Apple Silicon Kokoro runtime + ffmpeg/ffprobe

@@ -10,7 +10,8 @@ description: >-
 
 Awaken any writable repository in `<3s` with spotless `git status`, full 4-System Yin-Yang cross-wiring, Rev-80 Helium-First Lean Gearing, and default-ON Ghost Hands privacy rails — without duplicating plugin prose (`pcp/base.md`, `rules/AGENTS.md` stay canonical).
 
-## Zero-Touch Day-0 Awakening (`<3s`, Spotless `git status`)
+## Zero-Touch Day-0 Awakening (`<3s`, Spotless `git status` — Rev 82 Autonomic Brain, Zero Babysitting)
+Day-0 Awakening wires Fractalpus's **Autonomic Brain** defaults (`adaptive_routing.mode: "active"`, `gear_state.auto_transmission: true`, `autopilot.enabled: true`, Push-First Comms v2, self-triggering `$0` SmartScripts, and proactive brownfield detection) so the user never has to babysit or manually pilot Fractalpus:
 ```bash
 fractalpus init --auto                                    # <3s stack-aware bootstrap via `fractalpus stack-profile`
 python -B -m fractalpus.octopus_bootstrap.day0 --repo . --json

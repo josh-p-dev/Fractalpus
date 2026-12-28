@@ -65,24 +65,32 @@ def _is_injected_codex_context(text: str) -> bool:
     return any(stripped.startswith(prefix) for prefix in _INJECTED_CONTEXT_PREFIXES)
 
 
+def _is_absolute_workspace_path(raw: str) -> bool:
+    cleaned = raw.strip().strip("\"'")
+    if not cleaned:
+        return False
+    return Path(cleaned).is_absolute() or bool(re.match(r"^[A-Za-z]:[\\/]", cleaned))
+
+
 def _extract_session_cwds(records: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Extract authoritative session cwd ONLY from ``session_meta`` / ``turn_context`` records.
+
+    NEVER trusts ``<cwd>`` tags or paths quoted inside user or assistant message text.
+    """
     cwds: list[str] = []
     for rec in records:
-        for key in ("cwd", "workspace", "workspace_root", "repo_root"):
-            val = rec.get(key)
-            if isinstance(val, str) and val.strip():
-                cwds.append(val.strip())
-        payload = rec.get("payload")
-        if isinstance(payload, Mapping):
+        rec_type = str(rec.get("type") or "").strip().lower()
+        if rec_type in ("session_meta", "turn_context", "metadata"):
             for key in ("cwd", "workspace", "workspace_root", "repo_root"):
-                val = payload.get(key)
-                if isinstance(val, str) and val.strip():
+                val = rec.get(key)
+                if isinstance(val, str) and _is_absolute_workspace_path(val):
                     cwds.append(val.strip())
-            text = _extract_codex_content_text(payload.get("content"))
-            if text:
-                for m in _ENV_CONTEXT_CWD_RE.findall(text):
-                    if m.strip():
-                        cwds.append(m.strip())
+            payload = rec.get("payload")
+            if isinstance(payload, Mapping):
+                for key in ("cwd", "workspace", "workspace_root", "repo_root"):
+                    val = payload.get(key)
+                    if isinstance(val, str) and _is_absolute_workspace_path(val):
+                        cwds.append(val.strip())
     return cwds
 
 
@@ -155,21 +163,46 @@ def _harvest_codex_session_file(
                 break
 
     found: list[HarvestedPromptV1] = []
-    seen_texts_in_session: set[str] = set()
+    # Track current active turn_context cwd and deduplicate ONLY equivalent event representations
+    # (same timestamp + same text, or adjacent response_item/event_msg pair) — NEVER collapse A -> B -> A!
+    active_cwd: str | None = cwds[0]
+    last_emitted_sig: tuple[str, str] | None = None
+    emitted_ts_text: set[tuple[str, str]] = set()
     for rec in records:
+        rec_type = str(rec.get("type") or "").strip().lower()
+        if rec_type in ("session_meta", "turn_context"):
+            payload = rec.get("payload")
+            if isinstance(payload, Mapping):
+                new_cwd = payload.get("cwd") or payload.get("workspace")
+                if isinstance(new_cwd, str) and _is_absolute_workspace_path(new_cwd):
+                    active_cwd = new_cwd.strip()
+            continue
+
+        if active_cwd is not None and not path_belongs_to_repo(active_cwd, resolved_root):
+            continue
+
         text = _extract_session_user_turn(rec)
         if not text or is_automated_or_boilerplate_prompt(text):
             continue
-        # Codex often emits both response_item(user) and event_msg(user_message) for the same turn.
-        norm_key = " ".join(text.split())
-        if norm_key in seen_texts_in_session:
-            continue
-        seen_texts_in_session.add(norm_key)
 
         ts = normalize_timestamp_utc(
             rec.get("timestamp") or rec.get("timestamp_utc") or rec.get("ts"),
             fallback_mtime=mtime,
         )
+        norm_text = " ".join(text.split())
+        ts_sig = (ts, norm_text)
+        # Skip only if identical timestamp+text OR immediately adjacent mirror of response_item <-> event_msg
+        if ts_sig in emitted_ts_text:
+            continue
+        if (
+            last_emitted_sig is not None
+            and last_emitted_sig[1] == norm_text
+            and last_emitted_sig[0] != rec_type
+        ):
+            continue
+        emitted_ts_text.add(ts_sig)
+        last_emitted_sig = (rec_type, norm_text)
+
         pid = make_prompt_id("codex_cli", session_id, ts, text)
         found.append(
             HarvestedPromptV1(

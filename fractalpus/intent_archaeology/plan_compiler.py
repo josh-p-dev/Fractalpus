@@ -32,6 +32,7 @@ from fractalpus.architect.wave_partitioner import (
 )
 from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
 from fractalpus.intent_archaeology.airgap import (
+    AirgapViolationError,
     assert_public_plan_airgap,
     ensure_airgap_exclude,
     resolve_airgap_dir,
@@ -44,12 +45,15 @@ from fractalpus.intent_archaeology.audit_pipeline import (
     VerdictState,
     _atomic_write_json,
     _atomic_write_text,
+    _normalize_repo_rel_path,
     chunk_prompts_lossless,
     load_prompts_corpus,
     render_intent_gap_report,
+    verify_audit_receipts,
 )
 
 ACTION_PLAN_FILENAME = "ACTION_PLAN.json"
+BOARD_APPLY_PLAN_FILENAME = "BOARD_APPLY_PLAN.json"
 EXECUTION_WAVE_MANIFEST_FILENAME = "MANIFEST_EXECUTION_WAVE.json"
 DEFAULT_SNIPER_MAX_FILES = 20
 
@@ -146,10 +150,13 @@ def _render_execution_lane_brief(
     return "\n".join(lines)
 
 
-def _normalize_target_file(raw: str) -> str:
-    cleaned = str(raw or "").replace("\\", "/").strip().lstrip("./")
-    if not cleaned or cleaned.startswith("/") or ".." in Path(cleaned).parts:
-        return ""
+def _normalize_target_file(raw: str, repo_root: Path) -> str:
+    cleaned = _normalize_repo_rel_path(raw)
+    if not cleaned:
+        raise ValueError(f"Empty target_file entry: {raw!r}")
+    resolved = (repo_root / cleaned).resolve()
+    if not resolved.is_relative_to(repo_root):
+        raise ValueError(f"Target file escapes repo_root: {raw!r}")
     return cleaned
 
 
@@ -205,12 +212,37 @@ def compile_intent_action_plan(
             )
         resolved_audit = json.loads(src_path.read_text(encoding="utf-8-sig"))
 
+    if resolved_audit.get("ok") is False:
+        raise ValueError(
+            f"Refusing to compile plan from failed audit: {resolved_audit.get('error') or 'ok=False'}"
+        )
+
+    audit_cov = resolved_audit.get("coverage") if isinstance(resolved_audit.get("coverage"), Mapping) else {}
+    claimed_total = int(audit_cov.get("total_records") or 0)
+    if claimed_total > 0 and not typed_prompts:
+        raise AirgapViolationError(
+            f"Refusing to compile plan without raw prompt corpus: audit claims {claimed_total} record(s) "
+            "but local corpus is empty/missing, preventing public airgap leak verification."
+        )
+    if claimed_total > 0 and len(typed_prompts) < claimed_total:
+        raise AirgapViolationError(
+            f"Corpus mismatch: audit claims {claimed_total} record(s) but only {len(typed_prompts)} loaded."
+        )
+
     all_reqs: list[RecoveredRequirementV1] = []
     for item in resolved_audit.get("requirements") or ():
         if isinstance(item, RecoveredRequirementV1):
             all_reqs.append(item)
         elif isinstance(item, Mapping):
             all_reqs.append(RecoveredRequirementV1.from_dict(item))
+
+    # Fail-closed evidence receipt verification before compiling any plan
+    receipt_check = verify_audit_receipts(root, all_reqs)
+    if not receipt_check["all_receipts_verified"]:
+        raise ValueError(
+            "Refusing to compile plan with unverified file:line receipts: "
+            + json.dumps(receipt_check["unverified_details"][:3])
+        )
 
     actionable_reqs = [r for r in all_reqs if r.verdict in ACTIONABLE_VERDICTS]
     realized_reqs = [r for r in all_reqs if r.verdict == VerdictState.REALIZED_LIVE]
@@ -226,37 +258,27 @@ def compile_intent_action_plan(
             if rp not in rejected_paths:
                 rejected_paths.append(rp)
 
-    # Gather target files per requirement (split existing vs net-new files)
+    # Gather target files per requirement (split existing vs net-new files; reject fileless/escapes)
     existing_targets: list[str] = []
     net_new_targets: list[str] = []
     file_to_reqs: dict[str, list[RecoveredRequirementV1]] = {}
-    fileless_reqs: list[RecoveredRequirementV1] = []
 
     for req in actionable_reqs:
-        valid_files: list[str] = []
+        if not req.target_files:
+            raise ValueError(
+                f"Actionable requirement '{req.req_id}' ({req.verdict.value}) is missing explicit target_files; "
+                "refusing to invent synthetic module paths."
+            )
         for raw_f in req.target_files:
-            norm_f = _normalize_target_file(raw_f)
-            if not norm_f:
-                continue
-            valid_files.append(norm_f)
+            norm_f = _normalize_target_file(raw_f, root)
             file_to_reqs.setdefault(norm_f, []).append(req)
             disk_path = (root / norm_f).resolve()
-            if disk_path.is_relative_to(root) and disk_path.is_file():
+            if disk_path.is_file():
                 if norm_f not in existing_targets:
                     existing_targets.append(norm_f)
             else:
                 if norm_f not in net_new_targets:
                     net_new_targets.append(norm_f)
-        if not valid_files:
-            fileless_reqs.append(req)
-
-    # Assign deterministic placeholder module path for fileless DROPPED/REPEATED_FRICTION items
-    for req in fileless_reqs:
-        slug = _SUBSYSTEM_SLUG_RE.sub("_", req.req_id.lower()).strip("_") or "gap"
-        synth_path = f"recovered_gaps/{slug}.py"
-        file_to_reqs.setdefault(synth_path, []).append(req)
-        if synth_path not in net_new_targets:
-            net_new_targets.append(synth_path)
 
     all_target_files = sorted(set(existing_targets) | set(net_new_targets))
     subsystems = sorted({_subsystem_bucket(f) for f in all_target_files})
@@ -290,7 +312,13 @@ def compile_intent_action_plan(
             emit_ledger=False,
             prefer_native=False,
         )
-        cone_audit = dict(architect_wave.get("stage2_cone_audit") or cone_audit)
+        raw_cone = architect_wave.get("stage2_cone_audit")
+        if not isinstance(raw_cone, Mapping) or raw_cone.get("safe_for_parallel_dispatch") is not True:
+            raise ValueError(
+                "Fail-closed AST conflict cone gate rejected parallel dispatch: "
+                f"safe_for_parallel_dispatch={raw_cone.get('safe_for_parallel_dispatch') if isinstance(raw_cone, Mapping) else None!r}"
+            )
+        cone_audit = dict(raw_cone)
         for ln in [
             *(architect_wave.get("stage0_strangler_lanes") or ()),
             *(architect_wave.get("micro_lanes") or ()),
@@ -453,6 +481,46 @@ def compile_intent_action_plan(
         typed_prompts,
     )
 
+    # Compute ordered dependency stages so dependent lanes never launch concurrently
+    stage0_slots = [c["slot"] for c in bus_conversations if not c.get("depends_on")]
+    dependent_slots = [c["slot"] for c in bus_conversations if c.get("depends_on")]
+    execution_stages: list[dict[str, Any]] = []
+    if stage0_slots:
+        execution_stages.append({"stage": 0, "slots": stage0_slots})
+    if dependent_slots:
+        execution_stages.append({"stage": 1, "slots": dependent_slots, "depends_on_stage": 0})
+
+    # Build board apply-plan schema compatible with `fractalpus board apply-plan --file`
+    board_sub_issues: list[dict[str, Any]] = []
+    for pl in public_lanes:
+        board_sub_issues.append({
+            "key": pl["slot"],
+            "title": pl["title"],
+            "body": (
+                f"Recovered intent execution lane (`{pl['slot']}`)\n\n"
+                f"- Owned globs: {', '.join(pl['owned_globs'])}\n"
+                f"- Requirement IDs: {', '.join(pl['requirement_ids'])}\n"
+            ),
+            "status": "ready",
+            "labels": ["type:feature", f"level:{pl['level']}", "status:ready"],
+            "owned_globs": list(pl["owned_globs"]),
+        })
+    epic_obj: dict[str, Any] = {
+        "key": f"recover_intent_{run_id}",
+        "title": "Recover-Intent Execution Wave",
+        "status": "ready",
+        "labels": ["type:epic", "level:L0", "status:ready"],
+        "sub_issues": board_sub_issues,
+    }
+    if epic_issue is not None and str(epic_issue).strip().lstrip("#").isdigit():
+        epic_obj["existing_issue"] = int(str(epic_issue).strip().lstrip("#"))
+    board_apply_plan: dict[str, Any] = {
+        "schema_version": "1.0",
+        "epics": [epic_obj] if board_sub_issues else [],
+        "standalone_issues": [],
+    }
+    assert_public_plan_airgap(board_apply_plan, typed_prompts)
+
     execution_manifest: dict[str, Any] = {
         "schema_version": BUS_MANIFEST_SCHEMA_VERSION,
         "run_id": run_id,
@@ -468,6 +536,7 @@ def compile_intent_action_plan(
             "overlap_count": 0,
             "public_airgap_verified": True,
             "coverage": coverage_dict,
+            "execution_stages": execution_stages,
         },
         "tags": ["recover-intent", "execution-wave", topology_mode],
         "conversations": bus_conversations,
@@ -476,6 +545,7 @@ def compile_intent_action_plan(
         execution_manifest["epic_issue"] = int(str(epic_issue).strip().lstrip("#"))
 
     action_plan_path = airgap_dir / ACTION_PLAN_FILENAME
+    board_plan_path = airgap_dir / BOARD_APPLY_PLAN_FILENAME
     manifest_path = airgap_dir / EXECUTION_WAVE_MANIFEST_FILENAME
     report_md_path = airgap_dir / INTENT_GAP_REPORT_FILENAME
 
@@ -485,6 +555,7 @@ def compile_intent_action_plan(
             bp = Path(conv["brief_file"])
             written["briefs"].append(_atomic_write_text(bp, conv["brief_markdown"]))
         written["action_plan"] = _atomic_write_json(action_plan_path, action_plan)
+        written["board_apply_plan"] = _atomic_write_json(board_plan_path, board_apply_plan)
         written["manifest"] = _atomic_write_json(manifest_path, execution_manifest)
 
         # Re-render INTENT_GAP_REPORT.md with exact wave launch plan
@@ -509,9 +580,11 @@ def compile_intent_action_plan(
         "airgap_lock": lock_receipt.to_dict(),
         "public_airgap_verdict": airgap_verdict.to_dict(),
         "action_plan_path": action_plan_path.as_posix(),
+        "board_apply_plan_path": board_plan_path.as_posix(),
         "manifest_path": manifest_path.as_posix(),
         "report_md_path": report_md_path.as_posix(),
         "action_plan": action_plan,
+        "board_apply_plan": board_apply_plan,
         "execution_manifest": execution_manifest,
         "written_artifacts": written,
     }

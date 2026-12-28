@@ -101,12 +101,19 @@ def _extract_claude_user_text(rec: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _is_absolute_workspace_path(raw: str) -> bool:
+    cleaned = raw.strip().strip("\"'")
+    if not cleaned:
+        return False
+    return Path(cleaned).is_absolute() or bool(re.match(r"^[A-Za-z]:[\\/]", cleaned))
+
+
 def _session_cwds(records: Sequence[Mapping[str, Any]]) -> list[str]:
     cwds: list[str] = []
     for rec in records:
         for key in ("cwd", "projectPath", "project_path", "repo_root", "workspace", "workspace_root"):
             val = rec.get(key)
-            if isinstance(val, str) and val.strip():
+            if isinstance(val, str) and _is_absolute_workspace_path(val):
                 cwds.append(val.strip())
     return cwds
 
@@ -163,16 +170,11 @@ def harvest_claude_code(
                     records.append(obj)
 
             cwds = _session_cwds(records)
-            if cwds:
-                # Authoritative check: if session records declare cwd/projectPath, it MUST match repo_root.
-                if not any(path_belongs_to_repo(c, resolved_root) for c in cwds):
-                    skipped_other_repo_sessions += 1
-                    continue
-            else:
-                # Fallback ONLY when records omit cwd entirely: require exact encoded repo slug dir.
-                if not _dir_slug_matches_repo(jsonl_path, resolved_root):
-                    skipped_other_repo_sessions += 1
-                    continue
+            # Require authoritative absolute cwd/projectPath metadata (reject ambiguous slug-only sessions
+            # and sessions belonging to foreign workspaces).
+            if not cwds or not any(path_belongs_to_repo(c, resolved_root) for c in cwds):
+                skipped_other_repo_sessions += 1
+                continue
 
             matching_sessions += 1
             session_id = str(
@@ -180,10 +182,14 @@ def harvest_claude_code(
                 or jsonl_path.stem
             )
 
+            session_has_foreign_cwd = any(not path_belongs_to_repo(c, resolved_root) for c in cwds)
             for rec in records:
-                # If an individual record carries a cwd pointing elsewhere, skip that turn too.
-                rec_cwd = rec.get("cwd") or rec.get("projectPath")
-                if isinstance(rec_cwd, str) and rec_cwd.strip() and not path_belongs_to_repo(rec_cwd, resolved_root):
+                rec_cwds = _session_cwds([rec])
+                if rec_cwds:
+                    if any(not path_belongs_to_repo(c, resolved_root) for c in rec_cwds):
+                        continue
+                elif session_has_foreign_cwd:
+                    # In a mixed-workspace session, skip turns lacking explicit target cwd.
                     continue
                 text = _extract_claude_user_text(rec)
                 if not text or is_automated_or_boilerplate_prompt(text):

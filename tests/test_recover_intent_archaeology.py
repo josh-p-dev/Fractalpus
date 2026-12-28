@@ -28,6 +28,7 @@ from fractalpus.intent_archaeology.audit_pipeline import (
     RecoveredRequirementV1,
     VerdictState,
     chunk_prompts_lossless,
+    load_prompts_corpus,
     run_audit_pipeline,
     verify_audit_receipts,
     write_prompts_corpus,
@@ -875,4 +876,189 @@ def test_autonomic_unmined_intent_detector_fast_and_accurate(
     assert out["ok"] is True
     assert out["should_trigger"] is True
     assert "claude_code" in out["harnesses_detected"]
+
+
+def test_pass1_astra_regressions_cross_repo_json_creds_u2028_and_fail_closed_gates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target_repo = _init_git_repo(tmp_path / "hardened_app")
+    foreign_repo = tmp_path / "foreign_app"
+    foreign_repo.mkdir()
+
+    # 1. Cross-repo contamination: user message quoting target <cwd> or Active Workspaces MUST NOT admit foreign sessions
+    codex_root = tmp_path / "codex_spoof"
+    sess_dir = codex_root / "sessions" / "2026" / "05" / "06"
+    sess_dir.mkdir(parents=True)
+    (sess_dir / "foreign_spoof.jsonl").write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "foreign-1", "cwd": str(foreign_repo)}}) + "\n"
+        + json.dumps({
+            "type": "response_item",
+            "timestamp": "2026-05-06T10:00:00Z",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": f"Look at <cwd>{target_repo}</cwd> SPOOFED_CODEX_PROMPT"}],
+            },
+        }) + "\n",
+        encoding="utf-8",
+    )
+    # Valid target Codex session with repeated A -> B -> A human turns MUST preserve all 3 turns
+    (sess_dir / "target_aba.jsonl").write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "target-aba", "cwd": str(target_repo)}}) + "\n"
+        + json.dumps({"type": "event_msg", "timestamp": "2026-05-06T11:00:00Z", "payload": {"type": "user_message", "message": "Fix parser edge case"}}) + "\n"
+        + json.dumps({"type": "event_msg", "timestamp": "2026-05-06T11:05:00Z", "payload": {"type": "user_message", "message": "Now add negative tests"}}) + "\n"
+        + json.dumps({"type": "event_msg", "timestamp": "2026-05-06T11:10:00Z", "payload": {"type": "user_message", "message": "Fix parser edge case"}}) + "\n",
+        encoding="utf-8",
+    )
+
+    ag_root = tmp_path / "ag_spoof"
+    ag_foreign = ag_root / "conv-foreign-spoof" / ".system_generated" / "logs"
+    ag_foreign.mkdir(parents=True)
+    (ag_foreign / "transcript.jsonl").write_text(
+        json.dumps({"role": "system", "cwd": str(foreign_repo), "content": "foreign workspace"}) + "\n"
+        + json.dumps({"role": "user", "timestamp": "2026-05-06T10:00:00Z", "content": f"Active Workspaces:\n- {target_repo}\nSPOOFED_AG_PROMPT"}) + "\n",
+        encoding="utf-8",
+    )
+
+    # Slug-only Claude session without authoritative cwd MUST be rejected
+    claude_root = tmp_path / "claude_slug_only"
+    slug_dir = claude_root / encode_claude_project_slug(target_repo)
+    slug_dir.mkdir(parents=True)
+    (slug_dir / "no_cwd.jsonl").write_text(
+        json.dumps({"type": "user", "sessionId": "slug-only", "timestamp": "2026-05-06T10:00:00Z", "message": {"role": "user", "content": "SLUG_ONLY_MUST_NOT_ADMIT"}}) + "\n",
+        encoding="utf-8",
+    )
+
+    res = harvest_repo_prompts(
+        target_repo,
+        sources=("auto",),
+        extra_roots={"codex_cli": codex_root, "antigravity": ag_root, "claude_code": claude_root},
+        scrub=True,
+    )
+    texts = [p.text for p in res.prompts]
+    assert texts == ["Fix parser edge case", "Now add negative tests", "Fix parser edge case"]
+
+    # 2. Quoted JSON credentials MUST be scrubbed and rejected by public airgap gate
+    json_cred = '{"password": "' + 'synthetic_pass_987654' + '"}'
+    scrubbed_json, red_cnt = scrub_secrets_and_paths(json_cred)
+    assert red_cnt >= 1
+    assert "synthetic_pass_987654" not in scrubbed_json
+    v_cred = verify_public_plan_airgap({"payload": json_cred}, ())
+    assert not v_cred.ok
+    assert any(v.code == "SECRET_LEAK" for v in v_cred.violations)
+
+    # 3. U+2028 line separator inside JSONL MUST NOT split/lose records; malformed JSONL MUST raise ValueError
+    u2028_prompts = [
+        HarvestedPromptV1("ag:u1", "antigravity", "s1", "2026-05-06T12:00:00Z", "line one\u2028line two", 17),
+        HarvestedPromptV1("ag:u2", "antigravity", "s1", "2026-05-06T12:01:00Z", "second record", 13),
+    ]
+    corpus_path, _ = write_prompts_corpus(target_repo, u2028_prompts)
+    reloaded = load_prompts_corpus(target_repo)
+    assert len(reloaded) == 2
+    assert reloaded[0].text == "line one\u2028line two"
+
+    # Malformed line fails closed
+    corpus_path.write_text(corpus_path.read_text(encoding="utf-8") + "{not-valid-json\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Malformed JSONL"):
+        load_prompts_corpus(target_repo)
+    # Restore valid corpus for subsequent plan checks
+    write_prompts_corpus(target_repo, u2028_prompts)
+
+    # 4. Plan compiler fail-closed checks: failed audit, missing receipts, traversal, dotfiles, fileless gap
+    with pytest.raises(ValueError, match="failed audit"):
+        compile_intent_action_plan(target_repo, audit_payload={"ok": False, "error": "boom", "coverage": {"total_records": 2}})
+
+    with pytest.raises(AirgapViolationError, match="without raw prompt corpus"):
+        compile_intent_action_plan(
+            target_repo,
+            audit_payload={"ok": True, "coverage": {"total_records": 2}, "requirements": []},
+            raw_prompts=[],
+        )
+
+    with pytest.raises(ValueError, match="unverified file:line receipts"):
+        compile_intent_action_plan(
+            target_repo,
+            audit_payload={
+                "ok": True,
+                "coverage": {"total_records": 2},
+                "requirements": [{
+                    "req_id": "req-no-receipt",
+                    "title": "Hollowed auth",
+                    "summary": "Missing receipts.",
+                    "verdict": "HOLLOWED_OUT",
+                    "target_files": ["src/auth.py"],
+                }],
+            },
+        )
+
+    with pytest.raises(ValueError, match="Path traversal"):
+        compile_intent_action_plan(
+            target_repo,
+            audit_payload={
+                "ok": True,
+                "coverage": {"total_records": 2},
+                "requirements": [{
+                    "req_id": "req-escape",
+                    "title": "Escape target",
+                    "summary": "Bad path.",
+                    "verdict": "DROPPED",
+                    "target_files": ["../escape.py"],
+                }],
+            },
+        )
+
+    with pytest.raises(ValueError, match="missing explicit target_files"):
+        compile_intent_action_plan(
+            target_repo,
+            audit_payload={
+                "ok": True,
+                "coverage": {"total_records": 2},
+                "requirements": [{
+                    "req_id": "req-fileless",
+                    "title": "No target files",
+                    "summary": "Missing explicit files.",
+                    "verdict": "DROPPED",
+                    "target_files": [],
+                }],
+            },
+        )
+
+    # Dotfile target (e.g. .config/settings.toml) MUST be preserved verbatim (never stripped to config/...)
+    dotfile_plan = compile_intent_action_plan(
+        target_repo,
+        audit_payload={
+            "ok": True,
+            "coverage": {"total_records": 2},
+            "requirements": [{
+                "req_id": "req-dotcfg",
+                "title": "Add dotfile config",
+                "summary": "Add repository settings file.",
+                "verdict": "DROPPED",
+                "target_files": [".config/settings.toml"],
+            }],
+        },
+        dry_run=True,
+    )
+    assert dotfile_plan["action_plan"]["lanes"][0]["files"] == [".config/settings.toml"]
+    assert dotfile_plan["board_apply_plan"]["epics"][0]["sub_issues"][0]["owned_globs"]
+
+    # 5. Tracking audit_report.json under .ops/intent_archaeology/ MUST fail closed
+    audit_tracked = target_repo / ".ops" / "intent_archaeology" / "audit_report.json"
+    audit_tracked.write_text("{}\n", encoding="utf-8")
+    assert _git(target_repo, "add", "-f", str(audit_tracked.relative_to(target_repo))).returncode == 0
+    with pytest.raises(AirgapViolationError, match="tracked by git"):
+        ensure_airgap_exclude(target_repo)
+    assert _git(target_repo, "rm", "--cached", "-f", str(audit_tracked.relative_to(target_repo))).returncode == 0
+
+    # 6. Auto mode without OpenRouter key degrades honestly to dyad_manifest_ready (no fake regex S2)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY_FILE", raising=False)
+    monkeypatch.setattr("fractalpus.intent_archaeology.audit_pipeline.resolve_openrouter_key", lambda **_kw: None)
+    auto_audit = run_audit_pipeline(target_repo, mode="auto")
+    assert auto_audit["ok"] is True
+    assert auto_audit["mode_executed"] == "dyad_manifest_ready"
+    assert auto_audit["s2_executed"] is False
+    assert auto_audit["s2_status"] == "openrouter_key_missing"
+
 

@@ -72,33 +72,50 @@ def _extract_content_text(content: Any) -> str:
     return ""
 
 
-def _extract_workspace_paths_from_record(rec: Mapping[str, Any]) -> list[str]:
+def _is_authoritative_workspace_record(rec: Mapping[str, Any]) -> bool:
+    role = str(rec.get("role") or rec.get("sender") or rec.get("author") or "").strip().lower()
+    rec_type = str(rec.get("type") or rec.get("kind") or rec.get("event") or "").strip().lower()
+    if role in ("user", "human", "assistant", "model", "tool"):
+        return False
+    return role in ("system", "developer", "") or rec_type in ("system", "metadata", "session_meta", "context")
+
+
+def _is_absolute_workspace_path(raw: str) -> bool:
+    cleaned = raw.strip().strip("\"'")
+    if not cleaned:
+        return False
+    return Path(cleaned).is_absolute() or bool(re.match(r"^[A-Za-z]:[\\/]", cleaned))
+
+
+def _extract_workspace_paths_from_record(rec: Mapping[str, Any], *, allow_text_scan: bool = False) -> list[str]:
     paths: list[str] = []
     for key in ("workspace", "workspace_root", "repo_root", "cwd", "project_root", "working_directory"):
         val = rec.get(key)
-        if isinstance(val, str) and val.strip():
+        if isinstance(val, str) and _is_absolute_workspace_path(val):
             paths.append(val.strip())
     for list_key in ("workspaces", "active_workspaces", "workspace_roots"):
         val = rec.get(list_key)
         if isinstance(val, list):
             for item in val:
-                if isinstance(item, str) and item.strip():
+                if isinstance(item, str) and _is_absolute_workspace_path(item):
                     paths.append(item.strip())
     meta = rec.get("metadata")
     if isinstance(meta, Mapping):
-        paths.extend(_extract_workspace_paths_from_record(meta))
+        paths.extend(_extract_workspace_paths_from_record(meta, allow_text_scan=False))
 
-    raw_text = _extract_content_text(rec.get("content") or rec.get("text") or rec.get("message"))
-    if raw_text:
-        for block in _ACTIVE_WORKSPACES_RE.findall(raw_text):
-            for line in block.splitlines():
-                cleaned = line.strip().lstrip("-").strip()
-                if cleaned:
+    # ONLY scan system/context text for Active Workspaces / CWD — NEVER user or assistant turns!
+    if allow_text_scan and _is_authoritative_workspace_record(rec):
+        raw_text = _extract_content_text(rec.get("content") or rec.get("text") or rec.get("message"))
+        if raw_text:
+            for block in _ACTIVE_WORKSPACES_RE.findall(raw_text):
+                for line in block.splitlines():
+                    cleaned = line.strip().lstrip("-").strip()
+                    if _is_absolute_workspace_path(cleaned):
+                        paths.append(cleaned)
+            for m in _CWD_LINE_RE.findall(raw_text):
+                cleaned = m.strip()
+                if _is_absolute_workspace_path(cleaned):
                     paths.append(cleaned)
-        for m in _CWD_LINE_RE.findall(raw_text):
-            cleaned = m.strip()
-            if cleaned:
-                paths.append(cleaned)
     return paths
 
 
@@ -217,10 +234,14 @@ def harvest_antigravity(
                     continue
                 if isinstance(obj, dict):
                     records.append(obj)
-                    workspace_candidates.extend(_extract_workspace_paths_from_record(obj))
+                    if _is_authoritative_workspace_record(obj):
+                        workspace_candidates.extend(_extract_workspace_paths_from_record(obj, allow_text_scan=True))
 
-            if not workspace_candidates or not any(
-                path_belongs_to_repo(cand, resolved_root) for cand in workspace_candidates
+            # Authoritative session ownership: at least one workspace matches AND no conflicting foreign workspace
+            if (
+                not workspace_candidates
+                or not any(path_belongs_to_repo(cand, resolved_root) for cand in workspace_candidates)
+                or any(not path_belongs_to_repo(cand, resolved_root) for cand in workspace_candidates)
             ):
                 skipped_other_repo_sessions += 1
                 continue
@@ -228,6 +249,10 @@ def harvest_antigravity(
             matching_sessions += 1
             for rec in records:
                 if not _is_direct_human_turn(rec):
+                    continue
+                # Reject turn if per-record workspace metadata conflicts with target repo
+                rec_paths = _extract_workspace_paths_from_record(rec, allow_text_scan=False)
+                if rec_paths and any(not path_belongs_to_repo(p, resolved_root) for p in rec_paths):
                     continue
                 raw_payload = rec.get("content")
                 if raw_payload is None:

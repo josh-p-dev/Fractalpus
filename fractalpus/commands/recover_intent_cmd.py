@@ -22,6 +22,8 @@ from fractalpus.intent_archaeology.airgap import (
     assert_public_plan_airgap,
 )
 from fractalpus.intent_archaeology.audit_pipeline import (
+    _atomic_write_json,
+    chunk_prompts_lossless,
     load_prompts_corpus,
     run_audit_pipeline,
     write_prompts_corpus,
@@ -144,7 +146,27 @@ def _run_plan(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
 
 def _dispatch_bus_launch(manifest_path: str, *, repo_root: Path, parent_cid: str) -> dict[str, Any]:
-    cmd = [sys.executable, "-B", "-m", "fractalpus.cli", "bus", "launch", "--manifest", manifest_path]
+    """Launch ONLY dependency-ready Stage-0 conversations (never racing dependent lanes)."""
+    manifest_file = Path(manifest_path)
+    launch_target = manifest_path
+    deferred_slots: list[str] = []
+    if manifest_file.is_file():
+        loaded = json.loads(manifest_file.read_text(encoding="utf-8-sig"))
+        convs = loaded.get("conversations") if isinstance(loaded, dict) else None
+        if isinstance(convs, list):
+            ready = [c for c in convs if isinstance(c, dict) and not (c.get("depends_on") or ())]
+            deferred_slots = [
+                str(c.get("slot") or "")
+                for c in convs
+                if isinstance(c, dict) and bool(c.get("depends_on"))
+            ]
+            if deferred_slots and ready:
+                stage0_path = manifest_file.with_name(manifest_file.stem + ".stage0.json")
+                stage0_manifest = {**loaded, "conversations": ready}
+                _atomic_write_json(stage0_path, stage0_manifest)
+                launch_target = stage0_path.as_posix()
+
+    cmd = [sys.executable, "-B", "-m", "fractalpus.cli", "bus", "launch", "--manifest", launch_target]
     if parent_cid:
         cmd.extend(["--parent-cid", parent_cid])
     proc = subprocess.run(
@@ -159,6 +181,8 @@ def _dispatch_bus_launch(manifest_path: str, *, repo_root: Path, parent_cid: str
     )
     return {
         "executed": True,
+        "manifest_launched": launch_target,
+        "deferred_dependent_slots": deferred_slots,
         "command": cmd,
         "returncode": proc.returncode,
         "stdout": proc.stdout.strip(),
@@ -172,24 +196,57 @@ def _run_orchestrated(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     execute = bool(getattr(args, "execute", False))
     mint_issues = bool(getattr(args, "mint_issues", False))
     parent_cid = str(getattr(args, "parent_cid", "") or "")
+    audit_json_arg = getattr(args, "audit_json", None)
 
-    rc_h, harvest_payload = _run_harvest(args)
-    if rc_h != 0:
-        return rc_h, {"ok": False, "subcommand": "run", "stage": "harvest", "harvest": harvest_payload}
-
-    rc_a, audit_payload = _run_audit(args)
-    if rc_a != 0:
-        return rc_a, {
-            "ok": False,
-            "subcommand": "run",
-            "stage": "audit",
-            "harvest": harvest_payload,
-            "audit": audit_payload,
+    if dry_run:
+        # Side-effect-free preview: harvest in memory without writing corpus/audit/plan files!
+        sources = str(getattr(args, "sources", "auto") or "auto")
+        extra_roots = _build_extra_roots(args)
+        harvest_res = harvest_repo_prompts(
+            repo_root,
+            sources=sources,
+            extra_roots=extra_roots or None,
+            scrub=True,
+        )
+        _chunks, cov = chunk_prompts_lossless(harvest_res.prompts)
+        harvest_payload: dict[str, Any] = {
+            "ok": True,
+            "subcommand": "harvest",
+            "dry_run": True,
+            **harvest_res.to_summary_dict(),
         }
+        if audit_json_arg:
+            audit_payload = json.loads(Path(audit_json_arg).read_text(encoding="utf-8-sig"))
+        else:
+            audit_payload = {
+                "ok": True,
+                "mode_executed": "dyad_manifest_ready",
+                "s2_executed": False,
+                "coverage": cov.to_dict(),
+                "requirements": [],
+                "rejected_paths": [],
+            }
+        raw_prompts_for_gate = list(harvest_res.prompts)
+    else:
+        rc_h, harvest_payload = _run_harvest(args)
+        if rc_h != 0:
+            return rc_h, {"ok": False, "subcommand": "run", "stage": "harvest", "harvest": harvest_payload}
+
+        rc_a, audit_payload = _run_audit(args)
+        if rc_a != 0:
+            return rc_a, {
+                "ok": False,
+                "subcommand": "run",
+                "stage": "audit",
+                "harvest": harvest_payload,
+                "audit": audit_payload,
+            }
+        raw_prompts_for_gate = load_prompts_corpus(repo_root)
 
     plan_result = compile_intent_action_plan(
         repo_root,
         audit_payload=audit_payload,
+        raw_prompts=raw_prompts_for_gate,
         parent_cid=parent_cid,
         epic_issue=getattr(args, "epic_issue", None),
         dry_run=dry_run,
@@ -200,7 +257,8 @@ def _run_orchestrated(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     # Re-verify public airgap fail-closed before minting issues or launching execution wave!
     if mint_issues or execute:
-        assert_public_plan_airgap(plan_result["action_plan"], load_prompts_corpus(repo_root))
+        assert_public_plan_airgap(plan_result["action_plan"], raw_prompts_for_gate)
+        assert_public_plan_airgap(plan_result["board_apply_plan"], raw_prompts_for_gate)
 
     if mint_issues:
         mint_cmd = [
@@ -209,9 +267,10 @@ def _run_orchestrated(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "-m",
             "fractalpus.cli",
             "board",
-            "apply",
-            "--plan",
-            plan_result["action_plan_path"],
+            "apply-plan",
+            "--file",
+            plan_result["board_apply_plan_path"],
+            "--json",
         ]
         if dry_run:
             mint_receipt = {"minted": False, "dry_run": True, "command": mint_cmd}
@@ -235,16 +294,27 @@ def _run_orchestrated(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             }
 
     if execute:
-        manifest_target = (
-            plan_result["manifest_path"]
-            if plan_result["lane_count"] > 0
-            else audit_payload.get("dyad_manifest_path", "")
-        )
-        if dry_run or not manifest_target:
+        if plan_result["lane_count"] > 0:
+            manifest_target = plan_result["manifest_path"]
+        elif audit_payload.get("mode_executed") == "dyad_manifest_ready":
+            manifest_target = str(audit_payload.get("dyad_manifest_path") or "")
+        else:
+            # Completed audit with 0 actionable gaps: do NOT silently substitute the dyad!
+            manifest_target = ""
+
+        if dry_run:
             execution_receipt = {
                 "executed": False,
-                "dry_run": dry_run,
+                "dry_run": True,
                 "manifest_path": manifest_target,
+                "reason": "dry_run" if manifest_target else "no_actionable_gaps",
+            }
+        elif not manifest_target:
+            execution_receipt = {
+                "executed": False,
+                "dry_run": False,
+                "manifest_path": "",
+                "reason": "no_actionable_gaps",
             }
         else:
             execution_receipt = _dispatch_bus_launch(
@@ -254,6 +324,8 @@ def _run_orchestrated(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             )
 
     ok = bool(plan_result.get("ok"))
+    if mint_issues and not dry_run:
+        ok = ok and bool(mint_receipt.get("minted"))
     if execute and not dry_run and execution_receipt.get("executed"):
         ok = ok and execution_receipt.get("returncode") == 0
 
@@ -263,10 +335,11 @@ def _run_orchestrated(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "dry_run": dry_run,
         "harvest": harvest_payload,
         "audit": audit_payload,
-        "plan": {k: v for k, v in plan_result.items() if k not in ("action_plan", "execution_manifest")},
+        "plan": {k: v for k, v in plan_result.items() if k not in ("action_plan", "board_apply_plan", "execution_manifest")},
         "topology_mode": plan_result["topology_mode"],
         "lane_count": plan_result["lane_count"],
         "action_plan_path": plan_result["action_plan_path"],
+        "board_apply_plan_path": plan_result["board_apply_plan_path"],
         "manifest_path": plan_result["manifest_path"],
         "report_md_path": plan_result["report_md_path"],
         "mint_issues": mint_receipt,

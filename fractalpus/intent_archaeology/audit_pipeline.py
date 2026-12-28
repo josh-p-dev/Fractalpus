@@ -79,6 +79,21 @@ ACTIONABLE_VERDICTS: frozenset[VerdictState] = frozenset({
 })
 
 
+def _normalize_repo_rel_path(raw: str) -> str:
+    """Normalize a repo-relative path while preserving dotfiles and rejecting escapes."""
+    cleaned = str(raw or "").replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned:
+        return ""
+    if cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha()):
+        raise ValueError(f"Absolute path not permitted in repo-relative target: {raw!r}")
+    parts = [p for p in cleaned.split("/") if p]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"Path traversal not permitted in repo-relative target: {raw!r}")
+    return "/".join(parts)
+
+
 @dataclass(frozen=True)
 class EvidenceReceiptV1:
     """Concrete codebase receipt (``file:line`` / test / config) backing a verdict."""
@@ -110,7 +125,7 @@ class EvidenceReceiptV1:
         ls = data.get("line_start")
         le = data.get("line_end")
         return cls(
-            file_path=str(data.get("file_path") or "").replace("\\", "/").lstrip("./"),
+            file_path=_normalize_repo_rel_path(str(data.get("file_path") or "")),
             line_start=int(ls) if ls is not None else None,
             line_end=int(le) if le is not None else None,
             receipt_type=str(data.get("receipt_type") or "code"),
@@ -175,7 +190,7 @@ class RecoveredRequirementV1:
             repeat_count=max(1, int(data.get("repeat_count") or 1)),
             prompt_ids=tuple(str(x) for x in (data.get("prompt_ids") or ()) if str(x).strip()),
             target_files=tuple(
-                str(x).replace("\\", "/").lstrip("./")
+                _normalize_repo_rel_path(str(x))
                 for x in (data.get("target_files") or ())
                 if str(x).strip()
             ),
@@ -253,20 +268,30 @@ def write_prompts_corpus(
 
 
 def load_prompts_corpus(repo_root: str | Path) -> list[HarvestedPromptV1]:
-    """Load 100% of harvested prompts from ``.ops/intent_archaeology/prompts_corpus.jsonl``."""
+    """Load 100% of harvested prompts from ``.ops/intent_archaeology/prompts_corpus.jsonl``.
+
+    Iterates physical ``\\n`` lines (preserving Unicode U+2028/U+2029 inside JSON strings)
+    and fails closed on malformed JSONL records instead of silently dropping data.
+    """
     corpus_path = resolve_airgap_dir(repo_root) / CORPUS_FILENAME
     if not corpus_path.is_file():
         return []
     prompts: list[HarvestedPromptV1] = []
-    for line in corpus_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            obj = json.loads(stripped)
-        except ValueError:
-            continue
-        if isinstance(obj, Mapping):
+    with corpus_path.open("r", encoding="utf-8-sig", newline="\n") as fh:
+        for line_no, raw_line in enumerate(fh, start=1):
+            stripped = raw_line.rstrip("\r\n").strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Malformed JSONL record in {corpus_path} at line {line_no}: {exc}"
+                ) from exc
+            if not isinstance(obj, Mapping):
+                raise ValueError(
+                    f"Non-object JSONL record in {corpus_path} at line {line_no}"
+                )
             prompts.append(HarvestedPromptV1.from_dict(obj))
     return prompts
 
@@ -341,7 +366,16 @@ def verify_audit_receipts(
 
         all_ok = True
         for receipt in req.receipts:
-            rel = receipt.file_path.replace("\\", "/").lstrip("./")
+            try:
+                rel = _normalize_repo_rel_path(receipt.file_path)
+            except ValueError as exc:
+                all_ok = False
+                unverified_items.append({
+                    "req_id": req.req_id,
+                    "file_path": receipt.file_path,
+                    "reason": f"invalid_receipt_path: {exc}",
+                })
+                continue
             if not rel:
                 all_ok = False
                 unverified_items.append({
@@ -509,6 +543,10 @@ def build_dyad_manifest(
             "corpus_path": corpus_path.as_posix(),
             "a1_output_path": a1_out.as_posix(),
             "a2_output_path": a2_out.as_posix(),
+            "execution_stages": [
+                {"stage": 0, "slots": [a1_slot], "required_output": a1_out.as_posix()},
+                {"stage": 1, "slots": [a2_slot], "requires_file": a1_out.as_posix(), "required_output": a2_out.as_posix()},
+            ],
         },
         "tags": ["recover-intent", "dyad", "read-only", "makino-sakai"],
         "conversations": conversations,
@@ -524,9 +562,11 @@ def _call_openrouter_floor_json(
     prompt: str,
 ) -> tuple[bool, Any, dict[str, Any]]:
     """Invoke OpenRouter ``deepseek-v4.1-flash-1214:floor`` with ZERO max_tokens & ZERO effort='none'."""
+    scrubbed_system, _ = scrub_secrets_and_paths(system)
+    scrubbed_prompt, _ = scrub_secrets_and_paths(prompt)
     messages = [
-        {"role": "system", "content": system},
-        {"role": "user", "content": prompt},
+        {"role": "system", "content": scrubbed_system},
+        {"role": "user", "content": scrubbed_prompt},
     ]
     res, _raw = client._execute_completion(
         messages,
@@ -610,8 +650,10 @@ def run_s2_floor_audit(
         "secrets, or user home paths in titles or summaries. Return strict JSON."
     )
 
-    chunk_results: list[dict[str, Any]] = []
+    chunk_results: list[tuple[int, dict[str, Any]]] = []
     s2_receipts: list[dict[str, Any]] = []
+    records_completed = 0
+    chunks_completed = 0
     for idx, chunk in enumerate(chunks, start=1):
         serialized = json.dumps(
             [
@@ -619,7 +661,7 @@ def run_s2_floor_audit(
                     "prompt_id": p.prompt_id,
                     "source_harness": p.source_harness,
                     "timestamp_utc": p.timestamp_utc,
-                    "text": p.text,
+                    "text": scrub_secrets_and_paths(p.text)[0],
                 }
                 for p in chunk
             ],
@@ -638,24 +680,42 @@ def run_s2_floor_audit(
         )
         ok, parsed, meta = _call_openrouter_floor_json(client, system=system_prompt, prompt=user_prompt)
         s2_receipts.append({"chunk_index": idx, "chunk_records": len(chunk), **meta})
-        if not ok or not isinstance(parsed, Mapping):
+        valid_schema = (
+            ok
+            and isinstance(parsed, Mapping)
+            and isinstance(parsed.get("requirements"), list)
+        )
+        if not valid_schema:
+            err_msg = str(meta.get("error") or (
+                "invalid_s2_schema_missing_requirements_list" if ok else "s2_chunk_extraction_failed"
+            ))
+            partial_coverage = CoverageReceiptV1(
+                total_records=coverage.total_records,
+                records_read=records_completed,
+                chunks_processed=chunks_completed,
+                total_chars=coverage.total_chars,
+                truncated_bytes=0,
+                per_harness_counts=coverage.per_harness_counts,
+            )
             return {
                 "ok": False,
                 "mode_executed": "s2_floor_failed",
                 "s2_executed": True,
-                "error": str(meta.get("error") or "s2_chunk_extraction_failed"),
-                "coverage": coverage.to_dict(),
+                "error": err_msg,
+                "coverage": partial_coverage.to_dict(),
                 "requirements": [],
                 "rejected_paths": [],
                 "s2_receipts": s2_receipts,
             }
-        chunk_results.append(dict(parsed))
+        chunks_completed += 1
+        records_completed += len(chunk)
+        chunk_results.append((idx, dict(parsed)))
 
-    # Merge requirements across chunks by req_id / normalized title
+    # Merge requirements across chunks — namespace duplicate chunk-local IDs instead of silently discarding!
     merged_reqs: list[RecoveredRequirementV1] = []
     seen_req_ids: set[str] = set()
     rejected_global: list[str] = []
-    for cr in chunk_results:
+    for chunk_idx, cr in chunk_results:
         for rp in cr.get("rejected_paths") or ():
             s = str(rp).strip()
             if s and s not in rejected_global:
@@ -668,7 +728,12 @@ def run_s2_floor_audit(
             except ValueError:
                 continue
             if req.req_id in seen_req_ids:
-                continue
+                namespaced = f"{req.req_id}__c{chunk_idx}"
+                suffix = 2
+                while namespaced in seen_req_ids:
+                    namespaced = f"{req.req_id}__c{chunk_idx}_{suffix}"
+                    suffix += 1
+                req = RecoveredRequirementV1.from_dict({**req.to_dict(), "req_id": namespaced})
             seen_req_ids.add(req.req_id)
             merged_reqs.append(req)
 

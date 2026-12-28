@@ -98,9 +98,9 @@ _EXTRA_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "inline_secret_assignment",
         re.compile(
-            r"(?i)(\b[A-Z0-9_]*(?:API_KEY|ACCESS_KEY|SECRET_KEY|CLIENT_SECRET|PRIVATE_KEY|"
-            r"AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|PASSWORD|PASSWD|DB_PASS)\s*[:=]\s*)"
-            r"(?!\[REDACTED)(?:\"([^\"\r\n]{6,})\"|'([^'\r\n]{6,})'|([^\s,;\"'#]{6,}))"
+            r"(?i)([\"']?\b[A-Z0-9_]*(?:API_KEY|ACCESS_KEY|SECRET_KEY|CLIENT_SECRET|PRIVATE_KEY|"
+            r"AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|PASSWORD|PASSWD|DB_PASS|SECRET|TOKEN)[\"']?\s*[:=]\s*)"
+            r"(?!\"?\[REDACTED)(?:\"([^\"\r\n]{6,})\"|'([^'\r\n]{6,})'|([^\s,;\"'#}\]]{6,}))"
         ),
         r"\1[REDACTED_SECRET]",
     ),
@@ -231,10 +231,35 @@ def _run_git(repo_root: Path, args: Sequence[str]) -> subprocess.CompletedProces
     )
 
 
+def _has_git_marker(repo_root: Path) -> bool:
+    for candidate in (repo_root, *repo_root.parents):
+        if (candidate / ".git").exists():
+            return True
+    return False
+
+
 def _resolve_git_exclude_file(repo_root: Path) -> tuple[bool, Path | None]:
-    """Return ``(is_git_repo, info_exclude_path)`` supporting normal repos & worktrees."""
-    probe = _run_git(repo_root, ["rev-parse", "--is-inside-work-tree"])
+    """Return ``(is_git_repo, info_exclude_path)`` supporting normal repos & worktrees.
+
+    Fails closed if a ``.git`` marker exists in ``repo_root`` (or ancestors)
+    and ``git rev-parse`` fails or returns unexpected output.
+    """
+    has_marker = _has_git_marker(repo_root)
+    try:
+        probe = _run_git(repo_root, ["rev-parse", "--is-inside-work-tree"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        if has_marker:
+            raise AirgapViolationError(
+                f"Git discovery failed inside repository {repo_root}: {exc}; failing closed."
+            ) from exc
+        return False, None
+
     if probe.returncode != 0 or probe.stdout.strip().lower() != "true":
+        if has_marker:
+            raise AirgapViolationError(
+                f"Git marker found for {repo_root} but `git rev-parse --is-inside-work-tree` "
+                f"failed (rc={probe.returncode}); refusing to fall back to non_git_workspace."
+            )
         return False, None
 
     path_proc = _run_git(repo_root, ["rev-parse", "--git-path", "info/exclude"])
@@ -301,15 +326,21 @@ def ensure_airgap_exclude(
             f"Unable to resolve .git/info/exclude for git repository {root}; failing closed."
         )
 
-    # Reject if any corpus file is already tracked in git index (check-ignore would fail too,
-    # and we never want raw prompts written into a tracked path).
-    tracked_proc = _run_git(
+    # Reject if ANY file under .ops/intent_archaeology/ is tracked in git index
+    tracked_dir_proc = _run_git(
         root,
-        ["ls-files", "--error-unmatch", f"{AIRGAP_EXCLUDE_ENTRY}{probe_filename}"],
+        ["ls-files", "--", AIRGAP_EXCLUDE_ENTRY.rstrip("/")],
     )
-    if tracked_proc.returncode == 0:
+    if tracked_dir_proc.returncode != 0:
         raise AirgapViolationError(
-            f"Refusing to write raw prompts: {AIRGAP_EXCLUDE_ENTRY}{probe_filename} is tracked by git."
+            f"Unable to verify git index cleanliness for {AIRGAP_EXCLUDE_ENTRY} "
+            f"(rc={tracked_dir_proc.returncode}); failing closed."
+        )
+    if tracked_dir_proc.stdout.strip():
+        tracked_files = [ln.strip() for ln in tracked_dir_proc.stdout.splitlines() if ln.strip()]
+        raise AirgapViolationError(
+            f"Refusing to write airgapped artifacts: tracked file(s) exist under "
+            f"{AIRGAP_EXCLUDE_ENTRY} ({', '.join(tracked_files[:3])}) — tracked by git."
         )
 
     exclude_path.parent.mkdir(parents=True, exist_ok=True)
@@ -329,13 +360,14 @@ def ensure_airgap_exclude(
             fh.write(addition)
         entry_present = True
 
-    rel_probe = f"{AIRGAP_EXCLUDE_ENTRY}{probe_filename}"
-    check_proc = _run_git(root, ["check-ignore", "-q", rel_probe])
-    if check_proc.returncode != 0:
-        raise AirgapViolationError(
-            f"Fail-closed airgap lock failed: `git check-ignore -q {rel_probe}` "
-            f"exited {check_proc.returncode} in {root}. Refusing to write raw prompt corpus."
-        )
+    for probe_name in sorted({probe_filename, CORPUS_FILENAME, "audit_report.json"}):
+        rel_probe = f"{AIRGAP_EXCLUDE_ENTRY}{probe_name}"
+        check_proc = _run_git(root, ["check-ignore", "-q", rel_probe])
+        if check_proc.returncode != 0:
+            raise AirgapViolationError(
+                f"Fail-closed airgap lock failed: `git check-ignore -q {rel_probe}` "
+                f"exited {check_proc.returncode} in {root}. Refusing to write airgapped artifacts."
+            )
 
     if create_dir:
         storage_dir.mkdir(parents=True, exist_ok=True)

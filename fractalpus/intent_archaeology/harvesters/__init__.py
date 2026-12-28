@@ -686,6 +686,7 @@ def detect_unmined_repo_intent(
     """
     t0 = time.perf_counter()
     budget_s = max(0.001, float(time_budget_ms) / 1000.0)
+    abs_deadline = t0 + budget_s
     slice_s = budget_s / 3.0
     budget_exhausted = False
 
@@ -721,20 +722,29 @@ def detect_unmined_repo_intent(
                             return [Path(x).expanduser() for x in ev if x]
         return [default_path]
 
-    # 1. Claude Code O(1) encoded-slug probe (fair slice of budget; never starves sibling harnesses)
-    c_deadline = max(time.perf_counter() + slice_s, t0 + slice_s)
+    def _deadline_reached(local_deadline: float) -> bool:
+        nonlocal budget_exhausted
+        now = time.perf_counter()
+        if now >= abs_deadline or now >= local_deadline:
+            budget_exhausted = True
+            return True
+        return False
+
+    # 1. Claude Code O(1) encoded-slug probe (bounded by single absolute deadline)
+    c_deadline = min(abs_deadline, t0 + slice_s)
     claude_default = Path(os.environ["CLAUDE_PROJECTS_ROOT"]).expanduser() if os.environ.get("CLAUDE_PROJECTS_ROOT", "").strip() else (Path.home() / ".claude" / "projects")
     claude_roots = _resolve_root_list(("claude_code", "claude", "claude-code"), claude_default)
     expected_slug = re.sub(r"[^A-Za-z0-9]+", "-", str(resolved_root).replace("\\", "/")).strip("-").lower()
     claude_hits = 0
     for croot in claude_roots:
+        if _deadline_reached(c_deadline):
+            break
         if not croot.is_dir():
             continue
         try:
             with os.scandir(croot) as it:
                 for entry in it:
-                    if time.perf_counter() >= c_deadline:
-                        budget_exhausted = True
+                    if _deadline_reached(c_deadline):
                         break
                     if not entry.is_dir():
                         continue
@@ -743,6 +753,8 @@ def detect_unmined_repo_intent(
                         continue
                     with os.scandir(entry.path) as sit:
                         for jf in sit:
+                            if _deadline_reached(c_deadline):
+                                break
                             if not jf.name.endswith(".jsonl") or not jf.is_file():
                                 continue
                             try:
@@ -751,9 +763,6 @@ def detect_unmined_repo_intent(
                             except OSError:
                                 continue
                             head = _read_head_text(Path(jf.path), max_bytes=4096)
-                            if '"cwd"' not in head and '"projectPath"' not in head:
-                                claude_hits += 1
-                                break
                             if _text_mentions_repo(head, canon_root, repo_name_lower):
                                 claude_hits += 1
                                 break
@@ -767,12 +776,14 @@ def detect_unmined_repo_intent(
         harnesses_detected.append("claude_code")
         unmined_sessions += claude_hits
 
-    # 2. Codex CLI fast tail + newest-session head probe
-    x_deadline = max(time.perf_counter() + slice_s, t0 + 2.0 * slice_s)
+    # 2. Codex CLI fast tail + newest-session head probe (bounded by single absolute deadline)
+    x_deadline = min(abs_deadline, t0 + 2.0 * slice_s)
     codex_default = Path(os.environ["CODEX_HOME"]).expanduser() if os.environ.get("CODEX_HOME", "").strip() else (Path.home() / ".codex")
     codex_roots = _resolve_root_list(("codex_cli", "codex", "codex-cli"), codex_default)
     codex_hits = 0
     for xroot in codex_roots:
+        if _deadline_reached(x_deadline):
+            break
         if not xroot.is_dir():
             continue
         hist = xroot / "history.jsonl"
@@ -783,13 +794,12 @@ def detect_unmined_repo_intent(
                     codex_hits += 1
         except OSError:
             pass
-        if codex_hits == 0 and time.perf_counter() < x_deadline:
+        if codex_hits == 0 and not _deadline_reached(x_deadline):
             sess_dir = xroot / "sessions"
             if sess_dir.is_dir():
                 stack = [sess_dir]
                 while stack and codex_hits == 0:
-                    if time.perf_counter() >= x_deadline:
-                        budget_exhausted = True
+                    if _deadline_reached(x_deadline):
                         break
                     cur = stack.pop()
                     try:
@@ -798,8 +808,7 @@ def detect_unmined_repo_intent(
                     except OSError:
                         continue
                     for entry in entries:
-                        if time.perf_counter() >= x_deadline:
-                            budget_exhausted = True
+                        if _deadline_reached(x_deadline):
                             break
                         if entry.is_dir():
                             stack.append(Path(entry.path))
@@ -819,25 +828,34 @@ def detect_unmined_repo_intent(
         harnesses_detected.append("codex_cli")
         unmined_sessions += codex_hits
 
-    # 3. Antigravity newest-first bounded head probe
-    a_deadline = max(time.perf_counter() + slice_s, t0 + budget_s)
+    # 3. Antigravity newest-first bounded head probe (bounded by single absolute deadline)
+    a_deadline = abs_deadline
     ag_default = Path(os.environ["ANTIGRAVITY_BRAIN_ROOT"]).expanduser() if os.environ.get("ANTIGRAVITY_BRAIN_ROOT", "").strip() else (Path.home() / ".gemini" / "antigravity" / "brain")
     ag_roots = _resolve_root_list(("antigravity", "ag"), ag_default)
     ag_hits = 0
     for aroot in ag_roots:
+        if _deadline_reached(a_deadline):
+            break
         if not aroot.is_dir():
             continue
         try:
             with os.scandir(aroot) as it:
-                dirs = [e for e in it if e.is_dir()]
-            dirs.sort(key=lambda e: e.stat().st_mtime, reverse=True)
+                dirs: list[tuple[float, str]] = []
+                for e in it:
+                    if _deadline_reached(a_deadline):
+                        break
+                    if e.is_dir():
+                        try:
+                            dirs.append((e.stat().st_mtime, e.path))
+                        except OSError:
+                            continue
+            dirs.sort(key=lambda item: item[0], reverse=True)
         except OSError:
             continue
-        for entry in dirs:
-            if time.perf_counter() >= a_deadline:
-                budget_exhausted = True
+        for _mtime, dpath in dirs:
+            if _deadline_reached(a_deadline):
                 break
-            logs_dir = Path(entry.path) / ".system_generated" / "logs"
+            logs_dir = Path(dpath) / ".system_generated" / "logs"
             tfile = logs_dir / "transcript_full.jsonl"
             if not tfile.is_file():
                 tfile = logs_dir / "transcript.jsonl"
@@ -859,6 +877,8 @@ def detect_unmined_repo_intent(
         unmined_sessions += ag_hits
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if elapsed_ms >= float(time_budget_ms):
+        budget_exhausted = True
     should_trigger = unmined_sessions > 0
     if should_trigger:
         action = "run_recover_intent"

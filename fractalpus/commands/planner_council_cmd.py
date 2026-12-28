@@ -141,6 +141,10 @@ def cmd_plan_council(args: argparse.Namespace) -> int:
             return 2
 
         dest = Path(str(out_arg)) if out_arg else default_contract_path(repo_root, str(work_id))
+        max_rounds = int(getattr(args, "max_rounds", 3))
+        if max_rounds < 2:
+            _print_json({"ok": False, "error": f"invalid_max_rounds:{max_rounds}"})
+            return 2
         engine = PlannerCouncilEngine(repo_root=repo_root)
         result = engine.run_council(
             work_id=str(work_id),
@@ -151,6 +155,7 @@ def cmd_plan_council(args: argparse.Namespace) -> int:
             context_summary=str(getattr(args, "context", None) or ""),
             expiry_hours=float(getattr(args, "expiry_hours", 72.0)),
             output_path=dest,
+            max_rounds=max_rounds,
         )
         _print_json(result.to_dict())
         return 0 if result.ok else 1
@@ -203,6 +208,13 @@ def register_parser(
     p_seal.add_argument("--intent", default=None, help="Real architectural objective.")
     p_seal.add_argument("--context", default="", help="Optional context summary for the council.")
     p_seal.add_argument("--expiry-hours", dest="expiry_hours", type=float, default=72.0, help="Contract TTL in hours.")
+    p_seal.add_argument(
+        "--max-rounds",
+        dest="max_rounds",
+        type=int,
+        default=3,
+        help="Maximum a_1 -> a_2 reconciliation rounds (>= 2; default: 3).",
+    )
     p_seal.set_defaults(func=cmd_plan_council)
 
     p_root.set_defaults(func=cmd_plan_council)

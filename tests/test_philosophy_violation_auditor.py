@@ -185,3 +185,63 @@ def test_wired_into_contradiction_detector_and_anti_fossilization_jev(tmp_path: 
     assert "philosophy_violations" in af_res
     assert len(af_res["philosophy_violations"]) == 1
     assert af_res["philosophy_violations"][0]["kind"] == "HEURISTIC_ORG_DECIDER"
+
+
+def test_false_positive_patterns_yield_zero_findings_while_real_rot_is_caught(tmp_path: Path) -> None:
+    """Regression test for Shift 10 live dogfooding false positives + real gh_portal rot."""
+    (tmp_path / "fractalpus").mkdir(parents=True, exist_ok=True)
+
+    # 1. All 4 real-world false-positive patterns must yield 0 findings.
+    (tmp_path / "fractalpus" / "clean_helpers.py").write_text(
+        "\n".join(
+            [
+                "def check_bounds(line_no: int, lines: list[str]) -> bool:",
+                "    if not (1 <= line_no <= len(lines)):",
+                "        return False",
+                "    return True",
+                "",
+                "def check_subset(norm_changed: list[str], allowed: list[str]) -> bool:",
+                "    if set(norm_changed) <= set(allowed):",
+                "        return True",
+                "    return False",
+                "",
+                "def validate_positive(max_tabs: int, max_workers: int | None) -> None:",
+                "    if max_tabs <= 0:",
+                "        raise ValueError('max_tabs must be positive')",
+                "    if max_workers is not None and max_workers < 1:",
+                "        raise ValueError('max_workers must be >= 1')",
+                "",
+                "def check_multi_lane(lanes: list[str], ast_edge_count: int) -> bool:",
+                "    if len(lanes) > 1 and ast_edge_count:",
+                "        return True",
+                "    return False",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    clean_report = audit_philosophy_violations(tmp_path, mode="offline")
+    assert clean_report.violations == ()
+    assert sum(clean_report.counts_by_kind.values()) == 0
+
+    # 2. Real hidden heuristic rot (like gh_portal's old file_count > 20 clamp) MUST be caught.
+    (tmp_path / "fractalpus" / "rot_example.py").write_text(
+        "\n".join(
+            [
+                "def clamp_atomicity(file_count: int, atom_prob: float) -> float:",
+                "    if file_count > 20:",
+                "        atom_prob = min(atom_prob, 0.25)",
+                "    return atom_prob",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rot_report = audit_philosophy_violations(tmp_path, mode="offline")
+    assert len(rot_report.violations) == 1
+    assert rot_report.violations[0].kind == "HEURISTIC_ORG_DECIDER"
+    assert rot_report.violations[0].path == "fractalpus/rot_example.py"
+    assert rot_report.violations[0].line == 2
+

@@ -10,7 +10,7 @@ import re
 import tempfile
 import time
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
@@ -230,6 +230,7 @@ def safe_write_json(
     *,
     repo_root: Path | None = None,
     scrub: bool = True,
+    acquire_lock: bool = True,
 ) -> tuple[Path, int]:
     """Atomically write JSON after optional secret scrubbing and boundary check."""
     target = path.resolve()
@@ -242,7 +243,8 @@ def safe_write_json(
     target.parent.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(clean_payload, indent=2, sort_keys=True) + "\n"
     initial_fingerprint = _target_fingerprint(target)
-    with _atomic_write_lock(target):
+    lock_cm = _atomic_write_lock(target) if acquire_lock else nullcontext()
+    with lock_cm:
         current_fingerprint = _target_fingerprint(target)
         if (
             initial_fingerprint is None

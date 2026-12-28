@@ -161,3 +161,46 @@ def test_transport_retry_pricing_caps_follow_budget_ledger_ssot() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_composable_registry_two_instances_preserve_both_entries_under_transient_replace_error(
+    tmp_path: Path,
+) -> None:
+    from fractalpus.smartscripts_hunter.registry import ComposableRegistry, ComposableTool
+
+    reg_a = ComposableRegistry(tmp_path)
+    reg_b = ComposableRegistry(tmp_path)
+
+    tool_a = ComposableTool(
+        tool_id="tool_a",
+        description="First concurrent tool",
+        dag={"steps": [{"id": "s1", "kind": "shell", "cmd": "echo a"}]},
+    )
+    tool_b = ComposableTool(
+        tool_id="tool_b",
+        description="Second concurrent tool",
+        dag={"steps": [{"id": "s1", "kind": "shell", "cmd": "echo b"}]},
+    )
+
+    # B commits first while A already loaded an empty registry.
+    reg_b.register(tool_b)
+
+    real_replace = os.replace
+    attempts = {"count": 0}
+
+    def flaky_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise PermissionError(errno.EACCES, "Access is denied", str(src), 5, str(dst))
+        real_replace(src, dst)
+
+    with (
+        mock.patch.object(airgap.os, "replace", side_effect=flaky_replace),
+        mock.patch.object(airgap.time, "sleep"),
+    ):
+        reg_a.register(tool_a)
+
+    reloaded = ComposableRegistry(tmp_path)
+    assert reloaded.get("tool_a") is not None
+    assert reloaded.get("tool_b") is not None
+    assert attempts["count"] == 2

@@ -355,14 +355,18 @@ pub fn ge_normalize_gh_repo(raw: str) -> str {
 priv struct GePrGatePolicy {
     enabled: bool,
     require_create_receipt: bool,
+    has_require_create_receipt: bool,
     require_merge_receipt: bool,
+    has_require_merge_receipt: bool,
     configured_repo: str,
 }
 
 priv fn ge_eval_pr_gate_policy_cfg(cfg: GeConfig) -> GePrGatePolicy {
     let enabled = true
     let require_create_receipt = true
+    let has_require_create_receipt = false
     let require_merge_receipt = false
+    let has_require_merge_receipt = false
     let configured_repo = ge_normalize_gh_repo(ge_cfg_str(cfg, "github", "repo"))
     let sections = ["pr_verify_gate", "bon_mav"]
     for section in sections {
@@ -370,18 +374,37 @@ priv fn ge_eval_pr_gate_policy_cfg(cfg: GeConfig) -> GePrGatePolicy {
             enabled = false
             break
         }
-        require_create_receipt = ge_cfg_bool(cfg, section, "require_create_receipt", require_create_receipt)
-        require_merge_receipt = ge_cfg_bool(cfg, section, "require_merge_receipt", require_merge_receipt)
-        require_create_receipt = ge_cfg_bool(cfg, section, "require_receipt", require_create_receipt)
-        require_merge_receipt = ge_cfg_bool(cfg, section, "require_receipt", require_merge_receipt)
+        if ge_cfg_field(cfg, section, "require_create_receipt") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                require_create_receipt = b
+                has_require_create_receipt = true
+            }
+        }
+        if ge_cfg_field(cfg, section, "require_merge_receipt") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                require_merge_receipt = b
+                has_require_merge_receipt = true
+            }
+        }
+        if ge_cfg_field(cfg, section, "require_receipt") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                require_create_receipt = b
+                has_require_create_receipt = true
+                require_merge_receipt = b
+                has_require_merge_receipt = true
+            }
+        }
         if ge_cfg_bool(cfg, section, "block_unverified_merge", false) {
             require_merge_receipt = true
+            has_require_merge_receipt = true
         }
     }
     GePrGatePolicy {
         enabled: enabled,
         require_create_receipt: require_create_receipt,
+        has_require_create_receipt: has_require_create_receipt,
         require_merge_receipt: require_merge_receipt,
+        has_require_merge_receipt: has_require_merge_receipt,
         configured_repo: configured_repo,
     }
 }
@@ -412,8 +435,12 @@ pub fn ge_resolve_pr_gate_policy(base_root: str, cwd: str) -> (GePrGatePolicy, O
         // mandatory primary/base verification policies or spoof github.repo.
         if anc_pol.enabled {
             merged.enabled = true
-            merged.require_create_receipt = merged.require_create_receipt || anc_pol.require_create_receipt
-            merged.require_merge_receipt = merged.require_merge_receipt || anc_pol.require_merge_receipt
+            if anc_pol.has_require_create_receipt {
+                merged.require_create_receipt = merged.require_create_receipt || anc_pol.require_create_receipt
+            }
+            if anc_pol.has_require_merge_receipt {
+                merged.require_merge_receipt = merged.require_merge_receipt || anc_pol.require_merge_receipt
+            }
         }
         if !anc_pol.configured_repo.is_empty() {
             if merged.configured_repo.is_empty() {
@@ -434,8 +461,12 @@ pub fn ge_resolve_pr_gate_policy(base_root: str, cwd: str) -> (GePrGatePolicy, O
             let cwd_pol = ge_eval_pr_gate_policy_cfg(cwd_cfg)
             if cwd_pol.enabled {
                 merged.enabled = true
-                merged.require_create_receipt = merged.require_create_receipt || cwd_pol.require_create_receipt
-                merged.require_merge_receipt = merged.require_merge_receipt || cwd_pol.require_merge_receipt
+                if cwd_pol.has_require_create_receipt {
+                    merged.require_create_receipt = merged.require_create_receipt || cwd_pol.require_create_receipt
+                }
+                if cwd_pol.has_require_merge_receipt {
+                    merged.require_merge_receipt = merged.require_merge_receipt || cwd_pol.require_merge_receipt
+                }
             }
         }
     }

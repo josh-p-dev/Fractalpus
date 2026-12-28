@@ -115,7 +115,7 @@ def _require_positive_float(value: Any, name: str) -> float:
 class BudgetSpec:
     """Hard matched budget caps enforced identically across every arm."""
 
-    max_tokens: int = 24000
+    max_tokens: int = 24000  # anti-spoon-exempt: deterministic offline matched-budget arena control
     max_wall_clock_s: float = 120.0
     max_tool_calls: int = 40
 
@@ -1483,7 +1483,7 @@ def run_arena(
         "selected": {r: select_topology_for_regime(r) for r in REGIMES},
         "dynamic_width_sample_24": compute_dynamic_width(
             disjoint_slices=24,
-            budget=BudgetSpec(max_tokens=96000, max_wall_clock_s=300.0, max_tool_calls=120),
+            budget=BudgetSpec(max_tokens=96000, max_wall_clock_s=300.0, max_tool_calls=120),  # anti-spoon-exempt: deterministic offline matched-budget arena control
             tokens_per_slice=1500,
             host_concurrency_limit=64,
         ),

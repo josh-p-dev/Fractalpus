@@ -10,6 +10,7 @@ import re
 from typing import Any
 
 from fractalpus.smartscripts_hunter.airgap import (
+    _atomic_write_lock,
     ensure_git_info_exclude,
     redact_user_home,
     safe_write_json,
@@ -200,12 +201,20 @@ class ComposableRegistry:
             _walk(ref)
 
     def register(self, tool: ComposableTool, *, allow_overwrite: bool = True) -> ComposableTool:
-        if tool.tool_id in self._tools and not allow_overwrite:
-            raise RegistryValidationError(f"Tool already registered: {tool.tool_id!r}")
-        validate_no_invented_caps(tool.dag)
-        self.validate_no_cycles(tool.tool_id, tool.composes)
-        self._tools[tool.tool_id] = tool
-        self.save()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with _atomic_write_lock(self.path):
+            self.load()
+            if tool.tool_id in self._tools and not allow_overwrite:
+                raise RegistryValidationError(f"Tool already registered: {tool.tool_id!r}")
+            validate_no_invented_caps(tool.dag)
+            self.validate_no_cycles(tool.tool_id, tool.composes)
+            self._tools[tool.tool_id] = tool
+            ensure_git_info_exclude(self.repo_root)
+            payload = {
+                "schema_version": REGISTRY_SCHEMA_VERSION,
+                "tools": {tid: t.to_dict() for tid, t in sorted(self._tools.items())},
+            }
+            safe_write_json(self.path, payload, repo_root=self.repo_root, acquire_lock=False)
         return tool
 
     def get(self, tool_id: str) -> ComposableTool | None:

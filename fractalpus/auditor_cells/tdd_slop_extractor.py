@@ -6,6 +6,7 @@ import datetime
 from pathlib import Path
 from typing import Any
 
+from fractalpus.auditor_cells.hard_cap_ast import parse_python_ast_quiet
 from fractalpus.auditor_cells.tdd_slop_helpers import (
     _SLOP_MOCK_ASSERT_ATTRS, _SLOP_MOCK_STATE_ATTRS, _SLOP_MODEL_SLUG_RE,
     _SLOP_REGISTRY_NAME_RE, _SLOP_RULE_CEMENT_TEST, _SLOP_RULE_COUNT_PROSE,
@@ -33,7 +34,7 @@ def extract_tdd_slop_guard_evidence(
     _ = waiver_tokens
     if not isinstance(source, str) or not source.strip():
         return []
-    tree = ast.parse(source)
+    tree = parse_python_ast_quiet(source, filename=path)
     lines = source.splitlines()
     today = datetime.date.today()
     valid_waivers, invalid_waiver_findings = _parse_slop_waivers(lines, path=path, today=today)

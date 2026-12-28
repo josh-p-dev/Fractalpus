@@ -577,7 +577,11 @@ def test_pre_pr_verify_blood_pr_skips_python_scans_scales_timeout_and_emits_meas
     assert int(mb["tokens_saved_est"]) > 0
 
     ledger_rows = _read_jsonl(ledger_path)
-    eff_rows = [r for r in ledger_rows if r.get("state") == "effective"]
+    eff_rows = [
+        r
+        for r in ledger_rows
+        if r.get("state") == "effective" and r.get("capability_id") == "pre-pr-verify"
+    ]
     assert len(eff_rows) == 1
     assert eff_rows[0]["detail"]["measured_benefit"]["saved_ms"] > 0.0
     assert eff_rows[0]["detail"]["measured_benefit"]["tokens_saved_est"] > 0

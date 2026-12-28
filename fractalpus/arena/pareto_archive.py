@@ -40,6 +40,14 @@ VALID_ARCHIVE_STATUSES = ("archived_frontier", "promoted", "auto_reverted")
 _DOMINANCE_EPS = 1e-12
 
 
+class DuplicateContentError(ValueError):
+    """Raised when inserting a node whose content+provenance key already exists."""
+
+    def __init__(self, message: str, *, existing_candidate_id: str = "") -> None:
+        super().__init__(message)
+        self.existing_candidate_id = existing_candidate_id
+
+
 def _require_finite_float(
     value: Any,
     name: str,
@@ -448,6 +456,7 @@ class ParetoArchive:
         rationale: str = "",
         generation: int = 0,
         metadata: Mapping[str, Any] | None = None,
+        dedup_content_key: tuple[str, ...] | None = None,
     ) -> ParetoArchiveNode:
         """Insert a candidate node, recompute ranks/lineage counts, and persist atomically."""
         if node is None:
@@ -479,6 +488,33 @@ class ParetoArchive:
 
         with file_lock(self.archive_path):
             existing = self._load_nodes_unlocked()
+            if dedup_content_key is not None and new_node.patch_sha256:
+                for item in existing:
+                    if not item.patch_sha256:
+                        continue
+                    if len(dedup_content_key) >= 4:
+                        item_prov = (
+                            str(item.metadata.get("eval_provenance", "")).strip()
+                            or "synthetic"
+                        )
+                        item_key: tuple[str, ...] = (
+                            item.artifact_kind,
+                            item.target_path,
+                            item.patch_sha256,
+                            item_prov,
+                        )
+                    else:
+                        item_key = (
+                            item.artifact_kind,
+                            item.target_path,
+                            item.patch_sha256,
+                        )
+                    if item_key == dedup_content_key:
+                        raise DuplicateContentError(
+                            f"Duplicate content in archive: {dedup_content_key!r} "
+                            f"(existing={item.candidate_id!r})",
+                            existing_candidate_id=item.candidate_id,
+                        )
             existing_ids = {item.candidate_id for item in existing}
             if new_node.candidate_id in existing_ids:
                 raise ValueError(

@@ -155,19 +155,21 @@ def _check_shift_budgets(cfg: dict[str, Any], label: str) -> list[str]:
 
     by_level = sb.get("by_level")
     if isinstance(by_level, dict):
-        l0_cfg = by_level.get("L0")
-        if isinstance(l0_cfg, dict):
-            l0_checks = (
-                ("yellow_turns", _REV64_MAX_L0_YELLOW_TURNS),
-                ("red_turns", _REV64_MAX_L0_RED_TURNS),
-                ("yellow_steps", _REV64_MAX_L0_YELLOW_STEPS),
-                ("red_steps", _REV64_MAX_L0_RED_STEPS),
-            )
-            for key, limit in l0_checks:
-                val = l0_cfg.get(key)
+        tier_checks = (
+            ("yellow_turns", _REV64_MAX_L0_YELLOW_TURNS),
+            ("red_turns", _REV64_MAX_L0_RED_TURNS),
+            ("yellow_steps", _REV64_MAX_L0_YELLOW_STEPS),
+            ("red_steps", _REV64_MAX_L0_RED_STEPS),
+        )
+        for raw_lvl, tier_cfg in by_level.items():
+            norm_lvl = str(raw_lvl).strip().upper()
+            if norm_lvl not in ("L0", "L1", "L2", "L3") or not isinstance(tier_cfg, dict):
+                continue
+            for key, limit in tier_checks:
+                val = tier_cfg.get(key)
                 if isinstance(val, (int, float)) and not isinstance(val, bool) and val > limit:
                     violations.append(
-                        f"{label}.shift_budgets.by_level.L0.{key}={val} (max {limit})"
+                        f"{label}.shift_budgets.by_level.{norm_lvl}.{key}={val} (max {limit})"
                     )
     return violations
 

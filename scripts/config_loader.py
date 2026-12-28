@@ -1486,14 +1486,6 @@ def validate_shift_budgets_by_level(raw_budgets: Any) -> list[str]:
     return errors
 
 
-_DEFAULT_SHIFT_BUDGETS_BY_LEVEL: dict[str, dict[str, float]] = {
-    "L0": {
-        "yellow_turns": 300.0,
-        "red_turns": 450.0,
-    },
-}
-
-
 def resolve_shift_budgets(
     cwd: str | Path | None = None,
     cfg: dict[str, Any] | None = None,
@@ -1508,20 +1500,14 @@ def resolve_shift_budgets(
                 base[k] = float(ov[k])
     norm_level = normalize_shift_budget_level(level)
     if norm_level is not None:
-        matched_tier = False
         by_level = ov.get("by_level") if isinstance(ov, dict) else None
         if isinstance(by_level, dict):
             for raw_lvl, tier_ov in by_level.items():
                 if normalize_shift_budget_level(raw_lvl) == norm_level and isinstance(tier_ov, dict):
-                    matched_tier = True
                     for k in base:
                         if k in tier_ov and isinstance(tier_ov[k], (int, float)) and not isinstance(tier_ov[k], bool):
                             base[k] = float(tier_ov[k])
                     break
-        if not matched_tier and norm_level in _DEFAULT_SHIFT_BUDGETS_BY_LEVEL:
-            for k, v in _DEFAULT_SHIFT_BUDGETS_BY_LEVEL[norm_level].items():
-                if k in base:
-                    base[k] = float(v)
     return base
 
 
@@ -2662,6 +2648,8 @@ CANONICAL_DEFAULT_INVARIANTS: dict[str, Any] = {
     "chief_of_staff.default_model_tier": "l1",
     "embedded_llm.fast_provider_sort": "price",
     "evolution.sleep_autophagy": False,
+    "pr_verify_gate.require_create_receipt": False,
+    "pr_verify_gate.require_merge_receipt": False,
     "shift_budgets.max_current_chars": 8192,
     "shift_budgets.max_pcp_chars": 16384,
     "shift_budgets.max_pins_block_chars": 3200,

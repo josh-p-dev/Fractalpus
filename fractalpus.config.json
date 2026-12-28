@@ -397,6 +397,10 @@
     "epistemic_calibration": true,
     "visual_pr_reflex": true
   },
+  "pr_verify_gate": {
+    "require_create_receipt": false,
+    "require_merge_receipt": false
+  },
   "evolution": {
     "enabled": true,
     "e_value_threshold": 20.0,

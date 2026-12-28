@@ -390,3 +390,165 @@ def test_shift_staleness_guard_self_test_passes() -> None:
     )
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
     assert "PASS:" in proc.stdout
+
+
+def test_external_fractalpus_ops_dir_overrides_local_and_denies_l2_at_48_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Local workspace says this CID is L0 (yellow=40, red=100).
+    local_ws = tmp_path / "workspace"
+    local_ops = local_ws / ".ops"
+    local_ops.mkdir(parents=True)
+    cid = "dddddddd-1111-2222-3333-444444444444"
+    (local_ops / "fractalpus.json").write_text(
+        json.dumps(
+            {
+                "shift_budgets": {
+                    "yellow_turns": 40,
+                    "red_turns": 45,
+                    "by_level": {
+                        "L0": {"yellow_turns": 40, "red_turns": 100},
+                        "L2": {"yellow_turns": 25, "red_turns": 45},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (local_ops / "bus_directory.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "entries": {"@local": {"conversation_id": cid, "level": "L0"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # External FRACTALPUS_OPS_DIR says this CID is L2 -> must win and trigger RED Deny at 48 turns!
+    ext_ops = tmp_path / "external-ops"
+    ext_ops.mkdir(parents=True)
+    (ext_ops / "bus_directory.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "entries": {"@ext": {"conversation_id": cid.upper(), "level": "L2"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ext_ops))
+
+    tr = tmp_path / "tr_48.jsonl"
+    _write_turns_transcript(tr, 48)
+    art = tmp_path / "art-ext"
+    payload = {
+        "conversationId": cid.lower(),
+        "cwd": str(local_ws),
+        "artifactDirectoryPath": str(art),
+        "transcriptPath": str(tr),
+        "toolCall": {"name": "edit_file", "args": {"Path": str(local_ws / "src" / "app.py")}},
+    }
+
+    assert ssg._resolve_conversation_level(payload) == "L2"
+    res = ssg.handle_pre_tool_use(payload)
+    assert res.get("decision") == "deny", f"Expected RED deny for external L2 at 48 turns, got {res}"
+    assert "RED" in res.get("reason", ""), res
+
+
+def test_bus_directory_non_uuid_cid_case_sensitivity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FRACTALPUS_OPS_DIR", raising=False)
+    ws = tmp_path / "ws-case"
+    ops_dir = ws / ".ops"
+    ops_dir.mkdir(parents=True)
+    (ops_dir / "bus_directory.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "entries": {
+                    "@a-upper": {"conversation_id": "WorkerA", "level": "L0"},
+                    "@a-lower": {"conversation_id": "workera", "level": "L2"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert ssg._resolve_conversation_level({"conversationId": "WorkerA", "cwd": str(ws)}) == "L0"
+    assert ssg._resolve_conversation_level({"conversationId": "workera", "cwd": str(ws)}) == "L2"
+
+
+def test_install_ps1_skills_only_and_bare_python_only_preserve_existing_pins(tmp_path: Path) -> None:
+    ps_exe = shutil.which("powershell") or shutil.which("pwsh")
+    if not ps_exe:
+        pytest.skip("powershell/pwsh unavailable on this host")
+
+    custom_pin = r'"C:\Custom Python\python.exe" ./hooks/session_start.py'
+    dest_plugin = tmp_path / "installed-plugin"
+    dest_plugin.mkdir(parents=True)
+    dest_hooks = dest_plugin / "hooks.json"
+    dest_hooks.write_text(
+        json.dumps(
+            {
+                "pinned": {"SessionStart": [{"type": "command", "command": custom_pin}]},
+                "bare": {"SessionStart": [{"type": "command", "command": "python ./hooks/pre_invocation_dispatcher.py"}]},
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Skills-only bundle has NO hooks.json -> Sync-PluginAssets must leave dest hooks.json untouched!
+    skills_bundle = tmp_path / "skills-only-bundle"
+    (skills_bundle / "skills" / "demo").mkdir(parents=True)
+    (skills_bundle / "skills" / "demo" / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+    before_bytes = dest_hooks.read_bytes()
+
+    set_fn = _extract_ps_function(REPO_ROOT / "install.ps1", "Set-InstalledHooksJsonPython")
+    sync_fn = _extract_ps_function(REPO_ROOT / "install.ps1", "Sync-PluginAssets")
+    new_py = r"C:\Program Files\Python 313\python.exe"
+
+    script = (
+        "Set-StrictMode -Version Latest\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        f"{set_fn}\n"
+        f"{sync_fn}\n"
+        f"Sync-PluginAssets -SourceRoot '{skills_bundle}' -TargetPluginDir '{dest_plugin}'\n"
+    )
+    proc = subprocess.run([ps_exe, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert dest_hooks.read_bytes() == before_bytes, "Skills-only bundle must not rewrite destination hooks.json"
+
+    # Standard non-archive refresh (-BarePythonOnly) must rewrite bare `python` while preserving custom absolute pin!
+    script_bare = (
+        "Set-StrictMode -Version Latest\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        f"{set_fn}\n"
+        f"$null = Set-InstalledHooksJsonPython -HooksJsonPath '{dest_hooks}' -PythonPath '{new_py}' -BarePythonOnly\n"
+    )
+    proc_bare = subprocess.run([ps_exe, "-NoProfile", "-NonInteractive", "-Command", script_bare], capture_output=True, text=True, timeout=30)
+    assert proc_bare.returncode == 0, f"stderr={proc_bare.stderr}\nstdout={proc_bare.stdout}"
+
+    updated = json.loads(dest_hooks.read_text(encoding="utf-8"))
+    assert updated["pinned"]["SessionStart"][0]["command"] == custom_pin
+    assert updated["bare"]["SessionStart"][0]["command"] == f'"{new_py}" ./hooks/pre_invocation_dispatcher.py'
+
+
+def test_standard_non_archive_stamping_wired_and_sh_space_safe() -> None:
+    ps_text = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
+    sh_text = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+
+    # Both installers stamp existing installed hooks.json with bare-only mode on standard non-archive installs
+    # under plugin locking and rollback snapshot protection.
+    assert "$stampExistingHooksJson" in ps_text
+    assert "-BarePythonOnly" in ps_text
+    assert "$needPluginLock" in ps_text
+    assert "stamp_existing_hooks=1" in sh_text
+    assert "stamp_installed_hooks_json_python --bare-only" in sh_text
+    assert "need_plugin_lock=1" in sh_text
+
+    # install.sh discover_python_interpreters must not use unquoted `which -a` word-splitting.
+    discover_fn = _extract_sh_function(REPO_ROOT / "install.sh", "discover_python_interpreters")
+    assert "which -a" not in discover_fn
+    assert "IFS=':'" in discover_fn
+

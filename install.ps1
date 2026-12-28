@@ -1082,7 +1082,8 @@ function Find-PluginSourceRoot {
 function Set-InstalledHooksJsonPython {
     param(
         [Parameter(Mandatory = $true)][string]$HooksJsonPath,
-        [string]$PythonPath = ''
+        [string]$PythonPath = '',
+        [switch]$BarePythonOnly
     )
     if (-not (Test-Path -LiteralPath $HooksJsonPath -PathType Leaf)) {
         return $false
@@ -1108,7 +1109,7 @@ function Set-InstalledHooksJsonPython {
     $script:hooksJsonChanged = $false
 
     function Update-HooksCommandToken {
-        param([string]$CommandText, [string]$ReplacementExe)
+        param([string]$CommandText, [string]$ReplacementExe, [bool]$BareOnly)
         if ([string]::IsNullOrWhiteSpace($CommandText)) {
             return $CommandText
         }
@@ -1133,6 +1134,9 @@ function Set-InstalledHooksJsonPython {
         if ([string]::IsNullOrEmpty($rest) -or ($rest -notmatch '^\s')) {
             return $CommandText
         }
+        if ($BareOnly -and ($exeToken.IndexOf('/') -ge 0 -or $exeToken.IndexOf('\') -ge 0)) {
+            return $CommandText
+        }
         $exeLeaf = [System.IO.Path]::GetFileName($exeToken)
         if ($exeLeaf -notmatch '^(?i)python(\d+(\.\d+)*)?(\.exe)?$') {
             return $CommandText
@@ -1142,13 +1146,13 @@ function Set-InstalledHooksJsonPython {
     }
 
     function Update-HooksNode {
-        param($Node, [string]$ReplacementExe)
+        param($Node, [string]$ReplacementExe, [bool]$BareOnly)
         if ($null -eq $Node) {
             return
         }
         if ($Node -is [System.Collections.IList]) {
             foreach ($item in $Node) {
-                Update-HooksNode -Node $item -ReplacementExe $ReplacementExe
+                Update-HooksNode -Node $item -ReplacementExe $ReplacementExe -BareOnly $BareOnly
             }
             return
         }
@@ -1156,19 +1160,19 @@ function Set-InstalledHooksJsonPython {
             foreach ($prop in $Node.PSObject.Properties) {
                 if ($prop.Name -eq 'command' -and $prop.Value -is [string]) {
                     $oldCmd = [string]$prop.Value
-                    $newCmd = Update-HooksCommandToken -CommandText $oldCmd -ReplacementExe $ReplacementExe
+                    $newCmd = Update-HooksCommandToken -CommandText $oldCmd -ReplacementExe $ReplacementExe -BareOnly $BareOnly
                     if (-not [string]::Equals($oldCmd, $newCmd, [System.StringComparison]::Ordinal)) {
                         $prop.Value = $newCmd
                         $script:hooksJsonChanged = $true
                     }
                 } else {
-                    Update-HooksNode -Node $prop.Value -ReplacementExe $ReplacementExe
+                    Update-HooksNode -Node $prop.Value -ReplacementExe $ReplacementExe -BareOnly $BareOnly
                 }
             }
         }
     }
 
-    Update-HooksNode -Node $doc -ReplacementExe $quotedPython
+    Update-HooksNode -Node $doc -ReplacementExe $quotedPython -BareOnly ([bool]$BarePythonOnly)
     if (-not $script:hooksJsonChanged) {
         return $true
     }
@@ -1204,8 +1208,9 @@ function Sync-PluginAssets {
             Copy-Item -LiteralPath $src -Destination $dst -Force
         }
     }
+    $srcHooksJson = Join-Path $SourceRoot 'hooks.json'
     $installedHooksJson = Join-Path $TargetPluginDir 'hooks.json'
-    if (Test-Path -LiteralPath $installedHooksJson -PathType Leaf) {
+    if ((Test-Path -LiteralPath $srcHooksJson -PathType Leaf) -and (Test-Path -LiteralPath $installedHooksJson -PathType Leaf)) {
         $null = Set-InstalledHooksJsonPython -HooksJsonPath $installedHooksJson
     }
 
@@ -2367,7 +2372,10 @@ try {
         throw ("Another Fractalpus installation/upgrade holds the exclusive lock '{0}': {1}" -f $lockPath, $_.Exception.Message)
     }
 
-    if ($null -ne $pluginSourceRoot) {
+    $stampExistingHooksJson = (-not $NativeOnly) -and ($null -eq $pluginSourceRoot) -and (Test-Path -LiteralPath (Join-Path $resolvedPluginDir 'hooks.json') -PathType Leaf)
+    $needPluginLock = ($null -ne $pluginSourceRoot) -or $stampExistingHooksJson
+
+    if ($needPluginLock) {
         $pluginParent = Split-Path -Path $resolvedPluginDir -Parent
         $pluginLeaf = Split-Path -Path $resolvedPluginDir -Leaf
         if ([string]::IsNullOrWhiteSpace($pluginParent) -or [string]::IsNullOrWhiteSpace($pluginLeaf)) {
@@ -2385,8 +2393,8 @@ try {
         }
     }
 
-    # Capture per-destination rollback snapshot of existing live binary, alias, and (if syncing) plugin dir.
-    $snapshot = New-RollbackSnapshot -SnapshotParent $resolvedInstallDir -LiveBinary $liveBin -AliasBinary $aliasBin -TargetPluginDir $resolvedPluginDir -IncludePlugin ($null -ne $pluginSourceRoot)
+    # Capture per-destination rollback snapshot of existing live binary, alias, and (if syncing/stamping) plugin dir.
+    $snapshot = New-RollbackSnapshot -SnapshotParent $resolvedInstallDir -LiveBinary $liveBin -AliasBinary $aliasBin -TargetPluginDir $resolvedPluginDir -IncludePlugin $needPluginLock
 
     $recycledMcpPids = @()
     if ($Rescue) {
@@ -2438,6 +2446,10 @@ try {
             Assert-PluginSubtreeSafe -TargetPluginDir $resolvedPluginDir
             $pluginSwapped = $true
             Sync-PluginAssets -SourceRoot $pluginSourceRoot -TargetPluginDir $resolvedPluginDir
+        } elseif ($stampExistingHooksJson) {
+            Assert-PluginSubtreeSafe -TargetPluginDir $resolvedPluginDir
+            $pluginSwapped = $true
+            $null = Set-InstalledHooksJsonPython -HooksJsonPath (Join-Path $resolvedPluginDir 'hooks.json') -BarePythonOnly
         }
 
         # Post-swap 5/5 Anti-Brick canary verification:

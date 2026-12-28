@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -575,4 +576,99 @@ def test_jev_wire_schema_noul_parsing_ledger_and_https_html_url(
         deterministic_only=True,
     )
     assert r_https_html.ok is True
+
+
+def test_live_commands_entrypoint_discovery_and_dispatch(tmp_path: Path) -> None:
+    from fractalpus.commands import discover_commands, get_command_spec
+
+    discover_commands()
+    spec = get_command_spec("deliverable-qa")
+    assert spec is not None
+    assert spec.register_parser is not None
+    assert spec.handler is not None
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command")
+    spec.register_parser(subparsers)
+
+    ep = _make_good_podcast_dir(tmp_path)
+    out_file = tmp_path / "live_qa_receipt.json"
+    args = parser.parse_args(
+        [
+            "deliverable-qa",
+            "verify",
+            "--kind",
+            "podcast_episode",
+            "--artifact",
+            str(ep),
+            "--deterministic",
+            "--out",
+            str(out_file),
+            "--json",
+        ]
+    )
+    rc = spec.handler(args)
+    assert rc == 0
+    assert out_file.is_file()
+    saved = json.loads(out_file.read_text(encoding="utf-8"))
+    assert saved["ok"] is True
+    assert verify_receipt_signature(saved) is True
+
+    vr_args = parser.parse_args(
+        [
+            "deliverable-qa",
+            "verify-receipt",
+            "--receipt",
+            str(out_file),
+            "--json",
+        ]
+    )
+    assert spec.handler(vr_args) == 0
+
+    proxy_doc = tmp_path / "SUBMISSION_REPORT.md"
+    proxy_text = (
+        "8/8 STAGED_AT_TIER_B_GATE rendered into submission_queue.html via regex dataclass prefill "
+        "ready for review without launching a browser."
+    )
+    proxy_doc.write_text(proxy_text, encoding="utf-8", newline="\n")
+    proxy_cul = tmp_path / "proxy_cul_receipt.json"
+    proxy_cul.write_text(
+        json.dumps(
+            {
+                "status": "8/8 STAGED_AT_TIER_B_GATE",
+                "live_ghost_hands_invoked": False,
+                "mode": "regex_prefill",
+                "output_path": "file:///tmp/submission_queue.html",
+            }
+        ),
+        encoding="utf-8",
+    )
+    proxy_out = tmp_path / "proxy_qa_receipt.json"
+    proxy_args = parser.parse_args(
+        [
+            "deliverable-qa",
+            "verify",
+            "--kind",
+            "security_bounty_submission",
+            "--artifact",
+            str(proxy_doc),
+            "--cul-receipt",
+            str(proxy_cul),
+            "--attested-sha256",
+            _sha256(proxy_text),
+            "--reviewer",
+            "qa-reviewer",
+            "--deterministic",
+            "--out",
+            str(proxy_out),
+            "--json",
+        ]
+    )
+    proxy_rc = spec.handler(proxy_args)
+    assert proxy_rc == 1
+    assert proxy_out.is_file()
+    proxy_saved = json.loads(proxy_out.read_text(encoding="utf-8"))
+    assert proxy_saved["ok"] is False
+    assert "INTENT_META_SUBSTITUTION_STATIC_PROXY_REJECTED" in proxy_saved["errors"]
+
 

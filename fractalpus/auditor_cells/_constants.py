@@ -51,6 +51,11 @@ _SKIP_DIRS: frozenset[str] = frozenset({
     ".ruff_cache",
     ".venv",
     "venv",
+    ".ops",
+    ".worktrees",
+    "target",
+    "dist",
+    "build",
 })
 
 _DEFAULT_HELPLESSNESS_SKIP_DIRS: frozenset[str] = _SKIP_DIRS | frozenset({"tests"})

@@ -64,6 +64,29 @@ _BACKTICK_RE = re.compile(r"`([^`\n]{2,120})`")
 _IMPORT_TEXT_RE = re.compile(
     r"\b(?:from\s+([a-zA-Z_][\w.]*)\s+import|import\s+([a-zA-Z_][\w.]*))\b"
 )
+_PROHIBITION_CUE_RE = re.compile(
+    r"\b(?:avoid|never|ban|banned|forbid|forbidden|do\s+not|don't|disallow|disallowed|prohibit|prohibited|must\s+not|no)\b",
+    re.IGNORECASE,
+)
+_TREG_MIN_FIRINGS = 10
+_TREG_MAX_OVERRIDE_RATIO = 0.15
+
+
+def _safe_nonneg_int(value: Any, default: int = 0) -> int:
+    """Safely parse a non-negative integer counter without aborting on malformed input."""
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value if value >= 0 else default
+    if isinstance(value, float):
+        return int(value) if value >= 0 else default
+    if isinstance(value, str):
+        try:
+            parsed = int(value.strip())
+            return parsed if parsed >= 0 else default
+        except ValueError:
+            return default
+    return default
 
 __all__ = [
     "AntibodyFinding",
@@ -351,7 +374,11 @@ class CompilationResult:
         }
 
 
-def _infer_ast_predicate(text: str) -> tuple[str | None, str]:
+def _infer_ast_predicate(
+    text: str,
+    *,
+    require_prohibition_for_import: bool = False,
+) -> tuple[str | None, str]:
     """Infer a deterministic AST predicate from finding text or pattern."""
     lower = text.lower()
     if "bare except" in lower or re.search(r"\bexcept\s*:", text):
@@ -383,6 +410,8 @@ def _infer_ast_predicate(text: str) -> tuple[str | None, str]:
         return "call:exec", "exec("
     imp_match = _IMPORT_TEXT_RE.search(text)
     if imp_match:
+        if require_prohibition_for_import and not _PROHIBITION_CUE_RE.search(text):
+            return None, ""
         mod = imp_match.group(1) or imp_match.group(2)
         if mod:
             return f"import:{mod}", f"import {mod}"
@@ -558,7 +587,10 @@ def compile_astra_findings(
             if not pattern:
                 pattern = ast_predicate
         else:
-            inferred_pred, inferred_pat = _infer_ast_predicate(combined_text)
+            inferred_pred, inferred_pat = _infer_ast_predicate(
+                combined_text,
+                require_prohibition_for_import=True,
+            )
             if inferred_pred is not None and kind != "regex":
                 ast_predicate = inferred_pred
                 kind = "ast"
@@ -668,9 +700,17 @@ def compile_graveyard_scars(
 
     # Pass 1: parse JSONL and materialize append-only lifecycle events (matches scar_store.py).
     scars_by_id: dict[str, dict[str, Any]] = {}
+    nested_rule_to_scar: dict[str, str] = {}
     order: list[str] = []
     anonymous_records: list[dict[str, Any]] = []
     pending_events: list[dict[str, Any]] = []
+
+    def _extract_record_globs(rec: dict[str, Any]) -> tuple[str, ...]:
+        tm = rec.get("trigger_matcher")
+        raw = rec.get("file_globs") or rec.get("owned_globs") or rec.get("globs")
+        if not raw and isinstance(tm, dict):
+            raw = tm.get("file_globs")
+        return _normalize_globs(raw)
 
     for raw_line in raw_lines:
         line = raw_line.strip()
@@ -699,16 +739,33 @@ def compile_graveyard_scars(
         if isinstance(nested, dict):
             merged_rec.update(nested)
 
-        rec_id = str(
-            merged_rec.get("rule_id")
-            or merged_rec.get("scar_id")
-            or merged_rec.get("id")
-            or ""
-        ).strip()
+        # Key lifecycle materialization by outer scar_id/id BEFORE nested rule_id
+        # so quarantining/expiring a scar always reaches its nested rule.
+        outer_id = str(record.get("scar_id") or record.get("id") or "").strip()
+        nested_rule_id = (
+            str(nested.get("rule_id") or "").strip()
+            if isinstance(nested, dict)
+            else ""
+        )
+        rec_id = outer_id or str(merged_rec.get("rule_id") or "").strip()
         if rec_id:
+            if outer_id and nested_rule_id and nested_rule_id != outer_id:
+                nested_rule_to_scar[nested_rule_id] = outer_id
             if rec_id not in scars_by_id:
                 order.append(rec_id)
-            scars_by_id[rec_id] = merged_rec
+                scars_by_id[rec_id] = merged_rec
+            else:
+                prev_rec = scars_by_id[rec_id]
+                union_globs = list(
+                    dict.fromkeys(
+                        _extract_record_globs(prev_rec) + _extract_record_globs(merged_rec)
+                    )
+                )
+                merged_copy = dict(merged_rec)
+                if union_globs:
+                    merged_copy["file_globs"] = union_globs
+                    merged_copy["owned_globs"] = union_globs
+                scars_by_id[rec_id] = merged_copy
             inline_supersedes = str(merged_rec.get("supersedes") or "").strip()
             if inline_supersedes:
                 inv_at = (
@@ -736,6 +793,8 @@ def compile_graveyard_scars(
             ev.get("target_id") or ev.get("scar_id") or ev.get("rule_id") or ""
         ).strip()
         target = scars_by_id.get(target_id)
+        if target is None and target_id in nested_rule_to_scar:
+            target = scars_by_id.get(nested_rule_to_scar[target_id])
         if target is None:
             continue
         if event == "supersede":
@@ -778,18 +837,22 @@ def compile_graveyard_scars(
             target["antibody_state"] = "hardened_by_test"
             target["status"] = "hardened_by_test"
         elif event == "hit":
-            target["hit_count"] = int(target.get("hit_count") or 0) + 1
+            target["hit_count"] = _safe_nonneg_int(target.get("hit_count")) + 1
         elif event == "prevented":
-            target["prevented_count"] = int(target.get("prevented_count") or 0) + 1
-            target["firing_count"] = int(target.get("firing_count") or 0) + 1
+            target["prevented_count"] = _safe_nonneg_int(target.get("prevented_count")) + 1
+            target["firing_count"] = _safe_nonneg_int(target.get("firing_count")) + 1
             if ev.get("override") is True:
-                target["override_count"] = int(target.get("override_count") or 0) + 1
+                target["override_count"] = _safe_nonneg_int(target.get("override_count")) + 1
 
     materialized_records = [scars_by_id[sid] for sid in order] + anonymous_records
 
     for merged in materialized_records:
-        # Lifecycle & expiry filtering (0 false inclusion of dead/superseded scars)
+        # Lifecycle & expiry filtering (0 false inclusion of dead/superseded/unverified scars)
         if merged.get("active") is False or merged.get("quarantined") is True:
+            continue
+
+        trust_tier_norm = str(merged.get("trust_tier") or "").strip().lower()
+        if trust_tier_norm == "unverified_note" or merged.get("receipt_verified") is False:
             continue
 
         status_raw = merged.get("status")
@@ -803,10 +866,21 @@ def compile_graveyard_scars(
         ab_state_raw = merged.get("antibody_state")
         if isinstance(ab_state_raw, str):
             ab_state_norm = ab_state_raw.strip().lower()
+            if ab_state_norm == "candidate":
+                continue
             if ab_state_norm in _INACTIVE_LIFECYCLE_STATES:
                 if ab_state_norm == "expired":
                     expired_skipped += 1
                 continue
+
+        # Automatic Treg override decay expiry (matches scar_store.py:421-427).
+        firing = _safe_nonneg_int(merged.get("firing_count"))
+        if firing == 0:
+            firing = _safe_nonneg_int(merged.get("prevented_count"))
+        overrides = _safe_nonneg_int(merged.get("override_count"))
+        if firing >= _TREG_MIN_FIRINGS and (overrides / firing) > _TREG_MAX_OVERRIDE_RATIO:
+            expired_skipped += 1
+            continue
 
         if merged.get("superseded_by"):
             continue
@@ -941,7 +1015,10 @@ def compile_graveyard_scars(
                 )
                 if part and str(part).strip()
             )
-            inferred_pred, inferred_pat = _infer_ast_predicate(combined_text)
+            inferred_pred, inferred_pat = _infer_ast_predicate(
+                combined_text,
+                require_prohibition_for_import=True,
+            )
             if inferred_pred is None:
                 continue
             ast_predicate = inferred_pred

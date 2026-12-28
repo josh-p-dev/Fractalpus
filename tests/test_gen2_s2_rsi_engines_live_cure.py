@@ -122,7 +122,7 @@ def test_gepa_rerun_skips_identical_proposal_as_duplicate(
     second = run_gepa_evolve_loop(cfg)
     assert second.integrity_ok is True
     assert second.duplicate_skipped_count > 0
-    assert second.outcomes[0].verdict == "DUPLICATE_REJECTED_SKIP"
+    assert second.outcomes[0].verdict == "ARCHIVE_DUPLICATE_SKIP"
     assert second.outcomes[0].evaluated is False
 
 
@@ -171,15 +171,15 @@ def test_gepa_colliding_proposal_id_distinct_patch_disambiguated_and_deduped(
     assert {n.candidate_id for n in nodes} == {"prop-collide", second_id}
     assert {n.patch_sha256 for n in nodes} == {prop_a.patch_sha256, prop_b.patch_sha256}
 
-    # Re-running the colliding distinct patch skips cleanly as DUPLICATE_REJECTED_SKIP.
+    # Re-running the colliding distinct patch skips cleanly as ARCHIVE_DUPLICATE_SKIP.
     rerun = run_gepa_evolve_loop(cfg)
     assert rerun.integrity_ok is True
     assert rerun.duplicate_skipped_count == 2
-    assert all(o.verdict == "DUPLICATE_REJECTED_SKIP" for o in rerun.outcomes)
+    assert all(o.verdict == "ARCHIVE_DUPLICATE_SKIP" for o in rerun.outcomes)
     assert all(o.evaluated is False for o in rerun.outcomes)
 
 
-def test_gepa_rerun_different_proposal_id_same_content_skips_as_duplicate_rejected(
+def test_gepa_rerun_different_proposal_id_same_content_skips_as_archive_duplicate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     work_dir = tmp_path / "gepa_content_dedup"
@@ -207,7 +207,7 @@ def test_gepa_rerun_different_proposal_id_same_content_skips_as_duplicate_reject
     second = run_gepa_evolve_loop(cfg)
     assert second.integrity_ok is True
     assert second.duplicate_skipped_count == 1
-    assert second.outcomes[0].verdict == "DUPLICATE_REJECTED_SKIP"
+    assert second.outcomes[0].verdict == "ARCHIVE_DUPLICATE_SKIP"
     assert second.outcomes[0].evaluated is False
     assert len(ParetoArchive(work_dir).nodes()) == size_after_first
 
@@ -640,3 +640,250 @@ def test_compile_graveyard_scars_lifecycle_events_and_advice_import_no_fp(
     sample_py.write_text("import pathlib\nP = pathlib.Path('.')\n", encoding="utf-8")
     eval_res = evaluate_antibodies([sample_py], compiled.active_rules, repo_root=tmp_path, now=now)
     assert eval_res["findings"] == []
+
+
+# ---------------------------------------------------------------------------
+# Astra Pass-1 P1/P2 Regressions (#3607 / d26a11f9)
+# ---------------------------------------------------------------------------
+
+
+def test_gepa_rejected_hash_vs_archive_duplicate_and_concurrent_content_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus.arena.gepa_evolve_loop import record_negative_ledger_entry
+
+    # Rejected hash in negative ledger -> DUPLICATE_REJECTED_SKIP
+    work_rej = tmp_path / "gepa_rej"
+    work_rej.mkdir(parents=True, exist_ok=True)
+    rej_text = "guidance: previously reverted patch\n"
+    rej_prop = _make_stub_proposal(proposal_id="prop-rej", after_text=rej_text)
+    record_negative_ledger_entry(
+        work_rej / "negative_ledger.jsonl",
+        patch_sha256=rej_prop.patch_sha256,
+        target_path="pcp/roles/builder.md",
+        reason="auto_revert",
+        verdict="AUTO_REVERT",
+    )
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", lambda *a, **kw: rej_prop)
+    rep_rej = run_gepa_evolve_loop(
+        GepaEvolveConfig(work_dir=work_rej, repo_root=tmp_path, generations=1, no_jev=True, dry_run=True)
+    )
+    assert rep_rej.outcomes[0].verdict == "DUPLICATE_SKIPPED"
+    assert rep_rej.outcomes[0].evaluated is False
+
+    # Concurrent writer inserts same content under a different ID before add_node -> ARCHIVE_DUPLICATE_SKIP
+    work_conc = tmp_path / "gepa_conc"
+    same_text = "guidance: concurrent identical content\n"
+    prop_conc = _make_stub_proposal(proposal_id="prop-writer-b", after_text=same_text)
+    monkeypatch.setattr(gepa_evolve_loop, "propose_reflective_mutation", lambda *a, **kw: prop_conc)
+
+    real_eval = gepa_evolve_loop.evaluate_candidate_on_holdout
+
+    def _eval_with_concurrent_writer(*args: Any, **kwargs: Any) -> Any:
+        receipt = real_eval(*args, **kwargs)
+        archive = ParetoArchive(work_conc)
+        metrics = gepa_evolve_loop.receipt_to_pareto_metrics(receipt, char_budget_delta=len(same_text))
+        archive.add_node(
+            candidate_id="prop-writer-a",
+            parent_id=None,
+            artifact_kind=prop_conc.artifact_kind,
+            target_path=prop_conc.target_path,
+            patch_sha256=prop_conc.patch_sha256,
+            metrics=metrics,
+            status="promoted",
+            jev_call_id=None,
+            rationale="concurrent rival",
+            generation=0,
+            metadata={},
+        )
+        return receipt
+
+    monkeypatch.setattr(gepa_evolve_loop, "evaluate_candidate_on_holdout", _eval_with_concurrent_writer)
+    rep_conc = run_gepa_evolve_loop(
+        GepaEvolveConfig(work_dir=work_conc, repo_root=tmp_path, generations=1, no_jev=True, dry_run=True)
+    )
+    assert rep_conc.integrity_ok is True
+    assert rep_conc.duplicate_skipped_count == 1
+    assert rep_conc.outcomes[0].verdict == "ARCHIVE_DUPLICATE_SKIP"
+    assert rep_conc.outcomes[0].candidate_id == "prop-writer-a"
+    nodes = ParetoArchive(work_conc).nodes()
+    assert len(nodes) == 1
+    assert nodes[0].candidate_id == "prop-writer-a"
+
+
+def test_taste_sauce_status_only_rejected_and_nested_metadata_blocked() -> None:
+    status_only = {
+        "tool_name": "run_command",
+        "command_skeleton": "pytest tests/a",
+        "status": "ok",
+        "exit_code": 0,
+        "duration_ms": 12.0,
+    }
+    assert _extract_io_vectors(status_only, [status_only]) == []
+
+    with_stdout_sha = {
+        "tool_name": "run_command",
+        "command_skeleton": "pytest tests/a",
+        "status": "ok",
+        "exit_code": 0,
+        "stdout_sha256": "abc123def456",
+        "metadata": {
+            "trace_kind": "shell",
+            "input_keys": ["path"],
+            "workspace_present": True,
+            "result": {"status": "ok", "stdout_sha256": "abc123def456"},
+            "arbitrary_nested": {"secret": "leak"},
+        },
+    }
+    vecs = _extract_io_vectors(with_stdout_sha, [with_stdout_sha])
+    assert len(vecs) == 1
+    vec = vecs[0]
+    assert vec["output"]["stdout_sha256"] == "abc123def456"
+    meta = vec["input"]["metadata"]
+    assert meta == {"trace_kind": "shell", "input_keys": ["path"], "workspace_present": True}
+    assert "result" not in meta
+    assert "arbitrary_nested" not in meta
+
+
+def test_taste_sauce_sparse_ordinal_and_incomplete_hosted_answers_fail_closed() -> None:
+    sparse = {
+        "answers": {
+            "rung_choice": {"choice": RUNG_0_BLOOD_DETERMINISTIC},
+            "determinism_score": {"probabilities": {"1": 1.0}},
+            "safety_veto": {"noul": 0.05},
+        }
+    }
+    _, conf_sparse, veto_sparse, uncertain_sparse = _extract_jev_fields(sparse)
+    assert conf_sparse == pytest.approx(0.25)
+    assert veto_sparse is False
+    assert uncertain_sparse is False
+
+    incomplete = {"answers": {"determinism_score": {"score": 4}}}
+    rung_inc, conf_inc, veto_inc, uncertain_inc = _extract_jev_fields(incomplete)
+    assert rung_inc is None
+    assert conf_inc == pytest.approx(1.0)
+    assert veto_inc is False
+    assert uncertain_inc is True
+
+    from fractalpus.smartscripts.taste_sauce_crystallizer import partition_step_to_rung
+
+    assignment = partition_step_to_rung(
+        {"tool_name": "run_command", "command_skeleton": "echo hi"},
+        ask_pack_fn=lambda *a, **kw: incomplete,
+    )
+    assert assignment.gate_decision == "escalate"
+    assert assignment.rung != RUNG_0_BLOOD_DETERMINISTIC
+
+
+def test_antibody_compiler_candidate_treg_prose_globs_nested_id_and_malformed_counter(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    graveyard = tmp_path / ".ops" / "graveyard.jsonl"
+    graveyard.parent.mkdir(parents=True, exist_ok=True)
+
+    rows = [
+        # P1 #8: Candidate / unverified scars must NOT compile into blocking rules
+        {
+            "scar_id": "scar-cand",
+            "antibody_state": "candidate",
+            "trust_tier": "unverified_note",
+            "receipt_verified": False,
+            "reason": "Avoid import pathlib in scripts",
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+        # P1 #9: Treg override decay threshold (15%) — 1/10 stays active, 2/10 expires
+        {
+            "scar_id": "scar-treg-keep",
+            "reason": "Avoid import pickle in workers",
+            "antibody_state": "active",
+            "trust_tier": "receipt_verified",
+            "receipt_verified": True,
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+        {
+            "scar_id": "scar-treg-expire",
+            "reason": "Avoid import marshal in workers",
+            "antibody_state": "active",
+            "trust_tier": "receipt_verified",
+            "receipt_verified": True,
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+        # P1 #10: Positive remediation prose must NOT become forbidden import:pathlib
+        {
+            "scar_id": "scar-pos-prose",
+            "reason": "Use import pathlib to fix this.",
+            "antibody_state": "active",
+            "trust_tier": "receipt_verified",
+            "receipt_verified": True,
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+        # P2 #11: Repeated rule IDs union file_globs
+        {
+            "scar_id": "scar-union",
+            "reason": "Avoid import subprocess in helpers",
+            "file_globs": ["src/*.py"],
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+        {
+            "scar_id": "scar-union",
+            "reason": "Avoid import subprocess in helpers",
+            "file_globs": ["lib/*.py"],
+            "created_at": "2026-05-02T00:00:00Z",
+        },
+        # P2 #12: Nested rule_id quarantined via outer scar_id
+        {
+            "scar_id": "scar-outer-q",
+            "antibody_rule": {
+                "rule_id": "nested-other-id",
+                "reason": "Avoid import telnetlib",
+                "ast_predicate": "import:telnetlib",
+            },
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+        {"event": "quarantine", "target_id": "scar-outer-q", "reason": "false positive"},
+        # P2 #13: Malformed counter must not abort compilation
+        {
+            "scar_id": "scar-bad-counter",
+            "reason": "Avoid import ftplib",
+            "hit_count": "unknown",
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+        {"event": "hit", "target_id": "scar-bad-counter"},
+    ]
+    for i in range(10):
+        rows.append({"event": "prevented", "target_id": "scar-treg-keep", "override": i == 0})
+        rows.append({"event": "prevented", "target_id": "scar-treg-expire", "override": i < 2})
+
+    graveyard.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    compiled = compile_graveyard_scars(graveyard, now=now)
+    by_id = {r.rule_id: r for r in compiled.active_rules}
+
+    assert "scar-cand" not in by_id
+    assert "scar-treg-keep" in by_id
+    assert "scar-treg-expire" not in by_id
+    assert "scar-pos-prose" not in by_id
+    assert "nested-other-id" not in by_id
+    assert "scar-outer-q" not in by_id
+    assert "scar-bad-counter" in by_id
+    assert set(by_id["scar-union"].file_globs) == {"src/*.py", "lib/*.py"}
+
+    # Verify reversed input order preserves union of globs too
+    rows_rev = [
+        {
+            "scar_id": "scar-union",
+            "reason": "Avoid import subprocess in helpers",
+            "file_globs": ["lib/*.py"],
+            "created_at": "2026-05-01T00:00:00Z",
+        },
+        {
+            "scar_id": "scar-union",
+            "reason": "Avoid import subprocess in helpers",
+            "file_globs": ["src/*.py"],
+            "created_at": "2026-05-02T00:00:00Z",
+        },
+    ]
+    graveyard_rev = tmp_path / ".ops" / "graveyard_rev.jsonl"
+    graveyard_rev.write_text("\n".join(json.dumps(r) for r in rows_rev) + "\n", encoding="utf-8")
+    compiled_rev = compile_graveyard_scars(graveyard_rev, now=now)
+    assert set(compiled_rev.active_rules[0].file_globs) == {"src/*.py", "lib/*.py"}

@@ -648,7 +648,7 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
             duplicate_skipped_count += 1
             outcomes.append(
                 _make_outcome(
-                    "DUPLICATE_REJECTED_SKIP",
+                    "ARCHIVE_DUPLICATE_SKIP",
                     evaluated=False,
                     candidate_id=dup_id,
                 )
@@ -675,6 +675,34 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
 
         inserted = False
         while not inserted:
+            # Refresh archive content keys right before add_node so concurrent
+            # writers proposing identical content under a different ID are caught.
+            refreshed_pre = archive.nodes()
+            existing_archive_hashes = {
+                node.candidate_id: node.patch_sha256 for node in refreshed_pre
+            }
+            existing_archive_content_keys = {
+                (node.artifact_kind, node.target_path, node.patch_sha256): node.candidate_id
+                for node in refreshed_pre
+                if node.patch_sha256
+            }
+            resolved_pre_id, dup_pre_id = _resolve_candidate_id(
+                proposal.proposal_id,
+                proposal.patch_sha256,
+                content_key,
+                gen,
+            )
+            if resolved_pre_id is None:
+                duplicate_skipped_count += 1
+                outcomes.append(
+                    _make_outcome(
+                        "ARCHIVE_DUPLICATE_SKIP",
+                        evaluated=False,
+                        candidate_id=dup_pre_id,
+                    )
+                )
+                break
+            effective_candidate_id = resolved_pre_id
             try:
                 archive.add_node(
                     candidate_id=effective_candidate_id, parent_id=parent_id, artifact_kind=proposal.artifact_kind,
@@ -705,7 +733,7 @@ def run_gepa_evolve_loop(config: GepaEvolveConfig) -> EvolveLoopReport:
                     duplicate_skipped_count += 1
                     outcomes.append(
                         _make_outcome(
-                            "DUPLICATE_REJECTED_SKIP",
+                            "ARCHIVE_DUPLICATE_SKIP",
                             evaluated=False,
                             candidate_id=dup_id,
                         )

@@ -338,10 +338,18 @@ def _extract_io_vectors(row: Mapping[str, Any], steps: Sequence[Mapping[str, Any
                 "outcome",
                 "stdout",
                 "stderr",
+                "result",
+                "digest",
             }
         )
+        allowed_pre_exec_metadata_keys = frozenset(
+            {"input_keys", "workspace_present", "trace_kind"}
+        )
+        payload_output_keys = frozenset(
+            {"fingerprint", "stdout_sha256", "stderr_sha256", "digest", "result"}
+        )
         input_keys = ("tool_name", "signature", "command_skeleton", "argv_template", "cwd_rel", "metadata")
-        output_keys = ("status", "exit_code", "duration_ms", "fingerprint")
+        output_keys = ("status", "exit_code", "duration_ms", "fingerprint", "stdout_sha256", "stderr_sha256", "digest", "result")
         for src in sources:
             event_type = str(src.get("event_type") or "").strip().lower()
             if event_type.startswith("pre"):
@@ -357,12 +365,33 @@ def _extract_io_vectors(row: Mapping[str, Any], steps: Sequence[Mapping[str, Any
                 if k in src and k not in output_derived_keys and src[k] is not None
             }
             if isinstance(obs_input.get("metadata"), Mapping):
-                obs_input["metadata"] = {
-                    mk: mv
-                    for mk, mv in obs_input["metadata"].items()
-                    if str(mk) not in output_derived_keys
-                }
+                filtered_meta: dict[str, Any] = {}
+                for mk, mv in obs_input["metadata"].items():
+                    key_str = str(mk)
+                    if key_str not in allowed_pre_exec_metadata_keys:
+                        continue
+                    if isinstance(mv, (Mapping, set)):
+                        continue
+                    if isinstance(mv, (list, tuple)) and not (
+                        key_str == "input_keys" and all(isinstance(item, str) for item in mv)
+                    ):
+                        continue
+                    filtered_meta[mk] = mv
+                if filtered_meta:
+                    obs_input["metadata"] = filtered_meta
+                else:
+                    obs_input.pop("metadata", None)
             obs_output = {k: src[k] for k in output_keys if k in src and src[k] is not None}
+            has_meaningful_payload = any(
+                obs_output.get(pk) not in (None, "", [], {})
+                for pk in payload_output_keys
+            ) or (
+                isinstance(obs_output.get("exit_code"), int)
+                and not isinstance(obs_output.get("exit_code"), bool)
+                and obs_output.get("exit_code") != 0
+            )
+            if not has_meaningful_payload:
+                continue
             if obs_input and obs_output:
                 vectors.append(
                     {
@@ -815,9 +844,9 @@ def _extract_jev_fields(answer: Any) -> tuple[str | None, float | None, bool, bo
                     expected += k_num * float(pv)
                     total_p += float(pv)
             if total_p > 0.0:
-                raw_val = expected / total_p
-                if is_ordinal_rubric or raw_val > 1.0:
-                    raw_val = raw_val / _DETERMINISM_SCORE_MAX
+                # Always normalize ordinal probability expectations against the
+                # rubric maximum (len(rubric) - 1), regardless of sparsity.
+                raw_val = (expected / total_p) / _DETERMINISM_SCORE_MAX
         if raw_val is not None:
             confidence = max(0.0, min(1.0, raw_val))
 
@@ -838,32 +867,46 @@ def _extract_jev_fields(answer: Any) -> tuple[str | None, float | None, bool, bo
     if veto_raw is None:
         veto_raw = answer.get("safety_veto")
     safety_veto = False
+    veto_present = False
     uncertain = False
     if isinstance(veto_raw, bool):
         safety_veto = veto_raw
+        veto_present = True
     elif isinstance(veto_raw, str):
         low = veto_raw.strip().lower()
         if low in {"yes", "true", "hold", "veto"}:
             safety_veto = True
+            veto_present = True
+        elif low in {"no", "false", "allow", "pass", "safe"}:
+            safety_veto = False
+            veto_present = True
         elif low in {"cannot-tell", "cannot_tell", "uncertain"}:
             uncertain = True
     elif isinstance(veto_raw, (int, float)) and not isinstance(veto_raw, bool):
         if float(veto_raw) >= 0.70:
             safety_veto = True
+        veto_present = True
     elif isinstance(veto_raw, Mapping):
         for vkey in ("noul", "probability", "p", "value"):
             vv = veto_raw.get(vkey)
             if isinstance(vv, bool):
                 safety_veto = vv
+                veto_present = True
                 break
             if isinstance(vv, (int, float)):
                 if float(vv) >= 0.70:
                     safety_veto = True
+                veto_present = True
                 break
             if isinstance(vv, str):
                 low = vv.strip().lower()
                 if low in {"yes", "true", "hold", "veto"}:
                     safety_veto = True
+                    veto_present = True
+                    break
+                if low in {"no", "false", "allow", "pass", "safe"}:
+                    safety_veto = False
+                    veto_present = True
                     break
                 if low in {"cannot-tell", "cannot_tell", "uncertain"}:
                     uncertain = True
@@ -879,6 +922,9 @@ def _extract_jev_fields(answer: Any) -> tuple[str | None, float | None, bool, bo
                     nv = v.get(nk)
                     if isinstance(nv, str) and nv.strip().lower() in {"cannot-tell", "cannot_tell", "uncertain"}:
                         uncertain = True
+
+    if rung_hint is None or confidence is None or not veto_present:
+        uncertain = True
 
     return rung_hint, confidence, safety_veto, uncertain
 

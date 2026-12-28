@@ -238,3 +238,102 @@ def test_cli_mcp_subcommand_lists_shatter_tool() -> None:
     assert data["ok"] is True
     assert data["action"] == "mcp"
     assert [t["name"] for t in data["tools"]] == ["shatter"]
+
+
+@pytest.mark.parametrize(
+    ("scope_args", "expected_files"),
+    [
+        (["--scope", "pkg/auth"], {"pkg/auth/__init__.py", "pkg/auth/service.py", "pkg/auth/tokens.py"}),
+        (["--scope", "pkg/auth/"], {"pkg/auth/__init__.py", "pkg/auth/service.py", "pkg/auth/tokens.py"}),
+        (["--scope", r"pkg\auth"], {"pkg/auth/__init__.py", "pkg/auth/service.py", "pkg/auth/tokens.py"}),
+        (["--scope", r"pkg\auth\\"], {"pkg/auth/__init__.py", "pkg/auth/service.py", "pkg/auth/tokens.py"}),
+        (["--scope", "pkg/auth/**"], {"pkg/auth/__init__.py", "pkg/auth/service.py", "pkg/auth/tokens.py"}),
+        (["--scope", "pkg/auth/*.py"], {"pkg/auth/__init__.py", "pkg/auth/service.py", "pkg/auth/tokens.py"}),
+        (["--scope", r"pkg\notifications\mailer.py"], {"pkg/notifications/mailer.py"}),
+        (
+            ["--scope", "pkg/auth,pkg/billing"],
+            {
+                "pkg/auth/__init__.py",
+                "pkg/auth/service.py",
+                "pkg/auth/tokens.py",
+                "pkg/billing/__init__.py",
+                "pkg/billing/invoice.py",
+                "pkg/billing/ledger.py",
+            },
+        ),
+        (
+            ["--scope", "pkg/auth", "--scope", "pkg/billing"],
+            {
+                "pkg/auth/__init__.py",
+                "pkg/auth/service.py",
+                "pkg/auth/tokens.py",
+                "pkg/billing/__init__.py",
+                "pkg/billing/invoice.py",
+                "pkg/billing/ledger.py",
+            },
+        ),
+        (
+            ["--scope", r"pkg\auth,pkg\billing\ledger.py"],
+            {
+                "pkg/auth/__init__.py",
+                "pkg/auth/service.py",
+                "pkg/auth/tokens.py",
+                "pkg/billing/ledger.py",
+            },
+        ),
+    ],
+)
+def test_cli_partition_scope_directories_globs_and_windows_paths(
+    tmp_path: Path,
+    scope_args: list[str],
+    expected_files: set[str],
+) -> None:
+    fixture = _create_multi_module_fixture(tmp_path / "repo")
+    proc = _run_cli(
+        "shatter",
+        "partition",
+        "--repo-root",
+        str(fixture),
+        *scope_args,
+        "--dry-run",
+        "--json",
+    )
+    assert proc.returncode == 0, f"scope={scope_args}\nstderr={proc.stderr}\nstdout={proc.stdout}"
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["disjoint_verified"] is True
+    assert payload["overlap_count"] == 0
+    assert payload["file_count"] == len(expected_files)
+    assert payload["lane_count"] >= 1
+    actual_files = {
+        fpath
+        for slc in payload["slices"]
+        for fpath in (slc.get("files") or [])
+    }
+    assert actual_files == expected_files
+    assert all("\\" not in f for f in actual_files)
+    _assert_pairwise_disjoint_files(payload["slices"])
+
+
+def test_expand_scope_globs_rejects_escape_and_normalizes_backslashes(tmp_path: Path) -> None:
+    from fractalpus.bus.shatter import expand_scope_globs
+
+    fixture = _create_multi_module_fixture(tmp_path / "repo")
+    pycache_file = fixture / "pkg" / "auth" / "__pycache__" / "service.cpython-313.pyc"
+    pycache_file.parent.mkdir(parents=True, exist_ok=True)
+    pycache_file.write_bytes(b"bytecode")
+    expanded = expand_scope_globs(
+        fixture,
+        [r"pkg\auth", r"pkg\billing\ledger.py"],
+        emit_ledger=False,
+    )
+    assert expanded == [
+        "pkg/auth/__init__.py",
+        "pkg/auth/service.py",
+        "pkg/auth/tokens.py",
+        "pkg/billing/ledger.py",
+    ]
+    assert not any("__pycache__" in path for path in expanded)
+    with pytest.raises(ValueError, match="traversal"):
+        expand_scope_globs(fixture, [r"..\outside"], emit_ledger=False)
+

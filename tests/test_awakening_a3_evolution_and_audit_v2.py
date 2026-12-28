@@ -602,15 +602,30 @@ def test_sleep_consolidation_and_pareto_radar_session_banner(tmp_path: Path) -> 
         dry_run=True,
         arena_mode="skip",
         evolution_generations=1,
+        no_jev=True,
     )
     assert sleep_receipt["mode"] == "dry_run"
     assert sleep_receipt["all_gates_ok"] is True
+    assert sleep_receipt["flattening_realm"]["evidence_class"] == "jev_disabled"
     assert sleep_receipt["receipt_sha256"]
     assert "findings" in sleep_receipt["entropy_reaper"]
     assert "status" in sleep_receipt["immune_loop"]
     assert "generations_completed" in sleep_receipt["evolution"]
     assert sleep_receipt["pareto_radar"]["per_gear"]["cruise"]["task_count"] == 1
     assert sleep_receipt["pareto_bandit"]["recommended_gear"] in {"cruise", "high"}
+
+    # Fail-closed check: an actual failing gate must still flip all_gates_ok to False.
+    failing_receipt = run_sleep_consolidation(
+        ops_dir,
+        repo_root=tmp_path,
+        dry_run=True,
+        arena_mode="skip",
+        evolution_generations=1,
+        no_jev=True,
+        flattening_judge=lambda _pack: {"verdict": "hold"},
+    )
+    assert failing_receipt["flattening_realm"]["evaluation"]["decision"] == "hold"
+    assert failing_receipt["all_gates_ok"] is False
 
     radar = compute_pareto_radar(repo_root=tmp_path, ops_dir=ops_dir)
     banner = format_session_banner(radar)

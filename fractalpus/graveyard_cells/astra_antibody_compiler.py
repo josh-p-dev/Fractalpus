@@ -118,14 +118,24 @@ def _is_valid_receipt_value(val: str) -> bool:
 
 def _has_valid_v2_receipt_provenance(rec: dict[str, Any]) -> bool:
     """Validate v2 scar receipt provenance consistently with scar_store._is_active_verified_scar."""
+    is_v2_schema = str(rec.get("schema_version") or "").strip().startswith("2")
+    raw_trust_tier = str(rec.get("trust_tier") or "").strip().lower()
+    is_tier_verified = raw_trust_tier == "receipt_verified"
+    has_unverified_tier = bool(raw_trust_tier) and not is_tier_verified
+    has_receipt_verified_flag = rec.get("receipt_verified") is True
+
+    if rec.get("receipt_verified") is False or has_unverified_tier:
+        return False
+
+    # Any v2 scar must explicitly declare BOTH receipt_verified=True AND
+    # trust_tier="receipt_verified" before active promotion (matches scar_store.py).
+    if is_v2_schema and (not has_receipt_verified_flag or not is_tier_verified):
+        return False
+
     if "falsifying_receipt_sha256" in rec and rec["falsifying_receipt_sha256"] is not None:
         return _is_valid_sha256_digest(rec["falsifying_receipt_sha256"])
 
-    is_v2_verified = (
-        str(rec.get("trust_tier") or "").strip().lower() == "receipt_verified"
-        or rec.get("receipt_verified") is True
-        or str(rec.get("schema_version") or "").strip().startswith("2")
-    )
+    is_v2_verified = is_tier_verified or has_receipt_verified_flag or is_v2_schema
     if not is_v2_verified:
         return True
 

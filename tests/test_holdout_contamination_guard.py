@@ -105,8 +105,8 @@ def test_build_holdout_fingerprints_canonical_and_deterministic() -> None:
         assert isinstance(fp, HoldoutFingerprint)
         assert fp.cluster_id in expected_ids
         assert isinstance(fp.task_id, str) and fp.task_id
-        assert len(fp.task_id_sha256) == 64
-        assert len(fp.prompt_sha256) == 64
+        assert re.fullmatch(r"[0-9a-f]{64}", fp.task_id_sha256)
+        assert re.fullmatch(r"[0-9a-f]{64}", fp.prompt_sha256)
         assert fp.prompt_ngram_hashes
         assert all(isinstance(h, str) and len(h) > 0 for h in fp.prompt_ngram_hashes)
 

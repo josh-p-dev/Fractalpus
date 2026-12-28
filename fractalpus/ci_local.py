@@ -787,6 +787,17 @@ def build_pre_pr_parity_steps(
             "command": [py, "-I", "hooks/guard_universal_safety.py", "--self-test"],
         },
         {
+            "name": "immutable_rails_self_check",
+            "command": [
+                py,
+                "-B",
+                "-m",
+                "fractalpus.rsi.immutable_rails",
+                "--self-check",
+                "--json",
+            ],
+        },
+        {
             "name": "null_work_probe",
             "command": [
                 py,
@@ -1374,6 +1385,61 @@ def format_comparison_markdown(comparison: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _test_file_depends_on_changed(
+    repo_root: Path,
+    test_rel: str,
+    changed_files: list[str],
+) -> bool:
+    """Return True if ``test_rel`` directly references any changed file or module stem."""
+    test_path = repo_root / test_rel
+    if not test_path.is_file():
+        return False
+    try:
+        source = test_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    for raw in changed_files:
+        norm = normalize_repo_path(str(raw))
+        if not norm or norm == test_rel:
+            continue
+        if norm in source:
+            return True
+        if norm.endswith(".py"):
+            stem = Path(norm).stem
+            if stem and stem != "__init__" and stem in source:
+                return True
+    return False
+
+
+def _check_changed_paths_hygiene(
+    repo_root: Path,
+    changed_files: list[str],
+) -> list[dict[str, Any]]:
+    """Run fast O(len(changed_files)) AG-6.3 cockpit/UI asset hygiene check on changed paths."""
+    if not changed_files:
+        return []
+    hygiene_path = repo_root / "scripts" / "check_public_hygiene.py"
+    if not hygiene_path.is_file():
+        return []
+    spec = importlib.util.spec_from_file_location("_fractalpus_changed_hygiene", hygiene_path)
+    if spec is None or spec.loader is None:
+        return []
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    checker = getattr(mod, "_check_web_cockpit_ui_bloat", None)
+    if not callable(checker):
+        return []
+    findings: list[dict[str, Any]] = []
+    for raw in changed_files:
+        norm = normalize_repo_path(str(raw))
+        if not norm:
+            continue
+        hits = checker(norm)
+        if isinstance(hits, list):
+            findings.extend(hits)
+    return findings
+
+
 def _execute_step(repo_root: Path, step: dict[str, Any]) -> dict[str, Any]:
     """Execute a single gate step subprocess and return its structured result dict."""
     cmd: list[str] = step["command"]
@@ -1483,7 +1549,12 @@ def run_fast_gate(
                 raw_targets,
             )
         if not force_all:
-            if not should_run_packaging_hygiene(changed_files):
+            keep_packaging = should_run_packaging_hygiene(
+                changed_files
+            ) or _test_file_depends_on_changed(
+                repo_root, PACKAGING_HYGIENE_TEST, changed_files
+            )
+            if not keep_packaging:
                 pytest_targets = [t for t in pytest_targets if t != PACKAGING_HYGIENE_TEST]
             elif (
                 (repo_root / PACKAGING_HYGIENE_TEST).is_file()
@@ -1521,9 +1592,25 @@ def run_fast_gate(
                 }
             )
     elif pre_pr_parity and not external_mode:
+        t_hyg = time.monotonic()
+        hygiene_findings = _check_changed_paths_hygiene(repo_root, changed_files)
+        if hygiene_findings:
+            step_results.append(
+                {
+                    "name": "changed_path_hygiene",
+                    "command": ["_check_changed_paths_hygiene", *changed_files],
+                    "exit_code": 1,
+                    "passed": False,
+                    "duration_seconds": round(time.monotonic() - t_hyg, 3),
+                    "dry_run": False,
+                    "findings": hygiene_findings,
+                }
+            )
+            all_passed = False
+            probe_failed = True
         static_steps = [s for s in steps if s["name"] != "pytest"]
         pytest_steps = [s for s in steps if s["name"] == "pytest"]
-        if static_steps:
+        if not probe_failed and static_steps:
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=len(static_steps)
             ) as executor:
@@ -1628,7 +1715,11 @@ def run_fast_gate(
         "workflow": workflow_meta,
         "changed_files": changed_files,
         "pytest_targets": pytest_targets,
-        "selected_tests": list(selection.get("selected_tests") or pytest_targets),
+        "selected_tests": (
+            list(pytest_targets)
+            if pre_pr_parity
+            else list(selection.get("selected_tests") or pytest_targets)
+        ),
         "total_tests": len(pytest_targets) if raw_total is None else int(raw_total),
         "selection_ratio": 0.0 if raw_ratio is None else float(raw_ratio),
         "full_suite": bool(selection.get("full_matrix_required", selection.get("fallback_full_suite", False))),
@@ -1945,8 +2036,8 @@ def run_self_test() -> int:
         full_audit_steps = build_pre_pr_parity_steps(
             tmp_root, [PCP_REGRESSION_TESTS[0]], full_audit=True
         )
-        assert len(full_audit_steps) == 10, (
-            f"Expected 10 full-audit pre-PR parity steps, got {len(full_audit_steps)}"
+        assert len(full_audit_steps) == 11, (
+            f"Expected 11 full-audit pre-PR parity steps, got {len(full_audit_steps)}"
         )
         assert full_audit_steps[-1]["name"] == "pytest"
         assert any(s["name"] == "public_hygiene" for s in full_audit_steps)

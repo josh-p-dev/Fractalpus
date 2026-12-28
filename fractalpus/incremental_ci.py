@@ -107,11 +107,30 @@ PACKAGING_HYGIENE_TRIGGER_PREFIXES = (
     "templates/",
     "hooks/",
     "scripts/",
+    "fractalpus/cockpit/",
+    "web/",
+    "cockpit/",
+    "ui/",
+    "dashboard/",
+    "frontend/",
+    "static/",
     *DOCS_ASSET_PREFIXES,
     "fractalpus/upgrade/",
     "fractalpus/_upgrade",
     "fractalpus/commands/cli_cells/upgrade",
 )
+_PACKAGING_HYGIENE_UI_EXTENSIONS = frozenset({
+    ".html",
+    ".htm",
+    ".css",
+    ".scss",
+    ".sass",
+    ".less",
+    ".jsx",
+    ".tsx",
+    ".svelte",
+    ".vue",
+})
 NATIVE_BLOOD_DIR = "fractalpus-native"
 NATIVE_BLOOD_PREFIX = f"{NATIVE_BLOOD_DIR}/"
 NATIVE_BLOOD_EXTENSIONS = frozenset({".blood"})
@@ -270,8 +289,12 @@ def _is_core_entrypoint(rel_path: str) -> bool:
 
 def _triggers_packaging_hygiene(rel_path: str) -> bool:
     """Return True if changing ``rel_path`` requires packaging and hygiene verification."""
+    lower = rel_path.lower()
+    if os.path.splitext(lower)[1] in _PACKAGING_HYGIENE_UI_EXTENSIONS:
+        return True
     return rel_path in PACKAGING_HYGIENE_TRIGGER_FILES or any(
-        rel_path.startswith(prefix) for prefix in PACKAGING_HYGIENE_TRIGGER_PREFIXES
+        rel_path.startswith(prefix) or lower.startswith(prefix)
+        for prefix in PACKAGING_HYGIENE_TRIGGER_PREFIXES
     )
 
 

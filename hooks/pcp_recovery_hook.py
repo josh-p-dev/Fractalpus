@@ -1834,6 +1834,7 @@ def _check_bus_watches(payload: dict[str, Any]) -> str:
                 if isinstance(val, dict):
                     watch_items.append(("", val))
         rearm_lines: list[str] = []
+        _ap_cmd = "fractalpus autopilot start --background --subsystems heartbeat,release_train,ci_triage"
         for fallback_id, w in watch_items:
             if not _is_watch_entry_live(w, now_ts=now_ts):
                 continue
@@ -1841,21 +1842,15 @@ def _check_bus_watches(payload: dict[str, Any]) -> str:
             w_id = str(w.get("id") or w.get("watch_id") or fallback_id).strip()
             if w_cid:
                 rearm_lines.append(
-                    f"- [Rev 43 Push-First Comms v2] Child {w_cid} pushes completion via "
-                    "native `send_message` / `fractalpus bus send`; ensure singleton OS "
-                    "heartbeat_supervisor is running (`fractalpus autopilot start --background --subsystems heartbeat`)."
+                    f"- [Rev 43 Comms v2] Child {w_cid} pushes via `send_message`/`fractalpus bus send`; run `{_ap_cmd}`."
                 )
             elif w_id:
                 rearm_lines.append(
-                    f"- [Rev 43 Push-First Comms v2] Watch {w_id} superseded by push-first "
-                    "Comms v2 (`send_message` / `fractalpus bus send` + singleton OS "
-                    "`fractalpus autopilot start --background --subsystems heartbeat`)."
+                    f"- [Rev 43 Comms v2] Watch {w_id} superseded by push-first Comms v2; run `{_ap_cmd}`."
                 )
             else:
                 rearm_lines.append(
-                    "- [Rev 43 Push-First Comms v2] Use native `send_message` / "
-                    "`fractalpus bus send` + singleton OS `fractalpus autopilot start "
-                    "--background --subsystems heartbeat` (no per-agent polling loops)."
+                    f"- [Rev 43 Comms v2] Push-first `send_message`/`fractalpus bus send` (no polling); run `{_ap_cmd}`."
                 )
         if rearm_lines:
             return "[ACTIVE BUS WATCHES]\n" + "\n".join(rearm_lines)
@@ -1994,6 +1989,59 @@ def _build_and_record_capability_hints(
         return ""
 
 
+def format_rotation_health_pointer(ws_root: Path | None, *, max_chars: int = 260) -> str:
+    """Return a crisp fail-open (<5ms, pure stdlib) rotation health pointer for board & autopilot."""
+    board_part = "missing"
+    ap_part = "missing"
+    if ws_root is not None:
+        ops_dir = Path(ws_root) / ".ops"
+        board_path = ops_dir / "board_audit_cache.json"
+        if board_path.is_file():
+            try:
+                bdata = json.loads(board_path.read_text(encoding="utf-8-sig"))
+                if isinstance(bdata, dict):
+                    findings = bdata.get("total_findings", "unknown")
+                    stale_ip = bdata.get("stale_in_progress", "unknown")
+                    starved = bdata.get("starved_mega_epics", "unknown")
+                    age_s: str | int = "unknown"
+                    epoch = _parse_portfolio_fetched_epoch(bdata)
+                    if epoch is not None:
+                        age_s = f"{max(0, int(time.time() - epoch))}s"
+                    elif bdata.get("stale") is True:
+                        age_s = "stale"
+                    board_part = f"findings={findings}, stale_in_progress={stale_ip}, starved={starved}, age={age_s}"
+                else:
+                    board_part = "unknown"
+            except (OSError, json.JSONDecodeError, ValueError, TypeError):
+                board_part = "unknown"
+
+        ap_path = ops_dir / "autopilot_status.json"
+        if ap_path.is_file():
+            try:
+                adata = json.loads(ap_path.read_text(encoding="utf-8-sig"))
+                if isinstance(adata, dict):
+                    status = str(adata.get("status") or "unknown")
+                    pid = adata.get("pid", "unknown")
+                    raw_subs = adata.get("active_subsystems")
+                    if isinstance(raw_subs, list) and raw_subs:
+                        subs = ",".join(str(s) for s in raw_subs if s)
+                    elif isinstance(raw_subs, str) and raw_subs.strip():
+                        subs = raw_subs.strip()
+                    else:
+                        subs = "unknown"
+                    ap_part = f"status={status}, pid={pid}, subsystems={subs}"
+                else:
+                    ap_part = "unknown"
+            except (OSError, json.JSONDecodeError, ValueError, TypeError):
+                ap_part = "unknown"
+
+    line = (
+        f"[ROTATION-CHECK] Verify live board (.ops/board_audit_cache.json: {board_part}) "
+        f"& lights-out autopilot ({ap_part}) — do NOT spawn manual CoS farms."
+    )
+    return _trim_with_ellipsis(line, max_chars) if len(line) > max_chars else line
+
+
 def _handle_pre_invocation_pcp(payload: dict[str, Any]) -> dict[str, Any]:
     transcript_path = _extract_transcript_path(payload)
     if not transcript_path:
@@ -2114,12 +2162,18 @@ def _handle_pre_invocation_pcp(payload: dict[str, Any]) -> dict[str, Any]:
         )
         ghost_hands_hint = build_ghost_hands_readiness_hint(ws_root)
         task_ctx = str(card.get("slot") or card.get("role") or conv_id) if isinstance(card, dict) else conv_id
-        portal_reflex_hint = build_portal_skill_reflex_hint(ws_root, task_context=task_ctx)
-        cap_hints = _build_and_record_capability_hints(ws_root, conv_id, newest_id, task_ctx, state)
         trail = format_compaction_trail(state, max_chars=_MAX_COMPACTION_TRAIL_CHARS)
-        anchor_block = "\n\n".join(
-            part for part in (portfolio_anchor, ghost_hands_hint, portal_reflex_hint, cap_hints, trail) if part
-        )
+        if rendered["rotation_triggered"]:
+            rotation_pointer = format_rotation_health_pointer(ws_root)
+            anchor_block = "\n\n".join(
+                part for part in (rotation_pointer, portfolio_anchor, ghost_hands_hint, trail) if part
+            )
+        else:
+            portal_reflex_hint = build_portal_skill_reflex_hint(ws_root, task_context=task_ctx)
+            cap_hints = _build_and_record_capability_hints(ws_root, conv_id, newest_id, task_ctx, state)
+            anchor_block = "\n\n".join(
+                part for part in (portfolio_anchor, ghost_hands_hint, portal_reflex_hint, cap_hints, trail) if part
+            )
         final_text = _append_compaction_trail(rendered["text"], anchor_block, max_pcp_chars)
 
         if telemetry_changed or uninjected:

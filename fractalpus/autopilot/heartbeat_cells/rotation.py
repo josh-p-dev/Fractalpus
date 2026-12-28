@@ -602,6 +602,46 @@ class _RotationMixin:
             "Continue active Fractalpus mission seamlessly from autonomic RED pre-compaction shift handoff."
         )
 
+        # Collect live Board & Autopilot health (lazy import with minimal fallback).
+        board_audit: dict[str, Any] = {}
+        autopilot_health: dict[str, Any] = {}
+        try:
+            from fractalpus.supervisor.lifecycle import collect_board_and_autopilot_health
+
+            health_snapshot = collect_board_and_autopilot_health(ops_dir)
+            if isinstance(health_snapshot, dict):
+                if isinstance(health_snapshot.get("board_audit"), dict):
+                    board_audit = dict(health_snapshot["board_audit"])
+                ap_snap = health_snapshot.get("autopilot") or health_snapshot.get("autopilot_health")
+                if isinstance(ap_snap, dict):
+                    autopilot_health = dict(ap_snap)
+        except Exception:
+            read_json = _f("_read_json", _read_json)
+            ba_path = ops_dir / "board_audit_cache.json"
+            if ba_path.is_file():
+                ba_raw = read_json(ba_path, None)
+                if isinstance(ba_raw, dict):
+                    try:
+                        age_sec = max(0.0, now - ba_path.stat().st_mtime)
+                    except OSError:
+                        age_sec = -1.0
+                    board_audit = {
+                        "stale_in_progress": ba_raw.get("stale_in_progress", 0),
+                        "starved_mega_epics": ba_raw.get("starved_mega_epics", 0),
+                        "total_findings": ba_raw.get("total_findings", 0),
+                        "cache_age_sec": round(age_sec, 1) if age_sec >= 0 else None,
+                        "fresh": bool(0.0 <= age_sec <= 900.0) if age_sec >= 0 else False,
+                    }
+            ap_path = ops_dir / "autopilot_status.json"
+            if ap_path.is_file():
+                ap_raw = read_json(ap_path, None)
+                if isinstance(ap_raw, dict):
+                    autopilot_health = {
+                        "running": bool(ap_raw.get("running", False)),
+                        "pid": ap_raw.get("pid"),
+                        "subsystems": ap_raw.get("subsystems", {}),
+                    }
+
         handoff_payload: dict[str, Any] = {
             "schema_version": "1.0",
             "source": "autonomic_heartbeat_rotation",
@@ -622,8 +662,28 @@ class _RotationMixin:
             "mission_active": str(mission_data.get("status") or "").strip().lower() == "active",
             "l0_model": self._resolve_l0_successor_model() if lvl == "L0" else "",
             "transcript_tail": transcript_tail,
+            "board_audit": board_audit,
+            "autopilot_health": autopilot_health,
         }
         write_atomic(handoff_json_path, handoff_payload)
+
+        ap_running = autopilot_health.get("running", "unknown")
+        ap_pid = autopilot_health.get("pid") or "none"
+        ap_subsystems = autopilot_health.get("active_subsystems") or autopilot_health.get("subsystems")
+        if isinstance(ap_subsystems, dict):
+            ap_sub_str = ", ".join(f"{k}={v}" for k, v in sorted(ap_subsystems.items())) or "none"
+        elif isinstance(ap_subsystems, list):
+            ap_sub_str = ", ".join(str(x) for x in ap_subsystems) or "none"
+        else:
+            ap_sub_str = str(ap_subsystems) if ap_subsystems else "none"
+        ba_age = board_audit.get("age_seconds")
+        if ba_age is None:
+            ba_age = board_audit.get("cache_age_sec")
+        ba_age_str = f"{ba_age}s" if ba_age is not None else "unknown"
+        if "present" in board_audit and "stale" in board_audit:
+            ba_fresh = "fresh" if (board_audit.get("present") and not board_audit.get("stale")) else "stale/missing"
+        else:
+            ba_fresh = "fresh" if board_audit.get("fresh") else "stale/missing"
 
         line_1 = f"/goal {goal_directive}" if lvl == "L0" else "/swarm"
         md_lines: list[str] = [
@@ -641,15 +701,23 @@ class _RotationMixin:
             f"- **Trigger:** RED ({', '.join(reasons)}; compactions={compactions})",
             f"- **Structured Handoff:** `{handoff_json_path}`",
             "",
+            "## Board & Autopilot Health",
+            f"- **Board Audit:** `stale_in_progress={board_audit.get('stale_in_progress', 'n/a')}`, "
+            f"`starved_mega_epics={board_audit.get('starved_mega_epics', 'n/a')}`, "
+            f"`total_findings={board_audit.get('total_findings', 'n/a')}` "
+            f"(cache age: `{ba_age_str}`, `{ba_fresh}`)",
+            f"- **Autopilot:** `running={ap_running}`, `pid={ap_pid}`, `subsystems={ap_sub_str}`",
+            "",
             "## Immediate Resume Protocol",
             "1. Read `.ops/CURRENT.md`, `.ops/MISSION.json`, and this handoff packet.",
             "2. Resume in-flight work seamlessly without duplicating already-completed commits or PRs.",
+            "3. Use lights-out `fractalpus autopilot` (`heartbeat`, `release_train`, `ci_triage`) rather than spawning manual multi-CoS merge-babysitter farms.",
         ]
         if lvl == "L0":
-            md_lines.append("3. Verify `@l0` binding in `.ops/bus_directory.json` and check active children.")
+            md_lines.append("4. Verify `@l0` binding in `.ops/bus_directory.json` and check active children.")
         elif parent_cid:
             md_lines.append(
-                f"3. Send `[HANDOFF_ACK]` to parent `{parent_cid}` once orientation is complete."
+                f"4. Send `[HANDOFF_ACK]` to parent `{parent_cid}` once orientation is complete."
             )
         if transcript_tail:
             md_lines.extend(["", "## Recent Transcript Tail", transcript_tail])
@@ -672,7 +740,7 @@ class _RotationMixin:
         parent_cid: str,
         ops_dir: Path,
     ) -> list[str]:
-        """Update `@l0`, `@cos*`, and any matching logical directory entries from `old_cid` to `new_cid`."""
+        """Rebind `@l0` and any matching active logical directory handles from `old_cid` to `new_cid` (never spawning CoS farms)."""
         rebound: list[str] = []
         try:
             from fractalpus.comms.directory import load_directory, rebind_logical_role, register_entry

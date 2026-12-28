@@ -623,40 +623,49 @@ def _extract_noul_probs(answer: Any) -> dict[str, float]:
             if extracted is not None:
                 break
 
+        has_dist = False
         if extracted is None:
             for dist_key in ("probabilities", "probs", "distribution"):
                 dist = val.get(dist_key)
                 if not isinstance(dist, Mapping):
                     continue
-                norm_dist = {str(k).strip().lower(): v for k, v in dist.items()}
-                for pos_key in ("yes", "true"):
-                    extracted = _coerce_unit_prob(norm_dist.get(pos_key))
-                    if extracted is not None:
+                has_dist = True
+                norm_dist: dict[str, float] = {}
+                dist_valid = True
+                for k, v in dist.items():
+                    cv = _coerce_unit_prob(v)
+                    if cv is None:
+                        dist_valid = False
                         break
-                if extracted is not None:
+                    nk = str(k).strip().lower()
+                    norm_dist[nk] = norm_dist.get(nk, 0.0) + cv
+                if not dist_valid or sum(norm_dist.values()) > 1.0 + 1e-6:
                     break
-                neg_vals = [
-                    v
-                    for k in ("no", "false")
-                    if (v := _coerce_unit_prob(norm_dist.get(k))) is not None
-                ]
+                pos_vals = [norm_dist[k] for k in ("yes", "true") if k in norm_dist]
+                if pos_vals:
+                    extracted = max(0.0, min(1.0, round(sum(pos_vals), 12)))
+                    break
+                neg_vals = [norm_dist[k] for k in ("no", "false") if k in norm_dist]
                 if neg_vals:
                     neg_mass = sum(neg_vals)
-                    other_mass = 0.0
-                    for k, v in norm_dist.items():
-                        if k in ("yes", "true", "no", "false"):
-                            continue
-                        ov = _coerce_unit_prob(v)
-                        if ov is not None:
-                            other_mass += ov
+                    other_mass = sum(
+                        v for k, v in norm_dist.items() if k not in ("yes", "true", "no", "false")
+                    )
                     extracted = max(0.0, min(1.0, round(1.0 - neg_mass - other_mass, 12)))
                     break
+                break
 
-        if extracted is None:
-            for key in ("prob", "probability", "score", "value"):
-                extracted = _coerce_unit_prob(val.get(key))
-                if extracted is not None:
-                    break
+        if extracted is None and not has_dist:
+            ans_check = val.get("answer") if "answer" in val else val.get("verdict")
+            ans_allows_generic = not isinstance(ans_check, str) or ans_check.strip().lower() in {
+                "yes",
+                "true",
+            }
+            if ans_allows_generic:
+                for key in ("prob", "probability", "score", "value"):
+                    extracted = _coerce_unit_prob(val.get(key))
+                    if extracted is not None:
+                        break
 
         if extracted is None:
             ans_raw = val.get("answer") if "answer" in val else val.get("verdict")

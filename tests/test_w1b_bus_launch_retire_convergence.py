@@ -79,15 +79,15 @@ def test_plan_contract_gate_blocks_and_allows_real_cases(tmp_path: Path) -> None
             lane_count=2,
         )
 
-    # 2. Blocks >5-file launch without contract
-    six_files = [f"src/mod_{i}.py" for i in range(6)]
+    # 2. Blocks >20-file launch without contract
+    twenty_one_files = [f"src/mod_{i}.py" for i in range(21)]
     with pytest.raises(RuntimeError, match="PLAN_CONTRACT_REQUIRED"):
         _enforce_plan_contract_gate(
             repo_root=tmp_path,
             ops_dir=ops_dir,
-            work_id="w1b-six",
-            target_paths=six_files,
-            planned_globs=six_files,
+            work_id="w1b-twenty-one",
+            target_paths=twenty_one_files,
+            planned_globs=twenty_one_files,
             lane_count=1,
         )
 
@@ -108,15 +108,15 @@ def test_plan_contract_gate_blocks_and_allows_real_cases(tmp_path: Path) -> None
         repo_root=tmp_path,
         ops_dir=ops_dir,
         work_id="w1b-scout",
-        target_paths=six_files,
-        planned_globs=six_files,
+        target_paths=twenty_one_files,
+        planned_globs=twenty_one_files,
         lane_count=1,
         role="researcher",
     )
     assert res_scout["ok"] is True
     assert res_scout["reason"] == "read_only_scout"
 
-    # 5. Allows single-module <=5-file fix
+    # 5. Allows single-module <=20-file fix
     res_fix = _enforce_plan_contract_gate(
         repo_root=tmp_path,
         ops_dir=ops_dir,
@@ -134,8 +134,8 @@ def test_plan_contract_gate_blocks_and_allows_real_cases(tmp_path: Path) -> None
         repo_root=tmp_path,
         ops_dir=ops_dir,
         work_id="w1b-red",
-        target_paths=six_files,
-        planned_globs=six_files,
+        target_paths=twenty_one_files,
+        planned_globs=twenty_one_files,
         lane_count=2,
         red_handoff=True,
     )

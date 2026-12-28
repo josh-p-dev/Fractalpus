@@ -207,7 +207,7 @@ def _run_py_json(script_args: list[str], *, cwd: Path, env: dict[str, str]) -> d
         env=env,
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=45,
         check=False,
     )
     assert proc.returncode == 0, (

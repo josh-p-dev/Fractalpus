@@ -44,20 +44,47 @@ from fractalpus.tablets_federated.scrubber import (
 
 HANDOFF_CAPSULE_FORMAT_VERSION = "handoff_capsule.v1"
 
+_ACCEPTED_SMARTSCRIPT_STATUSES: frozenset[str] = frozenset(
+    {"active", "graduated", "verified", "enabled", "validated"}
+)
 _REJECTED_SMARTSCRIPT_STATUSES: frozenset[str] = frozenset(
-    {"draft", "unverified", "rejected", "failed", "shadow", "disabled"}
+    {
+        "draft",
+        "unverified",
+        "rejected",
+        "failed",
+        "shadow",
+        "disabled",
+        "degraded",
+        "quarantined",
+        "retired",
+        "deprecated",
+        "invalid",
+    }
+)
+_ACTIVE_SPECIALIST_STATES: frozenset[str] = frozenset(
+    {"active", "promoted", "enabled", "graduated"}
 )
 _INACTIVE_SPECIALIST_STATUSES: frozenset[str] = frozenset(
-    {"shadow", "retired", "archived", "disabled", "inactive"}
+    {"shadow", "retired", "archived", "disabled", "inactive", "superseded", "quarantined", "deprecated"}
 )
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
 # Assemble marker patterns dynamically to avoid embedding raw tag literals.
+_USER_REQ_TAG = "USER_" + "REQUEST"
 _PRIVATE_PROMPT_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
+        "private_user_request_block",
+        re.compile(
+            r"<" + _USER_REQ_TAG + r">[\s\S]*?</" + _USER_REQ_TAG + r">",
+            re.IGNORECASE,
+        ),
+        "Private user request block detected.",
+    ),
+    (
         "private_user_request_tag",
-        re.compile(r"</?" + "USER_" + "REQUEST" + r">", re.IGNORECASE),
+        re.compile(r"</?" + _USER_REQ_TAG + r">", re.IGNORECASE),
         "Private user request wrapper tag detected.",
     ),
     (
@@ -80,7 +107,7 @@ _PRIVATE_PROMPT_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "private_prompt_marker",
         re.compile(
-            r"\b(?:PRIVATE_PROMPT|RAW_PROMPT|SYSTEM_PROMPT_DUMP)\s*:",
+            r"\b(?:PRIVATE_PROMPT|RAW_PROMPT|SYSTEM_PROMPT_DUMP)\s*:[^\r\n]*",
             re.IGNORECASE,
         ),
         "Private prompt marker detected.",
@@ -298,24 +325,64 @@ def _harvest_smartscripts(repo_root: Path) -> list[dict[str, Any]]:
         base = repo_root / rel_dir
         if not base.is_dir():
             continue
-        for path in sorted(base.glob("*.json")):
-            data = _read_json_safe(path)
+        for entry in sorted(base.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith(".") or entry.name == "capability_index.json":
+                continue
+            # Versioned SmartScript directory: <id>/active.json + v<N>.manifest.json
+            if entry.is_dir():
+                active = _read_json_safe(entry / "active.json")
+                if not isinstance(active, Mapping):
+                    continue
+                health = _read_json_safe(entry / "health.json")
+                if isinstance(health, Mapping):
+                    h_status = str(health.get("status", "enabled")).strip().lower()
+                    if h_status in _REJECTED_SMARTSCRIPT_STATUSES or health.get("rollback_disabled") is True:
+                        continue
+                active_version = active.get("active_version", active.get("version"))
+                manifest: Mapping[str, Any] | None = None
+                if active_version is not None:
+                    ver_num = str(active_version).lstrip("v")
+                    loaded = _read_json_safe(entry / f"v{ver_num}.manifest.json")
+                    if isinstance(loaded, Mapping):
+                        manifest = loaded
+                if manifest is None:
+                    continue
+                m_status = str(manifest.get("status") or active.get("status") or "active").strip().lower()
+                if m_status in _REJECTED_SMARTSCRIPT_STATUSES or m_status not in _ACCEPTED_SMARTSCRIPT_STATUSES:
+                    continue
+                sid = str(manifest.get("id") or manifest.get("slug") or entry.name).strip()
+                if not sid or sid in seen_ids:
+                    continue
+                seen_ids.add(sid)
+                record = copy.deepcopy(dict(manifest))
+                record.setdefault("id", sid)
+                record.setdefault("active_version", str(active_version))
+                record.setdefault("status", m_status)
+                results.append(record)
+                continue
+
+            if not entry.is_file() or entry.suffix.lower() != ".json":
+                continue
+            data = _read_json_safe(entry)
             if data is None:
                 continue
             items = data if isinstance(data, list) else [data]
             for item in items:
                 if not isinstance(item, Mapping):
                     continue
-                status = str(item.get("status", "active")).strip().lower()
-                if status in _REJECTED_SMARTSCRIPT_STATUSES:
+                raw_status = item.get("status")
+                if raw_status is None:
                     continue
-                sid = str(item.get("id") or item.get("name") or path.stem).strip()
+                status = str(raw_status).strip().lower()
+                if status in _REJECTED_SMARTSCRIPT_STATUSES or status not in _ACCEPTED_SMARTSCRIPT_STATUSES:
+                    continue
+                sid = str(item.get("id") or item.get("slug") or item.get("name") or entry.stem).strip()
                 if not sid or sid in seen_ids:
                     continue
                 seen_ids.add(sid)
                 record = copy.deepcopy(dict(item))
                 record.setdefault("id", sid)
-                record.setdefault("status", status or "active")
+                record.setdefault("status", status)
                 results.append(record)
     return results
 
@@ -355,9 +422,16 @@ def _harvest_arrival_tablets(repo_root: Path) -> list[dict[str, Any]]:
         data = _read_json_safe(path)
         if data is None:
             continue
-        items = data if isinstance(data, list) else [data]
+        if isinstance(data, Mapping) and isinstance(data.get("tablets"), list):
+            items = data["tablets"]
+        elif isinstance(data, list):
+            items = data
+        else:
+            items = [data]
         for item in items:
             if not isinstance(item, Mapping):
+                continue
+            if item.get("active") is False:
                 continue
             tid = str(item.get("tablet_id") or item.get("id") or item.get("name") or path.stem).strip()
             if not tid or tid in seen_ids:
@@ -414,14 +488,29 @@ def _harvest_plans(repo_root: Path) -> list[dict[str, Any]]:
     return results
 
 
+def _is_active_specialist_record(rec: Mapping[str, Any]) -> bool:
+    """Require an explicit active lifecycle ``state`` (canonical) or ``status``."""
+    raw = rec.get("state") if rec.get("state") is not None else rec.get("status")
+    if raw is None:
+        return False
+    norm = str(raw).strip().lower()
+    if norm in _INACTIVE_SPECIALIST_STATUSES:
+        return False
+    return norm in _ACTIVE_SPECIALIST_STATES
+
+
 def _harvest_specialist_deltas(repo_root: Path) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
-    squads_file = repo_root / ".ops" / "specialization" / "squads.jsonl"
-    if squads_file.is_file():
+    for jsonl_path in (
+        repo_root / ".ops" / "specialization" / "squads.jsonl",
+        repo_root / ".ops" / "specialization" / "overlays.jsonl",
+    ):
+        if not jsonl_path.is_file():
+            continue
         try:
-            lines = squads_file.read_text(encoding="utf-8-sig").splitlines()
+            lines = jsonl_path.read_text(encoding="utf-8-sig").splitlines()
         except (OSError, UnicodeDecodeError):
             lines = []
         for idx, line in enumerate(lines):
@@ -434,10 +523,16 @@ def _harvest_specialist_deltas(repo_root: Path) -> list[dict[str, Any]]:
                 continue
             if not isinstance(rec, Mapping):
                 continue
-            status = str(rec.get("status", "active")).strip().lower()
-            if status in _INACTIVE_SPECIALIST_STATUSES:
+            if not _is_active_specialist_record(rec):
                 continue
-            sid = str(rec.get("specialist_id") or rec.get("squad_id") or rec.get("role") or f"squad-{idx}").strip()
+            sid = str(
+                rec.get("specialist_id")
+                or rec.get("overlay_id")
+                or rec.get("squad_id")
+                or rec.get("role")
+                or rec.get("role_id")
+                or f"{jsonl_path.stem}-{idx}"
+            ).strip()
             if sid in seen_ids:
                 continue
             seen_ids.add(sid)
@@ -453,10 +548,16 @@ def _harvest_specialist_deltas(repo_root: Path) -> list[dict[str, Any]]:
             data = _read_json_safe(path)
             if not isinstance(data, Mapping):
                 continue
-            status = str(data.get("status", "active")).strip().lower()
-            if status in _INACTIVE_SPECIALIST_STATUSES:
+            if not _is_active_specialist_record(data):
                 continue
-            sid = str(data.get("specialist_id") or data.get("role") or data.get("name") or path.stem).strip()
+            sid = str(
+                data.get("specialist_id")
+                or data.get("overlay_id")
+                or data.get("role")
+                or data.get("role_id")
+                or data.get("name")
+                or path.stem
+            ).strip()
             if not sid or sid in seen_ids:
                 continue
             seen_ids.add(sid)
@@ -536,7 +637,7 @@ def _build_handoff_portal(
             "kind": "det",
             "depends_on": [],
             "spec": {
-                "command": ["fractalpus", "handoff-capsule", "verify"],
+                "command": ["fractalpus", "handoff-capsule", "verify", "--capsule", "<capsule_path>"],
                 "purpose": "Verify SHA-256 hashes, Merkle root, and airgap cleanliness",
             },
         },
@@ -545,7 +646,15 @@ def _build_handoff_portal(
             "kind": "det",
             "depends_on": ["verify_airgap"],
             "spec": {
-                "command": ["fractalpus", "handoff-capsule", "unpack"],
+                "command": [
+                    "fractalpus",
+                    "handoff-capsule",
+                    "unpack",
+                    "--capsule",
+                    "<capsule_path>",
+                    "--target",
+                    "<target_repo>",
+                ],
                 "counts": dict(counts),
             },
         },
@@ -665,7 +774,7 @@ def pack_handoff_capsule(
     }
     verifier_spec: dict[str, Any] = {
         "verifier_id": "handoff-capsule-airgap-sha256",
-        "command": ["fractalpus", "handoff-capsule", "verify"],
+        "command": ["fractalpus", "handoff-capsule", "verify", "--capsule", "<capsule_path>"],
         "expected_exit_code": 0,
         "artifact_hashes": dict(artifact_hashes),
     }
@@ -820,9 +929,37 @@ def verify_handoff_capsule(
     )
 
 
-def _write_json_file(path: Path, payload: Any) -> None:
+def _atomic_write_text(path: Path, text: str) -> None:
+    import os
+    import tempfile
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+    raw = text.encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _write_json_file(path: Path, payload: Any) -> None:
+    _atomic_write_text(
+        path,
+        json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+    )
 
 
 def unpack_handoff_capsule(
@@ -836,8 +973,11 @@ def unpack_handoff_capsule(
 ) -> HandoffUnpackResult:
     """Verify fail-closed, then cleanly import a handoff capsule into *target_repo*.
 
-    Writes zero bytes to *target_repo* if verification fails.
+    Precomputes all destinations to reject slug/case collisions before writing,
+    writes atomically, and rolls back newly created files on partial failure.
     """
+    import os
+
     try:
         capsule = load_genius_capsule(capsule_path)
     except GeniusCapsuleError as exc:
@@ -855,7 +995,6 @@ def unpack_handoff_capsule(
 
     target_root = Path(target_repo)
     embedded = capsule.squad_cartridge["parameters"]["artifacts"]
-    written: list[str] = []
     counts: dict[str, int] = {cat: 0 for cat in _ARTIFACT_CATEGORIES}
 
     dir_map = {
@@ -866,13 +1005,16 @@ def unpack_handoff_capsule(
         "specialist_deltas": target_root / ".ops" / "specialists" / "imported",
     }
     id_keys = {
-        "smartscripts": ("id", "name"),
+        "smartscripts": ("id", "slug", "name"),
         "jev_packs": ("pack_id", "id", "name"),
         "arrival_tablets": ("tablet_id", "id", "name"),
         "plans": ("plan_id", "id"),
-        "specialist_deltas": ("specialist_id", "squad_id", "role", "name"),
+        "specialist_deltas": ("specialist_id", "overlay_id", "squad_id", "role", "role_id", "name"),
     }
 
+    # Precompute every planned write and fail closed on any collision before writing.
+    planned_writes: list[tuple[Path, str]] = []
+    seen_dests: dict[str, str] = {}
     for cat in _ARTIFACT_CATEGORIES:
         items = embedded.get(cat, [])
         base_dir = dir_map[cat]
@@ -885,20 +1027,25 @@ def unpack_handoff_capsule(
                 if isinstance(val, str) and val.strip():
                     raw_id = val.strip()
                     break
-            slug = _safe_slug(raw_id or f"{cat}-{idx}", f"{cat}-{idx}")
+            effective_id = raw_id or f"{cat}-{idx}"
+            slug = _safe_slug(effective_id, f"{cat}-{idx}")
             if cat == "plans" and item.get("format") == "markdown":
                 dest = base_dir / f"{slug}.md"
-                if not dry_run:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_text(str(item.get("content", "")), encoding="utf-8")
+                text = str(item.get("content", ""))
             else:
                 dest = base_dir / f"{slug}.json"
                 payload = item.get("content") if (cat == "plans" and "content" in item) else dict(item)
-                if not dry_run:
-                    _write_json_file(dest, payload)
-            written.append(str(dest))
+                text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+            norm_key = os.path.normcase(str(dest))
+            if norm_key in seen_dests:
+                raise HandoffUnpackError(
+                    f"Destination collision in {cat}: {effective_id!r} collides with {seen_dests[norm_key]!r} at {dest.name}"
+                )
+            seen_dests[norm_key] = effective_id
+            planned_writes.append((dest, text))
             counts[cat] += 1
 
+    written: list[str] = [str(dest) for dest, _ in planned_writes]
     short_id = _safe_slug(capsule.capsule_id.replace("sha256:", "")[:16], "capsule")
     receipt_path = target_root / ".ops" / "handoff_capsules" / "imports" / f"{short_id}.receipt.json"
     summary = inspect_capsule(capsule).to_dict()
@@ -910,8 +1057,23 @@ def unpack_handoff_capsule(
         "counts": counts,
         "capsule_summary": summary,
     }
+
     if not dry_run:
-        _write_json_file(receipt_path, receipt_payload)
+        created: list[Path] = []
+        try:
+            for dest, text in planned_writes:
+                existed = dest.exists()
+                _atomic_write_text(dest, text)
+                if not existed:
+                    created.append(dest)
+            _write_json_file(receipt_path, receipt_payload)
+        except BaseException:
+            for path in reversed(created):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
 
     return HandoffUnpackResult(
         ok=True,

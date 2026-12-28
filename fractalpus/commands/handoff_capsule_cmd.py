@@ -18,13 +18,20 @@ from fractalpus.pilots.handoff_capsule.packager import (
 
 
 def _resolve_signing_key(args: argparse.Namespace) -> str | None:
-    if getattr(args, "signing_key", None):
-        return str(args.signing_key)
+    raw_key = getattr(args, "signing_key", None)
+    if raw_key is not None:
+        key_str = str(raw_key)
+        if not key_str.strip():
+            raise ValueError("signing_key must be non-empty")
+        return key_str
     env_name = getattr(args, "signing_key_env", None)
-    if env_name:
-        val = os.environ.get(str(env_name))
-        if not val:
-            raise ValueError(f"signing key environment variable {env_name!r} is unset or empty")
+    if env_name is not None:
+        env_str = str(env_name).strip()
+        if not env_str:
+            raise ValueError("signing_key_env must be non-empty")
+        val = os.environ.get(env_str)
+        if not val or not val.strip():
+            raise ValueError(f"signing key environment variable {env_str!r} is unset or empty")
         return val
     return None
 
@@ -63,7 +70,7 @@ def _cmd_pack(args: argparse.Namespace) -> int:
                 f"redactions={result.redactions_count}, counts={result.counts})"
             )
         return 0
-    except (HandoffCapsuleError, ValueError) as exc:
+    except (HandoffCapsuleError, ValueError, OSError) as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
         else:
@@ -92,7 +99,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 f"reason={reason}"
             )
         return 0 if result.valid else 1
-    except (HandoffCapsuleError, ValueError) as exc:
+    except (HandoffCapsuleError, ValueError, OSError) as exc:
         if args.json:
             print(json.dumps({"valid": False, "status": "error", "reasons": [str(exc)]}, indent=2))
         else:
@@ -120,7 +127,7 @@ def _cmd_unpack(args: argparse.Namespace) -> int:
                 f"files={len(result.written_files)} counts={result.counts}"
             )
         return 0
-    except (HandoffCapsuleError, ValueError) as exc:
+    except (HandoffCapsuleError, ValueError, OSError) as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
         else:

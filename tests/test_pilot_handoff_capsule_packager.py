@@ -201,6 +201,7 @@ def test_airgap_scrub_and_fail_closed_leak_detection(tmp_path: Path) -> None:
     assert fake_token not in raw_text
     assert "alice" not in raw_text
     assert "bob" not in raw_text
+    assert "private instructions" not in raw_text
     assert "USER_" + "REQUEST" not in raw_text
 
     ok, violations = scan_handoff_airgap(json.loads(raw_text))
@@ -311,3 +312,87 @@ def test_cli_discovery_and_json_roundtrip(tmp_path: Path, capsys: pytest.Capture
     unpack_payload = json.loads(capsys.readouterr().out)
     assert unpack_payload["ok"] is True
     assert (target / ".ops" / "smartscripts" / "imported" / "py-verify.json").is_file()
+
+
+def test_astra_regressions_collisions_lifecycle_envelopes_and_empty_key(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Regression suite covering Astra findings #2, #3, #4, #5, #7, #8."""
+    from fractalpus.pilots.handoff_capsule import HandoffUnpackError
+
+    src = tmp_path / "astra_src"
+    ss_dir = src / ".ops" / "smartscripts"
+    ss_dir.mkdir(parents=True)
+    # Compiler metadata and quarantined script must be excluded; versioned active script included.
+    (ss_dir / "capability_index.json").write_text(json.dumps({"id": "capability_index", "status": "active"}), encoding="utf-8")
+    (ss_dir / "bad.json").write_text(json.dumps({"id": "bad", "status": "quarantined"}), encoding="utf-8")
+    ver_dir = ss_dir / "ver-script"
+    ver_dir.mkdir()
+    (ver_dir / "active.json").write_text(json.dumps({"active_version": "2"}), encoding="utf-8")
+    (ver_dir / "v2.manifest.json").write_text(json.dumps({"id": "ver-script", "status": "active"}), encoding="utf-8")
+
+    # Compiled arrival tablets envelope {"tablets": [...]} with one inactive entry.
+    rsi_dir = src / ".ops" / "rsi"
+    rsi_dir.mkdir(parents=True)
+    (rsi_dir / "compiled_arrival_tablets.json").write_text(
+        json.dumps(
+            {
+                "tablets": [
+                    {"tablet_id": "t-active", "active": True, "title": "Keep me"},
+                    {"tablet_id": "t-inactive", "active": False, "title": "Skip me"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Canonical specialization lifecycle: state="RETIRED" excluded, overlays.jsonl active included.
+    spec_dir = src / ".ops" / "specialization"
+    spec_dir.mkdir(parents=True)
+    (spec_dir / "squads.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"squad_id": "old-squad", "state": "RETIRED"}),
+                json.dumps({"squad_id": "no-state-squad"}),
+                json.dumps({"squad_id": "live-squad", "state": "ACTIVE", "why": "fast", "how": "parallel"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (spec_dir / "overlays.jsonl").write_text(
+        json.dumps({"overlay_id": "ov-1", "state": "ACTIVE", "why": "tighten", "how": "delta"}) + "\n",
+        encoding="utf-8",
+    )
+
+    # Destination collision: "qa check" and "qa-check" both slugify to "qa-check.json".
+    plans_dir = src / ".ops" / "plans"
+    plans_dir.mkdir(parents=True)
+    (plans_dir / "a.json").write_text(json.dumps({"plan_id": "qa check", "v": 1}), encoding="utf-8")
+    (plans_dir / "b.json").write_text(json.dumps({"plan_id": "qa-check", "v": 2}), encoding="utf-8")
+
+    out = tmp_path / "astra.json"
+    # Explicit empty signing key must fail closed.
+    rc_empty = cli_main(["handoff-capsule", "pack", "--source", str(src), "--out", str(out), "--signing-key", "", "--json"])
+    assert rc_empty == 1
+    assert not out.exists()
+    capsys.readouterr()
+
+    packed = pack_handoff_capsule(src, out, signing_key="astra-key")
+    assert packed.counts["smartscripts"] == 1
+    assert packed.counts["arrival_tablets"] == 1
+    assert packed.counts["specialist_deltas"] == 2
+    assert packed.counts["plans"] == 2
+
+    target = tmp_path / "astra_target"
+    target.mkdir()
+    with pytest.raises(HandoffUnpackError, match="collision"):
+        unpack_handoff_capsule(out, target, signing_key="astra-key", require_signature=True)
+    assert list(target.rglob("*")) == []
+
+    # Verify emitted verifier command is syntactically executable when <capsule_path> is bound.
+    cap = load_genius_capsule(out)
+    cmd = [str(out) if arg == "<capsule_path>" else arg for arg in cap.verifier_spec["command"][1:]]
+    cmd.extend(["--signing-key", "astra-key", "--require-signature", "--json"])
+    assert cli_main(cmd) == 0

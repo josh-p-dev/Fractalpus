@@ -17,6 +17,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
+from fractalpus.memory_cone_injector import CANONICAL_UNVERIFIED_TRUST_TIER
+
 SCHEMA_VERSION = "1.0"
 DEFAULT_EXPIRES_AFTER_WAVES = 5
 DEFAULT_TABLET_EXPIRY_DAYS = 90
@@ -889,7 +891,7 @@ def _graveyard_event(
             "command_regex": "",
         },
         "antibody_state": "active",
-        "trust_tier": "unverified",
+        "trust_tier": CANONICAL_UNVERIFIED_TRUST_TIER,
         "receipt_verified": False,
     }
 

@@ -345,7 +345,7 @@ priv fn cmd_query(args: Vec<str>) -> u8 needs { MemoryRead, std.sys.Random, std.
         return emit_error(json_mode, "InvalidHops", "hops must be >= 1", 2u8)
     }
     if budget_chars < 1u64 || budget_chars > DEFAULT_INJECTION_BUDGET_CHARS {
-        return emit_error(json_mode, "InvalidBudget", "budget_chars must be in 1..=799", 2u8)
+        return emit_error(json_mode, "InvalidBudget", "budget_chars must be in 1..=$DEFAULT_INJECTION_BUDGET_CHARS", 2u8)
     }
 
     let load_res: Result<Vec<BiTemporalRecord>, MemoryError> = try load_all_sources(MemorySourcePaths {
@@ -508,7 +508,7 @@ priv fn cmd_benchmark(args: Vec<str>) -> u8 needs { MemoryRead, std.sys.Clock, s
         return emit_error(json_mode, "InvalidHops", "--hops must be >= 1", 2u8)
     }
     if budget_chars < 1u64 || budget_chars > DEFAULT_INJECTION_BUDGET_CHARS {
-        return emit_error(json_mode, "InvalidBudget", "--budget-chars must be in 1..=799", 2u8)
+        return emit_error(json_mode, "InvalidBudget", "--budget-chars must be in 1..=$DEFAULT_INJECTION_BUDGET_CHARS", 2u8)
     }
 
     // Load graph ONCE before timing iterations.

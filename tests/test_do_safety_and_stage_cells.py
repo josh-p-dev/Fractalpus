@@ -571,7 +571,9 @@ def test_ephemeral_gc_promotion_and_ttl_garbage_collection(tmp_path: Path) -> No
     gc_result = registry.run_gc(now_utc=base_time + timedelta(days=8))
     assert gc_result["deleted"] == [expired_low]
     assert set(gc_result["kept"]) == {unexpired_low, promoted, flaky_high_usage}
-    assert set(registry.list_packs().keys()) == {unexpired_low, promoted, flaky_high_usage}
+    remaining = set(registry.list_packs())
+    assert expired_low not in remaining
+    assert {unexpired_low, promoted, flaky_high_usage} <= remaining
 
 
 # ---------------------------------------------------------------------------

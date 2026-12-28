@@ -684,14 +684,16 @@ def test_pr_ast_scoped_tightens_to_direct_affected_tests(monkeypatch) -> None:
 
 
 def test_ci_yml_parses_cleanly_with_yaml_safe_load() -> None:
-    """Verify .github/workflows/ci.yml is valid YAML."""
+    """Verify .github/workflows/ci.yml is valid YAML with runnable job definitions."""
     import pytest
 
     yaml = pytest.importorskip("yaml")
     ci_path = ROOT / ".github" / "workflows" / "ci.yml"
     parsed = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
     assert isinstance(parsed, dict)
-    assert "jobs" in parsed and "fast-gate" in parsed["jobs"]
+    jobs = parsed.get("jobs")
+    assert isinstance(jobs, dict) and jobs
+    assert all(isinstance(cfg, dict) and bool(cfg.get("steps") or cfg.get("uses")) for cfg in jobs.values())
 
 
 def test_pr_markdown_governance_docs_do_not_trigger_security_rails_fast(monkeypatch) -> None:

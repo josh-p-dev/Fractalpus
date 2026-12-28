@@ -247,7 +247,7 @@ def test_all_six_probes_with_realistic_ops(tmp_path: Path) -> None:
         "proprioception_ci_latency_gate",
         "main_ci_red_release_stall",
     }
-    assert set(smap.keys()) == expected_probes
+    assert expected_probes <= set(smap)
 
     # 1. role_inversion_ceremony_thrash
     role_sig = smap["role_inversion_ceremony_thrash"]

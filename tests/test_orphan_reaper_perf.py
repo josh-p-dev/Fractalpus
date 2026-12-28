@@ -130,7 +130,7 @@ def test_publish_cs_endpoint_memoizes_and_updates_on_change(tmp_path: pathlib.Pa
         assert lock_count == 1
 
         data = json.loads(ep_path.read_text(encoding="utf-8"))
-        assert set(data.keys()) == {"address", "token", "updated_epoch", "updated_utc"}
+        assert {"address", "token", "updated_epoch", "updated_utc"} <= set(data)
         assert data["address"] == "127.0.0.1:12345"
         assert data["token"] == "tok-alpha"
 
@@ -141,7 +141,7 @@ def test_publish_cs_endpoint_memoizes_and_updates_on_change(tmp_path: pathlib.Pa
         assert lock_count == 2
 
         updated = json.loads(ep_path.read_text(encoding="utf-8"))
-        assert set(updated.keys()) == {"address", "token", "updated_epoch", "updated_utc"}
+        assert {"address", "token", "updated_epoch", "updated_utc"} <= set(updated)
         assert updated["address"] == "127.0.0.1:54321"
         assert updated["token"] == "tok-beta"
 

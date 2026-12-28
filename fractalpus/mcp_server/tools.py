@@ -87,6 +87,7 @@ _TOOL_REGISTRY: dict[str, MCPToolSpec] = {}
 _COMMS_TOOLS_BOOTSTRAPPED: bool = False
 _FEDERATION_TOOLS_BOOTSTRAPPED: bool = False
 _OCTOPUS_UNIFIED_TOOLS_BOOTSTRAPPED: bool = False
+_SKILLS_MESH_TOOLS_BOOTSTRAPPED: bool = False
 _WORKSPACE_ROOT_ENV = "FRACTALPUS_WORKSPACE_ROOT"
 
 
@@ -137,10 +138,26 @@ def _ensure_octopus_unified_tools_registered() -> None:
         pass
 
 
+def _ensure_skills_mesh_tools_registered() -> None:
+    """Lazily, idempotently, and fail-open register Skills Reflex Mesh MCP tools."""
+    global _SKILLS_MESH_TOOLS_BOOTSTRAPPED
+    if _SKILLS_MESH_TOOLS_BOOTSTRAPPED:
+        return
+    try:
+        from fractalpus.mcp_server.skills_mesh_tool import register_skills_mesh_tools
+
+        registered = register_skills_mesh_tools()
+        if registered:
+            _SKILLS_MESH_TOOLS_BOOTSTRAPPED = True
+    except Exception:
+        pass
+
+
 def _ensure_default_tools_registered() -> None:
     _ensure_comms_tools_registered()
     _ensure_federation_tools_registered()
     _ensure_octopus_unified_tools_registered()
+    _ensure_skills_mesh_tools_registered()
 
 
 def _is_plugin_install_dir(path: Path) -> bool:

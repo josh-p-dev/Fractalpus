@@ -854,25 +854,32 @@ def _resolve_wave_kind(payload: Mapping[str, Any], ws_root: Path | None) -> str:
     try:
         env = _load_hook_envelope()
         identity = env.resolve_canonical_identity(dict(payload), allow_session_binding=True)
-        if identity.status == "ok" and identity.cid and ws_root is not None:
-            shift_path = ws_root / ".ops" / "shifts" / f"{_safe_key(identity.cid)}.json"
-            if shift_path.is_file():
-                card = json.loads(shift_path.read_text(encoding="utf-8-sig"))
-                if isinstance(card, Mapping):
-                    wk = card.get("wave_kind")
-                    if isinstance(wk, str) and wk.strip():
-                        return wk.strip().lower()
-                    # Conservative fail-closed default for bus-launched multi-lane shift cards
-                    # written without an explicit wave_kind (e.g. launch.py / pcp_engine.py).
-                    if card.get("sniper") is True or str(card.get("role") or "").strip().lower() == "sniper":
-                        return "single_lane"
-                    if card.get("parent_cid") or card.get("parent_conversation_id") or card.get("epic"):
-                        return "multi_lane"
-                    lvl = str(card.get("level") or "").strip().upper()
-                    if lvl in {"L0", "L1", "L2"}:
-                        return "multi_lane"
     except Exception:
-        pass
+        # Fail closed on unexpected identity/envelope resolution errors so
+        # Tier-2 PlanContractV1 verification is never bypassed silently.
+        return "multi_lane"
+    if identity.status == "ok" and identity.cid and ws_root is not None:
+        shift_path = ws_root / ".ops" / "shifts" / f"{_safe_key(identity.cid)}.json"
+        if shift_path.is_file():
+            try:
+                card = json.loads(shift_path.read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                # Corrupt or unreadable shift card must fail closed to multi_lane.
+                return "multi_lane"
+            if not isinstance(card, Mapping):
+                return "multi_lane"
+            wk = card.get("wave_kind")
+            if isinstance(wk, str) and wk.strip():
+                return wk.strip().lower()
+            # Conservative fail-closed default for bus-launched multi-lane shift cards
+            # written without an explicit wave_kind (e.g. launch.py / pcp_engine.py).
+            if card.get("sniper") is True or str(card.get("role") or "").strip().lower() == "sniper":
+                return "single_lane"
+            if card.get("parent_cid") or card.get("parent_conversation_id") or card.get("epic"):
+                return "multi_lane"
+            lvl = str(card.get("level") or "").strip().upper()
+            if lvl in {"L0", "L1", "L2"}:
+                return "multi_lane"
     return "single_lane"
 
 

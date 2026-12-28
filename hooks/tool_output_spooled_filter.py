@@ -138,6 +138,10 @@ def _load_hook_accelerators() -> Any | None:
 DEFAULT_THRESHOLD_BYTES = 16384
 DEFAULT_SPOOL_DIR = Path(".ops") / "tool_spools"
 DEFAULT_LEDGER_PATH = Path(".ops") / "routing_ledger.jsonl"
+DEFAULT_JEV_BUDGET_TILES = 16
+MAX_JEV_BUDGET_TILES = 256
+DEFAULT_JEV_BUDGET_INPUT_BYTES = 131072
+MAX_JEV_BUDGET_INPUT_BYTES = 16 * 1024 * 1024
 MAX_JEV_BUDGET_TIMEOUT_S = 2.5
 MAX_JEV_THREAD_JOIN_S = 2.8
 DEFAULT_KEEP_CRITERIA = (
@@ -402,6 +406,7 @@ def _load_raw_jev_overlay(
 
     merged: dict[str, Any] = {}
     merged_hooks: dict[str, bool] = {}
+    merged_budget: dict[str, Any] = {}
     has_effective_hook = False
     effective_hook_enabled = False
     for path in candidates:
@@ -454,11 +459,45 @@ def _load_raw_jev_overlay(
             elif layer_alias is not None:
                 effective_hook_enabled = layer_alias
                 has_effective_hook = True
+        raw_budget = jev_raw.get("budget")
+        if isinstance(raw_budget, Mapping):
+            for bk, bv in raw_budget.items():
+                if isinstance(bk, str) and bk.strip():
+                    merged_budget[bk.strip()] = bv
     if merged_hooks:
         merged["live_hooks"] = merged_hooks
+    if merged_budget:
+        merged["budget"] = merged_budget
     if has_effective_hook:
         merged["effective_hook_enabled"] = effective_hook_enabled
     return merged
+
+
+def _coerce_positive_int(raw: Any, default: int, ceiling: int) -> int:
+    if isinstance(raw, bool):
+        return default
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        val = int(raw.strip())
+    else:
+        return default
+    if val < 1:
+        return 1
+    return min(ceiling, val)
+
+
+def _default_jev_model_slug() -> str:
+    if config_loader is not None:
+        slug = getattr(config_loader, "MODEL_SLUG_JEV_1_16_0", None)
+        if isinstance(slug, str) and slug.strip():
+            return slug.strip()
+        defaults = getattr(config_loader, "_FALLBACK_DEFAULTS", None)
+        if isinstance(defaults, Mapping):
+            jev_def = defaults.get("jev")
+            if isinstance(jev_def, Mapping) and isinstance(jev_def.get("model"), str) and jev_def["model"].strip():
+                return jev_def["model"].strip()
+    return "jev-1.16.0"
 
 
 def _resolve_live_filter_settings(
@@ -479,13 +518,19 @@ def _resolve_live_filter_settings(
         try:
             resolve_fn = getattr(config_loader, "resolve_jev_config", None)
             if callable(resolve_fn):
-                loaded = resolve_fn()
+                try:
+                    loaded = resolve_fn(cwd=repo_root) if repo_root is not None else resolve_fn()
+                except TypeError:
+                    loaded = resolve_fn()
                 if isinstance(loaded, Mapping):
                     jev_cfg = dict(loaded)
             else:
                 load_fn = getattr(config_loader, "load_config", None)
                 if callable(load_fn):
-                    loaded = load_fn()
+                    try:
+                        loaded = load_fn(repo_root) if repo_root is not None else load_fn()
+                    except TypeError:
+                        loaded = load_fn()
                     if isinstance(loaded, Mapping) and isinstance(loaded.get("jev"), Mapping):
                         jev_cfg = dict(loaded["jev"])
         except Exception:
@@ -580,14 +625,26 @@ def _resolve_live_filter_settings(
     else:
         live, reason = True, "live_enabled"
 
-    budget_cfg = jev_cfg.get("budget") if isinstance(jev_cfg.get("budget"), Mapping) else {}
-    max_tiles = min(16, max(1, int(budget_cfg.get("max_tiles_per_call", 16))))
-    max_input_bytes = min(131072, max(1, int(budget_cfg.get("max_input_bytes", 131072))))
+    budget_cfg: dict[str, Any] = {}
+    if isinstance(jev_cfg.get("budget"), Mapping):
+        budget_cfg.update(jev_cfg["budget"])
+    if isinstance(raw_overlay.get("budget"), Mapping):
+        budget_cfg.update(raw_overlay["budget"])
+    max_tiles = _coerce_positive_int(
+        budget_cfg.get("max_tiles_per_call"),
+        DEFAULT_JEV_BUDGET_TILES,
+        MAX_JEV_BUDGET_TILES,
+    )
+    max_input_bytes = _coerce_positive_int(
+        budget_cfg.get("max_input_bytes"),
+        DEFAULT_JEV_BUDGET_INPUT_BYTES,
+        MAX_JEV_BUDGET_INPUT_BYTES,
+    )
     timeout_s = min(
         MAX_JEV_BUDGET_TIMEOUT_S,
         max(0.1, float(budget_cfg.get("timeout_s", MAX_JEV_BUDGET_TIMEOUT_S))),
     )
-    model = str(jev_cfg.get("model") or budget_cfg.get("model") or "jev-1.16.0")
+    model = str(jev_cfg.get("model") or budget_cfg.get("model") or _default_jev_model_slug())
 
     budget: Any | None = None
     budget_cls = getattr(jev_tile_search, "SearchBudget", None) if jev_tile_search is not None else None
@@ -629,6 +686,7 @@ def _resolve_live_filter_settings(
         "host_replacement_acknowledged": host_replacement_acknowledged,
         "allow_unreplaced_spool_jev": allow_unreplaced_spool_jev,
         "budget": budget,
+        "max_input_bytes": max_input_bytes,
         "model": model,
         "caller_scope": "hook:tool_output_filter",
         "reason": reason,

@@ -388,3 +388,33 @@ def test_extreme_additive_drift_over_25_hard_fails_exit_one(
     mismatch_files = {item["file"] for item in res["mismatches"]}
     assert "README.md" in mismatch_files
     assert "docs/ARCHITECTURE.md" in mismatch_files
+
+
+def test_tag_release_env_allows_plus_two_modules_and_blocks_over_25(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GITHUB_REF_TYPE=tag (release.yml) allows <=25 additive growth, fails closed on >25."""
+    monkeypatch.delenv("FRACTALPUS_STRICT_DOC_PARITY", raising=False)
+    monkeypatch.setenv("GITHUB_REF_TYPE", "tag")
+    parity_mod = _load_script_module("check_release_parity")
+    repo = _build_synced_repo(tmp_path, version="5.3.0")
+
+    _write(repo / "fractalpus" / "concurrent_a.py", "A = 1\n")
+    _write(repo / "fractalpus" / "concurrent_b.py", "B = 2\n")
+
+    tag_ok = parity_mod.check_release_parity(repo)
+    assert tag_ok["strict"] is False
+    assert tag_ok["exit_code"] == 0, tag_ok["mismatches"]
+    assert tag_ok["status"] == "ok"
+    assert tag_ok["mismatches"] == []
+    assert all(item["code"] == parity_mod.ADVISORY_SYNC_PENDING for item in tag_ok["advisories"])
+
+    # Push drift past MAX_ADDITIVE_COUNT_DELTA (26 > 25): tag release MUST hard-fail.
+    for idx in range(24):
+        _write(repo / "fractalpus" / f"drift_mod_{idx}.py", f"X = {idx}\n")
+
+    tag_fail = parity_mod.check_release_parity(repo)
+    assert tag_fail["exit_code"] == 1
+    assert tag_fail["status"] == "mismatch"
+    assert tag_fail["mismatches"]

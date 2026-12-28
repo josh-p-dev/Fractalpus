@@ -765,16 +765,17 @@ def _check_living_doc_drift_guards(
 def _resolve_strict_mode(strict: bool | None = None) -> bool:
     """Resolve whether strict exact living-docs parity is enforced.
 
-    Strict mode is enabled when ``strict=True`` (e.g. ``--strict``),
-    ``FRACTALPUS_STRICT_DOC_PARITY`` is truthy, or ``GITHUB_REF_TYPE == "tag"``
-    (automated tag releases).
+    Strict mode is enabled when ``strict=True`` (e.g. ``--strict``) or
+    ``FRACTALPUS_STRICT_DOC_PARITY`` is truthy. Automated tag releases
+    (``GITHUB_REF_TYPE=tag``) allow bounded concurrent-swarm additive count
+    drift (``<= MAX_ADDITIVE_COUNT_DELTA``) via ``ADVISORY_SYNC_PENDING`` while
+    still hard-failing on version mismatches, overstated counts, config/model
+    drift, and ``> MAX_ADDITIVE_COUNT_DELTA`` drift.
     """
     if strict is not None:
         return bool(strict)
     env_strict = os.environ.get("FRACTALPUS_STRICT_DOC_PARITY", "").strip().lower()
-    if env_strict in {"1", "true", "yes", "on"}:
-        return True
-    return os.environ.get("GITHUB_REF_TYPE", "").strip().lower() == "tag"
+    return env_strict in {"1", "true", "yes", "on"}
 
 
 def _check_additive_line_pair(
@@ -1332,7 +1333,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--strict",
         action="store_true",
         default=None,
-        help="Enforce 100%% exact living-docs autogen parity (auto-enabled when GITHUB_REF_TYPE=tag or FRACTALPUS_STRICT_DOC_PARITY=1).",
+        help="Enforce 100%% exact living-docs autogen parity (also enabled via FRACTALPUS_STRICT_DOC_PARITY=1).",
     )
     parser.add_argument(
         "--strict-exit",

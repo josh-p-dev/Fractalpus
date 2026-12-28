@@ -1036,8 +1036,7 @@ def resolve_proportional_effort(
         elif (
             0.50 <= needs_astra < 0.75
             or (core_code_hit and pass_index == 1)
-            or (needs_astra < 0.50 and diff_loc > 80)
-            or (uncertain_band and (slop_score >= 2.0 or file_count > 3))
+            or (uncertain_band and slop_score >= 2.0)
         ):
             base_effort = "medium"
             reason = (

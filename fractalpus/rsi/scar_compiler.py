@@ -194,6 +194,34 @@ _CALL = re.compile(r"\b([a-zA-Z_]\w*(?:\.\w+)*!?)\s*\(")
 _CODE = re.compile(
     r"\b(?:from\s+\w|import\s+\w|except\b|assert\s+False|rm\s+-[rf]+|shell\s*=\s*True)"
 )
+_REMEDIATION_CLAUSE_RE = re.compile(
+    r"(?is)(?:"
+    r"\*\*(?:fix|remediation|recommendation|resolution|expected behavior)\s*:?\*\*"
+    r"|(?:^|\s)(?:[-*]\s*)?(?:#{1,6}\s*)?(?:fix|remediation|recommendation|resolution|expected behavior)\s*:"
+    r"|\b(?:instead,\s*use|replace\s+with)\b"
+    r").*$"
+)
+
+
+def _strip_remediation_clauses(text: str) -> str:
+    """Truncate fix/remediation sections so positive recommendations are not extracted as bad code."""
+    return _REMEDIATION_CLAUSE_RE.sub("", text).rstrip()
+
+
+def _has_self_package_import_inversion(
+    pattern: str, affected_globs: Sequence[str]
+) -> bool:
+    """Return True if an ast:import:<pkg> rule targets files inside <pkg>/."""
+    if not pattern.startswith("ast:import:"):
+        return False
+    pkg = pattern.removeprefix("ast:import:").split(":", 1)[0].strip()
+    if not pkg:
+        return False
+    for glob in affected_globs:
+        norm = str(glob).replace("\\", "/").lstrip("./")
+        if norm == pkg or norm.startswith(pkg + "/"):
+            return True
+    return False
 
 
 def _verdict(text: str) -> str:
@@ -250,9 +278,7 @@ def parse_astra_findings(
         if severity not in ("P0", "P1") or not title:
             return
         raw = "\n".join([title, *body])
-        raw = re.split(
-            r"(?im)^\s*(?:[-*]\s*)?\**(?:fix|recommendation|expected behavior)\**:", raw
-        )[0]
+        raw = _strip_remediation_clauses(raw)
         paths = _paths(raw)
         full = re.sub(r"\x00(\d+)\x00", lambda m: fences[int(m[1])], raw)
         example, language = _example(full)
@@ -649,11 +675,21 @@ def synthesize_candidate_rule(
     if explicit:
         pattern = str(finding[explicit] or "")
     else:
-        context = "\n".join([title, reason, code, *paths])
-        snippet, tag = _example(code)
-        if not snippet and not code:
+        stripped_reason = _strip_remediation_clauses(reason)
+        remediation_tail = reason[len(stripped_reason) :]
+        code_clean = _strip_remediation_clauses(code)
+        if (
+            code_clean.strip()
+            and remediation_tail
+            and code_clean.strip() in remediation_tail
+            and code_clean.strip() not in stripped_reason
+        ):
+            code_clean = ""
+        context = "\n".join([title, stripped_reason, code_clean, *paths])
+        snippet, tag = _example(code_clean)
+        if not snippet and not code_clean:
             snippet, tag = _example(context)
-        code = textwrap.dedent(snippet or code).strip()
+        code = textwrap.dedent(snippet or code_clean).strip()
         if tag in _EXTENSIONS:
             language = tag
         if code.startswith("except") and ":" in code:
@@ -661,6 +697,8 @@ def synthesize_candidate_rule(
         pattern = _infer_pattern(code, context, language)
         if not pattern:
             return None
+    if _has_self_package_import_inversion(pattern, paths):
+        return None
     kind = finding.get("kind") or (
         "ast_predicate"
         if explicit == "ast_predicate" or pattern.startswith("ast:")
@@ -753,6 +791,8 @@ def _invalid_pattern(rule: CompiledScarRule) -> str:
     if rule.kind == "ast_predicate":
         if rule.language != "python" or not _PREDICATE.fullmatch(pattern):
             return "invalid Python AST predicate"
+        if _has_self_package_import_inversion(pattern, rule.affected_globs):
+            return "self-package ast:import inversion"
         return ""
     if rule.kind != "regex":
         return "unsupported rule kind"

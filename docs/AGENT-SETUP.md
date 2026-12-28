@@ -132,7 +132,7 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 > - **Parallelism & Adaptive Topology:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`) plus `topology.sniper_max_files: 20` — zero arbitrary slot caps; bounded only by disjoint file ownership and physical backpressure.
 > - **Rev 40 QualityMaxx Defaults:** L0 `gemini-4-carbon-high` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` (`models.peer_sniper_enabled: false`).
 > - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
-> - **Verified Surface Parity:** `130` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `26` bundled skills · `77` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
+> - **Verified Surface Parity:** `133` top-level `fractalpus` CLI commands · `5` PCP levels × `16` core PCP roles · `28` bundled skills · `77` scripts · `10` registered organ probes (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`).
 > - **Latest Highlights (`v5.2.0` from `CHANGELOG.md`):**
 >   - **Apple Silicon macOS Kokoro TTS Discovery (`PR #3045` / `#3035`):** Discovers `mlx_audio`, PyTorch MPS, ONNX, Homebrew / miniforge / `uv` Python environments, and `espeak-ng` on `PATH` cleanly on Apple…
 >   - **Strict `hooks.json` Protojson & Pre-Compaction Shift Rotation Cure (`PR #3043` / `#3034`):** Enforces strict Antigravity protojson schema compliance across `hooks.json` and dispatchers so safety guards and…
@@ -145,13 +145,13 @@ fractalpus keys set --both --prompt --whitelist-recommended --verify-live
 
 ---
 
-## 4. Native CLI Reference (All 130 Top-Level Commands — v5.2.0)
+## 4. Native CLI Reference (All 133 Top-Level Commands — v5.2.0)
 
-Fractalpus `v5.2.0` exposes **130 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v5.2.0` exposes **133 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 ### Unified Living CLI — 15 Domain Verbs (`fractalpus --help`)
 
-`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all 130 top-level and backward-compatible legacy commands documented in the complete table below.
+`fractalpus --help` organizes the everyday surface into **15 domain verbs** across three groups. Run `fractalpus --help --all` to list all 133 top-level and backward-compatible legacy commands documented in the complete table below.
 
 | Group | Domain Verb | Purpose |
 | :--- | :--- | :--- |
@@ -183,7 +183,10 @@ Key nested v3 surfaces:
 | `fractalpus benchmark` | `[--json] [options]` | Run closed-loop organizational benchmark and fault-injection suite |
 | `fractalpus blackboard` | `[--state-dir <dir>] [--json]` | Inspect `StigmergicBlackboard` and `CausalGraveyard` state |
 | `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | Jira-grade GitHub Epics, native Sub-Issues, status transitions, self-healing drift audit, and wave plan application |
+| `fractalpus consent-onboarding` | `[options]` | Universal consent-first onboarding discovery CLI |
 | `fractalpus gh-portal` | `plan`, `screen`, `file-issue`, `mint-epic` | Composable 3-gear GitHub Issues & Mega-Epics organ (Blood S0 scrubber/validator + Jev S1 dedup/atomicity + DeepSeek S2 planner) |
+| `fractalpus hunt-smartscripts` | `scan\|synthesize\|tune-jev\|reflex-check` | Autonomic repo-specific SmartScript hunter, gravity-well composition reflex, and Jev 1.16.0 empirical tuner |
+| `fractalpus intervention-credit` | `[options]` | SS-31 intervention-aware credit attribution CLI |
 | `fractalpus intel` | `status\|ask\|json\|auth\|probe` | Embedded OpenRouter DeepSeek V4.1-1214 System-2 organ with redaction, cache, and budget tracking |
 | `fractalpus jev-craft` | `lint\|permute\|design\|patterns\|cost` | Jev 1.16.0 LTSafe craft advisor: lint packs, permute Choice options, recommend patterns, design starter packs, and estimate costs |
 | `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `send`, `directory`, `inbox`, `done`, `status`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Multi-level conversation bus (forwards verbatim to `org_bus`), Push-First Comms v2 (`send`, `directory`, `inbox`, `done`), ASCII 4-tier tree (`status --tree`), blackboard, worktree audit, and shift lifecycle |
@@ -394,7 +397,7 @@ fractalpus board close --repo owner/name --issue <M> --comment "Merged in #<PR> 
 
 ---
 
-## 5. Strict 4-Tier Topology, 5×16 PCP Matrix & 26 Bundled Skills
+## 5. Strict 4-Tier Topology, 5×16 PCP Matrix & 28 Bundled Skills
 
 Fractalpus `v5.2.0` enforces the **strict 4-tier architecture** (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
 
@@ -412,12 +415,12 @@ L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> 
 - **5 PCP Levels:** `l0`, `l1`, `l2`, `l3`, `worker`
 - **16 PCP Roles:** `architect`, `blood_worker`, `bounty_hunter`, `builder`, `chief_of_staff`, `coordinator`, `formal_prover`, `ghost_hands_operator`, `integrator`, `mutation_verifier`, `oss_diplomat`, `researcher`, `showrunner`, `skeptic`, `taste_critic`, `verifier`
 
-### 26 Bundled Skills (`skills/*/SKILL.md`)
+### 28 Bundled Skills (`skills/*/SKILL.md`)
 
 - **Core Orchestration & Tiers:** `init-org`, `setup-keys`, `upgrade`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `ops-delegate`
 - **Planning, Board & Recovery:** `research-plan`, `gh-board`, `gh-portal`, `jev`, `pcp`, `shift-handoff`, `rsi-loop`
 - **Computer Use, Native & Adversarial QA:** `cul`, `blood`, `astra-sniper`, `borax-party`, `exorcise`, `peer-reviewer`, `recover-intent`
-- **Composable Media & Humanization:** `auto-composer`, `humanizer`, `podcast`
+- **Composable Media & Humanization:** `auto-composer`, `compose-now`, `humanizer`, `hunt-smartscripts`, `podcast`
 
 ### RSI Ethos
 

@@ -38,7 +38,9 @@ from fractalpus.cul.browser_farm_v2 import (
 from fractalpus.cul.cdp_channel import CDPChannelManager
 from fractalpus.cul.cerebellum_daemon import (
     LiveTrajectoryRecorder,
+    build_cul_trajectory_record,
     redact_sensitive_payload,
+    resolve_outcomes_log_path,
 )
 from fractalpus.cul.choreographer import (
     _normalize_trajectory_action,
@@ -551,9 +553,17 @@ class GhostHands:
         self._kill_switch_path = _resolve_repo_path(
             self.config.kill_switch_path, self.repo_root
         )
-        self._outcomes_log_path = _resolve_repo_path(
-            self.config.outcomes_log_path, self.repo_root
-        )
+        if (
+            str(self.config.outcomes_log_path) == ".ops/cul_outcomes.jsonl"
+            and os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+        ):
+            self._outcomes_log_path = resolve_outcomes_log_path(
+                repo_root=self.repo_root,
+            )
+        else:
+            self._outcomes_log_path = _resolve_repo_path(
+                self.config.outcomes_log_path, self.repo_root
+            )
         self.policy = (
             policy
             if policy is not None
@@ -684,7 +694,8 @@ class GhostHands:
 
     def _append_outcome(self, record: Mapping[str, Any]) -> None:
         """Append a JSONL outcome receipt without failing callers on logging errors."""
-        line = json.dumps(dict(record), ensure_ascii=False, default=str) + "\n"
+        scrubbed = redact_sensitive_payload(dict(record))
+        line = json.dumps(scrubbed, ensure_ascii=False, default=str) + "\n"
         with self._log_lock:
             try:
                 self._outcomes_log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1274,20 +1285,7 @@ class GhostHands:
             ok = True
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        if not _skip_outcome_log:
-            self._append_outcome(
-                {
-                    "timestamp_utc": _utc_now_iso(),
-                    "method": "browse_swarm",
-                    "mode": effective_mode,
-                    "max_tabs": effective_max_tabs,
-                    "executed_count": executed_count,
-                    "paused_tier_b_count": paused_tier_b_count,
-                    "abstained": abstained,
-                    "backend_used": backend_used,
-                    "latency_ms": latency_ms,
-                }
-            )
+        traj_steps: list[dict[str, Any]] = []
         trajectory_id: str | None = None
         if ok and executed_count > 0:
             traj_steps = [
@@ -1306,6 +1304,54 @@ class GhostHands:
                 steps=traj_steps,
                 inputs={"mode": effective_mode, "tab_count": len(final_tabs)},
                 outputs={"executed_count": executed_count},
+            )
+
+        if not _skip_outcome_log:
+            dom_or_ax_anchors = [
+                {
+                    "url_pattern": str(t.get("url") or t.get("target") or ""),
+                    "action": str(t.get("action") or "navigate"),
+                }
+                for t in final_tabs
+                if t.get("status") == "ok"
+            ]
+            traj_meta: dict[str, Any] = {}
+            if base_context.get("is_local_or_staging") and paused_tier_b_count == 0:
+                traj_meta["is_local_or_staging"] = True
+            traj_record = build_cul_trajectory_record(
+                surface="browser",
+                action_sequence=traj_steps,
+                dom_or_ax_anchors=dom_or_ax_anchors,
+                outcome_verified=bool(
+                    ok and executed_count > 0 and paused_tier_b_count == 0
+                ),
+                trajectory_id=trajectory_id,
+                workflow_name="ghost_hands.browse_swarm",
+                tier=(
+                    "TIER_B_HUMAN_CONFIRM"
+                    if paused_tier_b_count > 0
+                    else "TIER_A_AUTONOMOUS"
+                ),
+                provenance="live_execution",
+                source_tier="ghost_hands_facade",
+                inputs={"mode": effective_mode, "tab_count": len(final_tabs)},
+                outputs={"executed_count": executed_count},
+                metadata=traj_meta,
+                latency_ms=latency_ms,
+            )
+            self._append_outcome(
+                {
+                    **traj_record,
+                    "timestamp_utc": _utc_now_iso(),
+                    "method": "browse_swarm",
+                    "mode": effective_mode,
+                    "max_tabs": effective_max_tabs,
+                    "executed_count": executed_count,
+                    "paused_tier_b_count": paused_tier_b_count,
+                    "abstained": abstained,
+                    "backend_used": backend_used,
+                    "latency_ms": latency_ms,
+                }
             )
 
         result: dict[str, Any] = {
@@ -2223,6 +2269,7 @@ class GhostHands:
         ok = (not abstained) and (paused_tier_b_count == 0) and (error_count == 0)
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
+        traj_steps: list[dict[str, Any]] = []
         trajectory_id: str | None = None
         if ok and executed_count > 0:
             traj_steps = [
@@ -2244,8 +2291,34 @@ class GhostHands:
             )
 
         if not _skip_outcome_log:
+            traj_record = build_cul_trajectory_record(
+                surface="desktop",
+                action_sequence=traj_steps,
+                dom_or_ax_anchors=[
+                    {
+                        "window_title_pattern": str(app_or_hwnd),
+                        "desktop_tier": effective_tier,
+                    }
+                ],
+                outcome_verified=bool(
+                    ok and executed_count > 0 and paused_tier_b_count == 0
+                ),
+                trajectory_id=trajectory_id,
+                workflow_name=f"ghost_hands.{_method_name}",
+                tier=(
+                    "TIER_B_HUMAN_CONFIRM"
+                    if paused_tier_b_count > 0
+                    else "TIER_A_AUTONOMOUS"
+                ),
+                provenance="live_execution",
+                source_tier="ghost_hands_facade",
+                inputs={"app_or_hwnd": str(app_or_hwnd), "desktop_tier": effective_tier},
+                outputs={"executed_count": executed_count},
+                latency_ms=latency_ms,
+            )
             self._append_outcome(
                 {
+                    **traj_record,
                     "timestamp_utc": _utc_now_iso(),
                     "method": _method_name,
                     "desktop_tier": effective_tier,

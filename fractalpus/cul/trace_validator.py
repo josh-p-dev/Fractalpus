@@ -565,6 +565,86 @@ def validate_trace_v1(ndjson_text: str | bytes) -> dict[str, Any]:
     return result
 
 
+_VALID_CUL_TRAJ_SURFACES: frozenset[str] = frozenset({"browser", "desktop", "cli"})
+_TRAJ_PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("unredacted_data_image_uri", re.compile(r"data\s*:\s*image/", re.IGNORECASE)),
+    ("unredacted_private_capture_path", re.compile(r"\.cul-capture\.", re.IGNORECASE)),
+    ("unredacted_sk_secret", re.compile(r"\bsk-[A-Za-z0-9_-]{6,}")),
+    ("unredacted_ghp_secret", re.compile(r"\bghp_[A-Za-z0-9]{6,}")),
+    ("unredacted_aiza_secret", re.compile(r"\bAIza[A-Za-z0-9_-]{6,}")),
+    ("unredacted_win_user_path", re.compile(r"[A-Za-z]:[/\\]{1,2}Users[/\\]{1,2}[^/\\\s'\"]+")),
+    ("unredacted_mac_user_path", re.compile(r"(?<![A-Za-z0-9_.-])/Users/[^/\s'\"]+")),
+    ("unredacted_linux_home_path", re.compile(r"(?<![A-Za-z0-9_.-])/home/[^/\s'\"]+")),
+)
+
+
+def validate_cul_trajectory_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a ``cul_trajectory.v1`` record for schema and privacy compliance.
+
+    Pure Python standard library with zero external dependencies.
+    """
+    errors: list[str] = []
+    if not isinstance(record, Mapping):
+        return {
+            "valid": False,
+            "errors": ["record must be a mapping"],
+            "record_id": "",
+        }
+
+    raw_tid = record.get("trajectory_id")
+    raw_rid = record.get("record_id")
+    record_id = ""
+    if isinstance(raw_tid, str) and raw_tid.strip():
+        record_id = raw_tid.strip()
+    elif isinstance(raw_rid, str) and raw_rid.strip():
+        record_id = raw_rid.strip()
+    else:
+        errors.append("trajectory_id or record_id must be a non-empty string")
+
+    surface = record.get("surface")
+    if not isinstance(surface, str) or surface.strip().lower() not in _VALID_CUL_TRAJ_SURFACES:
+        errors.append(
+            f"surface must be one of {sorted(_VALID_CUL_TRAJ_SURFACES)}, got {surface!r}"
+        )
+
+    action_seq = record.get("action_sequence")
+    if not isinstance(action_seq, list) or not action_seq:
+        errors.append("action_sequence must be a non-empty list")
+    else:
+        for idx, step in enumerate(action_seq):
+            if not isinstance(step, Mapping):
+                errors.append(f"action_sequence[{idx}] must be a mapping")
+                continue
+            action = step.get("action")
+            if not isinstance(action, str) or not action.strip():
+                errors.append(f"action_sequence[{idx}].action must be a non-empty string")
+
+    anchors = record.get("dom_or_ax_anchors")
+    if not isinstance(anchors, (dict, list)):
+        errors.append("dom_or_ax_anchors must be a dict or list")
+
+    outcome_verified = record.get("outcome_verified")
+    if type(outcome_verified) is not bool:
+        errors.append("outcome_verified must be a bool")
+
+    try:
+        serialized = json.dumps(record, default=str)
+    except Exception as exc:
+        errors.append(f"record is not JSON-serializable: {exc}")
+        serialized = ""
+
+    if serialized:
+        for label, pattern in _TRAJ_PRIVACY_PATTERNS:
+            if pattern.search(serialized):
+                errors.append(f"privacy violation: {label}")
+
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "record_id": record_id,
+    }
+
+
 __all__ = [
     "SCHEMA_VERSION",
     "TRACE_KEYS",
@@ -578,4 +658,5 @@ __all__ = [
     "MAX_SAFE_UINT",
     "serialize_trace_v1",
     "validate_trace_v1",
+    "validate_cul_trajectory_record",
 ]

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import copy
 import datetime as _dt
+import hashlib
 import json
 import os
 import re
@@ -28,7 +29,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
@@ -78,6 +79,7 @@ from fractalpus.smartscripts.trajectory_cerebellum import (
 )
 
 __all__ = [
+    "CUL_OUTCOMES_FILENAME",
     "DEFAULT_CEREBELLUM_DIR",
     "DEFAULT_LOCAL_REPLAY_SLA_MS",
     "EXECUTION_KIND_LOCAL",
@@ -92,9 +94,14 @@ __all__ = [
     "HostedJevDriftResolverAdapter",
     "CerebellumDistillerDaemon",
     "SelfHealingReplayRunner",
+    "append_cul_outcome_record",
+    "build_cul_trajectory_record",
+    "outcome_record_to_trajectory",
     "redact_sensitive_payload",
+    "resolve_outcomes_log_path",
 ]
 
+CUL_OUTCOMES_FILENAME = "cul_outcomes.jsonl"
 DEFAULT_CEREBELLUM_DIR = Path(".ops") / "cerebellum"
 TRAJECTORIES_FILENAME = "trajectories.jsonl"
 DAEMON_STATE_FILENAME = "daemon_state.json"
@@ -249,6 +256,431 @@ def _resolve_state_dir(state_dir: Path | str | None, repo_root: Path | str | Non
         return Path(state_dir)
     root = Path(repo_root) if repo_root is not None else Path.cwd()
     return root / DEFAULT_CEREBELLUM_DIR
+
+
+_VALID_CUL_SURFACES: frozenset[str] = frozenset({"browser", "desktop", "cli"})
+_TIER_B_QUARANTINE_VALUES: frozenset[str] = frozenset({"TIER_B_HUMAN_CONFIRM", "TIER_B", "BLOCKED"})
+
+_VALID_ACTION_VERBS: dict[str, frozenset[str]] = {
+    "browser": frozenset({"navigate", "click", "type", "press", "scroll", "select", "assert_dom", "wait_selector"}),
+    "desktop": frozenset({"click", "double_click", "right_click", "type", "hotkey", "drag", "scroll", "invoke", "focus_window", "assert"}),
+    "cli": frozenset({"exec", "assert_exit", "assert_stdout"}),
+}
+
+_ACTION_ALIASES: dict[str, dict[str, str]] = {
+    "browser": {
+        "goto": "navigate",
+        "open": "navigate",
+        "visit": "navigate",
+        "browse": "navigate",
+        "extract": "navigate",
+        "fetch": "navigate",
+        "read": "navigate",
+        "get": "navigate",
+        "search": "navigate",
+        "fill": "type",
+        "input": "type",
+        "enter_text": "type",
+        "keypress": "press",
+        "key": "press",
+        "hotkey": "press",
+        "click_text": "click",
+        "click_selector": "click",
+        "tap": "click",
+        "wait": "wait_selector",
+        "wait_for": "wait_selector",
+        "assert": "assert_dom",
+        "verify": "assert_dom",
+    },
+    "desktop": {
+        "fill": "type",
+        "input": "type",
+        "press": "hotkey",
+        "key": "hotkey",
+        "focus": "focus_window",
+        "activate": "focus_window",
+        "verify": "assert",
+    },
+    "cli": {
+        "run": "exec",
+        "execute": "exec",
+        "command": "exec",
+        "shell": "exec",
+        "invoke": "exec",
+        "assert": "assert_stdout",
+    },
+}
+
+
+def resolve_outcomes_log_path(
+    *,
+    outcomes_log_path: Path | str | None = None,
+    ops_dir: Path | str | None = None,
+    state_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> Path:
+    """Resolve the canonical ``cul_outcomes.jsonl`` path."""
+    if outcomes_log_path is not None:
+        return Path(outcomes_log_path)
+    if ops_dir is not None:
+        return Path(ops_dir) / CUL_OUTCOMES_FILENAME
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_ops:
+        return Path(env_ops) / CUL_OUTCOMES_FILENAME
+    if state_dir is not None:
+        s = Path(state_dir)
+        if s.name == "cerebellum":
+            return s.parent / CUL_OUTCOMES_FILENAME
+        return s / CUL_OUTCOMES_FILENAME
+    root = Path(repo_root) if repo_root is not None else Path.cwd()
+    return root / ".ops" / CUL_OUTCOMES_FILENAME
+
+
+def _derive_cul_record_id(payload: Mapping[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return f"cul-{digest}"
+
+
+def build_cul_trajectory_record(
+    *,
+    surface: str,
+    action_sequence: Sequence[Mapping[str, Any]],
+    dom_or_ax_anchors: Any = None,
+    outcome_verified: bool = False,
+    trajectory_id: str | None = None,
+    workflow_name: str | None = None,
+    tier: str = "TIER_A_AUTONOMOUS",
+    provenance: str = "live_execution",
+    source_tier: str = "ghost_hands",
+    inputs: Mapping[str, Any] | None = None,
+    outputs: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    latency_ms: float = 0.0,
+    timestamp_utc: str | None = None,
+) -> dict[str, Any]:
+    """Build a redacted ``cul_trajectory.v1`` record for ``cul_outcomes.jsonl``."""
+    surface_norm = str(surface or "").strip().lower()
+    ts = str(timestamp_utc or _utc_now_iso())
+    wf_name = str(workflow_name or f"{source_tier}.{surface_norm}")
+
+    safe_raw_seq = redact_sensitive_payload(list(action_sequence or []))
+    norm_steps: list[dict[str, Any]] = []
+    for idx, raw_step in enumerate(safe_raw_seq):
+        if not isinstance(raw_step, Mapping):
+            continue
+        step_modality = str(raw_step.get("modality") or surface_norm).strip().lower()
+        step_dict: dict[str, Any] = {
+            "step_index": int(raw_step.get("step_index", idx)),
+            "modality": step_modality,
+            "action": str(raw_step.get("action") or "").strip(),
+            "params": redact_sensitive_payload(dict(raw_step.get("params") or {}))
+            if isinstance(raw_step.get("params"), Mapping)
+            else {},
+            "outputs": redact_sensitive_payload(dict(raw_step.get("outputs") or {}))
+            if isinstance(raw_step.get("outputs"), Mapping)
+            else {},
+            "succeeded": bool(raw_step.get("succeeded", True)),
+            "tier": str(raw_step.get("tier") or tier),
+            "metadata": redact_sensitive_payload(dict(raw_step.get("metadata") or {}))
+            if isinstance(raw_step.get("metadata"), Mapping)
+            else {},
+        }
+        norm_steps.append(step_dict)
+
+    safe_anchors = redact_sensitive_payload(dom_or_ax_anchors if dom_or_ax_anchors is not None else {})
+    safe_inputs = redact_sensitive_payload(dict(inputs or {}))
+    safe_outputs = redact_sensitive_payload(dict(outputs or {}))
+    safe_meta = redact_sensitive_payload(dict(metadata or {}))
+
+    supplied_id = str(trajectory_id or "").strip()
+    if supplied_id:
+        tid = supplied_id
+    else:
+        tid = _derive_cul_record_id(
+            {
+                "surface": surface_norm,
+                "workflow_name": wf_name,
+                "action_sequence": norm_steps,
+                "dom_or_ax_anchors": safe_anchors,
+                "timestamp_utc": ts,
+            }
+        )
+
+    record: dict[str, Any] = {
+        "schema_version": "cul_trajectory.v1",
+        "trajectory_id": tid,
+        "record_id": tid,
+        "surface": surface_norm,
+        "workflow_name": wf_name,
+        "action_sequence": norm_steps,
+        "dom_or_ax_anchors": safe_anchors,
+        "outcome_verified": bool(outcome_verified),
+        "tier": str(tier),
+        "provenance": str(provenance),
+        "source_tier": str(source_tier),
+        "inputs": safe_inputs,
+        "outputs": safe_outputs,
+        "metadata": safe_meta,
+        "latency_ms": float(latency_ms),
+        "timestamp_utc": ts,
+    }
+    return redact_sensitive_payload(record)
+
+
+def append_cul_outcome_record(path: Path | str, record: Mapping[str, Any]) -> dict[str, Any]:
+    """Redact, ensure deterministic ID, and durably append one JSONL record."""
+    target = Path(path)
+    redacted = redact_sensitive_payload(dict(record))
+    if not isinstance(redacted, dict):
+        redacted = {}
+    rid = str(redacted.get("trajectory_id") or redacted.get("record_id") or "").strip()
+    if not rid:
+        rid = _derive_cul_record_id(redacted)
+    redacted["trajectory_id"] = rid
+    redacted["record_id"] = rid
+    target.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(redacted, sort_keys=True, default=str) + "\n"
+    with open(target, "a", encoding="utf-8") as handle:
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return redacted
+
+
+def _has_url_hint(record: Mapping[str, Any]) -> bool:
+    anchors = record.get("dom_or_ax_anchors")
+    if isinstance(anchors, Mapping) and (anchors.get("url") or anchors.get("url_pattern")):
+        return True
+    if isinstance(anchors, list):
+        for item in anchors:
+            if isinstance(item, Mapping) and (item.get("url") or item.get("url_pattern")):
+                return True
+    inputs = record.get("inputs")
+    if isinstance(inputs, Mapping) and inputs.get("url"):
+        return True
+    seq = record.get("action_sequence")
+    if isinstance(seq, list):
+        for item in seq:
+            if isinstance(item, Mapping):
+                params = item.get("params")
+                if isinstance(params, Mapping) and params.get("url"):
+                    return True
+    return False
+
+
+def _normalize_step_action(modality: str, raw_action: str) -> str:
+    verb = str(raw_action or "").strip().lower()
+    valid = _VALID_ACTION_VERBS.get(modality, frozenset())
+    if verb in valid:
+        return verb
+    aliased = _ACTION_ALIASES.get(modality, {}).get(verb)
+    if aliased:
+        return aliased
+    if modality == "browser":
+        return "click" if "click" in verb else ("type" if "type" in verb or "fill" in verb else "assert_dom")
+    if modality == "desktop":
+        return "click" if "click" in verb else ("type" if "type" in verb else "invoke")
+    return "exec"
+
+
+def _build_anchor_for_step(
+    modality: str,
+    anchor_data: Mapping[str, Any],
+    params: Mapping[str, Any],
+) -> tuple[BrowserAnchor | None, DesktopAnchor | None, CliAnchor | None]:
+    if modality == "browser":
+        url = str(anchor_data.get("url_pattern") or anchor_data.get("url") or params.get("url") or "")
+        css = str(anchor_data.get("css_selector") or anchor_data.get("selector") or params.get("selector") or "")
+        ax_role = str(anchor_data.get("ax_role") or anchor_data.get("role") or "")
+        ax_name = str(anchor_data.get("ax_name") or anchor_data.get("name") or "")
+        data_testid = str(anchor_data.get("data_testid") or anchor_data.get("testid") or "")
+        dom_assert = anchor_data.get("dom_assertion")
+        if not isinstance(dom_assert, Mapping):
+            dom_assert = {}
+        pixel_hash = str(anchor_data.get("pixel_hash_anchor") or anchor_data.get("pixel_hash") or "")
+        return (
+            BrowserAnchor(
+                url_pattern=_redact_string(url),
+                css_selector=css,
+                ax_role=ax_role,
+                ax_name=ax_name,
+                data_testid=data_testid,
+                dom_assertion=redact_sensitive_payload(dict(dom_assert)),
+                pixel_hash_anchor=pixel_hash,
+            ),
+            None,
+            None,
+        )
+    if modality == "desktop":
+        win_title = str(anchor_data.get("window_title_pattern") or anchor_data.get("window_title") or params.get("window") or "")
+        proc_name = str(anchor_data.get("process_name") or "")
+        app_id = str(anchor_data.get("app_id") or "")
+        uia_auto_id = str(anchor_data.get("uia_automation_id") or anchor_data.get("automation_id") or "")
+        uia_name = str(anchor_data.get("uia_name") or anchor_data.get("name") or "")
+        uia_ctype = str(anchor_data.get("uia_control_type") or anchor_data.get("control_type") or "")
+        raw_path = anchor_data.get("uia_path")
+        uia_path = [str(p) for p in raw_path] if isinstance(raw_path, list) else []
+        pixel_hash = str(anchor_data.get("pixel_hash_anchor") or anchor_data.get("pixel_hash") or "")
+        return (
+            None,
+            DesktopAnchor(
+                window_title_pattern=_redact_string(win_title),
+                process_name=proc_name,
+                app_id=app_id,
+                uia_automation_id=uia_auto_id,
+                uia_name=uia_name,
+                uia_control_type=uia_ctype,
+                uia_path=uia_path,
+                pixel_hash_anchor=pixel_hash,
+            ),
+            None,
+        )
+    raw_argv = anchor_data.get("argv")
+    if isinstance(raw_argv, list):
+        argv = [_redact_string(str(a)) for a in raw_argv]
+    else:
+        cmd = str(anchor_data.get("command") or params.get("command") or "")
+        argv = [_redact_string(cmd)] if cmd else []
+    cwd = _redact_string(str(anchor_data.get("cwd_pattern") or anchor_data.get("cwd") or params.get("cwd") or ""))
+    raw_exit = anchor_data.get("expected_exit_code", 0)
+    expected_exit = raw_exit if (isinstance(raw_exit, int) and not isinstance(raw_exit, bool)) else 0
+    stdout_contains = _redact_string(str(anchor_data.get("stdout_contains") or ""))
+    stdout_regex = str(anchor_data.get("stdout_regex") or "")
+    return (
+        None,
+        None,
+        CliAnchor(
+            argv=argv,
+            cwd_pattern=cwd,
+            expected_exit_code=expected_exit,
+            stdout_contains=stdout_contains,
+            stdout_regex=stdout_regex,
+        ),
+    )
+
+
+def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory | None:
+    """Convert a ``cul_outcomes.jsonl`` record into a normalized ``ActionTrajectory``."""
+    if not isinstance(record, Mapping):
+        return None
+
+    raw_steps = record.get("steps")
+    if isinstance(raw_steps, list) and raw_steps and record.get("trajectory_id"):
+        try:
+            redacted = redact_sensitive_payload(dict(record))
+            return ActionTrajectory.from_dict(redacted)
+        except Exception:
+            return None
+
+    action_seq = record.get("action_sequence")
+    if not (isinstance(action_seq, list) and action_seq and record.get("surface")):
+        return None
+
+    raw_surface = str(record.get("surface") or "").strip().lower()
+    if raw_surface in _VALID_CUL_SURFACES:
+        surface = raw_surface
+    elif _has_url_hint(record):
+        surface = "browser"
+    else:
+        return None
+
+    raw_meta = record.get("metadata")
+    meta: dict[str, Any] = redact_sensitive_payload(dict(raw_meta)) if isinstance(raw_meta, Mapping) else {}
+    tier_str = str(record.get("tier") or "").strip().upper()
+    bucket_str = str(meta.get("bucket") or record.get("bucket") or "").strip().upper()
+    is_quarantined = (
+        tier_str in _TIER_B_QUARANTINE_VALUES
+        or bucket_str == "A"
+        or meta.get("tier_b_quarantined") is True
+    )
+    if is_quarantined:
+        meta["tier_b_quarantined"] = True
+        meta.setdefault("tier_b_reason", "tier_b_or_bucket_a_excluded")
+    if tier_str:
+        meta.setdefault("tier", tier_str)
+    if bucket_str:
+        meta.setdefault("bucket", bucket_str)
+
+    safe_anchors = redact_sensitive_payload(record.get("dom_or_ax_anchors"))
+    steps: list[TrajectoryStep] = []
+    for idx, raw_step in enumerate(action_seq):
+        if not isinstance(raw_step, Mapping):
+            continue
+        raw_mod = str(raw_step.get("modality") or surface).strip().lower()
+        modality = raw_mod if raw_mod in _VALID_CUL_SURFACES else surface
+        raw_action = str(raw_step.get("action") or "").strip()
+        action = _normalize_step_action(modality, raw_action)
+        params = redact_sensitive_payload(dict(raw_step.get("params") or {})) if isinstance(raw_step.get("params"), Mapping) else {}
+        outputs = redact_sensitive_payload(dict(raw_step.get("outputs") or {})) if isinstance(raw_step.get("outputs"), Mapping) else {}
+        step_meta = redact_sensitive_payload(dict(raw_step.get("metadata") or {})) if isinstance(raw_step.get("metadata"), Mapping) else {}
+        if raw_action and raw_action.lower() != action:
+            step_meta["raw_action"] = raw_action
+        step_tier = str(raw_step.get("tier") or tier_str).strip().upper()
+        if step_tier:
+            step_meta.setdefault("tier", step_tier)
+        if step_tier in _TIER_B_QUARANTINE_VALUES or is_quarantined:
+            step_meta["tier_b_quarantined"] = True
+            step_meta.setdefault("tier_b_reason", "tier_b_or_bucket_a_excluded")
+        elif meta.get("is_local_or_staging") is True and tier_str == "TIER_A_AUTONOMOUS":
+            step_meta.setdefault("is_local_or_staging", True)
+
+        anchor_data: Mapping[str, Any] = {}
+        if isinstance(safe_anchors, list):
+            if idx < len(safe_anchors) and isinstance(safe_anchors[idx], Mapping):
+                anchor_data = safe_anchors[idx]
+        elif isinstance(safe_anchors, Mapping):
+            anchor_data = safe_anchors
+
+        try:
+            browser_anchor, desktop_anchor, cli_anchor = _build_anchor_for_step(modality, anchor_data, params)
+            step = TrajectoryStep(
+                step_index=len(steps),
+                modality=modality,
+                action=action,
+                params=params,
+                browser_anchor=browser_anchor,
+                desktop_anchor=desktop_anchor,
+                cli_anchor=cli_anchor,
+                outputs=outputs,
+                succeeded=bool(raw_step.get("succeeded", True)),
+                metadata=step_meta,
+            )
+            steps.append(step)
+        except Exception:
+            continue
+
+    if not steps:
+        return None
+
+    tid = str(record.get("trajectory_id") or record.get("record_id") or "").strip()
+    if not tid:
+        tid = _derive_cul_record_id(dict(record))
+    source_tier = str(record.get("source_tier") or "ghost_hands")
+    workflow_name = str(record.get("workflow_name") or f"{source_tier}.{surface}")
+    provenance = str(record.get("provenance") or "live_execution")
+    inputs = redact_sensitive_payload(dict(record.get("inputs") or {})) if isinstance(record.get("inputs"), Mapping) else {}
+    outputs = redact_sensitive_payload(dict(record.get("outputs") or {})) if isinstance(record.get("outputs"), Mapping) else {}
+    latency_ms = float(record.get("latency_ms") or 0.0)
+    ts = str(record.get("timestamp_utc") or _utc_now_iso())
+
+    try:
+        traj = ActionTrajectory(
+            trajectory_id=tid,
+            workflow_name=workflow_name,
+            steps=steps,
+            inputs=inputs,
+            outputs=outputs,
+            verified=bool(record.get("outcome_verified", False)),
+            provenance=provenance,
+            source_tier=source_tier,
+            total_latency_ms=latency_ms,
+            timestamp_utc=ts,
+            metadata=meta,
+        )
+        return normalize_trajectory(traj)
+    except Exception:
+        return None
 
 
 def _infer_ops_dir(path: Path | None) -> Path | None:
@@ -459,6 +891,9 @@ class DistillationCycleReport:
     demoted_playbooks: list[str] = field(default_factory=list)
     demotion_reports: dict[str, dict[str, Any]] = field(default_factory=dict)
     equivalence_verified_count: int = 0
+    ingested_trajectories: int = 0
+    new_outcomes_ingested: int = 0
+    outcomes_duplicates_skipped: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -474,6 +909,9 @@ class DistillationCycleReport:
             "demoted_playbooks": list(self.demoted_playbooks),
             "demotion_reports": copy.deepcopy(self.demotion_reports),
             "equivalence_verified_count": int(self.equivalence_verified_count),
+            "ingested_trajectories": int(self.ingested_trajectories),
+            "new_outcomes_ingested": int(self.new_outcomes_ingested),
+            "outcomes_duplicates_skipped": int(self.outcomes_duplicates_skipped),
         }
 
 
@@ -1258,6 +1696,7 @@ class CerebellumDistillerDaemon:
         store: PlaybookStore | None = None,
         state_dir: Path | str | None = None,
         repo_root: Path | str | None = None,
+        outcomes_log_path: Path | str | None = None,
         min_support: int = 2,
         poll_interval_sec: float = 1.0,
         sla_ms: float = DEFAULT_LOCAL_REPLAY_SLA_MS,
@@ -1266,6 +1705,11 @@ class CerebellumDistillerDaemon:
     ) -> None:
         self.state_dir = _resolve_state_dir(state_dir, repo_root)
         self.state_path = self.state_dir / DAEMON_STATE_FILENAME
+        self.outcomes_log_path = resolve_outcomes_log_path(
+            outcomes_log_path=outcomes_log_path,
+            state_dir=self.state_dir,
+            repo_root=repo_root,
+        )
         self.recorder = recorder if recorder is not None else LiveTrajectoryRecorder(
             state_dir=self.state_dir,
             repo_root=repo_root,
@@ -1299,6 +1743,9 @@ class CerebellumDistillerDaemon:
         return {
             "schema_version": "1.0.0",
             "cycle_count": 0,
+            "ingested_trajectories": 0,
+            "outcomes_cursor_offset": 0,
+            "seen_outcome_record_ids": [],
             "compiled_fingerprints": {},
             "quarantined_trajectory_ids": [],
             "last_cycle": None,
@@ -1320,9 +1767,72 @@ class CerebellumDistillerDaemon:
                 return True
         return False
 
+    def _ingest_outcomes_log(self) -> tuple[int, int, int]:
+        """Incrementally ingest new trajectory records from ``self.outcomes_log_path``."""
+        with self._lock:
+            total_ingested = int(self._state.get("ingested_trajectories", 0) or 0)
+            offset = int(self._state.get("outcomes_cursor_offset", 0) or 0)
+            seen_ids: set[str] = set(self._state.get("seen_outcome_record_ids") or [])
+
+        if not self.outcomes_log_path.is_file():
+            return 0, 0, total_ingested
+
+        try:
+            file_size = self.outcomes_log_path.stat().st_size
+            if file_size < offset:
+                offset = 0
+            if file_size == offset:
+                return 0, 0, total_ingested
+            with open(self.outcomes_log_path, "rb") as handle:
+                handle.seek(offset)
+                chunk = handle.read()
+        except OSError:
+            return 0, 0, total_ingested
+
+        new_offset = offset + len(chunk)
+        existing_recorder_ids: set[str] = {
+            t.trajectory_id for t in self.recorder.load_trajectories()
+        }
+
+        new_ingested = 0
+        duplicates_skipped = 0
+        for raw_line in chunk.decode("utf-8", errors="replace").splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                payload = json.loads(stripped)
+            except Exception:
+                continue
+            if not isinstance(payload, Mapping):
+                continue
+            traj = outcome_record_to_trajectory(payload)
+            if traj is None:
+                continue
+            rec_id = str(payload.get("trajectory_id") or payload.get("record_id") or traj.trajectory_id).strip()
+            if rec_id in seen_ids:
+                duplicates_skipped += 1
+                continue
+            seen_ids.add(rec_id)
+            new_ingested += 1
+            if traj.trajectory_id not in existing_recorder_ids:
+                try:
+                    self.recorder.record_trajectory(traj)
+                    existing_recorder_ids.add(traj.trajectory_id)
+                except Exception:
+                    continue
+
+        updated_total = total_ingested + new_ingested
+        with self._lock:
+            self._state["outcomes_cursor_offset"] = new_offset
+            self._state["seen_outcome_record_ids"] = sorted(seen_ids)
+            self._state["ingested_trajectories"] = updated_total
+        return new_ingested, duplicates_skipped, updated_total
+
     def run_distillation_cycle(self) -> DistillationCycleReport:
         """Execute one incremental clustering and SmartScript compilation pass."""
         t0 = time.perf_counter()
+        new_outcomes_ingested, outcomes_duplicates_skipped, ingested_total = self._ingest_outcomes_log()
         all_trajectories = self.recorder.load_trajectories()
 
         eligible: list[ActionTrajectory] = []
@@ -1466,6 +1976,9 @@ class CerebellumDistillerDaemon:
                 demoted_playbooks=demoted_playbooks,
                 demotion_reports=demotion_reports,
                 equivalence_verified_count=equivalence_verified_count,
+                ingested_trajectories=ingested_total,
+                new_outcomes_ingested=new_outcomes_ingested,
+                outcomes_duplicates_skipped=outcomes_duplicates_skipped,
             )
             self._state["cycle_count"] = cycle_index
             self._state["compiled_fingerprints"] = compiled_fps
@@ -1538,6 +2051,8 @@ class CerebellumDistillerDaemon:
                 "running": self.is_running,
                 "state_dir": str(self.state_dir),
                 "trajectories_log": str(self.recorder.log_path),
+                "outcomes_log_path": str(self.outcomes_log_path),
+                "ingested_trajectories": int(self._state.get("ingested_trajectories", 0) or 0),
                 "daemon_state_path": str(self.state_path),
                 "cycle_count": int(self._state.get("cycle_count", 0)),
                 "playbooks_count": len(playbooks),

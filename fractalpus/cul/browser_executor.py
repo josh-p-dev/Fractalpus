@@ -818,6 +818,61 @@ class BrowserExecutor:
         parsed = urlparse(url)
         return f"{parsed.scheme}://{parsed.netloc}".lower()
 
+    def _emit_outcome_trajectory(
+        self, task: BrowserTask, result: TabExecutionResult
+    ) -> None:
+        """Emit a redacted browser trajectory record for verified completed tasks."""
+        if result.status != TAB_STATUS_COMPLETED:
+            return
+        try:
+            from fractalpus.cul.cerebellum_daemon import (
+                append_cul_outcome_record,
+                build_cul_trajectory_record,
+                resolve_outcomes_log_path,
+            )
+
+            log_path = resolve_outcomes_log_path(ops_dir=self.config.ops_dir)
+            meta: dict[str, Any] = {}
+            if isinstance(task.context, Mapping) and task.context.get("is_local_or_staging"):
+                meta["is_local_or_staging"] = True
+            record = build_cul_trajectory_record(
+                surface="browser",
+                workflow_name=f"browser_executor.{task.action or 'extract'}",
+                action_sequence=[
+                    {
+                        "step_index": 0,
+                        "modality": "browser",
+                        "action": task.action or "extract",
+                        "params": {
+                            "url": result.url,
+                            "selector": task.selector or "",
+                        },
+                        "outputs": {
+                            "status_code": result.status_code,
+                            "title": result.title,
+                        },
+                        "succeeded": True,
+                        "metadata": dict(meta),
+                    }
+                ],
+                dom_or_ax_anchors=[
+                    {
+                        "url_pattern": result.url,
+                        "css_selector": task.selector or "",
+                        "dom_title": result.title,
+                    }
+                ],
+                outcome_verified=True,
+                tier="TIER_A_AUTONOMOUS",
+                source_tier=result.transport_name or "browser_executor",
+                provenance="live_execution",
+                metadata=meta,
+                latency_ms=float(result.elapsed_ms),
+            )
+            append_cul_outcome_record(log_path, record)
+        except Exception as exc:
+            logger.debug("Skipped browser outcome trajectory emit: %s", exc)
+
     async def execute_task(self, task: BrowserTask) -> TabExecutionResult:
         """Execute a single tab task with all safety rails and 429 backoff."""
         t0 = time.monotonic()
@@ -1012,6 +1067,7 @@ class BrowserExecutor:
 
         result.status = TAB_STATUS_COMPLETED
         result.elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self._emit_outcome_trajectory(task, result)
         return result
 
     async def execute_tasks(self, tasks: Sequence[BrowserTask]) -> list[TabExecutionResult]:

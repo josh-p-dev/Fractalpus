@@ -280,7 +280,7 @@ def test_portal_composer_has_no_hardcoded_organ_or_count_caps(tmp_path: Path) ->
 # ---------------------------------------------------------------------------
 
 
-def test_schema_default_dry_run_executes_live_and_explicit_dry_run_stays_dry(
+def test_schema_default_dry_run_honored_and_explicit_live_executes(
     tmp_path: Path,
 ) -> None:
     repo_root = tmp_path / "repo"
@@ -318,8 +318,20 @@ def test_schema_default_dry_run_executes_live_and_explicit_dry_run_stays_dry(
 
     runtime = SmartScriptRuntime(store_dir=store_dir, ledger_path=ledger_path)
 
-    # 1. Caller omits dry_run -> MUST execute LIVE despite schema default=True.
-    live_receipt = runtime.run("schema-dry-run-skill", {}, repo_root=repo_root)
+    # 1. Caller omits dry_run when schema has default=True -> honors schema default.
+    default_dry_receipt = runtime.run("schema-dry-run-skill", {}, repo_root=repo_root)
+    assert default_dry_receipt.success is True
+    assert default_dry_receipt.execution_mode == "dry_run"
+    assert not marker_path.exists()
+    assert not ledger_path.exists()
+
+    # 2. Caller passes explicit {"dry_run": False} -> MUST execute LIVE.
+    live_receipt = runtime.run(
+        "schema-dry-run-skill",
+        {"dry_run": False},
+        dry_run=False,
+        repo_root=repo_root,
+    )
     assert live_receipt.success is True
     assert live_receipt.execution_mode == "system1"
     assert live_receipt.hit_or_miss == "hit"
@@ -329,7 +341,7 @@ def test_schema_default_dry_run_executes_live_and_explicit_dry_run_stays_dry(
     assert any(ev.get("state") == "invoked" for ev in ledger_after_live)
     assert any(ev.get("state") == "executed" for ev in ledger_after_live)
 
-    # 2. Explicit dry_run=True kwarg -> MUST stay dry_run and emit no live events.
+    # 3. Explicit dry_run=True kwarg -> MUST stay dry_run and emit no live events.
     marker_path.unlink()
     ledger_count_before = len(ledger_after_live)
     kwarg_dry_receipt = runtime.run(

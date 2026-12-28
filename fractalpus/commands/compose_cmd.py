@@ -72,7 +72,11 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         if isinstance(extra, dict) and not goal:
             goal = str(extra.get("goal", ""))
     try:
-        plan = compose_portal_plan(goal, catalog)
+        plan = compose_portal_plan(
+            goal,
+            catalog,
+            auto_wire=not bool(getattr(args, "offline", False)),
+        )
     except PortalValidationError as exc:
         _emit({"status": "error", "error": str(exc)}, as_json=args.json)
         return 2
@@ -91,7 +95,14 @@ def _cmd_portal(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve() if args.repo_root else Path.cwd().resolve()
     catalog = discover_portal_catalog(repo_root)
     try:
-        plan = compose_portal_plan(args.goal, catalog)
+        plan = compose_portal_plan(
+            args.goal,
+            catalog,
+            auto_wire=not bool(
+                getattr(args, "offline", False)
+                or getattr(args, "allow_unverified_offline", False)
+            ),
+        )
         dag_dict = render_smartscript_v2_dag(plan, catalog=catalog)
     except PortalValidationError as exc:
         _emit({"status": "error", "error": str(exc)}, as_json=args.json)
@@ -179,6 +190,11 @@ def register_parser(
     p_plan.add_argument("--goal", required=True, help="Natural-language composition goal.")
     p_plan.add_argument("--repo-root", default=None, help="Repository root path.")
     p_plan.add_argument("--input", default=None, help="Optional JSON input file or '-' for stdin.")
+    p_plan.add_argument(
+        "--offline",
+        action="store_true",
+        help="Disable auto-detected OpenRouter :floor S2 and hosted Jev 1.16.0 appraisal.",
+    )
     p_plan.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_plan.set_defaults(compose_handler=_cmd_plan, func=cmd_compose)
 
@@ -195,6 +211,11 @@ def register_parser(
         help="Allow graduating a clause-covered offline plan without hosted Jev approval.",
     )
     p_portal.add_argument("--store-dir", default=None, help="Custom store dir for graduation.")
+    p_portal.add_argument(
+        "--offline",
+        action="store_true",
+        help="Disable auto-detected OpenRouter :floor S2 and hosted Jev 1.16.0 appraisal.",
+    )
     p_portal.add_argument("--out", default=None, help="Optional output JSON file path.")
     p_portal.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_portal.set_defaults(compose_handler=_cmd_portal, func=cmd_compose)

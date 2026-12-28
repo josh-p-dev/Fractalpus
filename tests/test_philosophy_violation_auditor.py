@@ -305,8 +305,10 @@ def test_default_s2_openrouter_client_uses_real_ask_json_method(monkeypatch: Any
 
 
 def test_jev_gates_does_not_escalate_effort_on_file_count_or_diff_loc_alone(monkeypatch: Any) -> None:
-    """Verify #3692: route_astra_effort does not override needs_astra < 0.50 via diff_loc > 80 or file_count > 3."""
-    from scripts import jev_gates
+    """Verify #3692: resolve_proportional_effort does not override needs_astra < 0.50 via diff_loc > 80 or file_count > 3."""
+    from fractalpus._paths import load_plugin_script
+
+    jev_gates = load_plugin_script("jev_gates")
 
     monkeypatch.setattr(
         jev_gates,

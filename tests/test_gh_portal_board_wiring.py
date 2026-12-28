@@ -1364,7 +1364,7 @@ def test_dry_run_file_issue_and_mint_epic_skip_hosted_jev(
         jev_calls.append((args, kwargs))
         raise AssertionError("hosted Jev must NOT be called during dry_run=True")
 
-    monkeypatch.setattr(gh_portal, "_default_jev_ask_pack", fail_if_called)
+    monkeypatch.setattr("fractalpus.jev_adapter.ask_pack", fail_if_called)
 
     # Direct scoring API with dry_run=True
     direct_res = gh_portal.score_atomicity_and_priority_jev(

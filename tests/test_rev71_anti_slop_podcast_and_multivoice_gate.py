@@ -524,12 +524,20 @@ def test_cli_podcast_and_humanizer_audit_slop_contracts(
 
     # 2. podcast produce --deterministic --no-render --json
     produce_out_dir = tmp_path / "cli_produce"
+    cli_source_file = tmp_path / "cli_source.md"
+    cli_source_file.write_text(
+        "## Verification\n\n"
+        "Deterministic verification gates checked 120 cases with 12ms median latency.\n",
+        encoding="utf-8",
+    )
     rc_prod = cli_main(
         [
             "podcast",
             "produce",
             "--topic",
             "deterministic verification gates",
+            "--source",
+            str(cli_source_file),
             "--out-dir",
             str(produce_out_dir),
             "--repo-root",
@@ -682,6 +690,7 @@ def test_longform_portal_scrubs_egress_before_openrouter_repair(tmp_path: Path) 
         wpm=100,
         render=False,
         deterministic=False,
+        allow_template_fallback=True,
         client_fn=_fake_llm,
     )
     assert receipt["ok"] is True
@@ -722,6 +731,7 @@ def test_longform_portal_fails_closed_on_stub_or_single_host_llm_output(tmp_path
         hosts=("Maya", "Leo"),
         render=False,
         deterministic=False,
+        allow_template_fallback=True,
         client_fn=_single_host_stub,
     )
     assert receipt["ok"] is False
@@ -740,6 +750,19 @@ def test_offline_deterministic_fallback_does_not_invent_workloads_on_empty_sourc
 ) -> None:
     empty_repo = tmp_path / "empty_repo"
     empty_repo.mkdir()
+    # Refuses silent fallback to canned _CHAPTER_BLUEPRINTS unless explicitly enabled
+    with pytest.raises(ValueError, match="allow_template_fallback=True"):
+        produce_longform_podcast(
+            topic="honest fallback grounding",
+            out_dir=tmp_path / "fallback_refused",
+            source_text="",
+            repo_root=empty_repo,
+            min_minutes=2,
+            chapters=2,
+            wpm=120,
+            render=False,
+            deterministic=True,
+        )
     receipt = produce_longform_podcast(
         topic="honest fallback grounding",
         out_dir=tmp_path / "fallback_out",
@@ -750,6 +773,7 @@ def test_offline_deterministic_fallback_does_not_invent_workloads_on_empty_sourc
         wpm=120,
         render=False,
         deterministic=True,
+        allow_template_fallback=True,
     )
     assert receipt["ok"] is True
     script = Path(str(receipt["script_path"])).read_text(encoding="utf-8").lower()
@@ -837,3 +861,132 @@ def test_multiword_speaker_sycophant_spaces_path_pure_digits_and_missing_audio_f
         voices=("af_heart", "am_michael"),
     )
     assert render_res["ok"] is False
+
+
+def test_rev79_s0_leak_only_s1_jev_taste_and_no_metaphor_word_swaps() -> None:
+    from fractalpus.humanizer import anti_slop_prose_gate as gate
+
+    assert not hasattr(gate, "_METAPHOR_RETIRED_REPLACEMENTS")
+    # Metaphor words are preserved by deterministic S0 repair (no regex word-swap).
+    text = "**Maya:** The head chef and line cook kept the kitchen moving."
+    repaired = gate.repair_slop_deterministic(text, retired_metaphors={"kitchen"})
+    assert "head chef" in repaired
+    assert "line cook" in repaired
+
+    # S0 leak-only gate catches secrets, user paths, URLs, and missing locked facts.
+    fake_secret = "sk-or-v1-" + ("a" * 24)
+    leak_res = gate.audit_s0_leaks_only(
+        f"**Maya:** token={fake_secret} see https://example.test/x",
+        locked_facts=["$58,000"],
+    )
+    assert leak_res["ok"] is False
+    assert leak_res["secret_leak_count"] >= 1
+    assert leak_res["leaked_artifact_count"] >= 1
+    assert "$58,000" in leak_res["missing_locked_facts"]
+
+    # S1 Jev taste check invokes SSOT model slug and flags stale metaphors.
+    seen_meta: list[dict[str, object]] = []
+
+    def _fake_jev(_txt: str, meta: dict[str, object]) -> dict[str, object]:
+        seen_meta.append(meta)
+        return {"stale_or_mixed_metaphors": 0.92, "natural_human_voice": 0.25}
+
+    taste = gate.audit_taste_jev_s1(text, jev_fn=_fake_jev, mode="auto")
+    assert taste["ok"] is False
+    assert "stale_or_mixed_metaphors" in taste["taste_flags"]
+    assert "unnatural_voice" in taste["taste_flags"]
+    assert seen_meta[0]["model"] == gate.resolve_jev_model_slug()
+
+
+def test_rev79_chunked_grounding_deliverable_qa_prerender_and_multivoice_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fractalpus.humanizer import longform_podcast_portal as portal
+
+    # 1. Chunked full-episode S1 Jev grounding sees chunks beyond 3500 chars.
+    seen_chunks: list[int] = []
+    long_source = "## Architecture\n\n" + ("Throughput held at 1200 req/s with 12ms latency. " * 140)
+
+    def _chunk_jev(_chunk: str, meta: dict[str, object]) -> dict[str, object]:
+        idx = int(meta.get("chunk_index", 0))
+        seen_chunks.append(idx)
+        return {"invents_unsupported_facts_or_timelines": 0.95 if idx > 0 else 0.10}
+
+    render_called = {"count": 0}
+
+    def _spy_render(*_args: object, **_kwargs: object) -> dict[str, object]:
+        render_called["count"] += 1
+        return {"ok": True, "voice_counts": {"af_heart": 10, "am_michael": 10}}
+
+    monkeypatch.setattr(portal, "_invoke_render_episode", _spy_render)
+    failed = produce_longform_podcast(
+        topic="chunked grounding test",
+        out_dir=tmp_path / "chunk_fail",
+        source_text=long_source,
+        repo_root=tmp_path,
+        min_minutes=8,
+        chapters=2,
+        wpm=140,
+        render=True,
+        deterministic=False,
+        jev_fn=_chunk_jev,
+    )
+    assert len(seen_chunks) >= 2
+    assert failed["ok"] is False
+    assert "source_grounding_failed_closed" in str(failed.get("error", ""))
+    assert render_called["count"] == 0  # Fail-closed BEFORE audio synthesis!
+    assert (tmp_path / "chunk_fail" / "deliverable_qa_receipt.json").is_file()
+    assert (tmp_path / "chunk_fail" / "podcast_receipt.json").is_file()
+
+    # 2. Single-voice collapse ('af_heart' leak) fails closed and is recorded in podcast_receipt.json.
+    def _single_voice_render(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return {"ok": True, "voice_counts": {"af_heart": 42}}
+
+    monkeypatch.setattr(portal, "_invoke_render_episode", _single_voice_render)
+    collapsed = produce_longform_podcast(
+        topic="single voice collapse test",
+        out_dir=tmp_path / "voice_collapse",
+        source_text="## Facts\n\nLatency held at 12ms and throughput hit 1400 req/s.",
+        repo_root=tmp_path,
+        min_minutes=2,
+        chapters=1,
+        wpm=120,
+        render=True,
+        deterministic=True,
+    )
+    assert collapsed["ok"] is False
+    assert "multivoice_collapse_detected" in str(collapsed.get("error", ""))
+    pr = json.loads((tmp_path / "voice_collapse" / "podcast_receipt.json").read_text(encoding="utf-8"))
+    assert pr["ok"] is False
+    assert pr["multivoice_verified"] is False
+    assert pr["distinct_active_voices"] == 1
+
+    # 3. Single configured voice list fails pre-render without invoking render_episode.
+    monkeypatch.setattr(portal, "_invoke_render_episode", _spy_render)
+    render_called["count"] = 0
+    single_cfg = produce_longform_podcast(
+        topic="single configured voice",
+        out_dir=tmp_path / "single_cfg",
+        source_text="## Facts\n\nLatency held at 12ms and throughput hit 1400 req/s.",
+        repo_root=tmp_path,
+        min_minutes=2,
+        chapters=1,
+        wpm=120,
+        voices=("af_heart",),
+        render=True,
+        deterministic=True,
+    )
+    assert single_cfg["ok"] is False
+    assert "multivoice_host_separation_failed_closed" in str(single_cfg.get("error", ""))
+    assert render_called["count"] == 0
+
+
+def test_rev79_investigative_engine_uses_openrouter_client_no_urllib() -> None:
+    from fractalpus.humanizer import investigative_engine as ie
+
+    src = Path(ie.__file__).read_text(encoding="utf-8")
+    assert "import urllib.request" not in src
+    assert "urllib.request.urlopen" not in src
+    assert "OpenRouterClient" in src
+

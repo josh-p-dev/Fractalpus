@@ -652,7 +652,7 @@ class LinuxAtSpiWaylandBackend:
             "backing_scale": monitor.dpi_scale if monitor else 1.0,
         }
         if not execute:
-            return CaptureReceipt(**kwargs, ok=True, dry_run=True, metadata={"display_server": display_server})
+            return CaptureReceipt(**kwargs, ok=False, dry_run=True, error="NOT_IMPLEMENTED_ON_OS", metadata={"display_server": display_server})
         if strategy == "pipewire_screencast":
             return CaptureReceipt(
                 **kwargs, ok=False, dry_run=False,
@@ -705,7 +705,7 @@ class LinuxAtSpiWaylandBackend:
             "command": command, "policy_rule_id": decision.rule_id,
         }
         if not execute:
-            return ActuationReceipt(**base, ok=True, dispatched=False, dry_run=True, reason=decision.reason, metadata=meta)
+            return ActuationReceipt(**base, ok=False, dispatched=False, dry_run=True, error="NOT_IMPLEMENTED_ON_OS", reason=decision.reason, metadata=meta)
         res = invoke_runner_safe(command, runner_fn=self._runner_fn, env=self._env)
         ok = res.returncode == 0
         meta["returncode"] = res.returncode

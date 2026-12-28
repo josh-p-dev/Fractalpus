@@ -2718,7 +2718,7 @@ def run_cli_auto_pr_visual_reflex(
     base_ref: str = "origin/main",
     head_ref: str = "HEAD",
     explicit_files: list[str] | tuple[str, ...] | None = None,
-    live: bool = False,
+    live: bool | None = None,
     offline: bool = False,
     screenshots_dir: str | Path | None = None,
     outcomes_path: str | Path | None = None,

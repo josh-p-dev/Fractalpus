@@ -14,6 +14,7 @@ humanizer and podcast modules:
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import hashlib
 import inspect
 import json
 from pathlib import Path
@@ -25,6 +26,11 @@ from fractalpus.humanizer.anti_slop_prose_gate import (
     audit_prose_slop,
     audit_source_grounding,
     repair_slop_deterministic,
+    resolve_jev_model_slug,
+)
+from fractalpus.humanizer.dyadic_showrunner import (
+    compile_host_personas,
+    enforce_dyadic_act_closure,
 )
 from fractalpus.humanizer.investigative_engine import (
     OPENROUTER_CHAT_URL,
@@ -36,6 +42,10 @@ from fractalpus.humanizer.investigative_engine import (
     scrub_egress_text,
 )
 from fractalpus.podcast.pipeline import plan_episode, render_episode
+from fractalpus.quality.deliverable_qa_gate import (
+    verify_deliverable_qa,
+    write_deliverable_qa_receipt,
+)
 
 __all__ = ["produce_longform_podcast"]
 
@@ -323,6 +333,7 @@ def _build_outline(
     *,
     source_text: str = "",
     parsed_sections: Sequence[Mapping[str, Any]] | None = None,
+    allow_template_fallback: bool = False,
 ) -> list[dict[str, Any]]:
     outline: list[dict[str, Any]] = []
     safe_topic = _sanitize_for_speech(topic) or "modern systems engineering"
@@ -455,6 +466,12 @@ def _build_outline(
             )
         return outline
 
+    if not allow_template_fallback:
+        raise ValueError(
+            "Empty source_text: refusing silent fallback to canned _CHAPTER_BLUEPRINTS "
+            "unless allow_template_fallback=True is explicitly passed."
+        )
+
     for idx in range(chapter_count):
         base_title, beat, question = _CHAPTER_BLUEPRINTS[idx % len(_CHAPTER_BLUEPRINTS)]
         if idx < len(_CHAPTER_BLUEPRINTS):
@@ -493,8 +510,16 @@ def _build_chapter_system_prompt(
     retired_metaphors: set[str],
     *,
     has_source_briefing: bool = False,
+    host_personas: Mapping[str, Any] | None = None,
 ) -> str:
     retired_text = ", ".join(sorted(retired_metaphors)) if retired_metaphors else "none yet"
+    personas = dict(host_personas) if isinstance(host_personas, Mapping) else compile_host_personas(host_a, host_b)
+    persona_block = (
+        f"Positional Host Personas (ACTIVE — {personas.get('turn_rule', 'a_1 -> a_2 -> a_1 -> a_2')}):\n"
+        f"- {host_a} (a_1, {personas.get('a1_pole_code', '++-++')}): {personas.get('a1_prompt', '')}\n"
+        f"- {host_b} (a_2, {personas.get('a2_pole_code', '+-+-+')}): {personas.get('a2_prompt', '')}\n"
+        f"- Close every chapter/act on {host_b} (a_2) with a decisive synthesis beat.\n"
+    )
     grounding_rule = (
         "- CLOSED-WORLD SOURCE GROUNDING (MANDATORY): Discuss ONLY facts, figures, timelines, "
         "hardware, architectures, and events explicitly present in the Source Briefing and "
@@ -511,6 +536,7 @@ def _build_chapter_system_prompt(
     return (
         f"You are writing a sharp, natural, dry-witted technical podcast dialogue between "
         f"{host_a} and {host_b} in the style of Dwarkesh, Acquired, and oxide and friends.\n"
+        f"{persona_block}"
         f"Showrunner Law (Helicopter-Over-the-Forest / Anti-Tree-Simulator):\n"
         f"A Humanizer podcast is a helicopter ride over the forest with two witty, candid friends "
         f"representing the swarm — NEVER a tree simulator or spoken changelog. Convey big-picture "
@@ -635,6 +661,8 @@ def _generate_chapter_llm(
     target_words: int,
     retired_metaphors: set[str],
     caller: Callable[[dict[str, Any]], dict[str, Any]],
+    *,
+    host_personas: Mapping[str, Any] | None = None,
 ) -> str:
     source_section = str(chapter.get("source_section") or "").strip()
     source_briefing = str(chapter.get("source_briefing") or "").strip()
@@ -644,6 +672,7 @@ def _generate_chapter_llm(
         host_b,
         retired_metaphors,
         has_source_briefing=has_source_briefing,
+        host_personas=host_personas,
     )
     claims_text = "; ".join(str(c) for c in (chapter.get("anchored_claims") or [])) or "none"
     prompt_parts = [
@@ -655,11 +684,11 @@ def _generate_chapter_llm(
     ]
     if source_section:
         prompt_parts.append(
-            f"\n=== CHAPTER SOURCE MATERIAL (STRICT CLOSED-WORLD GROUNDING) ===\n{source_section[:8000]}"
+            f"\n=== CHAPTER SOURCE MATERIAL (STRICT CLOSED-WORLD GROUNDING) ===\n{source_section}"
         )
     if source_briefing:
         prompt_parts.append(
-            f"\n=== FULL EPISODE SOURCE BRIEFING (CONTEXT ONLY — DO NOT INVENT FACTS OUTSIDE THIS) ===\n{source_briefing[:8000]}"
+            f"\n=== FULL EPISODE SOURCE BRIEFING (CONTEXT ONLY — DO NOT INVENT FACTS OUTSIDE THIS) ===\n{source_briefing}"
         )
     prompt_parts.append(
         f"\nTarget length: approximately {target_words} words.\n"
@@ -938,6 +967,25 @@ def _extract_jev_grounding_signal(payload: Any) -> tuple[Any, bool]:
     return raw_val, False
 
 
+def _chunk_text(text: str, *, chunk_size: int = 3500, overlap: int = 250) -> list[str]:
+    """Split text into overlapping sequential chunks so full episodes are checked without blind truncation."""
+    raw = str(text or "")
+    if not raw:
+        return []
+    if len(raw) <= chunk_size:
+        return [raw]
+    chunks: list[str] = []
+    step = max(1, chunk_size - max(0, overlap))
+    start = 0
+    while start < len(raw):
+        end = min(len(raw), start + chunk_size)
+        chunks.append(raw[start:end])
+        if end >= len(raw):
+            break
+        start += step
+    return chunks
+
+
 def _run_jev_listenability_check(
     script: str,
     topic: str,
@@ -946,31 +994,72 @@ def _run_jev_listenability_check(
     deterministic: bool,
     jev_fn: Callable[..., Any] | None,
     source_text: str = "",
+    chunk_size: int = 3500,
+    chunk_overlap: int = 250,
 ) -> dict[str, Any]:
+    """Run chunked full-episode S1 Jev listenability & grounding checks (zero blind truncation)."""
     has_source = bool((source_text or "").strip())
-    source_excerpt = _scrub_source_briefing(source_text[:3500]) if has_source else ""
+    source_clean = _scrub_source_briefing(source_text) if has_source else ""
+    script_chunks = _chunk_text(script or "", chunk_size=chunk_size, overlap=chunk_overlap) or [""]
+    source_chunks = _chunk_text(source_clean, chunk_size=chunk_size, overlap=chunk_overlap) if has_source else []
+    model_slug = resolve_jev_model_slug()
 
     if jev_fn is not None:
+        chunk_receipts: list[dict[str, Any]] = []
+        worst_val: Any = None
+        any_flagged = False
+        last_result: Any = None
         try:
-            meta: dict[str, Any] = {"topic": topic, "chapters": chapter_count}
-            if has_source:
-                meta["source_excerpt"] = source_excerpt
-            raw = jev_fn(script, meta)
-            result_obj = dict(raw) if isinstance(raw, Mapping) else raw
-            g_val, g_flagged = _extract_jev_grounding_signal(result_obj)
+            for idx, s_chunk in enumerate(script_chunks):
+                meta: dict[str, Any] = {
+                    "topic": topic,
+                    "chapters": chapter_count,
+                    "chunk_index": idx,
+                    "chunk_count": len(script_chunks),
+                    "model": model_slug,
+                }
+                if has_source:
+                    src_chunk = source_chunks[min(idx, len(source_chunks) - 1)]
+                    meta["source_excerpt"] = src_chunk
+                    meta["source_chunk_count"] = len(source_chunks)
+                raw = jev_fn(s_chunk, meta)
+                result_obj = dict(raw) if isinstance(raw, Mapping) else raw
+                last_result = result_obj
+                g_val, g_flagged = _extract_jev_grounding_signal(result_obj)
+                if g_flagged:
+                    any_flagged = True
+                if isinstance(g_val, (int, float)) and not isinstance(g_val, bool):
+                    if worst_val is None or float(g_val) > float(worst_val):
+                        worst_val = float(g_val)
+                elif g_val is not None and worst_val is None:
+                    worst_val = g_val
+                chunk_receipts.append(
+                    {
+                        "chunk_index": idx,
+                        "chunk_chars": len(s_chunk),
+                        "grounding_noul_value": g_val,
+                        "grounding_flagged": g_flagged,
+                    }
+                )
             return {
                 "status": "ok",
                 "backend": "custom_jev_fn",
+                "model": model_slug,
                 "hosted_jev_invoked": True,
-                "result": result_obj,
-                "grounding_noul_value": g_val,
-                "grounding_flagged": g_flagged,
+                "chunk_count": len(script_chunks),
+                "source_chunk_count": len(source_chunks),
+                "chunk_receipts": chunk_receipts,
+                "result": last_result,
+                "grounding_noul_value": worst_val,
+                "grounding_flagged": any_flagged,
             }
         except Exception as exc:
             return {
                 "status": "error",
                 "backend": "custom_jev_fn",
+                "model": model_slug,
                 "hosted_jev_invoked": False,
+                "chunk_count": len(script_chunks),
                 "reason": f"{type(exc).__name__}: {exc}",
                 "grounding_noul_value": None,
                 "grounding_flagged": False,
@@ -980,7 +1069,10 @@ def _run_jev_listenability_check(
         return {
             "status": "skipped",
             "backend": "offline_deterministic",
+            "model": model_slug,
             "reason": "deterministic_mode",
+            "chunk_count": len(script_chunks),
+            "source_chunk_count": len(source_chunks),
             "hosted_jev_invoked": False,
             "grounding_noul_value": None,
             "grounding_flagged": False,
@@ -989,62 +1081,105 @@ def _run_jev_listenability_check(
     try:
         from fractalpus.smartscripts.jev_s1_adapter import ask_s1_pack
 
-        excerpt = scrub_egress_text(script[:3500])
-        state: dict[str, Any] = {
-            "topic": scrub_egress_text(topic),
-            "excerpt": excerpt,
-            "chapters": chapter_count,
-        }
-        questions: list[dict[str, Any]] = [
-            {
-                "id": "listenability",
-                "type": "score",
-                "instructions": (
-                    "Rate the spoken listenability, natural pacing, and freedom from "
-                    "cliché phrasing of this two-host technical podcast excerpt."
-                ),
+        chunk_receipts = []
+        worst_val = None
+        any_flagged = False
+        any_ok = False
+        total_cost = 0.0
+        last_answer: Any = None
+        answered_model: str | None = model_slug
+        last_status = "error"
+        last_reason: str | None = None
+
+        for idx, s_chunk in enumerate(script_chunks):
+            excerpt = scrub_egress_text(s_chunk)
+            state: dict[str, Any] = {
+                "topic": scrub_egress_text(topic),
+                "excerpt": excerpt,
+                "chapters": chapter_count,
+                "chunk_index": idx,
+                "chunk_count": len(script_chunks),
             }
-        ]
-        if has_source:
-            state["source_excerpt"] = source_excerpt
-            questions.append(
+            questions: list[dict[str, Any]] = [
                 {
-                    "id": "invents_unsupported_facts_or_timelines",
-                    "type": "noul",
+                    "id": "listenability",
+                    "type": "score",
                     "instructions": (
-                        "Compare excerpt against source_excerpt. Does the podcast script excerpt "
-                        "invent unsupported facts, multi-week or multi-month timelines, hardware specs, "
-                        "fake incidents, or distort currency amounts into item counts absent from "
-                        "source_excerpt? True means hallucinated/ungrounded; False means grounded."
+                        "Rate the spoken listenability, natural pacing, and freedom from "
+                        "cliché phrasing of this two-host technical podcast excerpt."
                     ),
                 }
+            ]
+            if has_source:
+                src_chunk = source_chunks[min(idx, len(source_chunks) - 1)]
+                state["source_excerpt"] = src_chunk
+                questions.append(
+                    {
+                        "id": "invents_unsupported_facts_or_timelines",
+                        "type": "noul",
+                        "instructions": (
+                            "Compare excerpt against source_excerpt. Does the podcast script excerpt "
+                            "invent unsupported facts, multi-week or multi-month timelines, hardware specs, "
+                            "fake incidents, or distort currency amounts into item counts absent from "
+                            "source_excerpt? True means hallucinated/ungrounded; False means grounded."
+                        ),
+                    }
+                )
+            decision = ask_s1_pack(
+                state,
+                questions,
+                caller_scope="fractalpus.humanizer.longform_podcast_portal",
             )
-        decision = ask_s1_pack(
-            state,
-            questions,
-            caller_scope="fractalpus.humanizer.longform_podcast_portal",
-        )
-        status = str(getattr(decision, "status", "error"))
-        answered_model = getattr(decision, "answered_model", None)
-        estimated_cost = getattr(decision, "estimated_cost_usd", None)
-        skipped_reason = getattr(decision, "skipped_reason", None)
-        answer = getattr(decision, "answer", None)
-        g_val, g_flagged = _extract_jev_grounding_signal(answer)
+            c_status = str(getattr(decision, "status", "error"))
+            last_status = c_status
+            if c_status == "ok":
+                any_ok = True
+            answered_model = getattr(decision, "answered_model", None) or answered_model
+            c_cost = getattr(decision, "estimated_cost_usd", None)
+            if isinstance(c_cost, (int, float)):
+                total_cost += float(c_cost)
+            last_reason = getattr(decision, "skipped_reason", None)
+            answer = getattr(decision, "answer", None)
+            last_answer = answer
+            g_val, g_flagged = _extract_jev_grounding_signal(answer)
+            if g_flagged:
+                any_flagged = True
+            if isinstance(g_val, (int, float)) and not isinstance(g_val, bool):
+                if worst_val is None or float(g_val) > float(worst_val):
+                    worst_val = float(g_val)
+            elif g_val is not None and worst_val is None:
+                worst_val = g_val
+            chunk_receipts.append(
+                {
+                    "chunk_index": idx,
+                    "chunk_chars": len(s_chunk),
+                    "status": c_status,
+                    "grounding_noul_value": g_val,
+                    "grounding_flagged": g_flagged,
+                }
+            )
+
         return {
-            "status": status,
+            "status": "ok" if any_ok else last_status,
             "backend": "hosted_jev",
+            "model": model_slug,
             "answered_model": answered_model,
-            "estimated_cost_usd": estimated_cost,
-            "reason": skipped_reason,
-            "answer": answer,
-            "hosted_jev_invoked": status == "ok",
-            "grounding_noul_value": g_val,
-            "grounding_flagged": g_flagged,
+            "estimated_cost_usd": round(total_cost, 8),
+            "reason": last_reason,
+            "answer": last_answer,
+            "chunk_count": len(script_chunks),
+            "source_chunk_count": len(source_chunks),
+            "chunk_receipts": chunk_receipts,
+            "hosted_jev_invoked": any_ok,
+            "grounding_noul_value": worst_val,
+            "grounding_flagged": any_flagged,
         }
     except Exception as exc:
         return {
             "status": "error",
             "backend": "hosted_jev",
+            "model": model_slug,
+            "chunk_count": len(script_chunks),
             "reason": f"{type(exc).__name__}: {exc}",
             "hosted_jev_invoked": False,
             "grounding_noul_value": None,
@@ -1089,6 +1224,7 @@ def produce_longform_podcast(
     workers: int = 3,
     render: bool = True,
     deterministic: bool = False,
+    allow_template_fallback: bool | None = None,
     client_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     jev_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -1097,6 +1233,7 @@ def produce_longform_podcast(
     out.mkdir(parents=True, exist_ok=True)
     host_a, host_b = _normalize_hosts(hosts)
     voice_list = [str(v).strip() for v in voices if str(v).strip()] or list(_DEFAULT_VOICES)
+    host_personas = compile_host_personas(host_a, host_b)
 
     # Stage 1 — Repo Investigation
     anchors = anchor_factual_claims(source_text)
@@ -1143,6 +1280,11 @@ def produce_longform_podcast(
         target_words_per_chapter = max(1, int(plan["target_words_per_chapter"]))
     else:
         target_words_per_chapter = max(1, target_total_words // chapter_count)
+    effective_allow_template_fallback = (
+        (bool(deterministic) and (Path(repo_root) / ".git").exists())
+        if allow_template_fallback is None
+        else bool(allow_template_fallback)
+    )
     outline = _build_outline(
         topic,
         chapter_count,
@@ -1150,6 +1292,7 @@ def produce_longform_podcast(
         sanitized_facts,
         source_text=source_text,
         parsed_sections=parsed_sections,
+        allow_template_fallback=effective_allow_template_fallback,
     )
     for idx, ch in enumerate(outline):
         if idx < len(plan_chapters) and isinstance(plan_chapters[idx], Mapping):
@@ -1179,6 +1322,7 @@ def produce_longform_podcast(
                 ch_target_words,
                 retired_metaphors,
                 caller,
+                host_personas=host_personas,
             )
             if body:
                 used_llm = True
@@ -1298,19 +1442,37 @@ def produce_longform_podcast(
 
     source_grounding_failed = source_grounding_gate.get("ok") is not True
 
-    # Stage 6 — Artifacts, Render & Fail-Closed Receipt
+    # Stage 6 — Artifacts, Pre-Render DeliverableQAReceiptV1 Gate, Multi-Voice Render & Receipts
     script_path = out / "script.md"
     episode_plan_path = out / "episode_plan.json"
     slop_audit_receipt_path = out / "slop_audit_receipt.json"
     production_receipt_path = out / "production_receipt.json"
+    podcast_receipt_path = out / "podcast_receipt.json"
+    deliverable_qa_receipt_path = out / "deliverable_qa_receipt.json"
 
     script_path.write_text(script, encoding="utf-8")
+    if source_text.strip():
+        (out / "source_briefing.md").write_text(source_text, encoding="utf-8")
+
+    # Enforce dyadic act closure metadata from script turns
+    parsed_turns_for_closure: list[dict[str, str]] = []
+    for raw_ln in script.splitlines():
+        m_sp = _SPEAKER_LINE_RE.match(raw_ln.strip())
+        if m_sp:
+            parsed_turns_for_closure.append({"speaker": m_sp.group(1).strip(), "text": m_sp.group(2).strip()})
+    _, dyadic_turn_sequence = enforce_dyadic_act_closure(
+        parsed_turns_for_closure,
+        host_a=host_a,
+        host_b=host_b,
+    )
+
     episode_plan_payload = {
         "plan": plan,
         "outline": outline,
         "retired_metaphors": sorted(retired_metaphors),
         "anchored_claims": [a.to_dict() for a in anchors],
         "dossier": dossier.to_dict(),
+        "dyadic_showrunner": host_personas,
     }
     episode_plan_path.write_text(
         json.dumps(episode_plan_payload, indent=2, sort_keys=True),
@@ -1326,8 +1488,39 @@ def produce_longform_podcast(
         encoding="utf-8",
     )
 
+    # REV-79 #1: Hard-wire verify_deliverable_qa (DeliverableQAReceiptV1) FAIL-CLOSED BEFORE audio synthesis
+    script_sha256 = hashlib.sha256(script_path.read_bytes()).hexdigest()
+    pre_render_qa_receipt = verify_deliverable_qa(
+        kind="podcast_episode",
+        artifact_path=out,
+        source_text=source_text if source_text.strip() else None,
+        attested_sha256=script_sha256,
+        reviewer="deliverable_qa_pre_render",
+        author="longform_podcast_portal",
+        deterministic_only=bool(deterministic or jev_fn is None),
+    )
+    write_deliverable_qa_receipt(pre_render_qa_receipt, deliverable_qa_receipt_path)
+    _pre_render_ignorable = {"MISSING_PODCAST_AUDIO_ARTIFACT", "MISSING_SYNTH_MANIFEST"}
+    pre_render_qa_errors = [
+        err for err in pre_render_qa_receipt.errors if err not in _pre_render_ignorable
+    ]
+    pre_render_qa_failed = len(pre_render_qa_errors) > 0
+
+    # REV-79 #2: Multi-voice host separation pre-render check (prevents single-voice 'af_heart' leak)
+    distinct_configured_voices = list(dict.fromkeys(voice_list))
+    speaker_voice_map: dict[str, str] = {
+        host_a: distinct_configured_voices[0] if len(distinct_configured_voices) >= 1 else _DEFAULT_VOICES[0],
+        host_b: distinct_configured_voices[1] if len(distinct_configured_voices) >= 2 else (
+            distinct_configured_voices[0] if distinct_configured_voices else _DEFAULT_VOICES[1]
+        ),
+    }
+    multivoice_precheck_failed = len(distinct_configured_voices) < 2
+
     render_receipt: dict[str, Any] | None = None
+    voice_counts: dict[str, int] = {}
+    distinct_active_voices: int = len(distinct_configured_voices)
     error: str | None = None
+
     if slop_failed:
         ok = False
         reasons = ", ".join(str(r) for r in (slop_audit.get("reasons") or [])) or "slop_audit_failed"
@@ -1339,6 +1532,9 @@ def produce_longform_podcast(
             or "source_grounding_failed"
         )
         error = f"source_grounding_failed_closed: {reasons}"
+    elif pre_render_qa_failed:
+        ok = False
+        error = f"deliverable_qa_pre_render_failed_closed: {', '.join(pre_render_qa_errors)}"
     elif completeness_failed:
         ok = False
         reasons = (
@@ -1346,6 +1542,12 @@ def produce_longform_podcast(
             or "completeness_gate_failed"
         )
         error = f"completeness_failed_closed: {reasons}"
+    elif render and multivoice_precheck_failed:
+        ok = False
+        error = (
+            f"multivoice_host_separation_failed_closed: distinct_configured_voices="
+            f"{len(distinct_configured_voices)} < 2 ({voice_list})"
+        )
     elif render:
         try:
             render_receipt = _invoke_render_episode(
@@ -1357,8 +1559,30 @@ def produce_longform_podcast(
                 speed=speed,
                 workers=workers,
             )
+            # Verify multi-voice separation in emitted render_receipt
+            raw_vc = (
+                render_receipt.get("voice_counts")
+                or (render_receipt.get("verification") or {}).get("voice_counts")
+                or (render_receipt.get("manifest") or {}).get("voice_counts")
+            )
+            if isinstance(raw_vc, Mapping):
+                voice_counts = {str(k): int(v) for k, v in raw_vc.items() if int(v) > 0}
+                distinct_active_voices = len(voice_counts)
+            raw_svm = (
+                render_receipt.get("speaker_voice_map")
+                or (render_receipt.get("cue_sheet") or {}).get("speaker_voice_map")
+            )
+            if isinstance(raw_svm, Mapping):
+                speaker_voice_map = {str(k): str(v) for k, v in raw_svm.items()}
+
             ok = bool(render_receipt.get("ok"))
-            if not ok:
+            if voice_counts and len(voice_counts) < 2:
+                ok = False
+                error = (
+                    f"multivoice_collapse_detected: single_voice_counts={voice_counts} "
+                    f"(expected >= 2 distinct host voices)"
+                )
+            elif not ok:
                 render_reasons = (
                     render_receipt.get("reasons")
                     or (render_receipt.get("verification") or {}).get("reasons")
@@ -1370,7 +1594,42 @@ def produce_longform_podcast(
             ok = False
             error = f"render_exception: {type(exc).__name__}: {exc}"
     else:
-        ok = bool(slop_audit.get("ok")) and bool(source_grounding_gate.get("ok"))
+        ok = (
+            bool(slop_audit.get("ok"))
+            and bool(source_grounding_gate.get("ok"))
+            and not pre_render_qa_failed
+        )
+
+    podcast_receipt_payload: dict[str, Any] = {
+        "schema_version": "PodcastReceiptV1",
+        "ok": ok,
+        "topic": topic,
+        "hosts": [host_a, host_b],
+        "voices": voice_list,
+        "speaker_voice_map": speaker_voice_map,
+        "voice_counts": voice_counts,
+        "distinct_active_voices": distinct_active_voices,
+        "multivoice_verified": distinct_active_voices >= 2,
+        "dyadic_showrunner": {
+            "mode": "ACTIVE",
+            "a1_host": host_a,
+            "a2_host": host_b,
+            "a1_pole_code": host_personas.get("a1_pole_code"),
+            "a2_pole_code": host_personas.get("a2_pole_code"),
+            "final_responder": dyadic_turn_sequence[-1] if dyadic_turn_sequence else "a_2",
+            "turn_count": len(dyadic_turn_sequence),
+        },
+        "deliverable_qa_receipt_path": str(deliverable_qa_receipt_path),
+        "deliverable_qa_pre_render_ok": not pre_render_qa_failed,
+        "deliverable_qa_pre_render_errors": pre_render_qa_errors,
+        "rendered": render_receipt is not None,
+    }
+    if error is not None:
+        podcast_receipt_payload["error"] = error
+    podcast_receipt_path.write_text(
+        json.dumps(podcast_receipt_payload, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
 
     receipt: dict[str, Any] = {
         "ok": ok,
@@ -1380,6 +1639,10 @@ def produce_longform_podcast(
         "episode_plan_path": str(episode_plan_path),
         "slop_audit_receipt_path": str(slop_audit_receipt_path),
         "production_receipt_path": str(production_receipt_path),
+        "podcast_receipt_path": str(podcast_receipt_path),
+        "deliverable_qa_receipt_path": str(deliverable_qa_receipt_path),
+        "deliverable_qa_receipt": pre_render_qa_receipt.to_dict(),
+        "deliverable_qa_pre_render_errors": pre_render_qa_errors,
         "chapters": len(outline),
         "word_count": _count_words(script),
         "target_total_words": target_total_words,
@@ -1387,6 +1650,10 @@ def produce_longform_podcast(
         "wpm": int(wpm),
         "hosts": [host_a, host_b],
         "voices": voice_list,
+        "speaker_voice_map": speaker_voice_map,
+        "voice_counts": voice_counts,
+        "distinct_active_voices": distinct_active_voices,
+        "dyadic_showrunner": host_personas,
         "workers": int(workers),
         "rendered": render_receipt is not None,
         "deterministic": bool(deterministic),

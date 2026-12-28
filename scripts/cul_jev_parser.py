@@ -2,8 +2,9 @@
 
 Pure Python 3.10+ standard library, zero external dependencies.
 Reuses ``scripts/jev_gates.py`` via ``scripts/_sibling_loader.py`` without
-mutating ``sys.path``. Defaults to offline deterministic fallback
-(``live=False``).
+mutating ``sys.path``. Defaults to ``live=None`` (``auto``: uses hosted
+``jev-1.16.0`` when credentials or ``jev_fn`` are configured, otherwise
+falls back honestly to deterministic local heuristics).
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from html.parser import HTMLParser
 import importlib.util as _importlib_util
 import inspect
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -457,11 +459,24 @@ def _call_jev_live(
     return category, score, cache_hit, receipt
 
 
+def _resolve_live_mode(
+    live: bool | None,
+    *,
+    jev_fn: Callable[..., Any] | None = None,
+) -> bool:
+    """Resolve ``live=None`` (``auto``) cleanly based on override or credentials."""
+    if live is not None:
+        return bool(live)
+    if jev_fn is not None:
+        return True
+    return bool(os.environ.get("JEV_API_KEY") or os.environ.get("TYPESAFE_API_KEY"))
+
+
 def classify_capsule(
     capsule: Any,
     query: str,
     *,
-    live: bool = False,
+    live: bool | None = None,
     jev_fn: Callable[..., Any] | None = None,
     parent_event_id: str | None = None,
 ) -> dict[str, Any]:
@@ -471,8 +486,10 @@ def classify_capsule(
     jev_mode = "fallback"
     cache_hit = False
     jev_receipt: dict[str, Any] | None = None
+    explicit_live = live is True
+    effective_live = _resolve_live_mode(live, jev_fn=jev_fn)
 
-    if live:
+    if effective_live:
         try:
             category, score, cache_hit, jev_receipt = _call_jev_live(
                 query=query,
@@ -484,9 +501,25 @@ def classify_capsule(
             )
             jev_mode = "live"
         except RuntimeError:
-            raise
+            if explicit_live:
+                raise
+            category, score = _offline_classify(
+                title=norm["title"],
+                text=norm["text"],
+                url=norm["url"],
+                query=query,
+            )
+            jev_mode = "fallback"
         except Exception as exc:
-            raise RuntimeError(f"Live Jev classification failed: {exc}") from exc
+            if explicit_live:
+                raise RuntimeError(f"Live Jev classification failed: {exc}") from exc
+            category, score = _offline_classify(
+                title=norm["title"],
+                text=norm["text"],
+                url=norm["url"],
+                query=query,
+            )
+            jev_mode = "fallback"
     else:
         category, score = _offline_classify(
             title=norm["title"],
@@ -513,7 +546,7 @@ def parse_capsules(
     capsules: Sequence[Any],
     query: str,
     *,
-    live: bool = False,
+    live: bool | None = None,
     min_score: float = 0.25,
     jev_fn: Callable[..., Any] | None = None,
     parent_event_id: str | None = None,
@@ -603,7 +636,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="-",
         help="Path to JSON file containing a list of capsules, or '-' for stdin.",
     )
-    parser.add_argument("--live", action="store_true", help="Enable live Jev API calls.")
+    parser.add_argument(
+        "--live",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable live Jev API calls (default: auto based on credentials).",
+    )
     parser.add_argument(
         "--min-score",
         type=float,
@@ -638,7 +676,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             parent_event_id=args.parent_event_id,
         )
     except Exception as exc:
-        if args.live:
+        if args.live is True:
             err_payload = {
                 "status": "error",
                 "error": str(exc),

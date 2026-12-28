@@ -753,10 +753,7 @@ def route_model_for_role(
                 l1_floor_ok = not (
                     norm_lvl == "l1"
                     and eff_gear.strip().lower() != "eco"
-                    and (
-                        "helium" in resolved_mesh_model.lower()
-                        or resolved_mesh_model.lower().endswith("-low")
-                    )
+                    and resolved_mesh_model.lower().endswith("-low")
                 )
                 if in_tier_range and l1_floor_ok:
                     model = resolved_mesh_model

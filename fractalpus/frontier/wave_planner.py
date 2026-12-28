@@ -1765,53 +1765,26 @@ def build_bus_manifest(
 def _resolve_sniper_max_files(repo_root: Path, explicit: int | None) -> int:
     if explicit is not None and explicit >= 1:
         return int(explicit)
+    from fractalpus.bus_cells._shared import resolve_sniper_max_files_shared
+
+    layer_cap = resolve_sniper_max_files_shared(
+        cwd=repo_root,
+        include_repo_root_config=True,
+        strict_plugin_default=True,
+    )
+    # Never emit a 1-hop_sniper manifest that exceeds what the bus validator
+    # (`role_routing_cell.resolve_sniper_max_files` -> `config_loader.load_config`)
+    # will currently accept under conflicting `topology` vs `adaptive_topology` layers.
     try:
         from scripts import config_loader
     except ImportError:
         from fractalpus._paths import load_plugin_script
 
         config_loader = load_plugin_script("config_loader")
-
-    def _read_layer_val(path: Path) -> int | None:
-        return _extract_sniper_max_files(config_loader._read_json_dict(path))
-
-    # Inspect each layer independently (highest -> lowest) so a lower layer's
-    # `topology.sniper_max_files` default never shadows a higher layer's
-    # documented `adaptive_topology.sniper_max_files` override.
-    explicit_cfg = os.environ.get("FRACTALPUS_CONFIG", "").strip()
-    if explicit_cfg:
-        val = _read_layer_val(Path(explicit_cfg))
-        if val is not None:
-            return val
-
-    repo_candidates: list[Path] = [repo_root]
-    detected_repo = config_loader.find_repo_root(repo_root)
-    if detected_repo is not None and detected_repo != repo_root:
-        repo_candidates.append(detected_repo)
-    if (
-        detected_repo is not None
-        and not os.environ.get("FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT", "").strip()
-    ):
-        primary = config_loader.resolve_primary_repo_root(detected_repo)
-        if primary is not None and primary not in repo_candidates:
-            repo_candidates.append(primary)
-
-    for cur_root in repo_candidates:
-        for fname in ("fractalpus.local.json", "fractalpus.json", "ORG_CONFIG.json"):
-            val = _read_layer_val(cur_root / ".ops" / fname)
-            if val is not None:
-                return val
-
-    for ucfg_path in reversed(config_loader._default_user_config_paths()):
-        val = _read_layer_val(ucfg_path)
-        if val is not None:
-            return val
-
-    val = _read_layer_val(repo_root / "fractalpus.config.json")
-    if val is not None:
-        return val
-
-    return _load_canonical_sniper_max_files_default()
+    bus_cap = _extract_sniper_max_files(config_loader.load_config(str(repo_root)))
+    if bus_cap is not None:
+        return min(layer_cap, bus_cap)
+    return layer_cap
 
 
 def _collect_repo_files(repo_root: Path) -> list[str]:

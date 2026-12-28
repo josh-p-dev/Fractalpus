@@ -316,6 +316,51 @@ def test_wave_planner_honors_repo_adaptive_topology_and_string_limits(
     with pytest.raises(ValueError, match="<=10"):
         org_bus.validate_sniper_scope(eleven_files, cwd=tmp_path)
 
+    # Conflicting layer parity: FRACTALPUS_CONFIG adaptive_topology=25 vs stock topology=20.
+    # Planner MUST never emit a 1-hop_sniper manifest that the bus validator rejects (20).
+    high_override = tmp_path / "high_override.json"
+    high_override.write_text(
+        json.dumps({"adaptive_topology": {"sniper_max_files": 25}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FRACTALPUS_CONFIG", str(high_override))
+    twenty_one = [f"fractalpus/mod_{i}.py" for i in range(21)]
+    assert wave_planner._resolve_sniper_max_files(tmp_path, None) == 20
+    plan_21 = wave_planner.plan_wave(
+        tmp_path,
+        [{"task_id": "t21", "title": "21 files", "files": twenty_one}],
+    )
+    assert plan_21.lanes[0].topology_route == "strict_4_tier"
+    with pytest.raises(ValueError, match="<=20"):
+        org_bus.validate_sniper_scope(twenty_one, cwd=tmp_path)
+
+    # False-valued FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT keeps inheritance enabled
+    monkeypatch.delenv("FRACTALPUS_CONFIG", raising=False)
+    prim_repo = tmp_path / "prim_repo"
+    (prim_repo / ".ops").mkdir(parents=True)
+    (prim_repo / ".ops" / "fractalpus.json").write_text(
+        json.dumps({"topology": {"sniper_max_files": 10}}),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q", str(prim_repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(prim_repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-q", "-m", "init"],
+        check=True,
+    )
+    linked_wt = tmp_path / "linked_wt"
+    subprocess.run(
+        ["git", "-C", str(prim_repo), "worktree", "add", "-q", "-b", "wt-test", str(linked_wt)],
+        check=True,
+    )
+    try:
+        for false_val in ("0", "false"):
+            monkeypatch.setenv("FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT", false_val)
+            assert wave_planner._resolve_sniper_max_files(linked_wt, None) == 10
+            with pytest.raises(ValueError, match="<=10"):
+                org_bus.validate_sniper_scope(eleven_files, cwd=linked_wt)
+    finally:
+        subprocess.run(["git", "-C", str(prim_repo), "worktree", "remove", "--force", str(linked_wt)], check=False)
+
 
 def test_wave_planner_import_tolerates_bom_and_empty_plugin_config(
     tmp_path: Path,

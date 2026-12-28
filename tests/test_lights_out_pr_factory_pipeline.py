@@ -897,17 +897,14 @@ class TestSuite3CITriageV2AndMTTGE2E:
                 assert env["payload"]["event_type"] == "CI_HEAL_SNIPER"
                 assert env["payload"]["deterministic_category"] == spec["expected_category"]
 
-        # Verify >20 suspect files bounded dynamically to configured cap with truncated count 8
-        expected_cap = 20
+        # Verify all 28 real suspect files are preserved without artificial sniper_max_files=20 truncation
+        expected_suspects = 28
         reg_action = actions_by_pr[404]
-        assert len(reg_action["suspect_files"]) == expected_cap
-        assert reg_action["truncated_suspect_files_count"] == 8
+        assert len(reg_action["suspect_files"]) == expected_suspects
+        assert reg_action["truncated_suspect_files_count"] == 0
         reg_brief = json.loads((brief_dir / "pr_404_444444444444.json").read_text(encoding="utf-8"))
-        assert len(reg_brief["suspect_files"]) == expected_cap
-        assert reg_brief["truncated_suspect_files_count"] == 8
-        assert "+8 additional suspect file(s) omitted" in (
-            brief_dir / "pr_404_444444444444.md"
-        ).read_text(encoding="utf-8")
+        assert len(reg_brief["suspect_files"]) == expected_suspects
+        assert reg_brief["truncated_suspect_files_count"] == 0
 
         def _mark_green(pr_num: int) -> None:
             for item in current_prs:

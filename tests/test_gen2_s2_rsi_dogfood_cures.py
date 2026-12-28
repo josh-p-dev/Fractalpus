@@ -738,15 +738,15 @@ def test_antigravity_hydration_rejects_empty_full_replacement_and_preserves_comp
 
 def test_plan_contract_gate_single_lane_scout_obeys_read_only_false(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
-    repo.mkdir()
-    six_files = [f"fractalpus/mod_{i}.py" for i in range(6)]
+    (repo / "fractalpus").mkdir(parents=True)
+    new_organ_files = ["fractalpus/brand_new_organ/mod_0.py"]
     with pytest.raises(RuntimeError, match="PLAN_CONTRACT_REQUIRED"):
         _enforce_plan_contract_gate(
             repo_root=repo,
             ops_dir=None,
             work_id="single-lane-scout-read-only-false",
-            target_paths=six_files,
-            planned_globs=six_files,
+            target_paths=new_organ_files,
+            planned_globs=new_organ_files,
             lane_count=1,
             role="researcher",
             read_only=False,
@@ -934,7 +934,7 @@ def test_cmd_launch_one_preserves_read_only_none_when_omitted(
     from fractalpus.bus import launch as launch_mod, resolve_org_bus
 
     repo = tmp_path / "repo"
-    repo.mkdir()
+    (repo / "fractalpus").mkdir(parents=True)
     brief = tmp_path / "brief.md"
     brief.write_text("Inspect repository.\n", encoding="utf-8")
 
@@ -945,7 +945,7 @@ def test_cmd_launch_one_preserves_read_only_none_when_omitted(
 
     monkeypatch.setattr(ob, "create_full_conversation", _raise_rpc_boundary)
 
-    six_paths = [f"fractalpus/m{i}.py" for i in range(6)]
+    new_organ_paths = ["fractalpus/brand_new_organ/m0.py"]
     args = argparse.Namespace(
         repo_root=str(repo),
         ops_dir=None,
@@ -971,8 +971,8 @@ def test_cmd_launch_one_preserves_read_only_none_when_omitted(
         no_gh_issue=True,
         allow_peer_takeover=False,
         model="",
-        owned_glob=six_paths,
-        target_paths=six_paths,
+        owned_glob=new_organ_paths,
+        target_paths=new_organ_paths,
         planned_globs=[],
         lane_count=1,
         touches_architecture=False,

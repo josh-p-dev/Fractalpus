@@ -354,6 +354,16 @@ def _is_auto_upgrade_hook_enabled() -> bool:
         return False
 
 
+def _stamp_installed_hooks_json_python(
+    hooks_json_path: Path | str,
+    python_exe: str | None = None,
+) -> dict[str, Any]:
+    """Reuse ``local_self_upgrade.stamp_installed_hooks_json_python`` for installed plugin copies."""
+    from fractalpus.local_self_upgrade import stamp_installed_hooks_json_python
+
+    return stamp_installed_hooks_json_python(hooks_json_path, python_exe=python_exe)
+
+
 BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
     "_DEFAULT_GITHUB_REPO",
     "_SHA_HEX_RE",
@@ -370,4 +380,5 @@ BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
     "_fetch_latest_github_release",
     "_parse_semver_tuple",
     "_is_auto_upgrade_hook_enabled",
+    "_stamp_installed_hooks_json_python",
 )

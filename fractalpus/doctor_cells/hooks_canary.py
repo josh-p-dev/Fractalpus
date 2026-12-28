@@ -171,7 +171,76 @@ def _check_hooks_hash_runtime(repo_root: Path, ctx: dict[str, Any]) -> dict[str,
     )
 
 
+def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "hooks.stripped_path_canary"
+    plugins_dir = ctx.get("plugins_dir")
+    if not plugins_dir:
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="ok",
+            symptom="No plugins_dir configured; skipped installed hooks.json stripped-PATH canary.",
+        )
+    installed_plugin = Path(plugins_dir) / "fractalpus"
+    hooks_file = installed_plugin / "hooks.json"
+    if not hooks_file.is_file():
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="ok",
+            symptom="No installed plugin hooks.json present; skipped stripped-PATH canary.",
+        )
+    from fractalpus.hook_isolation_canary import run_stripped_path_hook_canary
+
+    result = run_stripped_path_hook_canary(installed_plugin, hooks_json_path=hooks_file)
+    if not result.get("ok"):
+        failed = [r for r in (result.get("results") or []) if not r.get("ok")]
+        first_err = (
+            failed[0].get("error")
+            if failed
+            else str(result.get("error") or "stripped_path_canary_failed")
+        )
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="error",
+            symptom=(
+                f"Installed hooks.json failed under stripped OS/GUI PATH "
+                f"({result.get('failed_count', 1)}/{result.get('checked_count', 0)} failed): {first_err}"
+            ),
+            root_cause=(
+                "Installed hooks.json command relies on bare python/python3 not present in stripped "
+                "GUI PATH or exits non-zero under cmd /c or sh -c."
+            ),
+            evidence={
+                "hooks_json": result.get("hooks_json"),
+                "stripped_path": result.get("stripped_path"),
+                "failed_count": result.get("failed_count"),
+                "checked_count": result.get("checked_count"),
+                "failed_events": [r.get("event") for r in failed],
+            },
+            remediation=(
+                "Re-run fractalpus upgrade --local-main so installed hooks.json is stamped with "
+                "the quoted absolute sys.executable path."
+            ),
+        )
+    return _make_check(
+        cid,
+        severity="ERROR",
+        status="ok",
+        symptom=(
+            f"All {result.get('checked_count', 0)} unique installed hook command(s) "
+            "succeeded under stripped OS/GUI PATH."
+        ),
+        evidence={
+            "checked_count": result.get("checked_count"),
+            "stripped_path": result.get("stripped_path"),
+        },
+    )
+
+
 CELL_CHECKS = {
     "hooks.registration": _check_hooks_registration,
     "hooks.hash_runtime": _check_hooks_hash_runtime,
+    "hooks.stripped_path_canary": _check_hooks_stripped_path_canary,
 }

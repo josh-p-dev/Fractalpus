@@ -9,7 +9,8 @@ Pure Python 3.10+ stdlib module with zero external dependencies.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -19,10 +20,24 @@ import os
 from pathlib import Path
 from typing import Any
 
-from ._storage import _get_path_lock
+from ._storage import _get_path_lock, _storage_file_lock
 
 DEFAULT_NEGATIVE_LEDGER_REL: str = ".ops/specialization/negative_ledger.jsonl"
 NEGATIVE_LEDGER_SCHEMA_VERSION: str = "negative_ledger_entry_v1"
+_ENTRY_COMPATIBLE_SCHEMAS: frozenset[str] = frozenset(
+    {NEGATIVE_LEDGER_SCHEMA_VERSION, "bai_elimination_receipt_v1"}
+)
+
+
+@contextmanager
+def _cross_process_path_lock(path: Path) -> Iterator[None]:
+    """Acquire both in-process thread lock and cross-process advisory file lock."""
+    with _get_path_lock(path):
+        if _storage_file_lock is not None:
+            with _storage_file_lock(path):
+                yield
+        else:
+            yield
 
 
 def _utc_now_iso() -> str:
@@ -223,8 +238,7 @@ def load_negative_ledger(
 ) -> list[NegativeLedgerEntryV1]:
     """Load entries from the negative ledger JSONL file."""
     target = Path(path) if path is not None else Path(DEFAULT_NEGATIVE_LEDGER_REL)
-    lock = _get_path_lock(target)
-    with lock:
+    with _cross_process_path_lock(target):
         if not target.exists():
             return []
         entries: list[NegativeLedgerEntryV1] = []
@@ -241,6 +255,11 @@ def load_negative_ledger(
                     raise ValueError(
                         f"Expected JSON object in {target} line {lineno}, got {type(parsed).__name__}"
                     )
+                schema = parsed.get("schema_version")
+                if schema is not None and str(schema) not in _ENTRY_COMPATIBLE_SCHEMAS:
+                    continue
+                if "arm_id" not in parsed or "leader_arm_id" not in parsed:
+                    continue
                 if verify and not verify_negative_ledger_entry(parsed):
                     raise ValueError(
                         f"Negative ledger entry failed integrity verification at {target} line {lineno}"
@@ -277,6 +296,10 @@ def append_placebo_demotion(
     if receipt is not None:
         raw_map: Mapping[str, Any] | None = None
         if isinstance(receipt, NegativeLedgerEntryV1):
+            if not verify_negative_ledger_entry(receipt):
+                raise ValueError(
+                    "NegativeLedgerEntryV1 failed receipt_sha256 integrity verification"
+                )
             entry = receipt
         elif hasattr(receipt, "to_dict") and callable(receipt.to_dict):
             raw_map = receipt.to_dict()
@@ -286,7 +309,13 @@ def append_placebo_demotion(
             raise TypeError(f"Unsupported receipt type: {type(receipt).__name__}")
 
         if raw_map is not None:
-            if verify_negative_ledger_entry(raw_map):
+            supplied_sha = raw_map.get("receipt_sha256")
+            has_supplied_sha = supplied_sha is not None and str(supplied_sha).strip() != ""
+            if has_supplied_sha:
+                if not verify_negative_ledger_entry(raw_map):
+                    raise ValueError(
+                        "Supplied receipt failed receipt_sha256 integrity verification"
+                    )
                 entry = NegativeLedgerEntryV1.from_dict(raw_map)
             else:
                 r_arm_id = str(raw_map.get("arm_id") or arm_id)
@@ -365,8 +394,7 @@ def append_placebo_demotion(
             schema_version=entry.schema_version,
         )
 
-    lock = _get_path_lock(target)
-    with lock:
+    with _cross_process_path_lock(target):
         if target.exists():
             with target.open("r", encoding="utf-8") as fh:
                 for raw_line in fh:
@@ -378,6 +406,11 @@ def append_placebo_demotion(
                     except json.JSONDecodeError:
                         continue
                     if not isinstance(existing, Mapping):
+                        continue
+                    schema = existing.get("schema_version")
+                    if schema is not None and str(schema) not in _ENTRY_COMPATIBLE_SCHEMAS:
+                        continue
+                    if "arm_id" not in existing or "leader_arm_id" not in existing:
                         continue
                     ex_sha = existing.get("receipt_sha256")
                     ex_key = existing.get("demotion_key")

@@ -396,9 +396,115 @@ def test_3381_post_retire_emits_attributed_role_outcome(tmp_path: Path) -> None:
     assert len(rows) >= 1
     ev = rows[-1]
     assert ev["persona_pair_id"] == "+++++__+-+-+"
-    assert ev["position_slot"] in {"a_2", "l3_test"}
+    assert ev["position_slot"] == "a_2"
     assert ev["overlay_id"] == "ovl-security-v1"
     assert ev["squad_id"] == "sq-security-v1"
     assert ev["semantic_task_family"] == "security_audit"
+
+
+def test_3382_pilot_16_distinct_prompts_and_blinded_case_ids(tmp_path: Path) -> None:
+    pairs = stratified_persona_pairs()
+    prompts = [p.compile_system_prompt(include_pair_context=True) for p in pairs]
+    assert len(set(prompts)) == len(pairs)
+
+    seen_user_prompts: list[str] = []
+    case = DEFAULT_SEEDED_FLAW_CASES[0]
+    res = run_table2_persona_sensitivity_pilot(
+        pairs=pairs[:2],
+        k_repeats=2,
+        case=case,
+        synthesis_runner=lambda arm, c, sp, up: (
+            seen_user_prompts.append(up) or {"ok": True, "text": f"{arm.arm_id} review", "model": "test-model"}
+        ),
+        jev_scorer=lambda arm, c, txt: 0.85 if arm.arm_id == pairs[0].arm_id else 0.25,
+        target_model="test-model",
+        receipt_path=tmp_path / "pilot_blind.json",
+    )
+    assert res["valid"] is True
+    assert res["distinct_system_prompts"] == len(pairs[:2])
+    assert seen_user_prompts
+    for up in seen_user_prompts:
+        assert case.case_id not in up
+        assert case.flaw_kind not in up
+
+
+def test_3382_pilot_fails_closed_on_zero_or_one_obs_and_model_mismatch(tmp_path: Path) -> None:
+    pairs = stratified_persona_pairs(n_pairs=2)
+
+    # 0 valid observations -> valid=False, INSUFFICIENT_OBSERVATIONS, low_persona_sensitivity=True
+    res_zero = run_table2_persona_sensitivity_pilot(
+        pairs=pairs,
+        k_repeats=2,
+        synthesis_runner=lambda arm, c, sp, up: {"ok": False, "text": "", "error": "boom"},
+        jev_scorer=lambda arm, c, txt: 0.5,
+        receipt_path=tmp_path / "pilot_zero.json",
+    )
+    assert res_zero["valid"] is False
+    assert res_zero["valid_calls"] == 0
+    assert res_zero["low_persona_sensitivity"] is True
+    assert "INSUFFICIENT_OBSERVATIONS" in res_zero["warnings"]
+
+    # Only 1 valid observation per pair -> valid=False, INSUFFICIENT_OBSERVATIONS
+    calls_by_pair: dict[str, int] = {}
+
+    def one_ok_runner(arm: PersonaArmSpec, c: Any, sp: str, up: str) -> dict[str, Any]:
+        calls_by_pair[arm.arm_id] = calls_by_pair.get(arm.arm_id, 0) + 1
+        if calls_by_pair[arm.arm_id] == 1:
+            return {"ok": True, "text": "only first ok", "model": "req-model"}
+        return {"ok": False, "text": "", "error": "timeout"}
+
+    res_one = run_table2_persona_sensitivity_pilot(
+        pairs=pairs,
+        k_repeats=2,
+        synthesis_runner=one_ok_runner,
+        jev_scorer=lambda arm, c, txt: 0.9 if arm.arm_id == pairs[0].arm_id else 0.1,
+        target_model="req-model",
+        receipt_path=tmp_path / "pilot_one.json",
+    )
+    assert res_one["valid"] is False
+    assert res_one["valid_calls"] == len(pairs)
+    assert res_one["low_persona_sensitivity"] is True
+    assert "INSUFFICIENT_OBSERVATIONS" in res_one["warnings"]
+
+    # Returned model mismatch -> model_mismatch=True, MODEL_MISMATCH warning, valid=False
+    res_mm = run_table2_persona_sensitivity_pilot(
+        pairs=pairs,
+        k_repeats=2,
+        synthesis_runner=lambda arm, c, sp, up: {"ok": True, "text": "ok", "model": "other-model"},
+        jev_scorer=lambda arm, c, txt: 0.9 if arm.arm_id == pairs[0].arm_id else 0.1,
+        target_model="req-model",
+        receipt_path=tmp_path / "pilot_mm.json",
+    )
+    assert res_mm["model_mismatch"] is True
+    assert res_mm["observed_model"] == "other-model"
+    assert "MODEL_MISMATCH" in res_mm["warnings"]
+    assert res_mm["valid"] is False
+
+
+def test_3382_stratified_pairs_rejects_above_domain_max() -> None:
+    with pytest.raises(ValueError, match="1024"):
+        stratified_persona_pairs(n_pairs=1025)
+
+
+def test_3380_placebo_demotion_despite_high_uncertainty_third_arm(tmp_path: Path) -> None:
+    ledger_path = tmp_path / "neg_third.jsonl"
+    placebo = "+++++__+++++|a_2|placebo"
+    weak = "-----__-----|a_2|security"
+    noisy = "+-+-+__+++++|a_2|security"
+    racer = NormalMixtureBAIRacer(
+        [placebo, weak, noisy],
+        sigma=0.1,
+        placebo_arm_id=placebo,
+        negative_ledger_path=ledger_path,
+    )
+    for _ in range(30):
+        racer.record(placebo, 0.92)
+        racer.record(weak, 0.08)
+    # Third arm has only 1 high-variance observation; weak must still be demoted by placebo.
+    racer.record(noisy, 0.50)
+
+    assert weak in racer.eliminated_arms
+    entries = load_negative_ledger(ledger_path, verify=True)
+    assert any(e.arm_id == weak and e.beaten_by_placebo for e in entries)
 
 

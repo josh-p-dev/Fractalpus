@@ -491,9 +491,14 @@ class RoleScorecardV1:
     utilized_behavior_verified: bool = False
     saturation_flagged: bool = False
     updated_utc: str = ""
+    persona_pair_id: str = ""
+    position_slot: str = ""
+    overlay_id: str = ""
+    squad_id: str = ""
+    semantic_task_family: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "role_id": self.role_id,
             "prompt_sha256": self.prompt_sha256,
@@ -517,6 +522,21 @@ class RoleScorecardV1:
             "saturation_flagged": bool(self.saturation_flagged),
             "updated_utc": self.updated_utc,
         }
+        if any(
+            (
+                self.persona_pair_id,
+                self.position_slot,
+                self.overlay_id,
+                self.squad_id,
+                self.semantic_task_family,
+            )
+        ):
+            payload["persona_pair_id"] = self.persona_pair_id
+            payload["position_slot"] = self.position_slot
+            payload["overlay_id"] = self.overlay_id
+            payload["squad_id"] = self.squad_id
+            payload["semantic_task_family"] = self.semantic_task_family
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RoleScorecardV1:
@@ -547,6 +567,11 @@ class RoleScorecardV1:
             utilized_behavior_verified=data.get("utilized_behavior_verified") is True,
             saturation_flagged=bool(data.get("saturation_flagged", False)),
             updated_utc=str(data.get("updated_utc", "")),
+            persona_pair_id=str(data.get("persona_pair_id", "")),
+            position_slot=str(data.get("position_slot", "")),
+            overlay_id=str(data.get("overlay_id", "")),
+            squad_id=str(data.get("squad_id", "")),
+            semantic_task_family=str(data.get("semantic_task_family", "")),
         )
 
     def canonical_sha256(self) -> str:

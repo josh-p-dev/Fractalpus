@@ -5,6 +5,7 @@ import ast
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+import warnings
 
 from fractalpus.auditor_cells._constants import (
     CHECK_KIND,
@@ -103,7 +104,9 @@ def extract_tdd_theater_ast_evidence(
     if not isinstance(source, str) or not source.strip():
         return []
     try:
-        tree = ast.parse(source)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source, filename=path)
     except (SyntaxError, ValueError):
         return []
 

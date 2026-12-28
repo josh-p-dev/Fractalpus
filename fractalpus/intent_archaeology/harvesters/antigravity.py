@@ -178,26 +178,97 @@ def _clean_user_text(raw: str) -> str:
     return text.strip()
 
 
-def _select_transcript_files(brain_root: Path) -> list[tuple[str, Path, Path]]:
-    """Find ``(session_id, session_dir, transcript_path)`` preferring full transcripts."""
+_WORKSPACE_HINT_TOKENS: tuple[str, ...] = (
+    "workspace",
+    "repo_root",
+    "cwd",
+    "project_root",
+    "working_directory",
+    "active workspaces",
+    "command working directory",
+)
+_NON_HUMAN_ROLE_HINTS: tuple[str, ...] = (
+    '"role":"assistant"',
+    '"role": "assistant"',
+    '"role":"tool"',
+    '"role": "tool"',
+    '"role":"model"',
+    '"role": "model"',
+)
+
+
+def _should_parse_line(line: str) -> bool:
+    """Conservatively skip lines that cannot be human turns or workspace records."""
+    low = line.lower()
+    if any(tok in low for tok in _NON_HUMAN_ROLE_HINTS):
+        if "user" not in low and "human" not in low and not any(tok in low for tok in _WORKSPACE_HINT_TOKENS):
+            return False
+    return True
+
+
+def _extract_raw_payload(rec: Mapping[str, Any]) -> Any:
+    raw_payload = rec.get("content")
+    if raw_payload is None:
+        raw_payload = rec.get("text")
+    if raw_payload is None and isinstance(rec.get("message"), Mapping):
+        raw_payload = rec["message"].get("content")
+    elif raw_payload is None and isinstance(rec.get("message"), str):
+        raw_payload = rec.get("message")
+    return raw_payload
+
+
+def _select_transcript_entries(brain_root: Path) -> list[tuple[str, Path, Path, Path | None]]:
+    """Find ``(session_id, session_dir, primary_path, full_path_or_none)`` preferring compact transcripts."""
     if not brain_root.is_dir():
         return []
-    found: list[tuple[str, Path, Path]] = []
+    found: list[tuple[str, Path, Path, Path | None]] = []
     for session_dir in sorted(p for p in brain_root.iterdir() if p.is_dir()):
         logs_dir = session_dir / ".system_generated" / "logs"
         if not logs_dir.is_dir():
             continue
-        full_t = logs_dir / "transcript_full.jsonl"
         compact_t = logs_dir / "transcript.jsonl"
-        if full_t.is_file():
-            found.append((session_dir.name, session_dir, full_t))
-        elif compact_t.is_file():
-            found.append((session_dir.name, session_dir, compact_t))
+        full_t = logs_dir / "transcript_full.jsonl"
+        if compact_t.is_file():
+            found.append((session_dir.name, session_dir, compact_t, full_t if full_t.is_file() else None))
+        elif full_t.is_file():
+            found.append((session_dir.name, session_dir, full_t, None))
         else:
             extra = sorted(logs_dir.glob("transcript*.jsonl"))
             if extra:
-                found.append((session_dir.name, session_dir, extra[0]))
+                found.append((session_dir.name, session_dir, extra[0], None))
     return found
+
+
+def _select_transcript_files(brain_root: Path) -> list[tuple[str, Path, Path]]:
+    """Find ``(session_id, session_dir, transcript_path)`` preferring compact transcripts."""
+    return [(sid, sdir, primary) for sid, sdir, primary, _full in _select_transcript_entries(brain_root)]
+
+
+def _hydrate_lines_from_full(full_path: Path, needed_indices: set[int]) -> dict[int, dict[str, Any]]:
+    """Stream ``full_path`` line-by-line and parse only the requested 0-based line indices."""
+    if not needed_indices:
+        return {}
+    max_idx = max(needed_indices)
+    hydrated: dict[int, dict[str, Any]] = {}
+    try:
+        with full_path.open("r", encoding="utf-8-sig", errors="replace") as full_fh:
+            for idx, line in enumerate(full_fh):
+                if idx > max_idx:
+                    break
+                if idx not in needed_indices:
+                    continue
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    hydrated[idx] = obj
+    except OSError:
+        return hydrated
+    return hydrated
 
 
 def harvest_antigravity(
@@ -215,32 +286,61 @@ def harvest_antigravity(
     skipped_other_repo_sessions = 0
 
     for root_dir in scan_roots:
-        for session_id, session_dir, transcript_path in _select_transcript_files(root_dir):
+        for session_id, session_dir, transcript_path, full_path in _select_transcript_entries(root_dir):
             files_scanned += 1
+            workspace_candidates: list[str] = _read_session_sidecar_paths(session_dir)
+            if any(not path_belongs_to_repo(cand, resolved_root) for cand in workspace_candidates):
+                skipped_other_repo_sessions += 1
+                continue
+
             try:
                 mtime = transcript_path.stat().st_mtime
-                lines = transcript_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
             except OSError:
                 continue
 
-            records: list[dict[str, Any]] = []
-            workspace_candidates: list[str] = _read_session_sidecar_paths(session_dir)
-            for line in lines:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    obj = json.loads(stripped)
-                except ValueError:
-                    continue
-                if isinstance(obj, dict):
-                    records.append(obj)
-                    if _is_authoritative_workspace_record(obj):
-                        workspace_candidates.extend(_extract_workspace_paths_from_record(obj, allow_text_scan=True))
+            human_turn_entries: list[tuple[int, dict[str, Any], bool]] = []
+            foreign_workspace_found = False
+            try:
+                with transcript_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+                    for line_idx, line in enumerate(fh):
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        if not _should_parse_line(stripped):
+                            continue
+                        try:
+                            obj = json.loads(stripped)
+                        except ValueError:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        if _is_authoritative_workspace_record(obj):
+                            new_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=True)
+                            if new_paths:
+                                workspace_candidates.extend(new_paths)
+                                if any(not path_belongs_to_repo(cand, resolved_root) for cand in new_paths):
+                                    foreign_workspace_found = True
+                                    break
+                        if _is_direct_human_turn(obj):
+                            # Reject turn if per-record workspace metadata conflicts with target repo
+                            rec_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=False)
+                            if rec_paths and any(not path_belongs_to_repo(p, resolved_root) for p in rec_paths):
+                                continue
+                            has_trunc = bool(obj.get("truncated_fields"))
+                            raw_payload = _extract_raw_payload(obj)
+                            needs_hydration = bool(
+                                full_path is not None
+                                and full_path != transcript_path
+                                and (has_trunc or not _extract_content_text(raw_payload).strip())
+                            )
+                            human_turn_entries.append((line_idx, obj, needs_hydration))
+            except OSError:
+                continue
 
             # Authoritative session ownership: at least one workspace matches AND no conflicting foreign workspace
             if (
-                not workspace_candidates
+                foreign_workspace_found
+                or not workspace_candidates
                 or not any(path_belongs_to_repo(cand, resolved_root) for cand in workspace_candidates)
                 or any(not path_belongs_to_repo(cand, resolved_root) for cand in workspace_candidates)
             ):
@@ -248,28 +348,26 @@ def harvest_antigravity(
                 continue
 
             matching_sessions += 1
-            for rec in records:
-                if not _is_direct_human_turn(rec):
-                    continue
-                # Reject turn if per-record workspace metadata conflicts with target repo
-                rec_paths = _extract_workspace_paths_from_record(rec, allow_text_scan=False)
-                if rec_paths and any(not path_belongs_to_repo(p, resolved_root) for p in rec_paths):
-                    continue
-                raw_payload = rec.get("content")
-                if raw_payload is None:
-                    raw_payload = rec.get("text")
-                if raw_payload is None and isinstance(rec.get("message"), Mapping):
-                    raw_payload = rec["message"].get("content")
-                elif raw_payload is None and isinstance(rec.get("message"), str):
-                    raw_payload = rec.get("message")
+            hydrated_by_idx: dict[int, dict[str, Any]] = {}
+            if full_path is not None and full_path != transcript_path:
+                needed_indices = {idx for idx, _rec, needs in human_turn_entries if needs}
+                if needed_indices:
+                    hydrated_by_idx = _hydrate_lines_from_full(full_path, needed_indices)
 
+            for line_idx, rec, _needs in human_turn_entries:
+                effective_rec = hydrated_by_idx.get(line_idx, rec)
+                source_file = full_path.as_posix() if (line_idx in hydrated_by_idx and full_path is not None) else transcript_path.as_posix()
+                raw_payload = _extract_raw_payload(effective_rec)
                 raw_text = _extract_content_text(raw_payload)
                 cleaned = _clean_user_text(raw_text)
                 if not cleaned or is_automated_or_boilerplate_prompt(cleaned):
                     continue
 
                 ts = normalize_timestamp_utc(
-                    rec.get("timestamp") or rec.get("timestamp_utc") or rec.get("created_at") or rec.get("time"),
+                    effective_rec.get("timestamp")
+                    or effective_rec.get("timestamp_utc")
+                    or effective_rec.get("created_at")
+                    or effective_rec.get("time"),
                     fallback_mtime=mtime,
                 )
                 pid = make_prompt_id("antigravity", session_id, ts, cleaned)
@@ -283,7 +381,7 @@ def harvest_antigravity(
                         char_len=len(cleaned),
                         redactions_applied=0,
                         repo_root=resolved_root.as_posix(),
-                        source_file=transcript_path.as_posix(),
+                        source_file=source_file,
                     )
                 )
 

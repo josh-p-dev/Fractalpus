@@ -6,6 +6,7 @@ from collections.abc import Mapping
 import math
 import re
 from typing import Any
+import warnings
 
 from fractalpus.auditor_cells._constants import (
     CHECK_KIND,
@@ -290,7 +291,9 @@ def extract_hard_cap_ast_evidence(
     if not isinstance(source, str) or not source.strip():
         return []
     try:
-        tree = ast.parse(source)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source, filename=path)
     except (SyntaxError, ValueError):
         return []
 

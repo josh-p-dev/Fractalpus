@@ -93,15 +93,17 @@ def _enforce_plan_contract_gate(
         verify_plan_contract,
     )
 
+    norm_paths = sorted({normalize_repo_path(p) for p in (*target_paths, *planned_globs) if str(p).strip()})
     norm_role = str(role or "").strip().lower()
-    is_read_only_scout = bool(read_only) or (lane_count <= 1 and norm_role in _READ_ONLY_SCOUT_ROLES and not touches_architecture)
+    is_single_lane_scout = lane_count <= 1 and norm_role in _READ_ONLY_SCOUT_ROLES and not bool(touches_architecture)
+    is_read_only_manifest = bool(read_only) and not norm_paths and not bool(touches_architecture)
+    is_read_only_scout = is_single_lane_scout or is_read_only_manifest
     is_red_handoff = bool(red_handoff)
     if is_read_only_scout:
         return {"ok": True, "skipped": True, "reason": "read_only_scout"}
     if is_red_handoff:
         return {"ok": True, "skipped": True, "reason": "red_shift_handoff"}
 
-    norm_paths = sorted({normalize_repo_path(p) for p in (*target_paths, *planned_globs) if str(p).strip()})
     is_multi_lane = int(lane_count) > 1
     exceeds_file_threshold = len(norm_paths) > FAST_PATH_MAX_CUMULATIVE_FILES
     has_repo_tree = (repo_root / "fractalpus").is_dir() or (repo_root / ".git").exists()
@@ -1745,6 +1747,15 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
     _manifest_contract_path = manifest.get("plan_contract_path") or getattr(args, "plan_contract", None)
     _manifest_red_handoff = bool(manifest.get("red_handoff", False)) or bool(getattr(args, "red_handoff", False))
     _manifest_touches_arch = bool(manifest.get("touches_architecture", False))
+    manifest_tags = {str(t).strip().lower() for t in (manifest.get("tags") or ()) if str(t).strip()}
+    all_scout_roles = bool(prepared_lanes) and all(
+        str(ln.get("pcp_role") or "").strip().lower() in _READ_ONLY_SCOUT_ROLES for ln in prepared_lanes
+    )
+    is_strict_read_only = (
+        (manifest.get("read_only") is True or ("read-only" in manifest_tags) or all_scout_roles)
+        and not _all_manifest_globs
+        and not _manifest_touches_arch
+    )
     _enforce_plan_contract_gate(
         repo_root=effective_repo_root,
         ops_dir=budget_ops_dir,
@@ -1754,7 +1765,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         lane_count=len(prepared_lanes),
         role=str(prepared_lanes[0].get("pcp_role", "")) if len(prepared_lanes) == 1 else "",
         contract_path=_manifest_contract_path,
-        read_only=bool(manifest.get("read_only", False)),
+        read_only=is_strict_read_only,
         red_handoff=_manifest_red_handoff,
         touches_architecture=_manifest_touches_arch,
     )

@@ -762,6 +762,10 @@ def _parse_jev_choice_decision(
     qid: str = "candidate_gut_check",
 ) -> tuple[str, float]:
     node: Any = None
+    if isinstance(answer, Mapping) and "answers" in answer:
+        inner = answer["answers"]
+        if isinstance(inner, (Mapping, list)):
+            answer = inner
     if isinstance(answer, Mapping):
         if qid in answer and isinstance(answer[qid], Mapping):
             node = answer[qid]

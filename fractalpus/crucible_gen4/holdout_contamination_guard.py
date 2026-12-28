@@ -715,8 +715,8 @@ def discover_rsi_artifact_paths(
 
         smartscripts_dir = ops_dir / "smartscripts"
         if smartscripts_dir.is_dir():
-            for path in sorted(smartscripts_dir.glob("*.json")):
-                if path.is_file():
+            for path in sorted(smartscripts_dir.rglob("*")):
+                if path.is_file() and path.suffix.lower() != ".lock":
                     candidates.append((path, "smartscript"))
 
         # Only recurse into subdirectories for the local .ops dir; inherited
@@ -756,7 +756,7 @@ def discover_rsi_artifact_paths(
         smartscripts_dir = ops_dir / "smartscripts"
         if smartscripts_dir.is_dir():
             for path in sorted(smartscripts_dir.rglob("*")):
-                if path.is_file():
+                if path.is_file() and path.suffix.lower() != ".lock":
                     candidates.append((path, "smartscript"))
 
     if extra_paths:

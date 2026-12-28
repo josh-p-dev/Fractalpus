@@ -945,6 +945,9 @@ def run_24cluster_5arm_crucible(
         else _default_blind_witness_scorer
     )
 
+    # Validate statistical parameters up front before any preflight, execution, or lock acquisition.
+    SymmetricEProcess(alpha=alpha, p1=p1)
+
     canonical_corpus = tuple(build_crucible_v2_corpus())
     _train_ids, holdout_ids = compute_split_v2(canonical_corpus)
     holdout_id_set = set(holdout_ids)
@@ -996,11 +999,11 @@ def run_24cluster_5arm_crucible(
         "receipt_sha256": preflight_report.receipt_sha256,
     }
 
-    # Single-use holdout_v2 atomic burn lock in live mode (exact filename shared with live_llm_368_v2_runner).
+    # Single-use holdout_v2 atomic burn lock in live mode (exact dir & filename shared with live_llm_368_v2_runner).
     eff_burn_dir = (
         Path(burn_dir)
         if burn_dir is not None
-        else (eff_repo_root / ".ops" / "crucible_gen4")
+        else (eff_repo_root / "benchmarks" / "rev75_gen4_crucible_v2")
     )
     burn_lock_path = eff_burn_dir / f".holdout_v2_burn_{verified_seal[:16]}.lock"
     if mode == "live":
@@ -1025,14 +1028,16 @@ def run_24cluster_5arm_crucible(
     for cluster in ordered_clusters:
         is_holdout = cluster.cluster_id in holdout_id_set
         if is_holdout and mode == "live" and not holdout_lock_acquired:
-            # Training qualification gate: require at least one training pass before consuming holdout
-            # (or downgrade confirmatory_valid if running synthetic/unqualified mock).
-            if train_outcomes:
+            # Training qualification gate: when running real live arms, require at least one
+            # training pass before acquiring the burn lock or calling any holdout arms.
+            if all_arms_live_provenance and train_outcomes:
                 any_train_pass = any(
                     o.passed for cmap in train_outcomes for o in cmap.values()
                 )
                 if not any_train_pass:
-                    all_arms_live_provenance = False
+                    raise HoldoutBurnLockError(
+                        "Training qualification gate failed: zero training passes before holdout evaluation."
+                    )
             _acquire_24cluster_burn_lock(burn_lock_path, holdout_seal=verified_seal)
             holdout_lock_acquired = True
         raw_by_arm: dict[str, tuple[str, str, int, float]] = {}

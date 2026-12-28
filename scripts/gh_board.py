@@ -144,8 +144,14 @@ def __dir__() -> list[str]:
     return sorted(set(globals().keys()) | set(_CELLS_MOD.list_exported_symbols()))
 
 
-_BASE_BUILD_PARSER = _CELLS_MOD.resolve_symbol("_build_parser")
-_BASE_CMD_CREATE = _CELLS_MOD.resolve_symbol("cmd_create")
+_cli_cell = _CELLS_MOD.load_cell("cli")
+_lifecycle_cell = _CELLS_MOD.load_cell("lifecycle")
+if not hasattr(_cli_cell, "_fractalpus_orig_build_parser"):
+    _cli_cell._fractalpus_orig_build_parser = _CELLS_MOD.resolve_symbol("_build_parser")
+if not hasattr(_lifecycle_cell, "_fractalpus_orig_cmd_create"):
+    _lifecycle_cell._fractalpus_orig_cmd_create = _CELLS_MOD.resolve_symbol("cmd_create")
+_BASE_BUILD_PARSER = _cli_cell._fractalpus_orig_build_parser
+_BASE_CMD_CREATE = _lifecycle_cell._fractalpus_orig_cmd_create
 
 
 def cmd_plan_epic(args: argparse.Namespace) -> int:
@@ -223,7 +229,8 @@ def cmd_plan_epic(args: argparse.Namespace) -> int:
             repo=repo or None,
             dry_run=False,
         )
-        if not epic_res.get("ok"):
+        epic_num = epic_res.get("number")
+        if not (epic_res.get("ok") and isinstance(epic_num, int) and epic_num > 0):
             print(
                 json.dumps(
                     {
@@ -241,7 +248,6 @@ def cmd_plan_epic(args: argparse.Namespace) -> int:
 
         sub_results: list[dict[str, Any]] = []
         all_ok = True
-        epic_num = epic_res.get("number")
         for sub_issue in getattr(plan, "sub_issues", []) or []:
             sub_res = gh_portal.gh_create_issue(
                 sub_issue.title,
@@ -250,11 +256,12 @@ def cmd_plan_epic(args: argparse.Namespace) -> int:
                 repo=repo or None,
                 dry_run=False,
             )
-            if not sub_res.get("ok"):
-                all_ok = False
             sub_num = sub_res.get("number")
+            sub_valid = bool(sub_res.get("ok")) and isinstance(sub_num, int) and sub_num > 0
+            if not sub_valid:
+                all_ok = False
             link_res = None
-            if epic_num and sub_res.get("ok") and sub_num:
+            if sub_valid:
                 link_res = gh_portal.gh_link_sub_issue(
                     epic_num,
                     sub_num,

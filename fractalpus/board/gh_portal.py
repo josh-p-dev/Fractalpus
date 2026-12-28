@@ -676,7 +676,7 @@ def gh_link_sub_issue(
         }
 
     try:
-        resolved_repo = _subissues.resolve_repo(repo)
+        resolved_repo = _subissues.resolve_repo(repo or "")
         parent_node = _subissues._get_issue_node(resolved_repo, epic_number)
         child_node = _subissues._get_issue_node(resolved_repo, child_number)
         res = _subissues.link_subissue(
@@ -686,6 +686,8 @@ def gh_link_sub_issue(
             child_number=child_number,
         )
         linked = bool(res.get("linked", False) or res.get("ok", False) or res.get("status") in {"linked", "already_linked"})
+        if res.get("already_linked") and res.get("parent_number") != epic_number:
+            linked = False
         return {
             "ok": linked,
             "dry_run": False,

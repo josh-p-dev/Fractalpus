@@ -143,32 +143,37 @@ def _cmd_file_issue(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
     )
     link_result: dict[str, Any] | None = None
+    overall_ok = bool(created.get("ok"))
     if args.epic is not None:
-        child_num = created.get("number") or 0
+        child_num = created.get("number")
         if args.dry_run:
             link_result = gh_link_sub_issue(
                 args.epic,
-                child_num if child_num > 0 else 999999,
-                repo=args.repo,
+                int(child_num) if isinstance(child_num, int) and child_num > 0 else 999999,
+                repo=effective_repo,
                 dry_run=True,
             )
-        elif child_num > 0:
+        elif overall_ok and isinstance(child_num, int) and child_num > 0:
             link_result = gh_link_sub_issue(
                 args.epic,
                 int(child_num),
-                repo=args.repo,
+                repo=effective_repo,
                 dry_run=False,
             )
-    payload = {"issue": created, "link": link_result, "quality": quality.to_dict()}
+            if not link_result.get("ok"):
+                overall_ok = False
+        else:
+            overall_ok = False
+    payload = {"ok": overall_ok, "issue": created, "link": link_result, "quality": quality.to_dict()}
     _emit(
         payload,
         as_json=args.json,
         summary=(
-            f"file-issue: ok={created.get('ok')} dry_run={created.get('dry_run')} "
+            f"file-issue: ok={overall_ok} dry_run={created.get('dry_run')} "
             f"url={created.get('url', '<dry-run>')}"
         ),
     )
-    return 0 if created.get("ok") else 1
+    return 0 if overall_ok else 1
 
 
 def _cmd_mint_epic(args: argparse.Namespace) -> int:
@@ -224,14 +229,17 @@ def _cmd_mint_epic(args: argparse.Namespace) -> int:
         )
         return 2
 
+    effective_repo = _resolve_default_repo(getattr(args, "repo", None))
     epic_res = gh_create_issue(
         plan_dict["epic_title"],
         plan_dict["epic_body"],
         labels=plan_dict.get("labels") or ("type:mega-epic", "level:L0", "status:ready"),
-        repo=args.repo,
+        repo=effective_repo,
         dry_run=args.dry_run,
     )
-    if not epic_res.get("ok"):
+    epic_num = epic_res.get("number")
+    epic_valid = bool(epic_res.get("ok")) and (args.dry_run or (isinstance(epic_num, int) and epic_num > 0))
+    if not epic_valid:
         payload = {
             "ok": False,
             "epic": epic_res,
@@ -241,36 +249,37 @@ def _cmd_mint_epic(args: argparse.Namespace) -> int:
         _emit(
             payload,
             as_json=args.json,
-            summary="mint-epic failed: parent epic creation failed; aborted before creating child issues",
+            summary="mint-epic failed: parent epic creation failed or returned no issue number; aborted before creating child issues",
         )
         return 1
 
     sub_results: list[dict[str, Any]] = []
     all_ok = True
-    epic_num = epic_res.get("number")
     for idx, sub in enumerate(plan_dict["sub_issues"], start=1):
         sub_res = gh_create_issue(
             sub["title"],
             sub["body"],
             labels=sub.get("labels") or (),
-            repo=args.repo,
+            repo=effective_repo,
             dry_run=args.dry_run,
         )
-        if not sub_res.get("ok"):
+        sub_num = sub_res.get("number")
+        sub_valid = bool(sub_res.get("ok")) and (args.dry_run or (isinstance(sub_num, int) and sub_num > 0))
+        if not sub_valid:
             all_ok = False
         link_res: dict[str, Any] | None = None
         if args.dry_run:
             link_res = gh_link_sub_issue(
                 epic_num or 1,
-                sub_res.get("number") or (idx + 1),
-                repo=args.repo,
+                sub_num or (idx + 1),
+                repo=effective_repo,
                 dry_run=True,
             )
-        elif epic_num and sub_res.get("ok") and sub_res.get("number"):
+        elif sub_valid and isinstance(epic_num, int) and isinstance(sub_num, int):
             link_res = gh_link_sub_issue(
-                int(epic_num),
-                int(sub_res["number"]),
-                repo=args.repo,
+                epic_num,
+                sub_num,
+                repo=effective_repo,
                 dry_run=False,
             )
             if not link_res.get("ok"):

@@ -952,3 +952,61 @@ def test_concurrent_no_dedup_does_not_permanently_disable_dedup_guard() -> None:
         assert gh_board._NO_DEDUP_ACTIVE.get() is False
     finally:
         gh_board._BASE_CMD_CREATE = orig_base
+
+
+def test_gh_link_sub_issue_omitted_repo_resolves_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Omitting repo must pass empty string (not None) to resolve_repo and reject unverified conflicts."""
+    from fractalpus.board.gh_portal import gh_link_sub_issue
+    from fractalpus.board_cells import subissues
+
+    seen_repo_args: list[Any] = []
+    monkeypatch.setattr(subissues, "resolve_repo", lambda r: (seen_repo_args.append(r), "o/r")[1])
+    monkeypatch.setattr(subissues, "_get_issue_node", lambda _r, n: {"id": f"I_{n}", "number": n})
+    monkeypatch.setattr(
+        subissues,
+        "link_subissue",
+        lambda *_a, **_kw: {"linked": True, "already_linked": True, "parent_number": None},
+    )
+    res = gh_link_sub_issue(1, 2, repo=None, dry_run=False)
+    assert seen_repo_args == [""]
+    assert res["ok"] is False
+
+
+def test_gh_board_reload_does_not_recurse() -> None:
+    """Reloading scripts.gh_board must not cause RecursionError in _build_parser()."""
+    import importlib
+    import scripts.gh_board as gh_board
+
+    reloaded = importlib.reload(gh_board)
+    ap = reloaded._build_parser()
+    assert ap is not None
+
+
+def test_file_issue_epic_link_failure_returns_nonzero(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """file-issue --epic must return exit 1 when linking fails."""
+    import argparse
+    import json
+    from fractalpus.commands import gh_portal_cmd
+
+    monkeypatch.setattr(gh_portal_cmd, "gh_create_issue", lambda *_a, **_kw: {"ok": True, "number": 55, "dry_run": False})
+    monkeypatch.setattr(gh_portal_cmd, "gh_link_sub_issue", lambda *_a, **_kw: {"ok": False, "error": "gql_fail"})
+    args = argparse.Namespace(
+        title="Atomic fix",
+        body="Acceptance criteria: pass",
+        input=None,
+        label=[],
+        repo="o/r",
+        epic=10,
+        dry_run=False,
+        json=True,
+        force=True,
+        allow_non_atomic=True,
+        no_dedup=True,
+        allow_duplicate=True,
+    )
+    rc = gh_portal_cmd._cmd_file_issue(args)
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False

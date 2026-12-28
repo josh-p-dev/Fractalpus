@@ -141,6 +141,7 @@ def write_pre_pr_receipt(
     checks: list[dict[str, Any]] | None = None,
     selected_tests: list[str] | None = None,
     timestamp_utc: str | None = None,
+    extra_fields: dict[str, Any] | None = None,
 ) -> Path:
     """Atomically write a SHA-bound pre-PR receipt JSON under .ops/pre_pr_receipts/."""
     sha = str(head_sha).strip().lower()
@@ -165,6 +166,10 @@ def write_pre_pr_receipt(
         "selected_tests": list(selected_tests or []),
         "checks": list(checks or []),
     }
+    if isinstance(extra_fields, dict):
+        for key, value in extra_fields.items():
+            if key not in ("schema_version", "head_sha", "timestamp_utc", "all_passed"):
+                payload[key] = value
 
     fd, tmp_name = tempfile.mkstemp(
         dir=str(target.parent),
@@ -286,6 +291,168 @@ def collect_changed_files(repo_root: Path, base_ref: str) -> list[str]:
     ]
 
 
+_DEFAULT_PYTEST_CMDS = frozenset(
+    {
+        "pytest",
+        "pytest -q",
+        "python -m pytest",
+        "python -m pytest -q",
+        "python -b -m pytest",
+        "python -b -m pytest -q",
+        "python3 -m pytest",
+        "python3 -m pytest -q",
+        "python3 -b -m pytest",
+        "python3 -b -m pytest -q",
+    }
+)
+
+_PYTHON_REPO_MARKERS = (
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "requirements.txt",
+    "Pipfile",
+    "poetry.lock",
+    "tox.ini",
+    "pytest.ini",
+)
+
+
+def _has_ci_router(repo_root: Path) -> bool:
+    """Return True when the repository ships Fractalpus's scripts/ci_router.py."""
+    return (repo_root / "scripts" / "ci_router.py").is_file()
+
+
+def _load_ops_fractalpus_config(repo_root: Path) -> dict[str, Any]:
+    """Load <repo_root>/.ops/fractalpus.json as a dict, or return {} if absent/invalid."""
+    cfg_path = repo_root / ".ops" / "fractalpus.json"
+    if not cfg_path.is_file():
+        return {}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _is_python_repo(repo_root: Path) -> bool:
+    """Heuristically detect whether repo_root contains a Python project."""
+    for marker in _PYTHON_REPO_MARKERS:
+        if (repo_root / marker).is_file():
+            return True
+    for subdir in (repo_root, repo_root / "src", repo_root / "tests"):
+        try:
+            if subdir.is_dir() and any(p.is_file() and p.suffix == ".py" for p in subdir.iterdir()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_default_pytest_cmd(cmd: Any) -> bool:
+    """Return True if cmd matches Fractalpus's default pytest command string."""
+    if isinstance(cmd, (list, tuple)):
+        text = " ".join(str(part).strip() for part in cmd if str(part).strip())
+    elif isinstance(cmd, str):
+        text = cmd
+    else:
+        return False
+    normalized = " ".join(text.strip().lower().split())
+    return normalized in _DEFAULT_PYTEST_CMDS
+
+
+def _coerce_verify_step(raw: Any, default_name: str) -> dict[str, Any] | None:
+    """Normalize a single verification command entry from .ops/fractalpus.json."""
+    name = default_name
+    cmd_val: Any = raw
+    if isinstance(raw, dict):
+        raw_name = raw.get("name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            name = raw_name.strip()
+        cmd_val = raw.get("command") if "command" in raw else raw.get("cmd")
+    if isinstance(cmd_val, str) and cmd_val.strip():
+        cmd_str = cmd_val.strip()
+        return {"name": name, "command": [cmd_str], "shell": True}
+    if isinstance(cmd_val, (list, tuple)) and cmd_val:
+        argv = [str(part).strip() for part in cmd_val if isinstance(part, str) and part.strip()]
+        if argv:
+            return {"name": name, "command": argv, "shell": False}
+    return None
+
+
+def _coerce_verify_steps(raw: Any, prefix: str) -> list[dict[str, Any]]:
+    """Expand a string, argv-list, dict, or list of commands into step dicts."""
+    if raw is None:
+        return []
+    if isinstance(raw, (str, dict)):
+        step = _coerce_verify_step(raw, prefix)
+        return [step] if step is not None else []
+    if isinstance(raw, (list, tuple)):
+        if raw and all(isinstance(x, str) for x in raw):
+            if prefix == "fast_gates":
+                steps: list[dict[str, Any]] = []
+                for idx, entry in enumerate(raw, start=1):
+                    step = _coerce_verify_step(entry, f"{prefix}_{idx}")
+                    if step is not None:
+                        steps.append(step)
+                return steps
+            step = _coerce_verify_step(raw, prefix)
+            return [step] if step is not None else []
+        steps = []
+        for idx, entry in enumerate(raw, start=1):
+            step = _coerce_verify_step(entry, f"{prefix}_{idx}")
+            if step is not None:
+                steps.append(step)
+        return steps
+    return []
+
+
+def resolve_external_repo_verify_steps(repo_root: Path) -> list[dict[str, Any]]:
+    """Resolve repo-configured verification steps from .ops/fractalpus.json for external repos.
+
+    Priority order:
+      1. ``stack_profile.commands.verify``
+      2. ``commands.verify``
+      3. ``fast_gates``
+      4. ``merge_train.default_test_cmd`` (skipped when it is the default pytest command on a non-Python repo)
+    """
+    cfg = _load_ops_fractalpus_config(repo_root)
+    if not cfg:
+        return []
+
+    stack_profile = cfg.get("stack_profile")
+    if isinstance(stack_profile, dict):
+        sp_cmds = stack_profile.get("commands")
+        if isinstance(sp_cmds, dict) and sp_cmds.get("verify"):
+            steps = _coerce_verify_steps(sp_cmds.get("verify"), "stack_verify")
+            if steps:
+                return steps
+
+    top_cmds = cfg.get("commands")
+    if isinstance(top_cmds, dict) and top_cmds.get("verify"):
+        steps = _coerce_verify_steps(top_cmds.get("verify"), "verify")
+        if steps:
+            return steps
+
+    fast_gates = cfg.get("fast_gates")
+    if fast_gates:
+        steps = _coerce_verify_steps(fast_gates, "fast_gates")
+        if steps:
+            return steps
+
+    merge_train = cfg.get("merge_train")
+    if isinstance(merge_train, dict):
+        default_test_cmd = merge_train.get("default_test_cmd")
+        if default_test_cmd:
+            if _is_default_pytest_cmd(default_test_cmd) and not _is_python_repo(repo_root):
+                return []
+            steps = _coerce_verify_steps(default_test_cmd, "merge_train_verify")
+            if steps:
+                return steps
+
+    return []
+
+
 def _load_ci_router(repo_root: Path) -> Any:
     router_path = repo_root / "scripts" / "ci_router.py"
     spec = importlib.util.spec_from_file_location("fractalpus_ci_router", router_path)
@@ -321,6 +488,16 @@ def select_tests_with_pcp_rule(
             "pytest_targets": ["tests"],
             "kill_switch_active": True,
             "fail_closed_reason": env_reason if env_full else "force_all",
+        }
+
+    if not _has_ci_router(repo_root):
+        return {
+            "full_matrix_required": False,
+            "reason": "External repository without scripts/ci_router.py; skipping Fractalpus ci_router.",
+            "changed_files": changed_files,
+            "pytest_targets": [],
+            "external_repo": True,
+            "mode": "external_repo_no_ci_router",
         }
 
     ci_router = _load_ci_router(repo_root)
@@ -1183,7 +1360,36 @@ def run_fast_gate(
         if write_pre_pr_receipt_flag is None
         else bool(write_pre_pr_receipt_flag)
     )
-    if pre_pr_parity:
+    external_mode: str | None = None
+    external_advisory = False
+    if not _has_ci_router(repo_root):
+        external_steps = resolve_external_repo_verify_steps(repo_root)
+        if external_steps:
+            external_mode = "external_repo_configured_verify"
+            selection = {
+                "full_matrix_required": False,
+                "reason": "External repository without scripts/ci_router.py; running repo-configured verification commands from .ops/fractalpus.json.",
+                "changed_files": changed_files,
+                "pytest_targets": [],
+                "external_repo": True,
+                "mode": external_mode,
+            }
+            pytest_targets = []
+            steps = external_steps
+        else:
+            external_mode = "external_repo_no_ci_router"
+            external_advisory = True
+            selection = {
+                "full_matrix_required": False,
+                "reason": "External repository without scripts/ci_router.py and no custom verification command configured; emitting advisory_external_repo receipt.",
+                "changed_files": changed_files,
+                "pytest_targets": [],
+                "external_repo": True,
+                "mode": external_mode,
+            }
+            pytest_targets = []
+            steps = []
+    elif pre_pr_parity:
         if not force_all and not changed_files:
             selection = select_pre_pr_impacted_tests(repo_root, base_ref=resolved_base)
             pytest_targets = _merge_invariant_and_targets(
@@ -1223,6 +1429,8 @@ def run_fast_gate(
 
     for step in steps:
         cmd: list[str] = step["command"]
+        use_shell = bool(step.get("shell", False))
+        run_target: str | list[str] = cmd[0] if (use_shell and len(cmd) == 1) else cmd
         if dry_run:
             step_results.append(
                 {
@@ -1239,9 +1447,20 @@ def run_fast_gate(
         t0 = time.monotonic()
         step_env = step.get("env")
         if isinstance(step_env, dict) and step_env:
-            proc = subprocess.run(cmd, cwd=str(repo_root), env={**os.environ, **step_env}, check=False)
+            proc = subprocess.run(
+                run_target,
+                cwd=str(repo_root),
+                env={**os.environ, **step_env},
+                shell=use_shell,
+                check=False,
+            )
         else:
-            proc = subprocess.run(cmd, cwd=str(repo_root), check=False)
+            proc = subprocess.run(
+                run_target,
+                cwd=str(repo_root),
+                shell=use_shell,
+                check=False,
+            )
         elapsed = round(time.monotonic() - t0, 3)
         if proc.returncode != 0:
             all_passed = False
@@ -1324,9 +1543,10 @@ def run_fast_gate(
     requested_base = base_ref or ""
     raw_total = selection.get("total_tests")
     raw_ratio = selection.get("selection_ratio")
+    receipt_mode = "dry_run" if dry_run else (external_mode or "fast_gate")
     receipt: dict[str, Any] = {
         "schema_version": RECEIPT_SCHEMA_VERSION,
-        "mode": "dry_run" if dry_run else "fast_gate",
+        "mode": receipt_mode,
         "repo_root": str(repo_root),
         "requested_base_ref": requested_base,
         "base_ref": resolved_base,
@@ -1348,11 +1568,15 @@ def run_fast_gate(
         "selection_reason": selection.get("reason") or selection.get("rationale", ""),
         "xdist_available": has_xdist(),
         "dry_run": dry_run,
+        "ok": all_passed,
         "passed": all_passed,
         "status": "dry_run" if dry_run else ("pass" if all_passed else "fail"),
         "total_duration_seconds": total_duration,
         "steps": step_results,
     }
+    if external_advisory:
+        receipt["advisory"] = True
+        receipt["source"] = "advisory_external_repo"
     if elegance_summary is not None:
         receipt["elegance"] = elegance_summary
     if run_tests_summary is not None:
@@ -1360,12 +1584,22 @@ def run_fast_gate(
     if should_write_receipt and all_passed and not dry_run:
         head_sha = resolve_head_sha(repo_root)
         if head_sha is not None:
+            receipt_source = (
+                "advisory_external_repo"
+                if external_advisory
+                else ("external-repo-verify" if external_mode else "ci-local")
+            )
+            extra_fields: dict[str, Any] = {"ok": True, "sha": head_sha}
+            if external_mode:
+                extra_fields["mode"] = external_mode
+            if external_advisory:
+                extra_fields["advisory"] = True
             receipt_path = write_pre_pr_receipt(
                 repo_root,
                 head_sha,
                 all_passed=True,
                 base_ref=resolved_base,
-                source="ci-local",
+                source=receipt_source,
                 checks=[
                     {
                         "name": s["name"],
@@ -1376,8 +1610,10 @@ def run_fast_gate(
                     for s in step_results
                 ],
                 selected_tests=pytest_targets,
+                extra_fields=extra_fields,
             )
             receipt["head_sha"] = head_sha
+            receipt["sha"] = head_sha
             receipt["pre_pr_receipt_path"] = str(receipt_path)
     if not dry_run:
         _emit_ci_local_ledger_receipts(

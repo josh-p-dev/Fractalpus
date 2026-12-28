@@ -27,6 +27,7 @@ _DEFAULT_TOPOLOGY: dict[str, Any] = {
         "**/deliverable.md",
         "**/DONE.json",
         "**/*_brief.md",
+        "**/.gemini/antigravity/brain/**",
     ],
     "max_parallel_l1": None,
     "max_parallel_l2_per_l1": None,
@@ -58,6 +59,16 @@ _DEFAULT_TOPOLOGY: dict[str, Any] = {
         ".ops/fractalpus.json",
     ],
 }
+
+
+_REQUIRED_COORDINATOR_EDIT_GLOBS: tuple[str, ...] = (
+    "**/.gemini/antigravity/brain/**",
+)
+
+
+def _normalize_coordinator_glob(raw_glob: str) -> str:
+    """Normalize a coordinator edit glob to POSIX forward slashes."""
+    return raw_glob.replace("\\", "/").strip()
 
 
 _VALID_L2_ENFORCE_MODES: frozenset[str] = frozenset({"off", "nudge", "strict"})
@@ -167,9 +178,19 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
             _normalize_level(item) for item in raw["forbid_direct_code_edits_at"]
         ]
     if isinstance(raw.get("allowed_coordinator_edit_globs"), list):
-        merged["allowed_coordinator_edit_globs"] = [
-            str(g) for g in raw["allowed_coordinator_edit_globs"] if isinstance(g, str) and g.strip()
-        ]
+        merged_globs: list[str] = []
+        seen_globs: set[str] = set()
+        for g in raw["allowed_coordinator_edit_globs"]:
+            if isinstance(g, str) and g.strip():
+                norm_g = _normalize_coordinator_glob(g)
+                if norm_g and norm_g not in seen_globs:
+                    seen_globs.add(norm_g)
+                    merged_globs.append(norm_g)
+        for required_g in _REQUIRED_COORDINATOR_EDIT_GLOBS:
+            if required_g not in seen_globs:
+                seen_globs.add(required_g)
+                merged_globs.append(required_g)
+        merged["allowed_coordinator_edit_globs"] = merged_globs
     for int_key in (
         "max_parallel_l1",
         "max_parallel_l2_per_l1",

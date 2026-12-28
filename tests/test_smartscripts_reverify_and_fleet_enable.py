@@ -475,3 +475,120 @@ def test_canary_write_failure_does_not_report_auto_enabled_and_tolerates_bad_utf
     )
     assert ok_enable is False
 
+
+def test_schema_default_dry_run_executes_live_and_records_cerebellum_trajectory(
+    tmp_path: Path,
+) -> None:
+    from fractalpus.smartscripts.compiler import InputParamSpec
+    from fractalpus.smartscripts.runtime import SmartScriptRuntime
+
+    repo = _init_minimal_repo(tmp_path / "repo")
+    store_dir = repo / ".ops" / "smartscripts"
+    cerebellum_dir = repo / ".ops" / "cerebellum"
+    sdir = store_dir / "live-default-skill"
+    sdir.mkdir(parents=True, exist_ok=True)
+
+    step = SmartScriptStep(
+        step_index=0,
+        step_kind="shell",
+        modality="cli",
+        action="python",
+        params={"argv": [sys.executable, "-c", "print('live-ok')"]},
+        avg_tokens_used=120,
+    )
+    manifest = SmartScriptManifest(
+        skill_id="live-default-skill",
+        workflow_name="Live Default Skill",
+        version=1,
+        schema_version="2.1",
+        manifest_schema_version="2.1",
+        input_schema=[
+            InputParamSpec(
+                name="dry_run",
+                param_type="bool",
+                required=False,
+                default=True,
+            )
+        ],
+        steps=[step],
+        compiled_at_utc="2026-12-28T00:00:00Z",
+        script_filename="v1_script.py",
+        enabled=True,
+        provenance="live_execution",
+    )
+    src = generate_script_source(manifest)
+    manifest.script_sha256 = _sha256_hex(src)
+    manifest.manifest_sha256 = manifest.compute_sha256()
+    (sdir / "v1_script.py").write_text(src, encoding="utf-8")
+    manifest.save(sdir / "v1.manifest.json")
+    (sdir / "active.json").write_text(
+        json.dumps(
+            {
+                "skill_id": "live-default-skill",
+                "active_version": 1,
+                "health_state": "healthy",
+                "degraded": False,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rt = SmartScriptRuntime(store_dir=store_dir)
+
+    # 1. Explicit dry_run=True -> dry_run receipt, NO cerebellum trajectory recorded.
+    dry_kw = rt.run("live-default-skill", {}, dry_run=True, repo_root=repo)
+    assert dry_kw.success is True
+    assert dry_kw.execution_mode == "dry_run"
+    assert dry_kw.hit_or_miss == "dry_run"
+    traj_log = cerebellum_dir / "trajectories.jsonl"
+    assert not traj_log.exists()
+
+    # 2. Explicit inputs={"dry_run": True} -> dry_run receipt, NO cerebellum trajectory recorded.
+    dry_in = rt.run(
+        "live-default-skill",
+        {"dry_run": True},
+        repo_root=repo,
+    )
+    assert dry_in.success is True
+    assert dry_in.execution_mode == "dry_run"
+    assert dry_in.hit_or_miss == "dry_run"
+    assert not traj_log.exists()
+
+    # 3. No dry_run passed despite schema default=True -> LIVE execution + receipt + trajectory.
+    live = rt.run("live-default-skill", {}, repo_root=repo)
+    assert live.success is True
+    assert live.execution_mode == "system1"
+    assert live.hit_or_miss == "hit"
+
+    receipts_log = rt.receipt_log_path
+    assert receipts_log.is_file()
+    receipt_rows = [json.loads(line) for line in receipts_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any(r.get("receipt_id") == live.receipt_id and r.get("execution_mode") == "system1" for r in receipt_rows)
+
+    assert traj_log.is_file()
+    traj_rows = [json.loads(line) for line in traj_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(traj_rows) == 1
+    assert traj_rows[0]["workflow_name"] == "live-default-skill"
+    assert traj_rows[0]["verified"] is True
+    assert traj_rows[0]["metadata"]["receipt_id"] == live.receipt_id
+    assert traj_rows[0]["steps"][0]["modality"] == "cli"
+    assert traj_rows[0]["steps"][0]["action"] == "exec"
+    assert traj_rows[0]["steps"][0]["metadata"]["smartscript_action"] == "python"
+    recorded_argv = traj_rows[0]["steps"][0]["cli_anchor"]["argv"]
+    assert recorded_argv[1:] == ["-c", "print('live-ok')"]
+    assert "python" in recorded_argv[0].lower()
+    assert "Users" not in recorded_argv[0]
+
+
+def test_scar_mutant_parity_bench_lazy_shim_delegates_to_benchmarks() -> None:
+    import benchmarks.smartscripts.scar_mutant_parity_bench as real_bench
+    from fractalpus.smartscripts import scar_mutant_parity_bench as shim
+
+    assert shim.DEFAULT_MUTATION_THRESHOLD == real_bench.DEFAULT_MUTATION_THRESHOLD
+    assert shim.evaluate_scar_contract is real_bench.evaluate_scar_contract
+    assert shim.run_scar_mutation_check is real_bench.run_scar_mutation_check
+    assert "evaluate_scar_contract" in dir(shim)
+    assert "run_scar_mutation_check" in dir(shim)
+
+

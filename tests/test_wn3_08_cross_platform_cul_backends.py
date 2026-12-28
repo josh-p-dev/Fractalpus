@@ -700,8 +700,9 @@ def test_privacy_rail_accepts_external_temp_capture_path_linux_and_macos(tmp_pat
     ext_shot = ext_dir / "shot.cul-capture.png"
     for backend in (lin, mac):
         receipt = backend.capture_screen(ext_shot, execute=False)
-        assert receipt.ok is True
+        assert receipt.ok is False
         assert receipt.dry_run is True
+        assert receipt.error == "NOT_IMPLEMENTED_ON_OS"
         assert receipt.output_path is not None
 
 

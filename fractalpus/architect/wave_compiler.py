@@ -1022,6 +1022,13 @@ def _bind_lane_to_squad(
                 is_stage0_strangler=is_stage0_strangler,
             )
             if isinstance(res, Mapping):
+                has_fw_receipt = bool(str(res.get("firewall_receipt_sha256") or "").strip())
+                fw_allowed = bool(res.get("firewall_allowed", False))
+                res_verified = (
+                    bool(res["firewall_verified"])
+                    if "firewall_verified" in res
+                    else (fw_allowed and has_fw_receipt)
+                )
                 return {
                     "squad_id": str(res.get("squad_id") or f"squad-{_make_slug(lane_slot)}"),
                     "role": str(res.get("role") or "implementer"),
@@ -1029,7 +1036,7 @@ def _bind_lane_to_squad(
                     "task_family": str(res.get("task_family") or task_family),
                     "recommended_archetype": str(res.get("recommended_archetype") or ""),
                     "instructions_delta": str(res.get("instructions_delta") or ""),
-                    "firewall_verified": bool(res.get("firewall_verified", True)),
+                    "firewall_verified": res_verified,
                     "warnings": list(res.get("warnings") or []),
                     "source": str(res.get("source") or "match_lane_to_speciated_squad"),
                 }
@@ -1060,6 +1067,11 @@ def _bind_lane_to_squad(
         role = str(getattr(blueprint, "role", "") or "implementer")
         domain = str(getattr(blueprint, "domain", "") or primary_domain)
         instructions_delta = str(getattr(blueprint, "instructions_delta", "") or "")
+        raw_fw_receipt = str(getattr(blueprint, "firewall_receipt_sha256", "") or "").strip()
+        raw_members = getattr(blueprint, "members", ()) or ()
+        has_verified_blueprint = bool(
+            raw_fw_receipt and (raw_members or instructions_delta.strip())
+        )
         return {
             "squad_id": squad_id,
             "role": role,
@@ -1067,7 +1079,12 @@ def _bind_lane_to_squad(
             "task_family": task_family,
             "recommended_archetype": recommended_archetype or squad_id,
             "instructions_delta": instructions_delta,
-            "firewall_verified": True,
+            "firewall_verified": has_verified_blueprint,
+            "firewall_reason": (
+                "blueprint_receipt_verified"
+                if has_verified_blueprint
+                else "unverified_empty_or_unreceipted_blueprint"
+            ),
             "warnings": [],
             "source": "resolve_squad_for_task",
         }
@@ -1080,7 +1097,8 @@ def _bind_lane_to_squad(
         "task_family": task_family,
         "recommended_archetype": recommended_archetype or fallback_id,
         "instructions_delta": "",
-        "firewall_verified": True,
+        "firewall_verified": False,
+        "firewall_reason": "empty_synthesized_fallback_squad",
         "warnings": [],
         "source": "specialization_fallback",
     }

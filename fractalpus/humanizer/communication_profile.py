@@ -128,6 +128,7 @@ class CommunicationProfile:
     preserve_exact_receipts: bool = True
     max_hook_budget_ms: float = 50.0
     enable_llm_escalation: bool = False
+    mode: str = "auto"
     source: str = "default"
 
     def to_dict(self) -> dict[str, Any]:
@@ -180,6 +181,10 @@ def _apply_profile_layer(
         touched = True
     if "enable_llm_escalation" in raw_block and isinstance(raw_block["enable_llm_escalation"], bool):
         state["enable_llm_escalation"] = raw_block["enable_llm_escalation"]
+        touched = True
+    raw_mode = raw_block.get("mode")
+    if isinstance(raw_mode, str) and raw_mode.strip():
+        state["mode"] = raw_mode.strip().lower()
         touched = True
     if touched:
         state["source"] = layer_name
@@ -265,6 +270,7 @@ def load_communication_profile(
         preserve_exact_receipts=bool(state["preserve_exact_receipts"]),
         max_hook_budget_ms=float(state["max_hook_budget_ms"]),
         enable_llm_escalation=bool(state["enable_llm_escalation"]),
+        mode=str(state.get("mode") or "auto"),
         source=str(state["source"]),
     )
 
@@ -462,6 +468,7 @@ def humanize_with_profile(
     *,
     profile: CommunicationProfile | None = None,
     repo_root: str | Path | None = None,
+    mode: str = "auto",
     deterministic: bool | None = None,
     llm_fn: Callable[[str, str], str | None] | None = None,
     jev_fidelity_fn: Callable[[str, str], Mapping[str, Any] | None] | None = None,
@@ -469,6 +476,7 @@ def humanize_with_profile(
     """Humanize ``text`` according to ``CommunicationProfile`` with Blood S0 claim-locking."""
     t0 = time.perf_counter()
     resolved = profile if profile is not None else load_communication_profile(repo_root=repo_root)
+    effective_mode = (mode or resolved.mode or "auto").strip().lower()
 
     if not resolved.humanize_reports:
         return {
@@ -477,6 +485,7 @@ def humanize_with_profile(
             "metaphor": resolved.metaphor,
             "audience": resolved.audience,
             "style": resolved.style,
+            "mode": effective_mode,
             "engine": "passthrough",
             "claims_preserved": True,
             "claims_preserved_ratio": 1.0,
@@ -495,7 +504,7 @@ def humanize_with_profile(
     engine = "blood_s0_deterministic"
     fallback_used = False
 
-    force_det = deterministic is True
+    force_det = deterministic is True or effective_mode in {"offline", "deterministic", "mock"}
     allow_llm = (not force_det) and resolved.enable_llm_escalation and bool((text or "").strip())
 
     if allow_llm:
@@ -551,6 +560,7 @@ def humanize_with_profile(
         "metaphor": resolved.metaphor,
         "audience": resolved.audience,
         "style": resolved.style,
+        "mode": effective_mode,
         "engine": engine,
         "claims_preserved": bool(check["preserved"]),
         "claims_preserved_ratio": float(check["preserved_ratio"]),
@@ -618,11 +628,30 @@ def humanize_done_or_handoff(
     }
 
 
+def get_dyadic_showrunner_personas(
+    host_a: str = "Maya",
+    host_b: str = "Leo",
+    *,
+    regime: str = "divergent",
+    craft_lens: str = "",
+) -> dict[str, Any]:
+    """Return active default-ON dyadic showrunner persona specs (``a_1 -> a_2``)."""
+    from fractalpus.humanizer.dyadic_showrunner import compile_host_personas
+
+    return compile_host_personas(
+        host_a,
+        host_b,
+        regime=regime,
+        craft_lens=craft_lens,
+    )
+
+
 __all__ = [
     "CommunicationProfile",
     "VALID_METAPHORS",
     "VALID_STYLES",
     "extract_locked_receipts",
+    "get_dyadic_showrunner_personas",
     "humanize_done_or_handoff",
     "humanize_with_profile",
     "load_communication_profile",

@@ -20,6 +20,17 @@ from ._shared import (
 )
 
 
+from ._cs_endpoint_store import (
+    load_fresh_cs_endpoint,  # noqa: F401
+    publish_cs_endpoint,
+    refresh_cs_credentials,
+    resolve_cs_credentials,
+)
+from fractalpus.effective_work import PLUMBING_CS_METHODS
+
+_PLUMBING_CS_METHODS = PLUMBING_CS_METHODS
+
+
 def _emit_cell_decision_effect(
     *,
     action: str,
@@ -29,6 +40,9 @@ def _emit_cell_decision_effect(
     after: Any,
     receipt_id: str,
     effective: bool = True,
+    crashed: bool | None = None,
+    plumbing: bool = False,
+    execution_mode: str = "live",
     ops_dir: pathlib.Path | str | None = None,
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
@@ -38,6 +52,17 @@ def _emit_cell_decision_effect(
         return None
     organ_id = "fractalpus.bus_cells.cs_transport_cell"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    eff_detail: dict[str, Any] = {"action": action, **(detail or {})}
+    if plumbing:
+        effective = False
+        is_crashed = False
+        eff_detail["plumbing"] = True
+        eff_detail["operational_credit"] = 0.0
+    else:
+        is_crashed = (not effective) if crashed is None else bool(crashed)
+    effectiveness_state = "outcome_verified" if effective else "executed"
+    eff_detail["execution_mode"] = execution_mode
+    eff_detail["effectiveness_state"] = effectiveness_state
     contract = {
         "schema_version": "DecisionContractV1",
         "producer_id": organ_id,
@@ -50,7 +75,9 @@ def _emit_cell_decision_effect(
         "producer_id": organ_id,
         "claimed_state": "EFFECTIVE" if effective else "INVOKED",
         "provenance": "live_execution",
-        "crash_count": 0 if effective else 1,
+        "execution_mode": execution_mode,
+        "effectiveness_state": effectiveness_state,
+        "crash_count": 1 if is_crashed else 0,
         "behavioral_delta": {
             "changed": bool(effective),
             "before": str(before),
@@ -67,7 +94,7 @@ def _emit_cell_decision_effect(
             provenance="live_execution",
             decision_contract=contract,
             decision_effect=effect,
-            detail={"action": action, **(detail or {})},
+            detail=eff_detail,
             ops_dir=eff_ops,
         )
     except Exception:
@@ -144,110 +171,147 @@ def check_cs_backpressure(*, ops_dir: pathlib.Path | str | None = None) -> float
         return 0.0
 
 
-def call_cs(method: str, payload: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
-    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
-    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+def call_cs(
+    method: str,
+    payload: dict[str, Any],
+    *,
+    timeout: float = 30.0,
+    ops_dir: pathlib.Path | str | None = None,
+) -> dict[str, Any]:
+    addr, csrf = resolve_cs_credentials(ops_dir=ops_dir)
     if not addr or not csrf:
         raise RuntimeError("ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN missing in environment.")
-    url = f"http://{addr}/product.v1.ConversationService/{method}"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf,
-        },
-        method="POST",
-    )
+
+    def _build_req(target_addr: str, target_csrf: str) -> urllib.request.Request:
+        url = f"http://{target_addr}/product.v1.ConversationService/{method}"
+        return urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": target_csrf,
+            },
+            method="POST",
+        )
+
     eff_timeout = max(0.1, float(timeout))
     ob = get_org_bus()
     cs_circuit_name = ob._CS_CIRCUIT_NAME
     registry = ob.get_cs_circuit_registry()
-    permit = registry.acquire(cs_circuit_name, key=method) if registry is not None else None
-    outcome_recorded = False
-    try:
-        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
-            parsed = json.loads(resp.read().decode("utf-8"))
-        if registry is not None:
-            registry.record_success(cs_circuit_name, key=method, permit=permit)
-            outcome_recorded = True
-        _emit_cell_decision_effect(
-            action="call_cs",
-            consumer_id="org_bus.cs_rpc_consumer",
-            activation_mechanism="scripts/org_bus.py:call_cs",
-            before=f"rpc_pending:{method}",
-            after=f"rpc_ok:{method}",
-            receipt_id=f"cs:{method}",
-            effective=True,
-        )
-        return parsed
-    except urllib.error.HTTPError as exc:
-        if registry is not None and classify_error is not None:
-            if exc.code == 404:
-                # Expected entity-level 404 (e.g., SendMessage target gone) must not trip
-                # the shared ConversationService circuit breaker.
-                if permit is not None:
-                    registry.release_without_outcome(permit)
+    refreshed_once = False
+    while True:
+        req = _build_req(addr, csrf)
+        permit = registry.acquire(cs_circuit_name, key=method) if registry is not None else None
+        outcome_recorded = False
+        try:
+            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+                parsed = json.loads(resp.read().decode("utf-8"))
+            if registry is not None:
+                registry.record_success(cs_circuit_name, key=method, permit=permit)
+                outcome_recorded = True
+            publish_cs_endpoint(addr, csrf, ops_dir=ops_dir)
+            is_plumbing = method in _PLUMBING_CS_METHODS
+            _emit_cell_decision_effect(
+                action="call_cs",
+                consumer_id="org_bus.cs_rpc_consumer",
+                activation_mechanism="scripts/org_bus.py:call_cs",
+                before=f"rpc_pending:{method}",
+                after=f"rpc_ok:{method}",
+                receipt_id=f"cs:{method}",
+                effective=not is_plumbing,
+                crashed=False,
+                plumbing=is_plumbing,
+                detail={
+                    "method": method,
+                    **({"plumbing": True, "operational_credit": 0.0} if is_plumbing else {}),
+                },
+            )
+            return parsed
+        except urllib.error.HTTPError as exc:
+            if not refreshed_once and exc.code in (401, 403):
+                fresh_addr, fresh_csrf = refresh_cs_credentials(addr, csrf, ops_dir=ops_dir)
+                if fresh_addr and fresh_csrf:
+                    if registry is not None and permit is not None:
+                        registry.release_without_outcome(permit)
+                        outcome_recorded = True
+                    addr, csrf = fresh_addr, fresh_csrf
+                    refreshed_once = True
+                    continue
+            if registry is not None and classify_error is not None:
+                if exc.code == 404:
+                    # Expected entity-level 404 (e.g., SendMessage target gone) must not trip
+                    # the shared ConversationService circuit breaker.
+                    if permit is not None:
+                        registry.release_without_outcome(permit)
+                        outcome_recorded = True
+                else:
+                    retry_after_s = ob._parse_retry_after_header(exc)
+                    if exc.code in (429, 402):
+                        ob.record_cs_backpressure(status_code=exc.code, retry_after_s=retry_after_s)
+                    err_class = classify_error(exc, status_code=exc.code)
+                    registry.record_failure(
+                        cs_circuit_name,
+                        err_class,
+                        key=method,
+                        retry_after_s=retry_after_s,
+                        permit=permit,
+                    )
                     outcome_recorded = True
             else:
                 retry_after_s = ob._parse_retry_after_header(exc)
                 if exc.code in (429, 402):
                     ob.record_cs_backpressure(status_code=exc.code, retry_after_s=retry_after_s)
-                err_class = classify_error(exc, status_code=exc.code)
+            body = exc.read().decode("utf-8", errors="replace")
+            _emit_cell_decision_effect(
+                action="call_cs",
+                consumer_id="org_bus.cs_rpc_consumer",
+                activation_mechanism="scripts/org_bus.py:call_cs",
+                before=f"rpc_pending:{method}",
+                after=f"rpc_http_{exc.code}:{method}",
+                receipt_id=f"cs:{method}:http_{exc.code}",
+                effective=False,
+                detail={"http_status": int(exc.code)},
+            )
+            raise ConversationServiceError(
+                f"ConversationService/{method} HTTP {exc.code}: {body}",
+                status_code=exc.code,
+                retry_after_s=ob._parse_retry_after_header(exc),
+                method=method,
+                body=body,
+            ) from exc
+        except (TimeoutError, urllib.error.URLError, OSError) as exc:
+            if not refreshed_once:
+                fresh_addr, fresh_csrf = refresh_cs_credentials(addr, csrf, ops_dir=ops_dir)
+                if fresh_addr and fresh_csrf:
+                    if registry is not None and permit is not None:
+                        registry.release_without_outcome(permit)
+                        outcome_recorded = True
+                    addr, csrf = fresh_addr, fresh_csrf
+                    refreshed_once = True
+                    continue
+            if registry is not None and ErrorClass is not None:
                 registry.record_failure(
                     cs_circuit_name,
-                    err_class,
+                    ErrorClass.TRANSIENT,
                     key=method,
-                    retry_after_s=retry_after_s,
                     permit=permit,
                 )
                 outcome_recorded = True
-        else:
-            retry_after_s = ob._parse_retry_after_header(exc)
-            if exc.code in (429, 402):
-                ob.record_cs_backpressure(status_code=exc.code, retry_after_s=retry_after_s)
-        body = exc.read().decode("utf-8", errors="replace")
-        _emit_cell_decision_effect(
-            action="call_cs",
-            consumer_id="org_bus.cs_rpc_consumer",
-            activation_mechanism="scripts/org_bus.py:call_cs",
-            before=f"rpc_pending:{method}",
-            after=f"rpc_http_{exc.code}:{method}",
-            receipt_id=f"cs:{method}:http_{exc.code}",
-            effective=False,
-            detail={"http_status": int(exc.code)},
-        )
-        raise ConversationServiceError(
-            f"ConversationService/{method} HTTP {exc.code}: {body}",
-            status_code=exc.code,
-            retry_after_s=ob._parse_retry_after_header(exc),
-            method=method,
-            body=body,
-        ) from exc
-    except (TimeoutError, urllib.error.URLError, OSError) as exc:
-        if registry is not None and ErrorClass is not None:
-            registry.record_failure(
-                cs_circuit_name,
-                ErrorClass.TRANSIENT,
-                key=method,
-                permit=permit,
+            _emit_cell_decision_effect(
+                action="call_cs",
+                consumer_id="org_bus.cs_rpc_consumer",
+                activation_mechanism="scripts/org_bus.py:call_cs",
+                before=f"rpc_pending:{method}",
+                after=f"rpc_error:{type(exc).__name__}:{method}",
+                receipt_id=f"cs:{method}:err",
+                effective=False,
+                detail={"error_type": type(exc).__name__},
             )
-            outcome_recorded = True
-        _emit_cell_decision_effect(
-            action="call_cs",
-            consumer_id="org_bus.cs_rpc_consumer",
-            activation_mechanism="scripts/org_bus.py:call_cs",
-            before=f"rpc_pending:{method}",
-            after=f"rpc_error:{type(exc).__name__}:{method}",
-            receipt_id=f"cs:{method}:err",
-            effective=False,
-            detail={"error_type": type(exc).__name__},
-        )
-        raise
-    finally:
-        if registry is not None and permit is not None and not outcome_recorded:
-            registry.release_without_outcome(permit)
+            raise
+        finally:
+            if registry is not None and permit is not None and not outcome_recorded:
+                registry.release_without_outcome(permit)
 
 
 _UUID_RE = re.compile(
@@ -292,7 +356,7 @@ def send_conversation_message(
         raise ValueError("conversation_id must be a non-empty string.")
     if not ob._is_nonempty_str(text):
         raise ValueError("message text must be a non-empty string.")
-    warn_msg = _warn_non_uuid_cid(clean_cid, context="send_conversation_message")
+    _warn_non_uuid_cid(clean_cid, context="send_conversation_message")
     try:
         resp = ob.call_cs(
             "SendMessage",

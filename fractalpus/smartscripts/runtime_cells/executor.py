@@ -37,6 +37,131 @@ from fractalpus.smartscripts.runtime_cells.store import _atomic_write_json, _res
 logger = logging.getLogger("fractalpus.smartscripts.runtime")
 
 
+def _record_live_cerebellum_trajectory(
+    *,
+    runtime: Any,
+    manifest: SmartScriptManifest,
+    effective_inputs: Mapping[str, Any],
+    step_outputs: list[dict[str, Any]],
+    aggregate_outputs: Mapping[str, Any],
+    receipt: SmartScriptExecutionReceipt,
+    provenance: str | None,
+    cerebellum_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> None:
+    """Best-effort recording of a verified live SmartScript run to private cerebellum JSONL."""
+    try:
+        from fractalpus.cul.cerebellum_daemon import LiveTrajectoryRecorder
+        from fractalpus.smartscripts.native_portal_bridge import check_bucket_a_step
+        from fractalpus.smartscripts.trajectory_cerebellum import (
+            ActionTrajectory,
+            CliAnchor,
+            TrajectoryStep,
+        )
+
+        resolved_repo_root = _resolve_repo_root(runtime.store.store_dir, repo_root)
+        target_dir_raw = cerebellum_dir
+        if target_dir_raw is None:
+            target_dir_raw = getattr(runtime, "cerebellum_dir", None)
+        target_dir = (
+            Path(target_dir_raw)
+            if target_dir_raw is not None
+            else resolved_repo_root / ".ops" / "cerebellum"
+        )
+
+        out_by_idx: dict[int, dict[str, Any]] = {}
+        for item in step_outputs:
+            if isinstance(item, Mapping) and isinstance(item.get("step_index"), int):
+                out_by_idx[item["step_index"]] = dict(item)
+
+        traj_steps: list[TrajectoryStep] = []
+        for idx, step in enumerate(manifest.steps or ()):
+            res = out_by_idx.get(step.step_index, {})
+            if res.get("skipped"):
+                continue
+            step_kind = str(getattr(step, "step_kind", "") or "").lower()
+            raw_modality = str(getattr(step, "modality", "") or "").lower()
+            is_cli = raw_modality == "cli" or step_kind in {
+                "shell",
+                "cli",
+                "command",
+                "native_command",
+            }
+            modality = "cli" if is_cli else (raw_modality or "cli")
+            raw_action = str(getattr(step, "action", "") or step_kind or "shell")
+            step_action = (
+                raw_action
+                if raw_action in {"assert_exit", "assert_stdout", "exec"}
+                else "exec"
+            ) if modality == "cli" else raw_action
+            params = dict(getattr(step, "params", None) or {})
+            step_meta: dict[str, Any] = {
+                "step_kind": step_kind,
+                "smartscript_action": raw_action,
+            }
+            cli_anchor: CliAnchor | None = None
+
+            if is_cli:
+                raw_argv = params.get("argv") or params.get("command_argv") or params.get("command")
+                if isinstance(raw_argv, (list, tuple)) and raw_argv:
+                    argv = [str(a) for a in raw_argv]
+                    try:
+                        check_bucket_a_step(argv=argv)
+                    except Exception as guard_exc:
+                        step_meta["bucket_a_warning"] = str(guard_exc)
+                    cli_anchor = CliAnchor(
+                        argv=argv,
+                        cwd_pattern=str(params.get("cwd", "") or ""),
+                        expected_exit_code=0,
+                    )
+
+            traj_steps.append(
+                TrajectoryStep(
+                    step_index=idx,
+                    modality=modality,
+                    action=step_action,
+                    params=params,
+                    cli_anchor=cli_anchor,
+                    outputs=dict(res.get("outputs") or {}) if isinstance(res.get("outputs"), Mapping) else {},
+                    latency_ms=float(res.get("latency_ms", 0.0) or 0.0),
+                    tokens_used=int(res.get("tokens_used", 0) or 0),
+                    succeeded=bool(res.get("succeeded", True)),
+                    metadata=step_meta,
+                )
+            )
+
+        if not traj_steps:
+            return
+
+        trajectory = ActionTrajectory(
+            trajectory_id=f"ss-{receipt.receipt_id[:12]}",
+            workflow_name=str(manifest.skill_id),
+            steps=traj_steps,
+            inputs=dict(effective_inputs),
+            outputs=dict(aggregate_outputs),
+            verified=True,
+            provenance=str(provenance or manifest.provenance or "live_execution"),
+            source_tier=str(receipt.execution_mode),
+            session_id=str(receipt.execution_id or ""),
+            total_latency_ms=float(receipt.latency_ms),
+            total_tokens=int(receipt.tokens_used),
+            timestamp_utc=str(receipt.timestamp_utc),
+            metadata={
+                "skill_id": manifest.skill_id,
+                "version": int(manifest.version),
+                "workflow_name": str(manifest.workflow_name),
+                "receipt_id": str(receipt.receipt_id),
+            },
+        )
+        recorder = LiveTrajectoryRecorder(
+            state_dir=target_dir,
+            repo_root=resolved_repo_root,
+        )
+        recorder.record_trajectory(trajectory)
+    except Exception as exc:
+        logger.debug("Skipping live cerebellum trajectory recording for %s: %s", manifest.skill_id, exc)
+
+
 def run_skill(
     runtime: Any,
     skill_id: str,
@@ -50,6 +175,7 @@ def run_skill(
     ledger_path: Path | str | None = None,
     require_live_provenance: bool = True,
     repo_root: Path | str | None = None,
+    cerebellum_dir: Path | str | None = None,
 ) -> SmartScriptExecutionReceipt:
     """Execute a compiled SmartScript through the full guarded pipeline."""
     t_start = time.perf_counter()
@@ -91,8 +217,7 @@ def run_skill(
     is_dry_run = plan_dry_run or raw_input_dry_run
     is_jit = skill_id.lower().startswith("jit-")
 
-    # 1. Load manifest & script BEFORE deciding live invocation so schema-default
-    #    dry_run=True previews never emit live ledger events.
+    # 1. Load manifest & script before recording live invocation.
     try:
         manifest, manifest_path, script_path = runtime.store.load_manifest(skill_id, version)
         if manifest.skill_id != skill_id:
@@ -112,15 +237,6 @@ def run_skill(
             provenance=provenance,
             ledger_path=target_ledger,
         )
-
-    schema_default_dry_run = False
-    if not (isinstance(inputs, dict) and "dry_run" in inputs):
-        for spec in (manifest.input_schema or ()):
-            if getattr(spec, "name", None) == "dry_run" and getattr(spec, "default", None) is True:
-                schema_default_dry_run = True
-                break
-    input_dry_run = raw_input_dry_run or schema_default_dry_run
-    is_dry_run = plan_dry_run or input_dry_run
 
     # Ordinary skills count preflight attempts. JIT requires a live step.
     invoked_event_id = None if is_dry_run or is_jit else record_invocation()
@@ -228,9 +344,6 @@ def run_skill(
             fallback_reason="input_validation_failed",
             error_details={"reason": input_err},
         )
-    if effective_inputs.get("dry_run") is True:
-        input_dry_run = True
-        is_dry_run = True
 
     # 5. Check preconditions
     pre_ctx: dict[str, Any] = {"inputs": effective_inputs, "outputs": {}}
@@ -545,13 +658,26 @@ def run_skill(
                         latency_ms=(time.perf_counter() - t_start) * 1000.0,
                         tokens_used=total_tokens,
                     )
-                    return runtime._record_receipt(
+                    recorded_healed = runtime._record_receipt(
                         healed_receipt,
                         execution_id=exec_id,
                         parent_event_id=record_execution(),
                         provenance=effective_provenance,
                         ledger_path=target_ledger,
                     )
+                    if not is_dry_run:
+                        _record_live_cerebellum_trajectory(
+                            runtime=runtime,
+                            manifest=manifest,
+                            effective_inputs=effective_inputs,
+                            step_outputs=combined_outputs,
+                            aggregate_outputs=getattr(heal_result, "outputs", {}),
+                            receipt=recorded_healed,
+                            provenance=effective_provenance,
+                            cerebellum_dir=cerebellum_dir,
+                            repo_root=repo_root,
+                        )
+                    return recorded_healed
                 if auto_heal and runtime.healer is not None:
                     heal_reason = (
                         getattr(heal_result, "error_message", "")
@@ -784,13 +910,26 @@ def run_skill(
                     provenance=effective_provenance,
                     ledger_path=str(target_ledger),
                 )
-                return runtime._record_receipt(
+                recorded_healed = runtime._record_receipt(
                     healed_receipt,
                     execution_id=exec_id,
                     parent_event_id=executed_event_id,
                     provenance=effective_provenance,
                     ledger_path=target_ledger,
                 )
+                if not is_dry_run:
+                    _record_live_cerebellum_trajectory(
+                        runtime=runtime,
+                        manifest=manifest,
+                        effective_inputs=effective_inputs,
+                        step_outputs=healed_step_outputs,
+                        aggregate_outputs=getattr(heal_result, "outputs", aggregate_outputs),
+                        receipt=recorded_healed,
+                        provenance=effective_provenance,
+                        cerebellum_dir=cerebellum_dir,
+                        repo_root=repo_root,
+                    )
+                return recorded_healed
 
         postcond_msg = f"postcondition_failed: {'; '.join(violations)}"
         health_transition, consecutive_failures, _ = runtime._update_health_on_failure(
@@ -860,10 +999,23 @@ def run_skill(
         tokens_used=total_tokens,
         provenance=effective_provenance,
     )
-    return runtime._record_receipt(
+    recorded = runtime._record_receipt(
         receipt,
         execution_id=exec_id,
         parent_event_id=executed_event_id,
         provenance=effective_provenance,
         ledger_path=target_ledger,
     )
+    if not is_dry_run:
+        _record_live_cerebellum_trajectory(
+            runtime=runtime,
+            manifest=manifest,
+            effective_inputs=effective_inputs,
+            step_outputs=step_outputs,
+            aggregate_outputs=aggregate_outputs,
+            receipt=recorded,
+            provenance=effective_provenance,
+            cerebellum_dir=cerebellum_dir,
+            repo_root=repo_root,
+        )
+    return recorded

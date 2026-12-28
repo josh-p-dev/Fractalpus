@@ -1,0 +1,180 @@
+"""Airgap, secret scrubbing, repo boundary, and atomic write helpers."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+from collections.abc import Sequence
+from typing import Any
+
+DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
+    ".ops/smartscripts_hunter/",
+    ".ops/smartscripts/composable_registry.json",
+    ".ops/smartscripts/jev_tuning/",
+    ".ops/smartscripts/synthesized/",
+)
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("openai_key", re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{16,}\b")),
+    ("github_pat", re.compile(r"\bghp_[A-Za-z0-9]{16,}\b")),
+    ("github_fine_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{8,}\b")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("bearer_token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}")),
+    ("private_key_block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")),
+    ("private_key_header", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    (
+        "env_secret_assignment",
+        re.compile(
+            r"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD)[A-Z0-9_]*)\s*=\s*(['\"]?)([^\s'\"]{4,})\2"
+        ),
+    ),
+    (
+        "cli_secret_flag",
+        re.compile(
+            r"(?i)(--(?:password|passwd|secret|token|api[-_]?key|access[-_]?token|auth[-_]?token|private[-_]?key)(?:\s+|=))(['\"]?)([^\s'\"]{4,})\2"
+        ),
+    ),
+)
+
+_USER_HOME_RE = re.compile(
+    r"(?:[A-Za-z]:[/\\]Users[/\\][^/\\\s'\"]+|/(?:Users|home)/[^/\s'\"]+)",
+    re.IGNORECASE,
+)
+
+
+def scrub_secrets(text: str) -> tuple[str, int]:
+    """Scrub secret-like values from ``text``. Returns ``(scrubbed_text, count)``."""
+    if not text:
+        return text, 0
+    total = 0
+    out = text
+    for name, pattern in _SECRET_PATTERNS:
+        if name == "env_secret_assignment":
+            out, n = pattern.subn(lambda m: f"{m.group(1)}={m.group(2)}[REDACTED:{name}]{m.group(2)}", out)
+        elif name == "cli_secret_flag":
+            out, n = pattern.subn(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED:{name}]{m.group(2)}", out)
+        else:
+            out, n = pattern.subn(f"[REDACTED:{name}]", out)
+        total += n
+    return out, total
+
+
+def scrub_structure(value: Any) -> tuple[Any, int]:
+    """Recursively scrub secrets from strings inside JSON-like structures."""
+    if isinstance(value, str):
+        return scrub_secrets(value)
+    if isinstance(value, list):
+        total = 0
+        out = []
+        for item in value:
+            cleaned, n = scrub_structure(item)
+            out.append(cleaned)
+            total += n
+        return out, total
+    if isinstance(value, dict):
+        total = 0
+        out_dict: dict[str, Any] = {}
+        for k, v in value.items():
+            ck, nk = scrub_secrets(str(k)) if isinstance(k, str) else (k, 0)
+            cv, nv = scrub_structure(v)
+            out_dict[ck] = cv
+            total += nk + nv
+        return out_dict, total
+    return value, 0
+
+
+def redact_user_home(text: str) -> str:
+    """Replace machine-local user home prefixes with a portable placeholder."""
+    return _USER_HOME_RE.sub("<USER_HOME>", text)
+
+
+def is_within_repo(candidate: Path, repo_root: Path) -> bool:
+    """Return True iff ``candidate`` resolves inside ``repo_root``."""
+    try:
+        candidate.resolve().relative_to(repo_root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_git_dir(repo_root: Path) -> Path | None:
+    """Resolve the real ``.git`` directory (supports regular repos and worktrees)."""
+    dot_git = repo_root / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        content = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+        if content.startswith("gitdir:"):
+            raw = content.split(":", 1)[1].strip()
+            git_dir = Path(raw)
+            if not git_dir.is_absolute():
+                git_dir = (repo_root / git_dir).resolve()
+            # Worktree gitdirs live under <common>/worktrees/<name>; check common dir too.
+            commondir_file = git_dir / "commondir"
+            if commondir_file.is_file():
+                rel_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                common_dir = (git_dir / rel_common).resolve()
+                if common_dir.is_dir():
+                    return common_dir
+            return git_dir if git_dir.is_dir() else None
+    return None
+
+
+def ensure_git_info_exclude(
+    repo_root: Path,
+    patterns: Sequence[str] = DEFAULT_EXCLUDE_PATTERNS,
+) -> Path | None:
+    """Idempotently add hunter artifact patterns to ``.git/info/exclude``.
+
+    Never modifies tracked ``.gitignore``. Returns the exclude file path if the
+    directory is a git repository, else ``None``.
+    """
+    git_dir = _resolve_git_dir(repo_root)
+    if git_dir is None:
+        return None
+    exclude_path = git_dir / "info" / "exclude"
+    exclude_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = exclude_path.read_text(encoding="utf-8", errors="replace") if exclude_path.is_file() else ""
+    existing_lines = {line.strip() for line in existing.splitlines()}
+    to_add = [p for p in patterns if p.strip() and p.strip() not in existing_lines]
+    if to_add:
+        prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+        block = prefix + "\n".join(to_add) + "\n"
+        exclude_path.write_text(existing + block, encoding="utf-8")
+    return exclude_path
+
+
+def safe_write_json(
+    path: Path,
+    payload: Any,
+    *,
+    repo_root: Path | None = None,
+    scrub: bool = True,
+) -> tuple[Path, int]:
+    """Atomically write JSON after optional secret scrubbing and boundary check."""
+    target = path.resolve()
+    if repo_root is not None and not is_within_repo(target, repo_root):
+        raise ValueError(f"Refusing to write outside repo_root ({repo_root}): {target}")
+    redacted_count = 0
+    clean_payload = payload
+    if scrub:
+        clean_payload, redacted_count = scrub_structure(payload)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(clean_payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(serialized)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target, redacted_count

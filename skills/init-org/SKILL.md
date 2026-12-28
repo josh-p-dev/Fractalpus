@@ -20,6 +20,7 @@ fractalpus config                                         # inspect/update unifi
 fractalpus preset balanced
 fractalpus models set --l0 gemini-4-neon-xhigh --l1 gemini-helium-high --l2 gemini-helium-medium --l3 gemini-helium-medium --l3-subagent gemini-helium-low --worker gemini-helium-low
 ```
+**Flagship Defaults (`fractalpus.config.json`, Rev 80 Helium-First Lean `cruise`):** `L0=gemini-4-neon-xhigh` (`Gemini Neon (XHigh)` / `Orchestrator (Neon)`), `L1=gemini-helium-high`, `L2=gemini-helium-medium`, `L3=gemini-helium-medium`, `l3_subagent/worker/subagent=gemini-helium-low`, `#unlimited` parallelism (`null` across all tiers). **Banned:** `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`. `peer_sniper_enabled: false` (strictly opt-in with 1-pass cap).
 
 What Day-0 Awakening (`awaken_repo_day0`) automatically executes in `<3s`:
 1. **Clean `git status` BEFORE writing anything:** Calls `ensure_ops_git_excluded()` to append `.ops/` and capture patterns to `.git/info/exclude` so working trees stay 100% clean even in downstream repos where `.gitignore` is untouched.

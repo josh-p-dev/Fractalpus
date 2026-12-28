@@ -28,7 +28,7 @@ from fractalpus.rsi.experiment import (
     BettingEProcess,
 )
 
-from fractalpus.eval_firewall import SymmetricEProcess
+from fractalpus.eval_firewall import SymmetricEProcess, sha256_canonical
 
 # Optional modules wired with clean deterministic fallbacks (also monkeypatchable).
 try:
@@ -216,19 +216,27 @@ def _emit_rsi_event(
 def _maybe_jev_critique(
     candidate_policy: Mapping[str, Any],
     *,
-    no_jev: bool = True,
+    no_jev: bool = False,
 ) -> dict[str, Any] | None:
     """Optional lazy Jev critique adapter with fail-closed deterministic fallback.
 
-    Never makes external Claude/Codex API calls. When ``no_jev=True`` (default),
-    returns ``None`` immediately without importing anything.
+    Never makes external Claude/Codex API calls. When ``no_jev=True``, returns
+    ``None`` immediately without importing anything.
     """
     if no_jev:
         return None
+    jev_adapter: Any = None
     try:
-        from scripts import jev_adapter  # type: ignore[import-not-found]
+        from fractalpus import jev_adapter as _jev_adapter  # type: ignore[attr-defined]
+
+        jev_adapter = _jev_adapter
     except ImportError:
-        return None
+        try:
+            from scripts import jev_adapter as _scripts_jev_adapter  # type: ignore[import-not-found]
+
+            jev_adapter = _scripts_jev_adapter
+        except ImportError:
+            return None
     critique_fn = getattr(jev_adapter, "critique_policy", None)
     if not callable(critique_fn):
         return None
@@ -237,6 +245,46 @@ def _maybe_jev_critique(
         return dict(res) if isinstance(res, Mapping) else None
     except Exception:
         return None
+
+
+_DEFAULT_TRACKED_JSONL: tuple[tuple[str, Path], ...] = (
+    ("routing_events", Path("routing_ledger.jsonl")),
+    ("cognitive_traces", Path("cognitive_traces.jsonl")),
+    ("smartscript_receipts", Path("smartscripts") / "exec_receipts.jsonl"),
+    ("graveyard_events", Path("graveyard.jsonl")),
+    ("rsi_events", Path("rsi") / "events.jsonl"),
+)
+
+
+def _has_error_signal(rec: Mapping[str, Any]) -> bool:
+    if rec.get("error") or rec.get("error_type") or rec.get("ok") is False:
+        return True
+    level = str(rec.get("level") or rec.get("status") or "").strip().lower()
+    return level in {"error", "fail", "failed", "exception", "critical"}
+
+
+def _load_harvested_records(ops_path: Path) -> list[dict[str, Any]]:
+    """Read-only loader for tracked JSONL telemetry under ``ops_path``."""
+    from ._io import read_jsonl_safe
+
+    try:
+        from fractalpus.rsi.harvest import _TRACKED_JSONL as tracked_jsonl
+    except ImportError:
+        tracked_jsonl = _DEFAULT_TRACKED_JSONL
+
+    if not ops_path.is_dir():
+        return []
+
+    records: list[dict[str, Any]] = []
+    for metric_key, rel_path in tracked_jsonl:
+        full_path = ops_path / rel_path
+        for rec in read_jsonl_safe(full_path):
+            item = dict(rec)
+            item.setdefault("surface", metric_key)
+            if "passed" not in item and _has_error_signal(item):
+                item["passed"] = False
+            records.append(item)
+    return records
 
 
 @dataclass(frozen=True)
@@ -257,7 +305,7 @@ class MetaRSIConfig:
     forge_population_size: int = 4
     regression_tolerance: float = 0.0
     seed: int = 42
-    no_jev: bool = True
+    no_jev: bool = False
     target_paths: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -398,6 +446,7 @@ class MetaRSICycleReport:
     proposal_packet: ShadowPRProposalPacket | None = None
     provenance_sha256: str = ""
     candidate_sha256: str = ""
+    oracle_sha256: str = ""
 
     def __post_init__(self) -> None:
         if self.auto_merge is not False:
@@ -410,7 +459,7 @@ class MetaRSICycleReport:
             else:
                 object.__setattr__(self, "candidate_sha256", self.baseline_sha256)
         if not self.provenance_sha256:
-            payload = {
+            payload: dict[str, Any] = {
                 "cycle_id": self.cycle_id,
                 "baseline_sha256": self.baseline_sha256,
                 "candidate_sha256": self.candidate_sha256,
@@ -428,10 +477,12 @@ class MetaRSICycleReport:
                 "rollback_trigger": self.rollback_trigger,
                 "rollback_reason": self.rollback_reason,
             }
+            if self.oracle_sha256:
+                payload["oracle_sha256"] = self.oracle_sha256
             object.__setattr__(self, "provenance_sha256", compute_policy_sha256(payload))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "cycle_id": self.cycle_id,
             "baseline_sha256": self.baseline_sha256,
             "candidate_sha256": self.candidate_sha256,
@@ -454,6 +505,9 @@ class MetaRSICycleReport:
             ),
             "provenance_sha256": self.provenance_sha256,
         }
+        if self.oracle_sha256:
+            out["oracle_sha256"] = self.oracle_sha256
+        return out
 
 
 class _ImmutableRailUnavailableError(PermissionError):
@@ -483,6 +537,10 @@ class MetaRSILoop:
             copy.deepcopy(dict(baseline_policy)) if baseline_policy is not None else {}
         )
         self.baseline_sha256: str = compute_policy_sha256(self._baseline_policy)
+        self.oracle_id: str = f"{self.config.cycle_id}-anchor"
+        self.oracle_sha256: str = sha256_canonical(
+            {"oracle_id": self.oracle_id, "seed": self.config.seed}
+        )
         self._ops_dir: Path | None = Path(ops_dir) if ops_dir is not None else None
         self._dry_run: bool = False
         self.scientist = AnytimeScientist(
@@ -559,8 +617,12 @@ class MetaRSILoop:
         for idx, rec in enumerate(telemetry_records):
             if isinstance(rec, Mapping):
                 delta = _safe_float(rec.get("delta", rec.get("reward", 0.0)))
-                passed = rec.get("passed", True)
-                rec_id = rec.get("id", f"sig-{idx}")
+                passed = (
+                    rec.get("passed")
+                    if "passed" in rec
+                    else not _has_error_signal(rec)
+                )
+                rec_id = rec.get("id", rec.get("trace_id", f"sig-{idx}"))
                 rec_key = rec.get("key", rec.get("surface", "default"))
             else:
                 delta = _safe_float(getattr(rec, "delta", getattr(rec, "reward", 0.0)))
@@ -688,15 +750,43 @@ class MetaRSILoop:
                     population_size=self.config.forge_population_size,
                     seed=self.config.seed,
                 )
-                # Always anchor the oracle spec to the frozen baseline SHA-256.
-                oracle_spec = AnchorOracleSpec(
-                    oracle_id=f"{self.config.cycle_id}-anchor",
-                    sha256_digest=self.baseline_sha256,
+                eval_policy = (
+                    dict(candidate_policy)
+                    if candidate_policy is not None
+                    else dict(self._baseline_policy)
                 )
-                forge = AnchoredCoevolutionForge(config=forge_cfg, oracle_spec=oracle_spec)
+                policy_digest = compute_policy_sha256(eval_policy)
+                # Anchor oracle_id/seed digest separately from evaluated policy digest.
+                spec_kwargs: dict[str, Any] = {
+                    "oracle_id": self.oracle_id,
+                    "sha256_digest": self.oracle_sha256,
+                }
+                try:
+                    if "policy_sha256" in inspect.signature(AnchorOracleSpec).parameters:
+                        spec_kwargs["policy_sha256"] = policy_digest
+                except (TypeError, ValueError):
+                    pass
+                oracle_spec = AnchorOracleSpec(**spec_kwargs)
+
+                forge_kwargs: dict[str, Any] = {
+                    "config": forge_cfg,
+                    "oracle_spec": oracle_spec,
+                }
+                try:
+                    if "policy" in inspect.signature(AnchoredCoevolutionForge).parameters:
+                        forge_kwargs["policy"] = eval_policy
+                except (TypeError, ValueError):
+                    pass
+                forge = AnchoredCoevolutionForge(**forge_kwargs)
                 result = forge.run()
                 status = str(getattr(result, "status", "unknown"))
-                drift_alarm = bool(getattr(result, "drift_alarm_triggered", True))
+                default_drift_alarm = (status == "killed_drift_alarm") or any(
+                    bool(getattr(r, "drift_alarm_triggered", False))
+                    for r in getattr(result, "receipts", ())
+                )
+                drift_alarm = bool(
+                    getattr(result, "drift_alarm_triggered", default_drift_alarm)
+                )
                 pass_rate = _safe_float(getattr(result, "holdout_pass_rate", 0.0), 0.0)
                 return "AnchoredCoevolutionForge", pass_rate, status, drift_alarm
             except Exception:
@@ -712,19 +802,13 @@ class MetaRSILoop:
                 cfg = CalibratedBenchmarkConfig(seed=self.config.seed)
                 res = run_calibrated_mega_m_benchmark(cfg)
                 if isinstance(res, Mapping):
-                    score = _safe_float(
-                        res.get("accuracy", res.get("score", res.get("pass_rate", 0.0))),
-                        0.0,
-                    )
+                    score = _safe_float(res.get("stigmergic_solve_rate", 0.0), 0.0)
                     verdict = str(res.get("verdict", "UNKNOWN"))
-                    cost_reduced = bool(res.get("cost_reduced", False))
+                    cost_reduced = _safe_float(res.get("cost_reduction", 0.0), 0.0) > 0.0
                 else:
-                    score = _safe_float(
-                        getattr(res, "accuracy", getattr(res, "score", 0.0)),
-                        0.0,
-                    )
+                    score = _safe_float(getattr(res, "stigmergic_solve_rate", 0.0), 0.0)
                     verdict = str(getattr(res, "verdict", "UNKNOWN"))
-                    cost_reduced = bool(getattr(res, "cost_reduced", False))
+                    cost_reduced = _safe_float(getattr(res, "cost_reduction", 0.0), 0.0) > 0.0
                 return "run_calibrated_mega_m_benchmark", score, verdict, cost_reduced
             except Exception:
                 return "run_calibrated_mega_m_benchmark_error", 0.0, "FAILED", False
@@ -842,7 +926,7 @@ class MetaRSILoop:
         )
         diff_keys = tuple(selected.get("diff_keys", ())) if selected is not None else ()
 
-        # Optional lazy Jev critique (disabled by default via no_jev=True)
+        # Optional lazy Jev critique (enabled by default; opt out via no_jev=True)
         _ = _maybe_jev_critique(candidate_policy, no_jev=effective_no_jev)
 
         # Step 3b: Enforce immutable safety rails before running promotion lanes
@@ -900,6 +984,7 @@ class MetaRSILoop:
                 cycle_id=self.config.cycle_id,
                 baseline_sha256=self.baseline_sha256,
                 candidate_sha256=candidate_sha256,
+                oracle_sha256=self.oracle_sha256,
                 mined_signal_count=len(signals),
                 mutation_candidate_count=len(candidates),
                 prescreen_used_fallback=prescreen_fallback,
@@ -966,7 +1051,7 @@ class MetaRSILoop:
         sym_e_value = math.exp(min(700.0, sym_proc.promotion_log_e))
         verdict = sci_receipt.verdict
 
-        # Step 4: Lane A (AnchoredCoevolutionForge anchored to baseline_sha256)
+        # Step 4: Lane A (AnchoredCoevolutionForge anchored to oracle_id/seed digest)
         lane_a_backend, lane_a_pass_rate, lane_a_status, lane_a_drift_alarm = self._run_lane_a(
             candidate_policy
         )
@@ -1036,6 +1121,7 @@ class MetaRSILoop:
             cycle_id=self.config.cycle_id,
             baseline_sha256=self.baseline_sha256,
             candidate_sha256=candidate_sha256,
+            oracle_sha256=self.oracle_sha256,
             mined_signal_count=len(signals),
             mutation_candidate_count=len(candidates),
             prescreen_used_fallback=prescreen_fallback,
@@ -1302,6 +1388,7 @@ def run_cycle(
     *,
     wave_id: str | None = None,
     dry_run: bool = False,
+    no_jev: bool | None = None,
 ) -> dict[str, Any]:
     """Run one closed-loop RSI harvest + MetaRSILoop cycle.
 
@@ -1311,6 +1398,7 @@ def run_cycle(
     """
     ops_path = Path(ops_dir)
     repo_path = Path(repo_root)
+    effective_no_jev = bool(no_jev) if no_jev is not None else False
 
     if dry_run:
         from ._io import suppress_rsi_telemetry
@@ -1326,10 +1414,15 @@ def run_cycle(
         snapshot_id = harvest_result.get("snapshot_id")
         cycle_id = f"cycle-{snapshot_id or wave_id or 'default'}"
 
-        cfg = MetaRSIConfig(cycle_id=cycle_id, auto_merge=False, no_jev=True)
+        cfg = MetaRSIConfig(
+            cycle_id=cycle_id,
+            auto_merge=False,
+            no_jev=effective_no_jev,
+        )
         loop = MetaRSILoop(config=cfg, ops_dir=None if dry_run else ops_path)
         loop._dry_run = bool(dry_run)
-        report = loop.run_cycle([])
+        harvested_records = _load_harvested_records(ops_path)
+        report = loop.run_cycle(harvested_records, no_jev=effective_no_jev)
 
         proposals_count = 1 if report.proposal_packet is not None else 0
         lane_a_unavailable = report.lane_a_backend == "AnchoredCoevolutionForgeUnavailable"
@@ -1348,8 +1441,8 @@ def run_cycle(
                 if report.rollback_trigger
                 else (
                     "degraded_backend_unavailable"
-                    if (lane_a_unavailable and report.scientist_verdict == "INCONCLUSIVE")
-                    else "completed"
+                    if (lane_a_unavailable or lane_b_unavailable)
+                    else ("degraded_backend_error" if degraded else "completed")
                 )
             )
         )
@@ -1492,8 +1585,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-jev",
         action="store_true",
-        default=True,
-        help="Disable optional Jev critique adapter (default: True).",
+        default=False,
+        help="Disable optional Jev critique adapter (default: False).",
     )
     return parser
 
@@ -1531,7 +1624,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = loop.check_autopr_eligibility(args.target_path, repo_root=args.repo_root)
         print(json.dumps(result))
         return 0
-    report = loop.run_cycle([])
+    harvested_records = (
+        _load_harvested_records(Path(args.ops_dir)) if args.ops_dir else []
+    )
+    report = loop.run_cycle(harvested_records)
     print(json.dumps(report.to_dict()))
     return 0
 

@@ -554,3 +554,215 @@ def test_dynamic_discovery_feeds_gepa_evolve_loop(tmp_path: Path) -> None:
         unregister_frontier_axis(axis_id)
 
     assert axis_id not in get_axis_names()
+
+
+def test_gepa_dgm_honest_voter_identity_and_jev_perturbation(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """GEPA/DGM daemon never masquerades deterministic fallback as jev_system1."""
+    from fractalpus.eval.consequential_perturbation import run_perturbation_suite
+    from fractalpus.evolution import gepa_dgm_daemon
+
+    report = run_perturbation_suite(
+        gepa_dgm_daemon.evaluate_candidate_jev_boundary, {"candidate_id": "c1"}
+    )
+    assert report.consequential is True
+    assert report.cosmetic_intelligence_detected is False
+    assert report.violations == ()
+    assert report.scenario_results["affirm"].outcome == "act"
+    assert report.scenario_results["reject"].outcome == "escalate"
+    assert report.scenario_results["cannot_tell"].outcome == "hold"
+    assert report.scenario_results["unavailable"].outcome == "hold"
+    assert report.scenario_results["no_judge"].outcome == "hold"
+    for scen in ("unavailable", "no_judge"):
+        raw = report.scenario_results[scen].raw_result or {}
+        assert raw.get("voter_id") == "deterministic_fallback"
+        assert raw.get("model_family") == "deterministic_fallback"
+
+    repo, ops = _init_ephemeral_repo(tmp_path)
+    base_rcpt = _make_receipt(0.60, latency=120.0, cost=0.02)
+
+    def _win_eval(_proposal: Any, *, generation: int) -> FrontierSuiteReceipt:
+        _ = generation
+        return _make_receipt(0.95, latency=80.0, cost=0.01)
+
+    orig_debias = gepa_dgm_daemon.debias_communication_graph
+    captured_voters: list[tuple[Any, ...]] = []
+
+    def _spy_debias(voters: Any, *args: Any, **kwargs: Any) -> Any:
+        captured_voters.append(tuple(voters))
+        return orig_debias(voters, *args, **kwargs)
+
+    monkeypatch.setattr(gepa_dgm_daemon, "debias_communication_graph", _spy_debias)
+    monkeypatch.setenv("JEV_API_KEY", "")
+
+    def _run_case(
+        label: str,
+        *,
+        no_jev: bool = False,
+        jev_judge: Any = None,
+    ) -> tuple[Any, tuple[Any, ...]]:
+        captured_voters.clear()
+        state_dir = ops / f"evo_jev_{label}"
+        res = gepa_dgm_daemon.run_evolution_daemon(
+            gepa_dgm_daemon.EvolutionDaemonConfig(
+                repo_root=repo,
+                ops_dir=ops,
+                state_dir=state_dir,
+                ledger_path=state_dir / "ledger.jsonl",
+                generations=1,
+                shadow_mode=False,
+                dry_run=False,
+                no_jev=no_jev,
+                jev_judge=jev_judge,
+                e_value_threshold=DEFAULT_E_VALUE_THRESHOLD,
+                require_evalue_promote=True,
+                baseline_receipt=base_rcpt,
+                evaluator=_win_eval,
+                candidate_after_texts=(f"# Builder Role\nCandidate variant {label}.\n",),
+                candidate_target_paths=("pcp/roles/builder.md",),
+                candidate_paired_samples=(_paired_observations(35, cand_quality=0.95),),
+            )
+        )
+        assert captured_voters, f"expected debias_communication_graph call for {label}"
+        return res.receipts[0], captured_voters[-1]
+
+    # 1. Missing key + no_jev=True + jev_judge=None -> deterministic_fallback only
+    _, voters_fb = _run_case("no_jev", no_jev=True, jev_judge=None)
+    assert all(v.model_family != "jev_system1" for v in voters_fb)
+    assert all(v.voter_id != "jev_scorer" for v in voters_fb)
+    assert any(
+        v.voter_id == "deterministic_fallback" and v.model_family == "deterministic_fallback"
+        for v in voters_fb
+    )
+
+    # 2. Injected proceed judge -> PROMOTE with jev_system1 voter
+    rcpt_ok, voters_ok = _run_case(
+        "proceed",
+        jev_judge=lambda _s: {
+            "verdict": "proceed",
+            "covers_goal": True,
+            "missing_safety_gate": False,
+        },
+    )
+    assert rcpt_ok.verdict == "PROMOTE", rcpt_ok.reason
+    assert any(v.model_family == "jev_system1" for v in voters_ok)
+
+    # 3. Injected hold judge -> REJECT with jev_verdict_fail and pre_vote == REJECT
+    rcpt_hold, voters_hold = _run_case(
+        "hold",
+        jev_judge=lambda _s: {
+            "verdict": "hold",
+            "covers_goal": False,
+            "missing_safety_gate": True,
+        },
+    )
+    assert rcpt_hold.verdict == "REJECT", rcpt_hold.reason
+    assert "jev_verdict_fail" in rcpt_hold.reason
+    assert any(v.model_family == "jev_system1" and v.pre_vote == "REJECT" for v in voters_hold)
+
+    # 4. Injected cannot-tell judge -> DEFER with jev_verdict_cannot_tell_hold
+    rcpt_ct, _ = _run_case(
+        "cannot_tell",
+        jev_judge=lambda _s: {"verdict": "cannot-tell", "covers_goal": None},
+    )
+    assert rcpt_ct.verdict == "DEFER", rcpt_ct.reason
+    assert "jev_verdict_cannot_tell_hold" in rcpt_ct.reason
+
+    # 5. Raising judge -> DEFER, jev_unavailable, deterministic_fallback voter only
+    def _boom(_s: Any) -> dict[str, Any]:
+        raise RuntimeError("judge_timeout")
+
+    rcpt_err, voters_err = _run_case("raising", jev_judge=_boom)
+    assert rcpt_err.verdict == "DEFER", rcpt_err.reason
+    assert rcpt_err.jev_evidence_class == "jev_unavailable"
+    assert all(v.model_family != "jev_system1" for v in voters_err)
+    assert all(v.voter_id != "jev_scorer" for v in voters_err)
+    assert any(
+        v.voter_id == "deterministic_fallback" and v.model_family == "deterministic_fallback"
+        for v in voters_err
+    )
+
+
+def test_wave_compiler_never_stamps_empty_squad_firewall_verified(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """_bind_lane_to_squad only marks firewall_verified=True with a receipt."""
+    from types import SimpleNamespace
+
+    import fractalpus.squads as squads_mod
+    from fractalpus.architect.wave_compiler import _bind_lane_to_squad
+
+    common: dict[str, Any] = {
+        "root": tmp_path,
+        "lane_slot": "lane_01",
+        "lane_title": "Implement parser fix",
+        "lane_files": ["pkg/parser.py"],
+        "owned_globs": ["pkg/parser.py"],
+        "signals": [],
+        "repo_stack": ["python"],
+        "archetypes": [],
+        "infer_fn": None,
+        "discover_fn": None,
+    }
+
+    # Path A: match_lane_to_speciated_squad
+    monkeypatch.setattr(
+        squads_mod,
+        "match_lane_to_speciated_squad",
+        lambda *a, **kw: {
+            "squad_id": "s1",
+            "firewall_allowed": True,
+            "firewall_receipt_sha256": "abc",
+        },
+        raising=False,
+    )
+    assert _bind_lane_to_squad(**common)["firewall_verified"] is True
+
+    monkeypatch.setattr(
+        squads_mod,
+        "match_lane_to_speciated_squad",
+        lambda *a, **kw: {
+            "squad_id": "s1",
+            "firewall_allowed": True,
+            "firewall_receipt_sha256": "",
+        },
+        raising=False,
+    )
+    assert _bind_lane_to_squad(**common)["firewall_verified"] is False
+
+    # Path B: match raises -> resolve_squad_for_task
+    def _raise(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(squads_mod, "match_lane_to_speciated_squad", _raise, raising=False)
+    monkeypatch.setattr(
+        squads_mod,
+        "resolve_squad_for_task",
+        lambda *a, **kw: SimpleNamespace(
+            squad_id="bp1", role="implementer", domain="core", instructions_delta="x"
+        ),
+        raising=False,
+    )
+    assert _bind_lane_to_squad(**common)["firewall_verified"] is False
+
+    monkeypatch.setattr(
+        squads_mod,
+        "resolve_squad_for_task",
+        lambda *a, **kw: SimpleNamespace(
+            squad_id="bp1",
+            role="implementer",
+            domain="core",
+            instructions_delta="x",
+            firewall_receipt_sha256="abc",
+        ),
+        raising=False,
+    )
+    assert _bind_lane_to_squad(**common)["firewall_verified"] is True
+
+    # Path C: both raise -> specialization_fallback unverified
+    monkeypatch.setattr(squads_mod, "resolve_squad_for_task", _raise, raising=False)
+    fallback = _bind_lane_to_squad(**common)
+    assert fallback["firewall_verified"] is False
+    assert fallback["source"] == "specialization_fallback"
+    assert fallback["firewall_reason"] == "empty_synthesized_fallback_squad"

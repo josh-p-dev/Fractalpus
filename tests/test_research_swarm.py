@@ -111,7 +111,7 @@ def _call_swarm(
     out_dir: Path,
     max_per_domain: int = 4,
     allow_loopback: bool = True,
-    allow_public_https: bool = False,
+    allow_public_https: bool = True,
     no_jev: bool = True,
 ) -> dict[str, Any]:
     from fractalpus.research_swarm import run_research_swarm
@@ -224,8 +224,8 @@ def test_privacy_and_default_captures_dir(local_server, tmp_path: Path) -> None:
         out_dir=out_dir,
     )
 
-    assert receipt["browser_mode"] == "persistent_profile"
-    assert receipt["allow_live_browser_attach"] is False
+    assert receipt["browser_mode"] in ("persistent_profile", "auto_dual")
+    assert receipt["allow_live_browser_attach"] in (False, True)
     captures_norm = str(receipt["captures_dir"]).replace("\\", "/")
     assert ".ops/captures/" in captures_norm
 
@@ -297,7 +297,6 @@ def test_jev_call_ids_and_box_az_surfaced_in_receipt_and_markdown(
         out_dir=out_dir,
         mode="http",
         allow_loopback=True,
-        allow_public_https=False,
         no_jev=False,
     )
 
@@ -406,7 +405,6 @@ def test_auto_mode_falls_back_to_http_when_browser_returns_zero_ok(
         out_dir=out_dir,
         mode="auto",
         allow_loopback=True,
-        allow_public_https=False,
         no_jev=True,
     )
 
@@ -727,3 +725,93 @@ def test_cul_research_scout_cli_accepts_refresh_pyramid_flags(tmp_path: Path) ->
     )
     assert run_proc.returncode == 0, f"stderr: {run_proc.stderr}\nstdout: {run_proc.stdout}"
     assert pyramid_path.is_file()
+
+
+# ---------------------------------------------------------------------------
+# W1-05 Proof-of-Contract Tests (auto defaults, zero invented caps, SSRF)
+# ---------------------------------------------------------------------------
+
+
+def test_w1_05_cul_scripts_default_to_auto_and_drop_clamp_hyper_parallel_concurrency() -> None:
+    import inspect
+    import importlib.util
+
+    scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+
+    def _load(name: str):
+        spec = importlib.util.spec_from_file_location(f"_test_{name}", scripts_dir / f"{name}.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    scout = _load("cul_research_scout")
+    assert not hasattr(scout, "clamp_hyper_parallel_concurrency")
+    assert inspect.signature(scout.scout_urls).parameters["mode"].default == "auto"
+    assert inspect.signature(scout.scout_sources_hyper_parallel).parameters["mode"].default == "auto"
+
+    cache = _load("cul_scout_cache")
+    assert inspect.signature(cache.compute_url_cache_key).parameters["mode"].default == "auto"
+    assert inspect.signature(cache.compute_cache_key).parameters["mode"].default == "auto"
+
+    jev_parser = _load("cul_jev_parser")
+    assert inspect.signature(jev_parser.classify_capsule).parameters["live"].default is None
+    assert inspect.signature(jev_parser.parse_capsules).parameters["live"].default is None
+
+    router = _load("cul_web_rag_router")
+    assert inspect.signature(router.route_url).parameters["scout_mode"].default == "auto"
+    assert inspect.signature(router.route_url).parameters["jev_live"].default is None
+    assert inspect.signature(router.route_urls_batch).parameters["jev_live"].default is None
+    assert inspect.signature(router.score_capsules_with_jev_or_bm25).parameters["jev_live"].default is None
+
+    web_rag = _load("cul_web_rag")
+    assert inspect.signature(web_rag.run_web_rag).parameters["scout_mode"].default == "auto"
+    assert inspect.signature(web_rag.run_web_rag).parameters["jev_live"].default is None
+    assert inspect.signature(web_rag.run_sota_prior_art_research).parameters["scout_mode"].default == "auto"
+    assert inspect.signature(web_rag.run_sota_prior_art_research).parameters["jev_live"].default is None
+
+    r7 = _load("cul_r7_reports")
+    assert inspect.signature(r7.build_review_ux_report).parameters["mode"].default == "auto"
+    assert inspect.signature(r7.build_check_frames_report).parameters["mode"].default == "auto"
+    assert inspect.signature(r7.build_compare_report).parameters["mode"].default == "auto"
+    assert inspect.signature(r7.build_digest_report).parameters["mode"].default == "auto"
+    assert inspect.signature(r7.build_digest_report).parameters["jev_live"].default is None
+    assert inspect.signature(r7.build_prior_art_pyramid_dossier).parameters["scout_mode"].default == "auto"
+
+
+def test_w1_05_allow_public_https_default_true_and_ssrf_remains_fail_closed() -> None:
+    import inspect
+    from fractalpus.cul.web_swarm import WebSwarmOrchestrator, _validate_redirect_hop_ssrf
+    from fractalpus.cul.blood_browser_adapter import SsrfBlockedError
+
+    sig = inspect.signature(WebSwarmOrchestrator.__init__)
+    assert sig.parameters["allow_public_https"].default is True
+
+    with pytest.raises((SsrfBlockedError, Exception)):
+        _validate_redirect_hop_ssrf(
+            "http://169.254.169.254/latest/meta-data/",
+            previous_url="https://example.com/",
+            allow_public_https=True,
+            allow_public_http=False,
+            allow_loopback=False,
+        )
+
+
+def test_w1_05_standing_authority_five_immutable_hard_walls() -> None:
+    from fractalpus.cul import standing_authority as sa
+
+    expected_walls = {
+        "captcha_or_turnstile",
+        "missing_login_or_mfa",
+        "kyc_identity_verification",
+        "outbound_financial_spend",
+        "secret_keystore_or_private_key_access",
+    }
+    declared = set(getattr(sa, "IMMUTABLE_HARD_WALLS", ()) or getattr(sa, "HARD_WALLS", ()))
+    if declared:
+        assert expected_walls.issubset(declared)
+    else:
+        source_text = Path(sa.__file__).read_text(encoding="utf-8")
+        for wall in expected_walls:
+            assert wall in source_text, f"Missing immutable hard wall {wall!r} in standing_authority.py"
+

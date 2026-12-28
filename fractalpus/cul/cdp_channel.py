@@ -890,9 +890,11 @@ def validate_public_web_origin(
 class TargetAllowlist:
     """Fail-closed allowlist for CDP origins and target IDs.
 
-    By default, an empty allowlist denies all origins. Explicit ``allow_all_origins``,
-    ``allow_public_https``, or ``allow_public_http`` must be passed to opt out of
-    strict explicit-origin filtering.
+    By default, an empty allowlist allows validated public HTTPS origins while
+    still blocking private, loopback, link-local, and metadata IPs. Explicit
+    ``allow_all_origins``, ``allow_public_http``, or ``allow_loopback`` must be
+    passed to relax further; set ``allow_public_https=False`` for strict
+    explicit-origin filtering.
     """
 
     def __init__(
@@ -901,7 +903,7 @@ class TargetAllowlist:
         allowed_target_ids: Iterable[str] | None = None,
         *,
         allow_all_origins: bool = False,
-        allow_public_https: bool = False,
+        allow_public_https: bool = True,
         allow_public_http: bool = False,
         allow_loopback: bool = False,
         dns_resolver: Callable[[str], Sequence[str]] | None = None,

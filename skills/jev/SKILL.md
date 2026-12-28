@@ -3,19 +3,18 @@ name: jev
 description: Build, lint, and optimize Jev 1.16.0 LTSafe System-One packs (noul, choice, score, box) with calibrated probabilities, multimodal images, and anti-jaggedness craft.
 ---
 
-# Jev 1.16.0 LTSafe — Agent-Native System-One Skill
+# `/jev` — Agent-Native Jev 1.16.0 LTSafe System-One Mastery
 
-> **Model:** `jev-1.16.0` (LTSafe through `2028-12-16`) · **API:** `https://api.typesafe.ai/v1/systemone`
+> **Model:** `jev-1.16.0` (LTSafe through `2028-12-16`) · **Hosted API:** `https://api.typesafe.ai/v1/systemone` (paid hosted HTTPS service — **never** local, in-process, or `$0` execution)
 > **Pricing:** **`$0.021 / 1M` input tokens** (50% promo through **`2026-12-31 UTC`**), **`$0.042 / 1M` input tokens** standard from `2027-01-01 UTC`, **`$0` free output tokens**.
 > **Context:** `64k` / `32k` default; `262k` long-context via `TypeSafe-Danger-Zone-Long-Context: true`.
 > **Primitives:** `noul` · `choice` · `score` · `box` · **Modalities:** Text + Images (`280–1568 px`/side, `<= 16 MiB/file`, `<= 32 MiB` total, `TypeSafe-Danger-Zone-Images: true`).
 
-## Progressive Disclosure — Vendored Reference Docs
-
+## 1. Progressive Disclosure — Vendored Reference Docs
 MIT-licensed TypeSafe AI documentation vendored in [`docs/reference/jev/`](../../docs/reference/jev/README.md) ([`LICENSE-typesafe.txt`](../../docs/reference/jev/LICENSE-typesafe.txt)):
 
 | Reference | When to read |
-|---|---|
+| :--- | :--- |
 | [`docs/reference/jev/README.md`](../../docs/reference/jev/README.md) | 60-second Jev 1.16 cheat sheet and routing table |
 | [`docs/reference/jev/api-reference.md`](../../docs/reference/jev/api-reference.md) | Endpoints, auth, Danger-Zone headers, multipart vs base64, gzip/zstd, pricing, rate limits |
 | [`docs/reference/jev/primitives-and-confidence.md`](../../docs/reference/jev/primitives-and-confidence.md) | Exact `noul`/`choice`/`score`/`box` schemas, confidence math, probability vs confidence gating |
@@ -26,42 +25,69 @@ MIT-licensed TypeSafe AI documentation vendored in [`docs/reference/jev/`](../..
 | [`docs/reference/jev/vision-search-playbook.md`](../../docs/reference/jev/vision-search-playbook.md) | Images-in-Criteria `Choice`, Single-Request `Noul` fan-out, Hierarchical Tile Beam Search |
 | [`docs/reference/jev/llms.txt`](../../docs/reference/jev/llms.txt) | Full upstream `docs.typesafe.ai` page index |
 
-## Core Architecture Law: LLM Proposes · Jev Judges · Blood S0 Counts/Verifies
+## 2. Rev 82 Autonomic Brain & Core Law: LLM Proposes · Jev Judges · Blood S0 Counts/Verifies
+- **Rev 82 Autonomic Triggering (Zero Babysitting):** Hosted `jev-1.16.0` S1 gates fire autonomously at runtime/wave/tool boundaries (hooks, routing, PR triage, visual QA, 7-Noul sandbag inquisition, and `SS-09..SS-11` CI audits) paired with **Blood S0** pre-filtering/counting and **`$0.02/1M` DeepSeek `:floor` S2** proposals/escalations — never waiting on a shelf for a human `/jev` command.
+1. **LLM / parser / CV proposes** candidates deterministically or via uncapped embedded OpenRouter `:floor` S2 (`fractalpus intel` / `HyperSquadRunner`).
+2. **Hosted `jev-1.16.0` judges** narrow, atomic questions batched in parallel over shared `state` (paying for `state` once) and returns RLCD-calibrated probabilities.
+3. **Blood S0 / Python code counts, thresholds, permutes, and verifies** all arithmetic, dates, geometry, and side effects.
 
-Jev is a **System-One perceptual/semantic classifier**, not a generative chatbot:
-1. **LLM / parser / CV proposes** candidates deterministically or generatively.
-2. **Jev judges** narrow, atomic questions in parallel over shared `state` (paying for `state` once) and returns RLCD-calibrated probabilities.
-3. **Blood S0 / Python code counts, compares, thresholds, and verifies** all arithmetic, dates, geometry, and side effects.
+### Exact Wire & Adapter Contract (Zero HTTP-422 Drift!)
+- **`noul`:** Positive phrasing (`true` = yes), concrete `false` situation (never `"not true"`), no separate `confidence` field (`abs(2 * p - 1)` if needed).
+- **`choice` (CRITICAL):** **REQUIRES a non-empty `criteria` mapping** (`1 <= len(criteria) <= 255`, descriptive semantic option keys — NEVER omit `criteria` or pass bare `A`/`B` positional labels!) and returns a **singular `decision.answer`** object (`{"type": "choice", "choice": "<key>", "confidence": ..., "probabilities": {...}}`). Always pair with a companion `noul` when target may be absent, and cyclically permute option order (`fractalpus jev-craft permute`) to kill option-order bias.
+- **`score`:** `1–10` ordered, independently interpretable concrete levels (no `"worse than previous"`); inspect full `probabilities` distribution, not just expected value.
+- **`box`:** Takes **no `criteria`**; always pair with a companion `noul` in the same request.
 
-## The 9 Documented Jaggedness Failure Modes (Distilled)
+## 3. Mandatory 3-Outcome (`act`/`escalate`/`hold`) Gates & `SS-09..SS-11` Testing
+- **BAN Blind `0.5` Binary Cutoffs:** Every consequential Jev gate MUST emit **3 calibrated outcomes**:
+  - **`act`** (high calibrated certainty, e.g. `ConformalGate` `p >= 0.80`): execute autonomous action.
+  - **`escalate`** (uncertain band, e.g. `0.40 < p < 0.80`): escalate to embedded OpenRouter `:floor` S2, frontier agent, or human.
+  - **`hold`** (low calibrated certainty, e.g. `p <= 0.40`): block/reject safely.
+- **Perturbation Testing (`SS-09..SS-11`) Is Mandatory:** Before shipping any Jev pack or intelligent gate, run:
+  ```bash
+  fractalpus perturbation audit --input pack.json --json
+  fractalpus perturbation audit --repo . --json
+  fractalpus perturbation scoreboard --repo . --format markdown
+  ```
+  - **`SS-09` (Polarity Flip):** Inverting ground-truth evidence must flip calibrated probabilities (catches cosmetic pass-throughs and ignored `state`).
+  - **`SS-10` (Cyclic Choice Permutation):** Rotating `choice` `criteria` order must stay within probability drift tolerance.
+  - **`SS-11` (Non-Degenerate 3-Outcome + SS-31 Credit):** All three bands (`act` / `escalate` / `hold`) must be genuinely reachable and earn evidence-backed effectiveness credit.
 
-1. **Literal reading:** Jev answers the exact words written, not unstated intent. Specify explicit boundary cases (`what` / `not_for`) and split interpretive leaps into 2 literal questions combined in code.
-2. **Math, counting & numbers:** Never ask Jev to count items/characters, do arithmetic, or compare RGB/hex proximity. **Code counts.** For semantic counts, use **single-request `Noul` fan-out** (one `noul` per item in one request) and sum `noul > threshold` in code.
-3. **Date & time comparison:** Dates are read as text, not ordered quantities. Extract components with closed-set `Choice` questions; **code compares dates**.
-4. **Indirection / multi-hop:** Avoid double negatives and System-2 chains. Point directly at backticked state paths and decompose into atomic System-1 steps orchestrated in code.
-5. **Large irrelevant state (context rot):** Unrelated details distract even inside `64k`/`262k`. **Pre-crop and pre-filter `state` in code** before sending.
-6. **Adversarial content:** `state` is not treated as hostile by default. Write explicit criteria and test adversarial/target-absent controls.
-7. **Contradictory instructions & criteria:** Never invert a `Noul` so `true` means `"no"`. Always **align `true` = yes**.
-8. **Choice option order bias:** Jev can lean toward options listed earlier in `criteria`. Use **cyclic `Choice` option permutation** across parallel views and average probabilities.
-9. **Generation:** Jev does not generate prose or code. **LLM proposes + Jev judges + Blood S0 counts/verifies.**
+## 4. Live-Auto Default, Honest Hosted Receipts & Vision Provenance (Bucket-A)
+- **Live-Auto by Default (Zero Offline Cosplay!):** Whenever configured (`/setup-keys` / `JEV_API_KEY`), invoke hosted `jev-1.16.0` live automatically. **NEVER** silently substitute a deterministic fallback or mock stub and label it `jev_system1` or `live_verified`. If keys or network are unavailable, explicitly tag `deterministic_fallback` / degraded.
+- **Tamper-Evident Receipt Ledger (`.ops/jev_receipts.jsonl`):** Every live call appends a hash-chained receipt (`answered_model`, `call_id`, `input_tokens`, `latency_ms`, `cost_provenance: "hosted_api_receipt"`), verified via `fractalpus.jev_receipts.verify_receipt_chain` and `fractalpus capabilities --verify-live`.
+- **Vision Provenance & Privacy Compliance:** Every multimodal vision call enforces `validate_capture_provenance` (`repo_static_asset` vs private desktop/browser capture) and `mask_sensitive_image_rects` before egress. Real captures stay strictly private under `.ops/captures/` (excluded from git; never committed or published).
 
-## Composable CLI Advisor (`fractalpus jev-craft`)
+## 5. The 9 Documented Jaggedness Failure Modes (Distilled)
+1. **Literal reading:** Write explicit `what` / `not_for` boundaries; split interpretive leaps into 2 literal questions combined in code.
+2. **Math, counting & numbers:** **Code counts.** For semantic counts, use single-request `noul` fan-out and sum `noul > threshold` in code.
+3. **Date & time comparison:** Extract components with closed-set `choice`; **code compares dates**.
+4. **Indirection / multi-hop:** No double negatives or S2 chains; reference backticked `state` paths directly.
+5. **Large irrelevant `state` (context rot):** Pre-crop and pre-filter `state` in code before sending.
+6. **Adversarial content:** Write explicit criteria and test target-absent/adversarial controls.
+7. **Contradictory instructions & criteria:** Never invert a `noul` so `true` means `"no"`; always align `true` = yes.
+8. **Choice option order bias:** Use cyclic `choice` permutation (`fractalpus jev-craft permute`) and average probabilities.
+9. **Generation:** Jev never generates prose or code — **LLM proposes + Jev judges + Blood S0 counts/verifies**.
 
-Run the deterministic Jev 1.16.0 craft advisor from any shell or pipeline:
-
+## 6. Composable CLI & Cross-Organism Wiring
 ```bash
-# Lint a Jev pack JSON for all jaggedness traps (stdin or file)
+# Lint pack JSON for all 9 jaggedness traps
 fractalpus jev-craft lint --input pack.json --json
 
 # Generate cyclic Choice option permutations to eliminate order bias
 fractalpus jev-craft permute --input choice_question.json --json
 
-# Match canonical Jev 1.16.0 architecture patterns for a task
+# Recommend canonical Jev 1.16.0 patterns or design a starter pack
 fractalpus jev-craft patterns --task "count defects across 20 product crops" --json
-
-# Design a starter Jev 1.16.0 pack (OpenRouter optional; deterministic fallback)
 fractalpus jev-craft design --prompt "triage PR diffs for security regressions" --json
 
-# Estimate honest Jev 1.16.0 input cost ($0.021 promo through 2026-12-31 UTC vs $0.042 std)
+# Estimate honest hosted input cost ($0.021 promo through 2026-12-31 UTC vs $0.042 std; output=$0)
 fractalpus jev-craft cost --input-tokens 1000000 --json
+
+# Audit SS-09..SS-11 perturbation compliance & render 1-Page Legible Net Scoreboard
+fractalpus perturbation audit --input pack.json --json
+fractalpus perturbation scoreboard --repo . --format markdown
+
+# Self-optimize rubrics from observed outcomes & compile negative-ledger antibodies
+fractalpus rubric-antibodies --help
 ```
+Cross-wire Jev packs into `/auto-composer` (`jev_s1` DAG nodes), `/borax-party` & `/exorcise` (7-Noul Frontier Sandbag Inquisitor), `/cul` (`fractalpus hands` visual grounding), and `/rsi-loop` (`evo-daemon` & `crystallize` ConformalGate).

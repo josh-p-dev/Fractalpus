@@ -57,8 +57,7 @@ priv fn has_child_banned_substr(lower: str) -> bool {
     lower.contains("carbon") || lower.contains("neon-xhigh")
 }
 
-pub fn is_model_banned(model: str, level: TierLevel) -> bool {
-    let lower = to_ascii_lower(model.trim())
+priv fn is_banned_lower(lower: str, level: TierLevel) -> bool {
     if has_universal_banned_substr(lower) {
         return true
     }
@@ -68,12 +67,11 @@ pub fn is_model_banned(model: str, level: TierLevel) -> bool {
     false
 }
 
-pub fn is_model_allowed_for_tier(model: str, level: TierLevel) -> bool {
-    let lower = to_ascii_lower(model.trim())
+priv fn is_allowed_lower(lower: str, level: TierLevel) -> bool {
     if lower.is_empty() {
         return false
     }
-    if is_model_banned(lower, level) {
+    if is_banned_lower(lower, level) {
         return false
     }
     match level {
@@ -103,6 +101,16 @@ pub fn is_model_allowed_for_tier(model: str, level: TierLevel) -> bool {
                 || lower == "gemini-helium-medium"
         },
     }
+}
+
+pub fn is_model_banned(model: str, level: TierLevel) -> bool {
+    let lower = to_ascii_lower(model.trim())
+    is_banned_lower(lower, level)
+}
+
+pub fn is_model_allowed_for_tier(model: str, level: TierLevel) -> bool {
+    let lower = to_ascii_lower(model.trim())
+    is_allowed_lower(lower, level)
 }
 
 pub fn select_model_for_tier(level: TierLevel, gear: GearMode) -> str {
@@ -217,10 +225,11 @@ pub fn next_modality_tier(tier: ModalityTier, allow_system2_fallback: bool) -> O
 pub fn route_task(req: RouteRequest) -> RouteDecision fails { RouterError } {
     let selected_model = match req.requested_model {
         .Some(m) => {
-            if is_model_banned(m, req.level) {
+            let lower = to_ascii_lower(m.trim())
+            if is_banned_lower(lower, req.level) {
                 fail .BannedModel { model: m.clone() }
             }
-            if !is_model_allowed_for_tier(m, req.level) {
+            if !is_allowed_lower(lower, req.level) {
                 fail .OutOfTierRange { model: m.clone() }
             }
             m.clone()

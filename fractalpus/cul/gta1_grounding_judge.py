@@ -456,7 +456,7 @@ class Gta1JudgeConfig:
     min_crop_px: int = 64
     model_id: str = HOSTED_JEV_MODEL_ID
     endpoint: str = HOSTED_JEV_ENDPOINT
-    live: bool = False
+    live: bool | None = None
     require_redaction_check: bool = True
     capture_provenance: str | None = None
 
@@ -918,10 +918,20 @@ def judge_candidates_gta1(
             )
         redaction_verified = True
 
-    # Honesty rail: fail closed when no transport injected and live credentials absent.
+    # Honesty rail: fail closed when no transport injected and live disabled or credentials absent.
     active_transport = transport
     if active_transport is None:
-        if not cfg.live or not _has_live_jev_api_key():
+        if cfg.live is False:
+            return _hold_result(
+                reason="hosted_jev_disabled",
+                cfg=cfg,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                execution_kind=EXECUTION_KIND_FAIL_CLOSED,
+                redaction_verified=redaction_verified,
+                redacted_regions_count=redacted_count,
+                ops_dir=ops_dir,
+            )
+        if not _has_live_jev_api_key():
             return _hold_result(
                 reason="hosted_jev_unconfigured",
                 cfg=cfg,

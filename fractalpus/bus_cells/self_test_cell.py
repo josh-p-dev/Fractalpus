@@ -51,8 +51,8 @@ def _run_self_test_body() -> int:
     with tempfile.TemporaryDirectory() as _model_td:
         _canonical_cwd = pathlib.Path(_model_td) / "canonical"
         _canonical_cwd.mkdir(parents=True)
-        ob.validate_child_model("gemini-4-carbon-high", allow_l0=True, cwd=_canonical_cwd)
         ob.validate_child_model("gemini-4-neon-xhigh", allow_l0=True, cwd=_canonical_cwd)
+        ob.validate_child_model("Gemini Neon (XHigh)", allow_l0=True, cwd=_canonical_cwd)
         ob.validate_child_model("gemini-4-neon-high", allow_l0=True, cwd=_canonical_cwd)
         ob.validate_child_model("gemini-4-neon-high", cwd=_canonical_cwd)
         ob.validate_child_model("gemini-4-neon-medium", cwd=_canonical_cwd)

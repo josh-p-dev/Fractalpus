@@ -155,6 +155,7 @@ class CaptureReceipt:
     backing_scale: float = 1.0
     notes: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
     def to_dict(self) -> dict[str, Any]:
         return {
             "platform": self.platform, "backend_name": self.backend_name, "ok": self.ok,
@@ -162,7 +163,7 @@ class CaptureReceipt:
             "strategy": self.strategy, "window_id": self.window_id, "dry_run": self.dry_run,
             "width_px": self.width_px, "height_px": self.height_px,
             "backing_scale": self.backing_scale, "notes": list(self.notes),
-            "metadata": dict(self.metadata),
+            "metadata": dict(self.metadata), "error": self.error,
         }
 
 @dataclass(frozen=True)
@@ -181,13 +182,14 @@ class ActuationReceipt:
     policy_rule_id: str = ""
     reason: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
     def to_dict(self) -> dict[str, Any]:
         return {
             "platform": self.platform, "backend_name": self.backend_name, "ok": self.ok,
             "action": self.action, "target": self.target, "tier": self.tier,
             "allowed": self.allowed, "dispatched": self.dispatched, "dry_run": self.dry_run,
             "command": list(self.command), "policy_rule_id": self.policy_rule_id,
-            "reason": self.reason, "metadata": dict(self.metadata),
+            "reason": self.reason, "metadata": dict(self.metadata), "error": self.error,
         }
 
 @dataclass(frozen=True)
@@ -528,10 +530,11 @@ class WindowsNativePlatformBackend:
         w_px, h_px = (None, None) if safe_win_id is not None else (geom.width_px, geom.height_px)
         if not execute:
             return CaptureReceipt(
-                platform=self.platform, backend_name=self.backend_name, ok=True,
+                platform=self.platform, backend_name=self.backend_name, ok=False,
                 output_path=str(validated), command=tuple(cmd), strategy="dxgi_desktop_duplication",
                 window_id=safe_win_id, dry_run=True, width_px=w_px, height_px=h_px,
                 backing_scale=geom.dpi_scale, notes=("dry-run capture plan validated by Hard Privacy Rail",),
+                error="NOT_IMPLEMENTED_ON_OS",
             )
         result = invoke_runner_safe(cmd, runner_fn=self._runner_fn, env=self._env)
         ok = result.returncode == 0
@@ -582,11 +585,12 @@ class WindowsNativePlatformBackend:
             cmd.extend(["--keys", ",".join(keys)])
         if not execute:
             return ActuationReceipt(
-                platform=self.platform, backend_name=self.backend_name, ok=True,
+                platform=self.platform, backend_name=self.backend_name, ok=False,
                 action=action_str, target=target, tier=decision.tier, allowed=decision.allowed,
                 dispatched=False, dry_run=True, command=tuple(cmd),
                 policy_rule_id=decision.rule_id, reason=decision.reason,
                 metadata={"dpi_scale": monitor.dpi_scale if monitor else 1.0},
+                error="NOT_IMPLEMENTED_ON_OS",
             )
         result = invoke_runner_safe(cmd, runner_fn=self._runner_fn, env=self._env)
         return ActuationReceipt(

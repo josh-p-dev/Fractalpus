@@ -44,16 +44,16 @@ priv struct SgPersistedState {
 
 priv fn sg_default_thresholds() -> SgThresholds {
     SgThresholds {
-        yellow_steps: 300,
-        red_steps: 400,
-        yellow_transcript_mb: 0.55,
-        red_transcript_mb: 0.72,
-        yellow_compactions: 2,
-        red_compactions: 4,
-        yellow_turns: 45,
-        red_turns: 60,
-        yellow_context_pct: 0.28,
-        red_context_pct: 0.36,
+        yellow_steps: 200,
+        red_steps: 270,
+        yellow_transcript_mb: 4.0,
+        red_transcript_mb: 8.0,
+        yellow_compactions: 1,
+        red_compactions: 1,
+        yellow_turns: 38,
+        red_turns: 50,
+        yellow_context_pct: 0.32,
+        red_context_pct: 0.40,
         context_window_tokens: 1000000.0,
     }
 }
@@ -606,8 +606,8 @@ priv fn sg_eval_zone_pure(
         }
     }
 
-    let eff_red_steps: u64 = if has_real_turns { sg_max_u64(th.red_steps, 360) } else { th.red_steps }
-    let eff_yellow_steps: u64 = if has_real_turns { sg_max_u64(th.yellow_steps, 280) } else { th.yellow_steps }
+    let eff_red_steps: u64 = th.red_steps
+    let eff_yellow_steps: u64 = th.yellow_steps
     if steps >= eff_red_steps {
         red_reasons.push("steps=${topo_u64_to_str(steps)} >= ${topo_u64_to_str(eff_red_steps)}")
     } else if steps >= eff_yellow_steps {

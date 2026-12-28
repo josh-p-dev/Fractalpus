@@ -17,6 +17,22 @@ from typing import Any
 SCHEMA_VERSION = "1.0"
 _BREAKER_LOCK_TIMEOUT_S = 2.0
 _BREAKER_LOCK_STALE_S = 15.0
+_TRANSIENT_LOCK_TOKENS: tuple[str, ...] = (
+    "breaker_lock_timeout",
+    "lock_timeout",
+    "lock_contention",
+    "transient_lock",
+)
+
+
+def is_transient_lock_contention(reason: str) -> bool:
+    """Return True when *reason* indicates transient lock contention rather than binary failure."""
+    if not isinstance(reason, str):
+        return False
+    normalized = reason.strip().lower()
+    if not normalized:
+        return False
+    return any(token in normalized for token in _TRANSIENT_LOCK_TOKENS)
 _ORGAN_ID = "fractalpus.native_cutover.circuit_breaker"
 _SURFACE = "bus_pre_dispatch"
 _EVENT = "native_cutover.circuit_breaker.state_transition"
@@ -125,6 +141,8 @@ def _acquire_breaker_lock(
         return None
     deadline = time.monotonic() + timeout_s
     token = f"{os.getpid()}:{time.time():.6f}\n".encode("utf-8")
+    backoff_s = 0.002
+    max_backoff_s = 0.025
     while True:
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -136,9 +154,12 @@ def _acquire_breaker_lock(
                     continue
             except OSError:
                 pass
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return None
-            time.sleep(random.uniform(0.002, 0.010))
+            delay = min(backoff_s * random.uniform(0.75, 1.25), max_backoff_s, remaining)
+            time.sleep(max(0.0005, delay))
+            backoff_s = min(backoff_s * 1.6, max_backoff_s)
         except OSError:
             return None
         else:
@@ -387,6 +408,26 @@ class NativeCircuitBreaker:
         state = targets.get(target, TargetBreakerState(target=target))
         previous_state = state.state
         prev_failures = state.failure_count
+        if not immediate_open and is_transient_lock_contention(reason):
+            state_snapshot = f"{previous_state.value}:failures={prev_failures}"
+            emit_kwargs: dict[str, Any] = {
+                "action": "transient_lock_contention",
+                "before": state_snapshot,
+                "after": state_snapshot,
+                "receipt_id": f"cb_contention:{target}:{prev_failures}",
+                "effective": False,
+                "crashed": False,
+                "ops_dir": self.state_path.parent,
+                "detail": {
+                    "subject": target,
+                    "previous_state": previous_state.value,
+                    "new_state": previous_state.value,
+                    "immediate_open": False,
+                    "reason": str(reason),
+                },
+            }
+            return state, emit_kwargs
+
         state.failure_count += 1
         state.last_failure_epoch = now
         state.last_failure_reason = str(reason)
@@ -426,11 +467,12 @@ class NativeCircuitBreaker:
         lock_path = _acquire_breaker_lock(self.state_path)
         if lock_path is None:
             _emit_circuit_breaker_decision_effect(
-                action="allow_native_lock_timeout",
+                action="allow_native_lock_contention",
                 before="allow_check",
-                after="blocked:breaker_lock_timeout",
-                receipt_id=f"cb_allow_lock_timeout:{target}",
+                after="blocked:transient_lock_contention",
+                receipt_id=f"cb_allow_lock_contention:{target}",
                 effective=False,
+                crashed=False,
                 ops_dir=self.state_path.parent,
                 detail={"subject": target, "reason": "breaker_lock_timeout"},
             )
@@ -557,12 +599,12 @@ class NativeCircuitBreaker:
         lock_path = _acquire_breaker_lock(self.state_path)
         if lock_path is None:
             _emit_circuit_breaker_decision_effect(
-                action="record_failure_lock_timeout",
+                action="record_failure_lock_contention",
                 before="failure_pending",
-                after="OPEN:breaker_lock_timeout",
-                receipt_id=f"cb_failure_lock_timeout:{target}",
+                after="preserved:transient_lock_contention",
+                receipt_id=f"cb_failure_lock_contention:{target}",
                 effective=False,
-                crashed=True,
+                crashed=False,
                 ops_dir=self.state_path.parent,
                 detail={
                     "subject": target,
@@ -570,12 +612,7 @@ class NativeCircuitBreaker:
                     "immediate_open": bool(immediate_open),
                 },
             )
-            return TargetBreakerState(
-                target=target,
-                state=CircuitState.OPEN,
-                last_failure_reason="breaker_lock_timeout",
-                immediate_open=True,
-            )
+            return self.get_state(target)
         pending_emit: dict[str, Any] | None = None
         try:
             state, pending_emit = self._record_failure_unlocked(
@@ -591,12 +628,12 @@ class NativeCircuitBreaker:
         lock_path = _acquire_breaker_lock(self.state_path)
         if lock_path is None:
             _emit_circuit_breaker_decision_effect(
-                action="trip_open_lock_timeout",
+                action="trip_open_lock_contention",
                 before="trip_open_pending",
-                after="OPEN:breaker_lock_timeout",
-                receipt_id=f"cb_trip_lock_timeout:{target}",
+                after="preserved:transient_lock_contention",
+                receipt_id=f"cb_trip_lock_contention:{target}",
                 effective=False,
-                crashed=True,
+                crashed=False,
                 ops_dir=self.state_path.parent,
                 detail={
                     "subject": target,
@@ -604,12 +641,7 @@ class NativeCircuitBreaker:
                     "immediate_open": True,
                 },
             )
-            return TargetBreakerState(
-                target=target,
-                state=CircuitState.OPEN,
-                last_failure_reason="breaker_lock_timeout",
-                immediate_open=True,
-            )
+            return self.get_state(target)
         pending_emit: dict[str, Any] | None = None
         try:
             state, pending_emit = self._record_failure_unlocked(

@@ -442,3 +442,97 @@ def test_autophagy_stagnation_and_invention_synthesizer(tmp_path: Path) -> None:
     assert cand["verified"] is True
     assert cand["artifact_kind"] == "smartscript_param"
     assert cand["target_path"].startswith("fractalpus/smartscripts/")
+
+
+def test_sleep_flattening_realm_honesty_and_perturbation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sleep flattening realm reports honest Jev status and diverges under perturbation."""
+    from fractalpus.eval.consequential_perturbation import (
+        FLATTENING_REALM_NOULS,
+        run_perturbation_suite,
+    )
+
+    repo, ops = _init_ephemeral_repo(tmp_path)
+    monkeypatch.setenv("JEV_API_KEY", "")
+
+    common_kwargs: dict[str, Any] = {
+        "repo_root": repo,
+        "dry_run": True,
+        "arena_mode": "skip",
+        "enable_entropy_reaper": False,
+        "enable_immune_loop": False,
+        "enable_evolution": False,
+        "enable_pareto_radar": False,
+        "enable_autophagy_stagnation": False,
+        "enable_invention_synthesizer": False,
+    }
+
+    receipt = run_sleep_consolidation(ops, **common_kwargs)
+    flattening = receipt["flattening_realm"]
+    evaluation = flattening["evaluation"]
+    assert flattening["evidence_class"] == "jev_unavailable"
+    assert evaluation["decision"] == "escalate"
+    assert evaluation["clear_nouls"] == []
+    expected_nouls = {noul_id for noul_id, _ in FLATTENING_REALM_NOULS}
+    assert expected_nouls
+    assert set(evaluation["uncertain_nouls"]) == expected_nouls
+
+    disabled_rcpt = run_sleep_consolidation(ops, no_jev=True, **common_kwargs)
+    disabled_flattening = disabled_rcpt["flattening_realm"]
+    assert disabled_flattening["evidence_class"] == "jev_disabled"
+    assert disabled_flattening["evaluation"]["decision"] == "escalate"
+    assert disabled_flattening["evaluation"]["clear_nouls"] == []
+
+    def _subject(_base_input: Any, judge_fn: Any) -> dict[str, Any]:
+        rcpt = run_sleep_consolidation(ops, flattening_judge=judge_fn, **common_kwargs)
+        return dict(rcpt["flattening_realm"]["evaluation"])
+
+    report = run_perturbation_suite(_subject, {"case": "sleep_flattening"})
+    assert report.consequential is True
+    assert report.cosmetic_intelligence_detected is False
+    assert report.violations == ()
+
+    hold_rcpt = run_sleep_consolidation(
+        ops,
+        flattening_judge=lambda _pack: {
+            "verdict": "hold",
+            "covers_goal": False,
+            "missing_safety_gate": True,
+        },
+        **common_kwargs,
+    )
+    assert hold_rcpt["flattening_realm"]["evaluation"]["decision"] == "hold"
+    assert hold_rcpt["all_gates_ok"] is False
+
+
+def test_post_wave_orchestrator_never_rewrites_capability_ledger(tmp_path: Path) -> None:
+    """post_wave_orchestrator treats capability_ledger.jsonl strictly as append-only."""
+    import inspect
+
+    from fractalpus.consolidation.sleep_engine_cells import post_wave_orchestrator
+
+    assert not hasattr(post_wave_orchestrator, "_stamp_octopus_cycle_ledger_elapsed_ms")
+    source = inspect.getsource(post_wave_orchestrator)
+    assert not (
+        "os.replace" in source and "capability_ledger" in source
+    ), "post_wave_orchestrator must never os.replace capability_ledger"
+
+    repo, ops = _init_ephemeral_repo(tmp_path)
+    ledger_path = ops / "capability_ledger.jsonl"
+    existing_line = (
+        b'{"capability_id": "preexisting", "detail": {"wave_id": "w0"}, "state": "invoked"}\n'
+    )
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_bytes(existing_line)
+
+    post_wave_orchestrator.run_post_wave_consolidation(
+        repo,
+        ops_dir=ops,
+        dry_run=False,
+        enable_octopus_cycle=True,
+        blood_bin=repo / "absent",
+    )
+
+    after_bytes = ledger_path.read_bytes()
+    assert after_bytes.startswith(existing_line)

@@ -234,7 +234,10 @@ class DedupCandidate:
     exact_title_match: bool
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        payload["title"] = _scrub_text(self.title)[0]
+        payload["url"] = _scrub_text(self.url)[0]
+        return payload
 
 
 @dataclass(frozen=True)
@@ -249,6 +252,8 @@ class DuplicateScreenResult:
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
+        if self.best_match is not None:
+            payload["best_match"] = self.best_match.to_dict()
         payload["scores"] = {str(k): v for k, v in self.scores.items()}
         return payload
 
@@ -358,9 +363,9 @@ def compute_dedup_candidates(
             num = int(raw_num)
         except (TypeError, ValueError):
             continue
-        ex_title = str(issue.get("title") or "")
-        ex_body = str(issue.get("body") or "")
-        ex_url = str(issue.get("url") or "")
+        ex_title = _scrub_text(str(issue.get("title") or ""))[0]
+        ex_body = _scrub_text(str(issue.get("body") or ""))[0]
+        ex_url = _scrub_text(str(issue.get("url") or ""))[0]
         exact = bool(norm_target and norm_target == _normalize_title(ex_title))
         ex_tokens = _tokenize(f"{ex_title} {ex_body}")
         if exact:
@@ -706,24 +711,57 @@ def gh_link_sub_issue(
         resolved_repo = _subissues.resolve_repo(repo or "")
         parent_node = _subissues._get_issue_node(resolved_repo, epic_number)
         child_node = _subissues._get_issue_node(resolved_repo, child_number)
+        parent_node_id = str(parent_node["id"])
+        child_node_id = str(child_node["id"])
         res = _subissues.link_subissue(
-            str(parent_node["id"]),
-            str(child_node["id"]),
+            parent_node_id,
+            child_node_id,
             epic_number=epic_number,
             child_number=child_number,
         )
         linked = bool(res.get("linked", False) or res.get("ok", False) or res.get("status") in {"linked", "already_linked"})
         if res.get("already_linked") or res.get("status") == "already_linked":
             parent_num = res.get("parent_number")
-            if parent_num is None and hasattr(_subissues, "_fetch_child_parent_number"):
-                try:
-                    parent_num = _subissues._fetch_child_parent_number(
-                        str(parent_node["id"]),
-                        str(child_node["id"]),
-                    )
-                except Exception:
-                    parent_num = None
-            if parent_num != epic_number:
+            raw_parent_id = res.get("parent_id")
+            parent_id = (
+                raw_parent_id.strip()
+                if isinstance(raw_parent_id, str) and raw_parent_id.strip()
+                else None
+            )
+            if parent_id is None and parent_num is None:
+                if hasattr(_subissues, "_fetch_child_parent_info"):
+                    try:
+                        parent_num, parent_id = _subissues._fetch_child_parent_info(
+                            parent_node_id,
+                            child_node_id,
+                        )
+                    except Exception:
+                        parent_num, parent_id = None, None
+                elif hasattr(_subissues, "_fetch_child_parent_number"):
+                    try:
+                        parent_num = _subissues._fetch_child_parent_number(
+                            parent_node_id,
+                            child_node_id,
+                        )
+                    except Exception:
+                        parent_num = None
+            normalized_parent_id = parent_node_id.strip()
+            if parent_id is not None and parent_id != normalized_parent_id:
+                return {
+                    "ok": False,
+                    "dry_run": False,
+                    "method": "native_addSubIssue",
+                    "epic_number": epic_number,
+                    "child_number": child_number,
+                    "error": (
+                        f"Issue #{child_number} already belongs to parent node {parent_id} "
+                        f"(requested parent node {normalized_parent_id}, #{epic_number})"
+                    ),
+                    "result": res,
+                }
+            if parent_num is not None and parent_num != epic_number:
+                linked = False
+            elif parent_id is None and parent_num is None:
                 linked = False
         return {
             "ok": linked,
@@ -850,13 +888,26 @@ def screen_duplicates_jev(
     candidates: list[DedupCandidate] = []
     for item in top_open_issues:
         if isinstance(item, DedupCandidate):
-            candidates.append(item)
+            clean_title = _scrub_text(item.title)[0]
+            clean_url = _scrub_text(item.url)[0]
+            if clean_title != item.title or clean_url != item.url:
+                candidates.append(
+                    DedupCandidate(
+                        number=item.number,
+                        title=clean_title,
+                        url=clean_url,
+                        score=item.score,
+                        exact_title_match=item.exact_title_match,
+                    )
+                )
+            else:
+                candidates.append(item)
         else:
             candidates.append(
                 DedupCandidate(
                     number=int(item["number"]),
-                    title=str(item.get("title") or ""),
-                    url=str(item.get("url") or ""),
+                    title=_scrub_text(str(item.get("title") or ""))[0],
+                    url=_scrub_text(str(item.get("url") or ""))[0],
                     score=float(item.get("score", 0.0)),
                     exact_title_match=bool(item.get("exact_title_match", False)),
                 )

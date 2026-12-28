@@ -1594,6 +1594,21 @@ def form_autonomous_faculty(
     )
 
 
+def load_active_faculty(
+    family: str,
+    *,
+    registry: FacultyRegistry | None = None,
+    registry_path: str | None = None,
+) -> dict[str, Any] | None:
+    """Look up the latest active persisted faculty snapshot for ``family``."""
+    active_registry = (
+        registry
+        if registry is not None
+        else (FacultyRegistry(registry_path) if registry_path is not None else FacultyRegistry())
+    )
+    return active_registry.get_active(family)
+
+
 __all__ = [
     "DEFAULT_MAX_META_DEPTH",
     "DEFAULT_MAX_REDUNDANCY_JACCARD",
@@ -1619,5 +1634,6 @@ __all__ = [
     "evaluate_faculty_subject",
     "form_autonomous_faculty",
     "form_seven_noul_faculty",
+    "load_active_faculty",
     "prune_zero_uplift_nouls",
 ]

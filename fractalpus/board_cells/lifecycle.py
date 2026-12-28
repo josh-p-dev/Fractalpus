@@ -12,6 +12,10 @@ from ._common import (
     _load_org_config, _split_repo_owner_name, config_loader, graphql,
     resolve_repo, roadmap_sync, run_gh,
 )
+from .intake_guard import (
+    check_duplicate_before_create,
+    guard_outgoing_payload,
+)
 from .subissues import _get_issue_node, link_subissue
 
 
@@ -86,6 +90,8 @@ def cmd_create(args: argparse.Namespace) -> int:
     _run_gh = _facade_attr("run_gh", run_gh)
     _get_node = _facade_attr("_get_issue_node", _get_issue_node)
     _link_subissue = _facade_attr("link_subissue", link_subissue)
+    _guard_payload = _facade_attr("guard_outgoing_payload", guard_outgoing_payload)
+    _check_dup = _facade_attr("check_duplicate_before_create", check_duplicate_before_create)
 
     repo = _resolve_repo(args.repo)
     title = _roadmap_sync.read_text_arg(
@@ -96,14 +102,25 @@ def cmd_create(args: argparse.Namespace) -> int:
     if not title:
         raise ValueError("Issue title cannot be empty.")
     body = pathlib.Path(args.body_file).read_text(encoding="utf-8") if args.body_file else (args.body or "")
+    scrubbed = _guard_payload(title=title, body=body, action="create", block_on_violation=True)
+    title, body = scrubbed.title, scrubbed.body
     labels = [part.strip() for lb in (args.label or []) for part in lb.split(",") if part.strip()]
     if getattr(args, "dry_run", False):
         print(json.dumps({
             "dry_run": True, "action": "create", "repo": repo, "title": title,
             "labels": labels, "milestone": args.milestone or None,
             "epic": args.epic or None, "body_len": len(body),
+            "gear0_guard": "pass",
         }))
         return 0
+    allow_dup = bool(getattr(args, "allow_duplicate", False))
+    _check_dup(
+        title,
+        body,
+        repo=repo,
+        run_gh_fn=_run_gh,
+        allow_duplicate=allow_dup,
+    )
     cmd = ["issue", "create", "-R", repo, "--title", title, "--body-file", "-"]
     if args.milestone:
         cmd.extend(["--milestone", args.milestone])
@@ -121,7 +138,12 @@ def cmd_create(args: argparse.Namespace) -> int:
             child_number=num,
             replace_parent=False,
         )
-    print(json.dumps({"repo": repo, "number": num, "url": info["url"], "epic": args.epic or None}))
+    print(json.dumps({
+        "repo": repo,
+        "number": num,
+        "url": info["url"],
+        "epic": args.epic or None,
+    }))
     return 0
 
 
@@ -296,6 +318,10 @@ def transition_issue(
     _get_node = _facade_attr("_get_issue_node", _get_issue_node)
     _load_cfg = _facade_attr("_load_org_config", _load_org_config)
     _sync_proj = _facade_attr("sync_issue_project_status", sync_issue_project_status)
+    _guard_payload = _facade_attr("guard_outgoing_payload", guard_outgoing_payload)
+
+    if comment:
+        comment = _guard_payload(body=comment, action="transition", block_on_violation=True).body
 
     if dry_run:
         add_lb, rem_lbs = _compute_delta([], status, issue_number=issue_number)
@@ -357,10 +383,12 @@ def cmd_transition(args: argparse.Namespace) -> int:
 def cmd_comment(args: argparse.Namespace) -> int:
     _resolve_repo = _facade_attr("resolve_repo", resolve_repo)
     _run_gh = _facade_attr("run_gh", run_gh)
+    _guard_payload = _facade_attr("guard_outgoing_payload", guard_outgoing_payload)
     repo = _resolve_repo(args.repo)
     body = pathlib.Path(args.body_file).read_text(encoding="utf-8") if args.body_file else (args.body or "")
     if not body.strip():
         raise ValueError("Comment body cannot be empty; pass --body or --body-file.")
+    body = _guard_payload(body=body, action="comment", block_on_violation=True).body
     _run_gh(["issue", "comment", str(args.issue), "-R", repo, "--body-file", "-"], stdin_text=body)
     print(json.dumps({"repo": repo, "issue": args.issue, "commented": True}))
     return 0
@@ -457,6 +485,7 @@ def cmd_close(args: argparse.Namespace) -> int:
     _validate_mega = _facade_attr("validate_mega_epic_close", validate_mega_epic_close)
     _compute_removals = _facade_attr("compute_close_label_removals", compute_close_label_removals)
     _run_gh = _facade_attr("run_gh", run_gh)
+    _guard_payload = _facade_attr("guard_outgoing_payload", guard_outgoing_payload)
 
     ok, reason = _validate_evidence(
         args.comment,
@@ -464,6 +493,8 @@ def cmd_close(args: argparse.Namespace) -> int:
     )
     if not ok:
         raise ValueError(reason)
+    if args.comment:
+        _guard_payload(body=args.comment, action="close", block_on_violation=True)
     repo = _resolve_repo(args.repo)
     info = _get_node(repo, args.issue)
     cur_labels = [lb["name"] for lb in info.get("labels", []) if isinstance(lb, dict) and "name" in lb]

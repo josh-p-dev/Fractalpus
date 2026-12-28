@@ -569,17 +569,18 @@ def run_sleep_consolidation(
         asked="Consolidate sleep brain learning without calcifying judgment or inventing caps",
         plan=(
             f"mode={'dry_run' if dry_run else 'apply'}; "
-            f"stages=graveyard_harvest,smartscript_compile,overlay_evolution,"
-            f"shift_compaction,disjoint_wave_plan,entropy_reaper,immune_loop,"
-            f"evolution,pareto_radar,expensive_success,taste_sauce,semantic_correction; "
+            f"entropy_reaper={entropy_reaper_dict.get('status', 'unknown')}, "
+            f"immune_loop={immune_loop_dict.get('status', 'unknown')}, "
+            f"evolution={evolution_dict.get('status', 'unknown')}, "
+            f"pareto_radar={pareto_radar_dict.get('status', 'unknown')}, "
             f"rails_ok={rails_ok}, disjoint_verified={disjoint_ok}, "
             f"graveyard_active={graveyard_dict.get('active_scars_count', 0)}, "
             f"smartscripts_written={len(smartscripts_dict.get('skills_written') or [])}, "
+            f"smartscripts_candidate_cap={max_smartscript_candidates}, "
             f"overlays_promoted={overlays_dict.get('promoted_count', 0)}, "
             f"expensive_success={expensive_success_dict['expensive_success_count']}, "
             f"taste_checkpoints={taste_sauce_dict['total_taste_checkpoints']}, "
-            f"semantic_updates={semantic_correction_dict['propagated_count']}; "
-            f"all_stages_executed_no_candidates_dropped=true"
+            f"semantic_updates={semantic_correction_dict['propagated_count']}"
         ),
     )
     (

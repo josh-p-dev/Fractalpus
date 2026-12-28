@@ -538,6 +538,39 @@ def _text_mentions_organ(text_lower: str, organ: str) -> bool:
     return False
 
 
+def _is_ephemeral_jit_smartscript(sid: str, data: dict[str, Any] | None = None) -> bool:
+    """Return True for unpromoted auto-compiled JIT SmartScripts.
+
+    Explicitly promoted/graduated SmartScripts (``promoted: true``,
+    ``tier == "graduated"``, or ``status == "promoted"``) are never treated as
+    ephemeral.
+    """
+    if isinstance(data, dict):
+        if data.get("promoted") is True:
+            return False
+        tier = str(data.get("tier") or "").strip().lower()
+        if tier in {"graduated", "promoted", "curated", "canonical"}:
+            return False
+        status = str(data.get("status") or "").strip().lower()
+        if status in {"promoted", "graduated"}:
+            return False
+
+    sid_lower = sid.strip().lower()
+    if sid_lower.startswith("jit-") or "-jit-" in sid_lower:
+        return True
+
+    if isinstance(data, dict):
+        for field in ("origin", "source", "kind", "provenance"):
+            val = str(data.get(field) or "").strip().lower()
+            if val and ("autonomic_jit" in val or "jit_distill" in val or val in {"jit", "autonomic-jit"}):
+                return True
+        workflow_name = str(data.get("workflow_name") or "").strip().lower()
+        if workflow_name.startswith("autonomic jit "):
+            return True
+
+    return False
+
+
 def _scan_capabilities_uncached(repo_root: Path, ops_dir: Path | None) -> dict[str, Any]:
     organs: set[str] = set()
     commands: dict[str, str] = {}
@@ -640,7 +673,7 @@ def _scan_capabilities_uncached(repo_root: Path, ops_dir: Path | None) -> dict[s
                     if not isinstance(skill, dict):
                         continue
                     sid = str(skill.get("skill_id") or skill.get("id") or "").strip()
-                    if not sid:
+                    if not sid or _is_ephemeral_jit_smartscript(sid, skill):
                         continue
                     tokens: list[str] = []
                     _collect_string_tokens(skill, tokens)
@@ -659,7 +692,7 @@ def _scan_capabilities_uncached(repo_root: Path, ops_dir: Path | None) -> dict[s
                 or data.get("name")
                 or jf.stem
             ).strip()
-            if not sid:
+            if not sid or _is_ephemeral_jit_smartscript(sid, data):
                 continue
             tokens = []
             _collect_string_tokens(data, tokens)

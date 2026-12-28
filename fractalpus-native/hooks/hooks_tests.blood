@@ -2344,3 +2344,67 @@ test "p1_shiftleft_dispatcher_regressions" {
         assert bb1_parse_bool_field(bb1_last_nonempty_line(out_can), "ok") is .Some(false)
     }
 }
+
+test "p0_3668: unconfigured downstream repo allows gh pr create while explicit opt-in enforces receipt" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/downstream_clean/.git")?
+        std.sys.write_text("/downstream_clean/.git/HEAD", "0123456789abcdef0123456789abcdef01234567\n")?
+
+        let out_allow = evaluate_pre_tool_payload("{\"cwd\":\"/downstream_clean\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr create --title test\"}}")
+        assert bb1_parse_decision(out_allow) is .Some("allow")
+
+        std.sys.Fs.make_dir_all("/downstream_optin/.git")?
+        std.sys.write_text("/downstream_optin/.git/HEAD", "0123456789abcdef0123456789abcdef01234567\n")?
+        std.sys.Fs.make_dir_all("/downstream_optin/.ops")?
+        std.sys.write_text("/downstream_optin/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"enabled\":true,\"require_create_receipt\":true}}")?
+
+        let out_deny = evaluate_pre_tool_payload("{\"cwd\":\"/downstream_optin\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr create --title test\"}}")
+        assert bb1_parse_decision(out_deny) is .Some("deny")
+    }
+}
+
+test "issue 3629: linked worktree unset require_create_receipt does not clobber primary false" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+        // Setup primary repo + linked worktree
+        std.sys.Fs.make_dir_all("/p3629/primary/.git/worktrees/wt1")?
+        std.sys.Fs.make_dir_all("/p3629/primary/.ops")?
+        std.sys.write_text("/p3629/primary/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"}}")?
+        std.sys.write_text("/p3629/primary/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":false}}")?
+
+        std.sys.Fs.make_dir_all("/p3629/wt1")?
+        std.sys.write_text("/p3629/wt1/.git", "gitdir: /p3629/primary/.git/worktrees/wt1\n")?
+        std.sys.write_text("/p3629/primary/.git/worktrees/wt1/commondir", "../..\n")?
+        std.sys.write_text("/p3629/primary/.git/worktrees/wt1/HEAD", "$sha\n")?
+        // Linked worktree tracked config omits require_create_receipt
+        std.sys.write_text("/p3629/wt1/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"}}")?
+
+        // 1. Linked worktree with unset key + primary require_create_receipt=false -> ALLOWED without receipt
+        let ev_allow = evaluate_pre_tool_payload("{\"cwd\":\"/p3629/wt1\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr create --title test --body ok\"}}")
+        assert bb1_parse_decision(ev_allow) is .Some("allow")
+
+        // 2. Present FAILED receipt -> still DENIED even when require_create_receipt=false
+        std.sys.Fs.make_dir_all("/p3629/wt1/.ops/pre_pr_receipts")?
+        std.sys.write_text("/p3629/wt1/.ops/pre_pr_receipts/$sha.json", "{\"passed\":false,\"head_sha\":\"$sha\",\"repo\":\"org/project\"}")?
+        let ev_failed_rec = evaluate_pre_tool_payload("{\"cwd\":\"/p3629/wt1\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr create --title test --body ok\"}}")
+        assert bb1_parse_decision(ev_failed_rec) is .Some("deny")
+        std.sys.Fs.remove("/p3629/wt1/.ops/pre_pr_receipts/$sha.json")?
+
+        // 3. Explicit require_create_receipt=true in linked worktree -> DENIED without receipt (monotonic floor)
+        std.sys.write_text("/p3629/wt1/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"},\"pr_verify_gate\":{\"require_create_receipt\":true}}")?
+        let ev_wt_true = evaluate_pre_tool_payload("{\"cwd\":\"/p3629/wt1\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr create --title test --body ok\"}}")
+        assert bb1_parse_decision(ev_wt_true) is .Some("deny")
+
+        // 4. Unset across ALL layers -> opt-in default ALLOWED without receipt (#3674 parity)
+        std.sys.write_text("/p3629/primary/.ops/fractalpus.json", "{\"github\":{\"repo\":\"org/project\"}}")?
+        std.sys.write_text("/p3629/wt1/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"}}")?
+        let ev_all_unset = evaluate_pre_tool_payload("{\"cwd\":\"/p3629/wt1\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr create --title test --body ok\"}}")
+        assert bb1_parse_decision(ev_all_unset) is .Some("allow")
+
+        // 5. Malformed .ops/fractalpus.json -> fail-closed DENIED
+        std.sys.write_text("/p3629/primary/.ops/fractalpus.json", "{not-valid-json")?
+        let ev_malformed = evaluate_pre_tool_payload("{\"cwd\":\"/p3629/wt1\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr create --title test --body ok\"}}")
+        assert bb1_parse_decision(ev_malformed) is .Some("deny")
+    }
+}

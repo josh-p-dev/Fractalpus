@@ -24,6 +24,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -253,7 +254,7 @@ _PRIOR_GH_REPO_RE = re.compile(
     r"^(?:(?:export|set)\s+|\$env:)GH_REPO\s*=\s*(.+)$",
     re.IGNORECASE,
 )
-_CD_CMDS = frozenset({"cd", "set-location", "sl", "pushd"})
+_CD_CMDS = frozenset({"cd", "set-location", "sl", "pushd", "push-location"})
 _ROBOCOPY_DANGEROUS_FLAGS = frozenset({"/mir", "/purge", "-mir", "-purge"})
 _ROBOCOPY_SAFE_JUNCTION_FLAGS = frozenset({"/xj", "/xjd", "-xj", "-xjd"})
 _ROBOCOPY_DENY_REASON = (
@@ -1597,25 +1598,74 @@ def _read_own_repo_explicit_receipt_policy(repo_root: str) -> tuple[bool | None,
     return any(explicit), False
 
 
+def _is_codex_cli_installed(cfg: dict[str, Any] | None = None) -> bool:
+    """Return True when the `codex` CLI binary is available on PATH or configured explicitly."""
+    env_codex = os.environ.get("CODEX_CLI_PATH", "").strip()
+    if env_codex and (os.path.isfile(env_codex) or shutil.which(env_codex)):
+        return True
+    if isinstance(cfg, dict):
+        for section_name in ("pre_pr", "astra_pool", "codex"):
+            sec = cfg.get(section_name)
+            if isinstance(sec, dict):
+                for key in ("codex_bin", "codex_path"):
+                    raw = sec.get(key)
+                    if isinstance(raw, str) and raw.strip():
+                        candidate = raw.strip()
+                        if os.path.isfile(candidate) or shutil.which(candidate):
+                            return True
+        for key in ("codex_bin", "codex_path"):
+            raw = cfg.get(key)
+            if isinstance(raw, str) and raw.strip():
+                candidate = raw.strip()
+                if os.path.isfile(candidate) or shutil.which(candidate):
+                    return True
+    names = ("codex", "codex.cmd", "codex.exe") if os.name == "nt" else ("codex",)
+    return any(shutil.which(name) is not None for name in names)
+
+
+def _has_recorded_head_astra_p0(receipt_dirs: list[Path], head_sha: str) -> bool:
+    """Return True if an existing HEAD `.astra.json` receipt records `p0_count > 0`."""
+    for rdir in receipt_dirs:
+        path = rdir / f"{head_sha}.astra.json"
+        try:
+            raw = path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            p0 = data.get("p0_count")
+            if type(p0) is int and p0 > 0:
+                return True
+    return False
+
+
 def _resolve_require_create_receipt(cfg: dict[str, Any] | None, repo_root: str) -> bool:
     """Resolve whether a missing `.ops/pre_pr_receipts/<head_sha>.json` blocks `gh pr create`.
 
-    Defaults to `True` when neither `pr_verify_gate` nor `bon_mav` explicitly sets a
-    boolean. When running inside a linked git worktree (and inheritance is not disabled),
-    neither a worktree-local `False` may weaken a strict/unconfigured primary repo nor a
-    primary `False` may weaken an explicitly strict linked worktree.
+    Defaults to `False` (opt-in) when neither `pr_verify_gate` nor `bon_mav` explicitly sets a
+    boolean. Malformed repo config fails closed. When running inside a linked git worktree
+    (and inheritance is not disabled), neither a worktree-local `False` may weaken an
+    explicitly strict primary repo nor a primary `False` may weaken an explicitly strict
+    linked worktree.
     """
     explicit = _explicit_require_create_receipt(cfg)
-    effective = True if explicit is None else explicit
+    effective = False if explicit is None else explicit
+    if not effective:
+        wt_explicit, wt_malformed = _read_own_repo_explicit_receipt_policy(repo_root)
+        if wt_malformed or wt_explicit is True:
+            return True
     if not effective and not _is_truthy_env_value(os.environ.get("FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT", "")):
         try:
             primary_root = config_loader.resolve_primary_repo_root(repo_root)
             if primary_root is not None:
                 primary_cfg = config_loader.load_config(primary_root, inherit_worktree_config=False)
-                if _explicit_require_create_receipt(primary_cfg) is not False:
+                if _explicit_require_create_receipt(primary_cfg) is True:
                     return True
-                wt_explicit, wt_malformed = _read_own_repo_explicit_receipt_policy(repo_root)
-                if wt_malformed or wt_explicit is True:
+                prim_explicit, prim_malformed = _read_own_repo_explicit_receipt_policy(primary_root)
+                if prim_malformed or prim_explicit is True:
                     return True
         except Exception as exc:
             _log_degraded("pre_pr_primary_config", exc)
@@ -1856,7 +1906,7 @@ def _check_pre_pr_receipt_guard(
             pre_pr_cfg = {}
         require_astra = pre_pr_cfg.get(
             "require_shift_left_astra",
-            active_rails.get("require_shift_left_astra", True),
+            active_rails.get("require_shift_left_astra", False),
         )
         min_code_loc = pre_pr_cfg.get("shift_left_astra_min_code_loc", 30)
         if type(min_code_loc) is not int or min_code_loc < 0:
@@ -1874,16 +1924,22 @@ def _check_pre_pr_receipt_guard(
                 return violation
         if require_astra and code_loc > min_code_loc:
             receipt_dirs = [path.parent for path in candidates]
-            valid, detail = _has_rev60_one_pass_astra_receipt(
-                resolved_cwd, receipt_dirs, head_sha, base, explicit=target is not None,
-            )
-            if not valid:
-                return (
-                    f"Blocked: shift-left Astra receipt for HEAD {head_sha[:8]} is invalid ({detail}). "
-                    f"Expected .ops/pre_pr_receipts/{head_sha}.astra.json (or a Rev 60 Pass-1 ancestor "
-                    f"receipt with p0_count == 0 on {base.ref}..HEAD). Run "
-                    f"`python -B -m fractalpus.astra_pool.cli audit-pr --cwd . --base {base.ref} --effort high`."
+            strict_astra = bool(pre_pr_cfg.get("require_shift_left_astra_strict", False))
+            if (
+                strict_astra
+                or _is_codex_cli_installed(active_cfg)
+                or _has_recorded_head_astra_p0(receipt_dirs, head_sha)
+            ):
+                valid, detail = _has_rev60_one_pass_astra_receipt(
+                    resolved_cwd, receipt_dirs, head_sha, base, explicit=target is not None,
                 )
+                if not valid:
+                    return (
+                        f"Blocked: shift-left Astra receipt for HEAD {head_sha[:8]} is invalid ({detail}). "
+                        f"Expected .ops/pre_pr_receipts/{head_sha}.astra.json (or a Rev 60 Pass-1 ancestor "
+                        f"receipt with p0_count == 0 on {base.ref}..HEAD). Run "
+                        f"`python -B -m fractalpus.astra_pool.cli audit-pr --cwd . --base {base.ref} --effort high`."
+                    )
 
     return None
 
@@ -2346,6 +2402,19 @@ def _run_self_test() -> int:
             fixture_git("update-ref", "HEAD", head_sha)
             receipts_dir = repo / ".ops" / "pre_pr_receipts"
             receipts_dir.mkdir(parents=True, exist_ok=True)
+            (repo / ".ops" / "fractalpus.json").write_text(
+                json.dumps(
+                    {
+                        "pr_verify_gate": {"require_create_receipt": True},
+                        "pre_pr": {
+                            "require_shift_left_astra": True,
+                            "require_shift_left_astra_strict": True,
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
             head_receipt = receipts_dir / f"{head_sha}.json"
             repo_cwd = str(repo)
 

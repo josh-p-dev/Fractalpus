@@ -43,6 +43,7 @@ def _fallback_jev_result(
     jev_invoked: bool,
     jev_status: str,
     fallback_reason: str,
+    philosophy_violations: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return {
         "evaluation_source": EVALUATION_SOURCE,
@@ -53,6 +54,7 @@ def _fallback_jev_result(
         "flagged_axes": [],
         "flagged": False,
         "fallback_reason": fallback_reason,
+        "philosophy_violations": list(philosophy_violations or []),
     }
 
 
@@ -76,6 +78,28 @@ def _parse_jev_scores(raw: Mapping[str, Any]) -> dict[str, float]:
     return scores
 
 
+def _collect_philosophy_violations(
+    diff_text: str,
+    *,
+    repo_root: Path | str | None = None,
+    include_philosophy_audit: bool = True,
+) -> list[dict[str, Any]]:
+    if not include_philosophy_audit:
+        return []
+    try:
+        from fractalpus.auditor_cells.philosophy_violation_auditor import (
+            audit_philosophy_diff,
+            audit_philosophy_violations,
+        )
+
+        if repo_root is not None:
+            report = audit_philosophy_violations(repo_root, mode="offline")
+            return [v.to_dict() for v in report.violations]
+        return [v.to_dict() for v in audit_philosophy_diff(diff_text)]
+    except Exception:
+        return []
+
+
 def judge_anti_fossilization_diff(
     diff_text: str,
     *,
@@ -85,14 +109,22 @@ def judge_anti_fossilization_diff(
     live_jev: bool = True,
     jev_transport: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
     timeout_s: float = 5.0,
+    repo_root: Path | str | None = None,
+    include_philosophy_audit: bool = True,
 ) -> dict[str, Any]:
     """Evaluate a unified diff via hosted ``jev-1.16.0`` for anti-fossilization taste axes."""
+    philosophy_violations = _collect_philosophy_violations(
+        diff_text,
+        repo_root=repo_root,
+        include_philosophy_audit=include_philosophy_audit,
+    )
     if not live_jev:
         return _fallback_jev_result(
             model=model,
             jev_invoked=False,
             jev_status="disabled",
             fallback_reason="live_jev=False",
+            philosophy_violations=philosophy_violations,
         )
 
     payload: dict[str, Any] = {
@@ -120,6 +152,7 @@ def judge_anti_fossilization_diff(
                 jev_invoked=True,
                 jev_status="error",
                 fallback_reason=str(exc),
+                philosophy_violations=philosophy_violations,
             )
     else:
         api_key = os.environ.get("JEV_API_KEY", "").strip()
@@ -129,6 +162,7 @@ def judge_anti_fossilization_diff(
                 jev_invoked=False,
                 jev_status="unavailable",
                 fallback_reason="JEV_API_KEY not set",
+                philosophy_violations=philosophy_violations,
             )
         eff_base_url = (
             base_url
@@ -159,6 +193,7 @@ def judge_anti_fossilization_diff(
                 jev_invoked=True,
                 jev_status="error",
                 fallback_reason=str(exc),
+                philosophy_violations=philosophy_violations,
             )
 
     scores = _parse_jev_scores(raw)
@@ -168,6 +203,7 @@ def judge_anti_fossilization_diff(
             jev_invoked=True,
             jev_status="malformed",
             fallback_reason="hosted_jev returned no valid axis scores",
+            philosophy_violations=philosophy_violations,
         )
     flagged_axes = [
         axis for axis in ANTI_FOSSILIZATION_AXES
@@ -182,6 +218,7 @@ def judge_anti_fossilization_diff(
         "flagged_axes": flagged_axes,
         "flagged": bool(flagged_axes),
         "fallback_reason": None,
+        "philosophy_violations": philosophy_violations,
     }
 
 

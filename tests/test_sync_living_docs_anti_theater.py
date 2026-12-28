@@ -230,29 +230,29 @@ def test_dynamic_blood_crate_discovery_and_propagation(tmp_path: Path) -> None:
     sync_mod = _load_script("sync_living_docs")
     repo = _build_fixture_repo(tmp_path, version="3.9.8")
 
-    # Initial crates: board_ship (nested), hooks, kernel — toolchain & neg_compile_test excluded.
-    assert sync_mod.discover_blood_crates(repo) == ["board_ship", "hooks", "kernel"]
+    # Initial crates: direct top-level package.blood only (hooks, kernel) — nested board_ship/lease, toolchain & neg_compile_test excluded.
+    assert sync_mod.discover_blood_crates(repo) == ["hooks", "kernel"]
     res = sync_mod.sync_living_docs(repo, write=True)
     assert res["exit_code"] == 0, res["mismatches"]
 
     for rel, needle in (
-        ("README.md", "| **Native Blood Crates** | `3` |"),
-        ("README.md", "Unified `3`-Crate Native Blood Core"),
-        ("docs/ARCHITECTURE.md", "`3` native Blood crates"),
-        ("docs/CAPABILITIES-AND-ROADMAP.md", "Unified `3`-Crate Native Blood Core"),
-        ("llms.txt", "`3` native Blood crates"),
+        ("README.md", "| **Native Blood Crates** | `2` |"),
+        ("README.md", "Unified `2`-Crate Native Blood Core"),
+        ("docs/ARCHITECTURE.md", "`2` native Blood crates"),
+        ("docs/CAPABILITIES-AND-ROADMAP.md", "Unified `2`-Crate Native Blood Core"),
+        ("llms.txt", "`2` native Blood crates"),
     ):
         content = (repo / rel).read_text(encoding="utf-8")
         assert needle in content, f"Expected {needle!r} in {rel}"
 
-    # Adding a 4th Blood crate dynamically updates all living docs with zero hardcoding.
+    # Adding a 3rd direct Blood crate dynamically updates all living docs with zero hardcoding.
     _write(repo / "fractalpus-native" / "wire_mesh" / "package.blood", 'Package { name: "wire_mesh" }\n')
-    assert sync_mod.discover_blood_crates(repo) == ["board_ship", "hooks", "kernel", "wire_mesh"]
+    assert sync_mod.discover_blood_crates(repo) == ["hooks", "kernel", "wire_mesh"]
     assert sync_mod.check_living_docs(repo)["exit_code"] == 1
     res2 = sync_mod.sync_living_docs(repo, write=True)
     assert res2["exit_code"] == 0, res2["mismatches"]
-    assert "| **Native Blood Crates** | `4` |" in (repo / "README.md").read_text(encoding="utf-8")
-    assert "`4` native Blood crates" in (repo / "llms.txt").read_text(encoding="utf-8")
+    assert "| **Native Blood Crates** | `3` |" in (repo / "README.md").read_text(encoding="utf-8")
+    assert "`3` native Blood crates" in (repo / "llms.txt").read_text(encoding="utf-8")
 
 
 def test_anti_theater_rejects_stale_v390_headings_anchors_and_wheel_urls(tmp_path: Path) -> None:

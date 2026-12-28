@@ -337,3 +337,72 @@ def test_jev_adapter_imports_cleanly_in_standalone_plugin_without_budget_ledger(
     assert data["has_is_configured"] is True
     assert data["cost"] is None
 
+
+def test_jev_features_decouples_complexity_and_cognitive_depth_from_file_count() -> None:
+    """P0 #3692: 200-file mechanical rename must NOT get inflated complexity or cognitive_depth."""
+    from fractalpus.jev_features import (
+        extract_routing_feature_vector,
+        extract_topology_features,
+    )
+
+    small_rename = {
+        "title": "rename foo to bar across 2 files",
+        "file_count": 2,
+    }
+    large_rename = {
+        "title": "rename foo to bar across 200 files",
+        "file_count": 200,
+    }
+    topo_small = extract_topology_features(small_rename)
+    topo_large = extract_topology_features(large_rename)
+
+    # cognitive_depth is completely decoupled from file_count
+    assert topo_large["cognitive_depth"] == topo_small["cognitive_depth"]
+    assert topo_large["cognitive_depth"] < 0.35
+
+    # file_count is a smooth non-saturating log observation (200 > 20, not clipped at 20)
+    topo_20 = extract_topology_features({"title": "rename foo to bar", "file_count": 20})
+    assert topo_large["file_count"] > topo_20["file_count"] > topo_small["file_count"]
+    assert topo_20["file_count"] < 1.0
+
+    # complexity_score is completely decoupled from file_count
+    vec_small = extract_routing_feature_vector(small_rename)
+    vec_large = extract_routing_feature_vector(large_rename)
+    assert vec_large.complexity_score == vec_small.complexity_score
+    assert vec_large.complexity_score < 0.25
+    assert vec_large.schema_version == "1.0"
+
+
+def test_jev_features_high_coupling_cycle_two_files_scores_high() -> None:
+    """P0 #3692: 2-file high-coupling distributed/concurrency/cycle task scores HIGH complexity."""
+    from fractalpus.jev_features import (
+        extract_routing_feature_vector,
+        extract_topology_features,
+    )
+
+    hard_two_file = {
+        "title": "Fix distributed concurrency protocol lock invariant",
+        "file_count": 2,
+        "edges": [("a.py", "b.py"), ("b.py", "a.py")],
+    }
+    topo = extract_topology_features(hard_two_file)
+    vec = extract_routing_feature_vector(hard_two_file)
+
+    assert vec.has_cycle is True
+    assert topo["cognitive_depth"] >= 0.6
+    assert vec.complexity_score >= 0.75
+
+
+def test_auto_transmission_keyword_matching_uses_whole_words_not_substrings() -> None:
+    """P0 #3692: 'rust' must never false-match inside 'trusted' or 'frustration'."""
+    sig = at.extract_task_signals(
+        level="l2",
+        role="builder",
+        title="Fix trusted autopilot worktree frustration in Python",
+        brief_text="Ensure untrusted inputs do not cause frustration or mistrust.",
+        owned_globs=["fractalpus/autopilot.py"],
+    )
+    assert "rust" not in sig["complexity_keywords"]
+    assert sig["complexity_keywords"] == []
+
+

@@ -745,6 +745,210 @@ priv fn ge_check_l2_delegation_and_topology(
 }
 
 // ============================================================================
+// 8. Guard 7: PlanContractV1 Trust-Boundary & Tier-2 Parity Gate (W1-A)
+// ============================================================================
+
+priv fn ge_strip_ads_suffix(rel: str) -> str {
+    loop (idx: u64 = 0) {
+        if idx >= rel.len() { break }
+        if rel.byte(idx) == 58 {
+            return ge_slice(rel, 0, idx)
+        }
+        continue(idx + 1)
+    }
+    rel.clone()
+}
+
+priv fn ge_normalize_plan_rel(fp: str, cwd: str) -> str {
+    let norm_cwd = ge_normalize_path_lower(cwd, "")
+    let norm_fp = ge_normalize_path_lower(fp, cwd)
+    let rel = ge_rel_to_cwd(norm_fp, norm_cwd)
+    let cleaned = ge_strip_ads_suffix(rel)
+    if cleaned.starts_with("./") {
+        ge_slice(cleaned, 2, cleaned.len())
+    } else {
+        cleaned
+    }
+}
+
+priv fn ge_classify_protected_plan_path(rel: str) -> str {
+    let p = ascii_lower(ge_trim(rel))
+    if p.is_empty() {
+        return ""
+    }
+    if p == ".ops/plan_contracts"
+        || p.starts_with(".ops/plan_contracts/")
+        || p.contains("/.ops/plan_contracts/")
+        || p.ends_with("/.ops/plan_contracts")
+    {
+        return "plan_contract_protected_write"
+    }
+    if p == ".ops/scope_ledgers"
+        || p.starts_with(".ops/scope_ledgers/")
+        || p.contains("/.ops/scope_ledgers/")
+        || p.ends_with("/.ops/scope_ledgers")
+    {
+        return "scope_ledger_protected_write"
+    }
+    if p == ".ops/eval/gravity_well_interventions.jsonl"
+        || p.ends_with("/.ops/eval/gravity_well_interventions.jsonl")
+    {
+        return "gravity_well_log_protected_write"
+    }
+    ""
+}
+
+priv fn ge_is_plan_bootstrap_exempt(rel: str) -> bool {
+    if !ge_classify_protected_plan_path(rel).is_empty() {
+        return false
+    }
+    let p = ascii_lower(ge_trim(rel))
+    if p.is_empty() {
+        return false
+    }
+    if p == ".ops" || p.starts_with(".ops/") || p.contains("/.ops/") {
+        return true
+    }
+    let base = topo_path_basename_from_norm(p)
+    base == "implementation_plan.md"
+        || base == "plan.md"
+        || base == "done.json"
+        || base.starts_with("shift_handoff.")
+}
+
+priv fn ge_shell_has_mutation_token(lo_cmd: str) -> bool {
+    if lo_cmd.contains(">")
+        || lo_cmd.contains("set-content")
+        || lo_cmd.contains("add-content")
+        || lo_cmd.contains("out-file")
+        || lo_cmd.contains("new-item")
+        || lo_cmd.contains("remove-item")
+        || lo_cmd.contains("move-item")
+        || lo_cmd.contains("copy-item")
+        || lo_cmd.contains("clear-content")
+        || lo_cmd.contains("write_text")
+        || lo_cmd.contains("write_bytes")
+        || lo_cmd.contains("unlink")
+        || lo_cmd.contains("truncate")
+        || lo_cmd.contains("sed -i")
+    {
+        return true
+    }
+    ge_contains_word_ci(lo_cmd, "rm")
+        || ge_contains_word_ci(lo_cmd, "del")
+        || ge_contains_word_ci(lo_cmd, "mv")
+        || ge_contains_word_ci(lo_cmd, "cp")
+        || ge_contains_word_ci(lo_cmd, "tee")
+}
+
+priv fn ge_check_shell_plan_protected_write(cmd: str) -> PolicyDecision {
+    if cmd.is_empty() {
+        return allow_decision()
+    }
+    let lo = ascii_lower(cmd.replace("\\", "/"))
+    let code = if lo.contains(".ops/plan_contracts") {
+        "plan_contract_protected_write"
+    } else if lo.contains(".ops/scope_ledgers") {
+        "scope_ledger_protected_write"
+    } else if lo.contains(".ops/eval/gravity_well_interventions.jsonl") {
+        "gravity_well_log_protected_write"
+    } else {
+        ""
+    }
+    if code.is_empty() {
+        return allow_decision()
+    }
+    if !ge_shell_has_mutation_token(lo) {
+        return allow_decision()
+    }
+    deny_decision(
+        code,
+        "[PLAN-CONTRACT-GATE] [$code] Mutating shell command targeting protected path is DENIED.",
+    )
+}
+
+priv fn ge_is_new_package_rel(rel: str, cwd: str) -> bool needs { std.sys.Fs } {
+    let parts = rel.split("/")
+    if parts.len() < 3 {
+        return false
+    }
+    let p0 = ascii_lower(parts[0])
+    if p0 != "fractalpus" && p0 != "fractalpus-native" {
+        return false
+    }
+    let pkg_dir = parts[1]
+    if pkg_dir.contains("*") || pkg_dir.contains("?") || pkg_dir.is_empty() {
+        return false
+    }
+    if !cwd.is_empty() {
+        let candidate = join_path(cwd, "${parts[0]}/$pkg_dir")
+        if fs_presence(candidate) == .Absent {
+            return true
+        }
+        return false
+    }
+    let last = ascii_lower(parts[parts.len() - 1])
+    parts.len() == 3 && (last == "__init__.py" || last == "cargo.toml" || last == "package.blood")
+}
+
+pub fn ge_check_plan_contract_gate(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+) -> PolicyDecision needs { std.sys.Fs } {
+    let tool = ascii_lower(ge_trim(event.tool_name))
+    if topo_is_shell_tool(tool) {
+        return ge_check_shell_plan_protected_write(event.command_line)
+    }
+    if !topo_is_direct_edit_tool(tool) {
+        return allow_decision()
+    }
+    let non_exempt: Vec<str> = []
+    for fp in event.file_paths {
+        let rel = ge_normalize_plan_rel(fp, event.cwd)
+        let prot = ge_classify_protected_plan_path(rel)
+        if !prot.is_empty() {
+            return deny_decision(
+                prot,
+                "[PLAN-CONTRACT-GATE] [$prot] Direct agent write to protected path '$rel' is DENIED.",
+            )
+        }
+        if !rel.is_empty() && !ge_is_plan_bootstrap_exempt(rel) {
+            non_exempt.push(move rel)
+        }
+    }
+    if non_exempt.is_empty() {
+        return allow_decision()
+    }
+    if event.cwd.is_empty() || fs_presence(join_path(event.cwd, ".ops")) != .Present {
+        return allow_decision()
+    }
+    let wave_kind = ascii_lower(ge_trim(map_get_str(root, "wave_kind")))
+    let needs_tier2 = !wave_kind.is_empty() && wave_kind != "single_lane"
+    if !needs_tier2 {
+        for rel in non_exempt {
+            if ge_is_new_package_rel(rel, event.cwd) {
+                needs_tier2 = true
+                break
+            }
+        }
+    }
+    if !needs_tier2 {
+        return allow_decision()
+    }
+    // Fail-closed Tier-2 check: require .ops/plan_contracts directory present.
+    // Full SHA-256 + merge-base + glob parity is enforced by Python plan_contract_gate.py
+    // before every allow return in pre_tool_use_dispatcher.py.
+    let contracts_dir = join_path(event.cwd, ".ops/plan_contracts")
+    if fs_presence(contracts_dir) != .Present {
+        return deny_decision(
+            "tier2_contract_missing",
+            "[PLAN-CONTRACT-GATE] [tier2_contract_missing] Tier-2 edit requires a sealed PlanContractV1 in .ops/plan_contracts/.",
+        )
+    }
+    allow_decision()
+}
+
+// ============================================================================
 // 9. Exported: evaluate_extended_pre_tool (STRICT EVALUATION ORDER)
 // ============================================================================
 
@@ -766,6 +970,11 @@ priv fn evaluate_extended_with_safety(
     let sup = ge_bucket_a_supplement_check(event, cfg)
     if !sup.allow {
         return sup
+    }
+    // 1.5 PlanContractV1 trust boundaries & Tier-2 parity gate (NEVER bypassed by CoS or readonly!)
+    let pc = ge_check_plan_contract_gate(root, event)
+    if !pc.allow {
+        return pc
     }
     // 2. Schedule guard (Rev-55 hard block polling timers)
     let sched = ge_check_schedule_guard(root, event, level)

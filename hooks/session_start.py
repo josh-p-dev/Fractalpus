@@ -110,6 +110,107 @@ build_rsi_scorecard_banner = _pcp_cell.build_rsi_scorecard_banner
 _VITALS_BANNER_CACHE: tuple[Path, float, str] | None = None
 
 
+def _count_jsonl_active_tail(path: Path, *, max_bytes: int = 16384, status_key: str = "status") -> tuple[int, int]:
+    """Read tail of a JSONL receipt file in pure stdlib; returns ``(total_lines, active_count)``."""
+    try:
+        st = path.stat()
+    except OSError:
+        return (0, 0)
+    if st.st_size <= 0:
+        return (0, 0)
+    try:
+        with path.open("rb") as fh:
+            if st.st_size > max_bytes:
+                fh.seek(st.st_size - max_bytes)
+                raw = fh.read().decode("utf-8", errors="ignore")
+                # Drop partial first line when seeking mid-file.
+                nl = raw.find("\n")
+                raw = raw[nl + 1 :] if nl != -1 else ""
+            else:
+                raw = fh.read().decode("utf-8-sig", errors="ignore")
+    except OSError:
+        return (0, 0)
+    total = 0
+    active = 0
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        total += 1
+        try:
+            obj = json.loads(stripped)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(obj, dict):
+            st_val = str(obj.get(status_key) or "").strip().upper()
+            if st_val in {"ACTIVE", "REOPENED_FOR_TRIAL", "OPEN"}:
+                active += 1
+    return (total, active)
+
+
+def read_autonomic_hydration_digest(ws_root: Path, *, budget_ms: float = 20.0) -> str:
+    """Pure-stdlib, read-only (<20ms) digest of already-shipped receipt files.
+
+    Reads ONLY:
+      - ``.ops/intent_archaeology/detect_cache.json``
+      - ``.ops/consent_state.json``
+      - ``.ops/specialization/specialist_deltas.jsonl``
+      - ``.ops/reopen_radar.jsonl``
+    Zero ``fractalpus.*`` imports, zero network/LLM I/O.
+    """
+    t0 = time.perf_counter()
+    deadline = t0 + max(0.001, budget_ms / 1000.0)
+    ops_dir = ws_root / ".ops"
+    if not ops_dir.is_dir():
+        return ""
+
+    parts: list[str] = []
+
+    # 1. .ops/intent_archaeology/detect_cache.json
+    if time.perf_counter() < deadline:
+        try:
+            data = json.loads((ops_dir / "intent_archaeology" / "detect_cache.json").read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                status = str(data.get("status") or data.get("state") or "cached").strip()
+                count = data.get("count")
+                if isinstance(count, int) and not isinstance(count, bool):
+                    parts.append(f"intent_cache={status}({count})")
+                else:
+                    parts.append(f"intent_cache={status}")
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+
+    # 2. .ops/consent_state.json
+    if time.perf_counter() < deadline:
+        try:
+            data = json.loads((ops_dir / "consent_state.json").read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                c_state = str(data.get("consent_state") or data.get("status") or "unknown").strip().lower()
+                if c_state in {"granted", "declined", "unasked", "unknown"}:
+                    parts.append(f"consent={c_state}")
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+
+    # 3. .ops/specialization/specialist_deltas.jsonl
+    if time.perf_counter() < deadline:
+        total, active = _count_jsonl_active_tail(
+            ops_dir / "specialization" / "specialist_deltas.jsonl", status_key="status"
+        )
+        if total > 0:
+            parts.append(f"specialist_deltas={active}/{total}")
+
+    # 4. .ops/reopen_radar.jsonl
+    if time.perf_counter() < deadline:
+        total, reopened = _count_jsonl_active_tail(ops_dir / "reopen_radar.jsonl", status_key="status")
+        if total > 0:
+            parts.append(f"reopen_radar={reopened}/{total}")
+
+    if not parts:
+        return ""
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return f"[AUTONOMIC-HYDRATION {elapsed_ms:.1f}ms] " + " | ".join(parts)
+
+
 def _session_vitals_banner(ws_root: Path) -> str:
     """Reuse only the advisory banner across back-to-back starts in the same workspace."""
     global _VITALS_BANNER_CACHE
@@ -381,6 +482,10 @@ def _build_session_injection_with_pending(
         ))
     if epistemic_hint:
         header_bits.append(epistemic_hint)
+
+    hydration_digest = read_autonomic_hydration_digest(ws_root, budget_ms=20.0)
+    if hydration_digest:
+        header_bits.append(hydration_digest)
 
     current_path, board_status = pcp_engine.resolve_validated_board_path(ws_root)
     if board_status == "board_path_escapes_workspace":

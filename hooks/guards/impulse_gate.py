@@ -1,4 +1,4 @@
-"""PreToolUse fail-closed pre-PR gate checks (impulse keyword-whispering removed)."""
+"""PreToolUse fail-closed pre-PR gate checks & PlanContractV1 delegation."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import GuardContext, register_guard
+from . import GuardContext, plan_contract_gate, register_guard
 from .lease_escalation import _deny_with_lease_escalation
 
 _WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
@@ -19,7 +19,8 @@ _IMPULSE_GH_PR_CREATE_RE = re.compile(r"\bgh\s+pr\s+create\b", re.IGNORECASE)
 
 
 def reset_impulse_gate_state(session_id: str | None = None) -> None:
-    """Deprecated no-op stub retained for backward-compatible callers."""
+    """No-op compatibility hook: PlanContractV1 scope ledgers are append-only and hook-owned."""
+    _ = session_id
     return None
 
 
@@ -29,8 +30,28 @@ def impulse_gate_decision(
     *,
     session_id: str | None = None,
     state_path: Path | None = None,
+    cwd: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Deprecated no-op stub retained for backward-compatible callers."""
+    """Delegate impulse gate decisions to the fail-closed pure-stdlib ``plan_contract_gate``."""
+    _ = state_path
+    payload: dict[str, Any] = {
+        "tool_name": tool_name,
+        "tool_input": tool_input if isinstance(tool_input, dict) else {},
+    }
+    if session_id:
+        payload["session_id"] = session_id
+    if cwd is not None:
+        payload["cwd"] = str(cwd)
+    deny = plan_contract_gate.evaluate_pre_tool_use(payload)
+    if isinstance(deny, dict) and str(deny.get("decision") or "").lower() == "deny":
+        reason = str(deny.get("reason") or "Blocked by plan_contract_gate.")
+        return {
+            "level": "deny",
+            "signature": "plan_contract_gate",
+            "count": 1,
+            "message": reason,
+            "block": True,
+        }
     return {"level": "allow", "signature": "", "count": 0, "message": "", "block": False}
 
 
@@ -40,9 +61,17 @@ def evaluate_impulse_gate(
     *,
     session_id: str | None = None,
     state_path: Path | None = None,
+    cwd: str | Path | None = None,
 ) -> str:
-    """Deprecated no-op stub retained for backward-compatible callers."""
-    return ""
+    """Return the fail-closed ``plan_contract_gate`` block message, or empty string when allowed."""
+    decision = impulse_gate_decision(
+        tool_name,
+        tool_input,
+        session_id=session_id,
+        state_path=state_path,
+        cwd=cwd,
+    )
+    return str(decision.get("message") or "") if decision.get("block") else ""
 
 
 def _run_fail_closed_pre_pr_gate(ws_root: Path | None) -> str | None:

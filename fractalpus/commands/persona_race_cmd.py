@@ -17,6 +17,9 @@ from fractalpus.commands import CommandSpec
 
 def cmd_persona_race(args: argparse.Namespace) -> int:
     from fractalpus.specialization.bai_racing import run_persona_oracle_probe
+    from fractalpus.specialization.live_persona_oracle import (
+        run_table2_persona_sensitivity_pilot,
+    )
 
     repo_root = Path(getattr(args, "repo_root", ".") or ".").resolve()
     allow_live: str | bool = "auto" if bool(getattr(args, "live", False)) else False
@@ -25,6 +28,36 @@ def cmd_persona_race(args: argparse.Namespace) -> int:
     min_effective_n = int(getattr(args, "min_effective_n", 20))
     min_catch_rate = float(getattr(args, "min_catch_rate", 0.85))
     json_out = bool(getattr(args, "json_out", False))
+
+    if bool(getattr(args, "pilot", False)):
+        pilot_receipt_arg = getattr(args, "pilot_receipt_path", None)
+        n_pairs = int(getattr(args, "n_pairs", 16))
+        k_repeats = int(getattr(args, "k_repeats", 10))
+        target_model = getattr(args, "target_model", None)
+        pilot_result: dict[str, Any] = run_table2_persona_sensitivity_pilot(
+            n_pairs=n_pairs,
+            k_repeats=k_repeats,
+            allow_live_clients=allow_live,
+            target_model=target_model,
+            receipt_path=pilot_receipt_arg,
+            repo_root=repo_root,
+        )
+        if json_out:
+            print(json.dumps(pilot_result, indent=2))
+        else:
+            print(
+                f"persona-race --pilot model={pilot_result['target_model']} "
+                f"n_pairs={pilot_result['n_pairs']} k={pilot_result['k_repeats']} "
+                f"V={pilot_result['V']:.6f} W={pilot_result['W']:.6f} "
+                f"persona_sd={pilot_result['persona_sd']:.4f} "
+                f"reliability={pilot_result['reliability']:.4f} "
+                f"sigma={pilot_result['sigma']:.4f} "
+                f"calls={pilot_result['total_calls']} "
+                f"receipt={pilot_result['receipt_path']}"
+            )
+            if pilot_result["warnings"]:
+                print("  warnings=" + ", ".join(pilot_result["warnings"]))
+        return 0 if int(pilot_result.get("total_calls", 0)) > 0 else 1
 
     result: dict[str, Any] = run_persona_oracle_probe(
         allow_live_clients=allow_live,
@@ -95,6 +128,33 @@ def register_parser(
         type=float,
         default=0.85,
         help="Minimum Orion seeded P0 flaw catch rate required for PASS verdict.",
+    )
+    p.add_argument(
+        "--pilot",
+        action="store_true",
+        help="Run the #3382 Table-II target-model persona sensitivity pilot.",
+    )
+    p.add_argument(
+        "--pilot-receipt-path",
+        default=None,
+        help="Override persona_sensitivity_pilot.json output path.",
+    )
+    p.add_argument(
+        "--n-pairs",
+        type=int,
+        default=16,
+        help="Number of stratified persona pairs for --pilot (default: 16).",
+    )
+    p.add_argument(
+        "--k-repeats",
+        type=int,
+        default=10,
+        help="Number of repeats per persona pair for --pilot (default: 10).",
+    )
+    p.add_argument(
+        "--target-model",
+        default=None,
+        help="Optional target model identifier recorded in the --pilot receipt.",
     )
     p.add_argument(
         "--json",

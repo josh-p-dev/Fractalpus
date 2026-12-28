@@ -43,7 +43,7 @@ DEFAULT_V214_BASELINE: dict[str, Any] = {
         "model_config": "default-tier-routing",
         "task_id": "nat-clean-room-001",
         "task_difficulty": "medium",
-        "resource_budget": {"max_turns": 20, "max_tokens": 100000},
+        "resource_budget": {"max_turns": 20, "max_tokens": 100000},  # anti-spoon-exempt: historical v2.14 baseline control telemetry
         "repo_template_hash": "sha256:clean-room-v1",
     },
     "telemetry": {
@@ -384,7 +384,7 @@ def run_naturalistic_acceptance(
         "model_config": baseline.get("control_variables", {}).get("model_config", "default-tier-routing"),
         "task_id": baseline.get("control_variables", {}).get("task_id", "nat-clean-room-001"),
         "task_difficulty": baseline.get("control_variables", {}).get("task_difficulty", "medium"),
-        "resource_budget": baseline.get("control_variables", {}).get("resource_budget", {"max_turns": 20, "max_tokens": 100000}),
+        "resource_budget": baseline.get("control_variables", {}).get("resource_budget", {"max_turns": 20, "max_tokens": 100000}),  # anti-spoon-exempt: historical v2.14 baseline control telemetry
         "repo_template_hash": template_hash,
     }
 

@@ -1272,7 +1272,15 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             snap_manifest.get("parent_conversation_id") or snap_manifest.get("parent_cid") or ""
         )
         for idx in snap_target_indices:
-            entry = copy.deepcopy(snap_pruned[idx])
+            snap_raw_entry = snap_pruned[idx]
+            lane_contract_key = (
+                snap_raw_entry.get("role"),
+                tuple(snap_raw_entry.get("owned_globs") or ()),
+                snap_raw_entry.get("read_only"),
+                tuple(snap_raw_entry.get("tags") or ()),
+                snap_raw_entry.get("touches_architecture"),
+            )
+            entry = copy.deepcopy(snap_raw_entry)
             slot_name = str(entry["slot"])
             out_dir, done_sentinel_str = ob._validate_and_resolve_output_dir(
                 str(entry.get("output_dir") or ""),
@@ -1468,6 +1476,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             verified_preflight[slot_name] = {
                 "gh_key": gh_key,
                 "goal_key": (entry.get("goal_directive"), entry.get("goal"), entry.get("goal_mode")),
+                "lane_contract_key": lane_contract_key,
                 "entry": entry,
                 "out_dir": out_dir,
                 "brief_path": brief_path_str,
@@ -1552,11 +1561,19 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                     live_entry.get("goal"),
                     live_entry.get("goal_mode"),
                 )
+                live_contract_key = (
+                    live_entry.get("role"),
+                    tuple(live_entry.get("owned_globs") or ()),
+                    live_entry.get("read_only"),
+                    tuple(live_entry.get("tags") or ()),
+                    live_entry.get("touches_architecture"),
+                )
                 if (
                     pf is None
                     or pf["gh_key"] != live_gh_key
                     or pf["brief_path"] != live_brief_path
                     or pf.get("goal_key") != live_goal_key
+                    or pf.get("lane_contract_key") != live_contract_key
                 ):
                     needs_retry = True
                     break

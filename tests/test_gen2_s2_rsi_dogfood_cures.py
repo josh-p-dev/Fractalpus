@@ -1394,3 +1394,123 @@ def test_cmd_launch_single_lane_omitted_read_only_preserves_none_parity(tmp_path
         touches_architecture=False,
     )
     assert receipt["ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# Final 2 P1 Fixes on 27e0ef86: Regression Tests (Issue #3606)
+# ---------------------------------------------------------------------------
+
+
+def test_antigravity_misaligned_blank_lines_in_full_transcript_rejects_foreign_turn(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    repo = tmp_path / "target-repo"
+    foreign = tmp_path / "foreign-repo"
+    repo.mkdir()
+    foreign.mkdir()
+    brain_root = tmp_path / "brain"
+    session_dir = _make_session_dir(brain_root, "sess-misaligned-blank-lines")
+    logs_dir = session_dir / ".system_generated" / "logs"
+
+    compact_path = logs_dir / "transcript.jsonl"
+    full_path = logs_dir / "transcript_full.jsonl"
+
+    compact_path.write_text(
+        json.dumps({"role": "system", "workspace_root": str(repo)})
+        + "\n"
+        + json.dumps({"role": "user", "content": "User B foreign turn.", "timestamp": "2026-12-28T07:00:00Z"})
+        + "\n",
+        encoding="utf-8",
+    )
+    full_path.write_text(
+        json.dumps({"role": "system", "workspace_root": str(repo)})
+        + "\n\n"
+        + json.dumps(
+            {
+                "role": "user",
+                "content": "User B foreign turn.",
+                "cwd": str(foreign),
+                "timestamp": "2026-12-28T07:00:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.utime(full_path, (1_700_000_000, 1_700_000_000))
+    os.utime(compact_path, (1_700_000_010, 1_700_000_010))
+
+    result = harvest_antigravity(repo, roots=[brain_root])
+    texts = {p.text for p in result.prompts}
+    assert "User B foreign turn." not in texts
+    assert not result.prompts
+
+
+def test_cmd_launch_retries_preflight_when_role_or_owned_globs_changes_concurrently(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+    from fractalpus.bus.launch import cmd_launch
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    brief_a = tmp_path / "brief_concurrent_a.md"
+    brief_b = tmp_path / "brief_concurrent_b.md"
+    brief_a.write_text("Inspect module A.\n", encoding="utf-8")
+    brief_b.write_text("Inspect module B.\n", encoding="utf-8")
+    manifest_path = tmp_path / "manifest_concurrent.json"
+    initial_manifest = {
+        "work_id": "concurrent-role-globs-retry",
+        "read_only": True,
+        "conversations": [
+            {
+                "slot": "lane-a",
+                "title": "Lane A",
+                "role": "researcher",
+                "owned_globs": [],
+                "brief_path": str(brief_a),
+            },
+            {
+                "slot": "lane-b",
+                "title": "Lane B",
+                "role": "researcher",
+                "owned_globs": [],
+                "brief_path": str(brief_b),
+            },
+        ],
+    }
+    manifest_path.write_text(json.dumps(initial_manifest), encoding="utf-8")
+
+    real_read_text = Path.read_text
+    mutated = False
+
+    def _mutate_manifest_during_preflight(self: Path, *args: object, **kwargs: object) -> str:
+        nonlocal mutated
+        text = real_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+        if self == brief_a and not mutated:
+            mutated = True
+            updated = json.loads(real_read_text(manifest_path, encoding="utf-8"))
+            updated["conversations"][0]["role"] = "builder"
+            updated["conversations"][0]["owned_globs"] = ["src/a.py"]
+            manifest_path.write_text(json.dumps(updated), encoding="utf-8")
+        return text
+
+    monkeypatch.setattr(Path, "read_text", _mutate_manifest_during_preflight)
+
+    args = argparse.Namespace(
+        manifest=str(manifest_path),
+        repo_root=str(repo),
+        ops_dir=None,
+        dry_run=True,
+        work_id="concurrent-role-globs-retry",
+        project_id="",
+        slot="",
+        shifts_dir=None,
+        no_gh_issue=True,
+        allow_peer_takeover=False,
+    )
+    with pytest.raises(RuntimeError, match="PLAN_CONTRACT_REQUIRED"):
+        cmd_launch(args)
+    assert mutated is True

@@ -317,13 +317,15 @@ def _hydrate_lines_from_full(
         return {}, set(), False
     hydrated: dict[int, dict[str, Any]] = {}
     foreign_turn_indices: set[int] = set()
+    record_idx = -1
     try:
         with full_path.open("r", encoding="utf-8-sig", errors="replace") as full_fh:
-            for idx, line in enumerate(full_fh):
+            for line in full_fh:
                 stripped = line.strip()
                 if not stripped:
                     continue
-                if idx not in check_indices and not _should_parse_line(stripped):
+                record_idx += 1
+                if record_idx not in check_indices and not _should_parse_line(stripped):
                     continue
                 try:
                     obj = json.loads(stripped)
@@ -335,12 +337,12 @@ def _hydrate_lines_from_full(
                     new_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=True)
                     if new_paths and any(not path_belongs_to_repo(cand, resolved_root) for cand in new_paths):
                         return {}, set(), True
-                if idx in check_indices:
+                if record_idx in check_indices:
                     rec_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=False)
                     if rec_paths and any(not path_belongs_to_repo(p, resolved_root) for p in rec_paths):
-                        foreign_turn_indices.add(idx)
-                if idx in needed_indices:
-                    hydrated[idx] = obj
+                        foreign_turn_indices.add(record_idx)
+                if record_idx in needed_indices:
+                    hydrated[record_idx] = obj
     except OSError:
         return {}, set(), True
     return hydrated, foreign_turn_indices, False
@@ -416,12 +418,14 @@ def _scan_transcript_file(
     human_turn_entries: list[tuple[int, dict[str, Any], bool]] = []
     valid_json_records = 0
     foreign_workspace_found = False
+    record_idx = -1
     try:
         with transcript_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
-            for line_idx, line in enumerate(fh):
+            for line in fh:
                 stripped = line.strip()
                 if not stripped:
                     continue
+                record_idx += 1
                 if not _should_parse_line(stripped):
                     continue
                 try:
@@ -450,7 +454,7 @@ def _scan_transcript_file(
                         and full_path != transcript_path
                         and (has_trunc or not _extract_content_text(raw_payload).strip())
                     )
-                    human_turn_entries.append((line_idx, obj, needs_hydration))
+                    human_turn_entries.append((record_idx, obj, needs_hydration))
     except OSError:
         return None
     return valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime

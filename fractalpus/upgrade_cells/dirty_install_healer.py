@@ -45,7 +45,7 @@ try:
     from fractalpus.doctor_cells.locks import _DEBRIS_RE as _PIP_DEBRIS_RE
 except Exception:
     _PIP_DEBRIS_RE = re.compile(
-        r"^~(?:~+|[+-])?(?:ractalpus|fractalpus)-.*$",
+        r"^(?:~+ractalpus-.*\.dist-info|~-fractalpus-.*\.(?:dist-info|egg-info))$",
         re.IGNORECASE,
     )
 
@@ -133,6 +133,7 @@ def _write_bytes_atomic(
     *,
     max_attempts: int = 3,
     retry_delay_s: float = 0.05,
+    expected_bytes: bytes | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
@@ -151,6 +152,9 @@ def _write_bytes_atomic(
             os.fsync(handle.fileno())
         last_exc: BaseException | None = None
         for attempt in range(1, attempts + 1):
+            if expected_bytes is not None:
+                if path.read_bytes() != expected_bytes:
+                    raise RuntimeError("concurrent_modification_before_write")
             try:
                 os.replace(tmp_path, path)
                 tmp_path = None
@@ -428,7 +432,7 @@ def _default_kill_pid(pid: int) -> bool:
 
 def _normalize_scope_path(raw: Path | str) -> str:
     text = os.path.normcase(os.path.normpath(str(raw))).replace("\\", "/").rstrip("/")
-    return text.lower()
+    return text.lower() if os.name == "nt" else text
 
 
 def _build_ownership_prefixes(
@@ -481,7 +485,9 @@ def _cmdline_matches_ownership(
                 arg_norm = _normalize_scope_path(raw_repo)
                 if arg_norm != target_norm:
                     return False
-    norm_cmd = cmdline.replace("\\", "/").lower()
+    norm_cmd = cmdline.replace("\\", "/")
+    if os.name == "nt":
+        norm_cmd = norm_cmd.lower()
     for prefix in ownership_prefixes:
         idx = norm_cmd.find(prefix)
         while idx != -1:
@@ -746,11 +752,38 @@ def _has_valid_surviving_dist_metadata(
     return False
 
 
-def _has_surviving_importable_code(sp_dir: Path, surviving_entries: list[Path]) -> bool:
+def _declared_payload_version(init_file: Path) -> str:
+    try:
+        text = init_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    m = re.search(r"""(?m)^\s*__version__\s*=\s*["']([^"']+)["']""", text)
+    return m.group(1).strip() if m else ""
+
+
+def _has_surviving_importable_code(
+    sp_dir: Path,
+    surviving_entries: list[Path],
+    expected_version: str = "",
+) -> bool:
     """Return True if surviving importable ``fractalpus`` code exists in ``sp_dir``."""
     import zipfile
 
-    if (sp_dir / "fractalpus" / "__init__.py").is_file():
+    exp_ver = str(expected_version or "").strip()
+    pkg_init = sp_dir / "fractalpus" / "__init__.py"
+    if pkg_init.is_file():
+        declared = _declared_payload_version(pkg_init)
+        if declared and exp_ver and declared != exp_ver:
+            return False
+        plugin_json = sp_dir / "fractalpus" / "_plugin_root" / "plugin.json"
+        if plugin_json.is_file() and exp_ver:
+            try:
+                pdata = json.loads(plugin_json.read_text(encoding="utf-8"))
+                pver = str(pdata.get("version") or "").strip() if isinstance(pdata, dict) else ""
+                if pver and pver != exp_ver:
+                    return False
+            except (OSError, ValueError, TypeError):
+                pass
         return True
     for entry in surviving_entries:
         try:
@@ -759,7 +792,11 @@ def _has_surviving_importable_code(sp_dir: Path, surviving_entries: list[Path]) 
             if not _egg_referenced_in_easy_install_pth(sp_dir, entry):
                 continue
             if entry.is_dir():
-                if (entry / "fractalpus" / "__init__.py").is_file():
+                egg_init = entry / "fractalpus" / "__init__.py"
+                if egg_init.is_file():
+                    declared = _declared_payload_version(egg_init)
+                    if declared and exp_ver and declared != exp_ver:
+                        continue
                     return True
             elif entry.is_file():
                 try:
@@ -848,7 +885,7 @@ def scan_site_packages_conflicts(
             # unless surviving importable target-version code exists in this site-packages.
             if not surviving_entries or len(matched_dists) <= 1:
                 continue
-            if not _has_surviving_importable_code(sp_dir, surviving_entries):
+            if not _has_surviving_importable_code(sp_dir, surviving_entries, auth_ver):
                 continue
             if not _has_valid_surviving_dist_metadata(surviving_entries, auth_ver):
                 continue
@@ -873,7 +910,7 @@ def scan_site_packages_conflicts(
                 key=_parse_version_key,
             )
             surviving_entries = [entry for entry, ver in matched_dists if ver == highest_ver]
-            if not _has_surviving_importable_code(sp_dir, surviving_entries):
+            if not _has_surviving_importable_code(sp_dir, surviving_entries, highest_ver):
                 continue
             if not _has_valid_surviving_dist_metadata(surviving_entries, highest_ver):
                 continue
@@ -1182,8 +1219,12 @@ def repair_hooks_json(
             "error": "concurrent_modification_before_write",
         }
     try:
-        _write_bytes_atomic(hooks_path, repaired_bytes)
-    except OSError as exc:
+        _write_bytes_atomic(
+            hooks_path,
+            repaired_bytes,
+            expected_bytes=original_bytes,
+        )
+    except (OSError, RuntimeError) as exc:
         return {
             "ok": False,
             "present": True,
@@ -1554,41 +1595,47 @@ def heal_dirty_install(
         if not shadow_result.get("ok", True):
             errors.append(f"shadow_eviction_failed:{shadow_result.get('error', '')}")
 
-    # 6. Post-heal doctor verification
+    # 6. Post-heal doctor verification (skipped in dry-run to avoid running executable hooks).
     doctor_summary: dict[str, Any] | None = None
     if run_doctor_check:
-        try:
-            from fractalpus.doctor import CHECK_IDS, run_doctor
-
-            doctor_kwargs: dict[str, Any] = {
-                "repo_root": resolved_repo,
-                "plugins_dir": resolved_plugins,
-                "fix": False,
-            }
-            if dry_run:
-                doctor_kwargs["checks"] = [
-                    cid for cid in CHECK_IDS if not str(cid).startswith("hooks.")
-                ]
-            doc = run_doctor(**doctor_kwargs)
-            checks = doc.get("checks") if isinstance(doc, dict) else []
+        if dry_run:
             doctor_summary = {
-                "ok": bool(doc.get("ok", False)) if isinstance(doc, dict) else False,
-                "status": str(doc.get("status", "")) if isinstance(doc, dict) else "",
-                "exit_code": doc.get("exit_code") if isinstance(doc, dict) else None,
-                "summary": doc.get("summary") if isinstance(doc, dict) else None,
-                "counts": doc.get("counts") if isinstance(doc, dict) else None,
-                "checks_count": len(checks) if isinstance(checks, list) else 0,
-            }
-        except Exception as exc:
-            doctor_summary = {
-                "ok": False,
-                "status": "error",
-                "exit_code": 1,
-                "summary": str(exc) or type(exc).__name__,
+                "ok": True,
+                "status": "skipped",
+                "skipped": "dry_run_skip_executable_hooks",
+                "exit_code": 0,
+                "summary": {},
                 "counts": None,
                 "checks_count": 0,
             }
-            errors.append(f"doctor_check_failed:{doctor_summary['summary']}")
+        else:
+            try:
+                from fractalpus.doctor import run_doctor
+
+                doc = run_doctor(
+                    repo_root=resolved_repo,
+                    plugins_dir=resolved_plugins,
+                    fix=False,
+                )
+                checks = doc.get("checks") if isinstance(doc, dict) else []
+                doctor_summary = {
+                    "ok": bool(doc.get("ok", False)) if isinstance(doc, dict) else False,
+                    "status": str(doc.get("status", "")) if isinstance(doc, dict) else "",
+                    "exit_code": doc.get("exit_code") if isinstance(doc, dict) else None,
+                    "summary": doc.get("summary") if isinstance(doc, dict) else None,
+                    "counts": doc.get("counts") if isinstance(doc, dict) else None,
+                    "checks_count": len(checks) if isinstance(checks, list) else 0,
+                }
+            except Exception as exc:
+                doctor_summary = {
+                    "ok": False,
+                    "status": "error",
+                    "exit_code": 1,
+                    "summary": str(exc) or type(exc).__name__,
+                    "counts": None,
+                    "checks_count": 0,
+                }
+                errors.append(f"doctor_check_failed:{doctor_summary['summary']}")
 
     ok = (
         len(errors) == 0

@@ -1684,13 +1684,13 @@ def test_pass5_p1_4_dry_run_skips_executable_hook_canary_checks(
     repo, plugins = _make_temp_repo(tmp_path, version="9.9.9")
     home = tmp_path / "home"
     home.mkdir()
-    seen_checks: list[list[str] | None] = []
+    doctor_called = {"flag": False}
 
-    def fake_run_doctor(**kwargs: Any) -> dict[str, Any]:
-        seen_checks.append(kwargs.get("checks"))
-        return {"ok": True, "status": "ok", "exit_code": 0, "checks": []}
+    def fail_if_called(**_kwargs: Any) -> dict[str, Any]:
+        doctor_called["flag"] = True
+        raise AssertionError("run_doctor must not run during dry-run")
 
-    monkeypatch.setattr(doctor_mod, "run_doctor", fake_run_doctor)
+    monkeypatch.setattr(doctor_mod, "run_doctor", fail_if_called)
 
     res = heal_dirty_install(
         repo_root=repo,
@@ -1703,8 +1703,8 @@ def test_pass5_p1_4_dry_run_skips_executable_hook_canary_checks(
         run_doctor_check=True,
     )
     assert res["ok"] is True
-    assert seen_checks and isinstance(seen_checks[0], list)
-    assert not any(str(cid).startswith("hooks.") for cid in seen_checks[0])
+    assert doctor_called["flag"] is False
+    assert res["doctor"]["skipped"] == "dry_run_skip_executable_hooks"
 
 
 def test_pass5_p1_5_home_dir_rejected_in_default_upgrade_mode(

@@ -877,6 +877,7 @@ jobs:
               assert not missing_whl_data, (
                   f"Wheel {whl_path.name} is missing bundled _plugin_root data files: {missing_whl_data}"
               )
+              assert any(n.endswith("share/fractalpus/smartscripts/packs/fleet/ci-unblock.smartscript.json") for n in whl_names), f"Missing share/fractalpus/smartscripts/packs/fleet/ci-unblock.smartscript.json in wheel {whl_path.name}"
 
           # Sdist inspection
           sdist_path = sdists[0]

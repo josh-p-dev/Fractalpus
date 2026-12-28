@@ -20,7 +20,30 @@ from .relations_and_leases import VALID_RELATION_KINDS, cmd_relate
 from .subissues import cmd_link
 from .wave_plan import cmd_apply_plan
 
-__all__ = ["_build_parser", "main"]
+__all__ = ["_build_parser", "cmd_plan_epic", "main"]
+
+
+def cmd_plan_epic(args: argparse.Namespace) -> int:
+    """Delegate ``plan-epic`` to the ``scripts.gh_board`` facade (import-order independent)."""
+    handler = _facade_attr("cmd_plan_epic", None)
+    if handler is not None and handler is not cmd_plan_epic:
+        return handler(args)
+    import importlib
+
+    try:
+        mod = importlib.import_module("scripts.gh_board")
+    except ModuleNotFoundError:
+        import importlib.util
+        import pathlib
+
+        script_path = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "gh_board.py"
+        spec = importlib.util.spec_from_file_location("scripts.gh_board", str(script_path))
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Unable to load scripts/gh_board.py from {script_path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules.setdefault("scripts.gh_board", mod)
+        spec.loader.exec_module(mod)
+    return mod.cmd_plan_epic(args)
 
 
 def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
@@ -66,6 +89,9 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p_create.add_argument("--label", action="append", default=[])
     p_create.add_argument("--epic", type=int, default=0, help="Parent Epic issue number to link via addSubIssue")
     p_create.add_argument("--dry-run", action="store_true", default=False, help="Preview planned create as single-line JSON without mutating GitHub")
+    p_create.add_argument("--no-dedup", action="store_true", default=False, help="Skip Gear-0/Gear-1 semantic deduplication")
+    p_create.add_argument("--force", action="store_true", default=False, help="Bypass duplicate-issue block")
+    p_create.add_argument("--allow-duplicate", action="store_true", default=False, help="Alias for --force to bypass duplicate-issue block")
     p_create.set_defaults(func=cmd_create)
 
     p_link = sub.add_parser("link", help="Link existing issue as native sub-issue of an Epic")
@@ -215,6 +241,58 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p_pc.add_argument("--include-closed", action="store_true", default=False)
     p_pc.add_argument("--no-recursive", dest="recursive", action="store_false", default=True)
     p_pc.set_defaults(func=cmd_pr_closes)
+
+    p_pe = sub.add_parser(
+        "plan-epic",
+        help="Plan (and optionally mint) a schema-valid MegaEpicPlanV1",
+    )
+    p_pe.add_argument(
+        "--prompt",
+        default=None,
+        help="Inline architectural proposal / intent text",
+    )
+    p_pe.add_argument(
+        "--input",
+        default=None,
+        help="Path to intent file or '-' for stdin",
+    )
+    p_pe.add_argument(
+        "-R",
+        "--repo",
+        default="",
+        help="Optional owner/repo slug",
+    )
+    p_pe.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Produce schema-valid MegaEpicPlanV1 JSON with zero GitHub mutations",
+    )
+    p_pe.add_argument(
+        "--mint",
+        action="store_true",
+        default=False,
+        help="Mint the planned epic and link native sub-issues via gh_portal; ignored when --dry-run is set",
+    )
+    p_pe.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Bypass atomicity gate when minting",
+    )
+    p_pe.add_argument(
+        "--allow-non-atomic",
+        action="store_true",
+        default=False,
+        help="Bypass atomicity gate when minting",
+    )
+    p_pe.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit schema-valid MegaEpicPlanV1 JSON on stdout",
+    )
+    p_pe.set_defaults(func=cmd_plan_epic)
     return ap
 
 

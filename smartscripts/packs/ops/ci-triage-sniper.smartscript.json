@@ -1,0 +1,7 @@
+{
+  "id": "ci-triage-sniper",
+  "description": "Extract failing PR CI log snippets, classify via hosted jev-1.16.0 (with deterministic fallback), and emit launch-sniper payloads or owner alerts.",
+  "mutates_when_apply": false,
+  "uses_jev": true,
+  "default_dry_run": true
+}

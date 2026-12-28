@@ -1,0 +1,48 @@
+{
+  "skill_id": "seed-epic-tree",
+  "workflow_name": "Fleet Seed Epic Tree",
+  "description": "Create Epic + native Sub-Issues + labels and assert 0 P0 via fractalpus board audit --json.",
+  "category": "board",
+  "mutating": true,
+  "input_schema": [
+    {"name": "repo_root", "param_type": "str", "required": true},
+    {"name": "epic_title", "param_type": "str", "required": false, "default": ""},
+    {"name": "sub_issue_titles", "param_type": "list", "required": false, "default": []},
+    {"name": "labels", "param_type": "list", "required": false, "default": []},
+    {"name": "audit_json_path", "param_type": "str", "required": false, "default": ""},
+    {"name": "dry_run", "param_type": "bool", "required": false, "default": false}
+  ],
+  "preconditions": [
+    {"name": "repo_root_non_empty", "field_path": "inputs.repo_root", "operator": "non_empty"}
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_kind": "python_callable",
+      "modality": "cli",
+      "action": "fleet.seed.create_epic_tree",
+      "params": {
+        "repo_root": "{{repo_root}}",
+        "epic_title": "{{epic_title}}",
+        "sub_issue_titles": "{{sub_issue_titles}}",
+        "labels": "{{labels}}",
+        "dry_run": "{{dry_run}}"
+      }
+    },
+    {
+      "step_index": 1,
+      "step_kind": "python_callable",
+      "modality": "cli",
+      "action": "fleet.seed.audit_board",
+      "params": {
+        "repo_root": "{{repo_root}}",
+        "audit_json_path": "{{audit_json_path}}",
+        "dry_run": "{{dry_run}}"
+      }
+    }
+  ],
+  "postconditions": [
+    {"name": "board_p0_zero", "field_path": "outputs.p0_count", "operator": "equals", "expected": 0}
+  ],
+  "default_flag_hints": {"--labels": "--label"}
+}

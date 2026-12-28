@@ -1,0 +1,7 @@
+{
+  "id": "shift-hygiene-reaper",
+  "description": "Remove clean merged non-primary git worktrees, archive completed shift cards while protecting active L0/L1 and pinned cards, and flag stale issues.",
+  "mutates_when_apply": true,
+  "uses_jev": false,
+  "default_dry_run": true
+}

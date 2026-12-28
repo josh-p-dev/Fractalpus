@@ -1,0 +1,7 @@
+{
+  "id": "podcast-compile",
+  "description": "Compile a markdown podcast script into a CueSheetV1 JSON artifact with Kokoro-safe sentence-boundary chunking (<=420 chars).",
+  "mutates_when_apply": false,
+  "uses_jev": false,
+  "default_dry_run": true
+}

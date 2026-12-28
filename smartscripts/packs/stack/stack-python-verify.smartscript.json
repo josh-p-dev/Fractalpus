@@ -1,0 +1,7 @@
+{
+  "skill_id": "stack-python-verify",
+  "stack": "python",
+  "workflow_name": "Stack Python Verify",
+  "description": "Validates Python manifests and syntax via py_compile, and runs pytest -q when test files exist.",
+  "supports_prune": false
+}

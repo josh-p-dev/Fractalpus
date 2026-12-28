@@ -1,0 +1,7 @@
+{
+  "id": "humanize-briefing",
+  "description": "Translate engineering jargon briefings into plain human language or two-host dialogue using Blood-first humanizer (with stdlib fallback).",
+  "mutates_when_apply": false,
+  "uses_jev": false,
+  "default_dry_run": true
+}

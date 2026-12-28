@@ -35,6 +35,7 @@ from fractalpus.smartscripts.compiler import (
     generate_script_source,
 )
 from fractalpus.smartscripts.fleet_ops import _seed_manifest_payload
+from fractalpus.smartscripts.pack_loader import load_declarative_packs_in_category
 from fractalpus.stack_profiler import profile_repo
 from fractalpus.stack_profiler.adapters import (
     RepoSnapshot,
@@ -198,54 +199,21 @@ class StackPackSpec:
     supports_prune: bool = False
 
 
-STACK_PACK_SPECS: dict[str, StackPackSpec] = {
-    "stack-python-verify": StackPackSpec(
-        skill_id="stack-python-verify",
-        stack="python",
-        workflow_name="Stack Python Verify",
-        description=(
-            "Validates Python manifests and syntax via py_compile, and runs "
-            "pytest -q when test files exist."
-        ),
-    ),
-    "stack-rust-cargo-verify": StackPackSpec(
-        skill_id="stack-rust-cargo-verify",
-        stack="rust",
-        workflow_name="Stack Rust Cargo Verify",
-        description=(
-            "Validates Cargo.toml and runs cargo check / cargo test when cargo "
-            "is available on PATH."
-        ),
-    ),
-    "stack-node-ts-verify": StackPackSpec(
-        skill_id="stack-node-ts-verify",
-        stack="typescript",
-        workflow_name="Stack Node/TypeScript Verify",
-        description=(
-            "Validates package.json and tsconfig.json, detects package manager, "
-            "and runs typecheck/test when node_modules and binary are present."
-        ),
-    ),
-    "stack-godot-headless-verify": StackPackSpec(
-        skill_id="stack-godot-headless-verify",
-        stack="godot",
-        workflow_name="Stack Godot Headless Verify",
-        description=(
-            "Parses and validates project.godot offline, inventories .gd/.tscn "
-            "files, and runs godot --headless --quit when Godot is on PATH."
-        ),
-    ),
-    "stack-blood-verify-prune": StackPackSpec(
-        skill_id="stack-blood-verify-prune",
-        stack="blood",
-        workflow_name="Stack Blood Verify & Prune",
-        description=(
-            "Validates Blood workspace/package files, runs blood check/lint/test "
-            "when blood is on PATH, and safely prunes .blood/cache & .blood/tmp."
-        ),
-        supports_prune=True,
-    ),
-}
+def _load_stack_pack_specs() -> dict[str, StackPackSpec]:
+    raw_specs = load_declarative_packs_in_category("stack")
+    return {
+        skill_id: StackPackSpec(
+            skill_id=str(data["skill_id"]),
+            stack=str(data["stack"]),
+            workflow_name=str(data["workflow_name"]),
+            description=str(data["description"]),
+            supports_prune=bool(data.get("supports_prune", False)),
+        )
+        for skill_id, data in raw_specs.items()
+    }
+
+
+STACK_PACK_SPECS: dict[str, StackPackSpec] = _load_stack_pack_specs()
 
 STACK_TO_PACK_SKILL_ID: dict[str, str] = {
     spec.stack: spec.skill_id for spec in STACK_PACK_SPECS.values()

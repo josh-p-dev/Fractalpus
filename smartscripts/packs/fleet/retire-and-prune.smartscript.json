@@ -1,0 +1,46 @@
+{
+  "skill_id": "retire-and-prune",
+  "workflow_name": "Fleet Retire and Prune",
+  "description": "Verify valid DONE.json, safely retire+archive bus lane without cascading (--no-recursive --no-reap-orphans), and confirm worktree cleanup.",
+  "category": "bus",
+  "mutating": true,
+  "input_schema": [
+    {"name": "repo_root", "param_type": "str", "required": true},
+    {"name": "lane_id", "param_type": "str", "required": false, "default": ""},
+    {"name": "done_json_path", "param_type": "str", "required": false, "default": ""},
+    {"name": "worktree_path", "param_type": "str", "required": false, "default": ""},
+    {"name": "dry_run", "param_type": "bool", "required": false, "default": false}
+  ],
+  "preconditions": [
+    {"name": "repo_root_non_empty", "field_path": "inputs.repo_root", "operator": "non_empty"}
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_kind": "python_callable",
+      "modality": "cli",
+      "action": "fleet.retire.verify_done",
+      "params": {
+        "repo_root": "{{repo_root}}",
+        "done_json_path": "{{done_json_path}}",
+        "dry_run": "{{dry_run}}"
+      }
+    },
+    {
+      "step_index": 1,
+      "step_kind": "python_callable",
+      "modality": "cli",
+      "action": "fleet.retire.lane_and_prune",
+      "params": {
+        "repo_root": "{{repo_root}}",
+        "lane_id": "{{lane_id}}",
+        "worktree_path": "{{worktree_path}}",
+        "dry_run": "{{dry_run}}"
+      }
+    }
+  ],
+  "postconditions": [
+    {"name": "retire_exit_zero", "field_path": "outputs.exit_code", "operator": "equals", "expected": 0}
+  ],
+  "default_flag_hints": {"--arch": "--archive", "--cid": "--conversation-id"}
+}

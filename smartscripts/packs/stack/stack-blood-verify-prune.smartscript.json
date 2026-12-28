@@ -1,0 +1,7 @@
+{
+  "skill_id": "stack-blood-verify-prune",
+  "stack": "blood",
+  "workflow_name": "Stack Blood Verify & Prune",
+  "description": "Validates Blood workspace/package files, runs blood check/lint/test when blood is on PATH, and safely prunes .blood/cache & .blood/tmp.",
+  "supports_prune": true
+}

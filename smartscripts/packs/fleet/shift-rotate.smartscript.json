@@ -1,0 +1,48 @@
+{
+  "skill_id": "shift-rotate",
+  "workflow_name": "Fleet Shift Rotate",
+  "description": "Validate SHIFT_HANDOFF.md & SHIFT_HANDOFF.json, rebind active children, confirm new shift card, and retire predecessor.",
+  "category": "shift",
+  "mutating": true,
+  "input_schema": [
+    {"name": "repo_root", "param_type": "str", "required": true},
+    {"name": "old_shift_id", "param_type": "str", "required": false, "default": ""},
+    {"name": "new_shift_id", "param_type": "str", "required": false, "default": ""},
+    {"name": "handoff_md_path", "param_type": "str", "required": false, "default": "SHIFT_HANDOFF.md"},
+    {"name": "handoff_json_path", "param_type": "str", "required": false, "default": "SHIFT_HANDOFF.json"},
+    {"name": "dry_run", "param_type": "bool", "required": false, "default": false}
+  ],
+  "preconditions": [
+    {"name": "repo_root_non_empty", "field_path": "inputs.repo_root", "operator": "non_empty"}
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_kind": "python_callable",
+      "modality": "cli",
+      "action": "fleet.shift.validate_handoff",
+      "params": {
+        "repo_root": "{{repo_root}}",
+        "handoff_md_path": "{{handoff_md_path}}",
+        "handoff_json_path": "{{handoff_json_path}}",
+        "dry_run": "{{dry_run}}"
+      }
+    },
+    {
+      "step_index": 1,
+      "step_kind": "python_callable",
+      "modality": "cli",
+      "action": "fleet.shift.rebind_and_retire",
+      "params": {
+        "repo_root": "{{repo_root}}",
+        "old_shift_id": "{{old_shift_id}}",
+        "new_shift_id": "{{new_shift_id}}",
+        "dry_run": "{{dry_run}}"
+      }
+    }
+  ],
+  "postconditions": [
+    {"name": "shift_rotate_exit_zero", "field_path": "outputs.exit_code", "operator": "equals", "expected": 0}
+  ],
+  "default_flag_hints": {"--non-recursive": "--no-recursive"}
+}

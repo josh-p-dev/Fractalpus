@@ -1,0 +1,46 @@
+{
+  "skill_id": "ci-unblock",
+  "workflow_name": "Fleet CI Unblock",
+  "description": "Inspect failed GH Actions run/check, classify deterministic vs flaky failure, and emit unblock/rerun receipt.",
+  "category": "ci",
+  "mutating": true,
+  "input_schema": [
+    {"name": "repo_root", "param_type": "str", "required": true},
+    {"name": "run_id", "param_type": "str", "required": false, "default": ""},
+    {"name": "log_path", "param_type": "str", "required": false, "default": ""},
+    {"name": "dry_run", "param_type": "bool", "required": false, "default": false}
+  ],
+  "preconditions": [
+    {"name": "repo_root_non_empty", "field_path": "inputs.repo_root", "operator": "non_empty"}
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_kind": "python_callable",
+      "modality": "cli",
+      "action": "fleet.ci.inspect_and_classify",
+      "params": {
+        "repo_root": "{{repo_root}}",
+        "run_id": "{{run_id}}",
+        "log_path": "{{log_path}}",
+        "dry_run": "{{dry_run}}"
+      }
+    },
+    {
+      "step_index": 1,
+      "step_kind": "python_callable",
+      "modality": "cli",
+      "action": "fleet.ci.unblock_action",
+      "params": {
+        "repo_root": "{{repo_root}}",
+        "run_id": "{{run_id}}",
+        "classification": "{{steps.0.outputs.classification}}",
+        "dry_run": "{{dry_run}}"
+      }
+    }
+  ],
+  "postconditions": [
+    {"name": "ci_unblock_exit_zero", "field_path": "outputs.exit_code", "operator": "equals", "expected": 0}
+  ],
+  "default_flag_hints": {"--logs-failed": "--log-failed"}
+}

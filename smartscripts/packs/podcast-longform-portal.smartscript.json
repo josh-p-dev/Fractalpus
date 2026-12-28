@@ -1,0 +1,61 @@
+{
+  "schema": "smartscript.v2",
+  "id": "podcast-longform-portal",
+  "name": "Longform Anti-Slop Podcast Portal",
+  "standalone_outside_harness": true,
+  "runtime": {
+    "provider": "openrouter",
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "offline_fallback": "blood_s0_deterministic"
+  },
+  "stages": [
+    {
+      "id": "stage_1_repo_investigation",
+      "tier": "S0+S2_embedded",
+      "kind": "readonly_repo_investigation",
+      "entrypoint": "fractalpus.humanizer.longform_podcast_portal:produce_longform_podcast",
+      "depends_on": [],
+      "description": "Collect grounded repository evidence and anchored claims via S0 + S2_embedded tools."
+    },
+    {
+      "id": "stage_2_showrunner_outline",
+      "tier": "S0",
+      "kind": "deterministic_blood",
+      "entrypoint": "fractalpus.podcast.pipeline:plan_episode",
+      "depends_on": ["stage_1_repo_investigation"],
+      "description": "Build structured episode outline and chapter word budgets via plan_episode."
+    },
+    {
+      "id": "stage_3_chapter_dialogue",
+      "tier": "S2_embedded",
+      "kind": "openrouter_chapter_writer",
+      "entrypoint": "fractalpus.humanizer.longform_podcast_portal:produce_longform_podcast",
+      "depends_on": ["stage_2_showrunner_outline"],
+      "description": "Generate chapter dialogue honoring word budget and retired metaphors."
+    },
+    {
+      "id": "stage_4_anti_slop_gate",
+      "tier": "S0",
+      "kind": "deterministic_blood",
+      "entrypoint": "fractalpus.humanizer.anti_slop_prose_gate:ProseSlopAuditor",
+      "depends_on": ["stage_3_chapter_dialogue"],
+      "description": "Audit prose with ProseSlopAuditor and run targeted line-rewrite repair loop."
+    },
+    {
+      "id": "stage_5_jev_listenability",
+      "tier": "S1",
+      "kind": "jev_s1_fail_open",
+      "entrypoint": "fractalpus.humanizer.longform_podcast_portal:produce_longform_podcast",
+      "depends_on": ["stage_4_anti_slop_gate"],
+      "description": "Run fail-open Jev 1.16.0 listenability check on repaired dialogue."
+    },
+    {
+      "id": "stage_6_render_and_verify",
+      "tier": "S0",
+      "kind": "deterministic_blood",
+      "entrypoint": "fractalpus.podcast.pipeline:render_episode",
+      "depends_on": ["stage_5_jev_listenability"],
+      "description": "Render episode via render_episode and emit fail-closed verification receipt."
+    }
+  ]
+}

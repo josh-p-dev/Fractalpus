@@ -20,6 +20,19 @@ from ._shared import (
     record_degraded_organ,
 )
 
+_L0_NEON_XHIGH_MODEL_EQUIVALENTS: frozenset[str] = frozenset({
+    "gemini-4-neon-xhigh",
+    "gemini-neon-xhigh",
+    "gemini neon (xhigh)",
+    "gemini neon xhigh",
+    "orchestrator (neon)",
+    "orchestrator-neon",
+    "orchestrator-neon-xhigh",
+    "orchestrator_neon",
+    "orchestrator_neon_xhigh",
+    "orchestrator · neon high",
+    "orchestrator · neon xhigh",
+})
 _L0_CARBON_MODEL_EQUIVALENTS: frozenset[str] = frozenset({
     "gemini-4-carbon-high",
     "gemini-carbon-high",
@@ -31,15 +44,8 @@ _L0_CARBON_MODEL_EQUIVALENTS: frozenset[str] = frozenset({
     "orchestrator · carbon high",
 })
 _L0_MODEL_EQUIVALENCE_GROUPS: tuple[frozenset[str], ...] = (
+    _L0_NEON_XHIGH_MODEL_EQUIVALENTS,
     _L0_CARBON_MODEL_EQUIVALENTS,
-    frozenset({
-        "gemini-4-neon-xhigh",
-        "gemini-neon-xhigh",
-        "orchestrator (neon)",
-        "orchestrator-neon",
-        "orchestrator-neon-xhigh",
-        "orchestrator_neon",
-    }),
     frozenset({"gemini-4-neon-high", "gemini-neon-high"}),
 )
 _EXPLICIT_L0_TOKENS: frozenset[str] = frozenset({"0", "l0", "level0", "level-0", "level_0"})
@@ -486,10 +492,12 @@ def _verify_returned_model(
         raw_extra = models_cfg.get(extra_key)
         if isinstance(raw_extra, (list, tuple, set, frozenset)):
             allowset.update(str(m).strip().lower() for m in raw_extra if str(m).strip())
-        if eff_allow_l0 and (allowset & _L0_CARBON_MODEL_EQUIVALENTS):
-            for eq in _L0_CARBON_MODEL_EQUIVALENTS:
-                if not config_loader.is_model_banned(eq, allow_l0=True, cwd=cwd, cfg=cfg)[0]:
-                    allowset.add(eq)
+        if eff_allow_l0:
+            for equiv_group in (_L0_NEON_XHIGH_MODEL_EQUIVALENTS, _L0_CARBON_MODEL_EQUIVALENTS):
+                if allowset & equiv_group:
+                    for eq in equiv_group:
+                        if not config_loader.is_model_banned(eq, allow_l0=True, cwd=cwd, cfg=cfg)[0]:
+                            allowset.add(eq)
     if allowset and returned not in allowset:
         cid = str(conv_d.get("id") or "").strip()
         raise PostCreateVerificationError(

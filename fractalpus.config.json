@@ -3,7 +3,7 @@
   "schema_version": "1.0",
   "org_name": "Fractalpus",
   "models": {
-    "l0": "gemini-4-carbon-high",
+    "l0": "gemini-4-neon-xhigh",
     "l1": "gemini-4-neon-high",
     "l2": "gemini-4-neon-medium",
     "l3": "gemini-helium-high",
@@ -15,6 +15,8 @@
     "peer_sniper_enabled": false,
     "allowed_l0_models": [
       "gemini-4-neon-xhigh",
+      "Gemini Neon (XHigh)",
+      "Orchestrator (Neon)",
       "gemini-neon-xhigh",
       "gemini-4-neon-high",
       "gemini-neon-high",
@@ -66,15 +68,15 @@
     ]
   },
   "shift_budgets": {
-    "yellow_steps": 240,
-    "red_steps": 320,
-    "yellow_turns": 45,
-    "red_turns": 60,
-    "yellow_context_pct": 0.28,
-    "red_context_pct": 0.36,
+    "yellow_steps": 200,
+    "red_steps": 270,
+    "yellow_turns": 38,
+    "red_turns": 50,
+    "yellow_context_pct": 0.32,
+    "red_context_pct": 0.40,
     "context_window_tokens": 1000000,
-    "yellow_transcript_mb": 0.55,
-    "red_transcript_mb": 0.72,
+    "yellow_transcript_mb": 4.0,
+    "red_transcript_mb": 8.0,
     "pcp_rotation_compactions": 1,
     "red_compactions": 1,
     "max_pcp_chars": 8192,
@@ -83,28 +85,28 @@
     "max_current_chars": 4096,
     "by_level": {
       "L0": {
-        "yellow_turns": 75,
-        "red_turns": 95,
-        "yellow_steps": 280,
-        "red_steps": 360
+        "yellow_turns": 38,
+        "red_turns": 50,
+        "yellow_steps": 200,
+        "red_steps": 270
       },
       "L1": {
-        "yellow_turns": 45,
-        "red_turns": 60,
-        "yellow_steps": 240,
-        "red_steps": 320
+        "yellow_turns": 36,
+        "red_turns": 48,
+        "yellow_steps": 180,
+        "red_steps": 250
       },
       "L2": {
-        "yellow_turns": 45,
-        "red_turns": 60,
-        "yellow_steps": 240,
-        "red_steps": 320
+        "yellow_turns": 36,
+        "red_turns": 48,
+        "yellow_steps": 180,
+        "red_steps": 250
       },
       "L3": {
-        "yellow_turns": 45,
-        "red_turns": 60,
-        "yellow_steps": 240,
-        "red_steps": 320
+        "yellow_turns": 36,
+        "red_turns": 48,
+        "yellow_steps": 180,
+        "red_steps": 250
       }
     }
   },

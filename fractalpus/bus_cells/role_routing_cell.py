@@ -163,7 +163,10 @@ def _dispatch_wire_mesh_route(
             "binary_sha256": "",
         }
 
-    # Rev 64/74: L0 locks Carbon / Orchestrator (Carbon); never let an older native binary reject or override L0.
+    # L0 tier pin: default L0 is Gemini Neon (XHigh) (`gemini-4-neon-xhigh`);
+    # never let an older native wire-mesh binary reject or silently override L0.
+    if allow_l0 and model.strip().lower() in _L0_NEON_XHIGH_MODEL_EQUIVALENTS:
+        return _py_fallback("l0_neon_xhigh_tier_pin")
     if allow_l0 and model.strip().lower() in _L0_CARBON_MODEL_EQUIVALENTS:
         return _py_fallback("l0_rev64_carbon_tier_pin")
 
@@ -317,6 +320,19 @@ def resolve_default_model(
     return _resolve_tier_model_safe(norm_lvl, cfg=cfg, cwd=cwd)
 
 
+_L0_NEON_XHIGH_MODEL_EQUIVALENTS: frozenset[str] = frozenset({
+    "gemini-4-neon-xhigh",
+    "gemini-neon-xhigh",
+    "gemini neon (xhigh)",
+    "gemini neon xhigh",
+    "orchestrator (neon)",
+    "orchestrator-neon",
+    "orchestrator-neon-xhigh",
+    "orchestrator_neon",
+    "orchestrator_neon_xhigh",
+    "orchestrator · neon high",
+    "orchestrator · neon xhigh",
+})
 _L0_CARBON_MODEL_EQUIVALENTS: frozenset[str] = frozenset({
     "gemini-4-carbon-high",
     "gemini-carbon-high",
@@ -342,11 +358,13 @@ def validate_child_model(
     banned, hit = config_loader.is_model_banned(raw_model, allow_l0=allow_l0, cfg=cfg)
     allowed = set(config_loader.resolve_allowed_models(allow_l0=allow_l0, cfg=cfg))
     allowed_low = {str(m).strip().lower() for m in allowed if str(m).strip()}
-    if allow_l0 and not banned and (allowed_low & _L0_CARBON_MODEL_EQUIVALENTS):
-        for eq in _L0_CARBON_MODEL_EQUIVALENTS:
-            if not config_loader.is_model_banned(eq, allow_l0=True, cfg=cfg)[0]:
-                allowed.add(eq)
-                allowed_low.add(eq)
+    if allow_l0 and not banned:
+        for equiv_group in (_L0_NEON_XHIGH_MODEL_EQUIVALENTS, _L0_CARBON_MODEL_EQUIVALENTS):
+            if allowed_low & equiv_group:
+                for eq in equiv_group:
+                    if not config_loader.is_model_banned(eq, allow_l0=True, cfg=cfg)[0]:
+                        allowed.add(eq)
+                        allowed_low.add(eq)
     if banned or resolved.lower() not in allowed_low:
         reason = f"banned substring {hit!r}" if banned else f"not in allowed list {sorted(allowed)}"
         raise ValueError(

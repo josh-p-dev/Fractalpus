@@ -290,6 +290,28 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
     except Exception as exc:
         _log_stderr("stigmergic_bus_bridge degraded", f"{type(exc).__name__}: {exc}")
 
+    # 5. Durable file-inbox URGENT/HIGH drain (<5ms no-op fast path; fail-open).
+    # On Antigravity, strict PreInvocationHookResult delivers `injectSteps` intact on
+    # every model invocation (whereas PreToolUse/PostToolUse drop additionalContext).
+    try:
+        pre_tool_mod = _load_sibling_module("pre_tool_use_dispatcher")
+        pre_inv_event = env.parse_hook_event(payload, default_event=env.EventType.PRE_INVOCATION)
+        urgent_inbox_ctx = pre_tool_mod.drain_urgent_bus_inbox(
+            payload,
+            event=pre_inv_event,
+            surfaced_by="pre_invocation_dispatcher",
+        )
+        if urgent_inbox_ctx:
+            if is_codex_or_claude:
+                if urgent_inbox_ctx not in additional_contexts:
+                    additional_contexts.append(urgent_inbox_ctx)
+            else:
+                step = {"systemMessage": {"systemMessage": urgent_inbox_ctx}}
+                if step not in inject_steps:
+                    inject_steps.append(step)
+    except Exception as exc:
+        _log_stderr("urgent_bus_inbox degraded", f"{type(exc).__name__}: {exc}")
+
     if not inject_steps and not system_messages and not additional_contexts:
         return {}
 

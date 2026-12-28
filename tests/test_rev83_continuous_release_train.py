@@ -346,6 +346,7 @@ def test_fail_closed_ci_cooldown_dirty_tree_lock_and_missing_origin_main(tmp_pat
         clock=lambda: now + 900,
         ci_checker=_pin_ci,
         release_executor=_exec_pending,
+        organ_wiring_checker=lambda _r, **_kw: {"ok": True, "reason": "ok"},
     )
     assert r_pend["action_taken"] == "publication_pending"
     assert r_pend["status"] == "pending"

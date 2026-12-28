@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from fractalpus import organ_activation_audit, release_train, worktree_ops
+from fractalpus import release_train, worktree_ops
 from fractalpus.autopilot.subsystems import release_train as rt_sub
 from fractalpus.commands.cli_cells import contrib_ship_cell
 from hooks import native_cutover, pre_invocation_dispatcher
@@ -124,16 +124,69 @@ def test_pre_invocation_runs_shift_staleness_guard_even_when_native_certified_s0
     assert "[FRACTAL-TOPOLOGY GUARD]" not in rendered
 
 
+def test_release_train_preflight_fails_closed_when_audit_module_missing(tmp_path: Path) -> None:
+    now = int(time.time()) - 3600
+    repo = _init_repo(tmp_path, tag="v5.3.0", version="5.3.0", tag_epoch=now)
+    res = release_train.run_organ_wiring_preflight(repo)
+    assert res["ok"] is False
+    assert res["ran"] is False
+    assert res["reason"] == "organ_activation_audit_missing"
+
+
+def test_release_train_preflight_audits_immutable_target_sha_isolated(tmp_path: Path) -> None:
+    now = int(time.time()) - 3600
+    repo = _init_repo(tmp_path, tag="v5.3.0", version="5.3.0", tag_epoch=now)
+    pkg = repo / "fractalpus"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "organ_activation_audit.py").write_text(
+        "import json\n"
+        "from pathlib import Path\n"
+        "if __name__ == '__main__':\n"
+        "    print(json.dumps({'ok': True, 'failing_organs': [], 'summary': {'src': str(Path(__file__).resolve())}}))\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "fractalpus")
+    _git(repo, "commit", "-m", "feat: add organ_activation_audit")
+    good_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Mutate operator working tree to fail — auditing good_sha MUST still pass.
+    (pkg / "organ_activation_audit.py").write_text(
+        "import json, sys\n"
+        "if __name__ == '__main__':\n"
+        "    print(json.dumps({'ok': False, 'failing_organs': ['operator_dirty'], 'summary': {}}))\n"
+        "    sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    res_good = release_train.run_organ_wiring_preflight(repo, target_sha=good_sha)
+    assert res_good["ok"] is True
+    assert res_good["ran"] is True
+    assert res_good["target_sha"] == good_sha
+    assert str(repo.resolve()) not in str(res_good["summary"]["src"])
+
+    # Auditing the operator working tree directly MUST fail closed.
+    res_bad = release_train.run_organ_wiring_preflight(repo)
+    assert res_bad["ok"] is False
+    assert res_bad["failing_organs"] == ["operator_dirty"]
+
+
 def test_release_train_publish_tag_fails_fast_on_organ_wiring_preflight(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = int(time.time()) - 3600
     repo = _init_repo(tmp_path, tag="v5.3.0", version="5.3.0", tag_epoch=now)
     dist = tmp_path / "dist"
     dist.mkdir()
-    (repo / "fractalpus").mkdir()
-    (repo / "fractalpus" / "organ_activation_audit.py").write_text("# stub\n", encoding="utf-8")
+    pkg = repo / "fractalpus"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "organ_activation_audit.py").write_text(
+        "import json, sys\n"
+        "if __name__ == '__main__':\n"
+        "    print(json.dumps({'ok': False, 'failing_organs': ['unwired_organ'], 'summary': {}}))\n"
+        "    sys.exit(1)\n",
+        encoding="utf-8",
+    )
 
     wheel = dist / "fractalpus-5.3.1-py3-none-any.whl"
     wheel.write_bytes(b"wheel-bytes")
@@ -142,12 +195,6 @@ def test_release_train_publish_tag_fails_fast_on_organ_wiring_preflight(
     (dist / "fractalpus-5.3.1-provenance.json").write_text(
         json.dumps({"predicate": {"receipts": {"canary_passed": True}}}),
         encoding="utf-8",
-    )
-
-    monkeypatch.setattr(
-        organ_activation_audit,
-        "run_organ_activation_audit",
-        lambda *_a, **_kw: {"ok": False, "failing_organs": ["unwired_organ"], "summary": {}},
     )
 
     git_calls: list[list[str]] = []
@@ -170,7 +217,9 @@ def test_release_train_publish_tag_fails_fast_on_organ_wiring_preflight(
     assert not any(cmd[:2] == ["git", "tag"] for cmd in git_calls)
 
 
-def test_continuous_release_train_preflight_blocks_cut_before_executor(tmp_path: Path) -> None:
+def test_continuous_release_train_preflight_blocks_cut_and_catches_exceptions(
+    tmp_path: Path,
+) -> None:
     now = 1_700_000_000
     repo = _init_repo(tmp_path, tag="v5.3.0", version="5.3.0", tag_epoch=now - 3600)
     rt_sub.save_release_train_config(repo, {"enabled": True, "min_commits": 1, "cooldown_minutes": 0})
@@ -199,6 +248,27 @@ def test_continuous_release_train_preflight_blocks_cut_before_executor(tmp_path:
     assert res["status"] == "error"
     assert called == []
 
+    def _boom(_r: Path, *, target_sha: str | None = None) -> dict[str, Any]:
+        raise RuntimeError(f"checker exploded for {target_sha}")
+
+    res_exc = rt_sub.run_release_train_tick(
+        repo,
+        dry_run=False,
+        clock=lambda: now + 10,
+        ci_checker=_green_ci,
+        release_executor=_exec,
+        organ_wiring_checker=_boom,
+    )
+    assert res_exc["ok"] is False
+    assert res_exc["action_taken"] == "preflight_failed"
+    assert res_exc["skip_reason"] == "organ_wiring_failed"
+    assert res_exc["status"] == "error"
+    assert "RuntimeError: checker exploded" in str(res_exc["error"])
+    assert called == []
+    persisted = json.loads((repo / rt_sub.STATE_REL_PATH).read_text(encoding="utf-8"))
+    assert persisted["action_taken"] == "preflight_failed"
+    assert persisted["skip_reason"] == "organ_wiring_failed"
+
 
 def test_continuous_release_train_dirty_tree_allows_local_untracked_but_blocks_tracked_changes(
     tmp_path: Path,
@@ -220,6 +290,20 @@ def test_continuous_release_train_dirty_tree_allows_local_untracked_but_blocks_t
     )
     assert r_ok["action_taken"] == "dry_run_would_cut"
     assert r_ok["skip_reason"] is None
+
+    # Tracked modification under .ops/ MUST still fail closed.
+    _add_commit(repo, "chore: track ops file", epoch=now - 30, filename=".ops/tracked.json")
+    (repo / ".ops" / "tracked.json").write_text('{"dirty": true}\n', encoding="utf-8")
+    r_ops_mod = rt_sub.run_release_train_tick(
+        repo,
+        dry_run=True,
+        force=True,
+        clock=lambda: now,
+        ci_checker=_green_ci,
+    )
+    assert r_ops_mod["action_taken"] == "none"
+    assert r_ops_mod["skip_reason"] == "dirty_working_tree"
+    _git(repo, "checkout", "--", ".ops/tracked.json")
 
     # Tracked modification (M) MUST still fail closed.
     (repo / "README.md").write_text("# Modified\n", encoding="utf-8")
@@ -247,14 +331,14 @@ def test_continuous_release_train_dirty_tree_allows_local_untracked_but_blocks_t
     assert r_del["skip_reason"] == "dirty_working_tree"
 
 
-def test_contrib_ship_cell_uses_worktree_ops_remove_worktree_safe_directly(
+def test_contrib_ship_cell_uses_worktree_ops_remove_worktree_safe_and_propagates_failure(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    calls: list[tuple[str, bool]] = []
+    calls: list[tuple[str, str | None, bool]] = []
 
-    def _fake_remove(path: str | Path, **kwargs: Any) -> dict[str, Any]:
-        calls.append((str(path), bool(kwargs.get("dry_run"))))
+    def _fake_remove_ok(path: str | Path, **kwargs: Any) -> dict[str, Any]:
+        calls.append((str(path), kwargs.get("base_ref"), bool(kwargs.get("dry_run"))))
         return {"ok": True, "removed": False, "dry_run": bool(kwargs.get("dry_run"))}
 
     def _fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -277,7 +361,7 @@ def test_contrib_ship_cell_uses_worktree_ops_remove_worktree_safe_directly(
             )
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(worktree_ops, "remove_worktree_safe", _fake_remove)
+    monkeypatch.setattr(worktree_ops, "remove_worktree_safe", _fake_remove_ok)
     monkeypatch.setattr(subprocess, "run", _fake_run)
 
     args = argparse.Namespace(
@@ -297,4 +381,21 @@ def test_contrib_ship_cell_uses_worktree_ops_remove_worktree_safe_directly(
     payload = json.loads(capsys.readouterr().out)
     assert payload["steps"]["worktree_cleanup"]["ok"] is True
     assert payload["warnings"] == []
-    assert calls == [("D:/tmp-wt-42", True)]
+    assert calls == [("D:/tmp-wt-42", "origin/main", True)]
+
+    def _fake_remove_fail(path: str | Path, **kwargs: Any) -> dict[str, Any]:
+        calls.append((str(path), kwargs.get("base_ref"), bool(kwargs.get("dry_run"))))
+        return {
+            "ok": False,
+            "removed": False,
+            "reason_code": "unmerged",
+            "error": "HEAD is not an ancestor of origin/main",
+        }
+
+    monkeypatch.setattr(worktree_ops, "remove_worktree_safe", _fake_remove_fail)
+    rc_fail = contrib_ship_cell.cmd_ship(args)
+    assert rc_fail == 0
+    payload_fail = json.loads(capsys.readouterr().out)
+    assert payload_fail["steps"]["worktree_cleanup"]["ok"] is False
+    assert "HEAD is not an ancestor of origin/main" in payload_fail["steps"]["worktree_cleanup"]["error"]
+    assert any("worktree cleanup failed:" in w for w in payload_fail["warnings"])

@@ -473,8 +473,9 @@ _LOCAL_UNTRACKED_ALLOWLIST: frozenset[str] = frozenset({"AGENTS.md", ".ops"})
 def _is_blocking_dirty_line(line: str) -> bool:
     """Return True if a ``git status --porcelain`` line should block a release cut.
 
-    Tracked changes (``M``, ``A``, ``D``, ``R``, ``C``, ``U``) always fail closed.
-    Local-only untracked artifacts (``.ops/``, ``?? AGENTS.md``) do not stall the train.
+    Tracked changes (``M``, ``A``, ``D``, ``R``, ``C``, ``U``) always fail closed —
+    including under ``.ops/`` or ``AGENTS.md``. Only local-only untracked artifacts
+    (``?? AGENTS.md``, ``?? .ops``, ``?? .ops/...``) are exempted.
     """
     stripped = line.rstrip("\r\n")
     if not stripped.strip():
@@ -485,8 +486,6 @@ def _is_blocking_dirty_line(line: str) -> bool:
         if rel_path in _LOCAL_UNTRACKED_ALLOWLIST or rel_path.startswith(".ops/"):
             return False
         return True
-    if rel_path.startswith(".ops/") or rel_path == ".ops":
-        return False
     return True
 
 
@@ -942,7 +941,19 @@ def run_release_train_tick(
                 status_str = "dry_run"
             else:
                 wiring_check_fn = organ_wiring_checker or run_organ_wiring_preflight
-                wiring_res = dict(wiring_check_fn(root))
+                try:
+                    if organ_wiring_checker is None:
+                        wiring_res = dict(wiring_check_fn(root, target_sha=target_sha))
+                    else:
+                        try:
+                            wiring_res = dict(wiring_check_fn(root, target_sha=target_sha))
+                        except TypeError:
+                            wiring_res = dict(wiring_check_fn(root))
+                except Exception as exc:
+                    wiring_res = {
+                        "ok": False,
+                        "reason": f"organ_wiring_exception:{type(exc).__name__}: {exc}",
+                    }
                 if not wiring_res.get("ok"):
                     ok = False
                     exec_error = str(

@@ -127,18 +127,23 @@ AstraRunner = Callable[[dict[str, Any]], Mapping[str, Any]]
 
 
 _STRUCTURED_SECRET_RE = re.compile(
-    r"""(?P<prefix>["'][A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|credential)[A-Za-z0-9_.-]*["']\s*[:=]\s*(?P<vq>["']))(?:\\.|(?!(?P=vq)).)*(?P=vq)""",
-    re.IGNORECASE,
+    r"""(?P<prefix>["'][A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|credential)[A-Za-z0-9_.-]*["']\s*[:=]\s*(?:\(\s*)?(?P<vq>\"\"\"|\'\'\'|"|'))(?:\\.|(?!(?P=vq)).)*(?P=vq)""",
+    re.IGNORECASE | re.DOTALL,
+)
+_PYTHON_CRED_ASSIGN_RE = re.compile(
+    r"""(?P<prefix>\b[A-Za-z0-9_]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|credential)[A-Za-z0-9_]*\s*=\s*(?:\(\s*)?(?P<vq>\"\"\"|\'\'\'|"|'))(?:\\.|(?!(?P=vq)).)*(?P=vq)""",
+    re.IGNORECASE | re.DOTALL,
 )
 
 
 def _redact_grounding_text(text: str) -> str:
-    """Apply egress, envelope, and structured-key secret redactors without truncating text."""
+    """Apply multiline/structured, egress, and envelope secret redactors without truncating text."""
     if not text:
         return text
-    cleaned = redact_egress_text(text)
-    cleaned = redact_secret_text(cleaned, max_len=max(len(cleaned) + 64, 240))
-    return _STRUCTURED_SECRET_RE.sub(r"\g<prefix><REDACTED>\g<vq>", cleaned)
+    cleaned = _STRUCTURED_SECRET_RE.sub(r"\g<prefix><REDACTED>\g<vq>", text)
+    cleaned = _PYTHON_CRED_ASSIGN_RE.sub(r"\g<prefix><REDACTED>\g<vq>", cleaned)
+    cleaned = redact_egress_text(cleaned)
+    return redact_secret_text(cleaned, max_len=max(len(cleaned) + 64, 240))
 
 
 def _has_symlink_in_hierarchy(candidate: Path, root: Path) -> bool:
@@ -207,10 +212,48 @@ def _extract_python_symbols(source: str) -> list[str]:
     return symbols
 
 
+def _has_git_commit(repo_root: Path, base_sha: str | None) -> bool:
+    """Return True if base_sha resolves to a real commit object in repo_root."""
+    if not base_sha or not re.fullmatch(r"[0-9a-fA-F]{7,64}", base_sha.strip()):
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "cat-file", "-e", f"{base_sha.strip()}^{{commit}}"],
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        return proc.returncode == 0
+    except OSError:
+        return False
+
+
+def _read_grounding_bytes(repo_root: Path, rel_posix: str, resolved: Path, base_sha: str | None) -> bytes | None:
+    """Read file bytes at base_sha when available in git, falling back to working tree."""
+    if base_sha:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_root), "show", f"{base_sha}:{rel_posix}"],
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+            if proc.returncode == 0:
+                return proc.stdout
+            return None
+        except OSError:
+            return None
+    try:
+        return resolved.read_bytes()
+    except OSError:
+        return None
+
+
 def _collect_owned_glob_grounding(
     repo_root: Path,
     owned_globs: Sequence[str],
     *,
+    base_sha: str | None = None,
     total_char_budget: int = 24000,
     per_file_char_budget: int = 4000,
 ) -> list[dict[str, Any]]:
@@ -225,6 +268,8 @@ def _collect_owned_glob_grounding(
     extra_forbidden = _load_forbidden_path_regexes(root)
     if extra_forbidden is None:
         return []
+
+    pinned_sha = base_sha.strip() if _has_git_commit(root, base_sha) else None
 
     matched_by_rel: dict[str, Path] = {}
 
@@ -273,9 +318,8 @@ def _collect_owned_glob_grounding(
         if remaining_budget <= 0:
             break
         resolved = matched_by_rel[rel_posix]
-        try:
-            raw_bytes = resolved.read_bytes()
-        except OSError:
+        raw_bytes = _read_grounding_bytes(root, rel_posix, resolved, pinned_sha)
+        if raw_bytes is None:
             continue
         if b"\x00" in raw_bytes[:8192]:
             continue
@@ -673,7 +717,7 @@ class PlannerCouncilEngine:
         a2_out: dict[str, Any] = {}
         a2_verdict = "CONTESTED"
         rounds_completed = 0
-        grounding = _collect_owned_glob_grounding(self.repo_root, norm_globs)
+        grounding = _collect_owned_glob_grounding(self.repo_root, norm_globs, base_sha=base_sha)
 
         for round_idx in range(1, max_rounds + 1):
             rounds_completed = round_idx

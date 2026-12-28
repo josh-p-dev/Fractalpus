@@ -198,20 +198,21 @@ def test_tier1_allows_many_single_subsystem_files_without_file_count_cutoff(tmp_
     single-subsystem files must NEVER trigger file_count_gt_5 / Tier-2 deny."""
     ws = _setup_ws(tmp_path, enforce_plan_contract_gate=True)
     wave_cid = "11111111-1111-1111-1111-111111111111"
-    for i in range(1, 51):
+    written_paths = [ws / "src" / f"f{i}.py" for i in range(1, 51)]
+    for i, target_path in enumerate(written_paths, start=1):
         res = plan_contract_gate.evaluate_pre_tool_use(
             {
                 "cwd": str(ws),
                 "conversationId": wave_cid,
                 "toolName": "edit_file",
-                "toolInput": {"Path": str(ws / "src" / f"f{i}.py")},
+                "toolInput": {"Path": str(target_path)},
             }
         )
         assert res is None, f"Single-subsystem file {i} should allow without file-count cutoff: {res}"
 
     ledger = json.loads((ws / ".ops" / "scope_ledgers" / f"{wave_cid}.json").read_text(encoding="utf-8"))
-    assert ledger["next_seq"] == 51
-    assert len(ledger["entries"]) == 50
+    assert ledger["next_seq"] == len(written_paths) + 1
+    assert len(ledger["entries"]) == len(written_paths)
     assert ledger["tier2_required"] is False
     assert "file_count_gt_5" not in ledger["tier2_reasons"]
 

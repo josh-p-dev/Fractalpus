@@ -547,29 +547,10 @@ def _fleet_merge_squash_and_pull(
         return err
     assert root is not None
 
-    # Resolve base_branch tracking target from git config (independent of local
-    # remote-tracking ref presence); fall back to origin/<base_branch> only when
-    # tracking config is absent.
-    rc_rem, out_rem, _ = _run_cmd(
-        ["git", "config", "--get", f"branch.{base_branch}.remote"], cwd=root
-    )
-    rc_mrg, out_mrg, _ = _run_cmd(
-        ["git", "config", "--get", f"branch.{base_branch}.merge"], cwd=root
-    )
-    cfg_remote = out_rem.strip() if rc_rem == 0 else ""
-    cfg_merge = out_mrg.strip() if rc_mrg == 0 else ""
-    if cfg_remote and cfg_merge:
-        pull_remote = cfg_remote
-        pull_branch = cfg_merge.removeprefix("refs/heads/")
-    elif cfg_remote:
-        pull_remote, pull_branch = cfg_remote, base_branch
-    else:
-        pull_remote, pull_branch = "origin", base_branch
-
     planned = [
         f"gh pr merge {pr_number} --squash",
         f"git checkout {base_branch}",
-        f"git pull --ff-only {pull_remote} {pull_branch}",
+        f"git pull --ff-only origin {base_branch}",
     ]
     if dry_run:
         return {
@@ -722,7 +703,7 @@ def _fleet_merge_squash_and_pull(
         return {"exit_code": rc_co, "error": err_co or out_co, "dry_run": False}
 
     rc_pull, out_pull, err_pull = _run_cmd(
-        ["git", "pull", "--ff-only", pull_remote, pull_branch], cwd=root
+        ["git", "pull", "--ff-only", "origin", base_branch], cwd=root
     )
     if rc_pull != 0:
         return {"exit_code": rc_pull, "error": err_pull or out_pull, "dry_run": False}

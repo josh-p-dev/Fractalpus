@@ -36,6 +36,7 @@ jobs:
       ci_path: ${{ steps.classify.outputs.ci_path }}
       full_matrix_required: ${{ steps.classify.outputs.full_matrix_required }}
       native_interop_required: ${{ steps.classify.outputs.native_interop_required }}
+      packaging_changed: ${{ steps.classify.outputs.packaging_changed }}
       pytest_targets: ${{ steps.classify.outputs.pytest_targets }}
       shard_matrix: ${{ steps.classify.outputs.shard_matrix }}
       shard_count: ${{ steps.classify.outputs.shard_count }}
@@ -82,6 +83,7 @@ jobs:
               echo "ci_path=full_matrix"
               echo "full_matrix_required=true"
               echo "native_interop_required=true"
+              echo "packaging_changed=true"
               echo "pytest_targets=tests"
               echo "shard_count=4"
               echo "shard_matrix=[1,2,3,4]"
@@ -120,6 +122,8 @@ jobs:
           if kv.get("full_matrix_required") not in ("true", "false"):
               raise SystemExit(1)
           if kv.get("native_interop_required") not in ("true", "false"):
+              raise SystemExit(1)
+          if kv.get("packaging_changed") not in ("true", "false"):
               raise SystemExit(1)
           if not kv.get("pytest_targets"):
               raise SystemExit(1)
@@ -163,6 +167,7 @@ jobs:
               echo "ci_path=fast_main"
               echo "full_matrix_required=false"
               echo "native_interop_required=true"
+              echo "packaging_changed=true"
               echo "pytest_targets=tests/test_no_sys_path_mutations.py tests/test_no_bare_scripts_import.py tests/test_packaging_and_hygiene.py tests/test_hook_contract_parity.py tests/test_ops_config_override_isolation.py tests/test_release_parity_workflow.py tests/test_organ_activation_audit.py tests/test_r50_native_blood_runner.py tests/test_r53_2_unified_native_blood_binary.py tests/test_bb6_native_security_concurrency_interop.py"
               echo "shard_count=1"
               echo "shard_matrix=[1]"
@@ -174,6 +179,7 @@ jobs:
 
   fast-gate-static:
     name: Fast gate static (ubuntu-latest / Python 3.12)
+    needs: classify-risk
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -201,12 +207,26 @@ jobs:
           cache: pip
 
       - name: Install Fractalpus
+        if: needs.classify-risk.outputs.ci_path != 'docs_only'
         run: PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -e ".[dev]" "setuptools>=77.0.3" wheel build
 
       - name: Verify isolated hook decisions and imports
+        if: needs.classify-risk.outputs.ci_path != 'docs_only'
         run: python -B -m fractalpus.hook_isolation_canary --plugin-root . --strict --json
 
+      - name: Run docs-only fast static checks
+        if: needs.classify-risk.outputs.ci_path == 'docs_only'
+        run: |
+          python -B scripts/check_public_hygiene.py
+          python -B scripts/sync_living_docs.py --check
+          python -B scripts/check_release_parity.py --dry-run
+
       - name: Run static gates in parallel
+        if: needs.classify-risk.outputs.ci_path != 'docs_only'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PACKAGING_CHANGED: ${{ needs.classify-risk.outputs.packaging_changed }}
+          FULL_MATRIX_REQUIRED: ${{ needs.classify-risk.outputs.full_matrix_required }}
         run: |
           LOG_DIR="${RUNNER_TEMP:-/tmp}"
           rm -f \
@@ -235,8 +255,17 @@ jobs:
           python -B -m pytest -n auto --dist worksteal -q tests/test_no_sys_path_mutations.py tests/test_no_bare_scripts_import.py tests/test_packaging_and_hygiene.py tests/test_hook_contract_parity.py tests/test_ops_config_override_isolation.py tests/test_release_parity_workflow.py >"$LOG_DIR/static-invariants.log" 2>&1 &
           PID_INVARIANTS=$!
 
-          python -B scripts/wheel_smoke_gate.py --json >"$LOG_DIR/static-wheel-smoke.log" 2>&1 &
-          PID_WHEEL_SMOKE=$!
+          RUN_WHEEL_SMOKE=0
+          if [ "${EVENT_NAME:-}" != "pull_request" ] || [ "${PACKAGING_CHANGED:-}" = "true" ] || [ "${FULL_MATRIX_REQUIRED:-}" = "true" ]; then
+            RUN_WHEEL_SMOKE=1
+          fi
+          if [ "$RUN_WHEEL_SMOKE" = "1" ]; then
+            python -B scripts/wheel_smoke_gate.py --json >"$LOG_DIR/static-wheel-smoke.log" 2>&1 &
+            PID_WHEEL_SMOKE=$!
+          else
+            PID_WHEEL_SMOKE=""
+            echo "wheel-smoke (skipped: packaging_changed=false)" >"$LOG_DIR/static-wheel-smoke.log"
+          fi
 
           if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
             python -B -m fractalpus.anti_sandbag_auditor --tdd-slop-guard --strict --json --diff-base "origin/${GITHUB_BASE_REF}" >"$LOG_DIR/static-tdd-slop-guard.log" 2>&1 &
@@ -261,7 +290,11 @@ jobs:
           if wait "$PID_ANTI_THEATER"; then RC_ANTI_THEATER=0; else RC_ANTI_THEATER=$?; fi
           if wait "$PID_PARITY"; then RC_PARITY=0; else RC_PARITY=$?; fi
           if wait "$PID_INVARIANTS"; then RC_INVARIANTS=0; else RC_INVARIANTS=$?; fi
-          if wait "$PID_WHEEL_SMOKE"; then RC_WHEEL_SMOKE=0; else RC_WHEEL_SMOKE=$?; fi
+          if [ -n "$PID_WHEEL_SMOKE" ]; then
+            if wait "$PID_WHEEL_SMOKE"; then RC_WHEEL_SMOKE=0; else RC_WHEEL_SMOKE=$?; fi
+          else
+            RC_WHEEL_SMOKE=0
+          fi
           if wait "$PID_TDD_SLOP"; then RC_TDD_SLOP=0; else RC_TDD_SLOP=$?; fi
           if wait "$PID_CI_LOCAL"; then RC_CI_LOCAL=0; else RC_CI_LOCAL=$?; fi
 
@@ -348,7 +381,7 @@ jobs:
           fi
 
       - name: Upload ci-local receipt artifact (advisory)
-        if: always()
+        if: always() && needs.classify-risk.outputs.ci_path != 'docs_only'
         uses: actions/upload-artifact@v4
         with:
           name: ci-local-receipt
@@ -357,7 +390,7 @@ jobs:
           retention-days: 7
 
       - name: Append ci-local receipt summary to GITHUB_STEP_SUMMARY
-        if: always()
+        if: always() && needs.classify-risk.outputs.ci_path != 'docs_only'
         run: |
           python3 - <<'PY'
           import json
@@ -416,6 +449,7 @@ jobs:
   fast-gate-tests:
     name: Fast gate tests (shard ${{ matrix.shard }}/${{ needs.classify-risk.outputs.shard_count }})
     needs: classify-risk
+    if: needs.classify-risk.outputs.ci_path != 'docs_only'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -489,6 +523,7 @@ jobs:
     steps:
       - name: Verify fast-gate-static, fast-gate-tests, and native-blood-interop
         env:
+          CI_PATH: ${{ needs.classify-risk.outputs.ci_path }}
           STATIC_RESULT: ${{ needs.fast-gate-static.result }}
           TESTS_RESULT: ${{ needs.fast-gate-tests.result }}
           NATIVE_INTEROP_RESULT: ${{ needs.native-blood-interop.result }}
@@ -507,8 +542,17 @@ jobs:
           if [ "$NATIVE_INTEROP_REQUIRED" != "false" ] || [ "$FULL_MATRIX_REQUIRED" = "true" ] || [ "$EVENT_NAME" = "push" ] || [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$CI_FULL" = "true" ]; then
             REQUIRE_NATIVE=1
           fi
-          if [ "$STATIC_RESULT" != "success" ] || [ "$TESTS_RESULT" != "success" ]; then
-            echo "fast-gate-static=$STATIC_RESULT, fast-gate-tests=$TESTS_RESULT, native-blood-interop=$NATIVE_INTEROP_RESULT" >&2
+          if [ "$STATIC_RESULT" != "success" ]; then
+            echo "fast-gate-static=$STATIC_RESULT, fast-gate-tests=$TESTS_RESULT, native-blood-interop=$NATIVE_INTEROP_RESULT, ci_path=$CI_PATH" >&2
+            exit 1
+          fi
+          if [ "$CI_PATH" = "docs_only" ]; then
+            if [ "$TESTS_RESULT" != "skipped" ] && [ "$TESTS_RESULT" != "success" ]; then
+              echo "docs_only fast-gate-tests must be skipped or success, got $TESTS_RESULT" >&2
+              exit 1
+            fi
+          elif [ "$TESTS_RESULT" != "success" ]; then
+            echo "fast-gate-static=$STATIC_RESULT, fast-gate-tests=$TESTS_RESULT, native-blood-interop=$NATIVE_INTEROP_RESULT, ci_path=$CI_PATH" >&2
             exit 1
           fi
           if [ "$REQUIRE_NATIVE" = "1" ] && [ "$NATIVE_INTEROP_RESULT" != "success" ]; then

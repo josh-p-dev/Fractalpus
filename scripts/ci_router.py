@@ -1252,6 +1252,74 @@ def _is_immutable_rail_path(posix_path: str) -> bool:
     return False
 
 
+_PACKAGING_EXACT_FILES = frozenset(
+    {
+        "pyproject.toml",
+        "MANIFEST.in",
+        "plugin.json",
+        "hooks.json",
+        "scripts/wheel_smoke_gate.py",
+        "fractalpus/local_self_upgrade.py",
+        "fractalpus/release_train.py",
+        "fractalpus/__init__.py",
+    }
+)
+
+
+def _is_non_pr_ci_event() -> bool:
+    """Return True when GITHUB_EVENT_NAME is explicitly set to a non-PR event."""
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip().lower()
+    return bool(event_name and event_name != "pull_request")
+
+
+def _is_pure_docs_only_path(posix_path: str) -> bool:
+    """Return True iff path is pure prose/docs eligible for the docs_only fast path.
+
+    Excludes SKILL.md (frontmatter requires validation), security/immutable rails
+    (e.g. AGENTS.md, requirements*.txt), high-risk paths, and native-bridge trigger docs
+    (e.g. pcp/roles/blood_worker.md).
+    """
+    norm = _normalize_repo_path(posix_path)
+    if not norm:
+        return False
+    lower = norm.lower()
+    basename = lower.rsplit("/", 1)[-1]
+    if not (basename.endswith(".md") or basename.endswith(".txt")):
+        return False
+    if basename == "skill.md":
+        return False
+    if _is_security_rail_path(norm) or _is_high_risk_path(norm) or _needs_native_bridge_tests([norm]):
+        return False
+    return True
+
+
+def _is_packaging_path(posix_path: str) -> bool:
+    """Return True if path affects wheel/package build, install, or release workflows."""
+    norm = _normalize_repo_path(posix_path)
+    if not norm:
+        return False
+    if norm in _PACKAGING_EXACT_FILES:
+        return True
+    if norm.startswith(".github/workflows/"):
+        return True
+    if "/" not in norm and norm.startswith("install."):
+        return True
+    if norm.startswith("scripts/") and "packaging" in norm.rsplit("/", 1)[-1]:
+        return True
+    return False
+
+
+def _compute_packaging_changed(
+    changed_files: list[str],
+    *,
+    full_matrix_required: bool,
+) -> bool:
+    """Return True when wheel smoke packaging verification is required."""
+    if _is_non_pr_ci_event() or full_matrix_required:
+        return True
+    return any(_is_packaging_path(p) for p in changed_files)
+
+
 def _is_high_risk_path(posix_path: str, configured_globs: list[str] | None = None) -> bool:
     if posix_path in _HIGH_RISK_EXACT:
         return True
@@ -1830,11 +1898,16 @@ def _build_selection_result(
     version_only_metadata_files: list[str],
 ) -> dict[str, Any]:
     shard_count, shard_matrix = _shard_policy(ci_path, len(pytest_targets))
+    packaging_changed = _compute_packaging_changed(
+        changed_files,
+        full_matrix_required=full_matrix_required,
+    )
     return {
         "ci_path": ci_path,
         "shard_count": shard_count,
         "shard_matrix": shard_matrix,
         "selected_test_count": len(pytest_targets),
+        "packaging_changed": packaging_changed,
         "repo_graph_used": repo_graph_used,
         "repo_graph_tests": list(repo_graph_tests),
         "version_only_metadata_files": list(version_only_metadata_files),
@@ -2244,6 +2317,32 @@ def _select_impacted_tests_impl(
             changed_files=normalized,
             pytest_targets=scoped_targets,
             high_risk_matches=high_risk_matches,
+            impacted_packages=impacted_packages,
+            polyglot_commands=polyglot_commands,
+            ecosystem_checks=ecosystem_checks,
+            receipt=receipt,
+            repo_graph_used=False,
+            repo_graph_tests=[],
+            version_only_metadata_files=[],
+        )
+
+    if (
+        not _is_non_pr_ci_event()
+        and not polyglot_ecosystems
+        and all(_is_pure_docs_only_path(p) for p in normalized)
+    ):
+        receipt = {
+            **_receipt_fields_from_inc(None),
+            "selected_tests": [],
+            "full_suite": False,
+        }
+        return _build_selection_result(
+            ci_path="docs_only",
+            full_matrix_required=False,
+            reason=f"Pure docs/prose PR ({len(normalized)} file(s)); running fast stdlib hygiene/docs/parity checks only.",
+            changed_files=normalized,
+            pytest_targets=[],
+            high_risk_matches=[],
             impacted_packages=impacted_packages,
             polyglot_commands=polyglot_commands,
             ecosystem_checks=ecosystem_checks,
@@ -2712,6 +2811,7 @@ def format_select_tests_summary(result: dict[str, Any]) -> str:
     """Format a compact single-line summary for --select-tests."""
     full_matrix = "true" if bool(result.get("full_matrix_required")) else "false"
     native_interop = "true" if bool(result.get("native_interop_required")) else "false"
+    packaging_changed = "true" if bool(result.get("packaging_changed")) else "false"
     ci_path = str(result.get("ci_path") or "")
     shards = result.get("shard_count")
     targets = list(result.get("pytest_targets") or [])
@@ -2720,6 +2820,7 @@ def format_select_tests_summary(result: dict[str, Any]) -> str:
     parts = [
         f"[ci_router:select-tests] full_matrix_required={full_matrix}",
         f"native_interop_required={native_interop}",
+        f"packaging_changed={packaging_changed}",
         f"changed={len(changed)}",
         f"targets={len(targets)}",
         f"high_risk={len(high_risk)}",
@@ -2746,6 +2847,7 @@ def format_select_tests_github_summary(result: dict[str, Any]) -> str:
             f"| `ci_path` | `{result.get('ci_path', '')}` |",
             f"| `full_matrix_required` | `{'true' if result.get('full_matrix_required') else 'false'}` |",
             f"| `native_interop_required` | `{'true' if result.get('native_interop_required') else 'false'}` |",
+            f"| `packaging_changed` | `{'true' if result.get('packaging_changed') else 'false'}` |",
             f"| `shard_count` | `{result.get('shard_count', '')}` |",
             f"| `selected_test_count` | `{result.get('selected_test_count', len(result.get('pytest_targets') or []))}` |",
             f"| `changed_files` | `{len(changed)}` |",
@@ -2895,7 +2997,11 @@ def main(argv: list[str] | None = None) -> int:
                 fh.write(f"ci_path={result['ci_path']}\n")
                 fh.write(f"full_matrix_required={'true' if result['full_matrix_required'] else 'false'}\n")
                 fh.write(f"native_interop_required={'true' if result.get('native_interop_required') else 'false'}\n")
-                fh.write(f"pytest_targets={' '.join(result['pytest_targets'])}\n")
+                fh.write(f"packaging_changed={'true' if result.get('packaging_changed') else 'false'}\n")
+                if result["ci_path"] == "docs_only":
+                    fh.write("pytest_targets=docs_only\n")
+                else:
+                    fh.write(f"pytest_targets={' '.join(result['pytest_targets'])}\n")
                 fh.write(f"shard_count={result['shard_count']}\n")
                 fh.write(f"shard_matrix={result['shard_matrix']}\n")
                 fh.write(f"selected_test_count={result['selected_test_count']}\n")

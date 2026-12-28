@@ -373,3 +373,124 @@ def test_main_summary_flag_vs_default_json(monkeypatch, capsys) -> None:
     out_default = capsys.readouterr().out.strip()
     parsed = json.loads(out_default)
     assert parsed == sample_report
+
+
+def test_pure_docs_pr_routes_to_docs_only_fast_path(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+    monkeypatch.delenv("PR_TITLE", raising=False)
+    monkeypatch.delenv("PR_BODY", raising=False)
+    monkeypatch.delenv("PR_LABELS", raising=False)
+
+    doc_files = ["README.md", "llms.txt", "docs/ARCHITECTURE.md", "CHANGELOG.md", "notes.txt"]
+    res = ci_router.select_impacted_tests(ROOT, doc_files)
+
+    assert res["ci_path"] == "docs_only"
+    assert res["full_matrix_required"] is False
+    assert res["native_interop_required"] is False
+    assert res["packaging_changed"] is False
+    assert res["selected_test_count"] == 0
+    assert res["pytest_targets"] == []
+    assert res["shard_count"] == 1
+    assert res["shard_matrix"] == "[1]"
+
+    gh_out = tmp_path / "github_output.txt"
+    rc = ci_router.main(
+        [
+            "--select-tests",
+            "--repo-root",
+            str(ROOT),
+            "--changed-files",
+            *doc_files,
+            "--github-output",
+            str(gh_out),
+        ]
+    )
+    assert rc == 0
+    kv = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert kv["ci_path"] == "docs_only"
+    assert kv["full_matrix_required"] == "false"
+    assert kv["native_interop_required"] == "false"
+    assert kv["packaging_changed"] == "false"
+    assert kv["pytest_targets"] == "docs_only"
+    assert kv["selected_test_count"] == "0"
+    assert kv["shard_count"] == "1"
+    assert kv["shard_matrix"] == "[1]"
+
+
+def test_skill_md_and_mixed_doc_code_and_non_pr_are_not_docs_only(monkeypatch) -> None:
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+
+    skill_res = ci_router.select_impacted_tests(ROOT, ["skills/chief-of-staff/SKILL.md"])
+    assert skill_res["ci_path"] != "docs_only"
+    assert skill_res["selected_test_count"] > 0
+
+    mixed_res = ci_router.select_impacted_tests(ROOT, ["README.md", "fractalpus/some_leaf.py"])
+    assert mixed_res["ci_path"] != "docs_only"
+    assert mixed_res["selected_test_count"] > 0
+
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    push_res = ci_router.select_impacted_tests(ROOT, ["README.md"])
+    assert push_res["ci_path"] != "docs_only"
+    assert push_res["packaging_changed"] is True
+
+
+def test_packaging_changed_flag_scopes_wheel_smoke(monkeypatch) -> None:
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+    monkeypatch.delenv("GITHUB_REF", raising=False)
+
+    non_pkg = ci_router.select_impacted_tests(ROOT, ["fractalpus/some_leaf.py"])
+    assert non_pkg["packaging_changed"] is False
+
+    for pkg_path in (
+        "pyproject.toml",
+        ".github/workflows/ci.yml",
+        "fractalpus/release_train.py",
+        "hooks.json",
+        "MANIFEST.in",
+        "plugin.json",
+        "install.sh",
+        "scripts/wheel_smoke_gate.py",
+        "scripts/check_packaging_parity.py",
+        "fractalpus/local_self_upgrade.py",
+        "fractalpus/__init__.py",
+    ):
+        res = ci_router.select_impacted_tests(ROOT, [pkg_path])
+        assert res["packaging_changed"] is True, pkg_path
+
+
+def test_ci_workflow_docs_only_and_packaging_contract() -> None:
+    import yaml
+
+    wf_path = ROOT / ".github" / "workflows" / "ci.yml"
+    wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    jobs = wf["jobs"]
+
+    classify_outputs = jobs["classify-risk"]["outputs"]
+    assert "packaging_changed" in classify_outputs
+
+    classify_run = jobs["classify-risk"]["steps"][-1]["run"]
+    assert 'kv.get("packaging_changed") not in ("true", "false")' in classify_run
+    assert "packaging_changed=true" in classify_run
+
+    static_job = jobs["fast-gate-static"]
+    assert static_job["needs"] == "classify-risk"
+    static_steps = {s["name"]: s for s in static_job["steps"]}
+    assert static_steps["Run docs-only fast static checks"]["if"] == "needs.classify-risk.outputs.ci_path == 'docs_only'"
+    assert static_steps["Install Fractalpus"]["if"] == "needs.classify-risk.outputs.ci_path != 'docs_only'"
+    assert static_steps["Run static gates in parallel"]["if"] == "needs.classify-risk.outputs.ci_path != 'docs_only'"
+    assert 'PACKAGING_CHANGED' in static_steps["Run static gates in parallel"]["env"]
+    assert "wheel-smoke (skipped: packaging_changed=false)" in static_steps["Run static gates in parallel"]["run"]
+
+    tests_job = jobs["fast-gate-tests"]
+    assert tests_job["if"] == "needs.classify-risk.outputs.ci_path != 'docs_only'"
+
+    rollup_step = jobs["fast-gate"]["steps"][0]
+    assert rollup_step["env"]["CI_PATH"] == "${{ needs.classify-risk.outputs.ci_path }}"
+    rollup_run = rollup_step["run"]
+    assert 'if [ "$CI_PATH" = "docs_only" ]; then' in rollup_run
+    assert 'elif [ "$TESTS_RESULT" != "success" ]; then' in rollup_run
+

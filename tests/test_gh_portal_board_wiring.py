@@ -1059,7 +1059,12 @@ def test_repo_resolution_failure_blocks_live_writes(
         create_called = True
         return {"ok": True, "number": 1}
 
-    monkeypatch.setattr(gh_portal_cmd, "_resolve_default_repo", lambda _r: None)
+    from fractalpus.board_cells import _common as board_common
+
+    def fail_resolve_repo(_r: str = "") -> str:
+        raise RuntimeError("no repo")
+
+    monkeypatch.setattr(board_common, "resolve_repo", fail_resolve_repo)
     monkeypatch.setattr(gh_portal_cmd, "gh_create_issue", fail_create)
     args = argparse.Namespace(
         title="Atomic fix",

@@ -174,6 +174,67 @@ def _read_git_diff(repo_dir: Path) -> str:
     return proc.stdout if proc.returncode == 0 else ""
 
 
+def _read_git_log_oneline(repo_dir: Path, *, limit: int = 10) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "log", "-n", str(limit), "--oneline"],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError:
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _synthesize_repo_subject_text(repo_dir: Path, target_dir: Path) -> str:
+    lines: list[str] = [
+        f"Target: {target_dir}",
+        f"Repository Root: {repo_dir}",
+    ]
+
+    entries: list[str] = []
+    scan_dir = target_dir if target_dir.is_dir() else repo_dir
+    try:
+        children = sorted(scan_dir.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        children = []
+    for child in children:
+        if child.name in {".git", "__pycache__"}:
+            continue
+        suffix = "/" if child.is_dir() else ""
+        entries.append(f"{child.name}{suffix}")
+        if len(entries) >= 40:
+            break
+    if entries:
+        lines.append("Top-level layout:")
+        for entry in entries:
+            lines.append(f"- {entry}")
+
+    git_log = _read_git_log_oneline(repo_dir, limit=10)
+    if git_log:
+        lines.append("Recent commits:")
+        lines.append(git_log)
+
+    agents_md = repo_dir / "AGENTS.md"
+    if agents_md.is_file():
+        try:
+            raw_agents = agents_md.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            raw_agents = ""
+        if raw_agents.strip():
+            summary_lines = raw_agents.splitlines()[:20]
+            summary = "\n".join(summary_lines)[:1200].strip()
+            if summary:
+                lines.append("AGENTS.md summary:")
+                lines.append(summary)
+
+    return "\n".join(lines).strip() or f"Target: {target_dir}\nRepository Root: {repo_dir}"
+
+
 def _invoke_gate(
     gate_fn: Any,
     *,
@@ -183,12 +244,20 @@ def _invoke_gate(
     plan_text: str | None,
     target_path: Path | None,
     target_text: str | None,
+    subject_text: str | None = None,
+    subject_kind: str | None = None,
+    live: bool = True,
 ) -> Any:
     available: dict[str, Any] = {
         "repo_root": repo_dir,
         "repo_path": repo_dir,
         "repo": repo_dir,
+        "live": live,
     }
+    if subject_text is not None:
+        available["subject_text"] = subject_text
+    if subject_kind is not None:
+        available["subject_kind"] = subject_kind
     if diff_text is not None:
         available["diff_text"] = diff_text
         available["diff"] = diff_text
@@ -205,7 +274,7 @@ def _invoke_gate(
 
     # Prefer a single primary text payload if the gate expects `text` or `content`.
     primary_text = next(
-        (t for t in (plan_text, diff_text, target_text) if t is not None),
+        (t for t in (subject_text, plan_text, diff_text, target_text) if t is not None),
         None,
     )
     if primary_text is not None:
@@ -215,7 +284,17 @@ def _invoke_gate(
     try:
         sig = inspect.signature(gate_fn)
     except (TypeError, ValueError):
-        return gate_fn(repo_root=repo_dir, diff_text=diff_text, plan_text=plan_text)
+        fallback_kwargs: dict[str, Any] = {
+            "repo_root": repo_dir,
+            "diff_text": diff_text,
+            "plan_text": plan_text,
+            "live": live,
+        }
+        if subject_text is not None:
+            fallback_kwargs["subject_text"] = subject_text
+        if subject_kind is not None:
+            fallback_kwargs["subject_kind"] = subject_kind
+        return gate_fn(**fallback_kwargs)
 
     params = sig.parameters
     has_var_keyword = any(
@@ -224,6 +303,11 @@ def _invoke_gate(
     kwargs: dict[str, Any] = {}
     if has_var_keyword:
         kwargs["repo_root"] = repo_dir
+        kwargs["live"] = live
+        if subject_text is not None:
+            kwargs["subject_text"] = subject_text
+        if subject_kind is not None:
+            kwargs["subject_kind"] = subject_kind
         if diff_text is not None:
             kwargs["diff_text"] = diff_text
         if plan_path is not None:
@@ -478,6 +562,21 @@ def _handle_audit(args: argparse.Namespace) -> int:
                     exit_code=2,
                 )
 
+    if plan_text is not None:
+        subject_kind = "plan"
+        subject_text = plan_text
+    elif diff_text is not None:
+        subject_kind = "diff"
+        subject_text = diff_text
+    elif target_text is not None:
+        subject_kind = "file"
+        subject_text = target_text
+    else:
+        subject_kind = "repo"
+        subject_text = _synthesize_repo_subject_text(repo_dir, target_path or repo_dir)
+
+    live = bool(getattr(args, "live", True))
+
     try:
         raw_result = _invoke_gate(
             evaluate_plan_or_diff_against_doctrine,
@@ -487,6 +586,9 @@ def _handle_audit(args: argparse.Namespace) -> int:
             plan_text=plan_text,
             target_path=target_path,
             target_text=target_text,
+            subject_text=subject_text,
+            subject_kind=subject_kind,
+            live=live,
         )
     except Exception as exc:
         return _emit_error(
@@ -522,6 +624,8 @@ def register_parser(
     )
     p_show.add_argument(
         "--repo",
+        "--repo-root",
+        dest="repo",
         default=None,
         help="Target repository directory (defaults to current working directory).",
     )
@@ -544,6 +648,8 @@ def register_parser(
     )
     p_render.add_argument(
         "--repo",
+        "--repo-root",
+        dest="repo",
         default=None,
         help="Target repository directory (defaults to current working directory).",
     )
@@ -572,6 +678,8 @@ def register_parser(
     )
     p_capture.add_argument(
         "--repo",
+        "--repo-root",
+        dest="repo",
         default=None,
         help="Target repository directory (defaults to current working directory).",
     )
@@ -600,8 +708,16 @@ def register_parser(
     )
     p_audit.add_argument(
         "--repo",
+        "--repo-root",
+        dest="repo",
         default=None,
         help="Target repository directory (defaults to current working directory).",
+    )
+    p_audit.add_argument(
+        "--live",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable live Jev/S2 evaluation (use --no-live for offline mode).",
     )
     p_audit.add_argument(
         "--diff",

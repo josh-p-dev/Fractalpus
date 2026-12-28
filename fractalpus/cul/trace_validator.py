@@ -612,28 +612,43 @@ _TRAJ_PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def _find_unredacted_sensitive_fields(value: Any, path: str = "$") -> list[str]:
+def _find_unredacted_sensitive_fields(
+    value: Any,
+    path: str = "$",
+    *,
+    in_sensitive_key: bool = False,
+) -> list[str]:
     violations: list[str] = []
     if isinstance(value, Mapping):
         for raw_k, raw_v in value.items():
             key = str(raw_k)
             norm = key.strip().lower().replace("-", "_")
             child_path = f"{path}.{key}"
-            if norm in _TRAJ_SENSITIVE_FIELD_KEYS:
-                if raw_v is None:
-                    continue
-                if isinstance(raw_v, str):
-                    if raw_v and raw_v not in _REDACTED_SENTINELS:
-                        violations.append(child_path)
-                elif isinstance(raw_v, (Mapping, list, tuple)):
-                    violations.extend(_find_unredacted_sensitive_fields(raw_v, child_path))
-                else:
-                    violations.append(child_path)
-            else:
-                violations.extend(_find_unredacted_sensitive_fields(raw_v, child_path))
+            child_sensitive = in_sensitive_key or (norm in _TRAJ_SENSITIVE_FIELD_KEYS)
+            violations.extend(
+                _find_unredacted_sensitive_fields(
+                    raw_v,
+                    child_path,
+                    in_sensitive_key=child_sensitive,
+                )
+            )
     elif isinstance(value, (list, tuple)):
         for idx, item in enumerate(value):
-            violations.extend(_find_unredacted_sensitive_fields(item, f"{path}[{idx}]"))
+            violations.extend(
+                _find_unredacted_sensitive_fields(
+                    item,
+                    f"{path}[{idx}]",
+                    in_sensitive_key=in_sensitive_key,
+                )
+            )
+    elif in_sensitive_key:
+        if value is None:
+            return violations
+        if isinstance(value, str):
+            if value and value not in _REDACTED_SENTINELS:
+                violations.append(path)
+        else:
+            violations.append(path)
     return violations
 
 
@@ -677,6 +692,8 @@ def validate_cul_trajectory_record(record: Mapping[str, Any]) -> dict[str, Any]:
             action = step.get("action")
             if not isinstance(action, str) or not action.strip():
                 errors.append(f"action_sequence[{idx}].action must be a non-empty string")
+            if "succeeded" in step and type(step["succeeded"]) is not bool:
+                errors.append(f"action_sequence[{idx}].succeeded must be a bool")
 
     anchors = record.get("dom_or_ax_anchors")
     if not isinstance(anchors, (dict, list)):

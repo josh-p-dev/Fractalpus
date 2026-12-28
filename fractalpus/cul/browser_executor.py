@@ -854,7 +854,6 @@ class BrowserExecutor:
                         },
                         "outputs": {
                             "status_code": result.status_code,
-                            "title": result.title,
                         },
                         "succeeded": True,
                         "metadata": dict(meta),
@@ -864,7 +863,6 @@ class BrowserExecutor:
                     {
                         "url_pattern": result.url,
                         "css_selector": task.selector or "",
-                        "dom_title": result.title,
                     }
                 ],
                 outcome_verified=True,

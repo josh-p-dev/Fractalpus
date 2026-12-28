@@ -155,7 +155,7 @@ _SECRET_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{6,}\b"), "<REDACTED>"),
     (re.compile(r"\bglpat-[A-Za-z0-9_-]{6,}\b"), "<REDACTED>"),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{4,}"), r"\1<REDACTED>"),
-    (re.compile(r"(?i)((?:password|passwd|api_key|apikey|secret|token)\s*[:=]\s*)['\"]?[^\s'\",;&}]+['\"]?"), r"\1<REDACTED>"),
+    (re.compile(r"(?i)((?:password|passwd|api_key|apikey|secret|token|pin|otp|cvv|cvc|ssn)\s*[:=]\s*)['\"]?[^\s'\",;&}]+['\"]?"), r"\1<REDACTED>"),
 )
 
 _WIN_USER_PATH_RE = re.compile(r"[A-Za-z]:[/\\]Users[/\\][^/\\\s'\"]+")
@@ -266,6 +266,31 @@ def _resolve_state_dir(state_dir: Path | str | None, repo_root: Path | str | Non
 
 _VALID_CUL_SURFACES: frozenset[str] = frozenset({"browser", "desktop", "cli"})
 _TIER_B_QUARANTINE_VALUES: frozenset[str] = frozenset({"TIER_B_HUMAN_CONFIRM", "TIER_B", "BLOCKED"})
+
+
+def _has_quarantine_marker(value: Any) -> bool:
+    """Recursively inspect mappings/lists/tuples for Tier-B or Bucket-A markers."""
+    if isinstance(value, Mapping):
+        for raw_k, raw_v in value.items():
+            key = str(raw_k).strip().lower()
+            if key == "tier" and isinstance(raw_v, str) and raw_v.strip().upper() in _TIER_B_QUARANTINE_VALUES:
+                return True
+            if key == "bucket" and isinstance(raw_v, str) and raw_v.strip().upper() == "A":
+                return True
+            if key in {"tier_b_quarantined", "requires_human_handoff"} and raw_v is True:
+                return True
+            if _has_quarantine_marker(raw_v):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(_has_quarantine_marker(item) for item in value)
+    return False
+
+
+def _first_line_sha256(path: Path) -> str:
+    with open(path, "rb") as handle:
+        first_line = handle.readline(65536)
+    return hashlib.sha256(first_line).hexdigest() if first_line else ""
 
 _VALID_ACTION_VERBS: dict[str, frozenset[str]] = {
     "browser": frozenset({"navigate", "click", "type", "press", "scroll", "select", "assert_dom", "wait_selector"}),
@@ -386,7 +411,7 @@ def build_cul_trajectory_record(
             "outputs": redact_sensitive_payload(dict(raw_step.get("outputs") or {}))
             if isinstance(raw_step.get("outputs"), Mapping)
             else {},
-            "succeeded": bool(raw_step.get("succeeded", True)),
+            "succeeded": raw_step["succeeded"] if "succeeded" in raw_step else True,
             "tier": str(raw_step.get("tier") or tier),
             "metadata": redact_sensitive_payload(dict(raw_step.get("metadata") or {}))
             if isinstance(raw_step.get("metadata"), Mapping)
@@ -570,6 +595,9 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
             return None
         if "outcome_verified" in record and type(record.get("outcome_verified")) is not bool:
             return None
+        for s in raw_steps:
+            if isinstance(s, Mapping) and "succeeded" in s and type(s.get("succeeded")) is not bool:
+                return None
         try:
             redacted = redact_sensitive_payload(dict(record))
             raw_meta = redacted.get("metadata")
@@ -580,6 +608,8 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
                 tier_str in _TIER_B_QUARANTINE_VALUES
                 or bucket_str == "A"
                 or meta.get("tier_b_quarantined") is True
+                or _has_quarantine_marker(record)
+                or _has_quarantine_marker(raw_steps)
             ):
                 meta["tier_b_quarantined"] = True
                 meta.setdefault("tier_b_reason", "tier_b_or_bucket_a_excluded")
@@ -589,7 +619,7 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
                 meta.setdefault("bucket", bucket_str)
             redacted["metadata"] = meta
             redacted["verified"] = raw_verified
-            return ActionTrajectory.from_dict(redacted)
+            return normalize_trajectory(ActionTrajectory.from_dict(redacted))
         except Exception:
             return None
 
@@ -623,6 +653,8 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
         tier_str in _TIER_B_QUARANTINE_VALUES
         or bucket_str == "A"
         or meta.get("tier_b_quarantined") is True
+        or _has_quarantine_marker(record)
+        or _has_quarantine_marker(action_seq)
     )
     if is_quarantined:
         meta["tier_b_quarantined"] = True
@@ -637,6 +669,9 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
     for idx, raw_step in enumerate(action_seq):
         if not isinstance(raw_step, Mapping):
             continue
+        if "succeeded" in raw_step and type(raw_step.get("succeeded")) is not bool:
+            return None
+        step_succeeded = raw_step["succeeded"] if "succeeded" in raw_step else True
         raw_mod = str(raw_step.get("modality") or surface).strip().lower()
         modality = raw_mod if raw_mod in _VALID_CUL_SURFACES else surface
         raw_action = str(raw_step.get("action") or "").strip()
@@ -649,7 +684,7 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
         step_tier = str(raw_step.get("tier") or tier_str).strip().upper()
         if step_tier:
             step_meta.setdefault("tier", step_tier)
-        if step_tier in _TIER_B_QUARANTINE_VALUES or is_quarantined:
+        if step_tier in _TIER_B_QUARANTINE_VALUES or is_quarantined or _has_quarantine_marker(raw_step) or _has_quarantine_marker(step_meta):
             step_meta["tier_b_quarantined"] = True
             step_meta.setdefault("tier_b_reason", "tier_b_or_bucket_a_excluded")
         elif meta.get("is_local_or_staging") is True and tier_str == "TIER_A_AUTONOMOUS":
@@ -673,7 +708,7 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
                 desktop_anchor=desktop_anchor,
                 cli_anchor=cli_anchor,
                 outputs=outputs,
-                succeeded=bool(raw_step.get("succeeded", True)),
+                succeeded=step_succeeded,
                 metadata=step_meta,
             )
             steps.append(step)
@@ -1761,6 +1796,7 @@ class CerebellumDistillerDaemon:
             enforce_tier_b_gate=True,
         )
         self._lock = threading.Lock()
+        self._ingest_lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._state: dict[str, Any] = self._load_state()
@@ -1778,6 +1814,8 @@ class CerebellumDistillerDaemon:
             "cycle_count": 0,
             "ingested_trajectories": 0,
             "outcomes_cursor_offset": 0,
+            "outcomes_file_inode": 0,
+            "outcomes_file_first_line_sha256": "",
             "seen_outcome_record_ids": [],
             "compiled_fingerprints": {},
             "quarantined_trajectory_ids": [],
@@ -1790,10 +1828,10 @@ class CerebellumDistillerDaemon:
         _atomic_write_json(self.state_path, self._state)
 
     def _is_quarantined_trajectory(self, traj: ActionTrajectory) -> bool:
-        if traj.metadata.get("tier_b_quarantined") is True:
+        if traj.metadata.get("tier_b_quarantined") is True or _has_quarantine_marker(traj.metadata):
             return True
         for step in traj.steps:
-            if step.metadata.get("tier_b_quarantined") is True:
+            if step.metadata.get("tier_b_quarantined") is True or _has_quarantine_marker(step.metadata):
                 return True
             blocked, _ = is_tier_b_blocked_step(step)
             if blocked:
@@ -1802,95 +1840,112 @@ class CerebellumDistillerDaemon:
 
     def _ingest_outcomes_log(self) -> tuple[int, int, int]:
         """Incrementally ingest new trajectory records from ``self.outcomes_log_path``."""
-        with self._lock:
-            total_ingested = int(self._state.get("ingested_trajectories", 0) or 0)
-            offset = int(self._state.get("outcomes_cursor_offset", 0) or 0)
-            seen_ids: set[str] = set(self._state.get("seen_outcome_record_ids") or [])
+        with self._ingest_lock:
+            with self._lock:
+                total_ingested = int(self._state.get("ingested_trajectories", 0) or 0)
+                offset = int(self._state.get("outcomes_cursor_offset", 0) or 0)
+                prev_inode = int(self._state.get("outcomes_file_inode", 0) or 0)
+                prev_first_line_sha256 = str(self._state.get("outcomes_file_first_line_sha256", "") or "")
+                seen_ids: set[str] = set(self._state.get("seen_outcome_record_ids") or [])
 
-        if not self.outcomes_log_path.is_file():
-            return 0, 0, total_ingested
-
-        try:
-            file_size = self.outcomes_log_path.stat().st_size
-            if file_size < offset:
-                offset = 0
-            if file_size == offset:
+            if not self.outcomes_log_path.is_file():
                 return 0, 0, total_ingested
-            with open(self.outcomes_log_path, "rb") as handle:
-                handle.seek(offset)
-                chunk = handle.read()
-        except OSError:
-            return 0, 0, total_ingested
 
-        last_nl = chunk.rfind(b"\n")
-        if last_nl == -1:
-            return 0, 0, total_ingested
-        complete_chunk = chunk[: last_nl + 1]
-        existing_recorder_ids: set[str] = {
-            t.trajectory_id for t in self.recorder.load_trajectories()
-        }
+            try:
+                stat_info = self.outcomes_log_path.stat()
+                file_size = stat_info.st_size
+                cur_inode = int(stat_info.st_ino)
+                cur_first_line_sha256 = _first_line_sha256(self.outcomes_log_path)
+                if (
+                    file_size < offset
+                    or (prev_inode and cur_inode and cur_inode != prev_inode)
+                    or (prev_first_line_sha256 and cur_first_line_sha256 and cur_first_line_sha256 != prev_first_line_sha256)
+                ):
+                    offset = 0
+                if file_size == offset:
+                    return 0, 0, total_ingested
+                with open(self.outcomes_log_path, "rb") as handle:
+                    handle.seek(offset)
+                    chunk = handle.read()
+            except OSError:
+                return 0, 0, total_ingested
 
-        new_ingested = 0
-        duplicates_skipped = 0
-        malformed_skipped = 0
-        committed_offset = offset
-        cursor = offset
-        for raw_line_bytes in complete_chunk.splitlines(keepends=True):
-            line_end = cursor + len(raw_line_bytes)
-            stripped = raw_line_bytes.decode("utf-8", errors="replace").strip()
-            if not stripped:
-                committed_offset = line_end
-                cursor = line_end
-                continue
-            try:
-                payload = json.loads(stripped)
-            except Exception:
-                malformed_skipped += 1
-                committed_offset = line_end
-                cursor = line_end
-                continue
-            if not isinstance(payload, Mapping):
-                malformed_skipped += 1
-                committed_offset = line_end
-                cursor = line_end
-                continue
-            try:
-                traj = outcome_record_to_trajectory(payload)
-            except Exception:
-                malformed_skipped += 1
-                committed_offset = line_end
-                cursor = line_end
-                continue
-            if traj is None:
-                malformed_skipped += 1
-                committed_offset = line_end
-                cursor = line_end
-                continue
-            rec_id = str(payload.get("trajectory_id") or payload.get("record_id") or traj.trajectory_id).strip()
-            if rec_id in seen_ids and traj.trajectory_id in existing_recorder_ids:
-                duplicates_skipped += 1
-                committed_offset = line_end
-                cursor = line_end
-                continue
-            if traj.trajectory_id not in existing_recorder_ids:
+            last_nl = chunk.rfind(b"\n")
+            if last_nl == -1:
+                return 0, 0, total_ingested
+            complete_chunk = chunk[: last_nl + 1]
+            existing_recorder_ids: set[str] = {
+                t.trajectory_id for t in self.recorder.load_trajectories()
+            }
+
+            new_ingested = 0
+            duplicates_skipped = 0
+            malformed_skipped = 0
+            committed_offset = offset
+            cursor = offset
+            for raw_line_bytes in complete_chunk.splitlines(keepends=True):
+                line_end = cursor + len(raw_line_bytes)
+                stripped = raw_line_bytes.decode("utf-8", errors="replace").strip()
+                if not stripped:
+                    committed_offset = line_end
+                    cursor = line_end
+                    continue
                 try:
-                    self.recorder.record_trajectory(traj)
-                    existing_recorder_ids.add(traj.trajectory_id)
+                    payload = json.loads(stripped)
                 except Exception:
-                    break
-            seen_ids.add(rec_id)
-            new_ingested += 1
-            committed_offset = line_end
-            cursor = line_end
+                    malformed_skipped += 1
+                    committed_offset = line_end
+                    cursor = line_end
+                    continue
+                if not isinstance(payload, Mapping):
+                    malformed_skipped += 1
+                    committed_offset = line_end
+                    cursor = line_end
+                    continue
+                try:
+                    traj = outcome_record_to_trajectory(payload)
+                except Exception:
+                    malformed_skipped += 1
+                    committed_offset = line_end
+                    cursor = line_end
+                    continue
+                if traj is None:
+                    malformed_skipped += 1
+                    committed_offset = line_end
+                    cursor = line_end
+                    continue
+                rec_id = str(payload.get("trajectory_id") or payload.get("record_id") or traj.trajectory_id).strip()
+                if rec_id in seen_ids and traj.trajectory_id in existing_recorder_ids:
+                    duplicates_skipped += 1
+                    committed_offset = line_end
+                    cursor = line_end
+                    continue
+                if traj.trajectory_id not in existing_recorder_ids:
+                    try:
+                        self.recorder.record_trajectory(traj)
+                        existing_recorder_ids.add(traj.trajectory_id)
+                    except OSError:
+                        break
+                    except (ValueError, TypeError, CerebellumError):
+                        malformed_skipped += 1
+                        committed_offset = line_end
+                        cursor = line_end
+                        continue
+                seen_ids.add(rec_id)
+                new_ingested += 1
+                committed_offset = line_end
+                cursor = line_end
 
-        updated_total = total_ingested + new_ingested
-        with self._lock:
-            self._state["outcomes_cursor_offset"] = committed_offset
-            self._state["seen_outcome_record_ids"] = sorted(seen_ids)
-            self._state["ingested_trajectories"] = updated_total
-            prev_malformed = int(self._state.get("outcomes_malformed_count", 0) or 0)
-            self._state["outcomes_malformed_count"] = prev_malformed + malformed_skipped
-        return new_ingested, duplicates_skipped, updated_total
+            updated_total = total_ingested + new_ingested
+            with self._lock:
+                self._state["outcomes_cursor_offset"] = committed_offset
+                self._state["outcomes_file_inode"] = cur_inode
+                self._state["outcomes_file_first_line_sha256"] = cur_first_line_sha256
+                self._state["seen_outcome_record_ids"] = sorted(seen_ids)
+                self._state["ingested_trajectories"] = updated_total
+                prev_malformed = int(self._state.get("outcomes_malformed_count", 0) or 0)
+                self._state["outcomes_malformed_count"] = prev_malformed + malformed_skipped
+            return new_ingested, duplicates_skipped, updated_total
 
     def run_distillation_cycle(self) -> DistillationCycleReport:
         """Execute one incremental clustering and SmartScript compilation pass."""

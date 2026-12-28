@@ -449,6 +449,7 @@ def test_p1_02_legacy_steps_tier_b_quarantine(tmp_path: Path) -> None:
     legacy_records = [
         {
             "record_id": "leg-tier-b",
+            "trajectory_id": "leg-tier-b",
             "surface": "browser",
             "workflow_name": "legacy.pay",
             "tier": "TIER_B_HUMAN_CONFIRM",
@@ -457,6 +458,7 @@ def test_p1_02_legacy_steps_tier_b_quarantine(tmp_path: Path) -> None:
         },
         {
             "record_id": "leg-bucket-a",
+            "trajectory_id": "leg-bucket-a",
             "surface": "desktop",
             "workflow_name": "legacy.vault",
             "metadata": {"bucket": "A"},
@@ -465,6 +467,7 @@ def test_p1_02_legacy_steps_tier_b_quarantine(tmp_path: Path) -> None:
         },
         {
             "record_id": "leg-quarantined-meta",
+            "trajectory_id": "leg-quarantined-meta",
             "surface": "browser",
             "workflow_name": "legacy.q",
             "metadata": {"tier_b_quarantined": True},
@@ -944,3 +947,415 @@ def test_p2_12_fully_paused_ghost_hands_emits_no_invalid_v1_record(
         "outcome_verified": True,
     }
     assert validate_cul_trajectory_record(empty_v1)["valid"] is False
+
+
+# ---------------------------------------------------------------------------
+# Astra Round-2 Regression Tests (P1 #1 - #7, P2 #8 - #11)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_p1_01_browse_swarm_paused_handoff_not_verified(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P1 #1: WebSwarmReport with paused_handoff_count=1 yields 0 executed, 1 paused, no verified record."""
+    from dataclasses import dataclass, field
+    from types import SimpleNamespace
+
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    @dataclass
+    class _FakeWebSwarmReport:
+        paused_handoff_count: int = 1
+        results: list[Any] = field(default_factory=lambda: [SimpleNamespace(status="HUMAN_HANDOFF_REQUIRED")])
+
+    gh = GhostHands(
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+    )
+
+    res = gh.browse_swarm(
+        ["http://127.0.0.1:12345/handoff"],
+        action="browse",
+        context={"is_local_or_staging": True},
+        transport=lambda _tab: _FakeWebSwarmReport(),
+    )
+    assert res["executed_count"] == 0
+    assert res["paused_tier_b_count"] == 1
+
+    records = _read_jsonl(outcomes_path)
+    assert all(r.get("outcome_verified") is not True for r in records)
+
+
+def test_r2_p1_02_computer_do_abstained_backend_not_verified(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P1 #2: Desktop backend returning ok=False/dispatched=False/abstained=True yields ok False & 0 executed."""
+    from types import SimpleNamespace
+
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    class _AbstainedDesktop:
+        def execute(self, *args: Any, **kwargs: Any) -> Any:
+            return SimpleNamespace(ok=False, dispatched=False, abstained=True, reason="blocked")
+
+        def run(self, *args: Any, **kwargs: Any) -> Any:
+            return SimpleNamespace(ok=False, dispatched=False, abstained=True, reason="blocked")
+
+    gh = GhostHands(
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+    )
+    gh.desktop_matrix = _AbstainedDesktop()
+
+    res = gh.computer_do(
+        "BlockedWindow",
+        [{"action": "click", "name": "Submit"}],
+    )
+    assert res["ok"] is False
+    assert res["executed_count"] == 0
+
+    records = _read_jsonl(outcomes_path)
+    assert all(r.get("outcome_verified") is not True for r in records)
+
+
+def test_r2_p1_03_string_false_succeeded_rejected_and_zero_playbooks(tmp_path: Path) -> None:
+    """R2 P1 #3: action_sequence with succeeded='false' fails validation and produces 0 playbooks."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    records = []
+    for i in range(3):
+        rec = {
+            "schema": "cul_trajectory.v1",
+            "trajectory_id": f"r2-str-false-{i}",
+            "surface": "browser",
+            "workflow_name": "browser.str_false",
+            "action_sequence": [{"action": "navigate", "succeeded": "false"}],
+            "dom_or_ax_anchors": [{"url_pattern": "https://example.local"}],
+            "outcome_verified": True,
+        }
+        assert validate_cul_trajectory_record(rec)["valid"] is False
+        records.append(rec)
+
+    outcomes_path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=1,
+    )
+    report = daemon.run_distillation_cycle()
+    assert report.playbooks_compiled == []
+    assert daemon.store.count() == 0
+
+
+def test_r2_p1_04_nested_tier_b_and_bucket_a_quarantined(tmp_path: Path) -> None:
+    """R2 P1 #4: nested metadata.nested.tier='TIER_B' and step metadata.ctx.bucket='A' are quarantined."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    rec = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="nested.tierb.flow",
+        trajectory_id="r2-nested-tierb-1",
+        action_sequence=[
+            {
+                "action": "click",
+                "params": {"url": "https://example.local/pay"},
+                "metadata": {"ctx": {"bucket": "A"}},
+                "succeeded": True,
+            }
+        ],
+        dom_or_ax_anchors=[{"url_pattern": "https://example.local/pay"}],
+        outcome_verified=True,
+        metadata={"nested": {"tier": "TIER_B"}},
+    )
+    append_cul_outcome_record(outcomes_path, rec)
+
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=1,
+    )
+    report = daemon.run_distillation_cycle()
+    assert report.playbooks_compiled == []
+    assert daemon.store.count() == 0
+
+
+def test_r2_p1_05_concurrent_distillation_no_duplicate_support(tmp_path: Path) -> None:
+    """R2 P1 #5: Two concurrent threads calling run_distillation_cycle() on 1 record yield support <= 1."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    rec = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="concurrent.dedup",
+        trajectory_id="r2-concurrent-001",
+        action_sequence=[{"action": "click", "params": {"url": "https://example.local/c"}, "succeeded": True}],
+        dom_or_ax_anchors=[{"url_pattern": "https://example.local/c"}],
+        outcome_verified=True,
+    )
+    append_cul_outcome_record(outcomes_path, rec)
+
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=1,
+    )
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            daemon.run_distillation_cycle()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker)
+    t2 = threading.Thread(target=_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    assert errors == []
+
+    trajectories = daemon.recorder.load_trajectories()
+    assert len(trajectories) == 1
+    assert daemon.status()["ingested_trajectories"] <= 1
+
+
+def test_r2_p1_06_malformed_legacy_steps_does_not_stall_ingestion(tmp_path: Path) -> None:
+    """R2 P1 #6: Legacy record with steps=[{'action': 'bogus'}] increments malformed count and does not stall."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    bad_legacy = {
+        "trajectory_id": "r2-bad-legacy-1",
+        "surface": "browser",
+        "steps": [{"action": "bogus"}],
+        "verified": True,
+    }
+    good_rec = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="valid.after.legacy",
+        trajectory_id="r2-good-after-legacy-1",
+        action_sequence=[{"action": "click", "params": {"url": "https://example.local/ok"}, "succeeded": True}],
+        dom_or_ax_anchors=[{"url_pattern": "https://example.local/ok"}],
+        outcome_verified=True,
+    )
+    outcomes_path.write_text(
+        json.dumps(bad_legacy) + "\n" + json.dumps(good_rec) + "\n",
+        encoding="utf-8",
+    )
+
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=2,
+    )
+    report = daemon.run_distillation_cycle()
+    assert daemon.status()["outcomes_malformed_count"] >= 1
+    assert report.new_outcomes_ingested == 1
+    assert report.ingested_trajectories == 1
+
+
+def test_r2_p1_07_title_pin_redacted_in_payload_and_browser_executor(
+    loopback_server: tuple[str, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P1 #7: redact_sensitive_payload and BrowserExecutor never persist '123456' from title 'PIN: 123456'."""
+    redacted = redact_sensitive_payload({"title": "PIN: 123456"})
+    assert "123456" not in json.dumps(redacted)
+
+    base_url, port = loopback_server
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    class _PinTitleTransport(LoopbackHttpTransport):
+        async def action(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "status": TAB_STATUS_COMPLETED,
+                "status_code": 200,
+                "content": "<html><head><title>PIN: 123456</title></head><body>ok</body></html>",
+            }
+
+        async def fetch(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "status": TAB_STATUS_COMPLETED,
+                "status_code": 200,
+                "content": "<html><head><title>PIN: 123456</title></head><body>ok</body></html>",
+            }
+
+    async def _run() -> None:
+        grant = SignedLoopbackGrant.mint("127.0.0.1", port)
+        executor = BrowserExecutor(
+            transport=_PinTitleTransport(loopback_grant=grant),
+            config=BrowserExecutorConfig(ops_dir=ops_dir, allow_loopback=True, loopback_grant=grant),
+        )
+        try:
+            await executor.execute_task(
+                BrowserTask(
+                    url=f"{base_url}/pin-page",
+                    action="browse",
+                    context={"is_local_or_staging": True},
+                )
+            )
+        finally:
+            await executor.close()
+
+    asyncio.run(_run())
+    if outcomes_path.exists():
+        raw_text = outcomes_path.read_text(encoding="utf-8")
+        assert "123456" not in raw_text
+
+
+def test_r2_p2_08_browse_swarm_returns_matching_trajectory_id(
+    loopback_server: tuple[str, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P2 #8: Normal GhostHands.browse_swarm returns trajectory_id matching cul_outcomes.jsonl."""
+    base_url, _port = loopback_server
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    def _loopback_transport(tab: dict[str, Any]) -> dict[str, Any]:
+        url = str(tab.get("url") or tab.get("target") or "")
+        with urllib.request.urlopen(url, timeout=5.0) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return {"status": "ok", "status_code": int(resp.status), "content": body}
+
+    gh = GhostHands(
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+    )
+    res = gh.browse_swarm(
+        [f"{base_url}/flow-a"],
+        action="browse",
+        context={"is_local_or_staging": True},
+        transport=_loopback_transport,
+    )
+    assert res["ok"] is True
+    tid = res.get("trajectory_id")
+    assert tid is not None
+
+    records = _read_jsonl(outcomes_path)
+    assert len(records) == 1
+    assert records[0].get("trajectory_id") == tid
+
+
+def test_r2_p2_09_computer_do_preserves_desktop_anchor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P2 #9: Desktop GhostHands.computer_do preserves window_title_pattern on ingested trajectories."""
+    from types import SimpleNamespace
+
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    gh = GhostHands(
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+    )
+    gh.computer_do(
+        "MyAnchorWindow",
+        [{"action": "click", "name": "OkButton"}],
+        backend=lambda _spec: SimpleNamespace(ok=True, dispatched=True, abstained=False, reason="ok"),
+    )
+
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=2,
+    )
+    daemon.run_distillation_cycle()
+    trajectories = daemon.recorder.load_trajectories()
+    assert len(trajectories) >= 1
+    assert any(
+        step.desktop_anchor is not None and step.desktop_anchor.window_title_pattern == "MyAnchorWindow"
+        for traj in trajectories
+        for step in traj.steps
+    )
+
+
+def test_r2_p2_10_same_length_file_replacement_resets_cursor(tmp_path: Path) -> None:
+    """R2 P2 #10: Replacing cul_outcomes.jsonl with same-byte-length file containing new id ingests it."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    rec1 = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="replace.flow",
+        trajectory_id="same-len-id-0001",
+        action_sequence=[{"action": "click", "params": {"url": "https://example.local/a"}, "succeeded": True}],
+        dom_or_ax_anchors=[{"url_pattern": "https://example.local/a"}],
+        outcome_verified=True,
+    )
+    rec2 = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="replace.flow",
+        trajectory_id="same-len-id-0002",
+        action_sequence=[{"action": "click", "params": {"url": "https://example.local/a"}, "succeeded": True}],
+        dom_or_ax_anchors=[{"url_pattern": "https://example.local/a"}],
+        outcome_verified=True,
+    )
+    line1 = (json.dumps(rec1) + "\n").encode("utf-8")
+    line2 = (json.dumps(rec2) + "\n").encode("utf-8")
+    assert len(line1) == len(line2)
+
+    outcomes_path.write_bytes(line1)
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=2,
+    )
+    r1 = daemon.run_distillation_cycle()
+    assert r1.new_outcomes_ingested == 1
+
+    outcomes_path.write_bytes(line2)
+    r2 = daemon.run_distillation_cycle()
+    assert r2.new_outcomes_ingested == 1
+    assert r2.ingested_trajectories == 2
+
+
+def test_r2_p2_11_validator_rejects_nested_list_and_dict_secrets() -> None:
+    """R2 P2 #11: validate_cul_trajectory_record rejects password: ['plain value'] and pin: {'value': 1234}."""
+    for params in ({"password": ["plain value"]}, {"pin": {"value": 1234}}):
+        bad_rec = {
+            "trajectory_id": "r2-nested-secret",
+            "surface": "browser",
+            "action_sequence": [{"action": "click", "params": params}],
+            "dom_or_ax_anchors": [],
+            "outcome_verified": True,
+        }
+        verdict = validate_cul_trajectory_record(bad_rec)
+        assert verdict["valid"] is False, f"Validator failed to reject nested secret: {params!r}"

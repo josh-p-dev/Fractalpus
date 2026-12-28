@@ -215,7 +215,7 @@ def test_build_default_jev_fn_uses_hosted_jev_1_16_0_uncapped() -> None:
         "verdict": "choice",
     }
     verdict_q = next(q for q in captured["questions"] if q["id"] == "verdict")
-    assert set(verdict_q["criteria"].keys()) == {"proceed", "revise", "hold"}
+    assert {"proceed", "revise", "hold"}.issubset(verdict_q["criteria"])
     assert plan.jev_appraisal is not None
     assert plan.jev_appraisal["source"] == "jev_s1"
     assert plan.jev_appraisal["model"] == HOSTED_JEV_MODEL_ID

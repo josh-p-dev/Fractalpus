@@ -1054,18 +1054,37 @@ class TestShippedManifestCompatibility:
         assert errors == []
         assert isinstance(rules, list)
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "Pre-existing outside #3492 6-file cone: skills/*/SKILL.md declare snake_case "
-            "autonomic_hooks (e.g. session_start, pre_invocation) ignored by "
-            "autonomic_dispatcher.normalize_boundary."
-        ),
-    )
     def test_shipped_repo_manifests_yield_nonzero_dispatch_rules(
         self, tmp_path: Path
     ) -> None:
         isolated = self._copy_bundled_skills(tmp_path)
         index = manifest_indexer.build_skills_mesh_index(isolated)
-        rules, _errors = autonomic_dispatcher.parse_index_payload(index)
+        rules, errors = autonomic_dispatcher.parse_index_payload(index)
+        assert errors == []
         assert len(rules) > 0
+        # Verify snake_case hook normalization maps shipped skills onto canonical boundaries.
+        boundaries = {b for rule in rules for b in rule.boundaries}
+        assert "SessionStart" in boundaries
+        assert "PreInvocation" in boundaries
+        # Dispatch a real SessionStart event and verify telemetry persists to the ledger.
+        executed: list[str] = []
+        session_skill = next(
+            r.skill_name for r in rules if "SessionStart" in r.boundaries
+        )
+        dispatcher = autonomic_dispatcher.AutonomicDispatcher(
+            repo_root=isolated,
+            rules=rules,
+            handlers={session_skill: lambda b, e, r: executed.append(r.skill_name)},
+            jev_evaluator=lambda b, e, rs: {"outcome": "act", "model": HOSTED_JEV_MODEL_ID},
+        )
+        receipt = dispatcher.dispatch(
+            "SessionStart", {"event_type": "session_start", "text": "brownfield check"}
+        )
+        assert receipt.status == "ok"
+        assert session_skill in executed
+        from fractalpus.skills_mesh.mesh_telemetry import SkillsMeshTelemetryLedger
+
+        ledger = SkillsMeshTelemetryLedger(repo_root=isolated)
+        summary = ledger.summarize()
+        assert summary.total_events >= 1
+        assert session_skill in summary.by_capability

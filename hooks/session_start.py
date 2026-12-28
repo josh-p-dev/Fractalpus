@@ -927,10 +927,36 @@ def _dispatch_skills_mesh_session_start(
         raw_index = index_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return ""
-    if "sessionstart" not in raw_index.casefold():
+    raw_folded = raw_index.casefold()
+    if "sessionstart" not in raw_folded and "session_start" not in raw_folded:
         return ""
     try:
         from fractalpus.skills_mesh import autonomic_dispatcher  # noqa: PLC0415
+
+        def _telemetry_sink(receipt_obj: Any) -> None:
+            if not getattr(receipt_obj, "matched_skills", ()):
+                return
+            from fractalpus.skills_mesh.mesh_telemetry import (  # noqa: PLC0415
+                SkillsMeshTelemetryLedger,
+            )
+
+            ledger = SkillsMeshTelemetryLedger(repo_root=ws_root)
+            verdict = getattr(receipt_obj, "jev_verdict", None)
+            outcome_map = {
+                getattr(item, "skill_name", ""): getattr(item, "status", "")
+                for item in getattr(receipt_obj, "handler_outcomes", ())
+            }
+            for skill_name in receipt_obj.matched_skills:
+                stage = "executed" if outcome_map.get(skill_name) == "executed" else "attempted"
+                ledger.record_dispatch(
+                    skill_name,
+                    stage=stage,
+                    trigger_mode="autonomic",
+                    jev_outcome=getattr(verdict, "outcome", None),
+                    jev_model=getattr(verdict, "model", None),
+                    boundary=getattr(receipt_obj, "boundary", "SessionStart"),
+                    reason=getattr(receipt_obj, "status", None),
+                )
 
         receipt = autonomic_dispatcher.dispatch_event(
             "SessionStart",
@@ -944,6 +970,7 @@ def _dispatch_skills_mesh_session_start(
             repo_root=ws_root,
             index_path=index_path,
             enable_jev=False,
+            receipt_sink=_telemetry_sink,
         )
     except Exception:  # noqa: BLE001
         return ""

@@ -44,6 +44,20 @@ LIFECYCLE_BOUNDARIES: tuple[str, ...] = (
 _BOUNDARY_CANONICAL_MAP: dict[str, str] = {
     name.casefold(): name for name in LIFECYCLE_BOUNDARIES
 }
+_BOUNDARY_COMPACT_MAP: dict[str, str] = {
+    name.replace("_", "").replace("-", "").casefold(): name
+    for name in LIFECYCLE_BOUNDARIES
+}
+_BOUNDARY_ALIAS_MAP: dict[str, str] = {
+    "brownfield_detect": "SessionStart",
+    "pre_dispatch": "bus",
+    "wave_plan": "wave",
+    "post_wave": "wave",
+    "pre_pr": "Stop",
+    "on_retire": "Stop",
+    "shift_rotation": "PreInvocation",
+    "compaction_recovery": "PreInvocation",
+}
 
 JEV_OUTCOMES: tuple[JevOutcome, ...] = ("act", "escalate", "hold")
 
@@ -219,10 +233,23 @@ class DispatchReceipt:
 
 
 def normalize_boundary(boundary: str) -> str | None:
-    """Return canonical lifecycle boundary casing or ``None`` if unrecognized."""
+    """Return canonical lifecycle boundary casing or ``None`` if unrecognized.
+
+    Accepts canonical names, snake_case/kebab-case variants (e.g.
+    ``session_start`` -> ``SessionStart``), and documented hook synonyms.
+    """
     if not isinstance(boundary, str):
         return None
-    return _BOUNDARY_CANONICAL_MAP.get(boundary.strip().casefold())
+    cleaned = boundary.strip().casefold()
+    if not cleaned:
+        return None
+    direct = _BOUNDARY_CANONICAL_MAP.get(cleaned)
+    if direct is not None:
+        return direct
+    alias = _BOUNDARY_ALIAS_MAP.get(cleaned.replace("-", "_"))
+    if alias is not None:
+        return alias
+    return _BOUNDARY_COMPACT_MAP.get(cleaned.replace("_", "").replace("-", ""))
 
 
 def _utc_now_iso() -> str:
@@ -1076,12 +1103,36 @@ class AutonomicDispatcher:
         self._handlers[skill_name] = handler
 
     def _emit_receipt(self, receipt: DispatchReceipt) -> None:
-        if self._receipt_sink is None:
+        if self._receipt_sink is not None:
+            try:
+                self._receipt_sink(receipt)
+            except Exception:  # noqa: BLE001
+                # Fail-open: telemetry sinks must never break lifecycle hooks.
+                return
+            return
+        if self._repo_root is None or not receipt.matched_skills:
             return
         try:
-            self._receipt_sink(receipt)
+            from fractalpus.skills_mesh.mesh_telemetry import (
+                SkillsMeshTelemetryLedger,
+            )
+
+            ledger = SkillsMeshTelemetryLedger(repo_root=self._repo_root)
+            outcome_map = {item.skill_name: item.status for item in receipt.handler_outcomes}
+            for skill_name in receipt.matched_skills:
+                outcome_status = outcome_map.get(skill_name, "")
+                stage = "executed" if outcome_status == "executed" else "attempted"
+                ledger.record_dispatch(
+                    skill_name,
+                    stage=stage,
+                    trigger_mode="autonomic",
+                    jev_outcome=receipt.jev_verdict.outcome,
+                    jev_model=receipt.jev_verdict.model,
+                    boundary=receipt.boundary,
+                    reason=receipt.status,
+                )
         except Exception:  # noqa: BLE001
-            # Fail-open: telemetry sinks must never break lifecycle hooks.
+            # Fail-open: telemetry ledger writes must never break lifecycle hooks.
             return
 
     def dispatch(

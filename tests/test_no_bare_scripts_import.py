@@ -1,8 +1,9 @@
-"""AST guard preventing unguarded ``import scripts`` / ``from scripts import`` in tests/.
+"""AST guard preventing bare ``import scripts`` / ``from scripts import`` in production packages.
 
-Under ``PYTHONPATH=""``, pytest does not add the repository root to ``sys.path``
-unless a test file explicitly bootstraps it (e.g., ``sys.path.insert(0, ...)``)
-or uses ``importlib.util.spec_from_file_location``.
+``scripts/`` is not installed in the wheel, so production code under ``fractalpus/``
+and ``hooks/`` must never bare-import ``scripts`` (use ``fractalpus._paths.load_plugin_script``
+or guard/bootstrap explicitly). Test files under ``tests/`` are allowed to import
+``scripts.*`` freely when testing repository scripts.
 """
 
 from __future__ import annotations
@@ -10,7 +11,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-TESTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PRODUCTION_DIRS = (REPO_ROOT / "fractalpus", REPO_ROOT / "hooks")
 
 
 def _is_sys_path_bootstrap(node: ast.AST) -> bool:
@@ -96,16 +98,19 @@ def find_unguarded_scripts_imports(source: str, filename: str = "<string>") -> l
     return violations
 
 
-def test_no_unguarded_scripts_imports_in_tests_dir() -> None:
-    """Every ``*.py`` under ``tests/`` must guard or bootstrap ``scripts`` imports."""
+def test_no_unguarded_scripts_imports_in_production_packages() -> None:
+    """Production code under ``fractalpus/`` and ``hooks/`` must never bare-import ``scripts``."""
     violations: list[str] = []
-    for path in sorted(TESTS_DIR.rglob("*.py")):
-        rel = path.relative_to(TESTS_DIR.parent).as_posix()
-        source = path.read_text(encoding="utf-8")
-        violations.extend(find_unguarded_scripts_imports(source, filename=rel))
+    for prod_dir in PRODUCTION_DIRS:
+        if not prod_dir.is_dir():
+            continue
+        for path in sorted(prod_dir.rglob("*.py")):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            source = path.read_text(encoding="utf-8")
+            violations.extend(find_unguarded_scripts_imports(source, filename=rel))
 
     assert not violations, (
-        "Found unguarded `scripts` imports that fail under PYTHONPATH=\"\":\n"
+        "Found unguarded `scripts` imports in production packages (scripts/ is not in the wheel):\n"
         + "\n".join(violations)
     )
 

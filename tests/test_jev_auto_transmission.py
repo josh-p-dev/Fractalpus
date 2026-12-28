@@ -394,15 +394,31 @@ def test_jev_features_high_coupling_cycle_two_files_scores_high() -> None:
 
 
 def test_auto_transmission_keyword_matching_uses_whole_words_not_substrings() -> None:
-    """P0 #3692: 'rust' must never false-match inside 'trusted' or 'frustration'."""
+    """P0 #3692: 'rust' must never false-match inside 'trust', 'robust', 'cluster', 'frustrating', or squad/boilerplate metadata."""
     sig = at.extract_task_signals(
         level="l2",
         role="builder",
-        title="Fix trusted autopilot worktree frustration in Python",
-        brief_text="Ensure untrusted inputs do not cause frustration or mistrust.",
+        title="Fix trusted robust cluster frustration in Python",
+        brief_text=(
+            "Ensure untrusted inputs do not cause frustrating cluster failures.\n"
+            "Metadata: rust-win32-cul-squad overlay.\n"
+            "## Pre-Flight Organism Context\n"
+            "### SmartScripts\n"
+            "- rust-check: Run cargo check across Rust targets ($0 local verification).\n"
+            "- rust-test: Run Rust cargo test suite ($0 local verification).\n"
+        ),
         owned_globs=["fractalpus/autopilot.py"],
     )
     assert "rust" not in sig["complexity_keywords"]
     assert sig["complexity_keywords"] == []
+
+    real_rust = at.extract_task_signals(
+        level="l2",
+        role="builder",
+        title="Fix Rust borrow checker error in parser",
+        brief_text="Update the Rust implementation.",
+        owned_globs=["crates/foo/src/lib.rs"],
+    )
+    assert "rust" in real_rust["complexity_keywords"]
 
 

@@ -104,7 +104,13 @@ _CRITICAL_KEYWORDS: frozenset[str] = frozenset(
     {"security", "isolation", "cryptographic", "win32", "hdesk", "rust"}
 )
 
-_WORD_SPLIT_RE = re.compile(r"[a-z0-9_]+")
+_WORD_SPLIT_RE = re.compile(r"[a-z0-9_-]+")
+_INJECTED_BOILERPLATE_SECTION_RE = re.compile(
+    r"(?ms)^##\s+(?:Pre-Flight Organism Context|Pre-Dispatch Binding)\b.*?(?=^##\s+|\Z)"
+)
+_INJECTED_METADATA_LINE_RE = re.compile(
+    r"(?mi)^\s*(?:\[(?:Squad|Role Overlay|Cone Memory|scar:)[^\]]*\].*|###\s+(?:SmartScripts|Active Scars|Prior Art|Specialist Overlay|Stigmergic Pre-Dispatch Route|Squad Chemistry Overlay)\b.*|-\s*(?:rust-check|rust-test|stack-rust-cargo-verify)\b.*)$"
+)
 
 _GEAR_CRITERIA: dict[str, str] = {
     "eco": (
@@ -310,8 +316,14 @@ def _matches_any_pattern(path_str: str, patterns: tuple[str, ...]) -> bool:
     return False
 
 
+def _strip_injected_metadata(text: str) -> str:
+    cleaned = _INJECTED_BOILERPLATE_SECTION_RE.sub(" ", str(text or ""))
+    cleaned = _INJECTED_METADATA_LINE_RE.sub(" ", cleaned)
+    return cleaned
+
+
 def _extract_tokens(text: str) -> set[str]:
-    return set(_WORD_SPLIT_RE.findall(str(text or "").lower()))
+    return set(_WORD_SPLIT_RE.findall(_strip_injected_metadata(text).lower()))
 
 
 def extract_task_signals(

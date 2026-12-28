@@ -16,17 +16,18 @@ from fractalpus.autopilot.ci_triage_v2 import (
     build_ci_triage_sniper_cmd,
     extract_suspect_files,
 )
+from fractalpus.bus import resolve_org_bus
 from fractalpus.bus.launch import _enforce_plan_contract_gate
 from fractalpus.bus_cells.role_routing_cell import _dispatch_wire_mesh_route
 from fractalpus.frontier.wave_planner import classify_lane_topology
-from scripts import org_bus
 
 
 def test_validate_sniper_scope_allows_200_disjoint_files_and_blocks_unsafe_paths() -> None:
+    org_bus = resolve_org_bus()
     files = [f"fractalpus/bus/mod_{i:03d}.py" for i in range(200)]
     # Even if a legacy caller passes max_files=20, Programs never amputates valid disjoint snipers.
     result = org_bus.validate_sniper_scope(files + [files[0]], max_files=20)
-    assert len(result) == 200
+    assert result == files
     assert result[0] == "fractalpus/bus/mod_000.py"
     assert result[-1] == "fractalpus/bus/mod_199.py"
 
@@ -90,11 +91,11 @@ def test_ci_triage_v2_preserves_all_200_suspect_files_without_truncation(tmp_pat
     log_text = "\n".join(f'File "{p}", line 10, in test_fn' for p in files)
 
     extracted, truncated = extract_suspect_files(log_text)
-    assert len(extracted) == 200
+    assert extracted == files
     assert truncated == 0
 
     sanitized = _sanitize_sniper_files(files)
-    assert len(sanitized) == 200
+    assert sanitized == files
 
     cmd = build_ci_triage_sniper_cmd(
         pr_number=3692,

@@ -240,10 +240,8 @@ def test_wave_planner_uses_active_plugin_root_and_matches_bus(
         [{"task_id": "t1", "title": "11 files", "files": eleven_files}],
     )
     assert len(plan.lanes) == 1
-    assert plan.lanes[0].topology_route == "strict_4_tier"
-
-    with pytest.raises(ValueError, match="<=10"):
-        org_bus.validate_sniper_scope(eleven_files, cwd=repo_dir)
+    assert plan.lanes[0].topology_route == "1-hop_sniper"
+    assert org_bus.validate_sniper_scope(eleven_files, cwd=repo_dir) == eleven_files
 
     # Deferred module attribute must also honor the active plugin root.
     assert wave_planner.SNIPER_MAX_FILES_DEFAULT == 10
@@ -554,9 +552,8 @@ def test_wave_planner_clamps_explicit_limit_against_bus_cap(
         [{"task_id": "t6", "title": "6 files", "files": six_files}],
         sniper_max_files=10,
     )
-    assert plan.lanes[0].topology_route == "strict_4_tier"
-    with pytest.raises(ValueError, match="<=5"):
-        org_bus.validate_sniper_scope(six_files, cwd=tmp_path)
+    assert plan.lanes[0].topology_route == "1-hop_sniper"
+    assert org_bus.validate_sniper_scope(six_files, cwd=tmp_path) == six_files
 
     single_sub_wild = [f"src/api/new{i}.py" for i in range(5)]
     route_single, _reason_single, sub_count_single = wave_planner.classify_lane_topology(

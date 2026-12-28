@@ -37,6 +37,9 @@ except Exception:  # pragma: no cover - fallback when run outside repo root
     OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 from fractalpus.intel.openrouter_client import OpenRouterClient
+from fractalpus.jev_cells.delta_restraint import SemanticDeltaRestraint
+
+_GH_PORTAL_JEV_RESTRAINT = SemanticDeltaRestraint()
 
 SAFE_LABEL_ALLOWLIST: frozenset[str] = frozenset(
     {
@@ -672,11 +675,20 @@ def screen_duplicates_jev(
         if jev_fn is not None:
             raw = jev_fn(state, questions)
         else:
-            raw = _default_jev_ask_pack(
-                state, questions, caller_scope="fractalpus.gh_portal.dedup"
+            def _invoke_dedup_jev() -> Any:
+                resp = _default_jev_ask_pack(
+                    state, questions, caller_scope="fractalpus.gh_portal.dedup"
+                )
+                if getattr(resp, "status", "ok") != "ok":
+                    raise RuntimeError(str(getattr(resp, "fallback_reason", "jev_unavailable")))
+                return resp
+
+            eval_res = _GH_PORTAL_JEV_RESTRAINT.evaluate(
+                "gh_portal.dedup",
+                {"state": state, "questions": questions},
+                _invoke_dedup_jev,
             )
-            if getattr(raw, "status", "ok") != "ok":
-                raise RuntimeError(str(getattr(raw, "fallback_reason", "jev_unavailable")))
+            raw = eval_res.decision
         answers = _extract_jev_answers(raw)
         scores: dict[int, float] = {}
         for c in candidates:
@@ -803,6 +815,7 @@ def _call_openrouter_deepseek(
 ) -> str:
     """Route all gh-portal S2 calls through unified ``OpenRouterClient``."""
     active_client = client or OpenRouterClient(
+        endpoint=OPENROUTER_API_URL,
         default_model=DEEPSEEK_OPENROUTER_MODEL,
         cache_enabled=True,
         daily_budget_usd=None,

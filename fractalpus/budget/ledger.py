@@ -933,14 +933,14 @@ class BudgetLedger:
             now_ts = time.time() if fixed_now is None else fixed_now
             self._reap_expired_in_txn(conn, scope_key, now_ts)
             eff_cap, eff_win = self._resolve_scope_config(conn, scope_key, cap_override)
-            if eff_cap is None:
+            if eff_cap is None and not self._should_reconcile_legacy_caps():
                 raise InsufficientBudgetError(
                     f"No budget cap configured for scope_key={scope_key!r}"
                 )
             window_id = _window_id_for(now_ts, eff_win)
             spent = self._get_window_spend(conn, scope_key, window_id)
             active = self._sum_active_reserved(conn, scope_key, window_id)
-            if spent + active + est > eff_cap:
+            if eff_cap is not None and spent + active + est > eff_cap:
                 raise InsufficientBudgetError(
                     f"Insufficient budget for scope={scope_key!r} window={window_id!r}: "
                     f"spent={float(spent)}, active_reserved={float(active)}, "
@@ -1030,14 +1030,14 @@ class BudgetLedger:
                 self._reap_expired_in_txn(conn, sk, now_ts)
                 cap_override = parsed_overrides.get(sk)
                 eff_cap, eff_win = self._resolve_scope_config(conn, sk, cap_override)
-                if eff_cap is None:
+                if eff_cap is None and not self._should_reconcile_legacy_caps():
                     raise InsufficientBudgetError(
                         f"No budget cap configured for scope_key={sk!r}"
                     )
                 window_id = _window_id_for(now_ts, eff_win)
                 spent = self._get_window_spend(conn, sk, window_id)
                 active = self._sum_active_reserved(conn, sk, window_id)
-                if spent + active + est > eff_cap:
+                if eff_cap is not None and spent + active + est > eff_cap:
                     raise InsufficientBudgetError(
                         f"Insufficient budget for scope={sk!r} window={window_id!r}: "
                         f"spent={float(spent)}, active_reserved={float(active)}, "
@@ -2017,13 +2017,22 @@ class BudgetLedger:
             now_ts = time.time() if fixed_now is None else fixed_now
             self._reap_expired_in_txn(conn, scope_key, now_ts)
             eff_cap, eff_win = self._resolve_scope_config(conn, scope_key, cap_override)
-            if eff_cap is None:
+            if eff_cap is None and not self._should_reconcile_legacy_caps():
                 raise InsufficientBudgetError(
                     f"No budget cap configured for scope_key={scope_key!r}"
                 )
             window_id = _window_id_for(now_ts, eff_win)
             spent = self._get_window_spend(conn, scope_key, window_id)
             active = self._sum_active_reserved(conn, scope_key, window_id)
+            if eff_cap is None:
+                return BudgetSnapshot(
+                    scope_key=scope_key,
+                    window_id=window_id,
+                    cap_usd=float("inf"),
+                    spent_usd=float(spent),
+                    active_reserved_usd=float(active),
+                    available_usd=float("inf"),
+                )
             available = max(0.0, float(eff_cap - spent - active))
             return BudgetSnapshot(
                 scope_key=scope_key,

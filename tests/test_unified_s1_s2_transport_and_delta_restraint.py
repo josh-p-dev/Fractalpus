@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import ast
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import sqlite3
+import threading
 from unittest.mock import patch
 
 from fractalpus.board import gh_portal
@@ -135,47 +137,69 @@ def test_gh_portal_has_zero_urllib_request_and_routes_via_openrouter_client(tmp_
 
     captured_payloads: list[dict] = []
 
-    def _fake_post(payload, *, api_key):
-        captured_payloads.append(dict(payload))
-        return {
-            "model": payload["model"],
-            "choices": [
-                {
-                    "message": {
-                        "content": json.dumps(
-                            {
-                                "epic_title": "[MEGA] Unified Transport",
-                                "epic_body": "Unify S1/S2 transport.",
-                                "labels": ["type:mega-epic", "level:L0", "status:ready"],
-                                "sub_issues": [
-                                    {
-                                        "title": "[S0] Remove duplicate urllib",
-                                        "body": "Route through OpenRouterClient.",
-                                        "labels": ["type:feature", "priority:P0", "level:L2", "status:ready", "gear:S0"],
-                                        "priority": "p0",
-                                        "disjoint_files": ["fractalpus/board/gh_portal.py"],
-                                        "gear_tag": "S0",
-                                    }
-                                ],
-                            }
-                        )
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            payload = json.loads(raw)
+            captured_payloads.append(payload)
+            resp_body = {
+                "model": payload["model"],
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "epic_title": "[MEGA] Unified Transport",
+                                    "epic_body": "Unify S1/S2 transport.",
+                                    "labels": ["type:mega-epic", "level:L0", "status:ready"],
+                                    "sub_issues": [
+                                        {
+                                            "title": "[S0] Remove duplicate urllib",
+                                            "body": "Route through OpenRouterClient.",
+                                            "labels": ["type:feature", "priority:P0", "level:L2", "status:ready", "gear:S0"],
+                                            "priority": "p0",
+                                            "disjoint_files": ["fractalpus/board/gh_portal.py"],
+                                            "gear_tag": "S0",
+                                        }
+                                    ],
+                                }
+                            )
+                        }
                     }
-                }
-            ],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 50},
-        }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+            }
+            encoded = json.dumps(resp_body).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
 
-    client = OpenRouterClient(
-        api_key="test-key-not-real",
-        cache_path=tmp_path / "intel_cache.sqlite",
-        cache_enabled=True,
-        daily_budget_usd=None,
-        auto_provider_routing=True,
-        fail_open=False,
-    )
-    with patch.object(client, "_post_chat_completions", side_effect=_fake_post):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        endpoint = f"http://127.0.0.1:{server.server_address[1]}/api/v1/chat/completions"
+        client = OpenRouterClient(
+            api_key="test-key-not-real",
+            endpoint=endpoint,
+            cache_path=tmp_path / "intel_cache.sqlite",
+            cache_enabled=True,
+            daily_budget_usd=None,
+            auto_provider_routing=True,
+            fail_open=False,
+        )
         out1 = gh_portal._call_openrouter_deepseek("sys", "user prompt", client=client)
         out2 = gh_portal._call_openrouter_deepseek("sys", "user prompt", client=client)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
 
     assert json.loads(out1)["epic_title"] == "[MEGA] Unified Transport"
     assert out1 == out2

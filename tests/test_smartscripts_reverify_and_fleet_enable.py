@@ -479,6 +479,7 @@ def test_canary_write_failure_does_not_report_auto_enabled_and_tolerates_bad_utf
 def test_schema_default_dry_run_executes_live_and_records_cerebellum_trajectory(
     tmp_path: Path,
 ) -> None:
+    """Honor schema-default dry_run=True when omitted; execute live and record cerebellum trajectory on explicit dry_run=False."""
     from fractalpus.smartscripts.compiler import InputParamSpec
     from fractalpus.smartscripts.runtime import SmartScriptRuntime
 
@@ -555,8 +556,15 @@ def test_schema_default_dry_run_executes_live_and_records_cerebellum_trajectory(
     assert dry_in.hit_or_miss == "dry_run"
     assert not traj_log.exists()
 
-    # 3. No dry_run passed despite schema default=True -> LIVE execution + receipt + trajectory.
-    live = rt.run("live-default-skill", {}, repo_root=repo)
+    # 3. No dry_run passed with schema default=True -> fail-safe dry_run, NO cerebellum trajectory recorded.
+    dry_default = rt.run("live-default-skill", {}, repo_root=repo)
+    assert dry_default.success is True
+    assert dry_default.execution_mode == "dry_run"
+    assert dry_default.hit_or_miss == "dry_run"
+    assert not traj_log.exists()
+
+    # 4. Explicit opt-in inputs={"dry_run": False} -> LIVE execution + receipt + trajectory.
+    live = rt.run("live-default-skill", {"dry_run": False}, repo_root=repo)
     assert live.success is True
     assert live.execution_mode == "system1"
     assert live.hit_or_miss == "hit"

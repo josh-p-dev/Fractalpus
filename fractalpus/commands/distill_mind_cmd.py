@@ -21,9 +21,9 @@ from fractalpus.pilots.distill_mind.blueprint_compiler import (
 
 def _read_json_input(input_path: str | None) -> dict[str, Any]:
     if input_path == "-" or (input_path is None and not sys.stdin.isatty()):
-        raw = sys.stdin.read()
+        raw = sys.stdin.read().lstrip("\ufeff")
     elif input_path:
-        raw = Path(input_path).read_text(encoding="utf-8")
+        raw = Path(input_path).read_text(encoding="utf-8-sig")
     else:
         raise ValueError("Provide --input <path|-> or pipe JSON on stdin.")
     parsed = json.loads(raw)

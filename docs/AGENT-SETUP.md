@@ -322,6 +322,10 @@ Key nested v3 surfaces:
 | `fractalpus release-train` | `plan\|run\|status` | Autonomous release-train orchestration and parity verification |
 | `fractalpus reopen-ideas` | `scan\|list\|reopen` | Scan and reopen deferred ideas when preconditions become satisfied |
 | `fractalpus truth-check` | `run\|verify` | Fail-closed repository truth-check and claim receipt verifier |
+| `fractalpus belief-dag` | `supersede\|resolve\|lineage\|status` | Append-only Reason+Expiry belief supersession DAG & lineage store |
+| `fractalpus contradiction-scan` | `run\|status` | Detect semantic contradictions between candidate invariants and active beliefs/policies |
+| `fractalpus fault-taxonomy` | `classify\|verify-receipt\|taxonomy` | 4-way contested-failure fault taxonomy classifier with blind-witness isolation |
+| `fractalpus shatter` | `partition\|dispatch\|status\|handoff\|mcp` | Optional override CLI for AST-disjoint wave shattering |
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](archive/research/wave11_cli.md)).
 

@@ -62,6 +62,257 @@ _LINKED_ISSUE_RE = re.compile(
 _SEMVER_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$")
 _MERGE_SHA_RE = re.compile(r"\b([0-9a-f]{7,40})\b", re.IGNORECASE)
 
+PEER_REVIEW_FILE_COUNT_THRESHOLD = 5
+_PEER_REVIEW_FAIL_VERDICTS: frozenset[str] = frozenset(
+    {"fail", "failed", "request_changes", "changes_requested", "reject", "rejected", "block", "blocked"}
+)
+_PEER_REVIEW_PASS_VERDICTS: frozenset[str] = frozenset(
+    {"pass", "passed", "approve", "approved", "lgtm", "skipped_trivial_diff"}
+)
+_PEER_REVIEW_PENDING_STATUSES: frozenset[str] = frozenset(
+    {"pending", "in_progress", "running", "queued", "started"}
+)
+_PEER_REVIEW_VERDICT_FAIL_RE = re.compile(
+    r"\bverdict\s*(?:—|–|-|:)\s*(?:fail(?:ed)?|request(?:ed)?[\s_-]+changes|changes[\s_-]+requested)\b",
+    re.IGNORECASE,
+)
+_PEER_REVIEW_VERDICT_PASS_RE = re.compile(
+    r"\bverdict\s*(?:—|–|-|:)\s*(?:pass(?:ed)?|approved?)\b",
+    re.IGNORECASE,
+)
+_PEER_REVIEW_PR_NUM_RE = re.compile(r"(?:^|[^a-z0-9])pr[-_]?(\d+)(?:$|[^0-9])", re.IGNORECASE)
+
+
+def _normalize_pr_id(value: Any) -> str:
+    text = str(value or "").strip()
+    if text.startswith("#"):
+        text = text[1:].strip()
+    return text
+
+
+def _sha_matches(candidate: str, current: str) -> bool:
+    cand = candidate.strip().lower()
+    curr = current.strip().lower()
+    if not cand or not curr:
+        return False
+    if cand == curr:
+        return True
+    if len(cand) >= 7 and curr.startswith(cand):
+        return True
+    if len(curr) >= 7 and cand.startswith(curr):
+        return True
+    return False
+
+
+def _classify_peer_review_record(record: Mapping[str, Any]) -> str | None:
+    """Classify a receipt/ledger/lock record as 'fail', 'pending', 'pass', or None."""
+    verdict = str(record.get("verdict") or record.get("review_verdict") or "").strip().lower()
+    status = str(record.get("status") or record.get("state") or "").strip().lower()
+    if verdict in _PEER_REVIEW_FAIL_VERDICTS or status in _PEER_REVIEW_FAIL_VERDICTS:
+        return "fail"
+    if status in _PEER_REVIEW_PENDING_STATUSES or verdict in _PEER_REVIEW_PENDING_STATUSES:
+        return "pending"
+    if verdict in _PEER_REVIEW_PASS_VERDICTS or status in _PEER_REVIEW_PASS_VERDICTS:
+        return "pass"
+    return None
+
+
+def _discover_peer_review_files(ops_dir: Path, pr_number: int, head_sha: str) -> list[Path]:
+    """Find candidate peer-review receipt/lock files matching ``pr_number`` or ``head_sha``."""
+    pr_str = str(pr_number)
+    sha_prefix = head_sha.strip().lower()[:8] if len(head_sha.strip()) >= 7 else ""
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def _matches_name(path: Path) -> bool:
+        name_low = path.name.lower()
+        for match in _PEER_REVIEW_PR_NUM_RE.finditer(name_low):
+            if match.group(1) == pr_str:
+                return True
+        if sha_prefix and sha_prefix in name_low:
+            return True
+        return False
+
+    for subdir_name in ("peer_review_receipts", "peer_reviews"):
+        subdir = ops_dir / subdir_name
+        if not subdir.is_dir():
+            continue
+        try:
+            for item in sorted(subdir.iterdir()):
+                if not item.is_file():
+                    continue
+                if item.suffix.lower() not in {".json", ".lock", ".jsonl"}:
+                    continue
+                if _matches_name(item) and item not in seen:
+                    seen.add(item)
+                    candidates.append(item)
+        except OSError:
+            continue
+
+    if ops_dir.is_dir():
+        try:
+            for item in sorted(ops_dir.glob("peer_review*")):
+                if not item.is_file():
+                    continue
+                if item.name == "peer_review_ledger.jsonl":
+                    continue
+                if item.suffix.lower() not in {".json", ".lock"}:
+                    continue
+                if _matches_name(item) and item not in seen:
+                    seen.add(item)
+                    candidates.append(item)
+        except OSError:
+            pass
+
+    return candidates
+
+
+def evaluate_peer_review_gate(
+    pr_ev: PREligibilityResult,
+    repo_dir: Path | str,
+) -> tuple[bool, str, str, dict[str, Any]]:
+    """Fail-closed peer-review receipt/lock gate for high-risk or ``>=5``-file PRs.
+
+    Returns ``(allowed, outcome, reason, payload)``.
+    """
+    repo_root = Path(repo_dir).resolve()
+    from fractalpus.merge_train_cells.risk_and_tests import assess_risk
+
+    risk_score, high_risk_files = assess_risk(list(pr_ev.files), repo_root=repo_root)
+    is_high_risk = risk_score > 0
+    file_count = len(pr_ev.files)
+    requires_check = is_high_risk or file_count >= PEER_REVIEW_FILE_COUNT_THRESHOLD
+
+    payload: dict[str, Any] = {
+        "pr_number": pr_ev.pr_number,
+        "head_sha": pr_ev.head_sha,
+        "file_count": file_count,
+        "risk_score": risk_score,
+        "high_risk_files": high_risk_files,
+        "requires_check": requires_check,
+        "matched_sources": [],
+    }
+
+    if not requires_check:
+        return True, "SKIP", "peer_review_not_required_low_risk", payload
+
+    ops_dir = repo_root / ".ops"
+    pr_str = str(pr_ev.pr_number)
+    current_sha = pr_ev.head_sha.strip()
+
+    corrupt_sources: list[str] = []
+    fail_sources: list[str] = []
+    pending_sources: list[str] = []
+    pass_sources: list[str] = []
+
+    def _record_verdict(kind: str | None, source: str, rec_sha: str) -> None:
+        if kind is None:
+            return
+        is_stale = bool(rec_sha and current_sha and not _sha_matches(rec_sha, current_sha))
+        if is_stale:
+            # Never allow a stale PASS (or any stale SHA verdict) to govern a newer head SHA.
+            return
+        payload["matched_sources"].append({"source": source, "classification": kind, "head_sha": rec_sha})
+        if kind == "fail":
+            fail_sources.append(source)
+        elif kind == "pending":
+            pending_sources.append(source)
+        elif kind == "pass":
+            pass_sources.append(source)
+
+    # 1. Inspect canonical .ops/peer_review_ledger.jsonl
+    ledger_path = ops_dir / "peer_review_ledger.jsonl"
+    if ledger_path.is_file():
+        try:
+            raw_lines = ledger_path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError) as exc:
+            corrupt_sources.append(f"{ledger_path.name}:{type(exc).__name__}")
+            raw_lines = []
+        for idx, line in enumerate(raw_lines, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                rec = json.loads(stripped)
+            except json.JSONDecodeError:
+                if pr_str in stripped or (current_sha and current_sha[:8].lower() in stripped.lower()):
+                    corrupt_sources.append(f"{ledger_path.name}:L{idx}")
+                continue
+            if not isinstance(rec, dict):
+                continue
+            rec_pr = _normalize_pr_id(rec.get("pr") or rec.get("pr_number"))
+            rec_sha = str(rec.get("head_sha") or rec.get("commit_sha") or rec.get("sha") or "").strip()
+            if rec_pr != pr_str and not (rec_sha and current_sha and _sha_matches(rec_sha, current_sha)):
+                continue
+            _record_verdict(_classify_peer_review_record(rec), f"{ledger_path.name}:L{idx}", rec_sha)
+
+    # 2. Inspect per-PR receipt / lock files under .ops/
+    for rec_path in _discover_peer_review_files(ops_dir, pr_ev.pr_number, current_sha):
+        try:
+            raw_text = rec_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            corrupt_sources.append(f"{rec_path.name}:{type(exc).__name__}")
+            continue
+        if not raw_text.strip():
+            if rec_path.suffix.lower() == ".lock":
+                _record_verdict("pending", rec_path.name, "")
+            else:
+                corrupt_sources.append(f"{rec_path.name}:empty")
+            continue
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError:
+            corrupt_sources.append(f"{rec_path.name}:invalid_json")
+            continue
+        if not isinstance(parsed, dict):
+            corrupt_sources.append(f"{rec_path.name}:non_object_json")
+            continue
+        rec_pr = _normalize_pr_id(parsed.get("pr") or parsed.get("pr_number"))
+        rec_sha = str(parsed.get("head_sha") or parsed.get("commit_sha") or parsed.get("sha") or "").strip()
+        if rec_pr and rec_pr != pr_str and not (rec_sha and current_sha and _sha_matches(rec_sha, current_sha)):
+            continue
+        cls = _classify_peer_review_record(parsed)
+        if cls is None and rec_path.suffix.lower() == ".lock":
+            cls = "pending"
+        _record_verdict(cls, rec_path.name, rec_sha)
+
+    # 3. Inspect PR reviews & comments attached to pr_ev
+    for idx, review in enumerate(pr_ev.reviews or ()):
+        if not isinstance(review, dict):
+            continue
+        state = str(review.get("state") or "").strip().upper()
+        body = str(review.get("body") or "")
+        rev_sha = str(review.get("commit_oid") or review.get("head_sha") or review.get("sha") or "").strip()
+        if state == "CHANGES_REQUESTED" or _PEER_REVIEW_VERDICT_FAIL_RE.search(body):
+            _record_verdict("fail", f"pr_review:{idx}", rev_sha)
+        elif state == "APPROVED" or _PEER_REVIEW_VERDICT_PASS_RE.search(body):
+            _record_verdict("pass", f"pr_review:{idx}", rev_sha)
+
+    for idx, comment in enumerate(pr_ev.comments or ()):
+        if not isinstance(comment, dict):
+            continue
+        body = str(comment.get("body") or "")
+        cmt_sha = str(comment.get("head_sha") or comment.get("commit_sha") or "").strip()
+        if _PEER_REVIEW_VERDICT_FAIL_RE.search(body):
+            _record_verdict("fail", f"pr_comment:{idx}", cmt_sha)
+        elif _PEER_REVIEW_VERDICT_PASS_RE.search(body):
+            _record_verdict("pass", f"pr_comment:{idx}", cmt_sha)
+
+    # Precedence (fail-closed): corrupt > fail > pending > pass > absent
+    if corrupt_sources:
+        payload["corrupt_sources"] = corrupt_sources
+        return False, "HOLD", "peer_review_corrupt_receipt", payload
+    if fail_sources:
+        payload["fail_sources"] = fail_sources
+        return False, "FAIL", "peer_review_failed", payload
+    if pending_sources:
+        payload["pending_sources"] = pending_sources
+        return False, "HOLD", "peer_review_pending", payload
+    if pass_sources:
+        payload["pass_sources"] = pass_sources
+        return True, "PASS", "peer_review_passed", payload
+    return True, "SKIP", "peer_review_not_found", payload
+
 
 def _extract_merge_sha(stdout: str) -> str:
     match = _MERGE_SHA_RE.search(stdout or "")
@@ -538,6 +789,8 @@ class PREligibilityResult:
     head_sha: str = ""
     ci_green: bool = False
     ci_invariants_verified: bool = False
+    reviews: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    comments: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
 
 def evaluate_pr_eligibility(
@@ -553,6 +806,8 @@ def evaluate_pr_eligibility(
     title = str(pr.get("title") or "")
     body = str(pr.get("body") or "")
     checks = list(pr.get("statusCheckRollup") or [])
+    reviews = tuple(r for r in (pr.get("reviews") or ()) if isinstance(r, dict))
+    comments = tuple(c for c in (pr.get("comments") or ()) if isinstance(c, dict))
 
     if pr.get("isDraft"):
         return PREligibilityResult(
@@ -675,6 +930,8 @@ def evaluate_pr_eligibility(
         head_sha=head_sha,
         ci_green=any(_is_executed_success_check(c) for c in checks),
         ci_invariants_verified=_has_verified_invariant_ci_checks(checks, files),
+        reviews=reviews,
+        comments=comments,
     )
 
 
@@ -877,6 +1134,33 @@ class MergeVerifyPipeline:
         phase4_result: dict[str, Any] | None = None
         visual_receipt: dict[str, Any] | None = None
         conflict_resolution: dict[str, Any] | None = None
+
+        # Pre-Stage 0: Peer-review receipt / lock gate (fail-closed for high-risk or >=5-file PRs)
+        pr_allowed, pr_outcome, pr_reason, pr_payload = evaluate_peer_review_gate(pr_ev, self.repo_dir)
+        stages["peer_review_gate"] = MergeVerifyStageResult(
+            stage="peer_review_gate",
+            passed=pr_allowed,
+            outcome=pr_outcome,
+            reason=pr_reason if not pr_allowed else "",
+            detail=pr_reason,
+            payload=pr_payload,
+        ).to_dict()
+        if not pr_allowed:
+            return MergeVerifyResult(
+                approved=False,
+                blocked_stage="peer_review_gate",
+                reason=pr_reason,
+                escalation_reason=pr_reason,
+                stages=stages,
+                repair_packet={
+                    "verdict": "HOLD" if pr_outcome == "HOLD" else "REJECT_ROUTE_TO_REPAIR",
+                    "stage": "peer_review_gate",
+                    "pr_number": pr_ev.pr_number,
+                    "reason": pr_reason,
+                    "changed_files": list(pr_ev.files),
+                    "matched_sources": pr_payload.get("matched_sources", []),
+                },
+            )
 
         # Pre-Stage: conflict_auto_merge
         if is_conflicting and self.enable_conflict_auto_merge:
@@ -1466,7 +1750,7 @@ class MergeTrainDaemonV2:
     def _poll_open_prs(self) -> list[dict[str, Any]]:
         fields = (
             "number,title,isDraft,mergeable,mergeStateStatus,"
-            "statusCheckRollup,headRefName,headRefOid,files,createdAt,body"
+            "statusCheckRollup,headRefName,headRefOid,files,createdAt,body,reviews,comments"
         )
         proc = self.runner(
             ["gh", "pr", "list", "--state", "open", "--json", fields],
@@ -1790,6 +2074,47 @@ class MergeTrainDaemonV2:
         sha_cache_dirty = False
 
         for pr_ev in selected:
+            # Always run local peer-review receipt/lock gate BEFORE SHA cache lookup
+            # so a newly-arrived FAIL/pending review cannot be bypassed by a cached PASS.
+            pr_allowed, pr_outcome, pr_reason, pr_payload = evaluate_peer_review_gate(pr_ev, self.repo_dir)
+            if not pr_allowed:
+                result.skipped_prs.append(
+                    {
+                        "pr_number": pr_ev.pr_number,
+                        "head_ref": pr_ev.head_ref,
+                        "reason": pr_reason,
+                        "blocked_stage": "peer_review_gate",
+                        "outcome": pr_outcome,
+                    }
+                )
+                alert = {
+                    "event": "merge_train_escalation",
+                    "timestamp": ts,
+                    "pr_number": pr_ev.pr_number,
+                    "head_ref": pr_ev.head_ref,
+                    "reason": pr_reason,
+                    "blocked_stage": "peer_review_gate",
+                    "outcome": pr_outcome,
+                    "detail": pr_reason,
+                    "peer_review": pr_payload,
+                    "dry_run": self.dry_run,
+                }
+                result.escalations.append(alert)
+                _append_jsonl(self.escalations_log_path, alert)
+                self._emit_comms_event(
+                    to="#blocker",
+                    kind="BLOCKED",
+                    message=f"PR #{pr_ev.pr_number} blocked at peer_review_gate: {pr_reason}",
+                    payload={
+                        "pr_number": pr_ev.pr_number,
+                        "head_ref": pr_ev.head_ref,
+                        "blocked_stage": "peer_review_gate",
+                        "reason": pr_reason,
+                        "outcome": pr_outcome,
+                    },
+                )
+                continue
+
             policy_fp = self._verification_policy_fingerprint(pr_ev)
             cache_key = (
                 _sha_cache_key(pr_ev.pr_number, pr_ev.head_sha, main_sha, policy_fp)

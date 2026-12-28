@@ -447,6 +447,8 @@ _LAUNCH_MANIFEST_ALLOWED_KEYS = frozenset({
     "default_model",
     "tags",
     "auto_role_layer",
+    "work_id",
+    "plan_contract_path",
 })
 
 
@@ -478,6 +480,15 @@ def _validate_launch_manifest_schema(manifest: Any) -> dict[str, Any] | None:
             "example": _MINIMAL_MANIFEST_EXAMPLE,
             "hint": _MINIMAL_MANIFEST_HINT,
         }
+    for opt_str_key in ("work_id", "plan_contract_path"):
+        val = manifest.get(opt_str_key)
+        if val is not None and not isinstance(val, str):
+            return {
+                "error": f"Invalid manifest schema: '{opt_str_key}' must be a string when provided.",
+                "field": opt_str_key,
+                "example": _MINIMAL_MANIFEST_EXAMPLE,
+                "hint": _MINIMAL_MANIFEST_HINT,
+            }
     return None
 
 

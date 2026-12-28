@@ -79,29 +79,16 @@ jobs:
           PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
         run: |
           emit_defaults() {
-            if [ "$EVENT_NAME" = "pull_request" ] && [ "$FRACTALPUS_CI_FULL" != "true" ]; then
-              {
-                echo "ci_path=ast_scoped"
-                echo "full_matrix_required=false"
-                echo "native_interop_required=true"
-                echo "packaging_changed=false"
-                echo "pytest_targets=tests/test_no_sys_path_mutations.py tests/test_no_bare_scripts_import.py tests/test_hook_contract_parity.py"
-                echo "shard_count=1"
-                echo "shard_matrix=[1]"
-                echo "selected_test_count=3"
-              } >> "$GITHUB_OUTPUT"
-            else
-              {
-                echo "ci_path=full_matrix"
-                echo "full_matrix_required=true"
-                echo "native_interop_required=true"
-                echo "packaging_changed=true"
-                echo "pytest_targets=tests"
-                echo "shard_count=4"
-                echo "shard_matrix=[1,2,3,4]"
-                echo "selected_test_count=0"
-              } >> "$GITHUB_OUTPUT"
-            fi
+            {
+              echo "ci_path=full_matrix"
+              echo "full_matrix_required=true"
+              echo "native_interop_required=true"
+              echo "packaging_changed=true"
+              echo "pytest_targets=tests"
+              echo "shard_count=4"
+              echo "shard_matrix=[1,2,3,4]"
+              echo "selected_test_count=0"
+            } >> "$GITHUB_OUTPUT"
           }
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$FRACTALPUS_CI_FULL" != "true" ]; then
             TMP_OUT="${RUNNER_TEMP:-/tmp}/ci-router-output.txt"
@@ -172,8 +159,8 @@ jobs:
             if [ "$ROUTER_OK" = "1" ]; then
               cat "$TMP_OUT" >> "$GITHUB_OUTPUT"
             else
-              echo "::warning::ci_router failed or produced invalid outputs; falling back to 1-shard core-safety tests on PR" >&2
-              emit_defaults
+              echo "::error::ci_router failed or produced invalid outputs; refusing to silently drop required PR coverage" >&2
+              exit 1
             fi
           elif [ "$EVENT_NAME" = "push" ] && [ "$FRACTALPUS_CI_FULL" != "true" ]; then
             {
@@ -242,7 +229,8 @@ jobs:
           LOG_DIR="${RUNNER_TEMP:-/tmp}"
           rm -f \
             "$LOG_DIR/static-wheel-smoke.log" \
-            "$LOG_DIR/static-tdd-slop-guard.log"
+            "$LOG_DIR/static-tdd-slop-guard.log" \
+            "$LOG_DIR/static-organ-wiring.log"
 
           RUN_WHEEL_SMOKE=0
           if [ "${EVENT_NAME:-}" = "schedule" ] || [ "${EVENT_NAME:-}" = "workflow_dispatch" ] || [ "${PACKAGING_CHANGED:-}" = "true" ]; then
@@ -258,12 +246,20 @@ jobs:
 
           if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
             python -B -m fractalpus.anti_sandbag_auditor --tdd-slop-guard --strict --json --diff-base "origin/${GITHUB_BASE_REF}" >"$LOG_DIR/static-tdd-slop-guard.log" 2>&1 &
+            PID_TDD_SLOP=$!
+            python -B scripts/check_organ_wiring.py --repo-root . --diff-base "origin/${GITHUB_BASE_REF}" --strict --json --no-ledger >"$LOG_DIR/static-organ-wiring.log" 2>&1 &
+            PID_ORGAN_WIRING=$!
           elif git rev-parse --verify --quiet HEAD~1 >/dev/null; then
             python -B -m fractalpus.anti_sandbag_auditor --tdd-slop-guard --strict --json --diff-base HEAD~1 >"$LOG_DIR/static-tdd-slop-guard.log" 2>&1 &
+            PID_TDD_SLOP=$!
+            python -B scripts/check_organ_wiring.py --repo-root . --diff-base HEAD~1 --strict --json --no-ledger >"$LOG_DIR/static-organ-wiring.log" 2>&1 &
+            PID_ORGAN_WIRING=$!
           else
             echo "No HEAD~1 available; skipping diff-scoped tdd-slop-guard." >"$LOG_DIR/static-tdd-slop-guard.log" &
+            PID_TDD_SLOP=$!
+            echo "No HEAD~1 available; skipping diff-scoped organ-wiring." >"$LOG_DIR/static-organ-wiring.log" &
+            PID_ORGAN_WIRING=$!
           fi
-          PID_TDD_SLOP=$!
 
           if [ -n "$PID_WHEEL_SMOKE" ]; then
             if wait "$PID_WHEEL_SMOKE"; then RC_WHEEL_SMOKE=0; else RC_WHEEL_SMOKE=$?; fi
@@ -271,11 +267,13 @@ jobs:
             RC_WHEEL_SMOKE=0
           fi
           if wait "$PID_TDD_SLOP"; then RC_TDD_SLOP=0; else RC_TDD_SLOP=$?; fi
+          if wait "$PID_ORGAN_WIRING"; then RC_ORGAN_WIRING=0; else RC_ORGAN_WIRING=$?; fi
 
           FAILED=0
           for entry in \
             "wheel-smoke:$RC_WHEEL_SMOKE:$LOG_DIR/static-wheel-smoke.log" \
-            "tdd-slop-guard:$RC_TDD_SLOP:$LOG_DIR/static-tdd-slop-guard.log"; do
+            "tdd-slop-guard:$RC_TDD_SLOP:$LOG_DIR/static-tdd-slop-guard.log" \
+            "organ-wiring:$RC_ORGAN_WIRING:$LOG_DIR/static-organ-wiring.log"; do
             LANE="${entry%%:*}"
             REST="${entry#*:}"
             RC="${REST%%:*}"

@@ -245,6 +245,8 @@ def test_ci_local_pre_pr_parity_fails_fast_before_slow_pytest(
     expected_step: str,
 ) -> None:
     (tmp_path / "tests").mkdir()
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "ci_router.py").write_text("# stub\n", encoding="utf-8")
     monkeypatch.setattr(ci_local, "resolve_base_ref", lambda _root, ref: ref)
     monkeypatch.setattr(ci_local, "collect_changed_files", lambda _root, _ref: [])
     monkeypatch.setenv("FRACTALPUS_PYTEST_WORKERS", "2")

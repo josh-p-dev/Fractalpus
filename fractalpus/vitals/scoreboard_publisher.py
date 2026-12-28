@@ -890,6 +890,8 @@ def _scan_three_outcomes(ops_dir: Path) -> dict[str, Any]:
     unclassified = 0
     total = 0
     parse_errors = 0
+    latest_by_warning_id: dict[str, Mapping[str, Any]] = {}
+    anonymous_rows: list[Mapping[str, Any]] = []
     with path.open("r", encoding="utf-8", errors="replace") as handle:
         for raw_line in handle:
             line = raw_line.strip()
@@ -903,12 +905,19 @@ def _scan_three_outcomes(ops_dir: Path) -> dict[str, Any]:
             if not isinstance(obj, Mapping):
                 parse_errors += 1
                 continue
-            total += 1
-            bucket = _classify_three_outcome(obj)
-            if bucket is None:
-                unclassified += 1
+            wid = str(obj.get("warning_id") or "").strip()
+            if wid:
+                latest_by_warning_id[wid] = obj
             else:
-                counts[bucket] += 1
+                anonymous_rows.append(obj)
+
+    for obj in [*latest_by_warning_id.values(), *anonymous_rows]:
+        total += 1
+        bucket = _classify_three_outcome(obj)
+        if bucket is None:
+            unclassified += 1
+        else:
+            counts[bucket] += 1
 
     return {
         "status": "MEASURED" if total > 0 else UNMEASURED,

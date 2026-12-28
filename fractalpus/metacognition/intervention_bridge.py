@@ -8,7 +8,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
+import time
 from typing import Any
 
 DEFAULT_INTERVENTION_LOG_REL_PATH = Path(".ops/eval/gravity_well_interventions.jsonl")
@@ -356,8 +358,12 @@ def _scan_astra_receipts(ops_path: Path) -> list[dict[str, Any]]:
 
         verdict = str(payload.get("verdict") or payload.get("status") or "").lower()
         findings = payload.get("findings") or payload.get("catches") or payload.get("blockers") or []
+        blockers = payload.get("blockers") or []
+        is_pass_verdict = verdict in {"pass", "passed", "ok", "approved", "lgtm"}
         has_catch = verdict in {"block", "blocked", "fail", "failed", "changes_requested", "reject", "rejected"}
-        if isinstance(findings, list) and findings:
+        if isinstance(blockers, list) and blockers:
+            has_catch = True
+        elif not is_pass_verdict and isinstance(findings, list) and findings:
             has_catch = True
         if not has_catch:
             continue
@@ -433,95 +439,125 @@ def reconcile_retire_interventions(
     resolved_ops = Path(ops_dir).resolve() if ops_dir is not None else (root / ".ops")
     bridge = InterventionBridge(repo_root=root, log_path=log_path)
 
-    existing_rows = bridge.load_history()
-    reconciled_ids: set[str] = set()
-    open_challenges: dict[str, dict[str, Any]] = {}
+    lock_path = bridge.log_path.with_suffix(bridge.log_path.suffix + ".lock")
+    lock_fd: int | None = None
+    if not dry_run:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                break
+            except FileExistsError:
+                if time.monotonic() >= deadline:
+                    try:
+                        lock_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                time.sleep(0.02)
 
-    for row in existing_rows:
-        warning_id = str(row.get("warning_id", "")).strip()
-        if not warning_id:
-            continue
-        if _is_resolved_row(row):
-            reconciled_ids.add(warning_id)
+    try:
+        existing_rows = bridge.load_history()
+        reconciled_ids: set[str] = set()
+        open_challenges: dict[str, dict[str, Any]] = {}
+
+        for row in existing_rows:
+            warning_id = str(row.get("warning_id", "")).strip()
+            if not warning_id:
+                continue
+            if _is_resolved_row(row):
+                reconciled_ids.add(warning_id)
+                open_challenges.pop(warning_id, None)
+            elif str(row.get("decision", "")) == "act" and str(row.get("outcome", "")) == "challenged":
+                if warning_id not in reconciled_ids:
+                    open_challenges[warning_id] = row
+
+        new_records: list[InterventionRecord] = []
+        prevented_disasters = 0
+        unheeded_warnings = 0
+        false_positives = 0
+        already_reconciled_skipped = 0
+
+        meta_base: dict[str, Any] = {"reconciled_at_retire": True}
+        if conversation_id:
+            meta_base["conversation_id"] = conversation_id
+
+        # 1. Scan Astra pre-PR / run receipts first so matching open challenges earn prevention credit.
+        for catch in _scan_astra_receipts(resolved_ops):
+            warning_id = catch["warning_id"]
+            if warning_id in reconciled_ids:
+                already_reconciled_skipped += 1
+                continue
             open_challenges.pop(warning_id, None)
-        elif str(row.get("decision", "")) == "act" and str(row.get("outcome", "")) == "challenged":
-            if warning_id not in reconciled_ids:
-                open_challenges[warning_id] = row
+            entry = InterventionRecord(
+                warning_id=warning_id,
+                impulse_kind="astra_catch",
+                decision="pivot_to_upstream",
+                outcome="pivoted",
+                plan_delta_detected=True,
+                action_target=catch["path"],
+                metadata={**meta_base, **catch, "classification": "prevented_disaster"},
+                timestamp=_utc_now_iso(),
+            )
+            new_records.append(entry)
+            reconciled_ids.add(warning_id)
+            prevented_disasters += 1
 
-    new_records: list[InterventionRecord] = []
-    prevented_disasters = 0
-    unheeded_warnings = 0
-    false_positives = 0
-    already_reconciled_skipped = 0
+        # 2. Scan capability_ledger.jsonl for hook blocks/violations.
+        for block in _scan_capability_ledger_blocks(resolved_ops):
+            warning_id = block["warning_id"]
+            if warning_id in reconciled_ids:
+                already_reconciled_skipped += 1
+                continue
+            open_challenges.pop(warning_id, None)
+            entry = InterventionRecord(
+                warning_id=warning_id,
+                impulse_kind="capability_block",
+                decision="invoke_organ",
+                outcome="pivoted",
+                plan_delta_detected=True,
+                action_target=block["target"],
+                metadata={**meta_base, **block, "classification": "prevented_disaster"},
+                timestamp=block["timestamp"] or _utc_now_iso(),
+            )
+            new_records.append(entry)
+            reconciled_ids.add(warning_id)
+            prevented_disasters += 1
 
-    meta_base: dict[str, Any] = {"reconciled_at_retire": True}
-    if conversation_id:
-        meta_base["conversation_id"] = conversation_id
+        # 3. Reconcile remaining open challenges without matching prevention evidence.
+        for warning_id, row in open_challenges.items():
+            if warning_id in reconciled_ids:
+                already_reconciled_skipped += 1
+                continue
+            kind = str(row.get("impulse_kind") or "gravity_well")
+            target = str(row.get("action_target") or "")
+            entry = InterventionRecord(
+                warning_id=warning_id,
+                impulse_kind=kind,
+                decision="pivot_to_upstream",
+                outcome="acknowledged_no_delta",
+                plan_delta_detected=False,
+                action_target=target,
+                metadata={**meta_base, "source": "open_challenge", "classification": "unheeded_warning"},
+                timestamp=_utc_now_iso(),
+            )
+            new_records.append(entry)
+            reconciled_ids.add(warning_id)
+            unheeded_warnings += 1
 
-    # 1. Reconcile open challenges already recorded in gravity_well_interventions.jsonl.
-    for warning_id, row in open_challenges.items():
-        if warning_id in reconciled_ids:
-            already_reconciled_skipped += 1
-            continue
-        kind = str(row.get("impulse_kind") or "gravity_well")
-        target = str(row.get("action_target") or "")
-        entry = InterventionRecord(
-            warning_id=warning_id,
-            impulse_kind=kind,
-            decision="pivot_to_upstream",
-            outcome="acknowledged_no_delta",
-            plan_delta_detected=False,
-            action_target=target,
-            metadata={**meta_base, "source": "open_challenge", "classification": "unheeded_warning"},
-            timestamp=_utc_now_iso(),
-        )
-        new_records.append(entry)
-        reconciled_ids.add(warning_id)
-        unheeded_warnings += 1
-
-    # 2. Scan Astra pre-PR / run receipts.
-    for catch in _scan_astra_receipts(resolved_ops):
-        warning_id = catch["warning_id"]
-        if warning_id in reconciled_ids:
-            already_reconciled_skipped += 1
-            continue
-        entry = InterventionRecord(
-            warning_id=warning_id,
-            impulse_kind="astra_catch",
-            decision="pivot_to_upstream",
-            outcome="pivoted",
-            plan_delta_detected=True,
-            action_target=catch["path"],
-            metadata={**meta_base, **catch, "classification": "prevented_disaster"},
-            timestamp=_utc_now_iso(),
-        )
-        new_records.append(entry)
-        reconciled_ids.add(warning_id)
-        prevented_disasters += 1
-
-    # 3. Scan capability_ledger.jsonl for hook blocks/violations.
-    for block in _scan_capability_ledger_blocks(resolved_ops):
-        warning_id = block["warning_id"]
-        if warning_id in reconciled_ids:
-            already_reconciled_skipped += 1
-            continue
-        entry = InterventionRecord(
-            warning_id=warning_id,
-            impulse_kind="capability_block",
-            decision="invoke_organ",
-            outcome="pivoted",
-            plan_delta_detected=True,
-            action_target=block["target"],
-            metadata={**meta_base, **block, "classification": "prevented_disaster"},
-            timestamp=block["timestamp"] or _utc_now_iso(),
-        )
-        new_records.append(entry)
-        reconciled_ids.add(warning_id)
-        prevented_disasters += 1
-
-    if not dry_run and new_records:
-        for entry in new_records:
-            bridge.record(entry)
+        if not dry_run and new_records:
+            for entry in new_records:
+                bridge.record(entry)
+    finally:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     projected_rows = existing_rows + [entry.to_dict() for entry in new_records]
     stats = _compute_stats_from_rows(projected_rows, bridge.log_path)

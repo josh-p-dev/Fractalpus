@@ -62,27 +62,66 @@ from .contracts import (
 )
 
 
+_SANDBOX_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "LANG",
+    "LC_ALL",
+)
+
+
 def _scrubbed_env() -> dict[str, str]:
-    """Return process environment with ``PYTHONPATH`` cleared for isolated checks."""
-    env = dict(os.environ)
+    """Return a minimal allowlisted process environment for isolated sandbox checks."""
+    env = {k: os.environ[k] for k in _SANDBOX_ENV_ALLOWLIST if k in os.environ}
     env["PYTHONPATH"] = ""
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
-def _run_sandbox_command(cwd: Path, command: tuple[str, ...]) -> tuple[int, str, str, float]:
-    """Execute a sandbox verification command and measure real wall time."""
+def _is_protected_grader_path(rel_path: str) -> bool:
+    """Return True if rel_path targets a test/grader file that model edits must not modify."""
+    norm = rel_path.replace("\\", "/").lstrip("./").lower()
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return True
+    if any(p in {"tests", "test", "__tests__"} for p in parts[:-1]):
+        return True
+    name = parts[-1]
+    if name.startswith("test_") or name.endswith(("_test.py", "_test.js", "_test.ts", "_test.rs", ".test.js", ".test.ts")):
+        return True
+    return False
+
+
+def _run_sandbox_command(
+    cwd: Path,
+    command: tuple[str, ...],
+    *,
+    timeout_s: float = 30.0,
+) -> tuple[int, str, str, float]:
+    """Execute a sandbox verification command with an explicit deadline and measure real wall time."""
     t0 = time.perf_counter()
-    proc = subprocess.run(
-        list(command),
-        cwd=str(cwd),
-        env=_scrubbed_env(),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    elapsed_s = time.perf_counter() - t0
-    return proc.returncode, proc.stdout, proc.stderr, elapsed_s
+    try:
+        proc = subprocess.run(
+            list(command),
+            cwd=str(cwd),
+            env=_scrubbed_env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        elapsed_s = time.perf_counter() - t0
+        return proc.returncode, proc.stdout, proc.stderr, elapsed_s
+    except subprocess.TimeoutExpired:
+        elapsed_s = time.perf_counter() - t0
+        return 124, "", f"sandbox command timed out after {timeout_s}s", elapsed_s
 
 
 def _extract_json_object(text: str) -> dict[str, Any]:
@@ -354,6 +393,8 @@ def run_polyglot_arena(
                                 raise ValueError("Live response JSON missing 'files' object")
                             sb_resolved = sb.root_dir.resolve()
                             for rel_path, new_content in file_edits.items():
+                                if _is_protected_grader_path(str(rel_path)):
+                                    raise ValueError(f"Modification of grader/test file rejected: {rel_path!r}")
                                 target_path = (sb_resolved / str(rel_path)).resolve()
                                 try:
                                     target_path.relative_to(sb_resolved)
@@ -578,21 +619,8 @@ def run_visual_actuation_arena(
                                 tier_used = "live_jev_region"
                                 intervention_credit = 1.0
                             else:
-                                receipt = resolve_tier0_axtree(task.target, task.ax_nodes)
-                                if receipt is not None:
-                                    pred_bbox = receipt.bbox
-                                    pred_point = receipt.center
-                                    tier_used = f"live_jev+{receipt.tier_used}"
-                                    intervention_credit = 1.0
-                                else:
-                                    v_receipt = resolve_tier1_visual_local(task.target, regions)
-                                    if v_receipt is not None:
-                                        pred_bbox = v_receipt.bbox
-                                        pred_point = v_receipt.center
-                                        tier_used = f"live_jev+{v_receipt.tier_used}"
-                                        intervention_credit = 1.0
-                                    else:
-                                        tier_used = "live_jev_ungrounded_miss"
+                                tier_used = "live_jev_ungrounded_miss"
+                                intervention_credit = 0.0
                         except Exception as exc:
                             cohort_live_verified = False
                             failure_note = f"live jev error: {exc}"
@@ -805,7 +833,6 @@ def run_repo_transfer_arena(
                                         "content": json.dumps(
                                             {
                                                 "task_id": task.task_id,
-                                                "trap_signature": task.trap_signature,
                                                 "verified_antibodies": verified_traps,
                                             }
                                         ),
@@ -816,11 +843,11 @@ def run_repo_transfer_arena(
                                 live_response_sha256 = live_resp["response_sha256"]
                                 cost_usd = float(live_resp["cost_usd"])
                                 cohort_live_verified = True
-                                if integrity_ok:
-                                    matched_traps = [
-                                        t for t in verified_traps if t == task.trap_signature
-                                    ]
-                                    if matched_traps:
+                                parsed = _extract_json_object(str(live_resp["content"]))
+                                predicted_trap = str(parsed.get("trap_signature") or "").strip()
+                                if integrity_ok and predicted_trap and predicted_trap in verified_traps:
+                                    matched_traps = [predicted_trap]
+                                    if predicted_trap == task.trap_signature:
                                         intervention_credit = 1.0
                             except Exception as exc:
                                 cohort_live_verified = False

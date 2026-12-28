@@ -442,8 +442,7 @@ def _is_canonical_effective(row: Mapping[str, Any], detail: Mapping[str, Any]) -
         evidence = detail.get("evidence")
         if isinstance(evidence, Mapping) and str(evidence.get("receipt_id") or "").strip():
             return True
-        if de_state == "EFFECTIVE" or eff_state == "outcome_verified" or state == "effective":
-            return True
+        return False
     return False
 
 
@@ -484,7 +483,7 @@ def _compute_pr_merge_kpi(
             if commit_min >= 0.0:
                 commit_to_merge.append(commit_min)
 
-    if counted == 0 and fallback_to_git:
+    if counted == 0 and fallback_to_git and (wave_id is None or wave_id == "wave-current"):
         counted = _git_merged_pr_count(repo_root)
 
     return {
@@ -684,10 +683,6 @@ def _compute_host_upgrade_lag_kpi(
                 )
             if swap_dt is not None and merge_dt is not None:
                 lag = (swap_dt - merge_dt).total_seconds() / 60.0
-        if lag is None:
-            elapsed_s = _as_float(rec.get("elapsed_s"), default=None)
-            if elapsed_s is not None and elapsed_s >= 0.0:
-                lag = elapsed_s / 60.0
         if lag is not None and lag >= 0.0:
             lags.append(lag)
 
@@ -893,9 +888,9 @@ def _compute_foom_dimensions(
     gw_path = ops_dir / "eval" / "gravity_well_interventions.jsonl"
     if gw_path.is_file():
         try:
-            from fractalpus.gravity_well.intervention_bridge import InterventionBridge
+            from fractalpus.metacognition.intervention_bridge import InterventionBridge
 
-            bridge = InterventionBridge(gw_path)
+            bridge = InterventionBridge(repo_root=ops_dir.parent, log_path=gw_path)
             stats = bridge.compute_stats()
             if isinstance(stats, Mapping) and "prevented_impulses" in stats:
                 prevented_disaster_credits = _as_int(stats.get("prevented_impulses"), default=None)
@@ -905,7 +900,9 @@ def _compute_foom_dimensions(
                 prevented_disaster_credits = sum(
                     1
                     for r in rows
-                    if r.get("prevented") is True or r.get("outcome") == "prevented"
+                    if r.get("prevented") is True
+                    or r.get("outcome") == "prevented"
+                    or (r.get("outcome") == "pivoted" and r.get("plan_delta_detected") is True)
                 )
 
     perturbation_pass_rate: float | None = None

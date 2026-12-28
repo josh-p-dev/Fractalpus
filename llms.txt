@@ -1,6 +1,6 @@
 # Fractalpus (`5.2.0`)
 
-> **Multi-level agent organization OS** (*Octopus fractalis agenticus*). Pure Python 3.10+ stdlib control plane (`schema_version: "1.0"`) + dual-mode native Blood (`fractalpus-native/`, `v0.0.23`, SHA-256 3-OS binaries with fail-closed Python fallback; advancing to single-static-binary `v5.0.0` Pure Blood). Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` topology, `5x10` DRY PCP context recovery, 3-Layer Anti-Brick Shield, Living MCP Server, GitHub Epics/Sub-Issues memory, lossless shift handoffs, and living RSI telemetry.
+> **Multi-level agent organization OS** (*Octopus fractalis agenticus*). Pure Python 3.10+ stdlib control plane (`schema_version: "1.0"`) + dual-mode native Blood (`fractalpus-native/`, `v0.0.23`, SHA-256 3-OS binaries with fail-closed Python fallback; advancing to single-static-binary `v5.0.0` Pure Blood). Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` topology, `5x16` DRY PCP context recovery, 3-Layer Anti-Brick Shield, Living MCP Server, GitHub Epics/Sub-Issues memory, lossless shift handoffs, and living RSI telemetry.
 > **Start here:** [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) | [`docs/README.md`](docs/README.md) | [`README.md`](README.md) | [`CHANGELOG.md`](CHANGELOG.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
 
 ## Quickstart & Release Wheel
@@ -34,7 +34,7 @@ fractalpus upgrade --all-repos
 - **Dual-Mode Native Blood Core & 3-Layer Anti-Brick Shield:** `fractalpus-native/` (Blood `v0.0.23` crates with typed `needs`/`fails` effects; live crate count synced below) separates runtime SHA-256 binary dispatch (`scripts/dual_mode_dispatch.py` with fail-closed Python fallback) from cutover Pareto verdict gating (`fractalpus/native_cutover/dispatcher.py` + `oracle_gate.py` `NativeParetoOracle`), advancing from `v4.0.0` "FOOM" toward `v5.0.0` "Pure Blood" single static binary. Hooks are protected by pure-stdlib Bucket-A rules, `python -I -S -B` isolation canaries (`fractalpus/hook_isolation_canary.py`), and atomic A/B rollback + watchdog (`fractalpus/autopilot/daemon_supervisor.py`).
 - **Rev-32 Shift Budgets & `gear_state`:** Shift limits are `50/60` L0, `15/20` L1–L3, `75/100` steps, `0.25/0.40` context, `pcp_rotation_compactions: 1`. `gear_state` defaults to `auto_transmission: true`, `default: "cruise"`, `min_gear: "eco"`, `max_gear: "overdrive"`, `fanout_cap: null` across all 4 gears.
 
-## 125 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 130 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
 Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pass `--all` for legacy top-level command compatibility). Aliases: `fractalpus init-org` -> `fractalpus init`, `fractalpus worktrees` -> `fractalpus worktree`, `fractalpus stack-profile` -> `fractalpus init stack-profile`. `fractalpus/cli.py` also exposes `evolve` and `elegance`.
 
@@ -124,14 +124,19 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 - `fractalpus hardware-probe` (`--json|--device-preference|--prefer-gpu|--fast`) — probe cross-OS hardware and multi-Python GPU/accelerator capabilities.
 - `fractalpus lifecycle-audit` (`scan|cli-only|run-post-wave`) — audit organ lifecycle consumption and run post-wave consolidation autowiring.
 - `fractalpus podcast-bench` (`--probe-only|--precision|--length-sort|--json`) — probe RTX/CUDA capabilities and run live Baseline vs CUDA Turbo TTS benchmarks.
+- `fractalpus deliverable-qa` (`verify|verify-receipt`) — fail-closed `DeliverableQAGate` verification and canonical SHA-256 receipt signing.
+- `fractalpus gravity-well` (`scan|intervene|status`) — forced metacognition gravity-well impulse sensor and intervention bridge.
+- `fractalpus recover-intent` (`detect|harvest|audit|plan|run`) — brownfield prompt archaeology, Bucket-A airgap, `a_1 -> a_2` (`E+ A- C+ N- O+`) truth audit & AST-disjoint wave compiler.
+- `fractalpus reopen-radar` (`scan|register|status`) — decision reopen-trigger radar and telemetry registry.
+- `fractalpus witness-audit` (`grade|quarantine|status`) — blind witness grader and grader quarantine audit CLI.
 
-## 25 Bundled Skills (`skills/*/SKILL.md`)
+## 26 Bundled Skills (`skills/*/SKILL.md`)
 
-`astra-sniper`, `auto-composer`, `blood`, `borax-party`, `chief-of-staff`, `cul`, `exorcise`, `gh-board`, `gh-portal`, `humanizer`, `init-org`, `jev`, `l0`, `l1`, `l2`, `l3`, `ops-delegate` (`/ops-delegate`), `pcp`, `peer-reviewer`, `podcast`, `research-plan`, `rsi-loop`, `setup-keys`, `shift-handoff`, `upgrade`.
+`astra-sniper`, `auto-composer`, `blood`, `borax-party`, `chief-of-staff`, `cul`, `exorcise`, `gh-board`, `gh-portal`, `humanizer`, `init-org`, `jev`, `l0`, `l1`, `l2`, `l3`, `ops-delegate` (`/ops-delegate`), `pcp`, `peer-reviewer`, `podcast`, `recover-intent`, `research-plan`, `rsi-loop`, `setup-keys`, `shift-handoff`, `upgrade`.
 
-## 5x10 DRY PCP Matrix (`scripts/pcp_engine.py`)
+## 5x16 DRY PCP Matrix (`scripts/pcp_engine.py`)
 
-Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x10 (50-pair) with `mutation_verifier` and `blood_worker`.
+Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x16 (80-pair) with `mutation_verifier` and `blood_worker`.
 - **5 Levels (`pcp/levels/*.md`):** `l0`, `l1`, `l2`, `l3`, `worker`.
 - **16 Core Roles (`pcp/roles/*.md`):** `architect`, `blood_worker`, `bounty_hunter`, `builder`, `chief_of_staff`, `coordinator`, `formal_prover`, `ghost_hands_operator`, `integrator`, `mutation_verifier`, `oss_diplomat`, `researcher`, `showrunner`, `skeptic`, `taste_critic`, `verifier`.
 - **Composition:** `Base + Level + Role + Project + Pins`. `models.role_overrides` defaults to `{}` (Rev 40 QualityMaxx defaults: `l0=gemini-4-neon-xhigh`, `l1=gemini-4-neon-high`, `l2=gemini-4-neon-medium`, `l3=gemini-helium-high`, `l3_subagent`/`worker`/`subagent=gemini-helium-medium`, `peer_sniper=gemini-4-neon-medium`; banned universal: `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`).
@@ -139,7 +144,7 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x10 (50-pair) with `mutation_
 <!-- FRACTALPUS:AUTOGEN:START -->
 ## Live `v5.2.0` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v5.2.0` · `125` top-level CLI commands · `5` PCP levels × `10` core PCP roles · `25` bundled skills · `77` scripts · `19` native Blood crates (`fractalpus-native/`) · `10` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v5.2.0` · `130` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `26` bundled skills · `77` scripts · `19` native Blood crates (`fractalpus-native/`) · `10` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Rev 40 QualityMaxx Model Defaults:** L0 `gemini-4-carbon-high` · L1 `gemini-4-neon-high` · L2 `gemini-4-neon-medium` · L3 `gemini-helium-high` · Worker `gemini-helium-medium` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `topology.sniper_max_files: 20`.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.

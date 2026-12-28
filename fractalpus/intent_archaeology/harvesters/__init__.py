@@ -1,0 +1,930 @@
+"""Self-registering multi-harness local prompt harvester registry.
+
+Drop-in harvester cells under ``fractalpus/intent_archaeology/harvesters/``
+register themselves automatically via ``HARVESTER_SPEC`` or
+``@register_harvester(...)`` — zero hardcoded switch statements or central
+registries to edit when adding a new harness.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import importlib
+import importlib.util
+import os
+from pathlib import Path
+import re
+import sys
+import threading
+import time
+import uuid
+import warnings
+from typing import Any
+
+from fractalpus.intent_archaeology.airgap import (
+    AIRGAP_REL_DIR,
+    CORPUS_FILENAME,
+    scrub_secrets_and_paths,
+)
+
+
+@dataclass(frozen=True)
+class HarvestedPromptV1:
+    """Normalized, scrubbed, repo-scoped human prompt record."""
+
+    prompt_id: str
+    source_harness: str
+    session_id: str
+    timestamp_utc: str
+    text: str
+    char_len: int
+    redactions_applied: int = 0
+    repo_root: str = ""
+    source_file: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": "HarvestedPromptV1",
+            "prompt_id": self.prompt_id,
+            "source_harness": self.source_harness,
+            "session_id": self.session_id,
+            "timestamp_utc": self.timestamp_utc,
+            "text": self.text,
+            "char_len": self.char_len,
+            "redactions_applied": self.redactions_applied,
+            "repo_root": self.repo_root,
+            "source_file": self.source_file,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> HarvestedPromptV1:
+        text = str(data.get("text") or "")
+        return cls(
+            prompt_id=str(data.get("prompt_id") or ""),
+            source_harness=str(data.get("source_harness") or ""),
+            session_id=str(data.get("session_id") or ""),
+            timestamp_utc=str(data.get("timestamp_utc") or ""),
+            text=text,
+            char_len=int(data.get("char_len") if data.get("char_len") is not None else len(text)),
+            redactions_applied=int(data.get("redactions_applied") or 0),
+            repo_root=str(data.get("repo_root") or ""),
+            source_file=str(data.get("source_file") or ""),
+        )
+
+
+@dataclass(frozen=True)
+class HarvesterScanResult:
+    """Raw output from a single harness harvester cell."""
+
+    harness: str
+    prompts: tuple[HarvestedPromptV1, ...]
+    files_scanned: int = 0
+    matching_sessions: int = 0
+    skipped_other_repo_sessions: int = 0
+    roots_scanned: tuple[str, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class HarvesterSpec:
+    """Self-registration specification for one local prompt harvester cell."""
+
+    name: str
+    description: str
+    harvest_fn: Callable[..., HarvesterScanResult]
+    aliases: tuple[str, ...] = field(default_factory=tuple)
+    priority: int = 100
+
+
+@dataclass(frozen=True)
+class HarvestResult:
+    """Aggregated, scrubbed, deduplicated, chronologically sorted harvest output."""
+
+    repo_root: str
+    prompts: tuple[HarvestedPromptV1, ...]
+    harvesters_used: tuple[str, ...]
+    per_harness_counts: dict[str, int]
+    total_files_scanned: int
+    matching_sessions: int
+    skipped_other_repo_sessions: int
+    total_redactions_applied: int
+    truncated_bytes: int = 0
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "repo_root": self.repo_root,
+            "total_prompts": len(self.prompts),
+            "harvesters_used": list(self.harvesters_used),
+            "per_harness_counts": dict(self.per_harness_counts),
+            "total_files_scanned": self.total_files_scanned,
+            "matching_sessions": self.matching_sessions,
+            "skipped_other_repo_sessions": self.skipped_other_repo_sessions,
+            "total_redactions_applied": self.total_redactions_applied,
+            "truncated_bytes": self.truncated_bytes,
+        }
+
+
+_LOCK = threading.Lock()
+_SCAN_STATE = threading.local()
+_REGISTRY: dict[str, HarvesterSpec] = {}
+_ALIAS_MAP: dict[str, str] = {}
+_DISCOVERED_DEFAULT = False
+_DISCOVERY_ERRORS: list[dict[str, str]] = []
+
+_BUILTIN_HARVESTER_LOADERS: dict[str, Callable[[], Any]] = {
+    "antigravity": lambda: importlib.import_module("fractalpus.intent_archaeology.harvesters.antigravity"),
+    "claude_code": lambda: importlib.import_module("fractalpus.intent_archaeology.harvesters.claude_code"),
+    "codex_cli": lambda: importlib.import_module("fractalpus.intent_archaeology.harvesters.codex_cli"),
+}
+
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_SYS_MSG_TAG_NAME = "SYSTEM_MESSAGE"
+_AUTOMATED_BOILERPLATE_PREFIXES: tuple[str, ...] = (
+    "[SHIFT_HANDOFF",
+    "[HANDOFF_ACK]",
+    "[HEARTBEAT_SUPERVISOR",
+    "[SHIFT_ROTATION_TRIGGER]",
+    "<" + _SYS_MSG_TAG_NAME + ">",
+    "[PR_READY]",
+    "[BOOTSTRAP-TO-OFFICIAL-L0]",
+)
+_BARE_CONTROL_COMMANDS: frozenset[str] = frozenset({
+    "/swarm",
+    "/compact",
+    "/clear",
+    "/exit",
+    "/quit",
+    "/status",
+})
+
+
+def canonicalize_repo_path(raw: str | Path) -> str:
+    """Normalize a local filesystem path for cross-OS canonical repo comparison."""
+    text = str(raw or "").strip().strip("\"'")
+    if not text:
+        return ""
+
+    # Handle MSYS/Git-Bash /d/foo style paths on Windows
+    if os.name == "nt" and len(text) >= 3 and text[0] == "/" and text[2] == "/" and text[1].isalpha():
+        text = f"{text[1].upper()}:/{text[3:]}"
+
+    p = Path(text).expanduser()
+    try:
+        resolved = p.resolve() if p.exists() else Path(os.path.abspath(str(p)))
+    except OSError:
+        resolved = p
+
+    norm = str(resolved).replace("\\", "/").rstrip("/")
+    if os.name == "nt" or _WIN_DRIVE_RE.match(norm):
+        norm = norm.lower()
+    return norm
+
+
+def path_belongs_to_repo(candidate: str | Path | None, repo_root: str | Path) -> bool:
+    """Return True iff ``candidate`` is ``repo_root`` or a strict subdirectory of it.
+
+    Prevents sibling prefix collisions (e.g., ``/work/app-2`` will NEVER match ``/work/app``).
+    """
+    if not candidate:
+        return False
+    cand_norm = canonicalize_repo_path(candidate)
+    root_norm = canonicalize_repo_path(repo_root)
+    if not cand_norm or not root_norm:
+        return False
+    if cand_norm == root_norm:
+        return True
+    return cand_norm.startswith(root_norm + "/")
+
+
+def normalize_timestamp_utc(raw: Any, fallback_mtime: float | None = None) -> str:
+    """Normalize ISO-8601 string or epoch seconds/ms into canonical UTC ISO-8601."""
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        ts = float(raw)
+        if ts > 1e12:  # epoch milliseconds
+            ts /= 1000.0
+        if ts > 0:
+            return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    elif isinstance(raw, str) and raw.strip():
+        cleaned = raw.strip()
+        try:
+            iso = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            pass
+    if fallback_mtime is not None and fallback_mtime > 0:
+        return datetime.fromtimestamp(fallback_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return "1970-01-01T00:00:00Z"
+
+
+def is_automated_or_boilerplate_prompt(text: str) -> bool:
+    """Return True for automated shift-handoff / supervisor / bare control messages."""
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if stripped.lower() in _BARE_CONTROL_COMMANDS:
+        return True
+    upper = stripped.upper()
+    for prefix in _AUTOMATED_BOILERPLATE_PREFIXES:
+        if upper.startswith(prefix.upper()):
+            return True
+    return False
+
+
+def make_prompt_id(source_harness: str, session_id: str, timestamp_utc: str, text: str) -> str:
+    """Compute deterministic stable prompt_id for deduplication across rescans."""
+    normalized_text = " ".join(text.split())
+    digest = hashlib.sha256(
+        f"{source_harness}|{session_id}|{timestamp_utc}|{normalized_text}".encode("utf-8")
+    ).hexdigest()[:16]
+    return f"{source_harness}:{digest}"
+
+
+def _store_spec(
+    spec: HarvesterSpec,
+    target_reg: dict[str, HarvesterSpec],
+    target_aliases: dict[str, str],
+) -> None:
+    target_reg[spec.name] = spec
+    target_aliases[spec.name.lower()] = spec.name
+    for alias in spec.aliases:
+        cleaned = str(alias).strip().lower()
+        if cleaned:
+            target_aliases[cleaned] = spec.name
+
+
+def register_harvester(
+    name: str,
+    *,
+    description: str = "",
+    aliases: Sequence[str] = (),
+    priority: int = 100,
+) -> Callable[[Callable[..., HarvesterScanResult]], Callable[..., HarvesterScanResult]]:
+    """Decorator registering a drop-in local prompt harvester cell."""
+
+    def _decorator(fn: Callable[..., HarvesterScanResult]) -> Callable[..., HarvesterScanResult]:
+        spec = HarvesterSpec(
+            name=name,
+            description=description or (fn.__doc__ or "").strip().splitlines()[0] if (description or fn.__doc__) else "",
+            harvest_fn=fn,
+            aliases=tuple(aliases),
+            priority=priority,
+        )
+        setattr(fn, "__harvester_spec__", spec)
+        staged_reg = getattr(_SCAN_STATE, "target_reg", None)
+        staged_aliases = getattr(_SCAN_STATE, "target_aliases", None)
+        if staged_reg is not None and staged_aliases is not None:
+            _store_spec(spec, staged_reg, staged_aliases)
+        else:
+            with _LOCK:
+                _store_spec(spec, _REGISTRY, _ALIAS_MAP)
+        return fn
+
+    return _decorator
+
+
+def _collect_module_specs(
+    mod: Any,
+    target_reg: dict[str, HarvesterSpec],
+    target_aliases: dict[str, str],
+) -> None:
+    mod_name = getattr(mod, "__name__", None)
+    for obj in vars(mod).values():
+        attached = getattr(obj, "__harvester_spec__", None)
+        if isinstance(attached, HarvesterSpec):
+            if mod_name is None or getattr(obj, "__module__", None) == mod_name:
+                _store_spec(attached, target_reg, target_aliases)
+    raw_spec = getattr(mod, "HARVESTER_SPEC", None)
+    if isinstance(raw_spec, HarvesterSpec):
+        _store_spec(raw_spec, target_reg, target_aliases)
+
+
+def discover_harvesters(
+    package_dir: str | Path | None = None,
+    *,
+    reload: bool = False,
+    strict: bool = False,
+) -> dict[str, HarvesterSpec]:
+    """Dynamically discover all drop-in harvester cells in ``package_dir``."""
+    global _DISCOVERED_DEFAULT
+
+    is_default = package_dir is None
+    scan_dir = Path(__file__).resolve().parent if is_default else Path(package_dir).resolve()
+
+    if is_default and not reload:
+        with _LOCK:
+            if _DISCOVERED_DEFAULT:
+                return dict(_REGISTRY)
+
+    if not scan_dir.is_dir():
+        return {}
+
+    py_files = sorted(
+        p for p in scan_dir.iterdir()
+        if p.is_file() and p.suffix == ".py" and not p.name.startswith("_")
+    )
+
+    staged_reg: dict[str, HarvesterSpec] = {}
+    staged_aliases: dict[str, str] = {}
+    staged_errors: list[dict[str, str]] = []
+
+    prev_reg = getattr(_SCAN_STATE, "target_reg", None)
+    prev_aliases = getattr(_SCAN_STATE, "target_aliases", None)
+    _SCAN_STATE.target_reg = staged_reg
+    _SCAN_STATE.target_aliases = staged_aliases
+    try:
+        for py_file in py_files:
+            stem = py_file.stem
+            if is_default:
+                full_name = f"{__name__}.{stem}"
+                try:
+                    if stem in _BUILTIN_HARVESTER_LOADERS:
+                        mod = _BUILTIN_HARVESTER_LOADERS[stem]()
+                    else:
+                        mod = importlib.import_module(full_name)
+                    if reload:
+                        mod = importlib.reload(mod)
+                except Exception as exc:  # noqa: BLE001
+                    staged_errors.append({"module": full_name, "error": f"{type(exc).__name__}: {exc}"})
+                    warnings.warn(f"Failed to load harvester cell {full_name}: {exc}", RuntimeWarning, stacklevel=2)
+                    if strict:
+                        raise
+                    continue
+            else:
+                temp_name = f"_fractalpus_harvester_cell_{stem}_{uuid.uuid4().hex[:8]}"
+                try:
+                    spec_obj = importlib.util.spec_from_file_location(temp_name, py_file)
+                    if spec_obj is None or spec_obj.loader is None:
+                        raise ImportError(f"Could not load harvester cell {py_file}")
+                    mod = importlib.util.module_from_spec(spec_obj)
+                    if temp_name not in sys.modules:
+                        sys.modules[temp_name] = mod
+                    try:
+                        spec_obj.loader.exec_module(mod)
+                    finally:
+                        if sys.modules.get(temp_name) is mod:
+                            sys.modules.pop(temp_name, None)
+                except Exception as exc:  # noqa: BLE001
+                    staged_errors.append({"module": temp_name, "error": f"{type(exc).__name__}: {exc}"})
+                    warnings.warn(f"Failed to load harvester cell {py_file}: {exc}", RuntimeWarning, stacklevel=2)
+                    if strict:
+                        raise
+                    continue
+
+            _collect_module_specs(mod, staged_reg, staged_aliases)
+    finally:
+        _SCAN_STATE.target_reg = prev_reg
+        _SCAN_STATE.target_aliases = prev_aliases
+
+    if is_default:
+        with _LOCK:
+            if reload:
+                _REGISTRY.clear()
+                _ALIAS_MAP.clear()
+                _DISCOVERY_ERRORS[:] = staged_errors
+            else:
+                _DISCOVERY_ERRORS.extend(staged_errors)
+            _REGISTRY.update(staged_reg)
+            _ALIAS_MAP.update(staged_aliases)
+            _DISCOVERED_DEFAULT = True
+            return dict(_REGISTRY)
+
+    return dict(staged_reg)
+
+
+def _resolve_requested_harvesters(
+    sources: Sequence[str] | str,
+    registry: Mapping[str, HarvesterSpec],
+) -> list[HarvesterSpec]:
+    if isinstance(sources, str):
+        raw_items = [tok.strip() for tok in sources.split(",") if tok.strip()]
+    else:
+        raw_items = []
+        for item in sources:
+            for tok in str(item).split(","):
+                cleaned = tok.strip()
+                if cleaned:
+                    raw_items.append(cleaned)
+
+    ordered = sorted(registry.values(), key=lambda s: (s.priority, s.name))
+    if not raw_items or any(tok.lower() == "auto" for tok in raw_items):
+        return ordered
+
+    alias_lookup: dict[str, HarvesterSpec] = {}
+    for spec in ordered:
+        alias_lookup[spec.name.lower()] = spec
+        for alias in spec.aliases:
+            alias_lookup[alias.lower()] = spec
+
+    selected: list[HarvesterSpec] = []
+    seen: set[str] = set()
+    unknown: list[str] = []
+    for tok in raw_items:
+        spec = alias_lookup.get(tok.lower())
+        if spec is None:
+            unknown.append(tok)
+            continue
+        if spec.name not in seen:
+            selected.append(spec)
+            seen.add(spec.name)
+
+    if unknown:
+        available = ", ".join(s.name for s in ordered)
+        raise ValueError(f"Unknown harvester source(s): {', '.join(unknown)}. Available: {available}")
+    return selected
+
+
+def _resolve_roots_for_harvester(
+    spec: HarvesterSpec,
+    extra_roots: Mapping[str, Any] | None,
+) -> list[Path] | None:
+    if not extra_roots:
+        return None
+    candidates = [spec.name, *spec.aliases]
+    for key in candidates:
+        for map_key, val in extra_roots.items():
+            if map_key.lower() == key.lower() and val is not None:
+                if isinstance(val, (str, Path)):
+                    return [Path(val)]
+                if isinstance(val, Sequence):
+                    return [Path(v) for v in val if v]
+    return None
+
+
+def harvest_repo_prompts(
+    repo_root: str | Path,
+    *,
+    sources: Sequence[str] | str = ("auto",),
+    extra_roots: Mapping[str, Any] | None = None,
+    scrub: bool = True,
+    harvesters_dir: str | Path | None = None,
+) -> HarvestResult:
+    """Harvest, scrub, deduplicate, and chronologically sort repo-scoped human prompts.
+
+    Strictly scoped to ``repo_root`` — never pulls prompts from unrelated repositories.
+    """
+    resolved_root = Path(repo_root).resolve()
+    registry = discover_harvesters(package_dir=harvesters_dir)
+    selected = _resolve_requested_harvesters(sources, registry)
+
+    all_prompts: list[HarvestedPromptV1] = []
+    per_harness_counts: dict[str, int] = {}
+    total_files = 0
+    total_matching = 0
+    total_skipped = 0
+    total_redactions = 0
+
+    for spec in selected:
+        roots = _resolve_roots_for_harvester(spec, extra_roots)
+        scan_result = spec.harvest_fn(resolved_root, roots=roots)
+        total_files += int(scan_result.files_scanned)
+        total_matching += int(scan_result.matching_sessions)
+        total_skipped += int(scan_result.skipped_other_repo_sessions)
+
+        kept_for_harness = 0
+        for rec in scan_result.prompts:
+            text = rec.text
+            redactions = int(rec.redactions_applied)
+            if scrub:
+                scrubbed_text, added = scrub_secrets_and_paths(text)
+                text = scrubbed_text
+                redactions += added
+            source_file_clean = rec.source_file
+            if scrub and source_file_clean:
+                source_file_clean, _ = scrub_secrets_and_paths(source_file_clean)
+            repo_clean = resolved_root.as_posix()
+            if scrub:
+                repo_clean, _ = scrub_secrets_and_paths(repo_clean)
+
+            if is_automated_or_boilerplate_prompt(text):
+                continue
+
+            pid = make_prompt_id(rec.source_harness, rec.session_id, rec.timestamp_utc, text)
+            all_prompts.append(
+                HarvestedPromptV1(
+                    prompt_id=pid,
+                    source_harness=rec.source_harness,
+                    session_id=rec.session_id,
+                    timestamp_utc=rec.timestamp_utc,
+                    text=text,
+                    char_len=len(text),
+                    redactions_applied=redactions,
+                    repo_root=repo_clean,
+                    source_file=source_file_clean,
+                )
+            )
+            total_redactions += redactions
+            kept_for_harness += 1
+
+        per_harness_counts[spec.name] = kept_for_harness
+
+    # Deduplicate by prompt_id while also guarding duplicate normalized text within same session+ts
+    deduped: list[HarvestedPromptV1] = []
+    seen_ids: set[str] = set()
+    for p in sorted(
+        all_prompts,
+        key=lambda r: (r.timestamp_utc, r.source_harness, r.session_id, r.prompt_id),
+    ):
+        if p.prompt_id in seen_ids:
+            continue
+        seen_ids.add(p.prompt_id)
+        deduped.append(p)
+
+    # Recompute exact post-dedup per-harness counts
+    final_counts: dict[str, int] = {spec.name: 0 for spec in selected}
+    for p in deduped:
+        final_counts[p.source_harness] = final_counts.get(p.source_harness, 0) + 1
+
+    return HarvestResult(
+        repo_root=resolved_root.as_posix(),
+        prompts=tuple(deduped),
+        harvesters_used=tuple(spec.name for spec in selected),
+        per_harness_counts=final_counts,
+        total_files_scanned=total_files,
+        matching_sessions=total_matching,
+        skipped_other_repo_sessions=total_skipped,
+        total_redactions_applied=total_redactions,
+        truncated_bytes=0,
+    )
+
+
+@dataclass(frozen=True)
+class UnminedIntentTriggerV1:
+    """Fast (<20ms) autonomic SessionStart/Day-0 brownfield intent trigger signal."""
+
+    repo_root: str
+    should_trigger: bool
+    already_mined: bool
+    last_mined_utc: str | None
+    harnesses_detected: tuple[str, ...]
+    unmined_sessions_detected: int
+    elapsed_ms: float
+    time_budget_ms: float
+    budget_exhausted: bool
+    recommended_action: str
+    recommended_command: str
+    session_start_hint: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": "UnminedIntentTriggerV1",
+            "repo_root": self.repo_root,
+            "should_trigger": self.should_trigger,
+            "already_mined": self.already_mined,
+            "last_mined_utc": self.last_mined_utc,
+            "harnesses_detected": list(self.harnesses_detected),
+            "unmined_sessions_detected": self.unmined_sessions_detected,
+            "elapsed_ms": round(self.elapsed_ms, 3),
+            "time_budget_ms": round(self.time_budget_ms, 3),
+            "budget_exhausted": self.budget_exhausted,
+            "recommended_action": self.recommended_action,
+            "recommended_command": self.recommended_command,
+            "session_start_hint": self.session_start_hint,
+        }
+
+
+def _read_head_text(path: Path, max_bytes: int = 4096) -> str:
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(max_bytes)
+        return raw.decode("utf-8-sig", errors="replace")
+    except OSError:
+        return ""
+
+
+def _read_tail_text(path: Path, max_bytes: int = 16384) -> str:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            raw = fh.read(max_bytes)
+        return raw.decode("utf-8-sig", errors="replace")
+    except OSError:
+        return ""
+
+
+def _fast_path_belongs_to_canon(candidate: str, canon_root: str) -> bool:
+    if not candidate or not canon_root:
+        return False
+    cand = candidate.strip().strip("\"'")
+    if os.name == "nt" and len(cand) >= 3 and cand[0] == "/" and cand[2] == "/" and cand[1].isalpha():
+        cand = f"{cand[1].upper()}:/{cand[3:]}"
+    norm = cand.replace("\\", "/").rstrip("/")
+    if os.name == "nt" or _WIN_DRIVE_RE.match(norm):
+        norm = norm.lower()
+    if norm == canon_root or norm.startswith(canon_root + "/"):
+        return True
+    # Fallback to full canonicalization only if relative/symlink normalization needed
+    return path_belongs_to_repo(cand, canon_root)
+
+
+def _text_mentions_repo(text: str, canon_root: str, repo_name_lower: str) -> bool:
+    if not text:
+        return False
+    if repo_name_lower and repo_name_lower not in text.lower():
+        return False
+    # Parse JSON lines / metadata fields quickly to confirm exact repo ownership (zero sibling collisions!)
+    import json as _json
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("{"):
+            try:
+                obj = _json.loads(stripped)
+            except ValueError:
+                obj = None
+            if isinstance(obj, dict):
+                candidates: list[Any] = [
+                    obj.get("cwd"),
+                    obj.get("projectPath"),
+                    obj.get("workspace"),
+                    obj.get("workspace_root"),
+                    obj.get("repo_root"),
+                ]
+                payload = obj.get("payload")
+                if isinstance(payload, dict):
+                    candidates.extend([
+                        payload.get("cwd"),
+                        payload.get("workspace"),
+                        payload.get("workspace_root"),
+                        payload.get("repo_root"),
+                    ])
+                meta = obj.get("metadata")
+                if isinstance(meta, dict):
+                    candidates.extend([meta.get("cwd"), meta.get("workspace_root"), meta.get("repo_root")])
+                for cand in candidates:
+                    if isinstance(cand, str) and _fast_path_belongs_to_canon(cand, canon_root):
+                        return True
+                content = obj.get("content")
+                if isinstance(content, str) and repo_name_lower in content.lower():
+                    for tok in re.findall(r"(?:[A-Za-z]:[\\/][^\r\n\"'<>]+|/(?:[^\s\"'<>]+))", content):
+                        if _fast_path_belongs_to_canon(tok.rstrip(".,;:"), canon_root):
+                            return True
+        else:
+            for tok in re.findall(r"(?:[A-Za-z]:[\\/][^\r\n\"'<>]+|/(?:[^\s\"'<>]+))", stripped):
+                if _fast_path_belongs_to_canon(tok.rstrip(".,;:"), canon_root):
+                    return True
+    return False
+
+
+def detect_unmined_repo_intent(
+    repo_root: str | Path,
+    *,
+    extra_roots: Mapping[str, Any] | None = None,
+    time_budget_ms: float = 20.0,
+) -> UnminedIntentTriggerV1:
+    """Fast, read-only (<20ms) autonomic SessionStart/Day-0 detector for unmined repo prompt history.
+
+    Probes Antigravity, Claude Code, and Codex CLI session stores strictly scoped
+    to ``repo_root`` within ``time_budget_ms`` without mutating ``.ops/`` or git.
+    """
+    t0 = time.perf_counter()
+    budget_s = max(0.001, float(time_budget_ms) / 1000.0)
+    abs_deadline = t0 + budget_s
+    slice_s = budget_s / 3.0
+    budget_exhausted = False
+
+    resolved_root = Path(repo_root).resolve()
+    canon_root = canonicalize_repo_path(resolved_root)
+    repo_name_lower = resolved_root.name.lower()
+
+    # Check whether this repo has already been mined
+    airgap_dir = resolved_root / AIRGAP_REL_DIR
+    corpus_file = airgap_dir / CORPUS_FILENAME
+    audit_file = airgap_dir / "audit_report.json"
+    last_mined_mtime = 0.0
+    for marker in (corpus_file, audit_file):
+        try:
+            if marker.is_file():
+                last_mined_mtime = max(last_mined_mtime, marker.stat().st_mtime)
+        except OSError:
+            pass
+    already_mined = last_mined_mtime > 0.0
+    last_mined_utc = normalize_timestamp_utc(last_mined_mtime) if already_mined else None
+
+    harnesses_detected: list[str] = []
+    unmined_sessions = 0
+
+    def _resolve_root_list(keys: Sequence[str], default_path: Path) -> list[Path]:
+        if extra_roots:
+            for k in keys:
+                for ek, ev in extra_roots.items():
+                    if ek.lower() == k.lower() and ev is not None:
+                        if isinstance(ev, (str, Path)):
+                            return [Path(ev).expanduser()]
+                        if isinstance(ev, Sequence):
+                            return [Path(x).expanduser() for x in ev if x]
+        return [default_path]
+
+    def _deadline_reached(local_deadline: float) -> bool:
+        nonlocal budget_exhausted
+        now = time.perf_counter()
+        if now >= abs_deadline or now >= local_deadline:
+            budget_exhausted = True
+            return True
+        return False
+
+    # 1. Claude Code O(1) encoded-slug probe (bounded by single absolute deadline)
+    c_deadline = min(abs_deadline, t0 + slice_s)
+    claude_default = Path(os.environ["CLAUDE_PROJECTS_ROOT"]).expanduser() if os.environ.get("CLAUDE_PROJECTS_ROOT", "").strip() else (Path.home() / ".claude" / "projects")
+    claude_roots = _resolve_root_list(("claude_code", "claude", "claude-code"), claude_default)
+    expected_slug = re.sub(r"[^A-Za-z0-9]+", "-", str(resolved_root).replace("\\", "/")).strip("-").lower()
+    claude_hits = 0
+    for croot in claude_roots:
+        if _deadline_reached(c_deadline):
+            break
+        if not croot.is_dir():
+            continue
+        try:
+            with os.scandir(croot) as it:
+                for entry in it:
+                    if _deadline_reached(c_deadline):
+                        break
+                    if not entry.is_dir():
+                        continue
+                    norm_dir = re.sub(r"[^a-z0-9]+", "-", entry.name.lower()).strip("-")
+                    if norm_dir != expected_slug:
+                        continue
+                    with os.scandir(entry.path) as sit:
+                        for jf in sit:
+                            if _deadline_reached(c_deadline):
+                                break
+                            if not jf.name.endswith(".jsonl") or not jf.is_file():
+                                continue
+                            try:
+                                if jf.stat().st_mtime <= last_mined_mtime:
+                                    continue
+                            except OSError:
+                                continue
+                            head = _read_head_text(Path(jf.path), max_bytes=4096)
+                            if _text_mentions_repo(head, canon_root, repo_name_lower):
+                                claude_hits += 1
+                                break
+                    if claude_hits > 0:
+                        break
+        except OSError:
+            continue
+        if claude_hits > 0:
+            break
+    if claude_hits > 0:
+        harnesses_detected.append("claude_code")
+        unmined_sessions += claude_hits
+
+    # 2. Codex CLI fast tail + newest-session head probe (bounded by single absolute deadline)
+    x_deadline = min(abs_deadline, t0 + 2.0 * slice_s)
+    codex_default = Path(os.environ["CODEX_HOME"]).expanduser() if os.environ.get("CODEX_HOME", "").strip() else (Path.home() / ".codex")
+    codex_roots = _resolve_root_list(("codex_cli", "codex", "codex-cli"), codex_default)
+    codex_hits = 0
+    for xroot in codex_roots:
+        if _deadline_reached(x_deadline):
+            break
+        if not xroot.is_dir():
+            continue
+        hist = xroot / "history.jsonl"
+        try:
+            if hist.is_file() and hist.stat().st_mtime > last_mined_mtime:
+                tail = _read_tail_text(hist, max_bytes=16384)
+                if _text_mentions_repo(tail, canon_root, repo_name_lower):
+                    codex_hits += 1
+        except OSError:
+            pass
+        if codex_hits == 0 and not _deadline_reached(x_deadline):
+            sess_dir = xroot / "sessions"
+            if sess_dir.is_dir():
+                stack = [sess_dir]
+                while stack and codex_hits == 0:
+                    if _deadline_reached(x_deadline):
+                        break
+                    cur = stack.pop()
+                    try:
+                        with os.scandir(cur) as it:
+                            entries = sorted(it, key=lambda e: e.name, reverse=True)
+                    except OSError:
+                        continue
+                    for entry in entries:
+                        if _deadline_reached(x_deadline):
+                            break
+                        if entry.is_dir():
+                            stack.append(Path(entry.path))
+                        elif entry.name.endswith(".jsonl") and entry.is_file():
+                            try:
+                                if entry.stat().st_mtime <= last_mined_mtime:
+                                    continue
+                            except OSError:
+                                continue
+                            head = _read_head_text(Path(entry.path), max_bytes=2048)
+                            if _text_mentions_repo(head, canon_root, repo_name_lower):
+                                codex_hits += 1
+                                break
+        if codex_hits > 0:
+            break
+    if codex_hits > 0:
+        harnesses_detected.append("codex_cli")
+        unmined_sessions += codex_hits
+
+    # 3. Antigravity newest-first bounded head probe (bounded by single absolute deadline)
+    a_deadline = abs_deadline
+    ag_default = Path(os.environ["ANTIGRAVITY_BRAIN_ROOT"]).expanduser() if os.environ.get("ANTIGRAVITY_BRAIN_ROOT", "").strip() else (Path.home() / ".gemini" / "antigravity" / "brain")
+    ag_roots = _resolve_root_list(("antigravity", "ag"), ag_default)
+    ag_hits = 0
+    for aroot in ag_roots:
+        if _deadline_reached(a_deadline):
+            break
+        if not aroot.is_dir():
+            continue
+        try:
+            with os.scandir(aroot) as it:
+                dirs: list[tuple[float, str]] = []
+                for e in it:
+                    if _deadline_reached(a_deadline):
+                        break
+                    if e.is_dir():
+                        try:
+                            dirs.append((e.stat().st_mtime, e.path))
+                        except OSError:
+                            continue
+            dirs.sort(key=lambda item: item[0], reverse=True)
+        except OSError:
+            continue
+        for _mtime, dpath in dirs:
+            if _deadline_reached(a_deadline):
+                break
+            logs_dir = Path(dpath) / ".system_generated" / "logs"
+            tfile = logs_dir / "transcript_full.jsonl"
+            if not tfile.is_file():
+                tfile = logs_dir / "transcript.jsonl"
+            if not tfile.is_file():
+                continue
+            try:
+                if tfile.stat().st_mtime <= last_mined_mtime:
+                    continue
+            except OSError:
+                continue
+            head = _read_head_text(tfile, max_bytes=4096)
+            if _text_mentions_repo(head, canon_root, repo_name_lower):
+                ag_hits += 1
+                break
+        if ag_hits > 0:
+            break
+    if ag_hits > 0:
+        harnesses_detected.append("antigravity")
+        unmined_sessions += ag_hits
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if elapsed_ms >= float(time_budget_ms):
+        budget_exhausted = True
+    should_trigger = unmined_sessions > 0
+    if should_trigger:
+        action = "run_recover_intent"
+        harnesses_str = ", ".join(harnesses_detected)
+        hint = (
+            f"[AUTONOMIC] Detected unmined brownfield prompt history for `{resolved_root.name}` "
+            f"across {harnesses_str}. Run `fractalpus recover-intent run --repo-root . --json` "
+            "to recover dropped/hollowed intent automatically (zero manual slash-command required)."
+        )
+    elif already_mined:
+        action = "already_up_to_date"
+        hint = ""
+    else:
+        action = "no_history_detected"
+        hint = ""
+
+    return UnminedIntentTriggerV1(
+        repo_root=resolved_root.as_posix(),
+        should_trigger=should_trigger,
+        already_mined=already_mined,
+        last_mined_utc=last_mined_utc,
+        harnesses_detected=tuple(harnesses_detected),
+        unmined_sessions_detected=unmined_sessions,
+        elapsed_ms=elapsed_ms,
+        time_budget_ms=float(time_budget_ms),
+        budget_exhausted=budget_exhausted,
+        recommended_action=action,
+        recommended_command="fractalpus recover-intent run --repo-root . --json",
+        session_start_hint=hint,
+    )
+
+
+__all__ = [
+    "HarvestResult",
+    "HarvestedPromptV1",
+    "HarvesterScanResult",
+    "HarvesterSpec",
+    "UnminedIntentTriggerV1",
+    "canonicalize_repo_path",
+    "detect_unmined_repo_intent",
+    "discover_harvesters",
+    "harvest_repo_prompts",
+    "is_automated_or_boilerplate_prompt",
+    "make_prompt_id",
+    "normalize_timestamp_utc",
+    "path_belongs_to_repo",
+    "register_harvester",
+]

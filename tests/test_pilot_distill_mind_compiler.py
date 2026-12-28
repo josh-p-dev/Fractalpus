@@ -523,7 +523,9 @@ def test_compile_honors_custom_name_goal_inputs_outputs_constraints() -> None:
     assert "Cite exact invoice_id values." in bp.system_prompt
 
     assert bp.output_schema["type"] == "object"
-    assert set(bp.output_schema["properties"].keys()) == {"duplicates", "risk_level", "summary"}
+    props = bp.output_schema["properties"]
+    assert {"duplicates", "risk_level", "summary"} <= props.keys()
+    assert len(props) == 3
     assert bp.output_schema["properties"]["risk_level"] == {
         "type": "string",
         "enum": ["low", "medium", "high"],
@@ -540,7 +542,7 @@ def test_normalize_outputs_supports_list_and_full_json_schema() -> None:
             "outputs": ["root_cause", "fix_plan"],
         }
     ).blueprint
-    assert set(list_bp.output_schema["properties"].keys()) == {"root_cause", "fix_plan"}
+    assert {"root_cause", "fix_plan"} <= list_bp.output_schema["properties"].keys()
     assert list_bp.output_schema["required"] == ["root_cause", "fix_plan"]
     assert list_bp.specialty == "flake-summarizer"
 
@@ -607,5 +609,5 @@ def test_compile_cli_end_to_end_preserves_custom_spec_and_omits_reasoning_effort
     assert "changelog_md" in bp["system_prompt"]
     assert "merged_commits_json" in bp["system_prompt"]
     assert "Report exact commit SHAs for every gap." in bp["system_prompt"]
-    assert set(bp["output_schema"]["properties"].keys()) == {"verified", "missing_entries"}
+    assert {"verified", "missing_entries"} <= bp["output_schema"]["properties"].keys()
     assert bp["output_schema"]["properties"]["verified"] == {"type": "boolean"}

@@ -2018,13 +2018,17 @@ def _collect_scoped_override_targets(
         if p.startswith("tests/") and p.endswith(".py") and (root / p).is_file():
             candidates.add(p)
     for p in remaining_files:
-        if not p.endswith(".py"):
-            continue
-        is_test = p.startswith("tests/") or p.rsplit("/", 1)[-1].startswith("test_")
-        if not is_test:
-            matching_test = f"tests/test_{Path(p).stem}.py"
-            if (root / matching_test).is_file():
-                candidates.add(matching_test)
+        if p.endswith(".py"):
+            is_test = p.startswith("tests/") or p.rsplit("/", 1)[-1].startswith("test_")
+            if not is_test:
+                matching_test = f"tests/test_{Path(p).stem}.py"
+                if (root / matching_test).is_file():
+                    candidates.add(matching_test)
+        else:
+            stem = Path(p).stem
+            if len(stem) >= 4:
+                for t in _discover_tests(root, keywords=(stem,)):
+                    candidates.add(t)
     for t in repo_graph_tests:
         if (root / t).is_file():
             candidates.add(t)
@@ -2442,6 +2446,9 @@ def _select_impacted_tests_impl(
         for p in normalized:
             if p.startswith("tests/") and p.endswith(".py") and (root / p).is_file():
                 sec_set.add(p)
+        if is_explicit_pr and "plugin.json" in unverified_metadata_files:
+            for t in _discover_tests(root, keywords=("plugin",)):
+                sec_set.add(t)
         sec_targets = sorted(sec_set)
         receipt = {
             **_receipt_fields_from_inc(None),

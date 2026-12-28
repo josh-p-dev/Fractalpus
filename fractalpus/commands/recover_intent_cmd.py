@@ -75,11 +75,20 @@ def _build_extra_roots(args: argparse.Namespace) -> dict[str, str]:
 def _run_detect(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     repo_root = Path(str(getattr(args, "repo_root", ".") or ".")).resolve()
     extra_roots = _build_extra_roots(args)
-    budget_ms = float(getattr(args, "budget_ms", 20.0) or 20.0)
+    hook_mode = bool(getattr(args, "hook_mode", False))
+    no_cache = bool(getattr(args, "no_cache", False))
+    raw_budget = getattr(args, "budget_ms", None)
+    if raw_budget is None:
+        budget_ms = 20.0 if hook_mode else 500.0
+    else:
+        budget_ms = float(raw_budget)
     trigger = detect_unmined_repo_intent(
         repo_root,
         extra_roots=extra_roots or None,
         time_budget_ms=budget_ms,
+        hook_mode=hook_mode,
+        use_cache=not no_cache,
+        write_cache=not hook_mode and not no_cache and not extra_roots,
     )
     payload: dict[str, Any] = {
         "ok": True,
@@ -422,11 +431,26 @@ def register_parser(
 
     p_detect = ri_sub.add_parser(
         "detect",
-        help="Fast (<20ms) read-only autonomic detector for unmined brownfield prompt history (SessionStart/Day-0).",
+        help="Fast read-only autonomic detector for unmined brownfield prompt history (CLI default: 500ms; --hook-mode: 20ms cached).",
     )
     _add_common_repo_flags(p_detect)
     _add_harvest_flags(p_detect)
-    p_detect.add_argument("--budget-ms", type=float, default=20.0, help="Maximum probe time budget in ms (default: 20).")
+    p_detect.add_argument(
+        "--budget-ms",
+        type=float,
+        default=None,
+        help="Maximum probe time budget in ms (default: 500.0 for CLI, 20.0 with --hook-mode).",
+    )
+    p_detect.add_argument(
+        "--hook-mode",
+        action="store_true",
+        help="SessionStart hook mode: read .ops/intent_archaeology/detect_cache.json first and enforce 20ms default budget.",
+    )
+    p_detect.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Bypass reading or writing .ops/intent_archaeology/detect_cache.json.",
+    )
     p_detect.set_defaults(func=cmd_recover_intent)
 
     p_harvest = ri_sub.add_parser(

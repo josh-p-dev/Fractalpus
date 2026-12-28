@@ -1091,11 +1091,11 @@ def discover_shift_cards(
         candidate_dirs: list[Path] = [resolved_ops / "shifts"]
     else:
         repo_root = _find_repo_root()
-        candidate_dirs = [
-            resolved_ops / "shifts",
-            repo_root / ".ops" / "shifts",
-            Path("D:/Fractalpus-ops/shifts"),
-        ]
+        candidate_dirs = [resolved_ops / "shifts"]
+        env_ops_root = os.environ.get("FRACTALPUS_OPS_ROOT", "").strip()
+        if env_ops_root:
+            candidate_dirs.append(Path(env_ops_root).expanduser() / "shifts")
+        candidate_dirs.append(repo_root / ".ops" / "shifts")
     if extra_shifts_dirs:
         candidate_dirs.extend(Path(d) for d in extra_shifts_dirs)
 

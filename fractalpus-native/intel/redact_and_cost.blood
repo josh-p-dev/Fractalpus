@@ -168,12 +168,14 @@ pub fn redact_egress(input: str) -> RedactReport needs {} {
                 }
                 if is_env_secret_line_key(key_str) {
                     out.push_str(key_str)
-                    out.push_str("=[REDACTED_ENV]")
-                    secrets = secrets + 1u64
+                    out.push_byte(61u8)
                     i = eq_pos + 1u64
                     while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8) {
+                        out.push_byte(bytes[i])
                         i = i + 1u64
                     }
+                    out.push_str("[REDACTED_ENV]")
+                    secrets = secrets + 1u64
                     if i < n && (bytes[i] == 34u8 || bytes[i] == 39u8) {
                         let q = bytes[i]
                         i = i + 1u64

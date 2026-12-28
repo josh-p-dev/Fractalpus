@@ -13,7 +13,7 @@ import json
 import re
 import subprocess
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -159,6 +159,35 @@ class BloodSubtractiveParityReceiptV1:
 def _parse_name_status(name_status_output: str) -> dict[str, str]:
     """Map normalized POSIX path -> status ('deleted' | 'modified' | 'added' | 'renamed')."""
     status_map: dict[str, str] = {}
+    if "\x00" in name_status_output:
+        tokens = name_status_output.split("\x00")
+        idx = 0
+        while idx < len(tokens):
+            raw_status = tokens[idx].strip()
+            idx += 1
+            if not raw_status:
+                continue
+            code = raw_status[0].upper()
+            if code in ("R", "C") and idx + 1 < len(tokens):
+                _old_path = tokens[idx]
+                new_path = tokens[idx + 1]
+                idx += 2
+                target = _normalize_posix_path(new_path)
+                status_map[target] = "renamed" if code == "R" else "added"
+            elif idx < len(tokens):
+                path = tokens[idx]
+                idx += 1
+                target = _normalize_posix_path(path)
+                if code == "D":
+                    status_map[target] = "deleted"
+                elif code == "A":
+                    status_map[target] = "added"
+                elif code == "M":
+                    status_map[target] = "modified"
+                else:
+                    status_map[target] = "modified"
+        return status_map
+
     for line in name_status_output.splitlines():
         line = line.strip()
         if not line:
@@ -194,6 +223,53 @@ def parse_git_numstat(
     status_map = _parse_name_status(name_status_output)
     stats: list[PythonDiffStat] = []
 
+    if "\x00" in numstat_output:
+        tokens = numstat_output.split("\x00")
+        idx = 0
+        while idx < len(tokens):
+            entry = tokens[idx]
+            idx += 1
+            if not entry:
+                continue
+            parts = entry.split("\t", 2)
+            if len(parts) != 3:
+                continue
+            added_raw, deleted_raw, raw_path = parts
+            if raw_path == "" and idx + 1 < len(tokens):
+                _old_path = tokens[idx]
+                new_path = tokens[idx + 1]
+                idx += 2
+                path = _normalize_posix_path(new_path)
+                is_rename = True
+            else:
+                path, is_rename = _resolve_numstat_path(raw_path)
+            if not path.endswith(".py"):
+                continue
+
+            added_loc = 0 if added_raw == "-" else int(added_raw)
+            deleted_loc = 0 if deleted_raw == "-" else int(deleted_raw)
+
+            if path in status_map:
+                status = status_map[path]
+            elif is_rename:
+                status = "renamed"
+            elif added_loc == 0 and deleted_loc > 0:
+                status = "modified"
+            elif added_loc > 0 and deleted_loc == 0:
+                status = "added"
+            else:
+                status = "modified"
+
+            stats.append(
+                PythonDiffStat(
+                    path=path,
+                    added_loc=added_loc,
+                    deleted_loc=deleted_loc,
+                    status=status,
+                )
+            )
+        return tuple(stats)
+
     for line in numstat_output.splitlines():
         line = line.strip()
         if not line:
@@ -214,7 +290,7 @@ def parse_git_numstat(
         elif is_rename:
             status = "renamed"
         elif added_loc == 0 and deleted_loc > 0:
-            status = "deleted"
+            status = "modified"
         elif added_loc > 0 and deleted_loc == 0:
             status = "added"
         else:
@@ -451,7 +527,21 @@ def evaluate_subtractive_parity(
                     if candidate.is_file():
                         remaining = _count_file_lines(candidate)
 
-                if remaining is not None and remaining > decl.max_facade_loc:
+                if remaining is None:
+                    violations.append(
+                        CutoverViolation(
+                            code="FACADE_EXCEEDS_MAX_LOC",
+                            crate_name=decl.crate_name,
+                            path=norm_path,
+                            message=(
+                                f"Facade module '{norm_path}' remaining LOC could not be "
+                                f"determined (max_facade_loc={decl.max_facade_loc})."
+                            ),
+                        )
+                    )
+                    continue
+
+                if remaining > decl.max_facade_loc:
                     violations.append(
                         CutoverViolation(
                             code="FACADE_EXCEEDS_MAX_LOC",
@@ -510,13 +600,49 @@ def evaluate_subtractive_parity(
     )
 
 
-def _run_git_diff(repo_root: Path, base_ref: str, head_ref: str, flag: str) -> str:
-    cmd = ["git", "diff", flag, f"{base_ref}..{head_ref}"]
+def _resolve_merge_base(repo_root: Path, base_ref: str, head_ref: str) -> str:
+    cmd = ["git", "merge-base", base_ref, head_ref]
     proc = subprocess.run(
         cmd,
         cwd=repo_root,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"git merge-base failed (rc={proc.returncode}): {' '.join(cmd)}\n{proc.stderr.strip()}"
+        )
+    return proc.stdout.strip()
+
+
+def _count_git_blob_lines(repo_root: Path, rev: str, rel_path: str) -> int | None:
+    cmd = ["git", "show", f"{rev}:{rel_path}"]
+    proc = subprocess.run(
+        cmd,
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return len(proc.stdout.splitlines())
+
+
+def _run_git_diff(repo_root: Path, base_ref: str, head_ref: str, flag: str) -> str:
+    cmd = ["git", "diff", "--no-renames", "-z", flag, f"{base_ref}..{head_ref}"]
+    proc = subprocess.run(
+        cmd,
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if proc.returncode != 0:
@@ -546,14 +672,20 @@ def verify_git_range(
     else:
         resolved_declarations = ()
 
-    numstat_output = _run_git_diff(root, base_ref, head_ref, "--numstat")
-    name_status_output = _run_git_diff(root, base_ref, head_ref, "--name-status")
-    python_diffs = parse_git_numstat(numstat_output, name_status_output)
+    merge_base = _resolve_merge_base(root, base_ref, head_ref)
+    numstat_output = _run_git_diff(root, merge_base, head_ref, "--numstat")
+    name_status_output = _run_git_diff(root, merge_base, head_ref, "--name-status")
+    python_diffs = tuple(
+        replace(stat, remaining_loc=_count_git_blob_lines(root, head_ref, stat.path))
+        if stat.status != "deleted"
+        else stat
+        for stat in parse_git_numstat(numstat_output, name_status_output)
+    )
 
     return evaluate_subtractive_parity(
         resolved_declarations,
         python_diffs,
-        repo_root=root,
+        repo_root=None,
         enforce_pr_wide_net_reduction=enforce_pr_wide_net_reduction,
     )
 

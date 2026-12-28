@@ -26,7 +26,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_repo_hygiene_mojo_dir_absent() -> None:
-    assert not (REPO_ROOT / "fractalpus-mojo").exists()
+    proc = subprocess.run(
+        ["git", "ls-files", "fractalpus-mojo"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == ""
 
 
 def test_repo_hygiene_mojo_parity_harness_absent() -> None:
@@ -226,6 +233,8 @@ def _git(repo: Path, *args: str) -> str:
         cwd=repo,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
     return proc.stdout.strip()
@@ -316,3 +325,181 @@ def test_verify_git_range_and_cli_end_to_end(tmp_path: Path) -> None:
     assert cli_payload["verdict"] == "PASS"
     assert cli_payload["passed"] is True
     assert json_out.is_file()
+
+
+# ---------------------------------------------------------------------------
+# Regression tests (Findings 1-5)
+# ---------------------------------------------------------------------------
+
+
+def test_verify_git_range_ignores_unrelated_base_branch_changes(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+
+    legacy_py = repo / "pkg" / "legacy.py"
+    legacy_py.parent.mkdir(parents=True)
+    legacy_py.write_text("".join(f"x_{i} = {i}\n" for i in range(50)), encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "main baseline")
+
+    _git(repo, "checkout", "-b", "feature")
+    new_mod = repo / "pkg" / "new_mod.py"
+    new_mod.write_text("".join(f"y_{i} = {i}\n" for i in range(10)), encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "feature additive module")
+
+    _git(repo, "checkout", "main")
+    legacy_py.unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "main deletes legacy")
+
+    decl = BloodParityCutoverDeclaration(
+        crate_name="blood-demo",
+        blood_paths=("crates/blood-demo/src/lib.rs",),
+        superseded_python_paths=("pkg/legacy.py",),
+    )
+    receipt = verify_git_range(repo, "main", "feature", declarations=[decl])
+    assert receipt.passed is False
+    assert receipt.verdict == "FAIL"
+    assert receipt.total_python_deleted_loc == 0
+    assert receipt.total_python_added_loc == 10
+    codes = {v.code for v in receipt.violations}
+    assert "ADDITIVE_BLOAT_NO_PYTHON_DELETION" in codes
+
+
+def test_verify_git_range_facade_uses_evaluated_revision_not_checkout(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+
+    facade_py = repo / "pkg" / "facade.py"
+    facade_py.parent.mkdir(parents=True)
+    facade_py.write_text("".join(f"a_{i} = {i}\n" for i in range(150)), encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "facade baseline")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    facade_py.write_text("".join(f"a_{i} = {i}\n" for i in range(120)), encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "facade trimmed to 120")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Overwrite working tree copy without committing (should not affect evaluated revision)
+    facade_py.write_text("".join(f"s_{i} = {i}\n" for i in range(5)), encoding="utf-8")
+
+    decl = BloodParityCutoverDeclaration(
+        crate_name="blood-facade",
+        blood_paths=("crates/blood-facade/src/lib.rs",),
+        superseded_python_paths=("pkg/facade.py",),
+        facade_mode=True,
+        max_facade_loc=80,
+    )
+    receipt = verify_git_range(repo, base_sha, head_sha, declarations=[decl])
+    assert receipt.passed is False
+    assert receipt.verdict == "FAIL"
+    assert "FACADE_EXCEEDS_MAX_LOC" in {v.code for v in receipt.violations}
+
+    # Direct evaluation with unknown remaining_loc and no repo_root also fails closed
+    direct = evaluate_subtractive_parity(
+        [decl],
+        [
+            PythonDiffStat(
+                path="pkg/facade.py",
+                added_loc=0,
+                deleted_loc=30,
+                status="modified",
+                remaining_loc=None,
+            )
+        ],
+        repo_root=None,
+    )
+    assert direct.passed is False
+    assert "FACADE_EXCEEDS_MAX_LOC" in {v.code for v in direct.violations}
+
+
+def test_verify_git_range_counts_unicode_quoted_filename(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "core.quotepath", "true")
+
+    legacy_py = repo / "pkg" / "legacy.py"
+    legacy_py.parent.mkdir(parents=True)
+    legacy_py.write_text("".join(f"x_{i} = {i}\n" for i in range(10)), encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "baseline")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    legacy_py.unlink()
+    unicode_py = repo / "pkg" / "café.py"
+    unicode_py.write_text("".join(f"u_{i} = {i}\n" for i in range(100)), encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "delete legacy and add unicode file")
+
+    decl = BloodParityCutoverDeclaration(
+        crate_name="blood-demo",
+        blood_paths=("crates/blood-demo/src/lib.rs",),
+        superseded_python_paths=("pkg/legacy.py",),
+    )
+    receipt = verify_git_range(repo, base_sha, "HEAD", declarations=[decl])
+    assert receipt.passed is False
+    assert receipt.verdict == "FAIL"
+    assert receipt.total_python_deleted_loc == 10
+    assert receipt.total_python_added_loc == 100
+    assert receipt.net_python_loc_delta == 90
+
+
+def test_verify_git_range_counts_cross_extension_rename(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+
+    legacy_py = repo / "pkg" / "legacy.py"
+    legacy_py.parent.mkdir(parents=True)
+    legacy_py.write_text("".join(f"x_{i} = {i}\n" for i in range(10)), encoding="utf-8")
+    archive_txt = repo / "archive.txt"
+    archive_txt.write_text("".join(f"line_{i} = {i}\n" for i in range(100)), encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "baseline")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    legacy_py.unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "mv", "archive.txt", "archive.py")
+    _git(repo, "commit", "-m", "delete legacy and rename txt to py")
+
+    decl = BloodParityCutoverDeclaration(
+        crate_name="blood-demo",
+        blood_paths=("crates/blood-demo/src/lib.rs",),
+        superseded_python_paths=("pkg/legacy.py",),
+    )
+    receipt = verify_git_range(repo, base_sha, "HEAD", declarations=[decl])
+    assert receipt.passed is False
+    assert receipt.verdict == "FAIL"
+    assert receipt.total_python_deleted_loc == 10
+    assert receipt.total_python_added_loc == 100
+    assert receipt.net_python_loc_delta == 90
+
+
+def test_parse_git_numstat_standalone_zero_added_is_modified() -> None:
+    stats = parse_git_numstat("0\t1\tlegacy.py")
+    assert stats[0].path == "legacy.py"
+    assert stats[0].added_loc == 0
+    assert stats[0].deleted_loc == 1
+    assert stats[0].status == "modified"
+
+
+def test_parse_git_numstat_nul_delimited_unicode_path() -> None:
+    stats = parse_git_numstat("100\t0\tpkg/café.py\x00", "A\x00pkg/café.py\x00")
+    assert stats[0].path == "pkg/café.py"
+    assert stats[0].status == "added"
+    assert stats[0].added_loc == 100

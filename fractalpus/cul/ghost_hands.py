@@ -2310,15 +2310,14 @@ class GhostHands:
                 and bool(backends_seen)
                 and all(b not in _prep_only_desktop_backends for b in backends_seen)
             )
-            if _skip_outcome_log:
-                trajectory_id = self._record_live_trajectory(
-                    workflow_name=f"ghost_hands.{_method_name}",
-                    modality="desktop",
-                    steps=traj_steps,
-                    inputs={"app_or_hwnd": str(app_or_hwnd), "desktop_tier": effective_tier},
-                    outputs={"executed_count": executed_count},
-                    verified=outcome_verified,
-                )
+            trajectory_id = self._record_live_trajectory(
+                workflow_name=f"ghost_hands.{_method_name}",
+                modality="desktop",
+                steps=traj_steps,
+                inputs={"app_or_hwnd": str(app_or_hwnd), "desktop_tier": effective_tier},
+                outputs={"executed_count": executed_count},
+                verified=outcome_verified,
+            )
 
         if not _skip_outcome_log:
             outcome_payload: dict[str, Any] = {

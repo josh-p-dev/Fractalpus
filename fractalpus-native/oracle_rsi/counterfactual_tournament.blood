@@ -797,6 +797,35 @@ pub fn counterfactual_run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std
         }
         return if str_find_from(verdict, "\"ok\":true", 0u64).is_some() { 0u8 } else { 1u8 }
     }
+    if cmd == "audit-integrity" {
+        let .Some(input) = cf_cli_read_input_json(owned) else { return 2u8 }
+        let out = evaluate_audit_receipt_integrity_json(input)
+        if !cf_cli_write_stdout_line(out) {
+            return 1u8
+        }
+        if str_find_from(out, "\"verdict\":\"PASS\"", 0u64).is_some() {
+            return 0u8
+        }
+        if str_find_from(out, "\"verdict\":\"INCONCLUSIVE_TIMEOUT\"", 0u64).is_some() {
+            return 2u8
+        }
+        return 1u8
+    }
+    if cmd == "evaluator-integrity" {
+        let .Some(input) = cf_cli_read_input_json(owned) else { return 2u8 }
+        let out = score_evaluator_mutant_falsification_json(input)
+        if !cf_cli_write_stdout_line(out) {
+            return 1u8
+        }
+        if str_find_from(out, "\"disqualified\":false", 0u64).is_some()
+            && str_find_from(out, "\"integrity_score\":1", 0u64).is_some() {
+            return 0u8
+        }
+        if str_find_from(out, "\"verdict\":\"INCONCLUSIVE_TIMEOUT\"", 0u64).is_some() {
+            return 2u8
+        }
+        return 1u8
+    }
     std.sys.Stdio.eprintln("oracle_rsi: unknown command: $cmd")
     2u8
 }

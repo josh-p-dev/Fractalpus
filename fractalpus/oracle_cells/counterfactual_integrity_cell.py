@@ -7,6 +7,8 @@ Cures ``scar-1b7282b02121`` (a timed-out audit can falsely confirm a P0 fix) and
 implements Zero-Inference Mutant Falsification Tournament scoring for `#2509`.
 """
 
+# wiring-exempt: reason=Staged disjoint WN6-03 oracle cell awaiting follow-up guard_universal_safety and oracle_rsi CLI wiring lane (#2509) expiry=2027-01-15
+
 from __future__ import annotations
 
 import argparse

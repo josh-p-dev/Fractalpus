@@ -138,6 +138,13 @@ def _longest_path_depth(nodes: list[str], edges: list[tuple[str, str]]) -> int:
     return max(level.values(), default=0)
 
 
+def _matches_keyword(kw: str, text: str, tokens: set[str]) -> bool:
+    """Match a keyword as a whole word/phrase, never as a bare substring."""
+    if " " in kw:
+        return re.search(rf"\b{re.escape(kw)}\b", text) is not None
+    return kw in tokens
+
+
 def extract_topology_features(task: dict[str, Any]) -> dict[str, float]:
     """Extract normalized topology features in [0.0, 1.0] from a task spec.
 
@@ -168,7 +175,7 @@ def extract_topology_features(task: dict[str, Any]) -> dict[str, float]:
         file_count_val = float(v_count)
     else:
         file_count_val = 1.0
-    fc_norm = _clamp01(file_count_val / 20.0)
+    fc_norm = _clamp01(math.log1p(max(0.0, file_count_val)) / math.log1p(1000.0))
 
     # 2. coupling_score
     raw_cs = task.get("coupling_score")
@@ -180,11 +187,11 @@ def extract_topology_features(task: dict[str, Any]) -> dict[str, float]:
             density = min(1.0, e_count / max_edges)
         else:
             density = 0.0
-        coupling_hits = sum(1 for kw in _COUPLING_KEYWORDS if kw in text or kw in tokens)
+        coupling_hits = sum(1 for kw in _COUPLING_KEYWORDS if _matches_keyword(kw, text, tokens))
         keyword_coupling = min(0.6, coupling_hits * 0.15)
         cs_norm = _clamp01(max(density, keyword_coupling + 0.5 * density))
 
-    # 3. cognitive_depth
+    # 3. cognitive_depth (strictly decoupled from file_count)
     raw_cd = task.get("cognitive_depth")
     if isinstance(raw_cd, (int, float)) and not isinstance(raw_cd, bool):
         cd_norm = _clamp01(float(raw_cd))
@@ -194,11 +201,10 @@ def extract_topology_features(task: dict[str, Any]) -> dict[str, float]:
             longest = _longest_path_depth(nodes, edges)
             depth_ratio = min(1.0, longest / max(1.0, float(v_count - 1)))
             base_depth = 0.3 + 0.35 * depth_ratio
-        high_hits = sum(1 for kw in _HIGH_DEPTH_KEYWORDS if kw in text or kw in tokens)
-        low_hits = sum(1 for kw in _LOW_DEPTH_KEYWORDS if kw in text or kw in tokens)
+        high_hits = sum(1 for kw in _HIGH_DEPTH_KEYWORDS if _matches_keyword(kw, text, tokens))
+        low_hits = sum(1 for kw in _LOW_DEPTH_KEYWORDS if _matches_keyword(kw, text, tokens))
         text_adj = min(0.5, high_hits * 0.12) - min(0.25, low_hits * 0.12)
-        size_adj = min(0.15, file_count_val / 100.0)
-        cd_norm = _clamp01(base_depth + text_adj + size_adj)
+        cd_norm = _clamp01(base_depth + text_adj)
 
     # 4. dependency_fanout
     raw_df = task.get("dependency_fanout")
@@ -407,7 +413,14 @@ def extract_routing_feature_vector(task: dict[str, Any]) -> RoutingFeatureVector
     topo = extract_topology_features(task)
     nodes, edges = _parse_graph(task)
 
-    # complexity_score
+    # has_cycle (computed before complexity_score so structural cycles inform complexity)
+    raw_cycle = task.get("has_cycle")
+    if isinstance(raw_cycle, bool):
+        has_cycle = raw_cycle
+    else:
+        has_cycle = _has_cycle(nodes, edges)
+
+    # complexity_score (strictly decoupled from file_count; driven by structural depth, coupling, fanout & cycles)
     raw_cx = task.get("complexity_score")
     if raw_cx is None:
         raw_cx = task.get("complexity")
@@ -426,7 +439,13 @@ def extract_routing_feature_vector(task: dict[str, Any]) -> RoutingFeatureVector
             "critical": 0.95,
         }[raw_cx.strip().lower()]
     else:
-        complexity_score = _clamp01(0.5 * topo["cognitive_depth"] + 0.5 * topo["file_count"])
+        cycle_bonus = 0.2 if has_cycle else 0.0
+        complexity_score = _clamp01(
+            0.5 * topo["cognitive_depth"]
+            + 0.35 * topo["coupling_score"]
+            + 0.15 * topo["dependency_fanout"]
+            + cycle_bonus
+        )
 
     # risk_score & risk_tier
     risk_score = _resolve_risk_score(task, topo)
@@ -453,13 +472,6 @@ def extract_routing_feature_vector(task: dict[str, Any]) -> RoutingFeatureVector
     else:
         max_out = float(max(out_deg.values(), default=0))
         fan_out_norm = _clamp01(max_out / 5.0)
-
-    # has_cycle
-    raw_cycle = task.get("has_cycle")
-    if isinstance(raw_cycle, bool):
-        has_cycle = raw_cycle
-    else:
-        has_cycle = _has_cycle(nodes, edges)
 
     # modality
     modality_raw = task.get("modality")

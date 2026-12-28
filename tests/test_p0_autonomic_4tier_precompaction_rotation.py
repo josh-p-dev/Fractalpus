@@ -319,11 +319,11 @@ def test_pre_compaction_steps_and_context_fire_without_hidden_clamps_and_reemit_
     # Transcript with only 10 real turns & 50K tokens so ONLY step thresholds are under test.
     tr = _write_transcript(tmp_path / "tr.jsonl", turns=10, checkpoints=0, input_tokens=50_000)
 
-    # Configured default L0 yellow_steps=200, red_steps=270 must fire WITHOUT hidden 280/360 clamps!
+    # Configured default L0 yellow_steps=900, red_steps=1050 must fire WITHOUT hidden clamps!
     r_green = ssg.handle_pre_invocation(
         {
             "invocationNum": 0,
-            "initialNumSteps": 199,
+            "initialNumSteps": 899,
             "conversationId": "clamp-check-l0",
             "level": "L0",
             "cwd": str(tmp_path),
@@ -334,11 +334,11 @@ def test_pre_compaction_steps_and_context_fire_without_hidden_clamps_and_reemit_
     )
     assert r_green == {}
 
-    # 200 steps triggers YELLOW (previously masked by hidden 280 floor!)
+    # 900 steps triggers YELLOW (no hidden floor clamp!)
     r_y1 = ssg.handle_pre_invocation(
         {
             "invocationNum": 0,
-            "initialNumSteps": 200,
+            "initialNumSteps": 900,
             "conversationId": "clamp-check-l0",
             "level": "L0",
             "cwd": str(tmp_path),
@@ -348,13 +348,13 @@ def test_pre_compaction_steps_and_context_fire_without_hidden_clamps_and_reemit_
         now=5010.0,
     )
     y1_txt = "\n".join(_extract_inject_step_texts(r_y1))
-    assert "YELLOW" in y1_txt and "steps=200 >= 200" in y1_txt
+    assert "YELLOW" in y1_txt and "steps=900 >= 900" in y1_txt
 
     # YELLOW MUST re-emit on the very next turn start (no 1-shot yellow_compaction_epoch mute!)
     r_y2 = ssg.handle_pre_invocation(
         {
             "invocationNum": 0,
-            "initialNumSteps": 215,
+            "initialNumSteps": 915,
             "conversationId": "clamp-check-l0",
             "level": "L0",
             "cwd": str(tmp_path),
@@ -364,13 +364,13 @@ def test_pre_compaction_steps_and_context_fire_without_hidden_clamps_and_reemit_
         now=5020.0,
     )
     y2_txt = "\n".join(_extract_inject_step_texts(r_y2))
-    assert "YELLOW" in y2_txt and "steps=215 >= 200" in y2_txt
+    assert "YELLOW" in y2_txt and "steps=915 >= 900" in y2_txt
 
-    # 270 steps triggers RED (previously masked by hidden 360 floor!)
+    # 1050 steps triggers RED (no hidden floor clamp!)
     r_red = ssg.handle_pre_invocation(
         {
             "invocationNum": 0,
-            "initialNumSteps": 270,
+            "initialNumSteps": 1050,
             "conversationId": "clamp-check-l0",
             "level": "L0",
             "cwd": str(tmp_path),
@@ -380,7 +380,7 @@ def test_pre_compaction_steps_and_context_fire_without_hidden_clamps_and_reemit_
         now=5030.0,
     )
     red_txt = "\n".join(_extract_inject_step_texts(r_red))
-    assert "RED" in red_txt and "steps=270 >= 270" in red_txt
+    assert "RED" in red_txt and "steps=1050 >= 1050" in red_txt
 
     # Context ratio: 320K (0.32) -> YELLOW, 400K (0.40) -> RED (100K runway before 500K compaction!)
     tr_320 = _write_transcript(tmp_path / "tr320.jsonl", turns=3, input_tokens=320_000)
@@ -444,10 +444,10 @@ def test_heartbeat_4tier_yellow_alerts_and_idempotent_autonomic_red_rotation(
     register_entry("@l0", l0_cid, slot="l0_shift48", role="coordinator", level="L0", ops_dir=ops_dir)
     register_entry("@cos-3", l1_cid, slot="l1_cos3_s14", role="chief_of_staff", level="L1", parent_cid=l0_cid, ops_dir=ops_dir)
 
-    # L0: RED via steps=275 (>= 270, zero hidden 400 clamp!), 0 compactions -> respects 60s grace
+    # L0: RED via steps=1055 (>= 1050, zero hidden clamp!), 0 compactions -> respects 60s grace
     _write_transcript(brain_dir / l0_cid / ".system_generated" / "logs" / "transcript.jsonl", turns=5, checkpoints=0, input_tokens=100_000)
     (shifts_dir / f"{l0_cid}.json").write_text(
-        json.dumps({"cid": l0_cid, "level": "L0", "role": "coordinator", "slot": "l0_shift48", "status": "active", "steps": 275}),
+        json.dumps({"cid": l0_cid, "level": "L0", "role": "coordinator", "slot": "l0_shift48", "status": "active", "steps": 1055}),
         encoding="utf-8",
     )
 

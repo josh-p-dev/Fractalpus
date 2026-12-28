@@ -1508,12 +1508,12 @@ def evaluate_pre_tool_use(
 
             # Monotonic latch: once a wave triggers Tier 2 (e.g. creating a new package),
             # subsequent edits after the directory exists NEVER revert to Tier 1.
+            # Note (#3692): integer file counts NEVER trigger Tier 2; only genuine
+            # semantic/architectural/cross-subsystem signals below gate Tier 2.
             prev_tier2 = bool(ledger.get("tier2_required", False))
             tier2_reasons: list[str] = [
                 str(r) for r in (ledger.get("tier2_reasons") or []) if isinstance(r, str) and r.strip()
             ]
-            if len(cumulative_files) > FAST_PATH_MAX_CUMULATIVE_FILES and "file_count_gt_5" not in tier2_reasons:
-                tier2_reasons.append("file_count_gt_5")
             if has_new_pkg and "new_package" not in tier2_reasons:
                 tier2_reasons.append("new_package")
             if has_arch and "architectural_path" not in tier2_reasons:

@@ -240,10 +240,8 @@ def test_wave_planner_uses_active_plugin_root_and_matches_bus(
         [{"task_id": "t1", "title": "11 files", "files": eleven_files}],
     )
     assert len(plan.lanes) == 1
-    assert plan.lanes[0].topology_route == "strict_4_tier"
-
-    with pytest.raises(ValueError, match="<=10"):
-        org_bus.validate_sniper_scope(eleven_files, cwd=repo_dir)
+    assert plan.lanes[0].topology_route == "1-hop_sniper"
+    assert org_bus.validate_sniper_scope(eleven_files, cwd=repo_dir) == eleven_files
 
     # Deferred module attribute must also honor the active plugin root.
     assert wave_planner.SNIPER_MAX_FILES_DEFAULT == 10
@@ -271,9 +269,8 @@ def test_wave_planner_honors_runtime_fractalpus_config_override(
         [{"task_id": "t1", "title": "11 files", "files": eleven_files}],
     )
     assert len(plan.lanes) == 1
-    assert plan.lanes[0].topology_route == "strict_4_tier"
-    with pytest.raises(ValueError, match="<=10"):
-        org_bus.validate_sniper_scope(eleven_files, cwd=repo_dir)
+    assert plan.lanes[0].topology_route == "1-hop_sniper"
+    assert org_bus.validate_sniper_scope(eleven_files, cwd=repo_dir) == eleven_files
 
 
 def test_wave_planner_honors_repo_adaptive_topology_and_string_limits(
@@ -295,7 +292,7 @@ def test_wave_planner_honors_repo_adaptive_topology_and_string_limits(
         repo_legacy,
         [{"task_id": "t1", "title": "11 files", "files": eleven_files}],
     )
-    assert plan.lanes[0].topology_route == "strict_4_tier"
+    assert plan.lanes[0].topology_route == "1-hop_sniper"
     plan_ten = wave_planner.plan_wave(
         repo_legacy,
         [{"task_id": "t10", "title": "10 files", "files": eleven_files[:10]}],
@@ -324,9 +321,8 @@ def test_wave_planner_honors_repo_adaptive_topology_and_string_limits(
             tmp_path,
             [{"task_id": "ts", "title": "11 files", "files": eleven_files}],
         )
-        assert plan_signed.lanes[0].topology_route == "strict_4_tier"
-        with pytest.raises(ValueError, match="<=10"):
-            org_bus.validate_sniper_scope(eleven_files, cwd=tmp_path)
+        assert plan_signed.lanes[0].topology_route == "1-hop_sniper"
+        assert org_bus.validate_sniper_scope(eleven_files, cwd=tmp_path) == eleven_files
 
     # Invalid higher-priority overrides (0) fall back to bus default (20), not user cap (30).
     user_cfg = tmp_path / "user_cfg.json"
@@ -352,9 +348,8 @@ def test_wave_planner_honors_repo_adaptive_topology_and_string_limits(
         tmp_path,
         [{"task_id": "tz", "title": "21 files", "files": twenty_one_files}],
     )
-    assert plan_zero.lanes[0].topology_route == "strict_4_tier"
-    with pytest.raises(ValueError, match="<=20"):
-        org_bus.validate_sniper_scope(twenty_one_files, cwd=tmp_path)
+    assert plan_zero.lanes[0].topology_route == "1-hop_sniper"
+    assert org_bus.validate_sniper_scope(twenty_one_files, cwd=tmp_path) == twenty_one_files
     monkeypatch.delenv("FRACTALPUS_USER_CONFIG", raising=False)
 
     # Conflicting layer parity: FRACTALPUS_CONFIG adaptive_topology=25 vs stock topology=20.
@@ -371,9 +366,8 @@ def test_wave_planner_honors_repo_adaptive_topology_and_string_limits(
         tmp_path,
         [{"task_id": "t21", "title": "21 files", "files": twenty_one}],
     )
-    assert plan_21.lanes[0].topology_route == "strict_4_tier"
-    with pytest.raises(ValueError, match="<=20"):
-        org_bus.validate_sniper_scope(twenty_one, cwd=tmp_path)
+    assert plan_21.lanes[0].topology_route == "1-hop_sniper"
+    assert org_bus.validate_sniper_scope(twenty_one, cwd=tmp_path) == twenty_one
 
     # False-valued FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT keeps inheritance enabled
     monkeypatch.delenv("FRACTALPUS_CONFIG", raising=False)
@@ -397,8 +391,7 @@ def test_wave_planner_honors_repo_adaptive_topology_and_string_limits(
         for false_val in ("0", "false"):
             monkeypatch.setenv("FRACTALPUS_DISABLE_WORKTREE_CONFIG_INHERIT", false_val)
             assert wave_planner._resolve_sniper_max_files(linked_wt, None) == 10
-            with pytest.raises(ValueError, match="<=10"):
-                org_bus.validate_sniper_scope(eleven_files, cwd=linked_wt)
+            assert org_bus.validate_sniper_scope(eleven_files, cwd=linked_wt) == eleven_files
     finally:
         subprocess.run(["git", "-C", str(prim_repo), "worktree", "remove", "--force", str(linked_wt)], check=False)
 
@@ -554,9 +547,8 @@ def test_wave_planner_clamps_explicit_limit_against_bus_cap(
         [{"task_id": "t6", "title": "6 files", "files": six_files}],
         sniper_max_files=10,
     )
-    assert plan.lanes[0].topology_route == "strict_4_tier"
-    with pytest.raises(ValueError, match="<=5"):
-        org_bus.validate_sniper_scope(six_files, cwd=tmp_path)
+    assert plan.lanes[0].topology_route == "1-hop_sniper"
+    assert org_bus.validate_sniper_scope(six_files, cwd=tmp_path) == six_files
 
     single_sub_wild = [f"src/api/new{i}.py" for i in range(5)]
     route_single, _reason_single, sub_count_single = wave_planner.classify_lane_topology(

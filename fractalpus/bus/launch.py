@@ -79,14 +79,14 @@ def _enforce_plan_contract_gate(
 ) -> dict[str, Any]:
     """Mandatory pre-RPC PlanContractV1 gate (outside enrichment, before budget reserve).
 
-    Blocks multi-lane (>1), >5-file, or new-organ/architectural launches without a valid
+    Blocks multi-lane (>1) or new-organ/architectural launches without a valid
     sealed PlanContractV1 unless strictly:
       - read-only scout,
-      - single-module <=5-file fix, or
+      - single-lane coherent fix, or
       - RED shift handoff.
+    Never blocks purely on integer file count (Programs vs Intelligence).
     """
     from fractalpus.planner_council.contract import (
-        FAST_PATH_MAX_CUMULATIVE_FILES,
         default_contract_path,
         is_new_package_or_organ,
         normalize_repo_path,
@@ -111,10 +111,9 @@ def _enforce_plan_contract_gate(
         return {"ok": True, "skipped": True, "reason": "red_shift_handoff"}
 
     is_multi_lane = int(lane_count) > 1
-    exceeds_file_threshold = len(norm_paths) > FAST_PATH_MAX_CUMULATIVE_FILES
     has_repo_tree = (repo_root / "fractalpus").is_dir() or (repo_root / ".git").exists()
     has_new_organ = any(is_new_package_or_organ(p, repo_root=repo_root) for p in norm_paths) if has_repo_tree else False
-    needs_contract = is_multi_lane or exceeds_file_threshold or has_new_organ or (touches_architecture is True)
+    needs_contract = is_multi_lane or has_new_organ or (touches_architecture is True)
     if not needs_contract:
         return {"ok": True, "skipped": True, "reason": "fast_path_within_threshold"}
 
@@ -1155,7 +1154,6 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             detail={"reason": "disk_guard_block"},
         )
         return 2
-    sniper_cap = ob.resolve_sniper_max_files(cwd=resolved_cwd)
     cli_parent_cid = str(getattr(args, "parent_cid", "") or "").strip()
     allow_unverified_parent = bool(getattr(args, "allow_unverified_parent", False))
     if cli_parent_cid and cli_parent_cid.lower() != "human":
@@ -1216,7 +1214,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             for idx in snap_target_indices:
                 cand_entry = copy.deepcopy(snap_pruned[idx])
                 if cand_entry.get("sniper"):
-                    sfiles = ob.validate_sniper_scope(list(cand_entry.get("sniper_files") or []), max_files=sniper_cap)
+                    sfiles = ob.validate_sniper_scope(list(cand_entry.get("sniper_files") or []))
                     cand_entry["sniper_files"] = sfiles
                     cand_entry["owned_globs"] = list(dict.fromkeys(list(cand_entry.get("owned_globs") or []) + sfiles))
                 elif cand_entry.get("owned_globs"):
@@ -1307,7 +1305,7 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             pcp_level = ob._format_level_display(norm_bus_lvl)
             pcp_role = ob.normalize_composable_role(str(entry.get("role") or inferred_role))
             if entry.get("sniper"):
-                sfiles = ob.validate_sniper_scope(list(entry.get("sniper_files") or []), max_files=sniper_cap)
+                sfiles = ob.validate_sniper_scope(list(entry.get("sniper_files") or []))
                 entry["sniper_files"] = sfiles
                 entry["owned_globs"] = list(dict.fromkeys(list(entry.get("owned_globs") or []) + sfiles))
                 if not entry.get("level"):
@@ -2555,9 +2553,8 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             hint="Use repo-relative POSIX globs (no absolute paths or '..').",
         ) from exc
 
-    sniper_cap = ob.resolve_sniper_max_files(cwd=resolved_cwd)
     if is_sniper:
-        sniper_files = ob.validate_sniper_scope(list(getattr(args, "sniper_file", None) or []), max_files=sniper_cap)
+        sniper_files = ob.validate_sniper_scope(list(getattr(args, "sniper_file", None) or []))
         for sf in sniper_files:
             if sf.lower() not in {g.lower() for g in owned_globs}:
                 owned_globs.append(sf)
@@ -3207,7 +3204,7 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
                 require_match=True,
             )
 
-    if norm_bus_lvl == "l2" and 1 <= len(raw_owned_globs) <= sniper_cap and all("*" not in g for g in raw_owned_globs):
+    if norm_bus_lvl == "l2" and len(raw_owned_globs) >= 1 and all("*" not in g for g in raw_owned_globs):
         rec["warning"] = "SNIPER_FAST_PATH_RECOMMENDED"
 
     _emit_bus_decision_effect(
@@ -3241,7 +3238,6 @@ def _cmd_launch_one(args):
 def register_launch_commands(subparsers, org_bus_mod=None):
     org_bus = resolve_org_bus(org_bus_mod)
     COMPOSABLE_ROLES = org_bus.COMPOSABLE_ROLES
-    DEFAULT_SNIPER_MAX_FILES = org_bus.DEFAULT_SNIPER_MAX_FILES
 
     p_launch = subparsers.add_parser(
         "launch",
@@ -3312,8 +3308,8 @@ def register_launch_commands(subparsers, org_bus_mod=None):
     p_one.add_argument("--owned-glob", action="append", default=[], help="Repo-relative glob owned by this slot (repeatable; checked against registry for overlaps)")
     p_one.add_argument("--allow-glob-overlap", action="store_true", help="Bypass pre-flight owned_globs overlap rejection")
     p_one.add_argument("--auto-role-layer", action="store_true", help="Auto-prepend DRY pcp/levels/<level>.md + pcp/roles/<role>.md layers ahead of brief")
-    p_one.add_argument("--sniper", action="store_true", help=f"Direct sniper mode for <={DEFAULT_SNIPER_MAX_FILES}-file hotfixes (configurable via topology.sniper_max_files; defaults to L2/builder)")
-    p_one.add_argument("--sniper-file", action="append", default=[], help=f"Target file for sniper mode (1..{DEFAULT_SNIPER_MAX_FILES} files by default, configurable via topology.sniper_max_files; repeatable)")
+    p_one.add_argument("--sniper", action="store_true", help="Direct sniper mode for semantically isolated, single-subsystem coherent fixes with disjoint ownership (defaults to L2/builder)")
+    p_one.add_argument("--sniper-file", action="append", default=[], help="Target file for sniper mode (repeatable; validated for path hygiene and disjoint ownership, no artificial file-count cap)")
     p_one.add_argument("--allow-l0-model", action="store_true", help="Allow configured L0 model (e.g. gemini-4-neon-xhigh) strictly for L0 shift rotation (--level L0 required)")
     p_one.add_argument("--goal", nargs="?", const=True, default=None, help="For L0 only: invoke real `/goal` on line 1 of CreateConversation prompt (optional directive string; also auto-activated from active .ops/MISSION.json)")
     p_one.add_argument("--retire-old-cid", default="", help="For L0 shift rotation (--level L0): non-recursively retire & archive the previous L0 CID after launch succeeds")
@@ -3327,7 +3323,7 @@ def register_launch_commands(subparsers, org_bus_mod=None):
     p_one.add_argument("--no-worktree-pool", action="store_true", default=False, help="Disable multi-drive disk-aware worktree and cache pool spillover")
     p_one.set_defaults(func=_cmd_launch_one)
 
-    p_sniper = subparsers.add_parser("launch-sniper", allow_abbrev=False, help=f"Launch a direct <={DEFAULT_SNIPER_MAX_FILES}-file L2 sniper hotfix conversation (configurable via topology.sniper_max_files; delegates to launch-one)")
+    p_sniper = subparsers.add_parser("launch-sniper", allow_abbrev=False, help="Launch a direct L2 sniper conversation for a semantically isolated, single-subsystem fix (delegates to launch-one)")
     p_sniper.add_argument("--slot", required=True)
     p_sniper.add_argument("--title", required=True)
     p_sniper.add_argument("--model", default="", help="Model slug; defaults from fractalpus.config.json / .ops/fractalpus.json tier routing")
@@ -3354,7 +3350,7 @@ def register_launch_commands(subparsers, org_bus_mod=None):
     p_sniper.add_argument("--owned-glob", action="append", default=[])
     p_sniper.add_argument("--allow-glob-overlap", action="store_true")
     p_sniper.add_argument("--auto-role-layer", action="store_true")
-    p_sniper.add_argument("--sniper-file", action="append", default=[], required=True, help=f"Target file for sniper hotfix (1..{DEFAULT_SNIPER_MAX_FILES} files by default, configurable via topology.sniper_max_files; repeatable)")
+    p_sniper.add_argument("--sniper-file", action="append", default=[], required=True, help="Target file for sniper hotfix (repeatable; validated for path hygiene and disjoint ownership, no artificial file-count cap)")
     p_sniper.add_argument("--no-gh-issue", action="store_true")
     p_sniper.add_argument("--allow-peer-takeover", action="store_true")
     p_sniper.add_argument("--no-jev", action="store_true", help="Disable Jev System-1 scoring in stigmergic bridge and specialization selector")

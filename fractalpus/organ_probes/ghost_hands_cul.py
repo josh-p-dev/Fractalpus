@@ -17,28 +17,6 @@ from ._common import (
     _rollup_organ,
 )
 
-_OUTCOME_STRUCTURED_KEYS = (
-    "action",
-    "method",
-    "timestamp",
-    "timestamp_utc",
-    "status",
-    "command",
-    "verdict",
-)
-_PROBE_STRUCTURED_KEYS = (
-    "schema_version",
-    "ready",
-    "desktop",
-    "browser",
-    "probed_utc",
-    "ok",
-    "status",
-    "tier_policy",
-    "backend",
-    "checks",
-)
-
 
 def _has_nonempty_field(obj: dict[str, Any], key: str) -> bool:
     if key not in obj:
@@ -91,13 +69,13 @@ def _validate_cul_ops_receipts(ops: Path) -> tuple[str, str, dict[str, Any]]:
                         parse_err = f"line {idx} is not a JSON object"
                         break
                     parsed_count += 1
-                    if any(_has_nonempty_field(obj, k) for k in _OUTCOME_STRUCTURED_KEYS):
+                    if any(_has_nonempty_field(obj, k) for k in obj):
                         structured_count += 1
                 if parse_err:
                     invalid[outcomes_path.name] = parse_err
                 elif structured_count == 0:
                     invalid[outcomes_path.name] = (
-                        f"no JSON object with non-empty field in {_OUTCOME_STRUCTURED_KEYS}"
+                        "no JSON object with any non-empty structured field"
                     )
                 else:
                     valid.append(outcomes_path.name)
@@ -125,11 +103,11 @@ def _validate_cul_ops_receipts(ops: Path) -> tuple[str, str, dict[str, Any]]:
                         invalid[probe_path.name] = "top-level JSON value is not an object"
                     else:
                         matched_keys = [
-                            k for k in _PROBE_STRUCTURED_KEYS if _has_nonempty_field(obj, k)
+                            k for k in obj if _has_nonempty_field(obj, k)
                         ]
                         if not matched_keys:
                             invalid[probe_path.name] = (
-                                f"missing non-empty probe keys (expected any of {_PROBE_STRUCTURED_KEYS})"
+                                "missing non-empty probe fields"
                             )
                         else:
                             valid.append(probe_path.name)

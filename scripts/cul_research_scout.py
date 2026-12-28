@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import ctypes
 import hashlib
 import importlib
@@ -420,13 +419,6 @@ def resolve_effective_concurrency(
 
 
 def _clamp_max_concurrency(value: int | None) -> int:
-    if value is not None:
-        return max(1, int(value))
-    return int(resolve_effective_concurrency(None)["effective_concurrency"])
-
-
-def clamp_hyper_parallel_concurrency(value: int | None) -> int:
-    """Honor explicit positive concurrency verbatim, or resolve via live OS RAM headroom."""
     if value is not None:
         return max(1, int(value))
     return int(resolve_effective_concurrency(None)["effective_concurrency"])
@@ -2344,7 +2336,7 @@ def scout_sources_hyper_parallel(
     urls: Sequence[str],
     *,
     query: str = "",
-    mode: str = "mock",
+    mode: str = "auto",
     max_concurrency: int | None = None,
     max_per_domain: int | None = DEFAULT_MAX_PER_DOMAIN,
     min_host_interval_ms: float = 0.0,
@@ -2649,7 +2641,7 @@ def scout_sources_hyper_parallel(
 def scout_urls(
     urls: list[str],
     *,
-    mode: str = "mock",
+    mode: str = "auto",
     browser_path: str = "",
     timeout_s: float = DEFAULT_PER_TAB_TIMEOUT_S,
     max_concurrency: int | None = None,
@@ -2785,8 +2777,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--mode",
         choices=("mock", "http", "live", "ghost_hands", "auto"),
-        default="mock",
-        help="Scout mode: mock, http, live, ghost_hands, or auto",
+        default="auto",
+        help="Scout mode: auto (default), mock, http, live, or ghost_hands",
     )
     parser.add_argument(
         "--out",

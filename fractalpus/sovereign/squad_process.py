@@ -27,6 +27,7 @@ from fractalpus.budget.ledger import (
     OPENROUTER_DEEPSEEK_V41_1214_MODEL,
     OPENROUTER_ENDPOINT,
 )
+from fractalpus.sovereign.hyper_squad_runner import AIMDBackpressureController
 from fractalpus.sovereign.ephemeral_mind import (
     EphemeralMindReceipt,
     EphemeralMindSpec,
@@ -82,24 +83,25 @@ def compute_adaptive_concurrency(
     pressure_factor: float = 1.0,
     ram_mb_per_worker: int = 16,
 ) -> int:
-    """Compute RAM- and backpressure-adaptive concurrency without CPU-multiplier clamps.
+    """Compute RAM- and backpressure-adaptive concurrency via ``AIMDBackpressureController``.
 
-    For network/I/O-bound HTTP ephemeral micro-minds, concurrency scales directly
-    from available RAM headroom and live 429 ``pressure_factor`` rather than a
-    ``cpus * 8`` thread ceiling. ``os_cpu_count`` is accepted for API compatibility.
+    Delegates concurrency governance directly to ``AIMDBackpressureController`` so
+    network/I/O-bound ephemeral micro-minds scale strictly from available RAM
+    headroom and live HTTP 429 pressure without static CPU-multiplier ceilings.
     """
-    del os_cpu_count
     if task_count <= 1:
         return max(1, task_count)
     eff_ram_per_worker = max(1, int(ram_mb_per_worker))
-    ram_mb = max(
-        eff_ram_per_worker,
-        int(available_ram_mb if available_ram_mb is not None else _detect_available_ram_mb()),
+    controller = AIMDBackpressureController(
+        requested_tasks=max(0, int(task_count)),
+        os_cpu_count=os_cpu_count,
+        available_ram_mb=available_ram_mb,
+        ram_mb_per_mind=eff_ram_per_worker,
     )
-    ram_budget = max(1, ram_mb // eff_ram_per_worker)
     clamped_pressure = max(0.1, min(1.0, float(pressure_factor)))
-    adaptive_limit = max(1, int(ram_budget * clamped_pressure))
-    return max(1, min(task_count, adaptive_limit))
+    if clamped_pressure < 1.0:
+        return max(1, min(task_count, int(controller.target_ceiling * clamped_pressure)))
+    return max(1, min(task_count, controller.target_ceiling))
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,15 +269,17 @@ class AutonomicProcessRunner:
         all_receipts: list[EphemeralMindReceipt] = []
         stage_outputs: dict[int, dict[str, Any]] = {}
         stage_summaries: list[dict[str, Any]] = []
-        pressure_factor = 1.0
+        stages = topology.stages()
+        max_stage_tasks = max(len(slots) for _, slots in stages)
+        controller = AIMDBackpressureController(
+            requested_tasks=max_stage_tasks,
+            ram_mb_per_mind=16.0,
+        )
         max_concurrency_used = 1
         overall_ok = True
 
-        for stage_id, slots in topology.stages():
-            workers = compute_adaptive_concurrency(
-                len(slots),
-                pressure_factor=pressure_factor,
-            )
+        for stage_id, slots in stages:
+            workers = max(1, min(len(slots), controller.current_window))
             max_concurrency_used = max(max_concurrency_used, workers)
             shared_tool_budget = threading.Semaphore(workers)
 
@@ -348,12 +352,11 @@ class AutonomicProcessRunner:
                 }
             )
 
-            # Adaptive 429 backpressure: gently throttle next stage if retries spiked,
-            # otherwise recover smoothly toward full adaptive concurrency.
+            # Adaptive 429 backpressure delegated to AIMDBackpressureController.
             if stage_retries > 0:
-                pressure_factor = max(0.25, pressure_factor * 0.5)
+                controller.on_rate_limit()
             else:
-                pressure_factor = min(1.0, pressure_factor * 1.25)
+                controller.on_success()
 
             # Fail-closed stage handoff: never feed schema-rejected or failed outputs
             # into dependent downstream stages.

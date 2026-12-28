@@ -12,26 +12,26 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 def test_config_shift_budgets_calibrated_below_compaction_ceiling() -> None:
     cfg = json.loads((REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
     sb = cfg["shift_budgets"]
-    assert sb["yellow_context_pct"] == 0.28
-    assert sb["red_context_pct"] == 0.36
-    assert sb["yellow_transcript_mb"] == 0.55
-    assert sb["red_transcript_mb"] == 0.72
+    assert sb["yellow_context_pct"] == 0.32
+    assert sb["red_context_pct"] == 0.40
+    assert sb["yellow_transcript_mb"] == 4.0
+    assert sb["red_transcript_mb"] == 8.0
     assert sb["red_compactions"] == 1
     assert sb["pcp_rotation_compactions"] == 1
 
     by_level = sb["by_level"]
     assert by_level["L0"] == {
-        "yellow_turns": 75,
-        "red_turns": 95,
-        "yellow_steps": 280,
-        "red_steps": 360,
+        "yellow_turns": 38,
+        "red_turns": 50,
+        "yellow_steps": 200,
+        "red_steps": 270,
     }
     for tier in ("L1", "L2", "L3"):
         assert by_level[tier] == {
-            "yellow_turns": 45,
-            "red_turns": 60,
-            "yellow_steps": 240,
-            "red_steps": 320,
+            "yellow_turns": 36,
+            "red_turns": 48,
+            "yellow_steps": 180,
+            "red_steps": 250,
         }
 
 
@@ -48,14 +48,14 @@ def test_hooks_json_matches_send_message_in_pre_tool_use() -> None:
 def test_pre_tool_use_yellow_surfaces_warning_on_send_message(tmp_path: Path) -> None:
     art = tmp_path / "art"
     tr = tmp_path / "transcript.jsonl"
-    # 300K tokens >= 28% (280K) -> YELLOW, < 36% (360K) -> not RED
+    # 340K tokens >= 32% (320K) -> YELLOW, < 40% (400K) -> not RED
     tr.write_text(
         json.dumps(
             {
                 "source": "MODEL",
                 "type": "PLANNER_RESPONSE",
-                "input_tokens": 250_000,
-                "cache_read_tokens": 45_000,
+                "input_tokens": 280_000,
+                "cache_read_tokens": 55_000,
                 "output_tokens": 5_000,
             }
         )
@@ -85,13 +85,13 @@ def test_pre_tool_use_red_blocks_normal_send_message_but_allows_rotation_markers
 ) -> None:
     art = tmp_path / "art"
     tr = tmp_path / "transcript.jsonl"
-    # 380K tokens >= 36% (360K) -> RED well below 511K host compaction ceiling
+    # 420K tokens >= 40% (400K) -> RED well below 500K host compaction ceiling
     tr.write_text(
         json.dumps(
             {
                 "source": "MODEL",
                 "type": "PLANNER_RESPONSE",
-                "input_tokens": 300_000,
+                "input_tokens": 340_000,
                 "cache_read_tokens": 75_000,
                 "output_tokens": 5_000,
             }

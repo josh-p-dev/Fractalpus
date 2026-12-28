@@ -22,14 +22,18 @@ Covers all 5 required groups:
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
 from pathlib import Path
-import sys
 import types
 from typing import Any
 
 import pytest
 
+from fractalpus.cul.blood_browser_adapter import (
+    BloodBrowserFetchResult,
+    EscalationReason,
+    FencedWebContent,
+    InjectionTelemetry,
+)
 from fractalpus.cul.browser_farm_v2 import (
     DynamicFarmGovernor,
     HyperParallelBrowserFarmV2,
@@ -52,6 +56,7 @@ from fractalpus.cul.hybrid_dispatch import HybridDispatcher
 from fractalpus.cul.modality_router import CulModalityRouter
 from fractalpus.cul.native_bridge import NativeBridge
 from fractalpus.cul.pool_scheduler import PoolScheduler, compute_headroom_slots
+from fractalpus.cul.web_swarm import TabTaskSpec, WebSwarmOrchestrator
 from fractalpus.cul_pool import (
     BACKEND_BLOOD_BROWSER_MCP,
     BloodBrowserMcpDriver,
@@ -62,41 +67,60 @@ from fractalpus.cul_pool import (
 
 
 # ---------------------------------------------------------------------------
-# Shared fakes / stubs matching the L2-B Frozen Interface Contract
+# Helpers constructing REAL CUL dataclasses & minimal transport stubs
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class _FakeFencedContent:
-    fenced_text: str
-    telemetry: dict[str, Any] = field(default_factory=dict)
+def _make_fenced(text: str, source_url: str = "https://example.org") -> FencedWebContent:
+    return FencedWebContent(
+        fenced_text=text,
+        source_url=source_url,
+        telemetry=InjectionTelemetry(),
+    )
 
 
-@dataclass
-class _FakeBloodFetchResult:
-    url: str
-    final_url: str = ""
-    http_status: int = 200
-    title: str = "OK"
-    fenced_content: _FakeFencedContent | None = None
-    headers: dict[str, str] = field(default_factory=dict)
-    engine_tier: str = "blood_tier0"
-    escalation_reason: str = "NONE"
-    requires_tier2: bool = False
-    requires_tier_b_pause: bool = False
-    latency_ms: float = 12.5
-    shard_id: str = "shard-1"
-    redirect_hops: int = 0
-    screenshot_path: str | None = None
+def _make_blood_result(
+    url: str,
+    *,
+    final_url: str = "",
+    status_code: int = 200,
+    title: str = "OK",
+    fenced_text: str = "fenced payload",
+    markdown: str = "",
+    html: str = "",
+    backend_kind: str = "blood_tier0",
+    escalation_reason: EscalationReason = EscalationReason.NONE,
+    requires_tier2: bool = False,
+    elapsed_ms: float = 12.5,
+    sidecar_id: str = "shard-1",
+    redirect_hops: int = 0,
+    capture_path: str | None = None,
+    ok: bool = True,
+    error: str | None = None,
+) -> BloodBrowserFetchResult:
+    target_final = final_url or url
+    return BloodBrowserFetchResult(
+        ok=ok,
+        url=url,
+        final_url=target_final,
+        status_code=status_code,
+        title=title,
+        markdown=markdown,
+        html=html,
+        fenced_content=_make_fenced(fenced_text, source_url=target_final),
+        telemetry=InjectionTelemetry(),
+        requires_tier2=requires_tier2,
+        escalation_reason=escalation_reason,
+        backend_kind=backend_kind,
+        elapsed_ms=elapsed_ms,
+        redirect_hops=redirect_hops,
+        capture_path=capture_path,
+        error=error,
+        sidecar_id=sidecar_id,
+    )
 
-    def __post_init__(self) -> None:
-        if not self.final_url:
-            self.final_url = self.url
-        if self.fenced_content is None:
-            self.fenced_content = _FakeFencedContent(fenced_text="fenced payload")
 
-
-class _FakeBloodAdapter:
+class _StubBloodAdapter:
     def __init__(
         self,
         *,
@@ -111,13 +135,13 @@ class _FakeBloodAdapter:
     def is_available(self) -> bool:
         return self.available
 
-    def fetch(self, url: str, **kwargs: Any) -> _FakeBloodFetchResult:
+    def fetch(self, url: str, **kwargs: Any) -> BloodBrowserFetchResult:
         self.calls.append(url)
         if self.handler is not None:
             return self.handler(url, **kwargs)
-        return _FakeBloodFetchResult(url=url)
+        return _make_blood_result(url)
 
-    async def afetch(self, url: str, **kwargs: Any) -> _FakeBloodFetchResult:
+    async def afetch(self, url: str, **kwargs: Any) -> BloodBrowserFetchResult:
         return self.fetch(url, **kwargs)
 
     def close(self) -> None:
@@ -268,13 +292,13 @@ def _make_router(tmp_path: Path, **kwargs: Any) -> CulModalityRouter:
 
 
 def test_tiered_farm_tier01_happy_path_skips_tier2() -> None:
-    adapter = _FakeBloodAdapter(
-        handler=lambda url, **kw: _FakeBloodFetchResult(
-            url=url,
-            http_status=200,
+    adapter = _StubBloodAdapter(
+        handler=lambda url, **kw: _make_blood_result(
+            url,
+            status_code=200,
             title="Docs",
-            fenced_content=_FakeFencedContent(fenced_text="static html content"),
-            engine_tier="blood_tier0",
+            fenced_text="static html content",
+            backend_kind="blood_tier0",
         )
     )
     tier2 = _FakeTier2Backend()
@@ -296,7 +320,7 @@ def test_tiered_farm_tier01_happy_path_skips_tier2() -> None:
 
 
 def test_tiered_farm_preflight_auth_cookies_profile_bypasses_to_tier2() -> None:
-    adapter = _FakeBloodAdapter()
+    adapter = _StubBloodAdapter()
     tier2 = _FakeTier2Backend()
     farm_backend = TieredBrowserFarmBackend(tier01_adapter=adapter, tier2_backend=tier2)
 
@@ -322,13 +346,13 @@ def test_tiered_farm_preflight_auth_cookies_profile_bypasses_to_tier2() -> None:
 
 
 def test_tiered_farm_spa_empty_root_escalates_and_caches_affinity_ttl() -> None:
-    adapter = _FakeBloodAdapter(
-        handler=lambda url, **kw: _FakeBloodFetchResult(
-            url=url,
-            http_status=200,
+    adapter = _StubBloodAdapter(
+        handler=lambda url, **kw: _make_blood_result(
+            url,
+            status_code=200,
             title="",
-            fenced_content=_FakeFencedContent(fenced_text='<div id="root"></div>'),
-            escalation_reason="SPA_EMPTY_ROOT_HYDRATION",
+            fenced_text='<div id="root"></div>',
+            escalation_reason=EscalationReason.SPA_EMPTY_ROOT_HYDRATION,
             requires_tier2=True,
         )
     )
@@ -353,15 +377,15 @@ def test_tiered_farm_spa_empty_root_escalates_and_caches_affinity_ttl() -> None:
 
 
 def test_tiered_farm_captcha_wall_escalates_preserving_tier_b_pause() -> None:
-    adapter = _FakeBloodAdapter(
-        handler=lambda url, **kw: _FakeBloodFetchResult(
-            url=url,
-            http_status=403,
+    adapter = _StubBloodAdapter(
+        handler=lambda url, **kw: _make_blood_result(
+            url,
+            status_code=403,
             title="Just a moment...",
-            fenced_content=_FakeFencedContent(fenced_text="Verify you are human - cf-turnstile"),
-            escalation_reason="CAPTCHA_OR_ANTIBOT_WALL",
+            fenced_text="Verify you are human - cf-turnstile",
+            escalation_reason=EscalationReason.CAPTCHA_OR_ANTIBOT_WALL,
             requires_tier2=True,
-            requires_tier_b_pause=True,
+            ok=False,
         )
     )
     tier2 = _FakeTier2Backend()
@@ -392,7 +416,7 @@ def test_tiered_farm_fallback_to_tier2_when_tier01_unavailable_or_disabled(
     assert out_none.target_id == "chrome-m1"
 
     # Case B: adapter reports is_available() == False
-    unavail = _FakeBloodAdapter(available=False)
+    unavail = _StubBloodAdapter(available=False)
     b_unavail = TieredBrowserFarmBackend(tier01_adapter=unavail, tier2_backend=tier2)
     out_unavail = asyncio.run(
         b_unavail.execute_tab(TabJob(job_id="m2", url="https://93.184.216.34"))
@@ -402,7 +426,7 @@ def test_tiered_farm_fallback_to_tier2_when_tier01_unavailable_or_disabled(
 
     # Case C: disabled via env var
     monkeypatch.setenv("FRACTALPUS_BLOOD_BROWSER_DISABLED", "1")
-    avail = _FakeBloodAdapter(available=True)
+    avail = _StubBloodAdapter(available=True)
     b_disabled = TieredBrowserFarmBackend(tier01_adapter=avail, tier2_backend=tier2)
     out_disabled = asyncio.run(
         b_disabled.execute_tab(TabJob(job_id="m3", url="https://93.184.216.34"))
@@ -501,31 +525,13 @@ def test_ghost_hands_run_web_tab_constructs_tab_task_spec_with_valid_tab_id(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    captured_specs: list[dict[str, Any]] = []
+    captured_specs: list[TabTaskSpec] = []
 
-    class _FakeTabTaskSpec:
-        def __init__(self, *, tab_id: str, url: str, query: str = "", steps: Any = None) -> None:
-            if not tab_id:
-                raise ValueError("tab_id required")
-            self.tab_id = tab_id
-            self.url = url
-            self.query = query
-            self.steps = steps
-            captured_specs.append(
-                {"tab_id": tab_id, "url": url, "query": query, "steps": steps}
-            )
+    def _capture_run_tasks(self: WebSwarmOrchestrator, specs: list[TabTaskSpec], **kwargs: Any) -> dict[str, Any]:
+        captured_specs.extend(specs)
+        return {"ok": True, "count": len(specs)}
 
-    class _FakeWebSwarmOrchestrator:
-        def __init__(self, **kwargs: Any) -> None:
-            self.kwargs = kwargs
-
-        def run_tasks(self, specs: list[Any]) -> dict[str, Any]:
-            return {"ok": True, "count": len(specs)}
-
-    fake_mod = types.ModuleType("fractalpus.cul.web_swarm")
-    fake_mod.WebSwarmOrchestrator = _FakeWebSwarmOrchestrator  # type: ignore[attr-defined]
-    fake_mod.TabTaskSpec = _FakeTabTaskSpec  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "fractalpus.cul.web_swarm", fake_mod)
+    monkeypatch.setattr(WebSwarmOrchestrator, "run_tasks", _capture_run_tasks)
 
     gh = GhostHands()
     source, result = gh._run_web_tab(
@@ -543,9 +549,10 @@ def test_ghost_hands_run_web_tab_constructs_tab_task_spec_with_valid_tab_id(
 
     assert source == "web_swarm"
     assert len(captured_specs) == 1
-    assert captured_specs[0]["tab_id"] == "tab-7"
-    assert captured_specs[0]["url"] == "https://example.org/search"
-    assert captured_specs[0]["query"] == "blood browser"
+    assert isinstance(captured_specs[0], TabTaskSpec)
+    assert captured_specs[0].tab_id == "tab-7"
+    assert captured_specs[0].url == "https://example.org/search"
+    assert captured_specs[0].query == "blood browser"
     assert result is not None
 
 
@@ -658,9 +665,9 @@ def test_modality_router_engine_tier_routing_and_affinity_cache_stats(
     def _engine_router(url: str, **kwargs: Any) -> Any:
         calls.append(url)
         if "spa" in url:
-            return _FakeBloodFetchResult(
-                url=url,
-                escalation_reason="SPA_EMPTY_ROOT_HYDRATION",
+            return _make_blood_result(
+                url,
+                escalation_reason=EscalationReason.SPA_EMPTY_ROOT_HYDRATION,
                 requires_tier2=True,
             )
         return {"ok": True, "url": url, "http_status": 200, "html": "<h1>Static</h1>"}
@@ -692,7 +699,7 @@ def test_modality_router_engine_tier_routing_and_affinity_cache_stats(
     )
     assert esc_res.success
     assert esc_res.stats.engine_tier == "chrome_tier2"
-    assert esc_res.stats.escalation_reason == "SPA_EMPTY_ROOT_HYDRATION"
+    assert esc_res.stats.escalation_reason == EscalationReason.SPA_EMPTY_ROOT_HYDRATION.value
     assert esc_res.stats.tier2_engine_calls == 1
 
     # Subsequent call hits affinity cache without invoking Tier-0/1 again
@@ -823,12 +830,12 @@ def test_culd_error_inherits_cul_error_and_runtime_error() -> None:
 def test_blood_browser_mcp_driver_protocol_execution_fencing_kill_switch(
     tmp_path: Path,
 ) -> None:
-    adapter = _FakeBloodAdapter(
-        handler=lambda url, **kw: _FakeBloodFetchResult(
-            url=url,
-            http_status=200,
+    adapter = _StubBloodAdapter(
+        handler=lambda url, **kw: _make_blood_result(
+            url,
+            status_code=200,
             title="MCP Page",
-            fenced_content=_FakeFencedContent(fenced_text="isolated mcp content"),
+            fenced_text="isolated mcp content",
         )
     )
     driver = BloodBrowserMcpDriver(

@@ -304,6 +304,31 @@ jobs:
           PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
         run: |
           python -B -m fractalpus.rsi.immutable_rails --self-check --json
+          DIFF_RANGE="origin/${BASE_REF}...HEAD"
+          # Execute policy guard against trusted base logic when base supports --mode.
+          GUARD_TMP=""
+          GUARD_PY=""
+          if git rev-parse --verify --quiet "origin/${BASE_REF}" >/dev/null; then
+            if git show "origin/${BASE_REF}:fractalpus/rsi/immutable_rails.py" 2>/dev/null | grep -q '"--mode"'; then
+              GUARD_TMP="$(mktemp -d)"
+              mkdir -p "$GUARD_TMP/fractalpus/rsi"
+              touch "$GUARD_TMP/fractalpus/__init__.py" "$GUARD_TMP/fractalpus/rsi/__init__.py"
+              for mod in immutable_rails.py _io.py events.py capability_proof.py; do
+                git show "origin/${BASE_REF}:fractalpus/rsi/${mod}" >"$GUARD_TMP/fractalpus/rsi/${mod}" 2>/dev/null || true
+              done
+              GUARD_PY="$GUARD_TMP"
+            fi
+          fi
+          run_rails_guard() {
+            if [ -n "$GUARD_PY" ]; then
+              PYTHONPATH="$GUARD_PY${PYTHONPATH:+:$PYTHONPATH}" python -B -m fractalpus.rsi.immutable_rails "$@"
+            else
+              python -B -m fractalpus.rsi.immutable_rails "$@"
+            fi
+          }
+          if git rev-parse --verify --quiet "origin/${BASE_REF}" >/dev/null; then
+            run_rails_guard --repo-root . --git-diff "$DIFF_RANGE" --mode all-pr --pr-labels "${PR_LABELS:-[]}" --json
+          fi
           case "$HEAD_REF" in
             rsi/*|autopr/*|auto-rsi/*)
               IS_AUTONOMOUS_RSI=1
@@ -316,7 +341,10 @@ jobs:
             IS_AUTONOMOUS_RSI=1
           fi
           if [ "$IS_AUTONOMOUS_RSI" = "1" ]; then
-            python -B -m fractalpus.rsi.immutable_rails --repo-root . --git-diff "origin/${BASE_REF}...HEAD" --json
+            run_rails_guard --repo-root . --git-diff "$DIFF_RANGE" --mode autonomous-rsi --json
+          fi
+          if [ -n "$GUARD_TMP" ]; then
+            rm -rf "$GUARD_TMP"
           fi
 
       - name: Upload ci-local receipt artifact (advisory)

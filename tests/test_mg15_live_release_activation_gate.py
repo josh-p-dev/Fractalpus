@@ -962,6 +962,231 @@ def test_gate_main_returns_nonzero_json_on_stale_env(
     assert payload["ok"] is False
 
 
+def _parse_upgrade_args(
+    argv: list[str],
+    *,
+    home_dir: Path | None = None,
+    no_smartscripts: bool = True,
+) -> argparse.Namespace:
+    """Parse ``fractalpus upgrade`` argv using the real command parser."""
+    from fractalpus.commands import upgrade_cmd
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    sub = parser.add_subparsers(dest="command", required=True)
+    upgrade_cmd.register_parser(sub)
+    ns = parser.parse_args(["upgrade", *argv])
+    if home_dir is not None:
+        ns.home_dir = str(home_dir)
+    if no_smartscripts:
+        ns.no_smartscripts = True
+    return ns
+
+
+def _install_real_cli_io_harness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    home_dir: Path | None = None,
+    commit_sha: Any = None,
+    latest_tag: str | None = None,
+    forbid_network: bool = False,
+    forbid_pip: bool = False,
+    doctor_ok: bool = True,
+    pip_returncode: int = 0,
+    pip_stderr: str = "",
+) -> dict[str, Any]:
+    """Bind real ``scripts.fractalpus_cli`` and patch only true OS/network/subprocess edges.
+
+    Guarantees hermeticity:
+    - Never touches user ``~/.local/bin``, ``~/.gemini``, site-packages debris, or global lock.
+    - Intercepts ``urllib.request.urlopen``, ``pip install``, ``doctor`` subprocess, and
+      ``git ls-remote`` while letting local ``git`` commands and all real CLI upgrade logic run.
+    """
+    import importlib
+    import importlib.util
+    import io
+    import types
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    import fractalpus.commands._shared as cmd_shared
+    import fractalpus.commands.cli_cells._shared as cell_shared
+
+    repo_root = Path(__file__).resolve().parents[1]
+    scripts_dir = repo_root / "scripts"
+
+    def _load_real_script(mod_name: str, filename: str) -> Any:
+        try:
+            mod = importlib.import_module(f"scripts.{mod_name}")
+            mod_file = getattr(mod, "__file__", None)
+            if mod_file and Path(mod_file).resolve() == (scripts_dir / filename).resolve():
+                return mod
+        except ModuleNotFoundError:
+            pass
+        if mod_name in sys.modules:
+            existing = sys.modules[mod_name]
+            mod_file = getattr(existing, "__file__", None)
+            if mod_file and Path(mod_file).resolve() == (scripts_dir / filename).resolve():
+                return existing
+        script_path = scripts_dir / filename
+        key = f"_mg15_real_{mod_name}"
+        existing_key = sys.modules.get(key)
+        if existing_key is not None:
+            return existing_key
+        spec = importlib.util.spec_from_file_location(key, str(script_path))
+        assert spec is not None and spec.loader is not None, f"Could not load {script_path}"
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[key] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop(key, None)
+            raise
+        return mod
+
+    real_cli = _load_real_script("fractalpus_cli", "fractalpus_cli.py")
+    upgrade_lock = _load_real_script("upgrade_lock", "upgrade_lock.py")
+
+    resolved_home = home_dir if home_dir is not None else tmp_path / "home"
+    resolved_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(resolved_home))
+    monkeypatch.setenv("USERPROFILE", str(resolved_home))
+
+    # Provide an isolated hermetic plugin_root under tmp_path so plugin refresh
+    # and activation receipts can never link to or write into the live worktree.
+    isolated_plugin_root = tmp_path / "plugin_root"
+    isolated_plugin_root.mkdir(parents=True, exist_ok=True)
+    (isolated_plugin_root / "plugin.json").write_text(
+        json.dumps({"name": "fractalpus", "version": "4.1.0"}),
+        encoding="utf-8",
+    )
+    src_cfg = repo_root / "fractalpus.config.json"
+    if src_cfg.is_file():
+        (isolated_plugin_root / "fractalpus.config.json").write_text(
+            src_cfg.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+    else:
+        (isolated_plugin_root / "fractalpus.config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("FRACTALPUS_ROOT", str(isolated_plugin_root))
+    monkeypatch.setenv("PLUGIN_ROOT", str(isolated_plugin_root))
+    monkeypatch.setattr(real_cli, "find_plugin_root", lambda: isolated_plugin_root, raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    # Route upgrade lock and debris cleanup away from host temp/site-packages.
+    lock_file = tmp_path / "fractalpus-upgrade.lock"
+    for ul_key in ("scripts.upgrade_lock", "upgrade_lock"):
+        ul_mod = sys.modules.get(ul_key)
+        if ul_mod is not None:
+            monkeypatch.setattr(ul_mod, "default_upgrade_lock_path", lambda: lock_file)
+            monkeypatch.setattr(ul_mod, "cleanup_pip_debris", lambda *_a, **_kw: [])
+    monkeypatch.setattr(upgrade_lock, "default_upgrade_lock_path", lambda: lock_file)
+    monkeypatch.setattr(upgrade_lock, "cleanup_pip_debris", lambda *_a, **_kw: [])
+    monkeypatch.setitem(sys.modules, "upgrade_lock", upgrade_lock)
+    monkeypatch.setitem(sys.modules, "scripts.upgrade_lock", upgrade_lock)
+
+    # Avoid repeating the ~42s isolated hook-canary subprocess on every staging swap
+    # (dedicated canary tests cover hook isolation; verified passing on this worktree).
+    import fractalpus.hook_isolation_canary as hook_canary
+
+    monkeypatch.setattr(
+        hook_canary,
+        "run_hook_isolation_canary",
+        lambda _path, isolated=True: {"ok": True, "isolated": bool(isolated), "probes": []},
+    )
+
+    # Ensure both command registries resolve the real CLI facade module via public API.
+    cmd_shared.set_cli_module(real_cli)
+    cell_shared.set_cli_module(real_cli)
+
+    urlopen_calls: list[str] = []
+    pip_calls: list[list[str]] = []
+    doctor_calls: list[list[str]] = []
+
+    class _JsonHttpResp(io.BytesIO):
+        def __init__(self, payload: dict[str, Any]) -> None:
+            super().__init__(json.dumps(payload).encode("utf-8"))
+
+        def __enter__(self) -> _JsonHttpResp:
+            return self
+
+        def __exit__(self, *_exc: Any) -> bool:
+            return False
+
+    def _edge_urlopen(req: Any, timeout: float = 10.0) -> Any:
+        _ = timeout
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        urlopen_calls.append(url)
+        if forbid_network:
+            raise AssertionError(f"Unexpected network call forbidden by test: {url}")
+        if url.endswith("/releases/latest"):
+            if not latest_tag:
+                raise urllib.error.URLError(f"no latest release configured for {url}")
+            return _JsonHttpResp({"tag_name": latest_tag})
+        if "/releases/tags/" in url:
+            # Exercise real fallback to git+https wheel resolution offline.
+            raise urllib.error.URLError(f"offline release metadata: {url}")
+        if "/commits/" in url:
+            sha_val = commit_sha() if callable(commit_sha) else commit_sha
+            if not sha_val:
+                raise urllib.error.URLError(f"no commit sha configured for {url}")
+            return _JsonHttpResp({"sha": str(sha_val)})
+        raise AssertionError(f"Unhandled urlopen URL in hermetic test harness: {url}")
+
+    real_run = subprocess.run
+
+    def _edge_subprocess_run(cmd: Any, *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        cmd_list = [str(part) for part in cmd] if isinstance(cmd, (list, tuple)) else [str(cmd)]
+        if len(cmd_list) >= 4 and cmd_list[1:4] == ["-m", "pip", "install"]:
+            pip_calls.append(cmd_list)
+            if forbid_pip:
+                raise AssertionError(f"Unexpected pip install forbidden by test: {cmd_list}")
+            return subprocess.CompletedProcess(
+                args=cmd_list,
+                returncode=pip_returncode,
+                stdout="",
+                stderr=pip_stderr,
+            )
+        if "doctor" in cmd_list and "--json" in cmd_list:
+            doctor_calls.append(cmd_list)
+            payload = {"ok": doctor_ok, "checks": []}
+            return subprocess.CompletedProcess(
+                args=cmd_list,
+                returncode=0 if doctor_ok else 1,
+                stdout=json.dumps(payload),
+                stderr="",
+            )
+        if len(cmd_list) >= 2 and cmd_list[0] == "git" and cmd_list[1] == "ls-remote":
+            raise AssertionError(f"Unexpected git ls-remote forbidden by test: {cmd_list}")
+        return real_run(cmd, *args, **kwargs)
+
+    urllib_req_edge = types.SimpleNamespace(Request=urllib.request.Request, urlopen=_edge_urlopen)
+    urllib_edge = types.SimpleNamespace(
+        request=urllib_req_edge,
+        parse=urllib.parse,
+        error=urllib.error,
+    )
+    subproc_edge = types.SimpleNamespace(
+        run=_edge_subprocess_run,
+        CompletedProcess=subprocess.CompletedProcess,
+        SubprocessError=subprocess.SubprocessError,
+        CREATE_NO_WINDOW=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _edge_urlopen)
+    monkeypatch.setattr(real_cli, "urllib", urllib_edge, raising=False)
+    monkeypatch.setattr(real_cli, "subprocess", subproc_edge, raising=False)
+
+    return {
+        "cli": real_cli,
+        "home_dir": resolved_home,
+        "urlopen_calls": urlopen_calls,
+        "pip_calls": pip_calls,
+        "doctor_calls": doctor_calls,
+    }
+
+
 def test_cmd_upgrade_chain_local_main_and_exact_tag_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -969,9 +1194,9 @@ def test_cmd_upgrade_chain_local_main_and_exact_tag_override(
 
     Verifies that ``upgrade_cmd.cmd_upgrade`` clones ``args`` with
     ``local_main=True`` (and ``from_github=auto_upgrade=latest=check=False``)
-    when ``chain_local_main`` fires instead of calling ``cli.cmd_upgrade``,
-    while ``--exact-tag`` explicitly bypasses the guard and proceeds to
-    ``cli.cmd_upgrade``.
+    when ``chain_local_main`` fires instead of calling ``pip install``,
+    while ``--exact-tag`` explicitly bypasses the guard and proceeds through
+    the real ``scripts.fractalpus_cli.cmd_upgrade`` flow.
     """
     from fractalpus.commands import upgrade_cmd
     import fractalpus.upgrade_cells as upgrade_cells
@@ -982,7 +1207,7 @@ def test_cmd_upgrade_chain_local_main_and_exact_tag_override(
     _init_git_repo(repo)
     _write_plugin_manifest(plugins_dir, "4.1.0")
 
-    _commit_file(repo, "app.py", "VERSION = '4.1.0'\n", "commit A v4.1.0")
+    sha_a = _commit_file(repo, "app.py", "VERSION = '4.1.0'\n", "commit A v4.1.0")
     _git(repo, "tag", "v4.1.0")
     sha_b = _commit_file(repo, "app.py", "VERSION = '4.1.1-dev'\n", "commit B newer main")
 
@@ -998,8 +1223,12 @@ def test_cmd_upgrade_chain_local_main_and_exact_tag_override(
     )
     write_activation_receipts(receipt, repo_root=repo, plugins_dir=plugins_dir)
 
-    monkeypatch.setenv("HOME", str(home_dir))
-    monkeypatch.setenv("USERPROFILE", str(home_dir))
+    harness = _install_real_cli_io_harness(
+        tmp_path,
+        monkeypatch,
+        home_dir=home_dir,
+        commit_sha=sha_a,
+    )
     monkeypatch.setattr(
         upgrade_cells,
         "probe_all_local_pythons",
@@ -1016,49 +1245,33 @@ def test_cmd_upgrade_chain_local_main_and_exact_tag_override(
     )
 
     sync_calls: list[argparse.Namespace] = []
-    cli_calls: list[argparse.Namespace] = []
 
-    def _fake_full_sync(ns: argparse.Namespace, **_kwargs: Any) -> dict[str, Any]:
+    def _spy_full_sync(ns: argparse.Namespace, **_kwargs: Any) -> dict[str, Any]:
         sync_calls.append(ns)
         return {"ok": True, "rc": 0, "receipt": receipt}
 
-    class _FakeCli:
-        @staticmethod
-        def cmd_upgrade(ns: argparse.Namespace) -> int:
-            cli_calls.append(ns)
-            print(json.dumps({"status": "upgraded", "installed_version": "4.1.0"}))
-            return 0
-
-        @staticmethod
-        def get_plugin_version() -> str:
-            return "4.1.0"
-
-    monkeypatch.setattr(upgrade_cells, "run_local_main_with_full_sync", _fake_full_sync)
-    monkeypatch.setattr(upgrade_cmd, "get_cli_module", lambda: _FakeCli())
+    monkeypatch.setattr(upgrade_cells, "run_local_main_with_full_sync", _spy_full_sync)
 
     # 1. Older tag without --exact-tag -> chains local_main with safe cloned flags
-    args_blocked = argparse.Namespace(
-        repo=str(repo),
-        repo_root=str(repo),
-        plugins_dir=str(plugins_dir),
-        from_github=True,
-        auto_upgrade=False,
-        latest=False,
-        local_main=False,
-        ref="v4.1.0",
-        exact_tag=False,
-        verify_live_release=False,
-        dry_run=False,
-        check=False,
-        json=True,
-        skip_cul_binaries=True,
-        skip_native_binaries=True,
+    args_blocked = _parse_upgrade_args(
+        [
+            "--repo", str(repo),
+            "--repo-root", str(repo),
+            "--plugins-dir", str(plugins_dir),
+            "--from-github",
+            "--ref", "v4.1.0",
+            "--json",
+            "--skip-cul-binaries",
+            "--skip-native-binaries",
+        ],
+        home_dir=home_dir,
     )
     rc_blocked = upgrade_cmd.cmd_upgrade(args_blocked)
     capsys.readouterr()
 
     assert rc_blocked == 0
-    assert cli_calls == []
+    assert harness["pip_calls"] == []
+    assert harness["urlopen_calls"] == []
     assert len(sync_calls) == 1
     chained_ns = sync_calls[0]
     assert chained_ns.local_main is True
@@ -1067,19 +1280,34 @@ def test_cmd_upgrade_chain_local_main_and_exact_tag_override(
     assert chained_ns.latest is False
     assert chained_ns.check is False
 
-    # 2. Same older tag WITH --exact-tag -> bypasses chain_local_main and invokes cli.cmd_upgrade
+    # 2. Same older tag WITH --exact-tag -> bypasses chain_local_main and runs real GitHub upgrade
     sync_calls.clear()
-    args_override = argparse.Namespace(**vars(args_blocked))
-    args_override.exact_tag = True
+    args_override = _parse_upgrade_args(
+        [
+            "--repo", str(repo),
+            "--repo-root", str(repo),
+            "--plugins-dir", str(plugins_dir),
+            "--from-github",
+            "--ref", "v4.1.0",
+            "--mode", "copy",
+            "--exact-tag",
+            "--json",
+            "--skip-cul-binaries",
+            "--skip-native-binaries",
+        ],
+        home_dir=home_dir,
+    )
 
     rc_override = upgrade_cmd.cmd_upgrade(args_override)
-    capsys.readouterr()
+    out_override = capsys.readouterr().out
 
-    assert rc_override == 0
+    assert rc_override == 0, out_override
     assert sync_calls == []
-    assert len(cli_calls) == 1
-    assert cli_calls[0].exact_tag is True
-    assert cli_calls[0].ref == "v4.1.0"
+    assert len(harness["pip_calls"]) == 1
+    assert any("@v4.1.0" in part for part in harness["pip_calls"][0])
+    payload_override = json.loads(out_override)
+    assert payload_override["commit_sha"] == sha_a
+    assert payload_override["ref"] == "v4.1.0"
 
 
 # ---------------------------------------------------------------------------
@@ -1463,7 +1691,7 @@ def test_dry_run_verify_live_release_is_non_destructive(
     plugins_dir = tmp_path / "plugins"
     home_dir = tmp_path / "home"
     _init_git_repo(repo)
-    _commit_file(repo, "pyproject.toml", '[project]\nversion = "4.1.0"\n', "v4.1.0")
+    sha = _commit_file(repo, "pyproject.toml", '[project]\nversion = "4.1.0"\n', "v4.1.0")
     _write_plugin_manifest(plugins_dir, "4.1.0")
     shadow = plugins_dir / ".fractalpus.prev_known_good"
     shadow.mkdir(parents=True)
@@ -1475,6 +1703,13 @@ def test_dry_run_verify_live_release_is_non_destructive(
         gate_calls.append(dict(kwargs))
         return {"ok": True, "errors": [], "latest_release_tag": "v4.1.0"}
 
+    harness = _install_real_cli_io_harness(
+        tmp_path,
+        monkeypatch,
+        home_dir=home_dir,
+        commit_sha=sha,
+        forbid_pip=True,
+    )
     monkeypatch.setattr(rag, "verify_live_release", _spy_gate)
     monkeypatch.setattr(
         upgrade_cells,
@@ -1482,34 +1717,20 @@ def test_dry_run_verify_live_release_is_non_destructive(
         lambda _ns, **_kw: {"ok": True, "rc": 0},
     )
 
-    class _FakeCli:
-        @staticmethod
-        def cmd_upgrade(_ns: argparse.Namespace) -> int:
-            print(json.dumps({"ok": True, "status": "dry_run"}))
-            return 0
-
-        @staticmethod
-        def get_plugin_version() -> str:
-            return "4.1.0"
-
-    monkeypatch.setattr(upgrade_cmd, "get_cli_module", lambda: _FakeCli())
-
     # 1. --local-main --dry-run --verify-live-release
-    args_local = argparse.Namespace(
-        repo=str(repo),
-        repo_root=str(repo),
-        plugins_dir=str(plugins_dir),
-        home_dir=str(home_dir),
-        local_main=True,
-        from_github=False,
-        auto_upgrade=False,
-        latest=False,
-        dry_run=True,
-        check=False,
-        verify_live_release=True,
-        json=True,
-        skip_cul_binaries=True,
-        skip_native_binaries=True,
+    args_local = _parse_upgrade_args(
+        [
+            "--repo", str(repo),
+            "--repo-root", str(repo),
+            "--plugins-dir", str(plugins_dir),
+            "--local-main",
+            "--dry-run",
+            "--verify-live-release",
+            "--json",
+            "--skip-cul-binaries",
+            "--skip-native-binaries",
+        ],
+        home_dir=home_dir,
     )
     rc_local = upgrade_cmd.cmd_upgrade(args_local)
     capsys.readouterr()
@@ -1521,27 +1742,27 @@ def test_dry_run_verify_live_release_is_non_destructive(
 
     # 2. --from-github --dry-run --verify-live-release
     gate_calls.clear()
-    args_gh = argparse.Namespace(
-        repo=str(repo),
-        repo_root=str(repo),
-        plugins_dir=str(plugins_dir),
-        home_dir=str(home_dir),
-        local_main=False,
-        from_github=True,
-        auto_upgrade=False,
-        latest=False,
-        ref="main",
-        exact_tag=False,
-        dry_run=True,
-        check=False,
-        verify_live_release=True,
-        json=True,
-        skip_cul_binaries=True,
-        skip_native_binaries=True,
+    args_gh = _parse_upgrade_args(
+        [
+            "--repo", str(repo),
+            "--repo-root", str(repo),
+            "--plugins-dir", str(plugins_dir),
+            "--from-github",
+            "--ref", "main",
+            "--dry-run",
+            "--verify-live-release",
+            "--json",
+            "--skip-cul-binaries",
+            "--skip-native-binaries",
+        ],
+        home_dir=home_dir,
     )
     rc_gh = upgrade_cmd.cmd_upgrade(args_gh)
-    capsys.readouterr()
-    assert rc_gh == 0
+    out_gh = capsys.readouterr().out
+    assert rc_gh == 0, out_gh
+    assert harness["pip_calls"] == []
+    assert not (repo / ".ops" / "fractalpus.lock.json").exists()
+    assert json.loads(out_gh)["dry_run"] is True
     assert len(gate_calls) == 1
     assert gate_calls[0]["auto_recycle_stale_mcp"] is False
     assert gate_calls[0]["evict_shadows"] is False
@@ -1656,44 +1877,38 @@ def test_metadata_sync_only_equal_sha_blocks_overwrite(
     assert guard["allow_github_overwrite"] is False
     assert guard["recommended_action"] == "metadata_sync_only"
 
-    cli_calls: list[argparse.Namespace] = []
+    harness = _install_real_cli_io_harness(
+        tmp_path,
+        monkeypatch,
+        home_dir=home_dir,
+        forbid_network=True,
+        forbid_pip=True,
+    )
     sync_calls: list[argparse.Namespace] = []
-
-    class _FakeCli:
-        @staticmethod
-        def cmd_upgrade(ns: argparse.Namespace) -> int:
-            cli_calls.append(ns)
-            return 0
-
-    monkeypatch.setattr(upgrade_cmd, "get_cli_module", lambda: _FakeCli())
     monkeypatch.setattr(
         upgrade_cells,
         "run_local_main_with_full_sync",
         lambda ns, **_kw: (sync_calls.append(ns) or {"ok": True, "rc": 0}),
     )
 
-    args = argparse.Namespace(
-        repo=str(repo),
-        repo_root=str(repo),
-        plugins_dir=str(plugins_dir),
-        home_dir=str(home_dir),
-        from_github=True,
-        auto_upgrade=False,
-        latest=False,
-        local_main=False,
-        ref="v4.1.0",
-        exact_tag=False,
-        verify_live_release=False,
-        dry_run=False,
-        check=False,
-        json=True,
-        skip_cul_binaries=True,
-        skip_native_binaries=True,
+    args = _parse_upgrade_args(
+        [
+            "--repo", str(repo),
+            "--repo-root", str(repo),
+            "--plugins-dir", str(plugins_dir),
+            "--from-github",
+            "--ref", "v4.1.0",
+            "--json",
+            "--skip-cul-binaries",
+            "--skip-native-binaries",
+        ],
+        home_dir=home_dir,
     )
     rc = upgrade_cmd.cmd_upgrade(args)
     out = capsys.readouterr().out
     assert rc == 0
-    assert cli_calls == []
+    assert harness["urlopen_calls"] == []
+    assert harness["pip_calls"] == []
     assert sync_calls == []
     payload = json.loads(out)
     assert payload["status"] == "metadata_sync_only"
@@ -1752,45 +1967,39 @@ def test_older_local_main_blocked_from_chain_local_main(
             "reason": "forced chain test",
         },
     )
-    cli_calls: list[argparse.Namespace] = []
+    harness = _install_real_cli_io_harness(
+        tmp_path,
+        monkeypatch,
+        home_dir=home_dir,
+        forbid_network=True,
+        forbid_pip=True,
+    )
     sync_calls: list[argparse.Namespace] = []
-
-    class _FakeCli:
-        @staticmethod
-        def cmd_upgrade(ns: argparse.Namespace) -> int:
-            cli_calls.append(ns)
-            return 0
-
-    monkeypatch.setattr(upgrade_cmd, "get_cli_module", lambda: _FakeCli())
     monkeypatch.setattr(
         upgrade_cells,
         "run_local_main_with_full_sync",
         lambda ns, **_kw: (sync_calls.append(ns) or {"ok": True, "rc": 0}),
     )
 
-    args = argparse.Namespace(
-        repo=str(repo),
-        repo_root=str(repo),
-        plugins_dir=str(plugins_dir),
-        home_dir=str(home_dir),
-        from_github=True,
-        auto_upgrade=False,
-        latest=False,
-        local_main=False,
-        ref="v4.1.0",
-        exact_tag=False,
-        verify_live_release=False,
-        dry_run=False,
-        check=False,
-        json=True,
-        skip_cul_binaries=True,
-        skip_native_binaries=True,
+    args = _parse_upgrade_args(
+        [
+            "--repo", str(repo),
+            "--repo-root", str(repo),
+            "--plugins-dir", str(plugins_dir),
+            "--from-github",
+            "--ref", "v4.1.0",
+            "--json",
+            "--skip-cul-binaries",
+            "--skip-native-binaries",
+        ],
+        home_dir=home_dir,
     )
     rc = upgrade_cmd.cmd_upgrade(args)
     out = capsys.readouterr().out
     assert rc == 0
     assert sync_calls == []
-    assert cli_calls == []
+    assert harness["urlopen_calls"] == []
+    assert harness["pip_calls"] == []
     payload = json.loads(out)
     assert payload["status"] == "metadata_sync_only"
     assert payload["monotonic_guard"]["recommended_action"] == "metadata_sync_only"
@@ -1821,39 +2030,32 @@ def test_latest_resolves_tag_before_monotonic_guard(
             "reason": "spy stop",
         }
 
-    class _FakeCli:
-        @staticmethod
-        def _fetch_latest_github_release() -> dict[str, Any]:
-            return {"tag_name": "v4.1.0"}
-
-        @staticmethod
-        def cmd_upgrade(_ns: argparse.Namespace) -> int:
-            raise AssertionError("cli.cmd_upgrade should not be reached")
-
+    harness = _install_real_cli_io_harness(
+        tmp_path,
+        monkeypatch,
+        home_dir=home_dir,
+        latest_tag="v4.1.0",
+        forbid_pip=True,
+    )
     monkeypatch.setattr(upgrade_cells, "evaluate_monotonic_guard", _spy_guard)
-    monkeypatch.setattr(upgrade_cmd, "get_cli_module", lambda: _FakeCli())
 
-    args = argparse.Namespace(
-        repo=str(repo),
-        repo_root=str(repo),
-        plugins_dir=str(plugins_dir),
-        home_dir=str(home_dir),
-        from_github=False,
-        auto_upgrade=False,
-        latest=True,
-        local_main=False,
-        ref="main",
-        exact_tag=False,
-        verify_live_release=False,
-        dry_run=False,
-        check=False,
-        json=True,
-        skip_cul_binaries=True,
-        skip_native_binaries=True,
+    args = _parse_upgrade_args(
+        [
+            "--repo", str(repo),
+            "--repo-root", str(repo),
+            "--plugins-dir", str(plugins_dir),
+            "--latest",
+            "--json",
+            "--skip-cul-binaries",
+            "--skip-native-binaries",
+        ],
+        home_dir=home_dir,
     )
     rc = upgrade_cmd.cmd_upgrade(args)
     capsys.readouterr()
     assert rc == 0
+    assert any(u.endswith("/releases/latest") for u in harness["urlopen_calls"])
+    assert harness["pip_calls"] == []
     assert len(guard_calls) == 1
     assert guard_calls[0]["target_ref"] == "v4.1.0"
 
@@ -1889,39 +2091,32 @@ def test_fractalpus_managed_only_install_still_runs_monotonic_guard(
         guard_calls.append(res)
         return res
 
-    cli_calls: list[argparse.Namespace] = []
-
-    class _FakeCli:
-        @staticmethod
-        def cmd_upgrade(ns: argparse.Namespace) -> int:
-            cli_calls.append(ns)
-            return 0
-
+    harness = _install_real_cli_io_harness(
+        tmp_path,
+        monkeypatch,
+        home_dir=home_dir,
+        forbid_network=True,
+        forbid_pip=True,
+    )
     monkeypatch.setattr(upgrade_cells, "evaluate_monotonic_guard", _spy_guard)
     monkeypatch.setattr(
         upgrade_cells,
         "run_local_main_with_full_sync",
         lambda _ns, **_kw: {"ok": True, "rc": 0},
     )
-    monkeypatch.setattr(upgrade_cmd, "get_cli_module", lambda: _FakeCli())
 
-    args = argparse.Namespace(
-        repo=str(repo),
-        repo_root=str(repo),
-        plugins_dir=str(plugins_dir),
-        home_dir=str(home_dir),
-        from_github=True,
-        auto_upgrade=False,
-        latest=False,
-        local_main=False,
-        ref="v4.1.0",
-        exact_tag=False,
-        verify_live_release=False,
-        dry_run=False,
-        check=False,
-        json=True,
-        skip_cul_binaries=True,
-        skip_native_binaries=True,
+    args = _parse_upgrade_args(
+        [
+            "--repo", str(repo),
+            "--repo-root", str(repo),
+            "--plugins-dir", str(plugins_dir),
+            "--from-github",
+            "--ref", "v4.1.0",
+            "--json",
+            "--skip-cul-binaries",
+            "--skip-native-binaries",
+        ],
+        home_dir=home_dir,
     )
     rc = upgrade_cmd.cmd_upgrade(args)
     capsys.readouterr()
@@ -1929,7 +2124,8 @@ def test_fractalpus_managed_only_install_still_runs_monotonic_guard(
     assert len(guard_calls) == 1
     assert guard_calls[0]["allow_github_overwrite"] is False
     assert guard_calls[0]["activated_commit_sha"] == sha_b
-    assert cli_calls == []
+    assert harness["urlopen_calls"] == []
+    assert harness["pip_calls"] == []
 
 
 def test_text_mode_github_activation_records_lockfile_or_remote_sha_not_local_head(
@@ -1971,44 +2167,35 @@ def test_text_mode_github_activation_records_lockfile_or_remote_sha_not_local_he
         },
     )
 
-    class _FakeCli:
-        @staticmethod
-        def cmd_upgrade(_ns: argparse.Namespace) -> int:
-            return 0
-
-        @staticmethod
-        def get_plugin_version() -> str:
-            return "4.1.0"
-
-    monkeypatch.setattr(upgrade_cmd, "get_cli_module", lambda: _FakeCli())
+    harness = _install_real_cli_io_harness(
+        tmp_path,
+        monkeypatch,
+        home_dir=home_dir,
+        commit_sha=remote_sha,
+    )
 
     # Subcase A: lockfile present with remote_sha -> receipt uses remote_sha, NOT local_head_sha
     lock_path = repo / ".ops" / "fractalpus.lock.json"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path.write_text(json.dumps({"commit_sha": remote_sha}), encoding="utf-8")
 
-    text_args = argparse.Namespace(
-        repo=str(repo),
-        repo_root=str(repo),
-        plugins_dir=str(plugins_dir),
-        home_dir=str(home_dir),
-        from_github=True,
-        auto_upgrade=False,
-        latest=False,
-        local_main=False,
-        ref="main",
-        exact_tag=False,
-        verify_live_release=False,
-        dry_run=False,
-        check=False,
-        json=False,
-        skip_cul_binaries=True,
-        skip_native_binaries=True,
-        no_smartscripts=True,
+    text_args = _parse_upgrade_args(
+        [
+            "--repo", str(repo),
+            "--repo-root", str(repo),
+            "--plugins-dir", str(plugins_dir),
+            "--from-github",
+            "--ref", "main",
+            "--mode", "copy",
+            "--skip-cul-binaries",
+            "--skip-native-binaries",
+        ],
+        home_dir=home_dir,
     )
     rc_lock = upgrade_cmd.cmd_upgrade(text_args)
     capsys.readouterr()
     assert rc_lock == 0
+    assert len(harness["pip_calls"]) == 1
     receipt_lock = read_activation_receipt(repo_root=repo, plugins_dir=plugins_dir)
     assert receipt_lock is not None
     assert receipt_lock["activated_commit_sha"] == remote_sha
@@ -2016,6 +2203,7 @@ def test_text_mode_github_activation_records_lockfile_or_remote_sha_not_local_he
 
     # Subcase B: no lockfile and no remote SHA -> records empty SHA, NOT local_head_sha
     lock_path.unlink()
+    monkeypatch.setattr(harness["cli"], "cmd_upgrade", lambda _args: 0)
     rc_empty = upgrade_cmd.cmd_upgrade(text_args)
     capsys.readouterr()
     assert rc_empty == 0
@@ -2081,49 +2269,32 @@ def test_native_refresh_failure_does_not_record_stale_native_sha(
         _OfflineNativeInstaller,
     )
 
-    class _FakeCli:
-        @staticmethod
-        def cmd_upgrade(_ns: argparse.Namespace) -> int:
-            print(
-                json.dumps(
-                    {
-                        "status": "upgraded",
-                        "installed_version": "4.1.0",
-                        "commit_sha": sha,
-                        "plugin_refresh": {"ok": True},
-                    }
-                )
-            )
-            return 0
+    harness = _install_real_cli_io_harness(
+        tmp_path,
+        monkeypatch,
+        home_dir=home_dir,
+        commit_sha=sha,
+    )
 
-        @staticmethod
-        def get_plugin_version() -> str:
-            return "4.1.0"
-
-    monkeypatch.setattr(upgrade_cmd, "get_cli_module", lambda: _FakeCli())
-
-    args = argparse.Namespace(
-        repo=str(repo),
-        repo_root=str(repo),
-        plugins_dir=str(plugins_dir),
-        home_dir=str(home_dir),
-        from_github=True,
-        auto_upgrade=False,
-        latest=False,
-        local_main=False,
-        ref="v4.1.0",
-        exact_tag=False,
-        verify_live_release=False,
-        dry_run=False,
-        check=False,
-        json=True,
-        skip_cul_binaries=True,
-        skip_native_binaries=False,
-        no_smartscripts=True,
+    args = _parse_upgrade_args(
+        [
+            "--repo", str(repo),
+            "--repo-root", str(repo),
+            "--plugins-dir", str(plugins_dir),
+            "--from-github",
+            "--ref", "v4.1.0",
+            "--mode", "copy",
+            "--json",
+            "--skip-cul-binaries",
+        ],
+        home_dir=home_dir,
     )
     rc = upgrade_cmd.cmd_upgrade(args)
-    capsys.readouterr()
-    assert rc == 0
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    payload = json.loads(out)
+    assert payload["native_binaries_refresh"] == "warn_offline_fallback"
+    assert len(harness["pip_calls"]) == 1
 
     receipt = read_activation_receipt(repo_root=repo, plugins_dir=plugins_dir)
     assert receipt is not None
@@ -2157,45 +2328,36 @@ def test_block_unverified_monotonic_guard_fails_closed(
         },
     )
 
-    cli_calls: list[argparse.Namespace] = []
+    harness = _install_real_cli_io_harness(
+        tmp_path,
+        monkeypatch,
+        home_dir=home_dir,
+        forbid_network=True,
+        forbid_pip=True,
+    )
     sync_calls: list[argparse.Namespace] = []
-
-    class _FakeCli:
-        @staticmethod
-        def cmd_upgrade(ns: argparse.Namespace) -> int:
-            cli_calls.append(ns)
-            return 0
-
-    monkeypatch.setattr(upgrade_cmd, "get_cli_module", lambda: _FakeCli())
     monkeypatch.setattr(
         upgrade_cells,
         "run_local_main_with_full_sync",
         lambda ns, **_kw: (sync_calls.append(ns) or {"ok": True, "rc": 0}),
     )
 
-    base_args = {
-        "repo": str(repo),
-        "repo_root": str(repo),
-        "plugins_dir": str(plugins_dir),
-        "home_dir": str(home_dir),
-        "from_github": True,
-        "auto_upgrade": False,
-        "latest": False,
-        "local_main": False,
-        "ref": "v9.9.9",
-        "exact_tag": False,
-        "verify_live_release": False,
-        "dry_run": False,
-        "check": False,
-        "skip_cul_binaries": True,
-        "skip_native_binaries": True,
-    }
+    base_argv = [
+        "--repo", str(repo),
+        "--repo-root", str(repo),
+        "--plugins-dir", str(plugins_dir),
+        "--from-github",
+        "--ref", "v9.9.9",
+        "--skip-cul-binaries",
+        "--skip-native-binaries",
+    ]
 
     # JSON mode
-    rc_json = upgrade_cmd.cmd_upgrade(argparse.Namespace(**base_args, json=True))
+    rc_json = upgrade_cmd.cmd_upgrade(_parse_upgrade_args([*base_argv, "--json"], home_dir=home_dir))
     out_json = capsys.readouterr().out
     assert rc_json == 1
-    assert cli_calls == []
+    assert harness["urlopen_calls"] == []
+    assert harness["pip_calls"] == []
     assert sync_calls == []
     payload = json.loads(out_json)
     assert payload["ok"] is False
@@ -2203,10 +2365,11 @@ def test_block_unverified_monotonic_guard_fails_closed(
     assert payload["changed"] is False
 
     # Text mode
-    rc_text = upgrade_cmd.cmd_upgrade(argparse.Namespace(**base_args, json=False))
+    rc_text = upgrade_cmd.cmd_upgrade(_parse_upgrade_args(base_argv, home_dir=home_dir))
     err_text = capsys.readouterr().err
     assert rc_text == 1
-    assert cli_calls == []
+    assert harness["urlopen_calls"] == []
+    assert harness["pip_calls"] == []
     assert sync_calls == []
     assert "block_unverified" in err_text
 
@@ -2252,35 +2415,28 @@ def test_text_mode_github_activation_does_not_leak_local_main_sha_without_lockfi
         },
     )
 
-    class _FakeCli:
-        @staticmethod
-        def cmd_upgrade(_ns: argparse.Namespace) -> int:
-            return 0
+    harness = _install_real_cli_io_harness(
+        tmp_path,
+        monkeypatch,
+        home_dir=home_dir,
+        commit_sha="d" * 40,
+    )
+    # Keep .ops/fractalpus.lock.json absent via public cli.cmd_upgrade boundary so
+    # upgrade_cmd's receipt fallback order is exercised without patching private helpers.
+    monkeypatch.setattr(harness["cli"], "cmd_upgrade", lambda _args: 0)
 
-        @staticmethod
-        def get_plugin_version() -> str:
-            return "4.1.0"
-
-    monkeypatch.setattr(upgrade_cmd, "get_cli_module", lambda: _FakeCli())
-
-    args = argparse.Namespace(
-        repo=str(repo),
-        repo_root=str(repo),
-        plugins_dir=str(plugins_dir),
-        home_dir=str(home_dir),
-        from_github=True,
-        auto_upgrade=False,
-        latest=False,
-        local_main=False,
-        ref="main",
-        exact_tag=False,
-        verify_live_release=False,
-        dry_run=False,
-        check=False,
-        json=False,
-        skip_cul_binaries=True,
-        skip_native_binaries=True,
-        no_smartscripts=True,
+    args = _parse_upgrade_args(
+        [
+            "--repo", str(repo),
+            "--repo-root", str(repo),
+            "--plugins-dir", str(plugins_dir),
+            "--from-github",
+            "--ref", "main",
+            "--mode", "copy",
+            "--skip-cul-binaries",
+            "--skip-native-binaries",
+        ],
+        home_dir=home_dir,
     )
     rc = upgrade_cmd.cmd_upgrade(args)
     capsys.readouterr()
@@ -2322,83 +2478,51 @@ def test_non_git_downstream_from_github_sequence_and_force_reinstall(
     )
 
     current_sha = {"value": "a" * 40}
-    seen_force: list[bool] = []
-    seen_shas: list[str] = []
-
-    class _FakeCli:
-        DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
-
-        @staticmethod
-        def _resolve_github_ref(_repo_slug: str, _ref: str, timeout: int = 10) -> dict[str, Any]:
-            _ = timeout
-            return {"ok": True, "commit_sha": current_sha["value"]}
-
-        @staticmethod
-        def cmd_upgrade(ns: argparse.Namespace) -> int:
-            sha = current_sha["value"]
-            force_flag = bool(getattr(ns, "force", False))
-            force_reinstall = force_flag or (sha not in seen_shas)
-            seen_shas.append(sha)
-            seen_force.append(force_reinstall)
-            print(
-                json.dumps(
-                    {
-                        "status": "upgraded",
-                        "installed_version": "4.1.0",
-                        "pip": {"force_reinstall": force_reinstall},
-                        "plugin_refresh": {"ok": True},
-                    }
-                )
-            )
-            return 0
-
-        @staticmethod
-        def get_plugin_version() -> str:
-            return "4.1.0"
-
-    monkeypatch.setattr(upgrade_cmd, "get_cli_module", lambda: _FakeCli())
+    harness = _install_real_cli_io_harness(
+        tmp_path,
+        monkeypatch,
+        home_dir=home_dir,
+        commit_sha=lambda: current_sha["value"],
+    )
 
     def _run_step(*, force: bool = False) -> dict[str, Any]:
-        ns = argparse.Namespace(
-            repo=str(repo),
-            repo_root=str(repo),
-            plugins_dir=str(plugins_dir),
-            home_dir=str(home_dir),
-            from_github=True,
-            auto_upgrade=False,
-            latest=False,
-            local_main=False,
-            ref="main",
-            force=force,
-            exact_tag=False,
-            verify_live_release=False,
-            dry_run=False,
-            check=False,
-            json=True,
-            skip_cul_binaries=True,
-            skip_native_binaries=True,
-            no_smartscripts=True,
-        )
-        rc = upgrade_cmd.cmd_upgrade(ns)
+        argv = [
+            "--repo", str(repo),
+            "--repo-root", str(repo),
+            "--plugins-dir", str(plugins_dir),
+            "--from-github",
+            "--ref", "main",
+            "--mode", "copy",
+            "--json",
+            "--skip-cul-binaries",
+            "--skip-native-binaries",
+        ]
+        if force:
+            argv.append("--force")
+        rc = upgrade_cmd.cmd_upgrade(_parse_upgrade_args(argv, home_dir=home_dir))
         out = capsys.readouterr().out
         assert rc == 0, out
         return json.loads(out)
 
     p1 = _run_step(force=False)
     assert p1["pip"]["force_reinstall"] is True
+    assert "--force-reinstall" in harness["pip_calls"][0]
     receipt1 = read_activation_receipt(repo_root=repo, plugins_dir=plugins_dir)
     assert receipt1 is not None and receipt1["activated_commit_sha"] == "a" * 40
 
     p2 = _run_step(force=False)
     assert p2["pip"]["force_reinstall"] is False
+    assert "--force-reinstall" not in harness["pip_calls"][1]
 
     p3 = _run_step(force=True)
     assert p3["pip"]["force_reinstall"] is True
+    assert "--force-reinstall" in harness["pip_calls"][2]
 
     current_sha["value"] = "b" * 40
     p4 = _run_step(force=False)
     assert p4["pip"]["force_reinstall"] is True
+    assert "--force-reinstall" in harness["pip_calls"][3]
     receipt4 = read_activation_receipt(repo_root=repo, plugins_dir=plugins_dir)
     assert receipt4 is not None and receipt4["activated_commit_sha"] == "b" * 40
-    assert seen_force == [True, False, True, True]
+    assert ["--force-reinstall" in cmd for cmd in harness["pip_calls"]] == [True, False, True, True]
 

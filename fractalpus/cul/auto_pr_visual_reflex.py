@@ -643,9 +643,13 @@ def _render_deterministic_fallback_png(
     width: int = 512,
     height: int = 512,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Produce a deterministic non-blank PNG when Playwright/Chromium is unavailable."""
+    """Rasterize SVG assets deterministically when Playwright/Chromium is unavailable.
+
+    Raises ``RuntimeError`` for non-SVG files rather than fabricating placeholder
+    colored-stripe images.
+    """
+    del theme
     ext = Path(rel_posix).suffix.lower()
-    bg = _DARK_BG_RGB if theme == "dark" else _LIGHT_BG_RGB
     if ext == ".svg":
         sw, sh, srgb = rasterize_svg_to_rgb(text, default_width=width, default_height=height)
         png_bytes = encode_png_rgb(sw, sh, srgb)
@@ -661,40 +665,7 @@ def _render_deterministic_fallback_png(
         }
         return png_bytes, dom_info
 
-    # Non-SVG deterministic preview card
-    buf = bytearray(bg * (width * height))
-    accent = (88, 166, 255) if theme == "dark" else (9, 105, 218)
-    bar_h = min(40, max(8, height // 12))
-    for y in range(bar_h):
-        row_off = y * width * 3
-        for x in range(width):
-            off = row_off + x * 3
-            buf[off : off + 3] = bytes(accent)
-    stripe = (48, 54, 61) if theme == "dark" else (208, 215, 222)
-    lines = max(3, min(16, len(text.splitlines())))
-    for idx in range(lines):
-        y0 = bar_h + 20 + idx * 24
-        if y0 + 8 >= height:
-            break
-        line_w = max(48, min(width - 48, 120 + ((idx * 53) % max(60, width - 160))))
-        for y in range(y0, y0 + 8):
-            row_off = y * width * 3
-            for x in range(24, 24 + line_w):
-                off = row_off + x * 3
-                buf[off : off + 3] = bytes(stripe)
-
-    png_bytes = encode_png_rgb(width, height, bytes(buf))
-    dom_info = {
-        "clientWidth": width,
-        "scrollWidth": width,
-        "horizontalOverflowPx": 0,
-        "rootWidth": width,
-        "rootHeight": height,
-        "svgBbox": None,
-        "clippedTexts": [],
-        "hasRenderableContent": True,
-    }
-    return png_bytes, dom_info
+    raise RuntimeError(f"non_svg_render_unavailable:{ext or 'unknown'}")
 
 
 def _compute_luma_variance(png_bytes: bytes) -> tuple[float, int, int, bytes]:
@@ -789,6 +760,21 @@ class _DualThemeRenderer:
             self.close()
             return None
 
+    @staticmethod
+    def _failed_render_dom(reason: str) -> dict[str, Any]:
+        return {
+            "clientWidth": 0,
+            "scrollWidth": 0,
+            "horizontalOverflowPx": 0,
+            "rootWidth": 0,
+            "rootHeight": 0,
+            "svgBbox": None,
+            "clippedTexts": [],
+            "hasRenderableContent": False,
+            "renderFailed": True,
+            "renderError": reason,
+        }
+
     def render(
         self,
         *,
@@ -802,10 +788,14 @@ class _DualThemeRenderer:
     ) -> tuple[bytes, dict[str, Any], str]:
         browser = self._ensure_browser()
         if browser is None:
-            png_bytes, dom_info = _render_deterministic_fallback_png(
-                rel_posix, file_text, theme=theme
-            )
-            return png_bytes, dom_info, "raster_fallback"
+            try:
+                png_bytes, dom_info = _render_deterministic_fallback_png(
+                    rel_posix, file_text, theme=theme
+                )
+                return png_bytes, dom_info, "raster_fallback"
+            except Exception as fb_exc:
+                reason = redact_error_summary(f"{type(fb_exc).__name__}: {fb_exc}")
+                return b"", self._failed_render_dom(reason), "render_failed"
 
         context = None
         try:
@@ -827,10 +817,14 @@ class _DualThemeRenderer:
             return bytes(png_bytes), dict(dom_info), "playwright_chromium"
         except Exception as exc:
             self.fallback_reason = redact_error_summary(f"{type(exc).__name__}: {exc}")
-            png_bytes, dom_info = _render_deterministic_fallback_png(
-                rel_posix, file_text, theme=theme
-            )
-            return png_bytes, dom_info, "raster_fallback"
+            try:
+                png_bytes, dom_info = _render_deterministic_fallback_png(
+                    rel_posix, file_text, theme=theme
+                )
+                return png_bytes, dom_info, "raster_fallback"
+            except Exception as fb_exc:
+                reason = redact_error_summary(f"{type(fb_exc).__name__}: {fb_exc}")
+                return b"", self._failed_render_dom(reason), "render_failed"
         finally:
             if context is not None:
                 try:
@@ -972,6 +966,7 @@ def _run_jev_vision_for_file(
             assets=assets,
             enable_images=True,
             caller_scope="fractalpus.cul.auto_pr_visual_reflex",
+            capture_provenance="repo_static_asset",
             receipt_ledger_path=receipts_path,
             emit_receipt=True,
             timeout_s=20.0,
@@ -1164,13 +1159,21 @@ def format_pr_comment_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _has_jev_credentials() -> bool:
+    return bool(
+        (os.environ.get("JEV_API_KEY") or "").strip()
+        or (os.environ.get("TYPESAFE_API_KEY") or "").strip()
+        or (os.environ.get("OPENROUTER_API_KEY") or "").strip()
+    )
+
+
 def run_auto_pr_visual_reflex(
     *,
     repo_root: str | Path = ".",
     base_ref: str = "origin/main",
     head_ref: str = "HEAD",
     explicit_files: Sequence[str] | None = None,
-    live: bool = False,
+    live: bool | None = None,
     offline: bool = False,
     screenshots_dir: str | Path | None = None,
     outcomes_path: str | Path | None = None,
@@ -1183,6 +1186,15 @@ def run_auto_pr_visual_reflex(
     t_start = time.perf_counter()
     root = Path(repo_root).resolve()
     ts_utc = datetime.now(timezone.utc).isoformat()
+    effective_live = (
+        False
+        if offline
+        else (
+            bool(live)
+            if live is not None
+            else (_has_jev_credentials() or ask_pack_fn is not None)
+        )
+    )
     changed_files = detect_changed_visual_files(
         root,
         base_ref=base_ref,
@@ -1239,7 +1251,8 @@ def run_auto_pr_visual_reflex(
     all_warnings: list[str] = []
     total_cost_usd = 0.0
     any_jev_live = False
-    all_live_verified = True if (live and not offline) else False
+    any_render_failed = False
+    all_live_verified = True if (effective_live and not offline) else False
     renderers_used: set[str] = set()
 
     try:
@@ -1370,10 +1383,18 @@ def run_auto_pr_visual_reflex(
             renderers_used.add(dark_backend)
             renderers_used.add(light_backend)
             file_renderer = dark_backend if dark_backend == light_backend else f"{dark_backend}+{light_backend}"
+            file_render_failed = (
+                dark_backend == "render_failed"
+                or light_backend == "render_failed"
+                or bool(dark_dom.get("renderFailed"))
+                or bool(light_dom.get("renderFailed"))
+            )
+            if file_render_failed:
+                any_render_failed = True
 
             # Persist screenshots if requested
             shot_paths: dict[str, str] = {}
-            if shots_dir is not None:
+            if shots_dir is not None and dark_png and light_png:
                 stem = _safe_file_stem(rel_posix)
                 dark_path = shots_dir / f"{stem}_dark.png"
                 light_path = shots_dir / f"{stem}_light.png"
@@ -1391,6 +1412,10 @@ def run_auto_pr_visual_reflex(
                 ("dark", dark_png, dark_dom),
                 ("light", light_png, light_dom),
             ):
+                if dom_info.get("renderFailed") or not png_bytes:
+                    err_reason = dom_info.get("renderError") or renderer.fallback_reason or "render_unavailable"
+                    file_blocking.append(f"render_failed:{theme_name}:{err_reason}")
+                    continue
                 if float(dom_info.get("rootWidth", 0)) <= 0 or float(dom_info.get("rootHeight", 0)) <= 0:
                     file_blocking.append(f"zero_bounding_box:{theme_name}")
                 ov_px = float(dom_info.get("horizontalOverflowPx", 0))
@@ -1420,7 +1445,25 @@ def run_auto_pr_visual_reflex(
                     )
 
             # Optional live Jev-1.16.0 vision QA
-            if live and not offline:
+            if file_render_failed:
+                all_live_verified = False
+                jev_result = {
+                    "jev_vision_live": False,
+                    "live_verified": False,
+                    "evidence_class": "render_failed",
+                    "status": "render_failed",
+                    "call_id": None,
+                    "answered_model": None,
+                    "latency_ms": 0,
+                    "image_digests": [],
+                    "receipt_verified": False,
+                    "cost_usd_est": 0.0,
+                    "fallback_reason": "render_failed",
+                    "answers": {},
+                    "blocking_findings": [],
+                    "warnings": [],
+                }
+            elif effective_live and not offline:
                 jev_result = _run_jev_vision_for_file(
                     rel_posix=rel_posix,
                     dark_png=dark_png,
@@ -1440,7 +1483,7 @@ def run_auto_pr_visual_reflex(
                     all_live_verified = False
                     fb = jev_result.get("fallback_reason") or "unavailable"
                     file_warnings.append(f"jev_live_fallback:{fb}")
-            elif live and offline:
+            elif live is True and offline:
                 all_live_verified = False
                 file_warnings.append("jev_live_skipped_offline")
                 jev_result = {
@@ -1516,6 +1559,7 @@ def run_auto_pr_visual_reflex(
                     "warnings": file_warnings,
                     "tier0_findings": tier0_findings,
                     "renderer": file_renderer,
+                    "render_failed": file_render_failed,
                     "screenshots": shot_paths,
                     "dom": {"dark": dark_dom, "light": light_dom},
                     "light_canvas_luminance": light_luma,
@@ -1541,7 +1585,12 @@ def run_auto_pr_visual_reflex(
         if len(renderers_used) == 1
         else ("+".join(sorted(renderers_used)) if renderers_used else "none")
     )
-    evidence_class = "jev_vision_live" if any_jev_live else "local_deterministic"
+    if any_jev_live and not any_render_failed:
+        evidence_class = "jev_vision_live"
+    elif any_render_failed:
+        evidence_class = "render_failed"
+    else:
+        evidence_class = "local_deterministic"
     elapsed_ms = int(round((time.perf_counter() - t_start) * 1000))
 
     report = {
@@ -1555,10 +1604,11 @@ def run_auto_pr_visual_reflex(
         "blocking_findings": all_blocking,
         "warnings": all_warnings,
         "cost_usd": round(total_cost_usd, 8),
-        "live_verified": bool(any_jev_live and all_live_verified),
+        "live_verified": bool(any_jev_live and all_live_verified and not any_render_failed),
         "jev_vision_live": any_jev_live,
         "evidence_class": evidence_class,
         "renderer": overall_renderer,
+        "render_failed": any_render_failed,
         "renderer_fallback_reason": renderer.fallback_reason,
         "strict": bool(strict),
         "elapsed_ms": elapsed_ms,
@@ -1574,7 +1624,7 @@ def run_auto_pr_visual_reflex(
         before=f"files:{len(changed_files)}",
         after=f"verdict:{overall_verdict}",
         receipt_id=f"reflex:{overall_verdict}:{len(changed_files)}",
-        effective=True,
+        effective=not any_render_failed,
         ops_dir=None,
         detail={
             "verdict": overall_verdict,
@@ -1583,6 +1633,7 @@ def run_auto_pr_visual_reflex(
             "warnings_count": len(all_warnings),
             "jev_vision_live": bool(any_jev_live),
             "renderer": overall_renderer,
+            "render_failed": any_render_failed,
         },
     )
     return report

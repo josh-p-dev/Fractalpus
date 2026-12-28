@@ -79,12 +79,67 @@ _ANTIGRAVITY_KEYS = frozenset({
     "toolCall",
     "toolResult",
     "conversationId",
+    "cascadeId",
+    "cascade_id",
+    "trajectoryId",
+    "trajectory_id",
     "workspacePaths",
     "transcriptPath",
     "artifactDirectoryPath",
     "terminationBehavior",
     "injectSteps",
 })
+
+_CID_PAYLOAD_KEYS: tuple[str, ...] = (
+    "conversationId",
+    "conversation_id",
+    "cascadeId",
+    "cascade_id",
+    "trajectoryId",
+    "trajectory_id",
+    "sessionId",
+    "session_id",
+    "composer_id",
+    "chatId",
+    "chat_id",
+    "threadId",
+    "thread_id",
+)
+
+_CID_ENV_VARS: tuple[str, ...] = (
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "FRACTALPUS_CONVERSATION_ID",
+    "CLAUDE_SESSION_ID",
+    "CODEX_SESSION_ID",
+)
+
+_BRAIN_CID_PATH_RE = re.compile(r"[/\\]brain[/\\]([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:[/\\]|$)")
+
+
+def _extract_cid_from_payload(raw: dict[str, Any]) -> str:
+    """Extract conversation/session/cascade/trajectory ID across all harness payload shapes."""
+    for key in _CID_PAYLOAD_KEYS:
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for container_key in ("metadata", "context", "conversation", "session"):
+        sub = raw.get(container_key)
+        if isinstance(sub, dict):
+            for key in _CID_PAYLOAD_KEYS + ("id",):
+                val = sub.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    for path_key in ("artifactDirectoryPath", "artifact_dir", "transcriptPath", "transcript_path"):
+        pval = raw.get(path_key)
+        if isinstance(pval, str) and pval.strip():
+            m = _BRAIN_CID_PATH_RE.search(pval)
+            if m:
+                return m.group(1)
+    for env_key in _CID_ENV_VARS:
+        ev = os.environ.get(env_key, "").strip()
+        if ev:
+            return ev
+    return ""
 
 _CURSOR_KEYS = frozenset({
     "cursor_version",
@@ -349,13 +404,10 @@ def parse_hook_event(payload: dict[str, Any], default_event: str | None = None) 
             tool_output = tool_result_obj
 
     # Identifiers & paths
-    conversation_id = str(
-        raw.get("conversationId")
-        or raw.get("conversation_id")
-        or raw.get("composer_id")
-        or ""
-    )
+    conversation_id = _extract_cid_from_payload(raw)
     session_id = str(raw.get("sessionId") or raw.get("session_id") or "")
+    if not session_id and conversation_id:
+        session_id = conversation_id
 
     workspace_paths: list[str] = []
     for key in ("workspacePaths", "workspace_paths", "workspace_roots"):

@@ -14,7 +14,14 @@ from typing import Any
 
 import pytest
 
+from benchmarks.rsi.coevolution_forge import (
+    AnchoredCoevolutionForge,
+    AnchorOracleSpec,
+    ForgeConfig,
+)
+from fractalpus.eval_firewall import sha256_canonical
 from fractalpus.octopus_ledger.emitter import read_ledger_events, record_organ_activation
+from fractalpus.stigmergic_bus_bridge import CalibratedMegaMReport
 from fractalpus.rsi import (
     _io,
     adapter,
@@ -1024,11 +1031,156 @@ def test_loop_meta_rsi_run_cycle(
         event_name="rsi.loop.cycle_completed",
         provenance="live_execution",
     )
-    # Without mocking private helpers or modifying loop.py, Lane A reports
-    # AnchoredCoevolutionForgeError in this isolated environment, so the cycle
-    # truthfully records INVOKED (not EFFECTIVE) rather than inflating credit.
-    assert report.rollback_trigger is True
+    assert report.lane_a_backend == "AnchoredCoevolutionForge"
+    assert report.lane_b_backend == "run_calibrated_mega_m_benchmark"
+    assert report.lane_b_score > 0.0
+    assert report.rollback_trigger is False
+    expected_oracle_sha = sha256_canonical(
+        {"oracle_id": "cycle-wn1-03-anchor", "seed": cfg.seed}
+    )
+    assert report.oracle_sha256 == expected_oracle_sha
+    assert report.oracle_sha256 != report.baseline_sha256
+    assert report.oracle_sha256 != report.candidate_sha256
+    # Because scientist_verdict is INCONCLUSIVE, loop.run_cycle truthfully
+    # records INVOKED rather than inflating credit to EFFECTIVE.
     assert report.scientist_verdict == "INCONCLUSIVE"
+    assert inv_row["detail"]["decision_effect_state"] == "INVOKED"
+    assert not _matching_pairs(
+        events,
+        organ="fractalpus.rsi.loop",
+        surface="stop",
+        event_name="rsi.loop.cycle_completed",
+        provenance="live_execution",
+    )
+
+
+def test_loop_no_jev_default_false_and_real_harvested_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ops_dir = _setup_ops(tmp_path, monkeypatch)
+    assert loop.MetaRSIConfig().no_jev is False
+
+    (ops_dir / "routing_ledger.jsonl").write_text(
+        json.dumps({"route": "l2", "status": "ok"}) + "\n", encoding="utf-8"
+    )
+    (ops_dir / "cognitive_traces.jsonl").write_text(
+        json.dumps({"trace_id": "t-err-1", "status": "error", "error": "timeout"}) + "\n",
+        encoding="utf-8",
+    )
+
+    res = loop.run_cycle(ops_dir=ops_dir, repo_root=tmp_path, wave_id="w1-06-harvest")
+    assert res["report"]["mined_signal_count"] >= 1
+    assert res["lane_a_backend"] == "AnchoredCoevolutionForge"
+    assert res["lane_b_backend"] == "run_calibrated_mega_m_benchmark"
+    assert res["report"]["lane_b_score"] > 0.0
+    assert res["degraded"] is False
+    assert res["report"]["oracle_sha256"] != res["report"]["baseline_sha256"]
+
+
+def test_loop_distinct_policies_and_oracle_digest_separation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ops_dir = _setup_ops(tmp_path, monkeypatch)
+    forge_cfg = ForgeConfig(generations=1, population_size=4, seed=42)
+    pol_lo = {"max_depth": 1, "max_iterations": 1}
+    pol_hi = {"max_depth": 5, "max_iterations": 96}
+
+    # Oracle digest cannot be forged with a policy digest.
+    forged_spec = AnchorOracleSpec(
+        oracle_id="forge-anchor-check",
+        sha256_digest=loop.compute_policy_sha256(pol_hi),
+    )
+    with pytest.raises(ValueError, match="sha256_digest mismatch"):
+        AnchoredCoevolutionForge(forge_cfg, oracle_spec=forged_spec, policy=pol_hi)
+
+    # Distinct policies share identical oracle_sha256, record distinct policy_sha256,
+    # and produce genuinely distinguishable holdout pass rates on depth-2 tasks.
+    f_lo = AnchoredCoevolutionForge(forge_cfg, policy=pol_lo)
+    f_hi = AnchoredCoevolutionForge(forge_cfg, policy=pol_hi)
+    assert f_lo.oracle_spec.sha256_digest == f_hi.oracle_spec.sha256_digest
+    assert f_lo.policy_sha256 != f_hi.policy_sha256
+
+    f_lo._forge._difficulty = 2
+    f_hi._forge._difficulty = 2
+    tasks = f_lo._forge._build_tasks(100, 12, record_seen=False)
+    out_lo = f_lo.evaluate_holdout(tasks)
+    out_hi = f_hi.evaluate_holdout(tasks)
+    assert sum(out_hi) > sum(out_lo)
+
+    # Two MetaRSILoop runs with distinct baseline_policy dicts produce distinct
+    # baseline/candidate/provenance digests while sharing the exact same oracle_sha256.
+    cfg = loop.MetaRSIConfig(
+        cycle_id="cycle-policy-sep",
+        forge_generations=1,
+        forge_population_size=2,
+        seed=42,
+    )
+    loop_a = loop.MetaRSILoop(baseline_policy=pol_lo, config=cfg, ops_dir=ops_dir)
+    loop_b = loop.MetaRSILoop(baseline_policy=pol_hi, config=cfg, ops_dir=ops_dir)
+    rep_a = loop_a.run_cycle(telemetry_records=[], dry_run=True)
+    rep_b = loop_b.run_cycle(telemetry_records=[], dry_run=True)
+
+    assert rep_a.oracle_sha256 == rep_b.oracle_sha256
+    assert rep_a.baseline_sha256 != rep_b.baseline_sha256
+    assert rep_a.candidate_sha256 != rep_b.candidate_sha256
+    assert rep_a.provenance_sha256 != rep_b.provenance_sha256
+
+
+def test_loop_lane_b_aligns_with_calibrated_mega_m_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ops_dir = _setup_ops(tmp_path, monkeypatch)
+    fake_report = CalibratedMegaMReport(
+        mode="deterministic_calibrated",
+        honesty_label="unit_verified",
+        n_tasks=40,
+        baseline_solve_rate=0.5,
+        stigmergic_solve_rate=0.725,
+        calibration_in_band=True,
+        baseline_mean_cost=500.0,
+        stigmergic_mean_cost=425.0,
+        cost_reduction=0.15,
+        cost_p_value=0.01,
+        mcnemar_accuracy_p=0.5,
+        accuracy_preserved=True,
+        verdict="MEASURED_BENEFIT",
+        trace_jit_hits=10,
+        profiler_budget_blocks=2,
+    )
+    monkeypatch.setattr(loop, "run_calibrated_mega_m_benchmark", lambda _cfg: fake_report)
+
+    rsi_loop = loop.MetaRSILoop(config=loop.MetaRSIConfig(cycle_id="lane-b-align"), ops_dir=ops_dir)
+    assert rsi_loop._run_lane_b({}) == (
+        "run_calibrated_mega_m_benchmark",
+        0.725,
+        "MEASURED_BENEFIT",
+        True,
+    )
+
+
+def test_loop_run_cycle_reports_degraded_backend_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ops_dir = _setup_ops(tmp_path, monkeypatch)
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(loop, "AnchoredCoevolutionForge", _boom)
+
+    res = loop.run_cycle(ops_dir=ops_dir, repo_root=tmp_path, wave_id="w1-06-err")
+    assert res["degraded"] is True
+    assert res["lane_a_backend"] == "AnchoredCoevolutionForgeError"
+    assert res["status"] == "degraded_backend_error"
+
+    events = read_ledger_events(ops_dir=ops_dir)
+    inv_row = _assert_has_invoked(
+        events,
+        organ="fractalpus.rsi.loop",
+        surface="stop",
+        event_name="rsi.loop.cycle_completed",
+        provenance="live_execution",
+    )
     assert inv_row["detail"]["decision_effect_state"] == "INVOKED"
     assert not _matching_pairs(
         events,

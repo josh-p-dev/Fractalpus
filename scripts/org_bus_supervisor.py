@@ -146,7 +146,7 @@ def resolve_l0_rotation_continuity(
     explicit_goal: bool | str | None = None,
     load_config_fn: Any = None,
 ) -> dict[str, Any]:
-    """Resolve and validate authoritative L0 model (e.g. ``gemini-4-carbon-high``) and active ``/goal`` directive."""
+    """Resolve and validate authoritative L0 model (e.g. ``gemini-4-neon-xhigh``) and active ``/goal`` directive."""
     root_path = pathlib.Path(repo_root).resolve()
     anchored_ops = _resolve_anchored_ops_dir(root_path, ops_dir)
     cl = _load_sibling_module("config_loader")

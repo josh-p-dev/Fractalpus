@@ -361,10 +361,14 @@ def translate_text(
     base["engine"] = _ENGINE_DETERMINISTIC
     if not deterministic and (text or "").strip():
         llm_out = _call_openrouter_yin_yang(
-            f"Rewrite this engineering text using a {key} metaphor in {chosen_style} style:\n\n{base['translated_text']}",
-            system_prompt="You are a witty, clear technical communicator. Keep it accurate and jargon-free.",
+            f"Rewrite this engineering text using a {key} metaphor in {chosen_style} style, "
+            f"preserving the translated metaphor terms:\n\n{base['translated_text']}",
+            system_prompt="You are a witty, clear technical communicator. Keep it accurate, jargon-free, and preserve metaphor terms.",
         )
         if llm_out:
+            glossary = METAPHOR_PACKS[key]["glossary"]
+            for term, human in sorted(glossary.items(), key=lambda kv: -len(kv[0])):
+                llm_out = re.sub(rf"\b{re.escape(term)}\b", human, llm_out, flags=re.IGNORECASE)
             base["translated_text"] = llm_out
             base["translated_jargon_score"] = _score_fallback(llm_out)["jargon_score"]
             base["engine"] = _ENGINE_YIN_YANG
@@ -421,21 +425,51 @@ def build_dialogue(
         }
 
     base["engine"] = _ENGINE_DETERMINISTIC
-    if "markdown" not in base:
-        fallback_md = str(base.get("script") or base.get("dialogue") or "").strip()
-        if fallback_md:
-            base["markdown"] = fallback_md + "\n"
-        else:
-            base["markdown"] = f"## Chapter 1: Plain-English Walkthrough\n\n**{host_a}:** {text}\n"
+
+    # Default-ON dyadic showrunner wiring: Maya = a_1, Leo = a_2 = +-+-+ (a_1 -> a_2 closure)
+    from fractalpus.humanizer.dyadic_showrunner import (
+        compile_host_personas,
+        run_dyadic_showrunner_act,
+    )
+
+    host_personas = compile_host_personas(host_a, host_b)
+    raw_turns = list(base.get("turns") or [])
+    closed_turns, dyadic_receipt = run_dyadic_showrunner_act(
+        raw_turns,
+        source_text=text,
+        host_a=host_a,
+        host_b=host_b,
+    )
+    base["turns"] = closed_turns
+    base["dyadic_personas"] = host_personas
+    base["dyadic_receipt"] = dyadic_receipt.to_dict()
+    base["final_responder"] = dyadic_receipt.final_responder
+    base["a2_pole_code"] = dyadic_receipt.a2_pole_code
+
+    md_lines = ["## Chapter 1: Plain-English Walkthrough", ""]
+    for turn in closed_turns:
+        md_lines.append(f"**{turn['speaker']}:** {turn['text']}")
+        md_lines.append("")
+    if "markdown" not in base or base.get("backend") == "python_fallback":
+        base["markdown"] = "\n".join(md_lines).strip() + "\n"
     if not deterministic and (text or "").strip():
         llm_md = _call_openrouter_yin_yang(
-            f"Turn this into lively two-host podcast banter between **{host_a}:** and **{host_b}:** "
-            f"using a {key} metaphor:\n\n{base['markdown']}",
-            system_prompt="Return markdown with '## Chapter 1:' heading and '**Host:**' lines.",
+            f"Turn this into lively two-host podcast banter between **{host_a}:** (a_1, MUST speak first) and "
+            f"**{host_b}:** (a_2, MUST speak last and close every act) using a {key} metaphor:\n\n{base['markdown']}",
+            system_prompt=(
+                f"{host_personas['a1_prompt']}\n\n{host_personas['a2_prompt']}\n\n"
+                "Return markdown with '## Chapter 1:' heading and '**Host:**' lines starting with "
+                f"**{host_a}:** and ending with **{host_b}:**."
+            ),
         )
-        if llm_md and f"**{host_a}:**" in llm_md:
-            base["markdown"] = llm_md.strip() + "\n"
-            base["engine"] = _ENGINE_YIN_YANG
+        if llm_md:
+            llm_speakers = [
+                s.strip()
+                for s in re.findall(r"^\*\*([^*:]+):\*\*", llm_md, flags=re.MULTILINE)
+            ]
+            if llm_speakers and llm_speakers[0] == host_a and llm_speakers[-1] == host_b:
+                base["markdown"] = llm_md.strip() + "\n"
+                base["engine"] = _ENGINE_YIN_YANG
     return base
 
 

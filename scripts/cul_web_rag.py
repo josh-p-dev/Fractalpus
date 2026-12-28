@@ -46,7 +46,18 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 _scout = load_sibling_module("cul_research_scout", base_dir=_SCRIPTS_DIR)
 _jev = load_sibling_module("cul_jev_parser", base_dir=_SCRIPTS_DIR)
 
-JEV_HOSTED_MODEL_ID = "jev-1.16.0"
+def _resolve_jev_model_id() -> str:
+    try:
+        cfg_mod = load_sibling_module("config_loader", base_dir=_SCRIPTS_DIR)
+        slug = getattr(cfg_mod, "MODEL_SLUG_JEV_1_16_0", None)
+        if isinstance(slug, str) and slug.strip():
+            return slug.strip()
+    except Exception:
+        pass
+    return "jev-1.16.0"
+
+
+JEV_HOSTED_MODEL_ID = _resolve_jev_model_id()
 UNTRUSTED_WEB_CONTENT_START = "[UNTRUSTED_WEB_CONTENT]"
 UNTRUSTED_WEB_CONTENT_END = "[/UNTRUSTED_WEB_CONTENT]"
 
@@ -1014,8 +1025,8 @@ def run_web_rag(
     urls: list[str] | None = None,
     *,
     urls_file: str | Path | None = None,
-    scout_mode: str = "mock",
-    jev_live: bool = False,
+    scout_mode: str = "auto",
+    jev_live: bool | None = None,
     min_score: float = 0.25,
     max_total_chars: int = _DEFAULT_MAX_TOTAL_CHARS,
     browser_path: str = "",
@@ -1392,7 +1403,7 @@ def _route_urls_batch_safe(
     *,
     query: str,
     scout_mode: str,
-    jev_live: bool,
+    jev_live: bool | None,
     prefer_ghost_hands: bool,
     max_concurrency: int | None,
     max_per_domain: int | None,
@@ -1477,7 +1488,7 @@ def _score_capsules_safe(
     capsules: Sequence[Mapping[str, Any]],
     query: str,
     *,
-    jev_live: bool,
+    jev_live: bool | None,
     fail_closed_on_jev_error: bool,
     min_score: float,
     jev_fn: Callable[..., Any] | None,
@@ -1694,9 +1705,9 @@ def run_sota_prior_art_research(
     urls: list[str] | None = None,
     *,
     urls_file: str | Path | None = None,
-    scout_mode: str = "mock",
+    scout_mode: str = "auto",
     prefer_ghost_hands: bool = False,
-    jev_live: bool = False,
+    jev_live: bool | None = None,
     fail_closed_on_jev_error: bool = False,
     min_score: float = 0.25,
     max_total_chars: int = _DEFAULT_MAX_TOTAL_CHARS,
@@ -2144,13 +2155,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--scout-mode",
         choices=("mock", "live", "auto", "http", "ghost_hands"),
-        default="mock",
-        help="Scout mode: mock (default, offline), live, auto, http, or ghost_hands.",
+        default="auto",
+        help="Scout mode: auto (default), mock, live, http, or ghost_hands.",
     )
     parser.add_argument(
         "--jev-live",
-        action="store_true",
-        help="Enable hosted jev-1.16.0 API calls (fails closed if API key/service unavailable).",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable hosted jev-1.16.0 API calls (default: auto based on credentials).",
     )
     parser.add_argument(
         "--min-score",
@@ -2263,7 +2275,7 @@ def main(argv: list[str] | None = None) -> int:
                 scout_mode=args.scout_mode,
                 prefer_ghost_hands=args.prefer_ghost_hands,
                 jev_live=args.jev_live,
-                fail_closed_on_jev_error=bool(args.jev_live),
+                fail_closed_on_jev_error=bool(args.jev_live is True),
                 min_score=args.min_score,
                 max_total_chars=args.max_total_chars,
                 max_concurrency=max_concurrency,

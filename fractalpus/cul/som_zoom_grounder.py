@@ -806,9 +806,17 @@ def _default_hosted_jev_client(
     zoom_depth: int,
     model_id: str,
     endpoint: str,
+    capture_provenance: str = "isolated_hdesk_hwnd",
 ) -> dict[str, Any]:
     """Invoke hosted ``jev-1.16.0`` Vision via ``fractalpus.jev_adapter.ask_pack``."""
     from fractalpus.jev_adapter import ask_pack
+    from fractalpus.jev_cells import ALLOWED_CAPTURE_PROVENANCES
+
+    if capture_provenance not in ALLOWED_CAPTURE_PROVENANCES:
+        raise ValueError(
+            f"capture_provenance must be one of {sorted(ALLOWED_CAPTURE_PROVENANCES)}, "
+            f"got {capture_provenance!r}"
+        )
 
     mark_ids = [c.mark_id for c in candidates]
     marks_summary = [
@@ -858,6 +866,7 @@ def _default_hosted_jev_client(
         assets=assets,
         enable_images=True,
         caller_scope="cul.som_zoom_grounder",
+        capture_provenance=capture_provenance,
     )
     ans = getattr(decision, "answer", None)
     if not isinstance(ans, Mapping):
@@ -984,6 +993,7 @@ class SomZoomGrounder:
         model_id: str = HOSTED_JEV_MODEL_ID,
         endpoint: str = HOSTED_JEV_ENDPOINT,
         force_stdlib: bool = False,
+        capture_provenance: str = "isolated_hdesk_hwnd",
     ) -> None:
         self.vision_client = vision_client
         self.budget = budget if budget is not None else VisionSearchBudget()
@@ -1001,6 +1011,7 @@ class SomZoomGrounder:
         self.model_id = model_id
         self.endpoint = endpoint
         self.force_stdlib = bool(force_stdlib)
+        self.capture_provenance = capture_provenance
 
     def _hosted_available(self, use_hosted_jev: bool | None) -> bool:
         if use_hosted_jev is False:
@@ -1036,17 +1047,30 @@ class SomZoomGrounder:
         *,
         stage: str,
         zoom_depth: int,
+        capture_provenance: str | None = None,
     ) -> dict[str, Any]:
-        fn = self.vision_client if self.vision_client is not None else _default_hosted_jev_client
-        raw = fn(
-            overlay_png=overlay_png,
-            query=query,
-            candidates=list(candidates),
-            stage=stage,
-            zoom_depth=zoom_depth,
-            model_id=self.model_id,
-            endpoint=self.endpoint,
-        )
+        eff_prov = capture_provenance if capture_provenance is not None else self.capture_provenance
+        if self.vision_client is not None:
+            raw = self.vision_client(
+                overlay_png=overlay_png,
+                query=query,
+                candidates=list(candidates),
+                stage=stage,
+                zoom_depth=zoom_depth,
+                model_id=self.model_id,
+                endpoint=self.endpoint,
+            )
+        else:
+            raw = _default_hosted_jev_client(
+                overlay_png=overlay_png,
+                query=query,
+                candidates=list(candidates),
+                stage=stage,
+                zoom_depth=zoom_depth,
+                model_id=self.model_id,
+                endpoint=self.endpoint,
+                capture_provenance=eff_prov,
+            )
         return _parse_hosted_response(
             raw,
             candidates,
@@ -1068,6 +1092,7 @@ class SomZoomGrounder:
         budget: VisionSearchBudget | None = None,
         use_hosted_jev: bool | None = None,
         max_marks: int | None = None,
+        capture_provenance: str | None = None,
     ) -> SomGroundResult:
         """Run Stage-1 SoM tagging and Stage-2 iterative crop zoom grounding."""
         try:
@@ -1128,6 +1153,7 @@ class SomZoomGrounder:
                     (frame_w, frame_h),
                     stage="coarse",
                     zoom_depth=0,
+                    capture_provenance=capture_provenance,
                 )
                 requests_made += 1
                 used_hosted = True
@@ -1268,6 +1294,7 @@ class SomZoomGrounder:
                         (cw, ch),
                         stage="zoom",
                         zoom_depth=depth,
+                        capture_provenance=capture_provenance,
                     )
                     requests_made += 1
                     used_hosted = True

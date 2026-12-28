@@ -15,7 +15,7 @@ priv fn sg_test_parse_event(json: str) -> (std.SecureMap<str, std.json.Value>, H
 }
 
 // =========================================================================
-// 1. GREEN -> YELLOW -> RED via initialNumSteps (300, 400)
+// 1. GREEN -> YELLOW -> RED via initialNumSteps (200, 270)
 // =========================================================================
 
 test "staleness: green yellow red step thresholds" {
@@ -23,15 +23,15 @@ test "staleness: green yellow red step thresholds" {
         let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"s1\",\"initialNumSteps\":100}")?
         assert evaluate_staleness_banner(r1, e1) == ""
 
-        let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"s2\",\"initialNumSteps\":300}")?
+        let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"s2\",\"initialNumSteps\":200}")?
         let b2 = evaluate_staleness_banner(r2, e2)
         assert b2.contains("[SHIFT_STALENESS_YELLOW]")
-        assert b2.contains("steps=300 >= 300")
+        assert b2.contains("steps=200 >= 200")
 
-        let (r3, e3) = sg_test_parse_event("{\"conversationId\":\"s3\",\"initialNumSteps\":400}")?
+        let (r3, e3) = sg_test_parse_event("{\"conversationId\":\"s3\",\"initialNumSteps\":270}")?
         let b3 = evaluate_staleness_banner(r3, e3)
         assert b3.contains("[SHIFT_ROTATION_TRIGGER]")
-        assert b3.contains("steps=400 >= 400")
+        assert b3.contains("steps=270 >= 270")
     }
 }
 
@@ -43,32 +43,43 @@ test "staleness: checkpoint done counting and post_compact" {
     provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/ws")?
         // Ignore prose mentioning CHECKPOINT, USER source, non-CHECKPOINT, RUNNING status
-        let tr_noise = "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"CHECKPOINT DONE\"}\n{\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"content\":\"CHECKPOINT\"}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"RUNNING\",\"step_index\":10}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":20}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":20}\n"
+        let tr_noise = "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"CHECKPOINT DONE\"}\n{\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"content\":\"CHECKPOINT\"}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"RUNNING\",\"step_index\":10}\n"
         std.sys.write_text("/ws/tr_noise.jsonl", tr_noise)?
         let (r0, e0) = sg_test_parse_event("{\"conversationId\":\"cp0\",\"level\":\"L0\",\"initialNumSteps\":10,\"transcriptPath\":\"/ws/tr_noise.jsonl\"}")?
         assert evaluate_staleness_banner(r0, e0) == ""
 
-        // 2 unique DONE checkpoints escalate L0/L1 to RED (pcp_rotation_compactions=2), while L2 stays GREEN
+        // Default pre-compaction calibration: 1 unique DONE checkpoint escalates to RED immediately
+        let tr_1 = "{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":20}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":20}\n"
+        std.sys.write_text("/ws/tr_1.jsonl", tr_1)?
+        let (r_def, e_def) = sg_test_parse_event("{\"conversationId\":\"cp_def\",\"level\":\"L0\",\"initialNumSteps\":10,\"transcriptPath\":\"/ws/tr_1.jsonl\"}")?
+        let b_def = evaluate_staleness_banner(r_def, e_def)
+        assert b_def.contains("[SHIFT_ROTATION_TRIGGER]")
+        assert b_def.contains("compactions=1 >= 1")
+
+        // Configured higher limits (pcp_rotation_compactions=2, red_compactions=4):
+        // 2 unique DONE checkpoints escalate L0/L1 to RED, while L2 stays GREEN until 4
+        std.sys.Fs.make_dir_all("/ws_cfg/.ops")?
+        std.sys.write_text("/ws_cfg/.ops/fractalpus.json", "{\"shift_budgets\":{\"pcp_rotation_compactions\":2,\"red_compactions\":4}}")?
         let tr_2 = "{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":10}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":20}\n"
-        std.sys.write_text("/ws/tr_2.jsonl", tr_2)?
-        let (r_l0, e_l0) = sg_test_parse_event("{\"conversationId\":\"cp_l0\",\"level\":\"L0\",\"initialNumSteps\":10,\"transcriptPath\":\"/ws/tr_2.jsonl\"}")?
+        std.sys.write_text("/ws_cfg/tr_2.jsonl", tr_2)?
+        let (r_l0, e_l0) = sg_test_parse_event("{\"cwd\":\"/ws_cfg\",\"conversationId\":\"cp_l0\",\"level\":\"L0\",\"initialNumSteps\":10,\"transcriptPath\":\"/ws_cfg/tr_2.jsonl\"}")?
         assert evaluate_staleness_banner(r_l0, e_l0).contains("[SHIFT_ROTATION_TRIGGER]")
 
-        let (r_l2, e_l2) = sg_test_parse_event("{\"conversationId\":\"cp_l2\",\"level\":\"L2\",\"initialNumSteps\":10,\"transcriptPath\":\"/ws/tr_2.jsonl\"}")?
+        let (r_l2, e_l2) = sg_test_parse_event("{\"cwd\":\"/ws_cfg\",\"conversationId\":\"cp_l2\",\"level\":\"L2\",\"initialNumSteps\":10,\"transcriptPath\":\"/ws_cfg/tr_2.jsonl\"}")?
         assert evaluate_staleness_banner(r_l2, e_l2) == ""
 
         // 4 unique DONE checkpoints escalate ALL tiers (including L2) to RED
         let tr_4 = "{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":1}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":2}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":3}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":4}\n"
-        std.sys.write_text("/ws/tr_4.jsonl", tr_4)?
-        let (r_all, e_all) = sg_test_parse_event("{\"conversationId\":\"cp_all\",\"level\":\"L2\",\"initialNumSteps\":10,\"transcriptPath\":\"/ws/tr_4.jsonl\"}")?
+        std.sys.write_text("/ws_cfg/tr_4.jsonl", tr_4)?
+        let (r_all, e_all) = sg_test_parse_event("{\"cwd\":\"/ws_cfg\",\"conversationId\":\"cp_all\",\"level\":\"L2\",\"initialNumSteps\":10,\"transcriptPath\":\"/ws_cfg/tr_4.jsonl\"}")?
         let b_all = evaluate_staleness_banner(r_all, e_all)
         assert b_all.contains("[SHIFT_ROTATION_TRIGGER]")
         assert b_all.contains("compactions=4 >= 4")
 
-        // post_compact monotonic increment: 1 -> 2 triggers RED for L1
-        let (rp1, ep1) = sg_test_parse_event("{\"conversationId\":\"pc1\",\"level\":\"L1\",\"artifactDirectoryPath\":\"/art_pc\",\"postCompact\":true}")?
+        // post_compact monotonic increment: 1 -> 2 triggers RED for L1 under configured limit=2
+        let (rp1, ep1) = sg_test_parse_event("{\"cwd\":\"/ws_cfg\",\"conversationId\":\"pc1\",\"level\":\"L1\",\"artifactDirectoryPath\":\"/art_pc\",\"postCompact\":true}")?
         assert evaluate_staleness_banner(rp1, ep1) == ""
-        let (rp2, ep2) = sg_test_parse_event("{\"conversationId\":\"pc1\",\"level\":\"L1\",\"artifactDirectoryPath\":\"/art_pc\",\"postCompact\":true}")?
+        let (rp2, ep2) = sg_test_parse_event("{\"cwd\":\"/ws_cfg\",\"conversationId\":\"pc1\",\"level\":\"L1\",\"artifactDirectoryPath\":\"/art_pc\",\"postCompact\":true}")?
         assert evaluate_staleness_banner(rp2, ep2).contains("[SHIFT_ROTATION_TRIGGER]")
     }
 }
@@ -80,6 +91,7 @@ test "staleness: checkpoint done counting and post_compact" {
 test "staleness: PreInvocation uses the L2 shift card without a payload hint" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/ws/.ops/shifts")?
+        std.sys.write_text("/ws/.ops/fractalpus.json", "{\"shift_budgets\":{\"pcp_rotation_compactions\":2,\"red_compactions\":4}}")?
         std.sys.write_text("/ws/.ops/shifts/worker.json", "{\"conversation_id\":\"worker\",\"level\":\"L2\"}")?
         let tr = "{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":10}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":20}\n"
         std.sys.write_text("/ws/tr.jsonl", tr)?
@@ -101,12 +113,14 @@ test "staleness: PreInvocation uses the L2 shift card without a payload hint" {
 test "staleness: Python RED survives omitted transcript and preserves shared session telemetry" {
     provide { std.sys.MemFs(), std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/art/scratch")?
+        std.sys.Fs.make_dir_all("/ws/.ops")?
+        std.sys.write_text("/ws/.ops/fractalpus.json", "{\"shift_budgets\":{\"pcp_rotation_compactions\":2,\"red_compactions\":4}}")?
         let state = "/art/scratch/.fractalpus_shift_state.json"
-        let other = "{\"level\":\"yellow\",\"last_zone\":\"yellow\",\"max_steps\":305,\"last_reasons\":[\"steps=305 >= 300\"],\"compactions\":1,\"scan\":{\"checkpoint_count\":1},\"yellow_compaction_epoch\":1}"
+        let other = "{\"level\":\"yellow\",\"last_zone\":\"yellow\",\"max_steps\":205,\"last_reasons\":[\"steps=205 >= 200\"],\"compactions\":1,\"scan\":{\"checkpoint_count\":1},\"yellow_compaction_epoch\":1}"
         let python = "{\"scan\":{\"checkpoint_count\":2},\"level\":\"red\",\"max_steps\":8,\"last_zone\":\"red\",\"compactions\":2,\"last_reasons\":[\"compactions=2 >= 2\"],\"yellow_compaction_epoch\":0}"
         std.sys.write_text(state, "{\"worker:1\":$python,\"other\":$other}\n")?
         let (r, e) = sg_test_parse_event("{\"conversationId\":\"worker:1\",\"artifactDirectoryPath\":\"/art\",\"cwd\":\"/ws\",\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/x\"}}")?
-        // At L2 two compactions alone cannot produce RED. The Python zone must win.
+        // At L2 two compactions alone cannot produce RED under configured red_compactions=4. The Python zone must win.
         let result = evaluate_staleness_pre_tool_with_banner(r, e, "L2")
         assert !result.decision.allow
         assert result.banner.contains("compactions=2 >= 2")
@@ -145,7 +159,7 @@ test "staleness: monotonic red persistence" {
         let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"mono1\",\"artifactDirectoryPath\":\"/art_mono\",\"initialNumSteps\":5}")?
         let b2 = evaluate_staleness_banner(r2, e2)
         assert b2.contains("[SHIFT_ROTATION_TRIGGER]")
-        assert b2.contains("steps=405 >= 400")
+        assert b2.contains("steps=405 >= 270")
     }
 }
 
@@ -298,13 +312,13 @@ test "staleness: real tempdir lock and atomic state persistence" {
 
         // A second RED banner alone would also match a busy or failed lock.
         let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"td1\",\"artifactDirectoryPath\":\"$art_dir_json\",\"initialNumSteps\":425}")?
-        assert evaluate_staleness_banner(r2, e2).contains("steps=425 >= 400")
+        assert evaluate_staleness_banner(r2, e2).contains("steps=425 >= 270")
         assert (fs_read_text(state_file) ?? "").contains("\"max_steps\":425")
 
         let (r3, e3) = sg_test_parse_event("{\"conversationId\":\"td1\",\"artifactDirectoryPath\":\"$art_dir_json\",\"initialNumSteps\":3}")?
         let b3 = evaluate_staleness_banner(r3, e3)
         assert b3.contains("[SHIFT_ROTATION_TRIGGER]")
-        assert b3.contains("steps=425 >= 400")
+        assert b3.contains("steps=425 >= 270")
         assert (fs_read_text(state_file) ?? "").contains("\"max_steps\":425")
     }
 }
@@ -315,7 +329,7 @@ test "staleness: real tempdir lock and atomic state persistence" {
 
 test "staleness: memfs graceful state persistence" {
     provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
-        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"mem1\",\"artifactDirectoryPath\":\"/virtual_art\",\"initialNumSteps\":310}")?
+        let (r1, e1) = sg_test_parse_event("{\"conversationId\":\"mem1\",\"artifactDirectoryPath\":\"/virtual_art\",\"initialNumSteps\":210}")?
         assert evaluate_staleness_banner(r1, e1).contains("[SHIFT_STALENESS_YELLOW]")
 
         let (r2, e2) = sg_test_parse_event("{\"conversationId\":\"mem1\",\"artifactDirectoryPath\":\"/virtual_art\",\"initialNumSteps\":5}")?
@@ -367,10 +381,10 @@ test "staleness: banner exact tags" {
         let (rg, eg) = sg_test_parse_event("{\"conversationId\":\"bn_g\",\"initialNumSteps\":10}")?
         assert evaluate_staleness_banner(rg, eg) == ""
 
-        let (ry, ey) = sg_test_parse_event("{\"conversationId\":\"bn_y\",\"initialNumSteps\":320}")?
+        let (ry, ey) = sg_test_parse_event("{\"conversationId\":\"bn_y\",\"initialNumSteps\":220}")?
         assert evaluate_staleness_banner(ry, ey).contains("[SHIFT_STALENESS_YELLOW]")
 
-        let (rr, er) = sg_test_parse_event("{\"conversationId\":\"bn_r\",\"initialNumSteps\":420}")?
+        let (rr, er) = sg_test_parse_event("{\"conversationId\":\"bn_r\",\"initialNumSteps\":280}")?
         assert evaluate_staleness_banner(rr, er).contains("[SHIFT_ROTATION_TRIGGER]")
     }
 }
@@ -421,7 +435,7 @@ test "staleness: empty artifact_dir fallback persists sanitized cid" {
         // Subsequent call with low steps STILL reads persisted RED from fallback path.
         let (r2, e2) = sg_test_parse_event("{\"cwd\":\"/fb_ws\",\"conversationId\":\"../../evil/cid:1\",\"level\":\"L1\",\"initialNumSteps\":1,\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/foo.blood\"}}")?
         let result = evaluate_staleness_pre_tool_with_banner(r2, e2, "L1")
-        assert result.banner.contains("steps=400 >= 400")
+        assert result.banner.contains("steps=400 >= 270")
         assert !result.decision.allow
     }
 }
@@ -457,10 +471,12 @@ test "staleness: conflicting command aliases fail closed" {
 
 test "staleness: single post_compact pre_tool_use increments by one" {
     provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/inc_ws/.ops")?
+        std.sys.write_text("/inc_ws/.ops/fractalpus.json", "{\"shift_budgets\":{\"pcp_rotation_compactions\":2,\"red_compactions\":4}}")?
         let payload = "{\"cwd\":\"/inc_ws\",\"artifactDirectoryPath\":\"/inc_art\",\"conversationId\":\"inc1\",\"level\":\"L1\",\"postCompact\":true,\"tool_name\":\"read_file\",\"tool_input\":{\"Path\":\"README.md\"}}"
         let out = evaluate_pre_tool_payload(payload)
         assert out.contains("\"decision\":\"allow\"")
-        // L1 threshold is 2 compactions: a single post-compaction call must stay at 1 (not RED).
+        // Under configured L1 threshold=2 compactions, a single post-compaction call must stay at 1 (not RED).
         assert !out.contains("[SHIFT_ROTATION_TRIGGER]")
 
         let state_path = "/inc_art/scratch/.fractalpus_shift_state.json"
@@ -505,7 +521,7 @@ test "staleness: state file and directory failures deny edits" {
         let (rl, el) = sg_test_parse_event("{\"conversationId\":\"blocked\",\"cwd\":\"$art\",\"initialNumSteps\":1,\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/foo.blood\"}}")?
         let low = evaluate_staleness_pre_tool_with_banner(rl, el, "L1")
         assert !low.decision.allow
-        assert low.banner.contains("steps=400 >= 400")
+        assert low.banner.contains("steps=400 >= 270")
     }
 }
 
@@ -610,7 +626,7 @@ test "staleness: equal-length transcript rewrite after 8 KiB invalidates the sav
         std.sys.write_text(path, fresh)?
         let res = evaluate_staleness_pre_tool_with_banner(root, event, "L1")
         assert !res.decision.allow
-        assert res.banner.contains("compactions=2 >= 2")
+        assert res.banner.contains("compactions=2 >= 1")
         let saved = fs_read_text(state) ?? ""
         assert saved.contains("\"transcript_compactions\":2,")
         assert saved.contains("\"transcript_fingerprint\":\"8346:16654704745684200397\"")
@@ -649,7 +665,7 @@ test "staleness: Host transcript reads scan multi-window past 512 KiB and resume
         let full = topo_u64_to_str(payload.len())
         std.sys.write_text(path, payload.to_str() ?? "")?
         let (r, e) = sg_test_parse_event("{\"conversationId\":\"stream\",\"artifactDirectoryPath\":\"$art\",\"level\":\"L1\"}")?
-        assert evaluate_staleness_banner(r, e).contains("[SHIFT_STALENESS_YELLOW]")
+        assert evaluate_staleness_banner(r, e).contains("[SHIFT_ROTATION_TRIGGER]")
         let s1 = fs_read_text(state) ?? ""
         assert s1.contains("\"transcript_offset\":$second,")
         assert s1.contains("\"transcript_compactions\":1,")
@@ -664,19 +680,19 @@ test "staleness: Host transcript reads scan multi-window past 512 KiB and resume
         let n = sg_test_append(path, payload.len(), tail)?
         assert n == tail.len()
         let third = topo_u64_to_str(sg_sat_add_u64(payload.len(), n))
-        assert evaluate_staleness_banner(r, e).contains("compactions=2 >= 2")
+        assert evaluate_staleness_banner(r, e).contains("compactions=2 >= 1")
         let s3 = fs_read_text(state) ?? ""
         assert s3.contains("\"transcript_offset\":$third,")
         assert s3.contains("\"transcript_compactions\":2,")
         assert s3.contains("\"transcript_planner_responses\":2,")
         assert s3.contains("\"transcript_user_inputs\":2,")
         assert s3.contains("\"transcript_latest_token_total\":15,")
-        assert evaluate_staleness_banner(r, e).contains("compactions=2 >= 2")
+        assert evaluate_staleness_banner(r, e).contains("compactions=2 >= 1")
         assert (fs_read_text(state) ?? "") == s3
 
         // Truncation resets the cursor and local counters only.
         std.sys.write_text(path, user)?
-        assert evaluate_staleness_banner(r, e).contains("compactions=2 >= 2")
+        assert evaluate_staleness_banner(r, e).contains("compactions=2 >= 1")
         let reset = fs_read_text(state) ?? ""
         let size = topo_u64_to_str(user.len())
         assert reset.contains("\"transcript_offset\":$size,")
@@ -737,7 +753,7 @@ test "staleness: RED established after GREEN artifact evaluation blocks the same
         let returned = sg_pre_tool_result(root, event, merged)
         assert !returned.decision.allow
         assert returned.decision.rule == "shift_staleness_red_hard_gate"
-        assert returned.banner.contains("steps=455 >= 400")
+        assert returned.banner.contains("steps=455 >= 270")
         assert !evaluate_staleness_pre_tool_with_banner(root, event, "L1").decision.allow
     }
 }
@@ -753,7 +769,7 @@ test "staleness: missing artifact directory cannot hide a previous RED" {
 
         // Compaction-driven RED at low step count MUST persist when artifactDirectoryPath is omitted!
         let (rc1, ec1) = sg_test_parse_event("{\"conversationId\":\"comp_switch\",\"cwd\":\"/workspace\",\"artifactDirectoryPath\":\"/art\",\"level\":\"L1\",\"initialNumSteps\":5,\"postCompact\":true}")?
-        assert evaluate_staleness_banner(rc1, ec1) == ""
+        assert evaluate_staleness_banner(rc1, ec1).contains("compactions=1")
         let (rc2, ec2) = sg_test_parse_event("{\"conversationId\":\"comp_switch\",\"cwd\":\"/workspace\",\"artifactDirectoryPath\":\"/art\",\"level\":\"L1\",\"initialNumSteps\":6,\"postCompact\":true}")?
         assert evaluate_staleness_banner(rc2, ec2).contains("compactions=2")
         let (rc3, ec3) = sg_test_parse_event("{\"conversationId\":\"comp_switch\",\"cwd\":\"/workspace\",\"level\":\"L1\",\"initialNumSteps\":7,\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/foo.blood\"}}")?
@@ -779,6 +795,6 @@ test "staleness: missing artifact directory cannot hide a previous RED" {
         let (rb1, eb1) = sg_test_parse_event("{\"conversationId\":\"bigrec\",\"artifactDirectoryPath\":\"/bigline\",\"level\":\"L1\"}")?
         let _b1 = evaluate_staleness_banner(rb1, eb1)
         let (rb2, eb2) = sg_test_parse_event("{\"conversationId\":\"bigrec\",\"artifactDirectoryPath\":\"/bigline\",\"level\":\"L1\"}")?
-        assert evaluate_staleness_banner(rb2, eb2).contains("compactions=2 >= 2")
+        assert evaluate_staleness_banner(rb2, eb2).contains("compactions=2 >= 1")
     }
 }

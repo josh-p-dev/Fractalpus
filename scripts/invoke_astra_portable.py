@@ -983,6 +983,13 @@ def main(argv_in: Sequence[str] | None = None) -> int:
     ap.add_argument("--pass-index", type=int, default=1, help="Audit pass index (1=initial; >=2 eligible for pass-decay skip)")
     ap.add_argument("--deterministic-green", action="store_true", help="Mark deterministic local checks green for pass-decay skip logic")
     ap.add_argument("--force-effort", choices=CONCRETE_EFFORTS, default=None, help="Explicitly override proportional effort routing and pass-decay")
+    ap.add_argument(
+        "--jev-live",
+        type=str.lower,
+        choices=("auto", "true", "false", "1", "0"),
+        default="auto",
+        help="Hosted Jev effort routing mode: auto (default), true/1, or false/0.",
+    )
     ap.add_argument("--prompt", default=None)
     ap.add_argument("--prompt-file", type=Path, default=None)
     ap.add_argument("--prompt-stdin", action="store_true")
@@ -1079,7 +1086,11 @@ def main(argv_in: Sequence[str] | None = None) -> int:
                 deterministic_green=args.deterministic_green,
                 cwd=cwd,
                 ledger_path=cwd / ".ops" / "routing_ledger.jsonl",
-                live=False,
+                live=(
+                    True if args.jev_live in ("true", "1")
+                    else False if args.jev_live in ("false", "0")
+                    else "auto"
+                ),
             )
             resolved_effort = str(route["effort"])
             effort_reason = str(route["reason"])

@@ -170,6 +170,241 @@ class PortalValidationError(ValueError):
 
 
 @dataclass(frozen=True)
+class PortalVerbSpec:
+    """Self-registering specification for a cross-organ portal verb."""
+
+    verb_id: str
+    handler: Callable[..., Any]
+    kind: str = "blood"
+    inputs: tuple[str, ...] = ()
+    outputs: tuple[str, ...] = ("result",)
+    description: str = ""
+    command: str = ""
+    tags: tuple[str, ...] = ()
+    healthy: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.verb_id or not isinstance(self.verb_id, str):
+            raise ValueError(
+                f"PortalVerbSpec.verb_id must be a non-empty string, got {self.verb_id!r}"
+            )
+        if not callable(self.handler):
+            raise ValueError(
+                f"PortalVerbSpec.handler must be callable for verb {self.verb_id!r}"
+            )
+        if self.kind not in PORTAL_CATALOG_KINDS:
+            raise ValueError(
+                f"PortalVerbSpec.kind must be one of {sorted(PORTAL_CATALOG_KINDS)}, got {self.kind!r}"
+            )
+
+    def to_portal_node(self) -> PortalNode:
+        """Convert this verb spec into a discoverable ``PortalNode``."""
+        return PortalNode(
+            id=self.verb_id,
+            kind=self.kind,
+            inputs=tuple(self.inputs),
+            outputs=tuple(self.outputs),
+            description=self.description,
+            healthy=self.healthy,
+            command=self.command,
+            tags=tuple(self.tags),
+        )
+
+
+_PORTAL_VERB_REGISTRY: dict[str, PortalVerbSpec] = {}
+
+
+def register_portal_verb(
+    verb_id: str,
+    handler: Callable[..., Any],
+    *,
+    kind: str = "blood",
+    inputs: Sequence[str] = (),
+    outputs: Sequence[str] = ("result",),
+    description: str = "",
+    command: str = "",
+    tags: Sequence[str] = (),
+    healthy: bool = True,
+    overwrite: bool = True,
+) -> PortalVerbSpec:
+    """Register a portal verb dynamically with no static organ-id cap."""
+    if not overwrite and verb_id in _PORTAL_VERB_REGISTRY:
+        raise ValueError(f"Portal verb {verb_id!r} is already registered")
+    spec = PortalVerbSpec(
+        verb_id=verb_id,
+        handler=handler,
+        kind=kind,
+        inputs=tuple(str(x) for x in inputs),
+        outputs=tuple(str(x) for x in outputs),
+        description=str(description),
+        command=str(command),
+        tags=tuple(str(x) for x in tags),
+        healthy=bool(healthy),
+    )
+    _PORTAL_VERB_REGISTRY[verb_id] = spec
+    return spec
+
+
+def list_registered_portal_verbs() -> list[PortalVerbSpec]:
+    """Return all dynamically registered portal verbs sorted by ``verb_id``."""
+    return sorted(_PORTAL_VERB_REGISTRY.values(), key=lambda s: s.verb_id)
+
+
+def get_portal_verb_spec(verb_id: str) -> PortalVerbSpec | None:
+    """Look up the ``PortalVerbSpec`` for ``verb_id``, or ``None`` if absent."""
+    return _PORTAL_VERB_REGISTRY.get(verb_id)
+
+
+def get_portal_verb_handler(verb_id: str) -> Callable[..., Any] | None:
+    """Look up the callable handler for ``verb_id``, or ``None`` if absent."""
+    spec = _PORTAL_VERB_REGISTRY.get(verb_id)
+    return spec.handler if spec is not None else None
+
+
+def _lazy_ghost_hands_browse_swarm(
+    params: Mapping[str, Any] | None = None,
+    context: Mapping[str, Any] | None = None,
+    **kwargs: Any,
+) -> Any:
+    from fractalpus.cul.ghost_hands import GhostHands
+
+    merged = {**dict(params or {}), **kwargs}
+    gh = GhostHands(merged["config"]) if "config" in merged else GhostHands()
+    targets = merged.get(
+        "targets_or_query",
+        merged.get("targets", merged.get("urls", merged.get("query", ()))),
+    )
+    return gh.browse_swarm(
+        targets,
+        max_tabs=merged.get("max_tabs"),
+        mode=merged.get("mode"),
+        action=str(merged.get("action", "browse")),
+        context=context,
+        transport=merged.get("transport"),
+    )
+
+
+def _lazy_ghost_hands_computer_do(
+    params: Mapping[str, Any] | None = None,
+    context: Mapping[str, Any] | None = None,
+    **kwargs: Any,
+) -> Any:
+    from fractalpus.cul.ghost_hands import GhostHands
+
+    merged = {**dict(params or {}), **kwargs}
+    gh = GhostHands(merged["config"]) if "config" in merged else GhostHands()
+    app_or_hwnd = merged.get("app_or_hwnd", merged.get("app", merged.get("target", "")))
+    actions = merged.get("actions", ())
+    return gh.computer_do(
+        app_or_hwnd,
+        actions,
+        desktop_tier=merged.get("desktop_tier"),
+        zero_axtree=bool(merged.get("zero_axtree", False)),
+        pixel_only=bool(merged.get("pixel_only", False)),
+        image=merged.get("image"),
+        context=context,
+        backend=merged.get("backend"),
+    )
+
+
+def _lazy_ghost_hands_visual_qa(
+    params: Mapping[str, Any] | None = None,
+    context: Mapping[str, Any] | None = None,
+    **kwargs: Any,
+) -> Any:
+    from fractalpus.cul.ghost_hands import GhostHands
+
+    merged = {**dict(params or {}), **kwargs}
+    gh = GhostHands(merged["config"]) if "config" in merged else GhostHands()
+    visual_qa_fn = getattr(gh, "visual_qa", None)
+    if callable(visual_qa_fn):
+        return visual_qa_fn(params=merged, context=context)
+    return {
+        "verb_id": "ghost_hands:visual_qa",
+        "status": "checked",
+        "ghost_hands_status": gh.status(),
+        "params": merged,
+        "context": dict(context or {}),
+    }
+
+
+def _lazy_sovereign_hyper_squad(
+    params: Mapping[str, Any] | None = None,
+    context: Mapping[str, Any] | None = None,
+    **kwargs: Any,
+) -> Any:
+    from fractalpus.sovereign.hyper_squad_runner import HyperSquadRunner
+
+    merged = {**dict(params or {}), **kwargs}
+    runner_keys = (
+        "endpoint",
+        "model",
+        "api_key",
+        "daily_budget_usd",
+        "auto_provider_routing",
+        "redact_egress",
+        "timeout_seconds",
+        "max_retries",
+        "jev_aggregator_fn",
+        "budget_hook",
+    )
+    runner_kwargs = {k: merged[k] for k in runner_keys if k in merged}
+    runner = HyperSquadRunner(**runner_kwargs)
+    tasks = merged.get("tasks", ())
+    run_keys = ("client_fn", "sleep_fn", "os_cpu_count", "available_ram_mb")
+    run_kwargs = {k: merged[k] for k in run_keys if k in merged}
+    if context is not None and "context" in merged:
+        run_kwargs.setdefault("context", context)
+    return runner.run(tasks, **run_kwargs)
+
+
+def _register_builtin_cross_organ_verbs() -> None:
+    register_portal_verb(
+        "ghost_hands:browse_swarm",
+        _lazy_ghost_hands_browse_swarm,
+        kind="blood",
+        inputs=("targets_or_query", "max_tabs", "mode", "context"),
+        outputs=("result",),
+        description="Execute a policy-gated parallel browser swarm via GhostHands.",
+        command="fractalpus cul browse-swarm",
+        tags=("ghost_hands", "browser", "swarm", "cul"),
+    )
+    register_portal_verb(
+        "ghost_hands:computer_do",
+        _lazy_ghost_hands_computer_do,
+        kind="blood",
+        inputs=("app_or_hwnd", "actions", "desktop_tier", "context"),
+        outputs=("result",),
+        description="Operate desktop applications via GhostHands keyboard/mouse and vision cascade.",
+        command="fractalpus cul computer-do",
+        tags=("ghost_hands", "desktop", "computer", "cul"),
+    )
+    register_portal_verb(
+        "ghost_hands:visual_qa",
+        _lazy_ghost_hands_visual_qa,
+        kind="blood",
+        inputs=("target", "assertions", "context"),
+        outputs=("result",),
+        description="Run visual QA checks via GhostHands.",
+        command="fractalpus cul visual-qa",
+        tags=("ghost_hands", "visual", "qa", "cul"),
+    )
+    register_portal_verb(
+        "sovereign:hyper_squad",
+        _lazy_sovereign_hyper_squad,
+        kind="blood",
+        inputs=("tasks", "model", "daily_budget_usd"),
+        outputs=("result",),
+        description="Run a hyper-parallel ephemeral micro-mind squad via HyperSquadRunner.",
+        command="fractalpus sovereign hyper-squad",
+        tags=("sovereign", "hyper_squad", "parallel", "minds"),
+    )
+
+
+_register_builtin_cross_organ_verbs()
+
+
+@dataclass(frozen=True)
 class PortalNode:
     """Discoverable capability node in the Auto-Composer portal catalog."""
 
@@ -494,6 +729,9 @@ def discover_portal_catalog(repo_root: str | Path | None = None) -> list[PortalN
     for raw in _NATIVE_BLOOD_VERBS:
         node = PortalNode.from_dict(raw)
         by_id.setdefault(node.id, node)
+
+    for spec in list_registered_portal_verbs():
+        by_id.setdefault(spec.verb_id, spec.to_portal_node())
 
     for node in _load_cli_cells():
         by_id.setdefault(node.id, node)
@@ -1164,6 +1402,8 @@ def render_smartscript_v2_dag(
             spec["fallback_node"] = node.fallback_node
         if node.needs_synthesis:
             spec["needs_synthesis"] = True
+        if node.target_id and get_portal_verb_spec(node.target_id) is not None:
+            spec["portal_verb"] = node.target_id
 
         if node.kind == "call":
             cat = catalog_by_id.get(node.target_id)
@@ -1388,9 +1628,14 @@ __all__ = [
     "PortalNode",
     "PortalValidationError",
     "PortalValidationReport",
+    "PortalVerbSpec",
     "compose_portal_plan",
     "discover_portal_catalog",
+    "get_portal_verb_handler",
+    "get_portal_verb_spec",
     "graduate_portal",
+    "list_registered_portal_verbs",
+    "register_portal_verb",
     "render_smartscript_v2_dag",
     "search_portal_catalog",
     "validate_portal_plan",

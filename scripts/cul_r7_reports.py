@@ -663,7 +663,7 @@ def build_review_ux_report(
     desktop: bool = True,
     mobile: bool = False,
     brief: str = "",
-    mode: str = "mock",
+    mode: str = "auto",
 ) -> dict[str, Any]:
     """Build a Dad-Proof UX review report for a target URL."""
     url_guard = _load_url_guard()
@@ -788,7 +788,7 @@ def build_check_frames_report(
     frames_dir: str | Path,
     *,
     brief: str = "",
-    mode: str = "mock",
+    mode: str = "auto",
 ) -> dict[str, Any]:
     """Read real frame files from ``frames_dir`` and compute verifiable SHA-256 digests."""
     directory = Path(frames_dir)
@@ -973,7 +973,7 @@ def build_compare_report(
     target_b: str,
     *,
     brief: str = "",
-    mode: str = "mock",
+    mode: str = "auto",
 ) -> dict[str, Any]:
     """Compare two local files (by real SHA-256) or URLs honestly."""
     info_a = _inspect_compare_target("A", target_a)
@@ -1102,7 +1102,7 @@ def _invoke_web_rag_runner(
     urls: list[str],
     max_tabs: int | None,
     mode: str,
-    jev_live: bool,
+    jev_live: bool | None,
 ) -> Mapping[str, Any]:
     sig = inspect.signature(runner)
     params = sig.parameters
@@ -1135,8 +1135,8 @@ def build_digest_report(
     urls: Sequence[str],
     *,
     max_tabs: int | None = None,
-    mode: str = "mock",
-    jev_live: bool = False,
+    mode: str = "auto",
+    jev_live: bool | None = None,
     web_rag_runner: Callable[..., Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a Dad-Proof multi-URL digest report backed by ``web_rag_runner`` or ``cul_web_rag``."""
@@ -1513,7 +1513,7 @@ def build_prior_art_pyramid_dossier(
     evidence: Sequence[Mapping[str, Any]],
     *,
     honesty_label: str = "unit_verified",
-    scout_mode: str = "mock",
+    scout_mode: str = "auto",
     jev_mode: str = "fallback",
     scoring_engine: str = "local_bm25_tfidf_fallback",
     telemetry: Mapping[str, Any] | None = None,
@@ -1669,7 +1669,7 @@ def render_prior_art_dossier_markdown(dossier: Mapping[str, Any]) -> str:
     schema_version = _md_inline(dossier.get("schema_version") or PRIOR_ART_DOSSIER_SCHEMA_VERSION)
     generated_utc = _md_inline(dossier.get("generated_utc") or "")
     honesty_status = _md_inline(dossier.get("honesty_verification_status") or "unit_verified")
-    scout_mode = _md_inline(dossier.get("scout_mode") or "mock")
+    scout_mode = _md_inline(dossier.get("scout_mode") or "auto")
     jev_mode = _md_inline(dossier.get("jev_mode") or "fallback")
     scoring_engine = _md_inline(dossier.get("scoring_engine") or "local_bm25_tfidf_fallback")
 
@@ -1697,10 +1697,10 @@ def render_prior_art_dossier_markdown(dossier: Mapping[str, Any]) -> str:
 
     if telemetry:
         parts = [f"{k}=`{_md_inline(v)}`" for k, v in telemetry.items()]
-        lines.append(f"- **Telemetry:** " + ", ".join(parts))
+        lines.append("- **Telemetry:** " + ", ".join(parts))
     if dedup_stats:
         parts = [f"{k}=`{_md_inline(v)}`" for k, v in dedup_stats.items()]
-        lines.append(f"- **Dedup Stats:** " + ", ".join(parts))
+        lines.append("- **Dedup Stats:** " + ", ".join(parts))
 
     lines.extend(
         [

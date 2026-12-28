@@ -22,8 +22,12 @@ from pathlib import Path
 import re
 import subprocess
 from typing import Any
-import urllib.error
-import urllib.request
+
+from fractalpus.intel.openrouter_client import (
+    OpenRouterClient,
+    _redact_messages,
+    select_provider_route,
+)
 
 __all__ = [
     "AudienceProfile",
@@ -486,25 +490,85 @@ def _http_openrouter_call(
     api_key: str | None = None,
     timeout_s: float = 30.0,
 ) -> dict[str, Any]:
+    """Execute an OpenRouter chat completion via the unified ``OpenRouterClient``.
+
+    Preserves PR #3087 ``sort="price"`` ``:floor`` routing, persistent disk cache,
+    egress redaction, and zero invented caps.
+    """
     key = _resolve_openrouter_key(api_key)
     if not key:
         raise RuntimeError("No OpenRouter API key configured")
 
-    outbound_payload = dict(payload)
-    outbound_payload.setdefault("provider", {"sort": "price", "allow_fallbacks": True})
-    req = urllib.request.Request(
-        api_url,
-        data=json.dumps(outbound_payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://github.com/josh-p-dev/Fractalpus",
-            "X-Title": "Fractalpus-Investigative-Humanizer",
-        },
-        method="POST",
+    is_loopback = api_url.startswith(("http://127.0.0.1", "http://localhost"))
+    client = OpenRouterClient(
+        api_key=key,
+        endpoint=api_url,
+        default_model=str(payload.get("model") or OPENROUTER_MODEL),
+        auto_provider_routing=True,
+        cache_enabled=not is_loopback,
+        redact_egress=True,
+        fail_open=False,
+        timeout_seconds=timeout_s,
     )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    messages = payload.get("messages") or []
+    model = str(payload.get("model") or OPENROUTER_MODEL)
+    temperature = float(payload.get("temperature", 0.2))
+    max_tokens = payload.get("max_tokens")
+    tools = payload.get("tools")
+    provider = payload.get("provider")
+    response_format = payload.get("response_format")
+    reasoning = payload.get("reasoning")
+    if isinstance(tools, Sequence) and len(tools) > 0:
+        outbound_messages = _redact_messages(messages)
+        outbound_provider = (
+            dict(provider)
+            if isinstance(provider, Mapping)
+            else select_provider_route(
+                daily_budget_usd=None,
+                auto_provider_routing=True,
+                require_parameters=True,
+            )["provider"]
+        )
+        outbound_payload: dict[str, Any] = {
+            "model": model,
+            "messages": outbound_messages,
+            "temperature": temperature,
+            "tools": [dict(t) for t in tools],
+            "provider": outbound_provider,
+        }
+        if max_tokens is not None:
+            outbound_payload["max_tokens"] = int(max_tokens)
+        if "parallel_tool_calls" in payload:
+            outbound_payload["parallel_tool_calls"] = bool(payload["parallel_tool_calls"])
+        if "tool_choice" in payload and payload["tool_choice"] is not None:
+            outbound_payload["tool_choice"] = payload["tool_choice"]
+        if isinstance(response_format, Mapping):
+            outbound_payload["response_format"] = dict(response_format)
+        if isinstance(reasoning, Mapping):
+            outbound_payload["reasoning"] = dict(reasoning)
+        return client._post_chat_completions(outbound_payload, api_key=key)
+
+    res, raw_resp = client._execute_completion(
+        messages,
+        model=model,
+        temperature=temperature,
+        max_tokens=int(max_tokens) if max_tokens is not None else None,
+        response_format=response_format if isinstance(response_format, Mapping) else None,
+        tools=None,
+        provider=provider if isinstance(provider, Mapping) else None,
+        reasoning=reasoning if isinstance(reasoning, Mapping) else None,
+    )
+    if isinstance(raw_resp, dict):
+        return raw_resp
+    return {
+        "model": res.model,
+        "choices": [{"message": {"role": "assistant", "content": res.text}}],
+        "usage": {
+            "prompt_tokens": res.input_tokens,
+            "completion_tokens": res.output_tokens,
+        },
+        "cache_hit": res.cache_hit,
+    }
 
 
 def _estimate_cost_from_usage(body: Mapping[str, Any]) -> float:
@@ -663,7 +727,7 @@ def run_readonly_investigation(
         }
         try:
             resp = caller(payload)
-        except (OSError, urllib.error.URLError, RuntimeError, ValueError, json.JSONDecodeError):
+        except (OSError, RuntimeError, ValueError, json.JSONDecodeError):
             break
 
         total_cost += _estimate_cost_from_usage(resp)
@@ -857,7 +921,7 @@ def compose_narrative_prose(
                 content = str((choices[0].get("message") or {}).get("content") or "").strip()
                 if content:
                     return scrub_egress_text(content), True, _estimate_cost_from_usage(resp)
-        except (OSError, urllib.error.URLError, RuntimeError, ValueError, json.JSONDecodeError):
+        except (OSError, RuntimeError, ValueError, json.JSONDecodeError):
             pass
 
     # Deterministic S0 storyteller fallback

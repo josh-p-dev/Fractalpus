@@ -3,23 +3,23 @@
   "schema_version": "1.0",
   "org_name": "Fractalpus",
   "models": {
-    "l0": "gemini-4-carbon-high",
-    "l1": "gemini-4-neon-high",
-    "l2": "gemini-4-neon-medium",
-    "l3": "gemini-helium-high",
-    "l3_subagent": "gemini-helium-medium",
-    "worker": "gemini-helium-medium",
-    "subagent": "gemini-helium-medium",
+    "l0": "gemini-4-neon-xhigh",
+    "l1": "gemini-helium-high",
+    "l2": "gemini-helium-medium",
+    "l3": "gemini-helium-medium",
+    "l3_subagent": "gemini-helium-low",
+    "worker": "gemini-helium-low",
+    "subagent": "gemini-helium-low",
     "peer_sniper": "gemini-4-neon-medium",
     "peer_sniper_effort": "high",
     "peer_sniper_enabled": false,
     "allowed_l0_models": [
       "gemini-4-neon-xhigh",
+      "Gemini Neon (XHigh)",
+      "Orchestrator (Neon)",
       "gemini-neon-xhigh",
       "gemini-4-neon-high",
-      "gemini-neon-high",
-      "gemini-4-carbon-high",
-      "gemini-carbon-high"
+      "gemini-neon-high"
     ],
     "allowed_child_models": [
       "gemini-4-neon-high",
@@ -66,15 +66,15 @@
     ]
   },
   "shift_budgets": {
-    "yellow_steps": 240,
-    "red_steps": 320,
-    "yellow_turns": 45,
-    "red_turns": 60,
-    "yellow_context_pct": 0.28,
-    "red_context_pct": 0.36,
+    "yellow_steps": 200,
+    "red_steps": 270,
+    "yellow_turns": 38,
+    "red_turns": 50,
+    "yellow_context_pct": 0.32,
+    "red_context_pct": 0.40,
     "context_window_tokens": 1000000,
-    "yellow_transcript_mb": 0.55,
-    "red_transcript_mb": 0.72,
+    "yellow_transcript_mb": 4.0,
+    "red_transcript_mb": 8.0,
     "pcp_rotation_compactions": 1,
     "red_compactions": 1,
     "max_pcp_chars": 8192,
@@ -83,28 +83,28 @@
     "max_current_chars": 4096,
     "by_level": {
       "L0": {
-        "yellow_turns": 75,
-        "red_turns": 95,
-        "yellow_steps": 280,
-        "red_steps": 360
+        "yellow_turns": 38,
+        "red_turns": 50,
+        "yellow_steps": 200,
+        "red_steps": 270
       },
       "L1": {
-        "yellow_turns": 45,
-        "red_turns": 60,
-        "yellow_steps": 240,
-        "red_steps": 320
+        "yellow_turns": 36,
+        "red_turns": 48,
+        "yellow_steps": 180,
+        "red_steps": 250
       },
       "L2": {
-        "yellow_turns": 45,
-        "red_turns": 60,
-        "yellow_steps": 240,
-        "red_steps": 320
+        "yellow_turns": 36,
+        "red_turns": 48,
+        "yellow_steps": 180,
+        "red_steps": 250
       },
       "L3": {
-        "yellow_turns": 45,
-        "red_turns": 60,
-        "yellow_steps": 240,
-        "red_steps": 320
+        "yellow_turns": 36,
+        "red_turns": 48,
+        "yellow_steps": 180,
+        "red_steps": 250
       }
     }
   },
@@ -252,6 +252,7 @@
   "gear_state": {
     "auto_transmission": true,
     "default": "cruise",
+    "active_gear": "cruise",
     "min_gear": "eco",
     "max_gear": "overdrive",
     "scopes": {}
@@ -260,15 +261,15 @@
     "eco": {
       "models": {
         "l0": ["gemini-4-neon-xhigh"],
-        "l1": ["gemini-4-neon-high", "gemini-helium-high"],
-        "l2": ["gemini-helium-medium"],
-        "l3": ["gemini-helium-medium"],
-        "worker": ["gemini-helium-medium"],
+        "l1": ["gemini-helium-medium", "gemini-helium-high"],
+        "l2": ["gemini-helium-low", "gemini-helium-medium"],
+        "l3": ["gemini-helium-low"],
+        "worker": ["gemini-helium-low"],
         "peer_sniper": ["gemini-4-neon-medium"],
         "native_verifier": ["gemini-4-neon-high"]
       },
       "fanout_cap": null,
-      "intelligence_range": ["medium", "high"],
+      "intelligence_range": ["low", "medium"],
       "shift_up_when": {
         "noul_min": 0.8,
         "score_min": 0.8,
@@ -280,20 +281,20 @@
         "confidence_min": 0.85
       },
       "max_escalation_pct": 5,
-      "rationale": "Rev 40 QualityMaxx Eco: L0 on gemini-4-neon-xhigh, L1 on gemini-4-neon-high/gemini-helium-high, L2/L3/worker bumped +1 to gemini-helium-medium, native_verifier on gemini-4-neon-high."
+      "rationale": "Rev 80 Helium-First Lean Eco: L0 on gemini-4-neon-xhigh, L1 on helium-medium/helium-high, L2 on helium-low/helium-medium, L3/worker on helium-low."
     },
     "cruise": {
       "models": {
         "l0": ["gemini-4-neon-xhigh"],
-        "l1": ["gemini-4-neon-high"],
-        "l2": ["gemini-4-neon-medium", "gemini-helium-high"],
-        "l3": ["gemini-helium-high", "gemini-helium-medium"],
-        "worker": ["gemini-helium-medium"],
+        "l1": ["gemini-helium-high", "gemini-helium-medium", "gemini-4-neon-low"],
+        "l2": ["gemini-helium-medium", "gemini-helium-low", "gemini-helium-high"],
+        "l3": ["gemini-helium-medium", "gemini-helium-low"],
+        "worker": ["gemini-helium-low", "gemini-helium-medium"],
         "peer_sniper": ["gemini-4-neon-medium"],
         "native_verifier": ["gemini-4-neon-high"]
       },
       "fanout_cap": null,
-      "intelligence_range": ["medium", "high"],
+      "intelligence_range": ["low", "high"],
       "shift_up_when": {
         "noul_min": 0.5,
         "score_min": 0.5,
@@ -305,20 +306,20 @@
         "confidence_min": 0.8
       },
       "max_escalation_pct": 15,
-      "rationale": "Rev 40 QualityMaxx Cruise default: L0 on gemini-4-neon-xhigh, L1 on gemini-4-neon-high, L2 on gemini-4-neon-medium/gemini-helium-high, L3 on gemini-helium-high/gemini-helium-medium, worker on gemini-helium-medium, native_verifier on gemini-4-neon-high."
+      "rationale": "Rev 80 Helium-First Lean Cruise (shipped default): L0 on gemini-4-neon-xhigh, L1 on helium-high (range helium-medium..neon-low), L2 on helium-medium, L3 on helium-medium/low, worker on helium-low/medium."
     },
     "high": {
       "models": {
         "l0": ["gemini-4-neon-xhigh"],
-        "l1": ["gemini-4-neon-high"],
-        "l2": ["gemini-4-neon-medium", "gemini-4-neon-high"],
-        "l3": ["gemini-4-neon-low", "gemini-helium-high"],
-        "worker": ["gemini-helium-high", "gemini-helium-medium"],
+        "l1": ["gemini-4-neon-medium", "gemini-4-neon-low", "gemini-helium-high", "gemini-4-neon-high"],
+        "l2": ["gemini-helium-high", "gemini-4-neon-low", "gemini-helium-medium"],
+        "l3": ["gemini-helium-medium", "gemini-helium-low"],
+        "worker": ["gemini-helium-medium", "gemini-helium-low"],
         "peer_sniper": ["gemini-4-neon-high"],
         "native_verifier": ["gemini-4-neon-high"]
       },
       "fanout_cap": null,
-      "intelligence_range": ["high", "xhigh"],
+      "intelligence_range": ["medium", "high"],
       "shift_up_when": {
         "noul_min": 0.35,
         "score_min": 0.4,
@@ -330,15 +331,15 @@
         "confidence_min": 0.9
       },
       "max_escalation_pct": 35,
-      "rationale": "Rev 40 QualityMaxx High: L0 on gemini-4-neon-xhigh, L1 on gemini-4-neon-high, L2 on gemini-4-neon-medium/gemini-4-neon-high, L3 on gemini-4-neon-low/gemini-helium-high, worker on gemini-helium-high/gemini-helium-medium, native_verifier on gemini-4-neon-high."
+      "rationale": "Rev 80 Helium-First High: L0 on gemini-4-neon-xhigh, L1 on neon-medium/low/helium-high/neon-high, L2 on helium-high/neon-low/helium-medium, L3/worker on helium-medium/low."
     },
     "overdrive": {
       "models": {
         "l0": ["gemini-4-neon-xhigh"],
-        "l1": ["gemini-4-neon-high"],
-        "l2": ["gemini-4-neon-high"],
-        "l3": ["gemini-4-neon-medium"],
-        "worker": ["gemini-helium-high"],
+        "l1": ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-helium-high"],
+        "l2": ["gemini-4-neon-medium", "gemini-4-neon-low", "gemini-helium-high"],
+        "l3": ["gemini-4-neon-low", "gemini-helium-medium", "gemini-helium-low"],
+        "worker": ["gemini-helium-medium", "gemini-helium-low"],
         "peer_sniper": ["gemini-4-neon-high"],
         "native_verifier": ["gemini-4-neon-high"]
       },
@@ -355,7 +356,7 @@
         "confidence_min": 1.0
       },
       "max_escalation_pct": 100,
-      "rationale": "Rev 40 QualityMaxx Overdrive: L0 on gemini-4-neon-xhigh, L1/L2 on gemini-4-neon-high, L3 on gemini-4-neon-medium, worker on gemini-helium-high, native_verifier on gemini-4-neon-high."
+      "rationale": "Rev 80 Helium-First Overdrive: L0 on gemini-4-neon-xhigh, L1 ceiling neon-high, L2 ceiling neon-medium, L3 ceiling neon-low, worker ceiling helium-medium."
     }
   },
   "antigravity_project_id": "",

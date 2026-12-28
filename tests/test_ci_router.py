@@ -544,3 +544,100 @@ def test_wheel_smoke_target_scoped_to_packaging_changes(monkeypatch) -> None:
     assert backend_res["packaging_changed"] is True
     assert wheel_test in backend_res["pytest_targets"]
 
+
+def test_pr_3623_regression_no_full_matrix_escalation(monkeypatch) -> None:
+    """PR #3623 shape (deleted mojo + py + test + non-version pyproject.toml) stays 1-shard scoped."""
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+    monkeypatch.delenv("GITHUB_REF", raising=False)
+    monkeypatch.delenv("PR_TITLE", raising=False)
+    monkeypatch.delenv("PR_BODY", raising=False)
+    monkeypatch.delenv("PR_LABELS", raising=False)
+
+    def _non_version_runner(cmd, cwd):
+        # Simulate a non-version pyproject.toml diff.
+        return 0, "-requires-python = '>=3.11'\n+requires-python = '>=3.12'\n", ""
+
+    res = ci_router.select_impacted_tests(
+        ROOT,
+        [
+            "fractalpus-mojo/main.mojo",
+            "fractalpus/blood_subtractive_parity_gate.py",
+            "tests/test_ci_router.py",
+            "pyproject.toml",
+        ],
+        base_ref="HEAD~1",
+        head_ref="HEAD",
+        runner=_non_version_runner,
+    )
+    assert res["full_matrix_required"] is False
+    assert res["ci_path"] == "ast_scoped"
+    assert res["shard_count"] == 1
+    assert res["pytest_targets"] != ["tests"]
+    assert "tests/test_ci_router.py" in res["pytest_targets"]
+
+
+def test_pr_unverified_metadata_scoped_while_opt_in_and_schedule_full_matrix(monkeypatch) -> None:
+    """Non-version pyproject.toml stays 1-shard on PR, but escalates on FRACTALPUS_CI_FULL=1 or schedule."""
+    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+    monkeypatch.delenv("GITHUB_REF", raising=False)
+    monkeypatch.delenv("PR_TITLE", raising=False)
+    monkeypatch.delenv("PR_BODY", raising=False)
+    monkeypatch.delenv("PR_LABELS", raising=False)
+
+    def _non_version_runner(cmd, cwd):
+        return 0, "-name = 'a'\n+name = 'b'\n", ""
+
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    pr_res = ci_router.select_impacted_tests(
+        ROOT,
+        ["pyproject.toml"],
+        base_ref="HEAD~1",
+        head_ref="HEAD",
+        runner=_non_version_runner,
+    )
+    assert pr_res["full_matrix_required"] is False
+    assert pr_res["ci_path"] == "ast_scoped"
+    assert pr_res["shard_count"] == 1
+    assert pr_res["pytest_targets"] != ["tests"]
+    assert len(pr_res["pytest_targets"]) >= 1
+
+    monkeypatch.setenv("FRACTALPUS_CI_FULL", "1")
+    opt_in_res = ci_router.select_impacted_tests(
+        ROOT,
+        ["pyproject.toml"],
+        base_ref="HEAD~1",
+        head_ref="HEAD",
+        runner=_non_version_runner,
+    )
+    assert opt_in_res["full_matrix_required"] is True
+    assert opt_in_res["ci_path"] == "full_matrix"
+    assert opt_in_res["pytest_targets"] == ["tests"]
+
+    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    sched_res = ci_router.select_impacted_tests(
+        ROOT,
+        ["pyproject.toml"],
+        base_ref="HEAD~1",
+        head_ref="HEAD",
+        runner=_non_version_runner,
+    )
+    assert sched_res["full_matrix_required"] is True
+    assert sched_res["ci_path"] == "full_matrix"
+    assert sched_res["pytest_targets"] == ["tests"]
+
+
+def test_pr_polyglot_pure_non_python_skips_whole_repo_pytest(monkeypatch) -> None:
+    """Pure non-Python polyglot PR runs 1-shard ast_scoped with empty pytest_targets, not ['tests']."""
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+    monkeypatch.delenv("GITHUB_REF", raising=False)
+
+    res = ci_router.select_impacted_tests(ROOT, ["crates/demo/Cargo.toml"])
+    assert res["full_matrix_required"] is False
+    assert res["ci_path"] == "ast_scoped"
+    assert res["shard_count"] == 1
+    assert res["pytest_targets"] == []
+
+

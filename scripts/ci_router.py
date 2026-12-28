@@ -2407,7 +2407,8 @@ def _select_impacted_tests_impl(
             unverified_metadata_files.append("plugin.json")
     version_only_metadata_files.sort()
 
-    if unverified_metadata_files:
+    is_explicit_pr = _is_explicit_pr_ci_event()
+    if unverified_metadata_files and not is_explicit_pr:
         receipt = {
             **_receipt_fields_from_inc(None),
             "full_suite": True,
@@ -2462,10 +2463,19 @@ def _select_impacted_tests_impl(
         )
 
     version_only_set = set(version_only_metadata_files)
+    unverified_metadata_set = set(unverified_metadata_files) if is_explicit_pr else set()
     fast_targets: set[str] = set()
     remaining_files: list[str] = []
     has_config_schema_files = False
     for path_str in normalized:
+        if path_str in unverified_metadata_set:
+            for candidate in _discover_tests(root, keywords=_FAST_PATH_CONFIG_SCHEMA_KEYWORDS):
+                fast_targets.add(candidate)
+            for candidate in _discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS):
+                fast_targets.add(candidate)
+            if (root / _WHEEL_SMOKE_TEST_PATH).is_file():
+                fast_targets.add(_WHEEL_SMOKE_TEST_PATH)
+            continue
         if cli_additive_bypass and path_str == "fractalpus/cli.py":
             if (root / "tests/test_fractalpus_config_and_cli.py").is_file():
                 fast_targets.add("tests/test_fractalpus_config_and_cli.py")
@@ -2511,11 +2521,36 @@ def _select_impacted_tests_impl(
                 repo_graph_tests=[],
                 version_only_metadata_files=version_only_metadata_files,
             )
-        fast_ci_path = "config_schema_fast" if has_config_schema_files else "docs_release_fast"
+        fast_ci_path = (
+            "ast_scoped"
+            if unverified_metadata_set
+            else ("config_schema_fast" if has_config_schema_files else "docs_release_fast")
+        )
         if fast_targets:
             selected_fast = sorted(fast_targets)
+            if unverified_metadata_set:
+                reason = (
+                    f"PR metadata/manifest files changed ({', '.join(unverified_metadata_files)}); "
+                    f"running {len(selected_fast)} scoped packaging/config/core-safety test(s) on 1 shard."
+                )
+            else:
+                label = "Config/schema" if has_config_schema_files else "Docs/assets/release"
+                reason = f"{label} fast path matched {len(selected_fast)} test file(s)."
+        elif is_explicit_pr:
+            selected_fast = (
+                (list(_discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS)) or list(CORE_SAFETY_PACK))
+                if has_python_changes
+                else []
+            )
             label = "Config/schema" if has_config_schema_files else "Docs/assets/release"
-            reason = f"{label} fast path matched {len(selected_fast)} test file(s)."
+            reason = (
+                f"{label} PR fast path found no targeted tests; "
+                + (
+                    f"running {len(selected_fast)} Core Safety Pack test(s) on 1 shard."
+                    if selected_fast
+                    else "skipping whole-repo pytest on non-Python PR."
+                )
+            )
         else:
             selected_fast = ["tests"] if (root / "tests").is_dir() else []
             label = "Config/schema" if has_config_schema_files else "Docs/assets/release"
@@ -2590,6 +2625,42 @@ def _select_impacted_tests_impl(
             targets.add("tests/test_svg_readme_showcase.py")
 
     if polyglot_ecosystems:
+        if is_explicit_pr:
+            if has_python_changes or fast_targets:
+                if fallback_full:
+                    pg_pytest_targets = _collect_scoped_override_targets(
+                        root, normalized, remaining_files, fast_targets, []
+                    )
+                else:
+                    pg_pytest_targets = sorted(targets)
+                if not pg_pytest_targets and has_python_changes:
+                    pg_pytest_targets = (
+                        list(_discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS)) or list(CORE_SAFETY_PACK)
+                    )
+            else:
+                pg_pytest_targets = []
+            return _build_selection_result(
+                ci_path="ast_scoped",
+                full_matrix_required=False,
+                reason=(
+                    f"PR non-Python ecosystem changes detected ({', '.join(polyglot_ecosystems)}); "
+                    f"routing polyglot checks + {len(pg_pytest_targets)} scoped pytest target(s) on 1 shard."
+                ),
+                changed_files=normalized,
+                pytest_targets=pg_pytest_targets,
+                high_risk_matches=[],
+                impacted_packages=impacted_packages,
+                polyglot_commands=polyglot_commands,
+                ecosystem_checks=ecosystem_checks,
+                receipt={
+                    **receipt,
+                    "full_suite": False,
+                    "selected_tests": list(pg_pytest_targets),
+                },
+                repo_graph_used=False,
+                repo_graph_tests=[],
+                version_only_metadata_files=version_only_metadata_files,
+            )
         if fallback_full:
             pg_pytest_targets = ["tests"] if (has_python_changes or (root / "tests").is_dir()) else []
         else:
@@ -2698,6 +2769,38 @@ def _select_impacted_tests_impl(
         )
 
     if not targets:
+        if is_explicit_pr:
+            pr_fallback_targets = (
+                (list(_discover_tests(root, keywords=_CORE_SAFETY_KEYWORDS)) or list(CORE_SAFETY_PACK))
+                if has_python_changes
+                else []
+            )
+            return _build_selection_result(
+                ci_path="ast_scoped",
+                full_matrix_required=False,
+                reason=(
+                    rationale
+                    or (
+                        f"PR matched no specific tests; running {len(pr_fallback_targets)} Core Safety Pack test(s) on 1 shard."
+                        if pr_fallback_targets
+                        else "PR matched no specific tests on non-Python changes; skipping whole-repo pytest."
+                    )
+                ),
+                changed_files=normalized,
+                pytest_targets=pr_fallback_targets,
+                high_risk_matches=[],
+                impacted_packages=impacted_packages,
+                polyglot_commands=polyglot_commands,
+                ecosystem_checks=ecosystem_checks,
+                receipt={
+                    **receipt,
+                    "full_suite": False,
+                    "selected_tests": list(pr_fallback_targets),
+                },
+                repo_graph_used=repo_graph_used,
+                repo_graph_tests=repo_graph_tests,
+                version_only_metadata_files=version_only_metadata_files,
+            )
         return _build_selection_result(
             ci_path="ast_scoped",
             full_matrix_required=False,

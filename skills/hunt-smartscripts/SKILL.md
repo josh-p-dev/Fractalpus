@@ -1,6 +1,11 @@
 ---
 name: hunt-smartscripts
 description: Autonomic-first repo-specific multi-harness SmartScript hunter and empirical Jev 1.16.0 tuner. Zero babysitting required; /hunt-smartscripts is an optional power-user override.
+autonomic_hooks: ["post_wave", "pattern_miner"]
+produces: ["HuntedToolManifestV1"]
+consumes: ["IntentGapBundleV1", "ShatterSlicePlanV1"]
+triggers: ["hunt-smartscripts", "tool-hunt", "smartscript-discovery"]
+cli_verb: "fractalpus hunt-smartscripts"
 ---
 
 # Autonomic SmartScript Hunter (`hunt-smartscripts`)

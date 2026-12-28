@@ -7,6 +7,11 @@ description: >-
   uncapped OpenRouter :floor synthesis, graduate Auto-Composer smartscript.v2
   portals for repeated friction, and unleash #unlimited AST-disjoint 3-substrate
   Fractalpus execution sealed by Ghost Hands & DeliverableQAGate.
+autonomic_hooks: ["session_start", "brownfield_detect", "pre_dispatch"]
+produces: ["IntentGapBundleV1", "UnhollowPlanV1"]
+consumes: []
+triggers: ["recover-intent", "brownfield", "prompt-archaeology", "intent-audit"]
+cli_verb: "fractalpus recover-intent"
 ---
 
 # `/recover-intent` — Brownfield Prompt Archaeology & Full-Organism Execution

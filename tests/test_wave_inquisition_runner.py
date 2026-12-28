@@ -332,3 +332,45 @@ def test_zero_hardcoded_file_count_caps(tmp_path: Path) -> None:
     source = RUNNER_SOURCE.read_text(encoding="utf-8")
     for banned in ("HARD_CAP_", "MAX_FILES", "MAX_WORKERS", "MAX_TABS"):
         assert banned not in source
+
+
+def test_close_wave_invokes_wave_inquisition_runner(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import argparse
+
+    from fractalpus.bus import close_wave
+
+    clean = tmp_path / "clean_mod.py"
+    clean.write_text("VALUE = 42\n", encoding="utf-8")
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    called: dict[str, Any] = {}
+    real_runner = wir.run_wave_inquisition
+
+    def _spy_runner(*args: Any, **kwargs: Any) -> Any:
+        called["args"] = args
+        called["kwargs"] = kwargs
+        kwargs["offline"] = True
+        return real_runner(*args, **kwargs)
+
+    monkeypatch.setattr(wir, "run_wave_inquisition", _spy_runner)
+
+    args = argparse.Namespace(
+        wave="wave-hook-check",
+        repo_root=str(tmp_path),
+        ops_dir=str(ops_dir),
+        dry_run=False,
+    )
+    summary = close_wave._run_wave_frontier_inquisition(args)
+
+    assert called["kwargs"]["wave_id"] == "wave-hook-check"
+    assert called["kwargs"]["gate"] == "wave_closeout"
+    assert summary["ok"] is True
+    assert summary["wave_id"] == "wave-hook-check"
+    assert summary["gate"] == "wave_closeout"
+    assert Path(summary["receipt_path"]).is_file()
+    check = wir.verify_receipts_file(summary["receipt_path"])
+    assert check["ok"] is True

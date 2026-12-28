@@ -1419,7 +1419,7 @@ def _check_changed_paths_hygiene(
     existing_changed = [
         norm
         for raw in changed_files
-        if (norm := normalize_repo_path(str(raw))) and (repo_root / norm).exists()
+        if (norm := normalize_repo_path(str(raw), strip_whitespace=False)) and (repo_root / norm).exists()
     ]
     if not existing_changed:
         return []
@@ -1643,7 +1643,7 @@ def run_fast_gate(
         t_hyg = time.monotonic()
         raw_changed_for_hygiene = list(changed_files)
         for discovered_path in discover_changed_files(repo_root, base_ref=resolved_base):
-            norm_path = normalize_repo_path(discovered_path)
+            norm_path = normalize_repo_path(discovered_path, strip_whitespace=False)
             if norm_path and norm_path not in raw_changed_for_hygiene:
                 raw_changed_for_hygiene.append(norm_path)
         hygiene_findings = _check_changed_paths_hygiene(repo_root, raw_changed_for_hygiene)

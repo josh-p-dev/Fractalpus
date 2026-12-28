@@ -168,9 +168,10 @@ _KNOWN_CLI_SUBCOMMANDS = frozenset({
 _GRAPH_CACHE: dict[tuple[str, str, tuple[str, ...]], dict[str, Any]] = {}
 
 
-def normalize_repo_path(path_str: str) -> str:
+def normalize_repo_path(path_str: str, *, strip_whitespace: bool = True) -> str:
     """Normalize a repo-relative path to POSIX format without stripping dotfiles."""
-    norm = path_str.strip().replace("\\", "/")
+    norm = path_str.strip() if strip_whitespace else path_str
+    norm = norm.replace("\\", "/")
     while norm.startswith("./"):
         norm = norm[2:]
     norm = norm.lstrip("/")
@@ -198,9 +199,9 @@ def discover_changed_files_checked(
 ) -> tuple[list[str], str | None]:
     """Return ``(sorted_changed_files, error_reason_or_none)`` from git diff/status."""
     commands = [
-        ["git", "diff", "-z", "--name-only", f"{base_ref}...HEAD"],
-        ["git", "diff", "-z", "--cached", "--name-only"],
-        ["git", "diff", "-z", "--name-only"],
+        ["git", "diff", "-z", "--no-renames", "--name-only", f"{base_ref}...HEAD"],
+        ["git", "diff", "-z", "--no-renames", "--cached", "--name-only"],
+        ["git", "diff", "-z", "--no-renames", "--name-only"],
         ["git", "ls-files", "-z", "--others", "--exclude-standard"],
     ]
     changed: set[str] = set()
@@ -222,9 +223,10 @@ def discover_changed_files_checked(
             detail = stderr.splitlines()[0] if stderr else f"exit={proc.returncode}"
             return sorted(changed), f"git_diff_error:{' '.join(cmd)}:{detail}"
         stdout = proc.stdout or ""
-        raw_items = stdout.split("\0") if "\0" in stdout else stdout.splitlines()
+        is_nul = "\0" in stdout
+        raw_items = stdout.split("\0") if is_nul else stdout.splitlines()
         for raw_line in raw_items:
-            norm = normalize_repo_path(raw_line)
+            norm = normalize_repo_path(raw_line, strip_whitespace=not is_nul)
             if norm:
                 changed.add(norm)
     return sorted(changed), None

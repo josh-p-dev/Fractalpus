@@ -633,6 +633,28 @@ def test_unicode_filename_discovery_and_staged_denylist_enforcement(
     staged_hits = ci_local._check_changed_paths_hygiene(tmp_path, ["fractalpus/widget.py"])
     assert any("denylist" in str(f.get("kind", "")).lower() or "denylist" in str(f.get("rule", "")).lower() for f in staged_hits), staged_hits
 
+    # 3. Leading-space filename preserved under -z discovery and caught by media privacy gate.
+    leading_space = tmp_path / " recording.mp4"
+    leading_space.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    discovered_ws = incremental_ci.discover_changed_files(tmp_path, base_ref="HEAD")
+    assert " recording.mp4" in discovered_ws
+    ws_hits = ci_local._check_changed_paths_hygiene(tmp_path, discovered_ws)
+    assert any(
+        f.get("rule") == "unallowlisted_media_asset" and f.get("path") == " recording.mp4"
+        for f in ws_hits
+    ), ws_hits
+    leading_space.unlink()
+
+    # 4. Renamed required packaging input exposes original path via --no-renames.
+    mcp_file = tmp_path / "mcp_config.json"
+    mcp_file.write_text("{}\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "mcp_config.json"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-m", "add mcp"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(tmp_path), "mv", "mcp_config.json", "mcp_config.saved"], check=True, capture_output=True)
+    discovered_mv = incremental_ci.discover_changed_files(tmp_path, base_ref="HEAD")
+    assert "mcp_config.json" in discovered_mv
+    assert incremental_ci.should_run_packaging_hygiene(discovered_mv) is True
+
 
 def test_dependency_selected_packaging_test_is_preserved_and_receipt_matches(
     monkeypatch: pytest.MonkeyPatch,

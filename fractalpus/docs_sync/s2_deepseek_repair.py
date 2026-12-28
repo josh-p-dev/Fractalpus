@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 import importlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -493,6 +494,7 @@ def _try_delegate_agentic_engine(
     findings: list[dict[str, Any]],
     max_exploration_turns: int,
     client: Any,
+    write: bool = False,
 ) -> dict[str, Any] | None:
     """Delegate to shared SmartScriptAgenticEngine when available; otherwise return None."""
     try:
@@ -502,22 +504,91 @@ def _try_delegate_agentic_engine(
     engine_cls = getattr(mod, "SmartScriptAgenticEngine", None)
     if not callable(engine_cls):
         return None
-    engine = (
-        engine_cls()
-        if isinstance(engine_cls, type) and callable(getattr(engine_cls, "run", None))
-        else engine_cls
+
+    goal = (
+        "Audit the living documentation files for genuine semantic drift against "
+        "the canonical System-0 facts and flagged System-1 findings."
     )
-    runner = getattr(engine, "run", engine)
+    context: dict[str, Any] = {
+        "facts": facts,
+        "doc_texts": doc_texts,
+        "findings": findings,
+        "exploration_tools": list(EXPLORATION_TOOLS),
+    }
+    initial_files = sorted(doc_texts.keys())
+
+    if isinstance(engine_cls, type) and callable(getattr(engine_cls, "run", None)):
+        if write or client is None or not callable(getattr(client, "_execute_completion", None)):
+            return None
+        init_kwargs: dict[str, Any] = {}
+        try:
+            params = inspect.signature(engine_cls.__init__).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "repo_root" in params and repo_root is not None:
+            init_kwargs["repo_root"] = repo_root
+        if "openrouter_client" in params:
+            init_kwargs["openrouter_client"] = client
+        if "max_turns" in params:
+            init_kwargs["max_turns"] = max_exploration_turns
+        if "system_prompt" in params:
+            init_kwargs["system_prompt"] = _SYSTEM_PROMPT
+        engine = engine_cls(**init_kwargs)
+        delegated = engine.run(
+            goal=goal,
+            context=context,
+            initial_files=initial_files,
+        )
+        if isinstance(delegated, dict):
+            return delegated
+        if hasattr(delegated, "status") and hasattr(delegated, "answer"):
+            payload: dict[str, Any] | None = None
+            structured = getattr(delegated, "structured_output", None)
+            if isinstance(structured, dict):
+                payload = structured
+            else:
+                answer = getattr(delegated, "answer", "")
+                if isinstance(answer, str) and answer.strip():
+                    try:
+                        loaded = json.loads(answer)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        loaded = None
+                    if isinstance(loaded, dict):
+                        payload = loaded
+            summary = ""
+            repairs: list[dict[str, str]] = []
+            if payload is not None:
+                summary, repairs = _extract_repairs_from_payload(payload)
+            elif isinstance(getattr(delegated, "answer", None), str):
+                summary = delegated.answer.strip()
+            served_model = str(getattr(delegated, "served_model", "") or OPENROUTER_DEEPSEEK_V41_1214_MODEL)
+            latency_ms = getattr(delegated, "latency_ms", 0) or 0
+            cache_hits = bool(getattr(delegated, "cache_hits", 0))
+            tools_invoked = getattr(delegated, "tools_invoked", None)
+            tool_calls_count = len(tools_invoked) if isinstance(tools_invoked, (list, tuple)) else 0
+            raw_status = str(getattr(delegated, "status", "ok") or "ok")
+            if raw_status == "ok" and repairs:
+                raw_status = "proposed"
+            return _base_receipt(
+                status=raw_status,
+                openrouter_model=served_model,
+                latency_ms=latency_ms,
+                cache_hit=cache_hits,
+                repairs=repairs,
+                applied_files=[],
+                summary=summary,
+                error=getattr(delegated, "error", None),
+                tool_calls_count=tool_calls_count,
+            )
+        return None
+
+    runner = getattr(engine_cls, "run", engine_cls)
     if not callable(runner):
         return None
     delegated = runner(
-        repo_root=repo_root,
-        facts=facts,
-        doc_texts=doc_texts,
-        findings=findings,
-        exploration_tools=list(EXPLORATION_TOOLS),
-        max_exploration_turns=max_exploration_turns,
-        client=client,
+        goal=goal,
+        context=context,
+        initial_files=initial_files,
     )
     return delegated if isinstance(delegated, dict) else None
 
@@ -625,6 +696,7 @@ def repair_semantic_doc_drift(
         findings=active_findings,
         max_exploration_turns=max_turns,
         client=s2_client,
+        write=write,
     )
     if delegated_receipt is not None:
         return delegated_receipt

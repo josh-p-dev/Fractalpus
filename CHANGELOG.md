@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [5.3.5] - 2026-12-28
+
+### Changed
+- feat(ci): pure docs_only fast lane and scoped wheel_smoke_gate (#3605) (56b74f98)
+- docs(cli): document fractalpus skills-mesh for v5.3.4 hygiene (#3604) (f526b159)
+- fix(config): align plugin defaults with .ops/fractalpus.json and add parity drift gate (#3258) (#3597) (f0c6cee3)
+- feat(skills-mesh): add reflex graph YAML frontmatter to W6-C core skills (#3601) (f36264a3)
+- fix(release-train): skip existing immutable SemVer tags and clear failed publication_pending (#3603) (c263a95d)
+- feat(skills-mesh): add reflex graph YAML frontmatter to W6-A core skills (#3602) (65087109)
+- feat(skills-mesh): add reflex graph YAML frontmatter to W6-B core skills (#3600) (543fc4a1)
+- feat(hooks): wire SessionStart and PreToolUse into skills_mesh autonomic_dispatcher (#3599) (d679876f)
+- feat(auto-composer): include skills_mesh PortalNodes in discover_portal_catalog (#3598) (75a6d3dc)
+- fix(ci,tests): never cancel main CI pushes and ignore sdist dir in wheel smoke test (#3596) (9fed2b83)
+- fix(onboard): enforce zero-side-effect .git/info/exclude guard for downstream repos (#3290) (#3592) (4bd803c5)
+- feat(auditor): add cap_eradication_gate cell and CLI wiring (#3336) (#3594) (48d2474c)
+- feat(quality,astra_pool): add bounded 1-pass Astra framing-challenge auditor (#3333) (#3595) (e58f8fd5)
+- fix(release-train): sync living docs and verify hygiene inside VERSION_BUMP before tagging (#3591) (d7d936bb)
+- test(bai): add exact Eq. 1 Normal-Mixture BAI racer & bandit integration suite (#3378) (#3593) (ccae7000)
+
 
 ## [5.3.2] - 2026-12-28
 

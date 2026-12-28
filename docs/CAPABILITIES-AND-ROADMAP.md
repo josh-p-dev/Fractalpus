@@ -1,11 +1,11 @@
-# Fractalpus Capabilities & Roadmap (v5.3.2)
+# Fractalpus Capabilities & Roadmap (v5.3.5)
 
-> **Single Source of Truth** for what is **Live Today in v5.3.2** versus what is **Planned on the Roadmap**. Deterministically synced via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
+> **Single Source of Truth** for what is **Live Today in v5.3.5** versus what is **Planned on the Roadmap**. Deterministically synced via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
 
 ---
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live Today (v5.3.2)
+## Live Today (v5.3.5)
 
 | Capability | What It Does & Why It's Powerful | Just Tell Your Agent... | Exact Command |
 | :--- | :--- | :--- | :--- |
@@ -33,7 +33,7 @@
 
 ## Planned Roadmap
 
-Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v5.3.2` capabilities:
+Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v5.3.5` capabilities:
 
 - **`v5.x / Future` — Downstream-Validated Unlocks & Consent-Gated Federation**: Hardware/Build Resource Leases (`gpu-render` / compiler locks), Non-Intrusive Child Milestones, Multimodal Visual/Audio QA Gates, Typed Cross-Lane Schema Contracts, and Consent-Gated Domain-Pack Federated Tablets / multi-repo federation.
 
@@ -44,7 +44,7 @@ For full milestone details, Mermaid roadmap graph, and architectural invariants,
 
 ## Ground-Truth Runtime Defaults (`fractalpus.config.json`)
 
-Runtime defaults live in [`fractalpus.config.json`](../fractalpus.config.json) (release wheel: `releases/download/v5.3.2/fractalpus-5.3.2-py3-none-any.whl`):
+Runtime defaults live in [`fractalpus.config.json`](../fractalpus.config.json) (release wheel: `releases/download/v5.3.5/fractalpus-5.3.5-py3-none-any.whl`):
 
 - **Sniper Fast-Path Threshold:** `topology.sniper_max_files: 20` and `adaptive_topology.sniper_max_files: 20`.
 - **Rev 40 QualityMaxx Model Defaults:** `l0`: `gemini-4-neon-xhigh`, `l1`: `gemini-4-neon-high`, `l2`: `gemini-4-neon-medium`, `l3`: `gemini-helium-high`, `l3_subagent` / `worker` / `subagent`: `gemini-helium-medium`, `peer_sniper`: `gemini-4-neon-medium` (disabled by default; opt-in only).

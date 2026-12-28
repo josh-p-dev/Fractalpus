@@ -1,4 +1,4 @@
-# Fractalpus (`5.3.2`)
+# Fractalpus (`5.3.5`)
 
 > **Multi-level agent organization OS** (*Octopus fractalis agenticus*). Pure Python 3.10+ stdlib control plane (`schema_version: "1.0"`) + dual-mode native Blood (`fractalpus-native/`, `v0.0.23`, SHA-256 3-OS binaries with fail-closed Python fallback; advancing to single-static-binary `v5.0.0` Pure Blood). Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` topology, `5x16` DRY PCP context recovery, 3-Layer Anti-Brick Shield, Living MCP Server, GitHub Epics/Sub-Issues memory, lossless shift handoffs, and living RSI telemetry.
 > **Start here:** [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) | [`docs/README.md`](docs/README.md) | [`README.md`](README.md) | [`CHANGELOG.md`](CHANGELOG.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
@@ -6,12 +6,12 @@
 ## Quickstart & Release Wheel
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.3.2/fractalpus-5.3.2-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.3.5/fractalpus-5.3.5-py3-none-any.whl
 # Track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
 fractalpus init --auto                        # zero-config Python/TS/Rust/Go discovery + github.repo auto-detect
 fractalpus doctor --repo .                    # validate config, git, gh, hooks.json, scripts, .ops/
-fractalpus status --repo .                    # version 5.3.2, install mode, schema, conflicts
+fractalpus status --repo .                    # version 5.3.5, install mode, schema, conflicts
 fractalpus vitals --assert-live               # anti-dormancy & borax_stub_audit gate
 fractalpus bus status --tree                  # hierarchy tree across active lanes
 fractalpus board board                        # GitHub Epics & Sub-Issues view
@@ -45,7 +45,7 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 - `fractalpus config` — unified configuration hub (`models|gear|preset|route|topology|jev`).
 - `fractalpus onboard` — guided repository onboarding and readiness verification (`--auto`, `--json`).
 - `fractalpus doctor` — validate config, `git`, `gh`, `hooks.json`, core scripts, `.ops/` (`--repo`, `--fix`, `--json`).
-- `fractalpus status` — version `5.3.2`, install mode, schema, and conflicts (`--repo`, `--json`).
+- `fractalpus status` — version `5.3.5`, install mode, schema, and conflicts (`--repo`, `--json`).
 - `fractalpus upgrade` — refresh wheel/plugin/lockfile across repos (`upgrade --all-repos`, 14 flags above).
 - `fractalpus auto-upgrade` — opt-in downstream auto-upgrade policy, hook, and status management (`status`, `enable`, `disable`, `check`).
 - `fractalpus fleet` — register/manage multi-repo fleets (`add`, `list`, `remove`).
@@ -159,14 +159,14 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x16 (80-pair) with `mutation_
 - **Composition:** `Base + Level + Role + Project + Pins`. `models.role_overrides` defaults to `{}` (Rev 40 QualityMaxx defaults: `l0=gemini-4-neon-xhigh`, `l1=gemini-4-neon-high`, `l2=gemini-4-neon-medium`, `l3=gemini-helium-high`, `l3_subagent`/`worker`/`subagent=gemini-helium-medium`, `peer_sniper=gemini-4-neon-medium`; banned universal: `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`).
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live `v5.3.2` Capabilities & Parity Snapshot
+## Live `v5.3.5` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v5.3.2` · `147` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `29` bundled skills · `78` scripts · `19` native Blood crates (`fractalpus-native/`) · `10` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v5.3.5` · `147` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `29` bundled skills · `78` scripts · `19` native Blood crates (`fractalpus-native/`) · `10` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Rev 40 QualityMaxx Model Defaults:** L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus `topology.sniper_max_files: 20`.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
 - **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=0`, `enabled_capabilities_count=0` (verify live receipts via `fractalpus capabilities --verify-live`).
-- **`v5.3.2` Highlights (`CHANGELOG.md`):** **Active Runtime Wiring for `benchmarks` & `oracle_cells` (`sleep_engine`):** Wired… · **Rev 83 Downstream Auto-Upgrade, `W1-B`, `truth-check` & `handoff-capsule`:** Consolidated latest `main` merges including downstream… · **Synced Living Docs & Release Parity:** Regenerated all living documentation headers, badges, wheel URLs, module metrics, and CLI command…
+- **`v5.3.5` Highlights (`CHANGELOG.md`):** feat(ci): pure docs_only fast lane and scoped wheel_smoke_gate (#3605) (56b74f98) · docs(cli): document fractalpus skills-mesh for v5.3.4 hygiene (#3604) (f526b159) · fix(config): align plugin defaults with .ops/fractalpus.json and add parity drift gate (#3258) (#3597) (f0c6cee3)
 - **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 <!-- FRACTALPUS:AUTOGEN:END -->
 

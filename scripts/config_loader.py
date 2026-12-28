@@ -307,9 +307,11 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "overdrive": {"rank": 40},
     },
     "gear_state": {
-        "default": "eco",
+        "auto_transmission": True,
+        "default": "cruise",
+        "active_gear": "cruise",
         "min_gear": "eco",
-        "max_gear": "high",
+        "max_gear": "overdrive",
         "scopes": {},
     },
     "jev": {

@@ -103,9 +103,13 @@ def test_default_l0_model_is_gemini_4_neon_xhigh_with_aliases_and_routing(
     ):
         monkeypatch.delenv(env_key, raising=False)
 
-    # 1. Plugin default fractalpus.config.json & fallback defaults resolve L0 to gemini-4-neon-xhigh
+    # 1. Plugin default fractalpus.config.json & fallback defaults match Rev 80 (ZERO Carbon!)
     cfg = config_loader.load_config(tmp_path)
     assert config_loader.resolve_model("l0", cfg=cfg) == "gemini-4-neon-xhigh"
+    assert config_loader.resolve_model("l1", cfg=cfg) == "gemini-helium-high"
+    assert config_loader.resolve_model("l2", cfg=cfg) == "gemini-helium-medium"
+    assert config_loader.resolve_model("l3", cfg=cfg) == "gemini-helium-medium"
+    assert config_loader.resolve_model("worker", cfg=cfg) == "gemini-helium-low"
     assert config_loader._FALLBACK_DEFAULTS["models"]["l0"] == "gemini-4-neon-xhigh"
     allowed_l0 = cfg["models"]["allowed_l0_models"]
     assert allowed_l0[:3] == [
@@ -113,6 +117,19 @@ def test_default_l0_model_is_gemini_4_neon_xhigh_with_aliases_and_routing(
         "Gemini Neon (XHigh)",
         "Orchestrator (Neon)",
     ]
+    assert all("carbon" not in str(m).lower() for m in allowed_l0)
+    assert cfg["gear_state"]["default"] == "cruise"
+    assert cfg["gear_state"]["active_gear"] == "cruise"
+    assert cfg["gears"]["eco"]["models"]["l1"] == ["gemini-helium-medium", "gemini-helium-high"]
+    assert cfg["gears"]["cruise"]["models"]["l1"] == ["gemini-helium-high", "gemini-helium-medium", "gemini-4-neon-low"]
+    assert cfg["gears"]["cruise"]["models"]["l2"] == ["gemini-helium-medium", "gemini-helium-low", "gemini-helium-high"]
+    assert cfg["gears"]["cruise"]["models"]["l3"] == ["gemini-helium-medium", "gemini-helium-low"]
+    assert cfg["gears"]["cruise"]["models"]["worker"] == ["gemini-helium-low", "gemini-helium-medium"]
+    assert cfg["gears"]["high"]["models"]["l1"] == ["gemini-4-neon-medium", "gemini-4-neon-low", "gemini-helium-high", "gemini-4-neon-high"]
+    assert cfg["gears"]["overdrive"]["models"]["l1"] == ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-helium-high"]
+    assert cfg["gears"]["overdrive"]["models"]["l2"] == ["gemini-4-neon-medium", "gemini-4-neon-low", "gemini-helium-high"]
+    assert cfg["gears"]["overdrive"]["models"]["l3"] == ["gemini-4-neon-low", "gemini-helium-medium", "gemini-helium-low"]
+    assert cfg["gears"]["overdrive"]["models"]["worker"] == ["gemini-helium-medium", "gemini-helium-low"]
 
     # 2. All Gemini Neon (XHigh) aliases resolve to canonical slug and pass L0 validation
     for alias in (

@@ -740,7 +740,7 @@ def test_build_dry_role_prompt_preserves_both_goal_and_swarm_on_line_1(tmp_path:
     )
     assert rendered_goal.startswith("/goal Ship Rev 62 continuously\n\n")
     assert "L0" in rendered_goal
-    assert "gemini-4-carbon-high" in rendered_goal
+    assert "gemini-4-neon-xhigh" in rendered_goal
 
     swarm_brief = "/swarm\n# Child Body\nWork."
     rendered_swarm = role_routing_cell.build_dry_role_prompt(

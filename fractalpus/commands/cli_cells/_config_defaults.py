@@ -174,6 +174,52 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "process_allowlist": [],
         "outcomes_log_path": ".ops/cul_outcomes.jsonl",
     },
+    "gear_state": {
+        "auto_transmission": True,
+        "default": "cruise",
+        "active_gear": "cruise",
+        "min_gear": "eco",
+        "max_gear": "overdrive",
+        "scopes": {},
+    },
+    "gears": {
+        "eco": {
+            "models": {
+                "l0": ["gemini-4-neon-xhigh"],
+                "l1": ["gemini-helium-medium", "gemini-helium-high"],
+                "l2": ["gemini-helium-low", "gemini-helium-medium"],
+                "l3": ["gemini-helium-low"],
+                "worker": ["gemini-helium-low"],
+            },
+        },
+        "cruise": {
+            "models": {
+                "l0": ["gemini-4-neon-xhigh"],
+                "l1": ["gemini-helium-high", "gemini-helium-medium", "gemini-4-neon-low"],
+                "l2": ["gemini-helium-medium", "gemini-helium-low", "gemini-helium-high"],
+                "l3": ["gemini-helium-medium", "gemini-helium-low"],
+                "worker": ["gemini-helium-low", "gemini-helium-medium"],
+            },
+        },
+        "high": {
+            "models": {
+                "l0": ["gemini-4-neon-xhigh"],
+                "l1": ["gemini-4-neon-medium", "gemini-4-neon-low", "gemini-helium-high", "gemini-4-neon-high"],
+                "l2": ["gemini-helium-high", "gemini-4-neon-low", "gemini-helium-medium"],
+                "l3": ["gemini-helium-medium", "gemini-helium-low"],
+                "worker": ["gemini-helium-medium", "gemini-helium-low"],
+            },
+        },
+        "overdrive": {
+            "models": {
+                "l0": ["gemini-4-neon-xhigh"],
+                "l1": ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-helium-high"],
+                "l2": ["gemini-4-neon-medium", "gemini-4-neon-low", "gemini-helium-high"],
+                "l3": ["gemini-4-neon-low", "gemini-helium-medium", "gemini-helium-low"],
+                "worker": ["gemini-helium-medium", "gemini-helium-low"],
+            },
+        },
+    },
     "antigravity_project_id": "",
 }
 

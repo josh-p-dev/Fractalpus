@@ -245,3 +245,94 @@ def test_false_positive_patterns_yield_zero_findings_while_real_rot_is_caught(tm
     assert rot_report.violations[0].path == "fractalpus/rot_example.py"
     assert rot_report.violations[0].line == 2
 
+
+def test_min_lower_bound_sanity_guard_not_flagged_as_amputator(tmp_path: Path) -> None:
+    """Lower-bound sanity checks like ``int(max_tabs) < MIN_SWARM_TABS`` are NOT amputators."""
+    (tmp_path / "fractalpus").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "fractalpus" / "swarm_guard.py").write_text(
+        "\n".join(
+            [
+                "MIN_SWARM_TABS = 1",
+                "def init_swarm(max_tabs: int | None) -> None:",
+                "    if max_tabs is not None and int(max_tabs) < MIN_SWARM_TABS:",
+                "        raise ValueError(f'max_tabs must be >= {MIN_SWARM_TABS}')",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    report = audit_philosophy_violations(tmp_path, mode="offline")
+    assert report.violations == ()
+
+
+def test_default_s2_openrouter_client_uses_real_ask_json_method(monkeypatch: Any) -> None:
+    """Verify _default_s2_openrouter_client invokes the real OpenRouterClient.ask_json interface."""
+    from fractalpus.auditor_cells.philosophy_violation_auditor import _default_s2_openrouter_client
+    from fractalpus.intel.openrouter_client import IntelResult, OpenRouterClient
+
+    assert hasattr(OpenRouterClient, "ask_json")
+    assert not hasattr(OpenRouterClient, "chat_json")
+
+    captured: dict[str, Any] = {}
+
+    def fake_ask_json(self: Any, prompt: str, *, system: str | None = None, model: str | None = None, **kwargs: Any) -> IntelResult:
+        captured["prompt"] = prompt
+        captured["system"] = system
+        captured["model"] = model
+        return IntelResult(
+            ok=True,
+            text='{"is_violation": true}',
+            parsed_json={
+                "is_violation": True,
+                "kind": "HEURISTIC_ORG_DECIDER",
+                "severity": "high",
+                "explanation": "Confirmed by S2.",
+                "suggested_root_collapse": "Use S1/S2.",
+                "confidence": 0.93,
+            },
+            model=model or "deepseek/deepseek-v4.1-flash-1214:floor",
+        )
+
+    monkeypatch.setattr(OpenRouterClient, "has_api_key", lambda self: True)
+    monkeypatch.setattr(OpenRouterClient, "ask_json", fake_ask_json)
+
+    res = _default_s2_openrouter_client({"kind": "HEURISTIC_ORG_DECIDER", "path": "a.py", "line": 1})
+    assert res["is_violation"] is True
+    assert res["severity"] == "high"
+    assert res["explanation"] == "Confirmed by S2."
+    assert captured["system"] is not None
+
+
+def test_jev_gates_does_not_escalate_effort_on_file_count_or_diff_loc_alone(monkeypatch: Any) -> None:
+    """Verify #3692: resolve_proportional_effort does not override needs_astra < 0.50 via diff_loc > 80 or file_count > 3."""
+    from fractalpus._paths import load_plugin_script
+
+    jev_gates = load_plugin_script("jev_gates")
+
+    monkeypatch.setattr(
+        jev_gates,
+        "evaluate_pr_gate",
+        lambda **kwargs: {
+            "verdicts": {
+                "needs_astra_sniper": 0.40,
+                "has_secret_or_leak": 0.0,
+                "slop_or_bloat_score": 0.5,
+            }
+        },
+    )
+
+    large_diff = "\n".join(f"+line {i}" for i in range(120))
+    res = jev_gates.resolve_proportional_effort(
+        files=[f"docs/f{i}.md" for i in range(10)],
+        diff_text=large_diff,
+        issue_contract="update docs",
+        live=False,
+        active_gear="cruise",
+        pass_index=1,
+        ledger_path=None,
+    )
+    assert res["effort"] == "low"
+    assert res["reason"] == "pass1_low_default"
+
+

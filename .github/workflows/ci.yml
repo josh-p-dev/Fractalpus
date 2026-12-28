@@ -504,6 +504,7 @@ jobs:
 
       - name: Run selected pytest suite (shard ${{ matrix.shard }}/${{ needs.classify-risk.outputs.shard_count }})
         env:
+          PYTHONPATH: "."
           CI_PATH: ${{ needs.classify-risk.outputs.ci_path }}
           PYTEST_TARGETS: ${{ needs.classify-risk.outputs.pytest_targets }}
           SHARD: ${{ matrix.shard }}

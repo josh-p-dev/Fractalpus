@@ -91,5 +91,6 @@ exclude = ["benchmarks*", "tests*"]
 "share/fractalpus/examples" = ["examples/*.json"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-q"

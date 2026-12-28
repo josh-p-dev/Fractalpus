@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -64,7 +65,7 @@ def test_empty_declarations_returns_not_applicable() -> None:
     assert receipt.verdict == "NOT_APPLICABLE"
     assert receipt.declarations_checked == 0
     assert receipt.net_python_loc_delta == 0
-    assert len(receipt.receipt_sha256) == 64
+    assert re.fullmatch(r"[0-9a-f]{64}", receipt.receipt_sha256)
 
 
 def test_additive_only_blood_parity_fails_with_no_python_deletion() -> None:

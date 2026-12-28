@@ -37,6 +37,7 @@ jobs:
 
   blood-native:
     name: Blood Native (${{ matrix.blood_platform }})
+    if: matrix.blood_platform == 'linux-x86_64' || github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     env:
       FP_BLOOD_VERSION: "0.0.23"

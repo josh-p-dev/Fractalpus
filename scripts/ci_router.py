@@ -884,6 +884,7 @@ _FAST_PATH_RULES_KEYWORDS: tuple[str, ...] = (
     "onboarding",
 )
 _FAST_PATH_PCP_KEYWORDS: tuple[str, ...] = (
+    "pcp",
     "research_and_planning",
     "packaging_and_hygiene",
     "svg_readme_showcase",
@@ -1276,6 +1277,37 @@ _PASSIVE_DOCS_ROOT_EXACT = frozenset(
     }
 )
 _WHEEL_SMOKE_TEST_PATH = "tests/test_wheel_smoke_gate.py"
+_RELEASE_AND_LIVING_DOCS_TESTS = frozenset(
+    {
+        "tests/test_release_parity_workflow.py",
+        "tests/test_packaging_and_hygiene.py",
+        "tests/test_exorcise_presets_and_living_docs_ssot.py",
+    }
+)
+_RELEASE_AND_LIVING_DOCS_EXACT = frozenset(
+    {
+        "pyproject.toml",
+        "plugin.json",
+        "scripts/sync_living_docs.py",
+        "scripts/check_release_parity.py",
+    }
+)
+
+
+def _is_release_or_living_docs_path(posix_path: str) -> bool:
+    """Return True if path touches release/living-docs/version files."""
+    norm = _normalize_repo_path(posix_path)
+    if not norm:
+        return False
+    if norm in _RELEASE_AND_LIVING_DOCS_EXACT or norm in _FAST_PATH_DOCS_FILES:
+        return True
+    return norm.startswith("docs/")
+
+
+def _is_markdown_governance_doc(posix_path: str) -> bool:
+    """Return True if path is a markdown governance/skills/PCP doc."""
+    norm = _normalize_repo_path(posix_path)
+    return norm.endswith(".md") and norm.startswith(("rules/", "skills/", "pcp/"))
 
 
 def _is_explicit_pr_ci_event() -> bool:
@@ -1469,10 +1501,15 @@ def _shard_policy(ci_path: str, selected_test_count: int) -> tuple[int, str]:
     """Return ``(shard_count, shard_matrix)`` for a given routing path and test count.
 
     4-shard full_matrix is strictly reserved for explicit ``[full-ci]``, ``push`` to ``main``,
-    ``schedule``, and ``v*`` release tags. All PR fast paths run on 1 single shard.
+    ``schedule``, and ``v*`` release tags. PR fast paths parallelize across 2-4 shards
+    whenever ``selected_test_count > 12`` so large scoped selections do not clog a single runner.
     """
     if ci_path == "full_matrix":
         return 4, "[1,2,3,4]"
+    if selected_test_count > 12:
+        shards = min(4, max(1, (selected_test_count + 11) // 12))
+        matrix = "[" + ",".join(str(i) for i in range(1, shards + 1)) + "]"
+        return shards, matrix
     return 1, "[1]"
 
 
@@ -1942,6 +1979,28 @@ def _build_selection_result(
                     t for t in receipt["selected_tests"] if t != _WHEEL_SMOKE_TEST_PATH
                 ],
             }
+    should_omit_release_living_docs = (
+        not packaging_changed
+        and not full_matrix_required
+        and not _is_non_pr_ci_event()
+        and not any(_is_release_or_living_docs_path(p) for p in changed_files)
+    )
+    if should_omit_release_living_docs:
+        changed_set = set(changed_files)
+        pytest_targets = [
+            t
+            for t in pytest_targets
+            if t not in _RELEASE_AND_LIVING_DOCS_TESTS or t in changed_set
+        ]
+        if isinstance(receipt.get("selected_tests"), list):
+            receipt = {
+                **receipt,
+                "selected_tests": [
+                    t
+                    for t in receipt["selected_tests"]
+                    if t not in _RELEASE_AND_LIVING_DOCS_TESTS or t in changed_set
+                ],
+            }
     shard_count, shard_matrix = _shard_policy(ci_path, len(pytest_targets))
     return {
         "ci_path": ci_path,
@@ -2314,7 +2373,11 @@ def _select_impacted_tests_impl(
             version_only_metadata_files=[],
         )
 
-    security_rail_matches = [p for p in normalized if _is_security_rail_path(p)]
+    security_rail_matches = [
+        p
+        for p in normalized
+        if _is_security_rail_path(p) and not _is_markdown_governance_doc(p)
+    ]
     if security_rail_matches:
         sec_targets = list(_discover_tests(root, keywords=_SECURITY_RAILS_KEYWORDS)) or list(SECURITY_RAILS_PACK)
         receipt = {

@@ -580,7 +580,7 @@ def test_pr_3623_regression_no_full_matrix_escalation(monkeypatch) -> None:
     )
     assert res["full_matrix_required"] is False
     assert res["ci_path"] == "ast_scoped"
-    assert res["shard_count"] == 1
+    assert 1 <= res["shard_count"] <= 4
     assert res["pytest_targets"] != ["tests"]
     assert "tests/test_ci_router.py" in res["pytest_targets"]
 
@@ -645,6 +645,40 @@ def test_pr_polyglot_pure_non_python_skips_whole_repo_pytest(monkeypatch) -> Non
     assert res["shard_count"] == 1
     assert res["pytest_targets"] != ["tests"]
     assert 1 <= len(res["pytest_targets"]) <= 20
+
+
+def test_pr_feature_omits_release_parity_packaging_and_living_docs_tests(monkeypatch) -> None:
+    """Feature PRs that do not touch release/packaging/living-docs omit those unrelated suites."""
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+    monkeypatch.delenv("GITHUB_REF", raising=False)
+
+    res = ci_router.select_impacted_tests(ROOT, ["fractalpus/blood_subtractive_parity_gate.py"])
+    assert res["full_matrix_required"] is False
+    targets = set(res["pytest_targets"])
+    assert "tests/test_release_parity_workflow.py" not in targets
+    assert "tests/test_packaging_and_hygiene.py" not in targets
+    assert "tests/test_exorcise_presets_and_living_docs_ssot.py" not in targets
+
+
+def test_pr_fast_path_parallelizes_shards_above_12_tests() -> None:
+    """PR fast paths shard across 2-4 parallel runners when >12 tests are selected."""
+    assert ci_router._shard_policy("ast_scoped", 12) == (1, "[1]")
+    assert ci_router._shard_policy("ast_scoped", 13) == (2, "[1,2]")
+    assert ci_router._shard_policy("ast_scoped", 25) == (3, "[1,2,3]")
+    assert ci_router._shard_policy("ast_scoped", 57) == (4, "[1,2,3,4]")
+    assert ci_router._shard_policy("full_matrix", 5) == (4, "[1,2,3,4]")
+
+
+def test_pr_markdown_governance_docs_do_not_trigger_security_rails_fast(monkeypatch) -> None:
+    """Markdown governance/skills/PCP docs stay on docs_release_fast instead of 17-file security_rails_fast."""
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.delenv("FRACTALPUS_CI_FULL", raising=False)
+    monkeypatch.delenv("GITHUB_REF", raising=False)
+
+    res = ci_router.select_impacted_tests(ROOT, ["rules/safety_rails.md", "skills/oss_shield/SKILL.md"])
+    assert res["ci_path"] == "docs_release_fast"
+    assert res["full_matrix_required"] is False
 
 
 

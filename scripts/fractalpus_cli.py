@@ -157,13 +157,23 @@ def main(argv: list[str] | None = None, *, _domain_resolved: bool = False) -> in
         if callable(is_root_help_request) and callable(format_root_help):
             is_help, show_all = is_root_help_request(raw_argv)
             if is_help:
-                sys.stdout.write(format_root_help(show_all=show_all))
+                try:
+                    sys.stdout.write(format_root_help(show_all=show_all))
+                    sys.stdout.flush()
+                except BrokenPipeError:
+                    return 0
                 return 0
 
+        had_lab_prefix = bool(raw_argv) and raw_argv[0] == "lab"
         if callable(resolve_domain_argv):
             raw_argv, legacy_hint = resolve_domain_argv(raw_argv)
             if callable(maybe_emit_deprecation_hint):
                 maybe_emit_deprecation_hint(legacy_hint)
+
+        if had_lab_prefix and raw_argv and raw_argv[0] != "lab":
+            import fractalpus.cli as _fcli
+
+            return int(_fcli.main(raw_argv))
 
         if raw_argv and raw_argv[0] == "stack-profile" and callable(dispatch_stack_profile):
             return int(dispatch_stack_profile(raw_argv[1:]))

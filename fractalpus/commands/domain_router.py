@@ -27,6 +27,178 @@ _GROUP_ORDER: tuple[str, ...] = (
     "Configuration, Evaluation & Surgery",
 )
 
+LAB_GROUP_ORDER: tuple[str, ...] = (
+    "Benchmarks & Evaluation",
+    "Memory & Epistemic Reasoning",
+    "Ghost Hands & Media",
+    "Governance & Audit",
+    "Evolution & SmartScripts",
+    "Operations & Tooling",
+    "Extensions",
+)
+
+_LAB_GROUP_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Benchmarks & Evaluation",
+        (
+            "bench",
+            "eval",
+            "leaderboard",
+            "crucible",
+            "arena",
+            "bon-mav",
+            "autocurriculum",
+            "perturbation",
+            "experiment",
+        ),
+    ),
+    (
+        "Memory & Epistemic Reasoning",
+        (
+            "memory",
+            "epistemic",
+            "belief",
+            "contradiction",
+            "truth",
+            "proof",
+            "merkle",
+            "causal",
+            "graveyard",
+            "scar",
+            "blackboard",
+            "stigmerg",
+            "pheromone",
+            "tablet",
+            "capsule",
+            "handoff",
+            "distill",
+            "mind",
+            "wal",
+            "motif",
+            "prior-art",
+        ),
+    ),
+    (
+        "Ghost Hands & Media",
+        (
+            "cul",
+            "gh-",
+            "hands",
+            "screenspot",
+            "som-zoom",
+            "browser",
+            "cerebellum",
+            "gauntlet",
+            "podcast",
+            "humanizer",
+            "arch-svg",
+            "svg",
+            "media",
+            "voice",
+            "audio",
+        ),
+    ),
+    (
+        "Governance & Audit",
+        (
+            "audit",
+            "witness",
+            "rubric",
+            "antibod",
+            "fault",
+            "verify",
+            "falsify",
+            "qa",
+            "deliverable",
+            "prompt-audit",
+            "oss-shield",
+            "consent",
+            "hemorrhage",
+            "lifecycle",
+            "governor",
+            "security",
+            "truth-check",
+            "policy",
+            "recover-intent",
+        ),
+    ),
+    (
+        "Evolution & SmartScripts",
+        (
+            "evolve",
+            "evo",
+            "rsi",
+            "smartscript",
+            "ss-",
+            "compose",
+            "crystallize",
+            "autophagy",
+            "cartridge",
+            "neuro-pbt",
+            "elegance",
+            "portal",
+            "jit",
+            "specializ",
+            "hunt-smartscripts",
+            "playbook",
+        ),
+    ),
+    (
+        "Operations & Tooling",
+        (
+            "ops",
+            "daemon",
+            "supervisor",
+            "watchdog",
+            "ci",
+            "train",
+            "release",
+            "ship",
+            "worktree",
+            "work-market",
+            "auction",
+            "bus",
+            "board",
+            "team",
+            "contribute",
+            "wire",
+            "mesh",
+            "quorum",
+            "race",
+            "astra",
+            "headless",
+            "spawn",
+            "hardware",
+            "probe",
+            "profile",
+            "stack",
+            "meld",
+            "sync",
+            "keys",
+            "upgrade",
+            "install",
+            "fleet",
+            "onboard",
+            "native",
+            "cutover",
+            "reopen",
+            "idea",
+            "radar",
+            "intervention",
+            "credit",
+            "gravity",
+            "plan",
+            "voi",
+            "shatter",
+            "skills",
+            "intel",
+            "jev",
+            "sale",
+            "dala",
+        ),
+    ),
+)
+
 # Native flags on ``autopilot merge-train`` that belong to MergeTrainDaemonV2
 # (``fractalpus/commands/autopilot_cmd.py``) rather than ``scripts/merge_train.py``.
 _AUTOPILOT_NATIVE_MERGE_TRAIN_FLAGS: frozenset[str] = frozenset(
@@ -320,7 +492,15 @@ def resolve_domain_argv(raw_argv: list[str]) -> tuple[list[str], str | None]:
 
     head = raw_argv[0]
 
-    # 1. Nested domain invocation: ``fractalpus <domain> <nested_subcmd> ...``
+    # 1. Lab namespace gateway: ``fractalpus lab [<verb> [args...]]``
+    if head == "lab":
+        if len(raw_argv) == 1 or raw_argv[1] in ("-h", "--help", "--json"):
+            return (list(raw_argv), None)
+        if _is_known_lab_command(raw_argv[1]):
+            return ([raw_argv[1], *raw_argv[2:]], None)
+        return (list(raw_argv), None)
+
+    # 2. Nested domain invocation: ``fractalpus <domain> <nested_subcmd> ...``
     if head in PRIMARY_DOMAIN_NAMES and len(raw_argv) >= 2:
         subcmd = raw_argv[1]
         if not subcmd.startswith("-"):
@@ -425,6 +605,52 @@ COMMAND_SPEC = CommandSpec(
 )
 
 
+def _discover_live_command_specs() -> dict[str, CommandSpec]:
+    """Safely return the live CommandSpec registry indexed by name and alias."""
+    by_name: dict[str, CommandSpec] = {}
+    try:
+        from fractalpus.commands import get_command_registry
+
+        for name, spec in get_command_registry().items():
+            by_name[name] = spec
+            for alias in spec.aliases:
+                by_name.setdefault(alias, spec)
+    except Exception:
+        pass
+    return by_name
+
+
+def _infer_lab_group(cmd_name: str, spec_group: str = "", help_text: str = "") -> str:
+    """Dynamically classify a lab command into a clean domain group."""
+    haystack_group = spec_group.strip().lower()
+    haystack_name = cmd_name.strip().lower()
+    for group_label, keywords in _LAB_GROUP_KEYWORDS:
+        if haystack_group and any(kw in haystack_group for kw in keywords):
+            return group_label
+        if any(kw in haystack_name for kw in keywords):
+            return group_label
+    haystack_help = help_text.strip().lower()
+    if haystack_help:
+        for group_label, keywords in _LAB_GROUP_KEYWORDS:
+            if any(kw in haystack_help for kw in keywords):
+                return group_label
+    return "Extensions"
+
+
+def _is_known_lab_command(name: str) -> bool:
+    """Return True when ``name`` is a known non-primary command routable via ``fractalpus lab``."""
+    clean = name.strip()
+    if not clean or clean == "lab" or clean.startswith("-") or clean in PRIMARY_DOMAIN_NAMES:
+        return False
+    if clean in _LEGACY_TO_CANONICAL:
+        return True
+    specs = _discover_live_command_specs()
+    if clean in specs and specs[clean].tier != "tier1" and specs[clean].tier != "gateway":
+        return True
+    live_help = _discover_live_parser_help()
+    return clean in live_help
+
+
 def _discover_live_parser_help() -> dict[str, str]:
     """Dynamically collect command help strings from live discovered commands & cells."""
     help_by_cmd: dict[str, str] = {}
@@ -514,6 +740,7 @@ def get_primary_cli_domains() -> list[dict[str, Any]]:
 def get_all_cli_commands() -> list[dict[str, Any]]:
     """Return full CLI command catalog, dynamically merged with live discovered cells."""
     live_help = _discover_live_parser_help()
+    live_specs = _discover_live_command_specs()
     entries: dict[str, dict[str, Any]] = {}
 
     # 1. Primary domains
@@ -523,6 +750,8 @@ def get_all_cli_commands() -> list[dict[str, Any]]:
             "domain": domain.name,
             "primary": True,
             "hidden": False,
+            "tier": "tier1",
+            "lab_group": "",
             "help": domain.summary,
             "preferred": f"fractalpus {domain.name}",
             "aliases": [],
@@ -541,12 +770,19 @@ def get_all_cli_commands() -> list[dict[str, Any]]:
                 continue
             primary_nested = nested_names[0]
             extra_aliases = [n for n in nested_names[1:] if n != target_cmd]
+            spec = live_specs.get(target_cmd)
+            spec_group = spec.group if spec is not None else ""
+            spec_tier = spec.tier.strip() if (spec is not None and spec.tier) else ""
+            help_text = live_help.get(target_cmd, f"Nested under 'fractalpus {domain.name}'.")
+            tier = spec_tier or "lab"
             entries[target_cmd] = {
                 "name": target_cmd,
                 "domain": domain.name,
                 "primary": False,
                 "hidden": True,
-                "help": live_help.get(target_cmd, f"Nested under 'fractalpus {domain.name}'."),
+                "tier": tier,
+                "lab_group": _infer_lab_group(target_cmd, spec_group, help_text) if tier == "lab" else "",
+                "help": help_text,
                 "preferred": f"fractalpus {domain.name} {primary_nested}",
                 "aliases": extra_aliases,
             }
@@ -554,12 +790,19 @@ def get_all_cli_commands() -> list[dict[str, Any]]:
         for extra in domain.extra_legacy_aliases:
             if extra in entries:
                 continue
+            spec = live_specs.get(extra)
+            spec_group = spec.group if spec is not None else ""
+            spec_tier = spec.tier.strip() if (spec is not None and spec.tier) else ""
+            help_text = live_help.get(extra, f"Legacy alias for 'fractalpus {domain.name}'.")
+            tier = spec_tier or "lab"
             entries[extra] = {
                 "name": extra,
                 "domain": domain.name,
                 "primary": False,
                 "hidden": True,
-                "help": live_help.get(extra, f"Legacy alias for 'fractalpus {domain.name}'."),
+                "tier": tier,
+                "lab_group": _infer_lab_group(extra, spec_group, help_text) if tier == "lab" else "",
+                "help": help_text,
                 "preferred": f"fractalpus {domain.name}",
                 "aliases": [],
             }
@@ -568,15 +811,46 @@ def get_all_cli_commands() -> list[dict[str, Any]]:
     for cmd_name, help_text in sorted(live_help.items()):
         if cmd_name in entries:
             continue
-        entries[cmd_name] = {
-            "name": cmd_name,
-            "domain": "extensions",
-            "primary": False,
-            "hidden": True,
-            "help": help_text or "Dynamically discovered CLI command cell.",
-            "preferred": f"fractalpus {cmd_name}",
-            "aliases": [],
-        }
+        spec = live_specs.get(cmd_name)
+        spec_group = spec.group if spec is not None else ""
+        spec_tier = spec.tier.strip() if (spec is not None and spec.tier) else ""
+        resolved_help = help_text or "Dynamically discovered CLI command cell."
+        if spec_tier == "gateway":
+            entries[cmd_name] = {
+                "name": cmd_name,
+                "domain": "lab",
+                "primary": False,
+                "hidden": True,
+                "tier": "gateway",
+                "lab_group": "",
+                "help": resolved_help,
+                "preferred": f"fractalpus {cmd_name}",
+                "aliases": [],
+            }
+        elif spec_tier == "tier1":
+            entries[cmd_name] = {
+                "name": cmd_name,
+                "domain": cmd_name,
+                "primary": True,
+                "hidden": False,
+                "tier": "tier1",
+                "lab_group": "",
+                "help": resolved_help,
+                "preferred": f"fractalpus {cmd_name}",
+                "aliases": [],
+            }
+        else:
+            entries[cmd_name] = {
+                "name": cmd_name,
+                "domain": "lab",
+                "primary": False,
+                "hidden": True,
+                "tier": "lab",
+                "lab_group": _infer_lab_group(cmd_name, spec_group, resolved_help),
+                "help": resolved_help,
+                "preferred": f"fractalpus lab {cmd_name}",
+                "aliases": [],
+            }
 
     # Stable ordering: primary domains in canonical order first, then hidden sorted by (domain, name)
     ordered: list[dict[str, Any]] = []
@@ -586,6 +860,51 @@ def get_all_cli_commands() -> list[dict[str, Any]]:
     hidden_entries.sort(key=lambda e: (e["domain"], e["name"]))
     ordered.extend(hidden_entries)
     return ordered
+
+
+def get_lab_cli_commands() -> list[dict[str, Any]]:
+    """Return all lab-tier CLI commands sorted cleanly by domain group and name."""
+    rank = {group: idx for idx, group in enumerate(LAB_GROUP_ORDER)}
+    lab_cmds = [c for c in get_all_cli_commands() if c.get("tier") == "lab"]
+    lab_cmds.sort(key=lambda c: (rank.get(str(c.get("lab_group", "Extensions")), len(LAB_GROUP_ORDER)), str(c.get("lab_group", "")), str(c.get("name", ""))))
+    return lab_cmds
+
+
+def format_lab_help() -> str:
+    """Render grouped help for ``fractalpus lab`` dynamically from ``get_lab_cli_commands()``."""
+    lab_cmds = get_lab_cli_commands()
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for entry in lab_cmds:
+        group_name = str(entry.get("lab_group") or "Extensions")
+        grouped.setdefault(group_name, []).append(entry)
+
+    lines: list[str] = [
+        "usage: fractalpus lab <command> [options]",
+        "",
+        f"Experimental, internal, diagnostic & legacy research commands ({len(lab_cmds)} discovered).",
+        "",
+    ]
+    ordered_groups = [g for g in LAB_GROUP_ORDER if g in grouped]
+    ordered_groups.extend(sorted(g for g in grouped if g not in LAB_GROUP_ORDER))
+    for group_name in ordered_groups:
+        lines.append(f"{group_name}:")
+        for entry in grouped[group_name]:
+            cmd_name = str(entry["name"])
+            summary = str(entry.get("help") or "").strip()
+            lines.append(f"  {cmd_name:28s}{summary}")
+        lines.append("")
+
+    lines.extend(
+        [
+            "options:",
+            "  -h, --help    show this lab command catalog and exit",
+            "  --json        emit structured JSON catalog of lab commands",
+            "",
+            "Run 'fractalpus lab <command> --help' for command-specific options.",
+            "Top-level backward-compatible aliases remain 100% silent by default.",
+        ]
+    )
+    return "\n".join(lines) + "\n"
 
 
 def format_root_help(*, show_all: bool = False) -> str:
@@ -617,6 +936,7 @@ def format_root_help(*, show_all: bool = False) -> str:
     )
 
     if not show_all:
+        lines.append("Run 'fractalpus lab --help' to explore experimental, diagnostic & legacy commands.")
         lines.append("Run 'fractalpus --help --all' to inspect all legacy and nested commands.")
         return "\n".join(lines) + "\n"
 
@@ -720,6 +1040,7 @@ __all__ = [
     "COMMAND_SPEC",
     "DEPRECATION_HINTS_ENV",
     "DomainSpec",
+    "LAB_GROUP_ORDER",
     "PRIMARY_DOMAINS",
     "PRIMARY_DOMAIN_MAP",
     "PRIMARY_DOMAIN_NAMES",
@@ -728,8 +1049,10 @@ __all__ = [
     "dispatch_stack_profile",
     "enrich_domain_subparsers",
     "format_config_help",
+    "format_lab_help",
     "format_root_help",
     "get_all_cli_commands",
+    "get_lab_cli_commands",
     "get_primary_cli_domains",
     "is_root_help_request",
     "maybe_emit_deprecation_hint",

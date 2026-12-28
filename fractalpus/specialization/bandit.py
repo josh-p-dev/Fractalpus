@@ -798,10 +798,13 @@ class ContextualSpecializationBandit:
         ingested = 0
         skipped = 0
         for row in rows:
-            reward = _extract_ledger_reward(row)
-            if reward is None:
-                skipped += 1
-                continue
+            if row.get("utilized_behavior_verified") is False:
+                reward = 0.0
+            else:
+                reward = _extract_ledger_reward(row)
+                if reward is None:
+                    skipped += 1
+                    continue
             role = str(
                 row.get("role_id") or row.get("role") or row.get("chosen_role") or default_role
             ).strip()
@@ -809,6 +812,8 @@ class ContextualSpecializationBandit:
                 skipped += 1
                 continue
             overlay_ids = _as_str_tuple(row.get("overlay_ids"))
+            if not overlay_ids and row.get("overlay_id"):
+                overlay_ids = _as_str_tuple((row.get("overlay_id"),))
             tier = str(
                 row.get("model_tier")
                 or row.get("actual_tier")
@@ -817,7 +822,15 @@ class ContextualSpecializationBandit:
                 or row.get("tier")
                 or "worker"
             )
-            family = str(row.get("task_family") or row.get("family") or "*") or "*"
+            family = (
+                str(
+                    row.get("semantic_task_family")
+                    or row.get("task_family")
+                    or row.get("family")
+                    or "*"
+                ).strip()
+                or "*"
+            )
             cost = max(
                 0.0,
                 _as_float(

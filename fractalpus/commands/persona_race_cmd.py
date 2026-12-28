@@ -57,7 +57,14 @@ def cmd_persona_race(args: argparse.Namespace) -> int:
             )
             if pilot_result["warnings"]:
                 print("  warnings=" + ", ".join(pilot_result["warnings"]))
-        return 0 if int(pilot_result.get("total_calls", 0)) > 0 else 1
+        return (
+            0
+            if (
+                bool(pilot_result.get("valid", False))
+                and not bool(pilot_result.get("low_persona_sensitivity", True))
+            )
+            else 1
+        )
 
     result: dict[str, Any] = run_persona_oracle_probe(
         allow_live_clients=allow_live,

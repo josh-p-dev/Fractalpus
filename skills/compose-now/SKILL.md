@@ -1,6 +1,11 @@
 ---
 name: compose-now
 description: Autonomic-first in-the-moment "Step Back From Your Fan" composition reflex. Detects repeated or parallel tool patterns mid-flight, reuses existing tools, or synthesizes nested smartscript.v2 DAGs automatically.
+autonomic_hooks: ["pre_tool_use", "post_tool_use", "repeated_pattern"]
+produces: ["TrialBriefV1"]
+consumes: ["ShatterSlicePlanV1", "HuntedToolManifestV1"]
+triggers: ["compose-now", "step-back", "smartscript-dag", "fan-out-collapse"]
+cli_verb: "fractalpus smartscripts"
 ---
 
 # Autonomic In-The-Moment Composition Reflex (`compose-now`)

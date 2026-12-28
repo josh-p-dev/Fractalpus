@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -23,6 +24,8 @@ from .governor import DynamicResourceGovernor, _has_active_worktree_subprocess
 from .rescue import _RescueMixin
 from .rotation import _RotationMixin
 from .sweep import _SweepMixin
+
+_ARCHIVE_DIR_NAMES = frozenset({"archive", "_archive", "_archive_legacy"})
 
 
 @dataclass
@@ -80,6 +83,7 @@ class HeartbeatSupervisorDaemon(_SweepMixin, _RescueMixin, _RotationMixin):
             self.live_state_checker = (
                 (lambda _cid: "") if custom_runner else live_chk
             )
+        self._card_cache: dict[str, tuple[int, int, dict[str, Any] | None]] = {}
 
     def _live_state(self, cid: str) -> str:
         try:
@@ -101,40 +105,107 @@ class HeartbeatSupervisorDaemon(_SweepMixin, _RescueMixin, _RotationMixin):
             check=False,
         )
 
-    def _iter_active_shift_cards(self) -> list[dict[str, Any]]:
+    def _scan_shift_cards(self) -> list[tuple[Path, dict[str, Any], str, float]]:
+        """Single-pass os.scandir() scan of top-level shift JSON cards with (mtime_ns, size) caching.
+
+        Skips archive directories and non-.json files (e.g. .lock/.tmp) without extra stat calls.
+        """
         read_json = _f("_read_json", _read_json)
-        inactive_fn = _f("_is_card_inactive", _is_card_inactive)
         if not self.shifts_dir.is_dir():
             return []
-        loaded: list[tuple[Path, dict[str, Any], str]] = []
-        cards_by_cid: dict[str, dict[str, Any]] = {}
-        for path in sorted(self.shifts_dir.glob("*.json")):
-            data = read_json(path, None)
-            if not isinstance(data, dict):
+
+        cache = getattr(self, "_card_cache", None)
+        if cache is None:
+            cache = {}
+            self._card_cache = cache
+
+        entries: list[tuple[str, Path, int, int, float]] = []
+        seen_keys: set[str] = set()
+        try:
+            with os.scandir(self.shifts_dir) as it:
+                for de in it:
+                    name = de.name
+                    if name in _ARCHIVE_DIR_NAMES or not name.endswith(".json"):
+                        continue
+                    try:
+                        if not de.is_file(follow_symlinks=False):
+                            continue
+                        st = de.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    path_str = de.path
+                    seen_keys.add(path_str)
+                    entries.append((path_str, Path(path_str), st.st_mtime_ns, st.st_size, st.st_mtime))
+        except OSError:
+            return []
+
+        # Prune cache entries for files removed or archived since the previous scan.
+        for stale_key in list(cache.keys()):
+            if stale_key not in seen_keys:
+                cache.pop(stale_key, None)
+
+        entries.sort(key=lambda item: item[0])
+        loaded: list[tuple[Path, dict[str, Any], str, float]] = []
+        for path_str, path, mtime_ns, size, mtime in entries:
+            cached = cache.get(path_str)
+            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+                data = cached[2]
+            else:
+                raw = read_json(path, None)
+                data = raw if isinstance(raw, dict) else None
+                cache[path_str] = (mtime_ns, size, data)
+            if data is None:
                 continue
             cid = str(data.get("cid") or data.get("conversation_id") or "").strip()
-            if cid:
-                cards_by_cid[cid] = data
-            loaded.append((path, data, cid))
+            loaded.append((path, data, cid, mtime))
+        return loaded
 
-        cards: list[dict[str, Any]] = []
-        for path, data, cid in loaded:
+    def _load_cards_snapshot(self) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+        """Load (all_cards_by_cid, active_cards) in a single cached scan."""
+        inactive_fn = _f("_is_card_inactive", _is_card_inactive)
+        now = self.clock()
+        loaded = self._scan_shift_cards()
+        all_cards: dict[str, dict[str, Any]] = {}
+        raw_by_cid: dict[str, dict[str, Any]] = {}
+        for path, data, cid, _mtime in loaded:
             if not cid:
                 continue
-            if self._is_entry_completed_or_inactive(data):
+            card = dict(data)
+            card["_card_path"] = str(path)
+            card["cid"] = cid
+            all_cards[cid] = card
+            raw_by_cid[cid] = data
+
+        cards: list[dict[str, Any]] = []
+        for path, data, cid, mtime in loaded:
+            if not cid:
+                continue
+            # Cheap in-memory filters BEFORE touching disk for DONE.json sentinels.
+            if inactive_fn(data):
                 continue
             if str(data.get("level") or "").strip().upper() == "L0":
                 continue
             parent_cid = str(
                 data.get("parent_cid") or data.get("parent_conversation_id") or ""
             ).strip()
-            if parent_cid and parent_cid in cards_by_cid and inactive_fn(cards_by_cid[parent_cid]):
+            if parent_cid and parent_cid in raw_by_cid and inactive_fn(raw_by_cid[parent_cid]):
                 continue
-            card = dict(data)
-            card["_card_path"] = str(path)
-            card["cid"] = cid
-            cards.append(card)
-        return cards
+            if (
+                self.max_watch_age_sec > 0
+                and mtime > 0.0
+                and (now - mtime) > self.max_watch_age_sec
+                and not str(data.get("latest_child_done_ts") or "").strip()
+                and data.get("child_done_age_sec") is None
+            ):
+                continue
+            if self._is_entry_completed_or_inactive(data):
+                continue
+            cards.append(all_cards[cid])
+        return all_cards, cards
+
+    def _iter_active_shift_cards(self) -> list[dict[str, Any]]:
+        _all_cards, active_cards = self._load_cards_snapshot()
+        return active_cards
 
     def _resolve_transcript_path(self, cid: str, card: dict[str, Any] | None = None) -> Path | None:
         candidates: list[Path] = []
@@ -157,15 +228,8 @@ class HeartbeatSupervisorDaemon(_SweepMixin, _RescueMixin, _RotationMixin):
 
     def _load_all_shift_cards_by_cid(self) -> dict[str, dict[str, Any]]:
         """Load all valid JSON dict shift cards (active + inactive) keyed by cid."""
-        read_json = _f("_read_json", _read_json)
-        if not self.shifts_dir.is_dir():
-            return {}
         all_cards: dict[str, dict[str, Any]] = {}
-        for path in sorted(self.shifts_dir.glob("*.json")):
-            data = read_json(path, None)
-            if not isinstance(data, dict):
-                continue
-            cid = str(data.get("cid") or data.get("conversation_id") or "").strip()
+        for path, data, cid, _mtime in self._scan_shift_cards():
             if not cid:
                 continue
             card = dict(data)

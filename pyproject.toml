@@ -23,7 +23,9 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Build Tools",
 ]
-dependencies = []
+dependencies = [
+    "smartscript-depot @ git+https://github.com/josh-p-dev/Smartscript-Depot.git@v0.1.0",
+]
 
 [project.optional-dependencies]
 dev = ["pytest>=7.0", "pytest-xdist>=3.0"]
@@ -90,6 +92,7 @@ exclude = ["benchmarks*", "tests*"]
 "share/fractalpus/skills/upgrade" = ["skills/upgrade/*.md"]
 "share/fractalpus/templates" = ["templates/*.tmpl", "templates/*.json", "templates/*.py"]
 "share/fractalpus/examples" = ["examples/*.json"]
+"share/fractalpus/smartscripts/constitution" = ["smartscripts/constitution/*.smartscript.json"]
 "share/fractalpus/smartscripts/packs" = ["smartscripts/packs/*.smartscript.json"]
 "share/fractalpus/smartscripts/packs/fleet" = ["smartscripts/packs/fleet/*.smartscript.json"]
 "share/fractalpus/smartscripts/packs/ops" = ["smartscripts/packs/ops/*.smartscript.json"]

@@ -8,6 +8,13 @@ import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from smartscript_depot.core.mixins import (
+    AirgapSafeMixin as DepotAirgapSafeMixin,
+    ConstitutionalMixin,
+    CuriousS2Mixin as DepotCuriousS2Mixin,
+    DoctrineGroundedMixin as DepotDoctrineGroundedMixin,
+)
+
 DEFAULT_BASES_DIR: Path = Path(__file__).resolve().parents[2] / "smartscripts" / "bases"
 
 _DEEP_MERGE_DICT_KEYS: frozenset[str] = frozenset({"params", "env", "hooks", "metadata"})
@@ -376,6 +383,10 @@ __all__ = [
     "InheritanceCycleError",
     "TemplateNotFoundError",
     "resolve_smartscript_inheritance",
+    "ConstitutionalMixin",
+    "DepotAirgapSafeMixin",
+    "DepotCuriousS2Mixin",
+    "DepotDoctrineGroundedMixin",
     "DoctrineGroundedMixin",
     "AirgapSafeMixin",
     "CuriousS2Mixin",

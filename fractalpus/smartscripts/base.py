@@ -15,11 +15,31 @@ from pathlib import Path
 import time
 from typing import Any
 
+from smartscript_depot.core.base import (
+    SmartScript as DepotSmartScript,
+    SmartScriptRunReceipt as DepotSmartScriptRunReceipt,
+)
+from smartscript_depot.core.verdicts import (
+    ALIGNMENT_VERDICTS,
+    AlignmentVerdict,
+    ConstitutionalVerdictV1,
+    canonical_json_dumps,
+    compute_hmac_signature,
+    verify_hmac_signature,
+)
+
 __all__ = [
     "ALIGNMENT_VERDICTS",
+    "AlignmentVerdict",
+    "ConstitutionalVerdictV1",
+    "DepotSmartScript",
+    "DepotSmartScriptRunReceipt",
     "SmartScript",
     "SmartScriptRunReceipt",
     "VALID_HOOK_STAGES",
+    "canonical_json_dumps",
+    "compute_hmac_signature",
+    "verify_hmac_signature",
 ]
 
 VALID_HOOK_STAGES: frozenset[str] = frozenset(
@@ -30,14 +50,6 @@ VALID_HOOK_STAGES: frozenset[str] = frozenset(
         "after_step",
         "on_capability_gap",
     }
-)
-
-ALIGNMENT_VERDICTS: tuple[str, ...] = (
-    "ALIGNED",
-    "VIOLATION",
-    "ESCALATE_TO_CURIOUS_S2",
-    "ESCALATE_TO_S2B",
-    "INTELLIGENCE_UNAVAILABLE",
 )
 
 

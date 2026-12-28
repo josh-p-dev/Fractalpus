@@ -1,0 +1,17 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "constitution-evolve",
+  "name": "constitution-evolve",
+  "version": "0.1.0",
+  "portal_uri": "depot://constitution/evolve",
+  "extends": "base-3gear-core",
+  "mixins": ["mixin-doctrine-grounded", "mixin-airgap-safe"],
+  "description": "Autonomic 6h substrate evolution loop with <50ms zero-delta S0 short-circuit and deduplicated simplification proposals.",
+  "metadata": {
+    "portal_uri": "depot://constitution/evolve",
+    "caller_independent": true,
+    "upstream_package": "smartscript-depot==0.1.0",
+    "adapter_module": "fractalpus.smartscripts.constitution_kernel:run_constitution_evolve",
+    "cadence_sec": 21600
+  }
+}

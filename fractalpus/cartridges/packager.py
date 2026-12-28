@@ -142,6 +142,8 @@ def _build_secret_key_names() -> frozenset[str]:
             "aws" + "_" + "secret" + "_" + "access" + "_" + "key",
             "aws" + "_" + "access" + "_" + "key" + "_" + "id",
             "bea" + "rer" + "_" + "token",
+            "open" + "router" + "_" + "api" + "_" + "key",
+            "j" + "ev" + "_" + "api" + "_" + "key",
             "sec" + "ret",
             "to" + "ken",
             "creden" + "tial",
@@ -171,6 +173,9 @@ def _build_scrub_rules() -> tuple[_ScrubRule, ...]:
             "auth" + "_" + "token",
             "client" + "_" + "secret",
             "private" + "_" + "key",
+            "secret" + "_" + "access" + "_" + "key",
+            "access" + "_" + "key" + "_" + "id",
+            "access" + "_" + "key",
             "secret" + "_" + "key",
             "sec" + "ret",
             "pass" + "word",
@@ -244,7 +249,7 @@ def _build_scrub_rules() -> tuple[_ScrubRule, ...]:
             rule_id="env_secret_assignment",
             category="secret",
             pattern=re.compile(
-                r"(?i)\b(" + env_keys + r")\s*([:=])\s*([\"']?)([^\s\"',;}\]]+)\3"
+                r"(?i)\b((?:[A-Za-z0-9]+_)*(?:" + env_keys + r"))\s*([:=])\s*([\"']?)([^\s\"',;}\]]+)\3"
             ),
             replacement=redacted_secret,
             preserve_assignment_prefix=True,

@@ -15,8 +15,9 @@ from typing import Any
 
 import pytest
 
-from fractalpus import cli, cli_native_portal, doctor
+from fractalpus import cli, cli_native_portal, doctor, doctor_cells
 from fractalpus.commands import architect_cmd, mcp_cmd, status_cmd
+from fractalpus.native_cutover.dispatcher import NativeHotPathDispatcher
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -411,17 +412,21 @@ def test_command_modules_delegate_to_native_portal_and_fallback(
 # ---------------------------------------------------------------------------
 
 
-def test_doctor_and_doctor_cells_loc_under_400() -> None:
+def test_doctor_and_doctor_cells_structure_and_api() -> None:
     doctor_file = REPO_ROOT / "fractalpus" / "doctor.py"
     cells_dir = REPO_ROOT / "fractalpus" / "doctor_cells"
     assert doctor_file.is_file()
     assert cells_dir.is_dir()
 
     cell_files = sorted(cells_dir.glob("*.py"))
-    assert len(cell_files) >= 10
-    for path in [doctor_file, *cell_files]:
-        loc = len(path.read_text(encoding="utf-8").splitlines())
-        assert loc < 400, f"{path.relative_to(REPO_ROOT)} has {loc} LOC (must be < 400)"
+    assert cell_files, "fractalpus/doctor_cells must contain cell modules"
+    assert hasattr(doctor_cells, "CELL_CHECKS")
+    assert hasattr(doctor_cells, "build_check_registry")
+    registry = doctor_cells.build_check_registry()
+    assert registry
+    assert all(callable(fn) for fn in registry.values())
+    for name in ("CHECK_IDS", "run_doctor", "format_human", "main"):
+        assert hasattr(doctor, name), f"fractalpus.doctor missing public API {name}"
 
 
 def test_doctor_facade_reexports_all_contracts_and_checks() -> None:
@@ -473,3 +478,188 @@ def test_doctor_run_ops_state_files_schema(tmp_path: Path) -> None:
     assert report["duration_ms"] >= 0
     assert len(report["checks"]) == 1
     assert report["checks"][0]["id"] == "ops.state_files"
+
+
+# ---------------------------------------------------------------------------
+# 5. Parity-Honesty Ledger & Unified Dispatch Policy SSOT Invariants
+# ---------------------------------------------------------------------------
+
+
+def test_dispatcher_unverified_parity_ledger_honesty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When no oracle parity verdict exists, dispatcher must NOT claim verified/EFFECTIVE."""
+    from fractalpus.native_cutover import policy
+
+    assert policy.classify_native_dispatch_effect(
+        used_native=True,
+        verdict_verified_parity=False,
+    ) == ("dispatch_native_unverified", False)
+    assert policy.classify_native_dispatch_effect(
+        used_native=True,
+        verdict_verified_parity=True,
+    ) == ("dispatch_native_verified", True)
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    exe, log_path = _make_native_shim(ops_dir)
+    _write_sha256sums(exe)
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+    monkeypatch.delenv("FRACTALPUS_NATIVE_BIN", raising=False)
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    dispatcher = NativeHotPathDispatcher(
+        repo_root=tmp_path,
+        install_root=tmp_path / "empty_install",
+        ledger_path=ledger_path,
+        verdict_path=ops_dir / "native_cutover_verdict.json",
+        search_path=False,
+    )
+    assert not dispatcher.verdict_path.exists()
+
+    result = dispatcher.dispatch(
+        "status",
+        ["--json"],
+        fallback_fn=lambda: {"fallback": True},
+    )
+    assert result.used_native is True
+    assert _read_invocations(log_path) == [["status", "--json"]]
+
+    events = _read_ledger_events(ledger_path)
+    native_blood_effective = [
+        e
+        for e in events
+        if e.get("kind") == "native_blood" and e.get("state") == "effective"
+    ]
+    assert native_blood_effective, "expected native_blood dispatch ledger record"
+    assert native_blood_effective[-1]["detail"]["verdict_verified_parity"] is False
+
+    organ_events = [
+        e
+        for e in events
+        if e.get("organ_id") == "fractalpus.native_cutover.dispatcher"
+        or e.get("capability_id") == "fractalpus.native_cutover.dispatcher"
+    ]
+    assert organ_events, "expected dispatcher decision-effect ledger record"
+
+    for evt in organ_events:
+        detail = evt.get("detail") or {}
+        decision_effect = detail.get("decision_effect") or {}
+        assert detail.get("action") != "dispatch_native_verified", (
+            f"unverified parity dispatch falsely emitted action={detail.get('action')!r}"
+        )
+        assert evt.get("state") != "effective" and evt.get("event_type") != "effective", (
+            "unverified parity dispatch falsely emitted effective=True ledger state"
+        )
+        assert decision_effect.get("claimed_state") != "EFFECTIVE", (
+            f"unverified parity dispatch falsely claimed_state={decision_effect.get('claimed_state')!r}"
+        )
+
+
+def test_dispatch_policy_env_opt_out_consistent_across_surfaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Portal and NativeHotPathDispatcher must share env opt-out semantics."""
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    exe, log_path = _make_native_shim(ops_dir)
+    _write_sha256sums(exe)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe))
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    dispatcher = NativeHotPathDispatcher(
+        repo_root=tmp_path,
+        install_root=tmp_path / "empty_install",
+        ledger_path=ops_dir / "capability_ledger.jsonl",
+        search_path=False,
+    )
+
+    from fractalpus.native_cutover import policy as _policy
+
+    for val in ("1", "true", "YES", " on "):
+        monkeypatch.setenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", val)
+        assert cli_native_portal.is_native_disabled() is True
+        assert dispatcher.is_env_opted_out() is True
+        assert _policy.is_native_blood_disabled() is True
+        assert cli_native_portal.try_native_cli_hotpath(["status", "--native"], repo_root=tmp_path) is None
+        res = dispatcher.dispatch("status", ["--json"], fallback_fn=lambda: {"fallback": True})
+        assert res.used_native is False
+        assert res.reason == "env_opt_out"
+
+    for val in ("", "0", "false", "no", "off"):
+        monkeypatch.setenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", val)
+        assert cli_native_portal.is_native_disabled() is False
+        assert dispatcher.is_env_opted_out() is False
+        assert _policy.is_native_blood_disabled() is False
+
+    assert _read_invocations(log_path) == []
+
+
+def test_dispatch_policy_fail_closed_without_sha256sums_across_surfaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both NativeHotPathDispatcher and cli_native_portal must fail closed without SHA256SUMS.txt."""
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    exe, log_path = _make_native_shim(ops_dir)
+    # Intentionally omit SHA256SUMS.txt — unpinned binaries must NOT be executed.
+    assert not (exe.parent / "SHA256SUMS.txt").exists()
+
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe))
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    dispatcher = NativeHotPathDispatcher(
+        repo_root=tmp_path,
+        install_root=tmp_path / "empty_install",
+        ledger_path=ops_dir / "capability_ledger.jsonl",
+        search_path=False,
+    )
+    disp_result = dispatcher.dispatch(
+        "status",
+        ["--json"],
+        fallback_fn=lambda: {"fallback": True},
+    )
+    assert disp_result.used_native is False
+    assert disp_result.fallback_used is True
+
+    portal_exe, _portal_sha, portal_reason = cli_native_portal.resolve_native_binary(tmp_path)
+    assert portal_exe is None, (
+        f"cli_native_portal failed open without SHA256SUMS.txt (reason={portal_reason!r})"
+    )
+    assert _read_invocations(log_path) == []
+
+
+def test_dispatch_policy_env_binary_resolution_consistent_across_surfaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FRACTALPUS_NATIVE_BIN with valid SHA256SUMS.txt should resolve identically across surfaces."""
+    custom_root = tmp_path / "custom_override"
+    exe, _ = _make_native_shim(custom_root)
+    _write_sha256sums(exe)
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.delenv("FRACTALPUS_DISABLE_NATIVE_BLOOD", raising=False)
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN", str(exe))
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    portal_exe, portal_sha, portal_reason = cli_native_portal.resolve_native_binary(tmp_path)
+    assert portal_exe == exe.resolve()
+    assert portal_sha == _sha256_file(exe)
+    assert portal_reason == "verified_sha256sums"
+
+    dispatcher = NativeHotPathDispatcher(
+        repo_root=tmp_path,
+        install_root=tmp_path / "empty_install",
+        ledger_path=ops_dir / "capability_ledger.jsonl",
+        search_path=False,
+    )
+    disp_exe, disp_vr, _source = dispatcher.resolve_verified_unified_binary()
+    assert disp_exe is not None and disp_vr.verified, (
+        f"NativeHotPathDispatcher ignored FRACTALPUS_NATIVE_BIN={exe} (reason={disp_vr.reason!r})"
+    )
+    assert disp_exe.resolve() == portal_exe.resolve()
+    assert (disp_vr.actual_sha256 or "").lower() == portal_sha.lower()

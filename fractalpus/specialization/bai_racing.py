@@ -1,0 +1,638 @@
+"""Exact Equation 1 Normal-Mixture Confidence-Sequence BAI Racer (Makino & Sakai, arXiv:2612.11008v1).
+
+Implements anytime-valid Best-Arm Identification (BAI) racing over ACTIVE arms
+with zero SHADOW_EVAL purgatory, mandatory Placebo Arm support, strict
+``(persona_pair_id, position_slot, task_family)`` keying (banning global
+``(builder, general)`` outcome laundering), tamper-evident elimination receipts,
+and automatic negative-ledger logging for Placebo-beaten arms.
+
+Pure Python 3.10+ stdlib module with zero external dependencies.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+from typing import Any
+
+from ._storage import _get_path_lock
+
+DEFAULT_NEGATIVE_LEDGER_REL: str = ".ops/specialization/negative_ledger.jsonl"
+DEFAULT_PLACEBO_ARM_ID: str = "+++++__+++++|a_2|placebo"
+DEFAULT_BAI_RHO: float = 30.0
+DEFAULT_BAI_ALPHA: float = 0.05
+
+_LAUNDERED_KEY_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("builder", "general"),
+        ("worker", "general"),
+        ("*", "*"),
+        ("*", "general"),
+    }
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _canonical_sha256(payload: Mapping[str, Any]) -> str:
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def validate_bai_context_key(
+    persona_pair_id: str,
+    position_slot: str,
+    task_family: str,
+) -> tuple[str, str, str]:
+    """Validate strict (persona_pair_id, position_slot, task_family) keying.
+
+    Bans global outcome laundering such as ``(builder, general)`` or blank/wildcard keys.
+    """
+    pair = str(persona_pair_id or "").strip()
+    slot = str(position_slot or "").strip().lower()
+    fam = str(task_family or "").strip().lower()
+
+    if not pair or pair == "*":
+        raise ValueError("persona_pair_id must be a concrete non-empty identifier (no wildcards)")
+    if not slot or slot == "*":
+        raise ValueError("position_slot must be a concrete non-empty identifier (e.g. 'a_1', 'a_2')")
+    if not fam or fam == "*":
+        raise ValueError("task_family must be a concrete non-empty identifier (no wildcards)")
+    if (pair.lower(), fam) in _LAUNDERED_KEY_PAIRS:
+        raise ValueError(
+            f"Banned global outcome laundering key ({pair!r}, {fam!r}); "
+            "key strictly by concrete (persona_pair_id, position_slot, task_family)."
+        )
+    return (pair, slot, fam)
+
+
+def format_bai_arm_key(
+    persona_pair_id: str,
+    position_slot: str,
+    task_family: str,
+) -> str:
+    """Format a validated canonical BAI arm key."""
+    pair, slot, fam = validate_bai_context_key(persona_pair_id, position_slot, task_family)
+    return f"{pair}|{slot}|{fam}"
+
+
+def parse_bai_arm_key(arm_id: str) -> tuple[str, str, str]:
+    """Parse ``persona_pair_id|position_slot|task_family`` if structured, else fallback tuple."""
+    parts = [p.strip() for p in str(arm_id).split("|")]
+    if len(parts) == 3 and all(parts):
+        return (parts[0], parts[1], parts[2])
+    return (str(arm_id).strip(), "unscoped", "unscoped")
+
+
+def normal_mixture_cs_width(
+    n: int,
+    *,
+    sigma: float,
+    rho: float = DEFAULT_BAI_RHO,
+    delta_prime: float,
+) -> float:
+    """Exact Makino & Sakai (arXiv:2612.11008v1) Equation 1 Normal-Mixture CS half-width:
+
+        w(n) = sigma * sqrt(((n + rho) / n^2) * ln((n + rho) / (rho * delta_prime^2)))
+    """
+    if n < 1:
+        raise ValueError(f"n must be >= 1, got {n!r}")
+    if not math.isfinite(sigma) or sigma <= 0.0:
+        raise ValueError(f"sigma must be finite and > 0, got {sigma!r}")
+    if not math.isfinite(rho) or rho <= 0.0:
+        raise ValueError(f"rho must be finite and > 0, got {rho!r}")
+    if not math.isfinite(delta_prime) or not (0.0 < delta_prime < 1.0):
+        raise ValueError(f"delta_prime must be in (0, 1), got {delta_prime!r}")
+
+    n_f = float(n)
+    log_arg = (n_f + rho) / (rho * (delta_prime * delta_prime))
+    if log_arg <= 1.0:
+        return 0.0
+    return sigma * math.sqrt(((n_f + rho) / (n_f * n_f)) * math.log(log_arg))
+
+
+def calibrate_sigma_from_pilot(samples: Sequence[float] | Mapping[str, Sequence[float]]) -> float:
+    """Calibrate sub-Gaussian scale ``sigma`` from pilot observations.
+
+    Accepts either a flat ``Sequence[float]`` or a mapping of group -> samples.
+    Applies Makino & Sakai's kurtosis-adjusted conservative SD calibration so
+    heavy-tailed pilot distributions widen the confidence sequence safely.
+    """
+    if isinstance(samples, Mapping):
+        group_sds: list[float] = []
+        flat: list[float] = []
+        for vals in samples.values():
+            clean = [float(v) for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))]
+            flat.extend(clean)
+            if len(clean) >= 2:
+                mean_g = sum(clean) / len(clean)
+                var_g = sum((x - mean_g) ** 2 for x in clean) / (len(clean) - 1)
+                group_sds.append(math.sqrt(max(0.0, var_g)))
+        if not flat or len(flat) < 2:
+            return 1.0
+        base_sd = max(group_sds) if group_sds else 0.0
+        vals_all = flat
+    else:
+        vals_all = [
+            float(v)
+            for v in samples
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+        ]
+        if len(vals_all) < 2:
+            return 1.0
+        mean_all = sum(vals_all) / len(vals_all)
+        var_all = sum((x - mean_all) ** 2 for x in vals_all) / (len(vals_all) - 1)
+        base_sd = math.sqrt(max(0.0, var_all))
+
+    if base_sd <= 0.0:
+        return 1e-3
+
+    # Kurtosis stress inflation: if excess kurtosis > 0, inflate conservatively.
+    mean_v = sum(vals_all) / len(vals_all)
+    m2 = sum((x - mean_v) ** 2 for x in vals_all) / len(vals_all)
+    if m2 <= 0.0:
+        return max(1e-3, base_sd)
+    m4 = sum((x - mean_v) ** 4 for x in vals_all) / len(vals_all)
+    kurtosis = m4 / (m2 * m2)
+    excess = max(0.0, kurtosis - 3.0)
+    stress_factor = math.sqrt(1.0 + 0.25 * excess)
+    return float(base_sd * stress_factor)
+
+
+@dataclass(frozen=True)
+class BAIEliminationReceiptV1:
+    """Tamper-evident receipt for an empirical ACTIVE -> ELIMINATED arm transition."""
+
+    arm_id: str
+    leader_arm_id: str
+    arm_mean: float
+    arm_n: int
+    arm_width: float
+    leader_mean: float
+    leader_n: int
+    leader_width: float
+    beaten_by_placebo: bool
+    placebo_arm_id: str | None
+    persona_pair_id: str
+    position_slot: str
+    task_family: str
+    ts_utc: str
+    receipt_sha256: str
+    previous_status: str = "ACTIVE"
+    new_status: str = "ELIMINATED"
+    schema_version: str = "bai_elimination_receipt_v1"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "arm_id": self.arm_id,
+            "previous_status": self.previous_status,
+            "new_status": self.new_status,
+            "leader_arm_id": self.leader_arm_id,
+            "arm_mean": round(self.arm_mean, 6),
+            "arm_n": self.arm_n,
+            "arm_width": round(self.arm_width, 6),
+            "leader_mean": round(self.leader_mean, 6),
+            "leader_n": self.leader_n,
+            "leader_width": round(self.leader_width, 6),
+            "beaten_by_placebo": bool(self.beaten_by_placebo),
+            "placebo_arm_id": self.placebo_arm_id,
+            "persona_pair_id": self.persona_pair_id,
+            "position_slot": self.position_slot,
+            "task_family": self.task_family,
+            "ts_utc": self.ts_utc,
+            "receipt_sha256": self.receipt_sha256,
+        }
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        arm_id: str,
+        leader_arm_id: str,
+        arm_mean: float,
+        arm_n: int,
+        arm_width: float,
+        leader_mean: float,
+        leader_n: int,
+        leader_width: float,
+        beaten_by_placebo: bool,
+        placebo_arm_id: str | None,
+    ) -> BAIEliminationReceiptV1:
+        pair_id, slot, fam = parse_bai_arm_key(arm_id)
+        ts = _utc_now_iso()
+        body = {
+            "schema_version": "bai_elimination_receipt_v1",
+            "arm_id": arm_id,
+            "previous_status": "ACTIVE",
+            "new_status": "ELIMINATED",
+            "leader_arm_id": leader_arm_id,
+            "arm_mean": round(float(arm_mean), 6),
+            "arm_n": int(arm_n),
+            "arm_width": round(float(arm_width), 6),
+            "leader_mean": round(float(leader_mean), 6),
+            "leader_n": int(leader_n),
+            "leader_width": round(float(leader_width), 6),
+            "beaten_by_placebo": bool(beaten_by_placebo),
+            "placebo_arm_id": placebo_arm_id,
+            "persona_pair_id": pair_id,
+            "position_slot": slot,
+            "task_family": fam,
+            "ts_utc": ts,
+        }
+        digest = _canonical_sha256(body)
+        return cls(
+            arm_id=arm_id,
+            leader_arm_id=leader_arm_id,
+            arm_mean=float(arm_mean),
+            arm_n=int(arm_n),
+            arm_width=float(arm_width),
+            leader_mean=float(leader_mean),
+            leader_n=int(leader_n),
+            leader_width=float(leader_width),
+            beaten_by_placebo=bool(beaten_by_placebo),
+            placebo_arm_id=placebo_arm_id,
+            persona_pair_id=pair_id,
+            position_slot=slot,
+            task_family=fam,
+            ts_utc=ts,
+            receipt_sha256=digest,
+        )
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BAIEliminationReceiptV1:
+        return cls(
+            arm_id=str(data["arm_id"]),
+            leader_arm_id=str(data["leader_arm_id"]),
+            arm_mean=float(data["arm_mean"]),
+            arm_n=int(data["arm_n"]),
+            arm_width=float(data["arm_width"]),
+            leader_mean=float(data["leader_mean"]),
+            leader_n=int(data["leader_n"]),
+            leader_width=float(data["leader_width"]),
+            beaten_by_placebo=bool(data.get("beaten_by_placebo", False)),
+            placebo_arm_id=(
+                str(data["placebo_arm_id"]) if data.get("placebo_arm_id") is not None else None
+            ),
+            persona_pair_id=str(data.get("persona_pair_id", "")),
+            position_slot=str(data.get("position_slot", "")),
+            task_family=str(data.get("task_family", "")),
+            ts_utc=str(data.get("ts_utc", "")),
+            receipt_sha256=str(data.get("receipt_sha256", "")),
+            previous_status=str(data.get("previous_status", "ACTIVE")),
+            new_status=str(data.get("new_status", "ELIMINATED")),
+            schema_version=str(data.get("schema_version", "bai_elimination_receipt_v1")),
+        )
+
+
+@dataclass
+class _BAIArmStats:
+    arm_id: str
+    status: str = "ACTIVE"
+    n: int = 0
+    mean: float = 0.0
+    m2: float = 0.0
+
+    def update(self, score: float) -> None:
+        self.n += 1
+        delta = score - self.mean
+        self.mean += delta / self.n
+        delta2 = score - self.mean
+        self.m2 += delta * delta2
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "arm_id": self.arm_id,
+            "status": self.status,
+            "n": self.n,
+            "mean": round(self.mean, 8),
+            "m2": round(self.m2, 8),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> _BAIArmStats:
+        status = str(data.get("status", "ACTIVE")).upper()
+        if status not in {"ACTIVE", "ELIMINATED"}:
+            status = "ACTIVE"
+        return cls(
+            arm_id=str(data["arm_id"]),
+            status=status,
+            n=int(data.get("n", 0)),
+            mean=float(data.get("mean", 0.0)),
+            m2=float(data.get("m2", 0.0)),
+        )
+
+
+def _append_negative_ledger(path: Path, receipt: BAIEliminationReceiptV1) -> None:
+    lock = _get_path_lock(path)
+    line = json.dumps(receipt.to_dict(), sort_keys=True, ensure_ascii=True) + "\n"
+    with lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+
+
+class NormalMixtureBAIRacer:
+    """Anytime-valid Normal-Mixture Confidence Sequence BAI Racer (Makino & Sakai Eq. 1).
+
+    All arms start ``ACTIVE`` (zero ``SHADOW_EVAL`` purgatory) and are eliminated
+    empirically when separated by an anytime-valid confidence sequence.
+    """
+
+    def __init__(
+        self,
+        arm_ids: Sequence[str],
+        *,
+        sigma: float = 1.0,
+        rho: float = DEFAULT_BAI_RHO,
+        alpha: float = DEFAULT_BAI_ALPHA,
+        epsilon: float = 0.0,
+        placebo_arm_id: str | None = None,
+        negative_ledger_path: str | Path | None = None,
+    ) -> None:
+        if not math.isfinite(sigma) or sigma <= 0.0:
+            raise ValueError(f"sigma must be finite and > 0, got {sigma!r}")
+        if not math.isfinite(rho) or rho <= 0.0:
+            raise ValueError(f"rho must be finite and > 0, got {rho!r}")
+        if not math.isfinite(alpha) or not (0.0 < alpha < 1.0):
+            raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
+        if not math.isfinite(epsilon) or epsilon < 0.0:
+            raise ValueError(f"epsilon must be finite and >= 0, got {epsilon!r}")
+
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for raw_id in arm_ids:
+            aid = str(raw_id or "").strip()
+            if not aid:
+                raise ValueError("arm_ids cannot contain empty strings")
+            if aid not in seen:
+                seen.add(aid)
+                ordered.append(aid)
+
+        resolved_placebo = str(placebo_arm_id).strip() if placebo_arm_id else None
+        if resolved_placebo and resolved_placebo not in seen:
+            seen.add(resolved_placebo)
+            ordered.append(resolved_placebo)
+
+        if not ordered:
+            raise ValueError("arm_ids must contain at least one arm")
+
+        self.sigma: float = float(sigma)
+        self.rho: float = float(rho)
+        self.alpha: float = float(alpha)
+        self.epsilon: float = float(epsilon)
+        self.placebo_arm_id: str | None = resolved_placebo
+        self.negative_ledger_path: Path | None = (
+            Path(negative_ledger_path) if negative_ledger_path is not None else None
+        )
+        self._arm_order: list[str] = ordered
+        self._arms: dict[str, _BAIArmStats] = {aid: _BAIArmStats(arm_id=aid) for aid in ordered}
+        self._receipts: list[BAIEliminationReceiptV1] = []
+        self._winner: str | None = ordered[0] if len(ordered) == 1 else None
+
+    @property
+    def k(self) -> int:
+        return len(self._arms)
+
+    @property
+    def delta_prime(self) -> float:
+        return self.alpha / float(max(1, self.k - 1))
+
+    @property
+    def active_arms(self) -> tuple[str, ...]:
+        return tuple(aid for aid in self._arm_order if self._arms[aid].status == "ACTIVE")
+
+    @property
+    def eliminated_arms(self) -> tuple[str, ...]:
+        return tuple(aid for aid in self._arm_order if self._arms[aid].status == "ELIMINATED")
+
+    @property
+    def winner(self) -> str | None:
+        return self._winner
+
+    @property
+    def elimination_receipts(self) -> tuple[BAIEliminationReceiptV1, ...]:
+        return tuple(self._receipts)
+
+    def width_for(self, n: int) -> float:
+        """Compute exact Eq. 1 confidence-sequence half-width w(n) for this racer."""
+        return normal_mixture_cs_width(
+            n,
+            sigma=self.sigma,
+            rho=self.rho,
+            delta_prime=self.delta_prime,
+        )
+
+    def arm_stats(self, arm_id: str) -> dict[str, Any]:
+        if arm_id not in self._arms:
+            raise KeyError(f"Unknown arm_id: {arm_id!r}")
+        st = self._arms[arm_id]
+        w = self.width_for(st.n) if st.n >= 1 else math.inf
+        return {
+            "arm_id": st.arm_id,
+            "status": st.status,
+            "n": st.n,
+            "mean": st.mean,
+            "width": w,
+        }
+
+    def _is_separated(self, leader: _BAIArmStats, candidate: _BAIArmStats) -> bool:
+        """Return True iff leader empirically dominates candidate under Eq. 1 CS."""
+        if leader.n < 1 or candidate.n < 1:
+            return False
+        w_lead = self.width_for(leader.n)
+        if leader.n == candidate.n:
+            # Exact Makino & Sakai Eq. 1 synchronous block elimination:
+            # (mu_leader(n) - mu_j(n)) - w(n) > 0
+            return (leader.mean - candidate.mean) - w_lead > 0.0
+        # Asynchronous anytime-valid CS separation:
+        # (mu_leader - w(n_leader)) - (mu_j + w(n_j)) > 0
+        w_cand = self.width_for(candidate.n)
+        return (leader.mean - w_lead) - (candidate.mean + w_cand) > 0.0
+
+    def record(self, arm_id: str, score: float) -> dict[str, Any]:
+        """Record one live observation for ``arm_id`` and run anytime-valid elimination."""
+        if arm_id not in self._arms:
+            raise KeyError(f"Unknown arm_id: {arm_id!r}")
+        val = float(score)
+        if isinstance(score, bool) or not math.isfinite(val):
+            raise ValueError(f"score must be a finite float, got {score!r}")
+
+        arm = self._arms[arm_id]
+        arm.update(val)
+
+        newly_eliminated: list[dict[str, Any]] = []
+        observed_active = [
+            self._arms[aid]
+            for aid in self._arm_order
+            if self._arms[aid].status == "ACTIVE" and self._arms[aid].n >= 1
+        ]
+
+        if len(observed_active) >= 2:
+            leader = max(observed_active, key=lambda s: (s.mean, s.n, -self._arm_order.index(s.arm_id)))
+            placebo_stats = (
+                self._arms[self.placebo_arm_id]
+                if self.placebo_arm_id and self.placebo_arm_id in self._arms
+                else None
+            )
+
+            for cand in list(observed_active):
+                if cand.arm_id == leader.arm_id or cand.status != "ACTIVE":
+                    continue
+                if self._is_separated(leader, cand):
+                    cand.status = "ELIMINATED"
+                    beaten_by_placebo = bool(
+                        placebo_stats is not None
+                        and placebo_stats.arm_id != cand.arm_id
+                        and placebo_stats.status == "ACTIVE"
+                        and self._is_separated(placebo_stats, cand)
+                    )
+                    receipt = BAIEliminationReceiptV1.create(
+                        arm_id=cand.arm_id,
+                        leader_arm_id=leader.arm_id,
+                        arm_mean=cand.mean,
+                        arm_n=cand.n,
+                        arm_width=self.width_for(cand.n),
+                        leader_mean=leader.mean,
+                        leader_n=leader.n,
+                        leader_width=self.width_for(leader.n),
+                        beaten_by_placebo=beaten_by_placebo,
+                        placebo_arm_id=self.placebo_arm_id,
+                    )
+                    self._receipts.append(receipt)
+                    newly_eliminated.append(receipt.to_dict())
+                    if beaten_by_placebo and self.negative_ledger_path is not None:
+                        _append_negative_ledger(self.negative_ledger_path, receipt)
+
+        remaining = self.active_arms
+        if len(remaining) == 1:
+            self._winner = remaining[0]
+        elif self.epsilon > 0.0 and remaining and all(self._arms[aid].n >= 1 for aid in remaining):
+            rem_stats = [self._arms[aid] for aid in remaining]
+            leader = max(rem_stats, key=lambda s: (s.mean, s.n, -self._arm_order.index(s.arm_id)))
+            if all(
+                (leader.mean - st.mean) + self.width_for(st.n) <= self.epsilon
+                for st in rem_stats
+            ):
+                self._winner = leader.arm_id
+
+        return {
+            "arm_id": arm.arm_id,
+            "status": arm.status,
+            "n": arm.n,
+            "mean": arm.mean,
+            "width": self.width_for(arm.n),
+            "delta_prime": self.delta_prime,
+            "newly_eliminated": newly_eliminated,
+            "active_arms": list(remaining),
+            "eliminated_arms": list(self.eliminated_arms),
+            "winner": self._winner,
+            "stopped": self._winner is not None,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": "normal_mixture_bai_racer_v1",
+            "sigma": self.sigma,
+            "rho": self.rho,
+            "alpha": self.alpha,
+            "epsilon": self.epsilon,
+            "placebo_arm_id": self.placebo_arm_id,
+            "negative_ledger_path": (
+                str(self.negative_ledger_path) if self.negative_ledger_path is not None else None
+            ),
+            "arm_order": list(self._arm_order),
+            "arms": {aid: self._arms[aid].to_dict() for aid in self._arm_order},
+            "winner": self._winner,
+            "receipts": [r.to_dict() for r in self._receipts],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NormalMixtureBAIRacer:
+        arm_order = list(data.get("arm_order") or [])
+        if not arm_order and isinstance(data.get("arms"), Mapping):
+            arm_order = list(data["arms"].keys())
+        racer = cls(
+            arm_order,
+            sigma=float(data.get("sigma", 1.0)),
+            rho=float(data.get("rho", DEFAULT_BAI_RHO)),
+            alpha=float(data.get("alpha", DEFAULT_BAI_ALPHA)),
+            epsilon=float(data.get("epsilon", 0.0)),
+            placebo_arm_id=data.get("placebo_arm_id"),
+            negative_ledger_path=data.get("negative_ledger_path"),
+        )
+        raw_arms = data.get("arms")
+        if isinstance(raw_arms, Mapping):
+            for aid, st_data in raw_arms.items():
+                if aid in racer._arms and isinstance(st_data, Mapping):
+                    racer._arms[aid] = _BAIArmStats.from_dict(st_data)
+        raw_winner = data.get("winner")
+        racer._winner = str(raw_winner) if raw_winner else None
+        raw_receipts = data.get("receipts")
+        if isinstance(raw_receipts, Sequence):
+            racer._receipts = [
+                BAIEliminationReceiptV1.from_dict(r)
+                for r in raw_receipts
+                if isinstance(r, Mapping)
+            ]
+        return racer
+
+    def save(self, path: str | Path) -> Path:
+        """Atomically persist racer state to JSON."""
+        target = Path(path)
+        payload = json.dumps(self.to_dict(), indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+        lock = _get_path_lock(target)
+        with lock:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_name, target)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        return target
+
+    @classmethod
+    def load(cls, path: str | Path) -> NormalMixtureBAIRacer:
+        """Load persisted racer state from JSON."""
+        target = Path(path)
+        lock = _get_path_lock(target)
+        with lock:
+            raw = json.loads(target.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"Expected JSON object in {target}, got {type(raw).__name__}")
+        return cls.from_dict(raw)
+
+
+__all__ = [
+    "BAIEliminationReceiptV1",
+    "DEFAULT_BAI_ALPHA",
+    "DEFAULT_BAI_RHO",
+    "DEFAULT_NEGATIVE_LEDGER_REL",
+    "DEFAULT_PLACEBO_ARM_ID",
+    "NormalMixtureBAIRacer",
+    "calibrate_sigma_from_pilot",
+    "format_bai_arm_key",
+    "normal_mixture_cs_width",
+    "parse_bai_arm_key",
+    "validate_bai_context_key",
+]

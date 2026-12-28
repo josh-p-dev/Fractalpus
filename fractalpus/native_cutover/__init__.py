@@ -53,6 +53,20 @@ from fractalpus.native_cutover.oracle_gate import (
     OracleCutoverGate,
     TargetGateReport,
 )
+from fractalpus.native_cutover.policy import (
+    DEFAULT_OPT_OUT_TRUTHY,
+    EXIT_NOT_YET_LINKED,
+    NATIVE_BIN_ENV,
+    NATIVE_DISABLE_ENV,
+    NATIVE_FIRST_ENV,
+    NativeGateDecision,
+    NativeProcessOutcome,
+    classify_native_dispatch_effect,
+    classify_native_process_outcome,
+    evaluate_native_dispatch_gate,
+    is_native_blood_disabled,
+    is_native_first_enabled,
+)
 
 NATIVE_CUTOVER_SURFACE_EVENTS: dict[str, dict[str, str]] = {
     "circuit_breaker": {
@@ -120,4 +134,16 @@ __all__ = (
     "canonical_domain_subcommand",
     "build_domain_argv",
     "validate_oracle_target_report",
+    "EXIT_NOT_YET_LINKED",
+    "NATIVE_BIN_ENV",
+    "NATIVE_DISABLE_ENV",
+    "NATIVE_FIRST_ENV",
+    "DEFAULT_OPT_OUT_TRUTHY",
+    "NativeGateDecision",
+    "NativeProcessOutcome",
+    "is_native_blood_disabled",
+    "is_native_first_enabled",
+    "evaluate_native_dispatch_gate",
+    "classify_native_process_outcome",
+    "classify_native_dispatch_effect",
 )

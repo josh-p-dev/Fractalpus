@@ -17,6 +17,7 @@ import argparse
 import dataclasses
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
 import platform
@@ -29,7 +30,35 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
-EXIT_NOT_YET_LINKED = 78
+def _load_native_policy() -> Any:
+    """Import ``fractalpus.native_cutover.policy`` with isolated-mode fallback."""
+    try:
+        from fractalpus.native_cutover import policy as _pol
+
+        return _pol
+    except ImportError:
+        policy_path = (
+            Path(__file__).resolve().parent.parent
+            / "fractalpus"
+            / "native_cutover"
+            / "policy.py"
+        )
+        mod_name = "_fractalpus_native_policy"
+        existing = sys.modules.get(mod_name)
+        if existing is not None:
+            return existing
+        spec = importlib.util.spec_from_file_location(mod_name, policy_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load native dispatch policy from {policy_path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+
+_POLICY: Any = _load_native_policy()
+
+EXIT_NOT_YET_LINKED: int = int(_POLICY.EXIT_NOT_YET_LINKED)
 
 VALID_TARGETS = (
     "cli",
@@ -39,7 +68,6 @@ VALID_TARGETS = (
     "guard-safety",
 )
 
-_DISABLE_TRUTHY = frozenset({"1", "true", "yes", "on"})
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SHA256SUMS_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
 _CHUNK_SIZE = 65536
@@ -676,7 +704,9 @@ def _is_native_disabled(disable_native: bool | None, env_map: Mapping[str, str])
         return True
     if disable_native is False:
         return False
-    return env_map.get("FRACTALPUS_DISABLE_NATIVE", "").strip().lower() in _DISABLE_TRUTHY
+    if _POLICY.is_native_blood_disabled(env=env_map):
+        return True
+    return env_map.get("FRACTALPUS_DISABLE_NATIVE", "").strip().lower() in _POLICY.DEFAULT_OPT_OUT_TRUTHY
 
 
 def dispatch(
@@ -720,51 +750,68 @@ def dispatch(
             env=env_map,
         )
         sha256_verified = verification.verified
-        if verification.verified and verification.binary_path is not None:
+        gate = _POLICY.evaluate_native_dispatch_gate(
+            verified=verification.verified,
+            has_binary=verification.binary_path is not None,
+            tampered=(verification.fallback_reason == "sha256_mismatch"),
+            verification_reason=verification.fallback_reason or "",
+        )
+        if gate.allow_native and verification.binary_path is not None:
             native_cmd = _build_native_command(target, verification.binary_path, call_args)
+            exit_code: int | None = None
+            out_bytes = b""
+            err_bytes = b""
+            os_error_msg: str | None = None
             try:
                 exit_code, out_bytes, err_bytes = _run_subprocess(
                     native_cmd,
                     stdin_bytes=stdin_bytes,
                     env=env,
                 )
-            except OSError:
+            except OSError as exc:
+                os_error_msg = str(exc)
+
+            outcome = _POLICY.classify_native_process_outcome(
+                returncode=exit_code,
+                os_error=os_error_msg,
+                fallback_on_nonzero=False,
+            )
+            if os_error_msg is not None:
                 fallback_reason = "native_spawn_error"
+            elif outcome.should_fallback or exit_code is None:
+                fallback_reason = outcome.reason
             else:
-                if exit_code == EXIT_NOT_YET_LINKED:
-                    fallback_reason = "native_not_yet_linked"
-                else:
-                    duration_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000.0, 3)
-                    result = DispatchResult(
-                        mode="native",
-                        exit_code=exit_code,
-                        stdout=out_bytes.decode("utf-8", errors="replace"),
-                        stderr=err_bytes.decode("utf-8", errors="replace"),
-                        sha256_verified=True,
-                        fallback_reason=None,
-                        duration_ms=duration_ms,
-                        command=native_cmd,
-                        target=target,
-                        stdout_bytes=out_bytes,
-                        stderr_bytes=err_bytes,
-                    )
-                    _safe_record_telemetry(
-                        command=" ".join(native_cmd),
-                        event_type="dispatch",
-                        outcome="ok" if exit_code == 0 else f"exit_{exit_code}",
-                        retries=0,
-                        duration_ms=duration_ms,
-                        sha256_verified=True,
-                        fallback_reason=None,
-                        mode="native",
-                        worker_slot=worker_slot,
-                        telemetry_path=telemetry_path,
-                        repo_root=root,
-                        env=env_map,
-                    )
-                    return result
+                duration_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000.0, 3)
+                result = DispatchResult(
+                    mode="native",
+                    exit_code=exit_code,
+                    stdout=out_bytes.decode("utf-8", errors="replace"),
+                    stderr=err_bytes.decode("utf-8", errors="replace"),
+                    sha256_verified=True,
+                    fallback_reason=None,
+                    duration_ms=duration_ms,
+                    command=native_cmd,
+                    target=target,
+                    stdout_bytes=out_bytes,
+                    stderr_bytes=err_bytes,
+                )
+                _safe_record_telemetry(
+                    command=" ".join(native_cmd),
+                    event_type="dispatch",
+                    outcome="ok" if exit_code == 0 else f"exit_{exit_code}",
+                    retries=0,
+                    duration_ms=duration_ms,
+                    sha256_verified=True,
+                    fallback_reason=None,
+                    mode="native",
+                    worker_slot=worker_slot,
+                    telemetry_path=telemetry_path,
+                    repo_root=root,
+                    env=env_map,
+                )
+                return result
         else:
-            fallback_reason = verification.fallback_reason or "binary_missing"
+            fallback_reason = gate.reason
 
     python_cmd = _build_python_command(target, root, call_args)
     exit_code, out_bytes, err_bytes = _run_subprocess(

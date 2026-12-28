@@ -1,4 +1,4 @@
-/// Zero-mock tests for the LOO+MDL Autophagy scorer and `autophagy-loo` CLI command.
+/// Zero-mock tests for the suspended LOO+MDL Autophagy scorer and `autophagy-loo` CLI command.
 /// Uses `std.sys.MemFs`, `std.sys.Stdio.Capture`, and `std.sys.Random.Fixed` only.
 namespace fractalpus_octopus_brain;
 
@@ -25,74 +25,38 @@ priv fn loo_test_run_cli(args: Vec<str>, stdin_text: str) -> LooTestCliResult ne
     LooTestCliResult { code: code, stdout: move out, stderr: move err }
 }
 
-test "autophagy_loo defaults and exact MDL deletion manifest" {
-    assert ap_loo_default_lambda_tokens() == 0.001
-    assert ap_loo_default_min_waves() == 3u64
-
-    provide { std.sys.Random.Fixed } {
-        let lines: [str] = [
-            "{\"organ_id\":\"shelf_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/shelf_widget.py\",\"invoked\":5,\"effective\":0,\"tokens\":2000,\"loss_when_present\":10.0,\"loss_when_removed\":10.0,\"wave_count\":5}"
-        ]
-        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64) catch {
-            std.sys.IoError { .. } => {
-                assert false
-                ""
-            },
-        }
-        assert out.contains("\"ok\":true")
-        assert out.contains("\"schema_version\":\"fractalpus.octopus_brain.autophagy_loo.v1\"")
-        assert out.contains("\"baseline_loss\":10")
-        assert out.contains("\"baseline_tokens\":2000")
-        assert out.contains("\"baseline_mdl\":12")
-        assert out.contains("\"pruned_loss\":10")
-        assert out.contains("\"pruned_tokens\":0")
-        assert out.contains("\"pruned_mdl\":10")
-        assert out.contains("\"net_mdl_reduction\":2")
-        assert out.contains("\"total_tokens_reclaimed\":2000")
-        assert out.contains("\"deletion_count\":1")
-        assert out.contains("\"organ_id\":\"shelf_widget\"")
-        assert out.contains("\"action\":\"DELETE\"")
-        assert out.contains("\"delete_allowed\":true")
-        assert out.contains("\"mdl_delta\":-2")
+priv layer LooEntropyFailure: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let _requested = n
+        fail std.os.Errno { code: 5 }
     }
 }
 
-test "autophagy_loo 100 percent ledger kind visibility" {
+test "autophagy_loo defaults and honest suspended receipt" {
+    assert ap_loo_default_lambda_tokens() == 0.001
+    assert ap_loo_default_min_waves() == 3u64
+    assert ap_loo_default_min_fair_invocations() == 3u64
+
     provide { std.sys.Random.Fixed } {
         let lines: [str] = [
-            "{\"organ_id\":\"k_organ\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/w1.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
-            "{\"organ_id\":\"k_smartscript\",\"kind\":\"smartscript\",\"path\":\"fractalpus/experimental/w2.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
-            "{\"organ_id\":\"k_hook\",\"kind\":\"hook\",\"path\":\"fractalpus/experimental/w3.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
-            "{\"organ_id\":\"k_mcp_tool\",\"kind\":\"mcp_tool\",\"path\":\"fractalpus/experimental/w4.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
-            "{\"organ_id\":\"k_skill\",\"kind\":\"skill\",\"path\":\"fractalpus/experimental/w5.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
-            "{\"organ_id\":\"k_blood_crate\",\"kind\":\"blood_crate\",\"path\":\"fractalpus/experimental/w6.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
-            "{\"organ_id\":\"k_probe\",\"kind\":\"probe\",\"path\":\"fractalpus/experimental/w7.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
-            "{\"organ_id\":\"k_reflex\",\"kind\":\"reflex\",\"path\":\"fractalpus/experimental/w8.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
-            "{\"organ_id\":\"k_missing_kind\",\"path\":\"fractalpus/experimental/w9.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
-            "{\"organ_id\":\"k_empty_kind\",\"kind\":\"\",\"path\":\"fractalpus/experimental/w10.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}",
-            "{\"organ_id\":\"k_custom\",\"kind\":\"custom_neuromod\",\"path\":\"fractalpus/experimental/w11.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4}"
+            "{\"organ_id\":\"shelf_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/shelf_widget.py\",\"invoked\":5,\"effective\":0,\"tokens\":2000,\"loss_when_present\":10.0,\"loss_when_removed\":10.0,\"wave_count\":5}",
+            "   ",
+            "{\"organ_id\":\"unused_arm\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/unused_arm.py\",\"invoked\":0,\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}"
         ]
-        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64) catch {
-            std.sys.IoError { .. } => {
-                assert false
-                ""
-            },
-        }
+        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
         assert out.contains("\"ok\":true")
-        assert out.contains("\"dropped_kind_events\":0")
+        assert out.contains("\"suspended\":true")
+        assert out.contains("\"reason\":\"rev62_inactivity_deletion_suspended\"")
+        assert out.contains("\"compostable\":false")
+        assert out.contains("\"delete_candidates\":[]")
+        assert out.contains("\"organs\":[]")
+        assert out.contains("\"deletion_count\":0")
+        assert out.contains("\"total_events\":2")
+        assert out.contains("\"valid_events\":2")
         assert out.contains("\"malformed_events\":0")
-        assert out.contains("\"total_events\":11")
-        assert out.contains("\"valid_events\":11")
-        assert out.contains("\"organ\":1")
-        assert out.contains("\"smartscript\":1")
-        assert out.contains("\"hook\":1")
-        assert out.contains("\"mcp_tool\":1")
-        assert out.contains("\"skill\":1")
-        assert out.contains("\"blood_crate\":1")
-        assert out.contains("\"probe\":1")
-        assert out.contains("\"reflex\":1")
-        assert out.contains("\"unspecified\":2")
-        assert out.contains("\"custom_neuromod\":1")
+        assert out.contains("\"schema_version\":\"fractalpus.octopus_brain.autophagy_loo.v1\"")
+        assert !out.contains("\"compostable\":true")
+        assert !out.contains("\"action\":\"DELETE\"")
     }
 }
 
@@ -104,140 +68,52 @@ test "autophagy_loo safety-critical invariant protection" {
     assert ap_loo_is_safety_critical_path("fractalpus-native/hooks/dispatchers.blood")
     assert ap_loo_is_safety_critical_path("counterfactual_ledger.blood")
     assert ap_loo_is_safety_critical_path("fractalpus-native/oracle_rsi/counterfactual_betting.blood")
-    assert ap_loo_is_safety_critical_path("fractalpus-native/oracle_rsi/counterfactual_diff_guard.blood")
-    assert ap_loo_is_safety_critical_path("fractalpus-native/oracle_rsi/counterfactual_diff_syntax.blood")
     assert ap_loo_is_safety_critical_path("fractalpus-native/oracle_rsi/counterfactual_eval_json.blood")
-    assert ap_loo_is_safety_critical_path("fractalpus-native/oracle_rsi/counterfactual_savings_collect.blood")
-    assert ap_loo_is_safety_critical_path("fractalpus-native/oracle_rsi/counterfactual_tournament.blood")
-    assert ap_loo_is_safety_critical_path("fractalpus-native/oracle_rsi/counterfactual_visibility_decode.blood")
     assert ap_loo_is_safety_critical_path("fractalpus-native\\oracle_rsi\\counterfactual_eval_json.blood")
-    assert ap_loo_is_safety_critical_path("counterfactual_eval_json.blood")
     assert ap_loo_is_safety_critical_path("eval_firewall.py")
     assert ap_loo_is_safety_critical_path("AGENTS.md")
     assert ap_loo_is_safety_critical_path(".github/workflows/ci.yml")
+    assert ap_loo_is_safety_critical_path(".github/./workflows/ci.yml")
+    assert ap_loo_is_safety_critical_path(".github/foo/../workflows/ci.yml")
+    assert ap_loo_is_safety_critical_path(".ops/tmp/../fractalpus.json")
+    assert ap_loo_is_safety_critical_path(".github./workflows/blood-ci.yml")
+    assert ap_loo_is_safety_critical_path(".github /workflows/blood-ci.yml")
+    assert ap_loo_is_safety_critical_path("C:fractalpus/experimental/shelf_widget.py")
+    assert ap_loo_is_safety_critical_path("fractalpus/experimental/a.py ")
+    assert ap_loo_is_safety_critical_path(" fractalpus/experimental/a.py")
+    assert ap_loo_is_safety_critical_path("./kernel")
+    assert ap_loo_is_safety_critical_path("foo/kernel")
+    assert ap_loo_is_safety_critical_path("../hooks")
+    assert ap_loo_is_safety_critical_path("foo/bar/../kernel")
+    assert ap_loo_is_safety_critical_path("tmp/..")
     assert ap_loo_is_safety_critical_path("")
     assert ap_loo_is_safety_critical_path("   ")
     assert !ap_loo_is_safety_critical_path("fractalpus/experimental/shelf_widget.py")
+}
 
+test "autophagy_loo malformed lines counted safely via SecureMap without delete candidates" {
     provide { std.sys.Random.Fixed } {
-        let lines: [str] = [
-            "{\"organ_id\":\"p_win_hook\",\"path\":\"fractalpus-native\\\\hooks\\\\guard.blood\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_agents_upper\",\"path\":\"AGENTS.MD\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_eval_upper\",\"path\":\"EVAL_FIREWALL.py\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_kernel\",\"path\":\"fractalpus-native/kernel/lib.blood\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_hooks_disp\",\"path\":\"fractalpus-native/hooks/dispatchers.blood\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_cfl\",\"path\":\"counterfactual_ledger.blood\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_cf_betting\",\"path\":\"fractalpus-native/oracle_rsi/counterfactual_betting.blood\",\"invoked\":5,\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_cf_diff_guard\",\"path\":\"fractalpus-native/oracle_rsi/counterfactual_diff_guard.blood\",\"invoked\":5,\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_cf_diff_syntax\",\"path\":\"fractalpus-native/oracle_rsi/counterfactual_diff_syntax.blood\",\"invoked\":5,\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_cf_eval_json\",\"path\":\"fractalpus-native/oracle_rsi/counterfactual_eval_json.blood\",\"invoked\":5,\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_cf_savings_collect\",\"path\":\"fractalpus-native/oracle_rsi/counterfactual_savings_collect.blood\",\"invoked\":5,\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_cf_tournament\",\"path\":\"fractalpus-native/oracle_rsi/counterfactual_tournament.blood\",\"invoked\":5,\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_cf_visibility_decode\",\"path\":\"fractalpus-native/oracle_rsi/counterfactual_visibility_decode.blood\",\"invoked\":5,\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_eval\",\"path\":\"eval_firewall.py\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_agents\",\"path\":\"AGENTS.md\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_ci\",\"path\":\".github/workflows/ci.yml\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_empty\",\"path\":\"\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_sticky\",\"path\":\"fractalpus/experimental/shelf_sticky.py\",\"safety_critical\":true,\"effective\":0,\"tokens\":50000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"p_sticky\",\"path\":\"fractalpus/experimental/shelf_sticky.py\",\"effective\":0,\"tokens\":50000,\"wave_count\":20,\"loo_loss_delta\":0.0}"
+        let mixed: [str] = [
+            "not-json",
+            "{\"organ_id\":\"trunc\"",
+            "[1,2,3]",
+            "{\"organ_id\":\"ok_row\",\"path\":\"fractalpus/experimental/ok_row.py\",\"invoked\":10,\"effective\":0,\"tokens\":500,\"wave_count\":5}"
         ]
-        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64) catch {
-            std.sys.IoError { .. } => {
-                assert false
-                ""
-            },
-        }
+        let out: str = ap_loo_score_ledger_jsonl(mixed, 0.001, 3u64)?
         assert out.contains("\"ok\":true")
-        assert out.contains("\"deletion_count\":0")
-        assert out.contains("\"protected_count\":18")
-        assert out.contains("\"action\":\"PROTECT_SAFETY_INVARIANT\"")
-        assert out.contains("\"delete_allowed\":false")
-        assert out.contains("\"organ_id\":\"p_sticky\"")
-        assert out.contains("\"organ_id\":\"p_win_hook\"")
-        assert out.contains("\"organ_id\":\"p_cf_eval_json\"")
-        assert out.contains("\"organ_id\":\"p_empty\"")
+        assert out.contains("\"suspended\":true")
+        assert out.contains("\"reason\":\"rev62_inactivity_deletion_suspended\"")
+        assert out.contains("\"compostable\":false")
+        assert out.contains("\"delete_candidates\":[]")
+        assert out.contains("\"organs\":[]")
+        assert out.contains("\"total_events\":4")
+        assert out.contains("\"valid_events\":1")
+        assert out.contains("\"malformed_events\":3")
+        assert !out.contains("\"action\":\"DELETE\"")
     }
 }
 
-test "autophagy_loo rejects fake effective inflation" {
-    provide { std.sys.Random.Fixed } {
-        let lines: [str] = [
-            "{\"organ_id\":\"fake_eff_widget\",\"kind\":\"probe\",\"path\":\"fractalpus/experimental/fake_widget.py\",\"files_checked\":42,\"findings\":0,\"state\":\"effective\",\"invoked\":10,\"tokens\":5000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64) catch {
-            std.sys.IoError { .. } => {
-                assert false
-                ""
-            },
-        }
-        assert out.contains("\"ok\":true")
-        assert out.contains("\"fake_effective_rejected\":1")
-        assert out.contains("\"genuine_effective\":0")
-        assert out.contains("\"deletion_count\":1")
-        assert out.contains("\"action\":\"DELETE\"")
-        assert out.contains("\"delete_allowed\":true")
-    }
-}
-
-test "autophagy_loo preserves signed negative savings verbatim" {
-    provide { std.sys.Random.Fixed } {
-        let lines: [str] = [
-            "{\"organ_id\":\"neg_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/neg_widget.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":4,\"saved_ms\":-9999.0,\"tokens_saved\":-500,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"neg_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/neg_widget.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":4,\"saved_ms\":1.0,\"tokens_saved\":10,\"loo_loss_delta\":0.0}"
-        ]
-        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64) catch {
-            std.sys.IoError { .. } => {
-                assert false
-                ""
-            },
-        }
-        assert out.contains("\"ok\":true")
-        assert out.contains("\"net_saved_ms\":-9998")
-        assert out.contains("\"net_tokens_saved\":-490")
-        assert out.contains("\"deletion_count\":1")
-    }
-}
-
-test "autophagy_loo retains positive control effective organ" {
-    provide { std.sys.Random.Fixed } {
-        let lines: [str] = [
-            "{\"organ_id\":\"good_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/good_widget.py\",\"invoked\":5,\"effective\":5,\"verified_actions\":5,\"tokens\":1000,\"loss_when_present\":1.0,\"loss_when_removed\":6.0,\"loo_loss_delta\":5.0,\"wave_count\":5}"
-        ]
-        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64) catch {
-            std.sys.IoError { .. } => {
-                assert false
-                ""
-            },
-        }
-        assert out.contains("\"ok\":true")
-        assert out.contains("\"kept_count\":1")
-        assert out.contains("\"deletion_count\":0")
-        assert out.contains("\"total_tokens_reclaimed\":0")
-        assert out.contains("\"action\":\"KEEP_EFFECTIVE\"")
-        assert out.contains("\"delete_allowed\":false")
-    }
-}
-
-test "autophagy_loo observe-more horizon guard" {
-    provide { std.sys.Random.Fixed } {
-        let lines: [str] = [
-            "{\"organ_id\":\"young_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/young_widget.py\",\"invoked\":2,\"effective\":0,\"tokens\":5000,\"wave_count\":2,\"loo_loss_delta\":0.0}"
-        ]
-        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64) catch {
-            std.sys.IoError { .. } => {
-                assert false
-                ""
-            },
-        }
-        assert out.contains("\"ok\":true")
-        assert out.contains("\"observe_more_count\":1")
-        assert out.contains("\"deletion_count\":0")
-        assert out.contains("\"action\":\"OBSERVE_MORE\"")
-        assert out.contains("\"delete_allowed\":false")
-    }
-}
-
-test "autophagy_loo fail-closed invalid parameters and malformed lines" {
+test "autophagy_loo fail-closed invalid parameters and unavailable entropy" {
     provide { std.sys.Random.Fixed } {
         let empty: [str] = []
         let nan_val: f64 = 0.0 / 0.0
@@ -256,23 +132,21 @@ test "autophagy_loo fail-closed invalid parameters and malformed lines" {
 
         let r_ninf = ap_loo_score_ledger_jsonl(empty, neg_inf_val, 3u64)?
         assert r_ninf.contains("\"ok\":false")
+    }
 
-        let mixed: [str] = [
-            "not-json",
-            "{\"organ_id\":\"trunc\"",
-            "{\"organ_id\":\"bad_nan\",\"path\":\"fractalpus/experimental/b1.py\",\"loo_loss_delta\":\"NaN\",\"effective\":0,\"tokens\":100,\"wave_count\":5}",
-            "{\"organ_id\":\"bad_inf\",\"path\":\"fractalpus/experimental/b2.py\",\"loo_loss_delta\":\"Inf\",\"effective\":0,\"tokens\":100,\"wave_count\":5}",
-            "{\"organ_id\":\"bad_ninf\",\"path\":\"fractalpus/experimental/b3.py\",\"loo_loss_delta\":\"-Inf\",\"effective\":0,\"tokens\":100,\"wave_count\":5}",
-            "{\"organ_id\":\"ok_row\",\"path\":\"fractalpus/experimental/ok_row.py\",\"loo_loss_delta\":0.0,\"effective\":0,\"tokens\":100,\"wave_count\":5}"
-        ]
-        let r_mix = ap_loo_score_ledger_jsonl(mixed, 0.001, 3u64)?
-        assert r_mix.contains("\"ok\":false")
-        assert !r_mix.contains("\"ok\":true")
-        assert !r_mix.contains("\"action\":\"DELETE\"")
+    provide { LooEntropyFailure } {
+        let lines: [str] = ["{\"organ_id\":\"x\"}"]
+        let failed: bool = try {
+            let _ = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert failed
     }
 }
 
-test "cli autophagy-loo end-to-end health help errors" {
+test "cli autophagy-loo end-to-end health help suspended receipt and errors" {
     provide { std.sys.Random.Fixed } {
         provide { std.sys.MemFs, std.sys.Stdio.Capture } {
             let r_health = loo_test_run_cli(["health"], "")?
@@ -292,13 +166,17 @@ test "cli autophagy-loo end-to-end health help errors" {
             assert r_file.stderr.is_empty()
             assert r_file.stdout.contains("\"schema_version\":\"fractalpus.octopus_brain.autophagy_loo.v1\"")
             assert r_file.stdout.contains("\"ok\":true")
-            assert r_file.stdout.contains("\"deletion_count\":1")
+            assert r_file.stdout.contains("\"suspended\":true")
+            assert r_file.stdout.contains("\"reason\":\"rev62_inactivity_deletion_suspended\"")
+            assert r_file.stdout.contains("\"compostable\":false")
+            assert r_file.stdout.contains("\"delete_candidates\":[]")
+            assert r_file.stdout.contains("\"organs\":[]")
 
-            let r_stdin = loo_test_run_cli(["autophagy-loo", "-", "--lambda-tokens", "0.001", "--min-waves", "3"], sample)?
-            assert r_stdin.code == 0u8
-            assert r_stdin.stderr.is_empty()
-            assert r_stdin.stdout.contains("\"ok\":true")
-            assert r_stdin.stdout.contains("\"deletion_count\":1")
+            let r_neg_zero = loo_test_run_cli(["autophagy-loo", "-", "--lambda-tokens", "-0.0", "--min-waves", "3"], sample)?
+            assert r_neg_zero.code == 0u8
+            assert r_neg_zero.stderr.is_empty()
+            assert r_neg_zero.stdout.contains("\"lambda_tokens\":0")
+            assert !r_neg_zero.stdout.contains("\"lambda_tokens\":-0")
 
             let r_bad_neg = loo_test_run_cli(["autophagy-loo", "--lambda-tokens", "-1"], "")?
             assert r_bad_neg.code == 2u8
@@ -308,1094 +186,17 @@ test "cli autophagy-loo end-to-end health help errors" {
             assert r_bad_nan.code == 2u8
             assert r_bad_nan.stdout.is_empty()
 
+            let r_bad_inf = loo_test_run_cli(["autophagy-loo", "--lambda-tokens", "+inf"], "")?
+            assert r_bad_inf.code == 2u8
+            assert r_bad_inf.stdout.is_empty()
+
+            let r_bad_ovf = loo_test_run_cli(["autophagy-loo", "--lambda-tokens", "1e309"], "")?
+            assert r_bad_ovf.code == 2u8
+            assert r_bad_ovf.stdout.is_empty()
+
             let r_miss = loo_test_run_cli(["autophagy-loo", "/no_such_loo.jsonl"], "")?
             assert r_miss.code == 1u8
             assert !r_miss.stderr.is_empty()
-        }
-    }
-}
-
-test "autophagy_loo explicit empty path on row 1 stays safety protected" {
-    provide { std.sys.Random.Fixed } {
-        let lines: [str] = [
-            "{\"organ_id\":\"exp_empty_then_benign\",\"kind\":\"organ\",\"path\":\"\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"exp_empty_then_benign\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/widget.py\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
-        assert out.contains("\"ok\":true")
-        assert out.contains("\"deletion_count\":0")
-        assert out.contains("\"protected_count\":1")
-        assert out.contains("\"action\":\"PROTECT_SAFETY_INVARIANT\"")
-        assert out.contains("\"delete_allowed\":false")
-    }
-}
-
-test "autophagy_loo omitted path on row 1 adopts benign row 2 path" {
-    provide { std.sys.Random.Fixed } {
-        let lines: [str] = [
-            "{\"organ_id\":\"omit_then_benign\",\"kind\":\"organ\",\"invoked\":4,\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"omit_then_benign\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/widget.py\",\"invoked\":4,\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
-        assert out.contains("\"ok\":true")
-        assert out.contains("\"deletion_count\":1")
-        assert out.contains("\"protected_count\":0")
-        assert out.contains("\"action\":\"DELETE\"")
-        assert out.contains("\"delete_allowed\":true")
-        assert out.contains("\"path\":\"fractalpus/experimental/widget.py\"")
-    }
-}
-
-test "autophagy_loo normalized path segments are safety protected" {
-    assert ap_loo_is_safety_critical_path("./kernel")
-    assert ap_loo_is_safety_critical_path("foo/kernel")
-    assert ap_loo_is_safety_critical_path("../hooks")
-    assert ap_loo_is_safety_critical_path("foo/bar/../kernel")
-    assert ap_loo_is_safety_critical_path("fractalpus-native\\kernel")
-
-    provide { std.sys.Random.Fixed } {
-        let lines: [str] = [
-            "{\"organ_id\":\"norm_dot_kernel\",\"path\":\"./kernel\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"norm_foo_kernel\",\"path\":\"foo/kernel\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"norm_dotdot_hooks\",\"path\":\"../hooks\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"norm_rel_kernel\",\"path\":\"foo/bar/../kernel\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"norm_win_kernel\",\"path\":\"fractalpus-native\\\\kernel\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}"
-        ]
-        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
-        assert out.contains("\"ok\":true")
-        assert out.contains("\"deletion_count\":0")
-        assert out.contains("\"protected_count\":5")
-        assert out.contains("\"action\":\"PROTECT_SAFETY_INVARIANT\"")
-        assert out.contains("\"delete_allowed\":false")
-    }
-}
-
-test "autophagy_loo rejects f64 overflow in mdl_delta" {
-    provide { std.sys.Random.Fixed } {
-        let lines: [str] = [
-            "{\"organ_id\":\"ovf_mdl\",\"path\":\"fractalpus/experimental/ovf_mdl.py\",\"effective\":0,\"tokens\":10000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let out: str = ap_loo_score_ledger_jsonl(lines, 1e308, 3u64)?
-        assert out.contains("\"ok\":false")
-        assert !out.contains("\"ok\":true")
-        assert out.contains("non-finite overflow computing MDL metrics")
-        assert out.contains("\"schema_version\":\"fractalpus.octopus_brain.autophagy_loo.v1\"")
-    }
-}
-
-test "autophagy_loo rejects f64 overflow in net_saved_ms" {
-    provide { std.sys.Random.Fixed } {
-        let lines: [str] = [
-            "{\"organ_id\":\"ovf_ms\",\"path\":\"fractalpus/experimental/ovf_ms.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":1e308,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"ovf_ms\",\"path\":\"fractalpus/experimental/ovf_ms.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":1e308,\"loo_loss_delta\":0.0}"
-        ]
-        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
-        assert out.contains("\"ok\":false")
-        assert !out.contains("\"ok\":true")
-        assert out.contains("non-finite overflow accumulating net_saved_ms")
-        assert out.contains("\"schema_version\":\"fractalpus.octopus_brain.autophagy_loo.v1\"")
-    }
-}
-
-test "autophagy_loo derived f64 overflow fails closed in both row orders without deleting" {
-    provide { std.sys.Random.Fixed } {
-        let deletable_row: str = "{\"organ_id\":\"shared_org\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/shared.py\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}"
-        let overflow_prot_row: str = "{\"organ_id\":\"shared_org\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/shared.py\",\"safety_critical\":true,\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loss_when_present\":-1e308,\"loss_when_removed\":1e308}"
-
-        // Order A: overflowing protected row first, deletable row second.
-        let order_a: [str] = [overflow_prot_row.clone(), deletable_row.clone()]
-        let out_a: str = ap_loo_score_ledger_jsonl(order_a, 0.001, 3u64)?
-        assert out_a.contains("\"ok\":false")
-        assert !out_a.contains("\"ok\":true")
-        assert out_a.contains("non-finite overflow deriving loo_loss_delta")
-        assert !out_a.contains("\"action\":\"DELETE\"")
-
-        // Order B: deletable row first, overflowing protected row second.
-        let order_b: [str] = [deletable_row.clone(), overflow_prot_row.clone()]
-        let out_b: str = ap_loo_score_ledger_jsonl(order_b, 0.001, 3u64)?
-        assert out_b.contains("\"ok\":false")
-        assert !out_b.contains("\"ok\":true")
-        assert out_b.contains("non-finite overflow deriving loo_loss_delta")
-        assert !out_b.contains("\"action\":\"DELETE\"")
-
-        // CLI check for both orders exits 1 with no DELETE.
-        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
-            let cli_a = loo_test_run_cli(["autophagy-loo", "-", "--lambda-tokens", "0.001", "--min-waves", "3"], "$overflow_prot_row\n$deletable_row\n")?
-            assert cli_a.code == 1u8
-            assert cli_a.stdout.contains("\"ok\":false")
-            assert cli_a.stdout.contains("non-finite overflow deriving loo_loss_delta")
-
-            let cli_b = loo_test_run_cli(["autophagy-loo", "-", "--lambda-tokens", "0.001", "--min-waves", "3"], "$deletable_row\n$overflow_prot_row\n")?
-            assert cli_b.code == 1u8
-            assert cli_b.stdout.contains("\"ok\":false")
-            assert cli_b.stdout.contains("non-finite overflow deriving loo_loss_delta")
-        }
-    }
-}
-
-test "autophagy_loo unicode-escaped and dot-segment traversal paths stay safety protected" {
-    assert ap_loo_is_safety_critical_path(".github/./workflows/ci.yml")
-    assert ap_loo_is_safety_critical_path(".github/foo/../workflows/ci.yml")
-    assert ap_loo_is_safety_critical_path(".ops/tmp/../fractalpus.json")
-    assert ap_loo_is_safety_critical_path("tmp/..")
-    assert ap_loo_is_safety_critical_path("../foo")
-
-    provide { std.sys.Random.Fixed } {
-        let lines: [str] = [
-            "{\"organ_id\":\"u_gh_ci\",\"path\":\"\\u002e\\u0067\\u0069\\u0074\\u0068\\u0075\\u0062/workflows/ci.yml\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"dot_gh_ci\",\"path\":\".github/./workflows/ci.yml\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"dotdot_gh_ci\",\"path\":\".github/foo/../workflows/ci.yml\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"dotdot_ops\",\"path\":\".ops/tmp/../fractalpus.json\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"empty_norm\",\"path\":\"tmp/..\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}"
-        ]
-        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
-        assert out.contains("\"ok\":true")
-        assert out.contains("\"deletion_count\":0")
-        assert out.contains("\"protected_count\":5")
-        assert out.contains("\"path\":\".github/workflows/ci.yml\"")
-        assert !out.contains("\"action\":\"DELETE\"")
-    }
-}
-
-test "autophagy_loo refuses deletion when LOO evidence is missing" {
-    provide { std.sys.Random.Fixed } {
-        let lines: [str] = [
-            "{\"organ_id\":\"no_loo_widget\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/no_loo.py\",\"invoked\":10,\"effective\":0,\"tokens\":5000,\"wave_count\":10}"
-        ]
-        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
-        assert out.contains("\"ok\":true")
-        assert out.contains("\"deletion_count\":0")
-        assert out.contains("\"observe_more_count\":1")
-        assert out.contains("\"action\":\"OBSERVE_MORE\"")
-        assert out.contains("\"delete_allowed\":false")
-        assert out.contains("\"reason\":\"insufficient_loo_evidence\"")
-    }
-}
-
-test "autophagy_loo malformed protected row fails closed in both orders for NaN Inf 1e309 and deep nesting" {
-    provide { std.sys.Random.Fixed } {
-        let eligible: str = "{\"organ_id\":\"x\",\"path\":\"fractalpus/experimental/a.py\",\"wave_count\":3,\"tokens\":1000,\"loo_loss_delta\":0.0}"
-        let bad_rows: [str] = [
-            "{\"organ_id\":\"x\",\"safety_critical\":true,\"loo_loss_delta\":\"NaN\"}",
-            "{\"organ_id\":\"x\",\"safety_critical\":true,\"loo_loss_delta\":\"Inf\"}",
-            "{\"organ_id\":\"x\",\"safety_critical\":true,\"loo_loss_delta\":1e309}",
-            "{\"organ_id\":\"x\",\"safety_critical\":true,\"deep\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}}}}}}}}}"
-        ]
-        for i: u64 in 0u64..bad_rows.len() {
-            let order1: [str] = [eligible.clone(), bad_rows[i].clone()]
-            let r1: str = ap_loo_score_ledger_jsonl(order1, 0.001, 3u64)?
-            assert r1.contains("\"ok\":false")
-            assert !r1.contains("\"action\":\"DELETE\"")
-
-            let order2: [str] = [bad_rows[i].clone(), eligible.clone()]
-            let r2: str = ap_loo_score_ledger_jsonl(order2, 0.001, 3u64)?
-            assert r2.contains("\"ok\":false")
-            assert !r2.contains("\"action\":\"DELETE\"")
-        }
-    }
-}
-
-test "autophagy_loo protects Windows trailing-dot/space aliases and drive-relative paths" {
-    assert ap_loo_is_safety_critical_path(".github./workflows/blood-ci.yml")
-    assert ap_loo_is_safety_critical_path(".github /workflows/blood-ci.yml")
-    assert ap_loo_is_safety_critical_path("C:fractalpus/experimental/shelf_widget.py")
-
-    provide { std.sys.Random.Fixed } {
-        let lines: [str] = [
-            "{\"organ_id\":\"win_dot_alias\",\"path\":\".github./workflows/blood-ci.yml\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"win_drive_rel\",\"path\":\"C:fractalpus/experimental/w.py\",\"effective\":0,\"tokens\":5000,\"wave_count\":10,\"loo_loss_delta\":0.0}"
-        ]
-        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
-        assert out.contains("\"ok\":true")
-        assert out.contains("\"deletion_count\":0")
-        assert out.contains("\"protected_count\":2")
-        assert !out.contains("\"action\":\"DELETE\"")
-    }
-}
-
-test "autophagy_loo rejects contradictory nested organ_id and concealed derived overflow" {
-    provide { std.sys.Random.Fixed } {
-        let cross_organ: [str] = [
-            "{\"organ_id\":\"A\",\"path\":\"fractalpus/experimental/a.py\",\"tokens\":1000,\"wave_count\":3,\"detail\":{\"organ_id\":\"B\",\"loo_loss_delta\":0.0}}"
-        ]
-        let r_cross: str = ap_loo_score_ledger_jsonl(cross_organ, 0.001, 3u64)?
-        assert r_cross.contains("\"ok\":false")
-        assert r_cross.contains("contradictory organ_id")
-
-        let concealed_ovf: [str] = [
-            "{\"organ_id\":\"A\",\"path\":\"fractalpus/experimental/a.py\",\"tokens\":1000,\"wave_count\":3,\"loo_loss_delta\":0.0,\"loss_when_present\":-1e308,\"loss_when_removed\":1e308}"
-        ]
-        let r_ovf: str = ap_loo_score_ledger_jsonl(concealed_ovf, 0.001, 3u64)?
-        assert r_ovf.contains("\"ok\":false")
-        assert r_ovf.contains("non-finite overflow deriving loo_loss_delta")
-
-        // Nested detail overriding root loss fields fails closed in both key orders.
-        let nested_override_a: [str] = [
-            "{\"organ_id\":\"A\",\"path\":\"fractalpus/experimental/a.py\",\"tokens\":1000,\"wave_count\":3,\"loss_when_present\":-1e308,\"loss_when_removed\":1e308,\"detail\":{\"loss_when_present\":0.0,\"loss_when_removed\":0.0}}"
-        ]
-        let r_ovr_a: str = ap_loo_score_ledger_jsonl(nested_override_a, 0.001, 3u64)?
-        assert r_ovr_a.contains("\"ok\":false")
-        assert r_ovr_a.contains("conflicting repeated")
-
-        let nested_override_b: [str] = [
-            "{\"organ_id\":\"A\",\"path\":\"fractalpus/experimental/a.py\",\"tokens\":1000,\"wave_count\":3,\"detail\":{\"loss_when_present\":0.0,\"loss_when_removed\":0.0},\"loss_when_present\":-1e308,\"loss_when_removed\":1e308}"
-        ]
-        let r_ovr_b: str = ap_loo_score_ledger_jsonl(nested_override_b, 0.001, 3u64)?
-        assert r_ovr_b.contains("\"ok\":false")
-        assert r_ovr_b.contains("conflicting repeated")
-
-        // Sub-tolerance explicit discrepancy cannot flip KEEP to DELETE (uses conservative max).
-        let tol_flip: [str] = [
-            "{\"organ_id\":\"A\",\"path\":\"fractalpus/experimental/a.py\",\"tokens\":1000,\"wave_count\":3,\"loo_loss_delta\":0.9999995,\"loss_when_present\":0.0,\"loss_when_removed\":1.0}"
-        ]
-        let r_tol: str = ap_loo_score_ledger_jsonl(tol_flip, 0.001, 3u64)?
-        assert r_tol.contains("\"ok\":true")
-        assert r_tol.contains("\"deletion_count\":0")
-        assert !r_tol.contains("\"action\":\"DELETE\"")
-    }
-}
-
-test "autophagy_loo rejects signed i64 overflow in net_tokens_saved instead of saturating" {
-    provide { std.sys.Random.Fixed } {
-        let lines: [str] = [
-            "{\"organ_id\":\"sat_org\",\"path\":\"fractalpus/experimental/sat.py\",\"effective\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":-10.0,\"tokens_saved\":9223372036854775807,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"sat_org\",\"path\":\"fractalpus/experimental/sat.py\",\"effective\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":-10.0,\"tokens_saved\":1,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"sat_org\",\"path\":\"fractalpus/experimental/sat.py\",\"effective\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":-10.0,\"tokens_saved\":-9223372036854775807,\"loo_loss_delta\":0.0}"
-        ]
-        let out: str = ap_loo_score_ledger_jsonl(lines, 0.001, 3u64)?
-        assert out.contains("\"ok\":false")
-        assert out.contains("signed i64 overflow accumulating net_tokens_saved")
-        assert !out.contains("\"action\":\"DELETE\"")
-    }
-}
-
-test "cli autophagy-loo lambda-tokens edge cases and runtime overflow" {
-    provide { std.sys.Random.Fixed } {
-        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
-            let r_ovf_arg = loo_test_run_cli(["autophagy-loo", "--lambda-tokens", "1e309"], "")?
-            assert r_ovf_arg.code == 2u8
-            assert r_ovf_arg.stdout.is_empty()
-
-            let r_pinf = loo_test_run_cli(["autophagy-loo", "--lambda-tokens", "+inf"], "")?
-            assert r_pinf.code == 2u8
-            assert r_pinf.stdout.is_empty()
-
-            let r_ninf = loo_test_run_cli(["autophagy-loo", "--lambda-tokens", "-inf"], "")?
-            assert r_ninf.code == 2u8
-            assert r_ninf.stdout.is_empty()
-
-            let r_nan = loo_test_run_cli(["autophagy-loo", "--lambda-tokens", "nan"], "")?
-            assert r_nan.code == 2u8
-            assert r_nan.stdout.is_empty()
-
-            let sample_ok: str = "{\"organ_id\":\"neg_zero_cli\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/widget.py\",\"invoked\":1,\"effective\":0,\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.0}\n"
-            let r_neg_zero = loo_test_run_cli(["autophagy-loo", "-", "--lambda-tokens", "-0.0", "--min-waves", "3"], sample_ok)?
-            assert r_neg_zero.code == 0u8
-            assert r_neg_zero.stderr.is_empty()
-            assert r_neg_zero.stdout.contains("\"ok\":true")
-            assert r_neg_zero.stdout.contains("\"lambda_tokens\":0")
-            assert !r_neg_zero.stdout.contains("\"lambda_tokens\":-0")
-
-            let sample_ovf: str = "{\"organ_id\":\"cli_ovf\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/cli_ovf.py\",\"invoked\":1,\"effective\":0,\"tokens\":10000,\"wave_count\":5,\"loo_loss_delta\":0.0}\n"
-            let r_rt_ovf = loo_test_run_cli(["autophagy-loo", "-", "--lambda-tokens", "1e308", "--min-waves", "3"], sample_ovf)?
-            assert r_rt_ovf.code == 1u8
-            assert r_rt_ovf.stdout.contains("\"ok\":false")
-        }
-    }
-}
-
-test "autophagy_loo Pass-4 regressions: conflicting aliases, wave conflicts, Neumaier f64, raw CR, trailing space, u64 overflow, safe i64 perm" {
-    // P2 #11: Final-component and leading whitespace fail-closed as safety-critical.
-    assert ap_loo_is_safety_critical_path("fractalpus/experimental/a.py ")
-    assert ap_loo_is_safety_critical_path(" fractalpus/experimental/a.py")
-
-    provide { std.sys.Random.Fixed } {
-        // P1 #5: Conflicting token/ms aliases fail closed in BOTH JSON member orders.
-        let tok_alias_a: [str] = [
-            "{\"organ_id\":\"alias_tok\",\"path\":\"fractalpus/experimental/a.py\",\"effective\":1,\"findings\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":-1.0,\"tokens_saved\":0,\"saved_tokens\":1,\"loo_loss_delta\":0.0}"
-        ]
-        let r_ta = ap_loo_score_ledger_jsonl(tok_alias_a, 0.001, 3u64)?
-        assert r_ta.contains("\"ok\":false")
-        assert r_ta.contains("conflicting tokens_saved alias")
-        assert !r_ta.contains("\"action\":\"DELETE\"")
-
-        let tok_alias_b: [str] = [
-            "{\"organ_id\":\"alias_tok\",\"path\":\"fractalpus/experimental/a.py\",\"effective\":1,\"findings\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":-1.0,\"saved_tokens\":1,\"tokens_saved\":0,\"loo_loss_delta\":0.0}"
-        ]
-        let r_tb = ap_loo_score_ledger_jsonl(tok_alias_b, 0.001, 3u64)?
-        assert r_tb.contains("\"ok\":false")
-        assert r_tb.contains("conflicting tokens_saved alias")
-        assert !r_tb.contains("\"action\":\"DELETE\"")
-
-        let ms_alias_a: [str] = [
-            "{\"organ_id\":\"alias_ms\",\"path\":\"fractalpus/experimental/a.py\",\"effective\":1,\"findings\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":-1.0,\"ms_saved\":2.0,\"loo_loss_delta\":0.0}"
-        ]
-        let r_ma = ap_loo_score_ledger_jsonl(ms_alias_a, 0.001, 3u64)?
-        assert r_ma.contains("\"ok\":false")
-        assert r_ma.contains("conflicting saved_ms alias")
-
-        let ms_alias_b: [str] = [
-            "{\"organ_id\":\"alias_ms\",\"path\":\"fractalpus/experimental/a.py\",\"effective\":1,\"findings\":1,\"tokens\":1000,\"wave_count\":5,\"ms_saved\":2.0,\"saved_ms\":-1.0,\"loo_loss_delta\":0.0}"
-        ]
-        let r_mb = ap_loo_score_ledger_jsonl(ms_alias_b, 0.001, 3u64)?
-        assert r_mb.contains("\"ok\":false")
-        assert r_mb.contains("conflicting saved_ms alias")
-
-        // P1 #5 & Astra P1 #1: Explicit wave_id takes deterministic precedence over execution_id in BOTH key orders;
-        // three executions within one wave count as 1 wave (OBSERVE_MORE, never DELETE).
-        let same_wave_exec_first: [str] = [
-            "{\"organ_id\":\"w_same_a\",\"path\":\"fractalpus/experimental/a.py\",\"invoked\":1,\"effective\":0,\"tokens\":1000,\"execution_id\":\"e1\",\"detail\":{\"wave_id\":\"w1\"},\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"w_same_a\",\"path\":\"fractalpus/experimental/a.py\",\"invoked\":1,\"effective\":0,\"tokens\":1000,\"execution_id\":\"e2\",\"detail\":{\"wave_id\":\"w1\"},\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"w_same_a\",\"path\":\"fractalpus/experimental/a.py\",\"invoked\":1,\"effective\":0,\"tokens\":1000,\"execution_id\":\"e3\",\"detail\":{\"wave_id\":\"w1\"},\"loo_loss_delta\":0.0}"
-        ]
-        let r_ws_a = ap_loo_score_ledger_jsonl(same_wave_exec_first, 0.001, 3u64)?
-        assert r_ws_a.contains("\"ok\":true")
-        assert r_ws_a.contains("\"waves_observed\":1")
-        assert r_ws_a.contains("\"action\":\"OBSERVE_MORE\"")
-        assert r_ws_a.contains("\"deletion_count\":0")
-
-        let same_wave_wave_first: [str] = [
-            "{\"organ_id\":\"w_same_b\",\"path\":\"fractalpus/experimental/a.py\",\"invoked\":1,\"effective\":0,\"tokens\":1000,\"detail\":{\"wave_id\":\"w1\"},\"execution_id\":\"e1\",\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"w_same_b\",\"path\":\"fractalpus/experimental/a.py\",\"invoked\":1,\"effective\":0,\"tokens\":1000,\"detail\":{\"wave_id\":\"w1\"},\"execution_id\":\"e2\",\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"w_same_b\",\"path\":\"fractalpus/experimental/a.py\",\"invoked\":1,\"effective\":0,\"tokens\":1000,\"detail\":{\"wave_id\":\"w1\"},\"execution_id\":\"e3\",\"loo_loss_delta\":0.0}"
-        ]
-        let r_ws_b = ap_loo_score_ledger_jsonl(same_wave_wave_first, 0.001, 3u64)?
-        assert r_ws_b.contains("\"ok\":true")
-        assert r_ws_b.contains("\"waves_observed\":1")
-        assert r_ws_b.contains("\"action\":\"OBSERVE_MORE\"")
-        assert r_ws_b.contains("\"deletion_count\":0")
-
-        // Conflicting duplicate wave_id or execution_id (root vs detail) fails closed.
-        let wave_conflict_dup: [str] = [
-            "{\"organ_id\":\"w_conf_d\",\"path\":\"fractalpus/experimental/a.py\",\"effective\":0,\"tokens\":1000,\"wave_id\":\"w1\",\"detail\":{\"wave_id\":\"w2\"},\"loo_loss_delta\":0.0}"
-        ]
-        let r_wc_det = ap_loo_score_ledger_jsonl(wave_conflict_dup, 0.001, 3u64)?
-        assert r_wc_det.contains("\"ok\":false")
-        assert r_wc_det.contains("conflicting wave_id")
-
-        let exec_conflict_dup: [str] = [
-            "{\"organ_id\":\"e_conf_d\",\"path\":\"fractalpus/experimental/a.py\",\"effective\":0,\"tokens\":1000,\"execution_id\":\"e1\",\"detail\":{\"execution_id\":\"e2\"},\"loo_loss_delta\":0.0}"
-        ]
-        let r_ec_det = ap_loo_score_ledger_jsonl(exec_conflict_dup, 0.001, 3u64)?
-        assert r_ec_det.contains("\"ok\":false")
-        assert r_ec_det.contains("conflicting execution_id")
-
-        // Astra P1 #2: Producer-shaped fast_reflex receipt (findings_count, violations_caught, blocked) earns genuine effectiveness.
-        let fast_reflex_row: [str] = [
-            "{\"organ_id\":\"reflex_real\",\"kind\":\"reflex\",\"path\":\"fractalpus/experimental/r.py\",\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"files_checked\":10,\"findings_count\":2,\"violations_caught\":1,\"blocked\":true}}"
-        ]
-        let r_fr = ap_loo_score_ledger_jsonl(fast_reflex_row, 0.001, 3u64)?
-        assert r_fr.contains("\"ok\":true")
-        assert r_fr.contains("\"genuine_effective\":1")
-        assert r_fr.contains("\"fake_effective_rejected\":0")
-        assert r_fr.contains("\"action\":\"KEEP_EFFECTIVE\"")
-        assert r_fr.contains("\"deletion_count\":0")
-
-        // Astra P1 #3: Conflicting path or tokens across historical revisions of an organ fails closed (never deletes old.py).
-        let mixed_rev: [str] = [
-            "{\"organ_id\":\"rev_org\",\"path\":\"fractalpus/experimental/old.py\",\"effective\":0,\"tokens\":10000,\"wave_count\":3}",
-            "{\"organ_id\":\"rev_org\",\"path\":\"fractalpus/experimental/new.py\",\"effective\":0,\"tokens\":10,\"wave_count\":3,\"loo_loss_delta\":1.0}"
-        ]
-        let r_rev = ap_loo_score_ledger_jsonl(mixed_rev, 0.001, 3u64)?
-        assert r_rev.contains("\"ok\":false")
-        assert r_rev.contains("conflicting path")
-        assert !r_rev.contains("\"action\":\"DELETE\"")
-
-        let mixed_tok: [str] = [
-            "{\"organ_id\":\"tok_rev\",\"path\":\"fractalpus/experimental/same.py\",\"effective\":0,\"tokens\":10000,\"wave_count\":3}",
-            "{\"organ_id\":\"tok_rev\",\"path\":\"fractalpus/experimental/same.py\",\"effective\":0,\"tokens\":10,\"wave_count\":3,\"loo_loss_delta\":1.0}"
-        ]
-        let r_tok_rev = ap_loo_score_ledger_jsonl(mixed_tok, 0.001, 3u64)?
-        assert r_tok_rev.contains("\"ok\":false")
-        assert r_tok_rev.contains("conflicting tokens")
-        assert !r_tok_rev.contains("\"action\":\"DELETE\"")
-
-        // Astra P2 #7: Native wire_mesh/capability_ledger.blood schema (organ, status, string detail) parses cleanly.
-        let native_row: [str] = [
-            "{\"organ\":\"native_organ\",\"status\":\"effective\",\"path\":\"fractalpus/experimental/nat.py\",\"tokens\":500,\"tokens_saved_est\":10,\"ms_saved\":2.5,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":\"wire_mesh native note\"}"
-        ]
-        let r_nat = ap_loo_score_ledger_jsonl(native_row, 0.001, 3u64)?
-        assert r_nat.contains("\"ok\":true")
-        assert r_nat.contains("\"organ_id\":\"native_organ\"")
-        assert r_nat.contains("\"genuine_effective\":1")
-        assert r_nat.contains("\"action\":\"KEEP_EFFECTIVE\"")
-
-        // P1 #6: Neumaier compensated f64 keeps [2^54, 1, -2^54, -1] at exact 0 (KEEP_EFFECTIVE, never DELETE).
-        let cancel_order_a: [str] = [
-            "{\"organ_id\":\"neumaier_org\",\"path\":\"fractalpus/experimental/neu.py\",\"effective\":1,\"findings\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":18014398509481984.0,\"tokens_saved\":0,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"neumaier_org\",\"path\":\"fractalpus/experimental/neu.py\",\"effective\":1,\"findings\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":1.0,\"tokens_saved\":0,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"neumaier_org\",\"path\":\"fractalpus/experimental/neu.py\",\"effective\":1,\"findings\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":-18014398509481984.0,\"tokens_saved\":0,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"neumaier_org\",\"path\":\"fractalpus/experimental/neu.py\",\"effective\":1,\"findings\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":-1.0,\"tokens_saved\":0,\"loo_loss_delta\":0.0}"
-        ]
-        let r_neu_a = ap_loo_score_ledger_jsonl(cancel_order_a, 0.001, 3u64)?
-        assert r_neu_a.contains("\"ok\":true")
-        assert r_neu_a.contains("\"net_saved_ms\":0")
-        assert r_neu_a.contains("\"action\":\"KEEP_EFFECTIVE\"")
-        assert r_neu_a.contains("\"deletion_count\":0")
-
-        let cancel_order_b: [str] = [
-            "{\"organ_id\":\"neumaier_org\",\"path\":\"fractalpus/experimental/neu.py\",\"effective\":1,\"findings\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":18014398509481984.0,\"tokens_saved\":0,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"neumaier_org\",\"path\":\"fractalpus/experimental/neu.py\",\"effective\":1,\"findings\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":-18014398509481984.0,\"tokens_saved\":0,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"neumaier_org\",\"path\":\"fractalpus/experimental/neu.py\",\"effective\":1,\"findings\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":1.0,\"tokens_saved\":0,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"neumaier_org\",\"path\":\"fractalpus/experimental/neu.py\",\"effective\":1,\"findings\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":-1.0,\"tokens_saved\":0,\"loo_loss_delta\":0.0}"
-        ]
-        let r_neu_b = ap_loo_score_ledger_jsonl(cancel_order_b, 0.001, 3u64)?
-        assert r_neu_b.contains("\"ok\":true")
-        assert r_neu_b.contains("\"net_saved_ms\":0")
-        assert r_neu_b.contains("\"action\":\"KEEP_EFFECTIVE\"")
-        assert r_neu_b.contains("\"deletion_count\":0")
-
-        // P2 #11: Trailing space on final path component is protected rather than trimmed and deleted.
-        let trailing_space: [str] = [
-            "{\"organ_id\":\"trail_sp\",\"path\":\"fractalpus/experimental/a.py \",\"effective\":0,\"tokens\":5000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let r_sp = ap_loo_score_ledger_jsonl(trailing_space, 0.001, 3u64)?
-        assert r_sp.contains("\"ok\":true")
-        assert r_sp.contains("\"deletion_count\":0")
-        assert r_sp.contains("\"protected_count\":1")
-        assert r_sp.contains("\"action\":\"PROTECT_SAFETY_INVARIANT\"")
-
-        // P2 #12: Checked u64 accumulation rejects U64_MAX + 1 token overflow instead of saturating.
-        let u64_ovf: [str] = [
-            "{\"organ_id\":\"big_del\",\"path\":\"fractalpus/experimental/big.py\",\"effective\":0,\"tokens\":18446744073709551615,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"prot_one\",\"path\":\"fractalpus-native/kernel/lib.blood\",\"effective\":0,\"tokens\":1,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let r_u64 = ap_loo_score_ledger_jsonl(u64_ovf, 0.001, 3u64)?
-        assert r_u64.contains("\"ok\":false")
-        assert r_u64.contains("unsigned u64 overflow accumulating token totals")
-        assert !r_u64.contains("\"action\":\"DELETE\"")
-
-        // P2 #13: Safe non-overflowing signed permutation [I64_MAX, -I64_MAX, 1] -> KEEP_EFFECTIVE (+1 tokens saved).
-        let safe_perm: [str] = [
-            "{\"organ_id\":\"safe_perm\",\"path\":\"fractalpus/experimental/sat.py\",\"effective\":1,\"findings\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":-10.0,\"tokens_saved\":9223372036854775807,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"safe_perm\",\"path\":\"fractalpus/experimental/sat.py\",\"effective\":1,\"findings\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":-10.0,\"tokens_saved\":-9223372036854775807,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"safe_perm\",\"path\":\"fractalpus/experimental/sat.py\",\"effective\":1,\"findings\":1,\"tokens\":1000,\"wave_count\":5,\"saved_ms\":-10.0,\"tokens_saved\":1,\"loo_loss_delta\":0.0}"
-        ]
-        let r_perm = ap_loo_score_ledger_jsonl(safe_perm, 0.001, 3u64)?
-        assert r_perm.contains("\"ok\":true")
-        assert r_perm.contains("\"net_tokens_saved\":1")
-        assert r_perm.contains("\"action\":\"KEEP_EFFECTIVE\"")
-        assert r_perm.contains("\"deletion_count\":0")
-
-        // P1 #7: Standalone raw CR inside wave_count (1\r0) is NOT stripped into 10 via CLI; CRLF still parses cleanly.
-        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
-            let raw_cr_line: str = "{\"organ_id\":\"cr_org\",\"path\":\"fractalpus/experimental/cr.py\",\"effective\":0,\"tokens\":2000,\"wave_count\":1\r0,\"loo_loss_delta\":0.0}\n"
-            let r_cr = loo_test_run_cli(["autophagy-loo", "-", "--lambda-tokens", "0.001", "--min-waves", "3"], raw_cr_line)?
-            assert r_cr.code == 1u8
-            assert r_cr.stdout.contains("\"ok\":false")
-            assert !r_cr.stdout.contains("\"action\":\"DELETE\"")
-
-            let crlf_line: str = "{\"organ_id\":\"crlf_org\",\"path\":\"fractalpus/experimental/crlf.py\",\"invoked\":4,\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}\r\n"
-            let r_crlf = loo_test_run_cli(["autophagy-loo", "-", "--lambda-tokens", "0.001", "--min-waves", "3"], crlf_line)?
-            assert r_crlf.code == 0u8
-            assert r_crlf.stdout.contains("\"ok\":true")
-            assert r_crlf.stdout.contains("\"deletion_count\":1")
-        }
-
-        // Shift-Left P1 #1: Contradictory loo_loss_delta across rows fails closed in BOTH row orders ([2, 0] and [0, 2]).
-        let loo_perm_a: [str] = [
-            "{\"organ_id\":\"loo_order\",\"path\":\"fractalpus/experimental/lo.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loo_loss_delta\":2.0}",
-            "{\"organ_id\":\"loo_order\",\"path\":\"fractalpus/experimental/lo.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loo_loss_delta\":0.0}"
-        ]
-        let r_la = ap_loo_score_ledger_jsonl(loo_perm_a, 0.001, 3u64)?
-        assert r_la.contains("\"ok\":false")
-        assert r_la.contains("conflicting loo_loss_delta")
-        assert !r_la.contains("\"action\":\"DELETE\"")
-
-        let loo_perm_b: [str] = [
-            "{\"organ_id\":\"loo_order\",\"path\":\"fractalpus/experimental/lo.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"loo_order\",\"path\":\"fractalpus/experimental/lo.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loo_loss_delta\":2.0}"
-        ]
-        let r_lb = ap_loo_score_ledger_jsonl(loo_perm_b, 0.001, 3u64)?
-        assert r_lb.contains("\"ok\":false")
-        assert r_lb.contains("conflicting loo_loss_delta")
-        assert !r_lb.contains("\"action\":\"DELETE\"")
-
-        // Shift-Left P1 #2: Synthetic executions do NOT satisfy deletion wave horizon.
-        let synth_waves: [str] = [
-            "{\"organ_id\":\"syn_org\",\"path\":\"fractalpus/experimental/syn.py\",\"invoked\":1,\"effective\":0,\"tokens\":2000,\"wave_id\":\"w1\",\"provenance\":\"live_execution\",\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"syn_org\",\"path\":\"fractalpus/experimental/syn.py\",\"effective\":0,\"tokens\":2000,\"execution_id\":\"s1\",\"provenance\":\"synthetic\",\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"syn_org\",\"path\":\"fractalpus/experimental/syn.py\",\"effective\":0,\"tokens\":2000,\"execution_id\":\"s2\",\"provenance\":\"synthetic\",\"loo_loss_delta\":0.0}"
-        ]
-        let r_sw = ap_loo_score_ledger_jsonl(synth_waves, 0.001, 3u64)?
-        assert r_sw.contains("\"ok\":true")
-        assert r_sw.contains("\"waves_observed\":1")
-        assert r_sw.contains("\"action\":\"OBSERVE_MORE\"")
-        assert r_sw.contains("\"deletion_count\":0")
-
-        // Shift-Left P1 #3: Lifecycle rows (invoked/executed/effective) for same execution_id deduplicate savings & invocations.
-        let lifecycle_rows: [str] = [
-            "{\"capability_id\":\"lib_comp\",\"path\":\"fractalpus/experimental/lc.py\",\"state\":\"invoked\",\"execution_id\":\"once\",\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":{\"tokens_saved_est\":19,\"ms_saved\":6.5}}",
-            "{\"capability_id\":\"lib_comp\",\"path\":\"fractalpus/experimental/lc.py\",\"state\":\"executed\",\"execution_id\":\"once\",\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":{\"tokens_saved_est\":19,\"ms_saved\":6.5}}",
-            "{\"capability_id\":\"lib_comp\",\"path\":\"fractalpus/experimental/lc.py\",\"state\":\"effective\",\"execution_id\":\"once\",\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":{\"tokens_saved_est\":19,\"ms_saved\":6.5}}"
-        ]
-        let r_lc = ap_loo_score_ledger_jsonl(lifecycle_rows, 0.001, 3u64)?
-        assert r_lc.contains("\"ok\":true")
-        assert r_lc.contains("\"invoked\":1")
-        assert r_lc.contains("\"genuine_effective\":1")
-        assert r_lc.contains("\"net_tokens_saved\":19")
-        assert r_lc.contains("\"net_saved_ms\":6.5")
-
-        // Shift-Left P1 #4: Contradictory wave_count between root and detail fails closed.
-        let wc_conflict: [str] = [
-            "{\"organ_id\":\"wc_org\",\"path\":\"fractalpus/experimental/wc.py\",\"effective\":0,\"tokens\":2000,\"wave_count\":1,\"detail\":{\"wave_count\":3},\"loo_loss_delta\":0.0}"
-        ]
-        let r_wcc = ap_loo_score_ledger_jsonl(wc_conflict, 0.001, 3u64)?
-        assert r_wcc.contains("\"ok\":false")
-        assert r_wcc.contains("conflicting wave_count")
-        assert !r_wcc.contains("\"action\":\"DELETE\"")
-
-        // Shift-Left Pass-2 P1 #1: Production SmartScript execution_mode ("system1", "system1_healed") is live, never fake.
-        let smartscript_live: [str] = [
-            "{\"capability_id\":\"ss_live\",\"kind\":\"smartscript\",\"path\":\"fractalpus/experimental/ss.py\",\"state\":\"effective\",\"provenance\":\"live_execution\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"execution_mode\":\"system1\",\"tokens_saved_est\":120}}",
-            "{\"capability_id\":\"ss_healed\",\"kind\":\"smartscript\",\"path\":\"fractalpus/experimental/ssh.py\",\"state\":\"effective\",\"provenance\":\"live_execution\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"execution_mode\":\"system1_healed\",\"tokens_saved_est\":80}}"
-        ]
-        let r_ss = ap_loo_score_ledger_jsonl(smartscript_live, 0.001, 3u64)?
-        assert r_ss.contains("\"ok\":true")
-        assert r_ss.contains("\"fake_effective_rejected\":0")
-        assert r_ss.contains("\"deletion_count\":0")
-        assert r_ss.contains("\"kept_count\":2")
-
-        // Non-live execution_mode="dry_run" is still excluded.
-        let smartscript_dry: [str] = [
-            "{\"capability_id\":\"ss_dry\",\"kind\":\"smartscript\",\"path\":\"fractalpus/experimental/ssd.py\",\"state\":\"effective\",\"provenance\":\"live_execution\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"execution_mode\":\"dry_run\",\"tokens_saved_est\":120}}"
-        ]
-        let r_ssd = ap_loo_score_ledger_jsonl(smartscript_dry, 0.001, 3u64)?
-        assert r_ssd.contains("\"ok\":true")
-        assert r_ssd.contains("\"fake_effective_rejected\":1")
-
-        // Shift-Left Pass-2 P1 #2: Lifecycle pairs (e1, omitted), (e1, w1), (e2, omitted), (e2, w1) count as 1 wave, not 3.
-        let split_wave_rows: [str] = [
-            "{\"organ_id\":\"sw_org\",\"path\":\"fractalpus/experimental/sw.py\",\"state\":\"invoked\",\"execution_id\":\"e1\",\"tokens\":2000,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"sw_org\",\"path\":\"fractalpus/experimental/sw.py\",\"state\":\"executed\",\"execution_id\":\"e1\",\"wave_id\":\"w1\",\"tokens\":2000,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"sw_org\",\"path\":\"fractalpus/experimental/sw.py\",\"state\":\"invoked\",\"execution_id\":\"e2\",\"tokens\":2000,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"sw_org\",\"path\":\"fractalpus/experimental/sw.py\",\"state\":\"executed\",\"execution_id\":\"e2\",\"wave_id\":\"w1\",\"tokens\":2000,\"loo_loss_delta\":0.0}"
-        ]
-        let r_split = ap_loo_score_ledger_jsonl(split_wave_rows, 0.001, 3u64)?
-        assert r_split.contains("\"ok\":true")
-        assert r_split.contains("\"waves_observed\":1")
-        assert r_split.contains("\"action\":\"OBSERVE_MORE\"")
-        assert r_split.contains("\"deletion_count\":0")
-
-        // Conflicting wave_id for the same execution_id across rows fails closed.
-        let exec_wave_conflict: [str] = [
-            "{\"organ_id\":\"ewc_org\",\"path\":\"fractalpus/experimental/ewc.py\",\"state\":\"invoked\",\"execution_id\":\"e1\",\"wave_id\":\"w1\",\"tokens\":2000,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"ewc_org\",\"path\":\"fractalpus/experimental/ewc.py\",\"state\":\"executed\",\"execution_id\":\"e1\",\"wave_id\":\"w2\",\"tokens\":2000,\"loo_loss_delta\":0.0}"
-        ]
-        let r_ewc = ap_loo_score_ledger_jsonl(exec_wave_conflict, 0.001, 3u64)?
-        assert r_ewc.contains("\"ok\":false")
-        assert r_ewc.contains("conflicting wave_id for same execution_id")
-
-        // Shift-Left Pass-2 P1 #3: Production sleep_engine (state="invoked" + detail.status="ok")
-        // and organ_activation_audit (capability_id="organ:x" + detail.organ_id="x") parse cleanly.
-        let prod_shapes: [str] = [
-            "{\"capability_id\":\"sleep_engine\",\"kind\":\"organ\",\"state\":\"invoked\",\"detail\":{\"wave_id\":\"w1\",\"elapsed_ms\":12.5,\"status\":\"ok\"}}",
-            "{\"capability_id\":\"organ:x\",\"kind\":\"organ\",\"state\":\"effective\",\"provenance\":\"live_execution\",\"path\":\"fractalpus/experimental/x.py\",\"tokens\":500,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":{\"organ_id\":\"x\",\"measured_benefit\":{\"saved_ms\":5.0}}}"
-        ]
-        let r_prod = ap_loo_score_ledger_jsonl(prod_shapes, 0.001, 3u64)?
-        assert r_prod.contains("\"ok\":true")
-        assert r_prod.contains("\"organ_id\":\"sleep_engine\"")
-        assert r_prod.contains("\"organ_id\":\"x\"")
-        assert r_prod.contains("\"genuine_effective\":1")
-
-        // Genuinely contradictory capability_id="organ:x" + detail.organ_id="y" still fails closed.
-        let bad_prefix_conflict: [str] = [
-            "{\"capability_id\":\"organ:x\",\"kind\":\"organ\",\"state\":\"effective\",\"detail\":{\"organ_id\":\"y\"}}"
-        ]
-        let r_bpc = ap_loo_score_ledger_jsonl(bad_prefix_conflict, 0.001, 3u64)?
-        assert r_bpc.contains("\"ok\":false")
-        assert r_bpc.contains("contradictory organ_id")
-
-        // Shift-Left Pass-3 P1 #2: detail.measured_benefit preserves +5 saved_ms against -1 -> net +4, KEEP_EFFECTIVE.
-        let measured_ben_rows: [str] = [
-            "{\"capability_id\":\"organ:mb_x\",\"kind\":\"organ\",\"state\":\"effective\",\"provenance\":\"live_execution\",\"path\":\"fractalpus/experimental/mb.py\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":{\"organ_id\":\"mb_x\",\"measured_benefit\":{\"saved_ms\":5.0,\"tokens_saved\":10}}}",
-            "{\"capability_id\":\"organ:mb_x\",\"kind\":\"organ\",\"state\":\"executed\",\"provenance\":\"live_execution\",\"path\":\"fractalpus/experimental/mb.py\",\"tokens\":1000,\"wave_count\":4,\"saved_ms\":-1.0,\"tokens_saved\":-2}"
-        ]
-        let r_mb = ap_loo_score_ledger_jsonl(measured_ben_rows, 0.001, 3u64)?
-        assert r_mb.contains("\"ok\":true")
-        assert r_mb.contains("\"net_saved_ms\":4")
-        assert r_mb.contains("\"net_tokens_saved\":8")
-        assert r_mb.contains("\"action\":\"KEEP_EFFECTIVE\"")
-        assert r_mb.contains("\"deletion_count\":0")
-
-        // Shift-Left Pass-3 P1 #3: Split contradictory loss_when_present/loo_loss_delta + loss_when_removed fails closed in BOTH row orders.
-        let split_loss_a: [str] = [
-            "{\"organ_id\":\"sl_org\",\"path\":\"fractalpus/experimental/sl.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loss_when_present\":0.0,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"sl_org\",\"path\":\"fractalpus/experimental/sl.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loss_when_removed\":5.0}"
-        ]
-        let r_sla = ap_loo_score_ledger_jsonl(split_loss_a, 0.001, 3u64)?
-        assert r_sla.contains("\"ok\":false")
-        assert r_sla.contains("contradictory explicit and derived loo_loss_delta")
-        assert !r_sla.contains("\"action\":\"DELETE\"")
-
-        let split_loss_b: [str] = [
-            "{\"organ_id\":\"sl_org\",\"path\":\"fractalpus/experimental/sl.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loss_when_removed\":5.0}",
-            "{\"organ_id\":\"sl_org\",\"path\":\"fractalpus/experimental/sl.py\",\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loss_when_present\":0.0,\"loo_loss_delta\":0.0}"
-        ]
-        let r_slb = ap_loo_score_ledger_jsonl(split_loss_b, 0.001, 3u64)?
-        assert r_slb.contains("\"ok\":false")
-        assert r_slb.contains("contradictory explicit and derived loo_loss_delta")
-        assert !r_slb.contains("\"action\":\"DELETE\"")
-
-        // Split consistent loss_when_present + loss_when_removed derives +5 delta -> KEEP_MDL_NEUTRAL (never DELETE).
-        let split_consistent: [str] = [
-            "{\"organ_id\":\"sc_org\",\"path\":\"fractalpus/experimental/sc.py\",\"invoked\":2,\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loss_when_present\":0.0}",
-            "{\"organ_id\":\"sc_org\",\"path\":\"fractalpus/experimental/sc.py\",\"invoked\":2,\"effective\":0,\"tokens\":1000,\"wave_count\":3,\"loss_when_removed\":5.0}"
-        ]
-        let r_sc = ap_loo_score_ledger_jsonl(split_consistent, 0.001, 3u64)?
-        assert r_sc.contains("\"ok\":true")
-        assert r_sc.contains("\"loo_loss_delta\":5")
-        assert r_sc.contains("\"action\":\"KEEP_MDL_NEUTRAL\"")
-        assert r_sc.contains("\"deletion_count\":0")
-
-        // Shift-Left Pass-3 P2 #7: Receipt-only lifecycle events deduplicate savings (10, not 30) and invocations (1, not 3).
-        let receipt_only_rows: [str] = [
-            "{\"capability_id\":\"rcpt_ss\",\"kind\":\"smartscript\",\"path\":\"fractalpus/experimental/rc.py\",\"state\":\"invoked\",\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":{\"receipt_id\":\"r-99\",\"tokens_saved_est\":10}}",
-            "{\"capability_id\":\"rcpt_ss\",\"kind\":\"smartscript\",\"path\":\"fractalpus/experimental/rc.py\",\"state\":\"executed\",\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":{\"receipt_id\":\"r-99\",\"tokens_saved_est\":10}}",
-            "{\"capability_id\":\"rcpt_ss\",\"kind\":\"smartscript\",\"path\":\"fractalpus/experimental/rc.py\",\"state\":\"effective\",\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.0,\"detail\":{\"receipt_id\":\"r-99\",\"tokens_saved_est\":10}}"
-        ]
-        let r_rcpt = ap_loo_score_ledger_jsonl(receipt_only_rows, 0.001, 3u64)?
-        assert r_rcpt.contains("\"ok\":true")
-        assert r_rcpt.contains("\"invoked\":1")
-        assert r_rcpt.contains("\"genuine_effective\":1")
-        assert r_rcpt.contains("\"net_tokens_saved\":10")
-
-        // Shift-Left Pass-3 P2 #8: Parity with counterfactual_ledger on prevented/violations fields.
-        let parity_pv: [str] = [
-            "{\"organ_id\":\"pv_org\",\"path\":\"fractalpus/experimental/pv.py\",\"state\":\"effective\",\"files_checked\":5,\"prevented\":1,\"tokens\":500,\"wave_count\":4,\"loo_loss_delta\":0.0}"
-        ]
-        let r_pv = ap_loo_score_ledger_jsonl(parity_pv, 0.001, 3u64)?
-        assert r_pv.contains("\"ok\":true")
-        assert r_pv.contains("\"genuine_effective\":1")
-        assert r_pv.contains("\"fake_effective_rejected\":0")
-
-        // Shift-Left Pass-4 P1 #1: Production Python ledger provenance:"live" + detail.source:"module.function" is LIVE (KEEP_EFFECTIVE, never DELETE).
-        let prod_live_rows: [str] = [
-            "{\"capability_id\":\"cycle_org\",\"kind\":\"organ\",\"state\":\"effective\",\"provenance\":\"live\",\"path\":\"fractalpus/experimental/cyc.py\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"source\":\"fractalpus.octopus_brain.cycle\",\"findings\":1}}",
-            "{\"capability_id\":\"cycle_org\",\"kind\":\"organ\",\"state\":\"executed\",\"provenance\":\"live_execution\",\"path\":\"fractalpus/experimental/cyc.py\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let r_pl = ap_loo_score_ledger_jsonl(prod_live_rows, 0.001, 3u64)?
-        assert r_pl.contains("\"ok\":true")
-        assert r_pl.contains("\"genuine_effective\":1")
-        assert r_pl.contains("\"fake_effective_rejected\":0")
-        assert r_pl.contains("\"action\":\"KEEP_EFFECTIVE\"")
-        assert r_pl.contains("\"deletion_count\":0")
-
-        // provenance.source:"synthetic" and detail.source:"dry_run" are still excluded as non-live.
-        let non_live_src: [str] = [
-            "{\"organ_id\":\"nl_prov\",\"path\":\"fractalpus/experimental/nl.py\",\"state\":\"effective\",\"provenance\":{\"source\":\"synthetic\"},\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"nl_det\",\"path\":\"fractalpus/experimental/nld.py\",\"state\":\"effective\",\"detail\":{\"source\":\"dry_run\"},\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
-        ]
-        let r_nls = ap_loo_score_ledger_jsonl(non_live_src, 0.001, 3u64)?
-        assert r_nls.contains("\"ok\":true")
-        assert r_nls.contains("\"fake_effective_rejected\":2")
-
-        // Shift-Left Pass-4 P1 #2: Three bare execution_ids without wave_id/wave_count NEVER satisfy the 3-wave deletion gate.
-        let three_execs_no_wave: [str] = [
-            "{\"organ_id\":\"no_wave_org\",\"path\":\"fractalpus/experimental/nw.py\",\"state\":\"invoked\",\"execution_id\":\"uuid-1\",\"tokens\":2000,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"no_wave_org\",\"path\":\"fractalpus/experimental/nw.py\",\"state\":\"invoked\",\"execution_id\":\"uuid-2\",\"tokens\":2000,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"no_wave_org\",\"path\":\"fractalpus/experimental/nw.py\",\"state\":\"invoked\",\"execution_id\":\"uuid-3\",\"tokens\":2000,\"loo_loss_delta\":0.0}"
-        ]
-        let r_nw = ap_loo_score_ledger_jsonl(three_execs_no_wave, 0.001, 3u64)?
-        assert r_nw.contains("\"ok\":true")
-        assert r_nw.contains("\"waves_observed\":0")
-        assert r_nw.contains("\"action\":\"OBSERVE_MORE\"")
-        assert r_nw.contains("\"deletion_count\":0")
-
-        // Shift-Left Pass-4 P1 #3: Mixed receipt_id-only and receipt_id+execution_id rows link aliases (-5 + 8 = +3 ms -> KEEP_EFFECTIVE, never DELETE).
-        let mixed_alias_rows: [str] = [
-            "{\"organ_id\":\"alias_org\",\"path\":\"fractalpus/experimental/al.py\",\"state\":\"invoked\",\"receipt_id\":\"r1\",\"saved_ms\":-5.0,\"tokens\":2000,\"wave_count\":4,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"alias_org\",\"path\":\"fractalpus/experimental/al.py\",\"state\":\"effective\",\"receipt_id\":\"r1\",\"execution_id\":\"e1\",\"saved_ms\":-5.0,\"tokens\":2000,\"wave_count\":4,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"alias_org\",\"path\":\"fractalpus/experimental/al.py\",\"state\":\"executed\",\"execution_id\":\"e2\",\"saved_ms\":8.0,\"tokens\":2000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
-        ]
-        let r_ma = ap_loo_score_ledger_jsonl(mixed_alias_rows, 0.001, 3u64)?
-        assert r_ma.contains("\"ok\":true")
-        assert r_ma.contains("\"invoked\":2")
-        assert r_ma.contains("\"genuine_effective\":1")
-        assert r_ma.contains("\"net_saved_ms\":3")
-        assert r_ma.contains("\"action\":\"KEEP_EFFECTIVE\"")
-        assert r_ma.contains("\"deletion_count\":0")
-
-        // Conflicting execution_ids for the same receipt_id fail closed.
-        let alias_conflict: [str] = [
-            "{\"organ_id\":\"ac_org\",\"path\":\"fractalpus/experimental/ac.py\",\"state\":\"invoked\",\"receipt_id\":\"r1\",\"execution_id\":\"e1\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"ac_org\",\"path\":\"fractalpus/experimental/ac.py\",\"state\":\"executed\",\"receipt_id\":\"r1\",\"execution_id\":\"e2\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
-        ]
-        let r_ac = ap_loo_score_ledger_jsonl(alias_conflict, 0.001, 3u64)?
-        assert r_ac.contains("\"ok\":false")
-        assert r_ac.contains("conflicting execution_id for same receipt_id")
-
-        // Shift-Left Pass-4 P2 #9: Replaying an effective lifecycle event for the same execution_id deduplicates genuine_effective (1, not 2).
-        let replay_eff_rows: [str] = [
-            "{\"organ_id\":\"rep_org\",\"path\":\"fractalpus/experimental/rep.py\",\"state\":\"effective\",\"execution_id\":\"e-dup\",\"findings\":1,\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"rep_org\",\"path\":\"fractalpus/experimental/rep.py\",\"state\":\"effective\",\"execution_id\":\"e-dup\",\"findings\":1,\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
-        ]
-        let r_rep = ap_loo_score_ledger_jsonl(replay_eff_rows, 0.001, 3u64)?
-        assert r_rep.contains("\"ok\":true")
-        assert r_rep.contains("\"invoked\":1")
-        assert r_rep.contains("\"genuine_effective\":1")
-
-        // Shift-Left Pass-5 P1 #1: Protection propagates across canonical paths (two organ_ids sharing same file NEVER produce contradictory PROTECT + DELETE in either order).
-        let shared_path_a: [str] = [
-            "{\"organ_id\":\"prot_alias\",\"path\":\"fractalpus/experimental/shared_x.py\",\"safety_critical\":true,\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"del_alias\",\"path\":\"./fractalpus/experimental\\\\shared_x.py\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let r_spa = ap_loo_score_ledger_jsonl(shared_path_a, 0.001, 3u64)?
-        assert r_spa.contains("\"ok\":true")
-        assert r_spa.contains("\"deletion_count\":0")
-        assert r_spa.contains("\"protected_count\":2")
-        assert !r_spa.contains("\"action\":\"DELETE\"")
-
-        let shared_path_b: [str] = [
-            "{\"organ_id\":\"del_alias\",\"path\":\"./fractalpus/experimental\\\\shared_x.py\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"prot_alias\",\"path\":\"fractalpus/experimental/shared_x.py\",\"safety_critical\":true,\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let r_spb = ap_loo_score_ledger_jsonl(shared_path_b, 0.001, 3u64)?
-        assert r_spb.contains("\"ok\":true")
-        assert r_spb.contains("\"deletion_count\":0")
-        assert r_spb.contains("\"protected_count\":2")
-        assert !r_spb.contains("\"action\":\"DELETE\"")
-
-        // Shift-Left Pass-5 P1 #3 & P1 #4: Unmeasured dogfood estimates cannot prevent DELETE; measured dogfood with integral float tokens_saved:10.0 earns KEEP_EFFECTIVE; fractional 10.5 rejected.
-        let unmeas_dogfood: [str] = [
-            "{\"organ_id\":\"df_unmeas\",\"path\":\"fractalpus/experimental/df_u.py\",\"invoked\":4,\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"dogfood\":true,\"saved_ms\":250,\"tokens_saved\":800}}"
-        ]
-        let r_dfu = ap_loo_score_ledger_jsonl(unmeas_dogfood, 0.001, 3u64)?
-        assert r_dfu.contains("\"ok\":true")
-        assert r_dfu.contains("\"genuine_effective\":0")
-        assert r_dfu.contains("\"fake_effective_rejected\":1")
-        assert r_dfu.contains("\"net_saved_ms\":0")
-        assert r_dfu.contains("\"net_tokens_saved\":0")
-        assert r_dfu.contains("\"action\":\"DELETE\"")
-        assert r_dfu.contains("\"deletion_count\":1")
-
-        let meas_dogfood_float: [str] = [
-            "{\"organ_id\":\"df_meas\",\"path\":\"fractalpus/experimental/df_m.py\",\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"dogfood\":true,\"saved_ms\":250,\"measured_benefit\":{\"tokens_saved\":10.0}}}"
-        ]
-        let r_dfm = ap_loo_score_ledger_jsonl(meas_dogfood_float, 0.001, 3u64)?
-        assert r_dfm.contains("\"ok\":true")
-        assert r_dfm.contains("\"genuine_effective\":1")
-        assert r_dfm.contains("\"fake_effective_rejected\":0")
-        assert r_dfm.contains("\"net_saved_ms\":0")
-        assert r_dfm.contains("\"net_tokens_saved\":10")
-        assert r_dfm.contains("\"action\":\"KEEP_EFFECTIVE\"")
-        assert r_dfm.contains("\"deletion_count\":0")
-
-        let frac_tokens: [str] = [
-            "{\"organ_id\":\"frac_tok\",\"path\":\"fractalpus/experimental/ft.py\",\"state\":\"effective\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0,\"tokens_saved\":10.5}"
-        ]
-        let r_ft = ap_loo_score_ledger_jsonl(frac_tokens, 0.001, 3u64)?
-        assert r_ft.contains("\"ok\":false")
-
-        // Shift-Left Pass-5 P2 #6: Explicit invoked:true replays on same execution_id deduplicate (1, not 2).
-        let replay_inv_bool: [str] = [
-            "{\"organ_id\":\"rep_inv\",\"path\":\"fractalpus/experimental/ri.py\",\"invoked\":true,\"execution_id\":\"e-inv\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"rep_inv\",\"path\":\"fractalpus/experimental/ri.py\",\"invoked\":true,\"execution_id\":\"e-inv\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
-        ]
-        let r_ri = ap_loo_score_ledger_jsonl(replay_inv_bool, 0.001, 3u64)?
-        assert r_ri.contains("\"ok\":true")
-        assert r_ri.contains("\"invoked\":1")
-
-        // Shift-Left Pass-5 P2 #7: Distributed derived 0.4 - 0.1 and explicit 0.3 agree within 1e-6 tolerance.
-        let dist_tol_rows: [str] = [
-            "{\"organ_id\":\"dt_org\",\"path\":\"fractalpus/experimental/dt.py\",\"invoked\":2,\"effective\":0,\"tokens\":100,\"wave_count\":4,\"loss_when_present\":0.1,\"loss_when_removed\":0.4}",
-            "{\"organ_id\":\"dt_org\",\"path\":\"fractalpus/experimental/dt.py\",\"invoked\":2,\"effective\":0,\"tokens\":100,\"wave_count\":4,\"loo_loss_delta\":0.3}"
-        ]
-        let r_dt = ap_loo_score_ledger_jsonl(dist_tol_rows, 0.001, 3u64)?
-        assert r_dt.contains("\"ok\":true")
-        assert r_dt.contains("\"action\":\"KEEP_MDL_NEUTRAL\"")
-
-        // Shift-Left Pass-5 P2 #8: Nested non-lifecycle detail.state:"ok" ignored in BOTH JSON key orders.
-        let key_ord_a: [str] = [
-            "{\"organ_id\":\"ko_a\",\"path\":\"fractalpus/experimental/koa.py\",\"detail\":{\"state\":\"ok\"},\"state\":\"effective\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
-        ]
-        let r_koa = ap_loo_score_ledger_jsonl(key_ord_a, 0.001, 3u64)?
-        assert r_koa.contains("\"ok\":true")
-        assert r_koa.contains("\"genuine_effective\":1")
-
-        let key_ord_b: [str] = [
-            "{\"organ_id\":\"ko_b\",\"path\":\"fractalpus/experimental/kob.py\",\"state\":\"effective\",\"detail\":{\"state\":\"ok\"},\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
-        ]
-        let r_kob = ap_loo_score_ledger_jsonl(key_ord_b, 0.001, 3u64)?
-        assert r_kob.contains("\"ok\":true")
-        assert r_kob.contains("\"genuine_effective\":1")
-
-        // Shift-Left Pass-6 P1 #3: LOO conflict extrema check (max - min <= 1e-6) rejects [0, 9e-7, 1.8e-6] in ALL 6 permutations!
-        let d0: str = "{\"organ_id\":\"perm_loo\",\"path\":\"fractalpus/experimental/pl.py\",\"effective\":0,\"tokens\":100,\"wave_count\":3,\"loo_loss_delta\":0.0}"
-        let d1: str = "{\"organ_id\":\"perm_loo\",\"path\":\"fractalpus/experimental/pl.py\",\"effective\":0,\"tokens\":100,\"wave_count\":3,\"loo_loss_delta\":0.0000009}"
-        let d2: str = "{\"organ_id\":\"perm_loo\",\"path\":\"fractalpus/experimental/pl.py\",\"effective\":0,\"tokens\":100,\"wave_count\":3,\"loo_loss_delta\":0.0000018}"
-        let p012: [str] = [d0.clone(), d1.clone(), d2.clone()]
-        let p021: [str] = [d0.clone(), d2.clone(), d1.clone()]
-        let p102: [str] = [d1.clone(), d0.clone(), d2.clone()]
-        let p120: [str] = [d1.clone(), d2.clone(), d0.clone()]
-        let p201: [str] = [d2.clone(), d0.clone(), d1.clone()]
-        let p210: [str] = [d2.clone(), d1.clone(), d0.clone()]
-        assert ap_loo_score_ledger_jsonl(p012, 0.001, 3u64)?.contains("\"ok\":false")
-        assert ap_loo_score_ledger_jsonl(p021, 0.001, 3u64)?.contains("\"ok\":false")
-        assert ap_loo_score_ledger_jsonl(p102, 0.001, 3u64)?.contains("\"ok\":false")
-        assert ap_loo_score_ledger_jsonl(p120, 0.001, 3u64)?.contains("\"ok\":false")
-        assert ap_loo_score_ledger_jsonl(p201, 0.001, 3u64)?.contains("\"ok\":false")
-        assert ap_loo_score_ledger_jsonl(p210, 0.001, 3u64)?.contains("\"ok\":false")
-
-        // Shift-Left Pass-6 P1 #4: tokens_saved_est inside dogfood measured_benefit does NOT earn genuine effectiveness.
-        let est_dogfood: [str] = [
-            "{\"organ_id\":\"df_est\",\"path\":\"fractalpus/experimental/df_e.py\",\"invoked\":4,\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"dogfood\":true,\"measured_benefit\":{\"tokens_saved_est\":10}}}"
-        ]
-        let r_dfe = ap_loo_score_ledger_jsonl(est_dogfood, 0.001, 3u64)?
-        assert r_dfe.contains("\"ok\":true")
-        assert r_dfe.contains("\"genuine_effective\":0")
-        assert r_dfe.contains("\"fake_effective_rejected\":1")
-        assert r_dfe.contains("\"action\":\"DELETE\"")
-
-        // Shift-Left Pass-6 P1 #5: Shared file path reconciles KEEP_EFFECTIVE + DELETE (zero deletions in both orders) and deduplicates reclaimed tokens for co-deleted organs.
-        let shared_keep_a: [str] = [
-            "{\"organ_id\":\"keep_co\",\"path\":\"fractalpus/experimental/co.py\",\"state\":\"effective\",\"findings\":2,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"del_co\",\"path\":\"./fractalpus/experimental\\\\co.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let r_ska = ap_loo_score_ledger_jsonl(shared_keep_a, 0.001, 3u64)?
-        assert r_ska.contains("\"ok\":true")
-        assert r_ska.contains("\"deletion_count\":0")
-        assert r_ska.contains("\"kept_count\":2")
-        assert !r_ska.contains("\"action\":\"DELETE\"")
-
-        let shared_keep_b: [str] = [
-            "{\"organ_id\":\"del_co\",\"path\":\"./fractalpus/experimental\\\\co.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"keep_co\",\"path\":\"fractalpus/experimental/co.py\",\"state\":\"effective\",\"findings\":2,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let r_skb = ap_loo_score_ledger_jsonl(shared_keep_b, 0.001, 3u64)?
-        assert r_skb.contains("\"ok\":true")
-        assert r_skb.contains("\"deletion_count\":0")
-        assert r_skb.contains("\"kept_count\":2")
-        assert !r_skb.contains("\"action\":\"DELETE\"")
-
-        let shared_del_dedup: [str] = [
-            "{\"organ_id\":\"del_a\",\"path\":\"fractalpus/experimental/co_del.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"del_b\",\"path\":\"./fractalpus/experimental\\\\co_del.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let r_sdd = ap_loo_score_ledger_jsonl(shared_del_dedup, 0.001, 3u64)?
-        assert r_sdd.contains("\"ok\":true")
-        assert r_sdd.contains("\"deletion_count\":2")
-        assert r_sdd.contains("\"total_tokens_reclaimed\":1000")
-
-        // Shift-Left Pass-6 P2 #6: Explicit invoked:2 + implicit state:"executed" deduplicates symmetrically to 2 in BOTH row orders.
-        let sym_inv_a: [str] = [
-            "{\"organ_id\":\"sym_inv\",\"path\":\"fractalpus/experimental/si.py\",\"invoked\":2,\"execution_id\":\"e-sym\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"sym_inv\",\"path\":\"fractalpus/experimental/si.py\",\"state\":\"executed\",\"execution_id\":\"e-sym\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
-        ]
-        let r_sia = ap_loo_score_ledger_jsonl(sym_inv_a, 0.001, 3u64)?
-        assert r_sia.contains("\"ok\":true")
-        assert r_sia.contains("\"invoked\":2")
-
-        let sym_inv_b: [str] = [
-            "{\"organ_id\":\"sym_inv\",\"path\":\"fractalpus/experimental/si.py\",\"state\":\"executed\",\"execution_id\":\"e-sym\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"sym_inv\",\"path\":\"fractalpus/experimental/si.py\",\"invoked\":2,\"execution_id\":\"e-sym\",\"tokens\":1000,\"wave_count\":4,\"loo_loss_delta\":0.0}"
-        ]
-        let r_sib = ap_loo_score_ledger_jsonl(sym_inv_b, 0.001, 3u64)?
-        assert r_sib.contains("\"ok\":true")
-        assert r_sib.contains("\"invoked\":2")
-
-        // Shift-Left Pass-7 P1 #1: Shared-file deletions evaluate combined MDL delta per canonical path.
-        // Two organs sharing co_mdl.py each with loo_loss_delta=0.75, tokens=1000, lambda=0.001 have
-        // combined loss 1.5 > 1.0 token benefit (net MDL reduction would be -0.5) -> NEITHER may delete!
-        let shared_mdl_inc: [str] = [
-            "{\"organ_id\":\"mdl_a\",\"path\":\"fractalpus/experimental/co_mdl.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.75}",
-            "{\"organ_id\":\"mdl_b\",\"path\":\"./fractalpus/experimental\\\\co_mdl.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.75}"
-        ]
-        let r_smi = ap_loo_score_ledger_jsonl(shared_mdl_inc, 0.001, 3u64)?
-        assert r_smi.contains("\"ok\":true")
-        assert r_smi.contains("\"deletion_count\":0")
-        assert r_smi.contains("\"kept_count\":2")
-        assert r_smi.contains("\"total_tokens_reclaimed\":0")
-        assert r_smi.contains("\"net_mdl_reduction\":0")
-        assert !r_smi.contains("\"action\":\"DELETE\"")
-
-        // Positive control: shared file with combined loss 0.6 < 1.0 token benefit still deletes both (net reduction +0.4).
-        let shared_mdl_ok: [str] = [
-            "{\"organ_id\":\"mdl_ok_a\",\"path\":\"fractalpus/experimental/co_mdl_ok.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.3}",
-            "{\"organ_id\":\"mdl_ok_b\",\"path\":\"./fractalpus/experimental\\\\co_mdl_ok.py\",\"invoked\":4,\"effective\":0,\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.3}"
-        ]
-        let r_smok = ap_loo_score_ledger_jsonl(shared_mdl_ok, 0.001, 3u64)?
-        assert r_smok.contains("\"ok\":true")
-        assert r_smok.contains("\"deletion_count\":2")
-        assert r_smok.contains("\"total_tokens_reclaimed\":1000")
-
-        // Shift-Left Pass-7 P1 #4: Replayed lifecycle evidence under the same execution_id cannot
-        // rehabilitate fake zero-finding work in EITHER row order.
-        let replay_fake_a: [str] = [
-            "{\"organ_id\":\"rep_fake\",\"path\":\"fractalpus/experimental/rf.py\",\"execution_id\":\"ex-rf\",\"invoked\":4,\"state\":\"effective\",\"files_checked\":42,\"findings\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"rep_fake\",\"path\":\"fractalpus/experimental/rf.py\",\"execution_id\":\"ex-rf\",\"invoked\":4,\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let r_rfa = ap_loo_score_ledger_jsonl(replay_fake_a, 0.001, 3u64)?
-        assert r_rfa.contains("\"ok\":true")
-        assert r_rfa.contains("\"genuine_effective\":0")
-        assert r_rfa.contains("\"fake_effective_rejected\":1")
-        assert r_rfa.contains("\"action\":\"DELETE\"")
-
-        let replay_fake_b: [str] = [
-            "{\"organ_id\":\"rep_fake\",\"path\":\"fractalpus/experimental/rf.py\",\"execution_id\":\"ex-rf\",\"invoked\":4,\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"rep_fake\",\"path\":\"fractalpus/experimental/rf.py\",\"execution_id\":\"ex-rf\",\"invoked\":4,\"state\":\"effective\",\"files_checked\":42,\"findings\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let r_rfb = ap_loo_score_ledger_jsonl(replay_fake_b, 0.001, 3u64)?
-        assert r_rfb.contains("\"ok\":true")
-        assert r_rfb.contains("\"genuine_effective\":0")
-        assert r_rfb.contains("\"fake_effective_rejected\":1")
-        assert r_rfb.contains("\"action\":\"DELETE\"")
-
-        // Shift-Left Pass-7 P1 #5: Failed executions (detail.success:false) cannot qualify as genuinely effective,
-        // even when scan metrics are absent or replayed under the same execution_id.
-        let failed_eff: [str] = [
-            "{\"organ_id\":\"fail_org\",\"path\":\"fractalpus/experimental/fo.py\",\"invoked\":4,\"state\":\"effective\",\"detail\":{\"success\":false,\"saved_ms\":250},\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let r_fe = ap_loo_score_ledger_jsonl(failed_eff, 0.001, 3u64)?
-        assert r_fe.contains("\"ok\":true")
-        assert r_fe.contains("\"genuine_effective\":0")
-        assert r_fe.contains("\"fake_effective_rejected\":1")
-        assert r_fe.contains("\"net_saved_ms\":0")
-        assert r_fe.contains("\"action\":\"DELETE\"")
-
-        let failed_split: [str] = [
-            "{\"organ_id\":\"fail_sp\",\"path\":\"fractalpus/experimental/fsp.py\",\"execution_id\":\"ex-fsp\",\"invoked\":4,\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"fail_sp\",\"path\":\"fractalpus/experimental/fsp.py\",\"execution_id\":\"ex-fsp\",\"invoked\":4,\"state\":\"executed\",\"detail\":{\"success\":false},\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let r_fsp = ap_loo_score_ledger_jsonl(failed_split, 0.001, 3u64)?
-        assert r_fsp.contains("\"ok\":true")
-        assert r_fsp.contains("\"genuine_effective\":0")
-        assert r_fsp.contains("\"fake_effective_rejected\":1")
-        assert r_fsp.contains("\"action\":\"DELETE\"")
-
-        // Shift-Left Pass-7 P2 #6: Per-organ synthetic rejection counts are 100% input-order independent.
-        let ord_syn_first: [str] = [
-            "{\"organ_id\":\"ord_org\",\"path\":\"fractalpus/experimental/oo.py\",\"state\":\"effective\",\"provenance\":\"synthetic\",\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"ord_org\",\"path\":\"fractalpus/experimental/oo.py\",\"state\":\"executed\",\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let ord_live_first: [str] = [
-            "{\"organ_id\":\"ord_org\",\"path\":\"fractalpus/experimental/oo.py\",\"state\":\"executed\",\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"ord_org\",\"path\":\"fractalpus/experimental/oo.py\",\"state\":\"effective\",\"provenance\":\"synthetic\",\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let r_osf = ap_loo_score_ledger_jsonl(ord_syn_first, 0.001, 3u64)?
-        let r_olf = ap_loo_score_ledger_jsonl(ord_live_first, 0.001, 3u64)?
-        assert r_osf == r_olf
-        assert r_osf.contains("\"fake_effective_rejected\":1")
-
-        // Pass-7 parity: dogfood empty measured_benefit preserves outer signed losses in autophagy_loo too.
-        let df_empty_mb_loss: [str] = [
-            "{\"organ_id\":\"df_loss\",\"path\":\"fractalpus/experimental/dfl.py\",\"state\":\"executed\",\"dogfood\":true,\"saved_ms\":-100,\"measured_benefit\":{},\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let r_dfl = ap_loo_score_ledger_jsonl(df_empty_mb_loss, 0.001, 3u64)?
-        assert r_dfl.contains("\"ok\":true")
-        assert r_dfl.contains("\"net_saved_ms\":-100")
-
-        // Shift-Left Pass-8 P1 #3: Same-row explicit 0 + derived 9e-7 followed/preceded by 1.8e-6
-        // preserves [min=0, max=9e-7] and rejects the 1.8e-6 conflict in BOTH row orders.
-        let loo_comb_a: [str] = [
-            "{\"organ_id\":\"loo_c\",\"path\":\"fractalpus/experimental/lc.py\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"loss_when_present\":0.0,\"loss_when_removed\":0.0000009}",
-            "{\"organ_id\":\"loo_c\",\"path\":\"fractalpus/experimental/lc.py\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0000018}"
-        ]
-        let loo_comb_b: [str] = [
-            "{\"organ_id\":\"loo_c\",\"path\":\"fractalpus/experimental/lc.py\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0000018}",
-            "{\"organ_id\":\"loo_c\",\"path\":\"fractalpus/experimental/lc.py\",\"effective\":0,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"loss_when_present\":0.0,\"loss_when_removed\":0.0000009}"
-        ]
-        assert ap_loo_score_ledger_jsonl(loo_comb_a, 0.001, 3u64)?.contains("\"ok\":false")
-        assert ap_loo_score_ledger_jsonl(loo_comb_b, 0.001, 3u64)?.contains("\"ok\":false")
-
-        // Shift-Left Pass-8 P1 #4: Valid measured_benefit aliases ms_saved and cost_usd_saved qualify dogfood effectiveness.
-        let df_ms_alias: [str] = [
-            "{\"organ_id\":\"df_ms\",\"path\":\"fractalpus/experimental/df_ms.py\",\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"dogfood\":true,\"measured_benefit\":{\"ms_saved\":250}}}"
-        ]
-        let r_dfms = ap_loo_score_ledger_jsonl(df_ms_alias, 0.001, 3u64)?
-        assert r_dfms.contains("\"ok\":true")
-        assert r_dfms.contains("\"genuine_effective\":1")
-        assert r_dfms.contains("\"fake_effective_rejected\":0")
-        assert r_dfms.contains("\"action\":\"KEEP_EFFECTIVE\"")
-
-        let df_usd_alias: [str] = [
-            "{\"organ_id\":\"df_usd\",\"path\":\"fractalpus/experimental/df_usd.py\",\"state\":\"effective\",\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0,\"detail\":{\"dogfood\":true,\"measured_benefit\":{\"cost_usd_saved\":0.5}}}"
-        ]
-        let r_dfusd = ap_loo_score_ledger_jsonl(df_usd_alias, 0.001, 3u64)?
-        assert r_dfusd.contains("\"ok\":true")
-        assert r_dfusd.contains("\"genuine_effective\":1")
-        assert r_dfusd.contains("\"fake_effective_rejected\":0")
-        assert r_dfusd.contains("\"action\":\"KEEP_EFFECTIVE\"")
-
-        // Shift-Left Pass-8 P1 #5: Split dogfood execution (invoked+dogfood:true and effective+saved_ms:10)
-        // matches combined single-row eligibility, signed savings (-5 ms), and DELETE decision in BOTH row orders.
-        let df_split_combined: [str] = [
-            "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-real\",\"invoked\":4,\"state\":\"effective\",\"findings\":1,\"saved_ms\":-5,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-df\",\"state\":\"effective\",\"dogfood\":true,\"saved_ms\":10,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let df_split_ab: [str] = [
-            "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-real\",\"invoked\":4,\"state\":\"effective\",\"findings\":1,\"saved_ms\":-5,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-df\",\"state\":\"invoked\",\"dogfood\":true,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-df\",\"state\":\"effective\",\"saved_ms\":10,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let df_split_ba: [str] = [
-            "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-df\",\"state\":\"effective\",\"saved_ms\":10,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-df\",\"state\":\"invoked\",\"dogfood\":true,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}",
-            "{\"organ_id\":\"df_sp\",\"path\":\"fractalpus/experimental/df_sp.py\",\"execution_id\":\"ex-real\",\"invoked\":4,\"state\":\"effective\",\"findings\":1,\"saved_ms\":-5,\"tokens\":2000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        let r_dfc = ap_loo_score_ledger_jsonl(df_split_combined, 0.001, 3u64)?
-        let r_dfab = ap_loo_score_ledger_jsonl(df_split_ab, 0.001, 3u64)?
-        let r_dfba = ap_loo_score_ledger_jsonl(df_split_ba, 0.001, 3u64)?
-        assert r_dfc.contains("\"ok\":true")
-        assert r_dfc.contains("\"net_saved_ms\":-5")
-        assert r_dfc.contains("\"action\":\"DELETE\"")
-        assert r_dfab == r_dfba
-        assert r_dfab.contains("\"net_saved_ms\":-5")
-        assert r_dfab.contains("\"action\":\"DELETE\"")
-        assert r_dfab.contains("\"genuine_effective\":1")
-        assert r_dfab.contains("\"fake_effective_rejected\":1")
-
-        // Shift-Left Pass-8 P2 #8: Shared-path baseline token accounting deduplicates by canonical path
-        // so deleting both occupants leaves pruned_tokens:0 (zero phantom tokens).
-        assert r_sdd.contains("\"baseline_tokens\":1000")
-        assert r_sdd.contains("\"pruned_tokens\":0")
-
-        // Pass-8 P1 #6 parity: outer status:"available" conflicting with nested state:"effective" fails closed.
-        let lc_conflict: [str] = [
-            "{\"organ_id\":\"lc_bad\",\"path\":\"fractalpus/experimental/lcb.py\",\"status\":\"available\",\"detail\":{\"state\":\"effective\"},\"tokens\":1000,\"wave_count\":5,\"loo_loss_delta\":0.0}"
-        ]
-        assert ap_loo_score_ledger_jsonl(lc_conflict, 0.001, 3u64)?.contains("\"ok\":false")
-    }
-}
-
-test "autophagy_loo_tests pillar4 integration gap never deletes on zero invocations" {
-    provide { std.sys.Random.Fixed } {
-        // Explicit invoked:0 with huge token cost and negative savings MUST stay INTEGRATION_GAP.
-        let zero_inv_neg: [str] = [
-            "{\"organ_id\":\"gap_neg\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/gap_neg.py\",\"invoked\":0,\"effective\":0,\"tokens\":9000,\"wave_count\":12,\"saved_ms\":-500.0,\"loo_loss_delta\":0.0}"
-        ]
-        let r_zn = ap_loo_score_ledger_jsonl(zero_inv_neg, 0.001, 3u64)?
-        assert r_zn.contains("\"ok\":true")
-        assert r_zn.contains("\"deletion_count\":0")
-        assert r_zn.contains("\"integration_gap_count\":1")
-        assert r_zn.contains("\"action\":\"INTEGRATION_GAP\"")
-        assert r_zn.contains("\"utilization_state\":\"UNREALIZED_POTENTIAL\"")
-        assert r_zn.contains("\"delete_allowed\":false")
-        assert !r_zn.contains("\"action\":\"DELETE\"")
-
-        // Omitted invoked field (defaults to 0) is also UNREALIZED_POTENTIAL / INTEGRATION_GAP.
-        let omitted_inv: [str] = [
-            "{\"organ_id\":\"gap_omit\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/gap_omit.py\",\"effective\":0,\"tokens\":5000,\"wave_count\":8,\"loo_loss_delta\":0.0}"
-        ]
-        let r_om = ap_loo_score_ledger_jsonl(omitted_inv, 0.001, 3u64)?
-        assert r_om.contains("\"ok\":true")
-        assert r_om.contains("\"deletion_count\":0")
-        assert r_om.contains("\"integration_gap_count\":1")
-        assert r_om.contains("\"action\":\"INTEGRATION_GAP\"")
-        assert r_om.contains("\"utilization_state\":\"UNREALIZED_POTENTIAL\"")
-        assert !r_om.contains("\"action\":\"DELETE\"")
-
-        // CLI autophagy-loo also refuses DELETE when invoked == 0.
-        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
-            let cli_gap = loo_test_run_cli(
-                ["autophagy-loo", "-", "--lambda-tokens", "0.001", "--min-waves", "3"],
-                "{\"organ_id\":\"cli_gap\",\"kind\":\"organ\",\"path\":\"fractalpus/experimental/cli_gap.py\",\"invoked\":0,\"effective\":0,\"tokens\":4000,\"wave_count\":6,\"loo_loss_delta\":0.0}\n",
-            )?
-            assert cli_gap.code == 0u8
-            assert cli_gap.stdout.contains("\"integration_gap_count\":1")
-            assert cli_gap.stdout.contains("\"deletion_count\":0")
-            assert cli_gap.stdout.contains("\"action\":\"INTEGRATION_GAP\"")
-            assert !cli_gap.stdout.contains("\"action\":\"DELETE\"")
         }
     }
 }

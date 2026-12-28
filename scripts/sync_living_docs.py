@@ -1995,6 +1995,19 @@ _LLMS_DYNAMIC_SYNC_SPECS: tuple[tuple[str, re.Pattern[str], str], ...] = (
 )
 
 
+_PLACEHOLDER_LEAK_GUARD_DOCS: frozenset[str] = frozenset(
+    {
+        "README.md",
+        "llms.txt",
+        "docs/ARCHITECTURE.md",
+        "docs/CAPABILITIES-AND-ROADMAP.md",
+        "docs/ROADMAP.md",
+        "docs/AGENT-SETUP.md",
+    }
+)
+_PLACEHOLDER_LEAK_RE = re.compile(r"\[(GAP|FALLBACK|PLACEHOLDER)\]")
+
+
 def _check_anti_theater_invariants(
     rel_path: str,
     norm: str,
@@ -2037,6 +2050,23 @@ def _check_anti_theater_invariants(
                         wheel_m.group(0)[:160],
                         f"releases/download/v{version}/fractalpus-{version}-py3-none-any.whl",
                         f"Stale release wheel URL in {rel_path}; must match v{version}.",
+                    )
+                )
+
+        # 1b. Generated-doc placeholder leak guard (outside fenced code blocks).
+        if not in_fence and rel_path in _PLACEHOLDER_LEAK_GUARD_DOCS:
+            for ph_m in _PLACEHOLDER_LEAK_RE.finditer(raw_line):
+                mismatches.append(
+                    _make_mismatch(
+                        rel_path,
+                        "anti_theater.placeholder_leak",
+                        line_no,
+                        ph_m.group(0),
+                        "no leaked doc-generation placeholder marker",
+                        (
+                            f"Leaked internal doc-generation marker {ph_m.group(0)} in "
+                            f"{rel_path}:{line_no}. Replace with real content or remove before regenerating."
+                        ),
                     )
                 )
 

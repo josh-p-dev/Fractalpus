@@ -63,6 +63,10 @@ DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
 }
 
 DEFAULT_SUBSYSTEM_TIMEOUT_SECONDS: float = 30.0
+DEFAULT_SUBSYSTEM_TIMEOUTS: dict[str, float] = {
+    "local_self_upgrade": 180.0,
+}
+DEFAULT_SUBSYSTEM_LEASE_MULTIPLIER: float = 2.0
 DEFAULT_LOCAL_UPGRADE_DEBOUNCE_SECONDS: float = 90.0
 
 WIN32_CREATE_BREAKAWAY_FROM_JOB: int = int(getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000))
@@ -325,6 +329,8 @@ class AutopilotDaemonSupervisor:
         cadences: Mapping[str, float] | None = None,
         subsystem_timeout_seconds: float = DEFAULT_SUBSYSTEM_TIMEOUT_SECONDS,
         subsystem_timeouts: Mapping[str, float] | None = None,
+        subsystem_lease_ttl_seconds: float | None = None,
+        subsystem_lease_ttls: Mapping[str, float] | None = None,
         local_upgrade_debounce_seconds: float = DEFAULT_LOCAL_UPGRADE_DEBOUNCE_SECONDS,
         clock: Callable[[], float] = _now_ts,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -406,7 +412,16 @@ class AutopilotDaemonSupervisor:
                     self.cadences[k] = max(0.0, float(v))
         self.subsystem_timeout_seconds: float = max(0.05, float(subsystem_timeout_seconds))
         self.subsystem_timeouts: dict[str, float] = {
-            k: max(0.05, float(v)) for k, v in (subsystem_timeouts or {}).items()
+            **DEFAULT_SUBSYSTEM_TIMEOUTS,
+            **{k: max(0.05, float(v)) for k, v in (subsystem_timeouts or {}).items()},
+        }
+        self.subsystem_lease_ttl_seconds: float | None = (
+            max(0.05, float(subsystem_lease_ttl_seconds))
+            if subsystem_lease_ttl_seconds is not None
+            else None
+        )
+        self.subsystem_lease_ttls: dict[str, float] = {
+            k: max(0.05, float(v)) for k, v in (subsystem_lease_ttls or {}).items()
         }
         self.local_upgrade_debounce_seconds: float = max(0.0, float(local_upgrade_debounce_seconds))
 
@@ -416,6 +431,8 @@ class AutopilotDaemonSupervisor:
         self._last_receipts: dict[str, dict[str, Any]] = {}
         self._in_flight: dict[str, dict[str, Any]] = {}
         self._in_flight_lock = threading.Lock()
+        self._evicted_lease_count: dict[str, int] = {}
+        self._last_eviction: dict[str, dict[str, Any]] = {}
         self._last_merge_seen_ts: float | None = None
         self._stop_requested: bool = False
         self._hook_watchdog: threading.Thread | None = None
@@ -828,14 +845,91 @@ class AutopilotDaemonSupervisor:
     def _timeout_for_subsystem(self, name: str) -> float:
         return self.subsystem_timeouts.get(name, self.subsystem_timeout_seconds)
 
+    def _lease_ttl_for_subsystem(self, name: str) -> float:
+        if name in self.subsystem_lease_ttls:
+            return self.subsystem_lease_ttls[name]
+        if self.subsystem_lease_ttl_seconds is not None:
+            return self.subsystem_lease_ttl_seconds
+        timeout_s = self._timeout_for_subsystem(name)
+        return max(timeout_s * DEFAULT_SUBSYSTEM_LEASE_MULTIPLIER, timeout_s + 0.05)
+
+    def _evict_if_expired_locked(
+        self,
+        name: str,
+        existing: dict[str, Any],
+        *,
+        now_mono: float,
+        now_ts: float,
+    ) -> bool:
+        """Evict a stalled in-flight worker entry once its monotonic lease TTL expires.
+
+        Caller MUST hold ``self._in_flight_lock``.
+        """
+        lease_expires_mono = float(existing.get("lease_expires_mono", float("inf")))
+        if now_mono < lease_expires_mono:
+            return False
+        t0_mono = float(existing.get("t0_mono", now_mono))
+        elapsed_s = round(max(0.0, now_mono - t0_mono), 3)
+        lease_ttl_s = round(float(existing.get("lease_ttl_s", 0.0)), 3)
+        existing["evicted"] = True
+        cancel_evt = existing.get("cancel_event")
+        if isinstance(cancel_evt, threading.Event):
+            cancel_evt.set()
+        if self._in_flight.get(name) is existing:
+            self._in_flight.pop(name, None)
+        evict_count = self._evicted_lease_count.get(name, 0) + 1
+        self._evicted_lease_count[name] = evict_count
+        self._last_eviction[name] = {
+            "evicted_utc": _utc_iso(now_ts),
+            "lease_ttl_s": lease_ttl_s,
+            "elapsed_s": elapsed_s,
+            "evicted_count": evict_count,
+        }
+        logging.getLogger(__name__).warning(
+            "Evicted expired in-flight lease for subsystem=%s elapsed=%.3fs ttl=%.3fs count=%d",
+            name,
+            elapsed_s,
+            lease_ttl_s,
+            evict_count,
+        )
+        return True
+
+    def evict_expired_in_flight(self, name: str | None = None) -> list[str]:
+        """Evict expired monotonic in-flight leases and return evicted subsystem names."""
+        now_mono = time.monotonic()
+        now_ts = self._clock()
+        evicted: list[str] = []
+        with self._in_flight_lock:
+            keys = [name] if name is not None else list(self._in_flight.keys())
+            for key in keys:
+                if key is None:
+                    continue
+                existing = self._in_flight.get(key)
+                if existing is None:
+                    continue
+                thread: threading.Thread = existing["thread"]
+                if not thread.is_alive():
+                    self._in_flight.pop(key, None)
+                    continue
+                if self._evict_if_expired_locked(key, existing, now_mono=now_mono, now_ts=now_ts):
+                    evicted.append(key)
+        return evicted
+
     def _check_stalled_in_flight(self, name: str, now_ts: float) -> SubsystemReceipt | None:
         cadence = self.cadences[name]
+        now_mono = time.monotonic()
         with self._in_flight_lock:
             existing = self._in_flight.get(name)
             if existing is None:
                 return None
             thread: threading.Thread = existing["thread"]
             if thread.is_alive():
+                if self._evict_if_expired_locked(name, existing, now_mono=now_mono, now_ts=now_ts):
+                    return None
+                t0_mono = float(existing.get("t0_mono", now_mono))
+                lease_ttl_s = float(existing.get("lease_ttl_s", self._lease_ttl_for_subsystem(name)))
+                lease_elapsed_s = round(max(0.0, now_mono - t0_mono), 3)
+                lease_remaining_s = round(max(0.0, lease_ttl_s - lease_elapsed_s), 3)
                 return SubsystemReceipt(
                     name=name,
                     ok=False,
@@ -843,7 +937,14 @@ class AutopilotDaemonSupervisor:
                     ran_utc=_utc_iso(now_ts),
                     duration_ms=0.0,
                     cadence_sec=cadence,
-                    summary={"reason": "previous_execution_still_running"},
+                    summary={
+                        "reason": "previous_execution_still_running",
+                        "lease_ttl_s": round(lease_ttl_s, 3),
+                        "lease_elapsed_s": lease_elapsed_s,
+                        "lease_remaining_s": lease_remaining_s,
+                        "evicted": False,
+                        "evicted_count": self._evicted_lease_count.get(name, 0),
+                    },
                     error="previous_execution_still_running",
                 )
             self._in_flight.pop(name, None)
@@ -858,29 +959,50 @@ class AutopilotDaemonSupervisor:
         now_ts: float,
     ) -> dict[str, Any] | SubsystemReceipt:
         cadence = self.cadences[name]
+        now_mono = time.monotonic()
+        lease_ttl_s = self._lease_ttl_for_subsystem(name)
         with self._in_flight_lock:
             existing = self._in_flight.get(name)
             if existing is not None:
                 thread: threading.Thread = existing["thread"]
                 if thread.is_alive():
-                    return SubsystemReceipt(
-                        name=name,
-                        ok=False,
-                        status="in_flight_timeout",
-                        ran_utc=_utc_iso(now_ts),
-                        duration_ms=0.0,
-                        cadence_sec=cadence,
-                        summary={"reason": "previous_execution_still_running"},
-                        error="previous_execution_still_running",
-                    )
-                self._in_flight.pop(name, None)
+                    if not self._evict_if_expired_locked(name, existing, now_mono=now_mono, now_ts=now_ts):
+                        t0_mono = float(existing.get("t0_mono", now_mono))
+                        existing_ttl = float(existing.get("lease_ttl_s", lease_ttl_s))
+                        lease_elapsed_s = round(max(0.0, now_mono - t0_mono), 3)
+                        lease_remaining_s = round(max(0.0, existing_ttl - lease_elapsed_s), 3)
+                        return SubsystemReceipt(
+                            name=name,
+                            ok=False,
+                            status="in_flight_timeout",
+                            ran_utc=_utc_iso(now_ts),
+                            duration_ms=0.0,
+                            cadence_sec=cadence,
+                            summary={
+                                "reason": "previous_execution_still_running",
+                                "lease_ttl_s": round(existing_ttl, 3),
+                                "lease_elapsed_s": lease_elapsed_s,
+                                "lease_remaining_s": lease_remaining_s,
+                                "evicted": False,
+                                "evicted_count": self._evicted_lease_count.get(name, 0),
+                            },
+                            error="previous_execution_still_running",
+                        )
+                else:
+                    self._in_flight.pop(name, None)
 
             done_evt = threading.Event()
+            cancel_evt = threading.Event()
             state: dict[str, Any] = {
                 "name": name,
                 "cadence": cadence,
                 "now_ts": now_ts,
                 "t0": time.perf_counter(),
+                "t0_mono": now_mono,
+                "lease_ttl_s": lease_ttl_s,
+                "lease_expires_mono": now_mono + lease_ttl_s,
+                "cancel_event": cancel_evt,
+                "evicted": False,
                 "finished_at": None,
                 "done": done_evt,
                 "summary": None,
@@ -941,10 +1063,16 @@ class AutopilotDaemonSupervisor:
                 ran_utc=_utc_iso(now_ts),
                 duration_ms=elapsed_ms,
                 cadence_sec=cadence,
-                summary={"timeout_seconds": timeout_s, "isolated_worker": True},
+                summary={
+                    "timeout_seconds": timeout_s,
+                    "lease_ttl_s": round(float(state.get("lease_ttl_s", self._lease_ttl_for_subsystem(name))), 3),
+                    "evicted_count": self._evicted_lease_count.get(name, 0),
+                    "isolated_worker": True,
+                },
                 error=f"subsystem_timeout:{timeout_s}s",
             )
-            self._last_receipts[name] = receipt.to_dict()
+            if not state.get("evicted"):
+                self._last_receipts[name] = receipt.to_dict()
             return receipt
 
         elapsed_ms = float(state.get("elapsed_ms", 0.0))
@@ -960,11 +1088,15 @@ class AutopilotDaemonSupervisor:
                 summary={},
                 error=str(err),
             )
-            self._last_receipts[name] = receipt.to_dict()
+            if not state.get("evicted"):
+                self._last_receipts[name] = receipt.to_dict()
             return receipt
 
         summary = state.get("summary")
-        summary_dict = summary if isinstance(summary, dict) else {"result": summary}
+        summary_dict = dict(summary) if isinstance(summary, dict) else {"result": summary}
+        evicted_count = self._evicted_lease_count.get(name, 0)
+        if evicted_count > 0:
+            summary_dict.setdefault("recovered_after_lease_evictions", evicted_count)
         if name == "merge_train" and summary_dict.get("merged_prs"):
             self._last_merge_seen_ts = now_ts
         receipt = SubsystemReceipt(
@@ -977,7 +1109,8 @@ class AutopilotDaemonSupervisor:
             summary=summary_dict,
             error=None,
         )
-        self._last_receipts[name] = receipt.to_dict()
+        if not state.get("evicted"):
+            self._last_receipts[name] = receipt.to_dict()
         return receipt
 
     def _dispatch_subsystem(
@@ -1415,6 +1548,8 @@ class AutopilotDaemonSupervisor:
 __all__ = [
     "AutopilotDaemonSupervisor",
     "DEFAULT_SUBSYSTEM_CADENCES",
+    "DEFAULT_SUBSYSTEM_LEASE_MULTIPLIER",
+    "DEFAULT_SUBSYSTEM_TIMEOUTS",
     "DaemonTickResult",
     "PIDLockInfo",
     "SUBSYSTEM_NAMES",

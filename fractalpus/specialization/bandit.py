@@ -26,6 +26,12 @@ from ._storage import (
     _get_path_lock,
     _iter_resilient_jsonl,
 )
+from .bai_racing import (
+    DEFAULT_BAI_ALPHA,
+    DEFAULT_BAI_RHO,
+    NormalMixtureBAIRacer,
+    format_bai_arm_key,
+)
 from .constants import (
     _STALE_STATUSES,
     _VALID_BANDIT_ALGORITHMS,
@@ -43,6 +49,8 @@ from .policy import (
     _resolve_effective_banned_policy,
     is_model_or_tier_banned,
 )
+
+_SUPPORTED_BANDIT_ALGORITHMS: frozenset[str] = frozenset(_VALID_BANDIT_ALGORITHMS) | {"bai_race"}
 
 # ---------------------------------------------------------------------------
 # Cold-Start Priors & Contextual Specialization Bandit
@@ -352,9 +360,9 @@ class ContextualSpecializationBandit:
         if not (0.0 < rel_dec <= 1.0):
             raise ValueError(f"release_decay must be in (0.0, 1.0], got {release_decay!r}")
         algo = str(algorithm or "thompson").strip().lower()
-        if algo not in _VALID_BANDIT_ALGORITHMS:
+        if algo not in _SUPPORTED_BANDIT_ALGORITHMS:
             raise ValueError(
-                f"algorithm must be one of {sorted(_VALID_BANDIT_ALGORITHMS)}, got {algorithm!r}"
+                f"algorithm must be one of {sorted(_SUPPORTED_BANDIT_ALGORITHMS)}, got {algorithm!r}"
             )
         ucb_val = _as_float(ucb_c, -1.0)
         if ucb_val < 0.0:
@@ -383,7 +391,96 @@ class ContextualSpecializationBandit:
         self.is_child = bool(is_child)
         self.release_version = str(release_version or "")
         self.cost_weight = float(cw_val)
+        self.policy_mode: str = "active"
         self._arms: dict[str, BanditArmStateV1] = {}
+        self._bai_racers: dict[tuple[str, str], NormalMixtureBAIRacer] = {}
+
+    def register_dyad_race(
+        self,
+        *,
+        position_slot: str = "a_2",
+        task_family: str = "divergent",
+        dyad_pair_ids: Sequence[str],
+        sigma: float = 1.0,
+        rho: float = DEFAULT_BAI_RHO,
+        alpha: float = DEFAULT_BAI_ALPHA,
+        epsilon: float = 0.0,
+        placebo_pair_id: str | None = "+++++__+++++",
+        negative_ledger_path: str | Path | None = None,
+    ) -> NormalMixtureBAIRacer:
+        """Create an ACTIVE-by-default NormalMixtureBAIRacer keyed by (persona_pair_id, position_slot, task_family)."""
+        slot = str(position_slot or "").strip().lower()
+        fam = str(task_family or "").strip().lower()
+        arm_keys = [format_bai_arm_key(pid, slot, fam) for pid in dyad_pair_ids]
+        placebo_key = format_bai_arm_key(placebo_pair_id, slot, fam) if placebo_pair_id else None
+        racer = NormalMixtureBAIRacer(
+            arm_keys,
+            sigma=sigma,
+            rho=rho,
+            alpha=alpha,
+            epsilon=epsilon,
+            placebo_arm_id=placebo_key,
+            negative_ledger_path=negative_ledger_path,
+        )
+        self._bai_racers[(slot, fam)] = racer
+        return racer
+
+    def observe_dyad_outcome(
+        self,
+        a1_code: str,
+        a2_code: str,
+        reward: float,
+        *,
+        position_slot: str = "a_2",
+        task_family: str = "divergent",
+        utilized_behavior_verified: bool = True,
+        sigma: float = 1.0,
+        rho: float = DEFAULT_BAI_RHO,
+        alpha: float = DEFAULT_BAI_ALPHA,
+        epsilon: float = 0.0,
+        placebo_pair_id: str | None = "+++++__+++++",
+        negative_ledger_path: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Observe a live dyadic persona outcome in the scoped NormalMixtureBAIRacer."""
+        pair_id = f"{str(a1_code).strip()}__{str(a2_code).strip()}"
+        slot = str(position_slot or "").strip().lower()
+        fam = str(task_family or "").strip().lower()
+        arm_key = format_bai_arm_key(pair_id, slot, fam)
+        racer = self._bai_racers.get((slot, fam))
+        if racer is None:
+            racer = self.register_dyad_race(
+                position_slot=slot,
+                task_family=fam,
+                dyad_pair_ids=[pair_id],
+                sigma=sigma,
+                rho=rho,
+                alpha=alpha,
+                epsilon=epsilon,
+                placebo_pair_id=placebo_pair_id,
+                negative_ledger_path=negative_ledger_path,
+            )
+        eff_reward = float(reward) if utilized_behavior_verified else 0.0
+        return racer.record(arm_key, eff_reward)
+
+    def select_active_dyad(
+        self,
+        *,
+        position_slot: str = "a_2",
+        task_family: str = "divergent",
+    ) -> str | None:
+        """Select strictly from non-eliminated ACTIVE arms in the scoped BAI racer."""
+        slot = str(position_slot or "").strip().lower()
+        fam = str(task_family or "").strip().lower()
+        racer = self._bai_racers.get((slot, fam))
+        if racer is None or not racer.active_arms:
+            return None
+        if racer.winner is not None:
+            return racer.winner
+        # Prefer least-sampled active arm to tighten confidence sequences, tie-break by mean.
+        return min(
+            racer.active_arms,
+            key=lambda aid: (racer.arm_stats(aid)["n"], -racer.arm_stats(aid)["mean"]),
+        )
 
     @staticmethod
     def arm_key(
@@ -763,9 +860,9 @@ class ContextualSpecializationBandit:
     ) -> RankedSpecializationComboV1:
         """Score one (role, overlay_ids, model_tier) combo using Thompson, UCB, or hybrid."""
         eff_algo = str(algorithm or self.algorithm).strip().lower()
-        if eff_algo not in _VALID_BANDIT_ALGORITHMS:
+        if eff_algo not in _SUPPORTED_BANDIT_ALGORITHMS:
             raise ValueError(
-                f"algorithm must be one of {sorted(_VALID_BANDIT_ALGORITHMS)}, got {algorithm!r}"
+                f"algorithm must be one of {sorted(_SUPPORTED_BANDIT_ALGORITHMS)}, got {algorithm!r}"
             )
         eff_config = config if config is not None else self.config
         eff_is_child = self.is_child if is_child is None else bool(is_child)
@@ -970,6 +1067,11 @@ class ContextualSpecializationBandit:
             "banned_models": list(self.banned_models) if self.banned_models is not None else None,
             "priors": [p.to_dict() for p in self.priors],
             "arms": {k: self._arms[k].to_dict() for k in sorted(self._arms.keys())},
+            "policy_mode": self.policy_mode,
+            "bai_racers": {
+                f"{slot}|{fam}": racer.to_dict()
+                for (slot, fam), racer in sorted(self._bai_racers.items())
+            },
         }
 
     @classmethod
@@ -1010,6 +1112,12 @@ class ContextualSpecializationBandit:
                 if isinstance(state, Mapping):
                     arm = BanditArmStateV1.from_dict(state)
                     bandit._arms[str(key)] = arm
+        raw_racers = data.get("bai_racers")
+        if isinstance(raw_racers, Mapping):
+            for rk, rdata in raw_racers.items():
+                if isinstance(rdata, Mapping) and "|" in str(rk):
+                    slot, fam = str(rk).split("|", 1)
+                    bandit._bai_racers[(slot, fam)] = NormalMixtureBAIRacer.from_dict(rdata)
         return bandit
 
     def save(self, path: str | Path) -> Path:

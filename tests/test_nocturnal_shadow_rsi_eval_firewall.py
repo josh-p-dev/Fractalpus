@@ -784,16 +784,20 @@ def test_neuro_pbt_state_aliasing_nan_subnormal_and_docstring_negation(tmp_path:
 
 
 def test_elegance_delta_p1_and_conformal_fail_closed_lf_roundtrip(tmp_path: Path) -> None:
-    long_body = "\n".join(f"    v{i} = {i}" for i in range(95))
-    before_debt = f"def legacy():\n{long_body}\n    return v0\n\ndef ok_fn(x):\n    return x + 1\n"
+    deep_body = (
+        "".join(f"{'    ' * (i + 1)}if x > {i}:\n" for i in range(7))
+        + f"{'    ' * 8}return x\n"
+        + "    return 0"
+    )
+    before_debt = f"def legacy(x):\n{deep_body}\n\ndef ok_fn(x):\n    return x + 1\n"
     after_unchanged_debt = (
-        f"def legacy():\n{long_body}\n    return v0\n\ndef ok_fn(x):\n    return x + 2\n"
+        f"def legacy(x):\n{deep_body}\n\ndef ok_fn(x):\n    return x + 2\n"
     )
     reg_pass = check_elegance_regression(before_debt, after_unchanged_debt, path="sample.py")
     assert reg_pass["ok"] is True
     assert reg_pass["new_p1_count"] == 0
 
-    after_new_p1 = before_debt + f"\ndef new_monolith():\n{long_body}\n    return v0\n"
+    after_new_p1 = before_debt + f"\ndef new_monolith(x):\n{deep_body}\n"
     reg_fail = check_elegance_regression(before_debt, after_new_p1, path="sample.py")
     assert reg_fail["ok"] is False
     assert reg_fail["new_p1_count"] >= 1

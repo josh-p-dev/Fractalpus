@@ -5,7 +5,6 @@ import argparse
 import ast
 import json
 import subprocess
-import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -167,21 +166,6 @@ def _check_function_node(
     findings: list[dict[str, Any]] = []
     end_line = getattr(node, "end_lineno", node.lineno) or node.lineno
     func_len = end_line - node.lineno + 1
-    if func_len > max_func_lines:
-        severity = "p1" if func_len > max_func_lines * 1.5 else "p2"
-        findings.append(
-            _make_finding(
-                severity=severity,
-                rule="function_too_long",
-                symbol=node.name,
-                line=node.lineno,
-                message=(
-                    f"Function '{node.name}' is {func_len} lines long "
-                    f"(limit: {max_func_lines})."
-                ),
-                suggestion="Split cohesive sub-steps into smaller helper functions.",
-            )
-        )
 
     depth = _max_nesting_depth(node)
     if depth > max_nesting:

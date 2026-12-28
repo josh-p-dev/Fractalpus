@@ -20,7 +20,8 @@ Fail-closed by design:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
 import math
@@ -195,6 +196,7 @@ class EvolutionLedgerReceipt:
     staged_packet_path: str | None
     reason: str
     timestamp_utc: str
+    dry_run: bool = False
     receipt_sha256: str = ""
 
     def __post_init__(self) -> None:
@@ -207,7 +209,7 @@ class EvolutionLedgerReceipt:
             object.__setattr__(self, "receipt_sha256", sha256_canonical_json(payload))
 
     def _hash_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "receipt_id": self.receipt_id,
             "candidate_id": self.candidate_id,
@@ -235,6 +237,9 @@ class EvolutionLedgerReceipt:
             "reason": self.reason,
             "timestamp_utc": self.timestamp_utc,
         }
+        if self.dry_run:
+            payload["dry_run"] = True
+        return payload
 
     def to_dict(self) -> dict[str, Any]:
         data = self._hash_payload()
@@ -308,9 +313,10 @@ class EvolutionDaemonReport:
     map_elites_summary: dict[str, Any] = field(default_factory=dict)
     leaderboard_summary: dict[str, Any] = field(default_factory=dict)
     economics_summary: dict[str, Any] = field(default_factory=dict)
+    recovered_cycle: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "repo_root": self.repo_root,
             "ops_dir": self.ops_dir,
@@ -335,6 +341,9 @@ class EvolutionDaemonReport:
             "leaderboard_summary": dict(self.leaderboard_summary),
             "economics_summary": dict(self.economics_summary),
         }
+        if self.recovered_cycle is not None:
+            payload["recovered_cycle"] = dict(self.recovered_cycle)
+        return payload
 
 
 def ingest_production_traces(ops_dir: Path | str) -> TraceIngestionSummary:
@@ -1014,6 +1023,7 @@ def _record_negative_ledger_v2(
     violation_type: str,
     reason: str,
     evidence: Mapping[str, Any],
+    dry_run: bool = False,
 ) -> None:
     """Append a v2.0 negative ledger entry for every REJECT or AUTO_REVERT."""
     patch_sha = outcome.patch_sha256 or sha256_canonical_json(
@@ -1037,17 +1047,22 @@ def _record_negative_ledger_v2(
         "evidence": dict(evidence),
         "e_value": None if outcome.e_value is None else round(float(outcome.e_value), 6),
         "e_value_trajectory": [],
+        "dry_run": bool(dry_run),
         "timestamp_utc": ts,
     }
     payload["entry_sha256"] = sha256_canonical_json(payload)
     append_jsonl_locked(
         ledger_path,
         payload,
-        idempotency_key=f"neg:{patch_sha}:{daemon_verdict}",
+        idempotency_key=f"neg:{patch_sha}:{daemon_verdict}:{'dry' if dry_run else 'live'}",
     )
 
 
-def _load_retryable_deferred_keys(ledger_path: Path) -> frozenset[tuple[str, str]]:
+def _load_retryable_deferred_keys(
+    ledger_path: Path,
+    *,
+    include_dry_run: bool = True,
+) -> frozenset[tuple[str, str]]:
     """Return (target_path, patch_sha256) keys whose latest non-skip daemon verdict is DEFER."""
     if not ledger_path.is_file():
         return frozenset()
@@ -1064,6 +1079,8 @@ def _load_retryable_deferred_keys(ledger_path: Path) -> frozenset[tuple[str, str
             if not isinstance(row, dict):
                 continue
             rec = row.get("payload") if isinstance(row.get("payload"), dict) else row
+            if not include_dry_run and bool(rec.get("dry_run") is True):
+                continue
             target_path = str(rec.get("target_path") or "").strip()
             patch_sha = str(rec.get("patch_sha256") or "").strip()
             verdict = str(rec.get("verdict") or "").strip().upper()
@@ -1074,6 +1091,157 @@ def _load_retryable_deferred_keys(ledger_path: Path) -> frozenset[tuple[str, str
     except OSError:
         return frozenset()
     return frozenset(key for key, v in latest_verdict.items() if v == "DEFER")
+
+
+def _load_dry_run_only_content_keys(ledger_path: Path) -> frozenset[tuple[str, str]]:
+    """Return (target_path, patch_sha256) keys recorded only under dry_run=True."""
+    if not ledger_path.is_file():
+        return frozenset()
+    seen_dry: set[tuple[str, str]] = set()
+    seen_live: set[tuple[str, str]] = set()
+    try:
+        for line in ledger_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            rec = row.get("payload") if isinstance(row.get("payload"), dict) else row
+            target_path = str(rec.get("target_path") or "").strip()
+            patch_sha = str(rec.get("patch_sha256") or "").strip()
+            if not target_path or not patch_sha:
+                continue
+            key = (target_path, patch_sha)
+            if bool(rec.get("dry_run") is True):
+                seen_dry.add(key)
+            else:
+                seen_live.add(key)
+    except OSError:
+        return frozenset()
+    return frozenset(seen_dry - seen_live)
+
+
+@contextmanager
+def _acquire_cycle_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive non-blocking OS file lock for daemon cycle ownership."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+b")
+    try:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"\0")
+            fh.flush()
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Evolution daemon cycle already active (lock held: {lock_path})"
+                ) from exc
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Evolution daemon cycle already active (lock held: {lock_path})"
+                ) from exc
+        try:
+            yield
+        finally:
+            try:
+                fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        fh.close()
+
+
+def _recover_interrupted_cycle(
+    cycle_state_path: Path,
+    recovery_log_path: Path,
+) -> dict[str, Any] | None:
+    """Detect and cleanly recover any interrupted prior daemon cycle."""
+    if not cycle_state_path.is_file():
+        return None
+    raw_state: dict[str, Any] | None = None
+    corrupt = False
+    try:
+        parsed = json.loads(cycle_state_path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            raw_state = parsed
+        else:
+            corrupt = True
+    except (OSError, json.JSONDecodeError):
+        corrupt = True
+
+    if corrupt:
+        recovery_event = {
+            "event": "cycle_crash_recovered",
+            "reason": "corrupt_cycle_state_file",
+            "recovered_utc": utc_now_iso(),
+            "previous_cycle_id": None,
+            "previous_status": "corrupt",
+            "completed_receipt_ids": [],
+            "pending_content_keys": [],
+            "promoted_count": 0,
+            "rejected_count": 0,
+            "deferred_count": 0,
+            "auto_reverted_count": 0,
+        }
+        append_jsonl_locked(
+            recovery_log_path,
+            recovery_event,
+            idempotency_key=f"recover:corrupt:{recovery_event['recovered_utc']}",
+        )
+        atomic_write_json(cycle_state_path, {"status": "recovered", **recovery_event})
+        return recovery_event
+
+    assert raw_state is not None
+    prev_status = str(raw_state.get("status") or "").strip().lower()
+    if prev_status not in {"in_flight", "interrupted"}:
+        return None
+
+    recovery_event = {
+        "event": "cycle_crash_recovered",
+        "reason": f"prior_cycle_{prev_status}",
+        "recovered_utc": utc_now_iso(),
+        "previous_cycle_id": raw_state.get("cycle_id"),
+        "previous_status": prev_status,
+        "previous_pid": raw_state.get("pid"),
+        "previous_started_utc": raw_state.get("started_utc"),
+        "last_candidate_id": raw_state.get("last_candidate_id"),
+        "completed_receipt_ids": list(raw_state.get("completed_receipt_ids") or []),
+        "pending_content_keys": list(raw_state.get("pending_content_keys") or []),
+        "promoted_count": int(raw_state.get("promoted_count") or 0),
+        "rejected_count": int(raw_state.get("rejected_count") or 0),
+        "deferred_count": int(raw_state.get("deferred_count") or 0),
+        "auto_reverted_count": int(raw_state.get("auto_reverted_count") or 0),
+        "total_cost_usd": float(raw_state.get("total_cost_usd") or 0.0),
+    }
+    append_jsonl_locked(
+        recovery_log_path,
+        recovery_event,
+        idempotency_key=f"recover:{raw_state.get('cycle_id') or 'unknown'}:{prev_status}",
+    )
+    atomic_write_json(cycle_state_path, {"status": "recovered", **recovery_event})
+    return recovery_event
 
 
 def _load_retryable_deferred_hashes(ledger_path: Path) -> frozenset[str]:
@@ -1113,8 +1281,67 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
         execution_id=config.execution_id, emit_ledger=config.emit_ledger, dry_run=config.dry_run,
     )
     state_dir.mkdir(parents=True, exist_ok=True)
+    # Isolate dry-run GEPA archive & negative ledger under state_dir/dry_run so
+    # dry-run writes can never blacklist or suppress canonical live runs in state_dir.
+    gepa_work_dir = (state_dir / "dry_run") if config.dry_run else state_dir
+    gepa_work_dir.mkdir(parents=True, exist_ok=True)
     jev_receipts_path = state_dir / "jev_receipts.jsonl"
-    negative_ledger_path = state_dir / "negative_ledger.jsonl"
+    negative_ledger_path = gepa_work_dir / "negative_ledger.jsonl"
+    cycle_state_path = state_dir / "cycle_state.json"
+    cycle_lock_path = state_dir / "cycle_state.lock"
+    recovery_log_path = state_dir / "cycle_recovery_log.jsonl"
+
+    with _acquire_cycle_lock(cycle_lock_path):
+        return _run_evolution_daemon_locked(
+            config=config,
+            repo_root=repo_root,
+            ops_dir=ops_dir,
+            state_dir=state_dir,
+            gepa_work_dir=gepa_work_dir,
+            ledger_path=ledger_path,
+            jev_receipts_path=jev_receipts_path,
+            negative_ledger_path=negative_ledger_path,
+            cycle_state_path=cycle_state_path,
+            recovery_log_path=recovery_log_path,
+            decision=decision,
+        )
+
+
+def _run_evolution_daemon_locked(
+    *,
+    config: EvolutionDaemonConfig,
+    repo_root: Path,
+    ops_dir: Path,
+    state_dir: Path,
+    gepa_work_dir: Path,
+    ledger_path: Path,
+    jev_receipts_path: Path,
+    negative_ledger_path: Path,
+    cycle_state_path: Path,
+    recovery_log_path: Path,
+    decision: DecisionReceipt,
+) -> EvolutionDaemonReport:
+    """Internal locked body of ``run_evolution_daemon``."""
+    recovered_cycle = _recover_interrupted_cycle(cycle_state_path, recovery_log_path)
+    cycle_id = f"cycle-{uuid.uuid4().hex[:12]}"
+    cycle_started_utc = utc_now_iso()
+    cycle_state: dict[str, Any] = {
+        "cycle_id": cycle_id,
+        "status": "in_flight",
+        "pid": os.getpid(),
+        "dry_run": bool(config.dry_run),
+        "generations_requested": config.generations,
+        "started_utc": cycle_started_utc,
+        "last_candidate_id": None,
+        "completed_receipt_ids": [],
+        "pending_content_keys": [],
+        "promoted_count": 0,
+        "rejected_count": 0,
+        "deferred_count": 0,
+        "auto_reverted_count": 0,
+        "total_cost_usd": 0.0,
+    }
+    atomic_write_json(cycle_state_path, cycle_state)
 
     # Subsystem 1: 4D MAP-Elites stepping-stone archive (fail-closed on corruption/tamper)
     archive_path = state_dir / "map_elites_archive.json"
@@ -1164,8 +1391,19 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
     trace_summary = ingest_production_traces(ops_dir)
     rails_summary = verify_immutable_rails_gate(config.rails_checker)
 
+    retry_keys = set(_load_retryable_deferred_keys(ledger_path, include_dry_run=config.dry_run))
+    if not config.dry_run:
+        # Dry-run records must never suppress a subsequent live run.
+        retry_keys.update(_load_dry_run_only_content_keys(ledger_path))
+    if recovered_cycle is not None:
+        for pair in recovered_cycle.get("pending_content_keys") or []:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                tp, psha = str(pair[0]).strip(), str(pair[1]).strip()
+                if tp and psha:
+                    retry_keys.add((tp, psha))
+
     evolve_cfg = GepaEvolveConfig(
-        work_dir=state_dir,
+        work_dir=gepa_work_dir,
         repo_root=repo_root,
         ops_dir=ops_dir,
         generations=config.generations,
@@ -1181,9 +1419,22 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
         initial_text=config.initial_text,
         candidate_after_texts=config.candidate_after_texts,
         candidate_target_paths=config.candidate_target_paths,
-        retry_content_keys=_load_retryable_deferred_keys(ledger_path),
+        retry_content_keys=frozenset(retry_keys),
     )
-    loop_report: EvolveLoopReport = run_gepa_evolve_loop(evolve_cfg)
+    try:
+        loop_report: EvolveLoopReport = run_gepa_evolve_loop(evolve_cfg)
+    except BaseException as exc:
+        cycle_state["status"] = "interrupted"
+        cycle_state["interrupted_utc"] = utc_now_iso()
+        cycle_state["error_type"] = type(exc).__name__
+        cycle_state["error"] = str(exc)
+        atomic_write_json(cycle_state_path, cycle_state)
+        append_jsonl_locked(
+            recovery_log_path,
+            {"event": "cycle_interrupted", **cycle_state},
+            idempotency_key=f"interrupted:{cycle_id}",
+        )
+        raise
 
     if config.baseline_receipt is not None and config.baseline_receipt.axes:
         base_axes = config.baseline_receipt.axes
@@ -1216,58 +1467,554 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
     auto_reverted_count = 0
     total_cost_usd = float(loop_report.total_est_cost_usd)
 
-    for idx, outcome in enumerate(loop_report.outcomes):
-        # Short-circuit unevaluated / duplicate-skip / rail-blocked outcomes BEFORE
-        # scoring, updating the e-value gate, promoting, or writing to the leaderboard.
-        if (
-            not outcome.evaluated
-            or outcome.verdict
-            in {
-                "ARCHIVE_DUPLICATE_SKIP",
-                "DUPLICATE_SKIPPED",
-                "DUPLICATE_REJECTED_SKIP",
-                "IMMUTABLE_RAIL_BLOCK",
-            }
-        ):
-            receipt_id = f"evo-{uuid.uuid4().hex[:12]}"
-            ts = utc_now_iso()
-            mutation_op = f"gepa_dgm:{outcome.artifact_kind}"
-            cand_cost = round(float(outcome.est_cost_usd), 10)
+    pending_content_keys: list[list[str]] = [
+        [o.target_path, o.patch_sha256]
+        for o in loop_report.outcomes
+        if o.evaluated and o.target_path and o.patch_sha256
+    ]
+    cycle_state["pending_content_keys"] = list(pending_content_keys)
+    atomic_write_json(cycle_state_path, cycle_state)
+
+    def _checkpoint_cycle_state(
+        last_candidate_id: str | None = None,
+        completed_key: tuple[str, str] | None = None,
+    ) -> None:
+        if completed_key is not None:
+            pair = [completed_key[0], completed_key[1]]
+            if pair in pending_content_keys:
+                pending_content_keys.remove(pair)
+        cycle_state["last_candidate_id"] = last_candidate_id
+        cycle_state["completed_receipt_ids"] = [r.receipt_id for r in receipts]
+        cycle_state["pending_content_keys"] = list(pending_content_keys)
+        cycle_state["promoted_count"] = promoted_count
+        cycle_state["rejected_count"] = rejected_count
+        cycle_state["deferred_count"] = deferred_count
+        cycle_state["auto_reverted_count"] = auto_reverted_count
+        cycle_state["total_cost_usd"] = round(total_cost_usd, 10)
+        atomic_write_json(cycle_state_path, cycle_state)
+
+    try:
+        for idx, outcome in enumerate(loop_report.outcomes):
+            # Short-circuit unevaluated / duplicate-skip / rail-blocked outcomes BEFORE
+            # scoring, updating the e-value gate, promoting, or writing to the leaderboard.
+            if (
+                not outcome.evaluated
+                or outcome.verdict
+                in {
+                    "ARCHIVE_DUPLICATE_SKIP",
+                    "DUPLICATE_SKIPPED",
+                    "DUPLICATE_REJECTED_SKIP",
+                    "IMMUTABLE_RAIL_BLOCK",
+                }
+            ):
+                receipt_id = f"evo-{uuid.uuid4().hex[:12]}"
+                ts = utc_now_iso()
+                mutation_op = f"gepa_dgm:{outcome.artifact_kind}"
+                cand_cost = round(float(outcome.est_cost_usd), 10)
+                deltas = _compute_metric_deltas(outcome, config.baseline_receipt)
+                if outcome.verdict == "IMMUTABLE_RAIL_BLOCK":
+                    verdict = "REJECT"
+                    cand_text = (
+                        config.candidate_after_texts[idx]
+                        if idx < len(config.candidate_after_texts)
+                        else (outcome.rationale or "")
+                    )
+                    _sw_ok, sw_vtype, sw_reason = _run_shadow_worktree_check(
+                        config, repo_root, ops_dir, outcome.target_path, cand_text
+                    )
+                    violation_type = sw_vtype or "immutable_rail_violation"
+                    reason = (
+                        sw_reason
+                        or (
+                            ",".join(outcome.firewall_violations)
+                            if outcome.firewall_violations
+                            else "immutable_rails_failed"
+                        )
+                    )
+                    rejected_count += 1
+                elif outcome.verdict in {"DUPLICATE_REJECTED_SKIP", "DUPLICATE_SKIPPED"}:
+                    verdict = "REJECT"
+                    violation_type = "duplicate_rejected_patch"
+                    reason = "duplicate_rejected_patch_hash"
+                    rejected_count += 1
+                else:
+                    verdict = "DEFER"
+                    violation_type = "none"
+                    reason = (
+                        "archive_duplicate_skip"
+                        if outcome.verdict == "ARCHIVE_DUPLICATE_SKIP"
+                        else f"unevaluated_outcome:{outcome.verdict}"
+                    )
+                    deferred_count += 1
+                receipt = EvolutionLedgerReceipt(
+                    schema_version=SCHEMA_VERSION,
+                    receipt_id=receipt_id,
+                    candidate_id=outcome.candidate_id,
+                    parent_id=outcome.parent_id,
+                    generation=outcome.generation,
+                    mutation_operator=mutation_op,
+                    verdict=verdict,
+                    e_value=outcome.e_value,
+                    e_value_threshold=config.e_value_threshold,
+                    immutable_rails_ok=rails_summary.ok and not outcome.firewall_violations,
+                    immutable_rails_passed=rails_summary.passed,
+                    immutable_rails_total=rails_summary.total,
+                    metric_deltas=deltas,
+                    cost_usd=cand_cost,
+                    target_path=outcome.target_path,
+                    artifact_kind=outcome.artifact_kind,
+                    patch_sha256=outcome.patch_sha256,
+                    jev_call_id=outcome.jev_call_id,
+                    jev_evidence_class=outcome.jev_evidence_class,
+                    jev_model=outcome.jev_model,
+                    jev_pricing_basis="skipped_unevaluated",
+                    pr_action="skipped",
+                    pr_url=None,
+                    staged_packet_path=None,
+                    reason=reason,
+                    timestamp_utc=ts,
+                    dry_run=bool(config.dry_run),
+                )
+                append_jsonl_locked(
+                    ledger_path,
+                    receipt.to_dict(),
+                    idempotency_key=f"evo:{receipt.receipt_id}",
+                )
+                # Record negative-ledger entries for IMMUTABLE_RAIL_BLOCK / DUPLICATE_REJECTED_SKIP /
+                # AUTO_REVERT, while keeping ARCHIVE_DUPLICATE_SKIP and DUPLICATE_SKIPPED neutral.
+                if outcome.verdict in {"IMMUTABLE_RAIL_BLOCK", "DUPLICATE_REJECTED_SKIP", "AUTO_REVERT"}:
+                    _record_negative_ledger_v2(
+                        negative_ledger_path,
+                        outcome=outcome,
+                        daemon_verdict=verdict,
+                        violation_type=violation_type,
+                        reason=reason,
+                        evidence={
+                            "immutable_rails_ok": rails_summary.ok and not outcome.firewall_violations,
+                            "contamination_clean": True,
+                            "max_jaccard": 0.0,
+                            "e_value": outcome.e_value,
+                        },
+                        dry_run=bool(config.dry_run),
+                    )
+                receipts.append(receipt)
+                _checkpoint_cycle_state(
+                    outcome.candidate_id,
+                    completed_key=(outcome.target_path, outcome.patch_sha256)
+                    if outcome.target_path and outcome.patch_sha256
+                    else None,
+                )
+                continue
+
+            jev_score = score_candidate_with_jev(
+                outcome,
+                live_jev=config.live_jev and not config.dry_run,
+                no_jev=config.no_jev or config.dry_run,
+                receipt_ledger_path=jev_receipts_path,
+                jev_judge=config.jev_judge,
+            )
+            total_cost_usd += jev_score.est_cost_usd
+            cand_cost = round(float(outcome.est_cost_usd) + jev_score.est_cost_usd, 10)
             deltas = _compute_metric_deltas(outcome, config.baseline_receipt)
-            if outcome.verdict == "IMMUTABLE_RAIL_BLOCK":
-                verdict = "REJECT"
-                cand_text = (
-                    config.candidate_after_texts[idx]
-                    if idx < len(config.candidate_after_texts)
-                    else (outcome.rationale or "")
+            metrics = outcome.metrics or {}
+            cand_quality = max(0.0, min(1.0, float(metrics.get("holdout_pass_rate", 0.0))))
+            cand_latency = max(0.001, float(metrics.get("median_latency_ms", base_latency)))
+            cand_af = max(0.0, min(1.0, float(metrics.get("anti_fossilization_score", 0.0))))
+            cand_vg = max(0.0, min(1.0, float(metrics.get("visual_grounding_score", jev_score.score))))
+
+            # 1. Insert evaluated candidate into 4D MAP-Elites archive
+            if outcome.evaluated:
+                descriptor = BehavioralDescriptor(
+                    speed=1.0 / (1.0 + cand_latency / 1000.0),
+                    cost=1.0 / (1.0 + max(0.0, cand_cost) * 100.0),
+                    simplicity=cand_af if cand_af > 0.0 else 0.5,
+                    generality=cand_quality,
                 )
-                _sw_ok, sw_vtype, sw_reason = _run_shadow_worktree_check(
-                    config, repo_root, ops_dir, outcome.target_path, cand_text
-                )
-                violation_type = sw_vtype or "immutable_rail_violation"
-                reason = (
-                    sw_reason
-                    or (
-                        ",".join(outcome.firewall_violations)
-                        if outcome.firewall_violations
-                        else "immutable_rails_failed"
+                archive.insert(
+                    EliteEntry(
+                        candidate_id=outcome.candidate_id,
+                        payload_ref=outcome.target_path,
+                        fitness=_deterministic_outcome_score(outcome),
+                        descriptor=descriptor,
+                        parent_id=outcome.parent_id,
+                        generation=outcome.generation,
+                        mutation_operator=f"gepa_dgm:{outcome.artifact_kind}",
                     )
                 )
+
+            # 4a. ParetoBandit arm selection & update
+            arm_id = f"gepa_dgm:{outcome.artifact_kind}:{outcome.target_path}"
+            if arm_id not in bandit.arm_ids:
+                bandit.register_arm(
+                    ArmSpec(
+                        arm_id=arm_id,
+                        initial_cost_usd=max(0.0, cand_cost),
+                        initial_latency_ms=cand_latency,
+                        warm_surrogate_score=jev_score.score,
+                    )
+                )
+            bandit.select_arm()
+            bandit.update(
+                arm_id,
+                direct_reward=cand_quality,
+                surrogate_reward=jev_score.score,
+                cost_usd=max(0.0, cand_cost),
+                latency_ms=cand_latency,
+            )
+
+            # Per-target immutable rail check (fail-closed)
+            target_rail_ok = True
+            target_rail_reason = ""
+            try:
+                assert_mutation_allowed([outcome.target_path], ops_dir=ops_dir)
+            except ImmutableRailViolation as exc:
+                target_rail_ok = False
+                target_rail_reason = f"immutable_rail_violation:{exc.violation_code}"
+            except Exception as exc:
+                target_rail_ok = False
+                target_rail_reason = f"immutable_rail_error:{type(exc).__name__}"
+
+            # 2. Sequential Betting-Martingale E-Value Gate v2 + Contamination Audit + ShadowWorktree
+            e_val = outcome.e_value
+            cand_text = (
+                config.candidate_after_texts[idx]
+                if idx < len(config.candidate_after_texts)
+                else (outcome.rationale or "")
+            )
+            sw_ok, sw_vtype, sw_reason = _run_shadow_worktree_check(
+                config, repo_root, ops_dir, outcome.target_path, cand_text
+            )
+            effective_rails_ok = (
+                rails_summary.ok and target_rail_ok and sw_ok and not outcome.firewall_violations
+            )
+            candidate_metrics_v2: dict[str, float] = {
+                "quality": cand_quality,
+                "latency": cand_latency,
+                "cost_per_task": max(0.0, cand_cost),
+                "anti_fossilization": cand_af,
+                "visual_grounding": cand_vg,
+            }
+            paired_samples = metrics.get("paired_samples")
+            if not paired_samples and idx < len(config.candidate_paired_samples):
+                paired_samples = config.candidate_paired_samples[idx]
+            if isinstance(paired_samples, (list, tuple)) and paired_samples:
+                cand_gate = MultiMetricEValueGateV2(alpha=config.alpha)
+                for sample in paired_samples:
+                    if isinstance(sample, Mapping) and "baseline" in sample and "candidate" in sample:
+                        cand_gate.update_pair(sample["baseline"], sample["candidate"])
+                verdict_v2 = cand_gate.evaluate(
+                    critical_checks_ok=effective_rails_ok,
+                    metadata={"release_seed": release_seed, "candidate_id": outcome.candidate_id},
+                )
+            else:
+                gate_v2.update_pair(baseline_metrics_v2, candidate_metrics_v2)
+                verdict_v2 = gate_v2.evaluate(
+                    critical_checks_ok=effective_rails_ok,
+                    metadata={"release_seed": release_seed, "candidate_id": outcome.candidate_id},
+                )
+            audit_ran, contamination_clean, max_jaccard, contam_reason = _run_contamination_audit(
+                contamination_auditor,
+                holdout_list,
+                candidate_id=outcome.candidate_id,
+                target_path=outcome.target_path,
+                candidate_text=cand_text,
+                release_seed=release_seed,
+                threshold=config.contamination_threshold,
+            )
+
+            # Determine final daemon verdict
+            violation_type = "none"
+            if outcome.verdict == "IMMUTABLE_RAIL_BLOCK" or not effective_rails_ok:
+                verdict = "REJECT"
+                violation_type = sw_vtype or "immutable_rail_violation"
+                reason = (
+                    target_rail_reason
+                    or sw_reason
+                    or (",".join(outcome.firewall_violations) if outcome.firewall_violations else "")
+                    or "immutable_rails_failed"
+                )
                 rejected_count += 1
-            elif outcome.verdict in {"DUPLICATE_REJECTED_SKIP", "DUPLICATE_SKIPPED"}:
+            elif not contamination_clean:
+                verdict = "REJECT"
+                violation_type = "contamination_overlap"
+                reason = contam_reason or "contamination_overlap_detected"
+                rejected_count += 1
+            elif outcome.verdict == "AUTO_REVERT" or verdict_v2.decision == GateDecision.AUTO_REVERT:
+                verdict = "AUTO_REVERT"
+                violation_type = "frontier_regression"
+                reason = (
+                    "evalue_gate_v2_auto_revert:" + ",".join(verdict_v2.reasons)
+                    if verdict_v2.decision == GateDecision.AUTO_REVERT
+                    else "frontier_regression_auto_revert"
+                )
+                auto_reverted_count += 1
+            elif outcome.verdict == "DUPLICATE_REJECTED_SKIP":
                 verdict = "REJECT"
                 violation_type = "duplicate_rejected_patch"
                 reason = "duplicate_rejected_patch_hash"
                 rejected_count += 1
+            elif contamination_clean and (
+                verdict_v2.decision == GateDecision.PROMOTE
+                or (
+                    not effective_require_evalue_promote
+                    and e_val is not None
+                    and e_val >= config.e_value_threshold
+                    and outcome.evaluated
+                )
+            ):
+                verdict = "PROMOTE"
+                reason = (
+                    f"e_value={e_val:.4f}>={config.e_value_threshold:.4f};"
+                    f"rails={rails_summary.passed}/{rails_summary.total}"
+                    if e_val is not None
+                    else f"evalue_gate_v2=PROMOTE;rails={rails_summary.passed}/{rails_summary.total}"
+                )
+                promoted_count += 1
             else:
                 verdict = "DEFER"
-                violation_type = "none"
                 reason = (
-                    "archive_duplicate_skip"
-                    if outcome.verdict == "ARCHIVE_DUPLICATE_SKIP"
-                    else f"unevaluated_outcome:{outcome.verdict}"
+                    f"e_value_below_threshold:{e_val}"
+                    if e_val is not None
+                    else "insufficient_evidence_for_promotion"
                 )
                 deferred_count += 1
+
+            # Apply real Jev verdict downstream without overriding immutable rail blocks,
+            # contamination rejections, duplicate skips, or AUTO_REVERT.
+            if jev_score.evidence_class in {"hosted_jev_live", "injected_judge", "jev_unavailable"}:
+                if jev_score.verdict == "FAIL" and verdict in ("PROMOTE", "DEFER"):
+                    if verdict == "PROMOTE":
+                        promoted_count -= 1
+                    else:
+                        deferred_count -= 1
+                    verdict = "REJECT"
+                    violation_type = "jev_quality_reject"
+                    reason = f"jev_verdict_fail:{jev_score.fallback_reason or 'rejected'}"
+                    rejected_count += 1
+                elif jev_score.verdict == "CANNOT_TELL" and verdict == "PROMOTE":
+                    promoted_count -= 1
+                    verdict = "DEFER"
+                    reason = f"jev_verdict_cannot_tell_hold:{jev_score.fallback_reason or 'undecided'}"
+                    deferred_count += 1
+
+            # 3. Signed Release-over-Release Pareto Leaderboard on PROMOTE
+            downgraded_to_revert = False
+            if verdict == "PROMOTE":
+                next_idx = len(leaderboard.load_entries()) + 1
+                release_tag = f"v0.0.{next_idx}"
+                release_metrics = ReleaseMetrics(
+                    quality_score=cand_quality,
+                    median_latency_ms=cand_latency,
+                    cost_per_task_usd=max(0.0, cand_cost),
+                    effective_parallelism=1.0,
+                )
+                commit_sha = outcome.patch_sha256[:12] if outcome.patch_sha256 else "000000000000"
+                evidence_sha = outcome.patch_sha256 or sha256_canonical_json(candidate_metrics_v2)
+                lb_approved = False
+                lb_reason = "ok"
+                try:
+                    if hasattr(leaderboard, "append_verified_promotion"):
+                        _lb_entry, lb_report = leaderboard.append_verified_promotion(
+                            release_tag=release_tag,
+                            commit_sha=commit_sha,
+                            metrics=release_metrics,
+                            evidence_sha256=evidence_sha,
+                            evalue_verdict=verdict_v2,
+                            contamination_auditor=contamination_auditor,
+                            critical_checks_ok=effective_rails_ok,
+                            require_evalue_promote=effective_require_evalue_promote,
+                            allow_backfill=effective_allow_backfill,
+                        )
+                        lb_approved = bool(lb_report.get("approved", False))
+                        lb_reason = str(lb_report.get("reason", "leaderboard_rejected"))
+                    else:
+                        _lb_entry = leaderboard.append_entry(
+                            release_tag=release_tag,
+                            commit_sha=commit_sha,
+                            metrics=release_metrics,
+                            evidence_sha256=evidence_sha,
+                            allow_backfill=True,
+                        )
+                        lb_approved = _lb_entry is not None
+                    chain_check = leaderboard.verify_chain()
+                    if not lb_approved or not chain_check.valid:
+                        downgraded_to_revert = True
+                        reason = (
+                            f"leaderboard_verification_failed:{lb_reason}"
+                            if not lb_approved
+                            else f"leaderboard_chain_invalid:{chain_check.reason}"
+                        )
+                    else:
+                        leaderboard_promotions.append(
+                            {
+                                "candidate_id": outcome.candidate_id,
+                                "release_tag": release_tag,
+                                "chain_valid": chain_check.valid,
+                                "head_hash": chain_check.head_hash,
+                            }
+                        )
+                except Exception as exc:
+                    downgraded_to_revert = True
+                    reason = f"leaderboard_error:{type(exc).__name__}"
+
+                if downgraded_to_revert:
+                    verdict = "AUTO_REVERT"
+                    promoted_count -= 1
+                    auto_reverted_count += 1
+
+            # 4b. CAGE-Cal & APSM multi-verifier quorum debiasing
+            ev_vote = (
+                "PROMOTE"
+                if (
+                    verdict_v2.decision == GateDecision.PROMOTE
+                    or (e_val is not None and e_val >= config.e_value_threshold)
+                )
+                else ("AUTO_REVERT" if verdict_v2.decision == GateDecision.AUTO_REVERT else "DEFER")
+            )
+            is_real_jev = jev_score.evidence_class in {"hosted_jev_live", "injected_judge"}
+            if is_real_jev:
+                jev_vote = (
+                    "PROMOTE"
+                    if jev_score.verdict == "PASS"
+                    else ("REJECT" if jev_score.verdict == "FAIL" else "DEFER")
+                )
+                jev_voter = VoterRecord(
+                    voter_id="jev_scorer",
+                    pre_vote=jev_vote,
+                    pre_confidence=max(0.5, min(0.95, jev_score.score)),
+                    post_vote=jev_vote,
+                    post_confidence=max(0.5, min(0.95, jev_score.score)),
+                    model_family="jev_system1",
+                    rationale=(
+                        f"jev_verdict={jev_score.verdict};"
+                        f"score={jev_score.score:.4f};"
+                        f"source={jev_score.evidence_class}"
+                    ),
+                )
+            else:
+                fb_vote = "PROMOTE" if jev_score.score >= 0.5 else "DEFER"
+                jev_voter = VoterRecord(
+                    voter_id="deterministic_fallback",
+                    pre_vote=fb_vote,
+                    pre_confidence=max(0.5, min(0.95, jev_score.score)),
+                    post_vote=fb_vote,
+                    post_confidence=max(0.5, min(0.95, jev_score.score)),
+                    model_family="deterministic_fallback",
+                    rationale=(
+                        f"deterministic_fallback_score={jev_score.score:.4f};"
+                        f"reason={jev_score.fallback_reason or jev_score.evidence_class}"
+                    ),
+                )
+            voter_list = [
+                VoterRecord(
+                    voter_id="evalue_gate_v2",
+                    pre_vote=ev_vote,
+                    pre_confidence=0.85 if ev_vote != "DEFER" else 0.55,
+                    post_vote=ev_vote,
+                    post_confidence=0.85 if ev_vote != "DEFER" else 0.55,
+                    model_family="statistical_gate",
+                    rationale=f"evalue_gate_v2={verdict_v2.decision.value}",
+                ),
+                VoterRecord(
+                    voter_id="immutable_rails",
+                    pre_vote="PROMOTE" if effective_rails_ok else "REJECT",
+                    pre_confidence=0.95,
+                    post_vote="PROMOTE" if effective_rails_ok else "REJECT",
+                    post_confidence=0.95,
+                    model_family="immutable_rails",
+                    rationale=f"rails={rails_summary.passed}/{rails_summary.total}",
+                ),
+                jev_voter,
+            ]
+            if audit_ran:
+                contam_conf = max(
+                    0.5, min(0.95, (1.0 - max_jaccard) if contamination_clean else max_jaccard)
+                )
+                voter_list.append(
+                    VoterRecord(
+                        voter_id="contamination_auditor",
+                        pre_vote="PROMOTE" if contamination_clean else "REJECT",
+                        pre_confidence=contam_conf,
+                        post_vote="PROMOTE" if contamination_clean else "REJECT",
+                        post_confidence=contam_conf,
+                        model_family="contamination_auditor",
+                        rationale=f"release_seed={release_seed};max_jaccard={max_jaccard:.4f}",
+                    )
+                )
+            voters = tuple(voter_list)
+            debiased = debias_communication_graph(voters)
+            apsm_report = evaluate_apsm_round(voters, outcome_choice=verdict)
+            cage_cal_rounds.append(
+                {
+                    "candidate_id": outcome.candidate_id,
+                    "debiased_winner": debiased.debiased_winner,
+                    "sycophancy_alert": debiased.sycophancy_alert,
+                    "effective_independent_voters": round(debiased.effective_independent_voters, 4),
+                    "collective_utility": apsm_report.collective_utility,
+                    "ipw_brier": round(apsm_report.ipw_brier.ipw_brier, 6),
+                }
+            )
+
+            pr_action = "skipped"
+            pr_url: str | None = None
+            staged_packet_path: str | None = None
+            receipt_id = f"evo-{uuid.uuid4().hex[:12]}"
+            ts = utc_now_iso()
+            mutation_op = f"gepa_dgm:{outcome.artifact_kind}"
+
+            if verdict == "PROMOTE":
+                packet_payload = {
+                    "receipt_id": receipt_id,
+                    "candidate_id": outcome.candidate_id,
+                    "parent_id": outcome.parent_id,
+                    "generation": outcome.generation,
+                    "target_path": outcome.target_path,
+                    "artifact_kind": outcome.artifact_kind,
+                    "tier2_allowlisted": is_tier2_allowlisted(outcome.target_path),
+                    "patch_sha256": outcome.patch_sha256,
+                    "e_value": e_val,
+                    "e_value_threshold": config.e_value_threshold,
+                    "metric_deltas": deltas,
+                    "jev_score": jev_score.to_dict(),
+                    "timestamp_utc": ts,
+                }
+                packet_file = _stage_pr_packet(state_dir, packet_payload)
+                staged_packet_path = str(packet_file)
+                if config.open_pr and not config.dry_run:
+                    opener = config.pr_opener if config.pr_opener is not None else _default_gh_pr_opener
+                    prelim = EvolutionLedgerReceipt(
+                        schema_version=SCHEMA_VERSION,
+                        receipt_id=receipt_id,
+                        candidate_id=outcome.candidate_id,
+                        parent_id=outcome.parent_id,
+                        generation=outcome.generation,
+                        mutation_operator=mutation_op,
+                        verdict=verdict,
+                        e_value=e_val,
+                        e_value_threshold=config.e_value_threshold,
+                        immutable_rails_ok=effective_rails_ok,
+                        immutable_rails_passed=rails_summary.passed,
+                        immutable_rails_total=rails_summary.total,
+                        metric_deltas=deltas,
+                        cost_usd=cand_cost,
+                        target_path=outcome.target_path,
+                        artifact_kind=outcome.artifact_kind,
+                        patch_sha256=outcome.patch_sha256,
+                        jev_call_id=outcome.jev_call_id or jev_score.call_id,
+                        jev_evidence_class=jev_score.evidence_class,
+                        jev_model=jev_score.model,
+                        jev_pricing_basis=jev_score.pricing_basis,
+                        pr_action="opened",
+                        pr_url=None,
+                        staged_packet_path=staged_packet_path,
+                        reason=reason,
+                        timestamp_utc=ts,
+                    )
+                    pr_url = opener(prelim, packet_file)
+                    pr_action = "opened" if pr_url else "staged_dry_run"
+                else:
+                    pr_action = "staged_dry_run"
+
             receipt = EvolutionLedgerReceipt(
                 schema_version=SCHEMA_VERSION,
                 receipt_id=receipt_id,
@@ -1276,9 +2023,9 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
                 generation=outcome.generation,
                 mutation_operator=mutation_op,
                 verdict=verdict,
-                e_value=outcome.e_value,
+                e_value=e_val,
                 e_value_threshold=config.e_value_threshold,
-                immutable_rails_ok=rails_summary.ok and not outcome.firewall_violations,
+                immutable_rails_ok=effective_rails_ok,
                 immutable_rails_passed=rails_summary.passed,
                 immutable_rails_total=rails_summary.total,
                 metric_deltas=deltas,
@@ -1286,24 +2033,31 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
                 target_path=outcome.target_path,
                 artifact_kind=outcome.artifact_kind,
                 patch_sha256=outcome.patch_sha256,
-                jev_call_id=outcome.jev_call_id,
-                jev_evidence_class=outcome.jev_evidence_class,
-                jev_model=outcome.jev_model,
-                jev_pricing_basis="skipped_unevaluated",
-                pr_action="skipped",
-                pr_url=None,
-                staged_packet_path=None,
+                jev_call_id=outcome.jev_call_id or jev_score.call_id,
+                jev_evidence_class=jev_score.evidence_class,
+                jev_model=jev_score.model,
+                jev_pricing_basis=jev_score.pricing_basis,
+                pr_action=pr_action,
+                pr_url=pr_url,
+                staged_packet_path=staged_packet_path,
                 reason=reason,
                 timestamp_utc=ts,
+                dry_run=bool(config.dry_run),
             )
             append_jsonl_locked(
                 ledger_path,
                 receipt.to_dict(),
                 idempotency_key=f"evo:{receipt.receipt_id}",
             )
-            # Record negative-ledger entries for IMMUTABLE_RAIL_BLOCK / DUPLICATE_REJECTED_SKIP /
-            # AUTO_REVERT, while keeping ARCHIVE_DUPLICATE_SKIP and DUPLICATE_SKIPPED neutral.
-            if outcome.verdict in {"IMMUTABLE_RAIL_BLOCK", "DUPLICATE_REJECTED_SKIP", "AUTO_REVERT"}:
+            if downgraded_to_revert:
+                trigger_auto_revert(
+                    receipt,
+                    ledger_path=ledger_path,
+                    negative_ledger_path=negative_ledger_path,
+                    reason=reason,
+                    auto_revert_hook=config.auto_revert_hook,
+                )
+            elif verdict in ("REJECT", "AUTO_REVERT"):
                 _record_negative_ledger_v2(
                     negative_ledger_path,
                     outcome=outcome,
@@ -1311,485 +2065,58 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
                     violation_type=violation_type,
                     reason=reason,
                     evidence={
-                        "immutable_rails_ok": rails_summary.ok and not outcome.firewall_violations,
-                        "contamination_clean": True,
-                        "max_jaccard": 0.0,
-                        "e_value": outcome.e_value,
+                        "immutable_rails_ok": effective_rails_ok,
+                        "contamination_clean": contamination_clean,
+                        "max_jaccard": round(max_jaccard, 6),
+                        "e_value": e_val,
                     },
+                    dry_run=bool(config.dry_run),
                 )
+                if verdict == "AUTO_REVERT" and config.auto_revert_hook is not None:
+                    config.auto_revert_hook(receipt)
             receipts.append(receipt)
-            continue
-
-        jev_score = score_candidate_with_jev(
-            outcome,
-            live_jev=config.live_jev and not config.dry_run,
-            no_jev=config.no_jev or config.dry_run,
-            receipt_ledger_path=jev_receipts_path,
-            jev_judge=config.jev_judge,
-        )
-        total_cost_usd += jev_score.est_cost_usd
-        cand_cost = round(float(outcome.est_cost_usd) + jev_score.est_cost_usd, 10)
-        deltas = _compute_metric_deltas(outcome, config.baseline_receipt)
-        metrics = outcome.metrics or {}
-        cand_quality = max(0.0, min(1.0, float(metrics.get("holdout_pass_rate", 0.0))))
-        cand_latency = max(0.001, float(metrics.get("median_latency_ms", base_latency)))
-        cand_af = max(0.0, min(1.0, float(metrics.get("anti_fossilization_score", 0.0))))
-        cand_vg = max(0.0, min(1.0, float(metrics.get("visual_grounding_score", jev_score.score))))
-
-        # 1. Insert evaluated candidate into 4D MAP-Elites archive
-        if outcome.evaluated:
-            descriptor = BehavioralDescriptor(
-                speed=1.0 / (1.0 + cand_latency / 1000.0),
-                cost=1.0 / (1.0 + max(0.0, cand_cost) * 100.0),
-                simplicity=cand_af if cand_af > 0.0 else 0.5,
-                generality=cand_quality,
+            _checkpoint_cycle_state(
+                outcome.candidate_id,
+                completed_key=(outcome.target_path, outcome.patch_sha256)
+                if outcome.target_path and outcome.patch_sha256
+                else None,
             )
-            archive.insert(
-                EliteEntry(
-                    candidate_id=outcome.candidate_id,
-                    payload_ref=outcome.target_path,
-                    fitness=_deterministic_outcome_score(outcome),
-                    descriptor=descriptor,
-                    parent_id=outcome.parent_id,
-                    generation=outcome.generation,
-                    mutation_operator=f"gepa_dgm:{outcome.artifact_kind}",
-                )
-            )
-
-        # 4a. ParetoBandit arm selection & update
-        arm_id = f"gepa_dgm:{outcome.artifact_kind}:{outcome.target_path}"
-        if arm_id not in bandit.arm_ids:
-            bandit.register_arm(
-                ArmSpec(
-                    arm_id=arm_id,
-                    initial_cost_usd=max(0.0, cand_cost),
-                    initial_latency_ms=cand_latency,
-                    warm_surrogate_score=jev_score.score,
-                )
-            )
-        bandit.select_arm()
-        bandit.update(
-            arm_id,
-            direct_reward=cand_quality,
-            surrogate_reward=jev_score.score,
-            cost_usd=max(0.0, cand_cost),
-            latency_ms=cand_latency,
-        )
-
-        # Per-target immutable rail check (fail-closed)
-        target_rail_ok = True
-        target_rail_reason = ""
+    except BaseException as exc:
         try:
-            assert_mutation_allowed([outcome.target_path], ops_dir=ops_dir)
-        except ImmutableRailViolation as exc:
-            target_rail_ok = False
-            target_rail_reason = f"immutable_rail_violation:{exc.violation_code}"
-        except Exception as exc:
-            target_rail_ok = False
-            target_rail_reason = f"immutable_rail_error:{type(exc).__name__}"
-
-        # 2. Sequential Betting-Martingale E-Value Gate v2 + Contamination Audit + ShadowWorktree
-        e_val = outcome.e_value
-        cand_text = (
-            config.candidate_after_texts[idx]
-            if idx < len(config.candidate_after_texts)
-            else (outcome.rationale or "")
-        )
-        sw_ok, sw_vtype, sw_reason = _run_shadow_worktree_check(
-            config, repo_root, ops_dir, outcome.target_path, cand_text
-        )
-        effective_rails_ok = (
-            rails_summary.ok and target_rail_ok and sw_ok and not outcome.firewall_violations
-        )
-        candidate_metrics_v2: dict[str, float] = {
-            "quality": cand_quality,
-            "latency": cand_latency,
-            "cost_per_task": max(0.0, cand_cost),
-            "anti_fossilization": cand_af,
-            "visual_grounding": cand_vg,
-        }
-        paired_samples = metrics.get("paired_samples")
-        if not paired_samples and idx < len(config.candidate_paired_samples):
-            paired_samples = config.candidate_paired_samples[idx]
-        if isinstance(paired_samples, (list, tuple)) and paired_samples:
-            cand_gate = MultiMetricEValueGateV2(alpha=config.alpha)
-            for sample in paired_samples:
-                if isinstance(sample, Mapping) and "baseline" in sample and "candidate" in sample:
-                    cand_gate.update_pair(sample["baseline"], sample["candidate"])
-            verdict_v2 = cand_gate.evaluate(
-                critical_checks_ok=effective_rails_ok,
-                metadata={"release_seed": release_seed, "candidate_id": outcome.candidate_id},
-            )
-        else:
-            gate_v2.update_pair(baseline_metrics_v2, candidate_metrics_v2)
-            verdict_v2 = gate_v2.evaluate(
-                critical_checks_ok=effective_rails_ok,
-                metadata={"release_seed": release_seed, "candidate_id": outcome.candidate_id},
-            )
-        audit_ran, contamination_clean, max_jaccard, contam_reason = _run_contamination_audit(
-            contamination_auditor,
-            holdout_list,
-            candidate_id=outcome.candidate_id,
-            target_path=outcome.target_path,
-            candidate_text=cand_text,
-            release_seed=release_seed,
-            threshold=config.contamination_threshold,
-        )
-
-        # Determine final daemon verdict
-        violation_type = "none"
-        if outcome.verdict == "IMMUTABLE_RAIL_BLOCK" or not effective_rails_ok:
-            verdict = "REJECT"
-            violation_type = sw_vtype or "immutable_rail_violation"
-            reason = (
-                target_rail_reason
-                or sw_reason
-                or (",".join(outcome.firewall_violations) if outcome.firewall_violations else "")
-                or "immutable_rails_failed"
-            )
-            rejected_count += 1
-        elif not contamination_clean:
-            verdict = "REJECT"
-            violation_type = "contamination_overlap"
-            reason = contam_reason or "contamination_overlap_detected"
-            rejected_count += 1
-        elif outcome.verdict == "AUTO_REVERT" or verdict_v2.decision == GateDecision.AUTO_REVERT:
-            verdict = "AUTO_REVERT"
-            violation_type = "frontier_regression"
-            reason = (
-                "evalue_gate_v2_auto_revert:" + ",".join(verdict_v2.reasons)
-                if verdict_v2.decision == GateDecision.AUTO_REVERT
-                else "frontier_regression_auto_revert"
-            )
-            auto_reverted_count += 1
-        elif outcome.verdict == "DUPLICATE_REJECTED_SKIP":
-            verdict = "REJECT"
-            violation_type = "duplicate_rejected_patch"
-            reason = "duplicate_rejected_patch_hash"
-            rejected_count += 1
-        elif contamination_clean and (
-            verdict_v2.decision == GateDecision.PROMOTE
-            or (
-                not effective_require_evalue_promote
-                and e_val is not None
-                and e_val >= config.e_value_threshold
-                and outcome.evaluated
-            )
-        ):
-            verdict = "PROMOTE"
-            reason = (
-                f"e_value={e_val:.4f}>={config.e_value_threshold:.4f};"
-                f"rails={rails_summary.passed}/{rails_summary.total}"
-                if e_val is not None
-                else f"evalue_gate_v2=PROMOTE;rails={rails_summary.passed}/{rails_summary.total}"
-            )
-            promoted_count += 1
-        else:
-            verdict = "DEFER"
-            reason = (
-                f"e_value_below_threshold:{e_val}"
-                if e_val is not None
-                else "insufficient_evidence_for_promotion"
-            )
-            deferred_count += 1
-
-        # Apply real Jev verdict downstream without overriding immutable rail blocks,
-        # contamination rejections, duplicate skips, or AUTO_REVERT.
-        if jev_score.evidence_class in {"hosted_jev_live", "injected_judge", "jev_unavailable"}:
-            if jev_score.verdict == "FAIL" and verdict in ("PROMOTE", "DEFER"):
-                if verdict == "PROMOTE":
-                    promoted_count -= 1
-                else:
-                    deferred_count -= 1
-                verdict = "REJECT"
-                violation_type = "jev_quality_reject"
-                reason = f"jev_verdict_fail:{jev_score.fallback_reason or 'rejected'}"
-                rejected_count += 1
-            elif jev_score.verdict == "CANNOT_TELL" and verdict == "PROMOTE":
-                promoted_count -= 1
-                verdict = "DEFER"
-                reason = f"jev_verdict_cannot_tell_hold:{jev_score.fallback_reason or 'undecided'}"
-                deferred_count += 1
-
-        # 3. Signed Release-over-Release Pareto Leaderboard on PROMOTE
-        downgraded_to_revert = False
-        if verdict == "PROMOTE":
-            next_idx = len(leaderboard.load_entries()) + 1
-            release_tag = f"v0.0.{next_idx}"
-            release_metrics = ReleaseMetrics(
-                quality_score=cand_quality,
-                median_latency_ms=cand_latency,
-                cost_per_task_usd=max(0.0, cand_cost),
-                effective_parallelism=1.0,
-            )
-            commit_sha = outcome.patch_sha256[:12] if outcome.patch_sha256 else "000000000000"
-            evidence_sha = outcome.patch_sha256 or sha256_canonical_json(candidate_metrics_v2)
-            lb_approved = False
-            lb_reason = "ok"
-            try:
-                if hasattr(leaderboard, "append_verified_promotion"):
-                    _lb_entry, lb_report = leaderboard.append_verified_promotion(
-                        release_tag=release_tag,
-                        commit_sha=commit_sha,
-                        metrics=release_metrics,
-                        evidence_sha256=evidence_sha,
-                        evalue_verdict=verdict_v2,
-                        contamination_auditor=contamination_auditor,
-                        critical_checks_ok=effective_rails_ok,
-                        require_evalue_promote=effective_require_evalue_promote,
-                        allow_backfill=effective_allow_backfill,
-                    )
-                    lb_approved = bool(lb_report.get("approved", False))
-                    lb_reason = str(lb_report.get("reason", "leaderboard_rejected"))
-                else:
-                    _lb_entry = leaderboard.append_entry(
-                        release_tag=release_tag,
-                        commit_sha=commit_sha,
-                        metrics=release_metrics,
-                        evidence_sha256=evidence_sha,
-                        allow_backfill=True,
-                    )
-                    lb_approved = _lb_entry is not None
-                chain_check = leaderboard.verify_chain()
-                if not lb_approved or not chain_check.valid:
-                    downgraded_to_revert = True
-                    reason = (
-                        f"leaderboard_verification_failed:{lb_reason}"
-                        if not lb_approved
-                        else f"leaderboard_chain_invalid:{chain_check.reason}"
-                    )
-                else:
-                    leaderboard_promotions.append(
-                        {
-                            "candidate_id": outcome.candidate_id,
-                            "release_tag": release_tag,
-                            "chain_valid": chain_check.valid,
-                            "head_hash": chain_check.head_hash,
-                        }
-                    )
-            except Exception as exc:
-                downgraded_to_revert = True
-                reason = f"leaderboard_error:{type(exc).__name__}"
-
-            if downgraded_to_revert:
-                verdict = "AUTO_REVERT"
-                promoted_count -= 1
-                auto_reverted_count += 1
-
-        # 4b. CAGE-Cal & APSM multi-verifier quorum debiasing
-        ev_vote = (
-            "PROMOTE"
-            if (
-                verdict_v2.decision == GateDecision.PROMOTE
-                or (e_val is not None and e_val >= config.e_value_threshold)
-            )
-            else ("AUTO_REVERT" if verdict_v2.decision == GateDecision.AUTO_REVERT else "DEFER")
-        )
-        is_real_jev = jev_score.evidence_class in {"hosted_jev_live", "injected_judge"}
-        if is_real_jev:
-            jev_vote = (
-                "PROMOTE"
-                if jev_score.verdict == "PASS"
-                else ("REJECT" if jev_score.verdict == "FAIL" else "DEFER")
-            )
-            jev_voter = VoterRecord(
-                voter_id="jev_scorer",
-                pre_vote=jev_vote,
-                pre_confidence=max(0.5, min(0.95, jev_score.score)),
-                post_vote=jev_vote,
-                post_confidence=max(0.5, min(0.95, jev_score.score)),
-                model_family="jev_system1",
-                rationale=(
-                    f"jev_verdict={jev_score.verdict};"
-                    f"score={jev_score.score:.4f};"
-                    f"source={jev_score.evidence_class}"
-                ),
-            )
-        else:
-            fb_vote = "PROMOTE" if jev_score.score >= 0.5 else "DEFER"
-            jev_voter = VoterRecord(
-                voter_id="deterministic_fallback",
-                pre_vote=fb_vote,
-                pre_confidence=max(0.5, min(0.95, jev_score.score)),
-                post_vote=fb_vote,
-                post_confidence=max(0.5, min(0.95, jev_score.score)),
-                model_family="deterministic_fallback",
-                rationale=(
-                    f"deterministic_fallback_score={jev_score.score:.4f};"
-                    f"reason={jev_score.fallback_reason or jev_score.evidence_class}"
-                ),
-            )
-        voter_list = [
-            VoterRecord(
-                voter_id="evalue_gate_v2",
-                pre_vote=ev_vote,
-                pre_confidence=0.85 if ev_vote != "DEFER" else 0.55,
-                post_vote=ev_vote,
-                post_confidence=0.85 if ev_vote != "DEFER" else 0.55,
-                model_family="statistical_gate",
-                rationale=f"evalue_gate_v2={verdict_v2.decision.value}",
-            ),
-            VoterRecord(
-                voter_id="immutable_rails",
-                pre_vote="PROMOTE" if effective_rails_ok else "REJECT",
-                pre_confidence=0.95,
-                post_vote="PROMOTE" if effective_rails_ok else "REJECT",
-                post_confidence=0.95,
-                model_family="immutable_rails",
-                rationale=f"rails={rails_summary.passed}/{rails_summary.total}",
-            ),
-            jev_voter,
-        ]
-        if audit_ran:
-            contam_conf = max(
-                0.5, min(0.95, (1.0 - max_jaccard) if contamination_clean else max_jaccard)
-            )
-            voter_list.append(
-                VoterRecord(
-                    voter_id="contamination_auditor",
-                    pre_vote="PROMOTE" if contamination_clean else "REJECT",
-                    pre_confidence=contam_conf,
-                    post_vote="PROMOTE" if contamination_clean else "REJECT",
-                    post_confidence=contam_conf,
-                    model_family="contamination_auditor",
-                    rationale=f"release_seed={release_seed};max_jaccard={max_jaccard:.4f}",
-                )
-            )
-        voters = tuple(voter_list)
-        debiased = debias_communication_graph(voters)
-        apsm_report = evaluate_apsm_round(voters, outcome_choice=verdict)
-        cage_cal_rounds.append(
-            {
-                "candidate_id": outcome.candidate_id,
-                "debiased_winner": debiased.debiased_winner,
-                "sycophancy_alert": debiased.sycophancy_alert,
-                "effective_independent_voters": round(debiased.effective_independent_voters, 4),
-                "collective_utility": apsm_report.collective_utility,
-                "ipw_brier": round(apsm_report.ipw_brier.ipw_brier, 6),
-            }
-        )
-
-        pr_action = "skipped"
-        pr_url: str | None = None
-        staged_packet_path: str | None = None
-        receipt_id = f"evo-{uuid.uuid4().hex[:12]}"
-        ts = utc_now_iso()
-        mutation_op = f"gepa_dgm:{outcome.artifact_kind}"
-
-        if verdict == "PROMOTE":
-            packet_payload = {
-                "receipt_id": receipt_id,
-                "candidate_id": outcome.candidate_id,
-                "parent_id": outcome.parent_id,
-                "generation": outcome.generation,
-                "target_path": outcome.target_path,
-                "artifact_kind": outcome.artifact_kind,
-                "tier2_allowlisted": is_tier2_allowlisted(outcome.target_path),
-                "patch_sha256": outcome.patch_sha256,
-                "e_value": e_val,
-                "e_value_threshold": config.e_value_threshold,
-                "metric_deltas": deltas,
-                "jev_score": jev_score.to_dict(),
-                "timestamp_utc": ts,
-            }
-            packet_file = _stage_pr_packet(state_dir, packet_payload)
-            staged_packet_path = str(packet_file)
-            if config.open_pr and not config.dry_run:
-                opener = config.pr_opener if config.pr_opener is not None else _default_gh_pr_opener
-                prelim = EvolutionLedgerReceipt(
-                    schema_version=SCHEMA_VERSION,
-                    receipt_id=receipt_id,
-                    candidate_id=outcome.candidate_id,
-                    parent_id=outcome.parent_id,
-                    generation=outcome.generation,
-                    mutation_operator=mutation_op,
-                    verdict=verdict,
-                    e_value=e_val,
-                    e_value_threshold=config.e_value_threshold,
-                    immutable_rails_ok=effective_rails_ok,
-                    immutable_rails_passed=rails_summary.passed,
-                    immutable_rails_total=rails_summary.total,
-                    metric_deltas=deltas,
-                    cost_usd=cand_cost,
-                    target_path=outcome.target_path,
-                    artifact_kind=outcome.artifact_kind,
-                    patch_sha256=outcome.patch_sha256,
-                    jev_call_id=outcome.jev_call_id or jev_score.call_id,
-                    jev_evidence_class=jev_score.evidence_class,
-                    jev_model=jev_score.model,
-                    jev_pricing_basis=jev_score.pricing_basis,
-                    pr_action="opened",
-                    pr_url=None,
-                    staged_packet_path=staged_packet_path,
-                    reason=reason,
-                    timestamp_utc=ts,
-                )
-                pr_url = opener(prelim, packet_file)
-                pr_action = "opened" if pr_url else "staged_dry_run"
-            else:
-                pr_action = "staged_dry_run"
-
-        receipt = EvolutionLedgerReceipt(
-            schema_version=SCHEMA_VERSION,
-            receipt_id=receipt_id,
-            candidate_id=outcome.candidate_id,
-            parent_id=outcome.parent_id,
-            generation=outcome.generation,
-            mutation_operator=mutation_op,
-            verdict=verdict,
-            e_value=e_val,
-            e_value_threshold=config.e_value_threshold,
-            immutable_rails_ok=effective_rails_ok,
-            immutable_rails_passed=rails_summary.passed,
-            immutable_rails_total=rails_summary.total,
-            metric_deltas=deltas,
-            cost_usd=cand_cost,
-            target_path=outcome.target_path,
-            artifact_kind=outcome.artifact_kind,
-            patch_sha256=outcome.patch_sha256,
-            jev_call_id=outcome.jev_call_id or jev_score.call_id,
-            jev_evidence_class=jev_score.evidence_class,
-            jev_model=jev_score.model,
-            jev_pricing_basis=jev_score.pricing_basis,
-            pr_action=pr_action,
-            pr_url=pr_url,
-            staged_packet_path=staged_packet_path,
-            reason=reason,
-            timestamp_utc=ts,
-        )
+            archive.save(archive_path)
+        except Exception:
+            pass
+        cycle_state["status"] = "interrupted"
+        cycle_state["interrupted_utc"] = utc_now_iso()
+        cycle_state["error_type"] = type(exc).__name__
+        cycle_state["error"] = str(exc)
+        cycle_state["completed_receipt_ids"] = [r.receipt_id for r in receipts]
+        cycle_state["pending_content_keys"] = list(pending_content_keys)
+        cycle_state["promoted_count"] = promoted_count
+        cycle_state["rejected_count"] = rejected_count
+        cycle_state["deferred_count"] = deferred_count
+        cycle_state["auto_reverted_count"] = auto_reverted_count
+        cycle_state["total_cost_usd"] = round(total_cost_usd, 10)
+        atomic_write_json(cycle_state_path, cycle_state)
         append_jsonl_locked(
-            ledger_path,
-            receipt.to_dict(),
-            idempotency_key=f"evo:{receipt.receipt_id}",
+            recovery_log_path,
+            {"event": "cycle_interrupted", **cycle_state},
+            idempotency_key=f"interrupted:{cycle_id}",
         )
-        if downgraded_to_revert:
-            trigger_auto_revert(
-                receipt,
-                ledger_path=ledger_path,
-                negative_ledger_path=negative_ledger_path,
-                reason=reason,
-                auto_revert_hook=config.auto_revert_hook,
-            )
-        elif verdict in ("REJECT", "AUTO_REVERT"):
-            _record_negative_ledger_v2(
-                negative_ledger_path,
-                outcome=outcome,
-                daemon_verdict=verdict,
-                violation_type=violation_type,
-                reason=reason,
-                evidence={
-                    "immutable_rails_ok": effective_rails_ok,
-                    "contamination_clean": contamination_clean,
-                    "max_jaccard": round(max_jaccard, 6),
-                    "e_value": e_val,
-                },
-            )
-            if verdict == "AUTO_REVERT" and config.auto_revert_hook is not None:
-                config.auto_revert_hook(receipt)
-        receipts.append(receipt)
+        raise
 
     # Persist 4D MAP-Elites archive and compile subsystem summaries
     archive.save(archive_path)
+    cycle_state["status"] = "completed"
+    cycle_state["completed_utc"] = utc_now_iso()
+    cycle_state["completed_receipt_ids"] = [r.receipt_id for r in receipts]
+    cycle_state["pending_content_keys"] = []
+    cycle_state["promoted_count"] = promoted_count
+    cycle_state["rejected_count"] = rejected_count
+    cycle_state["deferred_count"] = deferred_count
+    cycle_state["auto_reverted_count"] = auto_reverted_count
+    cycle_state["total_cost_usd"] = round(total_cost_usd, 10)
+    atomic_write_json(cycle_state_path, cycle_state)
     map_elites_summary: dict[str, Any] = {
         "archive_path": str(archive_path),
         "stepping_stones_sampled": len(stepping_stones),
@@ -1853,6 +2180,7 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
         map_elites_summary=map_elites_summary,
         leaderboard_summary=leaderboard_summary,
         economics_summary=economics_summary,
+        recovered_cycle=recovered_cycle,
     )
 
 

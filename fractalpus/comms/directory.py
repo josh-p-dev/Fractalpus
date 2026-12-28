@@ -853,6 +853,8 @@ def rebind_logical_role(
     new_cid: str,
     *,
     old_cid: str | None = None,
+    slot: str | None = None,
+    parent_cid: str | None = None,
     ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Atomically rebind `role_key` to `new_cid`, migrating undrained envelopes and logging rotation."""
@@ -863,15 +865,29 @@ def rebind_logical_role(
     if not clean_new_cid:
         raise ValueError("new_cid must be non-empty")
 
+    clean_slot = (
+        redact_secret_text(str(slot).strip(), max_len=240)
+        if slot is not None and str(slot).strip()
+        else None
+    )
+    clean_parent_cid = (
+        redact_secret_text(str(parent_cid).strip(), max_len=240)
+        if parent_cid is not None and str(parent_cid).strip()
+        else None
+    )
+
     dir_path = _directory_path(ops_dir)
     prior_cid = ""
+    slot_source_keys: list[str] = []
     with _file_lock(_directory_lock_path(ops_dir)):
         directory = load_directory(ops_dir)
         existing = directory["entries"].get(clean_key)
         now = _utc_now_iso()
+        prior_slot = ""
 
         if isinstance(existing, dict):
             entry = dict(existing)
+            prior_slot = str(entry.get("slot") or "").strip()
             previous_cids = [str(c) for c in entry.get("previous_cids", []) if c]
             prior = str(entry.get("conversation_id") or "").strip()
             prior_cid = redact_secret_text(prior or str(old_cid or "").strip(), max_len=240)
@@ -881,6 +897,10 @@ def rebind_logical_role(
                     previous_cids.append(c)
             entry["role_key"] = clean_key
             entry["conversation_id"] = clean_new_cid
+            if clean_slot is not None:
+                entry["slot"] = clean_slot
+            if clean_parent_cid is not None:
+                entry["parent_cid"] = clean_parent_cid
             entry["previous_cids"] = previous_cids
             entry["rebound_at_utc"] = now
             entry["updated_at_utc"] = now
@@ -894,10 +914,10 @@ def rebind_logical_role(
             entry = {
                 "role_key": clean_key,
                 "conversation_id": clean_new_cid,
-                "slot": "",
+                "slot": clean_slot or "",
                 "role": "",
                 "level": "",
-                "parent_cid": "",
+                "parent_cid": clean_parent_cid or "",
                 "owned_globs": [],
                 "topics": [],
                 "previous_cids": previous_cids,
@@ -905,18 +925,75 @@ def rebind_logical_role(
                 "updated_at_utc": now,
             }
 
+        pending_migration_slots: list[str] = []
+        if isinstance(existing, dict):
+            raw_pending = existing.get("pending_migration_slots")
+            if isinstance(raw_pending, list):
+                pending_migration_slots = [str(s).strip() for s in raw_pending if str(s).strip()]
+
+        if prior_slot and clean_slot is not None and clean_slot != prior_slot:
+            if prior_slot not in pending_migration_slots:
+                pending_migration_slots.append(prior_slot)
+
+        def _slot_lane_keys(slot_val: str) -> list[str]:
+            # Always preserve the exact `@lane:{slot}` mapping used by resolution/draining.
+            exact = f"@lane:{slot_val}"
+            lower = exact.lower()
+            return [exact] if lower == exact else [exact, lower]
+
+        migrated_pending_slots: list[str] = []
+        remaining_pending_slots: list[str] = []
+        for cand_slot in pending_migration_slots:
+            cand_lower = cand_slot.lower()
+            cand_lane_lower = f"@lane:{cand_slot}".lower()
+            slot_shared = any(
+                other_key != clean_key
+                and isinstance(other_entry, dict)
+                and (
+                    str(other_entry.get("slot") or "").strip().lower() == cand_lower
+                    or str(other_key).strip().lower() == cand_lane_lower
+                )
+                for other_key, other_entry in directory["entries"].items()
+            )
+            if slot_shared:
+                continue
+            migrated_pending_slots.append(cand_slot)
+            remaining_pending_slots.append(cand_slot)
+            slot_source_keys.extend(_slot_lane_keys(cand_slot))
+
+        if remaining_pending_slots:
+            entry["pending_migration_slots"] = remaining_pending_slots
+        else:
+            entry.pop("pending_migration_slots", None)
+
         directory["entries"][clean_key] = entry
         directory["updated_at_utc"] = now
         _atomic_write_json(dir_path, directory)
 
-    # 2. Gather source keys (previous_cids + clean_key, excluding clean_new_cid)
+    # 2. Gather source keys (previous_cids + clean_key + uniquely owned prior slot(s)),
+    #    deduplicated by normalized inbox file path and excluding the destination inbox path.
+    dst_inbox = _inbox_file(clean_new_cid, ops_dir)
+    dst_cursor_path = _inbox_cursor_file(clean_new_cid, ops_dir)
+    dst_lock_path = _inbox_lock_file(clean_new_cid, ops_dir)
+
+    def _norm_path(p: Path) -> str:
+        try:
+            return os.path.normcase(str(p.resolve()))
+        except OSError:
+            return os.path.normcase(os.path.abspath(str(p)))
+
+    dst_norm = _norm_path(dst_inbox)
     source_keys: list[str] = []
-    seen_sources: set[str] = set()
-    for sk in [*previous_cids, clean_key]:
+    seen_source_paths: set[str] = {dst_norm}
+    for sk in [*previous_cids, clean_key, *slot_source_keys]:
         clean_sk = str(sk or "").strip()
-        if clean_sk and clean_sk != clean_new_cid and clean_sk not in seen_sources:
-            seen_sources.add(clean_sk)
-            source_keys.append(clean_sk)
+        if not clean_sk or clean_sk == clean_new_cid:
+            continue
+        sk_norm = _norm_path(_inbox_file(clean_sk, ops_dir))
+        if sk_norm in seen_source_paths:
+            continue
+        seen_source_paths.add(sk_norm)
+        source_keys.append(clean_sk)
 
     # Merge acked_idempotency_keys lineage from all source keys into new_cid's cursor
     inherited_acked: list[str] = []
@@ -926,85 +1003,115 @@ def rebind_logical_role(
     if inherited_acked:
         _merge_acked_keys_into_cursor(clean_new_cid, inherited_acked, ops_dir=ops_dir)
 
-    # 3. Atomically migrate undrained spooled envelopes from source keys into new_cid's inbox
-    #    Write into new_cid FIRST, THEN clear/unlink migrated source inbox files.
-    source_records_by_key: list[tuple[str, list[dict[str, Any]]]] = []
-    for sk in source_keys:
-        src_path = _inbox_file(sk, ops_dir)
-        if not src_path.is_file():
-            continue
-        with _file_lock(_inbox_lock_file(sk, ops_dir)):
-            recs = _read_jsonl_records(src_path)
-        if recs:
-            source_records_by_key.append((sk, recs))
+    # 3. Atomically migrate undrained spooled envelopes from source keys into new_cid's inbox.
+    #    Hold all involved inbox locks in deterministic sorted path order so concurrent appends
+    #    cannot land between snapshot and cleanup.
+    from contextlib import ExitStack
 
     migrated_count = 0
-    if source_records_by_key:
-        dst_inbox = _inbox_file(clean_new_cid, ops_dir)
-        dst_cursor_path = _inbox_cursor_file(clean_new_cid, ops_dir)
-        dst_inbox.parent.mkdir(parents=True, exist_ok=True)
-        with _file_lock(_inbox_lock_file(clean_new_cid, ops_dir)):
-            dst_cursor = _normalize_cursor(
-                _read_json_file(dst_cursor_path, default=None),
-                clean_new_cid,
-            )
-            dst_existing = _read_jsonl_records(dst_inbox)
-            existing_idems: set[str] = set(dst_cursor["acked_idempotency_keys"])
-            max_seq = int(dst_cursor["last_seq"])
-            for item in dst_existing:
-                try:
-                    item_seq = int(item.get("seq") or 0)
-                except (TypeError, ValueError):
-                    item_seq = 0
-                if item_seq > max_seq:
-                    max_seq = item_seq
-                idem = _extract_record_idem(item)
-                if idem:
-                    existing_idems.add(idem)
+    candidate_sources: list[tuple[str, str, Path, Path]] = []
+    for sk in source_keys:
+        src_path = _inbox_file(sk, ops_dir)
+        if src_path.is_file():
+            candidate_sources.append((_norm_path(src_path), sk, src_path, _inbox_lock_file(sk, ops_dir)))
 
-            lines_to_append: list[bytes] = []
-            for _sk, recs in source_records_by_key:
-                for rec in recs:
-                    idem = _extract_record_idem(rec)
-                    if idem and idem in existing_idems:
-                        continue
+    if candidate_sources:
+        lock_targets = sorted(
+            [(_norm_path(dst_lock_path), dst_lock_path), *[(_norm_path(lp), lp) for _, _, _, lp in candidate_sources]],
+            key=lambda item: item[0],
+        )
+        seen_lock_paths: set[str] = set()
+        with ExitStack() as stack:
+            for norm_lp, lp in lock_targets:
+                if norm_lp in seen_lock_paths:
+                    continue
+                seen_lock_paths.add(norm_lp)
+                stack.enter_context(_file_lock(lp))
+
+            source_records_by_path: list[tuple[Path, list[dict[str, Any]]]] = []
+            for _norm_sp, _sk, src_path, _lp in candidate_sources:
+                recs = _read_jsonl_records(src_path)
+                if recs:
+                    source_records_by_path.append((src_path, recs))
+
+            if source_records_by_path:
+                dst_inbox.parent.mkdir(parents=True, exist_ok=True)
+                dst_cursor = _normalize_cursor(
+                    _read_json_file(dst_cursor_path, default=None),
+                    clean_new_cid,
+                )
+                dst_existing = _read_jsonl_records(dst_inbox)
+                existing_idems: set[str] = set(dst_cursor["acked_idempotency_keys"])
+                max_seq = int(dst_cursor["last_seq"])
+                for item in dst_existing:
+                    try:
+                        item_seq = int(item.get("seq") or 0)
+                    except (TypeError, ValueError):
+                        item_seq = 0
+                    if item_seq > max_seq:
+                        max_seq = item_seq
+                    idem = _extract_record_idem(item)
                     if idem:
                         existing_idems.add(idem)
-                    max_seq += 1
-                    migrated_rec = dict(rec)
-                    migrated_rec["seq"] = max_seq
-                    migrated_rec["recipient_key"] = clean_new_cid
-                    migrated_rec["logical_key"] = clean_key
-                    lines_to_append.append(
-                        (json.dumps(redact_payload(migrated_rec), ensure_ascii=False) + "\n").encode("utf-8")
-                    )
-                    migrated_count += 1
 
-            if lines_to_append:
-                with open(dst_inbox, "ab") as fh:
-                    for line in lines_to_append:
-                        fh.write(line)
-                    fh.flush()
-                    try:
-                        os.fsync(fh.fileno())
-                    except OSError:
-                        pass
-                dst_cursor["last_seq"] = max_seq
-                dst_cursor["updated_at_utc"] = _utc_now_iso()
-                _atomic_write_json(dst_cursor_path, dst_cursor)
+                lines_to_append: list[bytes] = []
+                for _src_path, recs in source_records_by_path:
+                    for rec in recs:
+                        idem = _extract_record_idem(rec)
+                        if idem and idem in existing_idems:
+                            continue
+                        if idem:
+                            existing_idems.add(idem)
+                        max_seq += 1
+                        migrated_rec = dict(rec)
+                        migrated_rec["seq"] = max_seq
+                        migrated_rec["recipient_key"] = clean_new_cid
+                        migrated_rec["logical_key"] = clean_key
+                        lines_to_append.append(
+                            (json.dumps(redact_payload(migrated_rec), ensure_ascii=False) + "\n").encode("utf-8")
+                        )
+                        migrated_count += 1
 
-        # Clear/unlink migrated source inbox files AFTER writing to new_cid
-        for sk, _recs in source_records_by_key:
-            src_path = _inbox_file(sk, ops_dir)
-            if not src_path.is_file():
-                continue
-            with _file_lock(_inbox_lock_file(sk, ops_dir)):
-                if src_path.is_file():
-                    try:
-                        src_path.unlink()
-                    except OSError:
-                        with open(src_path, "wb") as fh:
-                            fh.truncate(0)
+                if lines_to_append:
+                    with open(dst_inbox, "ab") as fh:
+                        for line in lines_to_append:
+                            fh.write(line)
+                        fh.flush()
+                        try:
+                            os.fsync(fh.fileno())
+                        except OSError:
+                            pass
+                    dst_cursor["last_seq"] = max_seq
+                    dst_cursor["updated_at_utc"] = _utc_now_iso()
+                    _atomic_write_json(dst_cursor_path, dst_cursor)
+
+                # Clear/unlink migrated source inbox files WHILE still holding their locks
+                for src_path, _recs in source_records_by_path:
+                    if src_path.is_file():
+                        try:
+                            src_path.unlink()
+                        except OSError:
+                            with open(src_path, "wb") as fh:
+                                fh.truncate(0)
+
+    # Clear pending_migration_slots only after migration succeeded without exception.
+    if migrated_pending_slots:
+        with _file_lock(_directory_lock_path(ops_dir)):
+            directory = load_directory(ops_dir)
+            cur = directory["entries"].get(clean_key)
+            if isinstance(cur, dict):
+                cur_pending = [
+                    str(s).strip()
+                    for s in (cur.get("pending_migration_slots") or [])
+                    if str(s).strip() and str(s).strip() not in migrated_pending_slots
+                ]
+                if cur_pending:
+                    cur["pending_migration_slots"] = cur_pending
+                else:
+                    cur.pop("pending_migration_slots", None)
+                directory["entries"][clean_key] = cur
+                _atomic_write_json(dir_path, directory)
+                entry = dict(cur)
 
     # 4. Append monotonic redacted rotation journal entry
     journal_path = _rotation_journal_file(ops_dir)
@@ -1026,6 +1133,8 @@ def rebind_logical_role(
             "role_key": clean_key,
             "old_cid": prior_cid,
             "new_cid": clean_new_cid,
+            "slot": str(entry.get("slot") or ""),
+            "parent_cid": str(entry.get("parent_cid") or ""),
             "previous_cids": list(previous_cids),
             "rebound_at_utc": now,
             "migrated_count": migrated_count,
@@ -1449,7 +1558,7 @@ def _read_jsonl_records(path: Path) -> list[dict[str, Any]]:
         text = path.read_text(encoding="utf-8-sig")
     except OSError:
         return []
-    for line in text.splitlines():
+    for line in text.split("\n"):
         stripped = line.strip()
         if not stripped:
             continue

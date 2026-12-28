@@ -79,6 +79,84 @@ _PRIORITY_PERMUTATIONS: tuple[tuple[str, str, str], ...] = (
     ("p2", "p0", "p1"),
 )
 
+_SUBSYSTEM_KEYWORDS: tuple[str, ...] = (
+    "auth",
+    "billing",
+    "cli",
+    "database",
+    "frontend",
+    "api",
+    "telemetry",
+    "ci",
+    "scheduler",
+    "board",
+    "security",
+    "payments",
+    "infra",
+    "deploy",
+    "docs",
+    "mobile",
+    "search",
+    "notifications",
+    "storage",
+    "cache",
+)
+
+_SUBSYSTEM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (name, re.compile(rf"\b{re.escape(name)}\b")) for name in _SUBSYSTEM_KEYWORDS
+)
+
+_EXPLICIT_FILE_COUNT_RE: re.Pattern[str] = re.compile(
+    r"\b(?:edit|edits|editing|modify|modifies|modifying|change|changes|changing|"
+    r"touch|touches|touching|update|updates|updating|refactor|refactors|refactoring|"
+    r"across|affect|affects|affecting|spanning|scope\s*:)\s+(?P<qual>~|about|around|over|more\s+than|at\s+least|up\s+to)?\s*(?P<count>\d+)(?P<plus>\+)?\s+files?\b",
+    re.IGNORECASE,
+)
+_URL_RE: re.Pattern[str] = re.compile(r"https?://\S+", re.IGNORECASE)
+_FILE_PATH_RE: re.Pattern[str] = re.compile(r"[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,8}")
+_KNOWN_CODE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        "py",
+        "pyi",
+        "js",
+        "jsx",
+        "ts",
+        "tsx",
+        "mjs",
+        "cjs",
+        "rs",
+        "go",
+        "java",
+        "kt",
+        "c",
+        "h",
+        "cpp",
+        "hpp",
+        "cs",
+        "rb",
+        "php",
+        "swift",
+        "sql",
+        "sh",
+        "ps1",
+        "bat",
+        "json",
+        "yaml",
+        "yml",
+        "toml",
+        "ini",
+        "cfg",
+        "xml",
+        "html",
+        "css",
+        "scss",
+        "md",
+        "rst",
+        "txt",
+        "blood",
+    }
+)
+
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("openai_sk", re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b"), "[REDACTED_SECRET]"),
     ("google_aiza", re.compile(r"\bAIza[0-9A-Za-z_\-]{12,}\b"), "[REDACTED_SECRET]"),
@@ -161,7 +239,10 @@ class DedupCandidate:
     exact_title_match: bool
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        payload["title"] = _scrub_text(self.title)[0]
+        payload["url"] = _scrub_text(self.url)[0]
+        return payload
 
 
 @dataclass(frozen=True)
@@ -176,6 +257,8 @@ class DuplicateScreenResult:
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
+        if self.best_match is not None:
+            payload["best_match"] = self.best_match.to_dict()
         payload["scores"] = {str(k): v for k, v in self.scores.items()}
         return payload
 
@@ -188,6 +271,8 @@ class AtomicityPriorityResult:
     atomicity_probability: float
     gear_used: str
     error: str | None = None
+    split_recommended: bool = False
+    split_recommendation: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -283,9 +368,9 @@ def compute_dedup_candidates(
             num = int(raw_num)
         except (TypeError, ValueError):
             continue
-        ex_title = str(issue.get("title") or "")
-        ex_body = str(issue.get("body") or "")
-        ex_url = str(issue.get("url") or "")
+        ex_title = _scrub_text(str(issue.get("title") or ""))[0]
+        ex_body = _scrub_text(str(issue.get("body") or ""))[0]
+        ex_url = _scrub_text(str(issue.get("url") or ""))[0]
         exact = bool(norm_target and norm_target == _normalize_title(ex_title))
         ex_tokens = _tokenize(f"{ex_title} {ex_body}")
         if exact:
@@ -417,6 +502,9 @@ def gh_list_open_issues(
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch open issues via ``gh issue list`` (argv list, zero shell=True)."""
+    clean_repo = repo.strip() if isinstance(repo, str) else ""
+    if not clean_repo:
+        return []
     argv = [
         "gh",
         "issue",
@@ -427,9 +515,9 @@ def gh_list_open_issues(
         str(max(1, int(limit))),
         "--json",
         "number,title,body,url,labels",
+        "--repo",
+        clean_repo,
     ]
-    if repo:
-        argv.extend(["--repo", repo])
     exec_fn = runner or _default_subprocess_runner
     proc = exec_fn(argv)
     if proc.returncode != 0:
@@ -470,8 +558,9 @@ def gh_create_issue(
         "--body",
         scrubbed.body,
     ]
-    if repo:
-        argv.extend(["--repo", repo])
+    clean_repo = repo.strip() if isinstance(repo, str) else ""
+    if clean_repo:
+        argv.extend(["--repo", clean_repo])
     for lbl in clean_labels:
         argv.extend(["--label", lbl])
 
@@ -483,6 +572,18 @@ def gh_create_issue(
             "title": scrubbed.title,
             "body": scrubbed.body,
             "labels": clean_labels,
+            "redactions": list(scrubbed.redactions),
+        }
+
+    if not clean_repo:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "returncode": 2,
+            "url": "",
+            "number": None,
+            "stderr": "target GitHub repository is required for non-dry-run issue creation (pass repo='owner/name')",
+            "error": "repo_resolution_failed",
             "redactions": list(scrubbed.redactions),
         }
 
@@ -512,45 +613,178 @@ def gh_link_sub_issue(
     dry_run: bool = False,
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
-    """Link a child issue to a parent epic via ``gh`` argv list (zero shell=True)."""
+    """Link a child issue to a parent epic via native GitHub GraphQL ``addSubIssue``."""
     if epic_number <= 0 or child_number <= 0:
         raise ValueError("epic_number and child_number must be positive integers")
 
-    comment_body = (
-        f"<!-- fractalpus:relation kind=portfolio_child target=#{child_number} -->\n"
-        f"Linked sub-issue #{child_number} to epic #{epic_number}."
-    )
-    argv: list[str] = [
+    from fractalpus.board_cells import subissues as _subissues
+
+    preview_mut = _subissues.build_add_subissue_mutation("<parent_node_id>", "<child_node_id>")
+    preview_argv: list[str] = [
         "gh",
-        "issue",
-        "comment",
-        str(epic_number),
-        "--body",
-        comment_body,
+        "api",
+        "graphql",
+        "-H",
+        "GraphQL-Features: sub_issues",
+        "-f",
+        f"query={preview_mut['query']}",
     ]
-    if repo:
-        argv.extend(["--repo", repo])
 
     if dry_run:
         return {
             "ok": True,
             "dry_run": True,
+            "method": "native_addSubIssue",
             "epic_number": epic_number,
             "child_number": child_number,
-            "argv": argv,
+            "argv": preview_argv,
         }
 
-    exec_fn = runner or _default_subprocess_runner
-    proc = exec_fn(argv)
-    return {
-        "ok": proc.returncode == 0,
-        "dry_run": False,
-        "epic_number": epic_number,
-        "child_number": child_number,
-        "returncode": proc.returncode,
-        "stdout": (proc.stdout or "").strip(),
-        "stderr": (proc.stderr or "").strip(),
-    }
+    if runner is not None:
+        clean_repo = repo.strip() if isinstance(repo, str) else ""
+        if not clean_repo:
+            return {
+                "ok": False,
+                "dry_run": False,
+                "method": "native_addSubIssue",
+                "epic_number": epic_number,
+                "child_number": child_number,
+                "returncode": 2,
+                "stdout": "",
+                "stderr": "target GitHub repository is required for non-dry-run sub-issue link (pass repo='owner/name')",
+                "error": "repo_resolution_failed",
+            }
+        # Resolve parent & child GraphQL node IDs and invoke addSubIssue through runner.
+        view_parent = ["gh", "issue", "view", str(epic_number), "--json", "id", "--repo", clean_repo]
+        view_child = ["gh", "issue", "view", str(child_number), "--json", "id", "--repo", clean_repo]
+        p_parent = runner(view_parent)
+        if p_parent.returncode != 0:
+            return {
+                "ok": False,
+                "dry_run": False,
+                "method": "native_addSubIssue",
+                "epic_number": epic_number,
+                "child_number": child_number,
+                "returncode": p_parent.returncode,
+                "stdout": (p_parent.stdout or "").strip(),
+                "stderr": (p_parent.stderr or "").strip(),
+            }
+        p_child = runner(view_child)
+        if p_child.returncode != 0:
+            return {
+                "ok": False,
+                "dry_run": False,
+                "method": "native_addSubIssue",
+                "epic_number": epic_number,
+                "child_number": child_number,
+                "returncode": p_child.returncode,
+                "stdout": (p_child.stdout or "").strip(),
+                "stderr": (p_child.stderr or "").strip(),
+            }
+        try:
+            parent_id = str(json.loads(p_parent.stdout or "{}").get("id") or "")
+            child_id = str(json.loads(p_child.stdout or "{}").get("id") or "")
+        except json.JSONDecodeError:
+            parent_id, child_id = "", ""
+        mut = _subissues.build_add_subissue_mutation(parent_id, child_id)
+        gql_argv = [
+            "gh",
+            "api",
+            "graphql",
+            "-H",
+            "GraphQL-Features: sub_issues",
+            "-f",
+            f"query={mut['query']}",
+            "-f",
+            f"parentId={parent_id}",
+            "-f",
+            f"childId={child_id}",
+        ]
+        proc = runner(gql_argv)
+        return {
+            "ok": proc.returncode == 0,
+            "dry_run": False,
+            "method": "native_addSubIssue",
+            "epic_number": epic_number,
+            "child_number": child_number,
+            "returncode": proc.returncode,
+            "stdout": (proc.stdout or "").strip(),
+            "stderr": (proc.stderr or "").strip(),
+        }
+
+    try:
+        resolved_repo = _subissues.resolve_repo(repo or "")
+        parent_node = _subissues._get_issue_node(resolved_repo, epic_number)
+        child_node = _subissues._get_issue_node(resolved_repo, child_number)
+        parent_node_id = str(parent_node["id"])
+        child_node_id = str(child_node["id"])
+        res = _subissues.link_subissue(
+            parent_node_id,
+            child_node_id,
+            epic_number=epic_number,
+            child_number=child_number,
+        )
+        linked = bool(res.get("linked", False) or res.get("ok", False) or res.get("status") in {"linked", "already_linked"})
+        if res.get("already_linked") or res.get("status") == "already_linked":
+            parent_num = res.get("parent_number")
+            raw_parent_id = res.get("parent_id")
+            parent_id = (
+                raw_parent_id.strip()
+                if isinstance(raw_parent_id, str) and raw_parent_id.strip()
+                else None
+            )
+            if parent_id is None and parent_num is None:
+                if hasattr(_subissues, "_fetch_child_parent_info"):
+                    try:
+                        parent_num, parent_id = _subissues._fetch_child_parent_info(
+                            parent_node_id,
+                            child_node_id,
+                        )
+                    except Exception:
+                        parent_num, parent_id = None, None
+                elif hasattr(_subissues, "_fetch_child_parent_number"):
+                    try:
+                        parent_num = _subissues._fetch_child_parent_number(
+                            parent_node_id,
+                            child_node_id,
+                        )
+                    except Exception:
+                        parent_num = None
+            normalized_parent_id = parent_node_id.strip()
+            if parent_id is not None and parent_id != normalized_parent_id:
+                return {
+                    "ok": False,
+                    "dry_run": False,
+                    "method": "native_addSubIssue",
+                    "epic_number": epic_number,
+                    "child_number": child_number,
+                    "error": (
+                        f"Issue #{child_number} already belongs to parent node {parent_id} "
+                        f"(requested parent node {normalized_parent_id}, #{epic_number})"
+                    ),
+                    "result": res,
+                }
+            if parent_num is not None and parent_num != epic_number:
+                linked = False
+            elif parent_id is None and parent_num is None:
+                linked = False
+        return {
+            "ok": linked,
+            "dry_run": False,
+            "method": "native_addSubIssue",
+            "epic_number": epic_number,
+            "child_number": child_number,
+            "result": res,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "method": "native_addSubIssue",
+            "epic_number": epic_number,
+            "child_number": child_number,
+            "error": str(exc),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -574,14 +808,44 @@ def _default_jev_ask_pack(
     )
 
 
+def _coerce_answers_mapping(obj: Any) -> dict[str, Any]:
+    if isinstance(obj, Mapping):
+        return dict(obj)
+    if isinstance(obj, Sequence) and not isinstance(obj, (str, bytes, bytearray)):
+        out: dict[str, Any] = {}
+        for item in obj:
+            if isinstance(item, Mapping):
+                key = item.get("id") or item.get("question_id") or item.get("key") or item.get("name")
+                if key:
+                    out[str(key)] = item
+        return out
+    return {}
+
+
 def _extract_jev_answers(raw_response: Any) -> dict[str, Any]:
     if isinstance(raw_response, Mapping):
-        if "answers" in raw_response and isinstance(raw_response["answers"], Mapping):
-            return dict(raw_response["answers"])
+        if "answers" in raw_response:
+            coerced = _coerce_answers_mapping(raw_response["answers"])
+            if coerced:
+                return coerced
         return dict(raw_response)
+    if isinstance(raw_response, Sequence) and not isinstance(raw_response, (str, bytes, bytearray)):
+        return _coerce_answers_mapping(raw_response)
+    answer = getattr(raw_response, "answer", None)
+    if isinstance(answer, Mapping):
+        if "answers" in answer:
+            coerced = _coerce_answers_mapping(answer["answers"])
+            if coerced:
+                return coerced
+        return dict(answer)
+    if isinstance(answer, Sequence) and not isinstance(answer, (str, bytes, bytearray)):
+        coerced = _coerce_answers_mapping(answer)
+        if coerced:
+            return coerced
     answers = getattr(raw_response, "answers", None)
-    if isinstance(answers, Mapping):
-        return dict(answers)
+    coerced = _coerce_answers_mapping(answers)
+    if coerced:
+        return coerced
     return {}
 
 
@@ -589,7 +853,7 @@ def _extract_noul_prob(entry: Any) -> float:
     if isinstance(entry, (int, float)):
         return max(0.0, min(1.0, float(entry)))
     if isinstance(entry, Mapping):
-        for key in ("probability", "prob", "yes_probability", "score", "p"):
+        for key in ("noul", "probability", "prob", "yes_probability", "score", "p", "value"):
             if key in entry and isinstance(entry[key], (int, float)):
                 return max(0.0, min(1.0, float(entry[key])))
     return 0.0
@@ -600,16 +864,31 @@ def _extract_choice_probs(entry: Any, options: Sequence[str]) -> dict[str, float
     if isinstance(entry, Mapping):
         probs = entry.get("probabilities") or entry.get("probs") or entry
         if isinstance(probs, Mapping):
+            lowered = {str(k).lower(): v for k, v in probs.items()}
             for opt in options:
-                val = probs.get(opt)
+                val = lowered.get(opt.lower())
                 if isinstance(val, (int, float)):
                     out[opt] = max(0.0, min(1.0, float(val)))
             if sum(out.values()) > 0:
                 return out
-        choice = entry.get("choice") or entry.get("value")
+        elif isinstance(probs, Sequence) and not isinstance(probs, (str, bytes, bytearray)):
+            if len(probs) == len(options):
+                for opt, val in zip(options, probs):
+                    if isinstance(val, (int, float)):
+                        out[opt] = max(0.0, min(1.0, float(val)))
+                if sum(out.values()) > 0:
+                    return out
+        choice = entry.get("choice") or entry.get("answer") or entry.get("value")
         if isinstance(choice, str) and choice.lower() in out:
             out[choice.lower()] = 1.0
             return out
+    elif isinstance(entry, Sequence) and not isinstance(entry, (str, bytes, bytearray)):
+        if len(entry) == len(options):
+            for opt, val in zip(options, entry):
+                if isinstance(val, (int, float)):
+                    out[opt] = max(0.0, min(1.0, float(val)))
+            if sum(out.values()) > 0:
+                return out
     elif isinstance(entry, str) and entry.lower() in out:
         out[entry.lower()] = 1.0
         return out
@@ -628,13 +907,26 @@ def screen_duplicates_jev(
     candidates: list[DedupCandidate] = []
     for item in top_open_issues:
         if isinstance(item, DedupCandidate):
-            candidates.append(item)
+            clean_title = _scrub_text(item.title)[0]
+            clean_url = _scrub_text(item.url)[0]
+            if clean_title != item.title or clean_url != item.url:
+                candidates.append(
+                    DedupCandidate(
+                        number=item.number,
+                        title=clean_title,
+                        url=clean_url,
+                        score=item.score,
+                        exact_title_match=item.exact_title_match,
+                    )
+                )
+            else:
+                candidates.append(item)
         else:
             candidates.append(
                 DedupCandidate(
                     number=int(item["number"]),
-                    title=str(item.get("title") or ""),
-                    url=str(item.get("url") or ""),
+                    title=_scrub_text(str(item.get("title") or ""))[0],
+                    url=_scrub_text(str(item.get("url") or ""))[0],
                     score=float(item.get("score", 0.0)),
                     exact_title_match=bool(item.get("exact_title_match", False)),
                 )
@@ -719,24 +1011,164 @@ def screen_duplicates_jev(
         )
 
 
+def _detect_bloat_signals(title: str, body: str) -> list[str]:
+    """Detect multi-subsystem breadth and >20-file scope bloat signals."""
+    raw = f"{title}\n{body}"
+    lowered = raw.lower()
+    signals: list[str] = [
+        name for name, pattern in _SUBSYSTEM_PATTERNS if pattern.search(lowered)
+    ]
+
+    def _match_exceeds_file_limit(match: re.Match[str]) -> bool:
+        count = int(match.group("count"))
+        qual = (match.group("qual") or "").strip().lower()
+        plus = match.group("plus") or ""
+        if plus or qual in {"over", "more than"} or qual.startswith("more "):
+            return count >= 20
+        return count > 20
+
+    has_large_file_count = any(
+        _match_exceeds_file_limit(match) for match in _EXPLICIT_FILE_COUNT_RE.finditer(lowered)
+    )
+    if not has_large_file_count:
+        distinct_files: set[str] = set()
+        raw_no_urls = _URL_RE.sub(" ", raw)
+        for match in _FILE_PATH_RE.finditer(raw_no_urls):
+            candidate = match.group(0).strip(".,;:()[]{}\"'`")
+            if not candidate or "://" in candidate:
+                continue
+            ext = candidate.rsplit(".", 1)[-1].lower()
+            has_slash = ("/" in candidate) or ("\\" in candidate)
+            if has_slash or ext in _KNOWN_CODE_EXTENSIONS:
+                norm_path = candidate.replace("\\", "/").lower()
+                distinct_files.add(norm_path)
+        if len(distinct_files) > 20:
+            has_large_file_count = True
+
+    if has_large_file_count:
+        signals.append("file_count>20")
+    return signals
+
+
+def build_split_recommendation(
+    title: str,
+    body: str,
+    *,
+    atomicity_probability: float,
+    priority: str,
+    detected_subsystems: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Build structured split guidance for non-atomic or bloated issues."""
+    del title, body
+    prob_rounded = round(float(atomicity_probability), 4)
+    subsystems = list(detected_subsystems)
+    if subsystems:
+        reason = (
+            f"Detected scope bloat signals ({', '.join(subsystems)}); "
+            f"atomicity probability is {prob_rounded:.4f}."
+        )
+    else:
+        reason = (
+            f"Atomicity probability ({prob_rounded:.4f}) is below 0.5; "
+            "issue appears too broad for a single atomic slice."
+        )
+    return {
+        "recommended": True,
+        "reason": reason,
+        "detected_subsystems": subsystems,
+        "suggested_action": (
+            "Split into smaller atomic sub-issues (<=20 files, single subsystem) "
+            "or plan via 'fractalpus gh-portal plan'."
+        ),
+        "atomicity_probability": prob_rounded,
+        "priority": priority,
+    }
+
+
+def _infer_priority_local(title: str, body: str) -> str:
+    combined = f"{title}\n{body}".lower()
+    if any(k in combined for k in ("p0", "critical", "blocker", "security", "outage", "data loss")):
+        return "p0"
+    if any(k in combined for k in ("p1", "bug", "regression", "broken", "urgent")):
+        return "p1"
+    return "p2"
+
+
+def _score_atomicity_and_priority_local(
+    title: str,
+    body: str,
+    *,
+    bloat_signals: Sequence[str],
+    gear_used: str,
+    error: str | None = None,
+) -> AtomicityPriorityResult:
+    combined = f"{title}\n{body}".lower()
+    prio = _infer_priority_local(title, body)
+    has_ac = any(k in combined for k in ("acceptance", "verify", "test", "criteria", "- [ ]"))
+    is_bloated = len(bloat_signals) >= 3 or "file_count>20" in bloat_signals
+    atom_prob = 0.25 if is_bloated else (0.85 if has_ac else 0.7)
+    is_atomic = atom_prob >= 0.5
+    split_recommended = not is_atomic
+    split_recommendation = (
+        build_split_recommendation(
+            title,
+            body,
+            atomicity_probability=atom_prob,
+            priority=prio,
+            detected_subsystems=bloat_signals,
+        )
+        if split_recommended
+        else None
+    )
+    return AtomicityPriorityResult(
+        priority=prio,
+        priority_probabilities={p: (1.0 if p == prio else 0.0) for p in _PRIORITY_CHOICES},
+        is_atomic=is_atomic,
+        atomicity_probability=atom_prob,
+        gear_used=gear_used,
+        error=error,
+        split_recommended=split_recommended,
+        split_recommendation=split_recommendation,
+    )
+
+
 def score_atomicity_and_priority_jev(
     title: str,
     body: str,
     *,
+    disjoint_files: Sequence[str] | None = None,
     jev_fn: Callable[[dict[str, Any], list[dict[str, Any]]], Any] | None = None,
+    dry_run: bool = False,
 ) -> AtomicityPriorityResult:
     """Single-request cyclic-permuted ``Choice`` priority + ``Noul`` atomicity (fail-open)."""
     scrubbed = scrub_issue_payload(title, body)
+    bloat_signals = list(_detect_bloat_signals(scrubbed.title, scrubbed.body))
+    file_count = len(disjoint_files) if disjoint_files is not None else 0
+    if file_count > 20 and "file_count>20" not in bloat_signals:
+        bloat_signals.append("file_count>20")
+    if dry_run:
+        return _score_atomicity_and_priority_local(
+            scrubbed.title,
+            scrubbed.body,
+            bloat_signals=bloat_signals,
+            gear_used="S0_dry_run",
+        )
     state: dict[str, Any] = {
         "task": "gh_portal_atomicity_priority",
         "title": scrubbed.title,
         "body": scrubbed.body[:2000],
+        "disjoint_file_count": file_count,
+    }
+    priority_criteria = {
+        "p0": "Critical blocker, outage, security issue, or data loss",
+        "p1": "Important bug, regression, or high-leverage work",
+        "p2": "Normal priority feature, hygiene, or backlog item",
     }
     questions: list[dict[str, Any]] = [
         {
             "id": f"priority_perm_{idx}",
             "type": "choice",
-            "options": list(perm),
+            "criteria": {opt: priority_criteria[opt] for opt in perm},
             "instructions": (
                 "Select the appropriate priority (p0=critical/blocker, p1=important, p2=normal/backlog) "
                 "for this GitHub issue."
@@ -770,33 +1202,42 @@ def score_atomicity_and_priority_jev(
             for opt, val in probs.items():
                 agg[opt] += val
         avg_probs = {opt: round(val / len(_PRIORITY_PERMUTATIONS), 4) for opt, val in agg.items()}
-        best_priority = max(_PRIORITY_CHOICES, key=lambda p: avg_probs[p])
+        if sum(avg_probs.values()) <= 0.0:
+            best_priority = _infer_priority_local(scrubbed.title, scrubbed.body)
+            avg_probs = {p: (1.0 if p == best_priority else 0.0) for p in _PRIORITY_CHOICES}
+        else:
+            best_priority = max(_PRIORITY_CHOICES, key=lambda p: avg_probs[p])
         atom_prob = round(_extract_noul_prob(answers.get("is_atomic")), 4)
+        if file_count > 20 or "file_count>20" in bloat_signals:
+            atom_prob = min(atom_prob, 0.25)
+        is_atomic = atom_prob >= 0.5
+        split_recommended = not is_atomic
+        split_recommendation = (
+            build_split_recommendation(
+                scrubbed.title,
+                scrubbed.body,
+                atomicity_probability=atom_prob,
+                priority=best_priority,
+                detected_subsystems=bloat_signals,
+            )
+            if split_recommended
+            else None
+        )
         return AtomicityPriorityResult(
             priority=best_priority,
             priority_probabilities=avg_probs,
-            is_atomic=atom_prob >= 0.5,
+            is_atomic=is_atomic,
             atomicity_probability=atom_prob,
             gear_used="S1_jev",
+            split_recommended=split_recommended,
+            split_recommendation=split_recommendation,
         )
     except Exception as exc:
         # Fail-open deterministic S0 heuristic
-        combined = f"{scrubbed.title}\n{scrubbed.body}".lower()
-        if any(k in combined for k in ("p0", "critical", "blocker", "security", "outage", "data loss")):
-            prio = "p0"
-        elif any(k in combined for k in ("p1", "bug", "regression", "broken", "urgent")):
-            prio = "p1"
-        else:
-            prio = "p2"
-        has_ac = any(
-            k in combined for k in ("acceptance", "verify", "test", "criteria", "- [ ]")
-        )
-        atom_prob = 0.75 if has_ac else 0.4
-        return AtomicityPriorityResult(
-            priority=prio,
-            priority_probabilities={p: (1.0 if p == prio else 0.0) for p in _PRIORITY_CHOICES},
-            is_atomic=atom_prob >= 0.5,
-            atomicity_probability=atom_prob,
+        return _score_atomicity_and_priority_local(
+            scrubbed.title,
+            scrubbed.body,
+            bloat_signals=bloat_signals,
             gear_used="S0_fallback",
             error=f"{type(exc).__name__}: {exc}",
         )
@@ -817,7 +1258,7 @@ def _call_openrouter_deepseek(
     active_client = client or OpenRouterClient(
         endpoint=OPENROUTER_API_URL,
         default_model=DEEPSEEK_OPENROUTER_MODEL,
-        cache_enabled=True,
+        cache_enabled=OPENROUTER_API_URL.startswith("https://openrouter.ai/"),
         daily_budget_usd=None,
         auto_provider_routing=True,
         fail_open=False,
@@ -856,7 +1297,7 @@ def _deterministic_fallback_plan(clean_intent: str) -> MegaEpicPlanV1:
             "- [ ] Implementation matches specification with deterministic tests.\n"
             "- [ ] Lint and hygiene checks pass.\n"
         ),
-        labels=("type:feature", "priority:P1", "level:L2", "status:ready", "gear:S0"),
+        labels=("type:feature", "priority:P1", "level:L2", "status:ready"),
         priority="p1",
         disjoint_files=(),
         gear_tag="S0",
@@ -922,7 +1363,7 @@ def plan_mega_epic(
         f"Allowed labels ONLY: {sorted(SAFE_LABEL_ALLOWLIST)}."
     )
     existing_summary = [
-        {"number": i.get("number"), "title": i.get("title")}
+        {"number": i.get("number"), "title": _scrub_text(str(i.get("title") or ""))[0]}
         for i in list(existing_issues)[:15]
     ]
     user_prompt = json.dumps(

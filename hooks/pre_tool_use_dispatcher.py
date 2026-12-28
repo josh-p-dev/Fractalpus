@@ -1348,7 +1348,12 @@ def _run_skills_mesh_pre_tool_use(
             or tool_input.get("file_path")
             or ""
         )
-        from fractalpus.skills_mesh import autonomic_dispatcher  # noqa: PLC0415
+        # Fail-open optional extension: check find_spec first so isolated stdlib-only
+        # invocations (python -I -S -B) return cleanly without raising ModuleNotFoundError
+        # or introducing any static fractalpus.* AST import.
+        if importlib.util.find_spec("fractalpus.skills_mesh.autonomic_dispatcher") is None:
+            return ""
+        autonomic_dispatcher = importlib.import_module("fractalpus.skills_mesh.autonomic_dispatcher")
 
         receipt = autonomic_dispatcher.dispatch_event(
             "PreToolUse",

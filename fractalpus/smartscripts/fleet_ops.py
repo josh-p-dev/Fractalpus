@@ -273,9 +273,6 @@ def _inspect_pr_ci_and_head(
         "already_merged": pr_state == "MERGED",
     }
 
-    if allow_merged and pr_state == "MERGED":
-        return None, head_ref_oid, meta
-
     if not head_ref_oid:
         return (
             {
@@ -302,6 +299,9 @@ def _inspect_pr_ci_and_head(
             "",
             meta,
         )
+
+    if allow_merged and pr_state == "MERGED":
+        return None, head_ref_oid, meta
 
     rollup = payload.get("statusCheckRollup")
     if not isinstance(rollup, list):
@@ -550,7 +550,7 @@ def _fleet_merge_squash_and_pull(
     planned = [
         f"gh pr merge {pr_number} --squash",
         f"git checkout {base_branch}",
-        "git pull --ff-only",
+        f"git pull --ff-only origin {base_branch}",
     ]
     if dry_run:
         return {
@@ -561,8 +561,11 @@ def _fleet_merge_squash_and_pull(
             "planned_actions": planned,
         }
 
+    # For real PR merges (pr_number > 0), expected_head_sha is the PR's headRefOid
+    # (verified strictly by _inspect_pr_ci_and_head below and on linked worktrees),
+    # not the local repo_root checkout HEAD (typically `main`).
     expected = expected_head_sha.strip()
-    if expected:
+    if expected and pr_number <= 0:
         rc_local, out_local, err_local = _run_cmd(["git", "rev-parse", "HEAD"], cwd=root)
         if rc_local != 0 or not out_local.strip():
             return {
@@ -645,10 +648,25 @@ def _fleet_merge_squash_and_pull(
                         vdata = json.loads(out_v)
                         if isinstance(vdata, dict):
                             confirmed_merged = str(vdata.get("state") or "").strip().upper() == "MERGED"
+                            v_head_oid = str(vdata.get("headRefOid") or "").strip()
                             if not head_ref_name:
                                 head_ref_name = str(vdata.get("headRefName") or "").strip()
                             if not expected_wt_sha:
-                                expected_wt_sha = str(vdata.get("headRefOid") or "").strip()
+                                expected_wt_sha = v_head_oid
+                            recovery_expected_sha = expected or resolved_head_sha
+                            if confirmed_merged and recovery_expected_sha:
+                                if not v_head_oid:
+                                    return {
+                                        "exit_code": 1,
+                                        "error": "missing headRefOid in gh pr view response during merge recovery",
+                                        "dry_run": False,
+                                    }
+                                if v_head_oid.lower() != recovery_expected_sha.lower():
+                                    return {
+                                        "exit_code": 1,
+                                        "error": f"headRefOid_mismatch: expected {recovery_expected_sha}, got {v_head_oid}",
+                                        "dry_run": False,
+                                    }
                     except json.JSONDecodeError:
                         confirmed_merged = False
                 if confirmed_merged:
@@ -684,7 +702,9 @@ def _fleet_merge_squash_and_pull(
     if rc_co != 0:
         return {"exit_code": rc_co, "error": err_co or out_co, "dry_run": False}
 
-    rc_pull, out_pull, err_pull = _run_cmd(["git", "pull", "--ff-only"], cwd=root)
+    rc_pull, out_pull, err_pull = _run_cmd(
+        ["git", "pull", "--ff-only", "origin", base_branch], cwd=root
+    )
     if rc_pull != 0:
         return {"exit_code": rc_pull, "error": err_pull or out_pull, "dry_run": False}
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 import copy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -13,11 +15,13 @@ import json
 import os
 from pathlib import Path
 import platform
+import random
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 import zipfile
@@ -159,6 +163,162 @@ def validate_semver(version: str) -> str:
             f"Invalid semver '{version}': expected strict 'X.Y.Z' (e.g. '1.12.0')."
         )
     return version
+
+
+_RETRYABLE_WINDOWS_REPLACE_ERRORS = frozenset({5, 32})
+
+
+def _is_retryable_windows_replace_error(exc: OSError) -> bool:
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None:
+        return winerror in _RETRYABLE_WINDOWS_REPLACE_ERRORS
+    return isinstance(exc, PermissionError)
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == 259  # STILL_ACTIVE
+            return True
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _format_release_train_lock_holder(meta_path: Path) -> str:
+    """Return holder diagnostics including dead-PID stale lock detection."""
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            pid = data.get("pid", "unknown")
+            thread_id = data.get("thread_id", "unknown")
+            holder_caller = data.get("holder_caller", "unknown")
+            acquired = data.get("acquired_utc", "unknown")
+            stale_note = ""
+            if isinstance(pid, int) and not _pid_is_alive(pid):
+                stale_note = " [stale: dead_pid]"
+            return (
+                f"pid={pid}{stale_note}, thread_id={thread_id}, "
+                f"holder_caller={holder_caller}, acquired_utc={acquired}"
+            )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        pass
+    return "unknown"
+
+
+@contextmanager
+def release_train_lock(
+    ops_dir: Path,
+    *,
+    timeout_s: float = 15.0,
+    poll_interval_s: float = 0.1,
+    holder_caller: str | None = None,
+) -> Iterator[Path]:
+    """OS byte-0 lock on ``release_train.lock`` with structured holder metadata and zero fd leaks."""
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = ops_dir / "release_train.lock"
+    meta_path = ops_dir / "release_train.lock.meta"
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    sleep_step = max(0.005, float(poll_interval_s))
+    resolved_caller = (
+        str(holder_caller).strip()
+        if holder_caller
+        else f"release_train:{threading.current_thread().name}"
+    )
+    acquired = False
+
+    with lock_path.open("a+b") as lock:
+        fd = lock.fileno()
+        try:
+            os.set_inheritable(fd, False)
+        except OSError:
+            pass
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    lock.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    holder = _format_release_train_lock_holder(meta_path)
+                    raise OSError(
+                        f"release_train.lock unavailable in {ops_dir} "
+                        f"(held by {holder}), retry later"
+                    ) from exc
+                time.sleep(min(sleep_step, remaining))
+
+        try:
+            payload = json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "thread_id": threading.get_ident(),
+                    "holder_caller": resolved_caller,
+                    "acquired_utc": _utc_now_iso(),
+                }
+            )
+            tmp_meta = ops_dir / f"release_train.lock.meta.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                tmp_meta.write_text(payload, encoding="utf-8")
+                for attempt in range(8):
+                    try:
+                        os.replace(tmp_meta, meta_path)
+                        break
+                    except OSError as exc:
+                        if not _is_retryable_windows_replace_error(exc) or attempt >= 7:
+                            raise
+                        time.sleep(min(0.2, 0.01 * (2**attempt) * (0.5 + random.random())))
+            except OSError:
+                try:
+                    tmp_meta.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            yield lock_path
+        finally:
+            if acquired:
+                try:
+                    meta_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        lock.seek(0)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    if acquired:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -584,7 +744,7 @@ class ReleaseTrainController:
             return
         wt_str = str(self.worktree_path)
         remove_res = self._run_cmd(
-            ["git", "worktree", "remove", wt_str],
+            ["git", "worktree", "remove", "--force", wt_str],
             cwd=self.repo_root,
         )
         if remove_res.returncode != 0:
@@ -609,6 +769,61 @@ class ReleaseTrainController:
             )
         self.worktree_path = None
 
+    def _recover_abandoned_release_branch(self) -> None:
+        """Remove an abandoned automated release branch/worktree only when origin confirms tag absence."""
+        branch_ref = f"refs/heads/{self.release_branch}"
+        has_local = self._run_cmd(
+            ["git", "show-ref", "--verify", "--quiet", branch_ref],
+            cwd=self.repo_root,
+        )
+        if has_local.returncode != 0:
+            return
+        remote_tag = self._run_cmd(
+            ["git", "ls-remote", "--tags", "origin", f"refs/tags/{self.tag}"],
+            cwd=self.repo_root,
+        )
+        # Fail-closed: require a successful remote query confirming the tag does not exist.
+        if remote_tag.returncode != 0 or remote_tag.stdout.strip():
+            return
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        expected_prefix = f"fractalpus-rel-{self.config.version}-"
+        wt_list = self._run_cmd(
+            ["git", "worktree", "list", "--porcelain"],
+            cwd=self.repo_root,
+        )
+        found_managed_temp = False
+        if wt_list.returncode == 0 and wt_list.stdout:
+            current_wt: str | None = None
+            for line in wt_list.stdout.splitlines():
+                if line.startswith("worktree "):
+                    current_wt = line[len("worktree ") :].strip()
+                elif line.strip() == f"branch {branch_ref}" and current_wt:
+                    wt_path = Path(current_wt).resolve()
+                    is_managed_temp = (
+                        wt_path.parent == temp_root
+                        and wt_path.name.startswith(expected_prefix)
+                    )
+                    if not is_managed_temp:
+                        # Never delete a developer's own worktree.
+                        return
+                    found_managed_temp = True
+                    self._run_cmd(
+                        ["git", "worktree", "remove", "--force", current_wt],
+                        cwd=self.repo_root,
+                    )
+                    current_wt = None
+                elif not line.strip():
+                    current_wt = None
+        if not found_managed_temp:
+            # Require positive evidence of automated release-train ownership before deleting the branch.
+            return
+        self._run_cmd(["git", "worktree", "prune"], cwd=self.repo_root)
+        self._run_cmd(["git", "branch", "-D", self.release_branch], cwd=self.repo_root)
+        self._record_event(
+            "recover_abandoned_release_branch",
+            f"Recovered abandoned local branch {self.release_branch} (tag {self.tag} absent on origin)",
+        )
+
     def cut_branch(self) -> str:
         """Resolve base_ref and prepare an isolated release worktree without touching main."""
         validate_semver(self.config.version)
@@ -621,6 +836,8 @@ class ReleaseTrainController:
                 f"Failed to resolve base_ref '{self.config.base_ref}': {rev.stderr.strip()}"
             )
         self.commit_sha = rev.stdout.strip()
+        if not self.config.dry_run:
+            self._recover_abandoned_release_branch()
         wt_dir = Path(tempfile.mkdtemp(prefix=f"fractalpus-rel-{self.config.version}-"))
         if self.config.dry_run:
             cmd = ["git", "worktree", "add", "--detach", str(wt_dir), self.commit_sha]
@@ -732,6 +949,24 @@ class ReleaseTrainController:
                 raise RuntimeError(
                     f"sync_living_docs.py --write failed (rc={sync_res.returncode}): {detail}"
                 )
+            verify_res = self._run_cmd(
+                [
+                    sys.executable,
+                    "-B",
+                    str(living_docs_script),
+                    "--check",
+                    "--repo-root",
+                    str(root),
+                    "--expected-version",
+                    version,
+                ],
+                cwd=root,
+            )
+            if verify_res.returncode != 0:
+                detail = verify_res.stderr.strip() or verify_res.stdout.strip()
+                raise RuntimeError(
+                    f"sync_living_docs.py --check failed (rc={verify_res.returncode}): {detail}"
+                )
             living_docs_synced = True
 
         hygiene_script = root / "scripts" / "check_public_hygiene.py"
@@ -747,6 +982,7 @@ class ReleaseTrainController:
                     "--strict",
                 ],
                 cwd=root,
+                timeout=300.0,
             )
             if hygiene_res.returncode != 0:
                 detail = hygiene_res.stderr.strip() or hygiene_res.stdout.strip()

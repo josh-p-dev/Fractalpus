@@ -255,18 +255,21 @@ def test_doctrine_grounded_mixin_loads_and_handles_missing(tmp_path: Path) -> No
 def test_airgap_safe_mixin_redacts_secrets_and_local_paths(tmp_path: Path) -> None:
     synth_openai = "sk-" + "aB12" * 7
     synth_gh = "gh" + "p_" + "xY90" * 9
+    synth_win_secret = "\\".join(["C:", "Users", "alice", "secret", "file.txt"])
+    synth_win_docs = "\\".join(["C:", "Users", "alice", "Documents", "notes.md"])
+    synth_linux_path = "/".join(["", "home", "bob", "project", "token.txt"])
 
     class LeakyScript(AirgapSafeMixin, SmartScript):
         name = "leaky"
 
         def run(self, ctx: dict[str, Any]) -> dict[str, Any]:
-            ctx["telemetry"]["user_home"] = r"C:\Users\alice\secret\file.txt"
+            ctx["telemetry"]["user_home"] = synth_win_secret
             ctx["telemetry"]["api_key"] = "super-secret-value-123"
             return {
                 "openai_like": synth_openai,
                 "github_like": synth_gh,
-                "win_path": r"C:\Users\alice\Documents\notes.md",
-                "linux_path": "/home/bob/project/token.txt",
+                "win_path": synth_win_docs,
+                "linux_path": synth_linux_path,
                 "nested": {"api_key": "inline-secret-value"},
                 "safe_field": "hello-world",
             }

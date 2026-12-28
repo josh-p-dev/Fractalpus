@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -36,7 +38,12 @@ from fractalpus.mcp_server.live_state import (
 )
 
 
-def _init_temp_main_repo(repo_dir: Path, *, version: str = "5.2.0") -> str:
+def _init_temp_main_repo(
+    repo_dir: Path,
+    *,
+    version: str = "5.2.0",
+    with_real_hooks: bool = False,
+) -> str:
     """Create a minimal git repo on branch ``main`` with a committed HEAD SHA."""
     repo_dir.mkdir(parents=True, exist_ok=True)
     (repo_dir / "plugin.json").write_text(
@@ -47,6 +54,20 @@ def _init_temp_main_repo(repo_dir: Path, *, version: str = "5.2.0") -> str:
         f'[project]\nname = "fractalpus"\nversion = "{version}"\n',
         encoding="utf-8",
     )
+    if with_real_hooks:
+        src_root = Path(__file__).resolve().parent.parent
+        for dirname in ("hooks", "scripts"):
+            src_dir = src_root / dirname
+            if src_dir.is_dir():
+                shutil.copytree(
+                    src_dir,
+                    repo_dir / dirname,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+                )
+        for fname in ("fractalpus.config.json", "hooks.json"):
+            src_file = src_root / fname
+            if src_file.is_file():
+                shutil.copy2(src_file, repo_dir / fname)
     (repo_dir / ".ops").mkdir(parents=True, exist_ok=True)
     for args in (
         ["git", "init", "-b", "main"],
@@ -163,7 +184,7 @@ def test_mcp_live_state_monotonic_epoch_and_sha256_stamping(tmp_path: Path) -> N
         wheel_sha256="2" * 64,
     )
     assert ep1["upgrade_epoch"] == 1
-    assert len(ep1["upgrade_epoch_sha256"]) == 64
+    assert re.fullmatch(r"[0-9a-f]{64}", ep1["upgrade_epoch_sha256"]) is not None
 
     ep2 = stamp_upgrade_epoch(
         tmp_path,
@@ -304,23 +325,10 @@ def test_install_wheel_across_interpreters_parallel_runs(tmp_path: Path, monkeyp
 
 def test_run_local_self_upgrade_writes_receipt_epoch_and_replan_event(
     tmp_path: Path,
-    monkeypatch,
 ) -> None:
     repo = tmp_path / "repo"
     plugins_dir = tmp_path / "plugins"
-    head_sha = _init_temp_main_repo(repo, version="5.2.0")
-
-    monkeypatch.setattr(
-        "fractalpus.local_self_upgrade._verify_plugin_slot",
-        lambda *args, **kwargs: {
-            "ok": True,
-            "violations": [],
-            "canary_5of5_ok": True,
-            "isolation_results": [],
-            "native_deny_parity_ok": True,
-            "native_canary": {"ok": True},
-        },
-    )
+    head_sha = _init_temp_main_repo(repo, version="5.2.0", with_real_hooks=True)
 
     receipt = run_local_self_upgrade(
         repo,
@@ -331,11 +339,11 @@ def test_run_local_self_upgrade_writes_receipt_epoch_and_replan_event(
         process_lister=lambda: [],
         process_killer=lambda pid: True,
     )
-    assert receipt["ok"] is True
+    assert receipt["ok"] is True, f"upgrade failed: {receipt}"
     assert receipt["budget_seconds"] == DEFAULT_UPGRADE_BUDGET_SECONDS
     assert receipt["within_budget_180s"] is True
     assert receipt["observed_upgrade_epoch"] == 1
-    assert len(receipt["observed_upgrade_epoch_sha256"]) == 64
+    assert re.fullmatch(r"[0-9a-f]{64}", receipt["observed_upgrade_epoch_sha256"]) is not None
 
     act_path = repo / ".ops" / "live_release_activation_receipt.json"
     assert act_path.is_file()

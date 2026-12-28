@@ -273,9 +273,6 @@ def _inspect_pr_ci_and_head(
         "already_merged": pr_state == "MERGED",
     }
 
-    if allow_merged and pr_state == "MERGED":
-        return None, head_ref_oid, meta
-
     if not head_ref_oid:
         return (
             {
@@ -302,6 +299,9 @@ def _inspect_pr_ci_and_head(
             "",
             meta,
         )
+
+    if allow_merged and pr_state == "MERGED":
+        return None, head_ref_oid, meta
 
     rollup = payload.get("statusCheckRollup")
     if not isinstance(rollup, list):
@@ -648,10 +648,24 @@ def _fleet_merge_squash_and_pull(
                         vdata = json.loads(out_v)
                         if isinstance(vdata, dict):
                             confirmed_merged = str(vdata.get("state") or "").strip().upper() == "MERGED"
+                            v_head_oid = str(vdata.get("headRefOid") or "").strip()
                             if not head_ref_name:
                                 head_ref_name = str(vdata.get("headRefName") or "").strip()
                             if not expected_wt_sha:
-                                expected_wt_sha = str(vdata.get("headRefOid") or "").strip()
+                                expected_wt_sha = v_head_oid
+                            if confirmed_merged and expected:
+                                if not v_head_oid:
+                                    return {
+                                        "exit_code": 1,
+                                        "error": "missing headRefOid in gh pr view response during merge recovery",
+                                        "dry_run": False,
+                                    }
+                                if v_head_oid.lower() != expected.lower():
+                                    return {
+                                        "exit_code": 1,
+                                        "error": f"headRefOid_mismatch: expected {expected}, got {v_head_oid}",
+                                        "dry_run": False,
+                                    }
                     except json.JSONDecodeError:
                         confirmed_merged = False
                 if confirmed_merged:

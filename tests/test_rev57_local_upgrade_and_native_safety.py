@@ -241,21 +241,36 @@ def test_buggy_allow_all_native_binary_cannot_bypass_bucket_a_safety(
             }
         )
         assert _is_deny(resp), f"Allow-all native binary bypassed safety for {tool_name} {args}: {resp}"
+        assert set(resp.keys()) <= {"decision", "reason", "permissionOverrides", "overwrite"}
 
     # Denied calls must NOT prematurely drain the urgent inbox.
     assert (inbox_dir / f"{cid}.jsonl").is_file()
     assert "must not drain on denied call" in (inbox_dir / f"{cid}.jsonl").read_text(encoding="utf-8")
 
-    # Benign command with native allow succeeds AND merges urgent inbox.
+    # Benign command with native allow succeeds AND merges urgent inbox (Codex carries additionalContext).
     benign = pre_disp.dispatch_pre_tool_use(
+        {
+            "hook_event_name": "PreToolUse",
+            "codex": True,
+            "session_id": cid,
+            "cwd": str(tmp_path),
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hello"},
+        }
+    )
+    assert not _is_deny(benign)
+    assert "must not drain on denied call" in str(benign.get("additionalContext") or "")
+
+    # Antigravity benign allow strictly conforms to protojson PreToolUseHookResult keys.
+    ag_benign = pre_disp.dispatch_pre_tool_use(
         {
             "conversationId": cid,
             "cwd": str(tmp_path),
             "toolCall": {"name": "run_command", "args": {"CommandLine": "echo hello"}},
         }
     )
-    assert not _is_deny(benign)
-    assert "must not drain on denied call" in str(benign.get("additionalContext") or "")
+    assert not _is_deny(ag_benign)
+    assert set(ag_benign.keys()) <= {"decision", "reason", "permissionOverrides", "overwrite"}
 
 
 def test_native_deny_blocks_immediately_fail_closed(

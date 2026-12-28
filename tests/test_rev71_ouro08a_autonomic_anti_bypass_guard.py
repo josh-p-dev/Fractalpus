@@ -557,7 +557,8 @@ def test_scenario6_legitimate_tracked_edits_and_harmless_python_c_allowed(
     full_payload = {"cwd": str(REPO_ROOT), **payload}
     resp = pre_tool_use_dispatcher.dispatch_pre_tool_use(full_payload)
     assert not _is_deny(resp), f"Legitimate call was denied: {resp}"
-    assert "[NATIVE-S0-OK]" in _response_text(resp)
+    assert resp.get("decision") == "allow"
+    assert set(resp.keys()) <= {"decision", "reason", "permissionOverrides", "overwrite"}
 
 
 def test_scenario6_partial_edit_and_apply_patch_syntaxerror_fallback_on_scratch_denied(
@@ -789,6 +790,7 @@ def test_scenario8_pure_python_fallback_single_invocation(
         allow_native=allow_native,
     )
     assert _is_deny(deny_organ)
+    assert set(deny_organ.keys()) <= {"decision", "reason", "permissionOverrides", "overwrite"}
     assert "fractalpus podcast" in _response_text(deny_organ).lower()
 
     # Deny raw HTTP bypass
@@ -804,6 +806,7 @@ def test_scenario8_pure_python_fallback_single_invocation(
         allow_native=allow_native,
     )
     assert _is_deny(deny_http)
+    assert set(deny_http.keys()) <= {"decision", "reason", "permissionOverrides", "overwrite"}
     assert "openrouterclient" in _response_text(deny_http).lower()
 
     # Valid escape hatch logs EXACTLY 1 JSONL row (zero double-invocation)
@@ -825,7 +828,7 @@ def test_scenario8_pure_python_fallback_single_invocation(
         allow_native=allow_native,
     )
     assert not _is_deny(allow_escape)
-    assert "[AUTONOMIC-ORGAN-ESCAPE-LOGGED]" in _response_text(allow_escape)
+    assert set(allow_escape.keys()) <= {"decision", "reason", "permissionOverrides", "overwrite"}
     rows = _read_jsonl(gaps_file)
     assert len(rows) == 1, f"Expected exactly 1 JSONL log line, got {len(rows)}: {rows}"
 

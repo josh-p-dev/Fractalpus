@@ -13,7 +13,11 @@ from typing import Any
 import wave
 
 import pytest
-import yaml
+
+try:
+    import yaml  # type: ignore[import-untyped]
+except ImportError:
+    yaml = None
 
 from fractalpus.podcast import pipeline as podcast_pipeline
 from fractalpus.podcast.pipeline import PEAK_CEILING, TARGET_RMS, render_episode
@@ -124,11 +128,93 @@ def _build_batch_writer(
     return _writer
 
 
+def _unquote_yaml_scalar(value: str) -> str:
+    stripped = value.strip()
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in {"'", '"'}:
+        return stripped[1:-1]
+    return stripped
+
+
+def _parse_flow_list(raw: str) -> list[str]:
+    inner = raw.strip()[1:-1].strip()
+    if not inner:
+        return []
+    return [_unquote_yaml_scalar(part) for part in inner.split(",") if part.strip()]
+
+
+def _parse_on_block_stdlib(text: str) -> dict[str, Any]:
+    """Pure-stdlib YAML parser for a GitHub Actions top-level ``on:`` trigger mapping."""
+    lines = text.splitlines()
+    on_start: int | None = None
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not line[0].isspace() and stripped.startswith("on:"):
+            on_start = idx + 1
+            break
+    assert on_start is not None, "Workflow file missing top-level 'on:' block"
+
+    on_block: dict[str, Any] = {}
+    trigger_indent: int | None = None
+    current_trigger: str | None = None
+    sub_indent: int | None = None
+    current_subkey: str | None = None
+
+    for line in lines[on_start:]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0:
+            break
+        if trigger_indent is None or indent <= trigger_indent:
+            trigger_indent = indent
+            key, _, rest = stripped.partition(":")
+            current_trigger = _unquote_yaml_scalar(key)
+            val = rest.strip()
+            on_block[current_trigger] = _parse_flow_list(val) if val.startswith("[") else ({} if not val else _unquote_yaml_scalar(val))
+            sub_indent = None
+            current_subkey = None
+            continue
+        if current_trigger is None:
+            continue
+        if stripped.startswith("- "):
+            item = _unquote_yaml_scalar(stripped[2:])
+            target = on_block[current_trigger]
+            if current_subkey is not None and isinstance(target, dict):
+                target.setdefault(current_subkey, []).append(item)
+            elif isinstance(target, list):
+                target.append(item)
+            else:
+                on_block[current_trigger] = [item]
+            continue
+        if sub_indent is None or indent <= sub_indent:
+            sub_indent = indent
+            key, _, rest = stripped.partition(":")
+            current_subkey = _unquote_yaml_scalar(key)
+            val = rest.strip()
+            if not isinstance(on_block[current_trigger], dict):
+                on_block[current_trigger] = {}
+            on_block[current_trigger][current_subkey] = (
+                _parse_flow_list(val) if val.startswith("[") else ([] if not val else _unquote_yaml_scalar(val))
+            )
+    return on_block
+
+
+def _load_workflow_on_block(workflow_path: Path) -> dict[str, Any]:
+    text = workflow_path.read_text(encoding="utf-8")
+    if yaml is not None:
+        parsed = yaml.safe_load(text)
+        assert isinstance(parsed, dict)
+        on_block = parsed.get("on") if "on" in parsed else parsed.get(True)
+        assert isinstance(on_block, dict)
+        return on_block
+    return _parse_on_block_stdlib(text)
+
+
 def _load_push_filter(workflow_path: Path) -> dict[str, Any]:
-    parsed = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
-    assert isinstance(parsed, dict)
-    on_block = parsed.get("on") if "on" in parsed else parsed.get(True)
-    assert isinstance(on_block, dict)
+    on_block = _load_workflow_on_block(workflow_path)
     push_cfg = on_block.get("push")
     assert isinstance(push_cfg, dict)
     return push_cfg
@@ -372,7 +458,6 @@ def test_ci_workflow_excludes_release_tags_while_release_workflow_owns_them() ->
 
     # Main branch pushes and pull_request triggers remain intact on ci.yml.
     assert _push_trigger_matches_branch(ci_push, "main") is True
-    ci_parsed = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
-    ci_on = ci_parsed.get("on") if "on" in ci_parsed else ci_parsed.get(True)
+    ci_on = _load_workflow_on_block(ci_path)
     assert isinstance(ci_on, dict)
     assert any(trigger == "pull_request" for trigger in ci_on)

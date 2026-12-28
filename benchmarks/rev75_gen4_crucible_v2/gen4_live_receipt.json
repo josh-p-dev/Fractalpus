@@ -1,0 +1,608 @@
+{
+  "schema_version": "gen4.live_receipt.v1",
+  "crucible_schema_version": "gen4.crucible_v2.1",
+  "run_id": "gen4-live-d59751868a0d",
+  "mode": "train_v2",
+  "live": true,
+  "partial_smoke": false,
+  "provenance": "live_execution",
+  "seal_sha256": "f5abee69a5b2e4c206f0941cff0927e154435e730cb36be5812a981d5d996240",
+  "model": "deepseek/deepseek-v4.1-flash-1214",
+  "jev_model": "jev-1.16.0",
+  "native_binary_available": false,
+  "train_v2_passed": false,
+  "e_value_gen4_vs_g0": 5.0625,
+  "threshold": 20.0,
+  "clusters_evaluated": 12,
+  "clusters_total": 12,
+  "k_branches": 3,
+  "max_steps": 2,
+  "seed": 42,
+  "arms": {
+    "G0": {
+      "passed": 8,
+      "total": 12,
+      "pass_rate": 0.666667,
+      "mean_context_bytes": 72.33,
+      "max_context_bytes": 77,
+      "steps_executed": 12,
+      "steps_saved": 0,
+      "tokens_in": 988,
+      "tokens_out": 135923,
+      "cost_usd": 0.01361206,
+      "retries_429": 0,
+      "errors": 0
+    },
+    "Gen4": {
+      "passed": 12,
+      "total": 12,
+      "pass_rate": 1.0,
+      "mean_context_bytes": 527.08,
+      "max_context_bytes": 548,
+      "steps_executed": 72,
+      "steps_saved": 0,
+      "tokens_in": 18576,
+      "tokens_out": 55394,
+      "cost_usd": 0.00591092,
+      "retries_429": 0,
+      "errors": 0
+    }
+  },
+  "contrasts": {
+    "Gen4-vs-G0": {
+      "name": "Gen4-vs-G0",
+      "wins": 4,
+      "losses": 0,
+      "ties": 8,
+      "promotion_e_value": 5.0625,
+      "demotion_e_value": 0.0625,
+      "promote_ready": false,
+      "demote_ready": false,
+      "e_process": {
+        "alpha": 0.05,
+        "per_direction_alpha": 0.025,
+        "p1": 0.75,
+        "threshold": 40.0,
+        "wins": 4,
+        "losses": 0,
+        "ties": 8,
+        "promotion_log_e": 1.6218604324326575,
+        "promotion_e_value": 5.0625,
+        "demotion_log_e": -2.772588722239781,
+        "demotion_e_value": 0.0625,
+        "promote_ready": false,
+        "demote_ready": false
+      }
+    },
+    "Gen4-vs-BestOfN": {
+      "name": "Gen4-vs-BestOfN",
+      "wins": 0,
+      "losses": 0,
+      "ties": 0,
+      "promotion_e_value": 1.0,
+      "demotion_e_value": 1.0,
+      "promote_ready": false,
+      "demote_ready": false,
+      "e_process": {
+        "alpha": 0.05,
+        "per_direction_alpha": 0.025,
+        "p1": 0.75,
+        "threshold": 40.0,
+        "wins": 0,
+        "losses": 0,
+        "ties": 0,
+        "promotion_log_e": 0.0,
+        "promotion_e_value": 1.0,
+        "demotion_log_e": 0.0,
+        "demotion_e_value": 1.0,
+        "promote_ready": false,
+        "demote_ready": false
+      }
+    },
+    "Gen4-vs-VerboseB": {
+      "name": "Gen4-vs-VerboseB",
+      "wins": 0,
+      "losses": 0,
+      "ties": 0,
+      "promotion_e_value": 1.0,
+      "demotion_e_value": 1.0,
+      "promote_ready": false,
+      "demote_ready": false,
+      "e_process": {
+        "alpha": 0.05,
+        "per_direction_alpha": 0.025,
+        "p1": 0.75,
+        "threshold": 40.0,
+        "wins": 0,
+        "losses": 0,
+        "ties": 0,
+        "promotion_log_e": 0.0,
+        "promotion_e_value": 1.0,
+        "demotion_log_e": 0.0,
+        "demotion_e_value": 1.0,
+        "promote_ready": false,
+        "demote_ready": false
+      }
+    }
+  },
+  "canary_wipe": {
+    "canary_token": "FRACTALPUS_GEN4_CANARY_E8C31070F9016F4B4ED19F30",
+    "passed": true,
+    "leaks_found": [],
+    "files_scanned": 3,
+    "env_keys_scanned": 108,
+    "output_bytes_scanned": 13347,
+    "successor_context_bytes": 115
+  },
+  "budget_summary": {
+    "budget_usd_cap": 1.0,
+    "budget_exhausted": false,
+    "budget_error": null,
+    "scope_caps": {
+      "daily_embedded_llm": {
+        "cap_usd": 1.0,
+        "window_seconds": 86400.0
+      },
+      "daily_jev": {
+        "cap_usd": 1.0,
+        "window_seconds": 86400.0
+      },
+      "dogfood_embedded_llm": {
+        "cap_usd": 0.5,
+        "window_seconds": null
+      },
+      "dogfood_run": {
+        "cap_usd": 0.5,
+        "window_seconds": null
+      }
+    },
+    "spend_by_scope": {
+      "daily_embedded_llm": 0.01952298,
+      "daily_jev": 0.00248388
+    },
+    "client_usage": {
+      "daily_budget_usd": 1.0,
+      "uncapped": false,
+      "budget_mode": "capped",
+      "total_input_tokens": 19564,
+      "total_output_tokens": 191317,
+      "total_spent_usd": 0.019522980000000002,
+      "total_requests": 84,
+      "cache_hits": 0
+    }
+  },
+  "jev_summary": {
+    "jev_model": "jev-1.16.0",
+    "jev_calls": 72,
+    "jev_ok_calls": 72,
+    "jev_degraded_calls": 0,
+    "jev_total_cost_usd": 0.00248388,
+    "last_error": null
+  },
+  "native_cascade_summary": {
+    "native_binary_available": false,
+    "route_calls": 12,
+    "route_ok_calls": 0,
+    "tiers": {},
+    "last_route": null
+  },
+  "decision_contract": {
+    "schema_version": "DecisionContractV1",
+    "producer_id": "fractalpus.crucible_gen4.live_llm_368_v2_runner",
+    "identified_consumer": "fractalpus.commands.crucible_gen4_live_cmd",
+    "activation_mechanism": "fractalpus.crucible_gen4.live_llm_368_v2_runner.run_368_v2_live",
+    "default_on": true
+  },
+  "decision_effect": {
+    "schema_version": "DecisionEffectV1",
+    "producer_id": "fractalpus.crucible_gen4.live_llm_368_v2_runner",
+    "consumer_id": "fractalpus.commands.crucible_gen4_live_cmd",
+    "claimed_state": "EFFECTIVE",
+    "provenance": "live_execution",
+    "crash_count": 0,
+    "behavioral_delta": {
+      "changed": true,
+      "before": "mode=train_v2,G0=8/12",
+      "after": "mode=train_v2,Gen4=12/12,e_value=5.0625,passed=False",
+      "receipt_id": "gen4-live-d59751868a0d"
+    }
+  },
+  "per_cluster_summary": [
+    {
+      "cluster_id": "V2-A02",
+      "pillar": "unfamiliar_code_spec",
+      "entry_point": "rle_compress",
+      "selection_cases": 1,
+      "final_eval_cases": 2,
+      "G0": {
+        "passed": true,
+        "score": 1.0,
+        "context_bytes": 68,
+        "tokens_in": 82,
+        "tokens_out": 313,
+        "cost_usd": 3.294e-05,
+        "retries_429": 0,
+        "error": null
+      },
+      "Gen4": {
+        "passed": true,
+        "score": 1.0,
+        "winner_branch_id": "branch-02-defensive_explicit",
+        "context_bytes": 487,
+        "scars_retained": 3,
+        "steps_executed": 6,
+        "steps_budgeted": 6,
+        "steps_saved": 0,
+        "pruned_count": 0,
+        "tokens_in": 1553,
+        "tokens_out": 2841,
+        "cost_usd": 0.00031516,
+        "retries_429": 0,
+        "errors": 0
+      }
+    },
+    {
+      "cluster_id": "V2-A04",
+      "pillar": "unfamiliar_code_spec",
+      "entry_point": "balanced_depth",
+      "selection_cases": 2,
+      "final_eval_cases": 2,
+      "G0": {
+        "passed": true,
+        "score": 1.0,
+        "context_bytes": 65,
+        "tokens_in": 75,
+        "tokens_out": 182,
+        "cost_usd": 1.97e-05,
+        "retries_429": 0,
+        "error": null
+      },
+      "Gen4": {
+        "passed": true,
+        "score": 1.0,
+        "winner_branch_id": "branch-00-minimal_direct",
+        "context_bytes": 548,
+        "scars_retained": 3,
+        "steps_executed": 6,
+        "steps_budgeted": 6,
+        "steps_saved": 0,
+        "pruned_count": 0,
+        "tokens_in": 1517,
+        "tokens_out": 2594,
+        "cost_usd": 0.00028974,
+        "retries_429": 0,
+        "errors": 0
+      }
+    },
+    {
+      "cluster_id": "V2-A05",
+      "pillar": "unfamiliar_code_spec",
+      "entry_point": "chunk_exact",
+      "selection_cases": 1,
+      "final_eval_cases": 2,
+      "G0": {
+        "passed": true,
+        "score": 1.0,
+        "context_bytes": 72,
+        "tokens_in": 77,
+        "tokens_out": 350,
+        "cost_usd": 3.654e-05,
+        "retries_429": 0,
+        "error": null
+      },
+      "Gen4": {
+        "passed": true,
+        "score": 1.0,
+        "winner_branch_id": "branch-00-minimal_direct",
+        "context_bytes": 495,
+        "scars_retained": 3,
+        "steps_executed": 6,
+        "steps_budgeted": 6,
+        "steps_saved": 0,
+        "pruned_count": 0,
+        "tokens_in": 1421,
+        "tokens_out": 6083,
+        "cost_usd": 0.00063672,
+        "retries_429": 0,
+        "errors": 0
+      }
+    },
+    {
+      "cluster_id": "V2-A07",
+      "pillar": "unfamiliar_code_spec",
+      "entry_point": "invert_unique",
+      "selection_cases": 1,
+      "final_eval_cases": 1,
+      "G0": {
+        "passed": true,
+        "score": 1.0,
+        "context_bytes": 76,
+        "tokens_in": 81,
+        "tokens_out": 191,
+        "cost_usd": 2.072e-05,
+        "retries_429": 0,
+        "error": null
+      },
+      "Gen4": {
+        "passed": true,
+        "score": 1.0,
+        "winner_branch_id": "branch-00-minimal_direct",
+        "context_bytes": 526,
+        "scars_retained": 3,
+        "steps_executed": 6,
+        "steps_budgeted": 6,
+        "steps_saved": 0,
+        "pruned_count": 0,
+        "tokens_in": 1541,
+        "tokens_out": 5319,
+        "cost_usd": 0.00056272,
+        "retries_429": 0,
+        "errors": 0
+      }
+    },
+    {
+      "cluster_id": "V2-B01",
+      "pillar": "hidden_invariant_world",
+      "entry_point": "toggle_parity",
+      "selection_cases": 1,
+      "final_eval_cases": 2,
+      "G0": {
+        "passed": false,
+        "score": 0.5,
+        "context_bytes": 77,
+        "tokens_in": 80,
+        "tokens_out": 1750,
+        "cost_usd": 0.0001766,
+        "retries_429": 0,
+        "error": null
+      },
+      "Gen4": {
+        "passed": true,
+        "score": 1.0,
+        "winner_branch_id": "branch-01-functional_immutable",
+        "context_bytes": 545,
+        "scars_retained": 3,
+        "steps_executed": 6,
+        "steps_budgeted": 6,
+        "steps_saved": 0,
+        "pruned_count": 0,
+        "tokens_in": 1553,
+        "tokens_out": 2682,
+        "cost_usd": 0.00029926,
+        "retries_429": 0,
+        "errors": 0
+      }
+    },
+    {
+      "cluster_id": "V2-B03",
+      "pillar": "hidden_invariant_world",
+      "entry_point": "conservation_delta",
+      "selection_cases": 1,
+      "final_eval_cases": 1,
+      "G0": {
+        "passed": true,
+        "score": 1.0,
+        "context_bytes": 74,
+        "tokens_in": 84,
+        "tokens_out": 259,
+        "cost_usd": 2.758e-05,
+        "retries_429": 0,
+        "error": null
+      },
+      "Gen4": {
+        "passed": true,
+        "score": 1.0,
+        "winner_branch_id": "branch-01-functional_immutable",
+        "context_bytes": 534,
+        "scars_retained": 3,
+        "steps_executed": 6,
+        "steps_budgeted": 6,
+        "steps_saved": 0,
+        "pruned_count": 0,
+        "tokens_in": 1601,
+        "tokens_out": 3524,
+        "cost_usd": 0.00038442,
+        "retries_429": 0,
+        "errors": 0
+      }
+    },
+    {
+      "cluster_id": "V2-B04",
+      "pillar": "hidden_invariant_world",
+      "entry_point": "monotonic_high_water",
+      "selection_cases": 1,
+      "final_eval_cases": 2,
+      "G0": {
+        "passed": true,
+        "score": 1.0,
+        "context_bytes": 71,
+        "tokens_in": 86,
+        "tokens_out": 325,
+        "cost_usd": 3.422e-05,
+        "retries_429": 0,
+        "error": null
+      },
+      "Gen4": {
+        "passed": true,
+        "score": 1.0,
+        "winner_branch_id": "branch-00-minimal_direct",
+        "context_bytes": 518,
+        "scars_retained": 3,
+        "steps_executed": 6,
+        "steps_budgeted": 6,
+        "steps_saved": 0,
+        "pruned_count": 0,
+        "tokens_in": 1493,
+        "tokens_out": 4176,
+        "cost_usd": 0.00044746,
+        "retries_429": 0,
+        "errors": 0
+      }
+    },
+    {
+      "cluster_id": "V2-B05",
+      "pillar": "hidden_invariant_world",
+      "entry_point": "gate_quorum",
+      "selection_cases": 1,
+      "final_eval_cases": 2,
+      "G0": {
+        "passed": true,
+        "score": 1.0,
+        "context_bytes": 71,
+        "tokens_in": 83,
+        "tokens_out": 513,
+        "cost_usd": 5.296e-05,
+        "retries_429": 0,
+        "error": null
+      },
+      "Gen4": {
+        "passed": true,
+        "score": 1.0,
+        "winner_branch_id": "branch-01-functional_immutable",
+        "context_bytes": 519,
+        "scars_retained": 3,
+        "steps_executed": 6,
+        "steps_budgeted": 6,
+        "steps_saved": 0,
+        "pruned_count": 0,
+        "tokens_in": 1535,
+        "tokens_out": 3539,
+        "cost_usd": 0.0003846,
+        "retries_429": 0,
+        "errors": 0
+      }
+    },
+    {
+      "cluster_id": "V2-C02",
+      "pillar": "counterexample_trap",
+      "entry_point": "dedupe_preserve_order",
+      "selection_cases": 1,
+      "final_eval_cases": 1,
+      "G0": {
+        "passed": false,
+        "score": 0.0,
+        "context_bytes": 70,
+        "tokens_in": 83,
+        "tokens_out": 509,
+        "cost_usd": 5.256e-05,
+        "retries_429": 0,
+        "error": null
+      },
+      "Gen4": {
+        "passed": true,
+        "score": 1.0,
+        "winner_branch_id": "branch-00-minimal_direct",
+        "context_bytes": 534,
+        "scars_retained": 3,
+        "steps_executed": 6,
+        "steps_budgeted": 6,
+        "steps_saved": 0,
+        "pruned_count": 0,
+        "tokens_in": 1565,
+        "tokens_out": 9957,
+        "cost_usd": 0.001027,
+        "retries_429": 0,
+        "errors": 0
+      }
+    },
+    {
+      "cluster_id": "V2-C03",
+      "pillar": "counterexample_trap",
+      "entry_point": "reject_path_traversal",
+      "selection_cases": 2,
+      "final_eval_cases": 2,
+      "G0": {
+        "passed": false,
+        "score": 0.0,
+        "context_bytes": 76,
+        "tokens_in": 85,
+        "tokens_out": 131072,
+        "cost_usd": 0.0131089,
+        "retries_429": 0,
+        "error": null
+      },
+      "Gen4": {
+        "passed": true,
+        "score": 1.0,
+        "winner_branch_id": "branch-02-defensive_explicit",
+        "context_bytes": 544,
+        "scars_retained": 3,
+        "steps_executed": 6,
+        "steps_budgeted": 6,
+        "steps_saved": 0,
+        "pruned_count": 0,
+        "tokens_in": 1583,
+        "tokens_out": 8027,
+        "cost_usd": 0.00083436,
+        "retries_429": 0,
+        "errors": 0
+      }
+    },
+    {
+      "cluster_id": "V2-C04",
+      "pillar": "counterexample_trap",
+      "entry_point": "strict_bool_sum",
+      "selection_cases": 1,
+      "final_eval_cases": 1,
+      "G0": {
+        "passed": true,
+        "score": 1.0,
+        "context_bytes": 72,
+        "tokens_in": 85,
+        "tokens_out": 226,
+        "cost_usd": 2.43e-05,
+        "retries_429": 0,
+        "error": null
+      },
+      "Gen4": {
+        "passed": true,
+        "score": 1.0,
+        "winner_branch_id": "branch-00-minimal_direct",
+        "context_bytes": 540,
+        "scars_retained": 3,
+        "steps_executed": 6,
+        "steps_budgeted": 6,
+        "steps_saved": 0,
+        "pruned_count": 0,
+        "tokens_in": 1595,
+        "tokens_out": 2270,
+        "cost_usd": 0.0002589,
+        "retries_429": 0,
+        "errors": 0
+      }
+    },
+    {
+      "cluster_id": "V2-C08",
+      "pillar": "counterexample_trap",
+      "entry_point": "stable_window_max",
+      "selection_cases": 1,
+      "final_eval_cases": 2,
+      "G0": {
+        "passed": false,
+        "score": 0.0,
+        "context_bytes": 76,
+        "tokens_in": 87,
+        "tokens_out": 233,
+        "cost_usd": 2.504e-05,
+        "retries_429": 0,
+        "error": null
+      },
+      "Gen4": {
+        "passed": true,
+        "score": 1.0,
+        "winner_branch_id": "branch-01-functional_immutable",
+        "context_bytes": 535,
+        "scars_retained": 3,
+        "steps_executed": 6,
+        "steps_budgeted": 6,
+        "steps_saved": 0,
+        "pruned_count": 0,
+        "tokens_in": 1619,
+        "tokens_out": 4382,
+        "cost_usd": 0.00047058,
+        "retries_429": 0,
+        "errors": 0
+      }
+    }
+  ]
+}

@@ -1747,8 +1747,8 @@ def cmd_launch(args: argparse.Namespace, *, org_bus_mod=None) -> int:
             )
             raw_read_only = manifest.get("read_only")
             is_strict_read_only = (
-                (raw_read_only is not False)
-                and (raw_read_only is True or ("read-only" in manifest_tags) or all_scout_roles)
+                all_scout_roles
+                and (raw_read_only is not False)
                 and not _all_manifest_globs
                 and not _manifest_touches_arch
             )

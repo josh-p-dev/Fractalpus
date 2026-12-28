@@ -68,8 +68,8 @@ def test_antigravity_prefers_compact_transcript_and_skips_noisy_assistant_lines(
         {"role": "assistant", "content": "y" * 200_000},
         {"role": "user", "content": "Full-only variant should not be read when compact is untruncated.", "timestamp": "2026-12-28T01:00:00Z"},
     ]
-    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
     _write_jsonl(logs_dir / "transcript_full.jsonl", full_records)
+    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
 
     result = harvest_antigravity(repo, roots=[brain_root])
     assert result.matching_sessions == 1
@@ -423,8 +423,8 @@ def test_antigravity_hydration_rejects_mismatched_identity_field(
             identity_field: full_value,
         },
     ]
-    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
     _write_jsonl(logs_dir / "transcript_full.jsonl", full_records)
+    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
 
     result = harvest_antigravity(repo, roots=[brain_root])
     texts = {p.text for p in result.prompts}
@@ -690,8 +690,8 @@ def test_antigravity_hydration_rejects_substitution_without_shared_identity_fiel
             "content": "completely different beta",
         },
     ]
-    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
     _write_jsonl(logs_dir / "transcript_full.jsonl", full_records)
+    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
 
     result = harvest_antigravity(repo, roots=[brain_root])
     texts = {p.text for p in result.prompts}
@@ -727,8 +727,8 @@ def test_antigravity_hydration_rejects_empty_full_replacement_and_preserves_comp
             "timestamp": "2026-12-28T03:05:00Z",
         },
     ]
-    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
     _write_jsonl(logs_dir / "transcript_full.jsonl", full_records)
+    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
 
     result = harvest_antigravity(repo, roots=[brain_root])
     texts = {p.text for p in result.prompts}
@@ -927,14 +927,22 @@ def test_hydrate_lines_from_full_fails_closed_on_oserror(
 
 def test_cmd_launch_one_preserves_read_only_none_when_omitted(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import argparse
-    from fractalpus.bus import launch as launch_mod
+    from fractalpus.bus import launch as launch_mod, resolve_org_bus
 
     repo = tmp_path / "repo"
     repo.mkdir()
     brief = tmp_path / "brief.md"
     brief.write_text("Inspect repository.\n", encoding="utf-8")
+
+    ob = resolve_org_bus()
+
+    def _raise_rpc_boundary(**_kwargs: object) -> tuple[dict[str, str], str]:
+        raise RuntimeError("RPC_BOUNDARY_REACHED")
+
+    monkeypatch.setattr(ob, "create_full_conversation", _raise_rpc_boundary)
 
     six_paths = [f"fractalpus/m{i}.py" for i in range(6)]
     args = argparse.Namespace(
@@ -954,7 +962,7 @@ def test_cmd_launch_one_preserves_read_only_none_when_omitted(
         no_auto_overlay=True,
         no_central_index=True,
         ignore_disk_guard=True,
-        dry_run=True,
+        dry_run=False,
         slot="scout-1",
         title="Scout 1",
         project_id="",
@@ -971,12 +979,8 @@ def test_cmd_launch_one_preserves_read_only_none_when_omitted(
     )
     assert not hasattr(args, "read_only")
 
-    try:
-        rc = launch_mod.cmd_launch_one(args)
-    except Exception as exc:
-        assert "PLAN_CONTRACT_REQUIRED" not in str(exc), f"Unexpected gate block when read_only omitted: {exc}"
-    else:
-        assert rc == 0
+    with pytest.raises(RuntimeError, match="RPC_BOUNDARY_REACHED"):
+        launch_mod.cmd_launch_one(args)
 
     args.read_only = False
     with pytest.raises(RuntimeError, match="PLAN_CONTRACT_REQUIRED"):
@@ -1018,3 +1022,147 @@ def test_antigravity_falls_back_to_full_when_compact_has_only_non_human_records(
         p.text == "Fallback human prompt recovered from full transcript."
         for p in result.prompts
     )
+
+
+# ---------------------------------------------------------------------------
+# Astra P1 Audit Fixes: Regression Tests (Issue #3606)
+# ---------------------------------------------------------------------------
+
+
+def test_antigravity_untruncated_compact_rejects_foreign_workspace_in_full_transcript(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "target-repo"
+    foreign = tmp_path / "foreign-repo"
+    repo.mkdir()
+    foreign.mkdir()
+    brain_root = tmp_path / "brain"
+    session_dir = _make_session_dir(brain_root, "sess-untruncated-full-foreign")
+    logs_dir = session_dir / ".system_generated" / "logs"
+
+    full_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {"role": "user", "content": "Untruncated human prompt.", "timestamp": "2026-12-28T05:00:00Z"},
+        {"role": "system", "workspace_root": str(foreign)},
+    ]
+    compact_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {"role": "user", "content": "Untruncated human prompt.", "timestamp": "2026-12-28T05:00:00Z"},
+        {"role": "assistant", "content": "Done."},
+    ]
+    _write_jsonl(logs_dir / "transcript_full.jsonl", full_records)
+    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
+
+    result = harvest_antigravity(repo, roots=[brain_root])
+    assert result.matching_sessions == 0
+    assert result.skipped_other_repo_sessions == 1
+    assert not result.prompts
+
+
+def test_antigravity_stale_compact_uses_newer_full_transcript_turns(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "target-repo"
+    repo.mkdir()
+    brain_root = tmp_path / "brain"
+    session_dir = _make_session_dir(brain_root, "sess-stale-compact")
+    logs_dir = session_dir / ".system_generated" / "logs"
+
+    compact_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {"role": "user", "content": "First human turn.", "timestamp": "2026-12-28T05:01:00Z"},
+    ]
+    full_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {"role": "user", "content": "First human turn.", "timestamp": "2026-12-28T05:01:00Z"},
+        {"role": "user", "content": "Second newer human turn.", "timestamp": "2026-12-28T05:02:00Z"},
+    ]
+    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
+    _write_jsonl(logs_dir / "transcript_full.jsonl", full_records)
+
+    result = harvest_antigravity(repo, roots=[brain_root])
+    texts = {p.text for p in result.prompts}
+    assert result.matching_sessions == 1
+    assert "First human turn." in texts
+    assert "Second newer human turn." in texts
+
+
+def test_antigravity_hydration_rejects_reverse_substring_containment(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "target-repo"
+    repo.mkdir()
+    brain_root = tmp_path / "brain"
+    session_dir = _make_session_dir(brain_root, "sess-reverse-containment")
+    logs_dir = session_dir / ".system_generated" / "logs"
+
+    full_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {"role": "user", "content": "deploy this release"},
+    ]
+    compact_records = [
+        {"role": "system", "workspace_root": str(repo)},
+        {
+            "role": "user",
+            "content": "Do not deploy this release",
+            "truncated_fields": ["content"],
+        },
+    ]
+    _write_jsonl(logs_dir / "transcript_full.jsonl", full_records)
+    _write_jsonl(logs_dir / "transcript.jsonl", compact_records)
+
+    result = harvest_antigravity(repo, roots=[brain_root])
+    texts = {p.text for p in result.prompts}
+    assert result.matching_sessions == 1
+    assert "Do not deploy this release" in texts
+    assert "deploy this release" not in texts
+
+
+def test_cmd_launch_rejects_mutating_roles_with_read_only_tag(tmp_path: Path) -> None:
+    import argparse
+    from fractalpus.bus.launch import cmd_launch
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    brief_a = tmp_path / "brief_a.md"
+    brief_b = tmp_path / "brief_b.md"
+    brief_a.write_text("Build feature A.\n", encoding="utf-8")
+    brief_b.write_text("Verify mutations on feature A.\n", encoding="utf-8")
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "work_id": "mutating-roles-read-only-tag",
+                "tags": ["read-only"],
+                "conversations": [
+                    {
+                        "slot": "lane-builder",
+                        "title": "Builder Lane",
+                        "role": "builder",
+                        "brief_path": str(brief_a),
+                    },
+                    {
+                        "slot": "lane-mut-verifier",
+                        "title": "Mutation Verifier Lane",
+                        "role": "mutation_verifier",
+                        "brief_path": str(brief_b),
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    args = argparse.Namespace(
+        manifest=str(manifest_path),
+        repo_root=str(repo),
+        ops_dir=None,
+        dry_run=True,
+        work_id="mutating-roles-read-only-tag",
+        project_id="",
+        slot="",
+        shifts_dir=None,
+        no_gh_issue=True,
+        allow_peer_takeover=False,
+    )
+    with pytest.raises(RuntimeError, match="PLAN_CONTRACT_REQUIRED"):
+        cmd_launch(args)

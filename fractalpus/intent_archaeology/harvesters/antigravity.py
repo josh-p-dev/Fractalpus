@@ -244,6 +244,69 @@ def _select_transcript_files(brain_root: Path) -> list[tuple[str, Path, Path]]:
     return [(sid, sdir, primary) for sid, sdir, primary, _full in _select_transcript_entries(brain_root)]
 
 
+def _has_foreign_authoritative_workspace(full_path: Path, resolved_root: Path) -> bool:
+    """Fast streaming check on ``full_path`` for any foreign authoritative workspace record.
+
+    Uses a fast substring pre-filter to skip non-authoritative / user / assistant / tool
+    lines without calling ``json.loads()``. Fails closed (returns True) on OSError.
+    """
+    _SKIP_ROLE_HINTS = (
+        '"role":"user"',
+        '"role": "user"',
+        '"role":"human"',
+        '"role": "human"',
+        *_NON_HUMAN_ROLE_HINTS,
+    )
+    try:
+        with full_path.open("r", encoding="utf-8-sig", errors="replace") as full_fh:
+            for line in full_fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                low = stripped.lower()
+                if not any(tok in low for tok in _WORKSPACE_HINT_TOKENS):
+                    continue
+                if any(tok in low for tok in _SKIP_ROLE_HINTS):
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if _is_authoritative_workspace_record(obj):
+                    new_paths = _extract_workspace_paths_from_record(obj, allow_text_scan=True)
+                    if new_paths and any(not path_belongs_to_repo(cand, resolved_root) for cand in new_paths):
+                        return True
+    except OSError:
+        return True
+    return False
+
+
+def _count_non_empty_lines(path: Path) -> int | None:
+    try:
+        with path.open("rb") as fh:
+            return sum(1 for line in fh if line.strip())
+    except OSError:
+        return None
+
+
+def _should_prefer_full_over_compact(compact_path: Path, full_path: Path) -> bool:
+    """Return True if ``full_path`` is strictly newer or has more lines than ``compact_path``."""
+    try:
+        compact_mtime = compact_path.stat().st_mtime
+        full_mtime = full_path.stat().st_mtime
+    except OSError:
+        return False
+    if full_mtime > compact_mtime:
+        return True
+    compact_lines = _count_non_empty_lines(compact_path)
+    full_lines = _count_non_empty_lines(full_path)
+    if compact_lines is not None and full_lines is not None and full_lines > compact_lines:
+        return True
+    return False
+
+
 def _hydrate_lines_from_full(
     full_path: Path,
     needed_indices: set[int],
@@ -321,11 +384,12 @@ def _can_hydrate_record(
         compact_clean = _clean_user_text(_extract_content_text(_extract_raw_payload(compact_rec)))
         if not compact_clean:
             return False
-        if not (
-            full_clean.startswith(compact_clean)
-            or compact_clean in full_clean
-            or full_clean in compact_clean
-        ):
+        compact_prefix = compact_clean.rstrip(".…").strip()
+        is_forward_expansion = len(full_clean) >= len(compact_clean) and (
+            compact_clean in full_clean
+            or (bool(compact_prefix) and full_clean.startswith(compact_prefix))
+        )
+        if not is_forward_expansion:
             return False
     return True
 
@@ -411,6 +475,13 @@ def harvest_antigravity(
 
             active_transcript_path = transcript_path
             active_full_path = full_path
+            if (
+                full_path is not None
+                and full_path != transcript_path
+                and _should_prefer_full_over_compact(transcript_path, full_path)
+            ):
+                active_transcript_path = full_path
+                active_full_path = None
             scan_result = _scan_transcript_file(
                 active_transcript_path,
                 full_path=active_full_path,
@@ -469,6 +540,9 @@ def harvest_antigravity(
                     if full_foreign_found:
                         skipped_other_repo_sessions += 1
                         continue
+                elif _has_foreign_authoritative_workspace(active_full_path, resolved_root):
+                    skipped_other_repo_sessions += 1
+                    continue
 
             matching_sessions += 1
 

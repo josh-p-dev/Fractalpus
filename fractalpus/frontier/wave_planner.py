@@ -1558,14 +1558,14 @@ def classify_lane_topology(
         reasons.append("contains broad multi-subsystem glob")
     if file_count > eff_sniper_max:
         reasons.append(f"file_count={file_count} > sniper_max_files={eff_sniper_max}")
-    if subsystem_count > 2:
-        reasons.append(f"subsystem_count={subsystem_count} > 2")
+    if subsystem_count > 1:
+        reasons.append(f"subsystem_count={subsystem_count} > 1")
 
     if reasons:
         return ("strict_4_tier", "; ".join(reasons), subsystem_count)
     return (
         "1-hop_sniper",
-        f"file_count={file_count} <= {eff_sniper_max} and subsystem_count={subsystem_count} <= 2",
+        f"file_count={file_count} <= {eff_sniper_max} and subsystem_count={subsystem_count} <= 1",
         subsystem_count,
     )
 

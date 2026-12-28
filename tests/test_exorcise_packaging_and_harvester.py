@@ -500,3 +500,12 @@ def test_bus_defaults_ignore_ambient_config_override_at_import(tmp_path: Path) -
     )
     assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
     assert "ISOLATION_OK" in proc.stdout
+
+
+def test_wave_planner_routes_multi_subsystem_lane_to_strict_4_tier() -> None:
+    multi_sub = [f"backend/api/mod_{i}.py" for i in range(10)] + ["frontend/ui/index.js"]
+    route, _reason, sub_count = wave_planner.classify_lane_topology(
+        multi_sub, sniper_max_files=20
+    )
+    assert sub_count == 2
+    assert route == "strict_4_tier"

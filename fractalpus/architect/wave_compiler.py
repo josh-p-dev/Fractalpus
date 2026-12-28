@@ -1738,12 +1738,47 @@ def compile_parallel_wave(
         def _is_barrel(path: str) -> bool:
             return posixpath.basename(path).lower() in BARREL_BASENAMES
 
+        # First pass: build non-barrel union-find clusters without collapsing
+        # independent leaves through a shared barrel (e.g. __init__.py).
+        barrel_same_pkg_members: dict[str, list[str]] = defaultdict(list)
         for a, b in sorted(ast_edges | strong_comod_edges):
             if a not in non_hot_set or b not in non_hot_set:
                 continue
-            if _is_barrel(a) or _is_barrel(b):
+            a_barrel = _is_barrel(a)
+            b_barrel = _is_barrel(b)
+            if a_barrel or b_barrel:
+                if posixpath.dirname(a) == posixpath.dirname(b):
+                    if a_barrel and not b_barrel:
+                        barrel_same_pkg_members[a].append(b)
+                    elif b_barrel and not a_barrel:
+                        barrel_same_pkg_members[b].append(a)
                 continue
             uf.union(a, b)
+
+        # Second pass: fold a barrel into a same-package non-barrel cluster ONLY
+        # when it touches exactly 1 distinct cluster root. Hub barrels touching
+        # >= 2 distinct independent clusters stay in their own lane and are
+        # serialized via acyclic cross-lane depends_on edges below. Orphan
+        # barrels with 0 same-package edges fold into a sibling cone.
+        non_barrel_by_dir: dict[str, list[str]] = defaultdict(list)
+        for rel in non_hot_files:
+            if not _is_barrel(rel):
+                parent = posixpath.dirname(rel)
+                if parent and parent != ".":
+                    non_barrel_by_dir[parent].append(rel)
+        for rel in non_hot_files:
+            if not _is_barrel(rel):
+                continue
+            members = barrel_same_pkg_members.get(rel)
+            if members:
+                distinct_roots = {uf.find(m) for m in members}
+                if len(distinct_roots) == 1:
+                    uf.union(rel, sorted(members)[0])
+            else:
+                parent = posixpath.dirname(rel)
+                siblings = non_barrel_by_dir.get(parent)
+                if siblings:
+                    uf.union(rel, sorted(siblings)[0])
 
         clusters_by_root: dict[str, list[str]] = defaultdict(list)
         for rel in non_hot_files:
@@ -1834,21 +1869,60 @@ def compile_parallel_wave(
         hot_lock_to_slot[path] = slot
 
     # Build Stage-3 micro-lanes with depends_on pointing to Stage-0 locks they import
+    # and acyclic cross-lane barrel edges serialized via depends_on ordering.
     micro_lanes: list[dict[str, Any]] = []
     m_pad = max(2, len(str(max(1, len(micro_groups)))))
     s0_offset = len(hot_locks)
 
+    micro_slots: list[str] = []
+    file_to_micro_slot: dict[str, str] = {}
     for idx, group in enumerate(micro_groups, start=1):
-        globs = compiled_globs[s0_offset + idx - 1]
         rep = group[0]
         slug = _make_slug(posixpath.splitext(posixpath.basename(rep))[0] or rep)
         slot = f"lane-{idx:0{m_pad}d}-{slug}"
+        micro_slots.append(slot)
+        for f in group:
+            file_to_micro_slot[f] = slot
+
+    micro_deps: dict[str, set[str]] = {slot: set() for slot in micro_slots}
+
+    def _would_create_cycle(src_slot: str, tgt_slot: str) -> bool:
+        if src_slot == tgt_slot:
+            return True
+        stack = [tgt_slot]
+        visited: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur == src_slot:
+                return True
+            if cur in visited:
+                continue
+            visited.add(cur)
+            stack.extend(micro_deps.get(cur, ()))
+        return False
+
+    for src, tgt in sorted(directed_imports):
+        src_slot = file_to_micro_slot.get(src)
+        tgt_slot = file_to_micro_slot.get(tgt)
+        if not src_slot or not tgt_slot or src_slot == tgt_slot:
+            continue
+        if (
+            posixpath.basename(src).lower() in BARREL_BASENAMES
+            or posixpath.basename(tgt).lower() in BARREL_BASENAMES
+        ):
+            if not _would_create_cycle(src_slot, tgt_slot):
+                micro_deps[src_slot].add(tgt_slot)
+
+    for idx, group in enumerate(micro_groups, start=1):
+        globs = compiled_globs[s0_offset + idx - 1]
+        rep = group[0]
+        slot = micro_slots[idx - 1]
         title = (
             f"Micro-Lane: {rep}"
             if len(group) == 1
             else f"Micro-Lane: {rep} (+{len(group) - 1} coupled)"
         )
-        deps_set: set[str] = set()
+        deps_set: set[str] = set(micro_deps[slot])
         for f in group:
             for src, tgt in directed_imports:
                 if src == f and tgt in hot_lock_to_slot:

@@ -1,0 +1,395 @@
+"""Real-behavior tests for micro-granularity __init__.py cone folding,
+autonomic shatter reflex, and collision-free worktree/train handoff.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from fractalpus.architect.wave_compiler import compile_parallel_wave
+from fractalpus.bus.shatter import (
+    evaluate_autonomic_shatter_reflex,
+    plan_collision_free_worktree_handoff,
+    shatter_wave,
+)
+from fractalpus.commands.shatter_cmd import (
+    _parse_pr_numbers,
+    run_dispatch,
+    run_handoff,
+)
+
+
+def _write_file(path: Path, content: str) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return path.as_posix()
+
+
+def _make_multi_package_repo(tmp_path: Path) -> tuple[Path, list[str]]:
+    """Create a repo with two independent packages using __init__.py re-exports."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rel_files = [
+        "pkg_alpha/__init__.py",
+        "pkg_alpha/alpha_a.py",
+        "pkg_alpha/alpha_b.py",
+        "pkg_beta/__init__.py",
+        "pkg_beta/beta_a.py",
+        "pkg_beta/beta_b.py",
+    ]
+    _write_file(repo / "pkg_alpha/__init__.py", "from .alpha_a import ALPHA_A\nfrom .alpha_b import alpha_fn\n")
+    _write_file(repo / "pkg_alpha/alpha_a.py", "ALPHA_A = 1\n")
+    _write_file(repo / "pkg_alpha/alpha_b.py", "from .alpha_a import ALPHA_A\n\ndef alpha_fn():\n    return ALPHA_A\n")
+
+    _write_file(repo / "pkg_beta/__init__.py", "from .beta_a import BETA_A\nfrom .beta_b import beta_fn\n")
+    _write_file(repo / "pkg_beta/beta_a.py", "BETA_A = 2\n")
+    _write_file(repo / "pkg_beta/beta_b.py", "from .beta_a import BETA_A\n\ndef beta_fn():\n    return BETA_A\n")
+    return repo, rel_files
+
+
+def _assert_acyclic(lanes: list[dict[str, Any]]) -> None:
+    graph = {str(ln["slot"]): list(ln.get("depends_on") or ()) for ln in lanes}
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def dfs(node: str) -> None:
+        assert node not in visiting, f"Cycle detected involving {node}"
+        if node in visited:
+            return
+        visiting.add(node)
+        for dep in graph.get(node, ()):
+            if dep in graph:
+                dfs(dep)
+        visiting.remove(node)
+        visited.add(node)
+
+    for slot in graph:
+        dfs(slot)
+
+
+def test_micro_multi_package_folds_init_into_package_cone(tmp_path: Path) -> None:
+    repo, rel_files = _make_multi_package_repo(tmp_path)
+
+    compiled = compile_parallel_wave(repo, target_files=rel_files, granularity="micro", dry_run=True, emit_ledger=False)
+    lanes = compiled["micro_lanes"]
+    assert compiled["ok"] is True
+    assert len(lanes) == 2
+
+    for lane in lanes:
+        files = lane["files"]
+        assert len(files) == 3
+        pkgs = {f.split("/")[0] for f in files}
+        assert len(pkgs) == 1
+        assert any(f.endswith("/__init__.py") for f in files)
+
+    report = shatter_wave(repo, scope=rel_files, granularity="micro", dry_run=True, emit_ledger=False)
+    assert report["ok"] is True
+    assert report["disjoint_verified"] is True
+    assert report["overlap_count"] == 0
+    assert report["stage2_cone_audit"]["safe_for_parallel_dispatch"] is True
+
+
+def test_micro_orphan_barrel_folds_into_sibling_cone(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    rel_files = [
+        "pkg_orphan/__init__.py",
+        "pkg_orphan/mod_a.py",
+        "pkg_orphan/mod_b.py",
+    ]
+    _write_file(repo / "pkg_orphan/__init__.py", '"""Orphan barrel with no imports."""\n')
+    _write_file(repo / "pkg_orphan/mod_a.py", "def a():\n    return 1\n")
+    _write_file(repo / "pkg_orphan/mod_b.py", "def b():\n    return 2\n")
+
+    compiled = compile_parallel_wave(repo, target_files=rel_files, granularity="micro", dry_run=True, emit_ledger=False)
+    assert compiled["ok"] is True
+    lanes = compiled["micro_lanes"]
+
+    barrel_lanes = [ln for ln in lanes if "pkg_orphan/__init__.py" in ln["files"]]
+    assert len(barrel_lanes) == 1
+    assert len(barrel_lanes[0]["files"]) >= 2, "Orphan __init__.py must fold into a sibling cone"
+
+    report = shatter_wave(repo, scope=rel_files, granularity="micro", dry_run=True, emit_ledger=False)
+    assert report["disjoint_verified"] is True
+    assert report["overlap_count"] == 0
+
+
+def test_micro_cross_lane_barrel_serialization_is_acyclic(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    rel_files = [
+        "pkg_core/__init__.py",
+        "pkg_core/core.py",
+        "pkg_consumer/__init__.py",
+        "pkg_consumer/consumer.py",
+    ]
+    _write_file(repo / "pkg_core/__init__.py", "from .core import CORE_VAL\n")
+    _write_file(repo / "pkg_core/core.py", "CORE_VAL = 42\n")
+    _write_file(repo / "pkg_consumer/__init__.py", "from .consumer import run\n")
+    _write_file(
+        repo / "pkg_consumer/consumer.py",
+        "from pkg_core import CORE_VAL\n\ndef run():\n    return CORE_VAL\n",
+    )
+
+    compiled = compile_parallel_wave(repo, target_files=rel_files, granularity="micro", dry_run=True, emit_ledger=False)
+    assert compiled["ok"] is True
+    lanes = compiled["micro_lanes"]
+    assert len(lanes) == 2
+    _assert_acyclic(lanes)
+
+    core_lane = next(ln for ln in lanes if "pkg_core/core.py" in ln["files"])
+    consumer_lane = next(ln for ln in lanes if "pkg_consumer/consumer.py" in ln["files"])
+    assert core_lane["slot"] in consumer_lane.get("depends_on", [])
+
+
+def test_micro_24_file_four_subsystems_zero_caps_disjoint(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    subsystems = ["sub_alpha", "sub_beta", "sub_gamma", "sub_delta"]
+    rel_files: list[str] = []
+
+    for sub in subsystems:
+        init_rel = f"{sub}/__init__.py"
+        rel_files.append(init_rel)
+        imports = []
+        for i in range(1, 6):
+            mod_name = f"mod_{i}"
+            mod_rel = f"{sub}/{mod_name}.py"
+            rel_files.append(mod_rel)
+            if i == 1:
+                _write_file(repo / mod_rel, f"VAL_{i} = {i}\n")
+            else:
+                _write_file(
+                    repo / mod_rel,
+                    f"from .mod_{i - 1} import VAL_{i - 1}\nVAL_{i} = VAL_{i - 1} + 1\n",
+                )
+            imports.append(f"from .{mod_name} import VAL_{i}")
+        _write_file(repo / init_rel, "\n".join(imports) + "\n")
+
+    assert len(rel_files) == 24
+    report = shatter_wave(repo, scope=rel_files, granularity="micro", dry_run=True, emit_ledger=False)
+    assert report["ok"] is True
+    assert report["file_count"] == 24
+    assert report["lane_count"] >= 4
+    assert report["disjoint_verified"] is True
+    assert report["overlap_count"] == 0
+
+    seen_files: set[str] = set()
+    for sl in report["bus_launch_manifest"]["conversations"]:
+        for f in sl["files"]:
+            assert f not in seen_files, f"Shared write path across slices: {f}"
+            seen_files.add(f)
+    assert seen_files == set(rel_files)
+
+
+def test_micro_coupled_cross_package_files_merge_into_one_cone(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    rel_files = [
+        "pkg_x/shared.py",
+        "pkg_y/user.py",
+    ]
+    _write_file(repo / "pkg_x/shared.py", "def shared_helper():\n    return 'ok'\n")
+    _write_file(
+        repo / "pkg_y/user.py",
+        "from pkg_x.shared import shared_helper\n\ndef use():\n    return shared_helper()\n",
+    )
+
+    compiled = compile_parallel_wave(repo, target_files=rel_files, granularity="micro", dry_run=True, emit_ledger=False)
+    assert compiled["ok"] is True
+    assert len(compiled["micro_lanes"]) == 1
+    assert set(compiled["micro_lanes"][0]["files"]) == set(rel_files)
+
+
+def test_reflex_act_hold_escalate_and_jev_invariants(tmp_path: Path) -> None:
+    repo, rel_files = _make_multi_package_repo(tmp_path)
+
+    # act on >= 2 disjoint safe cones via scope
+    act_res = evaluate_autonomic_shatter_reflex(
+        repo,
+        scope=rel_files,
+        goal="multi-package refactor",
+        granularity="micro",
+        dry_run=True,
+        emit_ledger=False,
+    )
+    assert act_res["decision"] == "act"
+    assert act_res["ok"] is True
+    assert act_res["cone_count"] == 2
+    assert act_res["disjoint_verified"] is True
+    assert act_res["overlap_count"] == 0
+    assert act_res["jev_status"] == "skipped_unconfigured"
+
+    # hold fail-closed on overlapping explicit lanes
+    overlapping_lanes = [
+        {"slot": "lane-a", "files": ["pkg_alpha/a.py", "pkg_alpha/shared.py"], "owned_globs": ["pkg_alpha/a.py", "pkg_alpha/shared.py"]},
+        {"slot": "lane-b", "files": ["pkg_beta/b.py", "pkg_alpha/shared.py"], "owned_globs": ["pkg_beta/b.py", "pkg_alpha/shared.py"]},
+    ]
+    hold_res = evaluate_autonomic_shatter_reflex(
+        repo,
+        lanes=overlapping_lanes,
+        dry_run=True,
+        emit_ledger=False,
+        jev_scorer=lambda _summary: {"decision": "act", "reason": "attempt downgrade"},
+    )
+    assert hold_res["decision"] == "hold"
+    assert hold_res["ok"] is False
+    assert hold_res["overlap_count"] >= 1
+    assert hold_res["jev_status"] == "invoked_callable"
+
+    # hold fail-closed on invalid traversal scope
+    traversal_res = evaluate_autonomic_shatter_reflex(
+        repo,
+        scope=["../outside.py"],
+        dry_run=True,
+        emit_ledger=False,
+    )
+    assert traversal_res["decision"] == "hold"
+    assert traversal_res["ok"] is False
+
+    # escalate on single-cone scope
+    single_res = evaluate_autonomic_shatter_reflex(
+        repo,
+        scope=["pkg_alpha/alpha_a.py"],
+        dry_run=True,
+        emit_ledger=False,
+    )
+    assert single_res["decision"] == "escalate"
+    assert single_res["ok"] is True
+    assert single_res["cone_count"] == 1
+
+    # escalate on high_risk=True
+    risk_res = evaluate_autonomic_shatter_reflex(
+        repo,
+        scope=rel_files,
+        high_risk=True,
+        dry_run=True,
+        emit_ledger=False,
+    )
+    assert risk_res["decision"] == "escalate"
+    assert risk_res["ok"] is True
+
+    # jev_scorer can escalate act -> hold
+    jev_hold = evaluate_autonomic_shatter_reflex(
+        repo,
+        scope=rel_files,
+        dry_run=True,
+        emit_ledger=False,
+        jev_scorer=lambda _summary: {"decision": "hold", "reason": "policy veto"},
+    )
+    assert jev_hold["decision"] == "hold"
+    assert jev_hold["ok"] is False
+    assert jev_hold["jev_status"] == "invoked_callable"
+
+
+def test_worktree_handoff_collision_free_and_fail_closed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    wt_root = tmp_path / "worktrees"
+
+    disjoint_slices = [
+        {"slice_id": "s-alpha", "files": ["pkg_alpha/a.py"], "owned_globs": ["pkg_alpha/a.py"], "pr_number": 3471},
+        {"slice_id": "s-beta", "files": ["pkg_beta/b.py"], "owned_globs": ["pkg_beta/b.py"], "pr_number": 3473},
+    ]
+    res = plan_collision_free_worktree_handoff(
+        repo,
+        slices=disjoint_slices,
+        wave_id="w1h-test",
+        worktree_root=wt_root,
+        dry_run=True,
+        emit_ledger=False,
+    )
+    assert res["schema_version"] == "CollisionFreeWorktreeHandoffV1"
+    assert res["ok"] is True
+    assert res["collision_free"] is True
+    assert res["overlap_count"] == 0
+    assert len(res["worktrees"]) == 2
+    assert len(res["cleanup_commands"]) == 2
+    for cmd in res["cleanup_commands"]:
+        assert "worktree remove" in cmd
+        assert "rm -rf" not in cmd
+
+    th = res["train_handoff"]
+    assert th["ready"] is True
+    assert th["prs"] == ["3471", "3473"]
+    assert th["command"] == "fractalpus train run --prs 3471,3473"
+
+    # Overlapping slices fail closed
+    colliding_slices = [
+        {"slice_id": "s-1", "files": ["pkg/shared.py"], "owned_globs": ["pkg/shared.py"]},
+        {"slice_id": "s-2", "files": ["pkg/shared.py"], "owned_globs": ["pkg/shared.py"]},
+    ]
+    bad = plan_collision_free_worktree_handoff(
+        repo,
+        slices=colliding_slices,
+        wave_id="w1h-bad",
+        worktree_root=wt_root,
+        dry_run=True,
+        emit_ledger=False,
+    )
+    assert bad["ok"] is False
+    assert bad["collision_free"] is False
+    assert bad["overlap_count"] >= 1
+    assert bad["worktrees"] == []
+    assert bad["cleanup_commands"] == []
+
+
+def test_run_handoff_and_run_dispatch_telemetry_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, rel_files = _make_multi_package_repo(tmp_path)
+    ops_dir = tmp_path / "ops"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    assert _parse_pr_numbers(["3471, 3473", "3475"]) == ["3471", "3473", "3475"]
+    assert _parse_pr_numbers([]) is None
+
+    # run_dispatch dry-run (execute=False) skips telemetry
+    disp = run_dispatch(
+        repo,
+        scope=rel_files,
+        granularity="micro",
+        goal="test dispatch",
+        execute=False,
+        emit_ledger=False,
+        worktree_root=tmp_path / "wt",
+        pr_numbers=["3471", "3473"],
+    )
+    assert disp["ok"] is True
+    assert disp["dispatched"] is False
+    assert disp["reflex"]["decision"] == "act"
+    assert disp["worktree_handoff"]["collision_free"] is True
+    assert disp["train_handoff"]["command"] == "fractalpus train run --prs 3471,3473"
+
+    # Persist a plan and run_handoff with dry_run=True (no telemetry written to repo/.ops)
+    plan_path = repo / ".ops" / "shatter_plan.json"
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    plan_path.write_text(json.dumps(disp["plan"], indent=2), encoding="utf-8")
+
+    dry_handoff = run_handoff(
+        repo,
+        plan_path=plan_path,
+        worktree_root=tmp_path / "wt",
+        pr_numbers=["3471", "3473"],
+        dry_run=True,
+        emit_ledger=True,
+    )
+    assert dry_handoff["ok"] is True
+    assert dry_handoff["collision_free"] is True
+    ledger_dir = repo / ".ops" / "decisions"
+    dry_files = list(ledger_dir.glob("*")) if ledger_dir.exists() else []
+    assert len(dry_files) == 0
+
+    # Live run_handoff emits DecisionEffectV1 telemetry
+    live_handoff = run_handoff(
+        repo,
+        plan_path=plan_path,
+        worktree_root=tmp_path / "wt",
+        pr_numbers=["3471", "3473"],
+        dry_run=False,
+        emit_ledger=True,
+    )
+    assert live_handoff["ok"] is True
+    assert live_handoff["collision_free"] is True
+    assert live_handoff["train_handoff"]["command"] == "fractalpus train run --prs 3471,3473"
+    live_files = list((repo / ".ops").rglob("*.jsonl")) + list(ops_dir.rglob("*.jsonl"))
+    assert len(live_files) >= 1

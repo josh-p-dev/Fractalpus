@@ -684,6 +684,373 @@ def shatter_wave(
     return report
 
 
+def _normalize_path_token(raw: str) -> str:
+    text = str(raw or "").strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text.rstrip("/") if text not in ("", "/") else text
+
+
+def _normalize_lane_specs(items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for idx, raw in enumerate(items, start=1):
+        if not isinstance(raw, Mapping):
+            continue
+        slot = ""
+        for key in ("slice_id", "slot", "lane_id", "id"):
+            val = str(raw.get(key) or "").strip()
+            if val:
+                slot = val
+                break
+        if not slot:
+            slot = f"slice-{idx}"
+        owned_globs = [_normalize_path_token(g) for g in (raw.get("owned_globs") or ()) if str(g or "").strip()]
+        files = [_normalize_path_token(f) for f in (raw.get("files") or ()) if str(f or "").strip()]
+        raw_deps = raw.get("dependencies") if raw.get("dependencies") is not None else raw.get("depends_on")
+        dependencies = [str(d).strip() for d in (raw_deps or ()) if str(d or "").strip()]
+        pr_raw = raw.get("pr_number") if raw.get("pr_number") is not None else raw.get("pr")
+        normalized.append(
+            {
+                "slot": slot,
+                "owned_globs": owned_globs if owned_globs else list(files),
+                "files": files,
+                "dependencies": dependencies,
+                "role": str(raw.get("role") or "").strip(),
+                "pr_number": pr_raw,
+            }
+        )
+    return normalized
+
+
+def _collect_cross_lane_overlaps(normalized_lanes: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    from fractalpus.architect.wave_partitioner import _verify_all_lanes_disjoint
+
+    overlaps: list[dict[str, Any]] = []
+    file_owners: dict[str, set[str]] = {}
+    for lane in normalized_lanes:
+        slot = str(lane.get("slot") or "")
+        for fpath in lane.get("files") or ():
+            file_owners.setdefault(str(fpath), set()).add(slot)
+    for fpath in sorted(file_owners):
+        owners = sorted(file_owners[fpath])
+        if len(owners) > 1:
+            overlaps.append({"type": "file_overlap", "path": fpath, "lanes": owners})
+
+    named_globs = [
+        (str(lane.get("slot") or ""), [str(g) for g in (lane.get("owned_globs") or ())])
+        for lane in normalized_lanes
+        if lane.get("owned_globs")
+    ]
+    if named_globs:
+        try:
+            _verify_all_lanes_disjoint(named_globs)
+        except ValueError as exc:
+            overlaps.append({"type": "glob_overlap", "detail": str(exc)})
+    return overlaps
+
+
+def evaluate_autonomic_shatter_reflex(
+    repo_root: str | Path,
+    *,
+    scope: Sequence[str] | None = None,
+    goal: str = "",
+    lanes: Sequence[Mapping[str, Any]] | None = None,
+    granularity: str = "micro",
+    high_risk: bool = False,
+    wave_id: str = "",
+    dry_run: bool = False,
+    emit_ledger: bool = True,
+    jev_scorer: Any = None,
+) -> dict[str, Any]:
+    """Evaluate multi-file scope or explicit lanes with a 3-outcome fail-closed reflex gate."""
+    root = Path(repo_root).resolve()
+    resolved_wave_id = _resolve_wave_id(root, wave_id)
+
+    overlaps: list[dict[str, Any]] = []
+    disjoint_verified = False
+    cone_count = 0
+    file_count = 0
+    decision = "escalate"
+    reason = ""
+    safe_for_parallel = True
+
+    if lanes is not None:
+        norm_lanes = _normalize_lane_specs(lanes)
+        cone_count = len(norm_lanes)
+        file_count = len({f for ln in norm_lanes for f in ln["files"]})
+        overlaps = _collect_cross_lane_overlaps(norm_lanes)
+        disjoint_verified = len(overlaps) == 0
+        if overlaps:
+            decision = "hold"
+            reason = f"cross-lane overlap detected ({len(overlaps)})"
+        elif high_risk:
+            decision = "escalate"
+            reason = "high_risk=True requires review"
+        elif cone_count < 2:
+            decision = "escalate"
+            reason = f"cone_count={cone_count} < 2 requires review"
+        else:
+            decision = "act"
+            reason = "disjoint multi-cone lanes verified"
+    else:
+        try:
+            target_files = expand_scope_globs(root, scope, emit_ledger=False)
+        except ValueError as exc:
+            decision = "hold"
+            reason = f"invalid scope path: {exc}"
+            disjoint_verified = False
+            overlaps = [{"type": "invalid_scope", "detail": str(exc)}]
+            target_files = None
+        else:
+            if target_files is not None and len(target_files) == 0:
+                cone_count = 0
+                file_count = 0
+                disjoint_verified = True
+                decision = "escalate"
+                reason = "empty scope requires review"
+            else:
+                file_count = len(target_files) if target_files is not None else 0
+                report = shatter_wave(
+                    root,
+                    scope=scope,
+                    granularity=granularity,
+                    epic_description=goal,
+                    wave_id=resolved_wave_id,
+                    dry_run=True,
+                    emit_ledger=False,
+                )
+                cone_count = int(report.get("lane_count") or 0)
+                file_count = int(report.get("file_count") or file_count)
+                audit = (
+                    report.get("stage2_cone_audit")
+                    if isinstance(report.get("stage2_cone_audit"), Mapping)
+                    else {}
+                )
+                safe_for_parallel = audit.get("safe_for_parallel_dispatch") is not False
+                high_risk_pairs = list(audit.get("high_risk_pairs") or ())
+                conflict_pairs = list(audit.get("conflict_pairs") or ())
+                manifest = report.get("bus_launch_manifest")
+                manifest_lanes = (
+                    manifest.get("conversations") or []
+                    if isinstance(manifest, Mapping)
+                    else []
+                )
+                if manifest_lanes:
+                    overlaps = _collect_cross_lane_overlaps(_normalize_lane_specs(manifest_lanes))
+                reported_overlap_count = int(report.get("overlap_count") or 0)
+                disjoint_verified = (
+                    bool(report.get("disjoint_verified", False))
+                    and len(overlaps) == 0
+                    and reported_overlap_count == 0
+                )
+
+                if overlaps or reported_overlap_count > 0:
+                    decision = "hold"
+                    reason = f"cross-lane overlap detected ({max(len(overlaps), reported_overlap_count)})"
+                elif audit.get("safe_for_parallel_dispatch") is False:
+                    decision = "hold"
+                    reason = str(audit.get("error") or "stage2_cone_audit unsafe for parallel dispatch")
+                elif high_risk_pairs or conflict_pairs:
+                    decision = "hold"
+                    reason = "stage2_cone_audit reported high_risk_pairs or conflict_pairs"
+                elif report.get("ok") is False and file_count > 1:
+                    decision = "hold"
+                    reason = str(report.get("error") or "wave compilation failed on multi-file scope")
+                elif high_risk:
+                    decision = "escalate"
+                    reason = "high_risk=True requires review"
+                elif cone_count < 2:
+                    decision = "escalate"
+                    reason = f"cone_count={cone_count} < 2 requires review"
+                elif disjoint_verified and safe_for_parallel:
+                    decision = "act"
+                    reason = "disjoint multi-cone scope verified"
+                else:
+                    decision = "escalate"
+                    reason = "scope requires review"
+
+    jev_status = "skipped_unconfigured"
+    jev_result: Any = None
+    if jev_scorer is not None and callable(jev_scorer):
+        summary = {
+            "goal": goal,
+            "wave_id": resolved_wave_id,
+            "decision": decision,
+            "cone_count": cone_count,
+            "file_count": file_count,
+            "disjoint_verified": disjoint_verified,
+            "overlap_count": len(overlaps),
+            "high_risk": bool(high_risk),
+            "granularity": granularity,
+        }
+        try:
+            jev_result = jev_scorer(summary)
+            jev_status = "invoked_callable"
+            if isinstance(jev_result, Mapping):
+                jev_decision = str(jev_result.get("decision") or "").strip().lower()
+                if jev_decision == "hold" and decision != "hold":
+                    decision = "hold"
+                    reason = str(jev_result.get("reason") or "jev_scorer escalated decision to hold")
+                elif jev_decision == "escalate" and decision == "act":
+                    decision = "escalate"
+                    reason = str(jev_result.get("reason") or "jev_scorer escalated decision to escalate")
+        except Exception as exc:  # noqa: BLE001
+            jev_status = "error"
+            jev_result = {"error": str(exc)}
+
+    result = {
+        "schema_version": "AutonomicShatterReflexV1",
+        "ok": decision != "hold",
+        "decision": decision,
+        "reason": reason,
+        "cone_count": cone_count,
+        "file_count": file_count,
+        "disjoint_verified": disjoint_verified,
+        "overlap_count": len(overlaps),
+        "overlaps": overlaps,
+        "high_risk": bool(high_risk),
+        "wave_id": resolved_wave_id,
+        "granularity": granularity,
+        "jev_status": jev_status,
+        "jev_result": jev_result,
+        "dry_run": bool(dry_run),
+    }
+
+    if emit_ledger and not dry_run:
+        _emit_bus_decision_effect(
+            action="evaluate_autonomic_shatter_reflex",
+            effective=(decision != "hold"),
+            consumer_id="fractalpus.bus.shatter.reflex",
+            activation_mechanism="fractalpus/bus/shatter.py:evaluate_autonomic_shatter_reflex",
+            before=f"wave_id={resolved_wave_id},files={file_count}",
+            after=f"decision={decision},cones={cone_count},overlaps={len(overlaps)}",
+            receipt_id=f"shatter_reflex:{resolved_wave_id}:{decision}",
+            ops_dir=root / ".ops",
+            detail={
+                "decision": decision,
+                "cone_count": cone_count,
+                "file_count": file_count,
+                "overlap_count": len(overlaps),
+                "jev_status": jev_status,
+            },
+        )
+    return result
+
+
+def plan_collision_free_worktree_handoff(
+    repo_root: str | Path,
+    *,
+    lanes: Sequence[Mapping[str, Any]] | None = None,
+    slices: Sequence[Mapping[str, Any]] | None = None,
+    wave_id: str = "",
+    worktree_root: str | Path | None = None,
+    branch_prefix: str = "feat",
+    pr_numbers: Sequence[int | str] | None = None,
+    dry_run: bool = False,
+    emit_ledger: bool = True,
+) -> dict[str, Any]:
+    """Plan collision-free git worktree allocations and a train handoff command."""
+    root = Path(repo_root).resolve()
+    resolved_wave_id = _resolve_wave_id(root, wave_id)
+    raw_items = lanes if lanes is not None else (slices if slices is not None else ())
+    norm_slices = _normalize_lane_specs(raw_items)
+    overlaps = _collect_cross_lane_overlaps(norm_slices)
+
+    if worktree_root is not None and str(worktree_root).strip():
+        resolved_wt_root = Path(worktree_root).as_posix()
+    elif os.environ.get("FRACTALPUS_WORKTREE_ROOT", "").strip():
+        resolved_wt_root = Path(os.environ["FRACTALPUS_WORKTREE_ROOT"].strip()).as_posix()
+    elif os.name == "nt":
+        resolved_wt_root = "C:/Fractalpus-worktrees"
+    else:
+        resolved_wt_root = (root.parent / f"{root.name}-worktrees").as_posix()
+
+    seen_prs: set[str] = set()
+    prs: list[str] = []
+    for raw_pr in list(pr_numbers or ()) + [s.get("pr_number") for s in norm_slices]:
+        if raw_pr is None:
+            continue
+        cleaned = str(raw_pr).strip().lstrip("#")
+        if cleaned.isdigit() and cleaned not in seen_prs:
+            seen_prs.add(cleaned)
+            prs.append(cleaned)
+
+    train_handoff = {
+        "prs": prs,
+        "command": (
+            f"fractalpus train run --prs {','.join(prs)}"
+            if prs
+            else "fractalpus train run --prs <green_subset>"
+        ),
+        "ready": bool(prs),
+        "strategy": "stream_merge_green_disjoint_prs",
+    }
+
+    worktrees: list[dict[str, Any]] = []
+    cleanup_commands: list[str] = []
+    error = ""
+    if overlaps:
+        error = f"Cross-slice file/glob collision detected ({len(overlaps)})"
+    else:
+        wt_base = resolved_wt_root.rstrip("/")
+        repo_posix = root.as_posix()
+        for item in norm_slices:
+            slot = item["slot"]
+            branch = f"{branch_prefix}/{resolved_wave_id}-{slot}"
+            wt_path = f"{wt_base}/{resolved_wave_id}-{slot}"
+            create_cmd = f"git -C {repo_posix} worktree add -b {branch} {wt_path}"
+            cleanup_cmd = f"git -C {repo_posix} worktree remove {wt_path}"
+            worktrees.append(
+                {
+                    "slot": slot,
+                    "branch": branch,
+                    "worktree_path": wt_path,
+                    "owned_globs": list(item["owned_globs"]),
+                    "files": list(item["files"]),
+                    "dependencies": list(item["dependencies"]),
+                    "create_command": create_cmd,
+                    "cleanup_command": cleanup_cmd,
+                }
+            )
+            cleanup_commands.append(cleanup_cmd)
+
+    collision_free = len(overlaps) == 0
+    result = {
+        "schema_version": "CollisionFreeWorktreeHandoffV1",
+        "ok": collision_free,
+        "collision_free": collision_free,
+        "overlap_count": len(overlaps),
+        "overlaps": overlaps,
+        "repo_root": root.as_posix(),
+        "wave_id": resolved_wave_id,
+        "worktree_root": resolved_wt_root,
+        "worktrees": worktrees,
+        "cleanup_commands": cleanup_commands,
+        "train_handoff": train_handoff,
+        "dry_run": bool(dry_run),
+        "error": error,
+    }
+
+    if emit_ledger and not dry_run:
+        _emit_bus_decision_effect(
+            action="plan_collision_free_worktree_handoff",
+            effective=collision_free,
+            consumer_id="fractalpus.bus.shatter.worktree_handoff",
+            activation_mechanism="fractalpus/bus/shatter.py:plan_collision_free_worktree_handoff",
+            before=f"wave_id={resolved_wave_id},slices={len(norm_slices)}",
+            after=f"collision_free={collision_free},worktrees={len(worktrees)}",
+            receipt_id=f"shatter_handoff:{resolved_wave_id}:{len(worktrees)}",
+            ops_dir=root / ".ops",
+            detail={
+                "collision_free": collision_free,
+                "overlap_count": len(overlaps),
+                "worktree_count": len(worktrees),
+                "pr_count": len(prs),
+            },
+        )
+    return result
+
+
 def _add_shatter_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--epic",
@@ -873,7 +1240,9 @@ __all__ = [
     "BUS_COMMAND_SPEC",
     "_resolve_wave_id",
     "cmd_shatter",
+    "evaluate_autonomic_shatter_reflex",
     "expand_scope_globs",
+    "plan_collision_free_worktree_handoff",
     "register_shatter_commands",
     "run_shatter_cli",
     "shatter_wave",

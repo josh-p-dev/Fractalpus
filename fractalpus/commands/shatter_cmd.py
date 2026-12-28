@@ -271,9 +271,15 @@ def run_dispatch(
     include_tests: bool = False,
     execute: bool = False,
     emit_ledger: bool = True,
+    worktree_root: str | Path | None = None,
+    pr_numbers: Sequence[int | str] | None = None,
 ) -> dict[str, Any]:
     """Compile a verified launch manifest and optionally dispatch via ``fractalpus bus launch``."""
-    from fractalpus.bus.shatter import shatter_wave
+    from fractalpus.bus.shatter import (
+        evaluate_autonomic_shatter_reflex,
+        plan_collision_free_worktree_handoff,
+        shatter_wave,
+    )
 
     root = Path(repo_root).resolve()
     target_manifest = (
@@ -300,6 +306,24 @@ def run_dispatch(
         goal=goal,
         manifest_path=str(target_manifest),
     )
+    reflex = evaluate_autonomic_shatter_reflex(
+        root,
+        goal=goal,
+        lanes=plan["slices"],
+        granularity=granularity,
+        wave_id=plan["wave_id"],
+        dry_run=not execute,
+        emit_ledger=bool(emit_ledger and execute),
+    )
+    worktree_handoff = plan_collision_free_worktree_handoff(
+        root,
+        slices=plan["slices"],
+        wave_id=plan["wave_id"],
+        worktree_root=worktree_root,
+        pr_numbers=pr_numbers,
+        dry_run=not execute,
+        emit_ledger=bool(emit_ledger and execute),
+    )
     launch_cmd = [sys.executable, "-m", "fractalpus", "bus", "launch", "--manifest", str(target_manifest)]
 
     dispatched = False
@@ -322,10 +346,29 @@ def run_dispatch(
         launch_stderr = proc.stderr.strip()
         dispatched = proc.returncode == 0
 
+    effective = bool(plan["ok"] and (not execute or dispatched))
+    if emit_ledger and execute:
+        _emit_shatter_organ_effect(
+            action="dispatch",
+            consumer_id="fractalpus.commands.shatter_cmd:cli",
+            before=f"execute={bool(execute)},lanes={plan['lane_count']}",
+            after=f"ok={effective},dispatched={dispatched},collision_free={bool(worktree_handoff.get('collision_free', False))}",
+            receipt_id=f"shatter_dispatch:{plan['wave_id']}:{plan['lane_count']}",
+            effective=effective,
+            ops_dir=root / ".ops",
+            detail={
+                "wave_id": plan["wave_id"],
+                "lane_count": plan["lane_count"],
+                "dispatched": dispatched,
+                "collision_free": bool(worktree_handoff.get("collision_free", False)),
+                "manifest_path": str(target_manifest),
+            },
+        )
+
     return {
         "schema_version": SHATTER_PLAN_SCHEMA,
         "action": "dispatch",
-        "ok": bool(plan["ok"] and (not execute or dispatched)),
+        "ok": effective,
         "dispatched": dispatched,
         "execute_requested": bool(execute),
         "launch_command": launch_cmd,
@@ -333,6 +376,9 @@ def run_dispatch(
         "launch_stdout": launch_stdout,
         "launch_stderr": launch_stderr,
         "plan": plan,
+        "reflex": reflex,
+        "worktree_handoff": worktree_handoff,
+        "train_handoff": worktree_handoff.get("train_handoff") or {},
     }
 
 
@@ -391,8 +437,14 @@ def run_handoff(
     out_path: str | Path | None = None,
     parent_cid: str = "",
     note: str = "",
+    worktree_root: str | Path | None = None,
+    pr_numbers: Sequence[int | str] | None = None,
+    emit_ledger: bool = True,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Emit a deterministic ``ShatterHandoffV1`` packet from a persisted plan."""
+    from fractalpus.bus.shatter import plan_collision_free_worktree_handoff
+
     root = Path(repo_root).resolve()
     target = _resolve_plan_path(root, plan_path)
     if not target.is_file():
@@ -416,13 +468,24 @@ def run_handoff(
             "error": f"Failed to parse shatter plan: {exc}",
         }
     slices = data.get("slices") if isinstance(data, Mapping) and isinstance(data.get("slices"), list) else []
+    wave_id = str(data.get("wave_id") or "")
+    worktree_handoff = plan_collision_free_worktree_handoff(
+        root,
+        slices=slices,
+        wave_id=wave_id,
+        worktree_root=worktree_root,
+        pr_numbers=pr_numbers,
+        dry_run=dry_run,
+        emit_ledger=emit_ledger,
+    )
+    collision_free = bool(worktree_handoff.get("collision_free", False))
     packet: dict[str, Any] = {
         "schema_version": SHATTER_HANDOFF_SCHEMA,
         "action": "handoff",
         "ok": True,
         "repo_root": str(data.get("repo_root") or root),
         "plan_path": str(target),
-        "wave_id": str(data.get("wave_id") or ""),
+        "wave_id": wave_id,
         "goal": str(data.get("goal") or ""),
         "parent_cid": str(parent_cid or ""),
         "note": str(note or ""),
@@ -439,14 +502,36 @@ def run_handoff(
             if isinstance(s, Mapping)
         ],
         "manifest_path": data.get("manifest_path"),
+        "collision_free": collision_free,
+        "worktree_handoff": worktree_handoff,
+        "train_handoff": worktree_handoff.get("train_handoff") or {},
         "next_command": (
             f"fractalpus shatter status --repo-root {root} --plan {target} --json"
         ),
     }
+    if not collision_free:
+        packet["ok"] = False
+        packet["error"] = worktree_handoff.get("error") or "Cross-slice file collision detected"
     if out_path:
         dest = _resolve_plan_path(root, out_path)
         _atomic_write_json(dest, packet)
         packet["handoff_path"] = str(dest)
+    if emit_ledger and not dry_run:
+        _emit_shatter_organ_effect(
+            action="handoff",
+            consumer_id="fractalpus.commands.shatter_cmd:cli",
+            before=f"wave_id={wave_id},slices={len(slices)}",
+            after=f"ok={bool(packet['ok'])},collision_free={collision_free}",
+            receipt_id=f"shatter_handoff:{wave_id}:{len(slices)}",
+            effective=bool(packet["ok"]),
+            ops_dir=root / ".ops",
+            detail={
+                "wave_id": wave_id,
+                "slice_count": len(slices),
+                "collision_free": collision_free,
+                "plan_path": str(target),
+            },
+        )
     return packet
 
 
@@ -487,6 +572,18 @@ def _add_common_compile_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", dest="json_output", action="store_true", help="Emit JSON receipt.")
 
 
+def _parse_pr_numbers(raw_values: Sequence[str] | None) -> list[str] | None:
+    if not raw_values:
+        return None
+    items: list[str] = []
+    for raw in raw_values:
+        for part in str(raw).split(","):
+            token = part.strip()
+            if token:
+                items.append(token)
+    return items or None
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fractalpus shatter",
@@ -505,6 +602,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp = sub.add_parser("dispatch", help="Compile manifest and optionally run `fractalpus bus launch`.")
     _add_common_compile_flags(p_disp)
     p_disp.add_argument("--manifest-out", dest="manifest_out", default=None)
+    p_disp.add_argument("--worktree-root", dest="worktree_root", default=None, help="Root directory for isolated slice worktrees.")
+    p_disp.add_argument("--prs", action="append", default=[], help="Comma-separated or repeatable PR numbers for train handoff.")
     p_disp.add_argument("--execute", action="store_true", help="Actually invoke `fractalpus bus launch`.")
 
     p_stat = sub.add_parser("status", help="Inspect the latest persisted ShatterSlicePlanV1.")
@@ -518,6 +617,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hand.add_argument("--out", default=None)
     p_hand.add_argument("--parent-cid", dest="parent_cid", default="")
     p_hand.add_argument("--note", default="")
+    p_hand.add_argument("--worktree-root", dest="worktree_root", default=None, help="Root directory for isolated slice worktrees.")
+    p_hand.add_argument("--prs", action="append", default=[], help="Comma-separated or repeatable PR numbers for train handoff.")
     p_hand.add_argument("--json", dest="json_output", action="store_true")
 
     p_mcp = sub.add_parser("mcp", help="Inspect or register the shatter MCP tool schema.")
@@ -578,6 +679,8 @@ def _dispatch_shatter(forwarded: list[str]) -> int:
                 include_tests=bool(args.include_tests),
                 execute=bool(args.execute),
                 emit_ledger=bool(args.execute),
+                worktree_root=args.worktree_root,
+                pr_numbers=_parse_pr_numbers(args.prs),
             )
             if args.json_output:
                 print(json.dumps(result, indent=2, sort_keys=False))
@@ -628,6 +731,8 @@ def _dispatch_shatter(forwarded: list[str]) -> int:
             out_path=args.out,
             parent_cid=args.parent_cid,
             note=args.note,
+            worktree_root=args.worktree_root,
+            pr_numbers=_parse_pr_numbers(args.prs),
         )
         if args.json_output:
             print(json.dumps(result, indent=2, sort_keys=False))

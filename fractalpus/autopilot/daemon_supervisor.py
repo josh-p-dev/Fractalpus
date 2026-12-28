@@ -1041,6 +1041,7 @@ class AutopilotDaemonSupervisor:
             getattr(mod, "run_hunt_cycle", None)
             or getattr(mod, "hunt", None)
             or getattr(mod, "run_hunter", None)
+            or getattr(mod, "scan_repo", None)
             or getattr(mod, "run", None)
         )
         if not callable(fn):
@@ -1053,7 +1054,22 @@ class AutopilotDaemonSupervisor:
             res = fn(repo_root=self.repo_dir, dry_run=False)
         except TypeError:
             res = fn(self.repo_dir)
-        return res if isinstance(res, dict) else {"status": "ok", "result": res}
+        if isinstance(res, dict):
+            res.setdefault("organ", "smartscripts_hunter")
+            res.setdefault("status", "ok")
+            return res
+        if hasattr(res, "to_dict"):
+            payload = res.to_dict()
+            if isinstance(payload, dict):
+                payload.setdefault("organ", "smartscripts_hunter")
+                payload.setdefault("status", "ok")
+                return payload
+        if dataclasses.is_dataclass(res):
+            payload = dataclasses.asdict(res)
+            payload.setdefault("organ", "smartscripts_hunter")
+            payload.setdefault("status", "ok")
+            return payload
+        return {"status": "ok", "organ": "smartscripts_hunter", "result": res}
 
     def _subsystem_handlers(self) -> dict[str, Callable[..., dict[str, Any]]]:
         return {

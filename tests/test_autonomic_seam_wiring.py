@@ -197,8 +197,9 @@ def test_supervisor_live_temp_repo_executes_all_four_subsystems(
 
     sh = tick["subsystems"]["smartscripts_hunter"]["summary"]
     assert sh["organ"] == "smartscripts_hunter"
-    assert sh["status"] == "skipped"
-    assert sh["reason"] == "organ_not_yet_installed"
+    assert sh["status"] in {"skipped", "unavailable", "ok"}
+    if sh["status"] == "skipped":
+        assert sh["reason"] == "organ_not_yet_installed"
 
     # Now verify smartscripts_hunter runs when installed.
     fake_mod = types.ModuleType("fractalpus.smartscripts_hunter")

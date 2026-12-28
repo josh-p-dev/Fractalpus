@@ -39,7 +39,7 @@ __all__ = [
 
 _PUSH_CLOSEOUT_MARKER = "## Closeout Protocol (PUSH — NEVER POLL)"
 _READ_ONLY_SCOUT_ROLES = frozenset(
-    {"researcher", "verifier", "mutation_verifier", "skeptic", "taste_critic"}
+    {"researcher", "verifier", "skeptic", "taste_critic"}
 )
 
 
@@ -2743,7 +2743,7 @@ def cmd_launch_one(args: argparse.Namespace, *, org_bus_mod=None) -> int:
         lane_count=1,
         role=pcp_role,
         contract_path=getattr(args, "plan_contract", None),
-        read_only=getattr(args, "read_only", False) is True,
+        read_only=raw_ro if isinstance(raw_ro := getattr(args, "read_only", None), bool) else None,
         red_handoff=getattr(args, "red_handoff", False) is True,
         touches_architecture=getattr(args, "touches_architecture", False) is True,
     )

@@ -274,7 +274,7 @@ def _hydrate_lines_from_full(
                 if idx in needed_indices:
                     hydrated[idx] = obj
     except OSError:
-        return hydrated, False
+        return {}, True
     return hydrated, False
 
 
@@ -417,17 +417,24 @@ def harvest_antigravity(
                 resolved_root=resolved_root,
                 initial_workspace_candidates=sidecar_candidates,
             )
+            should_fallback = False
             if scan_result is None:
-                continue
-            valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime = scan_result
+                if full_path is not None and full_path != transcript_path:
+                    should_fallback = True
+                else:
+                    continue
+            else:
+                valid_json_records, human_turn_entries, workspace_candidates, foreign_workspace_found, mtime = scan_result
+                if (
+                    (valid_json_records == 0 or len(human_turn_entries) == 0)
+                    and not foreign_workspace_found
+                    and full_path is not None
+                    and full_path != transcript_path
+                ):
+                    should_fallback = True
 
-            # Fall back to transcript_full.jsonl if compact transcript yielded 0 valid JSON records
-            if (
-                valid_json_records == 0
-                and not foreign_workspace_found
-                and full_path is not None
-                and full_path != transcript_path
-            ):
+            # Fall back to transcript_full.jsonl if compact transcript is unreadable or yielded 0 valid JSON records / 0 human turns
+            if should_fallback:
                 active_transcript_path = full_path
                 active_full_path = None
                 fallback_result = _scan_transcript_file(

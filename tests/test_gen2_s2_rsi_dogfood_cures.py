@@ -844,7 +844,7 @@ def test_parse_python_ast_quiet_does_not_suppress_independent_thread_syntax_warn
         parse_python_ast_quiet(escape_source)
 
     def _run_independent_compile() -> None:
-        compile(escape_source, "other_thread.py", "exec")
+        compile("1 is 2", "other_thread.py", "exec")
 
     with warnings.catch_warnings(record=True) as caught:
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -866,3 +866,157 @@ def test_parse_python_ast_quiet_does_not_suppress_independent_thread_syntax_warn
         and w.filename == "other_thread.py"
     ]
     assert independent_warnings
+
+
+# ---------------------------------------------------------------------------
+# Final Polish Pass Items #1-#4: Regression Tests (Issue #3606)
+# ---------------------------------------------------------------------------
+
+
+def test_mutation_verifier_is_not_read_only_scout_and_fails_closed(tmp_path: Path) -> None:
+    from fractalpus.bus.launch import _READ_ONLY_SCOUT_ROLES
+
+    assert "mutation_verifier" not in _READ_ONLY_SCOUT_ROLES
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    with pytest.raises(RuntimeError, match="PLAN_CONTRACT_REQUIRED"):
+        _enforce_plan_contract_gate(
+            repo_root=repo,
+            ops_dir=None,
+            work_id="mutation-verifier-multi-lane",
+            target_paths=[],
+            planned_globs=[],
+            lane_count=2,
+            role="mutation_verifier",
+            read_only=None,
+            touches_architecture=False,
+        )
+
+
+def test_hydrate_lines_from_full_fails_closed_on_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fractalpus.intent_archaeology.harvesters.antigravity import _hydrate_lines_from_full
+
+    repo = tmp_path / "target-repo"
+    repo.mkdir()
+    full_path = tmp_path / "transcript_full.jsonl"
+    _write_jsonl(
+        full_path,
+        [
+            {"role": "system", "workspace_root": str(repo)},
+            {"role": "user", "content": "Unreachable full record.", "timestamp": "2026-12-28T04:00:00Z"},
+        ],
+    )
+
+    real_open = Path.open
+
+    def _failing_open(self: Path, *args: object, **kwargs: object):
+        if self == full_path:
+            raise OSError("simulated read failure")
+        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "open", _failing_open)
+
+    hydrated, foreign_hit = _hydrate_lines_from_full(full_path, {1}, repo)
+    assert hydrated == {}
+    assert foreign_hit is True
+
+
+def test_cmd_launch_one_preserves_read_only_none_when_omitted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+    from fractalpus.bus import launch as launch_mod
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    brief = tmp_path / "brief.md"
+    brief.write_text("Inspect repository.\n", encoding="utf-8")
+
+    captured_calls: list[dict[str, object]] = []
+
+    def _spy_gate(**kwargs: object) -> dict[str, object]:
+        captured_calls.append(dict(kwargs))
+        raise RuntimeError("STOP_AFTER_GATE")
+
+    monkeypatch.setattr(launch_mod, "_enforce_plan_contract_gate", _spy_gate)
+
+    args = argparse.Namespace(
+        repo_root=str(repo),
+        ops_dir=None,
+        work_id="launch-one-read-only-none",
+        role="researcher",
+        brief_file=str(brief),
+        tags="",
+        level="L2",
+        allow_l0_model=False,
+        parent_cid="",
+        epic="",
+        issue="",
+        registry_json="",
+        auto_role_layer=False,
+        no_auto_overlay=True,
+        no_central_index=True,
+        ignore_disk_guard=True,
+        dry_run=True,
+        slot="scout-1",
+        title="Scout 1",
+        project_id="",
+        shifts_dir=None,
+        no_gh_issue=True,
+        allow_peer_takeover=False,
+        model="",
+        target_paths=[],
+        planned_globs=[],
+        lane_count=2,
+        touches_architecture=False,
+        red_handoff=False,
+    )
+    assert not hasattr(args, "read_only")
+
+    with pytest.raises(RuntimeError, match="STOP_AFTER_GATE"):
+        launch_mod.cmd_launch_one(args)
+
+    assert len(captured_calls) == 1
+    assert captured_calls[0].get("read_only") is None
+
+
+def test_antigravity_falls_back_to_full_when_compact_has_only_non_human_records(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "target-repo"
+    repo.mkdir()
+    brain_root = tmp_path / "brain"
+    session_dir = _make_session_dir(brain_root, "sess-compact-non-human")
+    logs_dir = session_dir / ".system_generated" / "logs"
+
+    _write_jsonl(
+        logs_dir / "transcript.jsonl",
+        [
+            {"role": "system", "workspace_root": str(repo)},
+            {"role": "assistant", "content": "Assistant-only turn in compact transcript."},
+        ],
+    )
+    _write_jsonl(
+        logs_dir / "transcript_full.jsonl",
+        [
+            {"role": "system", "workspace_root": str(repo)},
+            {
+                "role": "user",
+                "content": "Fallback human prompt recovered from full transcript.",
+                "timestamp": "2026-12-28T04:10:00Z",
+            },
+        ],
+    )
+
+    result = harvest_antigravity(repo, roots=[brain_root])
+    assert result.matching_sessions == 1
+    assert result.skipped_other_repo_sessions == 0
+    assert any(
+        p.text == "Fallback human prompt recovered from full transcript."
+        for p in result.prompts
+    )

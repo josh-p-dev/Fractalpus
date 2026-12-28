@@ -373,7 +373,8 @@ test "guards_extended: pr_verify_gate branch and receipt enforcement" {
         std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"decision\":\"block\"}")?
         assert !gxt_eval("{}", ev_merge, "L3").allow
 
-        // A legacy merge receipt alone cannot authorize create.
+        // A legacy merge receipt alone cannot authorize create when create receipt is required.
+        std.sys.write_text("/repo_pr/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":true}}")?
         std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":true,\"decision\":\"allow\",\"head_sha\":\"abcdef0123456789abcdef0123456789abcdef01\",\"pr_number\":42}")?
         assert !gxt_eval("{}", ev_create, "L3").allow
         std.sys.Fs.make_dir_all("/repo_pr/.ops/pre_pr_receipts")?
@@ -783,6 +784,8 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
             "<# ; gh pr create --fill #>",
             "gh pr cre\\\nate --fill",
         ]
+        std.sys.Fs.make_dir_all("/p2/repo/.ops")?
+        std.sys.write_text("/p2/repo/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":true}}")?
         for cmd in comment_cd_cmds {
             let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
             ev.workspace_paths = ["/p2/repo"]

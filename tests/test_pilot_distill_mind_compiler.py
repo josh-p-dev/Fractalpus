@@ -271,3 +271,158 @@ def test_store_helpers_and_cli_self_registration(
     extra_path = save_blueprint(loaded, store_dir=store_dir, filename="copy.json")
     assert extra_path.exists()
     assert len(list_blueprints(store_dir)) == 2
+
+
+def test_required_jev_gates_fail_closed_and_preserve_dissolution_receipt() -> None:
+    bp = compile_blueprint(_pr_triage_fixture(), max_turns=3).blueprint
+
+    def ok_transport(_payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "verdict": "ready",
+                                "summary": "Scoped change.",
+                                "changed_subsystems": ["pilots"],
+                                "risk_findings": [],
+                                "missing_checks": [],
+                            }
+                        )
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+        }
+
+    # Missing evaluator must fail closed for required gate
+    missing = execute_blueprint(bp, {"pr": 1}, client_fn=ok_transport, jev_evaluator=None)
+    assert missing["ok"] is False
+    assert missing["jev_gates_ok"] is False
+    assert missing["dissolved"] is True
+    assert missing["jev_gate_results"][0]["detail"]["error"] == "jev_evaluator_missing"
+
+    # String "false" must never coerce to truthy True
+    bad_str = execute_blueprint(
+        bp,
+        {"pr": 1},
+        client_fn=ok_transport,
+        jev_evaluator=lambda _g, _o: {"passed": "false", "score": 0},
+    )
+    assert bad_str["ok"] is False
+    assert bad_str["jev_gates_ok"] is False
+    assert bad_str["dissolved"] is True
+
+    # Evaluator exception must be captured while preserving dissolution receipt
+    def exploding_jev(_g: JevVerificationGateV1, _o: Any) -> dict[str, Any]:
+        raise RuntimeError("jev_timeout")
+
+    exploded = execute_blueprint(bp, {"pr": 1}, client_fn=ok_transport, jev_evaluator=exploding_jev)
+    assert exploded["ok"] is False
+    assert exploded["jev_gates_ok"] is False
+    assert exploded["dissolved"] is True
+    assert "jev_timeout" in exploded["jev_gate_results"][0]["detail"]["error"]
+
+
+def test_explicit_allowed_tools_not_expanded_by_history() -> None:
+    fixture = _pr_triage_fixture()
+    fixture["allowed_tools"] = []
+    bp = compile_blueprint(fixture).blueprint
+    assert bp.allowed_tools == ()
+
+    fixture_restricted = _pr_triage_fixture()
+    fixture_restricted["allowed_tools"] = ["only_read_diff"]
+    bp_restricted = compile_blueprint(fixture_restricted).blueprint
+    assert bp_restricted.allowed_tools == ("only_read_diff",)
+
+
+def test_routing_conflicts_and_unenforced_caps_rejected() -> None:
+    base = compile_blueprint(_pr_triage_fixture()).blueprint.to_dict()
+
+    no_fallback = dict(base)
+    no_fallback["provider"] = {"sort": "price", "allow_fallbacks": False}
+    res_fb = validate_blueprint(no_fallback)
+    assert res_fb.ok is False
+    assert any("allow_fallbacks" in err for err in res_fb.errors)
+
+    tee_conflict = dict(base)
+    tee_conflict["routing_mode"] = "tee"
+    res_tee = validate_blueprint(tee_conflict)
+    assert res_tee.ok is False
+    assert any("routing_mode" in err for err in res_tee.errors)
+
+    capped = dict(base)
+    capped["budget_cap_usd"] = 0.000001
+    res_cap = validate_blueprint(capped)
+    assert res_cap.ok is False
+    assert any("budget_cap_usd" in err for err in res_cap.errors)
+
+
+def test_strict_types_additional_props_descriptions_and_no_overwrite(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Reject bool and float max_turns / max_tokens
+    base = compile_blueprint(_pr_triage_fixture()).blueprint.to_dict()
+    for bad_turns in (True, 5.9, "3"):
+        mutated = dict(base)
+        mutated["max_turns"] = bad_turns
+        assert validate_blueprint(mutated).ok is False
+
+    # Enforce additionalProperties=False during execute_blueprint
+    bp = compile_blueprint(_pr_triage_fixture()).blueprint
+
+    def extra_field_transport(_payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "verdict": "ready",
+                                "summary": "ok",
+                                "risk_findings": [],
+                                "undeclared_field": "nope",
+                            }
+                        )
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+        }
+
+    extra_res = execute_blueprint(
+        bp,
+        {"pr": 2},
+        client_fn=extra_field_transport,
+        jev_evaluator=lambda _g, _o: {"score": 0.99},
+    )
+    assert extra_res["ok"] is False
+    assert extra_res["receipt"]["output_schema_ok"] is False
+    assert extra_res["dissolved"] is True
+
+    # Preserve distinct descriptions & auto-generated blueprint IDs
+    bp_a = compile_blueprint({"title": "Billing Chore", "description": "Sum invoices in EUR."}).blueprint
+    bp_b = compile_blueprint({"title": "Billing Chore", "description": "Count refunds by client."}).blueprint
+    assert "Sum invoices in EUR." in bp_a.system_prompt
+    assert "Count refunds by client." in bp_b.system_prompt
+    assert bp_a.blueprint_id != bp_b.blueprint_id
+
+    # Invalid compile --output must NOT overwrite an existing valid artifact
+    existing = tmp_path / "existing.json"
+    existing.write_text('{"keep": true}\n', encoding="utf-8")
+    bad_spec = tmp_path / "bad_spec.json"
+    bad_spec.write_text(
+        json.dumps({"title": "Bad", "provider_sort": "latency"}),
+        encoding="utf-8",
+    )
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="cmd")
+    register_distill_mind_parser(subparsers)
+    args = parser.parse_args(
+        ["distill-mind", "compile", "--input", str(bad_spec), "--output", str(existing)]
+    )
+    assert args.func(args) == 1
+    _ = capsys.readouterr()
+    assert json.loads(existing.read_text(encoding="utf-8")) == {"keep": True}

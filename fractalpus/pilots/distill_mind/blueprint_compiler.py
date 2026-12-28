@@ -15,8 +15,10 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
+import tempfile
 import threading
 from typing import Any
 
@@ -64,6 +66,56 @@ def _slugify(value: str, *, fallback: str = "micro-mind") -> str:
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _parse_strict_int(value: Any, *, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an integer, got {value!r}")
+    return value
+
+
+def _check_additional_properties(value: Any, schema: Mapping[str, Any]) -> list[str]:
+    """Enforce ``additionalProperties: false`` recursively for object schemas."""
+    violations: list[str] = []
+    if schema.get("type") == "object" and isinstance(value, Mapping):
+        props = schema.get("properties")
+        prop_keys = set(props.keys()) if isinstance(props, Mapping) else set()
+        if schema.get("additionalProperties") is False:
+            extra = sorted(str(k) for k in value.keys() if k not in prop_keys)
+            if extra:
+                violations.append(f"unexpected additional properties: {extra}")
+        if isinstance(props, Mapping):
+            for key, subschema in props.items():
+                if key in value and isinstance(subschema, Mapping):
+                    violations.extend(_check_additional_properties(value[key], subschema))
+    elif schema.get("type") == "array" and isinstance(value, list):
+        item_schema = schema.get("items")
+        if isinstance(item_schema, Mapping):
+            for item in value:
+                violations.extend(_check_additional_properties(item, item_schema))
+    return violations
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp_path), str(target))
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _canonical_digest(payload: Any) -> str:
@@ -331,7 +383,7 @@ class MicroMindBlueprintV1:
             task_kind=str(data["task_kind"]),
             specialty=str(data.get("specialty") or data["task_kind"]),
             system_prompt=str(data["system_prompt"]),
-            max_turns=int(data["max_turns"]),
+            max_turns=_parse_strict_int(data["max_turns"], field_name="max_turns"),
             model=str(data.get("model", DEFAULT_FLOOR_MODEL)),
             provider_sort=provider_sort,
             allow_fallbacks=allow_fallbacks,
@@ -341,7 +393,11 @@ class MicroMindBlueprintV1:
             routing_mode=str(data.get("routing_mode", "standard")),
             reasoning_effort=str(data.get("reasoning_effort", "none")),
             temperature=float(data.get("temperature", 0.0)),
-            max_tokens=None if data.get("max_tokens") is None else int(data["max_tokens"]),
+            max_tokens=(
+                None
+                if data.get("max_tokens") is None
+                else _parse_strict_int(data["max_tokens"], field_name="max_tokens")
+            ),
             budget_cap_usd=(
                 None if data.get("budget_cap_usd") is None else float(data["budget_cap_usd"])
             ),
@@ -583,11 +639,16 @@ def _infer_task_kind(task_spec: Mapping[str, Any]) -> str:
 
 
 def _extract_tools(task_spec: Mapping[str, Any]) -> tuple[str, ...]:
-    seen: list[str] = []
-    for raw in task_spec.get("allowed_tools") or ():
-        name = str(raw).strip()
-        if name and name not in seen:
-            seen.append(name)
+    """Return explicit ``allowed_tools`` verbatim, or infer from history only if absent."""
+    if "allowed_tools" in task_spec and task_spec["allowed_tools"] is not None:
+        explicit: list[str] = []
+        for raw in task_spec["allowed_tools"]:
+            name = str(raw).strip()
+            if name and name not in explicit:
+                explicit.append(name)
+        return tuple(explicit)
+
+    inferred: list[str] = []
     for msg in task_spec.get("turns") or task_spec.get("messages") or ():
         if not isinstance(msg, Mapping):
             continue
@@ -599,9 +660,9 @@ def _extract_tools(task_spec: Mapping[str, Any]) -> tuple[str, ...]:
                     or tc.get("name")
                     or ""
                 ).strip()
-                if name and name not in seen:
-                    seen.append(name)
-    return tuple(seen)
+                if name and name not in inferred:
+                    inferred.append(name)
+    return tuple(inferred)
 
 
 def _extract_turn_count(task_spec: Mapping[str, Any]) -> int:
@@ -613,6 +674,7 @@ def _compile_system_prompt(
     *,
     title: str,
     task_kind: str,
+    description: str,
     preset_instructions: str,
     explicit_prompt: str,
     trace_notes: Sequence[str],
@@ -622,8 +684,11 @@ def _compile_system_prompt(
     sections = [
         f"Mission: {title} ({task_kind}).",
         "Execution Contract: Standalone ephemeral micro-mind (zero parent chat history, auto-dissolve on exit).",
-        explicit_prompt.strip() or preset_instructions,
     ]
+    cleaned_desc = description.strip()
+    if cleaned_desc:
+        sections.append(f"Task Scope: {cleaned_desc}")
+    sections.append(explicit_prompt.strip() or preset_instructions)
     if allowed_tools:
         sections.append(f"Allowlisted Tools: {', '.join(allowed_tools)}.")
     if trace_notes:
@@ -702,18 +767,24 @@ def validate_blueprint(blueprint_or_data: MicroMindBlueprintV1 | Mapping[str, An
 
     if bp.provider_sort != "price":
         errors.append(f"provider.sort must be 'price', got {bp.provider_sort!r}")
+    if not bp.allow_fallbacks:
+        errors.append(
+            "allow_fallbacks=False is unsupported by run_ephemeral_mind runtime "
+            "(which sets provider.allow_fallbacks=True)"
+        )
+    if bp.routing_mode != "standard" and ":floor" in model_lower:
+        errors.append(
+            f"routing_mode={bp.routing_mode!r} conflicts with explicit ':floor' model "
+            f"{bp.model!r} (suffixed model bypasses EphemeralMindSpec routing resolution)"
+        )
 
     if bp.max_tokens is not None and bp.max_tokens < 1:
         errors.append(f"max_tokens must be None (uncapped) or >= 1, got {bp.max_tokens!r}")
     if bp.budget_cap_usd is not None:
-        if not math.isfinite(float(bp.budget_cap_usd)) or float(bp.budget_cap_usd) <= 0.0:
-            errors.append(
-                f"budget_cap_usd must be None (uncapped) or > 0.0, got {bp.budget_cap_usd!r}"
-            )
-        else:
-            warnings.append(
-                f"budget_cap_usd={bp.budget_cap_usd} is set; zero-cap default is None"
-            )
+        errors.append(
+            f"budget_cap_usd must be None (zero-cap default; non-null cap {bp.budget_cap_usd!r} "
+            "cannot be enforced by the standalone runtime yet)"
+        )
 
     if bp.output_schema.get("type") != "object":
         errors.append("output_schema.type must be 'object'")
@@ -771,23 +842,29 @@ def compile_blueprint(
     )
     preset = _TASK_PRESETS.get(resolved_kind, _DEFAULT_PRESET)
 
+    trace_digest = _canonical_digest(task_spec)
+
     raw_title = str(
         task_spec.get("title")
         or resolved_kind.replace("_", " ").title()
     ).strip()
     title = redact_egress_text(raw_title) if redact_egress else raw_title
-    resolved_id = (
-        _slugify(blueprint_id)
-        if blueprint_id
-        else _slugify(str(task_spec.get("blueprint_id") or f"{resolved_kind}-{title}"))
-    )
+    raw_description = str(task_spec.get("description") or "").strip()
+    description = redact_egress_text(raw_description) if redact_egress else raw_description
+    if blueprint_id:
+        resolved_id = _slugify(blueprint_id)
+    elif task_spec.get("blueprint_id"):
+        resolved_id = _slugify(str(task_spec["blueprint_id"]))
+    else:
+        base_id = _slugify(f"{resolved_kind}-{title}")
+        resolved_id = f"{base_id[:55].rstrip('-')}-{trace_digest[:8]}"
     specialty = str(task_spec.get("specialty") or preset["specialty"]).strip()
     source_turns = _extract_turn_count(task_spec)
 
     if max_turns is not None:
-        resolved_max_turns = int(max_turns)
+        resolved_max_turns = _parse_strict_int(max_turns, field_name="max_turns")
     elif task_spec.get("max_turns") is not None:
-        resolved_max_turns = int(task_spec["max_turns"])
+        resolved_max_turns = _parse_strict_int(task_spec["max_turns"], field_name="max_turns")
     else:
         resolved_max_turns = int(preset["default_max_turns"])
 
@@ -803,6 +880,7 @@ def compile_blueprint(
     system_prompt = _compile_system_prompt(
         title=title,
         task_kind=resolved_kind,
+        description=description,
         preset_instructions=str(preset["instructions"]),
         explicit_prompt=explicit_prompt,
         trace_notes=trace_notes,
@@ -834,7 +912,7 @@ def compile_blueprint(
         if str(s).strip()
     )
 
-    trace_digest = _canonical_digest(task_spec)
+    trace_digest_already_set = trace_digest
 
     blueprint = MicroMindBlueprintV1(
         blueprint_id=resolved_id,
@@ -852,7 +930,11 @@ def compile_blueprint(
         routing_mode=str(task_spec.get("routing_mode") or "standard"),
         reasoning_effort=str(task_spec.get("reasoning_effort") or "none"),
         temperature=float(task_spec.get("temperature", 0.0)),
-        max_tokens=None if task_spec.get("max_tokens") is None else int(task_spec["max_tokens"]),
+        max_tokens=(
+            None
+            if task_spec.get("max_tokens") is None
+            else _parse_strict_int(task_spec["max_tokens"], field_name="max_tokens")
+        ),
         budget_cap_usd=(
             None
             if task_spec.get("budget_cap_usd") is None
@@ -862,7 +944,7 @@ def compile_blueprint(
         standalone_outside_ide=True,
         zero_context_rot=True,
         auto_dissolve=True,
-        source_trace_digest=trace_digest,
+        source_trace_digest=trace_digest_already_set,
         compiled_from_turns=source_turns,
         evolved_scars=evolved_scars,
         version=str(task_spec.get("version") or "1.0.0"),
@@ -919,18 +1001,62 @@ def execute_blueprint(
         tool_semaphore=tool_semaphore,
     )
 
+    additional_prop_errors = (
+        _check_additional_properties(receipt.output, blueprint.output_schema)
+        if receipt.ok and receipt.output_schema_ok
+        else []
+    )
+    strict_schema_ok = bool(receipt.output_schema_ok and not additional_prop_errors)
+
     gate_results: list[dict[str, Any]] = []
     gates_ok = True
-    if jev_evaluator is not None and receipt.ok and receipt.output_schema_ok:
+    if receipt.ok and strict_schema_ok:
         for gate in blueprint.jev_gates:
-            eval_res = dict(jev_evaluator(gate, receipt.output))
-            score = eval_res.get("score")
-            passed = bool(
-                eval_res.get(
-                    "passed",
-                    score is not None and float(score) >= gate.threshold,
+            if jev_evaluator is None:
+                gate_results.append(
+                    {
+                        "gate_id": gate.gate_id,
+                        "model": gate.model,
+                        "threshold": gate.threshold,
+                        "passed": False,
+                        "detail": {"error": "jev_evaluator_missing"},
+                    }
                 )
-            )
+                if gate.required:
+                    gates_ok = False
+                continue
+
+            try:
+                eval_res = dict(jev_evaluator(gate, receipt.output))
+            except Exception as exc:
+                gate_results.append(
+                    {
+                        "gate_id": gate.gate_id,
+                        "model": gate.model,
+                        "threshold": gate.threshold,
+                        "passed": False,
+                        "detail": {"error": f"{type(exc).__name__}: {exc}"},
+                    }
+                )
+                if gate.required:
+                    gates_ok = False
+                continue
+
+            raw_passed = eval_res.get("passed")
+            raw_score = eval_res.get("score")
+            if isinstance(raw_passed, bool):
+                passed = raw_passed
+            elif (
+                raw_passed is None
+                and isinstance(raw_score, (int, float))
+                and not isinstance(raw_score, bool)
+                and math.isfinite(float(raw_score))
+            ):
+                passed = float(raw_score) >= gate.threshold
+            else:
+                passed = False
+                eval_res.setdefault("error", "invalid_gate_verdict")
+
             gate_results.append(
                 {
                     "gate_id": gate.gate_id,
@@ -942,13 +1068,20 @@ def execute_blueprint(
             )
             if gate.required and not passed:
                 gates_ok = False
+    elif any(g.required for g in blueprint.jev_gates):
+        gates_ok = False
+
+    receipt_dict = receipt.to_dict()
+    if additional_prop_errors:
+        receipt_dict["output_schema_ok"] = False
+        receipt_dict["schema_violations"] = additional_prop_errors
 
     return {
         "blueprint_id": blueprint.blueprint_id,
         "schema_version": blueprint.schema_version,
-        "ok": bool(receipt.ok and receipt.output_schema_ok and gates_ok),
+        "ok": bool(receipt.ok and strict_schema_ok and gates_ok),
         "dissolved": bool(receipt.dissolved),
-        "receipt": receipt.to_dict(),
+        "receipt": receipt_dict,
         "jev_gate_results": gate_results,
         "jev_gates_ok": gates_ok,
     }
@@ -960,14 +1093,13 @@ def save_blueprint(
     *,
     filename: str | None = None,
 ) -> Path:
-    """Persist a validated ``MicroMindBlueprintV1`` JSON file to ``store_dir``."""
+    """Persist a validated ``MicroMindBlueprintV1`` JSON file atomically to ``store_dir``."""
     validation = validate_blueprint(blueprint)
     if not validation.ok:
         raise ValueError(f"Refusing to save invalid blueprint: {'; '.join(validation.errors)}")
     root = Path(store_dir)
-    root.mkdir(parents=True, exist_ok=True)
     target = root / (filename or f"{blueprint.blueprint_id}.json")
-    target.write_text(blueprint.to_json(indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(target, blueprint.to_json(indent=2) + "\n")
     return target
 
 

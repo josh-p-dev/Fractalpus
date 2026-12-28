@@ -11,6 +11,7 @@ from typing import Any
 from fractalpus.commands import CommandSpec
 from fractalpus.pilots.distill_mind.blueprint_compiler import (
     DEFAULT_BLUEPRINTS_REL_DIR,
+    _atomic_write_text,
     compile_blueprint,
     list_blueprints,
     save_blueprint,
@@ -55,13 +56,13 @@ def cmd_distill_mind(args: argparse.Namespace) -> int:
             saved_path: str | None = None
             output_path = getattr(args, "output", None)
             store_dir = getattr(args, "store_dir", None)
-            if output_path:
-                out_file = Path(output_path)
-                out_file.parent.mkdir(parents=True, exist_ok=True)
-                out_file.write_text(receipt.blueprint.to_json(indent=2) + "\n", encoding="utf-8")
-                saved_path = str(out_file)
-            elif store_dir:
-                saved_path = str(save_blueprint(receipt.blueprint, store_dir=store_dir))
+            if receipt.validation.ok:
+                if output_path:
+                    out_file = Path(output_path)
+                    _atomic_write_text(out_file, receipt.blueprint.to_json(indent=2) + "\n")
+                    saved_path = str(out_file)
+                elif store_dir:
+                    saved_path = str(save_blueprint(receipt.blueprint, store_dir=store_dir))
             payload = {
                 "command": "compile",
                 "saved_path": saved_path,

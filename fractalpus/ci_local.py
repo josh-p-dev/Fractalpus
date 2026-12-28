@@ -1433,15 +1433,41 @@ def _check_changed_paths_hygiene(
     denylist_loader = getattr(mod, "_load_private_denylist", None)
     denylist_patterns = denylist_loader() if callable(denylist_loader) else []
 
-    if existing_changed:
-        media_checker = getattr(mod, "check_media_privacy_gate", None)
-        if callable(media_checker):
-            hits = media_checker(repo_root, existing_changed, downstream=False)
+    staged_index_paths: list[str] = []
+    try:
+        idx_proc = subprocess.run(
+            ["git", "diff", "-z", "--no-renames", "--cached", "--name-only", "--diff-filter=ACMRT"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if idx_proc.returncode == 0:
+            for item in (idx_proc.stdout or "").split("\0"):
+                norm_item = normalize_repo_path(item, strip_whitespace=False)
+                if norm_item:
+                    staged_index_paths.append(norm_item)
+    except OSError:
+        staged_index_paths = []
+
+    media_paths = sorted(set(existing_changed) | set(staged_index_paths))
+    media_checker = getattr(mod, "check_media_privacy_gate", None)
+    if media_paths and callable(media_checker):
+        hits = media_checker(repo_root, media_paths, downstream=False)
+        if isinstance(hits, list):
+            findings.extend(hits)
+
+    filename_denylist = getattr(mod, "_scan_filename_for_denylist", None)
+    if callable(filename_denylist):
+        for norm in media_paths:
+            hits = filename_denylist(norm, denylist_patterns)
             if isinstance(hits, list):
                 findings.extend(hits)
 
+    if existing_changed:
         ui_checker = getattr(mod, "_check_web_cockpit_ui_bloat", None)
-        filename_denylist = getattr(mod, "_scan_filename_for_denylist", None)
         is_binary = getattr(mod, "_is_known_binary_path", None)
         read_utf8 = getattr(mod, "_read_text_if_utf8", None)
         scan_text = getattr(mod, "scan_file_text", None)
@@ -1451,10 +1477,6 @@ def _check_changed_paths_hygiene(
         for norm in existing_changed:
             if callable(ui_checker):
                 hits = ui_checker(norm)
-                if isinstance(hits, list):
-                    findings.extend(hits)
-            if callable(filename_denylist):
-                hits = filename_denylist(norm, denylist_patterns)
                 if isinstance(hits, list):
                     findings.extend(hits)
             if _is_ops_runtime_path(norm):

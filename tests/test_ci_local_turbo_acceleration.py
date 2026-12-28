@@ -439,7 +439,9 @@ def test_prohibited_cockpit_asset_fails_closed_without_receipt(
     )
     monkeypatch.setattr(ci_local, "resolve_head_sha", lambda _root: "c" * 40)
 
-    def _no_subprocess(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+    def _no_subprocess(cmd: list[str], *_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "git":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         pytest.fail("pytest/static subprocesses must not run on prohibited AG-6.3 asset")
 
     monkeypatch.setattr(ci_local.subprocess, "run", _no_subprocess)
@@ -495,7 +497,9 @@ def test_unapproved_media_asset_fails_closed_without_receipt(
     monkeypatch.setattr(ci_local, "discover_changed_files", lambda _root, base_ref="origin/main": ["demo.mp4"])
     monkeypatch.setattr(ci_local, "resolve_head_sha", lambda _root: "d" * 40)
 
-    def _no_subprocess(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+    def _no_subprocess(cmd: list[str], *_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "git":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         pytest.fail("pytest/static subprocesses must not run on unapproved media asset")
 
     monkeypatch.setattr(ci_local.subprocess, "run", _no_subprocess)
@@ -543,7 +547,9 @@ def test_changed_text_privacy_and_protected_ops_capture_fail_closed(
     monkeypatch.setattr(ci_local, "discover_changed_files", lambda _root, base_ref="origin/main": ["fractalpus/trial_widget.py"])
     monkeypatch.setattr(ci_local, "resolve_head_sha", lambda _root: "e" * 40)
 
-    def _no_subprocess(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+    def _no_subprocess(cmd: list[str], *_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "git":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         pytest.fail("pytest/static subprocesses must not run on changed-path privacy violation")
 
     monkeypatch.setattr(ci_local.subprocess, "run", _no_subprocess)
@@ -642,6 +648,19 @@ def test_unicode_filename_discovery_and_staged_denylist_enforcement(
         "denylist" in str(f.get("kind", "")).lower() or "denylist" in str(f.get("rule", "")).lower()
         for f in deleted_staged_hits
     ), deleted_staged_hits
+
+    # 2c. Staged forbidden privacy artifact deleted from working tree must STILL be caught.
+    dtap = tmp_path / "scratch" / "DevToolsActivePort"
+    dtap.parent.mkdir(parents=True, exist_ok=True)
+    dtap.write_text("9222\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "scratch/DevToolsActivePort"], check=True, capture_output=True)
+    dtap.unlink()
+    dtap_hits = ci_local._check_changed_paths_hygiene(tmp_path, ["scratch/DevToolsActivePort"])
+    assert any(
+        f.get("rule") == "forbidden_privacy_rail_artifact" and f.get("path") == "scratch/DevToolsActivePort"
+        for f in dtap_hits
+    ), dtap_hits
+    subprocess.run(["git", "-C", str(tmp_path), "reset", "HEAD", "--", "scratch/DevToolsActivePort"], check=True, capture_output=True)
 
     # 3. Leading-space filename preserved under -z discovery and caught by media privacy gate.
     leading_space = tmp_path / " recording.mp4"

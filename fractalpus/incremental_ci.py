@@ -89,6 +89,9 @@ DOCS_ASSET_PREFIXES = ("docs/", "assets/")
 PACKAGING_HYGIENE_TEST = "tests/test_packaging_and_hygiene.py"
 PACKAGING_HYGIENE_TRIGGER_FILES = frozenset({
     "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "MANIFEST.in",
     "plugin.json",
     "mcp_config.json",
     "LICENSE",

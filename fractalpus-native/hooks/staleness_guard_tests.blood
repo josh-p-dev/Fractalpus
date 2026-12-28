@@ -978,3 +978,24 @@ test "staleness: invalid mirror entry and non-transient fatal mirror read remain
         }
     }
 }
+
+test "staleness: linked worktree resolves primary repo .ops/fractalpus.json budgets" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/primary_repo/.ops")?
+        std.sys.Fs.make_dir_all("/worktrees/wt_3616")?
+        std.sys.write_text(
+            "/primary_repo/.ops/fractalpus.json",
+            "{\"shift_budgets\":{\"yellow_steps\":600,\"red_steps\":700,\"yellow_turns\":120,\"red_turns\":140}}",
+        )?
+        std.sys.write_text(
+            "/worktrees/wt_3616/.git",
+            "gitdir: /primary_repo/.git/worktrees/wt_3616\n",
+        )?
+
+        let th = sg_load_thresholds("/worktrees/wt_3616", "L1")
+        assert th.yellow_steps == 600
+        assert th.red_steps == 700
+        assert th.yellow_turns == 120
+        assert th.red_turns == 140
+    }
+}

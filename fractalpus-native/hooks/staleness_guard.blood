@@ -212,12 +212,41 @@ priv fn sg_apply_budget_object(mut th: SgThresholds, obj: std.json.Value) {
     }
 }
 
+priv fn sg_resolve_primary_repo_from_worktree(cwd: str) -> str needs { std.sys.Fs } {
+    let git_file = join_path(cwd, ".git")
+    let .Some(raw) = fs_read_text(git_file) else { return "" }
+    let first_line = raw.trim()
+    if !first_line.starts_with("gitdir:") {
+        return ""
+    }
+    let rest_view: view str = first_line[7..]
+    let gitdir = rest_view.to_owned().trim().replace("\\", "/")
+    let wt_pos: Option<u64> = try {
+        .Some(gitdir.find("/.git/worktrees/")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    if wt_pos is .Some(pos) {
+        if pos > 0 {
+            let repo_view: view str = gitdir[0..pos]
+            return repo_view.to_owned()
+        }
+    }
+    ""
+}
+
 priv fn sg_load_thresholds(cwd: str, level: str) -> SgThresholds needs { std.sys.Fs, std.sys.Random } {
     let th = sg_default_thresholds()
     if cwd.is_empty() {
         return th
     }
     let cfg_path = join_path(cwd, ".ops/fractalpus.json")
+    if !fs_exists(cfg_path) {
+        let primary_repo = sg_resolve_primary_repo_from_worktree(cwd)
+        if !primary_repo.is_empty() {
+            cfg_path = join_path(primary_repo, ".ops/fractalpus.json")
+        }
+    }
     if !fs_exists(cfg_path) {
         return th
     }

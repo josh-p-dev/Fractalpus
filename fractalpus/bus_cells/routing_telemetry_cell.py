@@ -623,11 +623,14 @@ def _record_launch_specialization(
         }
         if task_features:
             select_kwargs["task_features"] = task_features
+        eff_squad_for_select = str(squad_id or "").strip()
+        if eff_squad_for_select:
+            select_kwargs["squad_id"] = eff_squad_for_select
         try:
             receipt = select_fn(**select_kwargs)
         except TypeError:
             # Backward compatibility for minimal test monkeypatches of select_specialist
-            for extra_k in ("store", "overlays", "repo_root", "ops_dir", "task_features"):
+            for extra_k in ("store", "overlays", "repo_root", "ops_dir", "task_features", "squad_id"):
                 select_kwargs.pop(extra_k, None)
             select_kwargs["use_jev"] = bool(use_jev) if not isinstance(use_jev, str) else use_jev.lower() != "false"
             receipt = select_fn(**select_kwargs)

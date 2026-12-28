@@ -2422,6 +2422,8 @@ def _collect_architectural_context(
     if ws_root is not None and (ws_root / ".git").exists():
         import subprocess
 
+        from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
         try:
             proc = subprocess.run(
                 ["git", "-C", str(ws_root), "log", "-n", "10", "--oneline"],
@@ -2429,6 +2431,7 @@ def _collect_architectural_context(
                 text=True,
                 timeout=3,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0:
                 ctx["recent_git_log"] = [ln for ln in proc.stdout.splitlines() if ln.strip()]
@@ -2483,6 +2486,8 @@ def _build_curiosity_tools(ws_root: Path | None) -> dict[str, Callable[..., Any]
     def git_log(limit: int = 10) -> list[str]:
         import subprocess
 
+        from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
         try:
             proc = subprocess.run(
                 ["git", "-C", str(root), "log", "-n", str(max(1, min(limit, 50))), "--oneline"],
@@ -2490,6 +2495,7 @@ def _build_curiosity_tools(ws_root: Path | None) -> dict[str, Callable[..., Any]
                 text=True,
                 timeout=3,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             return proc.stdout.splitlines() if proc.returncode == 0 else []
         except Exception:

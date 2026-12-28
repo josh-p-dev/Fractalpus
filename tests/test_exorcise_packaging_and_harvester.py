@@ -516,3 +516,16 @@ def test_wave_planner_routes_multi_subsystem_lane_to_strict_4_tier() -> None:
     )
     assert sub_count_nested == 2
     assert route_nested == "strict_4_tier"
+
+    wildcard_sub = [f"src/*/new{i}.py" for i in range(11)]
+    route_wild, _reason_wild, _sub_count_wild = wave_planner.classify_lane_topology(
+        wildcard_sub, sniper_max_files=20
+    )
+    assert route_wild == "strict_4_tier"
+
+    single_sub_wild = [f"src/api/new{i}.py" for i in range(5)]
+    route_single, _reason_single, sub_count_single = wave_planner.classify_lane_topology(
+        single_sub_wild, sniper_max_files=20
+    )
+    assert sub_count_single == 1
+    assert route_single == "1-hop_sniper"

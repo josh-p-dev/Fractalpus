@@ -1548,14 +1548,21 @@ def classify_lane_topology(
     file_count = len(resolved)
 
     subsystems: set[str] = set()
+    unresolved_subsystem_glob = False
     for f in resolved:
         parts = [p for p in f.split("/") if p and p != "."]
         if len(parts) >= 3:
+            if _has_glob_meta(parts[0]) or _has_glob_meta(parts[1]):
+                unresolved_subsystem_glob = True
             subsystems.add(f"{parts[0]}/{parts[1]}")
         elif len(parts) == 2:
+            if _has_glob_meta(parts[0]):
+                unresolved_subsystem_glob = True
             subsystems.add(parts[0])
         elif parts:
             subsystems.add("<root>")
+    if unresolved_subsystem_glob:
+        has_broad = True
     subsystem_count = len(subsystems)
 
     reasons: list[str] = []

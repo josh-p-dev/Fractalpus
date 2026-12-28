@@ -926,7 +926,7 @@ def test_concurrent_no_dedup_does_not_permanently_disable_dedup_guard() -> None:
     """ContextVar-scoped --no-dedup must restore dedup guard after overlapping calls."""
     import argparse
     import threading
-    import scripts.gh_board as gh_board
+    gh_board = __import__("scripts.gh_board", fromlist=["gh_board"])
 
     calls: list[bool] = []
     barrier = threading.Barrier(2)
@@ -957,7 +957,7 @@ def test_concurrent_no_dedup_does_not_permanently_disable_dedup_guard() -> None:
 def test_gh_link_sub_issue_omitted_repo_resolves_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
     """Omitting repo must pass empty string (not None) to resolve_repo and reject unverified conflicts."""
     import json
-    import scripts.gh_board as gh_board
+    gh_board = __import__("scripts.gh_board", fromlist=["gh_board"])
     from fractalpus.board.gh_portal import gh_link_sub_issue
     from fractalpus.board_cells import subissues
 
@@ -1100,7 +1100,7 @@ def test_url_references_do_not_trigger_file_count_bloat() -> None:
 def test_gh_board_reload_does_not_recurse() -> None:
     """Reloading scripts.gh_board must not cause RecursionError in _build_parser()."""
     import importlib
-    import scripts.gh_board as gh_board
+    gh_board = __import__("scripts.gh_board", fromlist=["gh_board"])
 
     reloaded = importlib.reload(gh_board)
     ap = reloaded._build_parser()

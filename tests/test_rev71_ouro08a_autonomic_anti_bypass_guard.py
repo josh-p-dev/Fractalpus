@@ -166,6 +166,9 @@ def _clean_discovery_cache(monkeypatch: pytest.MonkeyPatch) -> Any:
         "FRACTALPUS_ADHOC_INTERCEPTOR_MODE",
         "FRACTALPUS_ALLOW_ADHOC",
         "FRACTALPUS_EMERGENCY_DEBUG",
+        "FRACTALPUS_CONVERSATION_ID",
+        "FRACTALPUS_MANAGED_SESSION",
+        "FRACTALPUS_LEVEL",
     ):
         monkeypatch.delenv(var, raising=False)
     yield
@@ -433,7 +436,15 @@ def test_scenario4_raw_openrouter_and_jev_http_bypasses_denied(
     payload: dict[str, Any],
 ) -> None:
     _stage_certified_s0_allow(tmp_path, monkeypatch)
-    full_payload = {"cwd": str(REPO_ROOT), **payload}
+    resolved_payload = json.loads(json.dumps(payload))
+    tool_args = resolved_payload.get("toolCall", {}).get("args", {})
+    if isinstance(tool_args, dict) and isinstance(tool_args.get("file_path"), str):
+        fp = tool_args["file_path"]
+        if not Path(fp).is_absolute():
+            tool_args["file_path"] = str(
+                tmp_path / ".gemini" / "antigravity" / "brain" / "abc" / fp
+            ).replace("\\", "/")
+    full_payload = {"cwd": str(REPO_ROOT), **resolved_payload}
     resp = pre_tool_use_dispatcher.dispatch_pre_tool_use(full_payload)
     assert _is_deny(resp), f"Expected raw HTTP bypass deny, got: {resp}"
     text = _response_text(resp)

@@ -80,9 +80,10 @@ def test_micro_multi_package_folds_init_into_package_cone(tmp_path: Path) -> Non
 
     for lane in lanes:
         files = lane["files"]
-        assert len(files) == 3
         pkgs = {f.split("/")[0] for f in files}
         assert len(pkgs) == 1
+        pkg = next(iter(pkgs))
+        assert set(files) == {f for f in rel_files if f.startswith(f"{pkg}/")}
         assert any(f.endswith("/__init__.py") for f in files)
 
     report = shatter_wave(repo, scope=rel_files, granularity="micro", dry_run=True, emit_ledger=False)

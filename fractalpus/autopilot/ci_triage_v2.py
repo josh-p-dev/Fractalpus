@@ -220,11 +220,70 @@ def _normalize_suspect_path(raw: str) -> str:
     return cleaned
 
 
-def extract_suspect_files(log_text: str, *, max_files: int) -> tuple[list[str], int]:
+def _is_valid_relative_repo_path(norm: str) -> bool:
+    if not norm or norm.startswith("/") or ".." in Path(norm).parts:
+        return False
+    if len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha():
+        return False
+    return True
+
+
+def _exists_inside_repo(repo_root: Path, rel_path: str) -> bool:
+    try:
+        root_resolved = repo_root.resolve()
+        candidate_resolved = (root_resolved / rel_path).resolve()
+        candidate_resolved.relative_to(root_resolved)
+        return candidate_resolved.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _is_allowed_suspect_path(
+    norm: str,
+    *,
+    repo_root: Path | None = None,
+    enforce_repo_exists: bool = False,
+) -> bool:
+    """Return True if ``norm`` is a plausible repo file (rejects bare prose like ``Node.js``)."""
+    if not _is_valid_relative_repo_path(norm):
+        return False
+    if repo_root is not None:
+        if _exists_inside_repo(repo_root, norm):
+            return True
+        if enforce_repo_exists:
+            return False
+        # Without a git checkout (e.g. isolated unit-test tmp_path), still reject
+        # bare filenames such as Node.js / Vue.js / Next.js / Python.py that do not
+        # exist on disk, while preserving real relative paths with a separator.
+        return "/" in norm
+    if "/" not in norm:
+        stem = norm.rsplit(".", 1)[0] if "." in norm else norm
+        if not stem or not (stem.isupper() or "_" in stem or "-" in stem or stem.startswith("test")):
+            return False
+    return True
+
+
+def extract_suspect_files(
+    log_text: str,
+    *,
+    max_files: int,
+    repo_root: Path | None = None,
+    changed_files: Sequence[str] | None = None,
+) -> tuple[list[str], int]:
     """Extract deduplicated suspect file paths from CI failure logs, bounded by ``max_files``."""
     text = log_text or ""
     if not text:
         return [], 0
+
+    root = Path(repo_root).resolve() if repo_root is not None else None
+    enforce_repo_exists = bool(root is not None and (root / ".git").exists())
+    changed_set: set[str] | None = None
+    if changed_files:
+        normalized_changed = {
+            _normalize_suspect_path(p) for p in changed_files if _normalize_suspect_path(p)
+        }
+        if normalized_changed:
+            changed_set = normalized_changed
 
     candidates: list[tuple[int, str]] = []
     for pattern in (_TRACEBACK_FILE_RE, _PYTEST_PATH_RE, _DIAG_PATH_RE):
@@ -243,9 +302,16 @@ def extract_suspect_files(log_text: str, *, max_files: int) -> tuple[list[str], 
     unique_files: list[str] = []
     seen: set[str] = set()
     for _, path_str in candidates:
-        if path_str not in seen:
-            seen.add(path_str)
-            unique_files.append(path_str)
+        if path_str in seen:
+            continue
+        if not _is_allowed_suspect_path(
+            path_str, repo_root=root, enforce_repo_exists=enforce_repo_exists
+        ):
+            continue
+        if changed_set is not None and path_str not in changed_set:
+            continue
+        seen.add(path_str)
+        unique_files.append(path_str)
 
     limit = max(0, int(max_files))
     bounded = unique_files[:limit]
@@ -445,21 +511,35 @@ def _sanitize_sniper_files(
     suspect_files: Sequence[str],
     *,
     max_files: int = 20,
+    repo_root: Path | None = None,
+    changed_files: Sequence[str] | None = None,
 ) -> list[str]:
     """Sanitize suspect paths into 1..max_files valid repo-relative POSIX paths."""
     cleaned: list[str] = []
     seen: set[str] = set()
     limit = max(1, int(max_files))
+    root = Path(repo_root).resolve() if repo_root is not None else None
+    enforce_repo_exists = bool(root is not None and (root / ".git").exists())
+    changed_set: set[str] | None = None
+    if changed_files:
+        normalized_changed = {
+            _normalize_suspect_path(p) for p in changed_files if _normalize_suspect_path(p)
+        }
+        if normalized_changed:
+            changed_set = normalized_changed
+
     for raw_path in suspect_files:
         norm = str(raw_path).strip().replace("\\", "/")
         while norm.startswith("./"):
             norm = norm[2:]
-        if not norm or norm.startswith("/") or ".." in Path(norm).parts:
-            continue
-        if len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha():
-            continue
         norm = norm.rstrip("/")
         if not norm or norm.lower() in seen:
+            continue
+        if not _is_allowed_suspect_path(
+            norm, repo_root=root, enforce_repo_exists=enforce_repo_exists
+        ):
+            continue
+        if changed_set is not None and norm not in changed_set:
             continue
         seen.add(norm.lower())
         cleaned.append(norm)
@@ -479,6 +559,7 @@ def build_ci_triage_sniper_cmd(
     suspect_files: Sequence[str] = (),
     sniper_max_files: int = 20,
     parent_cid: str = "",
+    changed_files: Sequence[str] | None = None,
 ) -> list[str]:
     """Build a parser-valid ``fractalpus bus launch-sniper`` argv matching ``rescue.py``."""
     safe_sha = re.sub(r"[^A-Za-z0-9_.-]+", "", str(head_sha)[:12]) or "unknown"
@@ -486,7 +567,12 @@ def build_ci_triage_sniper_cmd(
     slot = f"ci-triage-pr-{safe_pr}-{safe_sha}"[:48]
     title = f"[CI-TRIAGE-SNIPER] PR #{pr_number} ({check_name})"
     target_root = str(worktree) if worktree else str(repo_root)
-    sniper_files = _sanitize_sniper_files(suspect_files, max_files=sniper_max_files)
+    sniper_files = _sanitize_sniper_files(
+        suspect_files,
+        max_files=sniper_max_files,
+        repo_root=repo_root,
+        changed_files=changed_files,
+    )
 
     cmd = [
         "fractalpus",
@@ -757,7 +843,7 @@ class CITriageSniperV2:
                 "--state",
                 "open",
                 "--json",
-                "number,headRefName,headRefOid,statusCheckRollup,url,title",
+                "number,headRefName,headRefOid,statusCheckRollup,url,title,files",
             ]
         )
         if proc.returncode != 0 or not proc.stdout.strip():
@@ -767,6 +853,19 @@ class CITriageSniperV2:
             return data if isinstance(data, list) else []
         except Exception:
             return []
+
+    @staticmethod
+    def _extract_pr_changed_files(pr: Mapping[str, Any]) -> list[str] | None:
+        files_node = pr.get("files")
+        if not isinstance(files_node, list):
+            return None
+        paths: list[str] = []
+        for item in files_node:
+            if isinstance(item, Mapping):
+                p = _normalize_suspect_path(str(item.get("path") or ""))
+                if p:
+                    paths.append(p)
+        return paths or None
 
     def _fetch_failed_log(self, run_id: str | None, job_id: str | None) -> str:
         assert self.subprocess_runner is not None
@@ -1005,9 +1104,12 @@ class CITriageSniperV2:
 
             worktree = self._find_worktree_for_branch(branch, expected_head_sha=head_sha)
             sniper_max_files = resolve_sniper_max_files(self.repo_root)
+            changed_files = self._extract_pr_changed_files(pr)
             suspect_files, truncated_count = extract_suspect_files(
                 log_snippet,
                 max_files=sniper_max_files,
+                repo_root=self.repo_root,
+                changed_files=changed_files,
             )
             brief_md_path, brief_json_path = self._brief_paths(pr_number, head_sha)
             log_excerpt = log_snippet[-1500:]
@@ -1036,6 +1138,7 @@ class CITriageSniperV2:
                 worktree=worktree,
                 suspect_files=suspect_files,
                 sniper_max_files=sniper_max_files,
+                changed_files=changed_files,
             )
 
             rc = 0

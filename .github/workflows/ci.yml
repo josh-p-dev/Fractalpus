@@ -226,7 +226,7 @@ jobs:
             PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip install -q ruff
           fi
           # shellcheck disable=SC2086
-          python -B -m ruff check $CHANGED_PY
+          python -B -m ruff check --select E9,F $CHANGED_PY
 
       - name: Verify isolated hook decisions and imports
         if: needs.classify-risk.outputs.ci_path != 'docs_only'

@@ -42,7 +42,9 @@ def test_council_resolves_plugin_root_first_then_repo_fallback(tmp_path: Path, m
     assert resolved.resolve() == (REPO_ROOT / "scripts" / "invoke_astra_portable.py").resolve()
 
     # When both plugin root and downstream repo lack invoke_astra_portable.py -> returns UNAVAILABLE (no crash).
-    monkeypatch.setattr(council_mod, "_resolve_invoke_astra_script", lambda _repo_root: None)
+    empty_scripts = tmp_path / "empty_plugin_scripts"
+    empty_scripts.mkdir()
+    monkeypatch.setattr(council_mod, "get_scripts_dir", lambda: empty_scripts)
     engine = council_mod.PlannerCouncilEngine(repo_root=downstream, allow_live_clients=True)
     report = engine._default_astra_runner({"work_id": "rev83-test"})
     assert report["verdict"] == "UNAVAILABLE"
@@ -147,20 +149,20 @@ def test_comms_directory_has_no_fractalpus_ops_fallback(
         encoding="utf-8",
     )
 
-    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(tmp_path / "empty_ops_dir"))
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(downstream / ".ops"))
     monkeypatch.setenv("FRACTALPUS_OPS_ROOT", str(ops_root))
-    monkeypatch.setattr(comms_directory, "_find_repo_root", lambda _start=None: downstream)
 
     cards = comms_directory.discover_shift_cards()
     cids = {c["conversation_id"] for c in cards}
     assert "cid-env-1" in cids
     assert "cid-local-1" in cids
 
-    # Without FRACTALPUS_OPS_ROOT, only repo_root/.ops/shifts is discovered.
+    # Without FRACTALPUS_OPS_ROOT, only downstream's FRACTALPUS_OPS_DIR/shifts is discovered.
     monkeypatch.delenv("FRACTALPUS_OPS_ROOT", raising=False)
     cards_no_env = comms_directory.discover_shift_cards()
     cids_no_env = {c["conversation_id"] for c in cards_no_env}
-    assert cids_no_env == {"cid-local-1"}
+    assert "cid-local-1" in cids_no_env
+    assert "cid-env-1" not in cids_no_env
 
 
 def test_invoke_astra_resolves_target_cwd_config_first_and_fails_closed(

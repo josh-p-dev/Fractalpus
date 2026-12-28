@@ -35,23 +35,63 @@ __all__ = [
     "synthesize_root_cause",
 ]
 
-HEALTH_STATES: tuple[str, ...] = (
-    "healthy",
-    "drift_warning",
-    "critical_org_failure",
-)
+HEALTH_STATE_CRITERIA: dict[str, str] = {
+    "healthy": (
+        "Routine healthy autonomous progress with no meaningful role drift, "
+        "stuck lanes, repeated retries, or broken verification."
+    ),
+    "drift_warning": (
+        "Early or localized regressions, repeated retries, stale lanes, "
+        "minor role inversions, or creeping defects needing corrective nudges."
+    ),
+    "critical_org_failure": (
+        "Systemic breakage, widespread failures, runaway loops, severe role "
+        "inversions, or broken verification requiring immediate org-level alarm."
+    ),
+}
 
-DEFECT_FAMILIES: tuple[str, ...] = (
-    "proxy_substituted_for_intelligence",
-    "intent_meta_substituted",
-    "tdd_theater_detected",
-    "invented_limits",
-    "unverified_claims",
-    "symptom_only_patch",
-    "ownership_or_scope_violation",
-    "stale_or_broken_state",
-    "other",
-)
+HEALTH_STATES: tuple[str, ...] = tuple(HEALTH_STATE_CRITERIA)
+
+DEFECT_FAMILY_CRITERIA: dict[str, str] = {
+    "proxy_substituted_for_intelligence": (
+        "Regex, keyword list, or rigid heuristic substituted where semantic "
+        "AI/Jev judgment was required."
+    ),
+    "intent_meta_substituted": (
+        "Ambitious UX or product intent silently swapped for a narrower proxy, "
+        "toy slice, or mechanical check."
+    ),
+    "tdd_theater_detected": (
+        "Mock tautologies, cement change-detector tests, or unverified test "
+        "ceremony substituted for real behavioral or live verification."
+    ),
+    "invented_limits": (
+        "Arbitrary self-imposed caps, file-count cliffs, or conservatism not "
+        "grounded in real safety, protocol, or OS limits."
+    ),
+    "unverified_claims": (
+        "Completion, live, or green claims made without matching command or "
+        "runtime receipts (conflating unit_verified with live_verified)."
+    ),
+    "symptom_only_patch": (
+        "Superficial workaround applied instead of fixing the underlying root "
+        "cause or defect family."
+    ),
+    "ownership_or_scope_violation": (
+        "Role inversion, unauthorized file edit outside assigned ownership, "
+        "or layer boundary breach."
+    ),
+    "stale_or_broken_state": (
+        "Stale locks, unarchived completed workers, zombie processes, broken "
+        "payload schemas, or corrupted persistent state."
+    ),
+    "other": (
+        "Genuine escaped defect or quality regression that does not fit any "
+        "more specific defect family above."
+    ),
+}
+
+DEFECT_FAMILIES: tuple[str, ...] = tuple(DEFECT_FAMILY_CRITERIA)
 
 _S2_SYSTEM_PROMPT = (
     "You are the Fractalpus proprioception root-cause critic. "
@@ -373,7 +413,7 @@ def classify_org_health(
                 "widespread failures, runaway loops, or broken verification). Do not rely "
                 "on arbitrary file-count thresholds; judge semantically from the evidence."
             ),
-            "choices": list(HEALTH_STATES),
+            "criteria": dict(HEALTH_STATE_CRITERIA),
         }
     ]
     status, answer, raw, err = _invoke_s1(
@@ -474,7 +514,7 @@ def classify_human_corrections(
                 "instructions": (
                     "Classify the primary defect family described by this human correction."
                 ),
-                "choices": list(DEFECT_FAMILIES),
+                "criteria": dict(DEFECT_FAMILY_CRITERIA),
             },
         ]
 

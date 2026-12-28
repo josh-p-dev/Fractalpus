@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -121,8 +122,9 @@ def test_copy_plugin_tree_whitelist_ignores_malformed_root_debris(
     # hooks.json is stamped cleanly with the resolved absolute Python executable.
     stamped_hooks = json.loads((staged / "hooks.json").read_text(encoding="utf-8"))
     stamped_cmd = stamped_hooks["fractalpus-pre-tool-use"]["PreToolUse"][0]["command"]
-    assert stamped_cmd.startswith(f'"{sys.executable}"') or stamped_cmd.startswith(sys.executable)
-    assert "pre_tool_use_dispatcher.py" in stamped_cmd
+    stamped_tokens = shlex.split(stamped_cmd, posix=(os.name != "nt"))
+    assert stamped_tokens and stamped_tokens[0].strip('"') == sys.executable
+    assert any("pre_tool_use_dispatcher.py" in tok for tok in stamped_tokens[1:])
 
     # Garbage & non-whitelisted entries are completely absent.
     for absent in (

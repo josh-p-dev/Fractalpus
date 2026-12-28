@@ -363,7 +363,7 @@ priv struct GePrGatePolicy {
 
 priv fn ge_eval_pr_gate_policy_cfg(cfg: GeConfig) -> GePrGatePolicy {
     let enabled = true
-    let require_create_receipt = true
+    let require_create_receipt = false
     let has_require_create_receipt = false
     let require_merge_receipt = false
     let has_require_merge_receipt = false

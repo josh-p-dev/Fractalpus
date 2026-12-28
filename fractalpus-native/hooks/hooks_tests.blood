@@ -2345,6 +2345,24 @@ test "p1_shiftleft_dispatcher_regressions" {
     }
 }
 
+test "p0_3668: unconfigured downstream repo allows gh pr create while explicit opt-in enforces receipt" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/downstream_clean/.git")?
+        std.sys.write_text("/downstream_clean/.git/HEAD", "0123456789abcdef0123456789abcdef01234567\n")?
+
+        let out_allow = evaluate_pre_tool_payload("{\"cwd\":\"/downstream_clean\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr create --title test\"}}")
+        assert bb1_parse_decision(out_allow) is .Some("allow")
+
+        std.sys.Fs.make_dir_all("/downstream_optin/.git")?
+        std.sys.write_text("/downstream_optin/.git/HEAD", "0123456789abcdef0123456789abcdef01234567\n")?
+        std.sys.Fs.make_dir_all("/downstream_optin/.ops")?
+        std.sys.write_text("/downstream_optin/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"enabled\":true,\"require_create_receipt\":true}}")?
+
+        let out_deny = evaluate_pre_tool_payload("{\"cwd\":\"/downstream_optin\",\"level\":\"L3\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr create --title test\"}}")
+        assert bb1_parse_decision(out_deny) is .Some("deny")
+    }
+}
+
 test "issue 3629: linked worktree unset require_create_receipt does not clobber primary false" {
     provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -2378,11 +2396,11 @@ test "issue 3629: linked worktree unset require_create_receipt does not clobber 
         let ev_wt_true = evaluate_pre_tool_payload("{\"cwd\":\"/p3629/wt1\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr create --title test --body ok\"}}")
         assert bb1_parse_decision(ev_wt_true) is .Some("deny")
 
-        // 4. Unset across ALL layers -> default fail-closed DENIED without receipt
+        // 4. Unset across ALL layers -> opt-in default ALLOWED without receipt (#3674 parity)
         std.sys.write_text("/p3629/primary/.ops/fractalpus.json", "{\"github\":{\"repo\":\"org/project\"}}")?
         std.sys.write_text("/p3629/wt1/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"}}")?
         let ev_all_unset = evaluate_pre_tool_payload("{\"cwd\":\"/p3629/wt1\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"gh pr create --title test --body ok\"}}")
-        assert bb1_parse_decision(ev_all_unset) is .Some("deny")
+        assert bb1_parse_decision(ev_all_unset) is .Some("allow")
 
         // 5. Malformed .ops/fractalpus.json -> fail-closed DENIED
         std.sys.write_text("/p3629/primary/.ops/fractalpus.json", "{not-valid-json")?

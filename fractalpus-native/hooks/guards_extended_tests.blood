@@ -345,10 +345,13 @@ test "guards_extended: pr_verify_gate branch and receipt enforcement" {
         std.sys.write_text("/repo_pr/.git/HEAD", "ref: refs/heads/master\n")?
         assert !gxt_eval("{}", ev_create, "L3").allow
 
-        // Missing receipt on feature branch fails closed for create by default,
-        // while allowing gh pr merge by default unless configured.
+        // Missing receipt on feature branch allows both create and merge by default (opt-in),
+        // and fails closed for create when explicitly opted in.
         std.sys.write_text("/repo_pr/.git/HEAD", "ref: refs/heads/feat/clean\n")?
         std.sys.write_text("/repo_pr/.git/refs/heads/feat/clean", "abcdef0123456789abcdef0123456789abcdef01\n")?
+        assert gxt_eval("{}", ev_create, "L3").allow
+        assert gxt_eval("{}", ev_merge, "L3").allow
+        std.sys.write_text("/repo_pr/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":true}}")?
         assert !gxt_eval("{}", ev_create, "L3").allow
         assert gxt_eval("{}", ev_merge, "L3").allow
 
@@ -370,7 +373,8 @@ test "guards_extended: pr_verify_gate branch and receipt enforcement" {
         std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"decision\":\"block\"}")?
         assert !gxt_eval("{}", ev_merge, "L3").allow
 
-        // A legacy merge receipt alone cannot authorize create.
+        // A legacy merge receipt alone cannot authorize create when create receipt is required.
+        std.sys.write_text("/repo_pr/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":true}}")?
         std.sys.write_text("/repo_pr/.ops/pr_verify_receipt.json", "{\"passed\":true,\"verified\":true,\"decision\":\"allow\",\"head_sha\":\"abcdef0123456789abcdef0123456789abcdef01\",\"pr_number\":42}")?
         assert !gxt_eval("{}", ev_create, "L3").allow
         std.sys.Fs.make_dir_all("/repo_pr/.ops/pre_pr_receipts")?
@@ -449,9 +453,10 @@ test "guards_extended: ci_local requires exact current HEAD, boolean all_passed 
         let create = gxt_make_cwd_cmd("/ci", "run_command", "gh pr create")
         let merge = gxt_make_cwd_cmd("/ci", "run_command", "gh pr merge 42")
         std.sys.write_text("/ci/.git/HEAD", sha)?
+        std.sys.write_text("/ci/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":true}}")?
         assert gxt_eval("{}", create, "L3").rule == "pr_verify_gate_create_missing"
         assert gxt_eval("{}", merge, "L3").allow
-        std.sys.write_text("/ci/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_merge_receipt\":true}}")?
+        std.sys.write_text("/ci/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":true,\"require_merge_receipt\":true}}")?
         assert gxt_eval("{}", merge, "L3").rule == "pr_verify_gate_merge_missing"
         let invalid = [
             "{",
@@ -526,7 +531,8 @@ test "guards_extended: pr_verify_gate resolves linked worktree via Set-Location/
         ev_cd.workspace_paths = ["/ws/repo"]
         assert gxt_eval("{}", ev_cd, "L3").allow
 
-        // Missing receipt in linked worktree still fails closed on gh pr create.
+        // Missing receipt in linked worktree still fails closed on gh pr create when opted in.
+        std.sys.write_text("/ws/wt1/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":true}}")?
         std.sys.Fs.remove(wt_receipt)?
         assert gxt_eval("{}", ev_sl, "L3").rule == "pr_verify_gate_create_missing"
         assert gxt_eval("{}", ev_cd, "L3").rule == "pr_verify_gate_create_missing"
@@ -564,7 +570,7 @@ test "guards_extended: pr_verify_gate validates each PR command independently ac
         std.sys.Fs.make_dir_all("/p1/repo/.ops")?
         std.sys.write_text("/p1/repo/.git/HEAD", "ref: refs/heads/main\n")?
         std.sys.write_text("/p1/repo/.git/refs/heads/main", "$main_sha\n")?
-        std.sys.write_text("/p1/repo/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"}}")?
+        std.sys.write_text("/p1/repo/fractalpus.config.json", "{\"github\":{\"repo\":\"org/project\"},\"pr_verify_gate\":{\"require_create_receipt\":true}}")?
 
         std.sys.Fs.make_dir_all("/p1/wt1/.ops/pre_pr_receipts")?
         std.sys.write_text("/p1/wt1/.git", "gitdir: /p1/repo/.git/worktrees/wt1\n")?
@@ -715,6 +721,7 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
             ". ./switch.sh && gh pr create --fill",
         ]
         std.sys.Fs.make_dir_all("/p2/wt_unv/.ops")?
+        std.sys.write_text("/p2/wt_unv/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":true}}")?
         std.sys.Fs.make_dir_all("/p2/repo/.git/worktrees/wt_unv")?
         std.sys.write_text("/p2/wt_unv/.git", "gitdir: /p2/repo/.git/worktrees/wt_unv\n")?
         std.sys.write_text("/p2/repo/.git/worktrees/wt_unv/commondir", "../..\n")?
@@ -777,6 +784,8 @@ test "guards_extended: pr_verify_gate rejects conditional and ambiguous director
             "<# ; gh pr create --fill #>",
             "gh pr cre\\\nate --fill",
         ]
+        std.sys.Fs.make_dir_all("/p2/repo/.ops")?
+        std.sys.write_text("/p2/repo/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":true}}")?
         for cmd in comment_cd_cmds {
             let ev = gxt_make_cwd_cmd("/p2/repo", "run_command", cmd)
             ev.workspace_paths = ["/p2/repo"]
@@ -967,6 +976,7 @@ test "guards_extended: pr_verify_gate resolves explicit --head SHA and verifies 
         std.sys.write_text("/p3/repo/.git/worktrees/wt1/gitdir", "/p3/wt1/.git\n")?
         std.sys.write_text("/p3/repo/.git/worktrees/wt1/HEAD", "ref: refs/heads/feat/wt1\n")?
         let wt1_receipt = "/p3/wt1/.ops/pre_pr_receipts/$wt1_sha.json"
+        std.sys.write_text("/p3/wt1/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":true}}")?
         std.sys.write_text(wt1_receipt, "{\"schema_version\":\"1.0\",\"head_sha\":\"$wt1_sha\",\"timestamp_utc\":\"2026-12-27T08:00:00Z\",\"all_passed\":true}")?
 
         // Explicit --head/-H on `gh pr create` cannot verify live remote head freshness offline
@@ -1088,6 +1098,8 @@ test "guards_extended: pr_verify_gate tracks OLDPWD for cd - and denies unresolv
         let wt1_sha = "2222222222222222222222222222222222222222"
         std.sys.Fs.make_dir_all("/p5/repo/.git/worktrees/wt1")?
         std.sys.Fs.make_dir_all("/p5/repo/.git/refs/heads/feat")?
+        std.sys.Fs.make_dir_all("/p5/repo/.ops")?
+        std.sys.write_text("/p5/repo/.ops/fractalpus.json", "{\"pr_verify_gate\":{\"require_create_receipt\":true}}")?
         std.sys.write_text("/p5/repo/.git/HEAD", "ref: refs/heads/feat/unverified\n")?
         std.sys.write_text("/p5/repo/.git/refs/heads/feat/unverified", "$orig_sha\n")?
 

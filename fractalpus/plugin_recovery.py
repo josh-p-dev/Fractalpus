@@ -7,8 +7,11 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import stat
+import sys
+import threading
 import time
 
 PLUGIN_STATE_DIR_NAME = ".fractalpus-plugin-state"
@@ -79,6 +82,49 @@ def _migrate_legacy_backup_if_needed(live: Path) -> Path:
     return target
 
 
+_RETRYABLE_WINDOWS_REPLACE_ERRORS = frozenset({5, 32})
+
+
+def _is_retryable_windows_replace_error(exc: OSError) -> bool:
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None:
+        return winerror in _RETRYABLE_WINDOWS_REPLACE_ERRORS
+    return isinstance(exc, PermissionError)
+
+
+def _default_holder_caller() -> str:
+    """Infer a concise caller label for lock-holder diagnostics."""
+    try:
+        frame = sys._getframe(3)
+        mod = frame.f_globals.get("__name__", "?")
+        fn = frame.f_code.co_name
+        return f"{mod}:{fn}"
+    except (AttributeError, ValueError):
+        return threading.current_thread().name
+
+
+def _write_meta_atomic(meta_path: Path, payload: str) -> None:
+    """Write lock metadata atomically with bounded Windows WinError 5/32 retry."""
+    tmp_meta = meta_path.with_name(
+        f"{meta_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
+    try:
+        tmp_meta.write_text(payload, encoding="utf-8")
+        for attempt in range(8):
+            try:
+                os.replace(tmp_meta, meta_path)
+                return
+            except OSError as exc:
+                if not _is_retryable_windows_replace_error(exc) or attempt >= 7:
+                    raise
+                time.sleep(min(0.2, 0.01 * (2**attempt) * (0.5 + random.random())))
+    except OSError:
+        try:
+            tmp_meta.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _format_lock_holder(meta_path: Path) -> str:
     """Return a concise diagnostic string describing the current lock holder."""
     try:
@@ -86,7 +132,15 @@ def _format_lock_holder(meta_path: Path) -> str:
         if isinstance(data, dict):
             pid = data.get("pid", "unknown")
             acquired = data.get("acquired_utc", "unknown")
-            return f"pid={pid}, acquired_utc={acquired}"
+            thread_id = data.get("thread_id")
+            holder_caller = data.get("holder_caller")
+            parts = [f"pid={pid}"]
+            if thread_id is not None:
+                parts.append(f"thread_id={thread_id}")
+            if holder_caller:
+                parts.append(f"holder_caller={holder_caller}")
+            parts.append(f"acquired_utc={acquired}")
+            return ", ".join(parts)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
         pass
     return "unknown"
@@ -97,6 +151,7 @@ def plugin_lock(
     live: Path,
     timeout_s: float = 15.0,
     poll_interval_s: float = 0.1,
+    holder_caller: str | None = None,
 ) -> Iterator[None]:
     """Bounded-wait process lock, non-inheritable and released by the OS on crash."""
     # Keep a stable inode outside plugins_dir so Antigravity never scans it.
@@ -109,6 +164,7 @@ def plugin_lock(
     meta_path = state_dir / f"{lock_name}.meta"
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     sleep_step = max(0.005, float(poll_interval_s))
+    resolved_caller = str(holder_caller).strip() if holder_caller else _default_holder_caller()
     acquired = False
 
     with lock_path.open("a+b") as lock:
@@ -144,18 +200,12 @@ def plugin_lock(
             meta_payload = json.dumps(
                 {
                     "pid": os.getpid(),
+                    "thread_id": threading.get_ident(),
+                    "holder_caller": resolved_caller,
                     "acquired_utc": datetime.now(timezone.utc).isoformat(),
                 }
             )
-            tmp_meta = state_dir / f"{lock_name}.meta.{os.getpid()}.tmp"
-            try:
-                tmp_meta.write_text(meta_payload, encoding="utf-8")
-                os.replace(tmp_meta, meta_path)
-            except OSError:
-                try:
-                    tmp_meta.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            _write_meta_atomic(meta_path, meta_payload)
             yield
         finally:
             if acquired:

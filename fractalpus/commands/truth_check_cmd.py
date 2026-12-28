@@ -12,7 +12,6 @@ from fractalpus.pilots.truth_check.gauntlet_runner import (
     DEFAULT_SMOKE_TIMEOUT_S,
     run_truth_check_gauntlet,
     verify_truth_check_receipt,
-    write_truth_check_receipt,
 )
 from fractalpus.quality.deliverable_qa_gate import SUPPORTED_DELIVERABLE_KINDS
 
@@ -41,7 +40,7 @@ def cmd_truth_check(args: argparse.Namespace) -> int:
         except (OSError, json.JSONDecodeError) as exc:
             print(
                 json.dumps(
-                    {"ok": False, "error": f"INVALID_INPUT_JSON: {exc}"},
+                    {"ok": False, "verdict": "failed_live_truth", "error": f"INVALID_INPUT_JSON: {exc}"},
                     indent=2,
                     sort_keys=True,
                 )
@@ -55,6 +54,7 @@ def cmd_truth_check(args: argparse.Namespace) -> int:
             spec=spec,
             evidence=evidence,
             strict_isolation=bool(getattr(args, "strict_isolation", False)),
+            allow_s0_without_judge=bool(getattr(args, "allow_s0_without_judge", False)),
             smoke_command=getattr(args, "smoke_cmd", None),
             smoke_timeout_s=float(getattr(args, "smoke_timeout", DEFAULT_SMOKE_TIMEOUT_S)),
             cul_receipt_path=getattr(args, "cul_receipt", None),
@@ -65,11 +65,9 @@ def cmd_truth_check(args: argparse.Namespace) -> int:
             author=getattr(args, "author", None),
             deterministic_only=bool(getattr(args, "deterministic", False)),
             deliverable_qa_out_path=getattr(args, "qa_out", None),
+            out_path=getattr(args, "out", None),
             head_sha=getattr(args, "head_sha", None),
         )
-        out_path = getattr(args, "out", None)
-        if out_path:
-            write_truth_check_receipt(receipt, out_path)
         print(receipt.to_json(indent=2))
         return 0 if receipt.ok else 1
 
@@ -122,7 +120,7 @@ def cmd_truth_check(args: argparse.Namespace) -> int:
             return 1
 
         sig_valid, sig_errors = verify_truth_check_receipt(data)
-        receipt_ok = bool(data.get("ok"))
+        receipt_ok = data.get("ok") is True
         payload = {
             "ok": bool(sig_valid and receipt_ok),
             "signature_valid": sig_valid,
@@ -172,6 +170,12 @@ def register_parser(
         action="store_true",
         default=False,
         help="Fail closed if builder prose or diffs appear in spec/evidence.",
+    )
+    p_run.add_argument(
+        "--allow-s0-without-judge",
+        action="store_true",
+        default=False,
+        help="Explicitly allow S0 structural pass when no blind-witness judge is supplied.",
     )
     p_run.add_argument("--smoke-cmd", default=None, help="Real subprocess smoke command to execute.")
     p_run.add_argument(

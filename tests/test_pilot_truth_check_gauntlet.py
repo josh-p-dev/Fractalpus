@@ -18,7 +18,10 @@ from fractalpus.pilots.truth_check import (
     run_truth_check_gauntlet,
     verify_truth_check_receipt,
 )
-from fractalpus.quality.deliverable_qa_gate import verify_receipt_signature
+from fractalpus.quality.deliverable_qa_gate import (
+    _canonical_receipt_digest,
+    verify_receipt_signature,
+)
 
 _GROUNDED_SOURCE = """# Release v2.4.0 Checklist (#3477)
 
@@ -92,6 +95,10 @@ def _base_evidence() -> dict[str, object]:
     }
 
 
+def _approve_judge(_payload: dict[str, object]) -> dict[str, object]:
+    return {"verdict": "act", "covers_goal": True, "missing_safety_gate": False}
+
+
 def test_grounded_artifact_passes_all_three_stages(tmp_path: Path) -> None:
     repo, head_sha = _init_git_repo(tmp_path)
     art, art_sha = _write_artifact(repo)
@@ -120,6 +127,7 @@ def test_grounded_artifact_passes_all_three_stages(tmp_path: Path) -> None:
     )
 
     assert receipt.ok is True, receipt.errors
+    assert receipt.verdict == "passed"
     assert receipt.errors == []
     assert receipt.repo_root == str(repo.resolve())
     assert receipt.head_sha == head_sha
@@ -150,6 +158,29 @@ def test_grounded_artifact_passes_all_three_stages(tmp_path: Path) -> None:
     assert qa_data["receipt_sha256"] == receipt.stages["deliverable_qa_gate"]["details"]["qa_receipt_sha256"]
 
 
+def test_default_missing_judge_fails_closed(tmp_path: Path) -> None:
+    repo, _head_sha = _init_git_repo(tmp_path)
+    art, art_sha = _write_artifact(repo)
+
+    receipt = run_truth_check_gauntlet(
+        repo_root=repo,
+        artifact_path=art,
+        spec={"requirements": ["Endpoint must return HTTP 200."]},
+        evidence={"behavioral_traces": ["GET /health -> HTTP 500"], "exit_codes": {"smoke": 0}},
+        smoke_command=[sys.executable, "-c", "print('ok')"],
+        source_text=_GROUNDED_SOURCE,
+        attested_sha256=art_sha,
+        reviewer="independent-auditor-1",
+        author="builder-1",
+        deterministic_only=True,
+    )
+
+    assert receipt.ok is False
+    assert receipt.verdict == "failed_live_truth"
+    assert "BLIND_WITNESS_MISSING_JUDGE" in receipt.errors
+    assert receipt.stages["blind_witness_audit"]["ok"] is False
+
+
 def test_smoke_command_timeout_fails_closed(tmp_path: Path) -> None:
     repo, _head_sha = _init_git_repo(tmp_path)
     art, art_sha = _write_artifact(repo)
@@ -159,6 +190,7 @@ def test_smoke_command_timeout_fails_closed(tmp_path: Path) -> None:
         artifact_path=art,
         spec=_base_spec(),
         evidence=_base_evidence(),
+        blind_witness_judge=_approve_judge,
         smoke_command=[sys.executable, "-c", "import time; time.sleep(5)"],
         smoke_timeout_s=0.25,
         source_text=_GROUNDED_SOURCE,
@@ -169,6 +201,7 @@ def test_smoke_command_timeout_fails_closed(tmp_path: Path) -> None:
     )
 
     assert receipt.ok is False
+    assert receipt.verdict == "failed_live_truth"
     assert "SMOKE_COMMAND_TIMEOUT" in receipt.errors
     assert receipt.stages["real_execution_smoke"]["ok"] is False
     assert receipt.stages["real_execution_smoke"]["details"]["smoke"]["timed_out"] is True
@@ -176,15 +209,16 @@ def test_smoke_command_timeout_fails_closed(tmp_path: Path) -> None:
     assert valid is True, sig_errors
 
 
-def test_smoke_command_nonzero_exit_fails_closed(tmp_path: Path) -> None:
+def test_smoke_command_nonzero_exit_list_and_quoted_string(tmp_path: Path) -> None:
     repo, _head_sha = _init_git_repo(tmp_path)
     art, art_sha = _write_artifact(repo)
 
-    receipt = run_truth_check_gauntlet(
+    receipt_list = run_truth_check_gauntlet(
         repo_root=repo,
         artifact_path=art,
         spec=_base_spec(),
         evidence=_base_evidence(),
+        blind_witness_judge=_approve_judge,
         smoke_command=[sys.executable, "-c", "import sys; sys.stderr.write('boom\\n'); sys.exit(7)"],
         smoke_timeout_s=10.0,
         source_text=_GROUNDED_SOURCE,
@@ -193,33 +227,132 @@ def test_smoke_command_nonzero_exit_fails_closed(tmp_path: Path) -> None:
         author="builder-1",
         deterministic_only=True,
     )
+    assert receipt_list.ok is False
+    assert receipt_list.verdict == "failed_live_truth"
+    assert "SMOKE_COMMAND_NON_ZERO_EXIT" in receipt_list.errors
+    assert receipt_list.stages["real_execution_smoke"]["details"]["smoke"]["exit_code"] == 7
 
-    assert receipt.ok is False
-    assert "SMOKE_COMMAND_NON_ZERO_EXIT" in receipt.errors
-    smoke_detail = receipt.stages["real_execution_smoke"]["details"]["smoke"]
-    assert smoke_detail["exit_code"] == 7
-    assert "boom" in smoke_detail["stderr_tail"]
-
-
-def test_missing_execution_proof_fails_closed(tmp_path: Path) -> None:
-    repo, _head_sha = _init_git_repo(tmp_path)
-    art, art_sha = _write_artifact(repo)
-
-    receipt = run_truth_check_gauntlet(
+    # Regression for Windows shlex.split(posix=False) quote bug (Astra P1-2)
+    quoted_cmd = f'"{sys.executable}" -B -c "import sys; sys.exit(7)"'
+    receipt_str = run_truth_check_gauntlet(
         repo_root=repo,
         artifact_path=art,
         spec=_base_spec(),
         evidence=_base_evidence(),
+        blind_witness_judge=_approve_judge,
+        smoke_command=quoted_cmd,
+        smoke_timeout_s=10.0,
         source_text=_GROUNDED_SOURCE,
         attested_sha256=art_sha,
         reviewer="independent-auditor-1",
         author="builder-1",
         deterministic_only=True,
     )
+    assert receipt_str.ok is False
+    assert receipt_str.verdict == "failed_live_truth"
+    assert "SMOKE_COMMAND_NON_ZERO_EXIT" in receipt_str.errors
+    assert receipt_str.stages["real_execution_smoke"]["details"]["smoke"]["exit_code"] == 7
 
-    assert receipt.ok is False
-    assert "MISSING_EXECUTION_PROOF" in receipt.errors
-    assert receipt.stages["real_execution_smoke"]["ok"] is False
+
+def test_missing_execution_proof_and_invalid_cul_receipts_fail_closed(tmp_path: Path) -> None:
+    repo, _head_sha = _init_git_repo(tmp_path)
+    art, art_sha = _write_artifact(repo)
+
+    # No smoke command and no CUL receipt
+    no_proof = run_truth_check_gauntlet(
+        repo_root=repo,
+        artifact_path=art,
+        spec=_base_spec(),
+        evidence=_base_evidence(),
+        blind_witness_judge=_approve_judge,
+        source_text=_GROUNDED_SOURCE,
+        attested_sha256=art_sha,
+        reviewer="independent-auditor-1",
+        author="builder-1",
+        deterministic_only=True,
+    )
+    assert no_proof.ok is False
+    assert "MISSING_EXECUTION_PROOF" in no_proof.errors
+
+    # Nonexistent CUL receipt path
+    missing_cul = run_truth_check_gauntlet(
+        repo_root=repo,
+        artifact_path=art,
+        spec=_base_spec(),
+        evidence=_base_evidence(),
+        blind_witness_judge=_approve_judge,
+        cul_receipt_path=tmp_path / "does_not_exist.json",
+        source_text=_GROUNDED_SOURCE,
+        attested_sha256=art_sha,
+        reviewer="independent-auditor-1",
+        author="builder-1",
+        deterministic_only=True,
+    )
+    assert missing_cul.ok is False
+    assert "MISSING_GHOST_HANDS_EXECUTION_PROOF" in missing_cul.errors
+
+    # Empty CUL receipt list
+    empty_cul = run_truth_check_gauntlet(
+        repo_root=repo,
+        artifact_path=art,
+        spec=_base_spec(),
+        evidence=_base_evidence(),
+        blind_witness_judge=_approve_judge,
+        cul_receipt=[],
+        source_text=_GROUNDED_SOURCE,
+        attested_sha256=art_sha,
+        reviewer="independent-auditor-1",
+        author="builder-1",
+        deterministic_only=True,
+    )
+    assert empty_cul.ok is False
+    assert "MISSING_GHOST_HANDS_EXECUTION_PROOF" in empty_cul.errors
+
+    # Explicitly failed CUL record with real URL and positive executed_count
+    failed_cul = run_truth_check_gauntlet(
+        repo_root=repo,
+        artifact_path=art,
+        spec=_base_spec(),
+        evidence=_base_evidence(),
+        blind_witness_judge=_approve_judge,
+        cul_receipt={
+            "ok": False,
+            "live_ghost_hands_invoked": True,
+            "backend_used": "playwright_cdp",
+            "url": "https://example.com/app",
+            "executed_count": 2,
+        },
+        source_text=_GROUNDED_SOURCE,
+        attested_sha256=art_sha,
+        reviewer="independent-auditor-1",
+        author="builder-1",
+        deterministic_only=True,
+    )
+    assert failed_cul.ok is False
+    assert "GHOST_HANDS_EXECUTION_FAILED" in failed_cul.errors
+
+    # Paused-only CUL record
+    paused_cul = run_truth_check_gauntlet(
+        repo_root=repo,
+        artifact_path=art,
+        spec=_base_spec(),
+        evidence=_base_evidence(),
+        blind_witness_judge=_approve_judge,
+        cul_receipt={
+            "live_ghost_hands_invoked": True,
+            "backend_used": "playwright_cdp",
+            "url": "https://example.com/app",
+            "executed_count": 0,
+            "paused_tier_b_count": 1,
+        },
+        source_text=_GROUNDED_SOURCE,
+        attested_sha256=art_sha,
+        reviewer="independent-auditor-1",
+        author="builder-1",
+        deterministic_only=True,
+    )
+    assert paused_cul.ok is False
+    assert "GHOST_HANDS_PAUSED_ONLY_NOT_EXECUTED" in paused_cul.errors
 
 
 def test_static_proxy_cul_receipt_fails_closed(tmp_path: Path) -> None:
@@ -237,6 +370,7 @@ def test_static_proxy_cul_receipt_fails_closed(tmp_path: Path) -> None:
         kind="ui_or_portal_workflow",
         spec=_base_spec(),
         evidence=_base_evidence(),
+        blind_witness_judge=_approve_judge,
         cul_receipt=proxy_cul,
         source_text=_GROUNDED_SOURCE,
         attested_sha256=art_sha,
@@ -255,6 +389,7 @@ def test_live_cul_receipt_passes_stage_2(tmp_path: Path) -> None:
     art, art_sha = _write_artifact(repo)
 
     live_cul = {
+        "ok": True,
         "live_ghost_hands_invoked": True,
         "backend_used": "playwright_cdp",
         "url": "https://example.com/app",
@@ -267,6 +402,7 @@ def test_live_cul_receipt_passes_stage_2(tmp_path: Path) -> None:
         kind="ui_or_portal_workflow",
         spec=_base_spec(),
         evidence=_base_evidence(),
+        blind_witness_judge=_approve_judge,
         cul_receipt=live_cul,
         source_text=_GROUNDED_SOURCE,
         attested_sha256=art_sha,
@@ -309,6 +445,7 @@ def test_blind_witness_contradiction_and_strict_isolation_fail_closed(tmp_path: 
         spec=_base_spec(),
         evidence=_base_evidence(),
         strict_isolation=True,
+        blind_witness_judge=_approve_judge,
         smoke_command=[sys.executable, "-c", "print('ok')"],
         source_text=_GROUNDED_SOURCE,
         attested_sha256=art_sha,
@@ -318,6 +455,66 @@ def test_blind_witness_contradiction_and_strict_isolation_fail_closed(tmp_path: 
     )
     assert strict_fail.ok is False
     assert "ISOLATION_VIOLATION" in strict_fail.errors
+
+
+def test_head_mismatch_missing_source_and_output_collision_fail_closed(tmp_path: Path) -> None:
+    repo, _head_sha = _init_git_repo(tmp_path)
+    art, art_sha = _write_artifact(repo)
+
+    # Mismatched explicit head_sha
+    bad_head = run_truth_check_gauntlet(
+        repo_root=repo,
+        artifact_path=art,
+        spec=_base_spec(),
+        evidence=_base_evidence(),
+        blind_witness_judge=_approve_judge,
+        smoke_command=[sys.executable, "-c", "print('ok')"],
+        source_text=_GROUNDED_SOURCE,
+        attested_sha256=art_sha,
+        reviewer="independent-auditor-1",
+        author="builder-1",
+        deterministic_only=True,
+        head_sha="0" * 40,
+    )
+    assert bad_head.ok is False
+    assert "HEAD_SHA_MISMATCH" in bad_head.errors
+
+    # Explicit missing source_path
+    missing_src = run_truth_check_gauntlet(
+        repo_root=repo,
+        artifact_path=art,
+        spec=_base_spec(),
+        evidence=_base_evidence(),
+        blind_witness_judge=_approve_judge,
+        smoke_command=[sys.executable, "-c", "print('ok')"],
+        source_path=tmp_path / "missing_source.md",
+        attested_sha256=art_sha,
+        reviewer="independent-auditor-1",
+        author="builder-1",
+        deterministic_only=True,
+    )
+    assert missing_src.ok is False
+    assert "SOURCE_PATH_NOT_FOUND" in missing_src.errors
+
+    # Output path collides with artifact -> must reject and NOT overwrite artifact
+    original_bytes = art.read_bytes()
+    collide = run_truth_check_gauntlet(
+        repo_root=repo,
+        artifact_path=art,
+        spec=_base_spec(),
+        evidence=_base_evidence(),
+        blind_witness_judge=_approve_judge,
+        smoke_command=[sys.executable, "-c", "print('ok')"],
+        source_text=_GROUNDED_SOURCE,
+        attested_sha256=art_sha,
+        reviewer="independent-auditor-1",
+        author="builder-1",
+        deterministic_only=True,
+        out_path=art,
+    )
+    assert collide.ok is False
+    assert any(e.startswith("OUTPUT_PATH_COLLIDES_WITH_ARTIFACT") for e in collide.errors)
+    assert art.read_bytes() == original_bytes
 
 
 def test_missing_evidence_and_empty_spec_fail_closed(tmp_path: Path) -> None:
@@ -351,6 +548,7 @@ def test_deliverable_qa_failure_blocks_gauntlet(tmp_path: Path) -> None:
         artifact_path=art,
         spec=_base_spec(),
         evidence=_base_evidence(),
+        blind_witness_judge=_approve_judge,
         smoke_command=[sys.executable, "-c", "print('ok')"],
         source_text=_GROUNDED_SOURCE,
         attested_sha256="0" * 64,
@@ -365,7 +563,7 @@ def test_deliverable_qa_failure_blocks_gauntlet(tmp_path: Path) -> None:
     assert receipt.stages["deliverable_qa_gate"]["ok"] is False
 
 
-def test_tampered_receipt_fails_signature_verification(tmp_path: Path) -> None:
+def test_structurally_invalid_and_tampered_receipts_fail_verification(tmp_path: Path) -> None:
     repo, _head_sha = _init_git_repo(tmp_path)
     art, art_sha = _write_artifact(repo)
 
@@ -374,6 +572,7 @@ def test_tampered_receipt_fails_signature_verification(tmp_path: Path) -> None:
         artifact_path=art,
         spec=_base_spec(),
         evidence=_base_evidence(),
+        blind_witness_judge=_approve_judge,
         smoke_command=[sys.executable, "-c", "print('ok')"],
         source_text=_GROUNDED_SOURCE,
         attested_sha256=art_sha,
@@ -383,17 +582,39 @@ def test_tampered_receipt_fails_signature_verification(tmp_path: Path) -> None:
     )
     assert receipt.ok is True
 
+    # 1. Mutated head_sha
     tampered = receipt.to_dict()
     tampered["head_sha"] = "deadbeef" * 5
     valid, errors = verify_truth_check_receipt(tampered)
     assert valid is False
     assert "OUTER_SIGNATURE_INVALID" in errors
 
+    # 2. Missing stage
     missing_stage = receipt.to_dict()
     del missing_stage["stages"]["real_execution_smoke"]
     valid2, errors2 = verify_truth_check_receipt(missing_stage)
     assert valid2 is False
     assert any(e.startswith("MISSING_STAGE:") for e in errors2)
+
+    # 3. Duplicated stage identity (even re-signed!)
+    dup = receipt.to_dict()
+    bw = dup["stages"]["blind_witness_audit"]
+    dup["stages"] = {name: bw for name in REQUIRED_STAGES}
+    dup["stage_receipt_digests"] = {name: bw["receipt_sha256"] for name in REQUIRED_STAGES}
+    dup["artifact_sha256"] = None
+    dup["receipt_sha256"] = _canonical_receipt_digest(dup)
+    valid3, errors3 = verify_truth_check_receipt(dup)
+    assert valid3 is False
+    assert "STAGE_IDENTITY_MISMATCH:real_execution_smoke" in errors3
+    assert "MISSING_OR_INVALID_ARTIFACT_SHA256" in errors3
+
+    # 4. String-valued "ok": "false" (even re-signed!)
+    str_ok = receipt.to_dict()
+    str_ok["ok"] = "false"
+    str_ok["receipt_sha256"] = _canonical_receipt_digest(str_ok)
+    valid4, errors4 = verify_truth_check_receipt(str_ok)
+    assert valid4 is False
+    assert "INVALID_OK_TYPE" in errors4
 
 
 def test_cli_run_and_verify_roundtrip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -432,8 +653,9 @@ def test_cli_run_and_verify_roundtrip(tmp_path: Path, capsys: pytest.CaptureFixt
             str(ev_path),
             "--source",
             str(src_path),
+            "--allow-s0-without-judge",
             "--smoke-cmd",
-            f"{sys.executable} -c print(123)",
+            f'"{sys.executable}" -B -c "print(123)"',
             "--attested-sha256",
             art_sha,
             "--reviewer",
@@ -464,3 +686,14 @@ def test_cli_run_and_verify_roundtrip(tmp_path: Path, capsys: pytest.CaptureFixt
     tampered_stdout = capsys.readouterr().out
     assert rc_tampered == 1
     assert json.loads(tampered_stdout)["signature_valid"] is False
+
+    # Re-signed receipt with string "ok": "false" -> verify must STILL exit 1
+    bad_type = json.loads(out_path.read_text(encoding="utf-8"))
+    bad_type["artifact_sha256"] = art_sha
+    bad_type["ok"] = "false"
+    bad_type["receipt_sha256"] = _canonical_receipt_digest(bad_type)
+    out_path.write_text(json.dumps(bad_type), encoding="utf-8")
+    rc_str_ok = cmd_truth_check(verify_args)
+    str_ok_stdout = capsys.readouterr().out
+    assert rc_str_ok == 1
+    assert json.loads(str_ok_stdout)["ok"] is False

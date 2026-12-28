@@ -5,17 +5,19 @@ branch, or deliverable:
 
 1. **Blind-Witness Audit** (reusing ``fractalpus.eval.blind_witness_grader``):
    enforces S0 information isolation (hiding builder prose, PR bodies, commit
-   messages, rationalizations, and candidate diffs) and checks grounded spec
-   requirements against observed behavioral evidence.
+   messages, rationalizations, and candidate diffs) and requires an affirmative
+   blind-witness judge decision (missing judge fails closed via ``grade_blind_witness``).
 2. **Real Execution Smoke / Ghost Hands Proof**: runs a real subprocess smoke
-   command with a strict timeout and/or verifies a Ghost Hands (CUL) receipt.
-   ZERO fake pass on timeout, non-zero exit, proxy mode, or missing proof.
+   command with a strict process-tree timeout and/or verifies an affirmative,
+   successful Ghost Hands (CUL) receipt. ZERO fake pass on timeout, non-zero
+   exit, paused-only receipt, proxy mode, or missing proof.
 3. **DeliverableQAGate Full-Content Grounding** (reusing
    ``fractalpus.quality.deliverable_qa_gate``): validates full-content readback
-   attestation, SHA-256 binding, factual grounding, and inner receipt signature.
+   attestation, explicit source existence, SHA-256 binding, factual grounding,
+   and inner receipt signature.
 
 Emits a SHA-256-bound ``TruthCheckReceiptV1`` tied to exact ``repo_root``,
-``head_sha``, ``artifact_sha256``, and signed per-stage receipts.
+``head_sha``, ``artifact_sha256``, ``verdict``, and signed per-stage receipts.
 """
 
 from __future__ import annotations
@@ -27,7 +29,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
+import re
+import signal
 import subprocess
 import time
 from typing import Any
@@ -42,6 +45,7 @@ from fractalpus.quality.deliverable_qa_gate import (
     DeliverableQAReceiptV1,
     _canonical_receipt_digest,
     _check_real_actuation,
+    _load_cul_records,
     verify_deliverable_qa,
     verify_receipt_signature,
     write_deliverable_qa_receipt,
@@ -55,6 +59,9 @@ REQUIRED_STAGES: tuple[str, ...] = (
 
 DEFAULT_SMOKE_TIMEOUT_S = 30.0
 _OUTPUT_TAIL_CHARS = 1200
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$", re.IGNORECASE)
+_FAILED_CUL_STATUSES = frozenset({"fail", "failed", "error", "timeout", "timed_out", "aborted", "cancelled"})
 
 
 @dataclass
@@ -95,6 +102,7 @@ class TruthCheckReceiptV1:
     artifact_path: str
     artifact_sha256: str | None
     kind: str
+    verdict: str = ""
     stages: dict[str, dict[str, Any]] = field(default_factory=dict)
     stage_receipt_digests: dict[str, str] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
@@ -105,6 +113,8 @@ class TruthCheckReceiptV1:
     receipt_sha256: str = ""
 
     def __post_init__(self) -> None:
+        if not self.verdict:
+            self.verdict = "passed" if self.ok else "failed_live_truth"
         if not self.receipt_sha256:
             self.receipt_sha256 = _canonical_receipt_digest(self.to_dict())
 
@@ -112,6 +122,7 @@ class TruthCheckReceiptV1:
         return {
             "schema_version": self.schema_version,
             "ok": bool(self.ok),
+            "verdict": self.verdict,
             "repo_root": self.repo_root,
             "head_sha": self.head_sha,
             "artifact_path": self.artifact_path,
@@ -179,6 +190,47 @@ def _tail_text(text: str | None, limit: int = _OUTPUT_TAIL_CHARS) -> str:
     return raw[-limit:]
 
 
+def _path_collides_with_artifact(candidate: Path, artifact: Path) -> bool:
+    cand_res = candidate.resolve()
+    art_res = artifact.resolve()
+    if cand_res == art_res:
+        return True
+    if art_res.is_dir():
+        try:
+            cand_res.relative_to(art_res)
+            return True
+        except ValueError:
+            pass
+    return False
+
+
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def _emit_ledger_best_effort(ok: bool, errors: Sequence[str], head_sha: str) -> None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
@@ -208,6 +260,7 @@ def _run_stage_1_blind_witness(
     evidence: Mapping[str, Any] | None,
     strict_isolation: bool,
     blind_witness_judge: JudgeFn | None,
+    allow_s0_without_judge: bool,
 ) -> StageReceipt:
     t0 = time.monotonic()
     errors: list[str] = []
@@ -267,27 +320,32 @@ def _run_stage_1_blind_witness(
         errors.append("NON_ZERO_EVIDENCE_EXIT_CODE")
         details["nonzero_exit_codes"] = nonzero_codes
 
-    provenance = "s0_deterministic"
-    if not errors and blind_witness_judge is not None:
-        provenance = "blind_witness_judge"
-        verdict = grade_blind_witness(
-            {
-                "spec": envelope.original_spec,
-                "evidence": envelope.raw_observed_evidence,
-            },
-            judge_fn=blind_witness_judge,
-        )
-        details["judge_decision"] = verdict.get("decision")
-        details["judge_reason"] = verdict.get("reason")
-        details["judge_verdict"] = verdict.get("judge_verdict")
-        details["verdict_digest"] = verdict.get("receipt_digest")
-        decision = verdict.get("decision")
-        if decision == "escalate":
-            errors.append("BLIND_WITNESS_ESCALATED")
-        elif decision != "act":
-            errors.append("BLIND_WITNESS_REJECTED")
-    elif blind_witness_judge is not None:
-        provenance = "blind_witness_judge_skipped_s0_fail"
+    provenance = "blind_witness_judge"
+    if not errors:
+        if blind_witness_judge is not None or not allow_s0_without_judge:
+            verdict = grade_blind_witness(
+                {
+                    "spec": envelope.original_spec,
+                    "evidence": envelope.raw_observed_evidence,
+                },
+                judge_fn=blind_witness_judge,
+            )
+            details["judge_decision"] = verdict.get("decision")
+            details["judge_reason"] = verdict.get("reason")
+            details["judge_verdict"] = verdict.get("judge_verdict")
+            details["verdict_digest"] = verdict.get("receipt_digest")
+            decision = verdict.get("decision")
+            if blind_witness_judge is None:
+                provenance = "missing_judge_fail_closed"
+                errors.append("BLIND_WITNESS_MISSING_JUDGE")
+            elif decision == "escalate":
+                errors.append("BLIND_WITNESS_ESCALATED")
+            elif decision != "act":
+                errors.append("BLIND_WITNESS_REJECTED")
+        else:
+            provenance = "s0_deterministic_opt_in"
+    else:
+        provenance = "s0_fail_closed"
 
     return StageReceipt(
         stage="blind_witness_audit",
@@ -310,27 +368,62 @@ def _run_smoke_command(
         cmd_str = smoke_command.strip()
         if not cmd_str:
             return {"error": "EMPTY_SMOKE_COMMAND"}, ["EMPTY_SMOKE_COMMAND"]
-        cmd_args: list[str] | str = shlex.split(cmd_str, posix=(os.name != "nt"))
         display_cmd = cmd_str
+        # Use native string command parsing on Windows so quoted arguments (e.g. -c "...")
+        # are preserved accurately instead of mangled by shlex.split(posix=False).
+        if os.name == "nt":
+            popen_cmd: list[str] | str = cmd_str
+            use_shell = False
+        else:
+            popen_cmd = ["sh", "-c", cmd_str]
+            use_shell = False
     else:
-        cmd_args = [str(part) for part in smoke_command]
-        if not cmd_args:
+        cmd_list = [str(part) for part in smoke_command]
+        if not cmd_list:
             return {"error": "EMPTY_SMOKE_COMMAND"}, ["EMPTY_SMOKE_COMMAND"]
-        display_cmd = " ".join(cmd_args)
+        popen_cmd = cmd_list
+        use_shell = False
+        display_cmd = " ".join(cmd_list)
 
     t0 = time.monotonic()
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(repo_root),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "shell": use_shell,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
     try:
-        proc = subprocess.run(
-            cmd_args,
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        out_txt = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        err_txt = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        proc = subprocess.Popen(popen_cmd, **popen_kwargs)
+    except (OSError, ValueError) as exc:
+        return {
+            "command": display_cmd,
+            "execution_error": f"{type(exc).__name__}: {exc}",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }, ["SMOKE_COMMAND_EXECUTION_ERROR"]
+
+    try:
+        stdout_txt, stderr_txt = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        # Close pipes immediately so descendants holding inherited handles cannot stall us.
+        out_txt = ""
+        err_txt = ""
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:  # noqa: BLE001
+            pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:  # noqa: BLE001
+                    pass
         return {
             "command": display_cmd,
             "timed_out": True,
@@ -339,21 +432,16 @@ def _run_smoke_command(
             "stdout_tail": _tail_text(out_txt),
             "stderr_tail": _tail_text(err_txt),
         }, ["SMOKE_COMMAND_TIMEOUT"]
-    except (OSError, ValueError) as exc:
-        return {
-            "command": display_cmd,
-            "execution_error": f"{type(exc).__name__}: {exc}",
-            "elapsed_ms": int((time.monotonic() - t0) * 1000),
-        }, ["SMOKE_COMMAND_EXECUTION_ERROR"]
 
-    stdout_txt = proc.stdout or ""
-    stderr_txt = proc.stderr or ""
-    if proc.returncode != 0:
+    stdout_txt = stdout_txt or ""
+    stderr_txt = stderr_txt or ""
+    returncode = int(proc.returncode or 0)
+    if returncode != 0:
         errors.append("SMOKE_COMMAND_NON_ZERO_EXIT")
 
     return {
         "command": display_cmd,
-        "exit_code": int(proc.returncode),
+        "exit_code": returncode,
         "timed_out": False,
         "timeout_s": timeout_s,
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
@@ -364,9 +452,71 @@ def _run_smoke_command(
     }, errors
 
 
+def _validate_cul_execution_records(
+    cul_receipt_path: str | Path | None,
+    cul_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+) -> tuple[dict[str, Any], list[str]]:
+    records, source = _load_cul_records(cul_receipt_path, cul_receipt)
+    errors: list[str] = []
+
+    if not records:
+        return {
+            "ok": False,
+            "mandatory": True,
+            "source": source,
+            "record_count": 0,
+            "errors": ["MISSING_GHOST_HANDS_EXECUTION_PROOF"],
+        }, ["MISSING_GHOST_HANDS_EXECUTION_PROOF"]
+
+    explicit_failure = False
+    paused_only = False
+    executed_success = False
+
+    for rec in records:
+        if rec.get("ok") is False or rec.get("success") is False:
+            explicit_failure = True
+        status_val = str(rec.get("status") or "").strip().lower()
+        if status_val in _FAILED_CUL_STATUSES:
+            explicit_failure = True
+        executed_count = int(rec.get("executed_count") or 0)
+        paused_b = int(rec.get("paused_tier_b_count") or 0)
+        if paused_b > 0 and executed_count <= 0:
+            paused_only = True
+        if executed_count > 0 and rec.get("ok") is not False and rec.get("success") is not False:
+            executed_success = True
+
+    if explicit_failure:
+        errors.append("GHOST_HANDS_EXECUTION_FAILED")
+    if paused_only and not executed_success:
+        errors.append("GHOST_HANDS_PAUSED_ONLY_NOT_EXECUTED")
+
+    # Always force mandatory actuation check when a CUL receipt is supplied.
+    actuation_detail, actuation_errors = _check_real_actuation(
+        kind="ui_or_portal_workflow",
+        content_text="",
+        cul_receipt_path=cul_receipt_path,
+        cul_receipt=cul_receipt,
+    )
+    errors.extend(actuation_errors)
+    if not executed_success and not errors:
+        # Allow records that explicitly set ok=True and pass mandatory actuation check,
+        # otherwise require at least one executed action.
+        has_explicit_ok = any(rec.get("ok") is True or rec.get("success") is True for rec in records)
+        if not has_explicit_ok:
+            errors.append("INSUFFICIENT_GHOST_HANDS_PROOF")
+
+    deduped = list(dict.fromkeys(errors))
+    merged = dict(actuation_detail)
+    merged["ok"] = len(deduped) == 0
+    merged["explicit_failure"] = explicit_failure
+    merged["paused_only"] = paused_only
+    merged["executed_success"] = executed_success
+    merged["errors"] = deduped
+    return merged, deduped
+
+
 def _run_stage_2_real_execution(
     *,
-    kind: str,
     repo_root: Path,
     smoke_command: Sequence[str] | str | None,
     smoke_timeout_s: float,
@@ -401,9 +551,7 @@ def _run_stage_2_real_execution(
         provenance_parts.append("subprocess_smoke")
 
     if has_cul:
-        actuation_detail, actuation_errors = _check_real_actuation(
-            kind=kind,
-            content_text="",
+        actuation_detail, actuation_errors = _validate_cul_execution_records(
             cul_receipt_path=cul_receipt_path,
             cul_receipt=cul_receipt,
         )
@@ -425,6 +573,7 @@ def _run_stage_3_deliverable_qa(
     *,
     kind: str,
     artifact_path: Path,
+    expected_artifact_sha256: str | None,
     source_path: str | Path | None,
     source_text: str | None,
     cul_receipt_path: str | Path | None,
@@ -454,6 +603,23 @@ def _run_stage_3_deliverable_qa(
             None,
         )
 
+    # Explicitly requested grounding source must exist and be readable.
+    source_explicit = source_path is not None or source_text is not None
+    if source_path is not None:
+        sp = Path(source_path)
+        if not sp.is_file():
+            return (
+                StageReceipt(
+                    stage="deliverable_qa_gate",
+                    ok=False,
+                    provenance="missing_source_fail_closed",
+                    errors=["SOURCE_PATH_NOT_FOUND"],
+                    details={"source_path": str(sp)},
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                ),
+                None,
+            )
+
     qa_receipt = verify_deliverable_qa(
         kind=kind,
         artifact_path=artifact_path,
@@ -478,13 +644,23 @@ def _run_stage_3_deliverable_qa(
     errors = list(qa_receipt.errors)
     if not sig_valid:
         errors.append("DELIVERABLE_QA_SIGNATURE_INVALID")
+    if source_explicit and qa_receipt.grounding_provenance == "not_applicable":
+        errors.append("GROUNDING_NOT_APPLIED")
+    if (
+        artifact_path.is_file()
+        and expected_artifact_sha256
+        and qa_receipt.content_sha256
+        and qa_receipt.content_sha256.lower() != expected_artifact_sha256.lower()
+    ):
+        errors.append("ARTIFACT_CONTENT_SHA256_MISMATCH")
 
-    stage_ok = bool(qa_receipt.ok and sig_valid and not errors)
+    deduped = list(dict.fromkeys(errors))
+    stage_ok = bool(qa_receipt.ok and sig_valid and not deduped)
     stage_receipt = StageReceipt(
         stage="deliverable_qa_gate",
         ok=stage_ok,
         provenance=qa_receipt.grounding_provenance,
-        errors=list(dict.fromkeys(errors)),
+        errors=deduped,
         details={
             "qa_receipt_sha256": qa_receipt.receipt_sha256,
             "qa_signature_valid": sig_valid,
@@ -506,6 +682,7 @@ def run_truth_check_gauntlet(
     evidence: Mapping[str, Any] | None = None,
     strict_isolation: bool = False,
     blind_witness_judge: JudgeFn | None = None,
+    allow_s0_without_judge: bool = False,
     smoke_command: Sequence[str] | str | None = None,
     smoke_timeout_s: float = DEFAULT_SMOKE_TIMEOUT_S,
     cul_receipt_path: str | Path | None = None,
@@ -522,6 +699,7 @@ def run_truth_check_gauntlet(
     deterministic_only: bool = False,
     jev_evaluator: Callable[[Mapping[str, Any], Sequence[Mapping[str, Any]]], Any] | None = None,
     deliverable_qa_out_path: str | Path | None = None,
+    out_path: str | Path | None = None,
     head_sha: str | None = None,
     require_head_sha: bool = True,
 ) -> TruthCheckReceiptV1:
@@ -533,12 +711,32 @@ def run_truth_check_gauntlet(
     else:
         resolved_artifact = resolved_artifact.resolve()
 
-    resolved_head = (head_sha or "").strip() or _resolve_git_head_sha(resolved_repo)
+    top_errors: list[str] = []
+
+    # Reject output path collisions before executing or writing anything.
+    for label, candidate in (
+        ("out_path", out_path),
+        ("deliverable_qa_out_path", deliverable_qa_out_path),
+    ):
+        if candidate is not None and _path_collides_with_artifact(Path(candidate), resolved_artifact):
+            top_errors.append(f"OUTPUT_PATH_COLLIDES_WITH_ARTIFACT:{label}")
+
+    actual_head = _resolve_git_head_sha(resolved_repo)
+    override_head = (head_sha or "").strip()
+    if override_head:
+        if actual_head and override_head.lower() != actual_head.lower():
+            top_errors.append("HEAD_SHA_MISMATCH")
+        resolved_head = override_head
+    else:
+        resolved_head = actual_head
+
     artifact_sha256 = _compute_artifact_sha256(resolved_artifact)
 
-    top_errors: list[str] = []
     if require_head_sha and not resolved_head:
         top_errors.append("MISSING_HEAD_SHA")
+
+    # Abort early if output paths collide with the verified artifact.
+    safe_qa_out = deliverable_qa_out_path if not any(e.startswith("OUTPUT_PATH_COLLIDES_WITH_ARTIFACT") for e in top_errors) else None
 
     # Stage 1: Blind-Witness Spec-vs-Evidence Audit (hiding builder prose)
     stage_1 = _run_stage_1_blind_witness(
@@ -546,11 +744,11 @@ def run_truth_check_gauntlet(
         evidence=evidence,
         strict_isolation=strict_isolation,
         blind_witness_judge=blind_witness_judge,
+        allow_s0_without_judge=allow_s0_without_judge,
     )
 
     # Stage 2: Real Execution Smoke / Ghost Hands Verification
     stage_2 = _run_stage_2_real_execution(
-        kind=kind,
         repo_root=resolved_repo,
         smoke_command=smoke_command,
         smoke_timeout_s=smoke_timeout_s,
@@ -562,6 +760,7 @@ def run_truth_check_gauntlet(
     stage_3, _qa_receipt = _run_stage_3_deliverable_qa(
         kind=kind,
         artifact_path=resolved_artifact,
+        expected_artifact_sha256=artifact_sha256,
         source_path=source_path,
         source_text=source_text,
         cul_receipt_path=cul_receipt_path,
@@ -575,8 +774,16 @@ def run_truth_check_gauntlet(
         synth_manifest_path=synth_manifest_path,
         deterministic_only=deterministic_only,
         jev_evaluator=jev_evaluator,
-        deliverable_qa_out_path=deliverable_qa_out_path,
+        deliverable_qa_out_path=safe_qa_out,
     )
+
+    # Post-run stability checks: artifact and HEAD must not drift mid-gauntlet.
+    post_artifact_sha256 = _compute_artifact_sha256(resolved_artifact)
+    if artifact_sha256 is not None and post_artifact_sha256 != artifact_sha256:
+        top_errors.append("ARTIFACT_MUTATED_DURING_GAUNTLET")
+    post_head = _resolve_git_head_sha(resolved_repo)
+    if actual_head and post_head and post_head.lower() != actual_head.lower():
+        top_errors.append("HEAD_SHA_CHANGED_DURING_GAUNTLET")
 
     stage_objects = (stage_1, stage_2, stage_3)
     stages_map = {st.stage: st.to_dict() for st in stage_objects}
@@ -591,6 +798,7 @@ def run_truth_check_gauntlet(
 
     receipt = TruthCheckReceiptV1(
         ok=ok,
+        verdict="passed" if ok else "failed_live_truth",
         repo_root=str(resolved_repo),
         head_sha=resolved_head,
         artifact_path=str(resolved_artifact),
@@ -600,6 +808,8 @@ def run_truth_check_gauntlet(
         stage_receipt_digests=digests_map,
         errors=all_errors,
     )
+    if out_path is not None and not any(e.startswith("OUTPUT_PATH_COLLIDES_WITH_ARTIFACT") for e in all_errors):
+        write_truth_check_receipt(receipt, out_path)
     _emit_ledger_best_effort(ok, all_errors, resolved_head)
     return receipt
 
@@ -607,7 +817,7 @@ def run_truth_check_gauntlet(
 def verify_truth_check_receipt(
     receipt: Mapping[str, Any] | TruthCheckReceiptV1,
 ) -> tuple[bool, list[str]]:
-    """Verify outer SHA-256 signature, stage signatures, digests, and fail-closed status."""
+    """Verify outer SHA-256 signature, strict schema types, stage identities, and bindings."""
     errors: list[str] = []
     data = receipt.to_dict() if isinstance(receipt, TruthCheckReceiptV1) else dict(receipt)
 
@@ -616,6 +826,21 @@ def verify_truth_check_receipt(
 
     if not verify_receipt_signature(data):
         errors.append("OUTER_SIGNATURE_INVALID")
+
+    ok_val = data.get("ok")
+    if type(ok_val) is not bool:
+        errors.append("INVALID_OK_TYPE")
+
+    rec_errors = data.get("errors")
+    if not isinstance(rec_errors, list):
+        errors.append("INVALID_ERRORS_TYPE")
+
+    verdict = data.get("verdict")
+    if verdict is not None:
+        if ok_val is True and verdict != "passed":
+            errors.append("VERDICT_OK_MISMATCH")
+        elif ok_val is False and verdict != "failed_live_truth":
+            errors.append("VERDICT_OK_MISMATCH")
 
     stages = data.get("stages")
     digests = data.get("stage_receipt_digests")
@@ -631,17 +856,35 @@ def verify_truth_check_receipt(
         if not isinstance(st_obj, Mapping):
             errors.append(f"MISSING_STAGE:{stage_name}")
             continue
+        if st_obj.get("stage") != stage_name:
+            errors.append(f"STAGE_IDENTITY_MISMATCH:{stage_name}")
+        if type(st_obj.get("ok")) is not bool:
+            errors.append(f"INVALID_STAGE_OK_TYPE:{stage_name}")
         if not verify_receipt_signature(st_obj):
             errors.append(f"STAGE_SIGNATURE_INVALID:{stage_name}")
         expected_digest = str(digests.get(stage_name) or "").strip().lower()
         actual_digest = str(st_obj.get("receipt_sha256") or "").strip().lower()
         if not expected_digest or expected_digest != actual_digest:
             errors.append(f"STAGE_DIGEST_MISMATCH:{stage_name}")
-        if data.get("ok") is True and st_obj.get("ok") is not True:
-            errors.append(f"INCONSISTENT_OK_STAGE_FAILED:{stage_name}")
+        if ok_val is True:
+            if st_obj.get("ok") is not True:
+                errors.append(f"INCONSISTENT_OK_STAGE_FAILED:{stage_name}")
+            if st_obj.get("errors"):
+                errors.append(f"INCONSISTENT_OK_STAGE_HAS_ERRORS:{stage_name}")
 
-    if data.get("ok") is True and data.get("errors"):
-        errors.append("INCONSISTENT_OK_WITH_ERRORS")
+    if ok_val is True:
+        if rec_errors:
+            errors.append("INCONSISTENT_OK_WITH_ERRORS")
+        if not str(data.get("repo_root") or "").strip():
+            errors.append("MISSING_REPO_ROOT_BINDING")
+        if not str(data.get("artifact_path") or "").strip():
+            errors.append("MISSING_ARTIFACT_PATH_BINDING")
+        art_sha = str(data.get("artifact_sha256") or "").strip()
+        if not _HEX64_RE.match(art_sha):
+            errors.append("MISSING_OR_INVALID_ARTIFACT_SHA256")
+        head_sha = str(data.get("head_sha") or "").strip()
+        if not _GIT_SHA_RE.match(head_sha):
+            errors.append("MISSING_OR_INVALID_HEAD_SHA")
 
     return len(errors) == 0, list(dict.fromkeys(errors))
 

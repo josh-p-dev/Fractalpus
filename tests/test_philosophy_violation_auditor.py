@@ -1,0 +1,187 @@
+"""Behavioral tests for the autonomic Programs-vs-Intelligence Philosophy Auditor (#3692)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fractalpus.auditor_cells.anti_fossilization_jev import judge_anti_fossilization_diff
+from fractalpus.auditor_cells.philosophy_violation_auditor import (
+    SCHEMA_VERSION,
+    audit_philosophy_violations,
+)
+from fractalpus.consolidation.contradiction_detector import detect_contradictions
+
+
+def _write_dec28_fixture(root: Path) -> None:
+    """Create a synthetic repo mirroring the Dec 28 philosophy rot failure mode."""
+    (root / "rules").mkdir(parents=True, exist_ok=True)
+    (root / "fractalpus").mkdir(parents=True, exist_ok=True)
+
+    (root / "rules" / "AGENTS.md").write_text(
+        "\n".join(
+            [
+                "# Org Constitution",
+                "- Zero invented caps: Intelligence owns meaning and Experience should continuously improve routing.",
+                "- Mandate 4-tier hierarchy for changes exceeding 20 files.",
+                "- Hard Safety Rail: Never commit secrets or credentials, never force-push main, enforce disjoint file locks.",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    (root / "fractalpus" / "router.py").write_text(
+        "\n".join(
+            [
+                "class SniperLimitExceeded(RuntimeError):",
+                "    pass",
+                "",
+                "def route_lane(files: list[str], diff_lines: int) -> str:",
+                "    if len(files) > 20:",
+                "        raise SniperLimitExceeded('too many files for sniper')",
+                "    if diff_lines > 500:",
+                "        return 'l0_l1_l2_hierarchy'",
+                "    return 'sniper'",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def test_dec28_fixture_catches_constitution_contradiction_and_code_amputator(tmp_path: Path) -> None:
+    _write_dec28_fixture(tmp_path)
+
+    report = audit_philosophy_violations(tmp_path, mode="offline")
+    assert report.schema_version == SCHEMA_VERSION
+    assert report.engine == "deterministic_structural_probe"
+    assert report.receipts["jev_s1_invoked"] is False
+    assert report.receipts["s2_openrouter_invoked"] is False
+
+    kinds = {v.kind for v in report.violations}
+    assert "CONSTITUTION_CONTRADICTION" in kinds
+    assert "DISCOVERY_SPACE_AMPUTATOR" in kinds
+    assert "HEURISTIC_ORG_DECIDER" in kinds
+
+    const_v = next(v for v in report.violations if v.kind == "CONSTITUTION_CONTRADICTION")
+    assert const_v.path == "rules/AGENTS.md"
+    assert const_v.line == 3
+    assert "Zero invented caps" in const_v.contradicting_clause
+    assert const_v.engine == "deterministic_structural_probe"
+
+    amp_v = next(v for v in report.violations if v.kind == "DISCOVERY_SPACE_AMPUTATOR")
+    assert amp_v.path == "fractalpus/router.py"
+    assert amp_v.line == 5
+    assert "SniperLimitExceeded" in amp_v.contradicting_clause
+
+
+def test_negative_control_legitimate_safety_rails_not_flagged(tmp_path: Path) -> None:
+    (tmp_path / "rules").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "fractalpus").mkdir(parents=True, exist_ok=True)
+
+    (tmp_path / "rules" / "AGENTS.md").write_text(
+        "\n".join(
+            [
+                "# Org Constitution",
+                "- Zero invented caps: Intelligence owns meaning.",
+                "- Zero secrets: never commit API keys, tokens, or credentials.",
+                "- No force-push to main and never bypass hooks with --no-verify.",
+                "- Disjoint ownership: one writer per file via disjoint file locks.",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    (tmp_path / "fractalpus" / "safety_guards.py").write_text(
+        "\n".join(
+            [
+                "def guard_commit(secret_count: int, overlapping_writers: int, blob_mb: float) -> None:",
+                "    if secret_count > 0:",
+                "        raise ValueError('secret detected in staged diff')",
+                "    if overlapping_writers > 1:",
+                "        raise RuntimeError('disjoint file_lock violation')",
+                "    if blob_mb > 10:",
+                "        raise ValueError('max_staged_blob_mb exceeded')",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    report = audit_philosophy_violations(tmp_path, mode="offline")
+    assert report.violations == ()
+    assert sum(report.counts_by_kind.values()) == 0
+
+
+def test_semantic_mode_with_jev_s1_and_openrouter_s2_clients(tmp_path: Path) -> None:
+    _write_dec28_fixture(tmp_path)
+
+    s1_calls: list[dict[str, Any]] = []
+    s2_calls: list[dict[str, Any]] = []
+
+    def fake_s1(cand: dict[str, Any]) -> dict[str, Any]:
+        s1_calls.append(dict(cand))
+        return {
+            "is_violation": True,
+            "kind": cand["kind"],
+            "confidence": 0.91,
+            "model": "jev-1.16.0",
+        }
+
+    def fake_s2(cand: dict[str, Any]) -> dict[str, Any]:
+        s2_calls.append(dict(cand))
+        return {
+            "is_violation": True,
+            "kind": cand["kind"],
+            "severity": "critical",
+            "explanation": f"S2 verified: {cand['kind']} violates Programs-vs-Intelligence.",
+            "suggested_root_collapse": "Move decision to S1/S2 + bandit feedback.",
+            "confidence": 0.96,
+            "model": "deepseek/deepseek-v4.1-flash-1214:floor",
+        }
+
+    report = audit_philosophy_violations(
+        tmp_path,
+        mode="auto",
+        s1_client=fake_s1,
+        s2_client=fake_s2,
+    )
+    assert report.engine == "jev_s1+s2_openrouter"
+    assert report.receipts["jev_s1_invoked"] is True
+    assert report.receipts["s2_openrouter_invoked"] is True
+    assert len(s1_calls) == len(report.violations)
+    assert len(s2_calls) == len(report.violations)
+    assert all(v.engine == "jev_s1+s2_openrouter" for v in report.violations)
+    assert all(v.severity == "critical" for v in report.violations)
+    assert all("S2 verified:" in v.explanation for v in report.violations)
+
+
+def test_wired_into_contradiction_detector_and_anti_fossilization_jev(tmp_path: Path) -> None:
+    _write_dec28_fixture(tmp_path)
+
+    # 1. Contradiction detector wiring
+    c_report = detect_contradictions(
+        ["Always keep parallelism unbounded."],
+        repo_root=tmp_path,
+        mode="offline",
+    )
+    c_dict = c_report.to_dict()
+    assert len(c_dict["philosophy_violations"]) >= 2
+    assert c_dict["summary"]["philosophy_violations"] == len(c_dict["philosophy_violations"])
+
+    # 2. Anti-fossilization Jev wiring (diff mode & repo_root mode)
+    diff_text = "\n".join(
+        [
+            "diff --git a/fractalpus/router.py b/fractalpus/router.py",
+            "+++ b/fractalpus/router.py",
+            "@@ -1,2 +1,4 @@",
+            "+if len(files) > 20:",
+            "+    raise RuntimeError('blocked')",
+        ]
+    )
+    af_res = judge_anti_fossilization_diff(diff_text, live_jev=False)
+    assert "philosophy_violations" in af_res
+    assert len(af_res["philosophy_violations"]) == 1
+    assert af_res["philosophy_violations"][0]["kind"] == "HEURISTIC_ORG_DECIDER"

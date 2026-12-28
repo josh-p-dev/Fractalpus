@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-
-from hooks import shift_staleness_guard as ssg
+import sys
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from hooks import shift_staleness_guard as ssg  # noqa: E402
 
 
 def test_config_shift_budgets_calibrated_below_compaction_ceiling() -> None:
@@ -14,24 +17,18 @@ def test_config_shift_budgets_calibrated_below_compaction_ceiling() -> None:
     sb = cfg["shift_budgets"]
     assert sb["yellow_context_pct"] == 0.32
     assert sb["red_context_pct"] == 0.40
-    assert sb["yellow_transcript_mb"] == 4.0
-    assert sb["red_transcript_mb"] == 8.0
+    assert sb["yellow_transcript_mb"] == 1.5
+    assert sb["red_transcript_mb"] == 2.5
     assert sb["red_compactions"] == 1
     assert sb["pcp_rotation_compactions"] == 1
 
     by_level = sb["by_level"]
-    assert by_level["L0"] == {
-        "yellow_turns": 38,
-        "red_turns": 50,
-        "yellow_steps": 200,
-        "red_steps": 270,
-    }
-    for tier in ("L1", "L2", "L3"):
+    for tier in ("L0", "L1", "L2", "L3"):
         assert by_level[tier] == {
-            "yellow_turns": 36,
-            "red_turns": 48,
-            "yellow_steps": 180,
-            "red_steps": 250,
+            "yellow_turns": 150,
+            "red_turns": 175,
+            "yellow_steps": 900,
+            "red_steps": 1050,
         }
 
 
@@ -135,3 +132,58 @@ def test_pre_tool_use_red_blocks_normal_send_message_but_allows_rotation_markers
             }
         )
         assert allowed == {}, f"Expected rotation marker {marker!r} to be allowed at RED"
+
+
+def test_resolve_shift_budgets_missing_tier_preserves_top_level_and_fallback() -> None:
+    from scripts import config_loader
+
+    fallback_l0 = config_loader.resolve_shift_budgets(cfg={"shift_budgets": {}}, level="L0")
+    assert fallback_l0["yellow_turns"] == 150.0
+    assert fallback_l0["red_turns"] == 175.0
+    assert fallback_l0["yellow_steps"] == 900.0
+    assert fallback_l0["red_steps"] == 1050.0
+
+    explicit_top = config_loader.resolve_shift_budgets(
+        cfg={
+            "shift_budgets": {
+                "yellow_turns": 120,
+                "red_turns": 140,
+                "yellow_steps": 600,
+                "red_steps": 700,
+            }
+        },
+        level="L0",
+    )
+    assert explicit_top["yellow_turns"] == 120.0
+    assert explicit_top["red_turns"] == 140.0
+    assert explicit_top["yellow_steps"] == 600.0
+    assert explicit_top["red_steps"] == 700.0
+
+
+def test_holdout_shift_budget_probe_enforces_ceilings_across_all_tiers() -> None:
+    from fractalpus.organ_probes.holdout_arena_shift_budgets import _check_shift_budgets
+
+    base = json.loads((REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
+    assert _check_shift_budgets(base, "shipped") == []
+
+    ceilings = {
+        "yellow_turns": 150,
+        "red_turns": 175,
+        "yellow_steps": 900,
+        "red_steps": 1050,
+    }
+    for tier in ("L0", "L1", "L2", "L3"):
+        for key, limit in ceilings.items():
+            mutated = json.loads(json.dumps(base))
+            mutated["shift_budgets"]["by_level"][tier][key] = limit + 1
+            violations = _check_shift_budgets(mutated, "mutated")
+            assert any(
+                f"by_level.{tier}.{key}={limit + 1}" in v for v in violations
+            ), f"Expected violation for {tier}.{key}={limit + 1}, got {violations}"
+    # Lowercase tier keys are also normalized and enforced.
+    mutated_lower = json.loads(json.dumps(base))
+    mutated_lower["shift_budgets"]["by_level"] = {"l2": {"red_steps": 1051}}
+    assert any(
+        "by_level.L2.red_steps=1051" in v
+        for v in _check_shift_budgets(mutated_lower, "lower")
+    )

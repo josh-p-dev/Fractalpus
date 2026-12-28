@@ -202,7 +202,9 @@ def test_build_jev_partition_questions_emits_valid_wire_schema() -> None:
     det_q = by_id["determinism_score"]
     assert det_q["type"] == "score"
     assert isinstance(det_q["criteria"], list)
-    assert len(det_q["criteria"]) == 5
+    assert len(det_q["criteria"]) >= 5
+    prefixes = {entry.split(":", 1)[0].strip() for entry in det_q["criteria"]}
+    assert {"0", "1", "2", "3", "4"}.issubset(prefixes)
 
     veto_q = by_id["safety_veto"]
     assert veto_q["type"] == "noul"

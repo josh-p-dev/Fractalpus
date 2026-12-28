@@ -190,19 +190,67 @@ priv fn map_get_opt_f64(
     }
 }
 
-priv fn json_val_to_secure_map(
+priv fn parse_vote_json_obj(
     v: view std.json.Value,
-) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Random } {
+) -> Option<wire_mesh.quorum_policy.WeightedVote> {
     match v {
-        .Object { .. } => {
-            let encoded = std.json.encode(v)
-            let parsed: Option<std.SecureMap<str, std.json.Value>> = try {
-                .Some(std.json.decode_secure_map<std.json.Value>(encoded)?)
-            } catch {
-                std.json.Bad { .. } => .None,
-                std.sys.IoError { .. } => .None,
+        .Object { keys, values } => {
+            let ks = keys.view_of()
+            let vs = values.view_of()
+            if ks.len != vs.len {
+                return .None
             }
-            parsed
+            let voter_id_opt: Option<str> = .None
+            let model_family_opt: Option<str> = .None
+            let choice_opt: Option<str> = .None
+            let weight: f64 = 1.0
+            let rationale: str = ""
+            for i in 0u64..ks.len {
+                let k = ks[i]
+                if k == "voter_id" {
+                    voter_id_opt = match vs[i] {
+                        .Str { value } => .Some(value.clone()),
+                        _ => .None,
+                    }
+                } else if k == "model_family" {
+                    model_family_opt = match vs[i] {
+                        .Str { value } => .Some(value.clone()),
+                        _ => .None,
+                    }
+                } else if k == "choice" {
+                    choice_opt = match vs[i] {
+                        .Str { value } => .Some(value.clone()),
+                        _ => .None,
+                    }
+                } else if k == "weight" {
+                    weight = match vs[i] {
+                        .Number { value } => {
+                            let parsed: Option<f64> = try {
+                                .Some(std.num.parse_f64(value.text)?)
+                            } catch {
+                                std.Malformed => .None,
+                            }
+                            parsed ?? 1.0
+                        },
+                        _ => 1.0,
+                    }
+                } else if k == "rationale" {
+                    rationale = match vs[i] {
+                        .Str { value } => value.clone(),
+                        _ => "",
+                    }
+                }
+            }
+            let .Some(voter_id) = voter_id_opt else { return .None }
+            let .Some(model_family) = model_family_opt else { return .None }
+            let .Some(choice) = choice_opt else { return .None }
+            .Some(wire_mesh.quorum_policy.WeightedVote {
+                voter_id: move voter_id,
+                model_family: move model_family,
+                choice: move choice,
+                weight: weight,
+                rationale: move rationale,
+            })
         },
         _ => .None,
     }
@@ -366,20 +414,8 @@ priv fn parse_quorum_stdin_json(
     match root_v.get_view_str("votes") {
         .Some(.List { items }) => {
             for item in items.view_of() {
-                let .Some(vm) = json_val_to_secure_map(item) else { return .None }
-                let vm_v: view std.SecureMap<str, std.json.Value> = vm
-                let .Some(voter_id) = map_get_opt_str(vm_v, "voter_id") else { return .None }
-                let .Some(model_family) = map_get_opt_str(vm_v, "model_family") else { return .None }
-                let .Some(choice) = map_get_opt_str(vm_v, "choice") else { return .None }
-                let weight = map_get_opt_f64(vm_v, "weight") ?? 1.0
-                let rationale = map_get_opt_str(vm_v, "rationale") ?? ""
-                votes.push(wire_mesh.quorum_policy.WeightedVote {
-                    voter_id: move voter_id,
-                    model_family: move model_family,
-                    choice: move choice,
-                    weight: weight,
-                    rationale: move rationale,
-                })
+                let .Some(vote) = parse_vote_json_obj(item) else { return .None }
+                votes.push(move vote)
             }
         },
         _ => return .None,
@@ -613,17 +649,6 @@ priv fn cmd_route(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     let .Some(gear) = parse_gear(gear_str) else {
         write_err("route: invalid gear '${gear_str}' (expected eco|cruise|high|overdrive)")
         return 2u8
-    }
-
-    if model_opt is .Some(ref_model) {
-        if wire_mesh.topology_modality_router.is_model_banned(ref_model, level) {
-            write_err("route: model banned for tier ${tier_to_str(level)}: ${ref_model}")
-            return 1u8
-        }
-        if !wire_mesh.topology_modality_router.is_model_allowed_for_tier(ref_model, level) {
-            write_err("route: model out of range for tier ${tier_to_str(level)}: ${ref_model}")
-            return 1u8
-        }
     }
 
     let req = wire_mesh.topology_modality_router.RouteRequest {

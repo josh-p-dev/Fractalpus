@@ -19,12 +19,13 @@ import ast
 import hashlib
 import json
 from pathlib import Path
-import re
 import subprocess
 import sys
 from typing import Any
 
 import pytest
+
+from fractalpus.board.gh_portal import MODEL_SLUG_JEV_1_16_0
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_PATH = REPO_ROOT / "skills" / "exorcise" / "SKILL.md"
@@ -701,8 +702,8 @@ def test_jev_semantic_evaluator_schema_and_fail_closed_safety(tmp_path: Path) ->
         return JevDecision(
             status="ok",
             answer=_synthesize_jev_answer(state, questions),
-            requested_model=str(kwargs.get("model", "jev-1.16.0")),
-            answered_model=str(kwargs.get("model", "jev-1.16.0")),
+            requested_model=str(kwargs.get("model", MODEL_SLUG_JEV_1_16_0)),
+            answered_model=str(kwargs.get("model", MODEL_SLUG_JEV_1_16_0)),
             state_digest="sha256:offline-test",
             latency_ms=11,
             attempts=1,
@@ -714,7 +715,7 @@ def test_jev_semantic_evaluator_schema_and_fail_closed_safety(tmp_path: Path) ->
         )
 
     evaluator = exorcist.JevSemanticEvaluator(
-        model="jev-1.16.0",
+        model=MODEL_SLUG_JEV_1_16_0,
         receipts_path=receipts_file,
         ask_pack_fn=offline_ask_pack,
     )
@@ -843,7 +844,7 @@ def test_jev_semantic_evaluator_schema_and_fail_closed_safety(tmp_path: Path) ->
         return JevDecision(
             status="unavailable",
             answer=None,
-            requested_model=str(kwargs.get("model", "jev-1.16.0")),
+            requested_model=str(kwargs.get("model", MODEL_SLUG_JEV_1_16_0)),
             answered_model=None,
             state_digest="sha256:offline-unavailable",
             latency_ms=5,
@@ -855,7 +856,7 @@ def test_jev_semantic_evaluator_schema_and_fail_closed_safety(tmp_path: Path) ->
         )
 
     degraded_eval = exorcist.JevSemanticEvaluator(
-        model="jev-1.16.0",
+        model=MODEL_SLUG_JEV_1_16_0,
         receipts_path=tmp_path / "unavail_receipts.jsonl",
         ask_pack_fn=unavailable_ask_pack,
     )
@@ -1286,8 +1287,8 @@ def test_dogfood_fixes_criteria_circuit_breaker_earliest_and_docs(tmp_path: Path
             return JevDecision(
                 status="ok",
                 answer=_synthesize_jev_answer(state, questions),
-                requested_model="jev-1.16.0",
-                answered_model="jev-1.16.0",
+                requested_model=MODEL_SLUG_JEV_1_16_0,
+                answered_model=MODEL_SLUG_JEV_1_16_0,
                 state_digest="sha256:ok",
                 latency_ms=10,
                 attempts=1,
@@ -1300,7 +1301,7 @@ def test_dogfood_fixes_criteria_circuit_breaker_earliest_and_docs(tmp_path: Path
         return JevDecision(
             status="invalid",
             answer=None,
-            requested_model="jev-1.16.0",
+            requested_model=MODEL_SLUG_JEV_1_16_0,
             answered_model=None,
             state_digest="sha256:err",
             latency_ms=10,
@@ -1713,9 +1714,15 @@ def test_cursorrules_adjacent_lines_split_into_independent_units(tmp_path: Path)
     assert any("7-step approval ritual" in ex for ex in bucket_b_excerpts)
 
 
-def test_exorcism_receipt_persisted_with_call_ids_and_ops_exclusion(tmp_path: Path) -> None:
+def test_exorcism_receipt_persisted_with_call_ids_and_ops_exclusion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """Issue #2070: exorcise persists .ops/exorcism_receipt.json with Jev call_ids & pricing."""
     exorcist = _load_exorcist()
+    from fractalpus.jev_adapter import JevDecision
+
     repo = tmp_path / "receipt_repo"
     _write_utf8(repo / "CLAUDE.md", "# Rules\n- Never commit secrets.\n")
     _write_utf8(repo / ".ops" / "internal_note.md", "# Ignored\n- Should never be harvested.\n")
@@ -1731,62 +1738,69 @@ def test_exorcism_receipt_persisted_with_call_ids_and_ops_exclusion(tmp_path: Pa
     assert "archive_sha256s" in receipt
     assert "repo_root" not in receipt
 
-    # Verify hosted Jev call_ids and TypeSafe Std 2027 cost calculation are persisted in receipts.
-    ev = exorcist.harvest_repo_evidence(repo)
-    jev_receipts = (
-        {
-            "unit_id": "CLAUDE.md:2-2",
-            "path": "CLAUDE.md",
-            "start_line": 2,
-            "status": "ok",
-            "requested_model": "jev-1.16.0",
-            "answered_model": "jev-1.16.0",
-            "call_id": "jev-call-abc123",
-            "input_tokens": 500,
-            "output_tokens": 120,
-        },
-    )
-    assessment = exorcist.ExorcismAssessment(
-        schema_version=exorcist.SCHEMA_VERSION,
-        repo_root=ev.repo_root,
-        repo_name=ev.repo_name,
-        evaluation_mode=exorcist.EVALUATION_MODE_JEV_LIVE,
-        evidence=ev,
-        judgments=(),
-        bucket_a_protected_invariants=(),
-        bucket_b_challenge_questions=(),
-        bucket_c_rescue_plan=(),
-        intent_erosion_report={},
-        exorcism_score=100,
-        jev_receipts=jev_receipts,
-        summary={"jev_ok_count": 1, "jev_failed_count": 0, "bucket_a_count": 0, "bucket_b_count": 0, "bucket_c_lanes": 0},
-    )
-    built = exorcist._build_exorcism_receipt(assessment, jev_model="jev-1.16.0")
-    assert built["model_id"] == "jev-1.16.0"
-    assert built["jev_call_ids"] == ["jev-call-abc123"]
-    assert built["fallback_mode"] is None
-    assert built["ops_path_hits"] == 0
-    assert built["est_cost_usd"] > 0.0
-    assert "2027" in built["pricing_basis"]
+    # Public contract: live Jev call_ids and TypeSafe Std 2027 cost calculation persist in receipts.
+    def ok_ask_pack(
+        state: dict[str, Any], questions: list[dict[str, Any]], **kwargs: Any
+    ) -> JevDecision:
+        return JevDecision(
+            status="ok",
+            answer=_synthesize_jev_answer(state, questions),
+            requested_model=str(kwargs.get("model", MODEL_SLUG_JEV_1_16_0)),
+            answered_model=MODEL_SLUG_JEV_1_16_0,
+            state_digest="sha256:receipt-ok",
+            latency_ms=10,
+            attempts=1,
+            input_tokens=500,
+            output_tokens=120,
+            fallback_reason=None,
+            caller_scope=kwargs.get("caller_scope"),
+            call_id="jev-call-abc123",
+        )
 
-    # When Jev has zero ok calls, fallback_mode honestly reports fallback_deterministic.
-    fallback_assessment = exorcist.ExorcismAssessment(
-        schema_version=exorcist.SCHEMA_VERSION,
-        repo_root=ev.repo_root,
-        repo_name=ev.repo_name,
-        evaluation_mode=exorcist.EVALUATION_MODE_JEV_LIVE,
-        evidence=ev,
-        judgments=(),
-        bucket_a_protected_invariants=(),
-        bucket_b_challenge_questions=(),
-        bucket_c_rescue_plan=(),
-        intent_erosion_report={},
-        exorcism_score=None,
-        jev_receipts=(),
-        summary={"jev_ok_count": 0, "jev_failed_count": 1, "bucket_a_count": 0, "bucket_b_count": 0, "bucket_c_lanes": 0},
+    monkeypatch.setattr("fractalpus.jev_adapter.ask_pack", ok_ask_pack)
+    rc_ok = exorcist.main(
+        ["--repo", str(repo), "--live-jev", "--jev-model", MODEL_SLUG_JEV_1_16_0, "--json"]
     )
-    fb = exorcist._build_exorcism_receipt(fallback_assessment, jev_model="jev-1.16.0")
-    assert fb["fallback_mode"] == "fallback_deterministic"
+    assert rc_ok == 0
+    stdout_ok = json.loads(capsys.readouterr().out)
+    persisted_ok = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert stdout_ok["exorcism_receipt"] == persisted_ok
+    assert persisted_ok["model_id"] == MODEL_SLUG_JEV_1_16_0
+    assert persisted_ok["jev_call_ids"] == ["jev-call-abc123"]
+    assert persisted_ok["fallback_mode"] is None
+    assert persisted_ok["ops_path_hits"] == 0
+    assert persisted_ok["est_cost_usd"] > 0.0
+    assert "2027" in persisted_ok["pricing_basis"]
+
+    # Public contract: zero ok Jev calls honestly reports fallback_deterministic.
+    def failed_ask_pack(
+        state: dict[str, Any], questions: list[dict[str, Any]], **kwargs: Any
+    ) -> JevDecision:
+        return JevDecision(
+            status="unavailable",
+            answer=None,
+            requested_model=str(kwargs.get("model", MODEL_SLUG_JEV_1_16_0)),
+            answered_model=None,
+            state_digest="sha256:receipt-fail",
+            latency_ms=5,
+            attempts=1,
+            input_tokens=0,
+            output_tokens=0,
+            fallback_reason="offline_test_unavailable",
+            caller_scope=kwargs.get("caller_scope"),
+            call_id=None,
+        )
+
+    monkeypatch.setattr("fractalpus.jev_adapter.ask_pack", failed_ask_pack)
+    rc_fb = exorcist.main(
+        ["--repo", str(repo), "--live-jev", "--jev-model", MODEL_SLUG_JEV_1_16_0, "--json"]
+    )
+    assert rc_fb == 0
+    capsys.readouterr()
+    persisted_fb = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert persisted_fb["fallback_mode"] == "fallback_deterministic"
+    assert persisted_fb["jev_ok_count"] == 0
+    assert persisted_fb["ops_path_hits"] == 0
 
 
 

@@ -361,10 +361,10 @@ priv fn ap_parse_line(line: str) -> Option<ApParsedLine> needs {} {
 }
 
 priv fn ap_is_compostable(immutable_rail: bool, verdict: str) -> bool needs {} {
-    // Rev 62 Pillar 4: autophagy.blood lacks comparative evaluation evidence,
-    // so it NEVER marks zero-effect organs compostable (use autophagy-loo for
-    // comparative MDL retirement decisions).
-    !immutable_rail && verdict == "flag_negative_roi"
+    // Rev 62 suspended inactivity-deletion autophagy: never marks ANY organ compostable.
+    let _imm: bool = immutable_rail
+    let _v: str = verdict
+    false
 }
 
 // ---------------------------------------------------------------------------

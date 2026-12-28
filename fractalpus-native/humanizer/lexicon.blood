@@ -13,7 +13,6 @@ pub struct ScoreReport {
     pub jargon_count: u64,
     pub word_count: u64,
     pub jargon_density: f64,
-    pub human_clarity_score: f64,
     pub flagged_terms: Vec<str>,
     pub plain_replacements: Vec<str>,
 }
@@ -23,8 +22,6 @@ pub struct TranslateReport {
     pub ok: bool,
     pub original_jargon_count: u64,
     pub translated_jargon_count: u64,
-    pub clarity_before: f64,
-    pub clarity_after: f64,
     pub translated_text: str,
     pub metaphor: str,
     pub style: str,
@@ -54,7 +51,7 @@ pub fn jargon_lexicon() -> Vec<JargonEntry> needs {} {
         JargonEntry { term: "provenance", plain: "origin trail", metaphor_hook: "farm-to-table receipt" },
         JargonEntry { term: "strangler", plain: "gradual swap", metaphor_hook: "replacing tires one pit stop at a time" },
         JargonEntry { term: "brier", plain: "forecast accuracy", metaphor_hook: "weather prediction score" },
-        JargonEntry { term: "parities", plain: "matching results", metaphor_hook: "taste-test matches" },
+        JargonEntry { term: "parity", plain: "matching results", metaphor_hook: "taste-test matches" },
         JargonEntry { term: "split-brain", plain: "two bosses disagreeing", metaphor_hook: "two chefs calling opposite orders" },
         JargonEntry { term: "latency", plain: "wait time", metaphor_hook: "order-to-table time" },
         JargonEntry { term: "subagent", plain: "helper worker", metaphor_hook: "line cook" },
@@ -122,17 +119,6 @@ priv fn find_lexicon_entry(lexicon: Vec<JargonEntry>, lower_token: str) -> Optio
     .None
 }
 
-priv fn clamp_clarity(density: f64) -> f64 needs {} {
-    let raw = 100.0 - (density * 250.0)
-    if raw < 0.0 {
-        return 0.0
-    }
-    if raw > 100.0 {
-        return 100.0
-    }
-    raw
-}
-
 pub fn score_text(text: str) -> ScoreReport needs {} {
     let lexicon = jargon_lexicon()
     let flagged: Vec<str> = []
@@ -173,14 +159,12 @@ pub fn score_text(text: str) -> ScoreReport needs {} {
     } else {
         jargon_count.to_f64() / word_count.to_f64()
     }
-    let clarity = clamp_clarity(density)
 
     ScoreReport {
         ok: true,
         jargon_count,
         word_count,
         jargon_density: density,
-        human_clarity_score: clarity,
         flagged_terms: flagged,
         plain_replacements: replacements,
     }
@@ -250,8 +234,6 @@ pub fn translate_text(text: str, metaphor: str, style: str) -> TranslateReport n
         ok: true,
         original_jargon_count: before.jargon_count,
         translated_jargon_count: after.jargon_count,
-        clarity_before: before.human_clarity_score,
-        clarity_after: after.human_clarity_score,
         translated_text: translated,
         metaphor: normalize_metaphor_name(metaphor),
         style: if style == "executive_plain" { "executive_plain" } else { "warm_banter" },

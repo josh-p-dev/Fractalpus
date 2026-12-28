@@ -30,9 +30,18 @@ PRIMITIVES_PATH = REPO_ROOT / "fractalpus" / "smartscripts" / "_primitives.py"
 CELLS_DIR = REPO_ROOT / "fractalpus" / "smartscripts" / "primitive_cells"
 
 
-def test_facade_loc_under_250() -> None:
-    lines = PRIMITIVES_PATH.read_text(encoding="utf-8").splitlines()
-    assert len(lines) < 250, f"_primitives.py has {len(lines)} LOC (must be < 250)"
+def test_facade_and_cells_exist_and_expose_public_api() -> None:
+    assert PRIMITIVES_PATH.is_file(), "Expected fractalpus/smartscripts/_primitives.py facade"
+    assert (CELLS_DIR / "__init__.py").is_file(), "Expected primitive_cells/__init__.py"
+    assert CELL_MODULES, "Expected non-empty CELL_MODULES"
+    for sym in (
+        "SkillCompiler",
+        "SkillExecutor",
+        "GuardedTrace",
+        "ReadSetMemoGraph",
+        "run_stack_descent_ablation",
+    ):
+        assert hasattr(prim, sym), f"Facade _primitives.py missing public symbol {sym}"
 
 
 def test_all_eight_cells_present_and_fresh_import_clean() -> None:

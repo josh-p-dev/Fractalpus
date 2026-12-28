@@ -46,9 +46,15 @@ from fractalpus.native_cutover.oracle_gate import (
     DEFAULT_E_VALUE_THRESHOLD,
     OracleCutoverGate,
 )
+from fractalpus.native_cutover.policy import (
+    NATIVE_BIN_ENV,
+    classify_native_dispatch_effect,
+    classify_native_process_outcome,
+    evaluate_native_dispatch_gate,
+    is_native_blood_disabled,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
-_OPT_OUT_TRUTHY = frozenset({"1", "true", "yes", "on"})
 _PROVENANCE_LIVE = "live_execution"
 _ORGAN_ID = "fractalpus.native_cutover.dispatcher"
 _SURFACE = "bus_pre_dispatch"
@@ -131,9 +137,6 @@ _DOMAIN_ALIASES: dict[str, str] = {
 }
 _PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 _BENIGN_HOOK_CANARY_PAYLOAD = b'{"tool_name":"Read","tool_input":{"file_path":"README.md"}}\n'
-_CANARY_FALLBACK_MARKERS = (
-    "fallback", "degraded", "circuit", "hash_mismatch", "sha256_mismatch", "tamper", "missing",
-)
 
 
 def _normalize_dispatch_domain(domain: str) -> str:
@@ -317,7 +320,7 @@ class NativeHotPathDispatcher:
         )
 
     def is_env_opted_out(self) -> bool:
-        return os.environ.get("FRACTALPUS_DISABLE_NATIVE_BLOOD", "").strip().lower() in _OPT_OUT_TRUTHY
+        return is_native_blood_disabled()
 
     def _has_unsupported_default_on_status_opts(self, subcommand_argv: Sequence[str]) -> bool:
         for idx, raw in enumerate(subcommand_argv):
@@ -355,7 +358,16 @@ class NativeHotPathDispatcher:
     def resolve_verified_unified_binary(
         self, *, version: str | None = None
     ) -> tuple[Path | None, BinaryVerificationResult, str]:
-        """Resolve a SHA-256-verified unified binary from install_root, staged dirs, or PATH."""
+        """Resolve a SHA-256-verified unified binary from env override, install_root, staged dirs, or PATH."""
+        if version is None:
+            env_bin = os.environ.get(NATIVE_BIN_ENV, "").strip()
+            if env_bin:
+                env_path = Path(env_bin).expanduser()
+                if env_path.is_file():
+                    env_vr = self._verify_candidate_binary(env_path)
+                    if env_vr.verified:
+                        return env_path, env_vr, "env_override"
+                    return None, env_vr, "env_override"
         exe, vr = self.installer.resolve_verified_binary(UNIFIED_BINARY_TARGET, version=version)
         if (exe is not None and vr.verified) or vr.tampered or version is not None:
             return exe, vr, "install_root"
@@ -537,11 +549,6 @@ class NativeHotPathDispatcher:
                 if isinstance(dec, str) and dec.strip().lower() in ("deny", "block"):
                     return False, f"hook_canary_denied:{dec.strip().lower()}"
 
-            stderr_text = proc.stderr.decode("utf-8", errors="replace").lower()
-            for marker in _CANARY_FALLBACK_MARKERS:
-                if marker in stderr_text:
-                    return False, f"hook_canary_fallback_marker:{marker}"
-
             if not canary_ledger_path.is_file():
                 return False, "canary_fallback_to_python"
 
@@ -614,12 +621,17 @@ class NativeHotPathDispatcher:
             binary_sha256=binary_sha256,
             fallback_reason=reason,
         )
+        fallback_action, fallback_effective = classify_native_dispatch_effect(
+            used_native=False,
+            verdict_verified_parity=False,
+            reason=reason,
+        )
         _emit_dispatcher_decision_effect(
-            action="dispatch_fallback",
+            action=fallback_action,
             before=f"dispatch_pending:{domain}",
             after=f"fallback:{reason}",
             receipt_id=f"fallback:{domain}:{reason}",
-            effective=False,
+            effective=fallback_effective,
             crashed=bool(
                 reason.startswith("native_os_error") or reason == "native_timeout"
             ),
@@ -690,9 +702,14 @@ class NativeHotPathDispatcher:
             breaker_allowed = self.breaker.allow_native(domain)
             if not breaker_allowed:
                 breaker_state = self.breaker.get_state(domain)
+                cb_reason = (
+                    "circuit_breaker_lock_contention"
+                    if breaker_state.state == CircuitState.CLOSED
+                    else f"circuit_breaker_{breaker_state.state.value.lower()}"
+                )
                 res = self._run_fallback(
                     domain=domain,
-                    reason=f"circuit_breaker_{breaker_state.state.value.lower()}",
+                    reason=cb_reason,
                     fallback_fn=fallback_fn,
                     t0=t0,
                     python_baseline_ms=python_baseline_ms,
@@ -705,11 +722,17 @@ class NativeHotPathDispatcher:
             # falling back to legacy M3 target if unified is absent.
             exe, vr, _source = self.resolve_verified_unified_binary(version=version)
             resolved_target = UNIFIED_BINARY_TARGET
-            if exe is None or not vr.verified:
-                if vr.tampered:
+            unified_gate = evaluate_native_dispatch_gate(
+                verified=vr.verified,
+                has_binary=exe is not None,
+                tampered=vr.tampered,
+                verification_reason=vr.reason,
+            )
+            if not unified_gate.allow_native:
+                if unified_gate.tampered:
                     res = self._run_fallback(
                         domain=domain,
-                        reason=f"tampered:{vr.reason}",
+                        reason=f"tampered:{unified_gate.reason}",
                         fallback_fn=fallback_fn,
                         t0=t0,
                         binary_path=vr.binary_path,
@@ -726,20 +749,26 @@ class NativeHotPathDispatcher:
                         version=version,
                     )
                     resolved_target = legacy_target
-                    if exe is None or not vr.verified:
+                    legacy_gate = evaluate_native_dispatch_gate(
+                        verified=vr.verified,
+                        has_binary=exe is not None,
+                        tampered=vr.tampered,
+                        verification_reason=vr.reason,
+                    )
+                    if not legacy_gate.allow_native:
                         res = self._run_fallback(
                             domain=domain,
                             reason=(
-                                f"tampered:{vr.reason}"
-                                if vr.tampered
-                                else f"binary_unavailable:{vr.reason}"
+                                f"tampered:{legacy_gate.reason}"
+                                if legacy_gate.tampered
+                                else f"binary_unavailable:{legacy_gate.reason}"
                             ),
                             fallback_fn=fallback_fn,
                             t0=t0,
                             binary_path=vr.binary_path,
                             binary_sha256=vr.actual_sha256 or "",
                             python_baseline_ms=python_baseline_ms,
-                            trip_breaker=vr.tampered,
+                            trip_breaker=legacy_gate.tampered,
                             probe_acquired=probe_acquired,
                         )
                         probe_completed = True
@@ -747,7 +776,7 @@ class NativeHotPathDispatcher:
                 else:
                     res = self._run_fallback(
                         domain=domain,
-                        reason=f"binary_unavailable:{vr.reason}",
+                        reason=f"binary_unavailable:{unified_gate.reason}",
                         fallback_fn=fallback_fn,
                         t0=t0,
                         binary_path=vr.binary_path,
@@ -849,6 +878,9 @@ class NativeHotPathDispatcher:
                 probe_completed = True
                 return res
 
+            proc: subprocess.CompletedProcess[bytes] | None = None
+            timed_out = False
+            os_error_msg: str | None = None
             try:
                 proc = subprocess.run(
                     argv,
@@ -860,44 +892,27 @@ class NativeHotPathDispatcher:
                     **windows_silent_subprocess_kwargs(),
                 )
             except subprocess.TimeoutExpired:
-                res = self._run_fallback(
-                    domain=domain,
-                    reason="native_timeout",
-                    fallback_fn=fallback_fn,
-                    t0=t0,
-                    binary_path=str(exe),
-                    binary_sha256=actual_sha256,
-                    python_baseline_ms=python_baseline_ms,
-                    record_cb_failure=True,
-                    probe_acquired=probe_acquired,
-                )
-                probe_completed = True
-                return res
+                timed_out = True
             except OSError as exc:
-                res = self._run_fallback(
-                    domain=domain,
-                    reason=f"native_os_error:{exc}",
-                    fallback_fn=fallback_fn,
-                    t0=t0,
-                    binary_path=str(exe),
-                    binary_sha256=actual_sha256,
-                    python_baseline_ms=python_baseline_ms,
-                    record_cb_failure=True,
-                    probe_acquired=probe_acquired,
-                )
-                probe_completed = True
-                return res
+                os_error_msg = str(exc)
 
-            if proc.returncode != 0:
+            proc_outcome = classify_native_process_outcome(
+                returncode=proc.returncode if proc is not None else None,
+                timed_out=timed_out,
+                os_error=os_error_msg,
+                fallback_on_nonzero=True,
+            )
+            if proc_outcome.should_fallback or proc is None:
                 res = self._run_fallback(
                     domain=domain,
-                    reason=f"native_nonzero_exit:{proc.returncode}",
+                    reason=proc_outcome.reason,
                     fallback_fn=fallback_fn,
                     t0=t0,
                     binary_path=str(exe),
                     binary_sha256=actual_sha256,
                     python_baseline_ms=python_baseline_ms,
-                    record_cb_failure=True,
+                    trip_breaker=proc_outcome.trip_breaker,
+                    record_cb_failure=proc_outcome.record_cb_failure,
                     probe_acquired=probe_acquired,
                 )
                 probe_completed = True
@@ -1089,12 +1104,21 @@ class NativeHotPathDispatcher:
                 binary_sha256=actual_sha256,
                 extra_details={"verdict_verified_parity": verdict_verified_parity},
             )
+            effect_action, effect_effective = classify_native_dispatch_effect(
+                used_native=True,
+                verdict_verified_parity=verdict_verified_parity,
+            )
+            effect_after = (
+                f"native_verified:{domain}"
+                if verdict_verified_parity
+                else f"native_unverified:{domain}"
+            )
             _emit_dispatcher_decision_effect(
-                action="dispatch_native_verified",
+                action=effect_action,
                 before=f"dispatch_pending:{domain}",
-                after=f"native_verified:{domain}",
+                after=effect_after,
                 receipt_id=f"dispatch:{domain}:{actual_sha256[:12]}",
-                effective=True,
+                effective=effect_effective,
                 ops_dir=self.ledger_path.parent,
                 detail={
                     "domain": domain,

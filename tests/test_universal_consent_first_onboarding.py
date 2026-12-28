@@ -361,3 +361,79 @@ def test_evaluate_session_start_consent_warm_p95_under_5ms(tmp_path: Path) -> No
     samples_ms.sort()
     p95_ms = samples_ms[int(0.95 * (len(samples_ms) - 1))]
     assert p95_ms < 5.0
+
+
+def test_live_cli_consent_onboarding_end_to_end(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exercise the live ``fractalpus.commands`` / ``fractalpus consent-onboarding`` entrypoint."""
+    from fractalpus.cli import main as cli_main
+    from fractalpus.commands import discover_commands
+
+    specs = discover_commands()
+    assert "consent-onboarding" in specs
+
+    repo = tmp_path / "cli-repo"
+    _init_clean_git_repo(repo)
+    user_cfg = tmp_path / "home" / ".fractalpus" / "config.json"
+
+    rc_prompt = cli_main(
+        [
+            "consent-onboarding",
+            "prompt",
+            "--repo-root",
+            str(repo),
+            "--harness",
+            "codex",
+            "--user-config",
+            str(user_cfg),
+            "--json",
+        ]
+    )
+    assert rc_prompt == 0
+    prompt_data = json.loads(capsys.readouterr().out)
+    assert prompt_data["harness"] == "codex"
+    assert prompt_data["should_prompt"] is True
+    assert prompt_data["pending_organs"]
+
+    rc_record = cli_main(
+        [
+            "consent-onboarding",
+            "record",
+            "--organ",
+            "native_blood_hooks",
+            "--state",
+            "granted",
+            "--repo-root",
+            str(repo),
+            "--harness",
+            "codex",
+            "--user-config",
+            str(user_cfg),
+            "--json",
+        ]
+    )
+    assert rc_record == 0
+    record_data = json.loads(capsys.readouterr().out)
+    assert record_data["organ_id"] == "native_blood_hooks"
+    assert record_data["state"] == "granted"
+
+    rc_status = cli_main(
+        [
+            "consent-onboarding",
+            "status",
+            "--repo-root",
+            str(repo),
+            "--harness",
+            "codex",
+            "--user-config",
+            str(user_cfg),
+            "--json",
+        ]
+    )
+    assert rc_status == 0
+    status_items = json.loads(capsys.readouterr().out)
+    by_id = {item["organ_id"]: item for item in status_items}
+    assert by_id["native_blood_hooks"]["consent_state"] == "granted"
+    assert _git_status_porcelain(repo) == ""

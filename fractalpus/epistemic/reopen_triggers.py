@@ -1,5 +1,8 @@
 """Decision Reopen-Trigger Registry with cross-language challenge generation.
 
+DEPRECATED (Expiry: 2027-02-15): Superseded by fractalpus.reopen_radar as the
+canonical reopen-trigger registry.
+
 Implements a fail-closed, append-only JSONL registry of abandoned architectural
 decisions paired with executable reopen conditions, expiry timestamps, safe
 subprocess probe execution (never ``shell=True``), and cross-language semantic
@@ -22,6 +25,10 @@ import subprocess
 import sys
 import time
 from typing import Any
+
+DEPRECATED = True
+DEPRECATION_EXPIRY = "2027-02-15"
+CANONICAL_REPLACEMENT = "fractalpus.reopen_radar"
 
 VALID_DIMENSIONS: frozenset[str] = frozenset(
     {"cost", "latency", "reliability", "evidence", "permission", "coverage"}

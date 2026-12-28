@@ -1259,34 +1259,60 @@ _PACKAGING_EXACT_FILES = frozenset(
         "plugin.json",
         "hooks.json",
         "scripts/wheel_smoke_gate.py",
+        "fractalpus/_build_backend.py",
         "fractalpus/local_self_upgrade.py",
         "fractalpus/release_train.py",
         "fractalpus/__init__.py",
     }
 )
+_PASSIVE_DOCS_ROOT_EXACT = frozenset(
+    {
+        "readme.md",
+        "changelog.md",
+        "contributing.md",
+        "security.md",
+        "code_of_conduct.md",
+        "llms.txt",
+    }
+)
+_WHEEL_SMOKE_TEST_PATH = "tests/test_wheel_smoke_gate.py"
+
+
+def _is_explicit_pr_ci_event() -> bool:
+    """Return True only when GITHUB_EVENT_NAME is explicitly a pull_request event."""
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip().lower()
+    return event_name in {"pull_request", "pull_request_target"}
 
 
 def _is_non_pr_ci_event() -> bool:
     """Return True when GITHUB_EVENT_NAME is explicitly set to a non-PR event."""
     event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip().lower()
-    return bool(event_name and event_name != "pull_request")
+    return bool(event_name and event_name not in {"pull_request", "pull_request_target"})
 
 
 def _is_pure_docs_only_path(posix_path: str) -> bool:
-    """Return True iff path is pure prose/docs eligible for the docs_only fast path.
+    """Return True iff path is genuinely passive prose eligible for docs_only fast path.
 
-    Excludes SKILL.md (frontmatter requires validation), security/immutable rails
-    (e.g. AGENTS.md, requirements*.txt), high-risk paths, and native-bridge trigger docs
-    (e.g. pcp/roles/blood_worker.md).
+    Strictly allowlists root prose files (README.md, CHANGELOG.md, CONTRIBUTING.md,
+    SECURITY.md, CODE_OF_CONDUCT.md, llms.txt, LICENSE*.txt/LICENSE*.md) and
+    docs/**/*.md or docs/**/*.txt. Never matches operational Markdown under rules/,
+    pcp/, skills/, AGENTS.md, or arbitrary paths.
     """
     norm = _normalize_repo_path(posix_path)
     if not norm:
         return False
     lower = norm.lower()
     basename = lower.rsplit("/", 1)[-1]
-    if not (basename.endswith(".md") or basename.endswith(".txt")):
-        return False
-    if basename == "skill.md":
+    if "/" not in lower:
+        is_allowed_root_license = basename.startswith("license") and (
+            basename.endswith(".txt") or basename.endswith(".md")
+        )
+        if lower not in _PASSIVE_DOCS_ROOT_EXACT and not is_allowed_root_license:
+            return False
+    elif lower.startswith("docs/"):
+        if not (basename.endswith(".md") or basename.endswith(".txt")):
+            return False
+    else:
         return False
     if _is_security_rail_path(norm) or _is_high_risk_path(norm) or _needs_native_bridge_tests([norm]):
         return False
@@ -1897,11 +1923,26 @@ def _build_selection_result(
     repo_graph_tests: list[str],
     version_only_metadata_files: list[str],
 ) -> dict[str, Any]:
-    shard_count, shard_matrix = _shard_policy(ci_path, len(pytest_targets))
     packaging_changed = _compute_packaging_changed(
         changed_files,
         full_matrix_required=full_matrix_required,
     )
+    should_omit_wheel_smoke = (
+        not packaging_changed
+        and not full_matrix_required
+        and not _is_non_pr_ci_event()
+        and _WHEEL_SMOKE_TEST_PATH not in changed_files
+    )
+    if should_omit_wheel_smoke:
+        pytest_targets = [t for t in pytest_targets if t != _WHEEL_SMOKE_TEST_PATH]
+        if isinstance(receipt.get("selected_tests"), list):
+            receipt = {
+                **receipt,
+                "selected_tests": [
+                    t for t in receipt["selected_tests"] if t != _WHEEL_SMOKE_TEST_PATH
+                ],
+            }
+    shard_count, shard_matrix = _shard_policy(ci_path, len(pytest_targets))
     return {
         "ci_path": ci_path,
         "shard_count": shard_count,
@@ -2327,7 +2368,7 @@ def _select_impacted_tests_impl(
         )
 
     if (
-        not _is_non_pr_ci_event()
+        _is_explicit_pr_ci_event()
         and not polyglot_ecosystems
         and all(_is_pure_docs_only_path(p) for p in normalized)
     ):
@@ -2697,10 +2738,10 @@ def _git_changed_files(
     runner: RunnerFn = default_runner,
     timeout: int = DEFAULT_GH_TIMEOUT_SECONDS,
 ) -> list[str]:
-    cmd = ["git", "-C", str(repo_root), "diff", "--name-only", f"{base}...{head}"]
+    cmd = ["git", "-C", str(repo_root), "diff", "--no-renames", "--name-only", f"{base}...{head}"]
     proc = runner(cmd, timeout)
     if proc.returncode != 0:
-        fallback_cmd = ["git", "-C", str(repo_root), "diff", "--name-only", base, head]
+        fallback_cmd = ["git", "-C", str(repo_root), "diff", "--no-renames", "--name-only", base, head]
         proc = runner(fallback_cmd, timeout)
         if proc.returncode != 0:
             raise RuntimeError(f"git diff failed for {base}..{head}: {proc.stderr.strip() or proc.stdout.strip()}")

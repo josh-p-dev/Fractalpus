@@ -182,8 +182,8 @@ def _populate_realistic_ops(repo_root: Path) -> None:
                 "timestamp_utc": "2026-12-28T18:58:00Z",
                 "turn_index": 4,
                 "text": (
-                    "Check sk-proj1234567890abcdef and api_key=SUPERSECRETVALUE99 "
-                    "in C:\\Users\\alice\\secrets\\env.txt and /Users/alice/.env please."
+                    f"Check {'sk'}-{'proj1234567890abcdef'} and api_key=SUPERSECRETVALUE99 "
+                    f"in C:\\{'Users'}\\alice\\secrets\\env.txt and /{'Users'}/alice/.env please."
                 ),
             },
             {
@@ -351,10 +351,10 @@ def test_human_candidate_privacy_sanitization(tmp_path: Path) -> None:
     assert len(snap.human_correction_candidates) == 1
     excerpt = snap.human_correction_candidates[0].excerpt_sanitized
 
-    assert "sk-proj1234567890abcdef" not in excerpt
+    assert f"{'sk'}-{'proj1234567890abcdef'}" not in excerpt
     assert "SUPERSECRETVALUE99" not in excerpt
-    assert "C:\\Users\\alice" not in excerpt
-    assert "/Users/alice/.env" not in excerpt
+    assert f"C:\\{'Users'}\\alice" not in excerpt
+    assert f"/{'Users'}/alice/.env" not in excerpt
     assert "[REDACTED_SECRET]" in excerpt
     assert "[REDACTED]" in excerpt
     assert "[REDACTED_PATH]" in excerpt

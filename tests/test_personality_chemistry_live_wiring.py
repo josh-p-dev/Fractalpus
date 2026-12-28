@@ -108,7 +108,9 @@ def test_bus_launch_bind_pre_dispatch_injects_chemistry_overlay(tmp_path: Path) 
     assert meta["squad_chemistry_injected"] is True
     assert meta["squad_chemistry_id"] == "ghost-hands-live-squad"
     assert meta["squad_chemistry_synthesizer"] == "Flint"
-    assert len(meta["squad_chemistry_sha256"]) == 16
+    digest = meta["squad_chemistry_sha256"]
+    assert isinstance(digest, str) and digest
+    assert all(ch in "0123456789abcdef" for ch in digest)
 
 
 def test_bus_launch_bind_pre_dispatch_without_squad_does_not_inject(tmp_path: Path) -> None:

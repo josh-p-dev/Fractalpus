@@ -23,6 +23,14 @@ import re
 import time
 from typing import Any
 
+from fractalpus.effective_work import (
+    has_positive_operational_credit,
+    is_live_event,
+    is_plumbing_receipt,
+    load_integration_backlog,
+    normalize_execution_mode,
+    upsert_integration_backlog,
+)
 from .emitter import LEDGER_FILENAME, emit_decision_effect, read_ledger_events, resolve_ledger_path
 
 try:
@@ -653,6 +661,10 @@ def _match_event_to_organ(
     return None
 
 
+def _is_private_helper_path(rel_path: str) -> bool:
+    return Path(rel_path).name.startswith("_")
+
+
 def _new_stats_bucket() -> dict[str, Any]:
     return {
         "available": 0,
@@ -660,6 +672,11 @@ def _new_stats_bucket() -> dict[str, Any]:
         "invoked": 0,
         "effective": 0,
         "verified_effective": 0,
+        "attempted": 0,
+        "executed": 0,
+        "delivered": 0,
+        "consumed": 0,
+        "outcome_verified": 0,
         "latency_ms_sum": 0.0,
         "latency_ms_count": 0,
         "tokens_saved_est": 0,
@@ -674,22 +691,51 @@ def _record_event_into_bucket(
     state: str,
     ts_utc: str | None,
 ) -> None:
+    plumbing = is_plumbing_receipt(event)
     if state == "available":
         bucket["available"] += 1
     elif state == "enabled":
         bucket["enabled"] += 1
+    elif state == "attempted":
+        bucket["attempted"] += 1
+    elif state == "delivered":
+        bucket["delivered"] += 1
+    elif state == "consumed":
+        bucket["consumed"] += 1
     elif state in ("invoked", "executed"):
         bucket["invoked"] += 1
-    elif state == "effective":
-        bucket["effective"] += 1
-        d_map = event.get("detail") if isinstance(event.get("detail"), dict) else {}
-        if (
-            event.get("provenance") == "live_execution"
-            and not d_map.get("unverified_effective")
-            and not d_map.get("downgraded_from")
-            and d_map.get("operational_credit") != 0.0
-        ):
-            bucket["verified_effective"] += 1
+        bucket["executed"] += 1
+    elif state in ("effective", "outcome_verified"):
+        if plumbing:
+            bucket["invoked"] += 1
+            bucket["executed"] += 1
+        else:
+            bucket["effective"] += 1
+            bucket["outcome_verified"] += 1
+            d_map = event.get("detail") if isinstance(event.get("detail"), dict) else {}
+            op_credit = (
+                d_map.get("operational_credit")
+                if "operational_credit" in d_map
+                else event.get("operational_credit")
+            )
+            exec_mode = (
+                event.get("execution_mode")
+                if event.get("execution_mode") is not None
+                else normalize_execution_mode(
+                    d_map.get("execution_mode"),
+                    provenance=event.get("provenance"),
+                    detail=d_map,
+                    default="mock",
+                )
+            )
+            if (
+                event.get("provenance") == "live_execution"
+                and exec_mode == "live"
+                and not d_map.get("unverified_effective")
+                and not d_map.get("downgraded_from")
+                and has_positive_operational_credit(op_credit)
+            ):
+                bucket["verified_effective"] += 1
 
     detail = event.get("detail")
     detail_dict = detail if isinstance(detail, dict) else {}
@@ -820,12 +866,8 @@ def run_organ_census(
     ledger_tokens_saved = 0
     ledger_cost_saved = 0.0
 
-    def _is_operational_live(ev: dict[str, Any]) -> bool:
-        from fractalpus.effective_work import is_live_event
-
-        return is_live_event(ev)
-
-    raw_provenance_present: dict[str, bool] = {}
+    raw_provenance_present: list[bool] = []
+    raw_execution_mode_present: list[bool] = []
     if resolved_ledger.is_file():
         try:
             with resolved_ledger.open("r", encoding="utf-8", errors="replace") as _fh:
@@ -838,22 +880,36 @@ def run_organ_census(
                     except (ValueError, TypeError):
                         continue
                     if isinstance(_obj, dict):
-                        _eid = str(_obj.get("event_id") or "")
-                        _key = _eid or f"{_obj.get('organ_id') or _obj.get('capability_id')}|{_obj.get('state') or _obj.get('event_type')}|{_obj.get('ts_utc') or _obj.get('timestamp_utc')}"
-                        raw_provenance_present[_key] = "provenance" in _obj and _obj["provenance"] is not None
+                        raw_provenance_present.append(
+                            "provenance" in _obj and _obj["provenance"] is not None
+                        )
+                        _raw_detail = _obj.get("detail") if isinstance(_obj.get("detail"), dict) else {}
+                        raw_execution_mode_present.append(
+                            ("execution_mode" in _obj and _obj["execution_mode"] is not None)
+                            or ("execution_mode" in _raw_detail and _raw_detail["execution_mode"] is not None)
+                        )
         except OSError:
             pass
 
-    for event in events:
-        _ev_key = str(event.get("event_id") or "") or f"{event.get('organ_id') or event.get('capability_id')}|{event.get('state') or event.get('event_type')}|{event.get('ts_utc') or event.get('timestamp_utc')}"
-        _has_explicit_prov = raw_provenance_present.get(_ev_key, True)
+    for _ev_idx, event in enumerate(events):
+        _has_explicit_prov = (
+            raw_provenance_present[_ev_idx] if _ev_idx < len(raw_provenance_present) else True
+        )
+        _has_explicit_mode = (
+            raw_execution_mode_present[_ev_idx] if _ev_idx < len(raw_execution_mode_present) else True
+        )
         _has_non_live_flag = any(
             container.get(flag)
             for container in (event, event.get("detail"))
             if isinstance(container, dict)
             for flag in ("dry_run", "fixture", "synthetic_test")
         )
-        if _has_non_live_flag or (_has_explicit_prov and not _is_operational_live(event)):
+        _has_non_live_mode = _has_explicit_mode and event.get("execution_mode") != "live"
+        if (
+            _has_non_live_flag
+            or _has_non_live_mode
+            or (_has_explicit_prov and not is_live_event(event))
+        ):
             continue
         raw_id = event.get("organ_id") or event.get("capability_id")
         if not isinstance(raw_id, str) or not raw_id.strip():
@@ -864,10 +920,13 @@ def run_organ_census(
         raw_ts = event.get("ts_utc") or event.get("timestamp_utc")
         ts_utc = raw_ts.strip() if isinstance(raw_ts, str) and raw_ts.strip() else None
 
+        _plumbing = is_plumbing_receipt(event)
         ledger_total_events += 1
-        if state == "effective":
+        if state in ("effective", "outcome_verified") and not _plumbing:
             ledger_effective_events += 1
-        elif state in ("invoked", "executed"):
+        elif state in ("invoked", "executed") or (
+            state in ("effective", "outcome_verified") and _plumbing
+        ):
             ledger_invoked_events += 1
 
         detail = event.get("detail")
@@ -974,7 +1033,7 @@ def run_organ_census(
             "recommended_action": _recommended_action(row["status"]),
         }
         for row in organ_rows
-        if row["invoked"] == 0
+        if row["invoked"] == 0 and not _is_private_helper_path(row["rel_path"])
     ]
     unrealized_potential = [
         item for item in integration_gaps if item["classification"] == "UNREALIZED_POTENTIAL"
@@ -1029,7 +1088,7 @@ def run_organ_census(
         sb[row["status"].lower()] += 1
         if row["operational_credit"] > sb["operational_credit"]:
             sb["operational_credit"] = row["operational_credit"]
-        if row["status"] == "UNWIRED":
+        if row["status"] == "UNWIRED" and not _is_private_helper_path(row["rel_path"]):
             unwired_by_subsystem[subsys].append(row["organ_id"])
 
     unwired_subsystem_gaps = [
@@ -1080,17 +1139,39 @@ def run_organ_census(
     )
     if should_persist_backlog:
         try:
-            from fractalpus.effective_work import upsert_integration_backlog
+            active_subsystem_gap_ids = {g["item_id"] for g in unwired_subsystem_gaps}
+            resolve_ids: list[str] = [
+                row["organ_id"]
+                for row in organ_rows
+                if row["invoked"] > 0 or row["effective"] > 0
+            ]
+            resolve_ids.extend(
+                cap["capability_id"]
+                for cap in ledger_only_capabilities
+                if cap["invoked"] > 0 or cap["effective"] > 0
+            )
+            drop_ids: list[str] = []
+            backlog_file = target_ops_dir / "integration_backlog.json"
+            if backlog_file.is_file():
+                existing_entries = load_integration_backlog(target_ops_dir).get("entries") or {}
+                for item_id, entry in existing_entries.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    kind = str(entry.get("kind") or "")
+                    if kind == "python_module":
+                        rel_p = str(entry.get("rel_path") or "")
+                        org_id = str(entry.get("organ_id") or item_id)
+                        if (rel_p and _is_private_helper_path(rel_p)) or org_id.rsplit(".", 1)[-1].startswith("_"):
+                            drop_ids.append(item_id)
+                    elif item_id.startswith("subsystem:") and item_id not in active_subsystem_gap_ids:
+                        resolve_ids.append(item_id)
 
             backlog_res = upsert_integration_backlog(
                 target_ops_dir,
                 [*integration_gaps, *unwired_subsystem_gaps],
                 source="census",
-                resolve_active_ids=[
-                    row["organ_id"]
-                    for row in organ_rows
-                    if row["invoked"] > 0 and row["status"] == "EFFECTIVE_LIVE"
-                ],
+                resolve_active_ids=resolve_ids,
+                drop_item_ids=drop_ids,
             )
             report["integration_backlog_path"] = backlog_res["path"]
         except Exception:

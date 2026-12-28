@@ -38,6 +38,32 @@ DECISION_EFFECT_STATES: tuple[str, ...] = (
     "CONSUMED",
     "EFFECTIVE",
 )
+EFFECTIVENESS_STATES: tuple[str, ...] = (
+    "attempted",
+    "executed",
+    "delivered",
+    "consumed",
+    "outcome_verified",
+)
+EXECUTION_MODES: tuple[str, ...] = ("live", "dry_run", "mock")
+PLUMBING_CS_METHODS: frozenset[str] = frozenset(
+    {"GetConversation", "ListConversations", "GetConversationAnnotations", "Ping", "HealthCheck"}
+)
+_EXECUTION_MODE_SET: frozenset[str] = frozenset(EXECUTION_MODES)
+_EFFECTIVENESS_STATE_MAP: dict[str, str] = {
+    "attempted": "attempted",
+    "available": "attempted",
+    "enabled": "attempted",
+    "executed": "executed",
+    "invoked": "executed",
+    "delivered": "delivered",
+    "consumed": "consumed",
+    "outcome_verified": "outcome_verified",
+    "effective": "outcome_verified",
+}
+_PLUMBING_CS_RECEIPT_IDS: frozenset[str] = frozenset(
+    f"cs:{method}" for method in PLUMBING_CS_METHODS
+)
 
 INTEGRATION_BACKLOG_FILENAME = "integration_backlog.json"
 INTEGRATION_BACKLOG_SCHEMA_VERSION = "1.0"
@@ -127,6 +153,133 @@ def _finite_number(value: Any) -> float | None:
     except OverflowError:
         return None
     return num if math.isfinite(num) else None
+
+
+def has_positive_operational_credit(value: Any) -> bool:
+    """Return True iff value is a finite, non-bool number strictly greater than 0.0."""
+    num = _finite_number(value)
+    return num is not None and num > 0.0
+
+
+def normalize_effectiveness_state(state: Any, *, default: str = "attempted") -> str:
+    """Normalize legacy or 5-state lifecycle names into EFFECTIVENESS_STATES."""
+    if isinstance(state, str):
+        mapped = _EFFECTIVENESS_STATE_MAP.get(state.strip().lower())
+        if mapped is not None:
+            return mapped
+    return default
+
+
+def normalize_execution_mode(
+    value: Any = None,
+    *,
+    provenance: Any = None,
+    detail: Mapping[str, Any] | None = None,
+    default: str = "mock",
+) -> str:
+    """Resolve canonical execution_mode ('live' | 'dry_run' | 'mock'), fail-closed."""
+    observed: list[str] = []
+
+    if value is not None:
+        if isinstance(value, str):
+            cand = value.strip().lower()
+            observed.append(cand if cand in _EXECUTION_MODE_SET else "mock")
+        else:
+            observed.append("mock")
+
+    for src in (detail, provenance):
+        if not isinstance(src, Mapping):
+            continue
+        if "execution_mode" in src and src["execution_mode"] is not None:
+            raw_nested = src["execution_mode"]
+            if isinstance(raw_nested, str):
+                nested_cand = raw_nested.strip().lower()
+                observed.append(nested_cand if nested_cand in _EXECUTION_MODE_SET else "mock")
+            else:
+                observed.append("mock")
+        if src.get("synthetic_test") or src.get("fixture"):
+            observed.append("mock")
+        if src.get("dry_run"):
+            observed.append("dry_run")
+
+    if provenance is not None:
+        prov_str: str | None = None
+        if isinstance(provenance, str):
+            prov_str = provenance.strip()
+        elif isinstance(provenance, Mapping):
+            raw_src = provenance.get("source")
+            if isinstance(raw_src, str):
+                prov_str = raw_src.strip()
+        if prov_str == PROVENANCE_DRY_RUN:
+            observed.append("dry_run")
+        elif prov_str == PROVENANCE_SYNTHETIC:
+            observed.append("mock")
+        elif prov_str == PROVENANCE_LIVE:
+            observed.append("live")
+        elif isinstance(provenance, str) or (
+            isinstance(provenance, Mapping) and provenance.get("source") is not None
+        ):
+            observed.append("mock")
+
+    if not observed:
+        return default
+    if len(set(observed)) == 1:
+        return observed[0]
+    if "dry_run" in observed:
+        return "dry_run"
+    return "mock"
+
+
+def _is_plumbing_receipt_id(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    rid = value.strip()
+    if rid.startswith("permit:"):
+        return True
+    if rid in _PLUMBING_CS_RECEIPT_IDS:
+        return True
+    return any(rid.startswith(f"{prefix}:") for prefix in _PLUMBING_CS_RECEIPT_IDS)
+
+
+def is_plumbing_receipt(event: Mapping[str, Any] | None) -> bool:
+    """Return True if an event is transport/permit plumbing rather than an operational outcome."""
+    if not isinstance(event, Mapping):
+        return False
+    detail = event.get("detail") if isinstance(event.get("detail"), Mapping) else {}
+    if event.get("plumbing") is True or detail.get("plumbing") is True:
+        return True
+
+    receipt_candidates: list[Any] = [event.get("receipt_id"), detail.get("receipt_id")]
+    after_candidates: list[Any] = [event.get("after"), detail.get("after")]
+
+    for container in (event, detail):
+        ev_map = container.get("evidence")
+        if isinstance(ev_map, Mapping):
+            receipt_candidates.append(ev_map.get("receipt_id"))
+        de_map = container.get("decision_effect")
+        if isinstance(de_map, Mapping):
+            receipt_candidates.append(de_map.get("receipt_id"))
+            bd_map = de_map.get("behavioral_delta")
+            if isinstance(bd_map, Mapping):
+                receipt_candidates.append(bd_map.get("receipt_id"))
+                after_candidates.append(bd_map.get("after"))
+
+    if any(_is_plumbing_receipt_id(rid) for rid in receipt_candidates):
+        return True
+
+    if detail.get("action") == "acquire_permit" and any(
+        isinstance(val, str) and val.strip().startswith("permit:")
+        for val in after_candidates
+    ):
+        return True
+
+    method = detail.get("method")
+    if isinstance(method, str) and method in PLUMBING_CS_METHODS:
+        organ = str(event.get("organ_id") or event.get("capability_id") or "")
+        if organ.endswith("cs_transport_cell"):
+            return True
+
+    return False
 
 
 def extract_comparative_evaluation_evidence(
@@ -609,6 +762,58 @@ def evaluate_decision_effect_gates(
     if has_crash:
         failures.append("execution_crash_detected")
 
+    # Enforce execution_mode fail-closed across all containers
+    has_dry_run_flag = any(m.get("dry_run") for m in containers) or any(
+        isinstance(p, Mapping) and p.get("dry_run") for p in raw_provs
+    )
+    derived_flag_detail: dict[str, Any] | None = (
+        {"dry_run": True}
+        if has_dry_run_flag
+        else ({"fixture": True} if non_live_flag else None)
+    )
+    raw_modes = [m["execution_mode"] for m in containers if m.get("execution_mode") is not None]
+    invalid_mode = any(
+        not isinstance(mode, str) or mode.strip().lower() not in _EXECUTION_MODE_SET
+        for mode in raw_modes
+    )
+    norm_modes = [
+        mode.strip().lower()
+        if isinstance(mode, str) and mode.strip().lower() in _EXECUTION_MODE_SET
+        else "mock"
+        for mode in raw_modes
+    ]
+    if norm_modes:
+        mode_hint = (
+            ("dry_run" if "dry_run" in norm_modes else "mock")
+            if len(set(norm_modes)) > 1
+            else norm_modes[0]
+        )
+        resolved_mode = normalize_execution_mode(
+            mode_hint,
+            provenance=canonical_prov if norm_provs else None,
+            detail=derived_flag_detail,
+            default="mock",
+        )
+        if invalid_mode or resolved_mode != "live":
+            g3_ok = False
+            mode_failure = f"non_live_execution_mode:{resolved_mode}"
+            if mode_failure not in failures:
+                failures.append(mode_failure)
+    else:
+        resolved_mode = normalize_execution_mode(
+            None,
+            provenance=canonical_prov if norm_provs else None,
+            detail=derived_flag_detail,
+            default="mock",
+        )
+
+    plumbing_probe = rec
+    if e_map and e_map is not rec.get("decision_effect"):
+        plumbing_probe = {**rec, "decision_effect": e_map}
+    plumbing = is_plumbing_receipt(plumbing_probe)
+    if plumbing:
+        failures.append("plumbing_receipt_cannot_earn_credit")
+
     # Gate 4: attributable downstream behavioral delta receipt (reject self-certified receipts)
     g4_ok, receipt_self_cert = _has_valid_behavioral_delta(containers, all_producers)
     if receipt_self_cert:
@@ -627,11 +832,21 @@ def evaluate_decision_effect_gates(
     if explicit_zero_invoked:
         failures.append("zero_invocations_cannot_earn_credit")
 
-    all_four = g1_ok and g2_ok and g3_ok and g4_ok and not self_cert_rejected and not conflicting_claims and not explicit_zero_invoked
+    all_four = (
+        g1_ok
+        and g2_ok
+        and g3_ok
+        and g4_ok
+        and not self_cert_rejected
+        and not conflicting_claims
+        and not explicit_zero_invoked
+        and not plumbing
+    )
     has_invoked = not explicit_zero_invoked and any(
         m.get("invoked") is True
         or (isinstance(m.get("invoked"), int) and not isinstance(m.get("invoked"), bool) and m["invoked"] > 0)
-        or str(m.get("event_type") or m.get("state") or "").lower() in {"invoked", "executed", "effective"}
+        or str(m.get("event_type") or m.get("state") or "").lower()
+        in {"invoked", "executed", "delivered", "consumed", "effective", "outcome_verified"}
         for m in containers
     )
     has_enabled = any(m.get("enabled") is True or str(m.get("event_type") or m.get("state") or "").lower() == "enabled" for m in containers)
@@ -649,6 +864,7 @@ def evaluate_decision_effect_gates(
         "schema_version": DECISION_EFFECT_SCHEMA,
         "claimed_state": claimed_state,
         "effective_state": earned_state,
+        "effectiveness_state": normalize_effectiveness_state(earned_state),
         "downgraded": downgraded,
         "self_certified_rejected": self_cert_rejected and claimed_state in {"CONSUMED", "EFFECTIVE"},
         "operational_credit": 1.0 if earned_state == "EFFECTIVE" else 0.0,
@@ -663,6 +879,7 @@ def evaluate_decision_effect_gates(
         "consumer_id": consumer_id or None,
         "activation_mechanism": activation_mechanism or None,
         "provenance": canonical_prov,
+        "execution_mode": resolved_mode,
     }
 
 
@@ -768,6 +985,7 @@ def upsert_integration_backlog(
     owner_scope: str = "org",
     owner: str = "org",
     resolve_active_ids: list[str] | tuple[str, ...] | set[str] = (),
+    drop_item_ids: list[str] | tuple[str, ...] | set[str] = (),
 ) -> dict[str, Any]:
     """Durably upsert UNREALIZED_POTENTIAL / INTEGRATION_GAP / STAGED_DEPENDENCY entries under lock."""
     ops_path = Path(ops_dir)
@@ -832,6 +1050,10 @@ def upsert_integration_backlog(
                 store[aid]["status"] = "resolved"
                 store[aid]["resolved_at_utc"] = now
                 store[aid]["last_seen_utc"] = now
+        for drop_id in drop_item_ids:
+            did = str(drop_id).strip()
+            if did:
+                store.pop(did, None)
         payload: dict[str, Any] = {
             "schema_version": INTEGRATION_BACKLOG_SCHEMA_VERSION,
             "owner_scope": owner_scope,

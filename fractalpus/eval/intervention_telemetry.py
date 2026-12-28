@@ -1,0 +1,444 @@
+"""Structured SS-31 intervention telemetry (atomic JSONL emit, query, metrics).
+
+Separates ``predictive_accuracy`` (computed strictly on unintervened runs) from
+``intervention_effectiveness`` (computed on intervened warnings) so a scar or
+warning that causes an agent to change course and succeed is NEVER misclassified
+as a false positive.
+
+Reuses :func:`fractalpus.eval.consequential_perturbation.score_intervention_outcome`
+directly with zero duplicated classification math.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import threading
+from typing import Any
+
+from fractalpus.eval.consequential_perturbation import score_intervention_outcome
+
+__all__ = [
+    "DEFAULT_HIGH_RISK_PROB",
+    "DEFAULT_LOW_RISK_PROB",
+    "INTERVENTIONS_REL_PATH",
+    "SCHEMA_VERSION",
+    "InterventionMetrics",
+    "InterventionRecord",
+    "compute_intervention_metrics",
+    "evaluate_intervention_record",
+    "query_interventions",
+    "record_intervention",
+    "resolve_interventions_path",
+]
+
+SCHEMA_VERSION: str = "InterventionRecordV1"
+INTERVENTIONS_REL_PATH: Path = Path("eval") / "interventions.jsonl"
+DEFAULT_HIGH_RISK_PROB: float = 0.85
+DEFAULT_LOW_RISK_PROB: float = 0.15
+
+_APPEND_LOCK = threading.Lock()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _clamp_risk(value: float) -> float:
+    risk = float(value)
+    if risk != risk:  # NaN guard
+        return 0.0
+    if risk < 0.0:
+        return 0.0
+    if risk > 1.0:
+        return 1.0
+    return risk
+
+
+def _default_ops_dir(ops_dir: str | Path | None = None) -> Path:
+    if ops_dir is not None:
+        return Path(ops_dir)
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_ops:
+        return Path(env_ops)
+    return Path(".ops")
+
+
+def resolve_interventions_path(
+    *,
+    ops_dir: str | Path | None = None,
+    ledger_path: str | Path | None = None,
+) -> Path:
+    """Resolve the JSONL ledger path for SS-31 intervention telemetry."""
+    if ledger_path is not None:
+        return Path(ledger_path)
+    return _default_ops_dir(ops_dir) / INTERVENTIONS_REL_PATH
+
+
+@dataclass(frozen=True)
+class InterventionRecord:
+    """Single SS-31 intervention telemetry record."""
+
+    warning_id: str
+    warning_source: str
+    warning_issued: bool
+    plan_delta_detected: bool
+    outcome: str
+    timestamp_utc: str
+    lane_cid: str
+    predicted_risk: float
+    credit_class: str
+    high_risk: bool
+    should_penalize_predictor: bool
+    intervention_effective: bool | None
+    context: dict[str, Any] = field(default_factory=dict)
+    schema_version: str = SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "warning_id": self.warning_id,
+            "warning_source": self.warning_source,
+            "warning_issued": self.warning_issued,
+            "plan_delta_detected": self.plan_delta_detected,
+            "outcome": self.outcome,
+            "timestamp_utc": self.timestamp_utc,
+            "lane_cid": self.lane_cid,
+            "predicted_risk": round(self.predicted_risk, 6),
+            "credit_class": self.credit_class,
+            "high_risk": self.high_risk,
+            "should_penalize_predictor": self.should_penalize_predictor,
+            "intervention_effective": self.intervention_effective,
+            "context": dict(self.context),
+        }
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> InterventionRecord:
+        warning_issued = bool(raw.get("warning_issued", False))
+        plan_delta_detected = bool(raw.get("plan_delta_detected", False))
+        outcome = str(raw.get("outcome", "")).strip().lower()
+        raw_risk = raw.get("predicted_risk")
+        predicted_risk = _clamp_risk(
+            float(raw_risk)
+            if raw_risk is not None
+            else (DEFAULT_HIGH_RISK_PROB if warning_issued else DEFAULT_LOW_RISK_PROB)
+        )
+        scored = score_intervention_outcome(
+            predicted_risk=predicted_risk,
+            intervention_taken=bool(warning_issued and plan_delta_detected),
+            final_outcome=outcome,
+        )
+        ctx = raw.get("context")
+        context = dict(ctx) if isinstance(ctx, Mapping) else {}
+        return cls(
+            warning_id=str(raw.get("warning_id", "")),
+            warning_source=str(raw.get("warning_source", "unknown")),
+            warning_issued=warning_issued,
+            plan_delta_detected=plan_delta_detected,
+            outcome=str(scored["final_outcome"]),
+            timestamp_utc=str(raw.get("timestamp_utc") or _utc_now_iso()),
+            lane_cid=str(raw.get("lane_cid", "")),
+            predicted_risk=float(scored["predicted_risk"]),
+            credit_class=str(scored["credit_class"]),
+            high_risk=bool(scored["high_risk"]),
+            should_penalize_predictor=bool(scored["should_penalize_predictor"]),
+            intervention_effective=scored["intervention_effective"],
+            context=context,
+            schema_version=str(raw.get("schema_version") or SCHEMA_VERSION),
+        )
+
+
+@dataclass(frozen=True)
+class InterventionMetrics:
+    """Separated predictive-accuracy and intervention-effectiveness metrics."""
+
+    total_records: int
+    warnings_issued: int
+    interventions_taken: int
+    prevented_disasters: int
+    true_positives_unheeded: int
+    true_positives_insufficient: int
+    false_positives_no_intervention: int
+    true_negatives: int
+    false_negatives: int
+    precautionary_successes: int
+    missed_risk_with_failed_intervention: int
+    predictive_accuracy: float | None
+    predictive_denominator: int
+    false_positive_rate_unintervened: float | None
+    intervention_effectiveness: float | None
+    intervention_denominator: int
+    credit_class_counts: dict[str, int]
+    by_warning_source: dict[str, dict[str, Any]]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_records": self.total_records,
+            "warnings_issued": self.warnings_issued,
+            "interventions_taken": self.interventions_taken,
+            "prevented_disasters": self.prevented_disasters,
+            "true_positives_unheeded": self.true_positives_unheeded,
+            "true_positives_insufficient": self.true_positives_insufficient,
+            "false_positives_no_intervention": self.false_positives_no_intervention,
+            "true_negatives": self.true_negatives,
+            "false_negatives": self.false_negatives,
+            "precautionary_successes": self.precautionary_successes,
+            "missed_risk_with_failed_intervention": self.missed_risk_with_failed_intervention,
+            "predictive_accuracy": (
+                round(self.predictive_accuracy, 6)
+                if self.predictive_accuracy is not None
+                else None
+            ),
+            "predictive_denominator": self.predictive_denominator,
+            "false_positive_rate_unintervened": (
+                round(self.false_positive_rate_unintervened, 6)
+                if self.false_positive_rate_unintervened is not None
+                else None
+            ),
+            "intervention_effectiveness": (
+                round(self.intervention_effectiveness, 6)
+                if self.intervention_effectiveness is not None
+                else None
+            ),
+            "intervention_denominator": self.intervention_denominator,
+            "credit_class_counts": dict(self.credit_class_counts),
+            "by_warning_source": {k: dict(v) for k, v in self.by_warning_source.items()},
+        }
+
+
+def evaluate_intervention_record(
+    *,
+    warning_issued: bool,
+    plan_delta_detected: bool,
+    outcome: str,
+    predicted_risk: float | None = None,
+) -> dict[str, Any]:
+    """Score an intervention outcome by delegating directly to SS-31 math."""
+    risk = _clamp_risk(
+        float(predicted_risk)
+        if predicted_risk is not None
+        else (DEFAULT_HIGH_RISK_PROB if warning_issued else DEFAULT_LOW_RISK_PROB)
+    )
+    intervention_taken = bool(warning_issued and plan_delta_detected)
+    return score_intervention_outcome(
+        predicted_risk=risk,
+        intervention_taken=intervention_taken,
+        final_outcome=outcome,
+    )
+
+
+def _atomic_append_jsonl(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = (json.dumps(payload, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY
+    with _APPEND_LOCK:
+        fd = os.open(str(path), flags, 0o644)
+        try:
+            os.write(fd, line)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def record_intervention(
+    *,
+    warning_id: str,
+    warning_source: str,
+    warning_issued: bool,
+    plan_delta_detected: bool,
+    outcome: str,
+    lane_cid: str,
+    timestamp_utc: str | None = None,
+    predicted_risk: float | None = None,
+    context: Mapping[str, Any] | None = None,
+    ops_dir: str | Path | None = None,
+    ledger_path: str | Path | None = None,
+) -> InterventionRecord:
+    """Evaluate and atomically append an SS-31 intervention record to JSONL."""
+    scored = evaluate_intervention_record(
+        warning_issued=warning_issued,
+        plan_delta_detected=plan_delta_detected,
+        outcome=outcome,
+        predicted_risk=predicted_risk,
+    )
+    record = InterventionRecord(
+        warning_id=str(warning_id),
+        warning_source=str(warning_source).strip() or "unknown",
+        warning_issued=bool(warning_issued),
+        plan_delta_detected=bool(plan_delta_detected),
+        outcome=str(scored["final_outcome"]),
+        timestamp_utc=str(timestamp_utc or _utc_now_iso()),
+        lane_cid=str(lane_cid),
+        predicted_risk=float(scored["predicted_risk"]),
+        credit_class=str(scored["credit_class"]),
+        high_risk=bool(scored["high_risk"]),
+        should_penalize_predictor=bool(scored["should_penalize_predictor"]),
+        intervention_effective=scored["intervention_effective"],
+        context=dict(context) if context is not None else {},
+    )
+    target = resolve_interventions_path(ops_dir=ops_dir, ledger_path=ledger_path)
+    _atomic_append_jsonl(target, record.to_dict())
+    return record
+
+
+def _load_records_from_path(path: Path) -> list[InterventionRecord]:
+    if not path.is_file():
+        return []
+    records: list[InterventionRecord] = []
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                raw = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(raw, Mapping):
+                continue
+            records.append(InterventionRecord.from_mapping(raw))
+    return records
+
+
+def query_interventions(
+    *,
+    warning_id: str | None = None,
+    warning_source: str | None = None,
+    lane_cid: str | None = None,
+    warning_issued: bool | None = None,
+    plan_delta_detected: bool | None = None,
+    credit_class: str | None = None,
+    since_utc: str | None = None,
+    limit: int | None = None,
+    ops_dir: str | Path | None = None,
+    ledger_path: str | Path | None = None,
+) -> list[InterventionRecord]:
+    """Query intervention telemetry records from the JSONL ledger."""
+    target = resolve_interventions_path(ops_dir=ops_dir, ledger_path=ledger_path)
+    rows = _load_records_from_path(target)
+    matched: list[InterventionRecord] = []
+    for rec in rows:
+        if warning_id is not None and rec.warning_id != warning_id:
+            continue
+        if warning_source is not None and rec.warning_source != warning_source:
+            continue
+        if lane_cid is not None and rec.lane_cid != lane_cid:
+            continue
+        if warning_issued is not None and rec.warning_issued is not warning_issued:
+            continue
+        if plan_delta_detected is not None and rec.plan_delta_detected is not plan_delta_detected:
+            continue
+        if credit_class is not None and rec.credit_class != credit_class:
+            continue
+        if since_utc is not None and rec.timestamp_utc < since_utc:
+            continue
+        matched.append(rec)
+    if limit is not None and limit >= 0:
+        return matched[-limit:] if limit > 0 else []
+    return matched
+
+
+def _coerce_record(item: InterventionRecord | Mapping[str, Any]) -> InterventionRecord:
+    if isinstance(item, InterventionRecord):
+        return item
+    return InterventionRecord.from_mapping(item)
+
+
+def _compute_bucket_metrics(records: Sequence[InterventionRecord]) -> dict[str, Any]:
+    counts: dict[str, int] = {}
+    warnings_issued = 0
+    interventions_taken = 0
+    for rec in records:
+        counts[rec.credit_class] = counts.get(rec.credit_class, 0) + 1
+        if rec.warning_issued:
+            warnings_issued += 1
+        if rec.warning_issued and rec.plan_delta_detected:
+            interventions_taken += 1
+
+    prevented = counts.get("prevented_failure_positive_intervention", 0)
+    tp_unheeded = counts.get("true_positive_unheeded_warning", 0)
+    tp_insufficient = counts.get("true_positive_insufficient_intervention", 0)
+    fp_no_int = counts.get("false_positive_no_intervention", 0)
+    tn = counts.get("true_negative_clean_run", 0)
+    fn = counts.get("false_negative_missed_risk", 0)
+    precautionary = counts.get("precautionary_intervention_success", 0)
+    missed_failed_int = counts.get("missed_risk_with_failed_intervention", 0)
+
+    # Predictive accuracy is evaluated ONLY over unintervened trajectories where
+    # the predictor's forecast can be observed without plan-change confounding.
+    pred_denom = tp_unheeded + tn + fp_no_int + fn
+    predictive_accuracy = (tp_unheeded + tn) / pred_denom if pred_denom > 0 else None
+
+    unint_neg_denom = fp_no_int + tn
+    fpr_unintervened = fp_no_int / unint_neg_denom if unint_neg_denom > 0 else None
+
+    # Intervention effectiveness measures high-risk warnings where a course change occurred.
+    int_denom = prevented + tp_insufficient
+    intervention_effectiveness = prevented / int_denom if int_denom > 0 else None
+
+    return {
+        "total_records": len(records),
+        "warnings_issued": warnings_issued,
+        "interventions_taken": interventions_taken,
+        "prevented_disasters": prevented,
+        "true_positives_unheeded": tp_unheeded,
+        "true_positives_insufficient": tp_insufficient,
+        "false_positives_no_intervention": fp_no_int,
+        "true_negatives": tn,
+        "false_negatives": fn,
+        "precautionary_successes": precautionary,
+        "missed_risk_with_failed_intervention": missed_failed_int,
+        "predictive_accuracy": predictive_accuracy,
+        "predictive_denominator": pred_denom,
+        "false_positive_rate_unintervened": fpr_unintervened,
+        "intervention_effectiveness": intervention_effectiveness,
+        "intervention_denominator": int_denom,
+        "credit_class_counts": counts,
+    }
+
+
+def compute_intervention_metrics(
+    records: Iterable[InterventionRecord | Mapping[str, Any]] | None = None,
+    *,
+    ops_dir: str | Path | None = None,
+    ledger_path: str | Path | None = None,
+) -> InterventionMetrics:
+    """Compute separated ``predictive_accuracy`` vs. ``intervention_effectiveness`` metrics."""
+    if records is None:
+        loaded = query_interventions(ops_dir=ops_dir, ledger_path=ledger_path)
+    else:
+        loaded = [_coerce_record(item) for item in records]
+
+    overall = _compute_bucket_metrics(loaded)
+    grouped: dict[str, list[InterventionRecord]] = {}
+    for rec in loaded:
+        grouped.setdefault(rec.warning_source, []).append(rec)
+    by_source = {
+        src: _compute_bucket_metrics(bucket)
+        for src, bucket in sorted(grouped.items())
+    }
+
+    return InterventionMetrics(
+        total_records=overall["total_records"],
+        warnings_issued=overall["warnings_issued"],
+        interventions_taken=overall["interventions_taken"],
+        prevented_disasters=overall["prevented_disasters"],
+        true_positives_unheeded=overall["true_positives_unheeded"],
+        true_positives_insufficient=overall["true_positives_insufficient"],
+        false_positives_no_intervention=overall["false_positives_no_intervention"],
+        true_negatives=overall["true_negatives"],
+        false_negatives=overall["false_negatives"],
+        precautionary_successes=overall["precautionary_successes"],
+        missed_risk_with_failed_intervention=overall["missed_risk_with_failed_intervention"],
+        predictive_accuracy=overall["predictive_accuracy"],
+        predictive_denominator=overall["predictive_denominator"],
+        false_positive_rate_unintervened=overall["false_positive_rate_unintervened"],
+        intervention_effectiveness=overall["intervention_effectiveness"],
+        intervention_denominator=overall["intervention_denominator"],
+        credit_class_counts=overall["credit_class_counts"],
+        by_warning_source=by_source,
+    )

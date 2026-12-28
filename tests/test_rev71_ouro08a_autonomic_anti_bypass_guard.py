@@ -1013,3 +1013,102 @@ def test_pass1_fix3_pure_python_fallback_smartscript_when_enforce_topology_hook_
     resp = pre_tool_use_dispatcher.dispatch_pre_tool_use(payload, allow_native=False)
     assert _is_deny(resp), f"Expected smartscript_adhoc_guard deny when enforce_topology_hook=False, got: {resp}"
     assert "merge-closeout" in _response_text(resp)
+
+
+def test_ephemeral_jit_smartscripts_excluded_from_discovery_and_organ_commands(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "fractalpus" / "widget").mkdir(parents=True, exist_ok=True)
+    (repo / "fractalpus" / "widget" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "fractalpus" / "widget" / "engine.py").write_text("def run(): return 1\n", encoding="utf-8")
+
+    ops_dir = repo / ".ops"
+    ss_dir = ops_dir / "smartscripts"
+    ss_dir.mkdir(parents=True, exist_ok=True)
+
+    # capability_index.json with noisy unpromoted jit-* and real curated ci-unblock
+    (ss_dir / "capability_index.json").write_text(
+        json.dumps(
+            {
+                "skills": [
+                    {
+                        "skill_id": "jit-env-pythonpath-python-07e8557c",
+                        "workflow_name": "Autonomic JIT env-pythonpath-python",
+                        "description": "Compiled SmartScript mentioning widget",
+                    },
+                    {
+                        "skill_id": "ci-unblock",
+                        "description": "Curated CI unblock workflow",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Individual unpromoted JIT json mentioning widget
+    (ss_dir / "jit-if-git-163e7dc7.json").write_text(
+        json.dumps(
+            {
+                "id": "jit-if-git-163e7dc7",
+                "workflow_name": "Autonomic JIT if-git",
+                "description": "widget noise",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Individual metadata-tagged unpromoted JIT json
+    (ss_dir / "auto-shell-motif.json").write_text(
+        json.dumps(
+            {
+                "id": "auto-shell-motif",
+                "origin": "autonomic_jit_distiller",
+                "description": "widget noise",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Explicitly promoted JIT SmartScript -> MUST be discovered
+    (ss_dir / "jit-promoted-widget.json").write_text(
+        json.dumps(
+            {
+                "id": "jit-promoted-widget",
+                "promoted": True,
+                "description": "Graduated widget helper",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Curated SmartScript mentioning widget -> MUST be discovered
+    (ss_dir / "curated-widget-flow.json").write_text(
+        json.dumps(
+            {
+                "id": "curated-widget-flow",
+                "description": "Canonical widget runner",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    caps = autonomic_organ_bypass_guard.discover_capabilities(repo_root=repo, ops_dir=ops_dir)
+    discovered = caps["smartscripts"]
+
+    assert "jit-env-pythonpath-python-07e8557c" not in discovered
+    assert "jit-if-git-163e7dc7" not in discovered
+    assert "auto-shell-motif" not in discovered
+
+    assert "ci-unblock" in discovered
+    assert "curated-widget-flow" in discovered
+    assert "jit-promoted-widget" in discovered
+
+    widget_cmd = caps["organ_commands"]["widget"]
+    assert "jit-env-pythonpath" not in widget_cmd
+    assert "jit-if-git" not in widget_cmd
+    assert "auto-shell-motif" not in widget_cmd
+    assert widget_cmd in {
+        "fractalpus smartscripts run curated-widget-flow",
+        "fractalpus smartscripts run jit-promoted-widget",
+    }
+

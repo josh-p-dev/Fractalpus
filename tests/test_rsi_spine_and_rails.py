@@ -851,6 +851,50 @@ class TestConsult:
         )
         assert out == base or out.startswith(base)
 
+    def test_collect_smartscripts_excludes_ephemeral_jit_and_keeps_curated_and_promoted(
+        self, tmp_path: Path
+    ) -> None:
+        from fractalpus.rsi.consult import _collect_smartscripts
+
+        ops_dir = tmp_path / ".ops"
+        index_path = ops_dir / "smartscripts" / "capability_index.json"
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        index_path.write_text(
+            json.dumps(
+                {
+                    "skills": [
+                        {
+                            "skill_id": "jit-env-pythonpath-python-07e8557c",
+                            "workflow_name": "Autonomic JIT env-pythonpath-python",
+                            "description": "Compiled SmartScript for workflow 'Autonomic JIT env-pythonpath-python'",
+                        },
+                        {
+                            "skill_id": "auto-motif-1",
+                            "origin": "autonomic_jit_distiller",
+                            "description": "Unpromoted distiller motif",
+                        },
+                        {
+                            "skill_id": "ci-unblock",
+                            "description": "Curated CI unblock SmartScript",
+                        },
+                        {
+                            "skill_id": "jit-promoted-helper",
+                            "tier": "graduated",
+                            "description": "Promoted helper SmartScript",
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        section = _collect_smartscripts(ops_dir, set(), [], "", [], 2000)
+        assert "### SmartScripts" in section
+        assert "ci-unblock" in section
+        assert "jit-promoted-helper" in section
+        assert "jit-env-pythonpath-python-07e8557c" not in section
+        assert "auto-motif-1" not in section
+
 
 # ---------------------------------------------------------------------------
 # 6. harvest.py (Trigger B)

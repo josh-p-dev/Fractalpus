@@ -42,7 +42,6 @@ from fractalpus.skills_mesh import (
     manifest_indexer,
     recover_intent_bridge,
     reflex_arbitrator,
-    skill_portals,
     skill_router,
 )
 

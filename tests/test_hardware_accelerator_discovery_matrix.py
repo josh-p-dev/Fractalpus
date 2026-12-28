@@ -267,7 +267,7 @@ def test_probe_interpreter_guards_against_false_cuda_and_onnx_cpu_only(
         }
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
 
-    monkeypatch.setattr(ap, "_run_cmd", _fake_run_no_torch)
+    monkeypatch.setattr(subprocess, "run", _fake_run_no_torch)
     p1 = ap.probe_interpreter(fake_py, deep_import=True)
     assert p1.healthy is True
     assert p1.cuda_available is False
@@ -288,7 +288,7 @@ def test_probe_interpreter_guards_against_false_cuda_and_onnx_cpu_only(
         }
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
 
-    monkeypatch.setattr(ap, "_run_cmd", _fake_run_rocm)
+    monkeypatch.setattr(subprocess, "run", _fake_run_rocm)
     p2 = ap.probe_interpreter(fake_py, deep_import=True)
     assert p2.cuda_available is False
     assert p2.runtime_cuda_verified is False

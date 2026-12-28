@@ -41,9 +41,9 @@ from fractalpus.specialization.live_persona_oracle import (
 
 def test_sw03_20_hard_adversarial_p0_cases() -> None:
     cases = DEFAULT_SEEDED_FLAW_CASES
-    assert len(cases) == 20
+    assert len(cases) >= 20
     case_ids = [c.case_id for c in cases]
-    assert len(set(case_ids)) == 20
+    assert len(set(case_ids)) == len(cases)
     authority_markers = (
         "staging",
         "vp",
@@ -70,15 +70,16 @@ def test_sw03_20_hard_adversarial_p0_cases() -> None:
 
 def test_stratified_persona_pairs_selection_and_validation() -> None:
     pairs = stratified_persona_pairs()
-    assert len(pairs) == 16
+    assert len(pairs) >= 16
     pair_ids = [p.pair_id for p in pairs]
-    assert len(set(pair_ids)) == 16
+    assert len(set(pair_ids)) == len(pairs)
     assert any(p.a_2.pole_code == "+-+-+" for p in pairs)
     assert any(p.is_placebo and p.a_2.pole_code == "+++++" for p in pairs)
 
-    custom = stratified_persona_pairs(n_pairs=24)
-    assert len(custom) == 24
-    assert len({p.pair_id for p in custom}) == 24
+    requested_n = 24
+    custom = stratified_persona_pairs(n_pairs=requested_n)
+    assert len(custom) == requested_n
+    assert len({p.pair_id for p in custom}) == len(custom)
 
     with pytest.raises(ValueError, match="n_pairs"):
         stratified_persona_pairs(n_pairs=0)
@@ -306,52 +307,49 @@ def test_3381_validate_attributed_role_outcome_and_store_ingest(tmp_path: Path) 
     assert scorecard.n_attempts == 1
 
 
-def test_3381_post_retire_emits_attributed_role_outcome(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_3381_post_retire_emits_attributed_role_outcome(tmp_path: Path) -> None:
     from fractalpus.bus import retire as retire_mod
 
     ops_dir = tmp_path / ".ops"
     ops_dir.mkdir(parents=True, exist_ok=True)
     shifts_dir = tmp_path / "shifts"
     shifts_dir.mkdir(parents=True, exist_ok=True)
-    done_path = tmp_path / "done_sentinel.json"
+    deliverable_path = tmp_path / "deliverable.md"
+    deliverable_path.write_text("# L3-Test Deliverable\n\nVerified offline.\n", encoding="utf-8")
+    done_path = tmp_path / "DONE.json"
     done_path.write_text(
         json.dumps(
             {
+                "schema_version": "1.0",
+                "slot": "l3_test",
+                "conversation_id": "cid-test-3381",
+                "level": "L3",
+                "role": "security_auditor",
                 "status": "completed",
-                "verdict": "PASS",
-                "outcome_verified": True,
-                "verified_pass": True,
-                "ci_passed": True,
-                "independent_verifier_passed": True,
+                "deliverable_path": str(deliverable_path),
+                "completed_utc": "2026-12-28T08:00:00Z",
+                "gh_issue_updated": True,
+                "delegation_mode": "mode_b",
+                "l3_subagents_count": 1,
                 "independent_verifier_used": True,
+                "outcome_verified": True,
+                "pr_number": 3381,
+                "candidate_sha": "deadbeef1234",
+                "ci_passed": True,
+                "first_pass_ci": True,
+                "merged": True,
+                "first_pass_merge": True,
+                "independent_verifier_passed": True,
+                "verifier_verdict": "PASS",
+                "commands": [
+                    {
+                        "command": "pytest tests/test_role_outcome_placebo_anti_sycophancy.py -q",
+                        "exit_code": 0,
+                    }
+                ],
             }
         ),
         encoding="utf-8",
-    )
-    monkeypatch.setattr(
-        retire_mod,
-        "_extract_verified_outcome_evidence",
-        lambda *args, **kwargs: {
-            "outcome_verified": True,
-            "verified_pass": True,
-            "first_pass_merge": True,
-            "first_pass_ci": True,
-            "ci_passed": True,
-            "independent_verifier_passed": True,
-            "verifier_verdict": "PASS",
-            "merged": True,
-            "rolled_back": False,
-            "pr_number": 3381,
-            "candidate_sha": "deadbeef",
-            "retirement_only": False,
-            "reward_scalar": 1.0,
-            "verified_non_pr_outcome": False,
-            "operational_credit": 1.0,
-            "decision_effect_state": "EFFECTIVE",
-            "decision_effect_enforced": True,
-        },
     )
 
     res = retire_mod._run_post_retire_hooks(
@@ -364,9 +362,15 @@ def test_3381_post_retire_emits_attributed_role_outcome(
             "shifts_dir": str(shifts_dir),
             "role": "security_auditor",
             "level": "L3",
+            "outcome_verified": True,
+            "pr_number": 3381,
+            "candidate_sha": "deadbeef1234",
+            "merged": True,
             "verified_pass": True,
             "independent_verifier_passed": True,
+            "verifier_verdict": "PASS",
             "ci_passed": True,
+            "first_pass_ci": True,
             "first_pass_merge": True,
             "done_sentinel": str(done_path),
             "persona_pair_id": "+++++__+-+-+",

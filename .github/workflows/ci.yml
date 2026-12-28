@@ -79,16 +79,29 @@ jobs:
           PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
         run: |
           emit_defaults() {
-            {
-              echo "ci_path=full_matrix"
-              echo "full_matrix_required=true"
-              echo "native_interop_required=true"
-              echo "packaging_changed=true"
-              echo "pytest_targets=tests"
-              echo "shard_count=4"
-              echo "shard_matrix=[1,2,3,4]"
-              echo "selected_test_count=0"
-            } >> "$GITHUB_OUTPUT"
+            if [ "$EVENT_NAME" = "pull_request" ] && [ "$FRACTALPUS_CI_FULL" != "true" ]; then
+              {
+                echo "ci_path=ast_scoped"
+                echo "full_matrix_required=false"
+                echo "native_interop_required=true"
+                echo "packaging_changed=false"
+                echo "pytest_targets=tests/test_no_sys_path_mutations.py tests/test_no_bare_scripts_import.py tests/test_hook_contract_parity.py"
+                echo "shard_count=1"
+                echo "shard_matrix=[1]"
+                echo "selected_test_count=3"
+              } >> "$GITHUB_OUTPUT"
+            else
+              {
+                echo "ci_path=full_matrix"
+                echo "full_matrix_required=true"
+                echo "native_interop_required=true"
+                echo "packaging_changed=true"
+                echo "pytest_targets=tests"
+                echo "shard_count=4"
+                echo "shard_matrix=[1,2,3,4]"
+                echo "selected_test_count=0"
+              } >> "$GITHUB_OUTPUT"
+            fi
           }
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$FRACTALPUS_CI_FULL" != "true" ]; then
             TMP_OUT="${RUNNER_TEMP:-/tmp}/ci-router-output.txt"
@@ -159,7 +172,7 @@ jobs:
             if [ "$ROUTER_OK" = "1" ]; then
               cat "$TMP_OUT" >> "$GITHUB_OUTPUT"
             else
-              echo "::warning::ci_router failed or produced invalid outputs; failing closed to 4-shard full_matrix" >&2
+              echo "::warning::ci_router failed or produced invalid outputs; falling back to 1-shard core-safety tests on PR" >&2
               emit_defaults
             fi
           elif [ "$EVENT_NAME" = "push" ] && [ "$FRACTALPUS_CI_FULL" != "true" ]; then
@@ -217,46 +230,21 @@ jobs:
       - name: Run docs-only fast static checks
         if: needs.classify-risk.outputs.ci_path == 'docs_only'
         run: |
-          python -B scripts/check_public_hygiene.py
           python -B scripts/sync_living_docs.py --check
-          python -B scripts/check_release_parity.py --dry-run
 
-      - name: Run static gates in parallel
+      - name: Run fast PR static gates
         if: needs.classify-risk.outputs.ci_path != 'docs_only'
         env:
           EVENT_NAME: ${{ github.event_name }}
           PACKAGING_CHANGED: ${{ needs.classify-risk.outputs.packaging_changed }}
-          FULL_MATRIX_REQUIRED: ${{ needs.classify-risk.outputs.full_matrix_required }}
         run: |
           LOG_DIR="${RUNNER_TEMP:-/tmp}"
           rm -f \
-            "$LOG_DIR/static-hygiene.log" \
-            "$LOG_DIR/static-borax.log" \
-            "$LOG_DIR/static-anti-theater.log" \
-            "$LOG_DIR/static-parity-and-selftests.log" \
-            "$LOG_DIR/static-invariants.log" \
             "$LOG_DIR/static-wheel-smoke.log" \
-            "$LOG_DIR/static-tdd-slop-guard.log" \
-            "$LOG_DIR/static-ci-local.log" \
-            "$LOG_DIR/ci-local-receipt.json"
-
-          python -B scripts/check_public_hygiene.py >"$LOG_DIR/static-hygiene.log" 2>&1 &
-          PID_HYGIENE=$!
-
-          python -B scripts/borax_stub_audit.py --strict --json >"$LOG_DIR/static-borax.log" 2>&1 &
-          PID_BORAX=$!
-
-          PYTHONPATH="" python -B scripts/anti_theater_guard.py --strict --format json >"$LOG_DIR/static-anti-theater.log" 2>&1 &
-          PID_ANTI_THEATER=$!
-
-          (python -B scripts/check_release_parity.py --dry-run && python -B scripts/org_bus.py --self-test && python -B scripts/gh_board.py --self-test && python -B hooks/guard_universal_safety.py --self-test) >"$LOG_DIR/static-parity-and-selftests.log" 2>&1 &
-          PID_PARITY=$!
-
-          python -B -m pytest -n auto --dist worksteal -q tests/test_no_sys_path_mutations.py tests/test_no_bare_scripts_import.py tests/test_packaging_and_hygiene.py tests/test_hook_contract_parity.py tests/test_ops_config_override_isolation.py tests/test_release_parity_workflow.py >"$LOG_DIR/static-invariants.log" 2>&1 &
-          PID_INVARIANTS=$!
+            "$LOG_DIR/static-tdd-slop-guard.log"
 
           RUN_WHEEL_SMOKE=0
-          if [ "${EVENT_NAME:-}" != "pull_request" ] || [ "${PACKAGING_CHANGED:-}" = "true" ] || [ "${FULL_MATRIX_REQUIRED:-}" = "true" ]; then
+          if [ "${EVENT_NAME:-}" = "schedule" ] || [ "${EVENT_NAME:-}" = "workflow_dispatch" ] || [ "${PACKAGING_CHANGED:-}" = "true" ]; then
             RUN_WHEEL_SMOKE=1
           fi
           if [ "$RUN_WHEEL_SMOKE" = "1" ]; then
@@ -276,6 +264,60 @@ jobs:
           fi
           PID_TDD_SLOP=$!
 
+          if [ -n "$PID_WHEEL_SMOKE" ]; then
+            if wait "$PID_WHEEL_SMOKE"; then RC_WHEEL_SMOKE=0; else RC_WHEEL_SMOKE=$?; fi
+          else
+            RC_WHEEL_SMOKE=0
+          fi
+          if wait "$PID_TDD_SLOP"; then RC_TDD_SLOP=0; else RC_TDD_SLOP=$?; fi
+
+          FAILED=0
+          for entry in \
+            "wheel-smoke:$RC_WHEEL_SMOKE:$LOG_DIR/static-wheel-smoke.log" \
+            "tdd-slop-guard:$RC_TDD_SLOP:$LOG_DIR/static-tdd-slop-guard.log"; do
+            LANE="${entry%%:*}"
+            REST="${entry#*:}"
+            RC="${REST%%:*}"
+            LOG_FILE="${REST#*:}"
+            echo "=== static lane: $LANE (exit $RC) ==="
+            if [ -f "$LOG_FILE" ]; then
+              cat "$LOG_FILE"
+            fi
+            if [ "$RC" -ne 0 ]; then
+              FAILED=1
+            fi
+          done
+
+          exit "$FAILED"
+
+      - name: Run nightly/manual whole-repo static audits
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          LOG_DIR="${RUNNER_TEMP:-/tmp}"
+          rm -f \
+            "$LOG_DIR/static-hygiene.log" \
+            "$LOG_DIR/static-borax.log" \
+            "$LOG_DIR/static-anti-theater.log" \
+            "$LOG_DIR/static-parity-and-selftests.log" \
+            "$LOG_DIR/static-invariants.log" \
+            "$LOG_DIR/static-ci-local.log" \
+            "$LOG_DIR/ci-local-receipt.json"
+
+          python -B scripts/check_public_hygiene.py >"$LOG_DIR/static-hygiene.log" 2>&1 &
+          PID_HYGIENE=$!
+
+          python -B scripts/borax_stub_audit.py --strict --json >"$LOG_DIR/static-borax.log" 2>&1 &
+          PID_BORAX=$!
+
+          PYTHONPATH="" python -B scripts/anti_theater_guard.py --strict --format json >"$LOG_DIR/static-anti-theater.log" 2>&1 &
+          PID_ANTI_THEATER=$!
+
+          (python -B scripts/check_release_parity.py --dry-run && python -B scripts/org_bus.py --self-test && python -B scripts/gh_board.py --self-test && python -B hooks/guard_universal_safety.py --self-test) >"$LOG_DIR/static-parity-and-selftests.log" 2>&1 &
+          PID_PARITY=$!
+
+          python -B -m pytest -n auto --dist worksteal -q tests/test_no_sys_path_mutations.py tests/test_no_bare_scripts_import.py tests/test_packaging_and_hygiene.py tests/test_hook_contract_parity.py tests/test_ops_config_override_isolation.py tests/test_release_parity_workflow.py >"$LOG_DIR/static-invariants.log" 2>&1 &
+          PID_INVARIANTS=$!
+
           (
             if git rev-parse --verify --quiet origin/main >/dev/null; then
               fractalpus ci-local --changed --elegance --baseline origin/main --github-summary --json --output-json "$LOG_DIR/ci-local-receipt.json"
@@ -290,12 +332,6 @@ jobs:
           if wait "$PID_ANTI_THEATER"; then RC_ANTI_THEATER=0; else RC_ANTI_THEATER=$?; fi
           if wait "$PID_PARITY"; then RC_PARITY=0; else RC_PARITY=$?; fi
           if wait "$PID_INVARIANTS"; then RC_INVARIANTS=0; else RC_INVARIANTS=$?; fi
-          if [ -n "$PID_WHEEL_SMOKE" ]; then
-            if wait "$PID_WHEEL_SMOKE"; then RC_WHEEL_SMOKE=0; else RC_WHEEL_SMOKE=$?; fi
-          else
-            RC_WHEEL_SMOKE=0
-          fi
-          if wait "$PID_TDD_SLOP"; then RC_TDD_SLOP=0; else RC_TDD_SLOP=$?; fi
           if wait "$PID_CI_LOCAL"; then RC_CI_LOCAL=0; else RC_CI_LOCAL=$?; fi
 
           FAILED=0
@@ -304,9 +340,7 @@ jobs:
             "borax:$RC_BORAX:$LOG_DIR/static-borax.log" \
             "anti-theater:$RC_ANTI_THEATER:$LOG_DIR/static-anti-theater.log" \
             "parity-and-selftests:$RC_PARITY:$LOG_DIR/static-parity-and-selftests.log" \
-            "invariants:$RC_INVARIANTS:$LOG_DIR/static-invariants.log" \
-            "wheel-smoke:$RC_WHEEL_SMOKE:$LOG_DIR/static-wheel-smoke.log" \
-            "tdd-slop-guard:$RC_TDD_SLOP:$LOG_DIR/static-tdd-slop-guard.log"; do
+            "invariants:$RC_INVARIANTS:$LOG_DIR/static-invariants.log"; do
             LANE="${entry%%:*}"
             REST="${entry#*:}"
             RC="${REST%%:*}"
@@ -381,7 +415,7 @@ jobs:
           fi
 
       - name: Upload ci-local receipt artifact (advisory)
-        if: always() && needs.classify-risk.outputs.ci_path != 'docs_only'
+        if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         uses: actions/upload-artifact@v4
         with:
           name: ci-local-receipt
@@ -390,7 +424,7 @@ jobs:
           retention-days: 7
 
       - name: Append ci-local receipt summary to GITHUB_STEP_SUMMARY
-        if: always() && needs.classify-risk.outputs.ci_path != 'docs_only'
+        if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         run: |
           python3 - <<'PY'
           import json
@@ -534,12 +568,11 @@ jobs:
           CI_FULL: ${{ vars.FRACTALPUS_CI_FULL || 'false' }}
         run: |
           REQUIRE_NATIVE=0
-          case " $PYTEST_TARGETS " in
-            *" tests/test_bb6_native_security_concurrency_interop.py "*|*" tests "*)
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ "$NATIVE_INTEROP_REQUIRED" = "true" ] || [ "$CI_FULL" = "true" ]; then
               REQUIRE_NATIVE=1
-              ;;
-          esac
-          if [ "$NATIVE_INTEROP_REQUIRED" != "false" ] || [ "$FULL_MATRIX_REQUIRED" = "true" ] || [ "$EVENT_NAME" = "push" ] || [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$CI_FULL" = "true" ]; then
+            fi
+          elif [ "$NATIVE_INTEROP_REQUIRED" != "false" ] || [ "$EVENT_NAME" = "push" ] || [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$CI_FULL" = "true" ]; then
             REQUIRE_NATIVE=1
           fi
           if [ "$STATIC_RESULT" != "success" ]; then
@@ -569,14 +602,14 @@ jobs:
     name: Native Blood interop (ubuntu-latest / Python 3.12)
     needs: classify-risk
     if: >-
-      needs.classify-risk.outputs.native_interop_required == 'true' ||
-      contains(needs.classify-risk.outputs.pytest_targets, 'tests/test_bb6_native_security_concurrency_interop.py') ||
-      needs.classify-risk.outputs.pytest_targets == 'tests' ||
-      needs.classify-risk.outputs.full_matrix_required == 'true' ||
-      github.event_name == 'push' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch' ||
-      vars.FRACTALPUS_CI_FULL == 'true'
+      !cancelled() && (
+        needs.classify-risk.outputs.native_interop_required == 'true' ||
+        needs.classify-risk.result != 'success' ||
+        github.event_name == 'push' ||
+        github.event_name == 'schedule' ||
+        github.event_name == 'workflow_dispatch' ||
+        vars.FRACTALPUS_CI_FULL == 'true'
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:

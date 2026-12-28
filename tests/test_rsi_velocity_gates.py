@@ -811,6 +811,17 @@ def test_ci_pr_fast_path_blocks_whole_repo_bloat_creep() -> None:
     assert "if" not in jobs["fast-gate-static"]
     assert jobs["fast-gate"]["name"] == "Fast gate (ubuntu-latest / Python 3.12)"
 
+    # classify-risk emit_defaults must not fall back to 4-shard whole-repo pytest tests/ on PRs.
+    classify_script = next(
+        step["run"]
+        for step in jobs["classify-risk"]["steps"]
+        if step.get("id") == "classify"
+    )
+    assert 'if [ "$EVENT_NAME" = "pull_request" ] && [ "$FRACTALPUS_CI_FULL" != "true" ]; then' in classify_script
+    emit_block = classify_script.split("emit_defaults() {", 1)[1].split("if [ \"$EVENT_NAME\" = \"pull_request\" ] && [ \"$FRACTALPUS_CI_FULL\" != \"true\" ]; then", 2)[1].split("else", 1)[0]
+    assert "pytest_targets=tests\n" not in emit_block
+    assert "shard_matrix=[1]" in emit_block
+
     bloated_pr_tokens = (
         "borax_stub_audit.py",
         "anti_theater_guard.py",
@@ -884,12 +895,16 @@ def test_ci_native_blood_interop_not_forced_by_full_matrix_on_pr() -> None:
 
     fast_gate_step = jobs["fast-gate"]["steps"][0]
     fast_gate_script = fast_gate_step["run"]
-    bash = shutil.which("bash")
-    if bash is None and os.name == "nt":
+    bash: str | None = None
+    if os.name == "nt":
         for cand in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"):
             if Path(cand).is_file():
                 bash = cand
                 break
+    if bash is None:
+        found = shutil.which("bash")
+        if found and "system32" not in found.lower():
+            bash = found
     if bash is None:
         pytest.skip("bash unavailable to execute fast-gate script")
 

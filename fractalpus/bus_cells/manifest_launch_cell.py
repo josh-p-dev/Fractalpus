@@ -449,6 +449,9 @@ _LAUNCH_MANIFEST_ALLOWED_KEYS = frozenset({
     "auto_role_layer",
     "work_id",
     "plan_contract_path",
+    "read_only",
+    "red_handoff",
+    "touches_architecture",
 })
 
 
@@ -489,6 +492,25 @@ def _validate_launch_manifest_schema(manifest: Any) -> dict[str, Any] | None:
                 "example": _MINIMAL_MANIFEST_EXAMPLE,
                 "hint": _MINIMAL_MANIFEST_HINT,
             }
+    for opt_bool_key in ("read_only", "red_handoff", "touches_architecture"):
+        val = manifest.get(opt_bool_key)
+        if val is not None and not isinstance(val, bool):
+            return {
+                "error": f"Invalid manifest schema: '{opt_bool_key}' must be a boolean when provided.",
+                "field": opt_bool_key,
+                "example": _MINIMAL_MANIFEST_EXAMPLE,
+                "hint": _MINIMAL_MANIFEST_HINT,
+            }
+    raw_tags = manifest.get("tags")
+    if raw_tags is not None and (
+        not isinstance(raw_tags, list) or not all(isinstance(t, str) for t in raw_tags)
+    ):
+        return {
+            "error": "Invalid manifest schema: 'tags' must be a list of strings when provided.",
+            "field": "tags",
+            "example": _MINIMAL_MANIFEST_EXAMPLE,
+            "hint": _MINIMAL_MANIFEST_HINT,
+        }
     return None
 
 

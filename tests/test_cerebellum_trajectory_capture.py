@@ -2310,3 +2310,495 @@ def test_r4_12_browser_extract_does_not_copy_unobserved_selector_anchor(
     anchors = records[0].get("dom_or_ax_anchors") or []
     assert all(a.get("selector") != "#missing-sel" for a in anchors)
     assert all(a.get("css_selector") != "#missing-sel" for a in anchors)
+
+
+def test_p1_01_desktop_bucket_a_quarantine_direct_and_outcomes_and_daemon(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #1: Desktop Bucket A quarantine preserved on direct recorder & .ops/cul_outcomes.jsonl and never distilled."""
+    from types import SimpleNamespace
+
+    from fractalpus.cul.cerebellum_daemon import LiveTrajectoryRecorder
+
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    direct_dir = ops_dir / "direct_recorder"
+    cerebellum_dir = ops_dir / "cerebellum"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    recorder = LiveTrajectoryRecorder(state_dir=direct_dir, repo_root=tmp_path)
+    gh = GhostHands(
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        trajectory_recorder=recorder,
+    )
+    gh.computer_do(
+        "BucketAWindow",
+        [{"action": "click", "name": "ConfirmPayment"}],
+        context={"is_local_or_staging": True, "bucket": "A"},
+        backend=lambda _spec: SimpleNamespace(ok=True, dispatched=True, abstained=False, reason="ok"),
+    )
+
+    recorded = _read_jsonl(recorder.log_path)
+    assert len(recorded) == 1
+    rec_meta = recorded[0].get("metadata") or {}
+    assert rec_meta.get("bucket") == "A"
+    assert recorded[0].get("outcome_verified") is not True
+
+    outcomes = [r for r in _read_jsonl(outcomes_path) if "action_sequence" in r]
+    assert len(outcomes) == 1
+    out_meta = outcomes[0].get("metadata") or {}
+    assert out_meta.get("bucket") == "A"
+    assert outcomes[0].get("outcome_verified") is False
+
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=1,
+    )
+    report = daemon.run_distillation_cycle()
+    assert report.playbooks_compiled == []
+    assert daemon.store.count() == 0
+
+
+def test_p1_02_per_action_and_per_tab_quarantine_override_permissive_base_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #2: Per-action/per-tab quarantine markers override permissive base_context."""
+    from types import SimpleNamespace
+
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    permissive_ctx = {
+        "is_local_or_staging": True,
+        "bucket": "B",
+        "tier": "TIER_A_AUTO",
+        "tier_b_quarantined": False,
+        "requires_human_handoff": False,
+    }
+    gh = GhostHands(
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+    )
+    gh.computer_do(
+        "OverrideWindow",
+        [
+            {
+                "action": "click",
+                "name": "DangerBtn",
+                "bucket": "A",
+                "tier_b_quarantined": True,
+                "requires_human_handoff": True,
+                "tier": "TIER_B_HUMAN_CONFIRM",
+            }
+        ],
+        context=dict(permissive_ctx),
+        backend=lambda _spec: SimpleNamespace(ok=True, dispatched=True, abstained=False, reason="ok"),
+    )
+    gh.browse_swarm(
+        ["http://127.0.0.1:12345/override-tab"],
+        action="browse",
+        context=dict(permissive_ctx),
+        transport=lambda _tab: {
+            "status": "ok",
+            "status_code": 200,
+            "content": "<html><body>ok</body></html>",
+            "bucket": "A",
+            "tier_b_quarantined": True,
+            "requires_human_handoff": True,
+            "tier": "TIER_B_HUMAN_CONFIRM",
+        },
+    )
+
+    records = [r for r in _read_jsonl(outcomes_path) if "action_sequence" in r]
+    assert len(records) >= 1
+    for rec in records:
+        meta = rec.get("metadata") or {}
+        assert meta.get("bucket") == "A"
+        assert meta.get("tier_b_quarantined") is True
+        assert meta.get("requires_human_handoff") is True
+        assert meta.get("tier") == "TIER_B_HUMAN_CONFIRM"
+        assert rec.get("outcome_verified") is False
+
+
+def test_p1_03_desktop_sensitive_redacted_redacts_uia_fields_both_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #3: Desktop action with sensitive_redacted=True redacts UIA fields and preserves flag on both paths."""
+    from types import SimpleNamespace
+
+    from fractalpus.cul.cerebellum_daemon import LiveTrajectoryRecorder
+
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    direct_dir = ops_dir / "direct_recorder"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    recorder = LiveTrajectoryRecorder(state_dir=direct_dir, repo_root=tmp_path)
+    gh = GhostHands(
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+        trajectory_recorder=recorder,
+    )
+    secrets = ("secret-uia-name", "secret-uia-label", "secret-target", "secret-text", "secret-val")
+    gh.computer_do(
+        "SensitiveWindow",
+        [
+            {
+                "action": "type",
+                "name": secrets[0],
+                "uia_name": secrets[1],
+                "target": secrets[2],
+                "text": secrets[3],
+                "value": secrets[4],
+                "sensitive_redacted": True,
+            }
+        ],
+        context={"is_local_or_staging": True},
+        backend=lambda _spec: SimpleNamespace(ok=True, dispatched=True, abstained=False, reason="ok"),
+    )
+
+    recorded = _read_jsonl(recorder.log_path)
+    assert len(recorded) == 1
+    outcomes = [r for r in _read_jsonl(outcomes_path) if "action_sequence" in r]
+    assert len(outcomes) == 1
+
+    for rec in (recorded[0], outcomes[0]):
+        dumped = json.dumps(rec)
+        for secret in secrets:
+            assert secret not in dumped
+        steps = rec.get("action_sequence") or rec.get("steps") or []
+        assert len(steps) >= 1
+        assert steps[0].get("sensitive_redacted") is True
+
+
+def test_p1_04_webswarm_click_zero_steps_dry_run_not_dispatched_unverified(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #4: WebSwarm click with steps_completed=0 / nested / dry_run=True / dispatched=False is unverified."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    responses = {
+        "http://127.0.0.1:12345/p1-zero": {"status": "ok", "status_code": 200, "steps_completed": 0},
+        "http://127.0.0.1:12345/p1-nested": {"status": "ok", "status_code": 200, "metadata": {"steps_completed": 0}},
+        "http://127.0.0.1:12345/p1-dry": {"status": "ok", "status_code": 200, "dry_run": True},
+        "http://127.0.0.1:12345/p1-nodisp": {"status": "ok", "status_code": 200, "dispatched": False},
+    }
+    gh = GhostHands(
+        GhostHandsConfig(repo_root=tmp_path, outcomes_log_path=".ops/cul_outcomes.jsonl"),
+        policy=TierPolicy(repo_root=tmp_path, kill_switch_path=ops_dir / "cul_kill_switch"),
+    )
+    gh.browse_swarm(
+        list(responses.keys()),
+        action="click",
+        context={"is_local_or_staging": True},
+        transport=lambda tab: responses[tab.url],
+    )
+
+    records = [r for r in _read_jsonl(outcomes_path) if "action_sequence" in r]
+    assert all(r.get("outcome_verified") is False for r in records)
+
+
+def test_p1_05_browser_executor_rejects_dry_run_undispatched_and_zero_steps(
+    loopback_server: tuple[str, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #5: BrowserExecutor rejects dry_run=True, dispatched=False, and click with steps_completed=0."""
+    base_url, port = loopback_server
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    class _FlagTransport(LoopbackHttpTransport):
+        def __init__(self, payload: dict[str, Any], **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self._payload = payload
+
+        async def action(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return dict(self._payload)
+
+        async def fetch(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return dict(self._payload)
+
+    cases = [
+        ("extract", {"status": TAB_STATUS_COMPLETED, "status_code": 200, "content": "ok", "dry_run": True}, "dry_run", True),
+        ("extract", {"status": TAB_STATUS_COMPLETED, "status_code": 200, "content": "ok", "dispatched": False}, "dispatched", False),
+        ("click", {"status": TAB_STATUS_COMPLETED, "status_code": 200, "steps_completed": 0}, "steps_completed", 0),
+    ]
+
+    async def _run() -> None:
+        for idx, (action_name, payload, _key, _val) in enumerate(cases):
+            grant = SignedLoopbackGrant.mint("127.0.0.1", port)
+            ex = BrowserExecutor(
+                transport=_FlagTransport(payload, loopback_grant=grant),
+                config=BrowserExecutorConfig(ops_dir=ops_dir, allow_loopback=True, loopback_grant=grant),
+            )
+            try:
+                await ex.execute_task(
+                    BrowserTask(
+                        url=f"{base_url}/p1-05-{idx}",
+                        action=action_name,
+                        context={"is_local_or_staging": True, "selector": "#btn"},
+                    )
+                )
+            finally:
+                await ex.close()
+
+    asyncio.run(_run())
+    records = _read_jsonl(outcomes_path)
+    assert len(records) == 3
+    for rec, (_action, _payload, key, val) in zip(records, cases, strict=True):
+        assert rec.get("outcome_verified") is False
+        assert (rec.get("metadata") or {}).get(key) == val
+
+
+def test_p1_06_browser_executor_merges_restrictive_nested_metadata_quarantine(
+    loopback_server: tuple[str, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #6: BrowserExecutor merges restrictive nested payload['metadata'] quarantine markers over permissive defaults."""
+    base_url, port = loopback_server
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    class _NestedQuarantineTransport(LoopbackHttpTransport):
+        async def action(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "status": TAB_STATUS_COMPLETED,
+                "status_code": 200,
+                "content": "<html><body>ok</body></html>",
+                "bucket": "B",
+                "tier": "TIER_A_AUTO",
+                "tier_b_quarantined": False,
+                "requires_human_handoff": False,
+                "metadata": {
+                    "bucket": "A",
+                    "tier_b_quarantined": True,
+                    "requires_human_handoff": True,
+                    "tier": "TIER_B_HUMAN_CONFIRM",
+                },
+            }
+
+        async def fetch(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return await self.action(*args, **kwargs)
+
+    async def _run() -> None:
+        grant = SignedLoopbackGrant.mint("127.0.0.1", port)
+        ex = BrowserExecutor(
+            transport=_NestedQuarantineTransport(loopback_grant=grant),
+            config=BrowserExecutorConfig(ops_dir=ops_dir, allow_loopback=True, loopback_grant=grant),
+        )
+        try:
+            await ex.execute_task(
+                BrowserTask(
+                    url=f"{base_url}/flow-a",
+                    action="extract",
+                    context={"is_local_or_staging": True},
+                )
+            )
+        finally:
+            await ex.close()
+
+    asyncio.run(_run())
+    records = _read_jsonl(outcomes_path)
+    assert len(records) == 1
+    meta = records[0].get("metadata") or {}
+    assert meta.get("bucket") == "A"
+    assert meta.get("tier_b_quarantined") is True
+    assert meta.get("requires_human_handoff") is True
+    assert meta.get("tier") == "TIER_B_HUMAN_CONFIRM"
+    assert records[0].get("outcome_verified") is False
+
+
+def test_p1_07_daemon_same_inode_truncation_resets_cursor(tmp_path: Path) -> None:
+    """P1 #7: Same-inode truncation (truncate-to-0 and truncate-and-rewrite) resets daemon cursor."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    def _make_rec(tid: str) -> dict[str, Any]:
+        return build_cul_trajectory_record(
+            surface="browser",
+            workflow_name="p1.trunc",
+            trajectory_id=tid,
+            action_sequence=[{"action": "click", "params": {"url": f"https://example.local/{tid}"}, "succeeded": True}],
+            dom_or_ax_anchors=[{"url_pattern": f"https://example.local/{tid}"}],
+            outcome_verified=True,
+        )
+
+    append_cul_outcome_record(outcomes_path, _make_rec("p1-trunc-1"))
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=2,
+    )
+    daemon.run_distillation_cycle()
+    orig_inode = outcomes_path.stat().st_ino
+
+    # Truncate-to-0 in place (preserving inode).
+    with outcomes_path.open("r+", encoding="utf-8") as fh:
+        fh.truncate(0)
+    daemon.run_distillation_cycle()
+    state_after_zero = json.loads((cerebellum_dir / DAEMON_STATE_FILENAME).read_text(encoding="utf-8"))
+    assert state_after_zero["outcomes_cursor_offset"] == 0
+
+    # Truncate-and-rewrite shorter record in place (preserving inode).
+    shorter = json.dumps(_make_rec("p1-trunc-2")) + "\n"
+    with outcomes_path.open("r+", encoding="utf-8") as fh:
+        fh.truncate(0)
+        fh.seek(0)
+        fh.write(shorter)
+    assert outcomes_path.stat().st_ino == orig_inode
+    daemon.run_distillation_cycle()
+    state_after_rewrite = json.loads((cerebellum_dir / DAEMON_STATE_FILENAME).read_text(encoding="utf-8"))
+    assert state_after_rewrite["ingested_trajectories"] >= 2
+    assert state_after_rewrite["outcomes_cursor_offset"] == outcomes_path.stat().st_size
+
+
+def test_p1_08_concurrent_distillation_cycles_no_deadlock(tmp_path: Path) -> None:
+    """P1 #8: Concurrent run_distillation_cycle calls complete without deadlock."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    for idx in range(3):
+        rec = build_cul_trajectory_record(
+            surface="browser",
+            workflow_name="p1.concurrent",
+            trajectory_id=f"p1-conc-{idx}",
+            action_sequence=[{"action": "click", "params": {"url": f"https://example.local/{idx}"}, "succeeded": True}],
+            dom_or_ax_anchors=[{"url_pattern": f"https://example.local/{idx}"}],
+            outcome_verified=True,
+        )
+        append_cul_outcome_record(outcomes_path, rec)
+
+    daemons = [
+        CerebellumDistillerDaemon(
+            state_dir=cerebellum_dir,
+            repo_root=tmp_path,
+            outcomes_log_path=outcomes_path,
+            min_support=2,
+        )
+        for _ in range(3)
+    ]
+    barrier = threading.Barrier(len(daemons))
+    errors: list[BaseException] = []
+
+    def _run(d: CerebellumDistillerDaemon) -> None:
+        try:
+            barrier.wait(timeout=3.0)
+            d.run_distillation_cycle()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_run, args=(d,)) for d in daemons]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+        assert not t.is_alive(), "Concurrent distillation cycle deadlocked"
+    assert errors == []
+
+
+def test_p1_09_recorder_oserror_aborts_ingestion_without_advancing_cursor(tmp_path: Path) -> None:
+    """P1 #9: OSError/read failure during ingestion aborts cleanly without advancing cursor or duplicating support."""
+    ops_dir = tmp_path / ".ops"
+    outcomes_path = ops_dir / "cul_outcomes.jsonl"
+    cerebellum_dir = ops_dir / "cerebellum"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+
+    rec = build_cul_trajectory_record(
+        surface="browser",
+        workflow_name="p1.oserror",
+        trajectory_id="p1-oserr-1",
+        action_sequence=[{"action": "click", "params": {"url": "https://example.local/oserr"}, "succeeded": True}],
+        dom_or_ax_anchors=[{"url_pattern": "https://example.local/oserr"}],
+        outcome_verified=True,
+    )
+    append_cul_outcome_record(outcomes_path, rec)
+
+    class _FailingRecorder:
+        def load_trajectories(self, *, raise_on_error: bool = False) -> list[Any]:
+            if raise_on_error:
+                raise OSError("simulated disk read failure")
+            return []
+
+    daemon = CerebellumDistillerDaemon(
+        state_dir=cerebellum_dir,
+        repo_root=tmp_path,
+        outcomes_log_path=outcomes_path,
+        min_support=1,
+    )
+    daemon.recorder = _FailingRecorder()  # type: ignore[assignment]
+    daemon.run_distillation_cycle()
+
+    state_path = cerebellum_dir / DAEMON_STATE_FILENAME
+    if state_path.is_file():
+        state_disk = json.loads(state_path.read_text(encoding="utf-8"))
+        assert state_disk.get("outcomes_cursor_offset", 0) == 0
+
+
+def test_p1_10_structured_otp_fields_rejected_and_redacted() -> None:
+    """P1 #10: Structured OTP fields (otp, totp, passcode, verification_code) are rejected and redacted."""
+    for field in ("otp", "totp", "passcode", "verification_code"):
+        redacted = redact_sensitive_payload({field: "123456", "safe": "ok"})
+        assert "123456" not in json.dumps(redacted)
+        assert redacted.get("safe") == "ok"
+
+        rec = {
+            "schema": "cul_trajectory.v1",
+            "trajectory_id": f"p1-otp-{field}",
+            "surface": "browser",
+            "workflow_name": "p1.otp",
+            "action_sequence": [{"action": "type", "params": {field: "123456"}, "succeeded": True}],
+            "dom_or_ax_anchors": [{"url_pattern": "https://example.local/login"}],
+            "outcome_verified": True,
+        }
+        res = validate_cul_trajectory_record(rec)
+        assert res["valid"] is False
+
+
+def test_p1_11_dry_run_and_failed_steps_rejected_and_unverified() -> None:
+    """P1 #11: dry_run=True, provenance='dry_run', succeeded=False, and outputs={'ok': False} are rejected/unverified."""
+    bad_cases = [
+        {"dry_run": True, "outcome_verified": True},
+        {"provenance": "dry_run", "outcome_verified": True},
+        {
+            "action_sequence": [{"action": "click", "params": {"url": "https://example.local/f"}, "succeeded": False}],
+            "outcome_verified": True,
+        },
+        {
+            "action_sequence": [
+                {"action": "click", "params": {"url": "https://example.local/f"}, "succeeded": True, "outputs": {"ok": False}}
+            ],
+            "outcome_verified": True,
+        },
+    ]
+    for idx, overrides in enumerate(bad_cases):
+        rec: dict[str, Any] = {
+            "schema": "cul_trajectory.v1",
+            "trajectory_id": f"p1-bad-{idx}",
+            "surface": "browser",
+            "workflow_name": "p1.bad",
+            "action_sequence": [{"action": "click", "params": {"url": "https://example.local/ok"}, "succeeded": True}],
+            "dom_or_ax_anchors": [{"url_pattern": "https://example.local/ok"}],
+        }
+        rec.update(overrides)
+        assert validate_cul_trajectory_record(rec)["valid"] is False
+        traj = outcome_record_to_trajectory(rec)
+        assert traj is None or traj.outcome_verified is False

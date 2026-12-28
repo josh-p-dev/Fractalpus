@@ -590,6 +590,10 @@ _TRAJ_SENSITIVE_FIELD_KEYS: frozenset[str] = frozenset(
         "card_number",
         "pin",
         "ssn",
+        "otp",
+        "totp",
+        "passcode",
+        "verification_code",
     }
 )
 _REDACTED_SENTINELS: frozenset[str] = frozenset(
@@ -711,6 +715,33 @@ def validate_cul_trajectory_record(record: Mapping[str, Any]) -> dict[str, Any]:
                 f"contradictory verification flags: verified={verified!r}, "
                 f"outcome_verified={outcome_verified!r}"
             )
+
+    claims_verified = (outcome_verified is True) or (record.get("verified") is True)
+    if claims_verified:
+        metadata = record.get("metadata")
+        is_dry_run = (
+            record.get("dry_run") is True
+            or (isinstance(metadata, Mapping) and metadata.get("dry_run") is True)
+            or str(record.get("provenance") or "").strip().lower() == "dry_run"
+        )
+        if is_dry_run:
+            errors.append(
+                "contradictory verification: dry-run record cannot be marked verified/outcome_verified"
+            )
+        if isinstance(action_seq, list):
+            for idx, step in enumerate(action_seq):
+                if not isinstance(step, Mapping):
+                    continue
+                outputs = step.get("outputs")
+                step_failed = step.get("succeeded") is False or (
+                    isinstance(outputs, Mapping)
+                    and (outputs.get("ok") is False or outputs.get("succeeded") is False)
+                )
+                if step_failed:
+                    errors.append(
+                        f"contradictory verification: action_sequence[{idx}] failed "
+                        "but record claims verified/outcome_verified"
+                    )
 
     try:
         serialized = json.dumps(record, default=str)

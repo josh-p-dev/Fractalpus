@@ -146,6 +146,10 @@ _SENSITIVE_FIELD_KEYS: frozenset[str] = frozenset(
         "card_number",
         "pin",
         "ssn",
+        "otp",
+        "totp",
+        "passcode",
+        "verification_code",
     }
 )
 
@@ -743,7 +747,30 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
             if bucket_str:
                 meta.setdefault("bucket", bucket_str)
             redacted["metadata"] = meta
-            redacted["verified"] = raw_verified
+            is_dry_run = (
+                redacted.get("dry_run") is True
+                or meta.get("dry_run") is True
+                or str(redacted.get("provenance") or "").strip().lower() == "dry_run"
+            )
+            has_failed_step = any(
+                isinstance(s, Mapping)
+                and (
+                    s.get("succeeded") is False
+                    or (
+                        isinstance(s.get("outputs"), Mapping)
+                        and (s["outputs"].get("ok") is False or s["outputs"].get("succeeded") is False)
+                    )
+                )
+                for s in raw_steps
+            )
+            raw_outputs = redacted.get("outputs")
+            has_failed_output = isinstance(raw_outputs, Mapping) and (
+                raw_outputs.get("ok") is False or raw_outputs.get("succeeded") is False
+            )
+            if is_dry_run or has_failed_step or has_failed_output:
+                redacted["verified"] = False
+            else:
+                redacted["verified"] = raw_verified
             return normalize_trajectory(ActionTrajectory.from_dict(redacted))
         except Exception:
             return None
@@ -877,6 +904,24 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
         return None
     ts = str(record.get("timestamp_utc") or _utc_now_iso())
 
+    is_dry_run = (
+        record.get("dry_run") is True
+        or meta.get("dry_run") is True
+        or str(provenance).strip().lower() == "dry_run"
+    )
+    has_failed_step = any(
+        (not s.succeeded)
+        or (
+            isinstance(s.outputs, Mapping)
+            and (s.outputs.get("ok") is False or s.outputs.get("succeeded") is False)
+        )
+        for s in steps
+    )
+    has_failed_output = isinstance(outputs, Mapping) and (
+        outputs.get("ok") is False or outputs.get("succeeded") is False
+    )
+    effective_verified = False if (is_dry_run or has_failed_step or has_failed_output) else raw_outcome_verified
+
     try:
         traj = ActionTrajectory(
             trajectory_id=tid,
@@ -884,7 +929,7 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
             steps=steps,
             inputs=inputs,
             outputs=outputs,
-            verified=raw_outcome_verified,
+            verified=effective_verified,
             provenance=provenance,
             source_tier=source_tier,
             total_latency_ms=latency_ms,
@@ -1461,7 +1506,7 @@ class LiveTrajectoryRecorder:
         )
         return norm
 
-    def load_trajectories(self) -> list[ActionTrajectory]:
+    def load_trajectories(self, *, raise_on_error: bool = False) -> list[ActionTrajectory]:
         """Load all recorded trajectories from the private JSONL log."""
         if not self.log_path.is_file():
             return []
@@ -1471,6 +1516,8 @@ class LiveTrajectoryRecorder:
             try:
                 raw_lines = self.log_path.read_text(encoding="utf-8").splitlines()
             except OSError:
+                if raise_on_error:
+                    raise
                 return []
         for line in raw_lines:
             stripped = line.strip()
@@ -1973,7 +2020,11 @@ class CerebellumDistillerDaemon:
         _atomic_write_json(self.state_path, self._state)
 
     def _is_quarantined_trajectory(self, traj: ActionTrajectory) -> bool:
-        if traj.metadata.get("tier_b_quarantined") is True or _has_quarantine_marker(traj.metadata):
+        if (
+            traj.metadata.get("tier_b_quarantined") is True
+            or str(traj.metadata.get("bucket") or "").strip().upper() == "A"
+            or _has_quarantine_marker(traj.metadata)
+        ):
             return True
         for step in traj.steps:
             if step.metadata.get("tier_b_quarantined") is True or _has_quarantine_marker(step.metadata):
@@ -2001,6 +2052,7 @@ class CerebellumDistillerDaemon:
                 if not self.outcomes_log_path.is_file():
                     return 0, 0, total_ingested
 
+                cursor_reset = False
                 try:
                     stat_info = self.outcomes_log_path.stat()
                     file_size = stat_info.st_size
@@ -2012,7 +2064,18 @@ class CerebellumDistillerDaemon:
                         or (prev_first_line_sha256 and cur_first_line_sha256 and cur_first_line_sha256 != prev_first_line_sha256)
                     ):
                         offset = 0
+                        cursor_reset = True
                     if file_size == offset:
+                        if cursor_reset:
+                            with self._lock:
+                                if self.state_path.is_file():
+                                    disk_state = self._load_state()
+                                    if isinstance(disk_state, dict):
+                                        self._state = disk_state
+                                self._state["outcomes_cursor_offset"] = 0
+                                self._state["outcomes_file_inode"] = cur_inode
+                                self._state["outcomes_file_first_line_sha256"] = cur_first_line_sha256
+                                self._persist_state()
                         return 0, 0, total_ingested
                     with open(self.outcomes_log_path, "rb") as handle:
                         handle.seek(offset)
@@ -2024,9 +2087,12 @@ class CerebellumDistillerDaemon:
                 if last_nl == -1:
                     return 0, 0, total_ingested
                 complete_chunk = chunk[: last_nl + 1]
-                existing_recorder_ids: set[str] = {
-                    t.trajectory_id for t in self.recorder.load_trajectories()
-                }
+                try:
+                    existing_recorder_ids: set[str] = {
+                        t.trajectory_id for t in self.recorder.load_trajectories(raise_on_error=True)
+                    }
+                except OSError:
+                    return 0, 0, total_ingested
 
                 new_ingested = 0
                 duplicates_skipped = 0
@@ -2096,10 +2162,10 @@ class CerebellumDistillerDaemon:
                     disk_inode = int(self._state.get("outcomes_file_inode", 0) or 0)
                     disk_total = int(self._state.get("ingested_trajectories", 0) or 0)
                     disk_seen: set[str] = set(self._state.get("seen_outcome_record_ids") or [])
-                    if disk_inode == cur_inode or not disk_inode:
-                        self._state["outcomes_cursor_offset"] = max(disk_offset, committed_offset)
-                    else:
+                    if cursor_reset or (disk_inode and disk_inode != cur_inode):
                         self._state["outcomes_cursor_offset"] = committed_offset
+                    else:
+                        self._state["outcomes_cursor_offset"] = max(disk_offset, committed_offset)
                     self._state["outcomes_file_inode"] = cur_inode
                     self._state["outcomes_file_first_line_sha256"] = cur_first_line_sha256
                     self._state["seen_outcome_record_ids"] = sorted(disk_seen | seen_ids)
@@ -2139,128 +2205,130 @@ class CerebellumDistillerDaemon:
 
         with self._lock:
             compiled_fps: dict[str, str] = dict(self._state.get("compiled_fingerprints") or {})
+            base_cycle_index = int(self._state.get("cycle_count", 0))
 
-            for cluster in clusters:
-                existing_pb_id = compiled_fps.get(cluster.fingerprint)
-                if existing_pb_id and self.store.get(existing_pb_id) is not None:
-                    skipped_ids.append(existing_pb_id)
-                    continue
-                try:
-                    target_cluster = cluster
-                    applied_demotion_report: DemotionReport | None = None
-                    applied_eq_receipt: dict[str, Any] | None = None
-                    rejected_demotion_report: dict[str, Any] | None = None
-                    eq_verified = False
+        for cluster in clusters:
+            existing_pb_id = compiled_fps.get(cluster.fingerprint)
+            if existing_pb_id and self.store.get(existing_pb_id) is not None:
+                skipped_ids.append(existing_pb_id)
+                continue
+            try:
+                target_cluster = cluster
+                applied_demotion_report: DemotionReport | None = None
+                applied_eq_receipt: dict[str, Any] | None = None
+                rejected_demotion_report: dict[str, Any] | None = None
+                eq_verified = False
 
-                    if self.auto_demote_gui and cluster.trajectories:
-                        orig_sample = cluster.trajectories[0]
-                        demoted_trajs: list[ActionTrajectory] = []
-                        dem_reports: list[DemotionReport] = []
-                        for tr in cluster.trajectories:
-                            d_tr, d_rep = self.demotion_compiler.demote_trajectory(tr)
-                            demoted_trajs.append(d_tr)
-                            dem_reports.append(d_rep)
-                        sample_rep = dem_reports[0]
-                        if sample_rep.demoted_steps_count > 0:
-                            can_apply = True
-                            if self.verify_demotion_equivalence:
-                                eq_rec = self.equivalence_verifier.verify(
-                                    orig_sample.steps,
-                                    demoted_trajs[0].steps,
-                                )
-                                applied_eq_receipt = eq_rec.to_dict()
-                                if eq_rec.blocked_reasons or not eq_rec.equivalent:
-                                    # Keep non-demoted safe GUI playbook when verification blocks/fails.
-                                    can_apply = False
-                                    rejected_demotion_report = {
-                                        **sample_rep.to_dict(),
-                                        "equivalence_verified": False,
-                                        "equivalence_receipt": applied_eq_receipt,
-                                    }
-                                else:
-                                    eq_verified = True
-                            if can_apply:
-                                target_cluster = TrajectoryCluster(
-                                    cluster_id=cluster.cluster_id,
-                                    fingerprint=cluster.fingerprint,
-                                    workflow_name=cluster.workflow_name,
-                                    trajectory_ids=list(cluster.trajectory_ids),
-                                    trajectories=demoted_trajs,
-                                    support_count=cluster.support_count,
-                                    verified_count=cluster.verified_count,
-                                    inferred_params=list(cluster.inferred_params),
-                                    variable_fields=copy.deepcopy(cluster.variable_fields),
-                                    invariant_step_count=cluster.invariant_step_count,
-                                )
-                                applied_demotion_report = sample_rep
-                        elif sample_rep.blocked_unsafe_demotions:
-                            rejected_demotion_report = {
-                                **sample_rep.to_dict(),
-                                "equivalence_verified": False,
-                            }
-
-                    playbook, receipt = self.compiler.compile_cluster(target_cluster)
-                    if not receipt.verified:
-                        errors.append(
-                            {
-                                "cluster_id": cluster.cluster_id,
-                                "error": receipt.error_message or "dry_run_verification_failed",
-                            }
-                        )
-                        continue
-
-                    if applied_demotion_report is not None:
-                        playbook.metadata["demoted_steps_count"] = int(
-                            applied_demotion_report.demoted_steps_count
-                        )
-                        playbook.metadata["demotion_report"] = applied_demotion_report.to_dict()
-                        playbook.metadata["demotion_receipt"] = copy.deepcopy(applied_eq_receipt)
-                        playbook.metadata["execution_kind"] = EXECUTION_KIND_LOCAL
-                        playbook.seal()
-                        demoted_playbooks.append(playbook.playbook_id)
-                        demotion_reports[playbook.playbook_id] = {
-                            **applied_demotion_report.to_dict(),
-                            "equivalence_verified": bool(eq_verified),
-                            "equivalence_receipt": copy.deepcopy(applied_eq_receipt),
+                if self.auto_demote_gui and cluster.trajectories:
+                    orig_sample = cluster.trajectories[0]
+                    demoted_trajs: list[ActionTrajectory] = []
+                    dem_reports: list[DemotionReport] = []
+                    for tr in cluster.trajectories:
+                        d_tr, d_rep = self.demotion_compiler.demote_trajectory(tr)
+                        demoted_trajs.append(d_tr)
+                        dem_reports.append(d_rep)
+                    sample_rep = dem_reports[0]
+                    if sample_rep.demoted_steps_count > 0:
+                        can_apply = True
+                        if self.verify_demotion_equivalence:
+                            eq_rec = self.equivalence_verifier.verify(
+                                orig_sample.steps,
+                                demoted_trajs[0].steps,
+                            )
+                            applied_eq_receipt = eq_rec.to_dict()
+                            if eq_rec.blocked_reasons or not eq_rec.equivalent:
+                                # Keep non-demoted safe GUI playbook when verification blocks/fails.
+                                can_apply = False
+                                rejected_demotion_report = {
+                                    **sample_rep.to_dict(),
+                                    "equivalence_verified": False,
+                                    "equivalence_receipt": applied_eq_receipt,
+                                }
+                            else:
+                                eq_verified = True
+                        if can_apply:
+                            target_cluster = TrajectoryCluster(
+                                cluster_id=cluster.cluster_id,
+                                fingerprint=cluster.fingerprint,
+                                workflow_name=cluster.workflow_name,
+                                trajectory_ids=list(cluster.trajectory_ids),
+                                trajectories=demoted_trajs,
+                                support_count=cluster.support_count,
+                                verified_count=cluster.verified_count,
+                                inferred_params=list(cluster.inferred_params),
+                                variable_fields=copy.deepcopy(cluster.variable_fields),
+                                invariant_step_count=cluster.invariant_step_count,
+                            )
+                            applied_demotion_report = sample_rep
+                    elif sample_rep.blocked_unsafe_demotions:
+                        rejected_demotion_report = {
+                            **sample_rep.to_dict(),
+                            "equivalence_verified": False,
                         }
-                        if eq_verified:
-                            equivalence_verified_count += 1
-                    elif rejected_demotion_report is not None:
-                        playbook.metadata["demoted_steps_count"] = 0
-                        playbook.metadata["demotion_report"] = copy.deepcopy(rejected_demotion_report)
-                        playbook.metadata["execution_kind"] = EXECUTION_KIND_LOCAL
-                        playbook.seal()
-                        demotion_reports[playbook.playbook_id] = copy.deepcopy(rejected_demotion_report)
 
-                    self.store.register(playbook)
-                    compiled_fps[cluster.fingerprint] = playbook.playbook_id
-                    compiled_ids.append(playbook.playbook_id)
-                except TierBCompilationBlockedError as exc:
-                    quarantined_ids.extend(cluster.trajectory_ids)
-                    errors.append({"cluster_id": cluster.cluster_id, "error": str(exc)})
-                except Exception as exc:
-                    errors.append({"cluster_id": cluster.cluster_id, "error": f"{type(exc).__name__}: {exc}"})
+                playbook, receipt = self.compiler.compile_cluster(target_cluster)
+                if not receipt.verified:
+                    errors.append(
+                        {
+                            "cluster_id": cluster.cluster_id,
+                            "error": receipt.error_message or "dry_run_verification_failed",
+                        }
+                    )
+                    continue
 
-            cycle_index = int(self._state.get("cycle_count", 0)) + 1
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            report = DistillationCycleReport(
-                cycle_index=cycle_index,
-                trajectories_loaded=len(all_trajectories),
-                trajectories_quarantined=len(sorted(set(quarantined_ids))),
-                clusters_found=len(clusters),
-                playbooks_compiled=compiled_ids,
-                playbooks_skipped=skipped_ids,
-                compile_errors=errors,
-                elapsed_ms=elapsed_ms,
-                timestamp_utc=_utc_now_iso(),
-                demoted_playbooks=demoted_playbooks,
-                demotion_reports=demotion_reports,
-                equivalence_verified_count=equivalence_verified_count,
-                ingested_trajectories=ingested_total,
-                new_outcomes_ingested=new_outcomes_ingested,
-                outcomes_duplicates_skipped=outcomes_duplicates_skipped,
-            )
-            with _file_lock(self.state_dir / ".ingest.lock"):
+                if applied_demotion_report is not None:
+                    playbook.metadata["demoted_steps_count"] = int(
+                        applied_demotion_report.demoted_steps_count
+                    )
+                    playbook.metadata["demotion_report"] = applied_demotion_report.to_dict()
+                    playbook.metadata["demotion_receipt"] = copy.deepcopy(applied_eq_receipt)
+                    playbook.metadata["execution_kind"] = EXECUTION_KIND_LOCAL
+                    playbook.seal()
+                    demoted_playbooks.append(playbook.playbook_id)
+                    demotion_reports[playbook.playbook_id] = {
+                        **applied_demotion_report.to_dict(),
+                        "equivalence_verified": bool(eq_verified),
+                        "equivalence_receipt": copy.deepcopy(applied_eq_receipt),
+                    }
+                    if eq_verified:
+                        equivalence_verified_count += 1
+                elif rejected_demotion_report is not None:
+                    playbook.metadata["demoted_steps_count"] = 0
+                    playbook.metadata["demotion_report"] = copy.deepcopy(rejected_demotion_report)
+                    playbook.metadata["execution_kind"] = EXECUTION_KIND_LOCAL
+                    playbook.seal()
+                    demotion_reports[playbook.playbook_id] = copy.deepcopy(rejected_demotion_report)
+
+                self.store.register(playbook)
+                compiled_fps[cluster.fingerprint] = playbook.playbook_id
+                compiled_ids.append(playbook.playbook_id)
+            except TierBCompilationBlockedError as exc:
+                quarantined_ids.extend(cluster.trajectory_ids)
+                errors.append({"cluster_id": cluster.cluster_id, "error": str(exc)})
+            except Exception as exc:
+                errors.append({"cluster_id": cluster.cluster_id, "error": f"{type(exc).__name__}: {exc}"})
+
+        cycle_index = base_cycle_index + 1
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        report = DistillationCycleReport(
+            cycle_index=cycle_index,
+            trajectories_loaded=len(all_trajectories),
+            trajectories_quarantined=len(sorted(set(quarantined_ids))),
+            clusters_found=len(clusters),
+            playbooks_compiled=compiled_ids,
+            playbooks_skipped=skipped_ids,
+            compile_errors=errors,
+            elapsed_ms=elapsed_ms,
+            timestamp_utc=_utc_now_iso(),
+            demoted_playbooks=demoted_playbooks,
+            demotion_reports=demotion_reports,
+            equivalence_verified_count=equivalence_verified_count,
+            ingested_trajectories=ingested_total,
+            new_outcomes_ingested=new_outcomes_ingested,
+            outcomes_duplicates_skipped=outcomes_duplicates_skipped,
+        )
+        with _file_lock(self.state_dir / ".ingest.lock"):
+            with self._lock:
                 if self.state_path.is_file():
                     disk_state = self._load_state()
                     if isinstance(disk_state, dict):

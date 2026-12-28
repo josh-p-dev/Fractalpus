@@ -937,10 +937,30 @@ class BrowserExecutor:
             else:
                 record_tier = "TIER_A_AUTONOMOUS"
 
+            dry_run = result.metadata.get("dry_run") is True
+            dispatched_false = result.metadata.get("dispatched") is False
+            for k in (
+                "dry_run",
+                "dispatched",
+                "steps_completed",
+                "completed_steps",
+                "executed_steps",
+                "steps_executed",
+            ):
+                if k in result.metadata:
+                    meta[k] = result.metadata[k]
+
             click_verified = True
             if action_name == "click":
+                zero_steps = any(
+                    isinstance(result.metadata.get(k), int)
+                    and not isinstance(result.metadata.get(k), bool)
+                    and result.metadata.get(k) <= 0
+                    for k in ("steps_completed", "completed_steps", "executed_steps", "steps_executed")
+                )
                 explicit_failure = (
-                    result.metadata.get("disabled") is True
+                    zero_steps
+                    or result.metadata.get("disabled") is True
                     or result.metadata.get("action_executed") is False
                     or result.metadata.get("postcondition_verified") is False
                     or result.metadata.get("clicked") is False
@@ -974,7 +994,12 @@ class BrowserExecutor:
                     }
                 )
 
-            outcome_verified = (not is_tier_b) and click_verified
+            outcome_verified = (
+                (not is_tier_b)
+                and (not dry_run)
+                and (not dispatched_false)
+                and click_verified
+            )
             record = build_cul_trajectory_record(
                 surface="browser",
                 workflow_name=f"browser_executor.{task.action or 'extract'}",
@@ -1153,11 +1178,81 @@ class BrowserExecutor:
             esc_reason = payload_meta.get("escalation_reason")
         if esc_reason is not None:
             result.metadata["escalation_reason"] = str(esc_reason)
+        def _is_quarantine_bucket_val(val: Any) -> bool:
+            s = str(val or "").strip().upper()
+            return s in {"A", "BUCKET_A", "QUARANTINE", "QUARANTINED"} or "QUARANTIN" in s
+
+        def _is_restrictive_tier_val(val: Any) -> bool:
+            s = str(val or "").strip().upper()
+            return "TIER_B" in s or "BUCKET_A" in s or "QUARANTIN" in s or s == "B"
+
+        for key in ("requires_human_handoff", "tier_b_quarantined"):
+            top_v = payload.get(key)
+            nested_v = payload_meta.get(key)
+            if bool(top_v) or bool(nested_v):
+                result.metadata[key] = True
+            elif top_v is not None:
+                result.metadata[key] = bool(top_v)
+            elif nested_v is not None:
+                result.metadata[key] = bool(nested_v)
+
+        top_bucket = payload.get("bucket")
+        nested_bucket = payload_meta.get("bucket")
+        if _is_quarantine_bucket_val(nested_bucket) and not _is_quarantine_bucket_val(top_bucket):
+            result.metadata["bucket"] = nested_bucket
+        elif top_bucket is not None:
+            result.metadata["bucket"] = top_bucket
+        elif nested_bucket is not None:
+            result.metadata["bucket"] = nested_bucket
+
+        top_tier = payload.get("tier")
+        nested_tier = payload_meta.get("tier")
+        if _is_restrictive_tier_val(nested_tier) and not _is_restrictive_tier_val(top_tier):
+            result.metadata["tier"] = nested_tier
+        elif top_tier is not None:
+            result.metadata["tier"] = top_tier
+        elif nested_tier is not None:
+            result.metadata["tier"] = nested_tier
+
+        top_dry_run = payload.get("dry_run")
+        nested_dry_run = payload_meta.get("dry_run")
+        if top_dry_run is True or nested_dry_run is True:
+            result.metadata["dry_run"] = True
+        elif top_dry_run is not None:
+            result.metadata["dry_run"] = top_dry_run
+        elif nested_dry_run is not None:
+            result.metadata["dry_run"] = nested_dry_run
+
+        top_dispatched = payload.get("dispatched")
+        nested_dispatched = payload_meta.get("dispatched")
+        if top_dispatched is False or nested_dispatched is False:
+            result.metadata["dispatched"] = False
+        elif top_dispatched is not None:
+            result.metadata["dispatched"] = top_dispatched
+        elif nested_dispatched is not None:
+            result.metadata["dispatched"] = nested_dispatched
+
         for key in (
-            "tier",
-            "bucket",
-            "requires_human_handoff",
-            "tier_b_quarantined",
+            "steps_completed",
+            "completed_steps",
+            "executed_steps",
+            "steps_executed",
+        ):
+            top_v = payload.get(key)
+            nested_v = payload_meta.get(key)
+            if (
+                isinstance(top_v, int)
+                and not isinstance(top_v, bool)
+                and isinstance(nested_v, int)
+                and not isinstance(nested_v, bool)
+            ):
+                result.metadata[key] = min(top_v, nested_v)
+            elif top_v is not None:
+                result.metadata[key] = top_v
+            elif nested_v is not None:
+                result.metadata[key] = nested_v
+
+        for key in (
             "action_executed",
             "postcondition_verified",
             "state_changed",

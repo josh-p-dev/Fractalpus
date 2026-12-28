@@ -4,19 +4,15 @@ Pure Python 3.10+ stdlib only. Zero top-level ``fractalpus.*`` imports.
 """
 from __future__ import annotations
 
-import contextlib
-import hashlib
 import importlib.metadata
 import importlib.util
 import json
 import os
 import re
-import shutil
 import sys
 import tempfile
 import threading
 import time
-import types
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -202,6 +198,7 @@ def _truncate_current_md(body: str, max_chars: int, filename: str) -> str:
     return f"{head}{marker}"
 PORTFOLIO_CACHE_SCHEMA = "mega_epic_portfolio.v1"
 BOARD_AUDIT_CACHE_SCHEMA = "board_audit_cache.v1"
+BOARD_AUDIT_CACHE_STALE_SEC = 3600
 PORTFOLIO_CACHE_REFRESH_SEC = 1800
 PORTFOLIO_CACHE_STALE_SEC = 3600
 PORTFOLIO_REFRESH_TIMEOUT_SEC = 2.5
@@ -213,7 +210,7 @@ MATURITY_LADDER = (
 )
 
 _AUTONOMIC_REFLEX = (
-    "Autonomic Fractalpus Reflex: (1) L0->L1->L2->worker via `fractalpus bus` — zero native `/swarm` or direct code edits at L0/L1; "
+    "Autonomic Fractalpus Reflex: (1) L0->L1->L2->L3->/swarm via `fractalpus bus` — zero native `/swarm` or direct code edits at L0/L1/L2 (ONLY L3 spawns `/swarm`); "
     "(2) offload ops/bookkeeping to `chief_of_staff`; (3) run `/research-plan` before non-trivial builds; "
     "(4) live-sync GitHub Issues (`fractalpus board`); (5) update docs in every code PR; "
     "(6) use compounding engines (symbol_guard, telemetry/graveyard, BudgetLedger, CUL, Fractalpus)."
@@ -236,7 +233,43 @@ def _read_board_audit_cache(ws_root: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def format_board_audit_digest(cache: dict[str, Any] | None) -> str:
+def _parse_cache_epoch(cache: dict[str, Any]) -> float | None:
+    """Parse epoch seconds from ``generated_at_epoch`` or ISO-8601 ``generated_at``."""
+    raw_epoch = cache.get("generated_at_epoch")
+    if isinstance(raw_epoch, (int, float)) and not isinstance(raw_epoch, bool):
+        return float(raw_epoch)
+    raw_iso = cache.get("generated_at")
+    if isinstance(raw_iso, str) and raw_iso.strip():
+        text = raw_iso.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _format_concise_age(age_sec: float) -> str:
+    """Format an age in seconds concisely (``<1m``, ``12m``, ``2h``, ``3d``)."""
+    if age_sec < 60:
+        return "<1m"
+    if age_sec < 3600:
+        return f"{int(age_sec // 60)}m"
+    if age_sec < 86400:
+        return f"{int(age_sec // 3600)}h"
+    return f"{int(age_sec // 86400)}d"
+
+
+def format_board_audit_digest(
+    cache: dict[str, Any] | None,
+    *,
+    now_epoch: float | None = None,
+    stale_sec: float = BOARD_AUDIT_CACHE_STALE_SEC,
+) -> str:
     """Format a concise single-line board drift banner from cached audit counts, or empty string."""
     if not isinstance(cache, dict):
         return ""
@@ -248,11 +281,18 @@ def format_board_audit_digest(cache: dict[str, Any] | None) -> str:
         return ""
     if stale_in_progress <= 0 and starved_mega_epics <= 0 and total_findings <= 0:
         return ""
-    return (
+    base = (
         f"[BOARD DRIFT] stale_in_progress={stale_in_progress} "
-        f"starved_mega_epics={starved_mega_epics} total={total_findings} "
-        "(run: python scripts/org_vitals.py --check-board)"
+        f"starved_mega_epics={starved_mega_epics} total={total_findings}"
     )
+    gen_ts = _parse_cache_epoch(cache)
+    if gen_ts is not None:
+        now_ts = time.time() if now_epoch is None else float(now_epoch)
+        age_sec = max(0.0, now_ts - gen_ts)
+        age_txt = _format_concise_age(age_sec)
+        stale_flag = " [STALE]" if age_sec > stale_sec else ""
+        return f"{base} age={age_txt}{stale_flag} (run: python scripts/org_vitals.py --check-board)"
+    return f"{base} (run: python scripts/org_vitals.py --check-board)"
 
 
 def build_compounding_heartbeat() -> str:

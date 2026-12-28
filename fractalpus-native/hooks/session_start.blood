@@ -1392,6 +1392,105 @@ priv fn ss_build_smartscript_vitals(trusted_root: str) -> str needs { std.sys.Fs
     "- smartscript_vitals: files=$dir_count active=$active_count degraded=$degraded_count"
 }
 
+priv fn ss_map_get_i64(m: std.SecureMap<str, std.json.Value>, key: str) -> i64 {
+    let .Some(v) = m.get_view_str(key) else { return 0 }
+    if v.as_bool() is .Some(_) {
+        return 0
+    }
+    v.as_i64() ?? 0
+}
+
+priv fn ss_build_board_audit_digest(trusted_root: str, now_ns: i64) -> str needs { std.sys.Fs, std.sys.Random } {
+    let .Some(cache_path) = ss_safe_join_under_root(trusted_root, ".ops/board_audit_cache.json") else {
+        return ""
+    }
+    if !fs_exists(cache_path) {
+        return ""
+    }
+    let .Some(raw) = ss_read_text_complete_bounded(cache_path, SS_MAX_FILE_BYTES) else {
+        return ""
+    }
+    let .Some(obj) = parse_json_opt(raw) else {
+        return ""
+    }
+    let stale_in_progress = ss_map_get_i64(obj, "stale_in_progress")
+    let starved_mega_epics = ss_map_get_i64(obj, "starved_mega_epics")
+    let total_findings = ss_map_get_i64(obj, "total_findings")
+    if stale_in_progress <= 0 && starved_mega_epics <= 0 && total_findings <= 0 {
+        return ""
+    }
+    let ts_raw = first_non_empty(
+        map_get_str(obj, "checked_utc").trim(),
+        first_non_empty(
+            map_get_str(obj, "updated_utc").trim(),
+            map_get_str(obj, "generated_utc").trim(),
+        ),
+    )
+    let is_stale = if ts_raw.is_empty() {
+        false
+    } else {
+        try {
+            let ts = std.time.parse_rfc3339(ts_raw)?
+            now_ns > ts.ns + 3600_000_000_000
+        } catch {
+            std.Malformed { .. } => false
+        }
+    }
+    let base = "[BOARD DRIFT] stale_in_progress=$stale_in_progress starved_mega_epics=$starved_mega_epics total=$total_findings"
+    if is_stale {
+        return "$base [cache stale]"
+    }
+    base
+}
+
+priv fn ss_build_autopilot_health(trusted_root: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let .Some(daemon_path) = ss_safe_join_under_root(trusted_root, ".ops/autopilot_daemon.json") else {
+        return ""
+    }
+    if !fs_exists(daemon_path) {
+        return ""
+    }
+    let .Some(raw) = ss_read_text_complete_bounded(daemon_path, SS_MAX_FILE_BYTES) else {
+        return ""
+    }
+    let .Some(obj) = parse_json_opt(raw) else {
+        return ""
+    }
+    let raw_status = first_non_empty(map_get_str(obj, "status").trim(), map_get_str(obj, "state").trim())
+    let status = if raw_status.is_empty() {
+        "ready"
+    } else {
+        ss_redact_and_clamp(raw_status, 40, "...")
+    }
+    let pid = ss_map_get_i64(obj, "pid")
+    let raw_mode = first_non_empty(map_get_str(obj, "mode").trim(), map_get_str(obj, "gear").trim())
+    let raw_wave = first_non_empty(map_get_str(obj, "wave_id").trim(), map_get_str(obj, "wave").trim())
+
+    let out = std.bytes.Bytes.with_capacity(140)
+    out.push_str("[AUTOPILOT] status=")
+    out.push_str(status)
+    if pid > 0 {
+        out.push_str(" pid=")
+        out.push_str("$pid")
+    }
+    if !raw_mode.is_empty() {
+        let mode = ss_redact_and_clamp(raw_mode, 40, "...")
+        if !mode.is_empty() {
+            out.push_str(" mode=")
+            out.push_str(mode)
+        }
+    }
+    if !raw_wave.is_empty() {
+        let wave = ss_redact_and_clamp(raw_wave, 40, "...")
+        if !wave.is_empty() {
+            out.push_str(" wave=")
+            out.push_str(wave)
+        }
+    }
+    let built = out.to_str() ?? "[AUTOPILOT] status=ready"
+    ss_clamp_utf8(built, 140, "...")
+}
+
 priv fn ss_clone_str_vec(xs: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for x in xs {
@@ -1527,6 +1626,14 @@ pub fn evaluate_session_start(
     sections.push(ss_build_native_blood_health(trusted_root, cfg_opt))
     sections.push(ss_build_owned_glob_active_scars(trusted_root, owned_globs, wall_ns))
     sections.push(ss_build_smartscript_vitals(trusted_root))
+    let board_audit_digest = ss_build_board_audit_digest(trusted_root, wall_ns)
+    if !board_audit_digest.is_empty() {
+        sections.push(board_audit_digest)
+    }
+    let autopilot_health = ss_build_autopilot_health(trusted_root)
+    if !autopilot_health.is_empty() {
+        sections.push(autopilot_health)
+    }
 
     if has_board && mission_ok {
         if board_path_opt is .Some(board_path) {

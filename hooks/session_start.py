@@ -86,6 +86,7 @@ auto_sync_plugin_if_needed = _parity_cell.auto_sync_plugin_if_needed
 
 _AUTONOMIC_REFLEX = _pcp_cell._AUTONOMIC_REFLEX
 MAX_CURRENT_CHARS = _pcp_cell.MAX_CURRENT_CHARS
+BOARD_AUDIT_CACHE_STALE_SEC = _pcp_cell.BOARD_AUDIT_CACHE_STALE_SEC
 build_compounding_heartbeat = _pcp_cell.build_compounding_heartbeat
 build_astra_pass1_banner = _pcp_cell.build_astra_pass1_banner
 format_board_audit_digest = _pcp_cell.format_board_audit_digest
@@ -261,6 +262,76 @@ def _session_vitals_banner(ws_root: Path) -> str:
     return banner
 
 
+def _normalize_caller_level(raw: Any) -> str:
+    """Normalize a caller org level string to L0|L1|L2|L3|worker, or empty string."""
+    if not isinstance(raw, str):
+        return ""
+    val = raw.strip().lower()
+    if val in {"l0", "l1", "l2", "l3"}:
+        return val.upper()
+    if val in {"worker", "subagent", "leaf"}:
+        return "worker"
+    return ""
+
+
+def _read_json_level(path: Path) -> str:
+    """Read and normalize the ``level`` field from a JSON file (fail-open pure stdlib)."""
+    try:
+        if not path.is_file():
+            return ""
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return _normalize_caller_level(data.get("level"))
+
+
+def resolve_caller_level(
+    payload: dict[str, Any],
+    *,
+    ws_root: Path | None = None,
+    cid: str = "",
+    artifact_dir: Any = None,
+) -> str:
+    """Resolve caller org level (L0|L1|L2|L3|worker) using pure stdlib, zero subprocesses."""
+    if isinstance(payload, dict):
+        for key in ("level", "caller_level", "org_level", "shift_level"):
+            lvl = _normalize_caller_level(payload.get(key))
+            if lvl:
+                return lvl
+        shift_card = payload.get("shift_card")
+        if isinstance(shift_card, dict):
+            lvl = _normalize_caller_level(shift_card.get("level"))
+            if lvl:
+                return lvl
+
+    for env_key in ("FRACTALPUS_LEVEL", "FRACTALPUS_CALLER_LEVEL", "PCP_LEVEL"):
+        lvl = _normalize_caller_level(os.environ.get(env_key))
+        if lvl:
+            return lvl
+
+    if artifact_dir:
+        try:
+            lvl = _read_json_level(Path(artifact_dir) / "pcp_card.json")
+            if lvl:
+                return lvl
+        except (TypeError, ValueError, OSError):
+            pass
+
+    if ws_root is not None and cid:
+        try:
+            safe_id = _hook_envelope.safe_cid(cid)
+            if safe_id:
+                lvl = _read_json_level(Path(ws_root) / ".ops" / "shifts" / f"{safe_id}.json")
+                if lvl:
+                    return lvl
+        except (TypeError, ValueError, OSError):
+            pass
+
+    return "L0"
+
+
 def _build_session_injection_with_pending(
     payload: dict[str, Any],
 ) -> tuple[dict[str, Any], list[tuple[Path, dict[str, Any]]]]:
@@ -304,7 +375,9 @@ def _build_session_injection_with_pending(
     plugin_root = env_plugin_root or str(Path(__file__).resolve().parent.parent)
     cfg = config_loader.load_config(ws_root)
     org_name = str(cfg.get("org_name") or "Fractalpus").upper()
-    header_bits = [f"[{org_name} LIVE MISSION BRIEF | workspace={ws_root} | plugin={plugin_root}]"]
+    caller_level = resolve_caller_level(payload, ws_root=ws_root, cid=cid, artifact_dir=artifact_dir)
+    is_coordinator = caller_level in {"L0", "L1"}
+    header_bits = [f"[{org_name} LIVE MISSION BRIEF | level={caller_level} | workspace={ws_root} | plugin={plugin_root}]"]
     update_banner = read_cached_update_banner(ws_root, plugin_root=Path(plugin_root))
     if update_banner:
         header_bits.append(update_banner)
@@ -315,50 +388,52 @@ def _build_session_injection_with_pending(
         parity_alert = ""
     if parity_alert:
         header_bits.append(parity_alert)
-    try:
-        auto_sync_banner = auto_sync_plugin_if_needed(
-            plugin_dir=Path(env_plugin_root) if env_plugin_root else None
-        )
-    except Exception as exc:  # noqa: BLE001
-        _record_degraded_organ("auto_sync_plugin", exc, context="session_start", ops_dir=ops_dir)
-        auto_sync_banner = ""
-    if auto_sync_banner:
-        header_bits.append(auto_sync_banner)
-    try:
-        _au_spec = importlib.util.spec_from_file_location("hooks.guards.session_auto_upgrade", str(_HOOKS_DIR / "guards" / "session_auto_upgrade.py"))
-        _au_mod = importlib.util.module_from_spec(_au_spec) if _au_spec and _au_spec.loader else None
-        if _au_mod is not None and _au_spec and _au_spec.loader:
-            _au_spec.loader.exec_module(_au_mod)
-            _au_notice = _au_mod.run_session_start_auto_upgrade(ws_root)
-            if _au_notice:
-                header_bits.append(_au_notice)
-    except Exception as exc:  # noqa: BLE001
-        _record_degraded_organ("session_auto_upgrade", exc, context="session_start", ops_dir=ops_dir)
-    compounding_heartbeat = build_compounding_heartbeat()
-    if org_vitals is not None:
+    if is_coordinator:
         try:
-            vitals_banner = _session_vitals_banner(ws_root)
-            if vitals_banner:
-                header_bits.append(vitals_banner)
+            auto_sync_banner = auto_sync_plugin_if_needed(
+                plugin_dir=Path(env_plugin_root) if env_plugin_root else None
+            )
         except Exception as exc:  # noqa: BLE001
-            _record_degraded_organ("org_vitals", exc, context="run_vitals", ops_dir=ops_dir)
-    astra_banner = build_astra_pass1_banner(ws_root)
-    if astra_banner:
-        header_bits.append(astra_banner)
-    board_drift_banner = format_board_audit_digest(_read_board_audit_cache(ws_root))
-    if board_drift_banner:
-        header_bits.append(board_drift_banner)
-    if day0_awakening.get("awakened_now"):
-        turn1_block = build_turn1_arrival_block(day0_awakening)
-        if turn1_block:
-            header_bits.append(turn1_block)
-    else:
+            _record_degraded_organ("auto_sync_plugin", exc, context="session_start", ops_dir=ops_dir)
+            auto_sync_banner = ""
+        if auto_sync_banner:
+            header_bits.append(auto_sync_banner)
         try:
-            s2_inherited = build_session2_inherited_context(ws_root)
-            if s2_inherited:
-                header_bits.append(s2_inherited)
+            _au_spec = importlib.util.spec_from_file_location("hooks.guards.session_auto_upgrade", str(_HOOKS_DIR / "guards" / "session_auto_upgrade.py"))
+            _au_mod = importlib.util.module_from_spec(_au_spec) if _au_spec and _au_spec.loader else None
+            if _au_mod is not None and _au_spec and _au_spec.loader:
+                _au_spec.loader.exec_module(_au_mod)
+                _au_notice = _au_mod.run_session_start_auto_upgrade(ws_root)
+                if _au_notice:
+                    header_bits.append(_au_notice)
         except Exception as exc:  # noqa: BLE001
-            _record_degraded_organ("session2_inherited_context", exc, context="session_start", ops_dir=ops_dir)
+            _record_degraded_organ("session_auto_upgrade", exc, context="session_start", ops_dir=ops_dir)
+    compounding_heartbeat = build_compounding_heartbeat() if is_coordinator else ""
+    if is_coordinator:
+        if org_vitals is not None:
+            try:
+                vitals_banner = _session_vitals_banner(ws_root)
+                if vitals_banner:
+                    header_bits.append(vitals_banner)
+            except Exception as exc:  # noqa: BLE001
+                _record_degraded_organ("org_vitals", exc, context="run_vitals", ops_dir=ops_dir)
+        astra_banner = build_astra_pass1_banner(ws_root)
+        if astra_banner:
+            header_bits.append(astra_banner)
+        board_drift_banner = format_board_audit_digest(_read_board_audit_cache(ws_root))
+        if board_drift_banner:
+            header_bits.append(board_drift_banner)
+        if day0_awakening.get("awakened_now"):
+            turn1_block = build_turn1_arrival_block(day0_awakening)
+            if turn1_block:
+                header_bits.append(turn1_block)
+        else:
+            try:
+                s2_inherited = build_session2_inherited_context(ws_root)
+                if s2_inherited:
+                    header_bits.append(s2_inherited)
+            except Exception as exc:  # noqa: BLE001
+                _record_degraded_organ("session2_inherited_context", exc, context="session_start", ops_dir=ops_dir)
     header_prefix = "\n".join(header_bits)
 
     # Fail closed if `.ops/MISSION.json` is missing or unreadable!
@@ -432,108 +507,122 @@ def _build_session_injection_with_pending(
     header_bits.append(
         f"Model Routing Mandate: L0={l0_m} | default L1={l1_m} | default L2={l2_m} | {sw_label}{banned_clause}."
     )
-    if hasattr(config_loader, "resolve_topology"):
-        topo = config_loader.resolve_topology(cfg=cfg)
-    else:
-        raw_topo = cfg.get("topology") if isinstance(cfg.get("topology"), dict) else {}
-        topo = {
-            "max_parallel_l1": raw_topo.get("max_parallel_l1"),
-            "max_parallel_l2_per_l1": raw_topo.get("max_parallel_l2_per_l1"),
-            "max_workers_per_l2": raw_topo.get("max_workers_per_l2"),
-            "forbid_direct_code_edits_at": raw_topo.get("forbid_direct_code_edits_at", ["L0", "L1"]),
-        }
-    max_l1 = "unlimited" if not topo.get("max_parallel_l1") else topo["max_parallel_l1"]
-    max_l2 = "unlimited" if not topo.get("max_parallel_l2_per_l1") else topo["max_parallel_l2_per_l1"]
-    max_wk = "unlimited" if not topo.get("max_workers_per_l2") else topo["max_workers_per_l2"]
-    no_edit = ",".join(str(x).upper() for x in (topo.get("forbid_direct_code_edits_at") or ["l0", "l1"]))
-    header_bits.append(
-        f"Fractal Topology Mandate (limits: {max_l1} L1 | {max_l2} L2/L1 | {max_wk} workers/L2; no direct code edits at {no_edit}): "
-        "Spawn L1/L2 via `fractalpus bus launch-one --level <L1|L2> --slot <slot> --title \"<title>\" --epic <N> --issue <M> --brief-file <brief.md> --output-dir <dir>` "
-        "and L2 workers via `swarm{action:\"add\", workspace:\"inherit\"}`. WHY Fractalpus Parallelism Works:\n"
-        "- Isolated context windows & zero context rot across independent conversations.\n"
-        "- Independent `/swarm` boards at every level (zero cross-talk, reactive wakeup).\n"
-        f"- True massive parallel fan-out across `L0 -> L1 -> L2 -> worker` ({max_l1} x {max_l2} x {max_wk})."
-    )
-    peer_swarms = config_loader.resolve_peer_swarms(cfg=cfg)
-    for peer in peer_swarms:
-        if isinstance(peer, dict) and str(peer.get("owner_label") or "").strip():
-            pname = str(peer.get("name") or peer["owner_label"])
-            proles = ",".join(str(r) for r in (peer.get("roles") or []))
-            olb = str(peer["owner_label"]).strip()
-            min_ft = int(peer.get("min_ready_feature_tickets") or 2)
-            r_iss = peer.get("relay_issue")
-            relay_txt = f" | relay=#{r_iss}" if r_iss else ""
-            header_bits.append(
-                f"Peer-Swarm Co-Ownership Mandate ({pname} | roles={proles} | label={olb} | min_feature_lanes={min_ft}{relay_txt}): "
-                f"NEVER hog the backlog or relegate {pname} to docs/hygiene grunt work! Keep >= {min_ft} unblocked, first-class "
-                f"feature tickets (`{olb}`, non-hygiene) curated on GitHub Issues (`fractalpus bus` mechanically blocks "
-                f"local L1/L2 launches if peer feature lanes drop below {min_ft} or if you poach `{olb}`!), and post crisp SHA + lane updates on the relay at every wave."
-            )
-    gh_repo = config_loader.resolve_github_repo(cfg=cfg)
-    if gh_repo:
-        header_bits.append(
-            f"GitHub Board Mandate (repo={gh_repo}): Plan on GitHub Epics & Sub-Issues (`fractalpus board`) BEFORE spawning waves; "
-            f"run `fractalpus board` on wake-up, bind every L1/L2 to a distinct "
-            "`--epic <N> --issue <M>` + disjoint file boundary (`fractalpus bus` enforces this!), and sync status & receipts "
-            "on claim (`in-progress`), PR open (`in-review`, required with `gh_issue_updated: true` before `DONE.json` validates!), "
-            "and merge (`close`/SHA)."
-        )
-    else:
-        header_bits.append(
-            "GitHub Issues Planning Law: Plan on GitHub Epics & Sub-Issues (`fractalpus board`) BEFORE spawning waves; "
-            "bind every L1/L2 to a distinct `--epic <N> --issue <M>` + disjoint file boundary; "
-            "sync status & receipts on claim (`in-progress`), PR open (`in-review`), and merge (`close`/SHA). "
-            "(Set `github.repo` in `.ops/fractalpus.json` to enable hard pre-launch enforcement.)"
-        )
-    header_bits.append(
-        "Research-First & RSI Mandate: For non-trivial epics, run Phase 1 read-only scouts "
-        "(researcher+architect+skeptic -> disjoint plan.md) via `/research-plan` BEFORE editing code; "
-        "keep coordinators razor-thin (<30 steps/wave) via `chief_of_staff` (`/ops-delegate`); "
-        "capture wave lessons in `/rsi-loop`."
-    )
-    portfolio_digest = build_strategic_portfolio_digest(ws_root, cfg=cfg)
-    if portfolio_digest:
-        header_bits.append(portfolio_digest)
-    header_bits.append(_AUTONOMIC_REFLEX)
-    header_bits.append(compounding_heartbeat)
-    header_bits.append(build_triad_readiness_hint())
     t_ss0 = time.perf_counter()
     ss_now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     ss_exec_id = f"ss_{hashlib.sha256(f'{ss_now_iso}:{cid}:{ws_root}'.encode('utf-8')).hexdigest()[:12]}"
     ledger_batch: list[dict[str, Any]] = []
 
-    ghost_hands_hint = build_ghost_hands_readiness_hint(ws_root)
-    if ghost_hands_hint:
-        header_bits.append(ghost_hands_hint)
+    if is_coordinator:
+        if hasattr(config_loader, "resolve_topology"):
+            topo = config_loader.resolve_topology(cfg=cfg)
+        else:
+            raw_topo = cfg.get("topology") if isinstance(cfg.get("topology"), dict) else {}
+            topo = {
+                "max_parallel_l1": raw_topo.get("max_parallel_l1"),
+                "max_parallel_l2_per_l1": raw_topo.get("max_parallel_l2_per_l1"),
+                "max_workers_per_l2": raw_topo.get("max_workers_per_l2"),
+                "forbid_direct_code_edits_at": raw_topo.get("forbid_direct_code_edits_at", ["L0", "L1"]),
+            }
+        max_l1 = "unlimited" if not topo.get("max_parallel_l1") else topo["max_parallel_l1"]
+        max_l2 = "unlimited" if not topo.get("max_parallel_l2_per_l1") else topo["max_parallel_l2_per_l1"]
+        max_wk = "unlimited" if not topo.get("max_workers_per_l2") else topo["max_workers_per_l2"]
+        no_edit = ",".join(str(x).upper() for x in (topo.get("forbid_direct_code_edits_at") or ["l0", "l1"]))
+        header_bits.append(
+            f"Fractal Topology Mandate (limits: {max_l1} L1 | {max_l2} L2/L1 | {max_wk} workers/L3; no direct code edits at {no_edit}): "
+            "Spawn L1/L2/L3 via `fractalpus bus launch-one --level <L1|L2|L3> --slot <slot> --title \"<title>\" --epic <N> --issue <M> --brief-file <brief.md> --output-dir <dir>` "
+            "(ONLY L3 spawns native `/swarm` workers via `swarm{action:\"add\", workspace:\"inherit\"}`; zero native `/swarm` at L0/L1/L2). WHY Fractalpus Parallelism Works:\n"
+            "- Isolated context windows & zero context rot across independent conversations.\n"
+            "- Strict delegation at L0/L1/L2 with independent `/swarm` boards at L3 (zero cross-talk, reactive wakeup).\n"
+            f"- True massive parallel fan-out across `L0 -> L1 -> L2 -> Mode A L3 -> /swarm` ({max_l1} x {max_l2} x {max_wk})."
+        )
+        peer_swarms = config_loader.resolve_peer_swarms(cfg=cfg)
+        for peer in peer_swarms:
+            if isinstance(peer, dict) and str(peer.get("owner_label") or "").strip():
+                pname = str(peer.get("name") or peer["owner_label"])
+                proles = ",".join(str(r) for r in (peer.get("roles") or []))
+                olb = str(peer["owner_label"]).strip()
+                min_ft = int(peer.get("min_ready_feature_tickets") or 2)
+                r_iss = peer.get("relay_issue")
+                relay_txt = f" | relay=#{r_iss}" if r_iss else ""
+                header_bits.append(
+                    f"Peer-Swarm Co-Ownership Mandate ({pname} | roles={proles} | label={olb} | min_feature_lanes={min_ft}{relay_txt}): "
+                    f"NEVER hog the backlog or relegate {pname} to docs/hygiene grunt work! Keep >= {min_ft} unblocked, first-class "
+                    f"feature tickets (`{olb}`, non-hygiene) curated on GitHub Issues (`fractalpus bus` mechanically blocks "
+                    f"local L1/L2 launches if peer feature lanes drop below {min_ft} or if you poach `{olb}`!), and post crisp SHA + lane updates on the relay at every wave."
+                )
+        gh_repo = config_loader.resolve_github_repo(cfg=cfg)
+        if gh_repo:
+            header_bits.append(
+                f"GitHub Board Mandate (repo={gh_repo}): Plan on GitHub Epics & Sub-Issues (`fractalpus board`) BEFORE spawning waves; "
+                f"run `fractalpus board` on wake-up, bind every L1/L2 to a distinct "
+                "`--epic <N> --issue <M>` + disjoint file boundary (`fractalpus bus` enforces this!), and sync status & receipts "
+                "on claim (`in-progress`), PR open (`in-review`, required with `gh_issue_updated: true` before `DONE.json` validates!), "
+                "and merge (`close`/SHA)."
+            )
+        else:
+            header_bits.append(
+                "GitHub Issues Planning Law: Plan on GitHub Epics & Sub-Issues (`fractalpus board`) BEFORE spawning waves; "
+                "bind every L1/L2 to a distinct `--epic <N> --issue <M>` + disjoint file boundary; "
+                "sync status & receipts on claim (`in-progress`), PR open (`in-review`), and merge (`close`/SHA). "
+                "(Set `github.repo` in `.ops/fractalpus.json` to enable hard pre-launch enforcement.)"
+            )
+        header_bits.append(
+            "Research-First & RSI Mandate: For non-trivial epics, run Phase 1 read-only scouts "
+            "(researcher+architect+skeptic -> disjoint plan.md) via `/research-plan` BEFORE editing code; "
+            "keep coordinators razor-thin (<30 steps/wave) via `chief_of_staff` (`/ops-delegate`); "
+            "capture wave lessons in `/rsi-loop`."
+        )
+        portfolio_digest = build_strategic_portfolio_digest(ws_root, cfg=cfg)
+        if portfolio_digest:
+            header_bits.append(portfolio_digest)
+        header_bits.append(_AUTONOMIC_REFLEX)
+        header_bits.append(compounding_heartbeat)
+        header_bits.append(build_triad_readiness_hint())
 
-    t_pr0 = time.perf_counter()
-    pareto_hint = build_pareto_radar_hint(ws_root)
-    if _pcp_cell._PARETO_LAST_INVOKED:
-        ledger_batch.extend(_make_session_ledger_records(
-            "pareto_radar", effective=bool(pareto_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
-            detail={"package": "fractalpus.vitals", "chars": len(pareto_hint), "elapsed_ms": round((time.perf_counter() - t_pr0) * 1000.0, 3)},
-        ))
-    autopilot_hint = build_autopilot_readiness_hint(ws_root)
-    if pareto_hint and autopilot_hint:
-        header_bits.append(f"{pareto_hint} | {autopilot_hint}")
-    elif pareto_hint:
-        header_bits.append(pareto_hint)
-    elif autopilot_hint:
-        header_bits.append(autopilot_hint)
+        ghost_hands_hint = build_ghost_hands_readiness_hint(ws_root)
+        if ghost_hands_hint:
+            header_bits.append(ghost_hands_hint)
 
-    t_ep0 = time.perf_counter()
-    epistemic_hint = build_epistemic_turn0_hint(ws_root, budget_ms=10.0, scan_tablets=True)
-    if os.environ.get("FRACTALPUS_DISABLE_EPISTEMIC_HINT") != "1":
-        ledger_batch.extend(_make_session_ledger_records(
-            "epistemic", effective=bool(epistemic_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
-            detail={"chars": len(epistemic_hint), "elapsed_ms": round((time.perf_counter() - t_ep0) * 1000.0, 3)},
-        ))
-    if epistemic_hint:
-        header_bits.append(epistemic_hint)
+        t_pr0 = time.perf_counter()
+        pareto_hint = build_pareto_radar_hint(ws_root)
+        if _pcp_cell._PARETO_LAST_INVOKED:
+            ledger_batch.extend(_make_session_ledger_records(
+                "pareto_radar", effective=bool(pareto_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
+                detail={"package": "fractalpus.vitals", "chars": len(pareto_hint), "elapsed_ms": round((time.perf_counter() - t_pr0) * 1000.0, 3)},
+            ))
+        autopilot_hint = build_autopilot_readiness_hint(ws_root)
+        if pareto_hint and autopilot_hint:
+            header_bits.append(f"{pareto_hint} | {autopilot_hint}")
+        elif pareto_hint:
+            header_bits.append(pareto_hint)
+        elif autopilot_hint:
+            header_bits.append(autopilot_hint)
 
-    hydration_digest = read_autonomic_hydration_digest(ws_root, budget_ms=20.0)
-    if hydration_digest:
-        header_bits.append(hydration_digest)
+        t_ep0 = time.perf_counter()
+        epistemic_hint = build_epistemic_turn0_hint(ws_root, budget_ms=10.0, scan_tablets=True)
+        if os.environ.get("FRACTALPUS_DISABLE_EPISTEMIC_HINT") != "1":
+            ledger_batch.extend(_make_session_ledger_records(
+                "epistemic", effective=bool(epistemic_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
+                detail={"chars": len(epistemic_hint), "elapsed_ms": round((time.perf_counter() - t_ep0) * 1000.0, 3)},
+            ))
+        if epistemic_hint:
+            header_bits.append(epistemic_hint)
+
+        hydration_digest = read_autonomic_hydration_digest(ws_root, budget_ms=20.0)
+        if hydration_digest:
+            header_bits.append(hydration_digest)
+    elif caller_level == "L2":
+        header_bits.append(
+            "Topology Mandate (L2): L0 -> L1 -> L2 -> Mode A L3 -> /swarm. Delegate via fractalpus bus launch-one --level L3; zero native /swarm at L2."
+        )
+    elif caller_level == "L3":
+        header_bits.append(
+            "Topology Mandate (L3): L0 -> L1 -> L2 -> Mode A L3 -> /swarm. ONLY L3 spawns native /swarm workers (workspace='inherit'); hard L4 ceiling."
+        )
+    else:
+        header_bits.append(
+            "Topology Mandate (worker): Leaf execution under L3; do not spawn L4 or sub-swarms."
+        )
 
     current_path, board_status = pcp_engine.resolve_validated_board_path(ws_root)
     if board_status == "board_path_escapes_workspace":
@@ -552,25 +641,26 @@ def _build_session_injection_with_pending(
             if staleness_banner:
                 body = f"{staleness_banner}\n\n{body}"
 
-    t_pc0 = time.perf_counter()
-    portal_reflex_hint = build_portal_skill_reflex_hint(ws_root, task_context=body)
-    if _pcp_cell._PORTAL_COMPOSER_MOD is not None:
-        ledger_batch.extend(_make_session_ledger_records(
-            "portal_composer", effective=bool(portal_reflex_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
-            detail={"chars": len(portal_reflex_hint), "elapsed_ms": round((time.perf_counter() - t_pc0) * 1000.0, 3)},
-        ))
-    if portal_reflex_hint:
-        header_bits.append(portal_reflex_hint)
+    if is_coordinator:
+        t_pc0 = time.perf_counter()
+        portal_reflex_hint = build_portal_skill_reflex_hint(ws_root, task_context=body)
+        if _pcp_cell._PORTAL_COMPOSER_MOD is not None:
+            ledger_batch.extend(_make_session_ledger_records(
+                "portal_composer", effective=bool(portal_reflex_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
+                detail={"chars": len(portal_reflex_hint), "elapsed_ms": round((time.perf_counter() - t_pc0) * 1000.0, 3)},
+            ))
+        if portal_reflex_hint:
+            header_bits.append(portal_reflex_hint)
 
-    t_hr0 = time.perf_counter()
-    hipporag_hint = build_hipporag_preflight_hint(ws_root, task_context=body, budget_ms=15.0)
-    if _pcp_cell._HIPPORAG_LAST_INVOKED:
-        ledger_batch.extend(_make_session_ledger_records(
-            "hipporag_scars", effective=bool(hipporag_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
-            kind="memory_organ", detail={"chars": len(hipporag_hint), "elapsed_ms": round((time.perf_counter() - t_hr0) * 1000.0, 3)},
-        ))
-    if hipporag_hint:
-        header_bits.append(hipporag_hint)
+        t_hr0 = time.perf_counter()
+        hipporag_hint = build_hipporag_preflight_hint(ws_root, task_context=body, budget_ms=15.0)
+        if _pcp_cell._HIPPORAG_LAST_INVOKED:
+            ledger_batch.extend(_make_session_ledger_records(
+                "hipporag_scars", effective=bool(hipporag_hint), execution_id=ss_exec_id, now_iso=ss_now_iso,
+                kind="memory_organ", detail={"chars": len(hipporag_hint), "elapsed_ms": round((time.perf_counter() - t_hr0) * 1000.0, 3)},
+            ))
+        if hipporag_hint:
+            header_bits.append(hipporag_hint)
 
     if not body and not (ws_root / ".ops" / "bus_inbox").is_dir() and not (ws_root / ".ops" / "bus_watches.json").is_file() and not (ws_root / ".ops" / "skills_mesh_index.json").is_file():
         return {}, pending_inbox_writes
@@ -693,7 +783,7 @@ def _build_session_injection_with_pending(
 
     # F-1 / F-9: Active bus watches re-arming & §5 fast watch recovery
     watches_path = ws_root / ".ops" / "bus_watches.json"
-    if watches_path.is_file():
+    if caller_level != "worker" and watches_path.is_file():
         try:
             obs_mod = _load_script_module("org_bus_supervisor")
             restore_fn = getattr(obs_mod, "restore_persisted_watches", None)
@@ -741,117 +831,118 @@ def _build_session_injection_with_pending(
         except Exception as exc:  # noqa: BLE001
             _record_degraded_organ("bus_watches", exc, context="read_watches", ops_dir=ops_dir)
 
-    # F-1 / F-9: Compact 1-line capability/config-skew & SmartScript hint (degrades cleanly)
-    try:
-        if org_vitals is not None and hasattr(org_vitals, "format_compact_hint"):
-            hint = str(org_vitals.format_compact_hint(ws_root) or "").strip()
-            if hint:
-                header_bits.append(hint)
-    except Exception as exc:  # noqa: BLE001
-        _record_degraded_organ("org_vitals", exc, context="format_compact_hint", ops_dir=ops_dir)
-
-    # Action-time capability & SmartScript index (fail-soft if unavailable)
-    try:
-        from fractalpus import capability_discovery as _cap_discovery
-
+    if is_coordinator:
+        # F-1 / F-9: Compact 1-line capability/config-skew & SmartScript hint (degrades cleanly)
         try:
-            _cap_index = _cap_discovery.build_action_time_capability_index(
-                ws_root,
-                task_context=body,
-            )
-        except TypeError:
-            _cap_index = _cap_discovery.build_action_time_capability_index(ws_root)
+            if org_vitals is not None and hasattr(org_vitals, "format_compact_hint"):
+                hint = str(org_vitals.format_compact_hint(ws_root) or "").strip()
+                if hint:
+                    header_bits.append(hint)
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("org_vitals", exc, context="format_compact_hint", ops_dir=ops_dir)
 
-        if isinstance(_cap_index, dict):
-            _prompt_block = str(_cap_index.get("prompt_block") or "").strip()
-            if _prompt_block:
-                header_bits.append(_prompt_block)
-            else:
-                _hints = _cap_index.get("decision_hints")
-                _hint_parts: list[str] = []
-                if isinstance(_hints, list):
-                    _hint_parts = [str(h).strip() for h in _hints if str(h).strip()]
-                if not _hint_parts:
-                    _scripts = _cap_index.get("smartscripts")
-                    if isinstance(_scripts, list) and _scripts:
-                        _enabled = [
-                            str(s.get("skill_id"))
-                            for s in _scripts
-                            if isinstance(s, dict) and s.get("enabled") and not s.get("degraded") and s.get("skill_id")
-                        ]
-                        if _enabled:
-                            _hint_parts.append(f"SmartScripts({len(_enabled)}): {', '.join(_enabled[:5])}")
-                    _caps = _cap_index.get("capabilities")
-                    if isinstance(_caps, dict) and _caps:
-                        _enabled_caps = sorted(str(k) for k, v in _caps.items() if v)
-                        if _enabled_caps:
-                            _hint_parts.append(f"Capabilities: {', '.join(_enabled_caps[:6])}")
-                if _hint_parts:
-                    header_bits.append("[CAPABILITY INDEX] " + " | ".join(_hint_parts))
-    except Exception as exc:  # noqa: BLE001
-        _record_degraded_organ("capability_discovery", exc, context="session_start", ops_dir=ops_dir)
-
-    # Skills Reflex Mesh autonomic dispatch (fail-open, <5ms fast-path skip when unindexed)
-    try:
-        _sm_ctx = _dispatch_skills_mesh_session_start(
-            ws_root,
-            cid=cid,
-            harness=harness,
-            event_type=event_type,
-            body=body,
-        )
-        if _sm_ctx:
-            header_bits.append(_sm_ctx)
-    except Exception as exc:  # noqa: BLE001
-        _record_degraded_organ("skills_mesh_dispatcher", exc, context="session_start", ops_dir=ops_dir)
-
-    # Codex registers hooks/session_start_consent_and_memory.py directly in .codex/hooks.json;
-    # avoid double-dispatching recall, context, and ledger receipts on Codex.
-    if harness != "codex":
+        # Action-time capability & SmartScript index (fail-soft if unavailable)
         try:
-            _cm_ctx = _dispatch_optional_consent_and_memory(
+            from fractalpus import capability_discovery as _cap_discovery
+
+            try:
+                _cap_index = _cap_discovery.build_action_time_capability_index(
+                    ws_root,
+                    task_context=body,
+                )
+            except TypeError:
+                _cap_index = _cap_discovery.build_action_time_capability_index(ws_root)
+
+            if isinstance(_cap_index, dict):
+                _prompt_block = str(_cap_index.get("prompt_block") or "").strip()
+                if _prompt_block:
+                    header_bits.append(_prompt_block)
+                else:
+                    _hints = _cap_index.get("decision_hints")
+                    _hint_parts: list[str] = []
+                    if isinstance(_hints, list):
+                        _hint_parts = [str(h).strip() for h in _hints if str(h).strip()]
+                    if not _hint_parts:
+                        _scripts = _cap_index.get("smartscripts")
+                        if isinstance(_scripts, list) and _scripts:
+                            _enabled = [
+                                str(s.get("skill_id"))
+                                for s in _scripts
+                                if isinstance(s, dict) and s.get("enabled") and not s.get("degraded") and s.get("skill_id")
+                            ]
+                            if _enabled:
+                                _hint_parts.append(f"SmartScripts({len(_enabled)}): {', '.join(_enabled[:5])}")
+                        _caps = _cap_index.get("capabilities")
+                        if isinstance(_caps, dict) and _caps:
+                            _enabled_caps = sorted(str(k) for k, v in _caps.items() if v)
+                            if _enabled_caps:
+                                _hint_parts.append(f"Capabilities: {', '.join(_enabled_caps[:6])}")
+                    if _hint_parts:
+                        header_bits.append("[CAPABILITY INDEX] " + " | ".join(_hint_parts))
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("capability_discovery", exc, context="session_start", ops_dir=ops_dir)
+
+        # Skills Reflex Mesh autonomic dispatch (fail-open, <5ms fast-path skip when unindexed)
+        try:
+            _sm_ctx = _dispatch_skills_mesh_session_start(
                 ws_root,
                 cid=cid,
-                trigger=event_type,
-                task_context=body,
-                ops_dir=ops_dir,
-                cfg=cfg,
-                record_ledger=False,
-                ledger_collector=ledger_batch,
-                execution_id=ss_exec_id,
-                now_iso=ss_now_iso,
+                harness=harness,
+                event_type=event_type,
+                body=body,
             )
-            if _cm_ctx:
-                header_bits.append(_cm_ctx)
+            if _sm_ctx:
+                header_bits.append(_sm_ctx)
         except Exception as exc:  # noqa: BLE001
-            _record_degraded_organ("session_start_consent_and_memory", exc, context="session_start", ops_dir=ops_dir)
+            _record_degraded_organ("skills_mesh_dispatcher", exc, context="session_start", ops_dir=ops_dir)
 
-    # F-5 / F-17: Bootstrap-to-Official-L0 auto-spawn & archive directive + L0 [RSI-SCORECARD] banner
-    try:
-        resolved_card, card_source, _ = pcp_engine.resolve_shift_card(
-            conversation_id=cid,
-            artifact_dir=artifact_dir,
-            cwd=ws_root,
-        )
-        card_level = (
-            str(resolved_card.get("level") or "").strip().upper()
-            if isinstance(resolved_card, dict)
-            else ""
-        )
-        if card_source == "interactive_default" or card_level == "L0":
-            scorecard_banner = build_rsi_scorecard_banner(ws_root)
-            if scorecard_banner:
-                header_bits.append(scorecard_banner)
-        if card_source == "interactive_default" and not any("[STRATEGIC PORTFOLIO" in b for b in header_bits):
-            header_bits.append(
-                '[BOOTSTRAP-TO-OFFICIAL-L0] Interactive chat has no bus-created L0 shift card. '
-                'Upon receiving a substantive mission from the user: '
-                '(1) immediately say "Got it — spawning an official pinned [L0] to own this mission", '
-                '(2) spawn a real bus-created pinned [L0] via `fractalpus bus launch-one --level L0 ...` carrying the full mission, and '
-                '(3) retire/archive this bootstrap chat after `[HANDOFF_ACK]`.'
+        # Codex registers hooks/session_start_consent_and_memory.py directly in .codex/hooks.json;
+        # avoid double-dispatching recall, context, and ledger receipts on Codex.
+        if harness != "codex":
+            try:
+                _cm_ctx = _dispatch_optional_consent_and_memory(
+                    ws_root,
+                    cid=cid,
+                    trigger=event_type,
+                    task_context=body,
+                    ops_dir=ops_dir,
+                    cfg=cfg,
+                    record_ledger=False,
+                    ledger_collector=ledger_batch,
+                    execution_id=ss_exec_id,
+                    now_iso=ss_now_iso,
+                )
+                if _cm_ctx:
+                    header_bits.append(_cm_ctx)
+            except Exception as exc:  # noqa: BLE001
+                _record_degraded_organ("session_start_consent_and_memory", exc, context="session_start", ops_dir=ops_dir)
+
+        # F-5 / F-17: Bootstrap-to-Official-L0 auto-spawn & archive directive + L0 [RSI-SCORECARD] banner
+        try:
+            resolved_card, card_source, _ = pcp_engine.resolve_shift_card(
+                conversation_id=cid,
+                artifact_dir=artifact_dir,
+                cwd=ws_root,
             )
-    except Exception as exc:  # noqa: BLE001
-        _record_degraded_organ("pcp_shift_card", exc, context="bootstrap_check", ops_dir=ops_dir)
+            card_level = (
+                str(resolved_card.get("level") or "").strip().upper()
+                if isinstance(resolved_card, dict)
+                else ""
+            )
+            if card_source == "interactive_default" or card_level == "L0":
+                scorecard_banner = build_rsi_scorecard_banner(ws_root)
+                if scorecard_banner:
+                    header_bits.append(scorecard_banner)
+            if card_source == "interactive_default" and not any("[STRATEGIC PORTFOLIO" in b for b in header_bits):
+                header_bits.append(
+                    '[BOOTSTRAP-TO-OFFICIAL-L0] Interactive chat has no bus-created L0 shift card. '
+                    'Upon receiving a substantive mission from the user: '
+                    '(1) immediately say "Got it — spawning an official pinned [L0] to own this mission", '
+                    '(2) spawn a real bus-created pinned [L0] via `fractalpus bus launch-one --level L0 ...` carrying the full mission, and '
+                    '(3) retire/archive this bootstrap chat after `[HANDOFF_ACK]`.'
+                )
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("pcp_shift_card", exc, context="bootstrap_check", ops_dir=ops_dir)
 
     msg = ("\n".join(header_bits) + "\n\n" + body) if body else "\n".join(header_bits)
     ss_elapsed_ms = round((time.perf_counter() - t_ss0) * 1000.0, 3)

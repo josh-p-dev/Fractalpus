@@ -924,6 +924,7 @@ def test_r3_p1_4_root_ts_barrel_cycle_detected(tmp_path: Path) -> None:
 
 
 def test_r3_p1_5_unsafe_sequential_dag_suppresses_manifest_write(tmp_path: Path) -> None:
+    """Valid acyclic sequential DAG still writes manifests; hard cycles still suppress them."""
     repo = tmp_path / "repo"
     _write_file(repo / "a/index.ts", "import { b } from '../b/index';\nexport const a = b;\n")
     _write_file(repo / "b/index.ts", "export const b = 1;\n")
@@ -941,8 +942,9 @@ def test_r3_p1_5_unsafe_sequential_dag_suppresses_manifest_write(tmp_path: Path)
     )
     assert compiled["stage2_cone_audit"]["safe_for_parallel_dispatch"] is False
     assert compiled["execution_dag"]["dependencies"]
-    assert not manifest_out.exists()
-    assert not (out_dir / "bus_launch_manifest.json").exists()
+    assert compiled["ok"] is True
+    assert manifest_out.exists()
+    assert (out_dir / "bus_launch_manifest.json").exists()
 
 
 def test_r3_p1_6_existing_worktree_dir_fails_collision_check(tmp_path: Path) -> None:

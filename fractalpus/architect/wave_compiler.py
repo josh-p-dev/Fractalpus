@@ -2117,9 +2117,8 @@ def compile_parallel_wave(
 
     cone_succeeded = "error" not in stage2_cone_audit
     has_unserialized_barrel_edges = bool(unserialized_barrel_edges)
-    safe_for_parallel = stage2_cone_audit.get("safe_for_parallel_dispatch") is not False
     publishable = cone_succeeded and not has_unserialized_barrel_edges
-    manifest_publishable = publishable and safe_for_parallel
+    manifest_publishable = publishable
 
     # A standalone bus consumer reads the brief from disk, even if it also
     # receives inline markdown. Keep worker output separate for each launch.

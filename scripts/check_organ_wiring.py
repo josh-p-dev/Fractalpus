@@ -76,11 +76,11 @@ _LEDGER_CALL_NAMES = frozenset(
         "record_capability_event",
     }
 )
-_KNOWN_LIVE_ENTRYPOINTS = frozenset(
+_RUNTIME_AUTONOMIC_ENTRYPOINTS = frozenset(
     {
-        "fractalpus/cli.py",
-        "fractalpus/commands/__init__.py",
         "fractalpus/bus/__init__.py",
+        "fractalpus/bus/launch.py",
+        "fractalpus/bus/retire.py",
         "fractalpus/mcp_server/server.py",
         "fractalpus/mcp_server/tools.py",
         "fractalpus/autopilot/__init__.py",
@@ -91,14 +91,62 @@ _KNOWN_LIVE_ENTRYPOINTS = frozenset(
         "fractalpus/consolidation/sleep_engine.py",
         "fractalpus/octopus_bootstrap/__init__.py",
         "fractalpus/octopus_bootstrap/day0.py",
-        "scripts/fractalpus_cli.py",
         "scripts/org_bus.py",
-        "scripts/init_org.py",
-        "scripts/upgrade.py",
-        "scripts/anti_theater_guard.py",
-        "scripts/check_organ_wiring.py",
     }
 )
+_CLI_PASSIVE_ENTRYPOINTS = frozenset(
+    {
+        "fractalpus/cli.py",
+        "fractalpus/commands/__init__.py",
+        "scripts/fractalpus_cli.py",
+    }
+)
+_AUTONOMIC_ORGAN_PREFIXES: tuple[str, ...] = (
+    "fractalpus/metacognition/",
+    "fractalpus/reopen_radar/",
+    "fractalpus/context_membrane/",
+    "fractalpus/evals/",
+    "fractalpus/eval/",
+    "fractalpus/faculty_formation/",
+    "fractalpus/specialization/",
+    "fractalpus/routing/",
+    "fractalpus/rsi/",
+    "fractalpus/planner_council/",
+    "fractalpus/smartscripts_hunter/",
+)
+_KNOWN_LIVE_ENTRYPOINTS = (
+    _RUNTIME_AUTONOMIC_ENTRYPOINTS
+    | _CLI_PASSIVE_ENTRYPOINTS
+    | frozenset(
+        {
+            "scripts/init_org.py",
+            "scripts/upgrade.py",
+            "scripts/anti_theater_guard.py",
+            "scripts/check_organ_wiring.py",
+        }
+    )
+)
+
+
+def _is_autonomic_organ_path(rel_path: str) -> bool:
+    norm = _norm_path(rel_path)
+    return any(norm.startswith(prefix) for prefix in _AUTONOMIC_ORGAN_PREFIXES)
+
+
+def _is_runtime_autonomic_entrypoint(
+    mod_id: str,
+    rel_paths: dict[str, str],
+    active_hooks: set[str],
+) -> bool:
+    rel = _norm_path(rel_paths.get(mod_id, ""))
+    if not rel:
+        return False
+    return (
+        rel in active_hooks
+        or rel.startswith("hooks/")
+        or rel in _RUNTIME_AUTONOMIC_ENTRYPOINTS
+        or rel.startswith("fractalpus/autopilot/")
+    )
 
 
 def _norm_path(raw: str) -> str:
@@ -1198,6 +1246,7 @@ def _build_python_graph(
 
     return {
         "py_organs": py_organs,
+        "active_hooks": active_hooks,
         "entrypoint_roots": entrypoint_roots,
         "reachable_from": {k: sorted(v) for k, v in reachable_from.items()},
         "reverse_consumers": reverse_consumers,
@@ -1671,6 +1720,7 @@ def audit_organ_wiring(
         if (target_hint is None or target_hint)
         else {
             "py_organs": {},
+            "active_hooks": set(),
             "entrypoint_roots": set(),
             "reachable_from": {},
             "reverse_consumers": defaultdict(set),
@@ -1831,6 +1881,33 @@ def audit_organ_wiring(
                     "remediation": "Consume its return value or alter downstream state at a real live callsite.",
                 }
             )
+        elif mode == "diff_gate" and _is_autonomic_organ_path(rel):
+            active_hooks = py_graph.get("active_hooks", set())
+            rel_paths_map = py_graph.get("rel_paths", {})
+            runtime_roots = [
+                ep
+                for ep in entrypoints
+                if _is_runtime_autonomic_entrypoint(ep, rel_paths_map, active_hooks)
+            ]
+            if not runtime_roots:
+                findings.append(
+                    {
+                        "rule": "autonomic_cli_only_shelfware",
+                        "file": rel,
+                        "line": 1,
+                        "organ_id": mod_id,
+                        "classification": "INTEGRATION_GAP",
+                        "message": (
+                            f"Autonomic organ {mod_id!r} is only reachable from passive CLI entrypoints "
+                            f"({entrypoints}) with zero runtime hooks/bus/autopilot callers."
+                        ),
+                        "remediation": (
+                            "Wire into a runtime autonomic entrypoint (hooks/*.py, fractalpus/bus, "
+                            "fractalpus/autopilot/*, mcp_server, consolidation, supervisor, or bootstrap), "
+                            "or add an explicit # wiring-exempt: reason=... expiry=YYYY-MM-DD comment."
+                        ),
+                    }
+                )
 
         # RULE 3: Newly added organs require a live-entrypoint behavioral test.
         if mode == "diff_gate" and changed_status.get(rel) == "A" and wired:

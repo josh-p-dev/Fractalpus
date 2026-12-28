@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import pytest
 
 from fractalpus.benchmarks.blood_control_crates_parity import (
@@ -82,7 +83,7 @@ def test_sw06_paired_python_vs_blood_control_crates_parity(tmp_path: Path) -> No
     assert report["all_passed"] is True, f"SW06 parity failures: {failures}"
 
     for r in report["reports"]:
-        assert len(r["binary_sha256"]) == 64
+        assert re.fullmatch(r"[0-9a-f]{64}", r["binary_sha256"])
         assert r["binary_bytes"] > 0
         assert r["blood_cli_latency"]["samples"] == 3
         assert r["blood_cli_latency"]["p50_ms"] > 0.0

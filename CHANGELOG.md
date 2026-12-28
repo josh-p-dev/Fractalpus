@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.3.1] - 2026-12-28
+
+Immutable append-only SemVer patch release **Fractalpus v5.3.1 — "The Autonomic Brain, Zero-Shadow Specialization & Full-Organism Uncorking"**.
+
+> **Release Note:** Tag `v5.3.0` never published a GitHub Release due to concurrent `Core Python Modules` (`960 -> 962`) living-docs drift during the PR `#3517` merge window. **`v5.3.1` is the first published `v5.3.x` release**, consolidating all `v5.3.0` Rev-76..82 upgrades plus latest `main` merges (`SW-04`, `W0-03`, and synced living docs).
+
+### Added & Synced (Since v5.3.0)
+- **Synced Living Docs & Release Parity:** Regenerated all living documentation headers, badges, wheel URLs, module metrics, and CLI command tables for `v5.3.1` (`check_release_parity.py --dry-run` 100% green).
+
 ## [5.3.0] - 2026-12-28
 
 Minor release **Fractalpus v5.3.0 — "The Autonomic Brain, Zero-Shadow Specialization & Full-Organism Uncorking"**.

@@ -8,7 +8,8 @@ Project-agnostic (zero hardcoded repository paths or domain strings):
   3. Preserves rollout persistence by default (`--ephemeral` OFF) so Astra's internal
      subagents can fork cleanly without `no rollout found` errors.
   4. Enforces approved model policy (`gpt-6.3-astra`), mutually exclusive `review`
-     selectors, and project-declared `forbidden_path_patterns` from `<repo>/.ops/ORG_CONFIG.json`.
+     selectors, and project-declared `forbidden_path_patterns` from `<repo>/.ops/fractalpus.json`
+     (with legacy `.ops/ORG_CONFIG.json` compatibility).
   5. Writes `-o` to a sibling temp file and publishes atomically to `--output` ONLY
      after `exit_code == 0` so failed/timed-out runs never overwrite clean reports.
 """
@@ -96,6 +97,39 @@ pcp_engine = _try_load_sibling_module("pcp_engine")
 jev_gates = _try_load_sibling_module("jev_gates")
 astra_scar_harvester = _try_load_sibling_module("scar_harvester")
 
+def _resolve_target_model_and_effort(cwd: Path, policy_root: Path) -> tuple[str, str]:
+    """Resolve peer_sniper model & effort using layered config_loader precedence (respects FRACTALPUS_MODEL_LOCK & env overrides).
+
+    Allowlist validation remains anchored to trusted ``policy_root``.
+    """
+    policy_cfg = config_loader.load_config(policy_root)
+    policy_models = policy_cfg.get("models") if isinstance(policy_cfg.get("models"), dict) else {}
+    target_cfg = config_loader.load_config(cwd)
+    target_models = target_cfg.get("models") if isinstance(target_cfg.get("models"), dict) else {}
+    locked = config_loader._is_model_lock_active(policy_cfg) or config_loader._is_model_lock_active(target_cfg)
+
+    env_model = os.environ.get("FRACTALPUS_MODEL_PEER_SNIPER", "").strip()
+    if env_model:
+        model = env_model
+    elif locked:
+        model = config_loader.resolve_model("peer_sniper", cwd=policy_root)
+    elif (cwd / ".ops" / "fractalpus.json").is_file():
+        model = str(target_models.get("peer_sniper") or config_loader.resolve_model("peer_sniper", cwd=policy_root)).strip()
+    else:
+        model = config_loader.resolve_model("peer_sniper", cwd=policy_root)
+
+    env_effort = os.environ.get("FRACTALPUS_PEER_SNIPER_EFFORT", "").strip()
+    if env_effort:
+        effort = env_effort
+    elif locked:
+        effort = str(policy_models.get("peer_sniper_effort") or "xhigh").strip()
+    elif (cwd / ".ops" / "fractalpus.json").is_file():
+        effort = str(target_models.get("peer_sniper_effort") or policy_models.get("peer_sniper_effort") or "xhigh").strip()
+    else:
+        effort = str(policy_models.get("peer_sniper_effort") or "xhigh").strip()
+    return model, effort
+
+
 DEFAULT_MODEL = config_loader.resolve_model("peer_sniper", cwd=_DEFAULT_POLICY_ROOT)
 DEFAULT_EFFORT = str(
     (config_loader.load_config(_DEFAULT_POLICY_ROOT).get("models") or {}).get("peer_sniper_effort") or "xhigh"
@@ -133,7 +167,17 @@ class PortableAstraReceipt:
 
 def load_forbidden_patterns(cwd: Path, *, policy_root: Path | None = None) -> list[re.Pattern[str]]:
     eff_policy_root = (policy_root or _DEFAULT_POLICY_ROOT).resolve()
-    return config_loader.resolve_forbidden_patterns(eff_policy_root)
+    patterns = list(config_loader.resolve_forbidden_patterns(eff_policy_root))
+    seen = {pat.pattern for pat in patterns}
+    eff_cwd = cwd.resolve()
+    if eff_cwd != eff_policy_root and (
+        (eff_cwd / ".ops" / "fractalpus.json").is_file() or (eff_cwd / ".ops" / "ORG_CONFIG.json").is_file()
+    ):
+        for pat in config_loader.resolve_forbidden_patterns(eff_cwd):
+            if pat.pattern not in seen:
+                patterns.append(pat)
+                seen.add(pat.pattern)
+    return patterns
 
 
 def validate_forbidden(text: str, paths: Sequence[Path], patterns: Sequence[re.Pattern[str]]) -> None:
@@ -1027,10 +1071,48 @@ def main(argv_in: Sequence[str] | None = None) -> int:
 
     cwd = (args.cwd or Path.cwd()).resolve()
     policy_root = args.policy_root.resolve() if args.policy_root else _DEFAULT_POLICY_ROOT
+    default_model, default_effort = _resolve_target_model_and_effort(cwd, policy_root)
     if not args.model:
-        args.model = config_loader.resolve_model("peer_sniper", cwd=policy_root)
+        args.model = default_model
     if not args.effort:
-        args.effort = str((config_loader.load_config(policy_root).get("models") or {}).get("peer_sniper_effort") or DEFAULT_EFFORT)
+        args.effort = default_effort
+    allowed_models = config_loader.resolve_allowed_peer_sniper_models(cwd=policy_root)
+    if args.model not in allowed_models:
+        receipt = PortableAstraReceipt(
+            mode=args.mode,
+            model=args.model,
+            effort=args.effort,
+            codex_exe=str(args.codex_exe or ""),
+            cwd=str(cwd),
+            exit_code=2,
+            elapsed_s=0.0,
+            session_id=None,
+            output_path=str(args.output) if args.output else None,
+            output_bytes=0,
+            output_sha256=None,
+            log_path=str(args.log) if args.log else None,
+            argv=[],
+            error=f"unsupported_model:{args.model!r} not in approved allowlist {sorted(allowed_models)}",
+        )
+        return _write_meta_and_print(receipt, args.meta_json, summary=args.summary)
+    if args.effort not in VALID_EFFORTS:
+        receipt = PortableAstraReceipt(
+            mode=args.mode,
+            model=args.model,
+            effort=args.effort,
+            codex_exe=str(args.codex_exe or ""),
+            cwd=str(cwd),
+            exit_code=2,
+            elapsed_s=0.0,
+            session_id=None,
+            output_path=str(args.output) if args.output else None,
+            output_bytes=0,
+            output_sha256=None,
+            log_path=str(args.log) if args.log else None,
+            argv=[],
+            error=f"unsupported_effort:{args.effort!r} not in allowed efforts {VALID_EFFORTS}",
+        )
+        return _write_meta_and_print(receipt, args.meta_json, summary=args.summary)
     caller_prompt = _load_prompt(args)
     if args.mode in ("audit", "challenger") and not caller_prompt.strip():
         if args.review_base:

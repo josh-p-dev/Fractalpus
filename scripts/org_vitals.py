@@ -257,6 +257,12 @@ from fractalpus.vitals.reporting import (
 from fractalpus.vitals.runner import (
     run_vitals,
 )
+from fractalpus.vitals.scoreboard_publisher import (
+    publish_scoreboard,
+)
+from fractalpus.vitals.foom_receipt_compiler import (
+    compile_foom_receipt,
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -386,6 +392,47 @@ def _build_parser() -> argparse.ArgumentParser:
         default=2,
         help="Minimum recurrence count for REPEATED_FAILURE_FAMILY (default: 2).",
     )
+    parser.add_argument(
+        "--publish-scoreboard",
+        action="store_true",
+        help="Regenerate live .ops/SCOREBOARD.md from real .ops/ ledgers.",
+    )
+    parser.add_argument(
+        "--scoreboard-out",
+        default=None,
+        metavar="PATH",
+        help="Override output path for --publish-scoreboard (default: <repo>/.ops/SCOREBOARD.md).",
+    )
+    parser.add_argument(
+        "--compile-foom-receipt",
+        action="store_true",
+        help="Compile honest FOOM_RECEIPT.md and foom_scorecard.html from real .ops/ ledgers.",
+    )
+    parser.add_argument(
+        "--foom-md-out",
+        default=None,
+        metavar="PATH",
+        help="Override output path for FOOM_RECEIPT.md (default: <repo>/.ops/FOOM_RECEIPT.md).",
+    )
+    parser.add_argument(
+        "--foom-html-out",
+        default=None,
+        metavar="PATH",
+        help="Override output path for foom_scorecard.html (default: <repo>/.ops/foom_scorecard.html).",
+    )
+    parser.add_argument(
+        "--foom-receipt",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="Sealed receipt JSON path to verify fail-closed during --compile-foom-receipt (repeatable).",
+    )
+    parser.add_argument(
+        "--expected-head-sha",
+        default=None,
+        metavar="SHA",
+        help="Expected HEAD SHA for scoreboard metadata and fail-closed FOOM receipt verification.",
+    )
     return parser
 
 
@@ -414,6 +461,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         fast_local_only=False,
         plugins_dir=args.plugins_dir,
     )
+
+    if args.publish_scoreboard:
+        scoreboard_res = publish_scoreboard(
+            repo_root=args.repo_root,
+            out_path=args.scoreboard_out,
+            head_sha=args.expected_head_sha,
+        )
+        report["scoreboard"] = scoreboard_res
+
+    if args.compile_foom_receipt:
+        try:
+            foom_res = compile_foom_receipt(
+                repo_root=args.repo_root,
+                out_md=args.foom_md_out,
+                out_html=args.foom_html_out,
+                receipt_paths=args.foom_receipt,
+                expected_head_sha=args.expected_head_sha,
+            )
+        except ValueError as exc:
+            print(
+                f"org_vitals: error: FOOM receipt compilation rejected: {exc}",
+                file=sys.stderr,
+            )
+            return 2
+        report["foom_receipt"] = foom_res
 
     if args.check_board:
         drift = check_board_drift(args.repo_root or Path.cwd(), run_audit=True)

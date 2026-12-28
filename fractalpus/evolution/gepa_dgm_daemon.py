@@ -1281,9 +1281,9 @@ def run_evolution_daemon(config: EvolutionDaemonConfig) -> EvolutionDaemonReport
         execution_id=config.execution_id, emit_ledger=config.emit_ledger, dry_run=config.dry_run,
     )
     state_dir.mkdir(parents=True, exist_ok=True)
-    # Isolate live GEPA archive & negative ledger from dry-run writes so dry-run
-    # rejections/auto-reverts can never blacklist or suppress subsequent live runs.
-    gepa_work_dir = state_dir if config.dry_run else (state_dir / "live")
+    # Isolate dry-run GEPA archive & negative ledger under state_dir/dry_run so
+    # dry-run writes can never blacklist or suppress canonical live runs in state_dir.
+    gepa_work_dir = (state_dir / "dry_run") if config.dry_run else state_dir
     gepa_work_dir.mkdir(parents=True, exist_ok=True)
     jev_receipts_path = state_dir / "jev_receipts.jsonl"
     negative_ledger_path = gepa_work_dir / "negative_ledger.jsonl"

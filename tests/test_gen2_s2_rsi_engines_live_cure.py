@@ -1556,7 +1556,8 @@ def test_r3_p1_4_immutable_rail_block_persists_to_negative_ledger_not_archive_du
     assert report.rejected_count == 1
     assert report.receipts[0].verdict == "REJECT"
 
-    neg_entries = read_jsonl_safe(state_dir / "negative_ledger.jsonl")
+    dry_neg_path = state_dir / "dry_run" / "negative_ledger.jsonl"
+    neg_entries = read_jsonl_safe(dry_neg_path)
     assert any(
         e.get("patch_sha256") == blocked_sha
         and e.get("violation_type") == "immutable_rail_violation"
@@ -1589,7 +1590,7 @@ def test_r3_p1_4_immutable_rail_block_persists_to_negative_ledger_not_archive_du
     dup_run2 = run_evolution_daemon(dup_cfg)
     assert dup_run2.receipts[0].reason == "archive_duplicate_skip"
 
-    neg_after = read_jsonl_safe(state_dir / "negative_ledger.jsonl")
+    neg_after = read_jsonl_safe(dry_neg_path)
     assert all(e.get("patch_sha256") != dup_prop.patch_sha256 for e in neg_after)
 
 
@@ -1828,7 +1829,7 @@ def test_r4_p1_2_daemon_retry_eligibility_scoped_by_target_path(
 
     run_gepa_evolve_loop(
         GepaEvolveConfig(
-            work_dir=state_dir,
+            work_dir=state_dir / "dry_run",
             repo_root=tmp_path,
             generations=2,
             no_jev=True,

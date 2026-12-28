@@ -1258,16 +1258,16 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
         if safety_deny is None or not _extract_inbox_conv_id(payload, event):
             native_resp = try_native_pre_tool_use_handoff(payload, event=event, drain_inbox=False)
             if native_resp is not None:
-                certified_s0 = id(native_resp) in _VERIFIED_NATIVE_RESP_IDS
                 _VERIFIED_NATIVE_RESP_IDS.discard(id(native_resp))
                 if _is_deny_response(native_resp):
                     return _sanitize_pre_tool_use_response(native_resp, event.harness)
                 if safety_deny is not None:
                     return _sanitize_pre_tool_use_response(safety_deny, event.harness)
-                if not certified_s0 or _get_native_cutover().is_double_check_s0_enabled():
-                    stale_deny = _run_shift_staleness_pre_tool_use(payload)
-                    if stale_deny is not None:
-                        return _sanitize_pre_tool_use_response(stale_deny, event.harness)
+                # Always run canonical Python staleness enforcement before every allow return
+                # so certified native responses never bypass shift-rotation/UNKNOWN rails.
+                stale_deny = _run_shift_staleness_pre_tool_use(payload)
+                if stale_deny is not None:
+                    return _sanitize_pre_tool_use_response(stale_deny, event.harness)
                 auto_res = _run_post_native_autonomic_guards(payload, event, include_smartscript=True)
                 if _is_deny_response(auto_res):
                     return _sanitize_pre_tool_use_response(auto_res, event.harness)

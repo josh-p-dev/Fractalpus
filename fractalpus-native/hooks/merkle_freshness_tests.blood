@@ -1,0 +1,118 @@
+namespace fractalpus_hooks
+
+priv struct MkCliCapture {
+    rc: u8,
+    out: str,
+}
+
+priv fn mk_test_run_cli(args: [str], stdin_json: str) -> MkCliCapture needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(stdin_json)
+        let rc = run_merkle_check_cli(args)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        MkCliCapture { rc: rc, out: out }
+    }
+}
+
+test "merkle_freshness: FIPS-180-4 SHA-256 vectors" {
+    assert mk_sha256_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert mk_sha256_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert mk_sha256_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "merkle_freshness: fresh bundle, array and object manifests, and deterministic root" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.write_text("/repo/src/a.txt", "alpha-v1\n")?
+        std.sys.write_text("/repo/src/b.txt", "beta-v1\n")?
+        let ha = mk_sha256_str("alpha-v1\n")
+        let hb = mk_sha256_str("beta-v1\n")
+
+        // Array manifest in reverse order must yield the same deterministic Merkle root.
+        let arr_manifest = "{\"git_head_sha\":\"abc123\",\"files\":[{\"path\":\"/repo/src/b.txt\",\"sha256\":\"$hb\"},{\"path\":\"/repo/src/a.txt\",\"sha256\":\"$ha\"}]}"
+        let r1 = mk_test_run_cli(["--input-json", arr_manifest], "")
+        assert r1.rc == 0
+        let j1 = parse_json_object_secure(r1.out.trim())?
+        assert map_get_bool(j1, "fresh")
+        assert map_get_str(j1, "code") == "OK"
+        let root1 = map_get_str(j1, "computed_merkle_root")
+        assert root1.len() == 64
+
+        // Object manifest via stdin with matching expected_merkle_root.
+        let obj_manifest = "{\"files\":{\"/repo/src/a.txt\":\"$ha\",\"/repo/src/b.txt\":\"$hb\"},\"expected_merkle_root\":\"$root1\"}"
+        let r2 = mk_test_run_cli([], obj_manifest)
+        assert r2.rc == 0
+        let j2 = parse_json_object_secure(r2.out.trim())?
+        assert map_get_bool(j2, "fresh")
+        assert map_get_str(j2, "code") == "OK"
+        assert map_get_str(j2, "computed_merkle_root") == root1
+    }
+}
+
+test "merkle_freshness: mutated file reports CONTEXT_STALE with exact stale_paths" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/a.txt", "clean")?
+        std.sys.write_text("/repo/b.txt", "original")?
+        let ha = mk_sha256_str("clean")
+        let hb = mk_sha256_str("original")
+        std.sys.write_text("/repo/b.txt", "mutated")?
+
+        let manifest = "{\"files\":[{\"path\":\"/repo/a.txt\",\"sha256\":\"$ha\"},{\"path\":\"/repo/b.txt\",\"sha256\":\"$hb\"}]}"
+        let res = mk_test_run_cli(["--input-json", manifest], "")
+        assert res.rc == 1
+        let j = parse_json_object_secure(res.out.trim())?
+        assert !map_get_bool(j, "fresh")
+        assert map_get_str(j, "code") == "CONTEXT_STALE"
+        assert res.out.contains("\"/repo/b.txt\"")
+        assert !res.out.contains("\"/repo/a.txt\"")
+    }
+}
+
+test "merkle_freshness: missing file reports CONTEXT_STALE with exact missing_paths" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/a.txt", "present")?
+        let ha = mk_sha256_str("present")
+
+        let manifest = "{\"files\":[{\"path\":\"/repo/a.txt\",\"sha256\":\"$ha\"},{\"path\":\"/repo/missing.txt\",\"sha256\":\"ffffffff\"}]}"
+        let res = mk_test_run_cli(["--input-json", manifest], "")
+        assert res.rc == 1
+        let j = parse_json_object_secure(res.out.trim())?
+        assert !map_get_bool(j, "fresh")
+        assert map_get_str(j, "code") == "CONTEXT_STALE"
+        assert res.out.contains("\"missing_paths\":[\"/repo/missing.txt\"]")
+    }
+}
+
+test "merkle_freshness: wrong expected_merkle_root reports CONTEXT_STALE" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/a.txt", "hello")?
+        let ha = mk_sha256_str("hello")
+        let bad_root = "0000000000000000000000000000000000000000000000000000000000000000"
+
+        let manifest = "{\"files\":[{\"path\":\"/repo/a.txt\",\"sha256\":\"$ha\"}],\"expected_merkle_root\":\"$bad_root\"}"
+        let res = mk_test_run_cli(["--input-json", manifest], "")
+        assert res.rc == 1
+        let j = parse_json_object_secure(res.out.trim())?
+        assert !map_get_bool(j, "fresh")
+        assert map_get_str(j, "code") == "CONTEXT_STALE"
+        assert map_get_str(j, "computed_merkle_root").len() == 64
+    }
+}
+
+test "merkle_freshness: bench emits percentile JSON and exits 0" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let res = mk_test_run_cli(["bench", "--iters", "10"], "")
+        assert res.rc == 0
+        let j = parse_json_object_secure(res.out.trim())?
+        assert map_get_bool(j, "ok")
+        assert map_get_u64(j, "iters") == 10
+        assert res.out.contains("\"total_us\":")
+        assert res.out.contains("\"avg_us\":")
+        assert res.out.contains("\"p50_us\":")
+        assert res.out.contains("\"p95_us\":")
+        assert res.out.contains("\"p99_us\":")
+    }
+}

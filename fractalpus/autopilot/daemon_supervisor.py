@@ -31,6 +31,7 @@ from fractalpus.autopilot.heartbeat_supervisor import (
     resolve_default_shifts_dir,
 )
 from fractalpus.autopilot.merge_train_v2 import MergeTrainDaemonV2
+from fractalpus.autopilot.subsystems import discover_autopilot_subsystems
 from fractalpus.hook_isolation_canary import run_hook_isolation_canary
 from fractalpus.plugin_recovery import backup_path, is_link, plugin_lock, quarantine_and_restore
 from fractalpus.subprocess_utils import WIN32_DETACHED_PROCESS, windows_silent_subprocess_kwargs
@@ -353,8 +354,13 @@ class AutopilotDaemonSupervisor:
         self.stop_path = (
             Path(stop_path) if stop_path else (self.repo_dir / ".ops" / "autopilot_daemon.stop")
         )
+        self._discovered_subsystems: dict[str, dict[str, Any]] = discover_autopilot_subsystems()
+        all_valid_names: tuple[str, ...] = tuple(
+            dict.fromkeys((*SUBSYSTEM_NAMES, *self._discovered_subsystems.keys()))
+        )
+        self._all_subsystem_names: tuple[str, ...] = all_valid_names
         if subsystems is None:
-            self.active_subsystems: tuple[str, ...] = SUBSYSTEM_NAMES
+            self.active_subsystems: tuple[str, ...] = all_valid_names
         else:
             seen: list[str] = []
             unknown: list[str] = []
@@ -362,7 +368,7 @@ class AutopilotDaemonSupervisor:
                 name = str(item).strip()
                 if not name:
                     continue
-                if name not in SUBSYSTEM_NAMES:
+                if name not in all_valid_names:
                     if name not in unknown:
                         unknown.append(name)
                     continue
@@ -371,12 +377,12 @@ class AutopilotDaemonSupervisor:
             if unknown:
                 raise ValueError(
                     f"Unknown autopilot subsystem(s): {', '.join(unknown)}. "
-                    f"Valid subsystems: {', '.join(SUBSYSTEM_NAMES)}."
+                    f"Valid subsystems: {', '.join(all_valid_names)}."
                 )
             if not seen:
                 raise ValueError(
                     f"At least one autopilot subsystem is required. "
-                    f"Valid subsystems: {', '.join(SUBSYSTEM_NAMES)}."
+                    f"Valid subsystems: {', '.join(all_valid_names)}."
                 )
             self.active_subsystems = tuple(seen)
         self.shifts_dir = (
@@ -414,6 +420,8 @@ class AutopilotDaemonSupervisor:
                 clock=self._clock,
             )
         self.cadences: dict[str, float] = dict(DEFAULT_SUBSYSTEM_CADENCES)
+        for _name, _spec in self._discovered_subsystems.items():
+            self.cadences.setdefault(_name, max(0.0, float(_spec["cadence_sec"])))
         if cadences:
             for k, v in cadences.items():
                 if k in self.cadences:
@@ -421,6 +429,11 @@ class AutopilotDaemonSupervisor:
         self.subsystem_timeout_seconds: float = max(0.05, float(subsystem_timeout_seconds))
         self.subsystem_timeouts: dict[str, float] = {
             **DEFAULT_SUBSYSTEM_TIMEOUTS,
+            **{
+                _name: max(0.05, float(_spec["timeout_sec"]))
+                for _name, _spec in self._discovered_subsystems.items()
+                if _name not in DEFAULT_SUBSYSTEM_TIMEOUTS
+            },
             **{k: max(0.05, float(v)) for k, v in (subsystem_timeouts or {}).items()},
         }
         self.subsystem_lease_ttl_seconds: float | None = (
@@ -1071,8 +1084,25 @@ class AutopilotDaemonSupervisor:
             return payload
         return {"status": "ok", "organ": "smartscripts_hunter", "result": res}
 
+    def _wrap_discovered_subsystem(
+        self,
+        name: str,
+        run_fn: Callable[[Path, Mapping[str, Any]], Any],
+    ) -> Callable[..., dict[str, Any]]:
+        def _handler(*, dry_run: bool) -> dict[str, Any]:
+            context: dict[str, Any] = {
+                "dry_run": dry_run,
+                "repo_dir": str(self.repo_dir),
+                "shifts_dir": str(self.shifts_dir),
+                "subsystem": name,
+            }
+            res = run_fn(self.repo_dir, context)
+            return res if isinstance(res, dict) else {"status": "ok", "result": res}
+
+        return _handler
+
     def _subsystem_handlers(self) -> dict[str, Callable[..., dict[str, Any]]]:
-        return {
+        handlers: dict[str, Callable[..., dict[str, Any]]] = {
             "merge_train": self._run_merge_train,
             "heartbeat": self._run_heartbeat,
             "ci_triage": self._run_ci_triage,
@@ -1086,6 +1116,10 @@ class AutopilotDaemonSupervisor:
             "faculty_formation": self._run_faculty_formation,
             "smartscripts_hunter": self._run_smartscripts_hunter,
         }
+        for name, spec in self._discovered_subsystems.items():
+            if name not in handlers:
+                handlers[name] = self._wrap_discovered_subsystem(name, spec["run"])
+        return handlers
 
     def _timeout_for_subsystem(self, name: str) -> float:
         return self.subsystem_timeouts.get(name, self.subsystem_timeout_seconds)
@@ -1596,7 +1630,7 @@ class AutopilotDaemonSupervisor:
                 "--shifts-dir",
                 str(self.shifts_dir),
             ]
-            if self.active_subsystems != SUBSYSTEM_NAMES:
+            if self.active_subsystems != self._all_subsystem_names:
                 cmd.extend(["--subsystems", ",".join(self.active_subsystems)])
             if dry_run:
                 cmd.append("--dry-run")
@@ -1701,7 +1735,7 @@ class AutopilotDaemonSupervisor:
             "last_tick_utc": prev_status.get("last_tick_utc") or now_iso,
             "tick_count": int(prev_status.get("tick_count") or self._tick_count),
             "backpressure": prev_status.get("backpressure") or self.evaluate_backpressure(),
-            "subsystems": prev_status.get("subsystems") or {name: {} for name in SUBSYSTEM_NAMES},
+            "subsystems": prev_status.get("subsystems") or {name: {} for name in self.active_subsystems},
             "last_errors": list(prev_status.get("last_errors") or []),
             "active_subsystems": list(prev_status.get("active_subsystems") or self.active_subsystems),
             "shifts_dir": str(prev_status.get("shifts_dir") or self.shifts_dir),
@@ -1757,7 +1791,7 @@ class AutopilotDaemonSupervisor:
             "last_tick_utc": status_data.get("last_tick_utc"),
             "tick_count": int(status_data.get("tick_count") or 0),
             "backpressure": status_data.get("backpressure") or self.evaluate_backpressure(),
-            "subsystems": status_data.get("subsystems") or {name: {} for name in SUBSYSTEM_NAMES},
+            "subsystems": status_data.get("subsystems") or {name: {} for name in self.active_subsystems},
             "last_errors": list(status_data.get("last_errors") or []),
             "pid_path": str(self.pid_path),
             "status_path": str(self.status_path),
@@ -1802,5 +1836,6 @@ __all__ = [
     "WIN32_CREATE_BREAKAWAY_FROM_JOB",
     "WIN32_CREATE_NEW_PROCESS_GROUP",
     "WIN32_DETACHED_PROCESS",
+    "discover_autopilot_subsystems",
     "is_pid_alive",
 ]

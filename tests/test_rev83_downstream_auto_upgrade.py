@@ -219,6 +219,27 @@ def test_subsystem_spec_contract_and_tick(tmp_path: Path) -> None:
     assert res["subsystem"] == "downstream_auto_upgrade"
     assert res["result"]["status"] == "skipped"
 
+    res_pos = run_downstream_auto_upgrade_tick(tmp_path, True)
+    assert res_pos["ok"] is True
+    assert res_pos["subsystem"] == "downstream_auto_upgrade"
+    assert res_pos["result"]["status"] == "skipped"
+
+
+def test_autopilot_supervisor_dispatches_downstream_auto_upgrade_without_type_error(
+    tmp_path: Path,
+) -> None:
+    from fractalpus.autopilot.daemon_supervisor import AutopilotDaemonSupervisor
+
+    sup = AutopilotDaemonSupervisor(
+        repo_dir=tmp_path,
+        subsystems=("downstream_auto_upgrade",),
+    )
+    payload = sup.tick(dry_run=True)
+    assert payload["last_errors"] == []
+    sub_state = payload["subsystems"]["downstream_auto_upgrade"]
+    assert sub_state["ok"] is True
+    assert "TypeError" not in json.dumps(payload["last_errors"])
+
 
 def test_hook_isolated_self_test_and_latency() -> None:
     hook_path = REPO_ROOT / "hooks" / "guards" / "session_auto_upgrade.py"

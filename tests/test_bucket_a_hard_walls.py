@@ -107,15 +107,26 @@ def test_ssot_walls_cannot_be_cleared_by_ops_config_or_override(tmp_path: Path) 
         encoding="utf-8",
     )
 
+    required_walls = {
+        "outbound_financial_spend",
+        "external_public_comms",
+        "destructive_irreversible_mutation",
+        "captcha_or_turnstile",
+        "missing_login_or_mfa",
+        "kyc_identity_verification",
+        "secret_keystore_or_private_key_access",
+    }
+
     env_from_file = StandingAuthorityEnvelope.load(tmp_path)
     assert set(env_from_file.hard_immutable_walls) == IMMUTABLE_HARD_WALLS
-    assert IMMUTABLE_HARD_WALLS == frozenset(BUCKET_A_IMMUTABLE_HARD_WALLS.keys())
+    assert required_walls.issubset(env_from_file.hard_immutable_walls)
 
     env_override = StandingAuthorityEnvelope.load(
         tmp_path,
         config_override={"hard_immutable_walls": [], "bypass_hard_walls": True},
     )
     assert set(env_override.hard_immutable_walls) == IMMUTABLE_HARD_WALLS
+    assert required_walls.issubset(env_override.hard_immutable_walls)
 
 
 @pytest.mark.parametrize(

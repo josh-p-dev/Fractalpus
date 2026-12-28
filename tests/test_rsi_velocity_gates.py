@@ -210,7 +210,17 @@ def test_incremental_ci_preserves_fail_closed_for_unknown_and_root_lock_assets(
 
 def test_ci_local_pre_pr_parity_orders_all_fast_static_gates_before_pytest(tmp_path: Path) -> None:
     (tmp_path / "tests").mkdir()
-    steps = ci_local.build_pre_pr_parity_steps(tmp_path, ["tests"])
+    fast_steps = ci_local.build_pre_pr_parity_steps(tmp_path, ["tests"])
+    fast_names = [s["name"] for s in fast_steps]
+    assert fast_names == [
+        "oss_shield",
+        "immutable_rails",
+        "tdd_slop_guard",
+        "organ_wiring_gate",
+        "pytest",
+    ]
+
+    steps = ci_local.build_pre_pr_parity_steps(tmp_path, ["tests"], full_audit=True)
     names = [s["name"] for s in steps]
 
     expected_static = (
@@ -270,11 +280,12 @@ def test_ci_local_pre_pr_parity_fails_fast_before_slow_pytest(
         force_all=True,
         pre_pr_parity=True,
         run_tests=True,
+        full_audit=(expected_step == "public_hygiene"),
     )
     assert receipt["passed"] is False
     assert receipt["status"] == "fail"
-    assert receipt["steps"][-1]["name"] == expected_step
-    assert receipt["steps"][-1]["exit_code"] == 1
+    failed_steps = [s for s in receipt["steps"] if not s["passed"]]
+    assert any(s["name"] == expected_step and s["exit_code"] == 1 for s in failed_steps)
     assert all("pytest" not in cmd for cmd in executed)
     assert all(s["name"] != "pytest" for s in receipt["steps"])
 

@@ -71,9 +71,12 @@ PCP_REGRESSION_TESTS = (
     "tests/test_research_and_planning.py",
     "tests/test_wave6_l3_config_pcp.py",
 )
-ALWAYS_ON_INVARIANT_TESTS: tuple[str, ...] = (
+PRE_PR_FAST_INVARIANT_TESTS: tuple[str, ...] = (
     "tests/test_no_sys_path_mutations.py",
     "tests/test_no_bare_scripts_import.py",
+)
+ALWAYS_ON_INVARIANT_TESTS: tuple[str, ...] = (
+    *PRE_PR_FAST_INVARIANT_TESTS,
     "tests/test_packaging_and_hygiene.py",
 )
 DOCS_ASSET_TESTS = (
@@ -83,6 +86,58 @@ DOCS_ASSET_TESTS = (
 )
 DOCS_ASSET_FILES = frozenset({"README.md", "CHANGELOG.md", "llms.txt"})
 DOCS_ASSET_PREFIXES = ("docs/", "assets/")
+PACKAGING_HYGIENE_TEST = "tests/test_packaging_and_hygiene.py"
+PACKAGING_HYGIENE_TRIGGER_FILES = frozenset({
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "MANIFEST.in",
+    "plugin.json",
+    "mcp_config.json",
+    "LICENSE",
+    "fractalpus.config.json",
+    "fractalpus.config.schema.json",
+    "fractalpus/_build_backend.py",
+    "hooks.json",
+    "AGENTS.md",
+    *DOCS_ASSET_FILES,
+    "scripts/check_public_hygiene.py",
+    "scripts/sync_living_docs.py",
+    PACKAGING_HYGIENE_TEST,
+    "fractalpus/commands/upgrade_cmd.py",
+})
+PACKAGING_HYGIENE_TRIGGER_PREFIXES = (
+    "skills/",
+    "pcp/",
+    "rules/",
+    "examples/",
+    "templates/",
+    "hooks/",
+    "scripts/",
+    "fractalpus/cockpit/",
+    "web/",
+    "cockpit/",
+    "ui/",
+    "dashboard/",
+    "frontend/",
+    "static/",
+    *DOCS_ASSET_PREFIXES,
+    "fractalpus/upgrade/",
+    "fractalpus/_upgrade",
+    "fractalpus/commands/cli_cells/upgrade",
+)
+_PACKAGING_HYGIENE_UI_EXTENSIONS = frozenset({
+    ".html",
+    ".htm",
+    ".css",
+    ".scss",
+    ".sass",
+    ".less",
+    ".jsx",
+    ".tsx",
+    ".svelte",
+    ".vue",
+})
 NATIVE_BLOOD_DIR = "fractalpus-native"
 NATIVE_BLOOD_PREFIX = f"{NATIVE_BLOOD_DIR}/"
 NATIVE_BLOOD_EXTENSIONS = frozenset({".blood"})
@@ -120,9 +175,10 @@ _KNOWN_CLI_SUBCOMMANDS = frozenset({
 _GRAPH_CACHE: dict[tuple[str, str, tuple[str, ...]], dict[str, Any]] = {}
 
 
-def normalize_repo_path(path_str: str) -> str:
+def normalize_repo_path(path_str: str, *, strip_whitespace: bool = True) -> str:
     """Normalize a repo-relative path to POSIX format without stripping dotfiles."""
-    norm = path_str.strip().replace("\\", "/")
+    norm = path_str.strip() if strip_whitespace else path_str
+    norm = norm.replace("\\", "/")
     while norm.startswith("./"):
         norm = norm[2:]
     norm = norm.lstrip("/")
@@ -150,10 +206,10 @@ def discover_changed_files_checked(
 ) -> tuple[list[str], str | None]:
     """Return ``(sorted_changed_files, error_reason_or_none)`` from git diff/status."""
     commands = [
-        ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
-        ["git", "diff", "--cached", "--name-only"],
-        ["git", "diff", "--name-only"],
-        ["git", "ls-files", "--others", "--exclude-standard"],
+        ["git", "diff", "-z", "--no-renames", "--name-only", f"{base_ref}...HEAD"],
+        ["git", "diff", "-z", "--no-renames", "--cached", "--name-only"],
+        ["git", "diff", "-z", "--no-renames", "--name-only"],
+        ["git", "ls-files", "-z", "--others", "--exclude-standard"],
     ]
     changed: set[str] = set()
     for cmd in commands:
@@ -163,6 +219,8 @@ def discover_changed_files_checked(
                 cwd=str(repo_root),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
         except OSError as exc:
@@ -171,8 +229,11 @@ def discover_changed_files_checked(
             stderr = (proc.stderr or "").strip()
             detail = stderr.splitlines()[0] if stderr else f"exit={proc.returncode}"
             return sorted(changed), f"git_diff_error:{' '.join(cmd)}:{detail}"
-        for raw_line in proc.stdout.splitlines():
-            norm = normalize_repo_path(raw_line)
+        stdout = proc.stdout or ""
+        is_nul = "\0" in stdout
+        raw_items = stdout.split("\0") if is_nul else stdout.splitlines()
+        for raw_line in raw_items:
+            norm = normalize_repo_path(raw_line, strip_whitespace=not is_nul)
             if norm:
                 changed.add(norm)
     return sorted(changed), None
@@ -236,6 +297,26 @@ def _is_fail_closed_file(rel_path: str) -> bool:
 def _is_core_entrypoint(rel_path: str) -> bool:
     return rel_path in CORE_ENTRYPOINT_FILES or any(
         rel_path.startswith(p) for p in CORE_ENTRYPOINT_PREFIXES
+    )
+
+
+def _triggers_packaging_hygiene(rel_path: str) -> bool:
+    """Return True if changing ``rel_path`` requires packaging and hygiene verification."""
+    lower = rel_path.lower()
+    if os.path.splitext(lower)[1] in _PACKAGING_HYGIENE_UI_EXTENSIONS:
+        return True
+    return rel_path in PACKAGING_HYGIENE_TRIGGER_FILES or any(
+        rel_path.startswith(prefix) or lower.startswith(prefix)
+        for prefix in PACKAGING_HYGIENE_TRIGGER_PREFIXES
+    )
+
+
+def should_run_packaging_hygiene(changed_files: Sequence[str]) -> bool:
+    """Return True if any changed repo-relative path triggers packaging/hygiene tests."""
+    return any(
+        _triggers_packaging_hygiene(norm)
+        for raw in changed_files
+        if (norm := normalize_repo_path(str(raw)))
     )
 
 
@@ -1085,6 +1166,13 @@ def select_affected_tests(
                 deleted_tests=deleted_tests,
             )
 
+    # Explicit diff-scoped packaging/hygiene verification rule (replaces unconditional always-on scan)
+    if PACKAGING_HYGIENE_TEST in all_tests_set:
+        for rel_path in norm_changed:
+            if _triggers_packaging_hygiene(rel_path):
+                selected_tests.add(PACKAGING_HYGIENE_TEST)
+                _add_reason(PACKAGING_HYGIENE_TEST, f"asset_rule:packaging_hygiene:{rel_path}")
+
     # Blast-radius ceiling (max_tests and max_pct)
     resolved_max_tests, resolved_max_pct = _load_ci_thresholds(repo_root, max_tests, max_pct)
     for src in non_test_changed_py:
@@ -1158,11 +1246,17 @@ def select_pre_pr_impacted_tests(
     base_ref: str = "origin/main",
     *,
     include_invariants: bool = True,
+    include_packaging_invariants: bool = False,
 ) -> dict[str, Any]:
-    """Select impacted tests for pre-PR checks with always-on invariant tests first."""
+    """Select impacted tests for pre-PR checks with fast always-on invariant tests first."""
     changed_files, base_ref_error = discover_changed_files_checked(repo_root, base_ref=base_ref)
+    inv_pool = (
+        ALWAYS_ON_INVARIANT_TESTS
+        if include_packaging_invariants
+        else PRE_PR_FAST_INVARIANT_TESTS
+    )
     existing_invariants = (
-        [t for t in ALWAYS_ON_INVARIANT_TESTS if (repo_root / t).is_file()]
+        [t for t in inv_pool if (repo_root / t).is_file()]
         if include_invariants
         else []
     )

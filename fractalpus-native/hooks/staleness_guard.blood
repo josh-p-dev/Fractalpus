@@ -44,14 +44,14 @@ priv struct SgPersistedState {
 
 priv fn sg_default_thresholds() -> SgThresholds {
     SgThresholds {
-        yellow_steps: 200,
-        red_steps: 270,
+        yellow_steps: 900,
+        red_steps: 1050,
         yellow_transcript_mb: 4.0,
         red_transcript_mb: 8.0,
         yellow_compactions: 1,
         red_compactions: 1,
-        yellow_turns: 38,
-        red_turns: 50,
+        yellow_turns: 150,
+        red_turns: 175,
         yellow_context_pct: 0.32,
         red_context_pct: 0.40,
         context_window_tokens: 1000000.0,

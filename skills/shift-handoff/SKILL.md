@@ -12,17 +12,14 @@ cli_verb: "fractalpus bus rotate-shift"
 
 Shared rules (Honesty Ladder, Bucket-A safety, human supremacy): `pcp/base.md`, `rules/AGENTS.md`.
 
-## 1. Pre-Compaction Watermarks (`<400K` Strictly Below `~500K` Compaction Cliff)
-Thresholds live in `fractalpus.config.json` under `shift_budgets` (override in `.ops/fractalpus.json` or `fractalpus preset <name>`; per-tier overrides in `by_level` across all 4 tiers `L0..L3`):
-- **Autonomic `<400K` Rotation Watermarks:**
-  - **Context window:** **`0.32` YELLOW** (prep & write capsule) / **`0.40` RED** (mandatory rotation strictly below Antigravity's `~500K` cliff on a 1M context window).
-  - **Transcript size:** **`2.5 MB` YELLOW** / **`4.0 MB` RED** (config SSOT keys: `yellow_context_pct`, `red_context_pct`, `yellow_transcript_mb`, `red_transcript_mb`, `yellow_turns`, `red_turns`, `yellow_steps`, `red_steps`).
-  - **Compaction ceiling:** **`pcp_rotation_compactions=1`** (`hooks/pcp_recovery_hook.py` emits `[SHIFT_ROTATION_TRIGGER]` at compaction `#1`; `hooks/shift_staleness_guard.py` enforces pre-compaction rotation).
+## 1. Pre-Compaction Watermarks (`shift_budgets.*` SSOT)
+Thresholds live exclusively in `fractalpus.config.json` under `shift_budgets.*` (override in `.ops/fractalpus.json` or `fractalpus preset <name>`; per-tier overrides in `shift_budgets.by_level` across `L0..L3`):
+- **Rotation Watermarks:** Governed by `shift_budgets.{yellow_context_pct,red_context_pct,yellow_transcript_mb,red_transcript_mb,yellow_turns,red_turns,yellow_steps,red_steps}` and `shift_budgets.pcp_rotation_compactions` (`hooks/pcp_recovery_hook.py` emits `[SHIFT_ROTATION_TRIGGER]`; `hooks/shift_staleness_guard.py` enforces pre-compaction rotation).
 - **Qualitative Signals:**
   - `GREEN`: fresh and mid-task (**never** rotate in `GREEN` to fake-save quota or dodge a bug).
-  - `YELLOW`: phase seam, repeated re-reads/retries, or `0.32` / `2.5 MB` watermark -> trigger automatic rotation cleanly.
-  - `RED`: scope drift, re-arguing, `0.40` / `4.0 MB`, or `CHECKPOINT #1` -> rotate immediately.
-- **Rev-80 & Rev-82 Autonomic Continuity (Zero-Carbon, Zero Babysitting):** **L0** always rotates onto **`gemini-4-neon-xhigh`** preserving `/goal` continuity (zero Carbon defaults); **L1** defaults `gemini-helium-high` (range `gemini-helium-medium..gemini-4-neon-high`); **L2** defaults `gemini-helium-medium` (range `gemini-helium-low..gemini-4-neon-low`, ceiling `gemini-4-neon-medium`); **L3** defaults `gemini-helium-medium` (range `gemini-helium-low..gemini-helium-medium`, ceiling `gemini-4-neon-low`); workers/subagents default `gemini-helium-low`. Under **Rev-82 Autonomic Brain**, Shift N+1 automatically resumes full-organism reflexes (intent recovery, SmartScript composition, Jev S1 tuning, live BAI evolution, `reopen_radar`, blind-witness QA, `<180s` self-upgrade) without waiting for the human to invoke slash commands or copy-paste a boot prompt.
+  - `YELLOW`: phase seam, repeated re-reads/retries, or `shift_budgets` yellow watermark -> trigger automatic rotation cleanly.
+  - `RED`: scope drift, re-arguing, `shift_budgets` red watermark, or `[SHIFT_ROTATION_TRIGGER]` -> rotate immediately.
+- **Autonomic Continuity (`models.*` & `gears.*` SSOT):** **L0** rotates onto `models.l0` preserving `/goal` continuity; `L1..L3` and workers resolve from `models.*` / `gears.*` in `fractalpus.config.json`. Shift N+1 automatically resumes full-organism reflexes (intent recovery, SmartScript composition, Jev S1 tuning, live BAI evolution, `reopen_radar`, blind-witness QA, `<180s` self-upgrade) without waiting for the human to invoke slash commands or copy-paste a boot prompt.
 
 ## 2. Lossless Transfer Packet (`SHIFT_HANDOFF.md` + `SHIFT_HANDOFF.json` + `ShiftCapsuleV1`)
 Write BOTH `<shift_dir>/SHIFT_HANDOFF.md` and `SHIFT_HANDOFF.json` plus a SHA-256 verified **`ShiftCapsuleV1`** (`fractalpus/shift_capsule.py` / `fractalpus handoff-compress`, 5-gate freshness proof) hydrated with C5 Arrival Tablets (`fractalpus epistemic` / `fractalpus genius-capsule`) and bi-temporal cone memory (`fractalpus memory query`):
@@ -46,7 +43,7 @@ Write BOTH `<shift_dir>/SHIFT_HANDOFF.md` and `SHIFT_HANDOFF.json` plus a SHA-25
    # or explicit tier spawn:
    fractalpus bus launch-one --level <L0|L1|L2|L3> --role <role> --auto-role-layer
    ```
-   `L0` spawns on `gemini-4-neon-xhigh` with `/goal` continuity; `L0`/`L1` auto-pin (`annotations.pinned = true`); `L2`/`L3` remain unpinned; hard `L4+` ceiling. Dynamic `pcp/roles/*.md` + active `E+ A- C+ N- O+` / `C+` specialist overlays hydrate automatically (live `ACTIVE` BAI, zero `SHADOW_EVAL`). Move #1 is Cold-Start Audit.
+   `L0` spawns on `models.l0` with `/goal` continuity; `L0`/`L1` auto-pin (`annotations.pinned = true`); `L2`/`L3` remain unpinned; hard `L4+` ceiling. Dynamic `pcp/roles/*.md` + active `E+ A- C+ N- O+` / `C+` specialist overlays hydrate automatically (live `ACTIVE` BAI, zero `SHADOW_EVAL`). Move #1 is Cold-Start Audit.
 4. **Ack, Live `bus rebind` & Logical Directory Transfer:** Shift N+1 sends `[HANDOFF_ACK]` (or `[HANDOFF_DISCREPANCY]`), then rebind live manifests and transfer logical `@l0` / `@cos` aliases (`fractalpus bus directory`):
    ```bash
    fractalpus bus rebind --manifest "<manifest.json>" --parent-cid "<SHIFT_N+1_CID>"

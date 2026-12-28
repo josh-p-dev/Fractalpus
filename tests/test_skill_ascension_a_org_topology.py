@@ -5,6 +5,7 @@ Holistic Fractalpus-Native Upgrade of Org, Topology & Shift Skills (8 skills).
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import sys
 from pathlib import Path
@@ -39,6 +40,10 @@ def _skill_path(skill: str) -> Path:
 
 def _read_skill(skill: str) -> str:
     return _skill_path(skill).read_text(encoding="utf-8")
+
+
+def _load_config() -> dict:
+    return json.loads((REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
 
 
 def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
@@ -111,21 +116,25 @@ def test_frontmatter_and_public_hygiene(skill: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Rev-80 Helium-First Lean Gearing & Zero-Carbon Shipped Defaults
+# 2. Helium-First Lean Gearing & Zero-Carbon Shipped Defaults (SSOT Config)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("skill", ("l0", "l1", "l2", "l3", "chief-of-staff", "ops-delegate", "pcp", "shift-handoff"))
 def test_rev80_helium_first_gearing(skill: str) -> None:
+    cfg = _load_config()
+    models = cfg["models"]
+    # SSOT contract: zero Carbon in shipped defaults across all gears
+    for gear_name, gear in cfg["gears"].items():
+        for tier, slugs in gear["models"].items():
+            for slug in slugs:
+                assert "carbon" not in slug.lower(), f"Carbon leaked into {gear_name}.{tier}: {slug}"
+    assert "helium" in models["worker"].lower()
+    assert "helium" in models["l2"].lower()
+    assert "helium" in models["l1"].lower()
+
     text = _read_skill(skill)
-    assert "Rev-80" in text or "Rev 80" in text
-    assert "gemini-helium-low" in text
-    assert "gemini-helium-medium" in text
-    if skill in ("l0", "chief-of-staff", "ops-delegate", "pcp", "shift-handoff"):
-        assert "gemini-4-neon-xhigh" in text
-    if skill in ("l0", "l1", "chief-of-staff", "ops-delegate", "pcp", "shift-handoff"):
-        assert "gemini-helium-high" in text
-        assert "gemini-4-neon-high" in text
+    assert "fractalpus.config.json" in text or "gears" in text.lower() or "model" in text.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -149,13 +158,15 @@ def test_cross_organism_core_pillars(skill: str) -> None:
     assert "jev-1.16.0" in text
     assert "OpenRouter" in text
 
-    # Pre-compaction <400K shift rotation awareness
-    assert "400K" in text
-    assert "0.32" in text and "0.40" in text
+    # Pre-compaction shift rotation awareness (SSOT: fractalpus.config.json shift_budgets)
+    cfg = _load_config()
+    shift_budgets = cfg["shift_budgets"]
+    assert 0 < shift_budgets["yellow_context_pct"] < shift_budgets["red_context_pct"] < 1.0
+    assert shift_budgets["pcp_rotation_compactions"] >= 1
     assert "ShiftCapsuleV1" in text
+    assert "shift_budgets" in text or "fractalpus.config.json" in text or "shift rotation" in text.lower()
 
-    # Rev-82 Autonomic Brain (Zero Babysitting)
-    assert "Rev-82" in text or "Rev 82" in text
+    # Autonomic Brain (Zero Babysitting)
     assert "reopen_radar" in text
     assert "blind-witness" in text.lower()
     assert "slash command" in text.lower() or "slash-command" in text.lower()
@@ -244,7 +255,7 @@ def test_l0_three_substrate_and_rolling_watermark_contract() -> None:
         "upgrade --local-main",
         "Standing Human Authority",
         "fractalpus cul",
-        "pcp_rotation_compactions=1",
+        "shift_budgets",
         "/goal",
     ):
         assert required in text, f"l0/SKILL.md missing required capability: {required}"
@@ -344,22 +355,21 @@ def test_pcp_dynamic_roles_chemistry_and_hydration_contract() -> None:
         "C5 Arrival Tablets",
         "Bi-Temporal Cone Memory",
         "ShiftCapsuleV1",
-        "pcp_rotation_compactions=1",
+        "shift_budgets",
     ):
         assert required in text, f"pcp/SKILL.md missing required capability: {required}"
 
 
 def test_shift_handoff_pre_compaction_and_live_rebind_contract() -> None:
+    cfg = _load_config()
+    shift_budgets = cfg["shift_budgets"]
+    assert 0 < shift_budgets["yellow_context_pct"] < shift_budgets["red_context_pct"] < 1.0
+    assert 0 < shift_budgets["yellow_transcript_mb"] < shift_budgets["red_transcript_mb"]
+    assert shift_budgets["pcp_rotation_compactions"] >= 1
+
     text = _read_skill("shift-handoff")
     for required in (
-        "<400K",
-        "~500K",
-        "0.32",
-        "0.40",
-        "2.5 MB",
-        "4.0 MB",
-        "pcp_rotation_compactions=1",
-        "gemini-4-neon-xhigh",
+        "shift_budgets",
         "/goal",
         "ShiftCapsuleV1",
         "bus rebind",

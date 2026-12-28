@@ -13,6 +13,7 @@ Validates:
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 import pytest
@@ -191,31 +192,49 @@ def test_humanizer_and_podcast_antagonistic_qa_contracts() -> None:
         assert token in podcast, f"skills/podcast/SKILL.md missing {token!r}"
 
 
-def test_init_org_rev80_zero_carbon_and_day0_contract() -> None:
+def test_init_org_zero_carbon_ssot_and_day0_contract() -> None:
     text = _read_skill("init-org")
+    cfg = json.loads((REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
 
-    # Rev-80 Zero-Carbon default rule
+    # Zero-Carbon default rule: banned child-only carbon substring must not be recommended
+    child_banned = [s.lower() for s in cfg.get("banned_models", {}).get("child_only_substrings", [])]
+    assert "carbon" in child_banned, "fractalpus.config.json must ban carbon for child tiers"
     for banned in ("gemini-4-carbon-high", "Orchestrator (Carbon)", "Carbon High"):
         assert banned not in text, f"skills/init-org/SKILL.md must not recommend Carbon ({banned!r})"
 
-    required = (
-        "gemini-4-neon-xhigh",
-        "gemini-helium-high",
-        "gemini-helium-medium",
-        "gemini-helium-low",
+    # SSOT contract: init-org must delegate model tiers, gears, shift budgets, and topology to fractalpus.config.json
+    required_ssot_and_day0 = (
+        "fractalpus.config.json",
+        "models.*",
+        "gears.*",
+        "topology.*",
+        "shift_budgets.*",
+        "banned_models",
         ".git/info/exclude",
         "C5 Arrival Tablet",
         ".ops/CAPABILITY_PLAYBOOK.md",
         "fractalpus playbook sync",
         "/recover-intent",
         "/exorcise",
-        "deepseek/deepseek-v4.1-flash-1214:floor",
-        "400K",
+        cfg["embedded_llm"]["default_model"],
         "unlimited",
         "ghost_hands",
     )
-    missing = [tok for tok in required if tok not in text]
-    assert not missing, f"skills/init-org/SKILL.md missing required Rev-80/Day-0 signals: {missing}"
+    missing = [tok for tok in required_ssot_and_day0 if tok not in text]
+    assert not missing, f"skills/init-org/SKILL.md missing required SSOT/Day-0 signals: {missing}"
+
+    # Verify fractalpus.config.json itself exposes positive shift_budgets and null (unlimited) topology caps
+    budgets = cfg.get("shift_budgets", {})
+    assert budgets.get("context_window_tokens", 0) > 0
+    assert 0 < budgets.get("yellow_context_pct", 0) < budgets.get("red_context_pct", 0) <= 1.0
+    for cap_key in (
+        "max_parallel_l1",
+        "max_parallel_l2_per_l1",
+        "max_workers_per_l2",
+        "max_parallel_l3_per_l2",
+        "max_subagents_per_l3",
+    ):
+        assert cfg.get("topology", {}).get(cap_key) is None, f"Expected {cap_key} to default to null (unlimited)"
 
 
 def test_setup_keys_uncapped_floor_and_six_live_hooks_contract() -> None:

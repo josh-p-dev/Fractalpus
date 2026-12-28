@@ -82,9 +82,10 @@ def test_read_tail_lines_discards_partial_first_line_and_caps_lines(tmp_path: Pa
         assert isinstance(obj["idx"], int)
 
     # Line-bounded cap below max_bytes returns the most recent N lines
-    capped_lines, capped_trunc = _read_tail_lines(fp, max_bytes=1024 * 1024, max_lines=5)
+    max_lines = 5
+    capped_lines, capped_trunc = _read_tail_lines(fp, max_bytes=1024 * 1024, max_lines=max_lines)
     assert capped_trunc is True
-    assert len(capped_lines) == 5
+    assert len(capped_lines) <= max_lines
     assert [json.loads(line)["idx"] for line in capped_lines] == [95, 96, 97, 98, 99]
 
 

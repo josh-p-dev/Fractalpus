@@ -77,13 +77,30 @@ def _cmd_screen(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_default_repo(explicit_repo: str | None) -> str | None:
+    if explicit_repo and explicit_repo.strip():
+        return explicit_repo.strip()
+    try:
+        from fractalpus.board_cells._common import resolve_repo
+
+        resolved = resolve_repo(None)
+        return resolved.strip() if isinstance(resolved, str) and resolved.strip() else None
+    except Exception:
+        return None
+
+
 def _cmd_file_issue(args: argparse.Namespace) -> int:
     body = _read_text_input(args.body, args.input)
     labels = [x.strip() for x in (args.label or []) if x.strip()]
     scrubbed = scrub_issue_payload(args.title, body)
     quality = score_atomicity_and_priority_jev(scrubbed.title, scrubbed.body)
-    bypass = bool(getattr(args, "force", False) or getattr(args, "allow_non_atomic", False))
-    if quality.split_recommended and not bypass:
+    bypass_atomicity = bool(getattr(args, "force", False) or getattr(args, "allow_non_atomic", False))
+    bypass_dedup = bool(
+        getattr(args, "force", False)
+        or getattr(args, "no_dedup", False)
+        or getattr(args, "allow_duplicate", False)
+    )
+    if quality.split_recommended and not bypass_atomicity:
         _emit(
             {
                 "ok": False,
@@ -98,8 +115,9 @@ def _cmd_file_issue(args: argparse.Namespace) -> int:
             ),
         )
         return 2
-    if args.repo and not getattr(args, "no_dedup", False) and not bypass and not args.dry_run:
-        existing = gh_list_open_issues(args.repo)
+    effective_repo = _resolve_default_repo(getattr(args, "repo", None))
+    if not bypass_dedup and not args.dry_run:
+        existing = gh_list_open_issues(effective_repo) if effective_repo else gh_list_open_issues(None)
         top_candidates = compute_dedup_candidates(scrubbed.title, scrubbed.body, existing)
         dedup = screen_duplicates_jev(scrubbed.title, scrubbed.body, top_candidates)
         if dedup.is_duplicate:
@@ -177,12 +195,17 @@ def _cmd_mint_epic(args: argparse.Namespace) -> int:
     bypass = bool(getattr(args, "force", False) or getattr(args, "allow_non_atomic", False))
     atomicity_blocked: list[dict[str, Any]] = []
     for idx, sub in enumerate(plan_dict["sub_issues"]):
-        quality = score_atomicity_and_priority_jev(sub["title"], sub["body"])
+        scrubbed_sub = scrub_issue_payload(sub["title"], sub["body"])
+        quality = score_atomicity_and_priority_jev(
+            scrubbed_sub.title,
+            scrubbed_sub.body,
+            disjoint_files=sub.get("disjoint_files"),
+        )
         if quality.split_recommended:
             atomicity_blocked.append(
                 {
                     "index": idx,
-                    "title": sub["title"],
+                    "title": scrubbed_sub.title,
                     "split_recommendation": quality.split_recommendation,
                 }
             )
@@ -208,7 +231,22 @@ def _cmd_mint_epic(args: argparse.Namespace) -> int:
         repo=args.repo,
         dry_run=args.dry_run,
     )
+    if not epic_res.get("ok"):
+        payload = {
+            "ok": False,
+            "epic": epic_res,
+            "sub_issues": [],
+            "error": "parent_epic_creation_failed",
+        }
+        _emit(
+            payload,
+            as_json=args.json,
+            summary="mint-epic failed: parent epic creation failed; aborted before creating child issues",
+        )
+        return 1
+
     sub_results: list[dict[str, Any]] = []
+    all_ok = True
     epic_num = epic_res.get("number")
     for idx, sub in enumerate(plan_dict["sub_issues"], start=1):
         sub_res = gh_create_issue(
@@ -218,6 +256,8 @@ def _cmd_mint_epic(args: argparse.Namespace) -> int:
             repo=args.repo,
             dry_run=args.dry_run,
         )
+        if not sub_res.get("ok"):
+            all_ok = False
         link_res: dict[str, Any] | None = None
         if args.dry_run:
             link_res = gh_link_sub_issue(
@@ -226,16 +266,18 @@ def _cmd_mint_epic(args: argparse.Namespace) -> int:
                 repo=args.repo,
                 dry_run=True,
             )
-        elif epic_num and sub_res.get("number"):
+        elif epic_num and sub_res.get("ok") and sub_res.get("number"):
             link_res = gh_link_sub_issue(
                 int(epic_num),
                 int(sub_res["number"]),
                 repo=args.repo,
                 dry_run=False,
             )
+            if not link_res.get("ok"):
+                all_ok = False
         sub_results.append({"issue": sub_res, "link": link_res})
 
-    payload = {"ok": bool(epic_res.get("ok")), "epic": epic_res, "sub_issues": sub_results}
+    payload = {"ok": all_ok, "epic": epic_res, "sub_issues": sub_results}
     _emit(
         payload,
         as_json=args.json,

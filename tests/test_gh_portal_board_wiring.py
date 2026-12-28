@@ -700,3 +700,254 @@ def test_3390_plan_epic_reads_stdin_and_emits_schema_valid_json(
     plan = json.loads(capsys.readouterr().out)
     assert plan["schema_version"] == "MegaEpicPlanV1"
     assert validate_mega_epic_plan(plan) == []
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for Astra peer-review findings (P1/P2 fixes)
+# ---------------------------------------------------------------------------
+
+
+def test_jev_decision_shape_with_answer_dict_and_noul_key() -> None:
+    """Real JevDecision exposes .answer['answers'] and noul entries use 'noul'."""
+    from types import SimpleNamespace
+    from fractalpus.board.gh_portal import (
+        DedupCandidate,
+        score_atomicity_and_priority_jev,
+        screen_duplicates_jev,
+    )
+
+    real_decision_atom = SimpleNamespace(
+        status="ok",
+        answer={
+            "answers": {
+                "priority_perm_0": {"choice": "p2"},
+                "priority_perm_1": {"choice": "p2"},
+                "priority_perm_2": {"choice": "p2"},
+                "is_atomic": {"noul": 0.99},
+            }
+        },
+    )
+    q = score_atomicity_and_priority_jev(
+        "Fix small typo in README",
+        "Acceptance criteria: fix typo and verify docs.",
+        jev_fn=lambda _s, _q: real_decision_atom,
+    )
+    assert q.priority == "p2"
+    assert q.atomicity_probability == 0.99
+    assert q.is_atomic is True
+    assert q.split_recommended is False
+
+    real_decision_dup = SimpleNamespace(
+        status="ok",
+        answer={"answers": {"dup_42": {"noul": 0.98}}},
+    )
+    d = screen_duplicates_jev(
+        "Fix small typo",
+        "Exact duplicate body",
+        [DedupCandidate(number=42, title="Fix small typo", url="", score=0.95, exact_title_match=True)],
+        jev_fn=lambda _s, _q: real_decision_dup,
+    )
+    assert d.is_duplicate is True
+    assert d.probability == 0.98
+
+
+def test_gh_link_sub_issue_uses_native_add_sub_issue_not_comment() -> None:
+    """gh_link_sub_issue must invoke native addSubIssue GraphQL, never gh issue comment."""
+    import subprocess
+    from fractalpus.board.gh_portal import gh_link_sub_issue
+
+    dry = gh_link_sub_issue(10, 20, repo="owner/repo", dry_run=True)
+    assert dry["ok"] is True
+    assert dry["method"] == "native_addSubIssue"
+    assert "comment" not in dry["argv"]
+    assert "graphql" in dry["argv"]
+
+    seen_argvs: list[list[str]] = []
+
+    def fake_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        seen_argvs.append(argv)
+        if "view" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout='{"id": "I_kwDO123"}', stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout='{"data": {"addSubIssue": {}}}', stderr="")
+
+    live = gh_link_sub_issue(10, 20, repo="owner/repo", dry_run=False, runner=fake_runner)
+    assert live["ok"] is True
+    assert live["method"] == "native_addSubIssue"
+    assert any("graphql" in a for a in seen_argvs)
+    assert not any("comment" in a for a in seen_argvs)
+
+
+def test_mint_epic_aborts_on_parent_failure_and_reports_child_or_link_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Parent failure must abort without creating orphans; child/link failure must return exit 1."""
+    import argparse
+    import json
+    from fractalpus.commands import gh_portal_cmd
+
+    plan = {
+        "schema_version": "MegaEpicPlanV1",
+        "epic_title": "Test Epic",
+        "epic_body": "Body",
+        "labels": ["type:mega-epic"],
+        "sub_issues": [
+            {
+                "title": "Atomic slice 1",
+                "body": "Acceptance criteria: unit test passes.",
+                "priority": "p2",
+                "labels": ["status:ready"],
+                "disjoint_files": ["a.py"],
+            }
+        ],
+    }
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(plan), encoding="utf-8")
+
+    # 1. Parent creation fails -> zero child calls
+    create_calls: list[str] = []
+
+    def fake_create_parent_fail(title: str, *_a, **_kw) -> dict:
+        create_calls.append(title)
+        return {"ok": False, "error": "boom"}
+
+    monkeypatch.setattr(gh_portal_cmd, "gh_create_issue", fake_create_parent_fail)
+    monkeypatch.setattr(
+        gh_portal_cmd,
+        "score_atomicity_and_priority_jev",
+        lambda *_a, **_kw: type("Q", (), {"split_recommended": False})(),
+    )
+    args = argparse.Namespace(
+        input=str(plan_file), repo="o/r", dry_run=False, json=True, force=False, allow_non_atomic=False
+    )
+    rc = gh_portal_cmd._cmd_mint_epic(args)
+    assert rc == 1
+    assert create_calls == ["Test Epic"]
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False
+
+    # 2. Parent succeeds, link fails -> ok=False, exit 1
+    def fake_create_ok(title: str, *_a, **_kw) -> dict:
+        return {"ok": True, "number": 100 if title == "Test Epic" else 101}
+
+    monkeypatch.setattr(gh_portal_cmd, "gh_create_issue", fake_create_ok)
+    monkeypatch.setattr(gh_portal_cmd, "gh_link_sub_issue", lambda *_a, **_kw: {"ok": False, "error": "link_err"})
+    rc2 = gh_portal_cmd._cmd_mint_epic(args)
+    assert rc2 == 1
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["ok"] is False
+
+
+def test_mint_epic_blocks_21_disjoint_files_and_scrubs_rejected_title(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """21 disjoint_files must trigger atomicity_gate, and rejection JSON must scrub PII paths."""
+    import argparse
+    import json
+    from fractalpus.commands import gh_portal_cmd
+
+    plan = {
+        "schema_version": "MegaEpicPlanV1",
+        "epic_title": "Test Epic",
+        "epic_body": "Body",
+        "labels": ["type:mega-epic"],
+        "sub_issues": [
+            {
+                "title": "Fix /home/alice/example/secret.py",
+                "body": "Short body with acceptance criteria.",
+                "priority": "p2",
+                "labels": ["status:ready"],
+                "disjoint_files": [f"file_{i}.py" for i in range(21)],
+            }
+        ],
+    }
+    plan_file = tmp_path / "plan21.json"
+    plan_file.write_text(json.dumps(plan), encoding="utf-8")
+
+    args = argparse.Namespace(
+        input=str(plan_file), repo="o/r", dry_run=True, json=True, force=False, allow_non_atomic=False
+    )
+    rc = gh_portal_cmd._cmd_mint_epic(args)
+    assert rc == 2
+    raw_out = capsys.readouterr().out
+    assert "/home/alice/example" not in raw_out
+    data = json.loads(raw_out)
+    assert data["blocked_by"] == "atomicity_gate"
+
+
+def test_file_issue_does_not_bypass_dedup_on_allow_non_atomic(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--allow-non-atomic must NOT disable duplicate screening."""
+    import argparse
+    import json
+    from fractalpus.board.gh_portal import DuplicateScreenResult
+    from fractalpus.commands import gh_portal_cmd
+
+    monkeypatch.setattr(gh_portal_cmd, "gh_list_open_issues", lambda _r: [{"number": 7, "title": "Dup"}])
+    monkeypatch.setattr(
+        gh_portal_cmd,
+        "gh_create_issue",
+        lambda *_a, **_kw: {"ok": True, "number": 999999, "dry_run": False},
+    )
+    monkeypatch.setattr(
+        gh_portal_cmd,
+        "screen_duplicates_jev",
+        lambda *_a, **_kw: DuplicateScreenResult(
+            is_duplicate=True,
+            probability=0.95,
+            best_match=None,
+            candidates_screened=1,
+            scores={7: 0.95},
+            gear_used="S1_jev",
+        ),
+    )
+    args = argparse.Namespace(
+        title="Dup",
+        body="Acceptance criteria: test",
+        input=None,
+        label=[],
+        repo=None,
+        epic=None,
+        dry_run=False,
+        json=True,
+        force=False,
+        allow_non_atomic=True,
+        no_dedup=False,
+        allow_duplicate=False,
+    )
+    rc = gh_portal_cmd._cmd_file_issue(args)
+    assert rc == 2
+    out = json.loads(capsys.readouterr().out)
+    assert out["blocked_by"] == "dedup_gate"
+
+
+def test_concurrent_no_dedup_does_not_permanently_disable_dedup_guard() -> None:
+    """ContextVar-scoped --no-dedup must restore dedup guard after overlapping calls."""
+    import argparse
+    import threading
+    import scripts.gh_board as gh_board
+
+    calls: list[bool] = []
+    barrier = threading.Barrier(2)
+
+    def fake_base_create(args: argparse.Namespace) -> int:
+        lifecycle = gh_board._CELLS_MOD.load_cell("lifecycle")
+        res = lifecycle.check_duplicate_before_create("o/r", "title", "body")
+        calls.append(bool(res.get("bypassed")))
+        if getattr(args, "no_dedup", False):
+            barrier.wait(timeout=5)
+        return 0
+
+    orig_base = gh_board._BASE_CMD_CREATE
+    gh_board._BASE_CMD_CREATE = fake_base_create
+    try:
+        t1 = threading.Thread(target=gh_board.cmd_create, args=(argparse.Namespace(no_dedup=True, force=False),))
+        t2 = threading.Thread(target=gh_board.cmd_create, args=(argparse.Namespace(no_dedup=True, force=False),))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        assert calls == [True, True]
+        assert gh_board._NO_DEDUP_ACTIVE.get() is False
+    finally:
+        gh_board._BASE_CMD_CREATE = orig_base

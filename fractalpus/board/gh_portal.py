@@ -586,45 +586,123 @@ def gh_link_sub_issue(
     dry_run: bool = False,
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
-    """Link a child issue to a parent epic via ``gh`` argv list (zero shell=True)."""
+    """Link a child issue to a parent epic via native GitHub GraphQL ``addSubIssue``."""
     if epic_number <= 0 or child_number <= 0:
         raise ValueError("epic_number and child_number must be positive integers")
 
-    comment_body = (
-        f"<!-- fractalpus:relation kind=portfolio_child target=#{child_number} -->\n"
-        f"Linked sub-issue #{child_number} to epic #{epic_number}."
-    )
-    argv: list[str] = [
+    from fractalpus.board_cells import subissues as _subissues
+
+    preview_mut = _subissues.build_add_subissue_mutation("<parent_node_id>", "<child_node_id>")
+    preview_argv: list[str] = [
         "gh",
-        "issue",
-        "comment",
-        str(epic_number),
-        "--body",
-        comment_body,
+        "api",
+        "graphql",
+        "-H",
+        "GraphQL-Features: sub_issues",
+        "-f",
+        f"query={preview_mut['query']}",
     ]
-    if repo:
-        argv.extend(["--repo", repo])
 
     if dry_run:
         return {
             "ok": True,
             "dry_run": True,
+            "method": "native_addSubIssue",
             "epic_number": epic_number,
             "child_number": child_number,
-            "argv": argv,
+            "argv": preview_argv,
         }
 
-    exec_fn = runner or _default_subprocess_runner
-    proc = exec_fn(argv)
-    return {
-        "ok": proc.returncode == 0,
-        "dry_run": False,
-        "epic_number": epic_number,
-        "child_number": child_number,
-        "returncode": proc.returncode,
-        "stdout": (proc.stdout or "").strip(),
-        "stderr": (proc.stderr or "").strip(),
-    }
+    if runner is not None:
+        # Resolve parent & child GraphQL node IDs and invoke addSubIssue through runner.
+        view_parent = ["gh", "issue", "view", str(epic_number), "--json", "id"]
+        view_child = ["gh", "issue", "view", str(child_number), "--json", "id"]
+        if repo:
+            view_parent.extend(["--repo", repo])
+            view_child.extend(["--repo", repo])
+        p_parent = runner(view_parent)
+        if p_parent.returncode != 0:
+            return {
+                "ok": False,
+                "dry_run": False,
+                "method": "native_addSubIssue",
+                "epic_number": epic_number,
+                "child_number": child_number,
+                "returncode": p_parent.returncode,
+                "stdout": (p_parent.stdout or "").strip(),
+                "stderr": (p_parent.stderr or "").strip(),
+            }
+        p_child = runner(view_child)
+        if p_child.returncode != 0:
+            return {
+                "ok": False,
+                "dry_run": False,
+                "method": "native_addSubIssue",
+                "epic_number": epic_number,
+                "child_number": child_number,
+                "returncode": p_child.returncode,
+                "stdout": (p_child.stdout or "").strip(),
+                "stderr": (p_child.stderr or "").strip(),
+            }
+        try:
+            parent_id = str(json.loads(p_parent.stdout or "{}").get("id") or "")
+            child_id = str(json.loads(p_child.stdout or "{}").get("id") or "")
+        except json.JSONDecodeError:
+            parent_id, child_id = "", ""
+        mut = _subissues.build_add_subissue_mutation(parent_id, child_id)
+        gql_argv = [
+            "gh",
+            "api",
+            "graphql",
+            "-H",
+            "GraphQL-Features: sub_issues",
+            "-f",
+            f"query={mut['query']}",
+            "-f",
+            f"parentId={parent_id}",
+            "-f",
+            f"childId={child_id}",
+        ]
+        proc = runner(gql_argv)
+        return {
+            "ok": proc.returncode == 0,
+            "dry_run": False,
+            "method": "native_addSubIssue",
+            "epic_number": epic_number,
+            "child_number": child_number,
+            "returncode": proc.returncode,
+            "stdout": (proc.stdout or "").strip(),
+            "stderr": (proc.stderr or "").strip(),
+        }
+
+    try:
+        resolved_repo = _subissues.resolve_repo(repo)
+        parent_node = _subissues._get_issue_node(resolved_repo, epic_number)
+        child_node = _subissues._get_issue_node(resolved_repo, child_number)
+        res = _subissues.link_subissue(
+            str(parent_node["id"]),
+            str(child_node["id"]),
+            epic_number=epic_number,
+            child_number=child_number,
+        )
+        linked = bool(res.get("linked", False) or res.get("ok", False) or res.get("status") in {"linked", "already_linked"})
+        return {
+            "ok": linked,
+            "dry_run": False,
+            "method": "native_addSubIssue",
+            "epic_number": epic_number,
+            "child_number": child_number,
+            "result": res,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "method": "native_addSubIssue",
+            "epic_number": epic_number,
+            "child_number": child_number,
+            "error": str(exc),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -653,6 +731,11 @@ def _extract_jev_answers(raw_response: Any) -> dict[str, Any]:
         if "answers" in raw_response and isinstance(raw_response["answers"], Mapping):
             return dict(raw_response["answers"])
         return dict(raw_response)
+    answer = getattr(raw_response, "answer", None)
+    if isinstance(answer, Mapping):
+        if "answers" in answer and isinstance(answer["answers"], Mapping):
+            return dict(answer["answers"])
+        return dict(answer)
     answers = getattr(raw_response, "answers", None)
     if isinstance(answers, Mapping):
         return dict(answers)
@@ -663,7 +746,7 @@ def _extract_noul_prob(entry: Any) -> float:
     if isinstance(entry, (int, float)):
         return max(0.0, min(1.0, float(entry)))
     if isinstance(entry, Mapping):
-        for key in ("probability", "prob", "yes_probability", "score", "p"):
+        for key in ("noul", "probability", "prob", "yes_probability", "score", "p", "value"):
             if key in entry and isinstance(entry[key], (int, float)):
                 return max(0.0, min(1.0, float(entry[key])))
     return 0.0
@@ -674,8 +757,9 @@ def _extract_choice_probs(entry: Any, options: Sequence[str]) -> dict[str, float
     if isinstance(entry, Mapping):
         probs = entry.get("probabilities") or entry.get("probs") or entry
         if isinstance(probs, Mapping):
+            lowered = {str(k).lower(): v for k, v in probs.items()}
             for opt in options:
-                val = probs.get(opt)
+                val = lowered.get(opt.lower())
                 if isinstance(val, (int, float)):
                     out[opt] = max(0.0, min(1.0, float(val)))
             if sum(out.values()) > 0:
@@ -862,15 +946,20 @@ def score_atomicity_and_priority_jev(
     title: str,
     body: str,
     *,
+    disjoint_files: Sequence[str] | None = None,
     jev_fn: Callable[[dict[str, Any], list[dict[str, Any]]], Any] | None = None,
 ) -> AtomicityPriorityResult:
     """Single-request cyclic-permuted ``Choice`` priority + ``Noul`` atomicity (fail-open)."""
     scrubbed = scrub_issue_payload(title, body)
-    bloat_signals = _detect_bloat_signals(scrubbed.title, scrubbed.body)
+    bloat_signals = list(_detect_bloat_signals(scrubbed.title, scrubbed.body))
+    file_count = len(disjoint_files) if disjoint_files is not None else 0
+    if file_count > 20 and "file_count>20" not in bloat_signals:
+        bloat_signals.append("file_count>20")
     state: dict[str, Any] = {
         "task": "gh_portal_atomicity_priority",
         "title": scrubbed.title,
         "body": scrubbed.body[:2000],
+        "disjoint_file_count": file_count,
     }
     questions: list[dict[str, Any]] = [
         {
@@ -912,6 +1001,8 @@ def score_atomicity_and_priority_jev(
         avg_probs = {opt: round(val / len(_PRIORITY_PERMUTATIONS), 4) for opt, val in agg.items()}
         best_priority = max(_PRIORITY_CHOICES, key=lambda p: avg_probs[p])
         atom_prob = round(_extract_noul_prob(answers.get("is_atomic")), 4)
+        if file_count > 20:
+            atom_prob = min(atom_prob, 0.25)
         is_atomic = atom_prob >= 0.5
         split_recommended = not is_atomic
         split_recommendation = (

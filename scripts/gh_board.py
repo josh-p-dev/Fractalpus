@@ -10,11 +10,14 @@ from __future__ import annotations
 # ruff: noqa: F822
 
 import argparse
+import contextvars
 import importlib.util
 import json
 import pathlib
 import sys
 from typing import Any
+
+_NO_DEDUP_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar("_NO_DEDUP_ACTIVE", default=False)
 
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
 
@@ -180,6 +183,39 @@ def cmd_plan_epic(args: argparse.Namespace) -> int:
         return 2
 
     if bool(getattr(args, "mint", False)) and not dry_run:
+        bypass_atomicity = bool(
+            getattr(args, "force", False) or getattr(args, "allow_non_atomic", False)
+        )
+        atomicity_blocked: list[dict[str, Any]] = []
+        for idx, sub_issue in enumerate(getattr(plan, "sub_issues", []) or []):
+            scrubbed_sub = gh_portal.scrub_issue_payload(sub_issue.title, sub_issue.body)
+            quality = gh_portal.score_atomicity_and_priority_jev(
+                scrubbed_sub.title,
+                scrubbed_sub.body,
+                disjoint_files=getattr(sub_issue, "disjoint_files", None),
+            )
+            if quality.split_recommended:
+                atomicity_blocked.append(
+                    {
+                        "index": idx,
+                        "title": scrubbed_sub.title,
+                        "split_recommendation": quality.split_recommendation,
+                    }
+                )
+        if atomicity_blocked and not bypass_atomicity:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "blocked_by": "atomicity_gate",
+                        "atomicity_blocked": atomicity_blocked,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 2
+
         epic_res = gh_portal.gh_create_issue(
             plan.epic_title,
             plan.epic_body,
@@ -187,7 +223,24 @@ def cmd_plan_epic(args: argparse.Namespace) -> int:
             repo=repo or None,
             dry_run=False,
         )
+        if not epic_res.get("ok"):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "parent_epic_creation_failed",
+                        "epic": epic_res,
+                        "sub_issues": [],
+                        "plan": plan.to_dict(),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 1
+
         sub_results: list[dict[str, Any]] = []
+        all_ok = True
         epic_num = epic_res.get("number")
         for sub_issue in getattr(plan, "sub_issues", []) or []:
             sub_res = gh_portal.gh_create_issue(
@@ -197,61 +250,76 @@ def cmd_plan_epic(args: argparse.Namespace) -> int:
                 repo=repo or None,
                 dry_run=False,
             )
+            if not sub_res.get("ok"):
+                all_ok = False
             sub_num = sub_res.get("number")
             link_res = None
-            if epic_num and sub_num:
+            if epic_num and sub_res.get("ok") and sub_num:
                 link_res = gh_portal.gh_link_sub_issue(
                     epic_num,
                     sub_num,
                     repo=repo or None,
                     dry_run=False,
                 )
+                if not link_res.get("ok"):
+                    all_ok = False
             sub_results.append({
                 "issue": sub_res,
                 "link": link_res,
             })
         print(json.dumps({
-            "ok": bool(epic_res.get("ok")),
+            "ok": all_ok,
             "epic": epic_res,
             "sub_issues": sub_results,
             "plan": plan.to_dict(),
         }, indent=2, sort_keys=True))
-        return 0 if epic_res.get("ok") else 1
+        return 0 if all_ok else 1
 
     print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
     return 0
 
 
+def _wrap_dedup_guard(fn: Any) -> Any:
+    """Wrap a dedup guard so ``--no-dedup`` is scoped via ContextVar (concurrency-safe)."""
+    if getattr(fn, "_fractalpus_contextvar_dedup_wrapper", False):
+        return fn
+
+    def _guarded_check_duplicate(*args: Any, **kwargs: Any) -> Any:
+        if _NO_DEDUP_ACTIVE.get():
+            return {"is_duplicate": False, "bypassed": True, "gear_used": "S0_skipped"}
+        return fn(*args, **kwargs)
+
+    _guarded_check_duplicate._fractalpus_contextvar_dedup_wrapper = True  # type: ignore[attr-defined]
+    _guarded_check_duplicate.__wrapped__ = fn  # type: ignore[attr-defined]
+    return _guarded_check_duplicate
+
+
+def _ensure_contextvar_dedup_wrapper() -> None:
+    lifecycle_cell = _CELLS_MOD.load_cell("lifecycle")
+    if hasattr(lifecycle_cell, "check_duplicate_before_create"):
+        lifecycle_cell.check_duplicate_before_create = _wrap_dedup_guard(
+            lifecycle_cell.check_duplicate_before_create
+        )
+    facade_mod = sys.modules.get(__name__)
+    if facade_mod is not None and hasattr(facade_mod, "check_duplicate_before_create"):
+        current_facade_fn = getattr(facade_mod, "check_duplicate_before_create")
+        if callable(current_facade_fn):
+            setattr(facade_mod, "check_duplicate_before_create", _wrap_dedup_guard(current_facade_fn))
+
+
 def cmd_create(args: argparse.Namespace) -> int:
-    """Create issue with optional ``--no-dedup`` and ``--force`` bypasses."""
+    """Create issue with optional ``--no-dedup`` and ``--force`` bypasses (concurrency-safe)."""
     if getattr(args, "force", False):
         args.allow_duplicate = True
     if not getattr(args, "no_dedup", False):
         return _BASE_CMD_CREATE(args)
 
-    def _noop_dedup(*_a: Any, **_kw: Any) -> dict[str, Any]:
-        return {"is_duplicate": False, "bypassed": True, "gear_used": "S0_skipped"}
-
-    facade_mod = sys.modules.get(__name__)
-    lifecycle_cell = _CELLS_MOD.load_cell("lifecycle")
-    had_facade = facade_mod is not None and hasattr(facade_mod, "check_duplicate_before_create")
-    orig_facade = getattr(facade_mod, "check_duplicate_before_create", None) if had_facade else None
-    had_cell = hasattr(lifecycle_cell, "check_duplicate_before_create")
-    orig_cell = getattr(lifecycle_cell, "check_duplicate_before_create", None) if had_cell else None
+    _ensure_contextvar_dedup_wrapper()
+    token = _NO_DEDUP_ACTIVE.set(True)
     try:
-        if facade_mod is not None:
-            setattr(facade_mod, "check_duplicate_before_create", _noop_dedup)
-        if had_cell:
-            setattr(lifecycle_cell, "check_duplicate_before_create", _noop_dedup)
         return _BASE_CMD_CREATE(args)
     finally:
-        if facade_mod is not None:
-            if had_facade:
-                setattr(facade_mod, "check_duplicate_before_create", orig_facade)
-            elif hasattr(facade_mod, "check_duplicate_before_create"):
-                delattr(facade_mod, "check_duplicate_before_create")
-        if had_cell:
-            setattr(lifecycle_cell, "check_duplicate_before_create", orig_cell)
+        _NO_DEDUP_ACTIVE.reset(token)
 
 
 def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
@@ -318,6 +386,18 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
                 action="store_true",
                 default=False,
                 help="Mint the planned epic and link native sub-issues via gh_portal; ignored when --dry-run is set",
+            )
+            p_pe.add_argument(
+                "--force",
+                action="store_true",
+                default=False,
+                help="Bypass atomicity gate when minting",
+            )
+            p_pe.add_argument(
+                "--allow-non-atomic",
+                action="store_true",
+                default=False,
+                help="Bypass atomicity gate when minting",
             )
             p_pe.add_argument(
                 "--json",
